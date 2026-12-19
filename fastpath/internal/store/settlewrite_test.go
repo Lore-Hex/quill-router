@@ -121,6 +121,31 @@ func pythonSettles(t *testing.T) []pythonSettle {
 
 const vectorLease = "LEASE-ID"
 
+// as is the settle with ids of its own.
+func (p pythonSettle) as(t *testing.T, name string) pythonSettle {
+	t.Helper()
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(b)
+	// The reservation's id has the authorization's in it.
+	for _, id := range []string{p.Settle[0].text("authorization_id"), p.Settle[2].text("generation_id"),
+		p.Rest[1].text("event_id"), p.Authorize[0].text("idempotency_scope")} {
+		if id == "" || !strings.Contains(text, id) {
+			t.Fatalf("%s has no id %q", p.Name, id)
+		}
+		text = strings.ReplaceAll(text, id, name+"-"+id)
+	}
+	dec := json.NewDecoder(strings.NewReader(text))
+	dec.UseNumber()
+	var out pythonSettle
+	if err := dec.Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
 // won is the settle as the writer takes it, from the parameters Python gives
 // Spanner.
 func (p pythonSettle) won(t *testing.T) WonSettle {
@@ -146,7 +171,7 @@ func (p pythonSettle) won(t *testing.T) WonSettle {
 		case strings.Contains(s.SQL, " tr_analytics_outbox "):
 			rows.Benchmark = &SettleEvent{Shard: s.whole(t, "shard"), ID: s.text("event_id"), Payload: s.text("payload")}
 		case strings.Contains(s.SQL, " tr_key_limit "):
-			rows.Usage, rows.Shard = s.whole(t, "actual"), s.whole(t, "shard")
+			rows.Shard = s.whole(t, "shard")
 		}
 	}
 	id := settled.text("authorization_id")
@@ -215,15 +240,21 @@ var settleTables = map[string][]string{
 	"tr_lease_quarantine": {"quarantined_at"},
 }
 
-// wrote is every row of a settle's tables, as text, in order.
-func wrote(t *testing.T, db *spanner.Client) []string {
+// wrote is every row of a settle's tables, as text, in order, without the
+// columns that two databases differ in.
+func wrote(t *testing.T, db *spanner.Client) []string { return tableRows(t, db, false) }
+
+// whole is wrote with every column, to compare a database with itself.
+func whole(t *testing.T, db *spanner.Client) []string { return tableRows(t, db, true) }
+
+func tableRows(t *testing.T, db *spanner.Client, whole bool) []string {
 	t.Helper()
 	var out []string
 	for table, but := range settleTables {
 		if err := db.Single().Query(context.Background(), spanner.Statement{SQL: "SELECT * FROM " + table}).Do(func(row *spanner.Row) error {
 			line := table
 			for i, name := range row.ColumnNames() {
-				if slices.Contains(but, name) {
+				if !whole && slices.Contains(but, name) {
 					continue
 				}
 				var v spanner.GenericColumnValue
@@ -242,17 +273,20 @@ func wrote(t *testing.T, db *spanner.Client) []string {
 	return out
 }
 
-// same wants the two databases' rows alike, and says which are not.
+// same wants the two databases' rows alike, each as many times, and says which
+// are not.
 func same(t *testing.T, got, want []string) {
 	t.Helper()
+	times := map[string]int{}
 	for _, row := range got {
-		if !slices.Contains(want, row) {
-			t.Errorf("written, and not wanted:\n%s", row)
-		}
+		times[row]++
 	}
 	for _, row := range want {
-		if !slices.Contains(got, row) {
-			t.Errorf("wanted, and not written:\n%s", row)
+		times[row]--
+	}
+	for row, n := range times {
+		if n != 0 {
+			t.Errorf("written %+d times more than wanted:\n%s", n, row)
 		}
 	}
 }
@@ -304,6 +338,8 @@ func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 	}
 	s, ours := settleDB(t, settles)
 	seed(ours)
+	var booked time.Time
+	s.booksAt = func(now time.Time) time.Time { booked = now; return now }
 	got := writeSettles(t, s, won...)
 	if !reflect.DeepEqual(got.Winners, results(slices.Repeat([]SettleDone{SettleWritten}, len(won))...)) || got.Missed != nil || got.CommitTS.IsZero() {
 		t.Fatalf("%+v", got)
@@ -317,12 +353,12 @@ func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 	if err := row.Columns(&now); err != nil {
 		t.Fatal(err)
 	}
-	if now.After(got.CommitTS) {
-		t.Errorf("the rows' time %v is after the commit, %v", now, got.CommitTS)
+	if now.After(booked) || booked.After(got.CommitTS) {
+		t.Errorf("the rows' time %v, the usage's %v and the commit's %v are not in order", now, booked, got.CommitTS)
 	}
 	_, theirs := settleDB(t, settles)
 	seed(theirs)
-	day, week, month := keywindow.Floors(now)
+	day, week, month := keywindow.Floors(booked)
 	over := map[string]any{"day_floor": day, "week_floor": week, "month_floor": month}
 	for _, p := range settles {
 		if _, err := theirs.ReadWriteTransaction(context.Background(), func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
@@ -363,12 +399,12 @@ func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 	}
 
 	// The same batch again, as after a crash, finds every row written.
-	before := wrote(t, ours)
+	before := whole(t, ours)
 	if again := writeSettles(t, s, won...); !reflect.DeepEqual(again.Winners,
 		results(slices.Repeat([]SettleDone{SettleAlready}, len(won))...)) || again.Missed != nil {
 		t.Errorf("again: %+v", again)
 	}
-	same(t, wrote(t, ours), before)
+	same(t, whole(t, ours), before)
 }
 
 // Each winner's end is its own: whatever is wrong with the others of its
@@ -376,6 +412,10 @@ func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 // quarantine.
 func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	settles := pythonSettles(t)
+	// More of the first, each by itself under an id of its own.
+	for i := range 11 {
+		settles = append(settles, settles[0].as(t, fmt.Sprintf("more-%d", i)))
+	}
 	s, db := settleDB(t, settles)
 	set := func(i int, columns map[string]any) {
 		columns["authorization_id"] = settles[i].Settle[0].text("authorization_id")
@@ -412,8 +452,43 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	want[9].Reason = QuarantineReservation
 	apply(t, db, spanner.UpdateMap("tr_reservation", map[string]any{"reservation_id": reservation(10), "settled": true}))
 	want[10].Reason = QuarantineReservation
-	won[11].Row, won[11].Rows, won[11].Record, won[11].Unwritable = "", nil, nil, QuarantineNoRecord
-	want[11].Reason = QuarantineNoRecord
+	won[11].Row, won[11].Rows, won[11].Unwritable = "", nil, QuarantineUnreadable
+	want[11].Reason = QuarantineUnreadable
+
+	// An open row of another lease's request.
+	set(12, map[string]any{"lease_id": "another"})
+	want[12].Reason = QuarantineNotItsRow
+	// A reservation that is open, and is another row's or holds something.
+	set(13, map[string]any{"reservation_id": reservation(0)})
+	want[13].Reason = QuarantineReservation
+	for i, column := range map[int]string{14: "credit_reserved_micro", 15: "key_reserved_micro"} {
+		apply(t, db, spanner.UpdateMap("tr_reservation", map[string]any{"reservation_id": reservation(i), column: int64(1)}))
+		want[i].Reason = QuarantineReservation
+	}
+	// A settled row needs no mark to be the winner's, or not to be.
+	unmarked := maps.Clone(asWon)
+	unmarked["lease_mark"], unmarked["finalized_cost_microdollars"] = spanner.NullString{}, won[16].Winner.Charge
+	set(16, unmarked)
+	want[16] = SettleResult{Done: SettleAlready}
+	refunded := maps.Clone(unmarked)
+	refunded["finalization_outcome"] = "refunded"
+	set(17, refunded)
+	want[17].Reason = QuarantineSettledOtherwise
+	dearer := maps.Clone(unmarked)
+	dearer["finalized_cost_microdollars"] = won[18].Winner.Charge + 1
+	set(18, dearer)
+	want[18].Reason = QuarantineSettledOtherwise
+	// What the caller cannot write, of an open row and of one written already.
+	won[19].Rows, won[19].Unwritable = nil, QuarantineUnreadable
+	want[19].Reason = QuarantineUnreadable
+	won[20].Rows, won[20].Unwritable = nil, QuarantineNotItsRow
+	set(20, map[string]any{"settled": true, "finalization_outcome": "settled", "finalized_cost_microdollars": won[20].Winner.Charge})
+	want[20] = SettleResult{Done: SettleAlready}
+	// Others' rows, named by what they were won for.
+	set(21, map[string]any{"lease_mark": spanner.NullString{}, "workspace_id": "another"})
+	want[21].Reason = QuarantineNotItsRow
+	set(22, map[string]any{"finalized_cost_microdollars": won[22].Winner.Charge})
+	want[22] = SettleResult{Done: SettleWritten}
 
 	apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{}, nil))
 	before := wrote(t, db)
@@ -430,17 +505,19 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 		if slices.Contains(before, row) || strings.HasPrefix(row, "tr_lease_quarantine ") || strings.HasPrefix(row, "tr_key_limit ") {
 			continue
 		}
-		if w := won[0]; !strings.Contains(row, w.Row+" ") && !strings.Contains(row, w.Rows.Generation.ID) &&
-			(w.Rows.Benchmark == nil || !strings.Contains(row, w.Rows.Benchmark.ID)) {
+		if !slices.ContainsFunc([]WonSettle{won[0], won[22]}, func(w WonSettle) bool {
+			return strings.Contains(row, w.Row+" ") || strings.Contains(row, w.Rows.Generation.ID) ||
+				w.Rows.Benchmark != nil && strings.Contains(row, w.Rows.Benchmark.ID)
+		}) {
 			t.Errorf("a row of a settle not written:\n%s", row)
 		}
 	}
-	if usage := keyUsage(t, db, "key-vec-1", 0); usage[0] != 1000+won[0].Rows.Usage {
+	if usage := keyUsage(t, db, "key-vec-1", 0); usage[0] != 1000+won[0].Winner.Charge+won[22].Winner.Charge {
 		t.Errorf("the key's usage is %d", usage[0])
 	}
 	kept := readQuarantine(t, db)
-	if len(kept) != 9 {
-		t.Errorf("%d quarantined, want 9", len(kept))
+	if len(kept) != 17 {
+		t.Errorf("%d quarantined, want 17", len(kept))
 	}
 	for i, w := range won {
 		q, has := kept[w.Winner.AuthorizationID]
@@ -454,7 +531,7 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 		if err := json.Unmarshal(q.winner, &entry); err != nil || !reflect.DeepEqual(entry, w.Winner) {
 			t.Errorf("%d: the winner kept is %s, %v", i, q.winner, err)
 		}
-		if q.ref != w.Ref || q.reason != want[i].Reason || !bytes.Equal(q.record, w.Record) || (q.record == nil) != (w.Record == nil) ||
+		if q.ref != w.Ref || q.reason != want[i].Reason || !bytes.Equal(q.record, w.Record) ||
 			!q.at.Equal(got.CommitTS) || q.searched.Valid {
 			t.Errorf("%d: kept %+v", i, q)
 		}
@@ -504,8 +581,8 @@ func keyUsage(t *testing.T, db *spanner.Client, key string, shard int64) [5]int6
 }
 
 // A winner stays in quarantine, with how far the archive was read for it,
-// until a commit finds it written or writes it. One whose reason changes says
-// the new one, with the record that came.
+// until a commit writes it, or finds it written or Python's. One whose reason
+// changes says the new one, with its record.
 func TestWriteSettlesKeepsAQuarantineUntilItsSettleIsWritten(t *testing.T) {
 	settles := pythonSettles(t)[:2]
 	s, db := settleDB(t, settles)
@@ -519,35 +596,46 @@ func TestWriteSettlesKeepsAQuarantineUntilItsSettleIsWritten(t *testing.T) {
 		}
 		return readQuarantine(t, db)
 	}
-	without := func(w WonSettle, why string, record []byte) WonSettle {
-		w.Rows, w.Unwritable, w.Record = nil, why, record
+	without := func(w WonSettle, why string) WonSettle {
+		w.Rows, w.Unwritable = nil, why
 		return w
 	}
-	waits := []WonSettle{without(first, QuarantineNoRecord, nil), without(second, QuarantineNoRecord, nil)}
-	none := SettleResult{Done: SettleQuarantined, Reason: QuarantineNoRecord}
-	began := want("no record", waits, none, none)
-	if len(began) != 2 {
+	bad := SettleResult{Done: SettleQuarantined, Reason: QuarantineUnreadable}
+	waits := []WonSettle{without(first, QuarantineUnreadable), without(second, QuarantineUnreadable)}
+	if began := want("not to be read", waits, bad, bad); len(began) != 2 {
 		t.Fatalf("kept %+v", began)
 	}
 	for _, id := range ids {
 		apply(t, db, spanner.UpdateMap("tr_lease_quarantine", map[string]any{"authorization_id": id, "searched_to": "2026/10/14/a"}))
 	}
 	searched := readQuarantine(t, db)
-	if kept := want("again", waits, none, none); !reflect.DeepEqual(kept, searched) {
+	if kept := want("again", waits, bad, bad); !reflect.DeepEqual(kept, searched) {
 		t.Errorf("again: kept %+v, want %+v", kept, searched)
 	}
-	changed := want("a record that cannot be read", []WonSettle{without(first, QuarantineUnreadable, []byte("x"))},
-		SettleResult{Done: SettleQuarantined, Reason: QuarantineUnreadable})
+	// One kept for want of its record gains it with another reason.
+	apply(t, db, spanner.UpdateMap("tr_lease_quarantine", map[string]any{"authorization_id": ids[0], "reason": "record_missing",
+		"record": []byte(nil)}))
+	changed := want("another reason", []WonSettle{without(first, QuarantineNotItsRow)},
+		SettleResult{Done: SettleQuarantined, Reason: QuarantineNotItsRow})
 	expect := searched[ids[0]]
-	expect.reason, expect.record = QuarantineUnreadable, []byte("x")
+	expect.reason = QuarantineNotItsRow
 	if !reflect.DeepEqual(changed[ids[0]], expect) || !reflect.DeepEqual(changed[ids[1]], searched[ids[1]]) {
 		t.Errorf("changed: kept %+v", changed)
 	}
-	if kept := want("its record came", []WonSettle{first}, SettleResult{Done: SettleWritten}); len(kept) != 1 || kept[ids[1]].reason == "" {
+	if kept := want("can be written", []WonSettle{first}, SettleResult{Done: SettleWritten}); len(kept) != 1 || kept[ids[1]].reason == "" {
 		t.Errorf("written: kept %+v", kept)
 	}
-	// The second is written by a hand, or by a worker that died before its
-	// commit took it out.
+	// The second is Python's after all, and then is written by it.
+	apply(t, db, spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": second.Row,
+		"lease_mark": spanner.NullString{}}))
+	if kept := want("Python's", waits[1:], SettleResult{Done: SettleUnmarked}); len(kept) != 0 {
+		t.Errorf("Python's: kept %+v", kept)
+	}
+	apply(t, db, spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": second.Row, "lease_mark": "settle"}))
+	if kept := want("marked", waits[1:], bad); len(kept) != 1 {
+		t.Errorf("marked: kept %+v", kept)
+	}
+	// Or by a hand, or by a worker that died before its commit took it out.
 	apply(t, db, spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": second.Row, "settled": true,
 		"finalization_outcome": "settled", "finalized_cost_microdollars": second.Winner.Charge}))
 	if kept := want("found written", waits[1:], SettleResult{Done: SettleAlready}); len(kept) != 0 {
@@ -555,38 +643,129 @@ func TestWriteSettlesKeepsAQuarantineUntilItsSettleIsWritten(t *testing.T) {
 	}
 }
 
-// A batch's usage is summed for each shard of each key. A shard that is gone
-// books on the first, and a deleted key's usage is told and nowhere booked.
+// A batch's usage is summed for each shard of each key. A shard that is gone,
+// or that takes nothing, books on the first, and a deleted key's usage is told
+// and nowhere booked.
 func TestWriteSettlesBooksEachShardOnce(t *testing.T) {
-	settles := pythonSettles(t)[:6]
+	settles := pythonSettles(t)[:8]
 	s, db := settleDB(t, settles)
 	for shard := range int64(2) {
 		apply(t, db, keyRow("key-vec-1", shard, spanner.NullTime{}, nil))
 	}
-	apply(t, db, spanner.UpdateMap("tr_gateway_authorization", map[string]any{
-		"authorization_id": settles[5].Settle[0].text("authorization_id"), "key_hash": "deleted"}))
+	apply(t, db, keyRow("key-vec-1", 5, spanner.NullTime{}, map[string]any{"reserved": int64(-1)}))
 	won := make([]WonSettle, len(settles))
 	for i, p := range settles {
 		won[i] = p.won(t)
-		won[i].Rows.Usage = 1 << i
+		won[i].Winner.Charge = 1 << i
+		won[i].Rows.UsageType = "Credits"
 	}
-	for i, shard := range []int64{0, 1, 1, 0, 9, 3} {
+	for i, shard := range []int64{0, 1, 1, 0, 9, 3, 9, 5} {
 		won[i].Rows.Shard = shard
 	}
-	won[3].Rows.BYOK = true
-	won[5].Rows.KeyHash = "deleted"
+	won[3].Rows.UsageType = "BYOK"
+	for _, i := range []int{5, 6} {
+		apply(t, db, spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": won[i].Row, "key_hash": "deleted"}))
+		won[i].Rows.KeyHash = "deleted"
+	}
 	got := writeSettles(t, s, won...)
 	if !reflect.DeepEqual(got.Winners, results(slices.Repeat([]SettleDone{SettleWritten}, len(won))...)) {
 		t.Fatalf("%+v", got.Winners)
 	}
-	if want := []MissedUsage{{KeyHash: "deleted", Shard: 3, Micro: 32}, {KeyHash: "key-vec-1", Shard: 9, Micro: 16, Booked: true}}; !reflect.DeepEqual(got.Missed, want) {
+	if want := []MissedUsage{{KeyHash: "deleted", Shard: 3, Micro: 32}, {KeyHash: "deleted", Shard: 9, Micro: 64},
+		{KeyHash: "key-vec-1", Shard: 5, Micro: 128, Booked: true}, {KeyHash: "key-vec-1", Shard: 9, Micro: 16, Booked: true}}; !reflect.DeepEqual(got.Missed, want) {
 		t.Errorf("missed %+v, want %+v", got.Missed, want)
 	}
-	if zero := keyUsage(t, db, "key-vec-1", 0); zero != [5]int64{1000 + 1 + 16, 500 + 8, 25, 25, 25} {
+	if zero := keyUsage(t, db, "key-vec-1", 0); zero != [5]int64{1000 + 1 + 16 + 128, 500 + 8, 153, 153, 153} {
 		t.Errorf("shard 0 has %v", zero)
 	}
 	if one := keyUsage(t, db, "key-vec-1", 1); one != [5]int64{1000 + 2 + 4, 500, 6, 6, 6} {
 		t.Errorf("shard 1 has %v", one)
+	}
+	if five := keyUsage(t, db, "key-vec-1", 5); five != [5]int64{1000, 500, 10, 20, 30} {
+		t.Errorf("shard 5 has %v", five)
+	}
+}
+
+// A key deleted between the read that moves its usage to shard 0 and the commit
+// that books it there has that usage told, and not booked; one whose shards
+// never stop changing fails its batch.
+func TestWriteSettlesOfKeysThatChangeUnderIt(t *testing.T) {
+	settles := pythonSettles(t)[:3]
+	s, db := settleDB(t, settles)
+	apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{}, nil))
+	won := []WonSettle{settles[0].won(t), settles[1].won(t)}
+	won[0].Rows.Shard = 9
+	reads := 0
+	s.usageMoved = func() {
+		if reads++; reads == 1 {
+			apply(t, db, spanner.Delete("tr_key_limit", spanner.Key{"key-vec-1", int64(0)}))
+		}
+	}
+	got := writeSettles(t, s, won...)
+	if !reflect.DeepEqual(got.Winners, results(SettleWritten, SettleWritten)) || reads != 2 {
+		t.Fatalf("%+v after %d reads", got.Winners, reads)
+	}
+	if want := []MissedUsage{{KeyHash: "key-vec-1", Shard: 0, Micro: won[1].Winner.Charge},
+		{KeyHash: "key-vec-1", Shard: 9, Micro: won[0].Winner.Charge}}; !reflect.DeepEqual(got.Missed, want) {
+		t.Errorf("missed %+v, want %+v", got.Missed, want)
+	}
+
+	s, db = settleDB(t, settles)
+	won = []WonSettle{settles[0].won(t), settles[1].won(t), settles[2].won(t)}
+	for i := range won {
+		key := fmt.Sprintf("key-%d", i)
+		won[i].Rows.KeyHash = key
+		apply(t, db, keyRow(key, 0, spanner.NullTime{}, nil),
+			spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": won[i].Row, "key_hash": key}))
+	}
+	gone := func() {
+		apply(t, db, spanner.Delete("tr_key_limit", spanner.Key{fmt.Sprintf("key-%d", reads), int64(0)}))
+	}
+	reads = 0
+	gone()
+	s.usageMoved = func() { reads++; gone() }
+	if got, err := s.WriteSettles(context.Background(), won); err == nil || reads != 3 {
+		t.Errorf("wrote %+v, %v, after %d reads", got, err, reads)
+	}
+	for _, row := range wrote(t, db) {
+		if !strings.HasPrefix(row, "tr_gateway_authorization ") && !strings.HasPrefix(row, "tr_reservation ") || strings.Contains(row, " settled=true ") {
+			t.Errorf("a batch that failed wrote\n%s", row)
+		}
+	}
+}
+
+// A key's usage is booked in the windows of the time just before it is, not of
+// the claims', which may have waited since.
+func TestWriteSettlesBooksInTheWindowsOfItsTime(t *testing.T) {
+	settle := pythonSettles(t)[0]
+	s, db := settleDB(t, []pythonSettle{settle})
+	var claimed, booked time.Time
+	s.booksAt = func(now time.Time) time.Time {
+		claimed, booked = now, now.AddDate(0, 1, 0)
+		return booked
+	}
+	// Usage of the claim's own day, week and month.
+	apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{Time: time.Now().UTC(), Valid: true}, nil))
+	won := settle.won(t)
+	if got := writeSettles(t, s, won); !reflect.DeepEqual(got.Winners, results(SettleWritten)) || claimed.IsZero() {
+		t.Fatalf("%+v", got.Winners)
+	}
+	charge := won.Winner.Charge
+	if got := keyUsage(t, db, "key-vec-1", 0); got != [5]int64{1000 + charge, 500, charge, charge, charge} {
+		t.Errorf("the key has %v", got)
+	}
+	row, err := db.Single().ReadRow(context.Background(), "tr_key_limit", spanner.Key{"key-vec-1", int64(0)},
+		[]string{"day_start", "week_start", "month_start"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var starts [3]time.Time
+	if err := row.Columns(&starts[0], &starts[1], &starts[2]); err != nil {
+		t.Fatal(err)
+	}
+	day, week, month := keywindow.Floors(booked)
+	if starts != [3]time.Time{day, week, month} {
+		t.Errorf("the windows began at %v, want %v", starts, [3]time.Time{day, week, month})
 	}
 }
 
@@ -603,16 +782,15 @@ func TestWriteSettlesWritesAllOrNothing(t *testing.T) {
 			apply(t, db, spanner.Delete("tr_key_limit", spanner.Key{"key-vec-1", int64(0)}), keyRow("key-vec-1", 2, spanner.NullTime{}, nil))
 			won[2].Rows.Shard = 1
 		},
-		"one_reservation_for_two": func(db *spanner.Client, won []WonSettle) {
-			apply(t, db, spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": won[2].Row,
-				"reservation_id": settles[0].Settle[1].text("rid")}))
+		"a_sum_past_the_range": func(_ *spanner.Client, won []WonSettle) {
+			won[0].Winner.Charge, won[2].Winner.Charge = 1<<62, 1<<62
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, db := settleDB(t, settles)
 			apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{}, nil))
 			won := []WonSettle{settles[0].won(t), settles[1].won(t), settles[2].won(t)}
-			won[1].Rows, won[1].Unwritable = nil, QuarantineNoRecord
+			won[1].Rows, won[1].Unwritable = nil, QuarantineUnreadable
 			spoil(db, won)
 			before := wrote(t, db)
 			if got, err := s.WriteSettles(context.Background(), won); err == nil {
@@ -632,10 +810,10 @@ func TestWriteSettlesFromTwoNodesAtOnce(t *testing.T) {
 	var usage int64
 	for i, p := range settles {
 		won[i] = p.won(t)
-		usage += won[i].Rows.Usage
+		usage += won[i].Winner.Charge
 	}
-	won[4].Rows, won[4].Unwritable = nil, QuarantineNoRecord
-	usage -= settles[4].won(t).Rows.Usage
+	won[4].Rows, won[4].Unwritable = nil, QuarantineUnreadable
+	usage -= won[4].Winner.Charge
 	var all [2]SettleWrites
 	var errs [2]error
 	var wg sync.WaitGroup
@@ -654,7 +832,7 @@ func TestWriteSettlesFromTwoNodesAtOnce(t *testing.T) {
 		for i, got := range all[node].Winners {
 			want := SettleResult{Done: done}
 			if i == 4 {
-				want = SettleResult{Done: SettleQuarantined, Reason: QuarantineNoRecord}
+				want = SettleResult{Done: SettleQuarantined, Reason: QuarantineUnreadable}
 			}
 			if got != want {
 				t.Errorf("node %d, winner %d: %+v, want %+v", node, i, got, want)
@@ -698,11 +876,11 @@ func TestWriteSettlesRefusesABatch(t *testing.T) {
 		won []WonSettle
 		why string
 	}{
-		"too_many": {many(MaxSettleWinners+1, 0), "201 settles in one batch, over 200"},
+		"too_many": {many(MaxSettleWinners+1, 1), "201 settles in one batch, over 200"},
 		"too_long": {many(2, MaxSettleBytes/2+1), "bytes of records in one batch"},
 		"twice":    {[]WonSettle{good, good}, "twice in one batch"},
 		"one_row_twice": {func() []WonSettle {
-			two := many(2, 0)
+			two := many(2, 1)
 			two[1].Row = two[0].Row
 			return two
 		}(), "twice in one batch"},
@@ -713,7 +891,8 @@ func TestWriteSettlesRefusesABatch(t *testing.T) {
 		"a_refund":           {won(func(w *WonSettle) { w.Winner.Kind = "refund" }), "not won by a settle"},
 		"below_nought":       {won(func(w *WonSettle) { w.Winner.Charge = -1 }), "not won by a settle"},
 		"no_rows_and_no_why": {won(func(w *WonSettle) { w.Rows = nil }), "or why it has none"},
-		"rows_and_a_why":     {won(func(w *WonSettle) { w.Unwritable = QuarantineNoRecord }), "or why it has none"},
+		"rows_and_a_why":     {won(func(w *WonSettle) { w.Unwritable = QuarantineUnreadable }), "or why it has none"},
+		"no_record":          {won(func(w *WonSettle) { w.Record = nil }), "has no record"},
 		"no_payload":         {rows(func(r *SettleRows) { r.Payload = "" }), "not a JSON object with a member"},
 		"an_empty_payload":   {rows(func(r *SettleRows) { r.Payload = "{}" }), "not a JSON object with a member"},
 		"a_list":             {rows(func(r *SettleRows) { r.Payload = "[1]" }), "not a JSON object with a member"},
@@ -723,9 +902,8 @@ func TestWriteSettlesRefusesABatch(t *testing.T) {
 		"a_heartbeat":        {rows(func(r *SettleRows) { r.Payload = `{"a":1,"delivered_usage":null}` }), "a heartbeat's delivered_usage"},
 		"no_key":             {rows(func(r *SettleRows) { r.KeyHash = "" }), "no key or no usage type"},
 		"no_usage_type":      {rows(func(r *SettleRows) { r.UsageType = "" }), "no key or no usage type"},
-		"usage_below_nought": {rows(func(r *SettleRows) { r.Usage = -1 }), "negative or on no shard"},
-		"a_shard_below":      {rows(func(r *SettleRows) { r.Shard = -1 }), "negative or on no shard"},
-		"a_shard_past":       {rows(func(r *SettleRows) { r.Shard = keywindow.MaxShards }), "negative or on no shard"},
+		"a_shard_below":      {rows(func(r *SettleRows) { r.Shard = -1 }), "on no shard"},
+		"a_shard_past":       {rows(func(r *SettleRows) { r.Shard = keywindow.MaxShards }), "on no shard"},
 		"no_generation":      {rows(func(r *SettleRows) { r.Generation = nil }), "no generation or no activity event"},
 		"no_activity":        {rows(func(r *SettleRows) { r.Activity = nil }), "no generation or no activity event"},
 	} {

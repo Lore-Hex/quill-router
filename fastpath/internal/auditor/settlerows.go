@@ -1,6 +1,7 @@
 package auditor
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -385,17 +386,10 @@ func (c *settleCompare) settleRows(staged []string, shards int64) (*store.Settle
 			rows.Origins = append(rows.Origins, origin)
 		}
 	}
-	if rec.keyUsage != nil {
-		rows.Usage = wholeOf(rec.keyUsage["amount"])
-		rows.BYOK, _ = rec.keyUsage["book_to_byok"].(bool)
-		shard, err := store.KeyUsageShard(c.id, shards)
-		if err != nil {
-			return nil, err
-		}
-		rows.Shard = shard
-	}
-	if failed != nil {
-		return nil, failed
+	shard, err := store.KeyUsageShard(c.id, shards)
+	rows.Shard = shard
+	if err = cmp.Or(failed, err); err != nil {
+		return nil, err
 	}
 	return rows, rows.Check()
 }

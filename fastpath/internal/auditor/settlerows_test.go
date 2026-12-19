@@ -212,7 +212,7 @@ func (p pythonRows) python(t *testing.T, sealed string) *store.SettleRows {
 		case strings.Contains(s.SQL, " tr_analytics_outbox "):
 			rows.Benchmark = &store.SettleEvent{Shard: num(s, "shard"), ID: str(s, "event_id"), Payload: str(s, "payload")}
 		case strings.Contains(s.SQL, " tr_key_limit "):
-			rows.Usage, rows.Shard = num(s, "actual"), num(s, "shard")
+			rows.Shard = num(s, "shard")
 		}
 	}
 	return rows
@@ -271,8 +271,8 @@ func TestSettleRowsPickTheKeysShard(t *testing.T) {
 	if err != nil || want == 0 {
 		t.Fatalf("shard %d, %v: the test needs another than 0", want, err)
 	}
-	if got := b.only(t).Rows; got.Shard != want || got.Usage != rec.Charge {
-		t.Errorf("usage %d on shard %d, want %d on %d", got.Usage, got.Shard, rec.Charge, want)
+	if got := b.only(t).Rows; got.Shard != want {
+		t.Errorf("shard %d, want %d", got.Shard, want)
 	}
 }
 
