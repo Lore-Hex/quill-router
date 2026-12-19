@@ -5575,6 +5575,9 @@ def test_the_dead_route_report_needs_proof_that_only_this_route_is_dead(
         ("probe_config_error", None), ("provider_auth_config", 403),
     ):
         assert _route_flags(_dead_route(error_type=error_type, error_status=status)) == []
+    # Six refusals, but within two days of each other: still an outage, perhaps.
+    assert _route_flags(_dead_route(newest=8, every_hours=9)) == []
+    assert len(_route_flags(_dead_route(newest=8, every_hours=10))) == 1
     # No refusal within two days.
     assert _route_flags(_dead_route(newest=49, every_hours=20)) == []
     # A route whose hold just lifted is on trial instead.

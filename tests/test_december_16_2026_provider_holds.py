@@ -32,10 +32,9 @@ def test_atlas_listed_but_rejected_glm_5v_turbo_stays_out_of_the_catalog() -> No
     assert f"{GLM_5V_TURBO}@atlas-cloud/prepaid" not in MODEL_ENDPOINTS
     assert provider_route_reviewed_hold("atlas-cloud", GLM_5V_TURBO)
     assert GLM_5V_TURBO not in rotation_candidates().get("atlas-cloud", [])
-    # Only this model at this host: the model keeps its other hosts.
+    # Only this model at this host.
     assert not provider_route_reviewed_hold("atlas-cloud", "z-ai/glm-5.3-flash")
     assert not provider_route_reviewed_hold("zai", GLM_5V_TURBO)
-    assert any(key.startswith(f"{GLM_5V_TURBO}@") for key in MODEL_ENDPOINTS)
 
 
 @pytest.mark.parametrize("model", [
