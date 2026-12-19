@@ -132,7 +132,7 @@ await page.locator('.v3-hero').getByRole('link',{name:'use any model with one ke
 await page.mouse.click(4,4);await signupBox.waitFor({state:'hidden'});
 // The header Sign in opens the same box: from the bar on desktop, from the open menu on phones.
 await page.setViewportSize({width:1440,height:900});await page.locator('.hdr-signin').click();await signupBox.waitFor({state:'visible'});
-assert.equal(await signupBox.locator('.signup-label').innerText(),'WORKSPACE ACCESS');await page.keyboard.press('Escape');await signupBox.waitFor({state:'hidden'});
+assert.equal(await signupBox.locator('.signup-label').innerText(),'START FREE');assert.equal(await signupBox.locator('h2').innerText(),'Sign in');await page.keyboard.press('Escape');await signupBox.waitFor({state:'hidden'});
 await page.setViewportSize({width:390,height:844});await page.getByRole('button',{name:'Menu',exact:true}).click();await page.locator('.hdr-signin').click();await signupBox.waitFor({state:'visible'});
 assert.equal(await page.locator('#menuBtn').getAttribute('aria-expanded'),'false');await page.keyboard.press('Escape');await signupBox.waitFor({state:'hidden'});
 await page.waitForFunction(()=>document.activeElement.id==='menuBtn');
