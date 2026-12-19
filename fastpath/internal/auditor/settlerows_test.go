@@ -540,6 +540,15 @@ func TestSettleWriterQuarantinesWhatItCannotWrite(t *testing.T) {
 				inPayload(t, r, "authorization", func(p map[string]any) { p["gateway_request_id"] = id })
 			}))
 		}, row + " reason=record_not_its_rows diff=record.authorization.gateway_request_id", store.QuarantineNotItsRow},
+		"request ids that cannot be compared": {func(t *testing.T, b *settleBench, rec vectorRecord) {
+			lists := func(p map[string]any) { p["gateway_request_id"] = []any{secret} }
+			b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) { r.Payload.StringVal = edited(t, r.Payload.StringVal, lists) })
+			b.store.write("lease-1", edited(t, b.store.body("lease-1"), func(r map[string]any) {
+				r["authorization"] = nil
+				inPayload(t, r, "generation", lists)
+			}))
+		}, row + " reason=record_not_its_rows diff=record.authorization,record.authorization.gateway_request_id," +
+			"record.generation.payload.gateway_request_id,comparison", store.QuarantineNotItsRow},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := newSettleBench(t)
@@ -560,6 +569,40 @@ func TestSettleWriterQuarantinesWhatItCannotWrite(t *testing.T) {
 				t.Errorf("%+v, finished %v", tally, b.work.rows)
 			}
 		})
+	}
+}
+
+// A row admitted with a request id of its own keeps it, whatever its generation's is.
+func TestSettleWriterKeepsTheRowsOwnRequestID(t *testing.T) {
+	b := newSettleBench(t)
+	rec := b.seed(t, "lease-1", loadFullRecordVectors(t)[0].Record)
+	id := "rlog_" + strings.Repeat("a", 32)
+	b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) {
+		r.GatewayRequestID = spanner.NullString{StringVal: id, Valid: true}
+		r.Payload.StringVal = edited(t, r.Payload.StringVal, func(p map[string]any) { p["gateway_request_id"] = id })
+	})
+	b.store.write("lease-1", edited(t, b.store.body("lease-1"), func(r map[string]any) {
+		part(r, "authorization")["gateway_request_id"] = id
+		inPayload(t, r, "authorization", func(p map[string]any) { p["gateway_request_id"] = id })
+	}))
+	if got := b.only(t); got.Rows == nil || got.Rows.GatewayRequestID.StringVal != id || len(b.alerts) != 0 {
+		t.Errorf("given %+v, told %q", got, b.alerts)
+	}
+}
+
+// A settle that is refused is its own fault only if others' rows were written since
+// it was last refused.
+func TestASettleIsRefusedForGoodOnceOthersAreWritten(t *testing.T) {
+	w, work := newSettleBench(t).writer, newPackWork()
+	s := &wonSettle{winnerWork: &winnerWork{Winner: store.Winner{AuthorizationID: "lease-1"}}}
+	for i, c := range []struct {
+		written int64
+		want    bool
+	}{{0, false}, {0, false}, {1, true}, {0, false}, {2, true}} {
+		w.batches += c.written
+		if got := w.othersWritten(s, work); got != c.want {
+			t.Errorf("refusal %d: %v", i+1, got)
+		}
 	}
 }
 

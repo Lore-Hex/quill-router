@@ -310,7 +310,7 @@ func (s *Store) writeSettles(ctx context.Context, won []WonSettle, moved map[key
 			switch {
 			case has && got.Reason == "":
 				mutations = append(mutations, spanner.Delete("tr_lease_quarantine", spanner.Key{id}))
-			case got.Reason != reason:
+			case got.Reason != "":
 				m, err := quarantine(w, got.Reason, has)
 				if err != nil {
 					return err
