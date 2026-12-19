@@ -313,18 +313,26 @@
 }
 
 .md-sort-label {
+  flex: none;
   color: var(--md-label);
   font-size: 15px;
 }
 
-@media (max-width: 374px) {
+/* Phones: four choices fit on one line without the "Sort by" label. */
+@media (max-width: 429px) {
+  .md-sort {
+    gap: 0 12px;
+  }
+
   .md-sort-label {
     display: none;
   }
 }
 
 .md-sort button {
+  flex: none;
   min-height: 44px;
+  white-space: nowrap;
   padding: 10px 0 8px;
   border: 0;
   border-bottom: 2px solid transparent;
