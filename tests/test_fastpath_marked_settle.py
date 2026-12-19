@@ -484,6 +484,56 @@ def test_a_zero_reaps_records_are_asked_for_once(lease: Lease, monkeypatch: pyte
     assert marked.settle() == marked.settle() and calls == 1
 
 
+def test_a_zero_reap_that_another_settle_records_first_is_told_by_its_row(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The store tells only that it wrote nothing, so the row is read again."""
+    marked = Marked()
+    lease.instead = REAPED_AT_NOTHING
+    record, first = type(marked.store).typed_record_zero_reap_settle, True
+
+    def second(store: Any, *args: Any, **kwargs: Any) -> Any:
+        if first:
+            assert record(store, *args, **kwargs) is not None
+        return None
+
+    monkeypatch.setattr(type(marked.store), "typed_record_zero_reap_settle", second)
+    data, asked = marked.settle(), len(lease.settles())
+    assert marked.row().finalized_generation_id is not None
+    assert marked.settle() == data and len(lease.settles()) == asked
+    # Nobody wrote it, whatever the reason.
+    first, marked = False, Marked()
+    lease.instead = REAPED_AT_NOTHING
+    assert _refused(marked).status_code == 503 and not marked.database.generation_records
+
+
+def _row_sent(marked: Marked) -> dict[str, str]:
+    return {"Workspace": WORKSPACE, "Lease": LEASE_ID, "EndOfLife": str(marked.row().fastpath_end_of_life)}
+
+
+def test_the_front_door_is_told_the_row_that_an_envelope_is_on(lease: Lease) -> None:
+    """It alone can open one, and acts on none that is another request's. A front
+    door from before a marked row takes nothing that it does not know."""
+    for mark in ("settle", None):
+        for terminal in (Marked.settle, _refund):
+            lease.winner, lease.seen = None, []
+            marked = Marked(mark=mark)
+            terminal(marked)
+            (asked,) = [sent for path, sent in lease.seen if path != "/v1/authorize"]
+            assert asked.get("Row") == (_row_sent(marked) if mark else None)
+
+
+def test_an_envelope_that_is_not_its_rows_is_told_of_and_tried_again(
+    lease: Lease, caplog: pytest.LogCaptureFixture,
+) -> None:
+    marked = Marked()
+    lease.instead = lease.instead_refund = {"Status": "invalid"}
+    assert _refused(marked).status_code == 503 and not marked.written()
+    assert _refund(marked)["disposition"] == "intent_durable"
+    told = [each.getMessage() for each in caplog.records if each.levelno == logging.ERROR]
+    assert told == [f"fastpath marked row's envelope is not its own authorization_id={marked.id}"] * 2
+
+
 def test_a_marked_settle_names_only_what_its_row_authorized(lease: Lease) -> None:
     marked = Marked()
     for changes in ({"selected_endpoint": "openai/gpt-5@openai/prepaid"},
@@ -1092,8 +1142,7 @@ def test_the_drain_asks_no_lease_of_an_intent_that_its_row_did_not_let_in(
     """Nor are a hold's records at no cost made of it."""
     marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
     if ended:
-        write_refund(marked.database, marked.id)
-        marked.database.gateway_authorizations[marked.id]["zero_reap_at"] = dt.datetime(2026, 10, 1, tzinfo=dt.UTC)
+        _reaped(marked)
     (intent,) = marked.database.settle_outbox.values()
     intent.update(changed)
     asked = len(lease.seen)
@@ -1101,12 +1150,76 @@ def test_the_drain_asks_no_lease_of_an_intent_that_its_row_did_not_let_in(
     assert "names what its row did not let in" in caplog.text
 
 
+def _reaped(marked: Marked) -> None:
+    write_refund(marked.database, marked.id)
+    marked.database.gateway_authorizations[marked.id]["zero_reap_at"] = REAPED_AT
+
+
+OWN, THE_INTENTS = 41, 40
+
+
+@pytest.mark.parametrize(("changed", "served", "status", "drained"), [
+    ({}, THE_INTENTS, "done", "done"),
+    # Its drain has given up on it, or will.
+    ({"status": "dead"}, OWN, "dead", "dead"), ({"status": "done"}, OWN, "done", "done"),
+    ({"status": "dead", "async_version": 1}, OWN, "dead", "dead"),
+    ({"status": "done", "async_version": 1}, OWN, "done", "done"),
+    ({"selected_endpoint_id": "b/y@q/prepaid", "model_id": "b/y"}, OWN, "pending", "dead"),
+    # This drain takes no accepted settle.
+    ({"selected_endpoint_id": "b/y@q/prepaid", "model_id": "b/y", "async_version": 1}, OWN, "pending", "pending"),
+    # An operator's word that the hold ends so.
+    ({"status": "release_approved"}, None, "release_approved", "release_approved"),
+    ({"status": "release_approved", "async_version": 1}, None, "release_approved", "release_approved"),
+], ids=str)
+def test_the_first_settle_after_a_zero_reap_writes_its_records_whatever_an_older_process_left(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any], served: int | None, status: str,
+    drained: str,
+) -> None:
+    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
+    _reaped(marked)
+    (intent,) = marked.database.settle_outbox.values()
+    intent.update(changed)
+    asked = len(lease.seen)
+    data = marked.settle(actual_output_tokens=OWN)
+    assert (data["already_settled"], data["finalization_outcome"], data["cost_microdollars"]) == (True, "refunded", 0)
+    written = [json.loads(each["payload"]) for each in marked.database.generation_records.values()]
+    assert [(each["tokens_completion"], each["total_cost_microdollars"]) for each in written] == (
+        [(served, 0)] if served else [])
+    assert (marked.row().finalized_generation_id is not None) is (served is not None)
+    (intent,) = marked.database.settle_outbox.values()
+    assert intent["status"] == status and _drain(marked) == drained
+    assert len(marked.database.generation_records) == len(written) and len(lease.seen) == asked
+
+
+def test_an_accepted_settles_records_at_no_cost_are_its_drains(lease: Lease, monkeypatch: pytest.MonkeyPatch) -> None:
+    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
+    _reaped(marked)
+    (intent,) = marked.database.settle_outbox.values()
+    intent["async_version"] = 1
+    assert _refused(marked).status_code == 503 and not marked.database.generation_records
+
+
+@pytest.mark.parametrize("changed", [
+    {"selected_endpoint_id": "b/y@q/prepaid", "model_id": "b/y"}, {"model_id": "b/y"}, {"selected_usage_type": "BYOK"},
+])
+def test_the_drain_asks_no_lease_of_a_refund_that_its_row_did_not_let_in(
+    lease: Lease, caplog: pytest.LogCaptureFixture, changed: dict[str, str],
+) -> None:
+    marked = Marked()
+    lease.instead_refund = {"Status": "recorded"}
+    assert _refund(marked)["disposition"] == "intent_durable"
+    (intent,) = marked.database.settle_outbox.values()
+    intent.update(changed)
+    asked = len(lease.seen)
+    assert _drain(marked) == "dead" and len(lease.seen) == asked and not marked.row().settled
+    assert "names what its row did not let in" in caplog.text
+
+
 def test_an_intent_that_changes_as_its_reaped_holds_records_are_written_is_held_to_the_row_again(
     lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
     marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
-    write_refund(marked.database, marked.id)
-    marked.database.gateway_authorizations[marked.id]["zero_reap_at"] = dt.datetime(2026, 10, 1, tzinfo=dt.UTC)
+    _reaped(marked)
     record = marked.store.typed_record_zero_reap_settle
     tries = []
 

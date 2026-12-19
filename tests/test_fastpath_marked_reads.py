@@ -277,6 +277,27 @@ def test_a_refund_that_was_never_kept_reads_no_row(
     assert asked() == (404, 0)
 
 
+@pytest.mark.parametrize("kind", ["settle", "refund"])
+def test_another_workspaces_settlement_is_missing_by_its_intent_alone(
+    env: Any, door: Door, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    held = Held(env, kind=kind, fastpath_mark=None)
+    for note in ("note_refill", "note_followups"):
+        monkeypatch.setattr(async_settle_handler, note, lambda *_args: None)
+    assert held.ask("async_v1")[0] == 202
+    seen = held.reads(monkeypatch)
+    with pytest.raises(HTTPException) as caught:
+        _status(held, kind, workspace="another")
+    assert caught.value.status_code == 404 and not seen
+    # Its own is read, as is a settle that no intent tells of.
+    assert _status(held, kind)["settlement_status"] == "pending" and seen
+    held.database.settle_outbox.clear()
+    seen.clear()
+    with pytest.raises(HTTPException) as caught:
+        _status(held, kind)
+    assert caught.value.status_code == 404 and len(seen) == int(kind == "settle")
+
+
 def test_an_unmarked_row_is_not_asked_of_its_lease(env: Any, door: Door) -> None:
     held = Held(env, fastpath_mark=None)
     with pytest.raises(HTTPException) as caught:
