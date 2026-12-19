@@ -2419,6 +2419,12 @@ func TestCompareHoldsARowsPayloadWhereTheRecordsCannotBeRead(t *testing.T) {
 			compareAlert{row + " row_missing=authorization_unsettled diff=record.authorization.payload,authorization.payload.key_hash",
 				AlertRecordCompareDiff})
 
+	// With no row either, nothing says when it was authorized, and so when it
+	// ended: its generation's time is no difference of its own.
+	unread(t, "authorization", nothing, func(f *compareFixture, rec vectorRecord) { delete(f.store.auths, rec.AuthorizationID) }).
+		want(t, one(counted{rowMissing: 1, fields: "record.authorization.payload=1"}),
+			compareAlert{"lease-1 row_missing=authorization diff=record.authorization.payload", AlertRecordCompareDiff})
+
 	// Neither can be read: what does not need them is compared all the same.
 	unread(t, "authorization", nothing, func(f *compareFixture, rec vectorRecord) {
 		auth, gen := f.store.auths[rec.AuthorizationID], f.store.gens[rec.Generation.GenerationID]
@@ -2457,14 +2463,18 @@ func TestCompareWantsTheBootOfARequest(t *testing.T) {
 func TestCompareBoundsItsAlerts(t *testing.T) {
 	f := newCompareFixture(compareNow)
 	for i := range maxAlerts + 1 {
-		id := fmt.Sprintf("a-%03d", i)
-		seedSettle(t, f.store, id, settleRecord(id), int64(i), compareDone, compareBegan)
+		id, began := fmt.Sprintf("a-%03d", i), compareBegan
+		if i == 0 {
+			began = compareDone.Add(-3 * time.Minute) // Late too, which is an alert of its own.
+		}
+		seedSettle(t, f.store, id, settleRecord(id), int64(i), compareDone, began)
 	}
 	clear(f.store.records)
 	next := compareDone.Add(10 * time.Minute)
 	c := f.comparer(t, "node-a", func(cfg *CompareConfig) { cfg.PageSize, cfg.Rate = 1000, 1_000_000 })
 	c.round(context.Background())
-	figures := counted{settles: maxAlerts + 1, recordMissing: maxAlerts + 1, timed: maxAlerts + 1, p99: 5000, maxLag: 5000, untold: 1}
+	figures := counted{settles: maxAlerts + 1, recordMissing: maxAlerts + 1, timed: maxAlerts + 1,
+		over30s: 1, over2m: 1, p99: 5000, maxLag: 180_000, untold: 2}
 	if len(f.alerts) != maxAlerts || !slices.Equal(f.lines, []string{figures.line()}) {
 		t.Fatalf("%d alerts, lines = %q, want %q", len(f.alerts), f.lines, figures.line())
 	}
