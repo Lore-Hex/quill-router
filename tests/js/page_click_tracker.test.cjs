@@ -39,11 +39,16 @@ test('header sign-in, same-site links and outside links send labels and destinat
  click(element([CLICKABLE, 'main'], {tag: 'A', href: 'https://trustedrouter.com/pricing?plan=x#top'}));
  click(element([CLICKABLE, '.site-footer'], {tag: 'A', href: 'https://github.com/trustedrouter/x'}));
  click(element([CLICKABLE, '.trnav'], {tag: 'A', href: '/compare/models/a/vs/b#table'}));
+ // The header's own "Sign in" button and menu item report apart from the sign-up openers.
+ click(element(['button', '.trnav', '[data-action="open-signin"]', '[data-header-signin]']));
+ click(element(['button', '.trnav', '[data-action="open-signin"]']));
  assert.deepEqual(sent.map(({event, click}) => ({event, ...click})), [
   {event: 'page.clicked', section: 'header', kind: 'sign_in'},
   {event: 'page.clicked', section: 'body', kind: 'link', destination_path: '/pricing'},
   {event: 'page.clicked', section: 'footer', kind: 'outside_link', destination_host: 'github.com'},
   {event: 'page.clicked', section: 'site_menu', kind: 'same_page'},
+  {event: 'page.clicked', section: 'site_menu', kind: 'sign_in_returning'},
+  {event: 'page.clicked', section: 'site_menu', kind: 'sign_in'},
  ]);
  assert.ok(sent.every(body => body.url === '/analytics/events'));
 });

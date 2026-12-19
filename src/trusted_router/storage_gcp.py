@@ -3736,11 +3736,10 @@ class SpannerStore(OperationalAnalyticsReads):
             self._alert_unrecovered_principal(result)
         return credited
 
-    @staticmethod
-    def _alert_unrecovered_principal(result: AdverseTrustResult) -> None:
+    def _alert_unrecovered_principal(self, result: AdverseTrustResult) -> None:
         from trusted_router.services.trust_recovery import alert_unrecovered_principal
 
-        alert_unrecovered_principal(result)
+        alert_unrecovered_principal(result, self)
 
     def record_adverse_trust_event(self, event: AdverseTrustEvent) -> AdverseTrustResult:
         now = dt.datetime.now(dt.UTC).replace(microsecond=0)

@@ -160,6 +160,12 @@ PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
     # confirm the account's limits with Muna, pass a paid-path recovery
     # canary, and delete this line.
     "muna": "provider-access-unavailable",
+    # December 18, 2026: Inceptron has refused our key on every model since
+    # 21:58 UTC with "Invalid or inactive API key" (Sentry QUILL-ROUTER-PQ).
+    # The old key stopped working when our account there changed. Delete this
+    # line after a replacement key is on the gateways and passes a paid-path
+    # canary.
+    "inceptron": "operator-credential-rejected",
 }
 # Lightning revoked platform access during its October 16 security incident.
 # This applies to both managed and customer keys. Require reviewed recovery,
@@ -168,6 +174,12 @@ PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
 PROVIDER_INCIDENT_HOLD_REASONS = {"lightning": "provider-security-incident"}
 OPERATOR_HELD_PROVIDER_MODELS = frozenset(
     {
+        # QUILL-ROUTER-PG: Nebius lists this ID, with a price, but has answered
+        # every chat request for it with HTTP 404 "model does not exist" since
+        # it was listed on December 14, 2026, including after its timed hold
+        # lifted on December 18. Require a successful canary on this exact ID.
+        # Other hosts serve the model, and Nebius's other models work.
+        ("nebius", "minimax/minimax-m3.1-flash"),
         # QUILL-ROUTER-PD: Atlas still lists this ID but rejects minimal JSON
         # and streaming chat with HTTP 400, even without temperature. Require
         # both canaries on this exact ID before restoring it. Other hosts and

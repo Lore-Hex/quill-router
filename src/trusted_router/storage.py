@@ -2604,7 +2604,7 @@ class InMemoryStore:
                 alert_unrecovered_principal,
             )
 
-            alert_unrecovered_principal(resolved)
+            alert_unrecovered_principal(resolved, self)
         return resolved
 
     def list_stale_trust_inbox(

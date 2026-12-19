@@ -3,9 +3,7 @@
 Each case runs the real FrontDoorClient and router settle path (older wire,
 sync mode, async-v1 finish, or outbox drain) with the store, outbox, catalog
 and HTTP transport stood in for. tests/test_fastpath_full_record.py holds
-fastpath/testdata/full_records_v1.json to this script, and
-fastpath/internal/auditor/frozen_routes.json, the endpoints at which a request
-that is no stream is billed by the prices frozen on its row.
+fastpath/testdata/full_records_v1.json to this script.
 
     PYTHONPATH=src .venv/bin/python scripts/fastpath/full_record_vectors.py
 """
@@ -73,8 +71,6 @@ from trusted_router.types import UsageType  # noqa: E402
 from trusted_router.web_fetch import FETCH_MODEL_ID, FETCH_ROUTE_TYPE  # noqa: E402
 
 OUTPUT = ROOT / "fastpath" / "testdata" / "full_records_v1.json"
-# In the package that embeds it.
-OUTPUT_ROUTES = ROOT / "fastpath" / "internal" / "auditor" / "frozen_routes.json"
 
 PROVIDER_SLUG = "fixture-provider"
 PROVIDER_NAME = "Fixture Provider"
@@ -148,6 +144,10 @@ TRANSCRIPTION = _priced_as_the_fixture("google/gemini-3.5-transcribe", "google-a
 QUOTE = featherless_on_demand._endpoint(
     "featherless/fixture-lab/model-v1", 1_000_000, 2_000_000, None, context=128_000, limit=None, tools=False)
 FROZEN = (FETCH, ESTIMATED, SPEECH, TRANSCRIPTION, QUOTE)
+# A model that the catalog still has, though not where a request was let in to
+# it: at WITHDRAWN_ID.
+FALLBACK = _priced_as_the_fixture("fixture-lab/model-v2", PROVIDER_SLUG)
+WITHDRAWN_ID = f"{FALLBACK.model_id}@withdrawn-provider/prepaid"
 
 
 # What the settle path asked of the store for each case's records: the
@@ -333,11 +333,11 @@ def _patched_env(auth: GatewayAuthorization, cfg: Settings) -> Iterator[tuple[li
     with (
         mock.patch.dict(catalog.PROVIDERS, {PROVIDER_SLUG: PROVIDER}),
         mock.patch.dict(catalog.MODELS, {
-            MODEL_ID: MODEL, **{e.model_id: dataclasses.replace(MODEL, id=e.model_id, provider=e.provider) for e in FROZEN},
+            MODEL_ID: MODEL, **{e.model_id: dataclasses.replace(MODEL, id=e.model_id, provider=e.provider) for e in (*FROZEN, FALLBACK)},
         }),
         mock.patch.dict(
             catalog.MODEL_ENDPOINTS,
-            {e.id: e for e in (ENDPOINT_CREDITS, ENDPOINT_BYOK, *FROZEN)},
+            {e.id: e for e in (ENDPOINT_CREDITS, ENDPOINT_BYOK, *FROZEN, FALLBACK)},
         ),
         mock.patch.object(tr_config, "get_settings", lambda: cfg),
         mock.patch.multiple(
@@ -405,6 +405,10 @@ def _auth_input(auth: GatewayAuthorization) -> dict[str, Any]:
         "fastpath_end_of_life": auth.fastpath_end_of_life,
         "idempotency_key": auth.idempotency_key,
         "idempotency_fingerprint": auth.idempotency_fingerprint,
+        "stage_d_reason": auth.stage_d_reason,
+        "stage_d_prompt_tokens": auth.stage_d_prompt_tokens,
+        "stage_d_max_output_tokens": auth.stage_d_max_output_tokens,
+        "pricing_snapshot": auth.pricing_snapshot,
     }
 
 
@@ -458,6 +462,23 @@ def _older_case(
             call=call,
         ),
         intent,
+    )
+
+
+def _drain_case(name: str, auth: GatewayAuthorization, intent: SettleOutboxRow) -> dict[str, Any]:
+    """The drain's settle of an intent that the older wire's froze."""
+    with _patched_env(auth, _settings()) as (sent, _outbox):
+        outcome = settle_outbox_apply.apply_frozen_settle(intent)
+        assert outcome == settle_outbox_apply.ApplyOutcome.SETTLED_NOW, outcome
+    return _pack_case(
+        name,
+        wire="drain",
+        inputs={
+            "authorization": _auth_input(auth),
+            "intent_settle_body": json.loads(str(intent.settle_body)),
+            "actual_cost_micro": intent.actual_cost_micro,
+        },
+        call=sent[0],
     )
 
 
@@ -568,22 +589,7 @@ def cases() -> list[dict[str, Any]]:
     }
     older_case, older_intent = _older_case("older_wire_basic", older_auth, older_body)
     result.append(older_case)
-
-    with _patched_env(older_auth, _settings()) as (sent, _outbox):
-        outcome = settle_outbox_apply.apply_frozen_settle(older_intent)
-        assert outcome == settle_outbox_apply.ApplyOutcome.SETTLED_NOW, outcome
-    result.append(
-        _pack_case(
-            "drain_from_older_wire",
-            wire="drain",
-            inputs={
-                "authorization": _auth_input(older_auth),
-                "intent_settle_body": json.loads(str(older_intent.settle_body)),
-                "actual_cost_micro": older_intent.actual_cost_micro,
-            },
-            call=sent[0],
-        )
-    )
+    result.append(_drain_case("drain_from_older_wire", older_auth, older_intent))
 
     sync_auth = _authorization("gwa-vec-sync", app_id="app-vec-sync")
     sync_body, sync_rt, sync_cfg = _async_payload(sync_auth)
@@ -823,6 +829,24 @@ def cases() -> list[dict[str, Any]]:
     result.append(negative_case)
 
     result.extend(_frozen_cases())
+
+    # A settle that names its model and no endpoint, when the catalog no longer
+    # has the endpoint that the request was let in to for it, is served by the
+    # model's default one (_select_authorized_endpoint).
+    fallback_auth = _authorization(
+        "gwa-vec-fallback",
+        candidate_model_ids=[MODEL_ID, FALLBACK.model_id],
+        candidate_endpoint_ids=[ENDPOINT_CREDITS_ID, WITHDRAWN_ID],
+    )
+    fallback_case, fallback_intent = _older_case("a_fallback_model_alone", fallback_auth, {
+        "actual_input_tokens": 100,
+        "actual_output_tokens": 50,
+        "request_id": "req-vec-fallback",
+        "elapsed_seconds": 1.5,
+        "selected_model": FALLBACK.model_id,
+    })
+    result.append(fallback_case)
+    result.append(_drain_case("drain_of_a_fallback_model_alone", fallback_auth, fallback_intent))
     return result
 
 
@@ -856,25 +880,6 @@ def _frozen_cases() -> list[dict[str, Any]]:
     return cases
 
 
-def frozen_routes() -> dict[str, list[str]]:
-    """Where billing_pricing_snapshot goes by the prices frozen, by the reason they
-    were frozen for, but for a stream's, which are at any endpoint. The quotes of
-    featherless_on_demand.frozen are at any of their provider's."""
-    return {
-        stage_d.ESTIMATED_USAGE_SNAPSHOT_REASON: [
-            f"{model}@abliterate/prepaid" for model in sorted(stage_d.ESTIMATED_USAGE_SNAPSHOT_MODELS)],
-        stage_d.FETCH_SNAPSHOT_REASON: [f"{FETCH_MODEL_ID}@deepseek/prepaid"],
-        stage_d.SPEECH_SNAPSHOT_REASON: [
-            f"{model}@google-ai-studio/prepaid" for model in sorted(stage_d.SPEECH_SNAPSHOT_MODELS)],
-        stage_d.TRANSCRIPTION_SNAPSHOT_REASON: [
-            f"{model}@{provider}/prepaid" for provider, model in sorted(stage_d.TRANSCRIPTION_SNAPSHOT_ROUTES)],
-    }
-
-
-def render_routes() -> str:
-    return json.dumps(frozen_routes(), indent=1, sort_keys=True) + "\n"
-
-
 def render() -> str:
     """One JSON case per line so a diff shows only the cases that changed."""
     lines = [json.dumps(case, sort_keys=True, separators=(",", ":")) for case in cases()]
@@ -883,5 +888,4 @@ def render() -> str:
 
 if __name__ == "__main__":
     OUTPUT.write_text(render(), encoding="utf-8")
-    OUTPUT_ROUTES.write_text(render_routes(), encoding="utf-8")
-    print(f"wrote {OUTPUT.relative_to(ROOT)} and {OUTPUT_ROUTES.relative_to(ROOT)}")
+    print(f"wrote {OUTPUT.relative_to(ROOT)}")

@@ -52,7 +52,9 @@ function applySigninTarget(): void {
     }
     // People arriving from another app's "Sign in with TrustedRouter" button
     // are signing in, so the header button says so and opens sign-in mode.
-    const headerButton = document.querySelector<HTMLElement>('.trnav [data-action="open-signin"]');
+    // The separate header "Sign in" controls would repeat it, so they go.
+    removeHeaderSigninControls();
+    const headerButton = document.querySelector<HTMLElement>('.trnav .signin[data-action="open-signin"]');
     if (headerButton) {
       headerButton.textContent = "Sign in";
       headerButton.dataset.signinMode = "signin";
@@ -170,7 +172,7 @@ function trackFunnelEvent(event: MarketingFunnelEvent): void {
 // link the destination path (same site) or host (elsewhere). Never link text,
 // queries, fragments or anything typed. The Axiom export maps paths to page names.
 type ClickSection = "site_menu" | "header" | "body" | "footer";
-type ClickKind = "sign_in" | "link" | "outside_link" | "same_page" | "copy" | "expand" | "button";
+type ClickKind = "sign_in" | "sign_in_returning" | "link" | "outside_link" | "same_page" | "copy" | "expand" | "button";
 interface ClickDetails {
   section: ClickSection;
   kind: ClickKind;
@@ -201,6 +203,8 @@ function isCopyControl(element: HTMLElement): boolean {
 }
 
 function clickDetails(element: HTMLElement): Omit<ClickDetails, "section"> {
+  // The header's own "Sign in" controls report apart from the sign-up openers.
+  if (element.closest("[data-header-signin]")) return { kind: "sign_in_returning" };
   if (element.closest('[data-action="open-signin"]')) return { kind: "sign_in" };
   if (isCopyControl(element)) return { kind: "copy" };
   if (element.tagName === "SUMMARY") return { kind: "expand" };
@@ -536,12 +540,18 @@ function hasSignedInHint(): boolean {
     .some((c) => c === "tr_signed_in=1");
 }
 
+// The header's outlined "Sign in" button and its menu item. Signed-in visitors
+// and the app sign-in flow show one header button, so these are removed.
+function removeHeaderSigninControls(): void {
+  document.querySelectorAll(".trnav [data-header-signin]").forEach((el) => el.remove());
+}
 // Swap the marketing-chrome "Sign in" + "Get an API key" buttons for an
 // "Open console" link when the user is signed in. Fixes the 2026-05-23
 // Gabriella bug where a logged-in user clicked Models → saw "Sign in"
 // → assumed they were signed out → OAuth'd a second time.
 function applyAuthAwareChrome(): void {
   if (!hasSignedInHint()) return;
+  removeHeaderSigninControls();
   document.querySelectorAll('[data-action="open-signin"]').forEach((el) => {
     // The marketing chrome has two of these:
     //   header nav: <button>Sign up</button>
@@ -589,6 +599,9 @@ function init(): void {
       event.preventDefault();
       setSigninMode(signinModeFrom(opener.dataset.signinMode));
       trackFunnelEvent("sign_in_opened");
+      // The menu closes on this click and hides its "Sign in" item, so focus
+      // moves to the menu button first: the dialog returns focus there on close.
+      if (opener.closest("#homepage-nav")) document.querySelector<HTMLElement>(".trnav .menu")?.focus();
       openSigninModal();
       return;
     }

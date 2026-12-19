@@ -14,6 +14,7 @@ from trusted_router.synthetic.probes import rotation_candidates
 
 FLASH = "deepseek/deepseek-v4.1-flash"
 QWEN_122B = "qwen/qwen3.5-122b-a10b"
+MINIMAX_M31_FLASH = "minimax/minimax-m3.1-flash"
 PHALA_QWEN4 = "phala/qwen4-35b-a3b-uncensored"
 PHALA_MANAGED = {f"{m}@phala/prepaid" for m in ("moonshotai/kimi-k3", PHALA_QWEN4, PHALA_QWEN_EMBED)}
 
@@ -24,6 +25,17 @@ def test_atlas_listed_but_rejected_qwen_does_not_enter_rotation() -> None:
     assert QWEN_122B not in rotation_candidates().get("atlas-cloud", [])
     assert not provider_route_reviewed_hold("atlas-cloud", "qwen/qwen3.5-27b")
     assert not provider_route_reviewed_hold("siliconflow", QWEN_122B)
+
+
+def test_nebius_listed_but_missing_minimax_stays_out_of_the_catalog() -> None:
+    for usage in ("prepaid", "byok"):
+        assert f"{MINIMAX_M31_FLASH}@nebius/{usage}" not in MODEL_ENDPOINTS
+    assert provider_route_reviewed_hold("nebius", MINIMAX_M31_FLASH)
+    assert MINIMAX_M31_FLASH not in rotation_candidates().get("nebius", [])
+    # Only this model at this host: the model keeps its other hosts.
+    assert not provider_route_reviewed_hold("nebius", "minimax/minimax-m3")
+    assert not provider_route_reviewed_hold("minimax", MINIMAX_M31_FLASH)
+    assert any(key.startswith(f"{MINIMAX_M31_FLASH}@") for key in MODEL_ENDPOINTS)
 
 
 def test_phala_managed_routes_return_with_the_replacement_key() -> None:
@@ -43,6 +55,15 @@ def test_a_rejected_operator_key_holds_managed_routes_only(monkeypatch: pytest.M
     }
 
 
+def test_inceptron_managed_routes_stay_dark_until_its_key_is_replaced() -> None:
+    assert PREPAID_PROVIDER_HOLD_REASONS.get("inceptron") == "operator-credential-rejected"
+    assert not [key for key in MODEL_ENDPOINTS if key.endswith("@inceptron/prepaid")]
+    assert not rotation_candidates().get("inceptron")
+    # The models stay on sale at their other hosts.
+    for model in ("z-ai/glm-5.3", "moonshotai/kimi-k2.6", FLASH + "-1017"):
+        assert any(key.startswith(f"{model}@") and key.endswith("/prepaid") for key in MODEL_ENDPOINTS)
+
+
 def _served(monkeypatch: pytest.MonkeyPatch) -> set[str]:
     monkeypatch.setattr(catalog_ingest, "_provider_manifest_dark_model_ids", lambda: {})
     monkeypatch.setattr(catalog_ingest, "_PROVIDER_SERVED_MODEL_ALLOWLIST", {})
@@ -60,6 +81,9 @@ def _served(monkeypatch: pytest.MonkeyPatch) -> set[str]:
         ("atlas-cloud", QWEN_122B, "Credits"),
         ("atlas-cloud", "qwen/qwen3.5-27b", "Credits"),
         ("siliconflow", QWEN_122B, "Credits"),
+        ("nebius", MINIMAX_M31_FLASH, "Credits"),
+        ("nebius", MINIMAX_M31_FLASH, "BYOK"),
+        ("minimax", MINIMAX_M31_FLASH, "Credits"),
     ):
         key = f"{model}@{provider}/" + ("prepaid" if usage == "Credits" else "byok")
         endpoints[key] = ModelEndpoint(
@@ -73,6 +97,7 @@ def test_scoped_holds_even_with_routable_discovery(monkeypatch: pytest.MonkeyPat
         *PHALA_MANAGED, "moonshotai/kimi-k3@phala/byok", PHALA_QWEN4 + "@phala/byok",
         FLASH + "-1017@particle/prepaid", FLASH + "@other/prepaid",
         "qwen/qwen3.5-27b@atlas-cloud/prepaid", QWEN_122B + "@siliconflow/prepaid",
+        MINIMAX_M31_FLASH + "@minimax/prepaid",
     }
     assert provider_route_reviewed_hold("particle", FLASH)
     assert not provider_route_reviewed_hold("particle", FLASH + "-1017")

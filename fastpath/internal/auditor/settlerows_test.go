@@ -465,7 +465,7 @@ func TestSettleWriterTakesNoOtherRequestsRowForItsOwn(t *testing.T) {
 
 // An id longer than any row's is asked of no table.
 func TestSettleWriterAsksForNoIDPastEveryRows(t *testing.T) {
-	for _, n := range []int{maxID, maxID + 1} {
+	for _, n := range []int{maxKeyLength, maxKeyLength + 1} {
 		b := newSettleBench(t)
 		rec := b.seed(t, "lease-1", loadFullRecordVectors(t)[0].Record)
 		long := strings.Repeat("a", n)
@@ -473,7 +473,7 @@ func TestSettleWriterAsksForNoIDPastEveryRows(t *testing.T) {
 		if got := b.only(t); got.Row != rec.AuthorizationID {
 			t.Errorf("given %+v", got)
 		}
-		if asked := slices.Contains(slices.Concat(b.store.readAuthIDs...), long); asked != (n <= maxID) {
+		if asked := slices.Contains(slices.Concat(b.store.readAuthIDs...), long); asked != (n <= maxKeyLength) {
 			t.Errorf("asked of an id of %d letters: %v", n, asked)
 		}
 	}
@@ -1296,7 +1296,10 @@ func TestPendingWritesTheRowsOfAPackOnEmulator(t *testing.T) {
 	if done, err := p.Do(ctx, v.ref, packs[0]); !done || err != nil || len(alerts) != 0 {
 		t.Fatalf("done %v, %v, told %v", done, err, alerts)
 	}
-	if got := p.settles.take(); got != (settleTally{written: 10, unmarked: 1}) {
+	// All but Python's own. Of those the monitor's has no benchmark, and one came
+	// over async-v1, not the older wire.
+	written := len(v.winners) - 1
+	if got := p.settles.take(); got != (settleTally{written: written, unmarked: 1}) {
 		t.Errorf("%+v", got)
 	}
 	// Python writes its own, which nobody else did.
@@ -1314,12 +1317,12 @@ func TestPendingWritesTheRowsOfAPackOnEmulator(t *testing.T) {
 	for sql, want := range map[string]int64{
 		"SELECT SUM(usage) FROM tr_key_limit":                                                                      usage,
 		"SELECT COUNT(*) FROM tr_key_limit WHERE usage > 0":                                                        4,
-		"SELECT COUNT(*) FROM tr_operational_analytics_outbox":                                                     11,
-		"SELECT COUNT(*) FROM tr_analytics_outbox":                                                                 10,
+		"SELECT COUNT(*) FROM tr_operational_analytics_outbox":                                                     int64(written),
+		"SELECT COUNT(*) FROM tr_analytics_outbox":                                                                 int64(written - 1),
 		"SELECT COUNT(*) FROM tr_lease_quarantine":                                                                 0,
 		"SELECT COUNT(*) FROM tr_lease_staged":                                                                     0,
-		"SELECT COUNT(*) FROM tr_lease_record WHERE outcome='settled'":                                             24,
-		`SELECT COUNT(*) FROM tr_gateway_authorization WHERE ARRAY_TO_STRING(settle_origins, ',') = 'older,drain'`: 11,
+		"SELECT COUNT(*) FROM tr_lease_record WHERE outcome='settled'":                                             int64(2 * len(v.winners)),
+		`SELECT COUNT(*) FROM tr_gateway_authorization WHERE ARRAY_TO_STRING(settle_origins, ',') = 'older,drain'`: int64(written - 1),
 	} {
 		if got := one(sql); got != want {
 			t.Errorf("%s: %d, want %d", sql, got, want)
