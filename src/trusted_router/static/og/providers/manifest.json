@@ -370,10 +370,10 @@
   },
   "google-ai-studio": {
     "card_version": 2,
-    "model_count": 26,
+    "model_count": 27,
     "name": "Google AI Studio",
     "privacy": "Policy documented",
-    "route_count": 42,
+    "route_count": 44,
     "route_mode": "Prepaid + BYOK",
     "slug": "google-ai-studio"
   },
@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 6,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 8,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
