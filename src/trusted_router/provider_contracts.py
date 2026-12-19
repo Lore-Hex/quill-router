@@ -192,11 +192,6 @@ OPERATOR_HELD_PROVIDER_MODELS = frozenset(
         # Require a successful canary on this exact ID. SiliconFlow, Venice
         # and Z.ai serve the model.
         ("atlas-cloud", "z-ai/glm-5v-turbo"),
-        # December 19, 2026: Jina's model list still prices its first English
-        # model, but its API schema no longer accepts the name and every
-        # request gets HTTP 422. Embedding routes are not probed, so nothing
-        # alerted. No other host serves it; Jina's other 18 models work.
-        ("jina", "jina-ai/jina-embedding-b-en-v1"),
         # QUILL-ROUTER-P8: the undated Particle route still returns 503 after
         # a timed hold. Require a successful canary on this exact ID. The
         # separately billed 1017 release works; never substitute it here.

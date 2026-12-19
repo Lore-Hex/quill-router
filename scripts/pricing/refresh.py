@@ -922,6 +922,8 @@ SNAPSHOT_EXCLUDED_HOLD_REASONS: frozenset[str] = frozenset(
         # TEE rows answering HTTP 502 for every caller): a customer's key
         # reaches the same dead route, so it is not a BYOK route either.
         "provider-route-unavailable",
+        # Featherless says it is not running the model, for any caller's key.
+        "provider-not-deployed",
         *PREPAID_PROVIDER_HOLD_REASONS.values(),
         *PROVIDER_INCIDENT_HOLD_REASONS.values(),
     }

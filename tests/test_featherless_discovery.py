@@ -40,6 +40,12 @@ def catalog(monkeypatch, tmp_path):
     # start from the manifest with that hold lifted, the way the refresh's own
     # step lifts it. A row that is unroutable for any other reason stays so.
     lift_expired_unserved_holds(committed["models"], now=datetime.max.replace(tzinfo=UTC), provider=featherless.SLUG)
+    # A model Featherless refuses today is on sale here too, so that no test
+    # depends on which ones the latest refresh found refused.
+    for row in committed["models"]:
+        if row.get("routable_reason") == "provider-not-deployed":
+            row.pop("routable_reason")
+            row["routable"] = True
     # Replay a qualified 1214 route even before the first snapshot lands.
     # A failed live canary should not change this offline fixture's inputs.
     native_1214 = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
@@ -245,8 +251,8 @@ def test_fetch_keeps_committed_models_outside_discovery_window(catalog):
     )
 
 
-@pytest.mark.parametrize("problem", ["unavailable", "404", "not_deployed", "not_deployed_unknown_plan"])
-def test_unavailable_committed_detail_follows_normal_delisting(catalog, problem):
+@pytest.mark.parametrize("missing", [False, True], ids=["unavailable", "404"])
+def test_unavailable_committed_detail_follows_normal_delisting(catalog, missing):
     details, listing, _, manifest = catalog
     # The committed aged-out row may already have a miss from the old loader.
     # Start without that marker to exercise both steps of normal delisting.
@@ -257,19 +263,13 @@ def test_unavailable_committed_detail_follows_normal_delisting(catalog, problem)
     manifest.write_text(json.dumps(committed))
     # A stale listing must not override an unavailable/missing model detail.
     listing.append(deepcopy(details[AGED_OUT_NATIVE]))
-    if problem == "404":
+    if missing:
         response = httpx.Response(404, request=httpx.Request("GET", featherless.URL))
         details[AGED_OUT_NATIVE] = httpx.HTTPStatusError(
             "missing model", request=response.request, response=response,
         )
-    elif problem == "unavailable":
-        details[AGED_OUT_NATIVE]["available_on_current_plan"] = False
     else:
-        # On our plan, priced, and refusing every request: Qwen3 235B Thinking
-        # stayed on sale for 16 days like this (December 2026).
-        details[AGED_OUT_NATIVE]["status"] = "not_deployed"
-        if problem == "not_deployed_unknown_plan":
-            details[AGED_OUT_NATIVE].pop("available_on_current_plan")
+        details[AGED_OUT_NATIVE]["available_on_current_plan"] = False
 
     for miss in (1, 2):
         result = featherless.fetch()
@@ -288,19 +288,152 @@ def test_unavailable_committed_detail_follows_normal_delisting(catalog, problem)
             assert row["routable_reason"] == "delisted-upstream"
 
 
-def test_committed_route_stays_on_sale_while_deployed(catalog):
-    details, _, _, _ = catalog
-    # Only the explicit refusal counts: an absent or new status changes nothing.
-    for status in ("active", "some-new-status", None):
-        details[AGED_OUT_NATIVE]["status"] = status
-        assert AGED_OUT_MODEL in featherless.fetch().prices
+def _refresh(manifest) -> dict[str, dict]:
+    featherless.write_provider_manifest(featherless.fetch())
+    return {row["id"]: row for row in json.loads(manifest.read_text())["models"]}
 
 
-def test_undeployed_curated_model_fails_closed(catalog):
-    details, _, _, _ = catalog
-    details[featherless.CURATED_NATIVE_MODELS[0]]["status"] = "not_deployed"
-    with pytest.raises(RuntimeError, match="is not deployed"):
-        featherless.fetch()
+NOT_DEPLOYED = (400, {"error": {"code": "model_not_deployed", "message": "not available for inference"}})
+ANSWERED = (200, {"choices": [{"message": {"content": "P"}}]})
+# What Featherless reported on December 19, 2026 for a model that refused
+# every request, and for DeepSeek V3.1, which answered.
+OFFLINE = {"status": "active", "availability": {"tier": "offline"}}
+UNSETTLED = [
+    (429, {"error": {"code": "capacity_exhausted"}}),
+    (400, {"error": {"code": "invalid_request"}}),
+    (503, {}),
+    (502, None),
+    httpx.ReadTimeout("slow"),
+]
+
+
+@pytest.fixture
+def answers(monkeypatch):
+    """Featherless's reply to a one-token request, by model; none is expected elsewhere."""
+    replies: dict[str, object] = {}
+    asked: list[str] = []
+
+    def post(url, *, headers, json, timeout):
+        assert url == f"{featherless.BASE_URL}/chat/completions"
+        assert headers["Authorization"] == "Bearer test-key"
+        assert json["max_tokens"] == 1
+        asked.append(json["model"])
+        reply = replies[json["model"]]
+        if isinstance(reply, Exception):
+            raise reply
+        status, body = reply
+        return httpx.Response(status, json=body) if body is not None else httpx.Response(status, text="<html>")
+
+    monkeypatch.setattr(featherless.httpx, "post", post)
+    return replies, asked
+
+
+def _state(rows) -> tuple:
+    row = rows[AGED_OUT_MODEL]
+    return row.get("routable", True), row.get("routable_reason")
+
+
+ON_SALE, HELD = (True, None), (False, "provider-not-deployed")
+
+
+def test_a_model_that_refuses_requests_is_held_and_returns_when_it_answers(catalog, answers):
+    details, _, _, manifest = catalog
+    replies, asked = answers
+    before = _refresh(manifest)
+    assert _state(before) == ON_SALE
+    assert asked == []
+
+    details[AGED_OUT_NATIVE].update(OFFLINE)
+    replies[AGED_OUT_NATIVE] = NOT_DEPLOYED
+    for _ in range(3):
+        rows = _refresh(manifest)
+        assert _state(rows) == HELD
+        # Held, not delisted, and nothing else changes.
+        assert "missing_since" not in rows[AGED_OUT_MODEL]
+        for field in ("input_token_price_per_m", "output_token_price_per_m"):
+            assert rows[AGED_OUT_MODEL][field] == before[AGED_OUT_MODEL][field]
+        assert {mid for mid, row in rows.items() if row.get("routable", True)} == {
+            mid for mid, row in before.items() if row.get("routable", True)
+        } - {AGED_OUT_MODEL}
+
+    # A held model is asked whatever its status says, and only an answer frees it.
+    details[AGED_OUT_NATIVE].update(status="active", availability={"tier": "warm"})
+    assert _state(_refresh(manifest)) == HELD
+    for replies[AGED_OUT_NATIVE] in UNSETTLED:
+        assert _state(_refresh(manifest)) == HELD
+    replies[AGED_OUT_NATIVE] = ANSWERED
+    assert _state(_refresh(manifest)) == ON_SALE
+    asked.clear()
+    assert _state(_refresh(manifest)) == ON_SALE
+    assert asked == []
+
+
+@pytest.mark.parametrize("detail", [
+    OFFLINE,
+    {"status": "not_deployed", "availability": {"tier": "loading"}},
+    {"status": "not_deployed"},
+    {"status": "active", "availability": {"tier": "a-new-tier"}},
+])
+def test_a_doubtful_status_alone_never_takes_a_model_off_sale(catalog, answers, detail):
+    details, _, _, manifest = catalog
+    replies, asked = answers
+    details[AGED_OUT_NATIVE].update(detail)
+    for reply in (ANSWERED, *UNSETTLED):
+        replies[AGED_OUT_NATIVE] = reply
+        asked.clear()
+        assert _state(_refresh(manifest)) == ON_SALE
+        assert asked == [AGED_OUT_NATIVE]
+    replies[AGED_OUT_NATIVE] = NOT_DEPLOYED
+    assert _state(_refresh(manifest)) == HELD
+
+
+def test_a_refused_curated_model_is_held_without_freezing_the_others(catalog, answers):
+    details, _, _, manifest = catalog
+    native = "deepseek-ai/DeepSeek-V4.1-Flash"
+    assert native in featherless.CURATED_NATIVE_MODELS
+    details[native].update(OFFLINE)
+    answers[0][native] = NOT_DEPLOYED
+    details[AGED_OUT_NATIVE]["pricing"] = {"prompt": "0.0000009", "completion": "0.000003"}
+    rows = _refresh(manifest)
+    assert rows["deepseek/deepseek-v4.1-flash"]["routable_reason"] == "provider-not-deployed"
+    assert rows[AGED_OUT_MODEL]["input_token_price_per_m"] == 900_000
+
+
+def test_a_held_model_with_an_unreadable_plan_flag_does_not_stop_the_refresh(catalog, answers):
+    details, _, _, manifest = catalog
+    replies, _ = answers
+    details[AGED_OUT_NATIVE].update(OFFLINE)
+    replies[AGED_OUT_NATIVE] = NOT_DEPLOYED
+    assert _state(_refresh(manifest)) == HELD
+    del details[AGED_OUT_NATIVE]["available_on_current_plan"]
+    assert _state(_refresh(manifest)) == HELD
+    replies[AGED_OUT_NATIVE] = ANSWERED
+    assert _state(_refresh(manifest)) == ON_SALE
+
+
+def test_an_answer_never_lifts_a_hold_made_for_another_reason(catalog, answers):
+    details, _, _, manifest = catalog
+    replies, asked = answers
+    raw = json.loads(manifest.read_text())
+    for row in raw["models"]:
+        if row["id"] == AGED_OUT_MODEL:
+            row.update(routable=False, routable_reason="review-pending")
+    manifest.write_text(json.dumps(raw))
+    details[AGED_OUT_NATIVE].update(OFFLINE)
+    replies[AGED_OUT_NATIVE] = ANSWERED
+    assert _state(_refresh(manifest)) == (False, "review-pending")
+    assert asked == []
+
+
+def test_one_refresh_asks_a_bounded_number_of_models(catalog, answers):
+    details, _, _, manifest = catalog
+    replies, asked = answers
+    for native, detail in details.items():
+        detail.update(OFFLINE)
+        replies[native] = NOT_DEPLOYED
+    rows = _refresh(manifest)
+    held = [row for row in rows.values() if row.get("routable_reason") == "provider-not-deployed"]
+    assert len(asked) == len(held) == 12
 
 
 @pytest.mark.parametrize("status", [401, 429, 500])

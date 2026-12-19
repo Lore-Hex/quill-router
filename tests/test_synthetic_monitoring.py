@@ -5496,52 +5496,107 @@ def test_configuration_alert_requires_fresh_sustained_evidence(
     ) == []
 
 
-def _rarely_probed_dead_route() -> list[ProviderBenchmarkSample]:
-    # QUILL-ROUTER-PV: a route that never works, probed about once a day.
+_DEAD = ("atlas-cloud", "dead")
+
+
+def _dead_route(
+    count: int = 6, *, every_hours: int = 25, newest: int = 1, **fields: Any,
+) -> list[ProviderBenchmarkSample]:
+    """A route that refuses every probe, about once a day, at a host that serves."""
+    refusal = {"status": "unsupported", "error_type": "probe_config_error", "error_status": 400}
     return [
-        _route_health_sample(
-            f"config-{i}", provider="atlas-cloud", model="m", status="unsupported",
-            age_hours=1 + 25 * i, error_type="probe_config_error", error_status=400,
-        ) for i in range(6)
+        _route_health_sample("sibling", provider=_DEAD[0], model="works", status="success", age_hours=2),
+        *(
+            _route_health_sample(
+                f"dead-{i}", provider=_DEAD[0], model=_DEAD[1],
+                age_hours=newest + every_hours * i, **{**refusal, **fields},
+            ) for i in range(count)
+        ),
     ]
 
 
-def test_a_rarely_probed_route_that_never_works_alerts() -> None:
-    routes = [("atlas-cloud", "m")]
-    samples = _rarely_probed_dead_route()
-    [flag] = evaluate_route_health(_RouteHealthStore(samples), routes=routes)  # type: ignore[arg-type]
-    assert (flag.kind, flag.samples) == ("configuration", 6)
-    # Five are still too few, and so is a run that one success interrupts.
-    assert evaluate_route_health(_RouteHealthStore(samples[:5]), routes=routes) == []  # type: ignore[arg-type]
-    served = _route_health_sample(
-        "served", provider="atlas-cloud", model="m", status="success", age_hours=60,
+def _route_flags(samples: list[ProviderBenchmarkSample]) -> list[Any]:
+    return evaluate_route_health(_RouteHealthStore(samples), routes=[_DEAD])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("fields", [
+    {},
+    {"status": "error", "error_type": "provider_error"},
+    {"error_type": "unsupported_route", "error_status": 404},
+])
+def test_a_rarely_probed_route_that_never_works_is_reported_once_a_day(
+    monkeypatch: pytest.MonkeyPatch, fields: dict[str, Any],
+) -> None:
+    # QUILL-ROUTER-PV: never six failures in 48 hours, so nothing alerted for weeks.
+    from trusted_router.synthetic import alerts, route_health
+
+    [flag] = _route_flags(_dead_route(**fields))
+    assert (flag.kind, flag.failures) == ("dead", 6)
+    sent: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(
+        alerts, "ops_alert", lambda message, *, fingerprint, **_: sent.append((message, fingerprint)),
     )
-    assert evaluate_route_health(_RouteHealthStore([*samples, served]), routes=routes) == []  # type: ignore[arg-type]
+    midnight = dt.datetime(2026, 12, 19, tzinfo=dt.UTC)
+    for hour in range(24):
+        route_health.report_route_health([flag], now=midnight + dt.timedelta(hours=hour))
+    [(message, fingerprint)] = sent
+    assert fingerprint == ["route-dead", *_DEAD]
+    assert "atlas-cloud/dead refused 6 probes" in message
 
 
-def test_failures_from_before_a_hold_do_not_alert_on_the_first_probe_after_it(
+def test_the_dead_route_report_needs_proof_that_only_this_route_is_dead(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from trusted_router.synthetic import route_health
 
-    route = ("atlas-cloud", "m")
-    lifted_at = dt.datetime.now(dt.UTC) - dt.timedelta(hours=2)
-    monkeypatch.setattr(route_health, "recently_lifted_routes", lambda **_: {route: lifted_at})
-    store = _RouteHealthStore(_rarely_probed_dead_route())
-    assert evaluate_route_health(store, routes=[route]) == []  # type: ignore[arg-type]
+    dead = _dead_route()
+    served = _route_health_sample(
+        "served", provider=_DEAD[0], model=_DEAD[1], status="success", age_hours=60,
+    )
+    assert _route_flags(_dead_route(5)) == []
+    assert _route_flags([*dead, served]) == []
+    # The host serves nothing at all: a wider problem, with its own alerts.
+    assert _route_flags(dead[1:]) == []
+    # Capacity, our own failures and an unfunded account are not refusals.
+    for error_type, status in (
+        ("provider_error", 503), ("provider_error", 429), ("router_timeout", None),
+        ("monitor_workspace_paused", None), ("provider_funding", 402),
+    ):
+        assert _route_flags(_dead_route(error_type=error_type, error_status=status)) == []
+    # No refusal within two days.
+    assert _route_flags(_dead_route(newest=49, every_hours=20)) == []
+    # A route whose hold just lifted is on trial instead.
+    lifted = {_DEAD: dt.datetime.now(dt.UTC) - dt.timedelta(hours=2)}
+    monkeypatch.setattr(route_health, "recently_lifted_routes", lambda **_: lifted)
+    assert _route_flags(dead) == []
 
 
-def test_the_longer_window_is_for_configured_route_failures_only() -> None:
-    # The structural rule judges a failure rate, which a week-old outage would
-    # keep high long after a recovery, so it stays at 48 hours.
-    samples = [
+@pytest.mark.parametrize("recent", [
+    # Recovered: a week-old outage must not keep the failure rate high.
+    [("success", None, None, hour) for hour in range(3)],
+    # A burst of funding errors that only the structural rule reports.
+    [("error", "provider_funding", 402, 0)] * 6,
+    [("unsupported", "probe_config_error", 400, hour) for hour in range(6)],
+    [("unsupported", "provider_auth_config", 401, hour) for hour in range(4)],
+    [("error", "provider_error", 503, hour) for hour in range(6)],
+    [("unsupported", "provider_funding", 402, 0)],
+], ids=["recovered", "funding-burst", "configuration", "refused-key", "outage", "one-402"])
+def test_samples_older_than_two_days_change_no_other_rule(
+    recent: list[tuple[str, str | None, int | None, int]],
+) -> None:
+    newer = [
         _route_health_sample(
-            f"structural-{i}", provider="atlas-cloud", model="m", status="error",
-            age_hours=1 + 25 * i, error_type="provider_error", error_status=400,
-        ) for i in range(6)
+            f"new-{i}", provider=_DEAD[0], model=_DEAD[1], status=status, age_hours=age,
+            error_type=error_type, error_status=error_status,
+        ) for i, (status, error_type, error_status, age) in enumerate(recent)
     ]
-    store = _RouteHealthStore(samples)
-    assert evaluate_route_health(store, routes=[("atlas-cloud", "m")]) == []  # type: ignore[arg-type]
+    older = [
+        _route_health_sample(
+            f"old-{i}", provider=_DEAD[0], model=_DEAD[1], status="unsupported",
+            age_hours=72 + i, error_type="provider_funding", error_status=402,
+        ) for i in range(40)
+    ]
+    assert _route_flags([*newer, *older]) == _route_flags(newer)
 
 
 def test_configuration_flag_carries_newest_sanitized_error_message() -> None:

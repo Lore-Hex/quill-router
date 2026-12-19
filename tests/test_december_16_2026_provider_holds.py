@@ -16,7 +16,6 @@ FLASH = "deepseek/deepseek-v4.1-flash"
 QWEN_122B = "qwen/qwen3.5-122b-a10b"
 MINIMAX_M31_FLASH = "minimax/minimax-m3.1-flash"
 GLM_5V_TURBO = "z-ai/glm-5v-turbo"
-JINA_V1 = "jina-ai/jina-embedding-b-en-v1"
 PHALA_QWEN4 = "phala/qwen4-35b-a3b-uncensored"
 PHALA_MANAGED = {f"{m}@phala/prepaid" for m in ("moonshotai/kimi-k3", PHALA_QWEN4, PHALA_QWEN_EMBED)}
 
@@ -37,12 +36,6 @@ def test_atlas_listed_but_rejected_glm_5v_turbo_stays_out_of_the_catalog() -> No
     assert not provider_route_reviewed_hold("atlas-cloud", "z-ai/glm-5.3-flash")
     assert not provider_route_reviewed_hold("zai", GLM_5V_TURBO)
     assert any(key.startswith(f"{GLM_5V_TURBO}@") for key in MODEL_ENDPOINTS)
-
-
-def test_jina_first_generation_embedding_stays_out_of_the_catalog() -> None:
-    assert not [key for key in MODEL_ENDPOINTS if key.startswith(f"{JINA_V1}@jina/")]
-    assert provider_route_reviewed_hold("jina", JINA_V1)
-    assert not provider_route_reviewed_hold("jina", "jina-ai/jina-embeddings-v3")
 
 
 def test_nebius_listed_but_missing_minimax_stays_out_of_the_catalog() -> None:

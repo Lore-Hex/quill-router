@@ -1196,7 +1196,7 @@ def _retained_chat_tariff(row: dict[str, Any]) -> bool:
 # place. Rows waiting for a price, operator holds and unknown reasons are absent.
 _HELD_CHAT_REASONS = frozenset({
     "provider-canary-failed", "provider-route-unserved", "provider-route-unavailable",
-    "provider-access-unavailable", "awaiting-canary", "delisted-upstream",
+    "provider-access-unavailable", "awaiting-canary", "delisted-upstream", "provider-not-deployed",
 })
 
 
