@@ -73,7 +73,7 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Protocol
 
 from trusted_router.config import Settings
-from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
+from trusted_router.money import MAX_SIGNUP_CREDIT_EVER_MICRODOLLARS
 from trusted_router.safe_logging import safe_log
 from trusted_router.synthetic.alerts import ops_alert
 from trusted_router.typed_balance import live_credit_summary
@@ -442,7 +442,7 @@ def _only_free_credit(store: Any, workspace_ids: Iterable[str]) -> bool:
         except Exception:  # noqa: BLE001 - unknown, so the pair still alerts
             safe_log(log, logging.WARNING, "abuse_tripwire.credit_read_failed", exc_info=True)
             return False
-        if credit is None or credit["total_credits"] > DEFAULT_SIGNUP_CREDIT_MICRODOLLARS:
+        if credit is None or credit["total_credits"] > MAX_SIGNUP_CREDIT_EVER_MICRODOLLARS:
             return False
     return True
 
