@@ -179,7 +179,7 @@ def _install_door(monkeypatch: pytest.MonkeyPatch, admit_answer: dict[str, Any])
     })
     client = fd.FrontDoorClient(
         lambda _budget: ("10.0.0.1:8080",),
-        timeout_seconds=1.5,
+        timeout_seconds=60.0,  # a guard against a hang alone
         clock=lambda: 0.0,
         transport=_transport({"10.0.0.1:8080": door}),
     )

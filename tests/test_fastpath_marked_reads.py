@@ -22,6 +22,7 @@ from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services import fastpath_marked
 from trusted_router.services.leased_wire import _instant
+from trusted_router.storage_gcp_request_records import AuthorizationDataError
 
 ASKED = ("/v1/disposition", {"Envelope": "sealed-marked", "Decided": True})
 STORED = ("/v1/disposition", {"Envelope": "sealed-marked"})
@@ -64,10 +65,12 @@ def door(monkeypatch: pytest.MonkeyPatch) -> Door:
     return door
 
 
+def _principal(workspace: str, key: str) -> Any:
+    return SimpleNamespace(workspace=SimpleNamespace(id=workspace), api_key=SimpleNamespace(hash=key))
+
+
 def _status(held: Held, kind: str = "settle", *, workspace: str = "ws-v1", key: str | None = None) -> dict[str, Any]:
-    principal = SimpleNamespace(
-        workspace=SimpleNamespace(id=workspace), api_key=SimpleNamespace(hash=key or held.row().key_hash))
-    told = settlements.status(f"auth-v1.{kind}", principal, held.settings)  # type: ignore[arg-type]
+    told = settlements.status(f"auth-v1.{kind}", _principal(workspace, key or held.key), held.settings)
     return told["data"]["trusted_router_settlement"]
 
 
@@ -148,6 +151,28 @@ def test_the_plain_question_is_asked_once_and_its_400_is_a_failure(status: int, 
         with pytest.raises(fd.FrontDoorUnavailable):
             client.disposition(envelope="sealed")
     assert len(seen) == asked
+
+
+@pytest.mark.parametrize("decided", [
+    {"Status": "settled", "Outcome": outcome, "Cost": 3, "CostKnown": known}
+    for outcome in ("refunded", "released") for known in (True, False)
+])
+def test_an_uncharged_end_that_tells_a_cost_is_no_answer(env: Any, door: Door, decided: dict[str, Any]) -> None:
+    held = Held(env)
+    door.decided = decided
+    assert _status(held) == _view(held, "pending", None) and _recovered(held) == "intent_durable"
+
+
+@pytest.mark.parametrize("column", ["workspace_id", "key_hash", "reservation_id"])
+def test_a_row_whose_columns_say_otherwise_is_nobodys(env: Any, door: Door, column: str) -> None:
+    """The caller is held to the payload's copies, and the lease to the columns."""
+    held = Held(env)
+    held.database.gateway_authorizations["auth-v1"][column] = "another"
+    for read in (lambda: settlements.status("auth-v1.settle", _principal("ws-v1", held.key), held.settings),
+                 lambda: _recovered(held)):
+        with pytest.raises(AuthorizationDataError):
+            read()
+    assert not door.seen
 
 
 def test_a_front_door_that_does_not_answer_leaves_the_hold_pending(env: Any, door: Door) -> None:

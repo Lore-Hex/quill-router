@@ -107,8 +107,8 @@ def env(monkeypatch):
 
 
 def prepare(env, case=None, kind='settle', authorize=None):
-    # authorize: extra authorize_gateway_typed arguments (a leased one's id
-    # and fast-path envelope).
+    # authorize: more authorize_gateway_typed arguments (a leased one's id
+    # and fast-path envelope), or others than these.
     store, db, rt, cfg = env
     snapshot = billing.parse_snapshot(json.dumps(case['snapshot'] if case else WIRE['billing_snapshot']))
     first = snapshot.candidates[0]
@@ -120,8 +120,8 @@ def prepare(env, case=None, kind='settle', authorize=None):
         provider=first.provider, requested_model_id=first.model_id,
         candidate_model_ids=[c.model_id for c in snapshot.candidates], region='us-central1',
         endpoint_id=first.endpoint_id, candidate_endpoint_ids=[c.endpoint_id for c in snapshot.candidates],
-        idempotency_key=None, idempotency_fingerprint=None, expires_at='2099-01-01T00:00:00Z',
-        **(authorize or {}),
+        expires_at='2099-01-01T00:00:00Z',
+        **{'idempotency_key': None, 'idempotency_fingerprint': None, **(authorize or {})},
     )
     assert auth is not None
     # Authorize primitive does not create an invocation nonce itself.

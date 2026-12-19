@@ -735,7 +735,8 @@ def _apply_leased(
             return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
     except fastpath_settle.Undecided as undecided:
         if marked and isinstance(undecided, fastpath_settle.SettleWon):
-            return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
+            # As its row says once the auditor has written it (_leased_ended_already).
+            return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE if undecided.charge else ApplyOutcome.ALREADY_RELEASED_FREE
         age = _row_age_seconds(row)
         logger.warning(
             "settle outbox leased intent undecided authorization_id=%s intent_kind=%s why=%s age_seconds=%s",

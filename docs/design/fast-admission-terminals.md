@@ -350,7 +350,9 @@ between its admission and its insert may write a marked row long after that, so
 no count holds yet: run §4.1's census (`fastpathctl lease-census -yes`) with a T
 past those two minutes, until it passes. Its floors refuse such a row. Then wait
 until no marked row is open (the mark's index, §4.1) and no follow-up row (§4.5)
-is pending, claimed or waiting to retry; today's drains cannot read either. The
+is pending, claimed or waiting to retry; today's drains cannot read either.
+`fastpath_marked_settles` (§4.2) goes off after all of these, the census's hour
+included, which outlasts every marked row's ticket. The
 settlement status reads (§4.6) are not rolled back: a settled marked row has no
 intent, so today's status read would call it not found. An open marked row is
 one whose records nobody has written: one in flight, one whose winner the
@@ -579,9 +581,15 @@ the auditor writes the winner; today that refund is left undecided (§3).
 All of it is behind `fastpath_marked_settles`, which the settings require before
 they mark anyone, and which requires `fastpath_full_record`: with it on, each settle that carries a ticket reads its row
 for the mark before the handler keeps it, and gets a retry when that read fails.
-It is on in every router before the first mark, and goes off only once no marked
-row is open. A settle on the older wire, the drain and the reaper read the row
-in any case, and need no switch.
+It is on in every router before the first mark, and goes off only after the last
+one, by §4.1's order: no marked row may be open, nor may the ticket of one be
+live. With the switch off, a late second body on `async-v1` is accepted as any
+other is, into memory or an intent, where a marked row's gets the winner's
+answer or a 409. A ticket lives five minutes from its authorize
+(`async_settle_ticket_ttl_seconds`), and §4.1's census passes an hour after its
+T at the earliest, so a switch that goes off after it has no such ticket left.
+A settle on the older wire, the drain and the reaper read the row in any case,
+and need no switch.
 
 A finished answer, on either wire, states the winner's facts, never a losing
 body's. The owner's answer carries the winning record's digest (step 6). When

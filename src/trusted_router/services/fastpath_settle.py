@@ -10,6 +10,7 @@ what the fast path decided, never what the route asked.
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import dataclasses
 import datetime as dt
@@ -105,9 +106,13 @@ class Undecided(Exception):
 
 
 class SettleWon(Undecided):
-    """A settle won over this refund, or had before it. To a row whose settle
-    Python writes that is undecided: the settle's own intent records it. A marked
-    row has no such intent, and its auditor writes the records."""
+    """A settle won over this refund, or had before it, at `charge`. To a row whose
+    settle Python writes that is undecided: the settle's own intent records it. A
+    marked row has no such intent, and its auditor writes the records."""
+
+    def __init__(self, message: str, *, charge: int) -> None:
+        super().__init__(message)
+        self.charge = charge
 
 
 def _read_reap(
@@ -398,10 +403,12 @@ def forward_terminal(
     generation: Generation | None,
     full: bytes | None = None,
     origin: SettleOrigin | None = None,
+    around: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
 ) -> Decision:
     """The terminal sent to the front door and its answer read as a decision.
     A settle goes with `full` and its `origin`, or with today's short record
-    and no origin: when `full` is None, or past FULL_RECORD_MAX_BYTES. Raises
+    and no origin: when `full` is None, or past FULL_RECORD_MAX_BYTES. `around`
+    is held while a settle is sent and answered, and no longer. Raises
     Undecided when the fast path has not decided it."""
     if client is None:
         raise Undecided("no front door")
@@ -425,7 +432,8 @@ def forward_terminal(
             if full is None:
                 full, origin = full_record(authorization, generation=generation, charge=charge), None
             sent = hashlib.sha256(full).digest()
-            terminal = client.settle(envelope=envelope, charge=charge, full=full, money=money, origin=origin)
+            with around():
+                terminal = client.settle(envelope=envelope, charge=charge, full=full, money=money, origin=origin)
         else:
             # The drain log may have nothing else to read the boot from.
             boot = boot_binding(authorization.stage_d_boot_kid, authorization_id=authorization.id)
@@ -471,7 +479,7 @@ def forward_terminal(
                 # It names no winner, so it is no proof that there is one.
                 raise Undecided(f"{kind}: won by {terminal.kind or 'a terminal of no kind'}")
             # A settle won over this refund: its own intent writes the records.
-            raise SettleWon(f"{kind}: lost to {terminal.kind}")
+            raise SettleWon(f"{kind}: lost to {terminal.kind}", charge=int(terminal.charge))
         booked_success, booked = success, int(terminal.charge)
         if booked != charge:
             logger.warning(
@@ -502,7 +510,7 @@ def forward_terminal(
             return decision
         if terminal.outcome in SETTLED_OUTCOMES and terminal.cost_known:
             if not success:
-                raise SettleWon(f"{kind}: answered with a booking")
+                raise SettleWon(f"{kind}: answered with a booking", charge=int(terminal.cost))
             booked_success, booked = True, int(terminal.cost)
         elif terminal.outcome in REFUNDED_OUTCOMES:
             booked_success, booked = False, 0

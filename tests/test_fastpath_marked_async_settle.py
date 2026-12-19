@@ -11,6 +11,7 @@ import hashlib
 import json
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -75,11 +76,13 @@ class Held:
             setattr(self.settings, name, value)
         self.settings.parse_fastpath_pilot()
         self.settings.parse_fastpath_overlap_workspaces()
-        self.sent, self.authorization, _key = prepare(env, kind=kind, authorize={
+        self.sent, self.authorization, key = prepare(env, kind=kind, authorize={
             "authorization_id": "auth-v1", "fastpath_envelope": "sealed-marked", "stage_d_boot_kid": "boot-marked",
             "fastpath_end_of_life": "2099-01-01T00:00:00Z", "fastpath_lease_id": LEASE_ID,
             "fastpath_mark": lambda _row: "settle", "stage_d_reason": "ok", "invocation_nonce": "nonce-v1",
+            "idempotency_key": "held", "idempotency_fingerprint": "f" * 64,
             "pricing_snapshot": canonical_pricing_snapshot(endpoint_pricing_document([PRICES])), **authorize})
+        self.key = str(key.hash)
         self.other = copy.deepcopy(self.sent)
         self.other["raw_usage"] = dict(OTHER_USAGE)
         usage = self.other["terminal"]["usage"]
@@ -403,9 +406,9 @@ def test_an_async_settle_is_kept_as_it_was(
 
 
 @pytest.mark.parametrize(("kind", "marked_settles", "reads"), [
-    ("refund", False, 2), ("refund", True, 2), ("settle", False, 2), ("settle", True, 3),
+    ("refund", False, 2), ("refund", True, 3), ("settle", False, 2), ("settle", True, 3),
 ])
-def test_sync_mode_reads_the_row_once_more_for_a_settle_alone(
+def test_sync_mode_reads_the_row_once_more_for_its_mark(
     env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, kind: str, marked_settles: bool, reads: int,
 ) -> None:
     held = Held(env, kind=kind, fastpath_mark=lambda _row: None)
@@ -421,14 +424,17 @@ def test_sync_mode_reads_the_row_once_more_for_a_settle_alone(
     ("invocation_nonce", "another"), ("invocation_nonce", None),
     ("candidate_endpoint_ids", ["openai/billing-v1@other/prepaid"]), ("candidate_endpoint_ids", []),
     ("candidate_model_ids", ["openai/other"]), ("candidate_model_ids", []),
+    # Both are among what the row names, and not side by side.
+    ("candidate_model_ids", ["openai/other", ENDPOINT.rpartition("@")[0]]),
 ])
 @pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("kind", ["settle", "refund"])
 def test_a_ticket_that_differs_from_its_row_is_refused(
-    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str, field: str, value: Any,
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str, kind: str, field: str, value: Any,
 ) -> None:
     """It agrees with its terminal, and its key signed it. The auditor would refuse
     the record, which the lease would have charged by then."""
-    held = Held(env)
+    held = Held(env, kind=kind)
     row = dataclasses.replace(held.row(), **{field: value})
     monkeypatch.setattr(held.store, "get_gateway_authorization", lambda _id: row)
     assert held.ask(mode) == _golden(mode, "unauthorized")
@@ -436,13 +442,18 @@ def test_a_ticket_that_differs_from_its_row_is_refused(
 
 
 @pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("found", ["nothing", "no answer"])
+@pytest.mark.parametrize("found", ["nothing", "no answer", "one that does not hold together"])
 def test_a_row_that_cannot_be_read_is_a_retry(
     env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str, found: str,
 ) -> None:
-    """Never taken for an unmarked one, whose settle memory alone would hold."""
+    """Never taken for an unmarked one, whose settle memory alone would hold, nor
+    for the ticket's fault."""
     held = Held(env)
     kept = held.hand_off("memory")
+    if found == "one that does not hold together":
+        held.database.gateway_authorizations["auth-v1"]["reservation_id"] = "another"
+        assert held.ask(mode) == _golden("sync", "unavailable") and not lease.seen and not kept
+        return
 
     def read(_id: str) -> None:
         if found == "no answer":
@@ -526,44 +537,62 @@ def test_only_the_call_to_the_lease_may_go_past_the_routes_two_seconds(
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_no_lease_is_asked_once_making_the_record_took_the_two_seconds(
-    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str,
+@pytest.mark.parametrize("work", ["making the record", "hashing it"])
+def test_no_lease_is_asked_once_the_record_took_the_two_seconds(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str, work: str,
 ) -> None:
-    held, clock, make = Held(env), Clock(monkeypatch), fastpath_settle.full_record_v1
+    held, clock = Held(env), Clock(monkeypatch)
+    do = fastpath_settle.full_record_v1 if work == "making the record" else hashlib.sha256
 
-    def slow(*args: Any, **kwargs: Any) -> bytes:
+    def slow(*args: Any, **kwargs: Any) -> Any:
         clock.now += 2.0
-        return make(*args, **kwargs)
+        return do(*args, **kwargs)
 
-    monkeypatch.setattr(fastpath_settle, "full_record_v1", slow)
+    if work == "making the record":
+        monkeypatch.setattr(fastpath_settle, "full_record_v1", slow)
+    else:
+        monkeypatch.setattr(fastpath_settle, "hashlib", SimpleNamespace(sha256=slow))
     assert held.ask(mode) == _golden("sync", "unavailable") and not lease.seen
 
 
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("decided", [True, False])
+@pytest.mark.parametrize(("mode", "answer", "in_time"), [
+    ("async_v1", "won", (200, None)), ("sync", "won", (200, None)),
+    ("async_v1", "recorded", (200, None)), ("sync", "recorded", (503, "lease_recorded")),
+    ("async_v1", "written", (409, None)), ("sync", "written", (200, None)),
+])
 def test_an_answer_that_is_late_by_its_own_work_is_a_retry(
-    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str, decided: bool,
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    mode: str, answer: str, in_time: tuple[int, str | None],
 ) -> None:
-    """As any other settle's. What the lease took is not counted."""
-    held, clock, forward = Held(env), Clock(monkeypatch), fastpath_settle.forward_terminal
-    lease.instead = None if decided else {"Status": "recorded"}
-    late = 1.9
+    """As any other settle's, a refusal's and a retry's too, by whatever of it comes
+    after the lease's answer. What the lease took is not counted."""
+    held = Held(env)
+    if answer == "written":
+        assert held.ask("sync")[0] == 200
+        write_winner(held.database, "auth-v1", lease.settles()[0])
+    clock, handle, ask = Clock(monkeypatch), lease.handle, handler._ask_the_lease
+    lease.instead = {"Status": "recorded"} if answer == "recorded" else None
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        clock.now += 5.0
+        return handle(request)
 
     def asked(*args: Any, **kwargs: Any) -> Any:
-        clock.now += 5.0
-        return forward(*args, **kwargs)
+        try:
+            return ask(*args, **kwargs)
+        finally:
+            clock.now += late
 
-    def counted(*_args: Any, **_kwargs: Any) -> None:
-        clock.now += late
-
-    monkeypatch.setattr(fastpath_settle, "forward_terminal", asked)
-    monkeypatch.setattr(fastpath_marked.logger, "warning", counted)
-    monkeypatch.setattr(leased_wire, "settled", counted)
-    in_time = (("settled_duplicate" if mode == "async_v1" else "settled") if decided
-               else "sync_required" if mode == "async_v1" else "unavailable")
-    assert held.ask(mode)[0] == _golden(mode, in_time)[0]
-    late = 2.0
-    assert held.ask(mode) == _golden("sync", "unavailable")
+    monkeypatch.setattr(gateway, "_fastpath_client", fd.FrontDoorClient(
+        lambda _budget: (DOOR,), timeout_seconds=60.0, clock=lambda: 0.0, transport=httpx.MockTransport(slow)))
+    monkeypatch.setattr(handler, "_ask_the_lease", asked)
+    for took, (status, reason) in ((1.9, in_time), (2.0, (503, "deadline_exceeded"))):
+        late = took
+        caplog.clear()
+        assert held.ask(mode)[0] == status
+        told = [each.getMessage().partition("reason=")[2] for each in caplog.records
+                if each.getMessage().startswith("async_settle.unavailable")]
+        assert told[-1:] == ([reason] if reason else [])
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -625,6 +654,9 @@ def test_a_budget_moves_by_what_the_lease_took_also_when_it_gave_no_answer() -> 
     assert budget.deadline == 13.5 and not budget.spent()
     now = 13.5
     assert budget.spent()
+    with pytest.raises(fastpath_settle.Undecided), budget.at_the_lease():
+        raise AssertionError("no lease is asked once it is spent")
+    assert budget.deadline == 13.5
 
 
 # -- the route -----------------------------------------------------------------

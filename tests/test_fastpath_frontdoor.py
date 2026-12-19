@@ -1045,6 +1045,22 @@ def test_read_answer_refuses_digest_on_disallowed_context(answer: dict[str, Any]
         fd._read_answer(answer | {"Digest": _DIGEST_STD_B64}, disposition=disposition)
 
 
+@pytest.mark.parametrize(("answer", "disposition"), [
+    ({"Status": "won", "Kind": "refund", "Charge": 3}, False),
+    ({"Status": "won", "Kind": "release", "Charge": 3}, False),
+    ({"Status": "won", "Kind": "refund", "Charge": 0, "Cost": 3}, False),
+    *(({"Status": "settled", "Outcome": outcome, "Cost": 3, "CostKnown": True}, disposition)
+      for outcome in ("refunded", "released") for disposition in (False, True)),
+])
+def test_read_answer_refuses_an_amount_for_an_uncharged_end(answer: dict[str, Any], disposition: bool) -> None:
+    with pytest.raises(ValueError):
+        fd._read_answer(answer, disposition=disposition)
+    for name in ("Charge", "Cost"):
+        if name in answer:
+            answer = {**answer, name: 0}
+    assert fd._read_answer(answer, disposition=disposition).charge == 0
+
+
 def test_frontdoor_client_exposes_and_refuses_digest() -> None:
     won = json.dumps({"Status": "won", "Kind": "settle", "Charge": 55, "Digest": _DIGEST_STD_B64}).encode()
     assert _answered(won).settle(envelope="sealed", charge=55, full=b"{}", money={}).digest == _DIGEST_STD

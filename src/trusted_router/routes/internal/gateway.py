@@ -4692,7 +4692,8 @@ def _settle_gateway_authorization(
         if marked_row
         else _select_authorized_endpoint(authorization, body)
     )
-    held_route = False
+    # One that the catalog does not list takes no new requests, held or not.
+    held_route = marked_row and selected_endpoint is not None and _endpoint_for_id_compat(selected_endpoint.id) is None
     if selected_endpoint is None:
         missing_here = _authorized_endpoint_missing_here(authorization, body)
         selected_endpoint = _held_settlement_endpoint(authorization, body, missing_here, success=success)

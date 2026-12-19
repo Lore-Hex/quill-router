@@ -28,6 +28,7 @@ from trusted_router.storage_errors import (
 )
 from trusted_router.storage_gcp_async_settle import ReservationNotOpen, enqueue
 from trusted_router.storage_gcp_io import spanner_rpc_deadline
+from trusted_router.storage_gcp_request_records import AuthorizationDataError
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox, _is_already_exists
 from trusted_router.storage_models import GatewayAuthorization, SettleOutboxRow
 from trusted_router.types import SettleOrigin
@@ -100,6 +101,7 @@ class SettleFrontDoorFailed(ExpectedHTTPException):
 
 UnavailableReason = Literal[
     "authorization_missing",
+    "authorization_unreadable",
     "deadline_exceeded",
     "done_row_unreadable",
     "duplicate_unresolved",
@@ -595,7 +597,12 @@ def _marked_row(claims: TicketClaims, row: SettleOutboxRow) -> GatewayAuthorizat
     ticket and the terminal agree with each other by now, and a marked one has to
     agree with its authorization too: the auditor holds its record to that, and
     the lease has charged it by then."""
-    authorization = STORE.get_gateway_authorization(claims.authorization_id)
+    try:
+        authorization = STORE.get_gateway_authorization(claims.authorization_id)
+    except AuthorizationDataError as broken:
+        # Not the ticket's fault, which is what any other ValueError here says.
+        logger.error("fastpath authorization cannot be read authorization_id=%s", claims.authorization_id)
+        raise unavailable("authorization_unreadable") from broken
     if authorization is None:
         raise unavailable("authorization_missing")
     if authorization.lease_mark is None:
@@ -605,8 +612,8 @@ def _marked_row(claims: TicketClaims, row: SettleOutboxRow) -> GatewayAuthorizat
         or authorization.key_hash != claims.key_id
         or authorization.credit_reservation_id != claims.reservation_id
         or authorization.invocation_nonce != claims.invocation_nonce
-        or row.selected_endpoint_id not in authorization.candidate_endpoint_ids
-        or row.model_id not in authorization.candidate_model_ids
+        or (row.selected_endpoint_id, row.model_id) not in list(
+            zip(authorization.candidate_endpoint_ids, authorization.candidate_model_ids, strict=False))
     ):
         raise api_error(401, "Invalid settlement ticket", "unauthorized")
     return authorization
@@ -745,9 +752,11 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 if not synchronous:
                     return sync_required("ticket_expired" if now >= claims.exp else "disabled")
             if synchronous:
-                if settings.fastpath_marked_settles and kind == "settle":
+                if settings.fastpath_marked_settles:
+                    # A marked row's refund is held to its ticket too, and goes on
+                    # as any: the gateway sends its refunds on the older wire.
                     marked = _marked_row(claims, row)
-                    if marked is not None:
+                    if marked is not None and kind == "settle":
                         return MarkedSettle(marked, row)
                 if row.auto_refill_workspace_id is not None:
                     # The internal surface owns no payments: a settle's
@@ -889,10 +898,12 @@ def handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Settings
 
                 # What follows it is the auditor's to note, with its records.
                 budget = Budget(started + 2, time.monotonic)
-                answer = _ask_the_lease(result, budget, settings=settings, synchronous=synchronous)
-                if budget.spent():
-                    raise unavailable("deadline_exceeded")
-                return answer
+                try:
+                    return _ask_the_lease(result, budget, settings=settings, synchronous=synchronous)
+                finally:
+                    # Whatever the answer is, a refusal too: the gateway has given up on it.
+                    if budget.spent():
+                        raise unavailable("deadline_exceeded")
             note_refill(result)
             note_followups(result, seen)
             # After the notes, so their time counts against the answer's.

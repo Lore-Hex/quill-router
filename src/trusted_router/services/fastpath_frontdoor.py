@@ -913,6 +913,8 @@ def _read_answer(answer: dict[str, Any], *, disposition: bool) -> Terminal:
             ok = ok and charged == 0
     else:
         ok = got.snapshot_seq is None
+        if got.kind in {"refund", "release"} or got.outcome in {"refunded", "released"}:  # an uncharged end
+            ok = ok and not got.charge and not got.cost
     if got.snapshot is not None:
         ok = ok and bool(got.snapshot_seq) and got.snapshot.charge == charged
     if not ok:

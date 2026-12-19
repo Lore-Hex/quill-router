@@ -10,6 +10,7 @@ import datetime as dt
 import hashlib
 import json
 import logging
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -24,10 +25,15 @@ from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewaySettleRequest
 from trusted_router.services import fastpath_frontdoor as fd
-from trusted_router.services import fastpath_marks, fastpath_settle, settle_outbox_drain
+from trusted_router.services import (
+    fastpath_marks,
+    fastpath_settle,
+    settle_outbox_apply,
+    settle_outbox_drain,
+)
 from trusted_router.storage_errors import LeasedAuthorizationSettled, StoreError
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
-from trusted_router.storage_gcp_request_records import _payload_timestamp
+from trusted_router.storage_gcp_request_records import AuthorizationDataError, _payload_timestamp
 from trusted_router.storage_models import GatewayAuthorization
 from trusted_router.types import UsageType
 
@@ -461,9 +467,92 @@ def test_the_endpoint_is_the_first_of_the_row_that_serves_the_model() -> None:
     assert chosen(selected_model="b/y") == ("b/y@q/prepaid", "b/y", "q", "Credits")
     assert chosen(selected_model="b/y", selected_endpoint="b/y@p/prepaid") == ("b/y@p/prepaid", "b/y", "p", "Credits")
     assert chosen(selected_model="c/z") is None and chosen(selected_endpoint="c/z@p/prepaid") is None
+    # One that names none is not for the body to answer for (_unrecordable).
     row.candidate_endpoint_ids, row.candidate_model_ids = [], []
     for named in ({}, {"selected_endpoint": "a/x@p/prepaid"}):
         assert chosen(**named) == ("a/x@p/prepaid", "a/x", "p", "Credits")
+
+
+def _no_candidates(row: GatewayAuthorization) -> None:
+    row.candidate_endpoint_ids, row.candidate_model_ids = [], []
+
+
+def _no_models(row: GatewayAuthorization) -> None:
+    row.candidate_model_ids = []
+
+
+def _a_model_too_few(row: GatewayAuthorization) -> None:
+    row.candidate_endpoint_ids = [*row.candidate_endpoint_ids, "b/y@q/prepaid"]
+
+
+def _another_first(row: GatewayAuthorization) -> None:
+    row.candidate_endpoint_ids = ["b/y@q/prepaid", *row.candidate_endpoint_ids]
+    row.candidate_model_ids = ["b/y", *row.candidate_model_ids]
+
+
+def _another_model_beside_it(row: GatewayAuthorization) -> None:
+    row.candidate_model_ids = ["b/y", *row.candidate_model_ids[1:]]
+
+
+def _nothing_of(name: str) -> Any:
+    return lambda row: setattr(row, name, None)
+
+
+@pytest.mark.parametrize("broken", [
+    _no_candidates, _no_models, _a_model_too_few, _another_first, _another_model_beside_it,
+    *(_nothing_of(name) for name in (
+        "idempotency_key", "idempotency_fingerprint", "stage_d_boot_kid", "fastpath_end_of_life")),
+], ids=["no_candidates", "no_models", "a_model_too_few", "another_first", "another_model_beside_it",
+        "no_idempotency_key", "no_fingerprint", "no_boot", "no_end_of_life"])
+def test_a_row_that_the_auditor_would_not_write_by_is_never_asked_of_its_lease(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, broken: Any,
+) -> None:
+    """The lease would charge it, and nothing would write it. No body is at fault,
+    so none is refused for good."""
+    marked = Marked()
+    read = marked.store.get_gateway_authorization
+
+    def broke(authorization_id: str) -> Any:
+        row = read(authorization_id)
+        broken(row)
+        return row
+
+    monkeypatch.setattr(marked.store, "get_gateway_authorization", broke)
+    assert _refused(marked).status_code == 503
+    assert not lease.seen[1:] and not marked.written() and _reason(caplog) == "lease_undecided"
+    (told,) = [each for each in caplog.records if each.levelno == logging.ERROR]
+    assert "does not hold together" in told.getMessage()
+    # What its row says once it has ended needs none of that.
+    marked.database.gateway_authorizations[marked.id].update(settled=True, finalization_outcome="refunded")
+    assert marked.settle()["finalization_outcome"] == "refunded" and not lease.settles()
+
+
+@pytest.mark.parametrize("column", ["workspace_id", "key_hash", "reservation_id"])
+@pytest.mark.parametrize("mark", ["settle", None])
+def test_a_marked_rows_columns_and_payload_name_one_hold(lease: Lease, column: str, mark: str | None) -> None:
+    """The auditor holds the record to the columns. An unmarked row reads as before."""
+    marked = Marked(mark=mark)
+    marked.database.gateway_authorizations[marked.id][column] = "another"
+    if mark is None:
+        assert marked.store.get_gateway_authorization(marked.id) is not None
+        return
+    with pytest.raises(AuthorizationDataError):
+        marked.settle()
+    assert not lease.seen[1:]
+
+
+def test_a_settle_at_a_route_that_is_gone_lifts_no_hold_on_its_provider(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Such a settle is a retry from before: its provider may have run dry since."""
+    marked = Marked()
+    lifted: list[str] = []
+    monkeypatch.setattr(gateway.ROUTING_STATE, "release_provider_funding", lifted.append)
+    marked.settle()
+    assert lifted == [marked.authorized["provider"]]
+    monkeypatch.delitem(catalog.MODEL_ENDPOINTS, marked.authorized["endpoint_id"])
+    marked.settle()
+    assert lifted == [marked.authorized["provider"]] and len(lease.settles()) == 2
 
 
 def test_a_refund_of_a_marked_row_is_as_it_was(lease: Lease) -> None:
@@ -522,6 +611,24 @@ def test_a_refund_whose_settle_won_is_done_with_nothing_written(lease: Lease) ->
     assert _refund(marked) == data
     marked.write_winner(lease.settles()[0])
     assert _refund(marked)["cost_microdollars"] == won["cost_microdollars"]
+
+
+@pytest.mark.parametrize(("cost", "outcome"), [(3, "already_settled_with_charge"), (0, "already_released_free")])
+@pytest.mark.parametrize("closed", [False, True])
+def test_a_refund_is_done_as_the_row_of_the_settle_that_won_will_say(
+    lease: Lease, closed: bool, cost: int, outcome: str,
+) -> None:
+    marked = Marked()
+    lease.instead_refund = (
+        {"Status": "settled", "Outcome": "settled", "Cost": cost, "CostKnown": True} if closed
+        else {"Status": "won", "Kind": "settle", "Charge": cost})
+    _refund(marked)
+    intent = settle_outbox_drain.spanner_settle_outbox().get(marked.id, "refund")
+    assert intent is not None and settle_outbox_apply.apply_frozen_settle(intent) == outcome
+    written = replace(
+        marked.row(), settled=True, finalization_outcome="settled", finalized_cost_microdollars=cost)
+    assert settle_outbox_apply._leased_ended_already(written, success=False) == outcome
+    assert _drain(marked) == "done"
 
 
 def test_a_refund_whose_settle_is_written_as_it_asks_is_told_the_charge(

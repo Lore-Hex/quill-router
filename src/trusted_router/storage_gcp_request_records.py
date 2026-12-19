@@ -421,6 +421,13 @@ def read_gateway_authorization(
             authorization = _authorization_from_payload(
                 json.dumps(merge_authorization_typed_columns(json.loads(payload), typed))
             )
+        if authorization.lease_mark is not None and (
+            (authorization.workspace_id, authorization.key_hash, authorization.credit_reservation_id)
+            != (workspace_id, key_hash, typed_reservation_id)
+        ):
+            # The lease's auditor holds a marked settle to the columns, and the lease
+            # has charged it by then (docs/design/fast-admission-terminals.md 4.4).
+            raise AuthorizationDataError("a marked authorization's columns disagree with its payload")
         authorization.settled = bool(settled)
         authorization.created_at = _timestamp_string(created_at)
         authorization.zero_reap_at = zero_reap_at_str
