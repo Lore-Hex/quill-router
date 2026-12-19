@@ -46,26 +46,29 @@ _TOLD = (*_KEY, "generation", "due_at", "pending_since", "total", "alerted")
 
 # The rows that may be claimed, first the one that could have been for longest: a
 # check that takes longer than its claim, each time that it is made, is then in the
-# way of no other. The index holds the pending rows alone, so reading it whole reads
-# no more than waits.
+# way of no other. Those of one moment have one order, so that each look finds those
+# that the last one did. The index holds the pending rows alone, so reading it whole
+# reads no more than waits.
 _DUE_SQL = (
     "SELECT workspace_id, key_hash, spend_window, window_start, due_at, "
     "GREATEST(due_at, COALESCE(claimed_until, due_at)) AS since "
     "FROM tr_settle_followup@{FORCE_INDEX=tr_settle_followup_by_due} "
     "WHERE due_shard IS NOT NULL AND due_at IS NOT NULL AND due_at <= @now "
     "AND (claimed_until IS NULL OR claimed_until <= @now) "
-    "ORDER BY since LIMIT @limit"
+    "ORDER BY since, workspace_id, key_hash, spend_window, window_start LIMIT @limit"
 )
 
 Key = tuple[str, str, str, datetime]
 
 
 class Due(NamedTuple):
-    """A row that may be claimed, and could have been since."""
+    """A row that may be claimed, and could have been since, or since the store refused
+    this worker its claim."""
 
     key: Key
     due_at: datetime
     since: datetime
+    refused: bool = False
 
 
 @dataclass(frozen=True)
@@ -152,14 +155,19 @@ class SpannerSettleFollowups:
         """The rows that may be claimed, those first that could have been for longest, or
         whose claim the store refused this worker the longest ago: one that it always
         refuses is then in the way of no other."""
+        found, refused = [], {}
         with self._database.snapshot() as snapshot:
-            found = [Due(tuple(row[:-2]), *row[-2:]) for row in snapshot.execute_sql(
+            for *key, due_at, since in snapshot.execute_sql(
                 _DUE_SQL, params={"now": self.clock(), "limit": limit + len(self._refused)},
                 param_types={"now": self._pt.TIMESTAMP, "limit": self._pt.INT64},
-            )]
-        self._refused = {row.key: self._refused[row.key] for row in found if row.key in self._refused}
-        found.sort(key=lambda row: self._refused.get(row.key, row.since))
-        return found[:limit]
+            ):
+                row = Due(tuple(key), due_at, since)
+                if (at := self._refused.get(row.key)) is not None:
+                    refused[row.key] = at
+                    row = row._replace(since=max(since, at), refused=True)
+                found.append(row)
+        self._refused = refused
+        return sorted(found, key=lambda row: row.since)[:limit]
 
     def claim(self, keys: list[Key]) -> Claim | None:
         """Claim those of the rows that may still be. None if none may: another worker
@@ -189,6 +197,8 @@ class SpannerSettleFollowups:
         except Exception:
             self._refused.update(dict.fromkeys(keys, now))
             raise
+        for key in keys:
+            self._refused.pop(key, None)
         return Claim(claim_id, now, until, rows) if rows else None
 
     def holds(self, claim: Claim) -> bool:
