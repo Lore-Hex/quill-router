@@ -1190,6 +1190,26 @@ def test_a_marked_row_of_a_heartbeat_before_the_first_is_a_retry(
     with pytest.raises(HTTPException) as caught:
         asyncio.run(gateway.settle_gateway(_request(), marked.body(), settings()))
     assert caught.value.status_code == 503 and _reason(caplog) == "authorization_unreadable"
+    # As half a heartbeat, or by itself.
+    told = "heartbeat_seq is negative" if beats else "not as it was written: heartbeat_seq"
+    assert told in caplog.text and not lease.seen[1:]
+
+
+@pytest.mark.parametrize(("column", "in_payload", "read"), [(-1, 1, False), (None, -1, False), (1, -1, True), (None, 1, True)])
+def test_a_row_with_no_mark_is_held_to_the_sequence_that_is_read_of_it(
+    lease: Lease, caplog: pytest.LogCaptureFixture, column: int | None, in_payload: int, read: bool,
+) -> None:
+    """A row of an older release has its heartbeat in its payload alone."""
+    marked = Marked(None)
+    row = marked.database.gateway_authorizations[marked.id]
+    in_column = {**A_HEARTBEAT, "heartbeat_seq": column} if column is not None else dict.fromkeys([*A_HEARTBEAT, "heartbeat_seq"])
+    row.update({**in_column, "payload": json.dumps({**json.loads(row["payload"]), "heartbeat_seq": in_payload})})
+    if read:
+        assert marked.settle()["settled"] and marked.row().settled
+        return
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(gateway.settle_gateway(_request(), marked.body(), settings()))
+    assert caught.value.status_code == 503 and _reason(caplog) == "authorization_unreadable"
     assert "heartbeat_seq is negative" in caplog.text and not lease.seen[1:]
 
 
@@ -1569,9 +1589,11 @@ def test_a_marked_settles_intent_is_held_to_its_row_as_it_is_once_claimed(
     asked = len(lease.seen)
     with monkeypatch.context() as late:
         late.setattr(SpannerSettleOutbox, "_claim_one", changed_before_it)
-        assert _drain(marked) == "pending"
+        intent["next_attempt_at"] = "2020-01-01T00:00:00Z"
+        assert settle_outbox_drain.drain_settle_outbox(10)["outcomes"] == {"candidate_superseded": 1}
     (intent,) = marked.database.settle_outbox.values()
-    assert len(lease.seen) == asked and not marked.database.generation_records and intent["attempts"] == 7
+    assert len(lease.seen) == asked and not marked.database.generation_records
+    assert (intent["status"], intent["attempts"]) == ("pending", 7)
     # The next worker can have it at once.
     assert (intent["lease_owner"], intent["leased_until"], intent["next_attempt_at"]) == (None, None, "2020-01-01T00:00:00Z")
 

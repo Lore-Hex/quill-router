@@ -141,7 +141,9 @@ def _changed_members(good: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]
             # Only the front door can read an envelope.
             if field != "fastpath_envelope" or not isinstance(value, str):
                 yield f"{field} {called}", payload, good
-                if field in COLUMNS and type(value) is KINDS.get(field, str) and value != good.get(field):
+                # No row is without the time it was made.
+                fits = type(value) is KINDS.get(field, str) or value is None and field != "created_at"
+                if field in COLUMNS and fits and value != good.get(field):
                     yield f"{field} {called}, in its column alone", good, {**good, field: value}
                 if field in COLUMNS:
                     yield f"{field} {called}, its column too", payload, payload

@@ -127,7 +127,8 @@ def heartbeat_gateway_atomic(
                 replay=True,
             )
 
-        # First: what is told of a row that cannot be read ends no stream.
+        # First, so that a row that cannot be read is a retry, which the gateway
+        # makes while it has time to, and not an end.
         stored_usage = _kept_usage(authorization, usage)
         if seq > 1 and selected_endpoint_id != authorization.selected_endpoint_id:
             return reject("endpoint_mismatch")
