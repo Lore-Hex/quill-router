@@ -22,6 +22,7 @@ TR_FASTPATH_PILOT_WORKSPACES=""
 # outside the overlap list (the settings refuse to start otherwise) and the
 # probes' workspaces (section 4(c)): the Stage D probe's, the synthetic
 # monitor's, and the async settle pilot's own probe workspace, in that order.
+# A probe's key moves to another workspace only after that one is named here too.
 # Adding a workspace here stops the pilot for it at the next deploy, whatever
 # its switch row says. Workspace ids only; never a key.
 TR_FASTPATH_PILOT_EXCLUDE="91d7810e-93b2-4c37-b1bd-ba9227585416,d385c399-b245-4147-a528-0a4f6f170c71,162e441a-5d13-414f-92bd-7c6cd805faa3"
