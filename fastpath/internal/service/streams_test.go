@@ -221,6 +221,8 @@ func TestAReapAnswersWithTheHeartbeatItChargedAt(t *testing.T) {
 		cfg := config(ln)
 		cfg.Owner.StreamReap = owner.StreamReap{}
 		cfg.Store.LiveFor, cfg.Store.PublishDeadline, cfg.Store.Grace = far, far, 2*far
+		// What b hands over as it stops is all that says the silent one is there.
+		cfg.HandOff = far
 		cfg.Store.Window, cfg.Store.MaxLife = 24*far, 24*far
 		cfg.Owner.HeartbeatEvery, cfg.Owner.AnswerWait = far, far
 		cfg.FrontDoor.OwnerWait, cfg.FrontDoor.PeerWait, cfg.FrontDoor.PublishWait, cfg.FrontDoor.PublishMax = far, far, far, far

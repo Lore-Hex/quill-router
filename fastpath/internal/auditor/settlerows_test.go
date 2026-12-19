@@ -245,6 +245,13 @@ func TestSettleRowsAreWhatPythonWrites(t *testing.T) {
 			b := newSettleBench(t)
 			rec := b.seed(t, "lease-1", vc.Record)
 			got := b.only(t)
+			if vc.Name == ownKeyVector {
+				// No lease lets one in, so nothing is written for it.
+				if got.Rows != nil || got.Unwritable != store.QuarantineNotItsRow || got.Row != rec.AuthorizationID {
+					t.Errorf("given %+v", got)
+				}
+				return
+			}
 			want := python[vc.Name].python(t, sealFor("lease-1", b.store.packs[0].Ref))
 			want.Origins = []string{"older"}
 			if !reflect.DeepEqual(got.Rows, want) {
@@ -574,9 +581,9 @@ func timedRecord(t *testing.T, authID string) string {
 	t.Helper()
 	return edited(t, settleRecord(authID), func(r map[string]any) {
 		for event, says := range map[string]map[string]any{
-			"activity": {"generation_id": part(r, "generation")["generation_id"], "provider": "", "app_id": nil,
+			"activity": {"generation_id": part(r, "generation")["generation_id"], "provider": "p", "app_id": nil,
 				"tenant_id": hexSum("trustedrouter:workspace:ws-1"), "key_id": hexSum("trustedrouter:api-key:k-1")},
-			"benchmark": {"id": part(r, "benchmark")["event_id"], "source": "organic", "provider": "m", "input_tokens": 1, "output_tokens": 2,
+			"benchmark": {"id": part(r, "benchmark")["event_id"], "source": "organic", "provider": "p", "input_tokens": 1, "output_tokens": 2,
 				"speed_tokens_per_second": nil},
 		} {
 			e := part(r, event)
@@ -1183,7 +1190,7 @@ func TestPendingWritesTheRowsOfAPackOnEmulator(t *testing.T) {
 	if done, err := p.Do(ctx, v.ref, packs[0]); !done || err != nil || len(alerts) != 0 {
 		t.Fatalf("done %v, %v, told %v", done, err, alerts)
 	}
-	if got := p.settles.take(); got != (settleTally{written: 11, unmarked: 1}) {
+	if got := p.settles.take(); got != (settleTally{written: 10, unmarked: 1}) {
 		t.Errorf("%+v", got)
 	}
 	// Python writes its own, which nobody else did.
