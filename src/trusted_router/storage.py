@@ -1656,14 +1656,18 @@ class InMemoryStore:
     ) -> dict[str, Any] | None:
         """InMemory twin of the Spanner typed point-read: lifetime counters are
         already live on the ApiKey; windows come from the lazy snapshot."""
+        from trusted_router.spend_windows import utcnow, window_floors
+
         key = self.api_keys.get_by_hash(key_hash)
         if key is None:
             return None
+        now = utcnow()
         return {
             "usage": key.usage_microdollars,
             "byok_usage": key.byok_usage_microdollars,
             "reserved": key.reserved_microdollars,
-            "windows": self.api_keys.window_usage_snapshot(key_hash),
+            "windows": self.api_keys.window_usage_snapshot(key_hash, now=now),
+            "window_starts": window_floors(now),
         }
 
     def upsert_federated_api_key(self, record: dict[str, Any]) -> ApiKey:
@@ -3231,20 +3235,17 @@ class InMemoryStore:
             return account
 
     def claim_auto_refill(
-        self, expected: CreditAccount, *, candidate: str | Callable[[Any], str | None], payload_hash: str,
-    ) -> tuple[str, RefillClaim | None]:
+        self, expected: CreditAccount, *, candidate: str, payload_hash: str,
+    ) -> tuple[str, str | None]:
         ws = expected.workspace_id
         with self._lock:
             account = self.credits.get(ws)
             balance = self.credit_money_snapshot(ws)
             if not account or balance is None:
                 return "no_account", None
-            key = candidate(None) if callable(candidate) else candidate
-            if key is None:
-                return "lost", None
             reason, claim = decide_claim(
-                account, expected, balance, self.refill_claims.get(ws), candidate=key,
-                used=key in self.refill_trigger_keys, payload_hash=payload_hash,
+                account, expected, balance, self.refill_claims.get(ws), candidate=candidate,
+                used=candidate in self.refill_trigger_keys, payload_hash=payload_hash,
                 now=refill_now(),
             )
             if claim:
@@ -3252,7 +3253,7 @@ class InMemoryStore:
                 self.refill_trigger_keys.add(claim.key)
                 account.last_auto_refill_at = claim.dispatched_at
                 account.last_auto_refill_status = "pending"
-            return reason, claim
+            return reason, claim.key if claim else None
 
     def record_auto_refill_outcome(
         self,

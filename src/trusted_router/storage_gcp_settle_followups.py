@@ -9,10 +9,9 @@ and ends each one's check.
 
 A claim writes an id on its rows that is never used again, and when it runs out,
 after which another worker may claim them. Only the id lets a worker touch a row
-again, take the payment its check is for (refill_asked) or send its email
-(holds). A row keeps its place among the due ones while it is claimed. The batch
-that finds a claimed row leaves the claim and adds to the generation, so its
-worker sees that there is more to check and leaves the row due.
+again, or send its email (holds). A row keeps its place among the due ones while
+it is claimed. The batch that finds a claimed row leaves the claim and adds to the
+generation, so its worker sees that there is more to check and leaves the row due.
 
 A key's row is also where both paths that tell its owner of a budget write that
 they did (told): the settle path's email is then not sent again for the auditor.
@@ -37,7 +36,9 @@ _COLUMNS = (
     *_KEY, "generation", "due_at", "pending_since", "claim_id", "claimed_until", "refill_generation",
     "model", "provider", "called_at", "total", "alerted",
 )
-_WRITTEN = (*_KEY, "due_at", "pending_since", "claim_id", "claimed_until", "refill_generation", "alerted")
+_WRITTEN = (
+    *_KEY, "due_at", "pending_since", "claim_id", "claimed_until", "refill_generation", "called_at", "alerted",
+)
 _TOLD = (*_KEY, "generation", "due_at", "pending_since", "total", "alerted")
 
 # The rows that may be claimed, longest due first. The index holds the pending
@@ -55,10 +56,10 @@ Key = tuple[str, str, str, datetime]
 
 @dataclass(frozen=True)
 class Followup:
-    """A row as its claim found it. With no key_hash it is its workspace's, and
-    has the latest settle's model, provider and time, and the generation whose
-    refill is to be checked, if one is; a key's has its total in the window
-    instance."""
+    """A row as its claim found it. With no key_hash it is its workspace's: it has
+    the generation whose refill is to be checked, if one is, and the model,
+    provider and time of the settle whose milestones are to be recorded, with no
+    time if none is. A key's has its total in the window instance."""
 
     workspace_id: str
     key_hash: str
@@ -93,9 +94,10 @@ class Checked:
     row: Followup
     failed: str = ""
     retry_after: timedelta = timedelta(0)
-    # The latest generation whose refill check is made, whatever else failed: it
-    # is not made again.
-    refilled: int | None = None
+    # Which of a workspace's two were made, whatever else failed: they are not made
+    # again.
+    refilled: bool = False
+    recorded: bool = False
     # Whether a key's owner was told of the row's window instance, which is then
     # never checked again.
     told: bool = False
@@ -158,14 +160,6 @@ class SpannerSettleFollowups:
             )
 
         return Claim(claim_id, until, self._run(txn))
-
-    def refill_asked(self, transaction: Any, claim: Claim, row: Followup) -> int | None:
-        """The latest generation of a workspace's row whose refill check is to be
-        made, as the transaction has it, and none if the row is not the claim's any
-        more. Every charge up to that generation, and no later one, is in a balance
-        that the transaction reads, as each batch writes both."""
-        found = transaction.read(_TABLE, ("claim_id", "refill_generation"), self._keys([row.key]))
-        return next((generation for claim_id, generation in found if claim_id == claim.id), None)
 
     def holds(self, claim: Claim, rows: Iterable[Followup]) -> bool:
         """Whether the rows are all still the claim's, and nobody was told of any of
@@ -236,9 +230,11 @@ def _end(row: dict[str, Any], claimed: Followup, end: Checked | None, now: datet
     """Write the end of a claimed row's check in what the row says now."""
     if end is None:
         return "unmade"
-    if end.refilled is not None and (row["refill_generation"] or 0) <= end.refilled:
-        # Else a batch has asked for another since.
+    # A batch can have asked for either again since, of a later settle.
+    if end.refilled and row["refill_generation"] == claimed.refill_generation:
         row["refill_generation"] = None
+    if end.recorded and row["called_at"] == claimed.called_at:
+        row["called_at"] = None
     if end.told or row["alerted"]:
         row.update(alerted=True, due_at=None, pending_since=None)
         return "finished"

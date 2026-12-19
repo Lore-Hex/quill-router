@@ -115,6 +115,7 @@ from trusted_router.storage import (
     normalize_provider_access_slug,
 )
 from trusted_router.storage_auth_context import build_session_auth_context
+from trusted_router.storage_codec import numbers_fit
 from trusted_router.storage_design_jobs import spanner_design_jobs
 from trusted_router.storage_errors import (
     CreditHeadroomRaced,
@@ -494,6 +495,11 @@ def _iso_timestamp(value: dt.datetime) -> str:
 
 # Per-page RPC deadline for the deploy-time receipt-key projection backfill.
 RECEIPT_KEY_BACKFILL_PAGE_TIMEOUT_SECONDS = 30.0
+
+
+def _unkept_generation(authorization_id: str) -> StoreUnavailable:
+    log.error("zero-reap settle makes no generation that can be kept authorization_id=%s", authorization_id)
+    return StoreUnavailable("Zero-reap settle's generation has a number that no row can hold")
 
 
 class SpannerStore(OperationalAnalyticsReads):
@@ -5184,19 +5190,16 @@ class SpannerStore(OperationalAnalyticsReads):
         return self._run_in_transaction(txn)
 
     def claim_auto_refill(
-        self, expected: CreditAccount, *, candidate: str | Callable[[Any], str | None], payload_hash: str,
-    ) -> tuple[str, RefillClaim | None]:
+        self, expected: CreditAccount, *, candidate: str, payload_hash: str,
+    ) -> tuple[str, str | None]:
         ws = expected.workspace_id
 
-        def txn(transaction: Any) -> tuple[str, RefillClaim | None]:
+        def txn(transaction: Any) -> tuple[str, str | None]:
             account = self._read_entity_tx(transaction, "credit", ws, CreditAccount)
             if not account:
                 return "no_account", None
             current = self._read_entity_tx(transaction, "refill_claim", ws, RefillClaim)
-            key = candidate(transaction) if callable(candidate) else candidate
-            if key is None:
-                return "lost", None
-            used = self._read_entity_tx(transaction, "refill_trigger", key, dict)
+            used = self._read_entity_tx(transaction, "refill_trigger", candidate, dict)
             # The balance the check compared (typed_refill_balance): what
             # open fast-path leases hold unspent is not counted as spent.
             # The leases are read first, in the order the fast-path auditor's
@@ -5206,7 +5209,7 @@ class SpannerStore(OperationalAnalyticsReads):
             reserved -= held
             reason, claim = decide_claim(
                 account, expected, (credits, usage, reserved), current,
-                candidate=key, used=used is not None, payload_hash=payload_hash,
+                candidate=candidate, used=used is not None, payload_hash=payload_hash,
                 now=refill_now(),
             )
             if claim:
@@ -5216,7 +5219,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 account.last_auto_refill_at = claim.dispatched_at
                 account.last_auto_refill_status = "pending"
                 self._write_entity_tx(transaction, "credit", ws, account)
-            return reason, claim
+            return reason, claim.key if claim else None
 
         return self._run_in_transaction(txn)
 
@@ -6616,12 +6619,20 @@ class SpannerStore(OperationalAnalyticsReads):
                         and existing_intent.lease_owner is None
                     )
                 if existing_intent.status == "pending":
-                    rebuilt = frozen_generation_for_row(live, existing_intent)
+                    try:
+                        rebuilt = frozen_generation_for_row(live, existing_intent)
+                    except OverflowError as unkept:  # a time that has no whole number of milliseconds
+                        if live.lease_mark is None:
+                            raise
+                        raise _unkept_generation(authorization_id) from unkept
                     if rebuilt is None:
                         raise StoreUnavailable(
                             "Pending settlement intent body is invalid"
                         )
                     effective_recorded = self._zero_reap_generation(authorization_id, rebuilt)
+            if live.lease_mark is not None and not numbers_fit(vars(effective_recorded)):
+                # Whichever settle it is made of: this one, or the one before it.
+                raise _unkept_generation(authorization_id)
             statements = self._zero_reap_settle_record_statements(
                 effective_recorded,
                 terminal_at=timestamp,
@@ -7718,6 +7729,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 "weekly": current_window_usage(6, 7, "weekly"),
                 "monthly": current_window_usage(8, 9, "monthly"),
             },
+            "window_starts": floors,
         }
 
     def typed_credit_snapshot(self, workspace_id: str) -> tuple[int, int, int] | None:

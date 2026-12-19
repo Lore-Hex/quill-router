@@ -114,7 +114,7 @@ var (
 		stage_d_max_output_tokens finalization_outcome finalized_cost_microdollars finalized_usage_type
 		finalized_generation_id finalized_model_id finalized_provider finalized_region finalized_input_tokens
 		finalized_output_tokens finalized_reasoning_tokens finalized_cached_input_tokens fastpath_envelope
-		fastpath_end_of_life zero_reap_at`)
+		fastpath_end_of_life lease_mark zero_reap_at`)
 	generationMembers = members(`id request_id workspace_id key_hash model provider_name app tokens_prompt
 		tokens_completion total_cost_microdollars usage_type speed_tokens_per_second finish_reason status streamed app_id
 		rampart_byok_reference_microdollars app_markup_microdollars custom_model_markup_microdollars usage_estimated
@@ -816,9 +816,17 @@ func (c *settleCompare) holdAdmission(prefix string, settled bool) {
 		diffs.when(!endsAt(auth["fastpath_end_of_life"], hold.EndOfLife), prefix+"fastpath_end_of_life")
 		// A settle of a marked row is asked of its lease only if the row is as
 		// it was admitted, so its envelope always says how that was.
-		diffs.when((hold.Admission != "" || c.rows.auths[c.id].Marked) && hold.Admission != c.admittedWith(), prefix+"fastpath_envelope")
+		diffs.when((hold.Admission != "" || c.rows.auths[c.id].LeaseMark.Valid) && hold.Admission != c.admittedWith(), prefix+"fastpath_envelope")
 	} else {
 		diffs.add(prefix + "fastpath_envelope")
+	}
+	// Whose the records are is written with the row in both places.
+	if row, found := c.rows.auths[c.id]; found {
+		var mark any
+		if row.LeaseMark.Valid {
+			mark = row.LeaseMark.StringVal
+		}
+		diffs.when(auth["lease_mark"] != mark, prefix+"lease_mark")
 	}
 	c.holdCandidates(prefix)
 	diffs.when(!given(auth["stage_d_boot_kid"]), prefix+"stage_d_boot_kid")

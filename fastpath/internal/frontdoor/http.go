@@ -432,6 +432,9 @@ func validateOwnerTerminalContext(a OwnerTerminalAnswer, chargePresent bool) err
 	if a.Status == Won && !chargePresent {
 		return errors.New("frontdoor: won answer requires charge")
 	}
+	if (a.Kind != "" || a.Charge != 0) && a.Status != Won {
+		return errors.New("frontdoor: an answer's status has no such fields")
+	}
 	if err := validateUncharged(a.Kind, "", a.Charge); err != nil {
 		return err
 	}

@@ -567,10 +567,10 @@ CREATE TABLE tr_lease_quarantine (
 -- generation.
 --
 -- A workspace has one row, with key_hash and spend_window empty and window_start
--- the epoch. It asks for a milestone, with the latest settle's model, provider
--- and time (called_at), and for a refill check while refill_generation is set:
--- to the generation of the last batch with a settle that charged. It is never
--- deleted, so no generation comes again.
+-- the epoch. It asks for a milestone while called_at is set: to the latest
+-- settle's time, with its model and provider; and for a refill check while
+-- refill_generation is: to the generation of the last batch with a settle that
+-- charged. It is never deleted, so no generation comes again.
 --
 -- A key has a row for each window instance its usage was booked in, for its
 -- budget check: total is what it has used there, and alerted says that its owner

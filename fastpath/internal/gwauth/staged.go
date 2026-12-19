@@ -153,14 +153,6 @@ func (s Staged) Finish(envelope string, endOfLife time.Time) (Composed, error) {
 	if _, offset := endOfLife.Zone(); offset%60 != 0 {
 		return Composed{}, composeErr("the end of life's UTC offset has seconds")
 	}
-	payload := append(slices.Clone(s.payload),
-		pyjson.Member{Key: "fastpath_envelope", Value: envelope},
-		pyjson.Member{Key: "fastpath_end_of_life", Value: EndOfLifeText(endOfLife)},
-	)
-	encoded, err := pyjson.Canonical(payload)
-	if err != nil {
-		return Composed{}, composeErr("the payload: %v", err)
-	}
 	in := s.in
 	// A stream's row carries its pricing snapshot and heartbeat_seq 0
 	// (storage_gcp.py: heartbeat_seq is 0 when pricing_snapshot is set).
@@ -176,6 +168,17 @@ func (s Staged) Finish(envelope string, endOfLife time.Time) (Composed, error) {
 	mark := ""
 	if in.MarksSettles && pricing != nil && !marks.HeldBack(in.AuthorizationID, marks.StepSettles) {
 		mark = marks.Settles
+	}
+	payload := append(slices.Clone(s.payload),
+		pyjson.Member{Key: "fastpath_envelope", Value: envelope},
+		pyjson.Member{Key: "fastpath_end_of_life", Value: EndOfLifeText(endOfLife)},
+	)
+	if mark != "" {
+		payload = append(payload, pyjson.Member{Key: "lease_mark", Value: mark})
+	}
+	encoded, err := pyjson.Canonical(payload)
+	if err != nil {
+		return Composed{}, composeErr("the payload: %v", err)
 	}
 	return Composed{
 		GenerationID: s.generationID,

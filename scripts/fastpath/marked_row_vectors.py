@@ -48,7 +48,7 @@ VALUES: dict[str, Any] = {
 COLUMNS = {name: name for name in (
     "workspace_id", "key_hash", "model_id", "provider", "usage_type", "estimated_microdollars", "settled", "created_at",
     "idempotency_fingerprint", "finalization_outcome", "finalized_cost_microdollars", "pricing_snapshot",
-    "stage_d_boot_kid", "invocation_nonce", "gateway_request_id", "finalized_generation_id",
+    "stage_d_boot_kid", "invocation_nonce", "gateway_request_id", "finalized_generation_id", "lease_mark",
 )} | {"id": "authorization_id", "credit_reservation_id": "reservation_id"}
 
 
@@ -62,15 +62,17 @@ def _prices() -> dict[str, Any]:
 BASE = full._authorization(
     "gwa-vec-marked", stage_d_reason="ok", stage_d_prompt_tokens=40, stage_d_max_output_tokens=30,
     pricing_snapshot=canonical_pricing_snapshot(_prices()), fastpath_envelope="ENVELOPE|streams", heartbeat_seq=0,
+    lease_mark="settle",
 )
 
 
-SEALED = fastpath_settle.row_of(dataclasses.replace(BASE, lease_mark="settle", lease_id="lease-1"), every=False)
+SEALED = fastpath_settle.row_of(dataclasses.replace(BASE, lease_id="lease-1"), every=False)
 
 
 def _intent() -> SettleOutboxRow:
-    """The settle of the good row, whose frozen inputs a marked settle goes by."""
-    _case, intent = full._older_case("marked", BASE, {
+    """The settle of the good row, whose frozen inputs a marked settle goes by. Only
+    one that is not marked leaves an intent."""
+    _case, intent = full._older_case("marked", dataclasses.replace(BASE, lease_mark=None), {
         "actual_input_tokens": 40, "actual_output_tokens": 30, "request_id": "req-vec-marked", "streamed": True,
         "elapsed_seconds": 2.25, "first_token_seconds": 0.25, "selected_model": full.MODEL_ID,
         "selected_endpoint": full.ENDPOINT_CREDITS_ID,
@@ -93,7 +95,7 @@ def _row(payload: str, columns: dict[str, Any]) -> dict[str, Any]:
     row = {column: columns.get(member) for member, column in COLUMNS.items()}
     return {"created_at": dt.datetime.fromisoformat(full.CREATED_AT), **{
         name: value for name, value in row.items() if name != "created_at"},
-        **columns.get("_row", {}), "lease_mark": "settle", "lease_id": "lease-1", "payload": payload}
+        **columns.get("_row", {}), "lease_id": "lease-1", "payload": payload}
 
 
 def _changes(good: dict[str, Any]) -> Iterator[tuple[str, str, dict[str, Any]]]:
@@ -221,7 +223,7 @@ def _record(row: dict[str, Any], intent: SettleOutboxRow) -> bytes | None:
     try:
         authorization = read_gateway_authorization(_OneRow(row), param_types, BASE.id)
         assert authorization is not None
-        if not fastpath_settle.let_in(authorization, intent):
+        if authorization.lease_mark is None or not fastpath_settle.let_in(authorization, intent):
             return None
         record = fastpath_settle.marked_record(
             authorization, generation=fastpath_marked._frozen_generation(authorization, intent),

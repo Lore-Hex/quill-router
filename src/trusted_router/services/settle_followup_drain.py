@@ -8,22 +8,20 @@ auditor writes asks for them in the same commit, as rows
 that owns the payments and the email. It reads the settings as they are now.
 
 - A workspace's row: the milestones of its latest settle, and, if one of its
-  settles charged, a refill check, which reads the balance with every settled
-  charge booked. The check's Stripe key is the workspace and the generation of
-  the last batch that charged, which never comes again. The transaction that
-  claims the payment reads that generation with the balance, and only while this
-  worker still has the row: the one payment answers for every charge in it. A
-  check that a crash cut short is made again under the key it had, and one that a
-  later settle asks for under another.
+  settles charged, a refill check, the same that this service makes after a settle
+  of its own: it pays if the balance is below the level it is refilled at, and no
+  payment is under way. Its Stripe key is the workspace and the generation of the
+  last batch that charged, which never comes again, so that check pays once,
+  however often it is made, and one that a later batch asks for has another key.
 - A key's rows: a budget check of each window instance, against the key's total
   in it as the row has it, so a crossing just before midnight is told of after.
   Its email is sent before the row says so, and so is sent twice rather than not
   at all. One email tells of all the windows that one claim took.
 
-Neither holds up the other, and the half of a workspace's check that was made is
-not made again with the half that was not. A check that cannot be made is put off
-for as long as the refill outbox's drain puts it off, and is never given up: one
-that waits for half an hour is told of, every hour.
+No check holds up another, and the half of a workspace's that was made is not made
+again with the half that was not. A check that cannot be made is put off for as
+long as the refill outbox's drain puts it off, and is never given up: one that
+waits for half an hour is told of, every hour.
 """
 
 from __future__ import annotations
@@ -33,9 +31,8 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import Any
 
-from trusted_router.acquisition import record_successful_api_call_safely
+from trusted_router.acquisition import record_successful_api_call
 from trusted_router.config import Settings
 from trusted_router.safe_logging import safe_log
 from trusted_router.services.auto_refill import maybe_charge_after_settle
@@ -56,6 +53,7 @@ from trusted_router.storage_gcp_settle_followups import (
     Claim,
     Ended,
     Followup,
+    Key,
     SpannerSettleFollowups,
     settle_followups,
 )
@@ -110,12 +108,12 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups 
             break
         with alerts_once(_once_an_hour(queue.clock)):
             _alert_late(claim, queue.clock())
-            checked = list(_check(claim, settings, queue))
-            ended = queue.finish(claim, checked)
-            # Told of once it is written: a batch that landed meanwhile has asked
-            # for another check, and another worker's row is its own to tell of.
-            _alert_ended(claim, checked, ended, queue.clock())
-        counts.update(ended)
+            for part, checked in _check(claim, settings, queue):
+                ended = queue.finish(part, checked)
+                # Told of once it is written: a batch that landed meanwhile has asked
+                # for another check, and another worker's row is its own to tell of.
+                _alert_ended(part, checked, ended, queue.clock())
+                counts.update(ended)
         # What is due again by now, as a busy workspace's is, waits for the
         # next pass.
         if len(claim.rows) < ROWS_PER_CLAIM:
@@ -128,21 +126,27 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups 
     return dict(counts)
 
 
-def _check(claim: Claim, settings: Settings, queue: SpannerSettleFollowups) -> Iterator[Checked]:
-    """Each check of a claim, until the claim runs out. finish lets go of what is
-    left, which keeps its place in line."""
+def _check(
+    claim: Claim, settings: Settings, queue: SpannerSettleFollowups,
+) -> Iterator[tuple[Claim, list[Checked]]]:
+    """Make the checks of a claim, until the claim runs out, and give the parts of
+    it to finish. The rows that an email told of are one at once: the others' checks
+    can take until another worker may claim them, and send it again. All the rest is
+    the last, where finish lets go of what was not come to, which keeps its place in
+    line."""
+    made: list[Checked] = []
+    told: set[Key] = set()
     for rows in _together(claim.rows):
         if queue.clock() >= claim.until:
-            return
-        try:
-            if rows[0].key_hash:
-                yield from _check_budgets(rows, claim, settings, queue)
-            else:
-                yield _check_workspace(rows[0], claim, settings, queue)
-        except Exception as exc:  # noqa: BLE001 - the others' checks go on, and this one is made again
-            logger.exception("settle follow-up failed workspace_id=%s", rows[0].workspace_id)
-            for row in rows:
-                yield Checked(row, type(exc).__name__, PUT_OFF)
+            break
+        checked = _check_budgets(rows, claim, settings, queue) if rows[0].key_hash else [
+            _check_workspace(rows[0], settings)]
+        if any(check.told for check in checked):
+            told.update(row.key for row in rows)
+            yield replace(claim, rows=tuple(rows)), checked
+        else:
+            made += checked
+    yield replace(claim, rows=tuple(row for row in claim.rows if row.key not in told)), made
 
 
 def _together(rows: Iterable[Followup]) -> list[list[Followup]]:
@@ -161,51 +165,48 @@ def _together(rows: Iterable[Followup]) -> list[list[Followup]]:
 def _check_budgets(
     rows: list[Followup], claim: Claim, settings: Settings, queue: SpannerSettleFollowups,
 ) -> list[Checked]:
-    told = tell_of_window_totals(
-        api_key_hash=rows[0].key_hash, workspace_id=rows[0].workspace_id,
-        totals=[(row.window, row.window_start, row.total) for row in rows], settings=settings,
-        before_dispatch=lambda: queue.holds(claim, rows),
-    )
+    try:
+        told = tell_of_window_totals(
+            api_key_hash=rows[0].key_hash, workspace_id=rows[0].workspace_id,
+            totals=[(row.window, row.window_start, row.total) for row in rows], settings=settings,
+            before_dispatch=lambda: queue.holds(claim, rows),
+        )
+    except Exception as exc:  # noqa: BLE001 - the others' checks go on, and this one is made again
+        why = _failed(rows[0], exc)
+        return [Checked(row, why, PUT_OFF) for row in rows]
     return [Checked(row, told=each) for row, each in zip(rows, told, strict=True)]
 
 
-def _check_workspace(row: Followup, claim: Claim, settings: Settings, queue: SpannerSettleFollowups) -> Checked:
-    recorded = record_successful_api_call_safely(
-        row.workspace_id, model=row.model, provider=row.provider,
-        occurred_at=row.called_at.isoformat() if row.called_at is not None else None,
-    )
-    made = Checked(row) if row.refill_generation is None else _check_refill(
-        row, row.refill_generation, claim, settings, queue)
-    return made if recorded or made.failed else replace(made, failed="milestone", retry_after=PUT_OFF)
+def _check_workspace(row: Followup, settings: Settings) -> Checked:
+    """Record the milestones and make the refill check, each if it is still to be,
+    and neither for the other."""
+    failed, wait = "", PUT_OFF
+    if row.called_at is not None:
+        try:
+            record_successful_api_call(
+                row.workspace_id, model=row.model, provider=row.provider, occurred_at=row.called_at.isoformat())
+        except Exception as exc:  # noqa: BLE001 - as above
+            failed = f"milestone:{_failed(row, exc)}"
+    recorded = not failed
+    if row.refill_generation is None:
+        return Checked(row, failed, wait, recorded=recorded)
+    try:
+        outcome = maybe_charge_after_settle(
+            row.workspace_id, settings=settings,
+            idempotency_key=f"auto-refill-followup:{row.workspace_id}:{row.refill_generation}",
+        )
+    except Exception as exc:  # noqa: BLE001 - as above
+        return Checked(row, _failed(row, exc), wait, recorded=recorded)
+    if not outcome.retryable:
+        return Checked(row, failed, wait, refilled=True, recorded=recorded)
+    if outcome.reason == "account_changed":
+        wait = timedelta(seconds=ACCOUNT_CHANGED_RETRY_AFTER_SECONDS)
+    return Checked(row, outcome.reason, wait, recorded=recorded)
 
 
-def _check_refill(
-    row: Followup, generation: int, claim: Claim, settings: Settings, queue: SpannerSettleFollowups,
-) -> Checked:
-    """The refill check of every charge up to the generation, or up to a later
-    one's that landed before the payment was decided."""
-    def key_in(transaction: Any) -> str | None:
-        nonlocal generation
-        asked = queue.refill_asked(transaction, claim, row)
-        if asked is None:
-            return None
-        generation = asked
-        return _refill_key(row, asked)
-
-    outcome = maybe_charge_after_settle(row.workspace_id, settings=settings, key_in=key_in)
-    if outcome.retryable:
-        changed = outcome.reason == "account_changed"
-        wait = timedelta(seconds=ACCOUNT_CHANGED_RETRY_AFTER_SECONDS) if changed else PUT_OFF
-        return Checked(row, outcome.reason, wait)
-    if outcome.attempt_key not in (None, _refill_key(row, generation)):
-        # It sent an earlier check's payment again, whose answer was lost. The
-        # balance can have fallen below the level once more since that one.
-        return Checked(row, "earlier_payment", PUT_OFF)
-    return Checked(row, refilled=generation)
-
-
-def _refill_key(row: Followup, generation: int) -> str:
-    return f"auto-refill-followup:{row.workspace_id}:{generation}"
+def _failed(row: Followup, exc: Exception) -> str:
+    logger.error("settle follow-up failed workspace_id=%s", row.workspace_id, exc_info=exc)
+    return type(exc).__name__
 
 
 def _once_an_hour(clock: Callable[[], datetime]) -> Callable[[list[str]], bool]:

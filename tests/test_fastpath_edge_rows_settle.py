@@ -726,8 +726,10 @@ class Observer:
             )
         reservation = database.reservations.get(world.reservation_id)
         workspace_id, key_hash = world.case["facts"]["key"]["workspace_id"], world.case["facts"]["key"]["hash"]
-        # The mark and the lease's id are columns alone, whoever writes the row.
-        assert authorization is None or not {"lease_mark", "lease_id"} & set(json.loads(authorization["payload"])), name
+        # The lease's id is a column alone, and a mark is in the payload too, whoever writes the row.
+        payload = {} if authorization is None else json.loads(authorization["payload"])
+        assert "lease_id" not in payload, name
+        assert authorization is None or payload.get("lease_mark", "none") == (authorization.get("lease_mark") or "none"), name
         self.steps.append((name, {
             **_response(response),
             "door": json.loads(json.dumps(doors)),
@@ -1163,10 +1165,9 @@ def _payload_with(**changes: Any) -> Corrupt:
 @pytest.mark.parametrize(
     ("corrupt", "scenario", "ignore", "diverges_at"),
     [
-        # Leased replay refuses an authorization whose payload reservation_id
-        # disagrees with the idempotency scope's reservation (503, fresh hold
-        # refunded) instead of answering 200 with credit_reservation_id=None.
-        (_drop_credit_reservation_id, "settle", (), "replay_same_key_and_body.status"),
+        # No read takes an authorization whose payload names another reservation
+        # than its column does, or none.
+        (_drop_credit_reservation_id, "settle", (), "disposition_open.status"),
         (_drop_credit_reservation_id, "refund", (), "refund."),
         (_drop_credit_reservation_id, "reap", (), "drain_after_expiry."),
         (_other_fingerprint, "settle", (), "replay_same_key_and_body.status"),
@@ -1179,7 +1180,7 @@ def _payload_with(**changes: Any) -> Corrupt:
         (_payload_with(receipt_fee_basis_points=25), "drain", (), "settle_undecided.status"),
         (_payload_with(receipt_fee_basis_points=25), "settle", (), "replay_same_key_and_body.body"),
     ],
-    ids=["drop_credit_reservation_id:replay", "drop_credit_reservation_id:refund",
+    ids=["drop_credit_reservation_id:read", "drop_credit_reservation_id:refund",
          "drop_credit_reservation_id:reap", "change_fingerprint:replay",
          "tags:activity", "tags:generation", "app_id:activity", "app_id:generation",
          "receipt_fee:settle", "receipt_fee:replay"],

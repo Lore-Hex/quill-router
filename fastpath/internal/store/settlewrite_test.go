@@ -422,7 +422,7 @@ func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	settles := pythonSettles(t)[:12]
 	// More of the first, each by itself under an id of its own.
-	for i := range 11 {
+	for i := range 13 {
 		settles = append(settles, settles[0].as(t, fmt.Sprintf("more-%d", i)))
 	}
 	s, db := settleDB(t, settles)
@@ -498,6 +498,14 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	want[21].Reason = QuarantineNotItsRow
 	set(22, map[string]any{"finalized_cost_microdollars": won[22].Winner.Charge})
 	want[22] = SettleResult{Done: SettleWritten}
+	// One with a mark in its payload alone is not Python's.
+	for i := 23; i < 25; i++ {
+		set(i, map[string]any{"lease_mark": spanner.NullString{}})
+		won[i].Marked = true
+	}
+	want[23].Reason = QuarantineNotItsRow
+	won[24].Rows, won[24].Unwritable = nil, QuarantineUnreadable
+	want[24].Reason = QuarantineUnreadable
 
 	apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{}, nil))
 	before := wrote(t, db)
@@ -526,8 +534,8 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 		t.Errorf("the key's usage is %d", usage[0])
 	}
 	kept := readQuarantine(t, db)
-	if len(kept) != 17 {
-		t.Errorf("%d quarantined, want 17", len(kept))
+	if len(kept) != 19 {
+		t.Errorf("%d quarantined, want 19", len(kept))
 	}
 	for i, w := range won {
 		q, has := kept[w.Winner.AuthorizationID]

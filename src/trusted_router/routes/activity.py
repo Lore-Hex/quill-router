@@ -20,7 +20,9 @@ from trusted_router.operational_analytics import (
 from trusted_router.request_tags import InvalidTags, validate_tags
 from trusted_router.schemas import RequestBillingResponse
 from trusted_router.scopes import SCOPE_INFERENCE
+from trusted_router.services.async_settle_handler import unreadable
 from trusted_router.storage import STORE
+from trusted_router.storage_gcp_request_records import AuthorizationDataError
 from trusted_router.storage_models import AmbiguousGatewayRequestId
 from trusted_router.types import ErrorType
 
@@ -41,22 +43,30 @@ def register_activity_routes(router: APIRouter) -> None:
         headers = {"Cache-Control": "private, no-store"}
         if parse_gateway_request_id(gateway_request_id) is None:
             raise api_error(400, "Invalid gateway request ID", ErrorType.BAD_REQUEST, headers=headers)
+        authorization = damaged = None
         try:
             # Exact trace-index seek, not the eventually consistent analytics
             # store. Missing evidence never establishes a zero charge.
             authorization = STORE.get_gateway_authorization_by_gateway_request_id(gateway_request_id)
         except AmbiguousGatewayRequestId:
-            authorization = None
+            pass
+        except AuthorizationDataError as broken:
+            damaged = broken
+        owner = (
+            (authorization.workspace_id, authorization.key_hash) if authorization is not None
+            else damaged.owner if damaged is not None else None
+        )
         if (
-            authorization is None
-            or authorization.workspace_id != principal.workspace.id
-            or (
-                principal.api_key is not None
-                and principal.scopes
-                and authorization.key_hash != principal.api_key.hash
-            )
+            owner is None
+            or owner[0] != principal.workspace.id
+            or (principal.api_key is not None and principal.scopes and owner[1] != principal.api_key.hash)
         ):
             raise api_error(404, "Billing outcome unavailable for this request", ErrorType.NOT_FOUND, headers=headers)
+        if authorization is None:
+            assert damaged is not None
+            retry = unreadable(damaged)
+            retry.headers = {**(retry.headers or {}), **headers}
+            raise retry from damaged
         outcome = authorization.finalization_outcome
         status = "pending" if not authorization.settled else "unknown"
         cost = None

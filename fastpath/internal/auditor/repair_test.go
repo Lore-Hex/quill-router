@@ -218,8 +218,8 @@ func TestRepairFinishesEachWinnerItsOwnWay(t *testing.T) {
 			})
 			b.store.answer = func(store.WonSettle) store.SettleResult { return store.SettleResult{Done: store.SettleAlready} }
 		}, "", 1, 2, settleTally{already: 1, repaired: 1}, nil},
-		"one that is Python's to write": {func(_ *testing.T, b *repairBench) {
-			b.row("gwa-001", func(r *store.CompareAuthRow) { r.Marked = false })
+		"one that is Python's to write": {func(t *testing.T, b *repairBench) {
+			b.unmark(t, "gwa-001")
 			b.store.answer = func(store.WonSettle) store.SettleResult { return store.SettleResult{Done: store.SettleUnmarked} }
 		}, "", 1, 2, settleTally{unmarked: 1, repaired: 1}, nil},
 		"a record that is not its row's": {func(t *testing.T, b *repairBench) {

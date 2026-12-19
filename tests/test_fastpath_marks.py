@@ -40,6 +40,9 @@ PRICES = canonical_pricing_snapshot(endpoint_pricing_document([SimpleNamespace(
     completion_price_microdollars_per_million_tokens=2_000, request_price_microdollars=0)]))
 
 
+STREAMED: dict[str, Any] = {"stage_d_reason": "ok", "stage_d_prompt_tokens": 8, "stage_d_max_output_tokens": 64}
+
+
 def _settings(**changes: Any) -> Settings:
     options: dict[str, Any] = {
         "environment": "test", "fastpath_full_record": True, "fastpath_marked_settles": True,
@@ -55,8 +58,8 @@ def _authorization(number: int = 0, **changes: Any) -> GatewayAuthorization:
         "id": f"gwa-{number:032x}", "workspace_id": WORKSPACE, "key_hash": "kh-marks", "model_id": MODEL,
         "provider": "fixture-provider", "usage_type": UsageType.CREDITS, "estimated_microdollars": 1_000,
         "credit_reservation_id": f"res-{number:032x}", "endpoint_id": ENDPOINT,
-        "candidate_model_ids": [MODEL], "candidate_endpoint_ids": [ENDPOINT], "stage_d_reason": "ok",
-        "pricing_snapshot": PRICES,
+        "candidate_model_ids": [MODEL], "candidate_endpoint_ids": [ENDPOINT], "stage_d_boot_kid": "boot-marks",
+        "pricing_snapshot": PRICES, "fastpath_end_of_life": "2026-12-19T06:00:00Z", **STREAMED,
     }
     return GatewayAuthorization(**{**facts, **changes})
 
@@ -172,18 +175,18 @@ def test_the_settings_mark_none_unless_told(monkeypatch: pytest.MonkeyPatch) -> 
         == {WORKSPACE, OTHER}
 
 
-def test_the_mark_is_the_columns_and_never_the_payloads() -> None:
+def test_the_mark_is_in_the_column_and_in_the_payload() -> None:
     marked = _authorization(lease_mark="settle")
     sql, params, types = gateway_authorization_insert_statement(
         param_types, marked, created_at=NOW, lease_id=LEASE_ID)
     assert "lease_id, lease_mark" in sql and "@lease_id, @lease_mark" in sql
     assert (params["lease_id"], params["lease_mark"], types["lease_mark"]) == (LEASE_ID, "settle", param_types.STRING)
-    assert "lease_mark" not in json.loads(params["payload"])
-    # A row with no mark has the same payload, and its column is NULL.
+    # A row with no mark has the same payload but for it, and its column is NULL.
     _, unmarked, _ = gateway_authorization_insert_statement(
         param_types, dataclasses.replace(marked, lease_mark=None), created_at=NOW, lease_id=LEASE_ID)
-    assert unmarked["payload"] == params["payload"] and unmarked["lease_mark"] is None
-    # A payload that says it is marked says nothing.
+    assert json.loads(params["payload"]) == {**json.loads(unmarked["payload"]), "lease_mark": "settle"}
+    assert "lease_mark" not in json.loads(unmarked["payload"]) and unmarked["lease_mark"] is None
+    # What is read is the column's.
     assert "lease_mark" not in merge_authorization_typed_columns({"lease_mark": "settle"}, {"lease_mark": None})
     assert merge_authorization_typed_columns({}, {"lease_mark": "settle"})["lease_mark"] == "settle"
 
@@ -216,7 +219,7 @@ def test_the_row_keeps_the_mark_it_was_admitted_with(mark: str | None) -> None:
             has_credit_candidate=True, reservation_usage_type="Credits", model_id=MODEL, provider="fixture-provider",
             requested_model_id=MODEL, candidate_model_ids=[MODEL], region="us-central1", endpoint_id=ENDPOINT,
             candidate_endpoint_ids=[ENDPOINT], idempotency_key=key_of, idempotency_fingerprint="f" * 64,
-            skip_key_limit=True, stage_d_boot_kid="boot-marks", pricing_snapshot=PRICES, fastpath_mark=ask, **leased,
+            skip_key_limit=True, stage_d_boot_kid="boot-marks", pricing_snapshot=PRICES, fastpath_mark=ask, **STREAMED, **leased,
         )
 
     leased = {"fastpath_envelope": "ENVELOPE", "fastpath_end_of_life": "2026-12-19T06:00:00Z",

@@ -143,19 +143,6 @@ def test_limit_at_most_lowers_a_strict_keys_existing_limit() -> None:
     assert key.limit_microdollars == 4
 
 
-def test_a_budget_marker_moves_only_forward_and_takes_no_other_with_it() -> None:
-    """Two writers at once each know of the windows that they told of."""
-    monday, tuesday = "2026-12-14T00:00:00Z", "2026-12-15T00:00:00Z"
-    key = _key(budget_alerted={"daily": tuesday, "weekly": monday})
-    apply_key_patch(key, {"budget_alerted_at_least": {"daily": monday, "monthly": "2026-12-01T00:00:00Z"}})
-    assert key.budget_alerted == {"daily": tuesday, "weekly": monday, "monthly": "2026-12-01T00:00:00Z"}
-    apply_key_patch(key, {"budget_alerted_at_least": {"weekly": tuesday}})
-    assert key.budget_alerted["weekly"] == tuesday
-    unmarked = _key()
-    apply_key_patch(unmarked, {"budget_alerted_at_least": {"daily": monday}})
-    assert unmarked.budget_alerted == {"daily": monday}
-
-
 @pytest.mark.parametrize("patch", FIRST_LIMIT_PATCHES, ids=lambda p: ",".join(sorted(p)))
 def test_a_key_that_is_not_strict_keeps_todays_semantics(patch: dict[str, Any]) -> None:
     key = _key()

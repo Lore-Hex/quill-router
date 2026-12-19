@@ -157,28 +157,29 @@ func bookUsageSQL(byok, current bool) string {
 }
 
 // clocksApart is how far ahead of Spanner's the clock can be of a process that
-// books usage too (bookedAt).
+// books usage too (turned). Those are milliseconds apart, so a start that is
+// further ahead is no clock's, and is not followed.
 const clocksApart = time.Minute
 
-// bookedAt is the time whose windows take a key's usage at now: now, or the
-// latest start on its rows if that comes just after. Another process whose clock
-// is ahead has then turned that row to the next window, and what it had of the
-// last one is gone: usage booked there would be in a total that is short.
-func bookedAt(now time.Time, keyHash string, rows map[keyShard]keyCounter) time.Time {
-	at := now
+// turned is the latest start on the rows of each key that comes just after now.
+// Another process whose clock is ahead has then turned that row to the next
+// window, and what it had of the last one is gone: usage booked there would be in
+// a total that is short. The windows of that start take the key's usage.
+func turned(now time.Time, rows map[keyShard]keyCounter) map[string]time.Time {
+	out := map[string]time.Time{}
 	for of, row := range rows {
 		for _, start := range row.start {
-			if of.keyHash == keyHash && start.Valid && start.Time.After(at) && start.Time.Sub(now) < clocksApart {
-				at = start.Time
+			if start.Valid && start.Time.After(now) && start.Time.Sub(now) < clocksApart && start.Time.After(out[of.keyHash]) {
+				out[of.keyHash] = start.Time
 			}
 		}
 	}
-	return at
+	return out
 }
 
 // bookKeyUsage adds the batch's usage to the keys' counters, a row at a time
 // in one order, so that two batches queue rather than abort each other, in the
-// windows of the time as it begins (bookedAt), which Python reads here too: the
+// windows of the time as it begins (or turned), which Python reads here too: the
 // claims before it may have waited for longer than a window had left. The usage
 // of a shard in moved goes where that says, and is told; any other that finds no
 // row to take it fails the commit with shardsGone. It returns what each key has
@@ -221,7 +222,7 @@ func (s *Store) bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransact
 	if s.booksAt != nil {
 		now = s.booksAt(now)
 	}
-	gone, err := addUsage(ctx, txn, booked, func(keyHash string) time.Time { return bookedAt(now, keyHash, before) })
+	gone, err := addUsage(ctx, txn, booked, now, turned(now, before))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -323,11 +324,11 @@ func inOrder(usage map[usageRow]int64) []usageRow {
 	return rows
 }
 
-// addUsage adds to each row, in the windows of its key's time, and returns those
-// that are not there or do not take it. Every row it looks at is locked by the
-// first of its two passes.
-func addUsage(ctx context.Context, txn *spanner.ReadWriteTransaction, usage map[usageRow]int64,
-	at func(keyHash string) time.Time) ([]usageRow, error) {
+// addUsage adds to each row, in the windows of now or of its key's time in turned,
+// and returns those that are not there or do not take it. Every row it looks at is
+// locked by the first of its two passes.
+func addUsage(ctx context.Context, txn *spanner.ReadWriteTransaction, usage map[usageRow]int64, now time.Time,
+	turned map[string]time.Time) ([]usageRow, error) {
 	rows := inOrder(usage)
 	for _, current := range []bool{true, false} {
 		if len(rows) == 0 {
@@ -335,7 +336,11 @@ func addUsage(ctx context.Context, txn *spanner.ReadWriteTransaction, usage map[
 		}
 		statements := make([]spanner.Statement, len(rows))
 		for i, r := range rows {
-			day, week, month := keywindow.Floors(at(r.keyHash))
+			at, ok := turned[r.keyHash]
+			if !ok {
+				at = now
+			}
+			day, week, month := keywindow.Floors(at)
 			statements[i] = spanner.Statement{SQL: bookUsageSQL(r.byok, current), Params: map[string]any{"micro": usage[r],
 				"key": r.keyHash, "shard": r.shard, "day": day, "week": week, "month": month}}
 		}

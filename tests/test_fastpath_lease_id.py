@@ -2840,12 +2840,11 @@ def test_leased_retry_refusal_readback_failure_answers_503_without_refund(
     assert len(readback_calls) == 2 and readback_calls[1] == ("auth-retry-readback-fail", True)
 
 
-def test_strict_read_rejects_null_typed_reservation_and_leaves_default_reader_unaffected(
+def test_every_read_rejects_null_typed_reservation(
     seeded: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A NULL typed reservation_id beside a populated payload reservation fails
-    strict reads explicitly, while ordinary reads stay unaffected and the old
-    ContextVar helper is removed."""
+    strict and ordinary reads alike, and the old ContextVar helper is removed."""
     from trusted_router import storage_gcp_request_records as rr
 
     assert not hasattr(rr, "require_consistent_authorization_reservation")
@@ -2860,7 +2859,6 @@ def test_strict_read_rejects_null_typed_reservation_and_leaves_default_reader_un
         _request(), _body(key.hash, idempotency_key="idem-null-typed-direct"), _pilot(),  # gitleaks:allow (idempotency key literal, not a secret)
     )["data"]
     auth_id = first["authorization_id"]
-    orig_res_id = first["credit_reservation_id"]
     database.gateway_authorizations[auth_id]["reservation_id"] = None
 
     with database.snapshot() as snapshot:
@@ -2871,15 +2869,8 @@ def test_strict_read_rejects_null_typed_reservation_and_leaves_default_reader_un
     with pytest.raises(AuthorizationDataError):
         store._get_gateway_authorization(auth_id, require_reservation_match=True)
 
-    # Ordinary reads remain non-strict immediately after a failed strict read.
-    default_read = store.get_gateway_authorization(auth_id)
-    assert default_read is not None
-    assert default_read.id == auth_id
-    assert default_read.credit_reservation_id == orig_res_id
-    with database.snapshot() as snapshot:
-        non_strict = read_gateway_authorization(snapshot, store._param_types, auth_id)
-    assert non_strict is not None
-    assert non_strict.credit_reservation_id == orig_res_id
+    with pytest.raises(AuthorizationDataError, match="reservation_id disagrees"):
+        store.get_gateway_authorization(auth_id)
 
 
 _DEEPLY_NESTED_JSON_OBJECT = '{"a":' * 15_000 + "1" + "}" * 15_000
@@ -3642,7 +3633,7 @@ def test_strict_read_rejects_payload_id_mismatch_across_all_replay_paths(
     both typed and payload reservation IDs intact causes strict reads to raise
     AuthorizationDataError and all four ASGI replay paths to answer 503 with
     Retry-After: 1 and one mismatch increment each (refunding only the retry's
-    fresh hold on admitted replay), while ordinary reads stay unchanged."""
+    fresh hold on admitted replay); ordinary reads refuse it too."""
     env = _setup_checked_replay_asgi(seeded, monkeypatch, tmp_path)
     store = env["store"]
     database = env["database"]
@@ -3689,10 +3680,8 @@ def test_strict_read_rejects_payload_id_mismatch_across_all_replay_paths(
     assert database.gateway_authorizations[video_auth_id]["reservation_id"] == video_res_id
     assert json.loads(database.gateway_authorizations[video_auth_id]["payload"])["credit_reservation_id"] == video_res_id
 
-    # Ordinary reads remain unaffected.
-    with database.snapshot() as snapshot:
-        ordinary = read_gateway_authorization(snapshot, store._param_types, chat_auth_id)
-    assert ordinary is not None and ordinary.id == foreign_id and ordinary.credit_reservation_id == chat_res_id
+    with pytest.raises(AuthorizationDataError, match="authorization_id disagrees with payload id"):
+        store.get_gateway_authorization(chat_auth_id)
 
     reserved_before = database.typed[CREDIT_BALANCE_TABLE][(WORKSPACE, 0)]["reserved"]
 

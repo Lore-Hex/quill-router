@@ -157,7 +157,12 @@ fetch among them, and are not marked either: each has a way of its own to price
 its settle, which that change is to take in. A stream with a receipt's fee is not
 marked, since its frozen prices do not have the fee in them, and Python bills it
 by the catalog. A video job never is marked: its reads and its 409 read the row's
-settle at once. The mark is a plain nullable column, `lease_mark`, with a null-filtered
+settle at once. The mark is in the row's payload too, so a row says it twice, and is
+the auditor's if either place does. The readers refuse a row whose two places
+differ (§4.2), and the auditor keeps its winner for a person: with the one place, a
+row that lost its mark would read as an unmarked one, and Python would write it
+for the body of whichever settle came last. The payload of a row with no mark is as
+it was. The column is plain and nullable, `lease_mark`, with a null-filtered
 index, `tr_gateway_authorization_by_mark`, on `(lease_mark, settled)`, so open
 marked rows are counted by a seek on a mark's value and `settled = false`, one
 seek for each value a mark may have, and no writer can forget to clear
@@ -451,12 +456,18 @@ a retry, 503, and never the memory handoff, also when an intent for it is there.
 
 Nor is a marked row taken that is not as its authorize or its end writes one: a
 column that says something else than the payload, a member that is missing, of
-another kind, or one that no row has, or an end in none of the ways there are,
-such as with another request's generation or in another region.
-The one reader of a row refuses it, so no wire charges by it or tells of it, each
-answers 503, and an error names the row. It refuses any row, marked or not, that
+another kind, or one that no row has, what no marked row is admitted with (no
+frozen prices, boot key, counts or end of life, a partner's model, a receipt's
+fee), or an end in none of the ways there are, such as with another request's
+generation or in another region. The one reader of a row refuses it, so no wire
+charges by it or tells of it, and an error names the row. Each answers 503, which
+is a retry: a settle and a refund on either wire, a heartbeat, a settlement's
+status, the gateway's reads of what became of a request, by the authorization's id
+and by the request's, and the customer's own read of a request's billing. A row whose payload and columns differ in its mark, its id or whose it is
+is refused so too, marked or not, and so is any that
 its column says is a lease's and that has no envelope to ask that lease by:
-settled as an ordinary one, it would charge the workspace beside the lease. An
+settled as an ordinary one, it would charge the workspace beside the lease. Only
+the workspace and key in the columns are told that such a row is there. An
 intent for one stays until the row is mended. What an intent of an older process says
 served the request is held to what the row let in, before a lease is asked of it
 and before a hold reaped at nothing gets its records from it. So is the endpoint that a
@@ -464,7 +475,8 @@ reap says it charged at: one that the row did not let in is an error and a retry
 with nothing written, for a settle, a refund, the drain and the reaper. And a whole
 number past an INT64, the row's or the settle's, is in no record that is sent: no
 column holds one, and Spanner refuses the JSON of most, so the rows could never be
-written. These are the auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
+written. Nor is such a number in the records of a hold reaped at nothing, also when
+they are made of an intent from before. These are the auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
 Python takes of some two thousand changed ones, and the auditor has to write each.
 
 What a row was admitted with cannot all be told by the row: its estimate, its
@@ -499,7 +511,9 @@ the call is a retry too. One refuses an authorize that sends an admission, and
 such a release opens no envelope that has one. So every node, and the load
 generator, runs this release before any router answers marked settles, which is
 before the first workspace is marked, and none goes back to an older one until the
-last hold with an admission has ended and no router names its rows.
+last hold with an admission has ended and no router names its rows. A router of an
+older release would write the payload of a row that ends without its mark, so none
+of those goes back either while a marked row is open (§4.1).
 
 On a wire that carries a ticket a settle has two seconds for its own work, as
 today. The time that its call is with the front door is not part of them, since
@@ -643,7 +657,12 @@ decoder against a test server, asserting each cell's outcome, the pending 202's
 finality included, as the check that the test can fail.
 
 A marked row's refund never goes through the memory handoff (above): on
-`async-v1` it gets `sync_required`. Otherwise it is as today, and meets a settle
+`async-v1` it gets `sync_required`. An older process may have left an intent of
+its own. Where today looks for one first, when the ticket has run out, the wire
+is off or the request is of a kind that the wire does not take, that intent's
+pending or finished state is the answer, as today; a refund with a live ticket
+comes to it in `sync` mode.
+Otherwise it is as today, and meets a settle
 at the lease as it does today: on the older wire its intent is committed before
 it answers, and a fresh one in `sync` mode writes none, so that one the lease has
 not decided gets a retry. When the settle won, the refund's own answer is today's,
@@ -861,7 +880,8 @@ reaper, starts it in its own transaction (step 4 for the reaper).
   cost, so a worker that finds missing a record another worker already wrote
   and dropped does nothing. A missing row, or one settled otherwise, is
   quarantined whatever its state, marked or not, and the entry of an open row
-  with no mark goes, since Python writes it. A winner whose record is not
+  with no mark in either of its places goes, since Python writes it. One that has
+  lost one of the two stays, since neither may. A winner whose record is not
   staged cannot be given to the writer, which needs it to tell the row.
   Whatever quarantines it reads in the same transaction that its record is
   still not staged and its pack not done, so it cannot put back a winner that
@@ -1210,82 +1230,95 @@ today's refill drain, which claims and resolves one row at a time. So the
 follow-ups are per workspace and per key:
 
 - In the transaction that writes a batch's records, the auditor upserts the
-  follow-ups for the marked settles that transaction moved from open to
-  settled, so a redelivered record adds nothing. It reads no setting. Each
-  workspace gets one row, which asks for a milestone, and for a refill check if
-  one of the batch's settles charged, as today, and carries the latest settle's
-  model, provider and time, which the milestone records. Each key whose usage
-  the batch booked gets one row per window instance it booked into, keyed by
-  the window and its start, under its workspace, with the key's total in that
+  follow-ups for the marked settles that transaction moved from open to settled,
+  so a redelivered record adds nothing. It reads no setting. Each workspace gets
+  one row, which asks for a milestone, and for a refill check if one of the
+  batch's settles charged, as today, and carries the latest settle's model,
+  provider and time, until its milestone is recorded. Each key whose usage the
+  batch booked gets one row per window instance it booked into, keyed by the
+  window and its start, under its workspace, with the key's total in that
   instance after the batch, for its budget check. The total is over all of the
   key's shards, which the transaction reads and locks before it books, in one
   order, so two batches of one key cannot each miss the other's. A shard that
   Python has turned to the next window, its clock a moment ahead, has lost what
-  it had of this one, so the batch's usage is booked in the next window then, and
-  none is ever booked in one whose total would be short.
+  it had of this one, so the batch's usage is booked in the next window then,
+  and not in one whose total would be short. That holds for clocks less than a
+  minute apart, and they are milliseconds apart: a start further ahead than that
+  is no clock's, and is not followed.
 - Every row has a fixed size. An upsert bumps the row's generation, keeps the
   earliest due time, and keeps a worker's claim. A workspace's row keeps the
-  latest settle's facts and the generation of the latest batch that charged,
-  until that generation's refill check is made. No row is deleted when its
-  checks are made: it finishes in place, so a generation only grows. A key's row
-  goes forty days after its window instance began, by a deletion policy, when
-  nothing can book into that instance any more, and never while its check is
-  still to be made. A key has more than one pending row per window only while the
-  drain has not reached it, one more each time a window turns, and a drain that
-  falls behind pages. A batch's size counts the workspace's row and one row per
-  key and window instance it booked, as it counts the records' tables (§4.4).
-- The control plane's follow-up drain claims rows by writing a claim id on
-  them, 16 random bytes, new on every claim and never reused, and when the
-  claim runs out, five minutes later, after which the next claim takes them
-  with a new id. A claimed row keeps its due time, and so its place in line and
-  its lateness. The drain reads the current settings and decides: the refill
-  check and the milestone for a workspace's row, the budget check for a key's.
-  It reads a balance with every settled charge booked. It ends a row's check
-  only if the row still carries its claim id; one whose generation moved while
-  claimed is due at once, so a batch that lands during a check is checked
-  again. A stalled worker finds another claim id or none, and writes nothing.
-  The drain never runs after a refund or a reap, which ask for nothing.
-- The refill check's Stripe key is the workspace and the generation of the last
-  batch that charged, which is never reused. The transaction that claims the
-  payment reads that generation from the row and the balance together, so the
-  payment answers for every charge in the balance it was decided on, and the row
-  asks again only for a batch that charged after it. A retry of the check, or a
-  later claim of it after a crash, has the same key, and a later batch's check
-  another. That transaction claims nothing for a worker that no longer has the
-  row, so one that stalled before its payment cannot pay a second time for a
-  balance that another has refilled since. Nor is a payment sent by a worker that
-  finds, just before it sends, that it claimed it an hour ago, when Stripe could
-  soon forget its key: it is left to the next check. Today's in-flight check
-  still stops a second charge while one is pending. A check that finds an earlier
-  one's payment unanswered sends that one again, under its key, and is then made
-  again itself, whether that one went through or was declined. A failed attempt
-  still waits out today's five minutes.
-- A process that stops for a day between that last look at its clock and the
-  send, and then goes on, could send a payment whose key Stripe has forgotten.
-  Today's checks can too, and look at no clock at all. The second payment's
-  credit would be given like the first's. This design leaves it at that.
+  generation of the latest batch that charged until that generation's refill
+  check is made, and the latest settle's time until its milestone is recorded.
+  No row is deleted when its checks are made: it finishes in place, so a
+  generation only grows. A key's row goes forty days after its window instance
+  began, by a deletion policy, when nothing can book into that instance any
+  more, and never while its check is still to be made. A key has more than one
+  pending row per window only while the drain has not reached it, one more each
+  time a window turns, and a drain that falls behind pages. A batch's size
+  counts the workspace's row and one row per key and window instance it booked,
+  as it counts the records' tables (§4.4).
+- The control plane's follow-up drain claims rows by writing a claim id on them,
+  16 random bytes, new on every claim and never reused, and when the claim runs
+  out, five minutes later, after which the next claim takes them with a new id.
+  A claimed row keeps its due time, and so its place in line and its lateness.
+  The drain reads the current settings and decides: the refill check and the
+  milestone for a workspace's row, the budget check for a key's. It reads a
+  balance with every charge of those settles booked, which their lease's books
+  have before their records are written. It ends a row's check only if the row
+  still carries its claim id; one whose generation moved while claimed is due at
+  once, so a batch that lands during a check is checked again. A stalled worker
+  finds another claim id or none, and writes nothing. The drain never runs after
+  a refund or a reap, which ask for nothing.
+- The refill check is today's own (`maybe_charge_after_settle`), and by today's
+  rule: it pays if the balance is below the level that the workspace is refilled
+  at, as the transaction that claims the payment reads it, and no payment is
+  under way. A payment that leaves the balance below that level is therefore
+  followed by another at the next check, whoever makes either: two settles
+  booked before either's check can be two payments, as they can today. What the
+  drain changes is how many checks there are: one for all the settles that a row
+  has asked for when it is claimed, where today makes one a settle. So it never
+  pays more often than today's checks would, and can pay less: a refill is more
+  than the level, so one leaves the balance below it only if that was below
+  zero, and the next check is then the next settle's that charges.
+- Its Stripe key is the workspace and the generation of the last batch that
+  charged, which is never reused. A retry of the check, or a later claim of it
+  after a crash, has the same key, and so does a worker that stalled and lost
+  the row, so that one check pays once at the most; a later batch's check has
+  another. A failed attempt still waits out today's five minutes. A check that
+  finds an earlier one's payment unanswered sends that one again, under its key,
+  and is then made again itself, whether that one went through or was declined.
+  Today's checks, which took such an answer for their own, do the same from here
+  on.
+- A process that stops for a day between its claim of a payment and the send,
+  and then goes on, could send one whose key Stripe has forgotten, as today's
+  checks can. This design leaves it at that.
 - A check that cannot be made is put off, with today's refill drain's waits, and
   is never given up: one that has waited for half an hour pages, every hour,
   until it is made. A workspace's refill check and its milestone finish on their
   own: one that was made is not made again because the other could not be. So do
   the keys' checks.
-- A budget check reads the total its row carries for its window instance,
-  not the key's current window, so a batch that crosses a daily threshold
-  just before midnight still alerts after it, even when another batch books
-  the next day before the drain claims either. Its email is sent before the row
-  is marked as told, so a crash in between sends it twice and never not at all,
-  and a row once told asks for no more checks. Just before it is sent the worker
-  looks that the row is still its own and that nobody was told of it.
+- A budget check reads the total its row carries for its window instance, not
+  the key's current window, so a batch that crosses a daily threshold just
+  before midnight still alerts after it, even when another batch books the next
+  day before the drain claims either. Its email is sent before the row is marked
+  as told, so a crash in between sends it twice and never not at all, and a row
+  once told asks for no more checks. Just before it is sent the worker looks
+  that the row is still its own and that nobody was told of it, and once it is
+  the row is marked at once, before the rest of the claim is checked. An email
+  that the sender refuses is sent again, unless the owner's address is one that
+  no mail can have.
 - A key can have settles of both kinds in one window, and today's path tells of
   it too. The row is where both write that the owner was told: today's path does
   once its email is sent, and only then, as the marker that it writes on the key
-  beforehand says that it went to send and not that it did. The drain marks the
-  key as well, so that today's path does not tell again, and never moves that
-  marker back to an older window. A lost email is what this must not have. A
-  second one is possible, and allowed: when the two paths send in the same
-  moment, when a process stops between an email and its mark, when one claim
-  takes a key's daily row and another its monthly one, and once for each window
-  that today's path told of before `TR_FASTPATH_SETTLE_FOLLOWUPS` was on.
+  beforehand says that it went to send and not that it did. It names the window
+  that the usage it read was summed for. The drain marks the key as well, so
+  that today's path does not tell again, and does not move that marker back to
+  an older window. A lost email is what this must not have. A second one is
+  possible, and allowed: when the two paths send or mark in the same moment,
+  when a process stops between an email and its mark or the mark cannot be
+  written, when one claim takes a key's daily row and another its monthly one,
+  and once for each window that today's path told of before
+  `TR_FASTPATH_SETTLE_FOLLOWUPS` was on.
 
 The drain is `services/settle_followup_drain.py`, over the rows of
 `tr_settle_followup`, in every process that owns the payments and the email,
@@ -1301,11 +1334,12 @@ follow-up drain does all three, and its tests cover both wires, both orders
 of the auditor's batch and the drain's claim, a single request that crosses a
 budget threshold, whose records commit after its answer, with no request
 after it, a threshold crossed just before a window ends, batches on both sides of
-midnight before the drain's first claim, two refills a generation apart, a
-batch that charges between a check's claim and its payment, a generation that
+midnight before the drain's first claim, two refills a generation apart, checks of
+both paths in either order, a generation that
 moves while a payment is pending, a refill outcome that is
 retried, a settle that costs nothing, and a stalled worker, which neither pays
-nor finishes a row that another has claimed.
+again for a check that another has made nor finishes a row that another has
+claimed.
 
 No fence in this design is a generation or version on a row that can be deleted
 and written again. A key's follow-up row goes only when its window instance

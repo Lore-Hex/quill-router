@@ -18,6 +18,7 @@ Prompt and output content are never present in either representation.
 from __future__ import annotations
 
 import dataclasses
+import datetime as dt
 import json
 import re
 from collections.abc import Mapping
@@ -26,6 +27,10 @@ from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
 
+from trusted_router.client_context import parse_gateway_request_id
+from trusted_router.partner_billing import NATIVE_BATCH_IDEMPOTENCY_PREFIX, partner_billing_mode
+from trusted_router.stage_d import billing_pricing_snapshot, frozen_pricing_text
+from trusted_router.storage_codec import numbers_fit
 from trusted_router.storage_gcp_batch_dml import DmlStatement
 from trusted_router.storage_gcp_codec import json_body
 from trusted_router.storage_models import (
@@ -73,10 +78,10 @@ AUTHORIZATION_READ_ONLY_TYPED_COLUMNS = (
 # authorize, or the row's end. A heartbeat writes its columns alone.
 _PAYLOAD_COLUMNS = (
     "idempotency_fingerprint", "pricing_snapshot", "stage_d_boot_kid", "invocation_nonce", "gateway_request_id",
-    "finalization_outcome", "finalized_cost_microdollars",
+    "finalization_outcome", "finalized_cost_microdollars", "lease_mark",
 )
-# The columns that are never in the payload, nor read from it.
-_TYPED_ONLY_FIELDS = ("zero_reap_at", "lease_mark", "lease_id")
+# The columns that are never in the payload.
+_TYPED_ONLY_FIELDS = ("zero_reap_at", "lease_id")
 AUTHORIZATION_READ_TYPED_COLUMNS = (
     *AUTHORIZATION_TYPED_COLUMNS,
     *AUTHORIZATION_READ_ONLY_TYPED_COLUMNS,
@@ -144,7 +149,7 @@ def merge_authorization_typed_columns(
     comes only from its typed column, the last of a marked row alone.
     """
     merged = dict(payload or {})
-    for column in _TYPED_ONLY_FIELDS:
+    for column in (*_TYPED_ONLY_FIELDS, "lease_mark"):
         merged.pop(column, None)
     for column in (*AUTHORIZATION_TYPED_COLUMNS, "finalized_generation_id"):
         value = typed_columns.get(column)
@@ -305,8 +310,8 @@ def _authorization_payload_json(
     exclude: tuple[str, ...] = (),
 ) -> str:
     """Serialize an authorization's JSON payload without its typed-only fields."""
-    typed_only = (authorization.zero_reap_at, authorization.lease_mark, authorization.lease_id)
-    if typed_only == (None, None, None) and not exclude:
+    typed_only = (authorization.zero_reap_at, authorization.lease_id)
+    if typed_only == (None, None) and not exclude:
         return json_body(authorization)
     payload = json.loads(json_body(authorization))
     for key in (*_TYPED_ONLY_FIELDS, *exclude):
@@ -423,7 +428,50 @@ def _not_as_written(
         wrong.append("candidate_endpoint_ids")
     if not _ended_as_written(row, reaped_at_nothing):
         wrong.append("finalization_outcome")
-    return wrong
+    return wrong or _not_admitted_so(row)
+
+
+def _not_admitted_so(row: GatewayAuthorization) -> list[str]:
+    """The members of a row that no request which is marked was admitted with
+    (fastpath_marks.lease_mark). A settle goes by them to how it is billed, where one
+    that is billed otherwise can be refused for good, and the auditor holds a record to
+    them (holdAdmission and holdCandidates in
+    fastpath/internal/auditor/compare_record.go)."""
+    prices = billing_pricing_snapshot(row)
+    prompt, output = row.stage_d_prompt_tokens, row.stage_d_max_output_tokens
+    try:
+        partners = partner_billing_mode(
+            requested_model_id=row.requested_model_id, route_type=None, idempotency_key=row.idempotency_key) is not None
+    except ValueError:
+        partners = True
+    held = {
+        "pricing_snapshot": row.stage_d_reason == "ok" and prices is not None
+        and frozen_pricing_text(prices) == row.pricing_snapshot,
+        "stage_d_prompt_tokens": prompt is not None and prompt >= 0,
+        "stage_d_max_output_tokens": output is not None and output > 0,
+        "gateway_request_id": row.gateway_request_id is None
+        or parse_gateway_request_id(row.gateway_request_id) is not None,
+        "stage_d_boot_kid": bool(row.stage_d_boot_kid),
+        "fastpath_end_of_life": _is_end_of_life(row.fastpath_end_of_life or ""),
+        "idempotency_key": not partners and not (row.idempotency_key or "").startswith(NATIVE_BATCH_IDEMPOTENCY_PREFIX),
+        # Beside what billing_pricing_snapshot takes no row with (admittedAtNone).
+        "key_reserved_microdollars": not row.key_reserved_microdollars,
+        "rampart_fee_basis_points": not row.rampart_fee_basis_points,
+        "a number": numbers_fit(vars(row)),
+    }
+    return [name for name, holds in held.items() if not holds]
+
+
+_END_OF_LIFE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{6})?(Z|[+-]\d\d:\d\d)", re.ASCII)
+
+
+def _is_end_of_life(text: str) -> bool:
+    """Whether it is a time as both that admit a request write one (endsAt)."""
+    try:
+        return _END_OF_LIFE.fullmatch(text) is not None and (
+            dt.datetime.fromisoformat(text.replace("Z", "+00:00")).isoformat().replace("+00:00", "Z") == text)
+    except ValueError:
+        return False
 
 
 def _let_in_as_written(row: GatewayAuthorization) -> bool:
@@ -529,9 +577,6 @@ def _authorization_of(row: Any, *, require_reservation_match: bool) -> GatewayAu
     typed = dict(zip(AUTHORIZATION_READ_TYPED_COLUMNS, typed_values, strict=True))
     zero_reap_at = typed.get("zero_reap_at")
     zero_reap_at_str = _timestamp_string(zero_reap_at) if zero_reap_at is not None else None
-    typed_reservation_id = (
-        str(reservation_id) if reservation_id is not None else None
-    )
     if typed["lease_mark"] is not None:
         _hold_marked_row(payload, {
             "id": row_id, "workspace_id": workspace_id, "key_hash": key_hash,
@@ -551,22 +596,25 @@ def _authorization_of(row: Any, *, require_reservation_match: bool) -> GatewayAu
             raise AuthorizationDataError("a leased authorization has no envelope")
     if payload:
         decoded = _payload_members(payload)
+        # Which request a row is, whose, which reservation is its own, and whose its
+        # records are: each is written once with the row, in both places, and what
+        # ends it goes by them. A row that lost its mark would be written by a settle
+        # that the lease decided otherwise.
+        for column, held, member in (
+            ("authorization_id", row_id, "id"), ("workspace_id", workspace_id, "workspace_id"),
+            ("key_hash", key_hash, "key_hash"), ("reservation_id", reservation_id, "credit_reservation_id"),
+            ("lease_mark", typed["lease_mark"], "lease_mark"),
+        ):
+            if decoded.get(member) != held:
+                raise AuthorizationDataError(f"authorization typed {column} disagrees with payload {member}")
         if require_reservation_match:
             if not isinstance(decoded["usage_type"], str):
                 raise AuthorizationDataError(
                     "authorization payload usage_type must be a string for reservation consistency check"
                 )
-            if row_id is None or not isinstance(decoded["id"], str) or decoded["id"] != str(row_id):
-                raise AuthorizationDataError(
-                    "authorization typed authorization_id disagrees with payload id"
-                )
         authorization = _authorization_from_payload(
             json.dumps(merge_authorization_typed_columns(decoded, typed))
         )
-        if require_reservation_match and typed_reservation_id != authorization.credit_reservation_id:
-            raise AuthorizationDataError(
-                "authorization typed reservation_id disagrees with payload credit_reservation_id"
-            )
         authorization.settled = bool(settled)
         authorization.created_at = _timestamp_string(created_at)
         authorization.zero_reap_at = zero_reap_at_str

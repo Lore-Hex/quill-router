@@ -136,6 +136,7 @@ from trusted_router.money import format_money_precise, money_pair
 from trusted_router.oauth_app_policy import oauth_app_is_effectively_suspended
 from trusted_router.openai_safety import owner_digest, valid_digest
 from trusted_router.partner_billing import (
+    NATIVE_BATCH_IDEMPOTENCY_PREFIX,
     PARASAIL_LIBERTY_2_0_MODEL_ID,
     PARTNER_OPERATOR_COST_SETTLE_FIELD,
     PartnerBillingMode,
@@ -746,13 +747,18 @@ async def heartbeat_gateway(
             headers={"Retry-After": "1"},
         )
     raw_body = await request.body()
-    return await run_in_threadpool(
-        _heartbeat_gateway_sync,
-        request,
-        body,
-        settings,
-        raw_body,
-    )
+    from trusted_router.services.async_settle_handler import unreadable
+
+    try:
+        return await run_in_threadpool(
+            _heartbeat_gateway_sync,
+            request,
+            body,
+            settings,
+            raw_body,
+        )
+    except AuthorizationDataError as broken:
+        raise unreadable(broken) from broken
 
 
 @spanner_rpc_budget(_BILLING_PATH_SPANNER_BUDGET_SECONDS)
@@ -1057,6 +1063,8 @@ def _gateway_authorization_by_gateway_request_id_sync(
     gateway_request_id: str,
     settings: Settings,
 ) -> JSONResponse:
+    from trusted_router.services.async_settle_handler import unreadable
+
     require_internal_gateway(request, settings)
     if parse_gateway_request_id(gateway_request_id) is None:
         raise api_error(
@@ -1074,6 +1082,8 @@ def _gateway_authorization_by_gateway_request_id_sync(
             "Multiple authorizations share this trace; look up an authorization ID instead",
             "ambiguous_gateway_request_id",
         ) from None
+    except AuthorizationDataError as broken:
+        raise unreadable(broken) from broken
     if authorization is None:
         return JSONResponse(
             {
@@ -5181,7 +5191,8 @@ def _settle_gateway_authorization(
 
     generation_id: str | None = None
     generation: Generation | None = None
-    if success:
+    # A marked row's is made of what an intent would say (fastpath_marked).
+    if success and not marked_row:
         generation = Generation.from_settle_body(
             authorization=authorization,
             provider_name=generation_provider_name,
@@ -7414,7 +7425,7 @@ def _native_batch_request_allows_retention(body: dict[str, Any], settings: Setti
 
 
 def _is_native_batch_idempotency_key(idempotency_key: str | None) -> bool:
-    return (idempotency_key or "").startswith("tr-native-batch:")
+    return (idempotency_key or "").startswith(NATIVE_BATCH_IDEMPOTENCY_PREFIX)
 
 
 def _require_native_batch_route_binding(

@@ -754,7 +754,7 @@ def test_an_oversized_settle_goes_short_from_the_route_and_the_drain() -> None:
     assert len(sent) == 1 and len(drained) == 1
 
 
-def test_a_marked_settles_record_is_an_unmarked_ones_on_every_wire() -> None:
+def test_a_marked_settles_record_is_an_unmarked_ones_but_for_its_mark_on_every_wire() -> None:
     """The golden stream's is one that the Go auditor writes rows from
     (fastpath/internal/auditor), so a marked one's are right too: nothing else writes them."""
     [golden] = [case for case in json.loads(VEC.OUTPUT.read_text(encoding="utf-8"))
@@ -768,8 +768,11 @@ def test_a_marked_settles_record_is_an_unmarked_ones_on_every_wire() -> None:
         with VEC._patched_env(row, cfg) as (sent, _outbox), contextlib.suppress(HTTPException):
             settle()
         [call] = sent
-        return base64.b64decode(call["body"]["Full"])
+        record = base64.b64decode(call["body"]["Full"])
+        assert record.count(mark) == (row.lease_mark is not None)
+        return record.replace(mark, b"")
 
+    mark = rb'\"lease_mark\":\"settle\",'
     older = GatewaySettleRequest.model_validate(golden["inputs"]["settle_body"])
     assert sent_by(auth, lambda: gateway._settle_gateway_authorization(
         older, success=True, settings=cfg)).decode() == golden["record"]
@@ -1139,7 +1142,9 @@ def test_record_matches_real_typed_finalize_leased_result_statements(
     rel, rel_amount, rel_byok = captured_releases[-1]
     assert rel["key_reserved_micro"] == 0
     # What the key's counters hold, not only what the release was asked.
-    assert store.typed_key_usage(auth_no_elapsed.key_hash) == {
+    counted = store.typed_key_usage(auth_no_elapsed.key_hash)
+    assert counted is not None and counted.pop("window_starts")
+    assert counted == {
         "usage": 200, "byok_usage": 0, "reserved": 0, "windows": {"daily": 200, "weekly": 200, "monthly": 200},
     }
     assert record_none["key_usage"] == {

@@ -3986,8 +3986,7 @@ def test_auto_refill_claim_unaffected_by_topup_failure_notice(backend: str) -> N
         reason="card_declined",
         initiating_user_id=_USR_1,
     )
-    reason, claim = store.claim_auto_refill(expected, candidate="cand-1", payload_hash="hash-1")
-    assert claim is not None and (reason, claim.key) == ("claimed", "cand-1")
+    assert store.claim_auto_refill(expected, candidate="cand-1", payload_hash="hash-1") == ("claimed", "cand-1")
 
 
 def test_auto_refill_service_unaffected_by_failure_between_read_and_claim(
