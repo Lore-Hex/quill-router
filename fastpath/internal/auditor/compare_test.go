@@ -2356,6 +2356,7 @@ func TestCompareHoldsFrozenPricesToWhatPythonBillsBy(t *testing.T) {
 		{"a_quote", "of_another_of_its_models", []string{"fixture-lab/model-v1", "lab/other"}, nil},
 		{"a_quote", "at_another_provider", []string{"@featherless/", "@other/", in(`"provider":"featherless"`), in(`"provider":"other"`),
 			in(`"finalized_provider":"featherless"`), in(`"finalized_provider":"other"`)}, []string{prices}},
+		{"a_quote", "of_a_model_of_another_name", []string{"featherless/fixture-lab/model-v1", "fixture-lab/model-v1"}, []string{reason}},
 		{"a_quote", "for_no_reason", []string{in(`"featherless_quote"`), "null"}, []string{reason, prices}},
 		{"a_quote", "with_no_terms", []string{frozen(`"featherless":{"context":128000,"limit":null,"tools":false},`), ""}, []string{prices}},
 		{"a_quote", "with_one_term_less", []string{frozen(`"limit":null,`), ""}, []string{prices}},
@@ -2372,13 +2373,18 @@ func TestCompareHoldsFrozenPricesToWhatPythonBillsBy(t *testing.T) {
 			frozen(`"fetch_upstream_cost_microdollars":751,`)}, []string{made + "operator_cost_microdollars"}},
 		{"a_fetch", "that_cost_nothing", []string{"microdollars" + frozen(`":750,`), "microdollars" + frozen(`":0,`),
 			in(`"operator_cost_microdollars":750`), in(`"operator_cost_microdollars":0`)}, []string{prices}},
+		{"a_fetch", "that_cost_less_than_nothing", []string{"microdollars" + frozen(`":750,`), "microdollars" + frozen(`":-750,`),
+			in(`"operator_cost_microdollars":750`), in(`"operator_cost_microdollars":-750`)}, []string{prices}},
+		{"a_fetch", "with_its_cost_in_text_in_both", []string{"microdollars" + frozen(`":750,`), "microdollars" + frozen(`":"750",`),
+			in(`"operator_cost_microdollars":750`), in(`"operator_cost_microdollars":"750"`)}, []string{prices}},
 		{"a_fetch", "with_a_cost_in_text", []string{"microdollars" + frozen(`":750,`), "microdollars" + frozen(`":"750",`)},
 			[]string{made + "operator_cost_microdollars", prices}},
 		{"a_fetch", "that_leaves_its_cost_out", []string{in(`"operator_cost_microdollars":750`), in(`"operator_cost_microdollars":null`)},
 			[]string{made + "operator_cost_microdollars"}},
 		{"a_fetch", "with_tokens", []string{in(`"tokens_prompt":0`), in(`"tokens_prompt":1`), in(`"finalized_input_tokens":0`),
 			in(`"finalized_input_tokens":1`), in(`"tokens_completion":0`), in(`"tokens_completion":2`),
-			in(`"finalized_output_tokens":0`), in(`"finalized_output_tokens":2`)}, []string{made + "tokens_prompt", made + "tokens_completion"}},
+			in(`"finalized_output_tokens":0`), in(`"finalized_output_tokens":2`), in(`cached_input_tokens":0`), in(`cached_input_tokens":3`)},
+			[]string{made + "tokens_prompt", made + "tokens_completion", made + "cached_input_tokens"}},
 	} {
 		t.Run(tc.vector+"/"+tc.name, func(t *testing.T) {
 			raw := strings.NewReplacer(tc.change...).Replace(vectors[tc.vector])
@@ -2405,26 +2411,43 @@ func TestCompareHoldsFrozenPricesToWhatPythonBillsBy(t *testing.T) {
 		}
 		onlySettle(t, raw, nil).wantDiffs(t, "gwa-vec-a-fetch lease_auth=lease-1", made+"total_cost_microdollars")
 	})
-	// Two that can each be billed so, but not together.
-	t.Run("a_transcription/of_two", func(t *testing.T) {
-		const first, second = "google/gemini-3.5-transcribe", "mistralai/voxtral-small-24b"
-		f := onlySettle(t, vectors["a_transcription"], func(f *compareFixture, rec vectorRecord) {
-			row := f.store.auths[rec.AuthorizationID]
-			put := func(p map[string]any) {
-				p["candidate_model_ids"] = []any{first, second}
-				p["candidate_endpoint_ids"] = []any{first + "@google-ai-studio/prepaid", second + "@tinfoil/prepaid"}
-				snapshot := p["pricing_snapshot"].(string)
-				one := strings.TrimSuffix(strings.TrimPrefix(snapshot, `{"candidates":[`), `],"kind":"endpoint","v":1}`)
-				snapshot = `{"candidates":[` + one + "," + strings.NewReplacer(first, second, "google-ai-studio", "tinfoil").Replace(one) +
-					`],"kind":"endpoint","v":1}`
-				p["pricing_snapshot"], row.PricingSnapshot = snapshot, text(snapshot)
+	// With a second candidate, each with its prices.
+	for _, tc := range []struct {
+		vector, first, firstAt, second, secondAt string
+		fields                                   []string
+	}{
+		{"estimated_usage", "abliterate/abliterate-0.3-fast", "abliterate", "abliterate/abliterate-0.3-clever", "abliterate", nil},
+		{"estimated_usage", "abliterate/abliterate-0.3-fast", "abliterate", "fixture-lab/model-v1", "fixture-provider", []string{prices}},
+		{"a_transcription", "google/gemini-3.5-transcribe", "google-ai-studio", "mistralai/voxtral-small-24b", "tinfoil", []string{prices}},
+		{"a_quote", "featherless/fixture-lab/model-v1", "featherless", "featherless/lab/other", "featherless", []string{prices}},
+		{"a_fetch", "deepseek/fetch", "deepseek", "fixture-lab/model-v1", "fixture-provider", []string{prices}},
+	} {
+		t.Run(tc.vector+"/with_"+tc.second, func(t *testing.T) {
+			f := onlySettle(t, vectors[tc.vector], func(f *compareFixture, rec vectorRecord) {
+				first, second := tc.first+"@"+tc.firstAt+"/prepaid", tc.second+"@"+tc.secondAt+"/prepaid"
+				row := f.store.auths[rec.AuthorizationID]
+				put := func(p map[string]any) {
+					p["candidate_model_ids"], p["candidate_endpoint_ids"] = []any{tc.first, tc.second}, []any{first, second}
+					snapshot := p["pricing_snapshot"].(string)
+					from, to := strings.IndexByte(snapshot, '[')+1, strings.LastIndexByte(snapshot, ']')
+					one := snapshot[from:to]
+					if strings.Count(one, first) != 1 {
+						t.Fatalf("the prices are %s", snapshot)
+					}
+					snapshot = snapshot[:to] + "," + strings.Replace(one, first, second, 1) + snapshot[to:]
+					p["pricing_snapshot"], row.PricingSnapshot = snapshot, text(snapshot)
+				}
+				f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) { inPayload(t, r, "authorization", put) }))
+				row.Payload.StringVal = edited(t, row.Payload.StringVal, put)
+				f.store.auths[rec.AuthorizationID] = row
+			})
+			if tc.fields == nil {
+				f.want(t, one(counted{compared: 1, equal: 1}))
+				return
 			}
-			f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) { inPayload(t, r, "authorization", put) }))
-			row.Payload.StringVal = edited(t, row.Payload.StringVal, put)
-			f.store.auths[rec.AuthorizationID] = row
+			f.wantDiffs(t, parseVector(t, vectors[tc.vector]).AuthorizationID+" lease_auth=lease-1", tc.fields...)
 		})
-		f.wantDiffs(t, "gwa-vec-a-transcription lease_auth=lease-1", prices)
-	})
+	}
 }
 
 // An endpoint names its provider, whatever else says that there is none.
@@ -2453,6 +2476,33 @@ func TestCompareGetsThroughAMemberOfAnyKind(t *testing.T) {
 		if vc.Name != "older_wire_basic" && vc.Name != "stream_with_heartbeats" && vc.Name != "a_fetch" {
 			continue
 		}
+		kinds := []any{map[string]any{"id": "x"}, []any{"x"}, true, 1.5, "x", nil}
+		through := func(f *compareFixture, what ...any) {
+			if len(f.lines) != 1 || !strings.HasSuffix(f.lines[0], "complete=true") || strings.Contains(fmt.Sprint(f.alerts), "comparison") {
+				t.Errorf("%s: %v: %q, told %+v", vc.Name, what, f.lines, f.alerts)
+			}
+		}
+		// The record's own members, and those of each object in it.
+		edited(t, vc.Record, func(r map[string]any) {
+			for _, of := range []string{"", "authorization", "generation", "activity", "benchmark", "key_usage"} {
+				members := r
+				if of != "" {
+					members = part(r, of)
+				}
+				for member := range members {
+					for _, kind := range kinds {
+						through(onlySettle(t, vc.Record, func(f *compareFixture, _ vectorRecord) {
+							f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) {
+								if of != "" {
+									r = part(r, of)
+								}
+								r[member] = kind
+							}))
+						}), of, member, kind)
+					}
+				}
+			}
+		})
 		for _, of := range []string{"authorization", "generation"} {
 			var payload map[string]any
 			edited(t, vc.Record, func(r map[string]any) { inPayload(t, r, of, func(p map[string]any) { payload = maps.Clone(p) }) })
@@ -2462,7 +2512,7 @@ func TestCompareGetsThroughAMemberOfAnyKind(t *testing.T) {
 				members = append(members, []string{member})
 			}
 			for _, named := range members {
-				for _, kind := range []any{map[string]any{"id": "x"}, []any{"x"}, true, 1.5, "x", nil} {
+				for _, kind := range kinds {
 					put := func(p map[string]any) {
 						for _, member := range named {
 							if p[member] = kind; len(named) == 2 && strings.HasPrefix(member, "candidate_") {
@@ -2470,7 +2520,7 @@ func TestCompareGetsThroughAMemberOfAnyKind(t *testing.T) {
 							}
 						}
 					}
-					f := onlySettle(t, vc.Record, func(f *compareFixture, rec vectorRecord) {
+					through(onlySettle(t, vc.Record, func(f *compareFixture, rec vectorRecord) {
 						f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) { inPayload(t, r, of, put) }))
 						if row := f.store.auths[rec.AuthorizationID]; of == "authorization" {
 							row.Payload.StringVal = edited(t, row.Payload.StringVal, put)
@@ -2480,10 +2530,7 @@ func TestCompareGetsThroughAMemberOfAnyKind(t *testing.T) {
 							gen.Payload = edited(t, gen.Payload, put)
 							f.store.gens[rec.Generation.GenerationID] = gen
 						}
-					})
-					if len(f.lines) != 1 || !strings.HasSuffix(f.lines[0], "complete=true") || strings.Contains(fmt.Sprint(f.alerts), "comparison") {
-						t.Errorf("%s: %s's %q as %v: %q, told %+v", vc.Name, of, named, kind, f.lines, f.alerts)
-					}
+					}), of, named, kind)
 				}
 			}
 		}
@@ -2524,12 +2571,16 @@ func TestCompareNamesPythonsShortRecords(t *testing.T) {
 			f.store.write(id, `{"boot":"AAAA","charge":10,"request":"r-1"}`)
 			continue
 		}
-		f.store.write(id, shortRecord("gwa-row-"+id, "ws-1", 10))
+		row := "gwa-row-" + id
+		if i == 2 {
+			row = secret
+		}
+		f.store.write(id, shortRecord(row, "ws-1", 10))
 	}
 	f.comparer(t, "node-a").round(context.Background())
-	if len(f.shorts) != maxShorts || f.shorts[0] !=
-		"fastpath record compare short: window_start=2026-10-14T12:00:00Z lease_auth=a-01 authorization_id=gwa-row-a-01" {
-		t.Errorf("%d lines, the first %q", len(f.shorts), f.shorts[0])
+	const line = "fastpath record compare short: window_start=2026-10-14T12:00:00Z lease_auth=a-0"
+	if len(f.shorts) != maxShorts || f.shorts[0] != line+"1 authorization_id=gwa-row-a-01" || f.shorts[1] != line+"2 authorization_id=" {
+		t.Errorf("%d lines, first %q", len(f.shorts), f.shorts[:2])
 	}
 	f.want(t, counted{settles: maxShorts + 2, short: maxShorts + 2, timed: maxShorts + 2, p99: 5000, maxLag: 5000,
 		shortTimed: maxShorts + 2, shortLoad: 1}.line())
@@ -3120,6 +3171,12 @@ func TestCompareBoundsItsAlerts(t *testing.T) {
 	want := []compareAlert{{"late", AlertRecordCompareLate}, {"told", AlertRecordCompareDiff}}
 	if !slices.Equal(f.alerts, want) || w.untold != 2 || c.told != 1 {
 		t.Fatalf("alerts = %+v, untold %d, told %d", f.alerts, w.untold, c.told)
+	}
+	// Of this span, not of the one before.
+	c.told = maxAlerts
+	w.alert("late again", AlertRecordCompareLate)
+	if want = append(want, compareAlert{"late again", AlertRecordCompareLate}); !slices.Equal(f.alerts, want) {
+		t.Fatalf("alerts = %+v", f.alerts)
 	}
 }
 

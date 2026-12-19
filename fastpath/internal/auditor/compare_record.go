@@ -254,7 +254,10 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readR
 		readShortRecord(top, s, diffs)
 		read.short = len(diffs.list) == 0
 		read.load = read.short && top["kind"] == nil
-		read.of, _ = top["authorization_id"].(string)
+		// No row has been read that would show that it is an id and nothing else.
+		if of, _ := top["authorization_id"].(string); authorizationForm.MatchString(of) {
+			read.of = of
+		}
 		return read
 	}
 	if top["v"] != json.Number("1") {
@@ -331,6 +334,10 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readR
 	}
 	return read
 }
+
+// authorizationForm is an authorization's id ("gwa-" and more), no longer than its
+// column.
+var authorizationForm = regexp.MustCompile(`^gwa-[0-9A-Za-z-]{1,60}$`)
 
 // readShortRecord names what is wrong with a record that has no version. It is
 // one of the two that are written on purpose only if each member is what its
@@ -939,7 +946,7 @@ func (c *settleCompare) holdCandidates(prefix string) {
 	diffs.when(auth["endpoint_id"] != endpointOf(auth["model_id"], auth["provider"]) ||
 		len(endpoints) > 0 && endpoints[0] != auth["endpoint_id"], prefix+"endpoint_id")
 	model, _ := auth["model_id"].(string)
-	diffs.when(model == "" || len(models) == 0 || models[0] != model, prefix+"candidate_model_ids")
+	diffs.when(len(models) == 0 || models[0] != model, prefix+"candidate_model_ids")
 	ids := make([]string, len(endpoints))
 	named := len(endpoints) == len(models)
 	for i := range endpoints {
