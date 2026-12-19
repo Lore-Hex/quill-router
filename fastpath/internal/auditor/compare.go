@@ -414,7 +414,7 @@ func (w *compareWindow) settlesOf(page []store.DonePack) []packSettle {
 				w.settles++
 				// Work that is not as the auditor writes it has no time.
 				digest, estimate, origin, err := store.SettleWork(winner.Work)
-				s := packSettle{lease: pack.Ref, leaseAuth: winner.AuthorizationID,
+				s := packSettle{lease: pack.Ref, leaseAuth: clipped(winner.AuthorizationID),
 					charge: winner.Charge, digest: digest, estimate: estimate, origin: origin, misread: err != nil}
 				s.lag, s.timed = w.time(winner.AuthorizationID, origin.PublishBegan, pack.WorkDoneAt)
 				settles = append(settles, s)
@@ -529,12 +529,12 @@ func (w *compareWindow) compare(ctx context.Context, batch []packSettle) windowE
 	}
 	w.spend(len(batch))
 	st := w.c.cfg.Store
-	leaseIDs := make([]string, len(batch))
-	for i, s := range batch {
-		leaseIDs[i] = s.leaseAuth
+	var leases keys
+	for _, s := range batch {
+		leases.add(s.leaseAuth)
 	}
 	records, how := compareRead(ctx, w, "reading lease records", func(rctx context.Context) (map[string]store.LeaseRecord, error) {
-		return st.ReadLeaseRecords(rctx, leaseIDs)
+		return st.ReadLeaseRecords(rctx, leases.ids)
 	})
 	if how != windowRead {
 		return how
@@ -600,8 +600,17 @@ type keys struct {
 	seen map[string]bool
 }
 
-// maxKeyLength is the longest id that an authorization's row or a reservation's
-// has (STRING(64) in fastpath.sql). A generation's id is made here, and shorter.
+// clipped is a winner's id, or the beginning of one that is too long for any row.
+func clipped(id string) string {
+	if utf8.RuneCountInString(id) <= maxKeyLength {
+		return id
+	}
+	return string([]rune(id)[:maxKeyLength]) + "..."
+}
+
+// maxKeyLength is the longest id that a lease record's row, an authorization's or
+// a reservation's has (STRING(64) in fastpath.sql). A generation's id is made
+// here, and shorter.
 const maxKeyLength = 64
 
 // add adds ids to look up, but for one that is too long to be any row's: its row

@@ -124,6 +124,8 @@ EXPECTED_VECTOR_SHAS = {
     "a_quote": "0604ae6120fb4be0ff0bf83fc82b19733d15054d9950229a88f4cbda83dfe66d",
     "a_fallback_model_alone": "68d01c23d70ac36cc2a53b8804c3f8fb323af563e9bc52d8a71b184ab6d38c18",
     "drain_of_a_fallback_model_alone": "68d01c23d70ac36cc2a53b8804c3f8fb323af563e9bc52d8a71b184ab6d38c18",
+    "a_fallback_to_the_customers_key": "9487518bef422ff193476a6187756464b4903a793d6fa40991d0035aac671a68",  # gitleaks:allow (a test vector's digest)
+    "drain_of_a_fallback_to_the_customers_key": "9487518bef422ff193476a6187756464b4903a793d6fa40991d0035aac671a68",  # gitleaks:allow (a test vector's digest)
 }
 
 EXPECTED_OLDER_RECORD = {
@@ -1595,7 +1597,7 @@ def test_golden_vectors_match_script_and_literal_digests() -> None:
 
 def test_each_golden_settle_is_made_again_from_the_inputs_beside_it() -> None:
     cases = [case for case in json.loads(VEC.OUTPUT.read_text(encoding="utf-8")) if case["wire"] == "older"]
-    assert len(cases) == 16
+    assert len(cases) == 17
     for case in cases:
         body = dict(case["inputs"]["settle_body"])
         auth = GatewayAuthorization(**case["inputs"]["authorization"])
@@ -1606,13 +1608,21 @@ def test_each_golden_settle_is_made_again_from_the_inputs_beside_it() -> None:
 
 def test_a_settle_by_its_model_alone_is_served_where_the_catalog_has_the_model() -> None:
     cases = {case["name"]: case for case in json.loads(VEC.OUTPUT.read_text(encoding="utf-8"))}
-    for name in ("a_fallback_model_alone", "drain_of_a_fallback_model_alone"):
+    for name, fallback, usage, charge in (
+        ("a_fallback_model_alone", VEC.FALLBACK, "Credits", 200),
+        ("drain_of_a_fallback_model_alone", VEC.FALLBACK, "Credits", 200),
+        # By no other than the customer's own key, which costs nothing here.
+        ("a_fallback_to_the_customers_key", VEC.OWN_KEY_FALLBACK, "BYOK", 0),
+        ("drain_of_a_fallback_to_the_customers_key", VEC.OWN_KEY_FALLBACK, "BYOK", 0),
+    ):
         record = json.loads(cases[name]["record"])
         admission, generation = (json.loads(record[part]["payload"]) for part in ("authorization", "generation"))
-        assert (generation["model"], generation["provider"]) == (VEC.FALLBACK.model_id, VEC.FALLBACK.provider)
+        assert (generation["model"], generation["provider"]) == (fallback.model_id, fallback.provider)
         assert generation["model"] in admission["candidate_model_ids"]
-        assert VEC.FALLBACK.id not in admission["candidate_endpoint_ids"]
-        assert record["charge"] == 200
+        assert fallback.id not in admission["candidate_endpoint_ids"]
+        assert admission["usage_type"] == "Credits"
+        assert {record["usage_type"], admission["finalized_usage_type"], generation["usage_type"]} == {usage}
+        assert record["charge"] == charge
 
 
 def test_the_comparer_requires_what_python_cannot_read_a_generation_without() -> None:
@@ -1669,6 +1679,7 @@ def test_leased_rows_match_script_and_the_reservation_holds_and_is_charged_nothi
         # What a settle with no intent commits besides, and in this order.
         booked = [] if case["name"] in {
             "byok_zero_lease_charge", "zero_charge_credits", "all_optional_fields_absent",
+            "a_fallback_to_the_customers_key", "drain_of_a_fallback_to_the_customers_key",
         } else ["tr_key_limit", "tr_key_limit"]
         sampled = [] if case["name"] == "synthetic_request" else ["tr_analytics_outbox"]
         assert [

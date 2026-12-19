@@ -152,10 +152,11 @@ or responses stream that Stage D let in, priced from its tokens. Stage D lets in
 no messages stream yet (step 15). A request that does not stream freezes none
 for this, so it is not marked, and Python writes its records as before. Those
 follow once they freeze their prices too, which is a change of its own. A few
-other requests freeze prices for reasons of their own, speech, transcription,
-fetch and Polyphemus among them, and are not marked either: their records carry
-fields the full record does not, as does a receipt fee, which leaves a stream
-unmarked too. A video job never is marked: its reads and its 409 read the row's
+other requests freeze prices for reasons of their own, speech, transcription and
+fetch among them, and are not marked either: each has a way of its own to price
+its settle, which that change is to take in. A stream with a receipt's fee is not
+marked, since its frozen prices do not have the fee in them, and Python bills it
+by the catalog. A video job never is marked: its reads and its 409 read the row's
 settle at once. The mark is a plain nullable column, `lease_mark`, with a null-filtered
 index, `tr_gateway_authorization_by_mark`, on `(lease_mark, settled)`, so open
 marked rows are counted by a seek on a mark's value and `settled = false`, one
