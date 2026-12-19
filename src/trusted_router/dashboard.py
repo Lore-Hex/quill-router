@@ -7127,9 +7127,10 @@ def _llms_launch_offer_lines(domain: str) -> list[str]:
 # Wording follows quill-cloud-proxy docs/strict-pq-transport.md: a transport
 # policy with stated limits, never a new privacy tier.
 LLMS_STRICT_POST_QUANTUM = (
-    "- Post-quantum transport: strict mode requires hybrid X25519MLKEM768 key exchange "
-    "(TLS 1.3, ALPN tr-pq-http11-v1) from client to gateway and from gateway to "
-    "provider, and fails instead of falling back. It is a transport policy, not a "
+    "- Post-quantum transport: strict mode requires TLS 1.3 with hybrid X25519MLKEM768 "
+    "key exchange from client to gateway and from gateway to provider, and fails "
+    "instead of falling back. Clients also negotiate ALPN tr-pq-http11-v1 with the "
+    "gateway. It is a transport policy, not a "
     "privacy level; the gateway and provider still read the request. "
     "[Summary](https://{domain}/docs#post-quantum), "
     "[full guide](https://trust.trustedrouter.com/strict-pq.html)."
