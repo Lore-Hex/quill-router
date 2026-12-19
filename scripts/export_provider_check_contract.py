@@ -791,6 +791,8 @@ def _rotation_error_behavior(probes: ModuleType) -> list[dict[str, Any]]:
     add("router:fallback", source="router")
     add("auth:401", status=401)
     add("auth:403", status=403)
+    add("auth:401:invalid_request_error", error_type="invalid_request_error", status=401)
+    add("auth:403:invalid_request_error", error_type="invalid_request_error", status=403)
     add("fallback:unchanged", error_type="custom_provider_error", status=500)
     add(
         "precedence:workspace_before_contention",
