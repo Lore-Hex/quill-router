@@ -233,7 +233,7 @@ def _unlike_its_heartbeat(authorization: Any) -> AuthorizationDataError:
 def _kept_usage(authorization: Any, named: Iterable[str]) -> dict[str, int]:
     """What the row's last heartbeat delivered, by the counts that the next one
     names, each of which every heartbeat writes."""
-    if not authorization.heartbeat_seq:
+    if (authorization.heartbeat_seq or 0) < 1:
         if authorization.delivered_usage is not None:
             raise _unlike_its_heartbeat(authorization)
         return dict.fromkeys(named, 0)
