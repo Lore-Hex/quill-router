@@ -23,7 +23,6 @@ from tests.fakes.spanner import make_fake_store
 from trusted_router import (
     catalog,
     config,
-    stage_d,
     storage_gcp,
     storage_gcp_authorize,
     storage_gcp_batch_dml,
@@ -123,6 +122,10 @@ EXPECTED_VECTOR_SHAS = {
     "speech": "1998882ef6f19b06a26646e89bfd574d3a1b334b38ccf8aabb8c3a81bad5c6fb",
     "a_transcription": "fb99b1c5be951764feb5788c15f5edaeabf06af22036f4c13dd9f362bb55453e",
     "a_quote": "0604ae6120fb4be0ff0bf83fc82b19733d15054d9950229a88f4cbda83dfe66d",
+    "a_fallback_model_alone": "68d01c23d70ac36cc2a53b8804c3f8fb323af563e9bc52d8a71b184ab6d38c18",
+    "drain_of_a_fallback_model_alone": "68d01c23d70ac36cc2a53b8804c3f8fb323af563e9bc52d8a71b184ab6d38c18",
+    "a_fallback_to_the_customers_key": "9487518bef422ff193476a6187756464b4903a793d6fa40991d0035aac671a68",  # gitleaks:allow (a test vector's digest)
+    "drain_of_a_fallback_to_the_customers_key": "9487518bef422ff193476a6187756464b4903a793d6fa40991d0035aac671a68",  # gitleaks:allow (a test vector's digest)
 }
 
 EXPECTED_OLDER_RECORD = {
@@ -1592,23 +1595,34 @@ def test_golden_vectors_match_script_and_literal_digests() -> None:
     )
 
 
-def test_the_comparer_has_every_route_whose_prices_python_freezes() -> None:
-    """The list that it has is Python's, and Python bills by the prices frozen at
-    each of them and at no other."""
-    assert VEC.OUTPUT_ROUTES.read_text(encoding="utf-8") == VEC.render_routes(), (
-        f"{VEC.OUTPUT_ROUTES.name} is stale: run "
-        "PYTHONPATH=src .venv/bin/python scripts/fastpath/full_record_vectors.py"
-    )
-    for reason, routes in VEC.frozen_routes().items():
-        for endpoint_id in (*routes, "fixture-lab/model-v1@fixture-provider/prepaid"):
-            model, at = endpoint_id.split("@")
-            endpoint = VEC._priced_as_the_fixture(model, at.removesuffix("/prepaid"))
-            auth = VEC._authorization(
-                "gwa-frozen", model_id=model, provider=endpoint.provider, endpoint_id=endpoint_id,
-                candidate_model_ids=[model], candidate_endpoint_ids=[endpoint_id], stage_d_reason=reason,
-                pricing_snapshot=stage_d.canonical_pricing_snapshot(stage_d.endpoint_pricing_document([endpoint])),
-            )
-            assert (stage_d.billing_pricing_snapshot(auth) is not None) == (endpoint_id in routes), (reason, endpoint_id)
+def test_each_golden_settle_is_made_again_from_the_inputs_beside_it() -> None:
+    cases = [case for case in json.loads(VEC.OUTPUT.read_text(encoding="utf-8")) if case["wire"] == "older"]
+    assert len(cases) == 17
+    for case in cases:
+        body = dict(case["inputs"]["settle_body"])
+        auth = GatewayAuthorization(**case["inputs"]["authorization"])
+        assert body.pop("authorization_id") == auth.id
+        again, _intent = VEC._older_case(case["name"], auth, body)
+        assert again["sha256"] == case["sha256"], case["name"]
+
+
+def test_a_settle_by_its_model_alone_is_served_where_the_catalog_has_the_model() -> None:
+    cases = {case["name"]: case for case in json.loads(VEC.OUTPUT.read_text(encoding="utf-8"))}
+    for name, fallback, usage, charge in (
+        ("a_fallback_model_alone", VEC.FALLBACK, "Credits", 200),
+        ("drain_of_a_fallback_model_alone", VEC.FALLBACK, "Credits", 200),
+        # By no other than the customer's own key, which costs nothing here.
+        ("a_fallback_to_the_customers_key", VEC.OWN_KEY_FALLBACK, "BYOK", 0),
+        ("drain_of_a_fallback_to_the_customers_key", VEC.OWN_KEY_FALLBACK, "BYOK", 0),
+    ):
+        record = json.loads(cases[name]["record"])
+        admission, generation = (json.loads(record[part]["payload"]) for part in ("authorization", "generation"))
+        assert (generation["model"], generation["provider"]) == (fallback.model_id, fallback.provider)
+        assert generation["model"] in admission["candidate_model_ids"]
+        assert fallback.id not in admission["candidate_endpoint_ids"]
+        assert admission["usage_type"] == "Credits"
+        assert {record["usage_type"], admission["finalized_usage_type"], generation["usage_type"]} == {usage}
+        assert record["charge"] == charge
 
 
 def test_the_comparer_requires_what_python_cannot_read_a_generation_without() -> None:
@@ -1665,6 +1679,7 @@ def test_leased_rows_match_script_and_the_reservation_holds_and_is_charged_nothi
         # What a settle with no intent commits besides, and in this order.
         booked = [] if case["name"] in {
             "byok_zero_lease_charge", "zero_charge_credits", "all_optional_fields_absent",
+            "a_fallback_to_the_customers_key", "drain_of_a_fallback_to_the_customers_key",
         } else ["tr_key_limit", "tr_key_limit"]
         sampled = [] if case["name"] == "synthetic_request" else ["tr_analytics_outbox"]
         assert [

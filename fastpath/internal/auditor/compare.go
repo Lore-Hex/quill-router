@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -110,7 +111,8 @@ type CompareConfig struct {
 	// row, with AlertRecordCompareDiff, and once for one whose work was done
 	// more than two minutes after its settle, with AlertRecordCompareLate: that
 	// is known once its pack is read, so a window that is read again tells it
-	// again. It is not called for those past maxAlerts.
+	// again. Past maxAlerts in an alertSpan it is called only for the first of
+	// a kind that has had none.
 	Alert func(subject, what string)
 	// Window is the width of each aligned UTC work_done_at window (10 minutes).
 	Window time.Duration
@@ -412,7 +414,7 @@ func (w *compareWindow) settlesOf(page []store.DonePack) []packSettle {
 				w.settles++
 				// Work that is not as the auditor writes it has no time.
 				digest, estimate, origin, err := store.SettleWork(winner.Work)
-				s := packSettle{lease: pack.Ref, leaseAuth: winner.AuthorizationID,
+				s := packSettle{lease: pack.Ref, leaseAuth: clipped(winner.AuthorizationID),
 					charge: winner.Charge, digest: digest, estimate: estimate, origin: origin, misread: err != nil}
 				s.lag, s.timed = w.time(winner.AuthorizationID, origin.PublishBegan, pack.WorkDoneAt)
 				settles = append(settles, s)
@@ -527,12 +529,12 @@ func (w *compareWindow) compare(ctx context.Context, batch []packSettle) windowE
 	}
 	w.spend(len(batch))
 	st := w.c.cfg.Store
-	leaseIDs := make([]string, len(batch))
-	for i, s := range batch {
-		leaseIDs[i] = s.leaseAuth
+	var leases keys
+	for _, s := range batch {
+		leases.add(s.leaseAuth)
 	}
 	records, how := compareRead(ctx, w, "reading lease records", func(rctx context.Context) (map[string]store.LeaseRecord, error) {
-		return st.ReadLeaseRecords(rctx, leaseIDs)
+		return st.ReadLeaseRecords(rctx, leases.ids)
 	})
 	if how != windowRead {
 		return how
@@ -598,12 +600,27 @@ type keys struct {
 	seen map[string]bool
 }
 
+// clipped is a winner's id, or the beginning of one that is too long for any row.
+func clipped(id string) string {
+	if utf8.RuneCountInString(id) <= maxKeyLength {
+		return id
+	}
+	return string([]rune(id)[:maxKeyLength]) + "..."
+}
+
+// maxKeyLength is the longest id that a lease record's row, an authorization's or
+// a reservation's has (STRING(64) in fastpath.sql). A generation's id is made
+// here, and shorter.
+const maxKeyLength = 64
+
+// add adds ids to look up, but for one that is too long to be any row's: its row
+// is missing, with nothing read.
 func (k *keys) add(ids ...string) {
 	if k.seen == nil {
 		k.seen = map[string]bool{}
 	}
 	for _, id := range ids {
-		if !k.seen[id] {
+		if !k.seen[id] && utf8.RuneCountInString(id) <= maxKeyLength {
 			k.seen[id] = true
 			k.ids = append(k.ids, id)
 		}

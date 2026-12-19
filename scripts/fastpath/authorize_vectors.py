@@ -858,7 +858,8 @@ def front_door(answers: dict[str, Any] | None) -> Iterator[_Door]:
     door = _Door({"/v1/authorize": dict(answers or {}), "/v1/refund": dict(REFUND_WON)})
     transport = _transport({FRONT_DOOR: door}, down=frozenset() if answers is not None else {FRONT_DOOR})
     with patched(gateway, "_fastpath_client", fd.FrontDoorClient(
-        lambda _budget: (FRONT_DOOR,), timeout_seconds=1.5, clock=lambda: 0.0, transport=transport,
+        # The budget is real time, whatever the clock says, so it is a hang's alone.
+        lambda _budget: (FRONT_DOOR,), timeout_seconds=120.0, clock=lambda: 0.0, transport=transport,
     )):
         yield door
 

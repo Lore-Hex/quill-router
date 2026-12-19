@@ -201,7 +201,8 @@ func (s *Store) bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransact
 			return false
 		}
 		for i := range missed {
-			if missed[i].KeyHash == r.keyHash && missed[i].BYOK == r.byok {
+			// Both of a row's usages are, if either is.
+			if missed[i].KeyHash == r.keyHash {
 				missed[i].Booked = false
 			}
 		}

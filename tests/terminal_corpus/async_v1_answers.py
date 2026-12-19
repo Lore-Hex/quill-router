@@ -1557,7 +1557,8 @@ def _extract_authorization_row(
     ):
         assert col_name in auth_row, (auth_id, col_name)
         assert _strict_same(auth_row[col_name], payload.get(payload_key)), (auth_id, col_name, auth_row[col_name], payload.get(payload_key))
-    assert "zero_reap_at" not in payload, (auth_id, "zero_reap_at must stay typed-only and absent from payload")
+    for typed_only in ("zero_reap_at", "lease_id", "lease_mark"):
+        assert typed_only not in payload, (auth_id, f"{typed_only} must stay typed-only and absent from payload")
     lease_id = auth_row.get("lease_id")
     if lease_id is not None:
         assert type(lease_id) is str and 1 <= len(lease_id) <= 32, (auth_id, "invalid lease_id", lease_id)

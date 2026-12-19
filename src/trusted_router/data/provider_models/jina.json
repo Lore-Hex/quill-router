@@ -366,11 +366,59 @@
       "routable": true,
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Jina AI: Jina Embeddings v5.1 Omni Nano",
+      "title": "jina-embeddings-v5.1-omni-nano",
+      "model_type": "embedding",
+      "input_modalities": [
+        "text",
+        "audio",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "embeddings"
+      ],
+      "endpoints": [
+        "embeddings"
+      ],
+      "status": 1,
+      "id": "jina-ai/jina-embeddings-v5.1-omni-nano",
+      "upstream_id": "jina-embeddings-v5.1-omni-nano",
+      "context_length": 8192,
+      "routable": true,
+      "input_token_price_per_m": 20000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Jina AI: Jina Embeddings v5.1 Omni Small",
+      "title": "jina-embeddings-v5.1-omni-small",
+      "model_type": "embedding",
+      "input_modalities": [
+        "text",
+        "audio",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "embeddings"
+      ],
+      "endpoints": [
+        "embeddings"
+      ],
+      "status": 1,
+      "id": "jina-ai/jina-embeddings-v5.1-omni-small",
+      "upstream_id": "jina-embeddings-v5.1-omni-small",
+      "context_length": 32768,
+      "routable": true,
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 0
     }
   ],
   "source": "https://api.jina.ai/v1/models",
   "pricing_source": "https://api.jina.ai/v1/models",
-  "generated_at": "2026-12-19T03:16:29Z",
+  "generated_at": "2026-12-19T05:12:41Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 17
+  "model_count": 19
 }

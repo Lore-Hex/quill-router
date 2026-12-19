@@ -17,6 +17,7 @@ from google.cloud.spanner_v1 import param_types
 
 from scripts.fastpath import edge_policy_vectors
 from tests.fakes.spanner import make_fake_store
+from tests.test_settle_outbox_drain import _seed_credit
 from trusted_router.config import Settings
 from trusted_router.services import fastpath_marks
 from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document
@@ -125,7 +126,15 @@ def test_the_percent_only_grows_who_is_marked() -> None:
     ({"fastpath_full_record": False, "fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 1},
      "require fastpath_full_record"),
     ({"fastpath_settle_mark_workspaces": "ws-elsewhere"}, "one the pilot covers"),
-    ({"client_events_synthetic_workspace_ids": [WORKSPACE]}, "not a probe's"),
+    ({"client_events_synthetic_workspace_ids": [WORKSPACE]}, "covers no probe's workspace"),
+    ({"async_settle_shadow_workspaces": WORKSPACE}, "not one async settle shadows"),
+    # One that a list of marks does not name, and a percent may take.
+    ({"client_events_synthetic_workspace_ids": [OTHER]}, "covers no probe's workspace"),
+    ({"fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 1,
+      "client_events_synthetic_workspace_ids": [OTHER]}, "covers no probe's workspace"),
+    ({"fastpath_pilot_exclude": OTHER}, "none it excludes"),
+    ({"storage_backend": "spanner-clickhouse", "fastpath_pilot_all": True, "fastpath_pilot_workspaces": "",
+      "client_events_synthetic_workspace_ids": ["ws-probe"]}, "covers no probe's workspace"),
     ({"fastpath_settle_mark_workspaces": "not an id"}, "invalid fast path settle mark"),
     ({"fastpath_settle_mark_workspaces": ",".join(f"ws-{n}" for n in range(33))}, "invalid fast path settle mark"),
     ({"fastpath_settle_mark_percent": 101}, "less than or equal to 100"),
@@ -136,7 +145,19 @@ def test_settings_that_cannot_hold_do_not_start(changes: dict[str, Any], message
         _settings(**changes)
 
 
-def test_the_settings_mark_none_unless_told() -> None:
+def test_a_probe_that_the_pilot_leaves_out_may_be_named_beside_marks() -> None:
+    probe: dict[str, Any] = {"client_events_synthetic_workspace_ids": ["ws-probe"]}
+    assert _settings(**probe)
+    everyone = {"storage_backend": "spanner-clickhouse", "fastpath_pilot_all": True, "fastpath_pilot_workspaces": ""}
+    assert not _settings(**probe, **everyone, fastpath_pilot_exclude="ws-probe").fastpath_covers("ws-probe")
+    # And a pilot that marks none covers whom it will.
+    none = {"fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 0}
+    assert _settings(**none, client_events_synthetic_workspace_ids=[WORKSPACE]).fastpath_covers(WORKSPACE)
+
+
+def test_the_settings_mark_none_unless_told(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("WORKSPACES", "PERCENT"):
+        monkeypatch.delenv(f"TR_FASTPATH_SETTLE_MARK_{name}", raising=False)
     settings = Settings(_env_file=None, environment="test")
     assert not settings.fastpath_settle_mark_workspace_ids and settings.fastpath_settle_mark_percent == 0
     assert not any(settings.fastpath_marks_settles_of(w) for w in edge_policy_vectors.MARKS_ASKED)
@@ -173,6 +194,7 @@ def test_the_row_keeps_the_mark_it_was_admitted_with(mark: str | None) -> None:
         request_record_write_mode="typed", generation_records_enabled=True, analytics_outbox_enabled=True)
     workspace = store.create_workspace(owner_user_id="owner-marks", name="marks")
     _raw, key = store.create_api_key(workspace_id=workspace.id, name="marks", creator_user_id="owner-marks")
+    _seed_credit(store, workspace.id, 1_000_000)
     database.fastpath_leases[LEASE_ID] = {
         "workspace_id": workspace.id, "state": "open", "retire_at": None, "admit_floor": None}
     asked: list[str] = []
@@ -203,5 +225,8 @@ def test_the_row_keeps_the_mark_it_was_admitted_with(mark: str | None) -> None:
         with database.snapshot() as reader:
             read = read_gateway_authorization(reader, param_types, first.id)
         assert read is not None and read.lease_mark == mark
-    _, row = authorize("settle", 3, key_of="marks-key-3", **{**leased, "fastpath_lease_id": None})
-    assert row.id == f"gwa-{3:032x}" and row.lease_mark is None and asked == [first.id]
+    # A lease whose id the front door did not tell, and no lease at all.
+    for number, admitted in ((3, {**leased, "fastpath_lease_id": None}), (4, {})):
+        _, row = authorize("settle", number, key_of=f"marks-key-{number}", **admitted)
+        assert row.id == f"gwa-{number:032x}" and row.lease_mark is None and asked == [first.id]
+        assert (row.fastpath_envelope is None) is (number == 4)

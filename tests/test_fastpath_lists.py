@@ -152,3 +152,9 @@ def test_no_workspace_that_is_left_out_can_have_its_settles_marked(workspace: st
     assert Settings(_env_file=None, **deployed, fastpath_settle_mark_workspaces=covered)
     with pytest.raises(ValueError, match="one the pilot covers"):
         Settings(_env_file=None, **deployed, fastpath_settle_mark_workspaces=f"{covered},{workspace}")
+    # Nor does a percent, which names none: the pilot leases it nothing.
+    everyone = Settings(_env_file=None, **deployed, fastpath_settle_mark_percent=100)
+    assert not everyone.fastpath_covers(workspace)
+    with pytest.raises(ValueError, match="none it excludes"):
+        Settings(_env_file=None, **{**deployed, "fastpath_pilot_all": False},
+                 fastpath_pilot_workspaces=f"{covered},{workspace}", fastpath_settle_mark_percent=100)

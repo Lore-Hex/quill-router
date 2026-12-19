@@ -722,6 +722,8 @@ class Observer:
             )
         reservation = database.reservations.get(world.reservation_id)
         workspace_id, key_hash = world.case["facts"]["key"]["workspace_id"], world.case["facts"]["key"]["hash"]
+        # The mark and the lease's id are columns alone, whoever writes the row.
+        assert authorization is None or not {"lease_mark", "lease_id"} & set(json.loads(authorization["payload"])), name
         self.steps.append((name, {
             **_response(response),
             "door": json.loads(json.dumps(doors)),

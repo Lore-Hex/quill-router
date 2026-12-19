@@ -175,6 +175,7 @@ def test_page_clicks_log_labels_and_export_page_names(
     headers = {"referer": "http://testserver/compare/models/a/vs/b?q=private", "user-agent": IPHONE}
     clicks = [
         ({"section": "header", "kind": "sign_in"}, {}),
+        ({"section": "site_menu", "kind": "sign_in_returning"}, {}),
         ({"section": "body", "kind": "link", "destination_path": "/models/z-ai/glm-5.3"}, {"destination_path": "/models/*"}),
         ({"section": "footer", "kind": "link", "destination_path": "/console/workspaces/ws_123"},
          {"destination_path": "(account flow)"}),

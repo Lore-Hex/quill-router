@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -115,8 +116,8 @@ func pythonSettles(t *testing.T) []pythonSettle {
 			out = append(out, p)
 		}
 	}
-	if len(all) != 19 || len(out) != 17 {
-		t.Fatalf("%d golden settles of %d authorizations, want 19 of 17", len(all), len(out))
+	if len(all) != 23 || len(out) != 19 {
+		t.Fatalf("%d golden settles of %d authorizations, want 23 of 19", len(all), len(out))
 	}
 	return out
 }
@@ -721,8 +722,9 @@ func TestWriteSettlesBooksEachShardOnce(t *testing.T) {
 func TestAKeysUsageIsBookedNowhereOnlyOnceAllOfItIsToldOf(t *testing.T) {
 	s, db := isolatedCompareStore(t)
 	zero, nine := keyShard{"gone", 0}, keyShard{"gone", 9}
-	usage := map[usageRow]int64{{zero, false}: 5, {nine, false}: 7, {nine, true}: 11}
-	book := func(moved map[keyShard]movedUsage) (missed []MissedUsage, err error) {
+	type usages = map[usageRow]int64
+	usage := usages{{zero, false}: 5, {nine, false}: 7, {nine, true}: 11}
+	book := func(usage usages, moved map[keyShard]movedUsage) (missed []MissedUsage, err error) {
 		_, err = db.ReadWriteTransaction(context.Background(), func(ctx context.Context, txn *spanner.ReadWriteTransaction) (err error) {
 			missed, err = s.bookKeyUsage(ctx, txn, usage, moved)
 			return err
@@ -730,13 +732,23 @@ func TestAKeysUsageIsBookedNowhereOnlyOnceAllOfItIsToldOf(t *testing.T) {
 		return missed, err
 	}
 	var gone *shardsGone
-	if missed, err := book(map[keyShard]movedUsage{nine: toNowhere}); !errors.As(err, &gone) ||
+	if missed, err := book(usage, map[keyShard]movedUsage{nine: toNowhere}); !errors.As(err, &gone) ||
 		!slices.Equal(gone.rows, []usageRow{{zero, false}}) {
+		t.Errorf("missed %+v, %v", missed, err)
+	}
+	// So does what was moved to a shard 0 that is no longer there.
+	gone = nil
+	if missed, err := book(usages{{nine, false}: 7}, map[keyShard]movedUsage{nine: toShardZero}); !errors.As(err, &gone) ||
+		!slices.Equal(gone.rows, []usageRow{{zero, false}}) {
+		t.Errorf("missed %+v, %v", missed, err)
+	}
+	// More than a counter holds is for a hand, and not to be tried again.
+	if missed, err := book(usages{{zero, false}: math.MaxInt64, {nine, false}: 1}, map[keyShard]movedUsage{nine: toShardZero}); !errors.As(err, new(LocalError)) {
 		t.Errorf("missed %+v, %v", missed, err)
 	}
 	all := map[keyShard]movedUsage{zero: toNowhere, nine: toNowhere}
 	want := []MissedUsage{{KeyHash: "gone", Micro: 5}, {KeyHash: "gone", Shard: 9, Micro: 7}, {KeyHash: "gone", Shard: 9, Micro: 11, BYOK: true}}
-	if missed, err := book(all); err != nil || !reflect.DeepEqual(missed, want) {
+	if missed, err := book(usage, all); err != nil || !reflect.DeepEqual(missed, want) {
 		t.Errorf("missed %+v, %v, want %+v", missed, err, want)
 	}
 	// A hand has put the counters back since.
@@ -744,7 +756,7 @@ func TestAKeysUsageIsBookedNowhereOnlyOnceAllOfItIsToldOf(t *testing.T) {
 	for i := range want {
 		want[i].Booked = true
 	}
-	if missed, err := book(all); err != nil || !reflect.DeepEqual(missed, want) {
+	if missed, err := book(usage, all); err != nil || !reflect.DeepEqual(missed, want) {
 		t.Errorf("missed %+v, %v, want %+v", missed, err, want)
 	}
 	if got := keyUsage(t, db, "gone", 0); got[0] != 1012 || got[1] != 511 {

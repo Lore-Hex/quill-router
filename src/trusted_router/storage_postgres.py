@@ -5623,7 +5623,7 @@ class PostgresStore(OperationalAnalyticsReads):
                 alert_unrecovered_principal,
             )
 
-            alert_unrecovered_principal(result)
+            alert_unrecovered_principal(result, self)
         return result
 
     def list_stale_trust_inbox(

@@ -2766,8 +2766,9 @@ func TestIsOursChecksLeaseID(t *testing.T) {
 	}
 }
 
-// TestIsOursChecksLeaseMark: a row with a mark is not one the edge wrote,
-// since it writes none yet, so a retried authorize is not answered from it.
+// TestIsOursChecksLeaseMark: a row with another mark than the one this
+// authorize would write, or with none where it writes one, is not one the edge
+// wrote, so a retried authorize is not answered from it.
 func TestIsOursChecksLeaseMark(t *testing.T) {
 	s := spikeStore(t)
 	ctx := context.Background()

@@ -167,6 +167,11 @@ def fixture_settings(**overrides: object) -> Settings:
         # Off, as deployed: the body carries no fastpath_pilot_soft_caps, the
         # member Go nodes accept only from e2-soft-caps' edge release.
         fastpath_pilot_soft_caps="off",
+        # None marked, whatever the environment says.
+        fastpath_settle_mark_workspaces="",
+        fastpath_settle_mark_percent=0,
+        fastpath_full_record=False,
+        fastpath_marked_settles=False,
     )
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[call-arg, arg-type]

@@ -152,10 +152,11 @@ or responses stream that Stage D let in, priced from its tokens. Stage D lets in
 no messages stream yet (step 15). A request that does not stream freezes none
 for this, so it is not marked, and Python writes its records as before. Those
 follow once they freeze their prices too, which is a change of its own. A few
-other requests freeze prices for reasons of their own, speech, transcription,
-fetch and Polyphemus among them, and are not marked either: their records carry
-fields the full record does not, as does a receipt fee, which leaves a stream
-unmarked too. A video job never is marked: its reads and its 409 read the row's
+other requests freeze prices for reasons of their own, speech, transcription and
+fetch among them, and are not marked either: each has a way of its own to price
+its settle, which that change is to take in. A stream with a receipt's fee is not
+marked, since its frozen prices do not have the fee in them, and Python bills it
+by the catalog. A video job never is marked: its reads and its 409 read the row's
 settle at once. The mark is a plain nullable column, `lease_mark`, with a null-filtered
 index, `tr_gateway_authorization_by_mark`, on `(lease_mark, settled)`, so open
 marked rows are counted by a seek on a mark's value and `settled = false`, one
@@ -1353,7 +1354,12 @@ would fail it today too. From step 8, the first step that could send either
 workspace's settles to the auditor, a test holds that no workspace the enabler
 leaves out as a probe's, the monitor's or excluded (`fastpath_enabler.py:559`
 to `:572`) is on any of the edge policy's workspace lists: the marks (steps 8
-and 12) and Go's settles and heartbeats (steps 10, 11, 13 and 14).
+and 12) and Go's settles and heartbeats (steps 10, 11, 13 and 14). A percent
+names no workspace, so while any settle is marked the settings refuse a pilot
+that covers a probe's workspace or an excluded one, and no lease admits one. The
+exclude list is what holds a probe out, so a probe's key moves to another
+workspace only once the list names that one too: the enabler, which finds it by
+the key, turns it off at a later run and may hold that back.
 
 ## 6. Stage C: no row
 
@@ -1449,7 +1455,15 @@ difference:
   if it carries the envelope sealed for that winner; and the row names its
   reservation and makes its generation's id. A record chooses none of them.
   Each member a record has is held to the lease, to Python's row or to another
-  of its own, but for the shard and the payload of its two events. The
+  of its own, but for the shard and the payload of its two events. Python writes
+  the record and the rows from one settle, and the comparer prices nothing
+  again. So what Python itself priced wrongly, or a settle intent that was
+  changed before the drain read it, is the same in both, as it would be in the
+  rows without any record, and is not the comparer's to find. A stream's frozen
+  prices are the one exception, because streams are all that step 8 marks
+  (§4.1), and a retry of a marked settle is priced by them, as is the edge's
+  settle that step 10 compares with Python's: a stream that lacks them for any
+  of its candidates is a difference. The
   day's coverage is the `window_start` of the `complete=true` lines. A window
   holds the packs whose work was done in it, so a settle the auditor has not
   committed yet, or whose pack still waits, is in none. Each window counts

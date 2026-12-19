@@ -551,7 +551,7 @@ func settleTheRest(ctx context.Context, txn *spanner.ReadWriteTransaction, won [
 	out *SettleWrites) error {
 	var ids []string
 	for _, w := range won {
-		if _, ours := claimed[w.Row]; w.Row != "" && !ours {
+		if _, ours := claimed[w.Row]; !ours {
 			ids = append(ids, w.Row)
 		}
 	}
