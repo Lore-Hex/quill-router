@@ -196,6 +196,27 @@ azure_lookup() {
 }
 exists() { "$@" >/dev/null 2>&1; }
 
+# Run an az command that is safe to repeat (a read, or the image build) up to
+# three times. Everything before the first change to the app runs with the lease
+# held, and a failure there leaves the lease blocked until an operator recovers
+# it. On December 19, 2026 that happened twice: Azure answered once that the
+# running app does not exist, and Docker Hub answered 502 for the base image.
+azure_retry() {
+  local attempt output status
+  for attempt in 1 2 3; do
+    status=0
+    output="$("$@")" || status=$?
+    if [ "$status" -eq 0 ]; then
+      printf '%s\n' "$output"
+      return 0
+    fi
+    [ "$attempt" -lt 3 ] || break
+    log "${1} ${2:-} ${3:-} failed (exit ${status}); trying again in $((attempt * 20)) s"
+    sleep "$((attempt * 20))"
+  done
+  return "$status"
+}
+
 AZURE_TEMP_FIREWALL_RULE=""
 cleanup_azure_control_plane() {
   local deploy_status=$?
@@ -452,14 +473,14 @@ else
   exit 1
 fi
 
-exists az containerapp env show -g "$RG" -n "$APP_ENV" \
+exists azure_retry az containerapp env show -g "$RG" -n "$APP_ENV" \
   || die "no Container Apps environment '$APP_ENV' in '$RG' — run: CANARY=$STACK LOCATION=$LOCATION APP_LOCATION=$LOCATION bash scripts/deploy/azure_canary.sh"
 
-PG_HOST="$(az postgres flexible-server show -g "$RG" -n "$PG_NAME" --query fullyQualifiedDomainName -o tsv)"
-ACR_SERVER="$(az acr show -g "$RG" -n "$ACR" --query loginServer -o tsv)"
+PG_HOST="$(azure_retry az postgres flexible-server show -g "$RG" -n "$PG_NAME" --query fullyQualifiedDomainName -o tsv)"
+ACR_SERVER="$(azure_retry az acr show -g "$RG" -n "$ACR" --query loginServer -o tsv)"
 
-if exists az containerapp show -g "$RG" -n "$APP"; then
-  PG_PASSWORD="$(az containerapp secret show -g "$RG" -n "$APP" --secret-name pg-password --query value -o tsv)"
+if exists azure_retry az containerapp show -g "$RG" -n "$APP"; then
+  PG_PASSWORD="$(azure_retry az containerapp secret show -g "$RG" -n "$APP" --secret-name pg-password --query value -o tsv)"
   mask_in_ci "$PG_PASSWORD"
 else
   [ -f "$PW_FILE" ] || die "no database password at $PW_FILE — azure_canary.sh writes it"
@@ -480,16 +501,16 @@ DSN="postgresql://${PG_ADMIN}:${PG_PASSWORD}@${PG_HOST}:5432/${PG_DB}?sslmode=re
 # In an emergency that is minutes spent to arrive at a confusing error.
 preflight() {
   local problems=0
-  if ! exists az group show -n "$RG"; then
+  if ! exists azure_retry az group show -n "$RG"; then
     echo "resource group ${RG} not found" >&2
     problems=1
   fi
-  if ! exists az containerapp env show -g "$RG" -n "$APP_ENV"; then
+  if ! exists azure_retry az containerapp env show -g "$RG" -n "$APP_ENV"; then
     echo "managed environment ${APP_ENV} not found in ${RG}. Available:" >&2
     az containerapp env list -g "$RG" --query "[].name" -o tsv 2>/dev/null | sed 's/^/  /' >&2
     problems=1
   fi
-  if ! exists az containerapp show -g "$RG" -n "$APP"; then
+  if ! exists azure_retry az containerapp show -g "$RG" -n "$APP"; then
     # Not fatal on its own: first-run genuinely creates the app. It IS fatal
     # when something is already serving the public hostname, because then this
     # run would build a second app beside the real one and report success.
@@ -517,7 +538,7 @@ preflight() {
 preflight
 
 log "building linux/amd64 image in ACR ${ACR}"
-az acr build --registry "$ACR" --platform linux/amd64 \
+azure_retry az acr build --registry "$ACR" --platform linux/amd64 \
   --image "trusted-router:${IMAGE_TAG}" . >/dev/null
 
 # Deploy by DIGEST, not tag. Container Apps keys "did the source change?" off
@@ -627,7 +648,7 @@ if [ "$OUTBOX_ENABLED" = "false" ]; then
   RETIRED_OBSERVER_ENV_VARS+=(TR_OPERATIONAL_ANALYTICS_CLICKHOUSE_PASSWORD)
 fi
 
-if exists az containerapp show -g "$RG" -n "$APP"; then
+if exists azure_retry az containerapp show -g "$RG" -n "$APP"; then
   log "updating $APP"
   if [ "$OUTBOX_ENABLED" = "true" ]; then
     az containerapp identity assign -g "$RG" -n "$APP" \
