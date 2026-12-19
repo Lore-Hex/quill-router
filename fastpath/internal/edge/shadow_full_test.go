@@ -1272,6 +1272,9 @@ func TestEveryRowColumnIsCompared(t *testing.T) {
 		{"a mark Go did not make", func(r *store.AuthorizationForCompare) {
 			r.Authorization.LeaseMark = set("settle")
 		}, "differ", []string{"row.lease_mark"}},
+		{"a mark of nothing, where Go made none", func(r *store.AuthorizationForCompare) {
+			r.Authorization.LeaseMark = set("")
+		}, "differ", []string{"row.lease_mark"}},
 		{"settled first, a mark Go did not make", func(r *store.AuthorizationForCompare) {
 			r.Authorization.Settled, r.Authorization.LeaseMark = true, set("settle")
 		}, "moved_on_differ", []string{"row.lease_mark"}},

@@ -1354,7 +1354,9 @@ would fail it today too. From step 8, the first step that could send either
 workspace's settles to the auditor, a test holds that no workspace the enabler
 leaves out as a probe's, the monitor's or excluded (`fastpath_enabler.py:559`
 to `:572`) is on any of the edge policy's workspace lists: the marks (steps 8
-and 12) and Go's settles and heartbeats (steps 10, 11, 13 and 14).
+and 12) and Go's settles and heartbeats (steps 10, 11, 13 and 14). A percent
+names no workspace, so while any settle is marked the settings refuse a pilot
+that covers a probe's workspace or an excluded one, and no lease admits one.
 
 ## 6. Stage C: no row
 
