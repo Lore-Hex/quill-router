@@ -361,6 +361,22 @@ def full_record_v1(
 FULL_RECORD_MAX_BYTES = 2 << 20
 
 
+def record_or_short(authorization_id: str, make: Callable[[], bytes]) -> bytes | None:
+    """The full record that `make` makes, or None when it cannot be made: the
+    settle then goes as today's short one (forward_terminal). Only the record
+    comparer reads the full one, so no charge waits for it."""
+    try:
+        return make()
+    except Exception as failed:  # noqa: BLE001 - whatever it is, the settle goes on
+        # Its class alone: what it says can quote the request.
+        logger.error(
+            "fastpath full record not made, sent short authorization_id=%s error=%s",
+            authorization_id,
+            type(failed).__name__,
+        )
+        return None
+
+
 def forward_terminal(
     client: frontdoor.FrontDoorClient | None,
     authorization: GatewayAuthorization,

@@ -238,7 +238,8 @@ long-tail backend behind the edge.
 4. **Idempotency keys.** E2 keeps the pilot's zero-hold scope row, so
    nothing changes; E4 needs the enclave's mark and the owner's nonce scope.
 5. **Records and key usage to the auditor.** The full record Python sends
-   the front door is a stub today; the auditor must write the generation,
+   the front door has all of these (`TR_FASTPATH_FULL_RECORD`), and only the
+   record comparer reads it; the auditor must write the generation,
    activity and authorization rows from the record topic, book key usage
    (creating a missing `tr_key_limit` row rather than failing), and
    lookups must answer from winners and records. This is the largest move
