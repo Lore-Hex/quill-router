@@ -915,11 +915,12 @@ func (c *settleCompare) generation(gen store.CompareGenerationRow, payload map[s
 }
 
 // comparePayloads names each member that differs between a row's payload and
-// the record's, but for those in apart, which the caller compares.
+// the record's, but for those in apart, which the caller compares. One that the
+// record has as an integer is one in the row too: Python reads 7.0 as a float.
 func comparePayloads(diffs *names, prefix string, listed map[string]bool, row, rec map[string]any, apart []string) {
 	var differ []string
 	for k, v := range row {
-		if want, has := rec[k]; !has || !jsonEqual(v, want) {
+		if want, has := rec[k]; !has || !jsonEqual(v, want) || isWhole(want) && !isWhole(v) {
 			differ = append(differ, k)
 		}
 	}

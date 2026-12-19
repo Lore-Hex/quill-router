@@ -2063,6 +2063,41 @@ func TestCompareTakesACountBelowNoughtAsPythonDoes(t *testing.T) {
 	}
 }
 
+// A row's whole number is written as one, as the record's is, though a
+// fraction of nought is equal to it.
+func TestCompareHoldsARowsWholeNumbersToBeWrittenSo(t *testing.T) {
+	older := loadFullRecordVectors(t)[0].Record
+	for of, count := range map[string]string{"authorization": "finalized_input_tokens", "generation": "tokens_prompt"} {
+		t.Run(of, func(t *testing.T) {
+			var want []string
+			fractions := func(p map[string]any) {
+				for k, v := range p {
+					if isWhole(v) {
+						p[k] = v.(json.Number) + ".0"
+						want = append(want, of+".payload."+k)
+					}
+				}
+			}
+			f := onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
+				if of == "generation" {
+					gen := f.store.gens[rec.Generation.GenerationID]
+					gen.Payload = edited(t, gen.Payload, fractions)
+					f.store.gens[rec.Generation.GenerationID] = gen
+					return
+				}
+				row := f.store.auths[rec.AuthorizationID]
+				row.Payload.StringVal = edited(t, row.Payload.StringVal, fractions)
+				f.store.auths[rec.AuthorizationID] = row
+			})
+			if !slices.Contains(want, of+".payload."+count) {
+				t.Fatalf("%s is not among %v", count, want)
+			}
+			slices.Sort(want)
+			f.wantDiffs(t, "gwa-vec-older lease_auth=lease-1", want...)
+		})
+	}
+}
+
 // A row that is missing or not settled hides nothing that can be told
 // without it.
 func TestCompareTellsWhatItCanOfRowsThatAreNotSettled(t *testing.T) {
