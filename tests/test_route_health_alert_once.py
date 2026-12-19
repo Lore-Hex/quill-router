@@ -43,6 +43,8 @@ def _flags() -> list[RouteHealthFlag]:
         RouteHealthFlag("abliterate", "a/b", 14, 4, 0.29, "provider_error", None,
                         kind="degradation", newest_error_status=500),
         RouteHealthFlag("gmi", "c/d", 6, 6, 1.0, "provider_error", "model unavailable"),
+        RouteHealthFlag("atlas-cloud", "e/f", 6, 6, 1.0, "probe_config_error", "invalid params",
+                        kind="dead", newest_error_status=400),
     ]
 
 
@@ -127,9 +129,19 @@ def test_two_callers_in_one_sweep_emit_each_alert_once(
     kinds = {fingerprint[0] for fingerprint in once}
     assert ["route-availability", *HELD] in once
     assert {"route-availability", "route-configuration",
-            "route-degradation-digest", "route-health"} <= kinds
+            "route-degradation-digest", "route-health", "route-dead"} <= kinds
     assert sorted(alerts) == once
     assert len(alerts) == len({tuple(fp) for fp in alerts})
+
+
+def test_a_pending_automatic_hold_replaces_the_dead_route_report(
+    monkeypatch: pytest.MonkeyPatch, alerts: list[list[str]],
+) -> None:
+    dead = RouteHealthFlag(*HELD, 7, 7, 1.0, "unsupported_route", None,
+                           kind="dead", newest_error_status=404)
+    client = _client(monkeypatch, [[dead]])
+    client.post("/v1/internal/synthetic/route-health", headers=HEADERS)
+    assert [fingerprint[0] for fingerprint in alerts] == ["route-availability"]
 
 
 def test_the_next_sweep_reports_again(

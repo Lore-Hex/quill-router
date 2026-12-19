@@ -5,7 +5,9 @@ import types
 from types import SimpleNamespace
 from typing import Any
 
+import psycopg
 import pytest
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg_pool import ConnectionPool
 
 import trusted_router.storage_postgres as storage_postgres
@@ -109,6 +111,58 @@ def test_every_pool_kind_loads_timestamptz_in_utc(
         ]
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("iam_auth", ["", "aws-dsql"])
+def test_every_pool_kind_gives_up_on_a_dead_connection_within_half_a_minute(
+    monkeypatch: pytest.MonkeyPatch,
+    iam_auth: str,
+) -> None:
+    """Without these options a silently dropped connection blocks for ~15 minutes."""
+    opened: list[dict[str, Any]] = []
+
+    class NeverFilledPool(ConnectionPool[Any]):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**{**kwargs, "open": False})
+
+    class NeverFilledIamPool(_IamTokenConnectionPool):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**{**kwargs, "open": False})
+
+    def connect(conninfo: str = "", **kwargs: Any) -> Any:
+        # libpq itself parses the result, so a misspelled option fails here.
+        opened.append(conninfo_to_dict(make_conninfo(
+            conninfo, **{k: v for k, v in kwargs.items() if k not in {"autocommit", "row_factory"}}
+        )))
+        raise psycopg.OperationalError("no server in this test")
+
+    monkeypatch.setattr(storage_postgres, "ConnectionPool", NeverFilledPool)
+    monkeypatch.setattr(storage_postgres, "_IamTokenConnectionPool", NeverFilledIamPool)
+    monkeypatch.setattr(psycopg.Connection, "connect", connect)
+    monkeypatch.setattr(
+        storage_postgres,
+        "_aws_dsql_token_provider",
+        lambda hostname, region, *, admin=True: lambda: "token",
+    )
+
+    store = PostgresStore(
+        "postgresql://admin@cluster.dsql.us-west-2.on.aws/postgres",
+        postgres_iam_auth=iam_auth,
+    )
+    try:
+        with pytest.raises(psycopg.OperationalError, match="no server"):
+            store._pool._connect()
+    finally:
+        store.close()
+
+    (options,) = opened
+    assert options["host"] == "cluster.dsql.us-west-2.on.aws"
+    assert options["keepalives"] == "1"
+    silent = int(options["keepalives_idle"]) + (
+        int(options["keepalives_interval"]) * int(options["keepalives_count"])
+    )
+    assert 0 < silent <= 30
+    assert 0 < int(options["tcp_user_timeout"]) <= 30_000
 
 
 def test_dsql_token_provider_uses_expected_client_call(

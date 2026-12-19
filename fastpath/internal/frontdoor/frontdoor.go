@@ -587,7 +587,7 @@ func (f *FrontDoor) decidedAt(hops context.Context, env Envelope) (DispositionAn
 	octx, cancel, _ := hop(hops, f.cfg.OwnerWait)
 	defer cancel()
 	got, err := f.cfg.Owners.Decided(octx, env.Owner, OwnerDecided{Lease: env.Lease, Auth: env.Auth})
-	if err != nil || got.Status != Won || dispositions[got.Kind] == "" {
+	if err != nil || got.Validate() != nil || got.Status != Won || dispositions[got.Kind] == "" {
 		return DispositionAnswer{}, false
 	}
 	ans := DispositionAnswer{Status: Settled, Outcome: dispositions[got.Kind], Cost: got.Charge, CostKnown: true}

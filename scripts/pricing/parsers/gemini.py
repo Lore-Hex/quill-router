@@ -16,6 +16,7 @@ from bs4 import BeautifulSoup, Tag
 # video, live-audio) models are intentionally skipped by returning None from
 # the fallback regex below.
 _NAME_TO_OR_ID = {
+    "Gemini Helium": "google/gemini-helium",
     "Gemini 4 Hydrogen": "google/gemini-4-hydrogen",
     "Gemini 4 Carbon": "google/gemini-4-carbon",
     "Gemini 4 Argon": "google/gemini-4-argon",
@@ -87,8 +88,16 @@ _MEDIA_ONLY_HEADINGS = {
 def _model_id_from_heading(heading: str) -> str | None:
     """Map stable Gemini pricing headings without a per-release code edit."""
 
-    cleaned = re.sub(r'\s*\{%\s*id="[^"]+"\s*%\}\s*$', "", heading).strip()
+    anchor = re.search(r'\{%\s*id="([^"]+)"\s*%\}\s*$', heading)
+    cleaned = (heading[:anchor.start()] if anchor else heading).strip()
     mapped = _NAME_TO_OR_ID.get(cleaned)
+    # AI Studio now omits "4" in element titles but not in their IDs.
+    # Helium never had the number. Never infer a tariff across those IDs.
+    short = re.fullmatch(r"Gemini ([A-Za-z]+)", cleaned)
+    if short and anchor:
+        mapped = mapped or _NAME_TO_OR_ID.get("Gemini 4 " + short.group(1))
+        if mapped != "google/" + anchor.group(1):
+            return None
     if mapped is not None:
         # Media-only entries must not go through the token-row pricing path.
         if cleaned in _MEDIA_ONLY_HEADINGS:

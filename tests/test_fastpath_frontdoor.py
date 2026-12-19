@@ -261,6 +261,32 @@ def test_a_slow_membership_read_cannot_hold_the_caller_past_the_budget(monkeypat
     assert door.seen == []
 
 
+@pytest.mark.parametrize(("took", "left"), [(0.15, 0.05), (0.2, 0.0), (9.0, 0.0)])
+def test_a_worker_that_is_long_to_start_takes_of_its_callers_budget(
+    monkeypatch: pytest.MonkeyPatch, took: float, left: float,
+) -> None:
+    clock, waits = [0.0], []
+
+    class Late(threading.Thread):
+        def start(self) -> None:
+            super().start()
+            self.join(HANG_GUARD_SECONDS)
+            clock[0] = took
+
+    class Asked(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            waits.append(timeout)
+            return False
+
+    door = _Door({"/v1/authorize": ADMIT})
+    client = fd.FrontDoorClient(
+        lambda _budget: ("10.0.0.1:8080",), timeout_seconds=0.2, clock=lambda: clock[0],
+        transport=_transport({"10.0.0.1:8080": door}))
+    monkeypatch.setattr(fd, "threading", SimpleNamespace(**{**vars(threading), "Event": Asked, "Thread": Late}))
+    assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
+    assert waits == [pytest.approx(left)]
+
+
 def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_later(monkeypatch: pytest.MonkeyPatch) -> None:
     """With every worker's permit held, a call takes none: it asks for one
     without waiting, starts no thread and sends nothing, then or later. The

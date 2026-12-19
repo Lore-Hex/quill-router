@@ -15,8 +15,8 @@ import hashlib
 import uuid
 from typing import TYPE_CHECKING
 
-from trusted_router.stage_d import billing_pricing_snapshot
 from trusted_router.storage_gcp_keys import _gateway_authorization_idempotency_index_id
+from trusted_router.storage_gcp_request_records import not_admitted_so
 
 if TYPE_CHECKING:
     from trusted_router.config import Settings
@@ -78,16 +78,16 @@ def lease_mark(settings: Settings, authorization: GatewayAuthorization) -> str |
     Stage D let in. Its settle on the older wire is priced from the row, so that
     a retry can be, after a deploy that retired its endpoint too. One price is
     the code's: a stream that OpenAI's own endpoint served at its priority tier
-    unasked (section 4.2). billing_pricing_snapshot leaves out every
-    request whose records have what the full record has not: one with a receipt
-    fee, a markup, a video or another price that is not of its tokens. The
-    reason leaves out speech, transcription and fetch, which freeze prices for
-    other reasons. A tag that says the request is synthetic changes nothing: a
+    unasked (section 4.2). not_admitted_so, by which each read of a marked row
+    goes, leaves out every request whose records have what the full record has
+    not: one with a receipt fee, a markup, a video or another price that is not of
+    its tokens. It leaves out speech, transcription and fetch, which freeze prices
+    for other reasons, and one whose numbers no column holds. A tag that says the request is synthetic changes nothing: a
     customer may set it, and the record says what the settle makes of it. The
     monitor's key and the probes' workspaces are never leased.
     """
     if not settings.fastpath_marks_settles_of(authorization.workspace_id):
         return None
-    if authorization.stage_d_reason != "ok" or billing_pricing_snapshot(authorization) is None:
+    if held_back(authorization.id, STEP_SETTLES) or not_admitted_so(authorization):
         return None
-    return None if held_back(authorization.id, STEP_SETTLES) else SETTLES
+    return SETTLES

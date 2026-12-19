@@ -15,6 +15,7 @@ from trusted_router.synthetic.probes import rotation_candidates
 FLASH = "deepseek/deepseek-v4.1-flash"
 QWEN_122B = "qwen/qwen3.5-122b-a10b"
 MINIMAX_M31_FLASH = "minimax/minimax-m3.1-flash"
+GLM_5V_TURBO = "z-ai/glm-5v-turbo"
 PHALA_QWEN4 = "phala/qwen4-35b-a3b-uncensored"
 PHALA_MANAGED = {f"{m}@phala/prepaid" for m in ("moonshotai/kimi-k3", PHALA_QWEN4, PHALA_QWEN_EMBED)}
 
@@ -25,6 +26,26 @@ def test_atlas_listed_but_rejected_qwen_does_not_enter_rotation() -> None:
     assert QWEN_122B not in rotation_candidates().get("atlas-cloud", [])
     assert not provider_route_reviewed_hold("atlas-cloud", "qwen/qwen3.5-27b")
     assert not provider_route_reviewed_hold("siliconflow", QWEN_122B)
+
+
+def test_atlas_listed_but_rejected_glm_5v_turbo_stays_out_of_the_catalog() -> None:
+    assert f"{GLM_5V_TURBO}@atlas-cloud/prepaid" not in MODEL_ENDPOINTS
+    assert provider_route_reviewed_hold("atlas-cloud", GLM_5V_TURBO)
+    assert GLM_5V_TURBO not in rotation_candidates().get("atlas-cloud", [])
+    # Only this model at this host.
+    assert not provider_route_reviewed_hold("atlas-cloud", "z-ai/glm-5.3-flash")
+    assert not provider_route_reviewed_hold("zai", GLM_5V_TURBO)
+
+
+@pytest.mark.parametrize("model", [
+    "qwen/qwen3-235b-a22b-thinking-2507", "microsoft/phi-3.5-mini-instruct",
+])
+def test_featherless_models_it_does_not_run_stay_out_of_the_catalog(model: str) -> None:
+    assert not [key for key in MODEL_ENDPOINTS if key.startswith(f"{model}@featherless/")]
+    assert provider_route_reviewed_hold("featherless", model)
+    # Only these two: the provider's neighbouring models stay on sale.
+    assert not provider_route_reviewed_hold("featherless", "qwen/qwen3-235b-a22b-2507")
+    assert not provider_route_reviewed_hold("featherless", "microsoft/phi-4")
 
 
 def test_nebius_listed_but_missing_minimax_stays_out_of_the_catalog() -> None:

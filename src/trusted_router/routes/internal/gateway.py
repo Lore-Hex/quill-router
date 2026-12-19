@@ -291,6 +291,7 @@ from trusted_router.storage_models import (
     Workspace,
     decode_auth_record,
     generation_id_for_authorization,
+    is_synthetic_metadata,
     iso_now,
     workspace_billing_paused,
 )
@@ -6854,19 +6855,9 @@ def _settle_repair_metadata(settle_body: dict[str, Any]) -> dict[str, Any]:
     traffic so repaired rows stay out of public provider benchmarks.
     """
     frozen = {key: value for key, value in settle_body.items() if key in _SETTLE_REPAIR_FIELDS}
-    metadata = settle_body.get("metadata")
-    if isinstance(metadata, dict) and _synthetic_metadata_enabled(metadata):
+    if is_synthetic_metadata(settle_body.get("metadata")):
         frozen["metadata"] = {"trustedrouter_synthetic": "true"}
     return frozen
-
-
-def _synthetic_metadata_enabled(metadata: dict[str, Any]) -> bool:
-    return str(metadata.get("trustedrouter_synthetic")).strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
 
 
 def _is_synthetic_settlement(
@@ -6877,10 +6868,7 @@ def _is_synthetic_settlement(
         return True
     if body.app == "TrustedRouter Synthetic":
         return True
-    metadata = body.metadata
-    if not isinstance(metadata, dict):
-        return False
-    return _synthetic_metadata_enabled(metadata)
+    return is_synthetic_metadata(body.metadata)
 
 
 def _gateway_candidate_payload(

@@ -347,18 +347,16 @@ def frozen_generation_for_row(
     return rebuilt.generation if rebuilt is not None else None
 
 
-def _invalid_or_superseded(row: SettleOutboxRow) -> str:
-    """Before dead-lettering a candidate that failed parsing or frozen-input
-    validation, read the live intent's inputs; if they changed since the
-    advisory candidate was read, treat it as superseded so the drain releases
-    the claim instead of marking a valid replacement dead."""
-    failed = frozen_intent_inputs(row)
+def _superseded(row: SettleOutboxRow) -> str | None:
+    """What a claimed candidate is when the live intent's inputs are others, or
+    cannot be read; None when they are as the advisory scan before the claim read
+    them. The claim keeps any refresh of them away."""
     if row.lease_owner is None:
-        return InvalidRowOutcome(failed)
+        return None
     database = getattr(STORE, "_database", None)
     param_types = getattr(STORE, "_param_types", None)
     if database is None or param_types is None:
-        return InvalidRowOutcome(failed)
+        return None
     try:
         live = SpannerSettleOutbox(database, param_types).get(
             row.authorization_id,
@@ -371,10 +369,18 @@ def _invalid_or_superseded(row: SettleOutboxRow) -> str:
     if (
         live is not None
         and live.status == "pending"
-        and frozen_intent_inputs(live) != failed
+        and (live.workspace_id, *frozen_intent_inputs(live)) != (row.workspace_id, *frozen_intent_inputs(row))
     ):
         return ApplyOutcome.CANDIDATE_SUPERSEDED
-    return InvalidRowOutcome(failed)
+    return None
+
+
+def _invalid_or_superseded(row: SettleOutboxRow) -> str:
+    """Before dead-lettering a candidate that failed parsing or frozen-input
+    validation, read the live intent's inputs; if they changed since the
+    advisory candidate was read, treat it as superseded so the drain releases
+    the claim instead of marking a valid replacement dead."""
+    return _superseded(row) or InvalidRowOutcome(frozen_intent_inputs(row))
 
 
 @frozen_apply
@@ -409,10 +415,21 @@ def apply_frozen_settle(row: SettleOutboxRow) -> str:
     # generation even though money is fixed.
     if auth.settled and auth.finalization_outcome == "reaped_snapshot":
         return ApplyOutcome.REAPED_SNAPSHOT
+    # A marked row's lease is asked by what the intent says now, not by what it
+    # said before it was claimed.
+    if auth.lease_mark is not None and (stale := _superseded(row)) is not None:
+        return stale
 
     # Do not short-circuit auth.settled here. The claim/finalize layer is the
     # authority; this pre-read is only for body construction and is TOCTOU-prone.
-    rebuilt = _reconstruct_frozen_settle(auth, row, parsed=parsed)
+    try:
+        rebuilt = _reconstruct_frozen_settle(auth, row, parsed=parsed)
+    except OverflowError:  # a time that has no whole number of milliseconds
+        if auth.lease_mark is None:
+            raise
+        # An older process left it: it waits for a person, and keeps its attempts.
+        logger.error("settle intent makes no generation that can be kept authorization_id=%s", auth.id)
+        return ApplyOutcome.PARK_TYPED_UNAVAILABLE
     if rebuilt is None or _not_let_in(auth, row):
         # MF3: deterministic-bad frozen rows dead-letter cleanly. Inline would
         # 500 at request time where the enclave retries; the drain must classify.
@@ -772,6 +789,9 @@ def _apply_leased(
         if marked and isinstance(undecided, fastpath_settle.SettleWon):
             # As its row says once the auditor has written it (_leased_ended_already).
             return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE if undecided.charge else ApplyOutcome.ALREADY_RELEASED_FREE
+        if isinstance(undecided, fastpath_settle.Unrecordable):
+            # It waits for a person, however old it is, and keeps its attempts.
+            return ApplyOutcome.PARK_TYPED_UNAVAILABLE
         age = _row_age_seconds(row)
         logger.warning(
             "settle outbox leased intent undecided authorization_id=%s intent_kind=%s why=%s age_seconds=%s",

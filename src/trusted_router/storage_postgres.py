@@ -296,6 +296,21 @@ log = logging.getLogger(__name__)
 
 _AWS_DSQL_IAM_AUTH = "aws-dsql"
 
+# When the network drops a connection without closing it, Linux keeps
+# resending for about 15 minutes before the caller hears of it. On December 19,
+# 2026 that held Azure's monitor loop, and its status page, for that long.
+# tcp_user_timeout bounds sent data the server never acknowledges; keepalives
+# bound a wait for a reply on a connection with nothing left to send. Neither
+# limits a slow query: the server's kernel answers while the query runs. These
+# are client socket options, so Aurora DSQL never sees them.
+_DEAD_CONNECTION_KWARGS = {
+    "keepalives": 1,
+    "keepalives_idle": 10,
+    "keepalives_interval": 5,
+    "keepalives_count": 3,
+    "tcp_user_timeout": 25_000,  # milliseconds; the keepalives take 25 s too
+}
+
 # SQLSTATEs meaning "the server rolled your transaction back whole; replaying
 # it is the correct response". _run_transaction retries exactly these.
 #
@@ -764,6 +779,7 @@ class PostgresStore(OperationalAnalyticsReads):
         if not postgres_iam_auth:
             self._pool = ConnectionPool(
                 conninfo=dsn,
+                kwargs=dict(_DEAD_CONNECTION_KWARGS),
                 min_size=pool_min_size,
                 max_size=pool_max_size,
                 open=True,
@@ -781,6 +797,7 @@ class PostgresStore(OperationalAnalyticsReads):
                     region,
                     admin=dsql_token_is_admin(dsn),
                 ),
+                kwargs=dict(_DEAD_CONNECTION_KWARGS),
                 min_size=pool_min_size,
                 max_size=pool_max_size,
                 open=True,

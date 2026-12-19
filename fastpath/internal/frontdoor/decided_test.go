@@ -102,6 +102,13 @@ func TestAnOwnerWithNothingToTellLeavesTheStoresAnswer(t *testing.T) {
 		{"a charge below 0", func(f *doorFixture) {
 			f.owners.decided = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: -9}
 		}},
+		{"a refund with a charge", func(f *doorFixture) {
+			f.owners.decided = OwnerTerminalAnswer{Status: Won, Kind: record.Refund, Charge: 9}
+		}},
+		{"a settle with a reap's snapshot", func(f *doorFixture) {
+			seq := int64(3)
+			f.owners.decided = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 9, SnapshotSeq: &seq}
+		}},
 		{"a terminal's answer that names no winner", func(f *doorFixture) {
 			f.owners.decided = OwnerTerminalAnswer{Status: PastCutoff, Kind: record.Settle, Charge: 9}
 		}},

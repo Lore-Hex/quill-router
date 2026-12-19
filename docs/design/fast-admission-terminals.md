@@ -414,7 +414,9 @@ every winner of its pack, refunds too (§4.3). A retry is told `recorded` until
 the record is written or the lease closes, and each one publishes its body
 again and reads the lease and the log again. The read of the record is of one
 authorization's own rows: the stored winner is in its lease's packs, which can
-be thousands, and only an append a closed lease refuses reads those. A bad
+be thousands, and of the settles only an append a closed lease refuses reads
+those. A status or recovery read (§4.6) of a row that is still open does too, by
+the lease's own key, each time it is asked and the owner has no winner to tell. A bad
 minute is then the gateway's retry, not an error, and a lease whose owner is
 gone decides once it drains.
 
@@ -463,7 +465,9 @@ generation or in another region. The one reader of a row refuses it, so no wire
 charges by it or tells of it, and an error names the row. Each answers 503, which
 is a retry: a settle and a refund on either wire, a heartbeat, a settlement's
 status, the gateway's reads of what became of a request, by the authorization's id
-and by the request's, and the customer's own read of a request's billing. A row whose payload and columns differ in its mark, its id or whose it is
+and by the request's, and the customer's own read of a request's billing. So no
+request that this reader would refuse is marked: its authorize goes by the same rule,
+and one that asks for more tokens than a column holds is settled as today. A row whose payload and columns differ in its mark, its id or whose it is
 is refused so too, marked or not, and so is any that
 its column says is a lease's and that has no envelope to ask that lease by:
 settled as an ordinary one, it would charge the workspace beside the lease. Only
@@ -472,11 +476,15 @@ intent for one stays until the row is mended. What an intent of an older process
 served the request is held to what the row let in, before a lease is asked of it
 and before a hold reaped at nothing gets its records from it. So is the endpoint that a
 reap says it charged at: one that the row did not let in is an error and a retry,
-with nothing written, for a settle, a refund, the drain and the reaper. And a whole
+with nothing written, for a settle, a refund, the drain and the reaper, and so is one
+whose counts add up to more than a column holds. Any lease's heartbeat of such counts
+is refused, 400. A heartbeat sent again is held to what the row kept of it, its usage
+and its endpoint, and where they differ the row cannot be read. And a whole
 number past an INT64, the row's or the settle's, is in no record that is sent: no
 column holds one, and Spanner refuses the JSON of most, so the rows could never be
 written. Nor is such a number in the records of a hold reaped at nothing, also when
-they are made of an intent from before. These are the auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
+they are made of an intent from before, which waits for a person with the attempts
+that it has. These are the auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
 Python takes of some two thousand changed ones, and the auditor has to write each.
 
 What a row was admitted with cannot all be told by the row: its estimate, its
@@ -512,8 +520,11 @@ such a release opens no envelope that has one. So every node, and the load
 generator, runs this release before any router answers marked settles, which is
 before the first workspace is marked, and none goes back to an older one until the
 last hold with an admission has ended and no router names its rows. A router of an
-older release would write the payload of a row that ends without its mark, so none
-of those goes back either while a marked row is open (§4.1).
+older release writes the payload of a row without its mark, also of one that ended
+at nothing long ago and whose settle comes late (§4.4), and then nobody can read
+that row. So once a row was marked no router goes back to one while any marked row
+is left, open or settled, which is 30 days after the last (§4.4): the way back is
+the setting and the lists (§4.1), in this release or a later one.
 
 On a wire that carries a ticket a settle has two seconds for its own work, as
 today. The time that its call is with the front door is not part of them, since
@@ -647,8 +658,9 @@ lease again, or, for a signature or binding refusal or a spent budget, toward
 the older-wire copy alone. The gateway tries `async-v1` only on a settle's
 first call, and only with the ticket's margin left (line 251), so an expired
 ticket mostly arrives in `sync` mode already. The tests:
-`test_marked_async_v1_settle_without_decision_answers_sync_required`, for an
-expired ticket, a drain-log row, a closed lease with no outcome and no answer,
+`test_marked_async_v1_settle_without_decision_answers_sync_required`, for a
+drain-log row, a closed lease with no outcome and no answer, and
+`test_an_expired_tickets_marked_settle_is_answered_sync_required_and_then_finished`,
 each a 200 with `sync_required` and never a 202; and golden answers, one per
 cell of the table above, which a router test writes and a gateway test,
 `TestMarkedSettleGoldenAnswersClassify`, shipped in step 5's release, runs
@@ -677,8 +689,8 @@ It is on in every router before the first mark, and goes off only after the last
 one, by §4.1's order: no marked row may be open, nor may the ticket of one be
 live. With the switch off, a late second body on `async-v1` is accepted as any
 other is, into memory or an intent, where a marked row's gets the winner's
-answer or a 409. A ticket lives five minutes from its authorize
-(`async_settle_ticket_ttl_seconds`), and §4.1's census passes an hour after its
+answer or a 409. A ticket ends four minutes after its authorize (it lives
+`async_settle_ticket_ttl_seconds`, five, from a minute before), and §4.1's census passes an hour after its
 T at the earliest, so a switch that goes off after it has no such ticket left.
 A settle on the older wire, the drain and the reaper read the row in any case,
 and need no switch.
@@ -1052,7 +1064,9 @@ the superseded outbox row even though it temporarily remained pending. A
 malformed `async-v1` settle intent cannot be reconstructed automatically; once
 the drain marks it dead, matching retries fail closed and the memory handoff
 drops a queued duplicate with a warning log naming the intent id, so operator
-repair is required before records can be written.
+repair is required before records can be written. A marked row is the exception:
+an intent of one was left by an older process, and a settle writes its own
+records past one that is dead, done or not the row's.
 
 A write made once needs a guard that lasts as long as what it guards can still
 arrive. The design's other such writes have one:
@@ -1733,10 +1747,6 @@ difference:
   does too: in the generation's column and payload, and in the payloads of the
   activity event and the benchmark. Which one Stage C writes is decided with it
   (step 16).
-  One more is known, and counts as a difference: an older-wire settle whose
-  metadata marks it synthetic with spaces around the `true` is synthetic in its
-  record, and not in the generation that the route writes (`synthetic` and
-  `app`). A day with one does not count until the two read the mark alike.
 - Step 10 compares the answer, the charge and the full record for every marked
   `async-v1` settle with a live ticket. Every other marked settle the lease
   says won is accounted for by its winning origin, kept on its row (§4.3), and

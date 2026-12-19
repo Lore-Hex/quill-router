@@ -87,7 +87,13 @@ def injected_claim_time() -> Iterator[None]:
     if (stamp.__module__, stamp.__qualname__) != (storage_gcp_settle_outbox.__name__, "_iso_now"):
         yield
         return
-    instant = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    with claim_time_at(dt.datetime.now(dt.UTC).replace(microsecond=0)):
+        yield
+
+
+@contextmanager
+def claim_time_at(instant: dt.datetime) -> Iterator[None]:
+    """The same, for an instant of the test's own."""
 
     class Pinned(dt.datetime):
         @classmethod
