@@ -74,6 +74,12 @@ func (b *repairBench) waits(ids ...string) {
 	}
 }
 
+// reap puts a reap in the table, with its record staged.
+func (b *repairBench) reap(ref store.LeaseRef, id string, boot []byte) {
+	b.pending.quarantine(ref, store.Winner{AuthorizationID: id, Kind: "reap", Charge: 4, Work: encoded(Work{V: 1, Digest: []byte("r"), Boot: boot})})
+	b.pending.staged[id] = store.StagedRecord{AuthorizationID: id, Digest: []byte("r"), Body: []byte(`{}`)}
+}
+
 const missing001 = AlertSettleQuarantined + ": lease-001 reason=record_missing"
 
 // A pack waits RecordWait, from when the sweep first saw it, for its last record.
@@ -222,9 +228,7 @@ func TestRepairFinishesEachWinnerItsOwnWay(t *testing.T) {
 			store.QuarantineReservation, 1, 2, settleTally{quarantined: 1, repaired: 1},
 			[]string{AlertSettleQuarantined + ": gwa-001 lease_auth=lease-001 reason=reservation_not_open"}},
 		"a reap": {func(_ *testing.T, b *repairBench) {
-			w := store.Winner{AuthorizationID: "lease-001", Kind: "reap", Charge: 4, Work: encoded(Work{V: 1, Digest: []byte("reap's")})}
-			b.pending.quarantine(b.ref, w)
-			b.pending.staged["lease-001"] = store.StagedRecord{AuthorizationID: "lease-001", Digest: []byte("reap's"), Body: []byte(`{}`)}
+			b.reap(b.ref, "lease-001", nil)
 		}, "", 0, 2, settleTally{repaired: 1}, []string{AlertNoBootBinding + ": lease-001"}},
 		"the load generator's": {func(_ *testing.T, b *repairBench) {
 			b.pending.quarantine(b.ref, store.Winner{AuthorizationID: "lease-001", Kind: "settle", Charge: 5,
@@ -278,7 +282,8 @@ func TestRepairKeepsASettleWhoseRowsAreRefused(t *testing.T) {
 }
 
 // One whose lease has retired was Python's to write, and leaves the table with
-// nothing written; one whose lease has not waits.
+// nothing written; one whose lease has not waits. One with its record is finished,
+// whatever its lease, and is not counted twice.
 func TestRepairClearsWhatARetiredLeaseLeft(t *testing.T) {
 	b := newRepairBench(t, 3)
 	b.waits("lease-000", "lease-001")
@@ -288,14 +293,33 @@ func TestRepairClearsWhatARetiredLeaseLeft(t *testing.T) {
 	e := b.pending.entries["lease-000"]
 	e.Ref = other
 	b.pending.entries["lease-000"] = e
+	b.reap(other, "lease-reap", boot)
 	b.pending.gone = map[store.LeaseRef]bool{other: true}
 	alerts, lines := b.sweep(0)
 	if !maps.Equal(b.store.kept, map[string]string{"lease-001": store.QuarantineMissing}) || !slices.Equal(alerts, []string{missing001}) ||
-		!slices.Equal(lines, []string{(settleTally{retired: 1, waiting: 1}).line()}) {
+		!slices.Equal(lines, []string{(settleTally{repaired: 1, retired: 1, waiting: 1}).line()}) {
 		t.Fatalf("kept %v, told %v, said %q", b.store.kept, alerts, lines)
 	}
-	if len(b.store.sent)+len(b.pending.wrote)+len(b.topic.sent) != 0 {
+	if len(b.store.sent) != 0 || !maps.Equal(b.pending.wroteOf(), map[string]int{"lease-reap": 2}) ||
+		!slices.Equal(b.topic.sent, []string{"lease-reap/outcome"}) {
 		t.Fatalf("sent %v, wrote %v, published %v", b.sizes(), b.pending.wroteOf(), b.topic.sent)
+	}
+}
+
+// A record with no boot binding is told of as it is written, and not again with
+// another's.
+func TestRepairTellsOnceOfARecordWithNoBoot(t *testing.T) {
+	b := newRepairBench(t, 1)
+	b.waits()
+	for _, c := range []struct {
+		id   string
+		boot []byte
+		want string
+	}{{"lease-a", nil, AlertNoBootBinding + ": lease-a"}, {"lease-b", boot, ""}} {
+		b.reap(b.ref, c.id, c.boot)
+		if alerts, _ := b.sweep(DefaultDropEvery); strings.Join(alerts, " ") != c.want || len(b.store.kept) != 0 {
+			t.Fatalf("%s: told %v, want %q, kept %v", c.id, alerts, c.want, b.store.kept)
+		}
 	}
 }
 
@@ -371,9 +395,7 @@ func TestRepairGoesOnAfterAFailure(t *testing.T) {
 	// leases say is asked again.
 	b := newRepairBench(t, 2)
 	b.waits("lease-000")
-	reap := store.Winner{AuthorizationID: "lease-reap", Kind: "reap", Work: encoded(Work{V: 1, Digest: []byte("r"), Boot: boot})}
-	b.pending.quarantine(b.ref, reap)
-	b.pending.staged["lease-reap"] = store.StagedRecord{AuthorizationID: "lease-reap", Digest: []byte("r"), Body: []byte(`{}`)}
+	b.reap(b.ref, "lease-reap", boot)
 	b.late("lease-000")
 	b.pending.gone = map[store.LeaseRef]bool{b.ref: true}
 	b.pending.failing = map[string]bool{"ClearMissing": true, "Retired": true}
