@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import datetime as dt
 import threading
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,8 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.real_time_free import GUARD, FakeTimeLoop, record_waits, thread_family
+from trusted_router import storage_auth_sessions, storage_models
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.console import credits as console_credits
@@ -164,18 +167,27 @@ def test_limiter_stays_storage_free() -> None:
 
 
 def test_authenticated_support_mail_is_sent_off_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.routes import public as public_routes
+
+    with public_routes._INQUIRY_RATE_LOCK:
+        public_routes._INQUIRY_HITS.clear()
+        public_routes._INQUIRY_GLOBAL_HITS.clear()
     app = create_app(Settings(environment="test"), init_observability=False)
-    token = _active_console_session(app, "support-loop@example.com")
+    token = _active_console_session(app, "support-loop@example.com", monkeypatch)
     send_threads: list[int] = []
 
     class Mail:
         def send(self, _message: Any) -> bool:
-            send_threads.append(threading.get_ident())
+            if threading.current_thread() in family:
+                send_threads.append(threading.get_ident())
             return True
 
     monkeypatch.setattr("trusted_router.routes.public.get_email_service", lambda settings: Mail())
 
     async def scenario() -> None:
+        # The loop's clock moves only on its own timers, so no request
+        # deadline (the body read's) can run out on a slow machine; none ran.
+        began = asyncio.get_running_loop().time()
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver",
             cookies={"tr_session": token},
@@ -186,8 +198,10 @@ def test_authenticated_support_mail_is_sent_off_event_loop(monkeypatch: pytest.M
             )
         assert response.status_code == 200
         assert len(send_threads) == 1 and send_threads[0] != threading.get_ident()
+        assert asyncio.get_running_loop().time() == began
 
-    asyncio.run(scenario())
+    with thread_family() as family:
+        asyncio.run(scenario(), loop_factory=FakeTimeLoop)
 
 
 def test_anonymous_partner_inquiry_mail_is_sent_off_event_loop(
@@ -204,17 +218,22 @@ def test_anonymous_partner_inquiry_mail_is_sent_off_event_loop(
 
     class Mail:
         def send(self, _message: Any) -> bool:
-            threads.append(threading.get_ident())
+            if threading.current_thread() in family:
+                threads.append(threading.get_ident())
             return True
 
     def mail(_settings: Any) -> Mail:
         # Building the SES client blocks too: boto3 loads its service models.
-        threads.append(threading.get_ident())
+        if threading.current_thread() in family:
+            threads.append(threading.get_ident())
         return Mail()
 
     monkeypatch.setattr("trusted_router.routes.public.get_email_service", mail)
 
     async def scenario() -> None:
+        # The loop's clock moves only on its own timers, so no request
+        # deadline (the body read's) can run out on a slow machine; none ran.
+        began = asyncio.get_running_loop().time()
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver",
         ) as client:
@@ -224,8 +243,10 @@ def test_anonymous_partner_inquiry_mail_is_sent_off_event_loop(
             )
         assert response.status_code == 200
         assert len(threads) == 2 and threading.get_ident() not in threads
+        assert asyncio.get_running_loop().time() == began
 
-    asyncio.run(scenario())
+    with thread_family() as family:
+        asyncio.run(scenario(), loop_factory=FakeTimeLoop)
 
 
 def test_no_async_function_builds_the_mail_service_on_the_event_loop() -> None:
@@ -249,21 +270,20 @@ def test_no_async_function_builds_the_mail_service_on_the_event_loop() -> None:
     assert on_loop == []
 
 
-async def _wait_until_started(started: threading.Event) -> None:
-    for _ in range(400):
-        if started.is_set():
-            return
-        await asyncio.sleep(0.005)
-    raise AssertionError("blocked operation never started")
-
-
 async def _five_heartbeats() -> None:
     for _ in range(5):
-        await asyncio.sleep(0.005)
+        await asyncio.sleep(0)
 
 
-def _active_console_session(app: Any, email: str) -> str:
+def _freeze_session_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    fixed = dt.datetime(2026, 12, 15, 12, 0, 0, tzinfo=dt.UTC)
+    monkeypatch.setattr(storage_models, "utcnow", lambda: fixed)
+    monkeypatch.setattr(storage_auth_sessions, "utcnow", lambda: fixed)
+
+
+def _active_console_session(app: Any, email: str, monkeypatch: pytest.MonkeyPatch) -> str:
     del app
+    _freeze_session_clock(monkeypatch)
     user = STORE.ensure_user(email)
     workspace = STORE.list_workspaces_for_user(user.id)[0]
     raw_session, _ = STORE.create_auth_session(
@@ -281,53 +301,83 @@ def test_sync_console_handler_runs_storage_off_loop_and_keeps_heartbeat_alive(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     app = create_app(Settings(environment="test"), init_observability=False)
-    raw_session = _active_console_session(app, "console-loop@example.com")
-    started = threading.Event()
+    raw_session = _active_console_session(app, "console-loop@example.com", monkeypatch)
+    target_store = STORE.target
     release = threading.Event()
     storage_thread: dict[str, int] = {}
+    worker_errors: list[str] = []
     original = InMemoryStore.list_api_keys_with_usage
 
-    def blocking_list_api_keys_with_usage(self: InMemoryStore, workspace_id: str) -> Any:
-        storage_thread["id"] = threading.get_ident()
-        started.set()
-        assert release.wait(timeout=2.0), "console storage ran on the blocked event loop"
-        return original(self, workspace_id)
-
-    monkeypatch.setattr(
-        InMemoryStore,
-        "list_api_keys_with_usage",
-        blocking_list_api_keys_with_usage,
-    )
-
     async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        assert isinstance(loop, FakeTimeLoop)
+        loop_obj = threading.current_thread()
         loop_thread = threading.get_ident()
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(
-            transport=transport,
-            base_url="http://testserver",
-            cookies={"tr_session": raw_session},
-        ) as client:
-            request = asyncio.create_task(client.get("/console/api-keys"))
-            try:
-                await _wait_until_started(started)
-                await _five_heartbeats()
-                assert storage_thread["id"] != loop_thread
-            finally:
-                release.set()
-            response = await asyncio.wait_for(request, timeout=5.0)
-            assert response.status_code == 200
+        started = asyncio.Event()
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout=10.0))
+        with record_waits() as waits:
+            with loop.watch_workers(waits), pytest.MonkeyPatch.context() as mp:
+                def blocking_list_api_keys_with_usage(self: InMemoryStore, workspace_id: str) -> Any:
+                    current = threading.current_thread()
+                    if self is not target_store or (
+                        current is not loop_obj and not loop.owns_worker(current)
+                    ):
+                        return original(self, workspace_id)
+                    tid = threading.get_ident()
+                    storage_thread["id"] = tid
+                    loop.call_soon_threadsafe(started.set)
+                    if tid == loop_thread:
+                        worker_errors.append("console storage ran on the event loop")
+                        return original(self, workspace_id)
+                    with waits.unwatched():
+                        if not release.wait(timeout=GUARD):
+                            worker_errors.append("console storage ran on the blocked event loop")
+                    return original(self, workspace_id)
+
+                mp.setattr(
+                    InMemoryStore,
+                    "list_api_keys_with_usage",
+                    blocking_list_api_keys_with_usage,
+                )
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport,
+                    base_url="http://testserver",
+                    cookies={"tr_session": raw_session},
+                ) as client:
+                    began = loop.time()
+                    request = asyncio.create_task(client.get("/console/api-keys"))
+                    request.add_done_callback(lambda _: started.set())
+                    try:
+                        await started.wait()
+                        assert not request.done(), "blocked operation never started"
+                        await _five_heartbeats()
+                        assert not request.done()
+                        assert storage_thread["id"] != loop_thread
+                        assert loop.time() - began == 0
+                    except BaseException:
+                        release.set()
+                        await asyncio.gather(request, return_exceptions=True)
+                        raise
+                    release.set()
+                    response = await request
+                    assert response.status_code == 200
+                    assert loop.time() - began == 0
+        assert waits.waits == []
+        assert sum(waits.waits) == 0
+
+    asyncio.run(scenario(), loop_factory=FakeTimeLoop)
+    assert worker_errors == []
 
 
 def test_stripe_fragment_template_render_runs_off_loop_and_keeps_heartbeat_alive(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     app = create_app(Settings(environment="test"), init_observability=False)
-    raw_session = _active_console_session(app, "stripe-render-loop@example.com")
-    started = threading.Event()
+    raw_session = _active_console_session(app, "stripe-render-loop@example.com", monkeypatch)
     release = threading.Event()
     render_thread: dict[str, int] = {}
+    worker_errors: list[str] = []
     original_render = console_credits.render_template
 
     monkeypatch.setattr(
@@ -341,33 +391,60 @@ def test_stripe_fragment_template_render_runs_off_loop_and_keeps_heartbeat_alive
         lambda *_args, **_kwargs: ([], True),
     )
 
-    def blocking_render(*args: Any, **kwargs: Any) -> str:
-        render_thread["id"] = threading.get_ident()
-        started.set()
-        assert release.wait(timeout=2.0), "Stripe template blocked the event loop"
-        return original_render(*args, **kwargs)
-
-    monkeypatch.setattr(console_credits, "render_template", blocking_render)
-
     async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        assert isinstance(loop, FakeTimeLoop)
+        loop_obj = threading.current_thread()
         loop_thread = threading.get_ident()
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(
-            transport=transport,
-            base_url="http://testserver",
-            cookies={"tr_session": raw_session},
-        ) as client:
-            request = asyncio.create_task(client.get("/console/credits/stripe-details"))
-            try:
-                await _wait_until_started(started)
-                await _five_heartbeats()
-                assert render_thread["id"] != loop_thread
-            finally:
-                release.set()
-            response = await asyncio.wait_for(request, timeout=5.0)
-            assert response.status_code == 200
+        started = asyncio.Event()
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout=10.0))
+        with record_waits() as waits:
+            with loop.watch_workers(waits), pytest.MonkeyPatch.context() as mp:
+                def blocking_render(*args: Any, **kwargs: Any) -> str:
+                    current = threading.current_thread()
+                    if current is not loop_obj and not loop.owns_worker(current):
+                        return original_render(*args, **kwargs)
+                    tid = threading.get_ident()
+                    render_thread["id"] = tid
+                    loop.call_soon_threadsafe(started.set)
+                    if tid == loop_thread:
+                        worker_errors.append("Stripe template ran on the event loop")
+                        return original_render(*args, **kwargs)
+                    with waits.unwatched():
+                        if not release.wait(timeout=GUARD):
+                            worker_errors.append("Stripe template blocked the event loop")
+                    return original_render(*args, **kwargs)
+
+                mp.setattr(console_credits, "render_template", blocking_render)
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(
+                    transport=transport,
+                    base_url="http://testserver",
+                    cookies={"tr_session": raw_session},
+                ) as client:
+                    began = loop.time()
+                    request = asyncio.create_task(client.get("/console/credits/stripe-details"))
+                    request.add_done_callback(lambda _: started.set())
+                    try:
+                        await started.wait()
+                        assert not request.done(), "blocked operation never started"
+                        await _five_heartbeats()
+                        assert not request.done()
+                        assert render_thread["id"] != loop_thread
+                        assert loop.time() - began == 0
+                    except BaseException:
+                        release.set()
+                        await asyncio.gather(request, return_exceptions=True)
+                        raise
+                    release.set()
+                    response = await request
+                    assert response.status_code == 200
+                    assert loop.time() - began == 0
+        assert waits.waits == []
+        assert sum(waits.waits) == 0
+
+    asyncio.run(scenario(), loop_factory=FakeTimeLoop)
+    assert worker_errors == []
 
 
 def test_http_rate_limit_never_schedules_durable_store_work(
@@ -378,16 +455,22 @@ def test_http_rate_limit_never_schedules_durable_store_work(
         init_observability=False,
     )
     store_calls = 0
+    target_store = STORE.target
+    original = InMemoryStore.hit_rate_limit
 
-    def reject_store_hit(self: InMemoryStore, **_kwargs: Any) -> Any:
-        del self
+    def reject_store_hit(self: InMemoryStore, **kwargs: Any) -> Any:
         nonlocal store_calls
+        if self is not target_store:
+            return original(self, **kwargs)  # another test's store
         store_calls += 1
         raise AssertionError("HTTP limiter touched durable storage")
 
     monkeypatch.setattr(InMemoryStore, "hit_rate_limit", reject_store_hit)
 
     async def scenario() -> None:
+        # The loop's clock moves only on its own timers, so no request
+        # deadline (the body read's) can run out on a slow machine; none ran.
+        began = asyncio.get_running_loop().time()
         loop_thread = threading.get_ident()
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
@@ -402,8 +485,9 @@ def test_http_rate_limit_never_schedules_durable_store_work(
             assert response.status_code == 400
             assert threading.get_ident() == loop_thread
             assert store_calls == 0
+        assert asyncio.get_running_loop().time() == began
 
-    asyncio.run(scenario())
+    asyncio.run(scenario(), loop_factory=FakeTimeLoop)
 
 
 def test_public_read_rate_limit_stays_inline(
@@ -411,18 +495,33 @@ def test_public_read_rate_limit_stays_inline(
 ) -> None:
     seen_threads: list[int] = []
     original = InMemoryRateLimits.hit
+    original_init = InMemoryRateLimits.__init__
+    owner = threading.current_thread()
+    limits: list[InMemoryRateLimits] = []
+
+    def kept_init(self: InMemoryRateLimits, *args: Any, **kwargs: Any) -> None:
+        if threading.current_thread() is owner:
+            limits.append(self)
+        original_init(self, *args, **kwargs)
 
     def spy_hit(self: InMemoryRateLimits, **kwargs: Any) -> Any:
-        seen_threads.append(threading.get_ident())
+        # Any thread's, but only of this app's limiters.
+        if any(self is limiter for limiter in limits):
+            seen_threads.append(threading.get_ident())
         return original(self, **kwargs)
 
     monkeypatch.setattr(InMemoryRateLimits, "hit", spy_hit)
-    app = create_app(
-        Settings(environment="test", rate_limit_enabled=True),
-        init_observability=False,
-    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(InMemoryRateLimits, "__init__", kept_init)
+        app = create_app(
+            Settings(environment="test", rate_limit_enabled=True),
+            init_observability=False,
+        )
 
     async def scenario() -> None:
+        # The loop's clock moves only on its own timers, so no request
+        # deadline (the body read's) can run out on a slow machine; none ran.
+        began = asyncio.get_running_loop().time()
         loop_thread = threading.get_ident()
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
@@ -432,5 +531,6 @@ def test_public_read_rate_limit_stays_inline(
             response = await client.get("/v1/models")
         assert response.status_code == 200
         assert seen_threads == [loop_thread]
+        assert asyncio.get_running_loop().time() == began
 
-    asyncio.run(scenario())
+    asyncio.run(scenario(), loop_factory=FakeTimeLoop)

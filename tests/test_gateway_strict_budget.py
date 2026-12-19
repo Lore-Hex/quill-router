@@ -1,13 +1,33 @@
+from collections.abc import Iterator
+
+import pytest
 from fastapi.testclient import TestClient
 
 from tests.fakes.spanner import make_fake_store
+from tests.real_time_free import FakeClock, family_logs
+from trusted_router import storage_gcp, storage_gcp_io, strict_budget
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.storage import configure_store
 from trusted_router.strict_budget import strict_budget_slot
 
 
-def test_strict_gateway_holds_refund_and_backpressure(caplog):
+@pytest.fixture
+def caplog(caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureFixture]:
+    """pytest's caplog, holding only the lines of the threads this test runs:
+    a line another test's leftover thread writes is not this test's."""
+    with family_logs(caplog.handler):
+        yield caplog
+
+
+def test_strict_gateway_holds_refund_and_backpressure(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    clock = FakeClock(1000.375)
+    monkeypatch.setattr(strict_budget, "time", clock)
+    monkeypatch.setattr(storage_gcp, "time", clock)
+    monkeypatch.setattr(storage_gcp_io, "time", clock)
     store, db = make_fake_store()
     workspace = store.create_workspace("owner", "strict", trial_credit_microdollars=1_000_000)
     _, key = store.create_api_key(
@@ -47,6 +67,8 @@ def test_strict_gateway_holds_refund_and_backpressure(caplog):
     assert db.typed["tr_key_limit"][(key.hash, 0)]["reserved"] == held
     with strict_budget_slot(key.hash):
         busy = client.post("/v1/internal/gateway/authorize", json=body)
+    assert sum(clock.sleeps) == pytest.approx(1.0)
+    assert all(0 < s <= 0.025 for s in clock.sleeps)
     assert busy.status_code == 503, busy.text
     assert busy.headers["Retry-After"] == "1"
     assert "Strict budget authorization is busy" in busy.text

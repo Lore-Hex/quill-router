@@ -6,9 +6,10 @@ import copy
 import dataclasses
 import json
 import threading
-import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -16,12 +17,20 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
 
+from tests.real_time_free import GUARD, WakeableQueue, WatchingLock, family_failures, record_waits
 from trusted_router.config import Settings
 from trusted_router.gateway_boot import BootAuthHeader, boot_auth_digest
 from trusted_router.services import speculation_shadow as shadow
 from trusted_router.speculation_protocol import TrustedKey, verify_descriptor, verify_grant
 from trusted_router.storage_gcp_speculation_shadow import Transaction, table_name
 from trusted_router.storage_models import GatewayBoot
+
+
+@pytest.fixture(autouse=True)
+def worker_failures_fail_the_test() -> Iterator[None]:
+    """What ends a worker of the test's fails the test, not only warns."""
+    with family_failures():
+        yield
 
 
 class ReferenceStore:
@@ -174,24 +183,61 @@ def test_nonblocking_overflow_and_sticky_loss():
     assert dispatcher.loss.is_set()
 
 
+def _close_dispatcher(dispatcher: shadow.Dispatcher, pending: WakeableQueue) -> None:
+    dispatcher.stopped.set()
+    pending.close()
+    dispatcher.close()
+    if dispatcher.thread is not None:
+        dispatcher.thread.join(timeout=GUARD)
+        assert not dispatcher.thread.is_alive()
+
+
+def _watch_shadow_threads(monkeypatch: pytest.MonkeyPatch, waits) -> None:
+    real_thread = threading.Thread
+
+    def watched_thread(*args, **kwargs):
+        thread = real_thread(*args, **kwargs)
+        waits.watch(thread)
+        return thread
+
+    monkeypatch.setattr(shadow, "threading", SimpleNamespace(**{**vars(threading), "Thread": watched_thread}))
+
+
 def test_submit_does_not_wait_for_worker_io():
     store = ReferenceStore()
     entered = threading.Event()
     release = threading.Event()
-    def blocked():
-        entered.set()
-        release.wait(0.5)
-    store.ready = blocked
-    dispatcher = shadow.Dispatcher(store, "p")
-    dispatcher.start()
-    try:
-        assert entered.wait(2)
-        start = time.monotonic()
-        dispatcher.try_submit(shadow.Observation(dispatcher), 200, "success", {})
-        assert time.monotonic() - start < 0.1
-    finally:
-        release.set()
-        dispatcher.close()
+    worker_errors: list[str] = []
+    with record_waits() as waits, pytest.MonkeyPatch.context() as mp:
+        def blocked():
+            entered.set()
+            with waits.unwatched():
+                if not release.wait(GUARD):
+                    worker_errors.append("blocked worker release wait timed out")
+        store.ready = blocked
+        dispatcher = shadow.Dispatcher(store, "p")
+        dispatcher.lock = WatchingLock(dispatcher.lock)
+        pending = WakeableQueue()
+        dispatcher.pending = pending
+        _watch_shadow_threads(mp, waits)
+        dispatcher.start()
+        try:
+            with waits.unwatched():
+                assert pending.idle.wait(GUARD)
+            pending.expire()
+            with waits.unwatched():
+                assert entered.wait(GUARD)
+            dispatcher.try_submit(shadow.Observation(dispatcher), 200, "success", {})
+            assert not release.is_set()
+            assert dispatcher.pending.qsize() == 1
+            assert pending.timeouts[0] == 1
+        finally:
+            release.set()
+            with waits.unwatched():
+                _close_dispatcher(dispatcher, pending)
+    assert waits.waits == []
+    assert sum(waits.waits) == 0
+    assert worker_errors == []
 
 
 def facts():
@@ -510,15 +556,21 @@ def test_worker_failure_is_loud_and_sticky():
     store = ReferenceStore()
     store.ready = Mock(side_effect=RuntimeError("missing schema"))
     dispatcher = shadow.Dispatcher(store, "p")
+    dispatcher.lock = WatchingLock(dispatcher.lock)
+    pending = WakeableQueue()
+    dispatcher.pending = pending
     dispatcher.try_submit(shadow.Observation(dispatcher), 200, "success", {})
-    dispatcher.start()
-    deadline = time.monotonic() + 2
-    try:
-        while dispatcher.health == "starting" and time.monotonic() < deadline:
-            threading.Event().wait(0.01)
-        assert dispatcher.health == "shadow-storage-unavailable" and dispatcher.loss.is_set()
-    finally:
-        dispatcher.close()
+    with record_waits(threads=()) as waits, pytest.MonkeyPatch.context() as mp:
+        _watch_shadow_threads(mp, waits)
+        dispatcher.start()
+        try:
+            assert pending.idle.wait(GUARD)
+            assert pending.timeouts == [1, 1]
+            assert dispatcher.health == "shadow-storage-unavailable" and dispatcher.loss.is_set()
+        finally:
+            _close_dispatcher(dispatcher, pending)
+    assert waits.waits == []
+    assert sum(waits.waits) == 0
 
 
 def test_stale_policy_and_no_recovery_by_refresh():
@@ -624,18 +676,27 @@ def test_worker_rpc_accounting_is_separate_from_request():
         _SPANNER_RPC_COUNTER.get().increment()
     store.ready = read
     dispatcher = shadow.Dispatcher(store, "p")
+    dispatcher.lock = WatchingLock(dispatcher.lock)
+    pending = WakeableQueue()
+    dispatcher.pending = pending
     dispatcher.try_submit(shadow.Observation(dispatcher), 200, "success", {})
-    with count_spanner_rpcs() as request_counter:
+    with (
+        count_spanner_rpcs() as request_counter,
+        record_waits(threads=()) as waits,
+        pytest.MonkeyPatch.context() as mp,
+    ):
+        _watch_shadow_threads(mp, waits)
         request_counter.increment()
         dispatcher.start()
-        deadline = time.monotonic() + 2
         try:
-            while dispatcher.health == "starting" and time.monotonic() < deadline:
-                threading.Event().wait(0.01)
+            assert pending.idle.wait(GUARD)
+            assert pending.timeouts == [1, 1]
             assert dispatcher.total_rpcs >= 1
             assert request_counter.value() == 1
         finally:
-            dispatcher.close()
+            _close_dispatcher(dispatcher, pending)
+    assert waits.waits == []
+    assert sum(waits.waits) == 0
 
 
 @pytest.mark.parametrize("deadline", [2011, 2012, 2013, 2025, 2050])
@@ -1484,7 +1545,7 @@ def test_continuation_claim_is_atomic():
     capability = shadow.Continuation(observation)
     barrier = threading.Barrier(8)
     def claim():
-        barrier.wait(timeout=10)
+        barrier.wait(timeout=GUARD)
         return capability.claim()
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(lambda _: claim(), range(8)))

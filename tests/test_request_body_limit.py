@@ -16,7 +16,7 @@ from starlette.responses import StreamingResponse
 from starlette.types import Message, Receive, Scope, Send
 
 from tests.loop_clock import HANG_GUARD_SECONDS, skip_waits
-from trusted_router import storage_rate_limits
+from trusted_router import request_body_limit, storage_rate_limits
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.request_body_limit import (
@@ -25,6 +25,12 @@ from trusted_router.request_body_limit import (
     _InFlightBodyBudget,
 )
 from trusted_router.storage import STORE
+
+
+@pytest.fixture(autouse=True)
+def bodies_take_their_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What tests/conftest.py keeps from every other test: a body can be late."""
+    monkeypatch.setattr(request_body_limit, "asyncio", asyncio)
 
 
 def _scope(

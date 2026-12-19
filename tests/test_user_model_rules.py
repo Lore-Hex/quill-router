@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 
+from tests.real_time_free import GUARD, FakeTimeLoop, unwatched
 from trusted_router.config import Settings
 from trusted_router.services.safe_egress import (
     aassert_public_url,
@@ -230,63 +231,156 @@ async def test_malformed_urls_are_400_not_500(url: str) -> None:
     assert captured_sync.value.status_code == 400
 
 
-@pytest.mark.asyncio
-async def test_async_resolve_runs_off_the_event_loop(
+def test_async_resolve_runs_off_the_event_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A slow nameserver behind an attacker-chosen hostname must not stall
     every other request on the worker: the lookup runs in a thread and the
     loop keeps turning while it blocks."""
     import asyncio
-    import time
-
-    def slow_getaddrinfo(*_args: Any, **_kwargs: Any) -> list[Any]:
-        time.sleep(0.4)  # blocking on purpose: this is what a stuck resolver does
-        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
-
-    monkeypatch.setattr(socket, "getaddrinfo", slow_getaddrinfo)
-    ticks = 0
-
-    async def heartbeat() -> None:
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.02)
-            ticks += 1
-
-    beat = asyncio.create_task(heartbeat())
-    try:
-        await aresolve_public_or_reject("slow.example")
-    finally:
-        beat.cancel()
-    # ~20 ticks fit in 0.4s if the loop is free; a blocked loop yields ~0.
-    assert ticks >= 5, ticks
-
-
-@pytest.mark.asyncio
-async def test_async_resolve_is_bounded_by_a_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
     import threading
-    import time
+    from types import SimpleNamespace
 
     from trusted_router.services import safe_egress
 
-    monkeypatch.setattr(safe_egress, "RESOLVE_TIMEOUT_SECONDS", 0.2)
     release = threading.Event()
+    resolver_threads: list[int] = []
+    worker_errors: list[str] = []
+    ticks = 0
+
+    async def scenario() -> None:
+        nonlocal ticks
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.get_ident()
+        entered = asyncio.Event()
+
+        def slow_getaddrinfo(*_args: Any, **_kwargs: Any) -> list[Any]:
+            tid = threading.get_ident()
+            resolver_threads.append(tid)
+            loop.call_soon_threadsafe(entered.set)
+            if tid == loop_thread:
+                worker_errors.append("getaddrinfo ran on the event loop thread")
+            else:
+                # The test holds the lookup while it shows the loop turning.
+                with unwatched():
+                    if not release.wait(timeout=GUARD):
+                        worker_errors.append("getaddrinfo release wait timed out")
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
+
+        monkeypatch.setattr(
+            safe_egress,
+            "socket",
+            SimpleNamespace(**{**vars(socket), "getaddrinfo": slow_getaddrinfo}),
+        )
+        began = loop.time()
+        with loop.watch_executor() as executor_waits:
+            task = asyncio.create_task(aresolve_public_or_reject("slow.example"))
+            task.add_done_callback(lambda _: entered.set())
+
+            async def heartbeat() -> None:
+                nonlocal ticks
+                await entered.wait()
+                assert not task.done(), "resolve returned before getaddrinfo finished"
+                for _ in range(5):
+                    await asyncio.sleep(0.01)
+                    ticks += 1
+                    assert not task.done(), "resolve returned without awaiting getaddrinfo"
+                release.set()
+
+            beat = asyncio.create_task(heartbeat())
+            try:
+                await asyncio.gather(task, beat)
+            finally:
+                release.set()
+                if not beat.done():
+                    beat.cancel()
+                await asyncio.gather(task, beat, return_exceptions=True)
+            # Only the heartbeat's five ticks: a timed wait in the lookup's
+            # thread would move the loop's clock too.
+            assert loop.time() - began == pytest.approx(0.05)
+            assert executor_waits.waits == []
+
+    asyncio.run(scenario(), loop_factory=FakeTimeLoop)
+    assert worker_errors == []
+    assert resolver_threads and resolver_threads != [threading.get_ident()]
+    assert ticks == 5
+
+
+@pytest.mark.parametrize("timeout_override", [None, 0.2])
+def test_async_resolve_is_bounded_by_a_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    timeout_override: float | None,
+) -> None:
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+
+    from trusted_router.services import safe_egress
+
+    monkeypatch.setattr(safe_egress, "asyncio", asyncio)  # With the deadline that conftest takes away.
+    if timeout_override is None:
+        assert safe_egress.RESOLVE_TIMEOUT_SECONDS == 5.0
+    else:
+        monkeypatch.setattr(safe_egress, "RESOLVE_TIMEOUT_SECONDS", timeout_override)
+    expected = safe_egress.RESOLVE_TIMEOUT_SECONDS
+
+    release = threading.Event()
+    entered = threading.Event()
+    finished_thread = threading.Event()
+    worker_errors: list[str] = []
 
     def blackholed(*_args: Any, **_kwargs: Any) -> list[Any]:
-        release.wait(5.0)
-        return []
+        entered.set()
+        try:
+            if not release.wait(GUARD):
+                worker_errors.append("blackholed getaddrinfo wait timed out")
+            return []
+        finally:
+            finished_thread.set()
 
-    monkeypatch.setattr(socket, "getaddrinfo", blackholed)
-    started = time.monotonic()
-    try:
-        with pytest.raises(HTTPException) as captured:
-            await aresolve_public_or_reject("blackhole.example")
+    monkeypatch.setattr(
+        safe_egress,
+        "socket",
+        SimpleNamespace(**{**vars(socket), "getaddrinfo": blackholed}),
+    )
+
+    async def resolve() -> float:
+        began = asyncio.get_running_loop().time()
+        try:
+            with pytest.raises(HTTPException) as captured:
+                await aresolve_public_or_reject("blackhole.example")
+        finally:
+            release.set()
         assert captured.value.status_code == 400
-        assert time.monotonic() - started < 2.0
-    finally:
-        release.set()  # let the worker thread finish so the run stays clean
+        return asyncio.get_running_loop().time() - began
+
+    took = asyncio.run(resolve(), loop_factory=FakeTimeLoop)
+    if entered.is_set():
+        assert finished_thread.wait(GUARD)
+    assert worker_errors == []
+    assert took == pytest.approx(expected)
+    if timeout_override is not None:
+        assert took < 2.0
+
+    # A lookup finishing just before the configured timeout succeeds.
+    just_before = expected - 0.001
+
+    async def slow_public_to_thread(*_args: Any, **_kwargs: Any) -> list[Any]:
+        await asyncio.sleep(just_before)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 0))]
+
+    monkeypatch.setattr(
+        safe_egress,
+        "asyncio",
+        SimpleNamespace(**{**vars(asyncio), "to_thread": slow_public_to_thread}),
+    )
+
+    async def resolve_in_time() -> float:
+        began = asyncio.get_running_loop().time()
+        await aresolve_public_or_reject("in-time.example")
+        return asyncio.get_running_loop().time() - began
+
+    assert asyncio.run(resolve_in_time(), loop_factory=FakeTimeLoop) == pytest.approx(just_before)
 
 
 @pytest.mark.parametrize(

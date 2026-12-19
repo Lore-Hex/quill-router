@@ -109,12 +109,11 @@ def _client(
     )
 
 
-def test_a_client_told_no_clock_counts_elapsed_time() -> None:
+def test_a_client_told_no_clock_counts_elapsed_time(front_door_default_clock: Callable[[], float]) -> None:
     """The clocks of the tests below are theirs. Its own goes on while a call
     waits for an answer, which a clock of the process's work would not."""
-    defaults = inspect.signature(fd.FrontDoorClient).parameters
-    assert defaults["clock"].default is time.monotonic
-    assert defaults["sleep"].default is time.sleep
+    assert front_door_default_clock is time.monotonic
+    assert inspect.signature(fd.FrontDoorClient).parameters["sleep"].default is time.sleep
 
 
 def _sleeps_take(monkeypatch: pytest.MonkeyPatch, advance: Callable[[float], None]) -> None:

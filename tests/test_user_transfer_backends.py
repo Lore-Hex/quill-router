@@ -2,20 +2,28 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import os
 import threading
+import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any
 
+import psycopg
+import psycopg.sql
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from psycopg.conninfo import make_conninfo
 
 from tests.fakes.credit_hold import reserve_for_transfer
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
 from tests.fakes.spanner import make_fake_store
+from tests.real_time_free import GUARD, WatchingLock, freeze_spanner_clock
 from trusted_router.auth import Principal
 from trusted_router.config import Settings
 from trusted_router.routes import credit_transfers
@@ -233,69 +241,249 @@ def test_pause_committed_after_route_validation_refuses_transfer(
         assert store.list_credit_movements(wid, kinds=["user_transfer_out", "user_transfer_in"]) == []
 
 
-@pytest.mark.parametrize("backend_name", ["memory", "postgres", "spanner"])
-def test_daily_cap_races_across_owned_workspaces(
-    backend_name: str, monkeypatch: pytest.MonkeyPatch,
+def _until_one_waits_for(
+    dsn: str,
+    backend_pid: int,
+    peer_pid: Callable[[], int | None],
+    *,
+    unless: threading.Event,
 ) -> None:
-    if backend_name == "memory":
-        store: Any = InMemoryStore()
-    elif backend_name == "spanner":
-        store, _ = make_fake_store()
-    else:
-        dsn = os.environ.get("TR_CONFORMANCE_POSTGRES_DSN")
-        if not dsn:
-            pytest.skip("concurrent Postgres transactions need TR_CONFORMANCE_POSTGRES_DSN")
-        store = PostgresStore(dsn)
-        store.apply_schema()
-    unique = uuid.uuid4().hex
-    alice = store.ensure_user(f"race-alice-{unique}@example.com", trial_credit_microdollars=0)
-    bob = store.ensure_user(f"race-bob-{unique}@example.com", trial_credit_microdollars=0)
-    senders = [store.create_workspace(alice.id, str(i), trial_credit_microdollars=0).id for i in range(2)]
-    recipients = [store.create_workspace(bob.id, str(i), trial_credit_microdollars=0).id for i in range(2)]
-    for wid in senders:
-        store.credit_workspace_once(wid, 10_000_000, f"fund-{wid}")
-    start = threading.Barrier(2)
-    observed = threading.Event()
-    read_lock = threading.Lock()
-    readers: set[int] = set()
+    """Return once the peer connection waits for a lock this one holds, or the event is set."""
+    deadline = time.monotonic() + GUARD
+    with psycopg.connect(dsn, autocommit=True) as watcher:
+        while not unless.is_set():
+            waiting_pid = peer_pid()
+            if waiting_pid is not None and watcher.execute(
+                "SELECT 1 FROM pg_stat_activity "
+                "WHERE pid = %s AND %s = ANY(pg_blocking_pids(pid))",
+                (waiting_pid, backend_pid),
+            ).fetchone():
+                return
+            assert time.monotonic() < deadline, "the other transfer neither waited nor read the cap"
 
-    def after_cap_read() -> None:
-        # Hold the first snapshot before debit so an unprotected second
-        # transaction can read the same usage. Correct locks serialize this;
-        # Spanner instead lets both read and aborts/retries a stale transaction.
-        with read_lock:
-            readers.add(threading.get_ident())
-            if len(readers) == 2:
-                observed.set()
-        observed.wait(timeout=0.5)
 
-    if backend_name == "memory":
-        class Counter(dict):
-            def get(self, key: Any, default: Any = None) -> Any:
-                value = super().get(key, default)
-                after_cap_read()
-                return value
-        store.user_transfer_daily = Counter()
-    else:
-        original = type(store)._read_entity_tx
-        def read(self: Any, tx: Any, kind: str, *args: Any, **kwargs: Any) -> Any:
-            value = original(self, tx, kind, *args, **kwargs)
-            if kind == "user_transfer_daily":
-                after_cap_read()
-            return value
-        monkeypatch.setattr(type(store), "_read_entity_tx", read)
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_spanner_clock(monkeypatch)
 
-    def send(i: int) -> str:
-        start.wait(timeout=5)
-        return store.transfer_workspace_credits(senders[i], recipients[i], 2_000_000,
-            f"race-{unique}-{i}", daily_cap_microdollars=3_000_000)[0]
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        outcomes = list(executor.map(send, range(2)))
-    assert sorted(outcomes) == ["accepted", "daily_limit"]
-    assert sum(len(store.list_credit_movements(wid, kinds=["user_transfer_out"])) for wid in senders) == 1
-    assert sum(live_credit_summary(wid, store=store)["available"] for wid in senders) == 18_000_000
-    assert sum(live_credit_summary(wid, store=store)["available"] for wid in recipients) == 2_000_000
+def _freeze_backend_dt(monkeypatch: pytest.MonkeyPatch, backend_name: str, when: dt.datetime) -> None:
+    real_datetime = dt.datetime
+
+    class _FrozenDateTimeMeta(type):
+        def __instancecheck__(cls, instance: object) -> bool:
+            return isinstance(instance, real_datetime)
+
+        def __getattr__(cls, name: str) -> Any:
+            return getattr(real_datetime, name)
+
+    class _FrozenDateTime(metaclass=_FrozenDateTimeMeta):
+        def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+            return real_datetime(*args, **kwargs)
+
+        @staticmethod
+        def now(tz: Any = None) -> dt.datetime:
+            return when.astimezone(tz) if tz is not None else when.replace(tzinfo=None)
+
+    from trusted_router import storage as storage_mod
+    from trusted_router import storage_gcp as gcp_mod
+    from trusted_router import storage_postgres as pg_mod
+
+    target = {"memory": storage_mod, "postgres": pg_mod, "spanner": gcp_mod}[backend_name]
+    monkeypatch.setattr(target, "dt", SimpleNamespace(**{**vars(dt), "datetime": _FrozenDateTime}))
+
+
+def test_daily_cap_uses_backend_clock_when_now_is_omitted(
+    backend: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, ids = backend
+    when = dt.datetime(2026, 12, 15, 12, 0, 0, tzinfo=dt.UTC)
+    name = (
+        "memory"
+        if isinstance(store, InMemoryStore)
+        else "postgres"
+        if isinstance(store, PostgresStore)
+        else "spanner"
+    )
+    _freeze_backend_dt(monkeypatch, name, when)
+    outcome, movement = store.transfer_workspace_credits(
+        ids["a1"], ids["b"], 2_000_000, "default-now-one", daily_cap_microdollars=3_000_000,
+    )
+    assert outcome == "accepted" and movement is not None
+    assert movement.created_at == "2026-12-15T12:00:00Z"
+    assert store.transfer_workspace_credits(
+        ids["a2"], ids["b"], 2_000_000, "default-now-two", daily_cap_microdollars=3_000_000,
+    ) == ("daily_limit", None)
+
+
+@pytest.mark.parametrize("backend_name", ["memory", "postgres", "spanner"])
+@pytest.mark.parametrize("pass_now", [True, False])
+def test_daily_cap_races_across_owned_workspaces(
+    backend_name: str, pass_now: bool,
+) -> None:
+    dsn = ""
+    # Undone in reverse: the store's close, then its schema's drop, which is
+    # tried even when the close raises.
+    cleanup = contextlib.ExitStack()
+    try:
+        if backend_name == "memory":
+            store: Any = InMemoryStore()
+        elif backend_name == "spanner":
+            store, _ = make_fake_store()
+        else:
+            dsn = os.environ.get("TR_CONFORMANCE_POSTGRES_DSN") or ""
+            if not dsn:
+                pytest.skip("concurrent Postgres transactions need TR_CONFORMANCE_POSTGRES_DSN")
+            # Its own schema. Another test's schema setup on the shared server
+            # (ALTER TABLE ... IF NOT EXISTS) takes its table's lock even when
+            # nothing changes; queued behind this test's open transaction, it
+            # would hold the other transfer behind it, which then never waits
+            # on this one.
+            schema_name = f"race_{uuid.uuid4().hex}"
+            private_schema = psycopg.sql.Identifier(schema_name)
+            server_dsn = dsn
+
+            def drop_schema() -> None:
+                with psycopg.connect(server_dsn, autocommit=True) as admin:
+                    admin.execute(psycopg.sql.SQL("DROP SCHEMA {} CASCADE").format(private_schema))
+
+            with psycopg.connect(server_dsn, autocommit=True) as admin:
+                admin.execute(psycopg.sql.SQL("CREATE SCHEMA {}").format(private_schema))
+                cleanup.callback(drop_schema)  # before the close, which can fail too
+            dsn = make_conninfo(server_dsn, options=f"-c search_path={schema_name}")
+            store = PostgresStore(dsn)
+            cleanup.callback(store.close)
+            store.apply_schema()
+        unique = uuid.uuid4().hex
+        when = dt.datetime(2026, 12, 15, 12, 0, 0, tzinfo=dt.UTC)
+        alice = store.ensure_user(f"race-alice-{unique}@example.com", trial_credit_microdollars=0)
+        bob = store.ensure_user(f"race-bob-{unique}@example.com", trial_credit_microdollars=0)
+        senders = [store.create_workspace(alice.id, str(i), trial_credit_microdollars=0).id for i in range(2)]
+        recipients = [store.create_workspace(bob.id, str(i), trial_credit_microdollars=0).id for i in range(2)]
+        for wid in senders:
+            store.credit_workspace_once(wid, 10_000_000, f"fund-{wid}")
+        start = threading.Barrier(2)
+        observed = threading.Event()
+        read_lock = threading.Lock()
+        readers: set[int] = set()
+        transfer_threads: set[int] = set()
+        pids: dict[int, int] = {}
+        watched_lock: WatchingLock | None = None
+
+        def peer_pid_for(caller_tid: int) -> int | None:
+            with read_lock:
+                for tid, pid in pids.items():
+                    if tid != caller_tid and tid in transfer_threads:
+                        return pid
+            return None
+
+        def after_cap_read(tx: Any = None) -> None:
+            # Hold the first snapshot before debit so an unprotected second
+            # transaction can read the same usage. Correct locks serialize this;
+            # Spanner instead lets both read and aborts/retries a stale transaction.
+            caller_tid = threading.get_ident()
+            with read_lock:
+                readers.add(caller_tid)
+                if len(readers) == 2:
+                    observed.set()
+            if backend_name == "postgres":
+                # Postgres serializes via row locks inside the server, outside Python:
+                # wait for the second transfer's own backend PID to block on this one.
+                _until_one_waits_for(
+                    dsn,
+                    tx.info.backend_pid,
+                    lambda: peer_pid_for(caller_tid),
+                    unless=observed,
+                )
+            else:
+                assert observed.wait(timeout=GUARD)
+
+        with pytest.MonkeyPatch.context() as mp:
+            if not pass_now:
+                _freeze_backend_dt(mp, backend_name, when)
+            if backend_name == "memory":
+                watched_lock = WatchingLock(store._lock, observed.set)
+                store._lock = watched_lock
+
+                class Counter(dict):
+                    def get(self, key: Any, default: Any = None) -> Any:
+                        value = super().get(key, default)
+                        with read_lock:
+                            is_transfer = threading.get_ident() in transfer_threads
+                        if is_transfer:
+                            after_cap_read()
+                        return value
+                store.user_transfer_daily = Counter()
+            else:
+                if backend_name == "postgres":
+                    original_run = type(store)._run_transaction
+
+                    def run_tx(self: Any, operation: Any) -> Any:
+                        if self is not store:
+                            return original_run(self, operation)
+
+                        def wrapped(conn: Any) -> Any:
+                            tid = threading.get_ident()
+                            with read_lock:
+                                if tid in transfer_threads:
+                                    pids[tid] = conn.info.backend_pid
+                            return operation(conn)
+
+                        return original_run(self, wrapped)
+
+                    mp.setattr(type(store), "_run_transaction", run_tx)
+                original = type(store)._read_entity_tx
+
+                def read(self: Any, tx: Any, kind: str, *args: Any, **kwargs: Any) -> Any:
+                    value = original(self, tx, kind, *args, **kwargs)
+                    if self is store and kind == "user_transfer_daily":
+                        with read_lock:
+                            is_transfer = threading.get_ident() in transfer_threads
+                        if is_transfer:
+                            after_cap_read(tx)
+                    return value
+                mp.setattr(type(store), "_read_entity_tx", read)
+
+            def send(i: int) -> str:
+                tid = threading.get_ident()
+                with read_lock:
+                    transfer_threads.add(tid)
+                try:
+                    start.wait(timeout=GUARD)
+                    extra = {"now": when} if pass_now else {}
+                    return store.transfer_workspace_credits(
+                        senders[i],
+                        recipients[i],
+                        2_000_000,
+                        f"race-{unique}-{i}",
+                        daily_cap_microdollars=3_000_000,
+                        **extra,
+                    )[0]
+                except BaseException:
+                    start.abort()
+                    observed.set()
+                    raise
+                finally:
+                    with read_lock:
+                        transfer_threads.discard(tid)
+                        pids.pop(tid, None)
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                outcomes = list(executor.map(send, range(2)))
+        if watched_lock is not None:
+            assert watched_lock.timeouts == []
+        assert sorted(outcomes) == ["accepted", "daily_limit"]
+        movements = [
+            movement
+            for wid in senders
+            for movement in store.list_credit_movements(wid, kinds=["user_transfer_out"])
+        ]
+        assert len(movements) == 1
+        assert movements[0].created_at == "2026-12-15T12:00:00Z"
+        assert sum(live_credit_summary(wid, store=store)["available"] for wid in senders) == 18_000_000
+        assert sum(live_credit_summary(wid, store=store)["available"] for wid in recipients) == 2_000_000
+    finally:
+        cleanup.close()
 
 
 @pytest.mark.parametrize("backend_name", ["memory", "postgres", "spanner"])

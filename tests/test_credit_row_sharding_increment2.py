@@ -3,13 +3,21 @@ from __future__ import annotations
 import json
 import random
 import threading
-import time
 from collections import Counter
 from typing import Any
 
 import pytest
 
 from tests.fakes.spanner import make_fake_store
+from tests.real_time_free import (
+    GUARD,
+    FakeClock,
+    StartBarrier,
+    WatchingLock,
+    freeze_spanner_clock,
+    run_threads,
+    unwatched,
+)
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome, authorize_atomic
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE
 from trusted_router.storage_gcp_credit_shards import (
@@ -17,6 +25,11 @@ from trusted_router.storage_gcp_credit_shards import (
     randomized_credit_shards,
 )
 from trusted_router.storage_models import CreditAccount
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    freeze_spanner_clock(monkeypatch)
 
 
 def _credit_row(
@@ -236,33 +249,57 @@ def test_shard_count_cache_hits_expires_and_is_bounded() -> None:
 
 
 def test_shard_count_cache_singleflights_same_workspace_miss() -> None:
-    cache = CreditShardCountCache(ttl_seconds=60, max_entries=100)
+    cache = CreditShardCountCache(ttl_seconds=60, max_entries=100, clock=FakeClock().monotonic)
     load_count = 0
+    contenders = 0
     load_lock = threading.Lock()
-    start = threading.Barrier(9)
+    all_collided = threading.Event()
+
+    def on_contend() -> None:
+        nonlocal contenders
+        with load_lock:
+            contenders += 1
+            if contenders == 7:
+                all_collided.set()
+
+    stripe = hash("hot-workspace") % len(cache._load_locks)
+    locks = list(cache._load_locks)
+    watched_lock = WatchingLock(locks[stripe], on_contend)
+    locks[stripe] = watched_lock  # type: ignore[assignment]
+    cache._load_locks = tuple(locks)  # type: ignore[assignment]
+
+    start = StartBarrier(8)
     results: list[int] = []
 
     def loader() -> int:
         nonlocal load_count
         with load_lock:
             load_count += 1
-        time.sleep(0.02)
+            if load_count >= 2:
+                all_collided.set()
+        # The test holds the load until the other seven wait on its lock.
+        with unwatched():
+            assert all_collided.wait(timeout=GUARD)
         return 16
 
     def worker() -> None:
-        start.wait(timeout=5)
-        results.append(cache.get("hot-workspace", loader))
+        try:
+            start.wait()
+            value = cache.get("hot-workspace", loader)
+            with load_lock:
+                results.append(value)
+        except BaseException:
+            all_collided.set()
+            start.abort()
+            raise
 
-    threads = [threading.Thread(target=worker) for _ in range(8)]
-    for thread in threads:
-        thread.start()
-    start.wait(timeout=5)
-    for thread in threads:
-        thread.join(timeout=5)
-        assert not thread.is_alive()
+    # Each worker's timed waits stay within the 5 s a join used to allow.
+    run_threads([worker for _ in range(8)], within=5)
 
+    assert watched_lock.timeouts == []
     assert results == [16] * 8
     assert load_count == 1
+    assert contenders == 7
 
 
 def test_store_byok_path_does_not_load_credit_shard_configuration(
@@ -302,34 +339,33 @@ def test_concurrent_sharded_reserves_never_exceed_global_cap() -> None:
     per_shard_credit = 40
     estimate = 10
     store, database, key = _seed([per_shard_credit] * shard_count)
-    start = threading.Barrier(65)
+    start = StartBarrier(64)
     outcomes: list[str] = []
     outcomes_lock = threading.Lock()
 
     def worker(index: int) -> None:
-        order = randomized_credit_shards(
-            shard_count,
-            rng=random.Random(index),  # noqa: S311 - deterministic test distribution
-        )
-        start.wait(timeout=10)
-        result = _authorize(
-            store,
-            workspace_id="ws-sharded",
-            key_hash=key.hash,
-            estimate=estimate,
-            candidates=order,
-            scope=f"request-{index}",
-        )
-        with outcomes_lock:
-            outcomes.append(result["outcome"])
+        try:
+            order = randomized_credit_shards(
+                shard_count,
+                rng=random.Random(index),  # noqa: S311 - deterministic test distribution
+            )
+            start.wait()
+            result = _authorize(
+                store,
+                workspace_id="ws-sharded",
+                key_hash=key.hash,
+                estimate=estimate,
+                candidates=order,
+                scope=f"request-{index}",
+            )
+            with outcomes_lock:
+                outcomes.append(result["outcome"])
+        except BaseException:
+            start.abort()
+            raise
 
-    threads = [threading.Thread(target=worker, args=(index,)) for index in range(64)]
-    for thread in threads:
-        thread.start()
-    start.wait(timeout=10)
-    for thread in threads:
-        thread.join(timeout=15)
-        assert not thread.is_alive()
+    # Each worker's timed waits stay within the 15 s a join used to allow.
+    run_threads([lambda index=index: worker(index) for index in range(64)], within=15)
 
     capacity = shard_count * per_shard_credit // estimate
     assert outcomes.count(AuthorizeOutcome.ACCEPTED) == capacity

@@ -14,12 +14,15 @@ import asyncio
 import concurrent.futures
 import datetime as dt
 import json
-import time
+import threading
+from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.real_time_free import GUARD, FakeClock, WatchingLock
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes import public as public_routes
@@ -243,27 +246,96 @@ def test_heartbeat_read_your_write_masks_stale_analytics_snapshot(
     assert all(read["probe_type"] == "heartbeat" for read in reads)
 
 
+@pytest.mark.parametrize("entry", ["write_heartbeat", "record_heartbeat"])
 def test_concurrent_heartbeat_calls_write_one_bucket(
     monkeypatch: pytest.MonkeyPatch,
+    entry: str,
 ) -> None:
-    store_type = type(STORE.target)
+    target_store = STORE.target
+    store_type = type(target_store)
     original = store_type.record_synthetic_probe_sample
+    state_lock = threading.Lock()
+    workers: set[int] = set()
+    writes = 0
+    contended = 0
+    collided = threading.Event()
+    errors: list[str] = []
+
+    def on_contend() -> None:
+        nonlocal contended
+        with state_lock:
+            contended += 1
+            if contended == 11:
+                collided.set()
 
     def slow_record(self: object, sample: object) -> None:
-        time.sleep(0.01)
+        nonlocal writes
+        with state_lock:
+            is_worker = threading.get_ident() in workers
+        if self is not target_store or not is_worker:
+            original(self, sample)  # type: ignore[arg-type]
+            return
+        with state_lock:
+            writes += 1
+            if writes >= 2:
+                collided.set()
+        if not collided.wait(timeout=GUARD):
+            with state_lock:
+                errors.append("heartbeat collision wait timed out")
         original(self, sample)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(store_type, "record_synthetic_probe_sample", slow_record)
+    fixed_wall = dt.datetime.now(dt.UTC).timestamp()
+    monkeypatch.setattr(
+        fleet,
+        "time",
+        SimpleNamespace(time=lambda: fixed_wall, perf_counter=FakeClock().perf_counter),
+    )
+    watched_lock = WatchingLock(fleet._HEARTBEAT_LOCK, on_contend)
     settings = _settings()
     target = "job:concurrent-heartbeat"
-    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
-        list(pool.map(lambda _: record_heartbeat(target, settings=settings), range(24)))
+
+    def call(_: int) -> None:
+        tid = threading.get_ident()
+        with state_lock:
+            workers.add(tid)
+        try:
+            getattr(fleet, entry)(target, settings=settings)
+        finally:
+            with state_lock:
+                workers.discard(tid)
+
+    write = fleet.write_heartbeat
+
+    def checked_write(name: str, **kwargs: Any) -> None:
+        # record_heartbeat logs a failure and returns, so it is kept here.
+        try:
+            write(name, **kwargs)
+        except BaseException as exc:
+            if name == target:
+                with state_lock:
+                    errors.append(f"{type(exc).__name__}: {exc}")
+            raise
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(fleet, "write_heartbeat", checked_write)
+        mp.setattr(fleet, "_HEARTBEAT_LOCK", watched_lock)
+        mp.setattr(store_type, "record_synthetic_probe_sample", slow_record)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+                list(pool.map(call, range(24)))
+        finally:
+            collided.set()
+
+    assert errors == []
+    assert watched_lock.timeouts == []
 
     samples = STORE.synthetic_probe_samples(
         target=target,
         probe_type="heartbeat",
         limit=100,
     )
+    assert writes == 1
+    assert contended >= 11
     assert len(samples) == 1
 
 

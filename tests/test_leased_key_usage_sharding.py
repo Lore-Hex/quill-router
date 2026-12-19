@@ -7,12 +7,15 @@ import hashlib
 import threading
 import time
 from collections import Counter
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from google.api_core.exceptions import DeadlineExceeded
 
+from tests import metered_waits
+from tests.real_time_free import GUARD
 from tests.test_fastpath_pilot_route import (
     _body,
     _pilot,
@@ -44,11 +47,27 @@ from trusted_router.storage_gcp_leased_key_usage import (
 
 
 @pytest.fixture(autouse=True)
-def _allow_cold_thread_scheduling(monkeypatch: pytest.MonkeyPatch) -> None:
+def _allow_cold_thread_scheduling(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     # Ordinary tests wait for their tiny read rather than racing the production
     # 100 ms cold fallback. Wait-specific tests supply controlled Events.
     from trusted_router import storage_gcp_leased_key_usage as cache_module
     monkeypatch.setattr(cache_module, 'WAIT_SECONDS', 120.0)  # a hang guard
+    # So no caller tells of a reader that waits by itself (a back-off), which
+    # holds one of the eight slots meanwhile. None may.
+    run_read, waited = cache_module._run_read, []
+    def metered(*args: Any) -> None:
+        began = metered_waits.mark()
+        try:
+            run_read(*args)
+        finally:
+            waited.append(metered_waits.spent_since(began))
+    monkeypatch.setattr(cache_module, '_run_read', metered)
+    yield
+    for reader in threading.enumerate():
+        if reader.name == 'leased-key-usage':
+            reader.join(GUARD)
+            assert not reader.is_alive()
+    assert not any(waited), f'readers waited by themselves: {waited} s'
 
 
 def _expected(aid: str, n: int) -> int:
@@ -249,7 +268,7 @@ def test_stalled_lookup_late_result_fills_cache(
     class ExpiredWait(threading.Event):
         def wait(self, timeout: float | None = None) -> bool:
             assert timeout is not None and 0 <= timeout <= WAIT_SECONDS
-            assert started.wait(1)
+            assert started.wait(GUARD)
             return False
     real_start = LeasedKeyUsageShardCache._start
     def start(self: Any, kh: str, entry: Any, loader: Any) -> None:
@@ -258,7 +277,7 @@ def test_stalled_lookup_late_result_fills_cache(
     def stalled(self: Any, key_hash: str) -> int:
         reads.append(key_hash)
         started.set()
-        assert release.wait(1)
+        assert release.wait(GUARD)
         return 16
     monkeypatch.setattr(LeasedKeyUsageShardCache, '_start', start)
     monkeypatch.setattr(storage_gcp.SpannerStore, '_read_leased_key_usage_shard_count', stalled)
@@ -269,7 +288,7 @@ def test_stalled_lookup_late_result_fills_cache(
         now[0] = 7.0
     finally:
         release.set()
-        assert finished.wait(2)
+        assert finished.wait(GUARD)
     _settle(store, workspace, key, 'auth-leased-1')
     assert db.typed[KEY_LIMIT_TABLE][(key.hash, 12)]['usage'] == 700
     assert db.typed[KEY_LIMIT_TABLE][(key.hash, 0)]['usage'] == 700
@@ -294,11 +313,11 @@ def test_worker_scheduled_after_600_ms_still_fills_cache(monkeypatch: pytest.Mon
         calls.append(1)
         ticks[0] = 0.6
         started.set()
-        assert release.wait(2)
+        assert release.wait(GUARD)
         real_load(self, *args)
     class ExpiredWait(threading.Event):
         def wait(self, timeout: float | None = None) -> bool:
-            assert started.wait(1)
+            assert started.wait(GUARD)
             return False
     real_start = LeasedKeyUsageShardCache._start
     def start(self: Any, kh: str, entry: Any, loader: Any) -> None:
@@ -311,7 +330,7 @@ def test_worker_scheduled_after_600_ms_still_fills_cache(monkeypatch: pytest.Mon
         assert db.typed[KEY_LIMIT_TABLE][(key.hash, 0)]['usage'] == 700
     finally:
         release.set()
-        assert cache_module._wait_for_idle_reads(2)
+        assert cache_module._wait_for_idle_reads(GUARD)
     _settle(store, workspace, key, 'auth-leased-1')
     assert db.typed[KEY_LIMIT_TABLE][(key.hash, 12)]['usage'] == 700
     assert db.typed[KEY_LIMIT_TABLE][(key.hash, 0)]['usage'] == 700
@@ -358,7 +377,7 @@ def test_idle_read_wait_covers_late_worker_and_patched_methods(
     wrapper_finished, release_wrapper = threading.Event(), threading.Event()
     class ExpiredWait(threading.Event):
         def wait(self, timeout: float | None = None) -> bool:
-            assert started.wait(1)
+            assert started.wait(GUARD)
             return False
     real_start = LeasedKeyUsageShardCache._start
     def start(self: Any, kh: str, entry: Any, loader: Any) -> None:
@@ -366,13 +385,13 @@ def test_idle_read_wait_covers_late_worker_and_patched_methods(
         entry.done = ExpiredWait()
     def blocked(self: Any, kh: str) -> int:
         started.set()
-        assert release.wait(2)
+        assert release.wait(GUARD)
         return 16
     real_load = LeasedKeyUsageShardCache._load
     def load(self: Any, *args: Any) -> None:
         real_load(self, *args)
         wrapper_finished.set()
-        assert release_wrapper.wait(2)
+        assert release_wrapper.wait(GUARD)
     monkeypatch.setattr(LeasedKeyUsageShardCache, '_start', start)
     monkeypatch.setattr(storage_gcp.SpannerStore, '_read_leased_key_usage_shard_count', blocked)
     if wrapped_load:
@@ -385,12 +404,12 @@ def test_idle_read_wait_covers_late_worker_and_patched_methods(
         monkeypatch.setattr(cache_module, '_READ_SLOTS', replacement)
         release.set()
         if wrapped_load:
-            assert wrapper_finished.wait(1)
+            assert wrapper_finished.wait(GUARD)
             assert not cache_module._wait_for_idle_reads(0.001)
     finally:
         release.set()
         release_wrapper.set()
-        assert cache_module._wait_for_idle_reads(2)
+        assert cache_module._wait_for_idle_reads(GUARD)
     # Public semaphore operations prove the correct slot was released exactly
     # once, without inspecting semaphore internals or assuming its identity.
     for semaphore in (slots, replacement):
@@ -434,18 +453,18 @@ def test_expired_entry_settles_without_waiting_for_refresh(monkeypatch: pytest.M
     def blocked(self: Any, kh: str) -> int:
         reads.append(kh)
         started.set()
-        assert release.wait(1)
+        assert release.wait(GUARD)
         return 4
     monkeypatch.setattr(LeasedKeyUsageShardCache, '_start', start)
     monkeypatch.setattr(storage_gcp.SpannerStore, '_read_leased_key_usage_shard_count', blocked)
     try:
         _settle(store, workspace, key, 'growth-0')
-        assert started.wait(1)
+        assert started.wait(GUARD)
         assert not finished.is_set()
         assert db.typed[KEY_LIMIT_TABLE][(key.hash, 6)]['usage'] == 700
     finally:
         release.set()
-        assert finished.wait(2)
+        assert finished.wait(GUARD)
     _settle(store, workspace, key, 'auth-leased-1')
     assert _expected('auth-leased-1', 4) == 0
     assert db.typed[KEY_LIMIT_TABLE][(key.hash, 0)]['usage'] == 700
@@ -471,7 +490,7 @@ def test_refresh_failure_keeps_last_good_count(
     monkeypatch.setattr(storage_gcp.SpannerStore, '_read_leased_key_usage_shard_count', lookup)
     now[0] = CACHE_TTL_SECONDS
     _settle(store, workspace, key, 'auth-leased-1')
-    assert finished.wait(1)
+    assert finished.wait(GUARD)
     _settle(store, workspace, key, 'growth-0')
     assert db.typed[KEY_LIMIT_TABLE][(key.hash, 12)]['usage'] == 700
     assert db.typed[KEY_LIMIT_TABLE][(key.hash, 6)]['usage'] == 700
@@ -486,7 +505,7 @@ def test_refresh_failure_keeps_last_good_count(
     finished.clear()
     now[0] = CACHE_TTL_SECONDS + RETRY_SECONDS
     _settle(store, workspace, key, 'refresh-retry')
-    assert finished.wait(1)
+    assert finished.wait(GUARD)
     assert reads == [key.hash, key.hash]
     assert caplog.text.count('metric=leased_key_usage_shard_refresh_failed_total') == 2
     assert cache.get(key.hash, lambda: 4) == 16
@@ -517,12 +536,12 @@ def test_cache_ttl_and_one_lookup_across_settles(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(storage_gcp.SpannerStore, '_read_leased_key_usage_shard_count', lookup)
     for i in range(10):
         _settle(store, workspace, key, f'cached-{i}')
-    assert finished.wait(1)
+    assert finished.wait(GUARD)
     assert reads == [key.hash]
     finished.clear()
     now[0] = CACHE_TTL_SECONDS
     _settle(store, workspace, key, 'after-ttl')
-    assert finished.wait(1)
+    assert finished.wait(GUARD)
     assert reads == [key.hash, key.hash]
 
 
@@ -552,13 +571,13 @@ def test_evicted_inflight_read_is_shared_and_never_reinserts(monkeypatch: pytest
     def blocked() -> int:
         reads.append(1)
         started.set()
-        assert release.wait(1)
+        assert release.wait(GUARD)
         return 16
     # Expire only a's cold wait explicitly; b/c still get the generous
     # ordinary-test wait. Eviction behavior does not need a real timeout.
     class ExpiredWait(threading.Event):
         def wait(self, timeout: float | None = None) -> bool:
-            assert started.wait(1)
+            assert started.wait(GUARD)
             return False
     real_start = LeasedKeyUsageShardCache._start
     def start(self: Any, kh: str, entry: Any, loader: Any) -> None:
@@ -569,7 +588,7 @@ def test_evicted_inflight_read_is_shared_and_never_reinserts(monkeypatch: pytest
     with ThreadPoolExecutor(max_workers=1) as pool:
         first = pool.submit(cache.get, 'a', blocked)
         try:
-            assert started.wait(1)
+            assert started.wait(GUARD)
             assert cache.get('b', lambda: 4) == 4
             assert list(cache._entries) == ['b']
             # This concurrent caller shares the evicted, still-running read.
@@ -579,8 +598,8 @@ def test_evicted_inflight_read_is_shared_and_never_reinserts(monkeypatch: pytest
             finished.clear()
         finally:
             release.set()
-        assert finished.wait(1)
-        assert first.result(timeout=1) in (1, 16)
+        assert finished.wait(GUARD)
+        assert first.result(timeout=GUARD) in (1, 16)
     assert reads == [1]
     assert list(cache._entries) == ['c']
     assert not cache._inflight
@@ -597,7 +616,7 @@ def test_no_read_slot_preserves_good_count_and_retries_cold(caplog: pytest.LogCa
     acquired = 0
     try:
         for _ in range(8):
-            assert _READ_SLOTS.acquire(timeout=1)
+            assert _READ_SLOTS.acquire(timeout=GUARD)
             acquired += 1
         for _ in range(3):
             assert cache.get('warm', forbidden) == 16
@@ -610,7 +629,7 @@ def test_no_read_slot_preserves_good_count_and_retries_cold(caplog: pytest.LogCa
     now[0] += RETRY_SECONDS
     assert cache.get('cold', lambda: 2) == 2
     assert cache.get('warm', lambda: 4) == 16
-    assert cache._entries['warm'].done.wait(1)
+    assert cache._entries['warm'].done.wait(GUARD)
     assert cache.get('warm', forbidden) == 4
 
 
@@ -704,11 +723,11 @@ def test_cache_coalesces_concurrent_misses() -> None:
     def load() -> int:
         calls.append(1)
         started.set()
-        assert release.wait(1)
+        assert release.wait(GUARD)
         return 16
     with ThreadPoolExecutor(max_workers=8) as executor:
         first = executor.submit(cache.get, 'key', load)
-        assert started.wait(1)
+        assert started.wait(GUARD)
         others = [executor.submit(cache.get, 'key', load) for _ in range(7)]
         release.set()
         assert [future.result() for future in [first, *others]] == [16] * 8

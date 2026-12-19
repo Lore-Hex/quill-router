@@ -24,6 +24,7 @@ from eth_account import Account
 from eth_account.messages import encode_defunct
 from fastapi.testclient import TestClient
 
+from tests.real_time_free import GUARD, FakeTimeLoop, record_waits
 from tests.wallet_email_helpers import WalletMailbox
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -642,7 +643,6 @@ async def test_github_callback_creates_session(github_client: TestClient) -> Non
         )
     assert resp.status_code == 302
     assert resp.headers["location"] == "/console/welcome?first=1"
-
 
 
 @pytest.mark.asyncio
@@ -2297,25 +2297,38 @@ def test_slow_signup_runs_off_the_event_loop(
     while it is blocked.
     """
     import asyncio
+    import http.cookiejar
     import threading
+    from types import SimpleNamespace
 
     import httpx
 
+    from trusted_router import storage_auth_sessions, storage_models
     from trusted_router.storage import InMemoryStore
 
     app = create_app(google_settings, init_observability=False)
-    started = threading.Event()
+    target_store = STORE.target
+    fixed_now = dt.datetime(2026, 12, 15, 12, 0, 0, tzinfo=dt.UTC)
+    fixed_epoch = fixed_now.timestamp()
+    real_cookie_time = http.cookiejar.time
+    real_wall = real_cookie_time.time
+    loop_owner = threading.current_thread()
+    monkeypatch.setattr(storage_models, "utcnow", lambda: fixed_now)
+    monkeypatch.setattr(storage_auth_sessions, "utcnow", lambda: fixed_now)
+    monkeypatch.setattr(
+        http.cookiejar,
+        "time",
+        SimpleNamespace(
+            **{
+                **vars(real_cookie_time),
+                "time": lambda: fixed_epoch if threading.current_thread() is loop_owner else real_wall(),
+            }
+        ),
+    )
     release = threading.Event()
     seen: dict[str, int] = {}
+    worker_errors: list[str] = []
     original = InMemoryStore.signup
-
-    def blocking_signup(self: InMemoryStore, **kwargs: Any) -> Any:
-        seen["thread"] = threading.get_ident()
-        started.set()
-        assert release.wait(timeout=2.0), "signup ran on the blocked event loop"
-        return original(self, **kwargs)
-
-    monkeypatch.setattr(InMemoryStore, "signup", blocking_signup)
 
     async def fake_exchange(**_: Any) -> str:
         return "access-token"  # noqa: S105
@@ -2328,38 +2341,74 @@ def test_slow_signup_runs_off_the_event_loop(
         )
 
     async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        assert isinstance(loop, FakeTimeLoop)
+        loop_obj = threading.current_thread()
         loop_thread = threading.get_ident()
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            login = await client.get("/auth/google/login", follow_redirects=False)
-            assert login.status_code == 302
-            state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
-            with (
-                patch("trusted_router.routes.oauth.exchange_code", fake_exchange),
-                patch("trusted_router.routes.oauth.fetch_user", fake_fetch_user),
-            ):
-                request = asyncio.create_task(
-                    client.get(
-                        f"/google_oauth_callback?code=c&state={state}",
-                        follow_redirects=False,
-                    )
-                )
-                try:
-                    # Wait for the store call to begin, then prove the loop is alive.
-                    for _ in range(200):
-                        if started.is_set():
-                            break
-                        await asyncio.sleep(0.01)
-                    assert started.is_set(), "signup never started"
-                    ticks = 0
-                    for _ in range(5):
-                        await asyncio.sleep(0.01)
-                        ticks += 1
-                    assert ticks == 5
-                    assert seen["thread"] != loop_thread
-                finally:
-                    release.set()
-                response = await asyncio.wait_for(request, timeout=5.0)
-        assert response.status_code == 302
+        started = asyncio.Event()
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout=10.0))
+        with record_waits() as waits:
+            with loop.watch_workers(waits), pytest.MonkeyPatch.context() as mp:
+                def blocking_signup(self: InMemoryStore, **kwargs: Any) -> Any:
+                    current = threading.current_thread()
+                    if self is not target_store or (
+                        current is not loop_obj and not loop.owns_worker(current)
+                    ):
+                        return original(self, **kwargs)
+                    tid = threading.get_ident()
+                    seen["thread"] = tid
+                    loop.call_soon_threadsafe(started.set)
+                    if tid == loop_thread:
+                        worker_errors.append("signup ran on the event loop")
+                        return original(self, **kwargs)
+                    with waits.unwatched():
+                        if not release.wait(timeout=GUARD):
+                            worker_errors.append("signup ran on the blocked event loop")
+                    return original(self, **kwargs)
+
+                mp.setattr(InMemoryStore, "signup", blocking_signup)
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    # Measured from before the login, so time either step
+                    # spends on a timer shows.
+                    began = loop.time()
+                    login = await client.get("/auth/google/login", follow_redirects=False)
+                    assert login.status_code == 302
+                    assert loop.time() - began == 0
+                    state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
+                    with (
+                        patch("trusted_router.routes.oauth.exchange_code", fake_exchange),
+                        patch("trusted_router.routes.oauth.fetch_user", fake_fetch_user),
+                    ):
+                        request = asyncio.create_task(
+                            client.get(
+                                f"/google_oauth_callback?code=c&state={state}",
+                                follow_redirects=False,
+                            )
+                        )
+                        request.add_done_callback(lambda _: started.set())
+                        try:
+                            # Wait for the store call to begin, then prove the loop is alive.
+                            await started.wait()
+                            assert not request.done(), "signup never started"
+                            ticks = 0
+                            for _ in range(5):
+                                await asyncio.sleep(0)
+                                ticks += 1
+                            assert ticks == 5
+                            assert not request.done()
+                            assert seen["thread"] != loop_thread
+                            assert loop.time() - began == 0
+                        except BaseException:
+                            release.set()
+                            await asyncio.gather(request, return_exceptions=True)
+                            raise
+                        release.set()
+                        response = await request
+                        assert loop.time() - began == 0
+            assert response.status_code == 302
+        assert waits.waits == []
+        assert sum(waits.waits) == 0
+
+    asyncio.run(scenario(), loop_factory=FakeTimeLoop)
+    assert worker_errors == []

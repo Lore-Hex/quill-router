@@ -5,8 +5,10 @@ import copy
 import datetime as dt
 import json
 import math
+import queue
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
@@ -14,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.fakes.spanner import _FakeSnapshot, make_fake_store
+from tests.real_time_free import GUARD, FakeClock, family_logs, freeze_spanner_clock, record_waits
 from tests.test_settle_outbox_drain import _bare_authorization, _outbox, _row, fake_store
 from trusted_router.config import Settings
 from trusted_router.services import settle_outbox_drain as drain
@@ -36,6 +39,11 @@ from trusted_router.storage_gcp_async_admission import (
     unresolved_statement,
 )
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
+
+
+@pytest.fixture(autouse=True)
+def _freeze_spanner_io(monkeypatch):
+    return freeze_spanner_clock(monkeypatch, freeze_drain=True)
 
 
 def settings(**kw):
@@ -114,6 +122,7 @@ def test_consumer_off_no_rpc_and_on_bounded_refresh(monkeypatch):
         calls.append((sql, kwargs))
         return original(self, sql, **kwargs)
     monkeypatch.setattr(_FakeSnapshot, 'execute_sql', spy)
+    _freeze_health_wall(monkeypatch)
     publish_health(db)
     calls.clear()
     monkeypatch.setattr(adapter, 'read_admission', lambda *a: Admission(0, 2))
@@ -124,7 +133,9 @@ def test_consumer_off_no_rpc_and_on_bounded_refresh(monkeypatch):
     assert calls == []
     cfg = Settings(environment='test', async_settle_enabled=True, async_settle_protection=True)
     cache = load_runtime(cfg, store).admission
-    assert cache is not None and cache.eligible('ws', 0)
+    assert cache is not None and (cache.clock, cache.wall_clock) == (_REAL_MONOTONIC, _REAL_TIME)
+    cache.clock, cache.wall_clock = time.monotonic, time.time  # the frozen ones: only a wait of the code's moves them
+    assert cache.eligible('ws', 0)
     assert len(calls) == 1
     sql, options = calls[0]
     assert sql == 'SELECT body FROM tr_entities WHERE kind=@kind AND id=@id'
@@ -159,7 +170,155 @@ def test_publisher_includes_leased_dead_and_legacy_no_workspace(fake_store, monk
     assert publish_health(db)['complete'] is False
 
 
-def test_publish_empty_has_heartbeat(fake_store):
+_REAL_TIME = time.time
+_REAL_SLEEP = time.sleep
+_REAL_MONOTONIC = time.monotonic
+_REAL_COND_WAIT = threading.Condition.wait
+_SCOPED_CLOCK_LOCK = threading.Lock()
+
+
+class _ThreadClockMap(dict):
+    def __init__(self, attr, real, dispatch, owner=time):
+        super().__init__()
+        self._owner = owner
+        self._attr = attr
+        self._real = real
+        self._dispatch = dispatch
+
+    def __setitem__(self, thread, fn):
+        with _SCOPED_CLOCK_LOCK:
+            if not self:
+                assert getattr(self._owner, self._attr) is self._real, (
+                    f'{self._attr} already replaced: {getattr(self._owner, self._attr)!r}'
+                )
+                setattr(self._owner, self._attr, self._dispatch)
+            else:
+                assert getattr(self._owner, self._attr) is self._dispatch
+            super().__setitem__(thread, fn)
+
+    def __delitem__(self, thread):
+        with _SCOPED_CLOCK_LOCK:
+            super().__delitem__(thread)
+            if not self:
+                setattr(self._owner, self._attr, self._real)
+
+
+def _dispatch_wall():
+    fn = _SCOPED_WALL.get(threading.current_thread())
+    return fn() if fn is not None else _REAL_TIME()
+
+
+def _dispatch_monotonic():
+    fn = _SCOPED_MONOTONIC.get(threading.current_thread())
+    return fn() if fn is not None else _REAL_MONOTONIC()
+
+
+def _dispatch_sleep(seconds):
+    fn = _SCOPED_SLEEP.get(threading.current_thread())
+    if fn is None:
+        _REAL_SLEEP(seconds)
+    else:
+        fn(seconds)
+
+
+_SCOPED_WALL = _ThreadClockMap('time', _REAL_TIME, _dispatch_wall)
+_SCOPED_MONOTONIC = _ThreadClockMap('monotonic', _REAL_MONOTONIC, _dispatch_monotonic)
+# A timed semaphore and a timed queue read the clock by names of their own.
+_SCOPED_THREADING = _ThreadClockMap('_time', _REAL_MONOTONIC, _dispatch_monotonic, threading)
+_SCOPED_QUEUE = _ThreadClockMap('time', _REAL_MONOTONIC, _dispatch_monotonic, queue)
+_SCOPED_SLEEP = _ThreadClockMap('sleep', _REAL_SLEEP, _dispatch_sleep)
+
+
+def _dispatch_cond_wait(self, timeout=None):
+    fn = _SCOPED_WAIT.get(threading.current_thread())
+    if fn is None or timeout is None:
+        return _REAL_COND_WAIT(self, timeout)
+    fn(max(0, timeout))
+    return False
+
+
+_SCOPED_WAIT = _ThreadClockMap('wait', _REAL_COND_WAIT, _dispatch_cond_wait, threading.Condition)
+
+
+def _frozen_dt_module(fixed_dt):
+    class _FrozenDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_dt.astimezone(tz) if tz is not None else fixed_dt.replace(tzinfo=None)
+
+    return SimpleNamespace(**{**vars(dt), 'datetime': _FrozenDateTime})
+
+
+def _freeze_health_wall(monkeypatch, wall_dt=None):
+    """Pin storage_gcp_async_admission's wall and monotonic clocks and the
+    outbox park clock for the calling thread. A sleep or a timed wait (an
+    event's, a condition's) on that thread spends the fake clock, and the
+    wall clock moves with it, so a check made after a publish
+    (time.monotonic(), time.time() on the calling thread) sees any time the
+    publish spent on one. So does one that the code has by another name (`from
+    time import sleep`), which is real: FakeClock counts it."""
+    from trusted_router import storage_gcp_async_admission as adapter
+    from trusted_router import storage_gcp_io
+    from trusted_router import storage_gcp_settle_outbox as outbox
+
+    wall_dt = wall_dt or dt.datetime.now(dt.UTC)
+    wall = wall_dt.timestamp()
+    wall_iso = wall_dt.astimezone(dt.UTC).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+    clock = FakeClock(1000.375)
+    started = clock.monotonic()
+
+    def wall_now():
+        return wall + (clock.monotonic() - started)
+
+    owner = threading.current_thread()
+    # publish_health executes a local `import time` and reads `time.time()` / `time.monotonic()`.
+    # Scope the replacement to the calling thread so unrelated threads keep the real clocks.
+    monkeypatch.setitem(_SCOPED_WALL, owner, wall_now)
+    for scoped in (_SCOPED_MONOTONIC, _SCOPED_THREADING, _SCOPED_QUEUE):
+        monkeypatch.setitem(scoped, owner, clock.monotonic)
+    monkeypatch.setitem(_SCOPED_SLEEP, owner, clock.sleep)
+    monkeypatch.setitem(_SCOPED_WAIT, owner, clock.sleep)
+    monkeypatch.setattr(adapter, 'time', SimpleNamespace(time=wall_now, monotonic=clock.monotonic))
+    monkeypatch.setattr(storage_gcp_io, 'time', clock)
+    monkeypatch.setattr(outbox, '_iso_now', lambda: wall_iso)
+    return clock.monotonic(), wall
+
+
+def _freeze_worker_time(monkeypatch):
+    from trusted_router import storage_gcp_io
+    from trusted_router import storage_gcp_settle_outbox as outbox
+
+    clock = FakeClock(1000.375)
+    fixed_dt = dt.datetime(2026, 10, 6, 1, 0, 0, tzinfo=dt.UTC)
+    fixed_wall = fixed_dt.timestamp()
+    fixed_iso = fixed_dt.isoformat().replace('+00:00', 'Z')
+    frozen_dt = _frozen_dt_module(fixed_dt)
+    monkeypatch.setattr(
+        worker,
+        'time',
+        SimpleNamespace(
+            monotonic=clock.monotonic,
+            time=lambda: fixed_wall + clock.monotonic() - 1000.375,
+            sleep=lambda s: time.sleep(s),
+        ),
+    )
+    monkeypatch.setattr(worker, 'dt', frozen_dt)
+    monkeypatch.setattr(drain, 'dt', frozen_dt)
+    monkeypatch.setattr(
+        storage_gcp_io,
+        'time',
+        SimpleNamespace(
+            monotonic=clock.monotonic,
+            perf_counter=clock.perf_counter,
+            sleep=lambda s: time.sleep(s),
+        ),
+    )
+    monkeypatch.setattr(outbox, '_iso_now', lambda: fixed_iso)
+    return clock
+
+
+def test_publish_empty_has_heartbeat(fake_store, monkeypatch):
+    now, wall = _freeze_health_wall(monkeypatch)
     value = publish_health(fake_store[1])
     assert fake_store[1].last_timeout_secs == .5
     assert 'worker_heartbeat' in value
@@ -167,6 +326,14 @@ def test_publish_empty_has_heartbeat(fake_store):
     assert value['sample_count'] == value['backlog_count'] == value['frozen_micro'] == 0
     assert value['complete']
     assert decode_health(read_health(fake_store[1]), now=time.monotonic(), wall=time.time())
+
+
+def test_a_timed_wait_on_the_frozen_health_clock_takes_what_it_asks_for(monkeypatch):
+    began, _wall = _freeze_health_wall(monkeypatch)
+    assert not threading.Semaphore(0).acquire(timeout=.25)
+    with pytest.raises(queue.Empty):
+        queue.Queue().get(timeout=.5)
+    assert time.monotonic() - began == .75
 
 
 def test_publish_backlog_read_has_its_own_deadline_and_tag(fake_store, monkeypatch):
@@ -180,6 +347,7 @@ def test_publish_backlog_read_has_its_own_deadline_and_tag(fake_store, monkeypat
     store, db = fake_store
     seed(store, 2)
     now = dt.datetime.now(dt.UTC)
+    _freeze_health_wall(monkeypatch, now)
     for record in db.settle_outbox.values():
         # In the inline-grace range, so publish also issues the grace read.
         record['created_at'] = (now - dt.timedelta(seconds=10)).isoformat()
@@ -195,7 +363,7 @@ def test_publish_backlog_read_has_its_own_deadline_and_tag(fake_store, monkeypat
     assert backlog['timeout'] == adapter.HEALTH_BACKLOG_READ_SECONDS == 1.5
     assert backlog['request_options'] == {'priority': 'PRIORITY_LOW', 'request_tag': 'tr_async_drain_backlog'}
     others = [options for sql, options in calls if sql != backlog_sql]
-    assert any('next_attempt_at' in sql for sql, _ in calls if sql != backlog_sql)
+    assert [sql for sql, _ in calls].count(adapter.grace_statement('', '')[0]) == 1
     assert others and all(o['timeout'] == adapter.READ_DEADLINE_SECONDS == .5 for o in others)
     assert all(o['request_options'] == {'priority': 'PRIORITY_LOW'} for o in others)
     assert adapter.HEALTH_BACKLOG_READ_SECONDS + 2 < CACHE_SECONDS
@@ -285,9 +453,11 @@ def _freeze_rpc_clocks(monkeypatch):
     frozen = types.SimpleNamespace(**vars(storage_gcp_io.time))
     frozen.monotonic = lambda: 1000.0
     monkeypatch.setattr(storage_gcp_io, 'time', frozen)
+    wall_now = [2_000_000_000.375]
     for module in (sdk_session, sdk_helpers):
         wall = types.SimpleNamespace(**vars(module.time))
-        wall.time = lambda: 2_000_000_000.0
+        wall.time = lambda: wall_now[0]
+        wall.sleep = lambda seconds: wall_now.__setitem__(0, wall_now[0] + seconds)
         monkeypatch.setattr(module, 'time', wall)
 
 
@@ -632,31 +802,79 @@ def test_concurrent_claims_and_owner_crash_fences(fake_store, monkeypatch):
 
 def test_claims_never_exceed_running_slots(fake_store, monkeypatch):
     store, db = fake_store
+    _freeze_worker_time(monkeypatch)
     seed(store, 24)
-    lock = threading.Lock()
-    active = set()
-    seen = []
+    changed = threading.Condition()
+    active, unfinished, seen, applied, errors = set(), set(), [], [], []
+    peak = applying = 0
+    submitted = False
     original = SpannerSettleOutbox.claim_candidates
+    def finished(future):
+        with changed:
+            unfinished.discard(future)
+            changed.notify_all()
+    class Pool(ThreadPoolExecutor):
+        def submit(self, *args, **kwargs):
+            future = super().submit(*args, **kwargs)
+            with changed:
+                unfinished.add(future)
+            future.add_done_callback(finished)
+            return future
+    def as_completed(futures):
+        nonlocal submitted
+        with changed:
+            submitted = True
+            changed.notify_all()
+        yield from worker_as_completed(futures)
+        submitted = False
     def claim(self, candidates, **kwargs):
+        nonlocal peak
         # Account claims, not only applies: executor-queued leases count too.
-        with lock:
+        with changed:
             rows = original(self, candidates, **kwargs)
             for row in rows:
-                assert row.authorization_id not in seen
+                if row.authorization_id in seen:
+                    errors.append(f'duplicate claim {row.authorization_id}')
                 seen.append(row.authorization_id)
                 active.add(row.authorization_id)
-            assert len(active) <= 3
+            peak = max(peak, len(active))
             return rows
     def apply(row):
-        time.sleep(.05)
-        with lock:
-            active.remove(row.authorization_id)
+        # No apply ends before every slot that can run has its claim.
+        nonlocal applying
+        with changed:
+            applied.append(row.authorization_id)
+            applying += 1
+            changed.notify_all()
+            try:
+                ok = changed.wait_for(
+                    lambda: bool(errors) or (
+                        submitted and applying >= min(len(unfinished), pools[-1]._max_workers)
+                    ),
+                    GUARD,
+                )
+                if not ok:
+                    errors.append(f'apply timed out waiting for slots on {row.authorization_id}')
+            finally:
+                applying -= 1
+                active.discard(row.authorization_id)
+                changed.notify_all()
         return ApplyOutcome.SETTLED_NOW
+    pools = []
+    def pool(**kwargs):
+        pools.append(Pool(**kwargs))
+        return pools[-1]
+    worker_as_completed = worker.as_completed
+    monkeypatch.setattr(worker, 'as_completed', as_completed)
+    monkeypatch.setattr(worker, 'ThreadPoolExecutor', pool)
     monkeypatch.setattr(SpannerSettleOutbox, 'claim_candidates', claim)
     monkeypatch.setattr(drain, 'apply_frozen_settle', apply)
     result = worker.drain_pass(24, settings=settings(settle_outbox_worker_concurrency=3))
+    assert errors == []
+    assert peak == 3
     assert result['claimed'] == len(seen) == 24
-    assert len(set(seen)) == 24 and not active
+    assert Counter(applied) == Counter(seen) == Counter(f'fast-{i}' for i in range(24))
+    assert not active
     assert all(r['status'] == 'done' for r in db.settle_outbox.values())
     shards = {p['shard'] for p in db.snapshot_sql_params if 'shard' in p}
     assert shards == set(range(16))
@@ -749,6 +967,7 @@ def test_health_publish_cadence_across_workers(fake_store, monkeypatch, replicas
 
 @pytest.mark.parametrize('failure', [False, True])
 def test_health_claim_loss_or_failure_preserves_apply(fake_store, monkeypatch, failure):
+    _freeze_worker_time(monkeypatch)
     monkeypatch.setattr(time, 'time', lambda: 1000.)
     store, db = fake_store
     seed(store, 1)
@@ -775,14 +994,14 @@ def test_newer_health_observation_wins(fake_store, monkeypatch):
     def query(self, sql, **kwargs):
         if 'FORCE_INDEX=tr_settle_outbox_unresolved' in sql and clock[0] == 1000.:
             entered.set()
-            assert release.wait(10)
+            assert release.wait(GUARD)
         return original(self, sql, **kwargs)
     monkeypatch.setattr(time, 'time', lambda: clock[0])
     monkeypatch.setattr(_FakeSnapshot, 'execute_sql', query)
     with ThreadPoolExecutor(max_workers=1) as pool:
         old = pool.submit(publish_health, db)
         try:
-            assert entered.wait(10)
+            assert entered.wait(GUARD)
             clock[0] = 1002.
             newer = publish_health(db)
         finally:
@@ -809,12 +1028,14 @@ def test_sparse_health_query_orders_before_limit_and_tracks_status(fake_store):
                     ['2026-01-01T00:00:02+00:00', 777777, 'dead']]
 
 
-def grace_rows(fake_store, *specs):
+def grace_rows(fake_store, *specs, frozen, now=None):
     """One row per (age, due, attempts, async_version, status[, last_error]): created
-    `age` seconds ago, next_attempt_at `due` seconds after creation (None: NULL)."""
+    `age` seconds ago, next_attempt_at `due` seconds after creation (None: NULL). The
+    publisher's clocks are pinned to that now with `frozen`, the test's monkeypatch."""
     store, db = fake_store
     seed(store, len(specs))
-    now = dt.datetime.now(dt.UTC)
+    now = now or dt.datetime.now(dt.UTC)
+    _freeze_health_wall(frozen, now)
     for i, (age, due, attempts, version, status, *note) in enumerate(specs):
         created = now - dt.timedelta(seconds=age)
         db.settle_outbox[(f'fast-{i}', 'settle')].update(
@@ -845,23 +1066,27 @@ PARKED = 'typed store unavailable'  # park's note: a park keeps attempts and mov
     ((20, -10, 0, None, 'pending'), True),     # due before it was written: counts from creation
 ], ids=['grace', 'grace-past-5s', 'just-due', 'overdue', 'old', 'due-at-once', 'attempted', 'async', 'dead',
         'parked-contended', 'parked', 'due-late', 'due-late-past-grace', 'no-due-time', 'due-before-creation'])
-def test_inline_grace_counts_from_due_time(fake_store, spec, closed):
-    db = grace_rows(fake_store, spec)
+def test_inline_grace_counts_from_due_time(fake_store, monkeypatch, spec, closed):
+    wall_dt = dt.datetime(2026, 10, 6, 1, 0, 0, tzinfo=dt.UTC)
+    wall = wall_dt.timestamp()
+    db = grace_rows(fake_store, spec, frozen=monkeypatch, now=wall_dt)
     value = publish_health(db)
+    assert value['worker_heartbeat'] == wall
     assert (value['p95_age_seconds'] > 5) is closed
     assert value['oldest_unresolved_age_seconds'] >= spec[0]  # creation age, every row
+    # By the clocks as they stand after the publication, so its time counts.
     assert (decode_health(read_health(db), now=time.monotonic(), wall=time.time()) is None) is closed
 
 
-def test_inline_grace_recounts_only_its_share_of_equal_ages(fake_store):
+def test_inline_grace_recounts_only_its_share_of_equal_ages(fake_store, monkeypatch):
     # Written in the same second as an async row: only the grace row's age is recounted.
-    value = publish_health(grace_rows(fake_store, (30, 60, 0, None, 'pending'), (30, 0, 0, 1, 'pending')))
+    value = publish_health(grace_rows(fake_store, (30, 60, 0, None, 'pending'), (30, 0, 0, 1, 'pending'), frozen=monkeypatch))
     assert value['p50_age_seconds'] == 0 and value['p95_age_seconds'] >= 30
 
 
 def test_inline_grace_not_read_past_the_row_bound(fake_store, monkeypatch):
     from trusted_router import storage_gcp_async_admission as adapter
-    db = grace_rows(fake_store, (31, 60, 0, None, 'pending'), (30, 60, 0, None, 'pending'))
+    db = grace_rows(fake_store, (31, 60, 0, None, 'pending'), (30, 60, 0, None, 'pending'), frozen=monkeypatch)
     assert publish_health(db)['p95_age_seconds'] == 0
     reads = []
     original = _FakeSnapshot.execute_sql
@@ -885,7 +1110,7 @@ def test_inline_grace_not_read_from_a_truncated_backlog(fake_store, monkeypatch,
     import logging
 
     from trusted_router import storage_gcp_async_admission as adapter
-    db = grace_rows(fake_store, (90, 60, 0, None, 'pending'), (30, 60, 0, None, 'pending'))
+    db = grace_rows(fake_store, (90, 60, 0, None, 'pending'), (30, 60, 0, None, 'pending'), frozen=monkeypatch)
     reads = []
     original = _FakeSnapshot.execute_sql
     def spy(self, sql, **kwargs):
@@ -920,7 +1145,7 @@ def test_inline_grace_read_failure_publishes_creation_ages(fake_store, monkeypat
     import logging
 
     from trusted_router import storage_gcp_async_admission as adapter
-    db = grace_rows(fake_store, (30, 60, 0, None, 'pending'))
+    db = grace_rows(fake_store, (30, 60, 0, None, 'pending'), frozen=monkeypatch)
     original = _FakeSnapshot.execute_sql
     def failing(self, sql, **kwargs):
         if sql.startswith('SELECT unresolved_at, next_attempt_at'):
@@ -936,7 +1161,7 @@ def test_inline_grace_read_failure_publishes_creation_ages(fake_store, monkeypat
 
 
 def test_inline_grace_read_only_when_a_row_could_turn_the_gate(fake_store, monkeypatch):
-    db = grace_rows(fake_store, (2, 60, 0, None, 'pending'), (150, 60, 0, None, 'pending'))
+    db = grace_rows(fake_store, (2, 60, 0, None, 'pending'), (150, 60, 0, None, 'pending'), frozen=monkeypatch)
     reads = []
     original = _FakeSnapshot.execute_sql
     def spy(self, sql, **kwargs):
@@ -949,7 +1174,7 @@ def test_inline_grace_read_only_when_a_row_could_turn_the_gate(fake_store, monke
     assert [sql.split(' FROM ')[0] for _, sql, _ in reads] == [
         'SELECT unresolved_at, actual_cost_micro, status', 'SELECT next_attempt_at, unresolved_at']
     reads.clear()
-    created = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=30)
+    created = dt.datetime.fromtimestamp(time.time(), dt.UTC) - dt.timedelta(seconds=30)
     db.settle_outbox[('fast-0', 'settle')].update(
         created_at=created.isoformat(), next_attempt_at=(created + dt.timedelta(seconds=60)).isoformat())
     value = publish_health(db)
@@ -963,7 +1188,7 @@ def test_inline_grace_read_only_when_a_row_could_turn_the_gate(fake_store, monke
     # A 90-s row is past admission's 5-to-66 s grace range; the alert makes no read of its own,
     # so only admission's three reads (backlog, 5-to-66 s grace, leased-wait) run on the snapshot.
     reads.clear()
-    created_90 = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=90)
+    created_90 = dt.datetime.fromtimestamp(time.time(), dt.UTC) - dt.timedelta(seconds=90)
     db.settle_outbox[('fast-1', 'settle')].update(
         created_at=created_90.isoformat(), next_attempt_at=(created_90 + dt.timedelta(seconds=60)).isoformat())
     value_90 = publish_health(db)
@@ -985,15 +1210,14 @@ BACKLOG_READ, GRACE_READ, WAIT_READ = ('SELECT unresolved_at, actual_cost_micro,
                                        'SELECT next_attempt_at, unresolved_at')
 
 
-def wait_rows(fake_store, *specs, frozen=None):
+def wait_rows(fake_store, *specs, frozen, now=None):
     """One row per (age, due_in, note[, status[, async_version]]): created `age` seconds ago,
-    next_attempt_at `due_in` seconds from now (None: NULL), last_error `note`. With `frozen`
-    (a monkeypatch), the publisher's clock stays at that now, so an age is exact."""
+    next_attempt_at `due_in` seconds from now (None: NULL), last_error `note`. The
+    publisher's clocks are pinned to that now with `frozen`, the test's monkeypatch."""
     store, db = fake_store
     seed(store, len(specs))
-    now = dt.datetime.now(dt.UTC)
-    if frozen is not None:
-        frozen.setattr(time, 'time', now.timestamp)
+    now = now or dt.datetime.now(dt.UTC)
+    _freeze_health_wall(frozen, now)
     for i, (age, due_in, note, *rest) in enumerate(specs):
         status, version = rest[0] if rest else 'pending', rest[1] if len(rest) > 1 else 1
         db.settle_outbox[(f'fast-{i}', 'settle')].update(
@@ -1030,23 +1254,30 @@ def read_spy(monkeypatch):
 ], ids=['parked', 'owner-gone', 'near-three-hours', 'past-three-hours', 'just-due', 'overdue', 'parked-too-long',
         'due-before-creation', 'no-due-time', 'dead', 'other-park', 'no-note', 'other-note'])
 def test_leased_wait_is_left_out_until_its_park_falls_due(fake_store, monkeypatch, spec, closed):
-    db = wait_rows(fake_store, spec, frozen=monkeypatch)
+    wall_dt = dt.datetime(2026, 10, 6, 1, 0, 0, tzinfo=dt.UTC)
+    wall = wall_dt.timestamp()
+    db = wait_rows(fake_store, spec, frozen=monkeypatch, now=wall_dt)
     value = publish_health(db)
+    assert value['worker_heartbeat'] == wall
     assert (value['p95_age_seconds'] > 5) is closed
     # Left out of the percentiles only: the row is still counted, and its creation age is the oldest.
     assert value['backlog_count'] == value['sample_count'] == 1 and value['frozen_micro'] > 0
     assert value['oldest_unresolved_age_seconds'] >= spec[0]
+    # By the clocks as they stand after the publication, so its time counts.
     assert (decode_health(read_health(db), now=time.monotonic(), wall=time.time()) is None) is closed
 
 
-def test_leased_wait_cannot_lower_the_percentile_other_rows_set(fake_store):
+def test_leased_wait_cannot_lower_the_percentile_other_rows_set(fake_store, monkeypatch):
     # Nineteen parked rows and one lagging async row. Counted as zero, the nineteen would put
     # both percentiles at zero; left out, the lagging row sets them.
-    db = wait_rows(fake_store, *[(30, 200, WAITING)] * 19, (20, 0, None))
+    wall_dt = dt.datetime(2026, 10, 6, 1, 0, 0, tzinfo=dt.UTC)
+    wall = wall_dt.timestamp()
+    db = wait_rows(fake_store, *[(30, 200, WAITING)] * 19, (20, 0, None), frozen=monkeypatch, now=wall_dt)
     value = publish_health(db)
+    assert value['worker_heartbeat'] == wall
     assert value['p50_age_seconds'] >= 20 and value['p95_age_seconds'] >= 20
     assert value['backlog_count'] == 20
-    assert decode_health(read_health(db), now=time.monotonic(), wall=time.time()) is None
+    assert decode_health(read_health(db), now=1000.375, wall=wall) is None
 
 
 def test_leased_wait_counts_from_when_its_park_fell_due(fake_store, monkeypatch):
@@ -1055,10 +1286,10 @@ def test_leased_wait_counts_from_when_its_park_fell_due(fake_store, monkeypatch)
     assert value['oldest_unresolved_age_seconds'] == pytest.approx(600)
 
 
-def test_leased_wait_takes_only_its_share_of_equal_ages(fake_store):
+def test_leased_wait_takes_only_its_share_of_equal_ages(fake_store, monkeypatch):
     # Written in the same instant as an async row: only the parked row is left out.
     store, db = fake_store
-    wait_rows(fake_store, (30, 200, WAITING), (30, 0, None))
+    wait_rows(fake_store, (30, 200, WAITING), (30, 0, None), frozen=monkeypatch)
     same = db.settle_outbox[('fast-0', 'settle')]['created_at']
     db.settle_outbox[('fast-1', 'settle')]['created_at'] = same
     value = publish_health(db)
@@ -1073,7 +1304,7 @@ def test_leased_wait_not_read_past_the_row_bound(fake_store, monkeypatch, caplog
     import logging
 
     from trusted_router import storage_gcp_async_admission as adapter
-    db = wait_rows(fake_store, (31, 200, WAITING), (30, 200, WAITING))
+    db = wait_rows(fake_store, (31, 200, WAITING), (30, 200, WAITING), frozen=monkeypatch)
     reads = read_spy(monkeypatch)
     monkeypatch.setattr(adapter, 'LEASED_WAIT_ROW_LIMIT', 2)
     with caplog.at_level(logging.WARNING):
@@ -1097,7 +1328,7 @@ def test_leased_wait_bound_counts_every_row_in_the_range(fake_store, monkeypatch
     # The bound is on the backlog's rows in the range, whatever they are: with a fast path
     # deciding nothing beside other work, every age stands.
     from trusted_router import storage_gcp_async_admission as adapter
-    db = wait_rows(fake_store, (30, 200, WAITING), (3600, 0, None), (7200, 0, None))
+    db = wait_rows(fake_store, (30, 200, WAITING), (3600, 0, None), (7200, 0, None), frozen=monkeypatch)
     monkeypatch.setattr(adapter, 'LEASED_WAIT_ROW_LIMIT', 2)
     reads = read_spy(monkeypatch)
     with caplog.at_level(logging.WARNING):
@@ -1112,7 +1343,7 @@ def test_leased_wait_not_read_from_a_truncated_backlog(fake_store, monkeypatch, 
     import logging
 
     from trusted_router import storage_gcp_async_admission as adapter
-    db = wait_rows(fake_store, (90, 200, WAITING), (30, 200, WAITING))
+    db = wait_rows(fake_store, (90, 200, WAITING), (30, 200, WAITING), frozen=monkeypatch)
     reads = read_spy(monkeypatch)
     monkeypatch.setattr(adapter, 'HEALTH_ROW_LIMIT', 2)
     with caplog.at_level(logging.WARNING):
@@ -1135,7 +1366,7 @@ def test_leased_wait_read_failure_publishes_the_ages_as_counted(fake_store, monk
     import logging
 
     from trusted_router import storage_gcp_async_admission as adapter
-    db = wait_rows(fake_store, (30, 200, WAITING))
+    db = wait_rows(fake_store, (30, 200, WAITING), frozen=monkeypatch)
     original = _FakeSnapshot.execute_sql
     def failing(self, sql, **kwargs):
         if sql.startswith(WAIT_READ):
@@ -1202,9 +1433,10 @@ def test_leased_wait_reads_what_the_drain_parks(fake_store, monkeypatch):
     assert adapter.LEASED_WAIT_MAX_AGE_SECONDS == settle_outbox_apply._LEASED_UNDECIDED_MAX_AGE_SECONDS
     assert adapter.LEASED_WAIT_PARK_SECONDS == drain._LEASED_UNDECIDED_PARK_SECONDS
     store, db = fake_store
+    now, wall = _freeze_health_wall(monkeypatch, dt.datetime(2026, 10, 6, 1, 0, 0, tzinfo=dt.UTC))
     box = seed(store, 1)
     row = db.settle_outbox[('fast-0', 'settle')]
-    row['created_at'] = (dt.datetime.now(dt.UTC) - dt.timedelta(seconds=3600)).isoformat()
+    row['created_at'] = (dt.datetime.fromtimestamp(wall, dt.UTC) - dt.timedelta(seconds=3600)).isoformat()
     assert publish_health(db)['p95_age_seconds'] >= 3600
     assert box.park('fast-0', 'settle', lease_owner=None,
                     retry_after_seconds=drain._LEASED_UNDECIDED_PARK_SECONDS, note=drain._LEASED_UNDECIDED_PARK_NOTE)
@@ -1222,14 +1454,21 @@ def test_admission_read_emits_no_workspace_diagnostic(monkeypatch, caplog):
 
     from trusted_router.storage_gcp_async_admission import read_admission
     db = SimpleNamespace(snapshot=lambda: nullcontext(SimpleNamespace(execute_sql=lambda *a, **kw: [[1, 42, 2]])))
-    with caplog.at_level(logging.DEBUG):
+    # Only this thread's lines from here on: the read runs here, and a line
+    # another test's leftover thread writes is not its diagnostic.
+    # DEBUG on trusted_router too: its own level would drop a debug line
+    # before the root's handlers see it.
+    with (family_logs(caplog.handler), caplog.at_level(logging.DEBUG),
+          caplog.at_level(logging.DEBUG, logger='trusted_router')):
+        caplog.clear()
         assert read_admission(db, 'private-workspace-id') == Admission(42, 2)
-    assert caplog.records == []
+        assert caplog.records == []
 
 
 @pytest.mark.parametrize('status', ['pending', 'dead'])
-def test_null_created_at_is_visible_and_unhealthy(fake_store, status):
+def test_null_created_at_is_visible_and_unhealthy(fake_store, monkeypatch, status):
     store, db = fake_store
+    now, wall = _freeze_health_wall(monkeypatch)
     seed(store, 1)
     row = db.settle_outbox[('fast-0', 'settle')]
     row.update(created_at=None, status=status)
@@ -1239,15 +1478,16 @@ def test_null_created_at_is_visible_and_unhealthy(fake_store, status):
     assert value['dead_count'] == (status == 'dead')
     assert value['oldest_unresolved_age_seconds'] >= value['observed_at']
     assert value['complete'] is False
-    assert decode_health(read_health(db), now=time.monotonic(), wall=time.time()) is None
+    assert decode_health(read_health(db), now=now, wall=wall) is None
 
 
-def test_inserted_done_has_no_unresolved_index_entry(fake_store):
+def test_inserted_done_has_no_unresolved_index_entry(fake_store, monkeypatch):
     store, db = fake_store
+    now, wall = _freeze_health_wall(monkeypatch)
     from trusted_router.storage_gcp_settle_outbox import intent_insert_statements
     box = _outbox(store)
     statements = intent_insert_statements(box._pt, _row(_bare_authorization('inline-done')),
-        now=dt.datetime.now(dt.UTC).isoformat(), next_attempt_at=None, resolved=True)
+        now=dt.datetime.fromtimestamp(wall, dt.UTC).isoformat(), next_attempt_at=None, resolved=True)
     def insert(transaction):
         for sql, params, types in statements:
             transaction.execute_update(sql, params=params, param_types=types)
@@ -1261,9 +1501,36 @@ def test_inserted_done_has_no_unresolved_index_entry(fake_store):
     assert decode_health(value, now=time.monotonic(), wall=time.time()) is not None
 
 
+def _observed_pass(drain_pass, errors, state_lock):
+    def run(*args, **kwargs):
+        try:
+            return drain_pass(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 - asserted on the test thread
+            with state_lock:
+                errors.append(exc)
+            raise
+    return run
+
+
+def _watched_pool_factory(waits, errors, state_lock):
+    class _WatchedPool(ThreadPoolExecutor):
+        def submit(self, fn, *args, **kwargs):
+            def run():
+                with waits.watch_current():
+                    try:
+                        return fn(*args, **kwargs)
+                    except BaseException as exc:  # noqa: BLE001 - asserted on the test thread
+                        with state_lock:
+                            errors.append(exc)
+                        raise
+            return super().submit(run)
+    return _WatchedPool
+
+
 @pytest.mark.parametrize('concurrency', [1, 4])
 def test_shutdown_after_claim_leaves_row_leased(fake_store, monkeypatch, concurrency):
     store, db = fake_store
+    clock = _freeze_worker_time(monkeypatch)
     seed(store, 16)
     # Ensure the first slot has work; the other 15 records must remain byte-identical.
     for i, row in enumerate(db.settle_outbox.values()):
@@ -1272,25 +1539,48 @@ def test_shutdown_after_claim_leaves_row_leased(fake_store, monkeypatch, concurr
     stop = threading.Event()
     original = SpannerSettleOutbox.claim_candidates
     original_slot = worker._apply_slot
-    def slot(outbox, shard, lease, deadline, event, workspace_slots=1, surface=''):
-        # Hold other slots at their entry until the first claim sets stop.
-        if shard != 0:
-            assert stop.wait(2)
-        return original_slot(outbox, shard, lease, deadline, event, workspace_slots, surface)
-    monkeypatch.setattr(worker, '_apply_slot', slot)
-    claims, applies = [], []
-    def claim(self, candidates, **kw):
-        assert not stop.is_set()
-        result = original(self, candidates, **kw)
-        claims.extend(result)
-        stop.set()
-        return result
-    monkeypatch.setattr(SpannerSettleOutbox, 'claim_candidates', claim)
-    monkeypatch.setattr(drain, 'apply_frozen_settle', lambda row: applies.append(row) or ApplyOutcome.SETTLED_NOW)
-    monkeypatch.setattr(worker, 'claim_health_publish', lambda *args: False)
-    started = time.monotonic()
-    worker.run_worker(settings(settle_outbox_worker_concurrency=concurrency), stop)
-    assert time.monotonic() - started < 2
+    state_lock = threading.Lock()
+    claim_attempts, claims, applies, errors = [], [], [], []
+    with record_waits(clock=clock) as waits, pytest.MonkeyPatch.context() as mp:
+        def slot(outbox, shard, lease, deadline, event, workspace_slots=1, surface=''):
+            try:
+                # Hold other slots at their entry until the first claim sets stop.
+                if shard != 0:
+                    with waits.unwatched():
+                        if not stop.wait(GUARD):
+                            with state_lock:
+                                errors.append(f'shard {shard} timed out waiting for stop')
+                            return 0, '', 0
+                return original_slot(outbox, shard, lease, deadline, event, workspace_slots, surface)
+            finally:
+                if shard == 0:
+                    stop.set()
+        def claim(self, candidates, **kw):
+            with state_lock:
+                claim_attempts.append((stop.is_set(), [c.authorization_id for c in candidates]))
+            result = original(self, candidates, **kw)
+            with state_lock:
+                claims.extend(result)
+            stop.set()
+            return result
+        def record_apply(row):
+            with state_lock:
+                applies.append(row)
+            return ApplyOutcome.SETTLED_NOW
+        mp.setattr(worker, 'ThreadPoolExecutor', _watched_pool_factory(waits, errors, state_lock))
+        mp.setattr(worker, '_apply_slot', slot)
+        mp.setattr(SpannerSettleOutbox, 'claim_candidates', claim)
+        mp.setattr(drain, 'apply_frozen_settle', record_apply)
+        mp.setattr(worker, 'claim_health_publish', lambda *args: False)
+        # run_worker logs and carries on after a failed pass; the whole pass,
+        # not only its slots, must end without one.
+        mp.setattr(worker, 'drain_pass', _observed_pass(worker.drain_pass, errors, state_lock))
+        worker.run_worker(settings(settle_outbox_worker_concurrency=concurrency), stop)
+    assert errors == []
+    assert waits.waits == []
+    assert sum(waits.waits) == 0
+    assert stop.is_set()
+    assert claim_attempts == [(False, ['fast-0'])]
     assert len(claims) == 1 and applies == []
     record = db.settle_outbox[('fast-0', 'settle')]
     assert record['status'] == 'pending'
@@ -1382,9 +1672,10 @@ def test_publisher_rejects_invalid_observation(fake_store, monkeypatch, column, 
             return [[record[k] for k in ('created_at', 'actual_cost_micro', 'status')]]
         return original(self, sql, **kwargs)
     monkeypatch.setattr(_FakeSnapshot, 'execute_sql', query)
+    now, wall = _freeze_health_wall(monkeypatch)
     value = publish_health(fake_store[1])
     assert value['complete'] is False
-    assert decode_health(value, now=time.monotonic(), wall=time.time()) is None
+    assert decode_health(value, now=now, wall=wall) is None
 
 
 @pytest.mark.parametrize('overrides', [dict(authority='remote'), dict(extra=0), dict(dead_count=2),
@@ -1402,21 +1693,41 @@ def test_publisher_validates_previous_health(fake_store, monkeypatch, overrides)
 
 def test_shutdown_finishes_all_four_inflight_applies(fake_store, monkeypatch):
     store, db = fake_store
+    clock = _freeze_worker_time(monkeypatch)
     seed(store, 16)
     for i, row in enumerate(db.settle_outbox.values()):
         row['queue_shard'] = i
     stop = threading.Event()
-    ready = threading.Barrier(4)
-    applied = []
-    def apply(row):
-        ready.wait(timeout=3)
-        stop.set()
-        applied.append(row.authorization_id)
-        return ApplyOutcome.SETTLED_NOW
-    monkeypatch.setattr(drain, 'apply_frozen_settle', apply)
-    monkeypatch.setattr(worker, 'claim_health_publish', lambda *args: False)
-    worker.run_worker(settings(settle_outbox_worker_concurrency=4), stop)
-    assert set(applied) == {f'fast-{i}' for i in range(4)}
+    first_cycle_done = threading.Event()
+    ready = threading.Barrier(4, action=first_cycle_done.set)
+    state_lock = threading.Lock()
+    seen_applied, applied, errors = set(), [], []
+    with record_waits(clock=clock) as waits, pytest.MonkeyPatch.context() as mp:
+        def apply(row):
+            try:
+                with state_lock:
+                    applied.append(row.authorization_id)
+                    first = row.authorization_id not in seen_applied
+                    if first:
+                        seen_applied.add(row.authorization_id)
+                if first and not first_cycle_done.is_set():
+                    with waits.unwatched():
+                        ready.wait(timeout=GUARD)
+                stop.set()
+                return ApplyOutcome.SETTLED_NOW
+            except BaseException:
+                ready.abort()
+                stop.set()
+                raise
+        mp.setattr(worker, 'ThreadPoolExecutor', _watched_pool_factory(waits, errors, state_lock))
+        mp.setattr(drain, 'apply_frozen_settle', apply)
+        mp.setattr(worker, 'claim_health_publish', lambda *args: False)
+        mp.setattr(worker, 'drain_pass', _observed_pass(worker.drain_pass, errors, state_lock))
+        worker.run_worker(settings(settle_outbox_worker_concurrency=4), stop)
+    assert errors == []
+    assert waits.waits == []
+    assert sum(waits.waits) == 0
+    assert Counter(applied) == Counter(f'fast-{i}' for i in range(4))
     assert sum(row['status'] == 'done' for row in db.settle_outbox.values()) == 4
     assert all(row['lease_owner'] is None for row in list(db.settle_outbox.values())[4:])
 
@@ -1534,12 +1845,12 @@ def test_unresolved_age_excludes_legitimate_leased_wait(fake_store, monkeypatch,
         assert _age_metric_messages(caplog, adapter.UNRESOLVED_INCONCLUSIVE_METRIC) == []
 
 
-def test_unresolved_age_excludes_inline_grace_row_past_60s_creation(fake_store, caplog):
+def test_unresolved_age_excludes_inline_grace_row_past_60s_creation(fake_store, monkeypatch, caplog):
     import logging
 
     from trusted_router import storage_gcp_async_admission as adapter
 
-    db = grace_rows(fake_store, (62, 60, 0, None, 'pending'))
+    db = grace_rows(fake_store, (62, 60, 0, None, 'pending'), frozen=monkeypatch)
 
     with caplog.at_level(logging.WARNING):
         value = publish_health(db)
@@ -1668,7 +1979,7 @@ def test_unresolved_age_row_arriving_during_snapshot_read_emits_no_alert_or_inco
     box = _outbox(store)
     base = 1_791_244_801.0
     clock = [base]
-    monkeypatch.setattr(time, 'time', lambda: clock[0])
+    monkeypatch.setitem(_SCOPED_WALL, threading.current_thread(), lambda: clock[0])
 
     orig_snapshot = db.snapshot
 
@@ -1694,7 +2005,7 @@ def test_unresolved_age_row_arriving_during_snapshot_read_emits_no_alert_or_inco
     assert value['complete'] is False
     assert value['backlog_count'] == 1
     assert value['worker_heartbeat'] >= base + delay_ms / 1000.0
-    assert decode_health(value, now=time.monotonic(), wall=clock[0]) is None
+    assert decode_health(value, now=1000.375, wall=clock[0]) is None
     # For alerting, an arrival during the read is age zero: neither overdue nor inconclusive.
     assert _age_metric_messages(caplog, adapter.UNRESOLVED_OVERDUE_METRIC) == []
     assert _age_metric_messages(caplog, adapter.UNRESOLVED_INCONCLUSIVE_METRIC) == []
@@ -2334,6 +2645,12 @@ def _load_frozen_admission() -> dict[str, object]:
     path = Path(__file__).parent / 'fakes' / _FROZEN_ADMISSION_FIXTURE
     namespace: dict[str, object] = {'__name__': 'frozen_storage_gcp_async_admission', '__file__': str(path)}
     exec(compile(path.read_text(encoding='utf-8'), str(path), 'exec'), namespace)  # noqa: S102
+    # The copy's own `import time` is the machine's clock; it reads the
+    # adapter's frozen clock instead (the autouse freeze), as its deadlines
+    # are checked by storage_gcp_io against that clock.
+    from trusted_router import storage_gcp_async_admission
+
+    namespace['time'] = storage_gcp_async_admission.time
     return namespace
 
 

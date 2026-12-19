@@ -20,6 +20,7 @@ response is unchanged. Ids are synthetic.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -28,6 +29,7 @@ from google.api_core.exceptions import Aborted, DeadlineExceeded, ServiceUnavail
 
 from scripts.deploy import billing_5xx_lease_headroom as pairing
 from tests.fakes.spanner import make_fake_store
+from tests.real_time_free import FakeClock, family_logs
 from tests.test_billing_5xx_lease_headroom import (
     BUSY_COUNTER,
     HEADROOM_COUNTER,
@@ -37,7 +39,7 @@ from tests.test_billing_5xx_lease_headroom import (
     matches,
     request_log,
 )
-from trusted_router import gateway_timing, strict_budget
+from trusted_router import gateway_timing, storage_gcp, storage_gcp_io, strict_budget
 from trusted_router.config import Settings
 from trusted_router.main import _ApplicationConsoleFormatter, create_app
 from trusted_router.routes.internal import gateway
@@ -60,11 +62,22 @@ FORMATTER = _ApplicationConsoleFormatter("%(levelname)s %(name)s %(message)s")
 HEADERS = {"X-Request-ID": REQUEST_ID, "X-Cloud-Trace-Context": f"{TRACE}/123;o=1"}
 
 
+@pytest.fixture
+def caplog(caplog: pytest.LogCaptureFixture) -> Iterator[pytest.LogCaptureFixture]:
+    """pytest's caplog, holding only the lines of the threads this test runs:
+    a line another test's leftover thread writes is not this test's."""
+    with family_logs(caplog.handler):
+        yield caplog
+
+
 @pytest.fixture(autouse=True)
-def _short_admission_wait(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The slot's one-second wait, shortened: the wait is not under test,
-    the answer after it is. strict_budget_slot reads the module value."""
-    monkeypatch.setattr(strict_budget, "STRICT_ADMISSION_WAIT_SECONDS", 0.05)
+def _fake_admission_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    """Drive strict admission polling with a fake clock under the real wait bound."""
+    clock = FakeClock(1000.375)
+    monkeypatch.setattr(strict_budget, "time", clock)
+    monkeypatch.setattr(storage_gcp, "time", clock)
+    monkeypatch.setattr(storage_gcp_io, "time", clock)
+    return clock
 
 
 def _marks(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:

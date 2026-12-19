@@ -5,19 +5,37 @@ from __future__ import annotations
 import base64
 import json
 import re
+import time
+from collections.abc import Iterator
 from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
+from tests.real_time_free import (
+    GUARD,
+    FakeClock,
+    WaitRecorder,
+    WatchingLock,
+    family_failures,
+    record_waits,
+)
 from trusted_router.config import Settings
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.storage_models import ApiKey
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(autouse=True)
+def worker_failures_fail_the_test() -> Iterator[None]:
+    """What ends a worker of the test's fails the test, not only warns."""
+    with family_failures():
+        yield
 
 
 class _Door:
@@ -210,77 +228,200 @@ def test_one_call_stays_within_its_budget_whatever_the_doors_do() -> None:
     assert [round(t, 2) for t in seen_timeouts] == [1.5]
 
 
+def _timeout_frontdoor_events(
+    monkeypatch: pytest.MonkeyPatch,
+    entered: Any,
+    clock: FakeClock,
+    waits: WaitRecorder | None = None,
+) -> tuple[Any, list[Any]]:
+    import threading as real_threading
+
+    real_done = real_threading.Event()
+    workers: list[Any] = []
+
+    class _TimeoutEvent:
+        def wait(self, timeout: float | None = None) -> bool:
+            assert timeout is not None
+            if waits is not None:
+                with waits.unwatched():
+                    assert entered.wait(timeout=GUARD), "the worker never entered the blocked call"
+                time.sleep(timeout)
+            else:
+                assert entered.wait(timeout=GUARD), "the worker never entered the blocked call"
+                clock.sleep(timeout)
+            return False
+
+        def set(self) -> None:
+            real_done.set()
+
+    def tracked_thread(*args: Any, **kwargs: Any) -> Any:
+        thread = real_threading.Thread(*args, **kwargs)
+        if waits is not None:
+            waits.watch(thread)
+        workers.append(thread)
+        return thread
+
+    monkeypatch.setattr(
+        fd,
+        "threading",
+        SimpleNamespace(
+            Lock=real_threading.Lock,
+            BoundedSemaphore=real_threading.BoundedSemaphore,
+            Event=_TimeoutEvent,
+            Thread=tracked_thread,
+        ),
+    )
+    return real_done, workers
+
+
 def test_a_slow_membership_read_cannot_hold_the_caller_past_the_budget() -> None:
-    import time as real_time
+    import threading as real_threading
 
-    def slow_doors(_budget: float) -> tuple[str, ...]:
-        real_time.sleep(2.0)
-        return ("10.0.0.1:8080",)
+    clock = FakeClock(1000.375)
+    entered = real_threading.Event()
+    release = real_threading.Event()
+    worker_errors: list[str] = []
 
-    client = fd.FrontDoorClient(slow_doors, timeout_seconds=0.2, transport=_transport({"10.0.0.1:8080": _Door({"/v1/authorize": ADMIT})}))
-    started = real_time.monotonic()
-    assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
-    assert real_time.monotonic() - started < 1.0
+    with record_waits(clock=clock) as waits, pytest.MonkeyPatch.context() as mp:
+        def slow_doors(_budget: float) -> tuple[str, ...]:
+            entered.set()
+            with waits.unwatched():
+                if not release.wait(timeout=GUARD):
+                    worker_errors.append("slow_doors release wait timed out")
+            return ("10.0.0.1:8080",)
+
+        client = fd.FrontDoorClient(
+            slow_doors,
+            timeout_seconds=0.2,
+            clock=clock.monotonic,
+            sleep=lambda seconds: time.sleep(seconds),
+            transport=_transport({"10.0.0.1:8080": _Door({"/v1/authorize": ADMIT})}),
+        )
+        client._lock = WatchingLock(client._lock)  # type: ignore[assignment]
+        real_done, workers = _timeout_frontdoor_events(mp, entered, clock, waits)
+        try:
+            assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
+            assert not release.is_set()
+        finally:
+            release.set()
+            with waits.unwatched():
+                for worker in workers:
+                    worker.join(timeout=GUARD)
+                    assert not worker.is_alive()
+            client.close()
+    assert waits.waits == pytest.approx([0.2])
+    assert sum(waits.waits) == pytest.approx(0.2)
+    assert worker_errors == []
+    assert real_done.is_set()
 
 
-def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_later(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_later() -> None:
     """With every worker's permit held, a call takes none: it asks for one
     without waiting, starts no thread and sends nothing, then or later. The
     test holds the permits itself, so no schedule frees one; a race of
     holder threads against a sleep left one free on a slow runner."""
+    import threading as real_threading
+
+    clock = FakeClock(1000.375)
     sent: list[tuple[str, str]] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
         sent.append((request.url.path, json.loads(request.content)["Request"]))
         return httpx.Response(200, json=ADMIT)
 
-    # A budget no scheduler outlasts, so the call that is let through below
-    # cannot time out on a worker held off the CPU.
-    client = fd.FrontDoorClient(lambda _b: ("10.0.0.1:8080",), timeout_seconds=30.0, transport=httpx.MockTransport(handle))
+    client = fd.FrontDoorClient(
+        lambda _b: ("10.0.0.1:8080",),
+        timeout_seconds=30.0,
+        clock=clock.monotonic,
+        sleep=lambda seconds: time.sleep(seconds),
+        transport=httpx.MockTransport(handle),
+    )
     permits = client._permits
-    for _ in range(fd.WORKERS):
-        assert permits.acquire(blocking=False)
-    asked: list[tuple[tuple[object, ...], dict[str, object], bool]] = []
+    held = 0
+    try:
+        for _ in range(fd.WORKERS):
+            assert permits.acquire(blocking=False)
+            held += 1
+        asked: list[tuple[tuple[object, ...], dict[str, object], bool]] = []
 
-    class Spy:
-        def acquire(self, *args: Any, **kwargs: Any) -> bool:
-            got = permits.acquire(*args, **kwargs)
-            asked.append((args, kwargs, got))
-            return got
+        class Spy:
+            def acquire(self, *args: Any, **kwargs: Any) -> bool:
+                got = permits.acquire(*args, **kwargs)
+                asked.append((args, kwargs, got))
+                return got
 
-        def release(self) -> None:
+            def release(self) -> None:
+                permits.release()
+
+        # Every thread the refused call makes or starts, however it reaches
+        # Thread: the calling thread's are counted, others' are not.
+        made: list[object] = []
+        started: list[object] = []
+        caller = real_threading.current_thread()
+        real_init = real_threading.Thread.__init__
+        real_start = real_threading.Thread.start
+
+        def counted_init(thread: Any, *args: Any, **kwargs: Any) -> None:
+            if real_threading.current_thread() is caller:
+                made.append(thread)
+            real_init(thread, *args, **kwargs)
+
+        def counted_start(thread: Any) -> None:
+            if real_threading.current_thread() is caller:
+                started.append(getattr(thread, "_target", None))
+            real_start(thread)
+
+        # And every sleep or wait: the refused call falls back at once, with no backoff.
+        client._lock = WatchingLock(client._lock)  # type: ignore[assignment]
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(client, "_permits", Spy())
+            mp.setattr(real_threading.Thread, "__init__", counted_init)
+            mp.setattr(real_threading.Thread, "start", counted_start)
+            with record_waits(clock=clock) as waits:
+                assert client.authorize(workspace_id="ws", request="late", estimate=1, stream=False, boot=b"b") is None
+        assert asked == [((), {"blocking": False}, False)], "asked once, without waiting, and refused"
+        assert made == [] and started == [] and sent == [], "no thread made or started, nothing sent"
+        assert waits.waits == [], "no backoff or blocking wait"
+        assert sum(waits.waits) == 0
+        assert clock.monotonic() == 1000.375
+        # Freed, the permits leave nothing behind that sends the call later, and
+        # a call now takes a worker and is sent: the refusal was the permits'.
+        while held:
             permits.release()
+            held -= 1
+        assert sent == []
+        # The worker that sends it has ended too, not only answered: nothing
+        # of the call is left running when the test ends.
+        follow_ups: list[Any] = []
 
-    # Every thread made while the refused call runs, whatever its target:
-    # nothing else in this test makes one.
-    started: list[object] = []
-    real_thread = fd.threading.Thread
+        def tracked_start(thread: Any) -> None:
+            if real_threading.current_thread() is caller:
+                follow_ups.append(thread)
+            real_start(thread)
 
-    def counted(*args: Any, **kwargs: Any) -> Any:
-        started.append(kwargs.get("target"))
-        return real_thread(*args, **kwargs)
+        budgets: list[float | None] = []
 
-    # And every sleep: the refused call falls back at once, with no backoff.
-    slept: list[float] = []
-    monkeypatch.setattr(client, "_permits", Spy())
-    monkeypatch.setattr(fd.threading, "Thread", counted)
-    monkeypatch.setattr(fd.time, "sleep", slept.append)
-    began = fd.time.monotonic()
-    assert client.authorize(workspace_id="ws", request="late", estimate=1, stream=False, boot=b"b") is None
-    took = fd.time.monotonic() - began
-    assert asked == [((), {"blocking": False}, False)], "asked once, without waiting, and refused"
-    assert started == [] and sent == [], "nothing started, nothing sent"
-    assert slept == [], "no backoff"
-    # A loose bound on the rest, far under the budget a waiting call spends.
-    assert took < 1.0
-    monkeypatch.undo()
-    # Freed, the permits leave nothing behind that sends the call later, and
-    # a call now takes a worker and is sent: the refusal was the permits'.
-    for _ in range(fd.WORKERS):
-        permits.release()
-    assert sent == []
-    assert client.authorize(workspace_id="ws", request="next", estimate=1, stream=False, boot=b"b") is not None
-    client.close()
+        class AnswerEvent(real_threading.Event):
+            """The caller's wait for its worker: the budget is recorded, and
+            how long a busy machine takes does not decide the test."""
+
+            def wait(self, timeout: float | None = None) -> bool:
+                budgets.append(timeout)
+                return super().wait(GUARD)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(real_threading.Thread, "start", tracked_start)
+            mp.setattr(fd, "threading", SimpleNamespace(Thread=real_threading.Thread, Event=AnswerEvent))
+            assert client.authorize(workspace_id="ws", request="next", estimate=1, stream=False, boot=b"b") is not None
+            assert budgets == [30.0]
+            assert len(follow_ups) == 1
+            follow_ups[0].join(GUARD)
+            assert not follow_ups[0].is_alive()
+    finally:
+        while held:
+            permits.release()
+            held -= 1
+        client.close()
     # Only the call let through was sent, as itself: the refused one never.
     assert sent == [("/v1/authorize", "next")]
 
@@ -292,42 +433,57 @@ def test_a_worker_keeps_its_permit_until_its_call_ends_even_after_its_caller_lef
     sends whatever the scheduler does; the door holds the request until the
     test lets it go."""
     import threading as real_threading
-    import time as real_time
 
+    clock = FakeClock(1000.375)
     gate = real_threading.Event()
     entered = real_threading.Event()
+    worker_errors: list[str] = []
 
-    def handle(request: httpx.Request) -> httpx.Response:
-        entered.set()
-        gate.wait(30.0)
-        return httpx.Response(200, json=ADMIT)
+    with record_waits(clock=clock) as waits, pytest.MonkeyPatch.context() as mp:
+        def handle(request: httpx.Request) -> httpx.Response:
+            entered.set()
+            with waits.unwatched():
+                if not gate.wait(GUARD):
+                    worker_errors.append("door gate wait timed out")
+            return httpx.Response(200, json=ADMIT)
 
-    client = fd.FrontDoorClient(
-        lambda _b: ("10.0.0.1:8080",), timeout_seconds=0.05, clock=lambda: 0.0, transport=httpx.MockTransport(handle),
-    )
-    permits = client._permits
+        client = fd.FrontDoorClient(
+            lambda _b: ("10.0.0.1:8080",),
+            timeout_seconds=0.05,
+            clock=clock.monotonic,
+            sleep=lambda seconds: time.sleep(seconds),
+            transport=httpx.MockTransport(handle),
+        )
+        client._lock = WatchingLock(client._lock)  # type: ignore[assignment]
+        permits = client._permits
 
-    def free() -> int:
-        taken = 0
-        while permits.acquire(blocking=False):
-            taken += 1
-        for _ in range(taken):
-            permits.release()
-        return taken
+        def free() -> int:
+            taken = 0
+            while permits.acquire(blocking=False):
+                taken += 1
+            for _ in range(taken):
+                permits.release()
+            return taken
 
-    assert free() == fd.WORKERS
-    try:
-        # The caller gives up at its budget; its worker is still at the door.
-        assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
-        assert entered.wait(10.0), "the worker reached the door"
-        assert free() == fd.WORKERS - 1, "the worker still holds its permit"
-    finally:
-        gate.set()
-    deadline = real_time.monotonic() + 10.0
-    while free() < fd.WORKERS and real_time.monotonic() < deadline:
-        real_time.sleep(0.01)
+        assert free() == fd.WORKERS
+        real_done, workers = _timeout_frontdoor_events(mp, entered, clock, waits)
+        try:
+            # The caller gives up at its budget; its worker is still at the door.
+            assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
+            assert entered.is_set(), "the worker reached the door"
+            assert free() == fd.WORKERS - 1, "the worker still holds its permit"
+        finally:
+            gate.set()
+            with waits.unwatched():
+                for worker in workers:
+                    worker.join(timeout=GUARD)
+                    assert not worker.is_alive()
+            client.close()
+    assert waits.waits == pytest.approx([0.05])
+    assert sum(waits.waits) == pytest.approx(0.05)
+    assert worker_errors == []
+    assert real_done.wait(timeout=GUARD)
     assert free() == fd.WORKERS, "the permit comes back when the call ends"
-    client.close()
 
 
 def test_a_late_answer_changes_no_breaker_either_way() -> None:
@@ -376,7 +532,7 @@ def test_a_late_answer_changes_no_breaker_either_way() -> None:
     assert sent == []
 
 
-def test_a_call_whose_thread_cannot_start_is_never_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_call_whose_thread_cannot_start_is_never_sent() -> None:
     import threading as real_threading
 
     sent: list[str] = []
@@ -385,15 +541,17 @@ def test_a_call_whose_thread_cannot_start_is_never_sent(monkeypatch: pytest.Monk
         sent.append(request.url.path)
         return httpx.Response(200, json=ADMIT)
 
-    client = fd.FrontDoorClient(lambda _b: ("10.0.0.1:8080",), timeout_seconds=0.5, transport=httpx.MockTransport(records))
+    client = fd.FrontDoorClient(
+        lambda _b: ("10.0.0.1:8080",), timeout_seconds=0.5, clock=FakeClock().monotonic, transport=httpx.MockTransport(records))
 
     def cannot_start(self: Any) -> None:
         raise RuntimeError("can't start new thread")
 
-    monkeypatch.setattr(real_threading.Thread, "start", cannot_start)
-    assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
-    monkeypatch.undo()
-    # The permit came back, and the call that could not start never runs.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(real_threading.Thread, "start", cannot_start)
+        for _ in range(fd.WORKERS):
+            assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
+    # Every permit came back, and no call that could not start ever runs.
     assert client.authorize(workspace_id="ws", request="r2", estimate=1, stream=False, boot=b"b") is not None
     assert sent == ["/v1/authorize"]
 
@@ -869,7 +1027,7 @@ def _answered(raw: bytes) -> fd.FrontDoorClient:
     return _SyncFrontDoorClient(
         lambda _budget: ("10.0.0.1:8080",),
         timeout_seconds=1.5,
-        clock=lambda: 0.0,
+        clock=FakeClock().monotonic,
         transport=_transport({"10.0.0.1:8080": _Door(raw=raw)}),
     )
 

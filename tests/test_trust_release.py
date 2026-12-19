@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import functools
 import re
-import time
 
 import pytest
 from fastapi.testclient import TestClient
 from pytest_httpx import HTTPXMock
 
+from tests.real_time_free import FakeClock, FakeTimeLoop
 from trusted_router.config import Settings
 from trusted_router.main import create_app
+from trusted_router.routes import public
 from trusted_router.services.trust_release import (
     TrustReleaseResolver,
     TrustReleaseUnavailable,
@@ -20,6 +22,14 @@ IMAGE_DIGEST = "sha256:" + "7f" * 32
 IMAGE_REFERENCE = (
     f"us-central1-docker.pkg.dev/quill-cloud-proxy/quill/enclave-multi:gcp-release-{SOURCE_COMMIT}"
 )
+
+
+@pytest.fixture
+def app_release_clocks_stand_still(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The app's own resolvers read clocks that do not move, so every request
+    of a test finds the record as old as the one before did."""
+    monkeypatch.setattr(public, "TrustReleaseResolver", functools.partial(
+        TrustReleaseResolver, monotonic=FakeClock().monotonic, wall_clock=lambda: 1_790_000_000.0))
 
 
 def release_payload() -> dict[str, object]:
@@ -241,6 +251,7 @@ async def test_empty_release_url_uses_embedded_local_metadata(
     assert httpx_mock.get_requests() == []
 
 
+@pytest.mark.usefixtures("app_release_clocks_stand_still")
 def test_alias_trust_routes_render_live_release(httpx_mock: HTTPXMock) -> None:
     httpx_mock.add_response(
         method="GET",
@@ -285,6 +296,7 @@ def test_alias_trust_routes_render_live_release(httpx_mock: HTTPXMock) -> None:
     assert len(httpx_mock.get_requests()) == 1
 
 
+@pytest.mark.usefixtures("app_release_clocks_stand_still")
 def test_alias_trust_route_fails_closed_without_live_or_cached_release(
     httpx_mock: HTTPXMock,
 ) -> None:
@@ -524,18 +536,38 @@ def test_local_and_test_environments_have_no_default_release_urls(
 
 
 @pytest.mark.parametrize("stale", ["aws", "azure"])
+@pytest.mark.parametrize("fresh_seconds", [None, 1.0])
+@pytest.mark.parametrize("past_expiry", [0.0, 0.1])
 def test_a_stale_plane_record_is_labelled_and_keeps_the_page_out_of_caches(
-    stale: str, httpx_mock: HTTPXMock, monkeypatch: pytest.MonkeyPatch
+    stale: str,
+    fresh_seconds: float | None,
+    past_expiry: float,
+    httpx_mock: HTTPXMock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The mirror serves its last validated copy for a while after a refresh
     # fails, and that plane's routes mark the copy no-store. The page renders
     # the same copy, so it must not be cached publicly either. The other plane
     # stays live and cacheable, so only the stale record can make the page
     # no-store.
+    from trusted_router.routes import public as public_routes
     from trusted_router.services import trust_release
 
-    # One second is the shortest window _fetch's cache bucket accepts.
-    monkeypatch.setattr(trust_release, "_FRESH_SECONDS", 1.0)
+    if fresh_seconds is None:
+        assert trust_release._FRESH_SECONDS == 60.0
+    else:
+        monkeypatch.setattr(trust_release, "_FRESH_SECONDS", fresh_seconds)
+
+    clock = FakeClock(1000.375)
+    base_wall = 1_700_000_000.0
+    real_resolver = TrustReleaseResolver
+
+    def make_resolver(*args: object, **kwargs: object) -> TrustReleaseResolver:
+        kwargs.setdefault("monotonic", clock.monotonic)
+        kwargs.setdefault("wall_clock", lambda: base_wall + (clock.monotonic() - 1000.375))
+        return real_resolver(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(public_routes, "TrustReleaseResolver", make_resolver)
     measurement = {"aws": "ab" * 48, "azure": "44" * 32}
     upstream = {
         "aws": _aws_upstream(measurement["aws"], [measurement["aws"]]),
@@ -559,17 +591,27 @@ def test_a_stale_plane_record_is_labelled_and_keeps_the_page_out_of_caches(
     text = {"aws": "/trust/pcr0-aws.txt", "azure": "/trust/hostdata-azure.txt"}
     with TestClient(create_app(settings, init_observability=False)) as client:
         first = client.get(f"/trust/{stale}-release.json")
-        time.sleep(1.1)
+        # Just before _FRESH_SECONDS, the cached copy is still served live.
+        clock.advance(trust_release._FRESH_SECONDS - 0.125)
+        still_live = client.get(f"/trust/{stale}-release.json")
+        assert still_live.headers["x-trustedrouter-release-status"] == "live"
+        # At the exact _FRESH_SECONDS boundary or just past it, refresh runs,
+        # gets 500, and serves stale.
+        clock.advance(0.125 + past_expiry)
         page = client.get("/trust")
         stale_routes = [client.get(f"/trust/{stale}-release.json"), client.get(text[stale])]
         live_routes = [client.get(f"/trust/{live}-release.json"), client.get(text[live])]
+        # Well inside the stale window, not only at its start, the record is
+        # still served stale.
+        clock.advance(0.1)
+        stale_routes += [client.get(f"/trust/{stale}-release.json"), client.get(text[stale])]
 
     assert first.headers["x-trustedrouter-release-status"] == "live"
     for response in stale_routes:
         assert response.status_code == 200
         assert response.headers["x-trustedrouter-release-status"] == "stale"
         assert response.headers["cache-control"] == "no-store"
-    assert stale_routes[1].text == f"{measurement[stale]}\n"
+    assert stale_routes[1].text == stale_routes[3].text == f"{measurement[stale]}\n"
     for response in live_routes:
         assert response.headers["x-trustedrouter-release-status"] == "live"
         assert response.headers["cache-control"] == "max-age=60, public"
@@ -1011,41 +1053,52 @@ def test_trust_page_fetches_the_plane_records_concurrently(httpx_mock: HTTPXMock
     # no measurement for that plane.
     import asyncio
 
+    import httpx
+
     pcr0, hostdata = "ab" * 48, "44" * 32
     arrived: set[str] = set()
-    both = asyncio.Event()
 
-    def answering_after_both(plane: str, body: dict[str, object]):
+    def answering_after_both(plane: str, body: dict[str, object], both: asyncio.Event):
         async def callback(request):  # type: ignore[no-untyped-def]
-            import httpx
-
             arrived.add(plane)
             if len(arrived) == 2:
                 both.set()
             try:
-                await asyncio.wait_for(both.wait(), timeout=3)
+                await asyncio.wait_for(both.wait(), timeout=3.0)
             except TimeoutError:
                 return httpx.Response(503, request=request)
             return httpx.Response(200, request=request, json=body)
         return callback
 
-    httpx_mock.add_callback(
-        answering_after_both("aws", _aws_upstream(pcr0, [pcr0])),
-        url=re.compile(r"https://trust\.example/aws\.json\?tr_cache_bucket=\d+"),
-    )
-    httpx_mock.add_callback(
-        answering_after_both("azure", _azure_upstream(hostdata)),
-        url=re.compile(r"https://trust\.example/azure\.json\?tr_cache_bucket=\d+"),
-    )
     settings = Settings(
         environment="test",
         trust_gcp_image_digest="sha256:" + "00" * 32,
         trust_aws_release_url="https://trust.example/aws.json",
         trust_azure_release_url="https://trust.example/azure.json",
     )
-    with TestClient(create_app(settings, init_observability=False)) as client:
-        page = client.get("/trust")
+    app = create_app(settings, init_observability=False)
 
+    async def scenario() -> tuple[httpx.Response, float]:
+        loop = asyncio.get_running_loop()
+        both = asyncio.Event()
+        httpx_mock.add_callback(
+            answering_after_both("aws", _aws_upstream(pcr0, [pcr0]), both),
+            url=re.compile(r"https://trust\.example/aws\.json\?tr_cache_bucket=\d+"),
+        )
+        httpx_mock.add_callback(
+            answering_after_both("azure", _azure_upstream(hostdata), both),
+            url=re.compile(r"https://trust\.example/azure\.json\?tr_cache_bucket=\d+"),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            began = loop.time()
+            response = await client.get("/trust")
+            return response, loop.time() - began
+
+    page, took = asyncio.run(scenario(), loop_factory=FakeTimeLoop)
+
+    assert took == 0
     assert arrived == {"aws", "azure"}
     assert pcr0 in page.text
     assert hostdata in page.text

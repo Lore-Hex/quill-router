@@ -14,6 +14,9 @@ if os.environ.get("TR_TESTMAP_OUT"):
 # on macOS the `pytest` script leaks kernel memory.
 import tests.macos_launch_guard  # noqa: E402,F401 - import-time side effect
 
+# Before the application, which keeps references of its own to time.sleep.
+import tests.metered_waits  # noqa: E402,F401 - import-time side effect
+
 # In GitHub Actions, the session records its failed test IDs for the shadow
 # selection's comparison (scripts/ci/failure_record.py; ci.yml's test job
 # uploads the record whatever the outcome).
@@ -552,31 +555,98 @@ def drain_budgets_stand_still():
         yield
 
 
+@pytest.fixture(autouse=True, scope='session')
+def what_is_here_already_is_waited_for():
+    """The app gives a request's body 30 s to arrive and a DNS lookup 5 s. A
+    test's client has sent its body and a test's lookup is a function, so only a
+    busy machine could make them late, and here neither limit runs out. A test
+    of one of them has asyncio back (tests/test_request_body_limit.py,
+    tests/test_user_model_rules.py)."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from trusted_router import request_body_limit
+    from trusted_router.services import safe_egress
+
+    async def wait_for(awaitable, timeout):
+        # One that is spent already ends at once, as asyncio.wait_for's does.
+        if timeout is not None and timeout <= 0:
+            awaitable.close()
+            raise TimeoutError
+        return await awaitable
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(request_body_limit, 'asyncio', SimpleNamespace(
+            get_running_loop=lambda: SimpleNamespace(time=lambda: 16.0), wait_for=wait_for))
+        patch.setattr(safe_egress, 'asyncio', SimpleNamespace(to_thread=asyncio.to_thread, wait_for=wait_for))
+        yield
+
+
+@pytest.fixture(autouse=True, scope='session')
+def front_door_default_clock():
+    """A front door call's caller waits for its worker's answer for the call's
+    budget, 1.5 s in most tests. Here it waits until the worker is done, and a
+    client given no clock has one that stands still: a worker that a busy
+    machine runs late changes no result. A test of the budget sets its own
+    event or clock, and goes back to this one. Yields the clock that production
+    gives a client."""
+    from tests.real_time_free import PatientThreading, StillTime
+    from trusted_router.services import fastpath_frontdoor
+
+    defaults = fastpath_frontdoor.FrontDoorClient.__init__.__kwdefaults__
+    clock = defaults['clock']
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(fastpath_frontdoor, 'threading', PatientThreading())
+        patch.setitem(defaults, 'clock', StillTime.monotonic)
+        yield clock
+
+
+@pytest.fixture(autouse=True, scope='session')
+def cold_shard_counts_wait_for_their_read():
+    """The first settle of a leased key waits 0.1 s for another thread to read
+    the key's shard count, and books on shard 0 without it. Here it waits until
+    the read is done, however late the thread starts, and a count read once
+    does not expire unless the test moves a clock of its own: a busy machine
+    changes neither the shard nor the reads a test counts. Yields the clock
+    that production gives the cache."""
+    from tests.real_time_free import PatientThreading, StillTime
+    from trusted_router import storage_gcp_leased_key_usage as usage
+
+    defaults = usage.LeasedKeyUsageShardCache.__init__.__kwdefaults__
+    clock = defaults['clock']
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(usage, 'threading', PatientThreading())
+        patch.setattr(usage, 'time', StillTime())
+        patch.setitem(defaults, 'clock', StillTime.monotonic)
+        yield clock
+
+
+@pytest.fixture(autouse=True)
+def no_worker_waits_longer_than_its_caller():
+    """What the two fixtures above would hide: a worker whose own timed waits
+    are as long as its caller waits for it, or longer."""
+    from tests.real_time_free import take_late_answers
+
+    take_late_answers()
+    yield
+    late = take_late_answers()
+    assert not late, f"a worker's own waits outlasted its caller's: {late}"
+
+
 @pytest.fixture(autouse=True)
 def deterministic_shadow_budgets(request, monkeypatch):
-    """Fake shadow I/O and TestClient bodies consume only injected time.
+    """Fake shadow I/O consumes only injected time.
 
-    Body-limit behavior has its own tests. Here in-memory ASGI receive must
-    finish independently of scheduler load, including the handler HTTP oracle.
     Do not patch the event loop's clock or process-wide asyncio/time objects.
     """
     name = request.node.path.name
     if request.node.path.parent.name != 'tests' or not (
             name.startswith('test_async_settle_shadow') or name in _SETTLE_HANDLER_BUDGET_FILES):
         return
-    from types import SimpleNamespace
-
-    from trusted_router import request_body_limit
-
     if name.startswith('test_async_settle_shadow'):
         request.getfixturevalue('shadow_witness_dates')
     if name in _SETTLE_HANDLER_BUDGET_FILES:
         _pin_settle_handler_budgets(monkeypatch)
-    async def receive_without_elapsed_budget(awaitable, timeout):
-        return await awaitable
-    monkeypatch.setattr(request_body_limit, 'asyncio', SimpleNamespace(
-        get_running_loop=lambda: SimpleNamespace(time=lambda: 16.0),
-        wait_for=receive_without_elapsed_budget))
 
 
 @pytest.fixture(scope='module', autouse=True)

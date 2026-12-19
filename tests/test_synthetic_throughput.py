@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.real_time_free import FakeTimeLoop
 from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.config import Settings
@@ -593,36 +594,76 @@ async def test_throughput_probe_errors_keep_separate_provenance() -> None:
     assert sample.error_status == 429
 
 
-@pytest.mark.asyncio
-async def test_throughput_probe_has_a_total_wall_clock_deadline() -> None:
+@pytest.mark.parametrize(("total_timeout", "step"), [(2.5, 1.0), (0.01, 0.004)])
+def test_throughput_probe_has_a_total_wall_clock_deadline(
+    total_timeout: float, step: float
+) -> None:
     class _SlowStream(httpx.AsyncByteStream):
-        async def __aiter__(self) -> AsyncIterator[bytes]:
-            await asyncio.sleep(1)
-            yield b'data: {"choices":[{"delta":{"content":"benchmark"}}]}\n\n'
+        def __init__(self, delays: list[float], finish: bool) -> None:
+            self._delays = delays
+            self._finish = finish
 
-    def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, stream=_SlowStream())
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for delay in self._delays:
+                await asyncio.sleep(delay)
+                yield b'data: {"choices":[{"delta":{"content":"benchmark"}}]}\n\n'
+            if self._finish:
+                yield (
+                    b'data: {"choices":[{"finish_reason":"stop"}],'
+                    b'"usage":{"prompt_tokens":12,"completion_tokens":64}}\n\n'
+                )
 
     target = SyntheticTarget(
         "throughput",
         "https://api.trustedrouter.com/v1",
         "us-central1",
     )
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        sample = await provider_throughput_probe(
-            client,
-            target,
-            monitor_region="us-central1",
-            api_key="sk-test",  # noqa: S106 - test placeholder.
-            provider="slow-provider",
-            model="slow/model",
-            total_timeout_seconds=0.01,
-        )
 
+    async def probe(delays: list[float], *, finish: bool) -> tuple[ProviderBenchmarkSample, float]:
+        loop = asyncio.get_running_loop()
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=_SlowStream(delays, finish))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            began = loop.time()
+            sample = await provider_throughput_probe(
+                client,
+                target,
+                monitor_region="us-central1",
+                api_key="sk-test",  # noqa: S106 - test placeholder.
+                provider="slow-provider",
+                model="slow/model",
+                total_timeout_seconds=total_timeout,
+                clock=loop.time,
+            )
+            return sample, loop.time() - began
+
+    # Not even the first read arrives before the limit.
+    first_sample, first_took = asyncio.run(
+        probe([total_timeout + 1.0], finish=False), loop_factory=FakeTimeLoop
+    )
+    assert first_took == pytest.approx(total_timeout)
+    assert first_sample.status == "error"
+    assert first_sample.source == "synthetic_throughput"
+    assert first_sample.error_type == "TimeoutError"
+    assert first_sample.error_status is None
+
+    # No single read exceeds the limit, while the whole stream runs past it.
+    sample, took = asyncio.run(probe([step] * 10, finish=False), loop_factory=FakeTimeLoop)
+    assert took == pytest.approx(total_timeout)
     assert sample.status == "error"
     assert sample.source == "synthetic_throughput"
     assert sample.error_type == "TimeoutError"
     assert sample.error_status is None
+
+    # Finishing just before the limit succeeds.
+    just_before = total_timeout - 0.001
+    ok_sample, ok_took = asyncio.run(
+        probe([just_before], finish=True), loop_factory=FakeTimeLoop
+    )
+    assert ok_took == pytest.approx(just_before)
+    assert ok_sample.status == "success"
 
 
 @pytest.mark.asyncio
@@ -905,34 +946,41 @@ def test_schedule_cost_conservatively_prices_both_tiers(monkeypatch: pytest.Monk
     assert throughput_module.projected_monthly_schedule_cost_microdollars(routes, []) == 1_600 * 8_640 * 6
 
 
-@pytest.mark.asyncio
-async def test_concurrent_throughput_failure_preserves_other_samples(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_concurrent_throughput_failure_preserves_other_samples(monkeypatch: pytest.MonkeyPatch) -> None:
     routes = [("fixture", str(i)) for i in range(4)]
     monkeypatch.setattr(cli_module, "choose_throughput_targets", lambda *_args, **_kwargs: routes)
     monkeypatch.setattr(cli_module, "throughput_candidates", lambda **_: routes)
     monkeypatch.setattr(cli_module, "throughput_hot_candidates", lambda: routes)
-    started: set[str] = set()
-    all_started = asyncio.Event()
 
-    async def probe(_client: Any, _target: Any, **kwargs: Any) -> ProviderBenchmarkSample:
-        model = kwargs["model"]
-        started.add(model)
-        if len(started) == 4:
-            all_started.set()
-        await asyncio.wait_for(all_started.wait(), timeout=2)
-        if model == "0":
-            raise RuntimeError("fixture failure")
-        from dataclasses import replace
-        return replace(_benchmark_sample(), model=model, status="error" if model == "1" else "success")
+    async def scenario() -> tuple[list[ProviderBenchmarkSample], list[BaseException], float]:
+        loop = asyncio.get_running_loop()
+        started: set[str] = set()
+        all_started = asyncio.Event()
 
-    monkeypatch.setattr(cli_module, "provider_throughput_probe", probe)
-    errors: list[BaseException] = []
-    samples = await cli_module._throughput_pass(
-        settings=Settings(environment="test", sentry_dsn=None), monitor_region="us-central1",
-        api_key="fixture", route_limit=200, max_tokens=512,
-        timeout_seconds=90, timeout_ceiling_seconds=210, interval_seconds=300,
-        routes_per_run=4, hot_per_run=3, errors=errors,
-    )
+        async def probe(_client: Any, _target: Any, **kwargs: Any) -> ProviderBenchmarkSample:
+            model = kwargs["model"]
+            started.add(model)
+            if len(started) == 4:
+                all_started.set()
+            await asyncio.wait_for(all_started.wait(), timeout=2.0)
+            if model == "0":
+                raise RuntimeError("fixture failure")
+            from dataclasses import replace
+            return replace(_benchmark_sample(), model=model, status="error" if model == "1" else "success")
+
+        monkeypatch.setattr(cli_module, "provider_throughput_probe", probe)
+        errors: list[BaseException] = []
+        began = loop.time()
+        samples = await cli_module._throughput_pass(
+            settings=Settings(environment="test", sentry_dsn=None), monitor_region="us-central1",
+            api_key="fixture", route_limit=200, max_tokens=512,
+            timeout_seconds=90, timeout_ceiling_seconds=210, interval_seconds=300,
+            routes_per_run=4, hot_per_run=3, errors=errors,
+        )
+        return samples, errors, loop.time() - began
+
+    samples, errors, took = asyncio.run(scenario(), loop_factory=FakeTimeLoop)
+    assert took == 0
     assert len(errors) == 1
     assert isinstance(errors[0], RuntimeError)
     assert [sample.model for sample in samples] == ["1", "2", "3"]
