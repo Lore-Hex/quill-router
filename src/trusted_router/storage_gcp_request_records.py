@@ -60,6 +60,9 @@ AUTHORIZATION_READ_ONLY_TYPED_COLUMNS = (
     "finalized_generation_id",
     "lease_mark",
 )
+# The typed columns that the authorize wrote from the payload, beside the row's
+# own, and that nothing writes again.
+_ADMITTED_COLUMNS = ("idempotency_fingerprint", "pricing_snapshot", "stage_d_boot_kid", "invocation_nonce")
 # The columns that are never in the payload, nor read from it.
 _TYPED_ONLY_FIELDS = ("zero_reap_at", "lease_mark")
 AUTHORIZATION_READ_TYPED_COLUMNS = (
@@ -337,6 +340,21 @@ def gateway_authorization_insert_statement(
     return (_INSERT_GATEWAY_AUTHORIZATION_WITH_LEASE_SQL, params, types)
 
 
+def _hold_marked_row(payload: Any, typed: Mapping[str, Any], columns: Mapping[str, Any]) -> None:
+    """Refuse a marked row that cannot be read, or whose payload is not what its
+    columns were written from. The lease's auditor holds a settle's record to
+    both, and the lease has charged it by then
+    (docs/design/fast-admission-terminals.md section 4.4)."""
+    try:
+        decoded = json.loads(payload)
+        _authorization_from_payload(json.dumps(merge_authorization_typed_columns(decoded, typed)))
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+        raise AuthorizationDataError("a marked authorization's payload is unreadable") from exc
+    wrong = [name for name, value in columns.items() if decoded.get(name) != value]
+    if wrong:
+        raise AuthorizationDataError("a marked authorization's columns disagree with its payload: " + ", ".join(wrong))
+
+
 def read_gateway_authorization(
     reader: Any,
     param_types: Any,
@@ -381,6 +399,13 @@ def read_gateway_authorization(
     typed_reservation_id = (
         str(reservation_id) if reservation_id is not None else None
     )
+    if typed["lease_mark"] is not None:
+        _hold_marked_row(payload, typed, {
+            "id": row_id, "workspace_id": workspace_id, "key_hash": key_hash,
+            "credit_reservation_id": reservation_id, "model_id": model_id, "provider": provider,
+            "usage_type": usage_type, "estimated_microdollars": estimated_microdollars,
+            **{name: typed[name] for name in _ADMITTED_COLUMNS},
+        })
     if payload:
         if require_reservation_match:
             try:
@@ -421,13 +446,6 @@ def read_gateway_authorization(
             authorization = _authorization_from_payload(
                 json.dumps(merge_authorization_typed_columns(json.loads(payload), typed))
             )
-        if authorization.lease_mark is not None and (
-            (authorization.workspace_id, authorization.key_hash, authorization.credit_reservation_id)
-            != (workspace_id, key_hash, typed_reservation_id)
-        ):
-            # The lease's auditor holds a marked settle to the columns, and the lease
-            # has charged it by then (docs/design/fast-admission-terminals.md 4.4).
-            raise AuthorizationDataError("a marked authorization's columns disagree with its payload")
         authorization.settled = bool(settled)
         authorization.created_at = _timestamp_string(created_at)
         authorization.zero_reap_at = zero_reap_at_str

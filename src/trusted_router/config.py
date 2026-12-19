@@ -1683,10 +1683,12 @@ class Settings(BaseSettings):
     fastpath_full_record: bool = False
     # An async settle reads its authorization, and a marked one's is asked of its
     # lease (services/fastpath_marked.py). The older wire reads it already. On in
-    # every router before the first mark, and off only once no marked row is
-    # open: a router that does not read the mark answers such a settle from its
-    # own intent, in memory, which a crash loses. It needs fastpath_full_record,
-    # whose record the auditor writes the settle from.
+    # every router before the first mark, and off only once none is open, none can
+    # still be inserted (the lease census) and no ticket of one is left
+    # (docs/design/fast-admission-terminals.md section 8): a router that does not
+    # read the mark answers such a settle from its own intent, in memory, which a
+    # crash loses. It needs fastpath_full_record, whose record the auditor writes
+    # the settle from.
     fastpath_marked_settles: bool = False
     # Whose settles the lease's auditor records, in place of this service
     # (docs/design/fast-admission-terminals.md section 4.1,

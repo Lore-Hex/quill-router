@@ -17,6 +17,7 @@ import datetime as dt
 import hashlib
 import json
 import logging
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from trusted_router.services import fastpath_frontdoor as frontdoor
+from trusted_router.stage_d import billing_pricing_snapshot, canonical_pricing_snapshot
 from trusted_router.storage_models import (
     GatewayAuthorization,
     Generation,
@@ -415,41 +417,54 @@ def marked_record(authorization: GatewayAuthorization, *, generation: Generation
     rows from it and has nothing else to, so one it would not write by is never
     sent, short or whole: the lease would have charged it by then. Raises
     Undecided, and no body is at fault."""
-    wrong = _unrecordable(authorization)
-    if wrong is None:
-        try:
+    try:
+        wrong = _unrecordable(authorization, generation)
+        if wrong is None:
             full = full_record_v1(authorization, generation=generation, charge=charge, usage_type=UsageType.CREDITS)
-        except Exception as failed:  # noqa: BLE001 - whatever it is, the lease is not asked
-            # Its class alone: what it says can quote the request.
-            wrong = type(failed).__name__
-        else:
             if len(full) <= FULL_RECORD_MAX_BYTES:
                 return full
             wrong = f"{len(full)} bytes"
+    except Exception as failed:  # noqa: BLE001 - whatever it is, the lease is not asked
+        # Its class alone: what it says can quote the request.
+        wrong = type(failed).__name__
     logger.error("fastpath marked settle has no record to write by authorization_id=%s why=%s", authorization.id, wrong)
     raise Undecided(f"settle: no record for the auditor to write by ({wrong})")
 
 
-def _unrecordable(authorization: GatewayAuthorization) -> str | None:
-    """What of the row the auditor would refuse a settle's record for, which it
-    holds to what an admission writes (holdCandidates and admitted in
+# What follows the model in the id of an endpoint that a lease lets a request in to.
+_PREPAID = re.compile(r"[^@/]+/prepaid")
+_FINGERPRINT = re.compile(r"[0-9a-f]{64}")
+
+
+def _unrecordable(authorization: GatewayAuthorization, generation: Generation | None) -> str | None:
+    """What the auditor would refuse a settle's record for, of the row and of the
+    generation: what it holds a marked admission and what served it to, by the
+    record alone (holdCandidates, admission and admittedKey in
     fastpath/internal/auditor/compare_record.go). Every marked admission writes
-    all of it, so this is a row gone wrong. The settle's own endpoint is one of
-    these by now, on either wire."""
-    endpoints = authorization.candidate_endpoint_ids
-    models = [endpoint.rpartition("@")[0] for endpoint in endpoints]
-    if (
-        models != authorization.candidate_model_ids
-        or (endpoints[:1], models[:1]) != ([authorization.endpoint_id], [authorization.model_id])
-    ):
-        return "candidates"
-    admitted = {
-        "idempotency_key": authorization.idempotency_key,
-        "idempotency_fingerprint": authorization.idempotency_fingerprint,
-        "stage_d_boot_kid": authorization.stage_d_boot_kid,
-        "fastpath_end_of_life": authorization.fastpath_end_of_life,
+    all of it, so this is a row gone wrong, or an intent that is not the row's."""
+    endpoints, models = authorization.candidate_endpoint_ids, authorization.candidate_model_ids
+    named = [endpoint.rpartition("@") for endpoint in endpoints]
+    prices = billing_pricing_snapshot(authorization)
+    prompt, output = authorization.stage_d_prompt_tokens, authorization.stage_d_max_output_tokens
+    key = authorization.idempotency_key or ""
+    held = {
+        "candidates": [model for model, _, _ in named] == models and all(_PREPAID.fullmatch(to) for _, _, to in named),
+        "endpoint_id": endpoints[:1] == [authorization.endpoint_id]
+        == [f"{authorization.model_id}@{authorization.provider}/prepaid"],
+        "pricing_snapshot": authorization.stage_d_reason == "ok" and prices is not None
+        and [price["endpoint_id"] for price in prices["candidates"]] == endpoints
+        and canonical_pricing_snapshot(prices) == authorization.pricing_snapshot,
+        "stage_d_tokens": type(prompt) is int and prompt >= 0 and type(output) is int and output > 0,
+        "idempotency_key": 0 < len(key) <= 256 and key.strip() == key,
+        "idempotency_fingerprint": _FINGERPRINT.fullmatch(authorization.idempotency_fingerprint or "") is not None,
+        "stage_d_boot_kid": bool(authorization.stage_d_boot_kid),
+        "fastpath_end_of_life": bool(authorization.fastpath_end_of_life),
+        "settlement": authorization.settlement == "local" and not authorization.key_reserved_microdollars
+        and not authorization.rampart_fee_basis_points,
+        "generation": generation is not None and generation.usage_type == UsageType.CREDITS
+        and f"{generation.model}@{generation.provider}/prepaid" in endpoints,
     }
-    return next((name for name, value in admitted.items() if not value), None)
+    return next((name for name, holds in held.items() if not holds), None)
 
 
 def forward_terminal(

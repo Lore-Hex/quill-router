@@ -592,30 +592,36 @@ def _finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface
     return result
 
 
-def _marked_row(claims: TicketClaims, row: SettleOutboxRow) -> GatewayAuthorization | None:
-    """The ticket's authorization, when the lease's auditor records its settle.
-    One that is not there may be marked, so its settle is kept nowhere. The
-    ticket and the terminal agree with each other by now, and a marked one has to
-    agree with its authorization too: the auditor holds its record to that, and
-    the lease has charged it by then."""
+def _ticketed_row(claims: TicketClaims) -> GatewayAuthorization | None:
+    """The ticket's authorization, or None when it is not there. A marked one,
+    whose settle the lease's auditor records, has to agree with its ticket: the
+    auditor holds its record to that, and the lease has charged it by then."""
     try:
         authorization = STORE.get_gateway_authorization(claims.authorization_id)
     except AuthorizationDataError as broken:
         # Not the ticket's fault, which is what any other ValueError here says.
         logger.error("fastpath authorization cannot be read authorization_id=%s", claims.authorization_id)
         raise unavailable("authorization_unreadable") from broken
+    if authorization is not None and authorization.lease_mark is not None and (
+        (authorization.workspace_id, authorization.key_hash, authorization.credit_reservation_id,
+         authorization.invocation_nonce)
+        != (claims.workspace_id, claims.key_id, claims.reservation_id, claims.invocation_nonce)
+    ):
+        raise api_error(401, "Invalid settlement ticket", "unauthorized")
+    return authorization
+
+
+def _marked_row(authorization: GatewayAuthorization | None, row: SettleOutboxRow) -> GatewayAuthorization | None:
+    """The authorization of a terminal that nothing has kept yet, if it is marked.
+    One that is not there may have been, so its terminal is kept nowhere. The
+    ticket and the terminal agree with each other by now, on an endpoint that a
+    marked row has to have let in."""
     if authorization is None:
         raise unavailable("authorization_missing")
     if authorization.lease_mark is None:
         return None
-    if (
-        authorization.workspace_id != claims.workspace_id
-        or authorization.key_hash != claims.key_id
-        or authorization.credit_reservation_id != claims.reservation_id
-        or authorization.invocation_nonce != claims.invocation_nonce
-        or (row.selected_endpoint_id, row.model_id) not in list(
-            zip(authorization.candidate_endpoint_ids, authorization.candidate_model_ids, strict=False))
-    ):
+    if (row.selected_endpoint_id, row.model_id) not in list(
+            zip(authorization.candidate_endpoint_ids, authorization.candidate_model_ids, strict=False)):
         raise api_error(401, "Invalid settlement ticket", "unauthorized")
     return authorization
 
@@ -632,26 +638,34 @@ def _ask_the_lease(
     )
     from trusted_router.services import fastpath_marked
 
+    answer: fastpath_marked.Answer | fastpath_marked.Undecided
+    data = None
     try:
         answer = fastpath_marked.settle(
             _fastpath_front_door(settings), STORE, typed_billing_store(), asked.authorization, asked.row,
             origin="sync" if synchronous else "async_v1", settings=settings, budget=budget,
         )
+        if synchronous and not budget.spent():
+            with spanner_rpc_deadline(budget.deadline):
+                data = (fastpath_marked.finished(answer.authorization, asked.row) if answer.ours
+                        else _already_settled_gateway_data(answer.authorization))
     except fastpath_marked.Undecided as undecided:
+        answer = undecided
+    if budget.spent():
+        # Whatever the answer is: the gateway has given up on it.
+        raise unavailable("deadline_exceeded")
+    if isinstance(answer, fastpath_marked.Undecided):
         if not synchronous:
             return sync_required("admission_stale")
-        raise marked_settle_undecided(undecided, asked.authorization.id, deadline=budget.deadline) from None
-    if not synchronous:
-        if answer.ours:
-            return response(asked.row, duplicate=True, _auth=answer.authorization)
-        # The gateway asks again at once in `sync` mode, which tells it the
-        # winner's facts.
-        metric("rejected")
-        raise api_error(409, "Settlement intent already exists with a different payload", "conflict")
-    with spanner_rpc_deadline(budget.deadline):
-        data = (fastpath_marked.finished(answer.authorization, asked.row) if answer.ours
-                else _already_settled_gateway_data(answer.authorization))
-    return JSONResponse({"data": data})
+        raise marked_settle_undecided(answer, asked.authorization.id, deadline=budget.deadline)
+    if synchronous:
+        return JSONResponse({"data": data})
+    if answer.ours:
+        return response(asked.row, duplicate=True, _auth=answer.authorization)
+    # The gateway asks again at once in `sync` mode, which tells it the winner's
+    # facts.
+    metric("rejected")
+    raise api_error(409, "Settlement intent already exists with a different payload", "conflict")
 
 
 def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Settings,
@@ -679,9 +693,17 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
 
             def lookup(authorization_id: str, intent_kind: str) -> SettleOutboxRow | None:
                 if memory_mode:
-                    return memory.get(authorization_id, intent_kind) if memory is not None else None
-                assert outbox is not None
-                return outbox.get(authorization_id, intent_kind)
+                    found = memory.get(authorization_id, intent_kind) if memory is not None else None
+                else:
+                    assert outbox is not None
+                    found = outbox.get(authorization_id, intent_kind)
+                if found is not None and settings.fastpath_marked_settles:
+                    held = _ticketed_row(claims)
+                    if kind == "settle" and held is not None and held.lease_mark is not None:
+                        # An older process's, and what it proposed says nothing of
+                        # what the lease decided.
+                        return None
+                return found
 
             def finish_here(row: SettleOutboxRow) -> JSONResponse:
                 # Every synchronous apply here, on this surface: an intent
@@ -756,7 +778,7 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 if settings.fastpath_marked_settles:
                     # A marked row's refund is held to its ticket too, and goes on
                     # as any: the gateway sends its refunds on the older wire.
-                    marked = _marked_row(claims, row)
+                    marked = _marked_row(_ticketed_row(claims), row)
                     if marked is not None and kind == "settle":
                         return MarkedSettle(marked, row)
                 if row.auto_refill_workspace_id is not None:
@@ -776,7 +798,7 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 verify_ticket(value.ticket, runtime.ticket_keys, expected, now)
                 if settings.fastpath_marked_settles:
                     timing.stop_validation()
-                    marked = _marked_row(claims, row)
+                    marked = _marked_row(_ticketed_row(claims), row)
                 else:
                     marked = None
                 if marked is not None:
@@ -898,13 +920,8 @@ def handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Settings
                 from trusted_router.services.fastpath_marked import Budget
 
                 # What follows it is the auditor's to note, with its records.
-                budget = Budget(started + 2, time.monotonic)
-                try:
-                    return _ask_the_lease(result, budget, settings=settings, synchronous=synchronous)
-                finally:
-                    # Whatever the answer is, a refusal too: the gateway has given up on it.
-                    if budget.spent():
-                        raise unavailable("deadline_exceeded")
+                return _ask_the_lease(
+                    result, Budget(started + 2, time.monotonic), settings=settings, synchronous=synchronous)
             note_refill(result)
             note_followups(result, seen)
             # After the notes, so their time counts against the answer's.

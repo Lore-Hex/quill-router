@@ -93,14 +93,17 @@ def status(settlement_id: str, principal: Principal, settings: Settings) -> dict
         raise missing
     with spanner_rpc_deadline(time.monotonic() + 2):
         row = spanner_settle_outbox().get(aid, kind)
-        # A marked row's settle writes no intent.
-        if (row is not None and (row.async_version != 1 or row.workspace_id != principal.workspace.id)
-                or row is None and kind != "settle"):
+        if row is None and kind != "settle":
             raise missing
         auth = STORE.get_gateway_authorization(aid)
         if (auth is None or auth.workspace_id != principal.workspace.id
-                or principal.api_key is None or auth.key_hash != principal.api_key.hash
-                or row is None and auth.lease_mark is None):
+                or principal.api_key is None or auth.key_hash != principal.api_key.hash):
+            raise missing
+        if kind == "settle" and auth.lease_mark is not None:
+            # A marked row's settle writes no intent, and one that an older
+            # process left says nothing of what the lease decided.
+            row = None
+        elif row is None or row.async_version != 1 or row.workspace_id != principal.workspace.id:
             raise missing
         if row is not None:
             view = settlement(row)
