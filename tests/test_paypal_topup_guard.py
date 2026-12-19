@@ -690,6 +690,20 @@ def test_a_further_dispute_on_a_paused_workspace_does_not_alert_again(
     assert len(refs - {"ops-earlier"}) == (1 if auto_latch and not established else 0)
 
 
+def test_a_first_dispute_alerts_when_the_credit_was_already_spent(alerts: list[str]) -> None:
+    # The reversal itself pauses the workspace to recover the money. That is
+    # not a review for abuse, so the dispute still latches and still alerts.
+    with TestClient(create_app(_settings(), init_observability=False)) as client:
+        workspace_id, user_id = _account()
+        _webhook(client, _capture_event(workspace_id, user_id))
+        workspace = STORE.get_workspace(workspace_id)
+        assert workspace is not None
+        workspace.billing_pause_causes = ["principal_recovery"]
+        data = _webhook(client, _reversal_event())
+    assert data["latches"] == [{"workspace_id": workspace_id, "action": "latched"}]
+    assert len(alerts) == 1 and "latched" in alerts[0]
+
+
 def test_a_dispute_after_the_pause_was_lifted_alerts_again(alerts: list[str]) -> None:
     with TestClient(create_app(_settings(), init_observability=False)) as client:
         workspace_id, user_id = _account()
