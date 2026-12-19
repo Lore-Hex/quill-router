@@ -867,3 +867,25 @@ def test_the_typed_counter_migration_only_defines_tr_key_limit(tmp_path: Path, b
     assert any("day_limit_micro" in sql for sql in on_table), "the run reaches the table's DDL"
     for sql in statements:
         assert written_columns(sql) == set(), sql
+
+
+# --- a leased settle's key usage, in Go --------------------------------------
+
+
+@pytest.mark.parametrize("name", ["key_usage_v1", "leased_rows_v1"])
+def test_the_leased_settle_vectors_book_usage_only(name: str) -> None:
+    """What Python sent for a settle, which Go's settle writer is tested by."""
+    sent: list[str] = []
+
+    def keep(value: Any) -> None:
+        for part in value.values() if isinstance(value, dict) else value if isinstance(value, list) else ():
+            keep(part)
+        if isinstance(value, str) and names_table(value):
+            sent.append(value)
+
+    keep(json.loads((ROOT / "fastpath" / "testdata" / f"{name}.json").read_text()))
+    usage = {"reserved", "usage", "byok_usage", *(f"{w}_{of}" for w in ("day", "week", "month") for of in ("usage", "start"))}
+    assert sent and not usage & LIMIT_COLUMNS
+    for sql in sent:
+        written = written_columns(sql)
+        assert written and written <= usage, sql

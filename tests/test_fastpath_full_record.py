@@ -103,21 +103,20 @@ HEARTBEAT_KEYS = (
 )
 
 EXPECTED_VECTOR_SHAS = {
-    "older_wire_basic": "fb964a9a9193fffce5c77e4085b64e82702101bec308edb7d6284f437c0f5212",
-    "drain_from_older_wire": "fb964a9a9193fffce5c77e4085b64e82702101bec308edb7d6284f437c0f5212",
-    "sync_wire": "fe6e7fd48b5483970581f522e6eece05518832282d3ef5d1ad189d46aef5e8c2",
-    "async_v1_wire": "bdcb4120a61ec6a7123b476e1282951e5b9f34a87e7c4aac58df00e1ca9c07c8",
-    "drain_from_async_v1": "bdcb4120a61ec6a7123b476e1282951e5b9f34a87e7c4aac58df00e1ca9c07c8",
-    "stream_with_heartbeats": "889e53844c2097d1678b40fa8691182eac93479e2754d05a7514ddd4822b6f62",
-    "byok_zero_lease_charge": "a5a903af1e6aad1796563c4d164e3ba04dfa54366d7d328021d174c5bbef5efd",
-    "zero_charge_credits": "51e2d69fd6584738d4ddf79130fdae6a827a932d6a14bab7af5317dc66a6661a",
-    "synthetic_request": "d818991fc1af539f85e352bd8484eb151b1e5276392499d2c3c4eb520167d6d2",
-    "non_ascii_header_and_tag": "a37c89eb9bd66823efee93e68d15b2333f1c9e9b880a44f71fd8ccdbe5379042",
-    "tags_and_app_categories": "4645a2c9c959357c8634c929b46eb68c31e3ed9adc2cb6f02aecdcf938a7542f",
-    "cached_and_reasoning_tokens": "d60ce931033d5e0a0922490464e11229b6ded7bcf3b80cb52c8bd02aebcb9269",  # gitleaks:allow (a test vector's sha256)
-    "all_optional_fields_absent": "d42c9c0dd11fc60e7cd1ba8fc8e2632bb658dcbe653ac5f3b5b1c022817544b6",
-    "idempotent_request": "a9a675bb5f9e02b284ce7107a47a6787a3ea09cf2a6c704a0ffa4f12a56062a9",
-    "cached_count_below_nought": "28238106a6c451d112818083f55a3d81576d169233d40f02e7ea0b54886145d2",
+    "older_wire_basic": "e6447de9c99411eeff6a8bc8454fd75113dbf095aa0b61844d12e2f7244629f6",
+    "drain_from_older_wire": "e6447de9c99411eeff6a8bc8454fd75113dbf095aa0b61844d12e2f7244629f6",
+    "sync_wire": "36fa915ce09695857c92206f7004d3f94140219003ac3dfd8f50359f9cd6df27",
+    "async_v1_wire": "76bc1dd03b960f6734ed7b02db41ba02487621ab695a706d23a205559bbd90a9",
+    "drain_from_async_v1": "76bc1dd03b960f6734ed7b02db41ba02487621ab695a706d23a205559bbd90a9",
+    "stream_with_heartbeats": "6d28131b2c2a250bea7fafd7bb351b09d7585e64231161c2493425beb3319d73",
+    "byok_zero_lease_charge": "eeb7d11822a59363d55e7ab81e1891ff50acb64ac2aff4dd7c0b0f4fd01f318c",
+    "zero_charge_credits": "34d55f0cf0f9d40824d42aa73e9b92645820edcb06ac777092d8b17e7c9ce601",
+    "synthetic_request": "6e1f07eab251b4899e7163fbfb247af51cac51f2e3548b75005b6deb377a2ca9",
+    "non_ascii_header_and_tag": "0562e7a5f2d98f8b51683c6472e3515c3b8f31a67662225a4d2a09eaf6879a69",
+    "tags_and_app_categories": "f5d0916362622ebf236bacecde1972bf0b14391350c496318a9ee7200ffa7d39",
+    "cached_and_reasoning_tokens": "0aba37b2efd1b6ca63cd4d13b900261085e563404d5b35961874cbc675061d24",  # gitleaks:allow (a test vector's sha256)
+    "all_optional_fields_absent": "4b17ceda477f601672c2e73e9ab5b618073ca4ec1d3681aa1b17665447ec7c03",
+    "cached_count_below_nought": "564f8b6a763a3e4a5d9f211d9a9366457ce5e71f3a5f39cd1be84db110b75042",
 }
 
 EXPECTED_OLDER_RECORD = {
@@ -150,7 +149,9 @@ EXPECTED_OLDER_RECORD = {
             '"finalized_reasoning_tokens":0,"finalized_region":"us-central1",'
             '"finalized_usage_type":"Credits",'
             '"gateway_request_id":"rlog_0123456789abcdef0123456789abcdef",'
-            '"id":"gwa-vec-older","invocation_nonce":"nonce-gwa-vec-older",'
+            '"id":"gwa-vec-older","idempotency_fingerprint":'
+            '"26a90462eea128db74d73dcb956f52bcf3f9e030d505e54c1d5a483a371ecd61",'
+            '"idempotency_key":"idem-gwa-vec-older","invocation_nonce":"nonce-gwa-vec-older",'
             '"key_hash":"key-vec-1","model_id":"fixture-lab/model-v1",'
             '"native_batch_eligible":false,"provider":"fixture-provider",'
             '"receipt_fee_basis_points":0,"region":"us-central1",'
@@ -275,6 +276,8 @@ EXPECTED_SYNC_RECORD = {
             '"finalized_output_tokens":50,"finalized_provider":"fixture-provider",'
             '"finalized_reasoning_tokens":0,"finalized_region":"us-central1",'
             '"finalized_usage_type":"Credits","id":"gwa-vec-sync",'
+            '"idempotency_fingerprint":"26a90462eea128db74d73dcb956f52bcf3f9e030d505e54c1d5a483a371ecd61",'
+            '"idempotency_key":"idem-gwa-vec-sync",'
             '"invocation_nonce":"nonce-gwa-vec-sync","key_hash":"key-vec-1",'
             '"model_id":"fixture-lab/model-v1","native_batch_eligible":false,'
             '"provider":"fixture-provider","receipt_fee_basis_points":0,'
@@ -396,6 +399,8 @@ EXPECTED_ASYNC_V1_RECORD = {
             '"finalized_output_tokens":50,"finalized_provider":"fixture-provider",'
             '"finalized_reasoning_tokens":0,"finalized_region":"us-central1",'
             '"finalized_usage_type":"Credits","id":"gwa-vec-async",'
+            '"idempotency_fingerprint":"26a90462eea128db74d73dcb956f52bcf3f9e030d505e54c1d5a483a371ecd61",'
+            '"idempotency_key":"idem-gwa-vec-async",'
             '"invocation_nonce":"nonce-gwa-vec-async","key_hash":"key-vec-1",'
             '"model_id":"fixture-lab/model-v1","native_batch_eligible":false,'
             '"provider":"fixture-provider","receipt_fee_basis_points":0,'
@@ -1554,9 +1559,10 @@ def test_golden_vectors_match_script_and_literal_digests() -> None:
     assert json.loads(by_name["byok_zero_lease_charge"]["record"])["charge"] == 0
     assert json.loads(by_name["byok_zero_lease_charge"]["record"])["key_usage"] is None
     assert json.loads(by_name["zero_charge_credits"]["record"])["key_usage"] is None
+    older = json.loads(by_name["older_wire_basic"]["record"])
     minimal = json.loads(by_name["all_optional_fields_absent"]["record"])
     assert minimal["reservation_id"] == "res-gwa-vec-minimal"
-    assert minimal["boot"] == ""
+    assert minimal["boot"] == older["boot"] != ""
     assert minimal["finished_at"] == "2026-10-14T12:00:00Z"
     unicode_gen = json.loads(json.loads(by_name["non_ascii_header_and_tag"]["record"])["generation"]["payload"])
     assert unicode_gen["app"] == "Caf\u00e9 \u6771\u4eac \U0001f680"
@@ -1568,10 +1574,10 @@ def test_golden_vectors_match_script_and_literal_digests() -> None:
     cached_gen = json.loads(json.loads(by_name["cached_and_reasoning_tokens"]["record"])["generation"]["payload"])
     assert cached_gen["cached_input_tokens"] == 40
     assert cached_gen["reasoning_tokens"] == 25
-    admitted = json.loads(json.loads(by_name["idempotent_request"]["record"])["authorization"]["payload"])
-    assert admitted["idempotency_key"] == "idem-vec-1"
-    assert re.fullmatch("[0-9a-f]{64}", admitted["idempotency_fingerprint"])
-    assert admitted["idempotency_fingerprint"] != hashlib.sha256(b"idem-vec-1").hexdigest()
+    for name, case in by_name.items():
+        admitted = json.loads(json.loads(case["record"])["authorization"]["payload"])
+        assert admitted["idempotency_key"] == f"idem-{admitted['id']}", name
+        assert re.fullmatch("[0-9a-f]{64}", admitted["idempotency_fingerprint"]), name
     negative = json.loads(by_name["cached_count_below_nought"]["record"])
     assert json.loads(negative["generation"]["payload"])["cached_input_tokens"] == -2
     assert json.loads(negative["authorization"]["payload"])["finalized_cached_input_tokens"] == 0
@@ -1647,6 +1653,4 @@ def test_leased_rows_match_script_and_the_reservation_holds_and_is_charged_nothi
         # The lease holds the credit and books the charge.
         assert reservation["credit_reserved_micro"] == reservation["key_reserved_micro"] == nothing, case["name"]
         assert case["settle"][1]["params"]["actual"] == nothing, case["name"]
-        keyed = case["name"] == "idempotent_request"
-        assert (reservation["idempotency_scope"]["value"] is not None) is keyed, case["name"]
-        assert (reservation["idempotency_fingerprint"]["value"] is not None) is keyed, case["name"]
+        assert reservation["idempotency_scope"]["value"] and reservation["idempotency_fingerprint"]["value"], case["name"]

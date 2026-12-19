@@ -1,6 +1,7 @@
 package gwauth
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -497,9 +498,15 @@ func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 	if err != nil || len(uses) != 2 || uses[0] != "ParseRequest" {
 		t.Fatalf("%v %v", uses, err)
 	}
+	// One that uses it without a name is refused, since nothing says which of
+	// its names are gwauth's.
+	if uses, err := gwauthUses("x.go", []byte("package x\nimport . \""+self+"\"\nvar _ = ParseRequest\n")); err == nil {
+		t.Fatalf("a dot import is read as %v", uses)
+	}
 }
 
-// gwauthUses is every gwauth.X a Go file names (src nil: read path).
+// gwauthUses is every gwauth.X a Go file names (src nil: read path). It refuses a
+// file that names them without gwauth.
 func gwauthUses(path string, src []byte) ([]string, error) {
 	const self = "github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	var source any
@@ -518,6 +525,9 @@ func gwauthUses(path string, src []byte) ([]string, error) {
 		name := "gwauth"
 		if spec.Name != nil {
 			name = spec.Name.Name
+		}
+		if name == "." {
+			return nil, fmt.Errorf("%s uses gwauth by a dot import", path)
 		}
 		ast.Inspect(parsed, func(n ast.Node) bool {
 			if sel, ok := n.(*ast.SelectorExpr); ok {

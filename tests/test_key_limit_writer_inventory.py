@@ -196,6 +196,15 @@ LIMIT_COLUMN_EXCEPTIONS = {
     ('scripts/deploy/migrate_typed_counters.sh', '<file>'): (
         "the typed-counter DDL migration: its one write word is gcloud's ddl update (backstop) (tests/test_key_limit_writer_exceptions.py::test_the_typed_counter_migration_only_defines_tr_key_limit)"
     ),
+    ('fastpath/internal/store/keyusage.go', '<file>'): (
+        "a leased settle's key usage: its UPDATE assigns usage, byok_usage, window usage and window starts only (backstop) (fastpath/internal/store/keyusage_test.go::TestBookUsageSQLGivesUsageAlone)"
+    ),
+    ('fastpath/testdata/key_usage_v1.json', '<file>'): (
+        "the same statements as Python sends them, which a Go test runs on the emulator (backstop) (tests/test_key_limit_writer_exceptions.py::test_the_leased_settle_vectors_book_usage_only)"
+    ),
+    ('fastpath/testdata/leased_rows_v1.json', '<file>'): (
+        "the statements of whole leased settles, which Go tests run on the emulator (backstop) (tests/test_key_limit_writer_exceptions.py::test_the_leased_settle_vectors_book_usage_only)"
+    ),
 }
 
 #: The source each exception was reviewed at (tests/key_limit_writers.py,
@@ -226,7 +235,10 @@ REVIEWED_FINGERPRINTS = {
     ('scripts/fastpath/key_cap_vectors.py', '_scratch_table'): "4ba4859868f1230fe662e28d5efe2d487bcd3fa8d7139d06143c9cd008b2d5dc",
     ('scripts/fastpath/key_window_vectors.py', '_Snapshot.execute_sql'): "2147f0aeee09c61d52aa69bd1663ba11eabed6f548320f961aa40fd0b0f127bb",
     ('scripts/stress_credit_shards.py', 'run_stress'): "7bd0e15ab3a45a4e9601fac8b804d76cb52fc1ed50ef01187dac8f76a3c50017",
-    ('fastpath/schema/fastpath.sql', '<file>'): "b7796695f041287e9897e0a5ad84f9842395f787d64d2cd70654b2591376e3ab",
+    ('fastpath/schema/fastpath.sql', '<file>'): "35fcc3863c78eabb6342185993ae5e152b19f0087a024509f920f543021d2f35",
+    ('fastpath/internal/store/keyusage.go', '<file>'): "a430119b1ae04030746b642c2390bac00237b8155f0af01d0386cb03f99f1fb1",
+    ('fastpath/testdata/key_usage_v1.json', '<file>'): "d6fa73287df29f99730039e2c17a57ddec64febada31ae7d4a0c053abb519c15",
+    ('fastpath/testdata/leased_rows_v1.json', '<file>'): "920b526c4b2ce34ec2a29861a6ee700866ee6bbc4e9eea423b9fa315dfb32573",
     ('scripts/deploy/migrate_typed_counters.sh', '<file>'): "68e7c24363d16b529e3392d154b277b8eb2b4385dd317b38214bb29de40c9809",
 }
 
@@ -380,6 +392,15 @@ KEY_LIMIT_WRITERS: dict[tuple[str, str, str], str] = {
     ("key_limit.text", "fastpath/schema/fastpath.sql", "<file>"): (
         "a limit-column exception: " + LIMIT_COLUMN_EXCEPTIONS[('fastpath/schema/fastpath.sql', '<file>')]
     ),
+    ("key_limit.text", "fastpath/internal/store/keyusage.go", "<file>"): (
+        "a limit-column exception: " + LIMIT_COLUMN_EXCEPTIONS[('fastpath/internal/store/keyusage.go', '<file>')]
+    ),
+    ("key_limit.text", "fastpath/testdata/key_usage_v1.json", "<file>"): (
+        "a limit-column exception: " + LIMIT_COLUMN_EXCEPTIONS[('fastpath/testdata/key_usage_v1.json', '<file>')]
+    ),
+    ("key_limit.text", "fastpath/testdata/leased_rows_v1.json", "<file>"): (
+        "a limit-column exception: " + LIMIT_COLUMN_EXCEPTIONS[('fastpath/testdata/leased_rows_v1.json', '<file>')]
+    ),
     ("key_limit.text", "src/trusted_router/storage_postgres_schema.sql", "<file>"): _DDL,
     ("key_limit.text", "scripts/deploy/migrate_typed_counters.sh", "<file>"): (
         "a limit-column exception: " + LIMIT_COLUMN_EXCEPTIONS[('scripts/deploy/migrate_typed_counters.sh', '<file>')]
@@ -475,9 +496,9 @@ def test_the_scan_covers_python_shell_sql_and_go() -> None:
     assert any(p.suffix == ".sh" for p in text) and any(p.suffix == ".sql" for p in text)
     assert any(p.suffix == ".go" for p in text) and not any(p.name.endswith("_test.go") for p in text)
     # Round 20: the JSON statement fixtures production executes, the statements
-    # Python gave for a leased settle (a Go test runs them), and no other JSON.
+    # Python gave for a leased settle (Go tests run them), and no other JSON.
     assert sorted(p.relative_to(ROOT).as_posix() for p in text if p.suffix == ".json") == sorted(
-        (*_SWITCH_FIXTURES, "fastpath/testdata/leased_rows_v1.json"))
+        (*_SWITCH_FIXTURES, "fastpath/testdata/key_usage_v1.json", "fastpath/testdata/leased_rows_v1.json"))
 
 
 #: The fast path's switch statements: Go embeds the first (switchsql runs it),

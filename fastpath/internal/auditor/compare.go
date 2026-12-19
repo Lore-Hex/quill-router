@@ -40,12 +40,23 @@ const CompareKey = "record-compare"
 // end (timingHist), or to max_ms if that is less. untimed counts those
 // that cannot be timed: the owner kept no time (owner.Config.RecordOrigin is
 // off), or one after the work was done, or the winner's work cannot be read.
+//
+// untold counts the alerts that maxAlerts held back. What they were of is in
+// the other counts all the same.
 const CompareSummaryLine = "fastpath record compare: window_start=%s window_end=%s settles=%d compared=%d equal=%d " +
 	"differing=%d diff_fields=%s harmless=%d harmless_names=%s record_missing=%d row_missing=%d short=%d " +
-	"reaps=%d refunds=%d releases=%d timed=%d untimed=%d over_30s=%d over_2m=%d p99_ms=%d max_ms=%d complete=%t"
+	"reaps=%d refunds=%d releases=%d timed=%d untimed=%d over_30s=%d over_2m=%d p99_ms=%d max_ms=%d untold=%d complete=%t"
 
 const (
 	maxAlertFields = 16
+	// maxAlerts is how many alerts the comparer gives in an alertSpan. journald
+	// drops every line of a unit past its limit (by default 10,000 in 30
+	// seconds) until the 30 seconds are over, every other alert's and the
+	// period lines' among them (edge.ProviderChoiceRate), and a fault that all
+	// settles have makes an alert or two of each. Two spans can fall in one of
+	// journald's, so at most 1,000 of its lines are these.
+	maxAlerts      = 500
+	alertSpan      = 30 * time.Second
 	maxCompareRate = 1_000_000_000
 	lateWarn       = 30 * time.Second
 	latePage       = 2 * time.Minute
@@ -81,7 +92,7 @@ type CompareConfig struct {
 	// row, with AlertRecordCompareDiff, and once for one whose work was done
 	// more than two minutes after its settle, with AlertRecordCompareLate: that
 	// is known once its pack is read, so a window that is read again tells it
-	// again.
+	// again. It is not called for those past maxAlerts.
 	Alert func(subject, what string)
 	// Window is the width of each aligned UTC work_done_at window (10 minutes).
 	Window time.Duration
@@ -162,6 +173,9 @@ type Comparer struct {
 	until time.Time
 	// nextAllowed is when Rate lets the next read begin.
 	nextAllowed time.Time
+	// told is how many alerts were given since spanStart.
+	told      int
+	spanStart time.Time
 }
 
 // NewComparer constructs a Comparer with cfg.
@@ -270,7 +284,7 @@ type compareWindow struct {
 	compared, equal, differing        int
 	harmless                          int
 	recordMissing, rowMissing, short  int
-	untimed                           int
+	untimed, untold                   int
 	diffFields                        map[string]int
 	timing                            timingHist
 }
@@ -302,7 +316,7 @@ func (w *compareWindow) run(ctx context.Context) windowEnd {
 		w.settles, w.compared, w.equal, w.differing, formatCounts(w.diffFields), w.harmless, harmlessNames,
 		w.recordMissing, w.rowMissing, w.short, w.reaps, w.refunds, w.releases,
 		w.timing.count, w.untimed, w.timing.over30s, w.timing.over2m, w.timing.p99Ms(), w.timing.maxMs(),
-		how == windowRead)
+		w.untold, how == windowRead)
 	return how
 }
 
@@ -323,29 +337,13 @@ func (w *compareWindow) read(ctx context.Context) windowEnd {
 			return how
 		}
 		w.spend(len(page))
-		for _, pack := range page {
-			for _, winner := range pack.Winners {
-				switch winner.Kind {
-				case "reap":
-					w.reaps++
-				case "refund":
-					w.refunds++
-				case "release":
-					w.releases++
-				case "settle":
-					w.settles++
-					// Work that is not as the auditor writes it has no time.
-					digest, origin, err := store.SettleWork(winner.Work)
-					w.time(winner.AuthorizationID, origin.PublishBegan, pack.WorkDoneAt)
-					batch = append(batch, packSettle{lease: pack.Ref, leaseAuth: winner.AuthorizationID,
-						charge: winner.Charge, digest: digest, origin: origin, misread: err != nil})
+		// The whole page is timed first, which needs no other read.
+		for _, s := range w.settlesOf(page) {
+			if batch = append(batch, s); len(batch) == w.c.cfg.BatchSize {
+				if how := w.compare(ctx, batch); how != windowRead {
+					return how
 				}
-				if len(batch) == w.c.cfg.BatchSize {
-					if how := w.compare(ctx, batch); how != windowRead {
-						return how
-					}
-					batch = batch[:0]
-				}
+				batch = batch[:0]
 			}
 		}
 		if !more || len(page) == 0 {
@@ -362,6 +360,46 @@ func (w *compareWindow) read(ctx context.Context) windowEnd {
 	return w.stillOwned()
 }
 
+// settlesOf counts a page's winners, and how late each settle's work was done,
+// and returns the settles.
+func (w *compareWindow) settlesOf(page []store.DonePack) []packSettle {
+	var settles []packSettle
+	for _, pack := range page {
+		for _, winner := range pack.Winners {
+			switch winner.Kind {
+			case "reap":
+				w.reaps++
+			case "refund":
+				w.refunds++
+			case "release":
+				w.releases++
+			case "settle":
+				w.settles++
+				// Work that is not as the auditor writes it has no time.
+				digest, origin, err := store.SettleWork(winner.Work)
+				w.time(winner.AuthorizationID, origin.PublishBegan, pack.WorkDoneAt)
+				settles = append(settles, packSettle{lease: pack.Ref, leaseAuth: winner.AuthorizationID,
+					charge: winner.Charge, digest: digest, origin: origin, misread: err != nil})
+			}
+		}
+	}
+	return settles
+}
+
+// alert tells of a settle, unless maxAlerts were told in this alertSpan.
+func (w *compareWindow) alert(subject, what string) {
+	c := w.c
+	if now := c.cfg.Clock(); now.Sub(c.spanStart) >= alertSpan {
+		c.spanStart, c.told = now, 0
+	}
+	if c.told == maxAlerts {
+		w.untold++
+		return
+	}
+	c.told++
+	c.cfg.Alert(subject, what)
+}
+
 // time counts how long after its settle began a winner's work was done.
 func (w *compareWindow) time(leaseAuth string, began, done time.Time) {
 	if began.IsZero() || began.After(done) {
@@ -371,7 +409,7 @@ func (w *compareWindow) time(leaseAuth string, began, done time.Time) {
 	lag := done.Sub(began)
 	w.timing.add(lag)
 	if lag > latePage {
-		w.c.cfg.Alert(fmt.Sprintf("%s lag_ms=%d", leaseAuth, roundedUpMs(lag)), AlertRecordCompareLate)
+		w.alert(fmt.Sprintf("%s lag_ms=%d", leaseAuth, roundedUpMs(lag)), AlertRecordCompareLate)
 	}
 }
 
@@ -463,50 +501,54 @@ func (w *compareWindow) compare(ctx context.Context, batch []packSettle) windowE
 	for i, s := range batch {
 		record, found := records[s.leaseAuth]
 		if read[i] = readFullRecord(record, found, s); read[i].full != nil {
-			auths.add(read[i].full.authorizationID)
-			generations.add(generationIDForAuthorization(read[i].full.authorizationID))
+			auths.add(read[i].full.ids...)
 		}
 	}
+	// The authorizations first: Python settles the three in one commit, so a
+	// strong read after one that found a settled row finds the others.
 	var rows compareRows
-	if len(auths.ids) > 0 {
-		// The authorizations first: Python settles the three in one commit, so
-		// a strong read after one that found a settled row finds the others.
-		if rows.auths, how = compareRead(ctx, w, "reading authorizations", func(rctx context.Context) (map[string]store.CompareAuthRow, error) {
-			return st.ReadCompareAuthorizations(rctx, auths.ids)
-		}); how != windowRead {
-			return how
-		}
+	if rows.auths, how = readRows(ctx, w, "reading authorizations", auths, st.ReadCompareAuthorizations); how != windowRead {
+		return how
 	}
-	for _, id := range auths.ids {
-		if row, found := rows.auths[id]; found {
-			payload, _ := decodePayload(row.Payload.StringVal)
-			for _, named := range reservationsNamed(row, payload) {
-				reservations.add(named)
-			}
-		}
-	}
-	// A row that names two reservations can make them more than a batch.
-	rows.reservations = map[string]store.CompareReservationRow{}
-	for ids := range slices.Chunk(reservations.ids, w.c.cfg.BatchSize) {
-		some, how := compareRead(ctx, w, "reading reservations", func(rctx context.Context) (map[string]store.CompareReservationRow, error) {
-			return st.ReadCompareReservations(rctx, ids)
-		})
-		if how != windowRead {
-			return how
-		}
-		maps.Copy(rows.reservations, some)
-	}
-	if len(generations.ids) > 0 {
-		if rows.generations, how = compareRead(ctx, w, "reading generations", func(rctx context.Context) (map[string]store.CompareGenerationRow, error) {
-			return st.ReadCompareGenerations(rctx, generations.ids)
-		}); how != windowRead {
-			return how
-		}
-	}
+	compares := make([]*settleCompare, len(batch))
 	for i, s := range batch {
-		w.count(s, read[i], &rows)
+		if read[i].full == nil {
+			continue
+		}
+		c := &settleCompare{s: s, rec: read[i].full, rows: &rows, open: w.c.cfg.Open, diffs: read[i].diffs}
+		compares[i], c.id = c, c.authorizationOf()
+		generations.add(generationIDForAuthorization(c.id))
+		if row, found := rows.auths[c.id]; found {
+			payload, _ := decodePayload(row.Payload.StringVal)
+			reservations.add(reservationsNamed(row, payload)...)
+		}
+	}
+	if rows.reservations, how = readRows(ctx, w, "reading reservations", reservations, st.ReadCompareReservations); how != windowRead {
+		return how
+	}
+	if rows.generations, how = readRows(ctx, w, "reading generations", generations, st.ReadCompareGenerations); how != windowRead {
+		return how
+	}
+	for i := range batch {
+		w.count(batch[i], read[i], compares[i])
 	}
 	return windowRead
+}
+
+// readRows reads the rows of some primary keys, a batch at a time: a record that
+// states two authorizations, or a row that names two reservations, can make them
+// more than one.
+func readRows[T any](ctx context.Context, w *compareWindow, op string, of keys,
+	read func(context.Context, []string) (map[string]T, error)) (map[string]T, windowEnd) {
+	rows := map[string]T{}
+	for ids := range slices.Chunk(of.ids, w.c.cfg.BatchSize) {
+		some, how := compareRead(ctx, w, op, func(rctx context.Context) (map[string]T, error) { return read(rctx, ids) })
+		if how != windowRead {
+			return nil, how
+		}
+		maps.Copy(rows, some)
+	}
+	return rows, windowRead
 }
 
 // keys are primary keys to read, each once.
@@ -515,21 +557,22 @@ type keys struct {
 	seen map[string]bool
 }
 
-func (k *keys) add(id string) {
-	if k.seen[id] {
-		return
-	}
+func (k *keys) add(ids ...string) {
 	if k.seen == nil {
 		k.seen = map[string]bool{}
 	}
-	k.seen[id] = true
-	k.ids = append(k.ids, id)
+	for _, id := range ids {
+		if !k.seen[id] {
+			k.seen[id] = true
+			k.ids = append(k.ids, id)
+		}
+	}
 }
 
 // count compares one settle, counts what it was, and tells of a difference.
 // The subject is the lease's id for it, which the pack states; the row's id is
 // added only once a row has it, and everything else is a fixed name.
-func (w *compareWindow) count(s packSettle, read readRecord, rows *compareRows) {
+func (w *compareWindow) count(s packSettle, read readRecord, c *settleCompare) {
 	subject := s.leaseAuth
 	var missing []string
 	diffs := read.diffs
@@ -540,13 +583,12 @@ func (w *compareWindow) count(s packSettle, read readRecord, rows *compareRows) 
 	case read.short:
 		w.short++
 		return
-	case read.full == nil:
+	case c == nil:
 		w.compared++
 	default:
-		if _, found := rows.auths[read.full.authorizationID]; found && read.full.authorizationID != s.leaseAuth {
-			subject = read.full.authorizationID + " lease_auth=" + s.leaseAuth
+		if _, found := c.rows.auths[c.id]; found && c.id != s.leaseAuth {
+			subject = c.id + " lease_auth=" + s.leaseAuth
 		}
-		c := settleCompare{s: s, rec: read.full, rows: rows, open: w.c.cfg.Open, diffs: diffs}
 		c.compare()
 		missing, diffs = c.missing.list, c.diffs
 		switch {
@@ -578,7 +620,7 @@ func (w *compareWindow) count(s packSettle, read readRecord, rows *compareRows) 
 		}
 		subject += " diff=" + strings.Join(shown, ",") + suffix
 	}
-	w.c.cfg.Alert(subject, AlertRecordCompareDiff)
+	w.alert(subject, AlertRecordCompareDiff)
 }
 
 func formatCounts(m map[string]int) string {

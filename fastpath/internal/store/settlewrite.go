@@ -1,14 +1,10 @@
 package store
 
 import (
-	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -125,16 +121,6 @@ const (
 type SettleResult struct {
 	Done   SettleDone
 	Reason string
-}
-
-// MissedUsage is a key's usage that its shard had no row for: booked on shard
-// 0, or, for a key with no row at all, a deleted one, not booked.
-type MissedUsage struct {
-	KeyHash string
-	Shard   int64
-	Micro   int64
-	BYOK    bool
-	Booked  bool
 }
 
 // SettleWrites is a WriteSettles: each winner's result, in the order given,
@@ -352,17 +338,6 @@ func (r *SettleRows) Check() error {
 	return nil
 }
 
-// KeyUsageShard is the shard of a key's counters that takes an
-// authorization's usage, of a key with shards of them
-// (leased_key_usage_shard in src/trusted_router/storage_gcp_counters.py).
-func KeyUsageShard(authorizationID string, shards int64) (int64, error) {
-	if shards < 1 || shards > keywindow.MaxShards {
-		return 0, fmt.Errorf("store: a key has 1 to %d usage shards, not %d", keywindow.MaxShards, shards)
-	}
-	sum := sha256.Sum256([]byte(authorizationID))
-	return int64(binary.BigEndian.Uint64(sum[:8]) % uint64(shards)), nil // #nosec G115 -- under 64
-}
-
 // quarantined reads which of the batch are in tr_lease_quarantine, by key,
 // and each one's reason.
 func quarantined(ctx context.Context, txn *spanner.ReadWriteTransaction, won []WonSettle) (map[string]string, error) {
@@ -552,121 +527,4 @@ func quarantine(w WonSettle, reason string, has bool) (*spanner.Mutation, error)
 	row["workspace_id"], row["lease_id"], row["winner"] = w.Ref.Workspace, w.Ref.LeaseID, entry
 	row["quarantined_at"] = spanner.CommitTimestamp
 	return spanner.InsertMap("tr_lease_quarantine", row), nil
-}
-
-// usageRow is one usage counter of a key's row.
-type usageRow struct {
-	keyHash string
-	shard   int64
-	byok    bool
-}
-
-// bookUsageSQL adds @micro to one usage of a key's row and to its three
-// windows, which a BYOK usage counts toward only if the key includes it, as
-// release_key_statement in src/trusted_router/storage_gcp_counter_dml.py does
-// for a settle that held nothing on the key. The current form matches only a
-// row whose windows are all the commit's, and leaves their starts unwritten;
-// the other starts each window that is over. Each seeks one row by
-// (key_hash, shard).
-func bookUsageSQL(byok, current bool) string {
-	column, counted := "usage", "@micro"
-	if byok {
-		column, counted = "byok_usage", "IF(include_byok, @micro, 0)"
-	}
-	set, where := column+" = "+column+" + @micro", ""
-	for _, w := range []string{"day", "week", "month"} {
-		usage, start, floor := w+"_usage", w+"_start", "@"+w
-		if current {
-			set += ", " + usage + " = COALESCE(" + usage + ", 0) + " + counted
-			where += " AND " + start + " IS NOT NULL AND " + start + " >= " + floor
-			continue
-		}
-		over := start + " IS NULL OR " + start + " < " + floor
-		set += ", " + usage + " = IF(" + over + ", " + counted + ", COALESCE(" + usage + ", 0) + " + counted + ")" +
-			", " + start + " = IF(" + over + ", " + floor + ", " + start + ")"
-	}
-	return "@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_key_limit SET " + set +
-		" WHERE key_hash = @key AND shard = @shard AND reserved >= 0" + where
-}
-
-// bookKeyUsage adds the batch's usage to the keys' counters, a row at a time
-// in one order, so that two batches queue rather than abort each other. A
-// shard with no row books on shard 0, and a key with no row is a deleted one,
-// whose usage is told and not booked (_release_key_or_skip_deleted in
-// src/trusted_router/storage_gcp_authorize.py).
-func bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransaction, usage map[usageRow]int64, now time.Time) ([]MissedUsage, error) {
-	missed, err := addUsage(ctx, txn, usage, now)
-	if err != nil || len(missed) == 0 {
-		return nil, err
-	}
-	onZero := map[usageRow]int64{}
-	for _, r := range missed {
-		if r.shard != 0 {
-			onZero[usageRow{r.keyHash, 0, r.byok}] += usage[r]
-		}
-	}
-	none, err := addUsage(ctx, txn, onZero, now)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]MissedUsage, len(missed))
-	for i, r := range missed {
-		booked := r.shard != 0 && !slices.Contains(none, usageRow{r.keyHash, 0, r.byok})
-		out[i] = MissedUsage{KeyHash: r.keyHash, Shard: r.shard, Micro: usage[r], BYOK: r.byok, Booked: booked}
-		if booked {
-			continue
-		}
-		exists := false
-		if err := txn.ReadWithOptions(ctx, "tr_key_limit", spanner.Key{r.keyHash}.AsPrefix(), []string{"shard"},
-			&spanner.ReadOptions{Limit: 1, RequestTag: tag("write-settles")}).Do(func(*spanner.Row) error {
-			exists = true
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-		if exists {
-			return nil, fmt.Errorf("store: a key's usage found neither shard %d nor a shard 0 that takes it", r.shard)
-		}
-	}
-	return out, nil
-}
-
-// addUsage adds to each row, and returns those that are not there.
-func addUsage(ctx context.Context, txn *spanner.ReadWriteTransaction, usage map[usageRow]int64, now time.Time) ([]usageRow, error) {
-	rows := make([]usageRow, 0, len(usage))
-	for r := range usage {
-		rows = append(rows, r)
-	}
-	slices.SortFunc(rows, func(a, b usageRow) int {
-		byok := func(r usageRow) int {
-			if r.byok {
-				return 1
-			}
-			return 0
-		}
-		return cmp.Or(cmp.Compare(a.keyHash, b.keyHash), cmp.Compare(a.shard, b.shard), cmp.Compare(byok(a), byok(b)))
-	})
-	day, week, month := keywindow.Floors(now)
-	for _, current := range []bool{true, false} {
-		if len(rows) == 0 {
-			break
-		}
-		statements := make([]spanner.Statement, len(rows))
-		for i, r := range rows {
-			statements[i] = spanner.Statement{SQL: bookUsageSQL(r.byok, current), Params: map[string]any{"micro": usage[r],
-				"key": r.keyHash, "shard": r.shard, "day": day, "week": week, "month": month}}
-		}
-		counts, err := txn.BatchUpdateWithOptions(ctx, statements, spanner.QueryOptions{RequestTag: tag("write-settles")})
-		if err != nil {
-			return nil, err
-		}
-		var left []usageRow
-		for i, n := range counts {
-			if n == 0 {
-				left = append(left, rows[i])
-			}
-		}
-		rows = left
-	}
-	return rows, nil
 }

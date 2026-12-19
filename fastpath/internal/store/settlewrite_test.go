@@ -113,8 +113,8 @@ func pythonSettles(t *testing.T) []pythonSettle {
 			out = append(out, p)
 		}
 	}
-	if len(all) != 15 || len(out) != 13 {
-		t.Fatalf("%d golden settles of %d authorizations, want 15 of 13", len(all), len(out))
+	if len(all) != 14 || len(out) != 12 {
+		t.Fatalf("%d golden settles of %d authorizations, want 14 of 12", len(all), len(out))
 	}
 	return out
 }
@@ -555,62 +555,6 @@ func TestWriteSettlesKeepsAQuarantineUntilItsSettleIsWritten(t *testing.T) {
 	}
 }
 
-// Every usage of a key's row books what Python's two statements book, whatever
-// the row's windows are.
-func TestAddUsageBooksWhatPythonBooks(t *testing.T) {
-	var vectors struct {
-		Now     time.Time       `json:"now"`
-		KeyHash string          `json:"key_hash"`
-		Micro   int64           `json:"micro"`
-		Credits []sentStatement `json:"credits"`
-		BYOK    []sentStatement `json:"byok"`
-	}
-	readVectors(t, "key_usage_v1.json", &vectors)
-	_, ours := isolatedCompareStore(t)
-	_, theirs := isolatedCompareStore(t)
-	day, week, month := keywindow.Floors(vectors.Now)
-	at := func(t time.Time) spanner.NullTime { return spanner.NullTime{Time: t, Valid: true} }
-	starts := []spanner.NullTime{{}, at(month.Add(-time.Microsecond)), at(month), at(week.Add(-time.Microsecond)), at(week),
-		at(day.Add(-time.Microsecond)), at(day), at(vectors.Now.Add(48 * time.Hour))}
-	n := 0
-	for _, byok := range []bool{false, true} {
-		statements := vectors.Credits
-		if byok {
-			statements = vectors.BYOK
-		}
-		for _, start := range starts {
-			for name, more := range map[string]map[string]any{
-				"all": nil, "excluded": {"include_byok": false}, "held_below_nought": {"reserved": int64(-1)},
-				"another_day": {"day_start": at(day.Add(-24 * time.Hour))}, "no_month": {"month_start": spanner.NullTime{}},
-			} {
-				row := keyRow(vectors.KeyHash, 0, start, more)
-				apply(t, ours, row)
-				apply(t, theirs, row)
-				var missed []usageRow
-				if _, err := ours.ReadWriteTransaction(context.Background(), func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
-					var err error
-					missed, err = addUsage(ctx, txn, map[usageRow]int64{{vectors.KeyHash, 0, byok}: vectors.Micro}, vectors.Now)
-					return err
-				}); err != nil {
-					t.Fatal(err)
-				}
-				booked := run(t, theirs, statements[0].with(t, nil))[0] == 1 || run(t, theirs, statements[1].with(t, nil))[0] == 1
-				if booked != (len(missed) == 0) || booked == (name == "held_below_nought") {
-					t.Errorf("byok=%v from %v, %s: Python booked is %v, missed %v", byok, start, name, booked, missed)
-				}
-				same(t, wrote(t, ours), wrote(t, theirs))
-				if t.Failed() {
-					t.Fatalf("byok=%v from %v, %s", byok, start, name)
-				}
-				n++
-			}
-		}
-	}
-	if n != 80 {
-		t.Fatalf("%d rows tried", n)
-	}
-}
-
 // A batch's usage is summed for each shard of each key. A shard that is gone
 // books on the first, and a deleted key's usage is told and nowhere booked.
 func TestWriteSettlesBooksEachShardOnce(t *testing.T) {
@@ -791,29 +735,5 @@ func TestWriteSettlesRefusesABatch(t *testing.T) {
 	}
 	if got, err := s.WriteSettles(context.Background(), nil); err != nil || !reflect.DeepEqual(got, SettleWrites{}) {
 		t.Errorf("no settles: %+v, %v", got, err)
-	}
-}
-
-func TestKeyUsageShardIsPythons(t *testing.T) {
-	var vectors struct {
-		Shards []struct {
-			AuthorizationID string `json:"authorization_id"`
-			Shards          int64  `json:"shards"`
-			Shard           int64  `json:"shard"`
-		} `json:"shards"`
-	}
-	readVectors(t, "key_usage_v1.json", &vectors)
-	if len(vectors.Shards) != 15 {
-		t.Fatalf("%d shards to check", len(vectors.Shards))
-	}
-	for _, v := range vectors.Shards {
-		if got, err := KeyUsageShard(v.AuthorizationID, v.Shards); err != nil || got != v.Shard {
-			t.Errorf("%s of %d: %d, %v, want %d", v.AuthorizationID, v.Shards, got, err, v.Shard)
-		}
-	}
-	for _, shards := range []int64{-1, 0, keywindow.MaxShards + 1} {
-		if got, err := KeyUsageShard("a", shards); err == nil {
-			t.Errorf("of %d shards: %d", shards, got)
-		}
 	}
 }

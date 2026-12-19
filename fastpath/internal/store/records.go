@@ -562,6 +562,7 @@ func SettleWork(work []byte) (digest []byte, origin record.SettleOrigin, err err
 	f.require(f.num("v") == 1, "unsupported version")
 	digest = f.bytes("digest")
 	f.require(len(digest) == record.DigestSize, "digest is not %d bytes", record.DigestSize)
+	f.num("est") // The comparer needs none, but every winner states one.
 	var o record.SettleOrigin
 	if f.has("origin") {
 		o.Origin = f.text("origin")

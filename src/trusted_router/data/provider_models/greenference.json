@@ -446,8 +446,7 @@
       },
       "input_token_price_per_m": 70000,
       "output_token_price_per_m": 407560,
-      "cached_input_token_price_per_m": 14331,
-      "missing_since": "2026-12-18"
+      "cached_input_token_price_per_m": 14331
     },
     {
       "display_name": "Glm 5.3 Flash",
@@ -503,7 +502,7 @@
     }
   ],
   "source": "https://llm.eu.greenference.com/trustedrouter/v1/models",
-  "generated_at": "2026-12-18T23:18:58Z",
+  "generated_at": "2026-12-18T23:57:38Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }
