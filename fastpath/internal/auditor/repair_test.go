@@ -44,6 +44,15 @@ func (b *repairBench) late(id string) (stage func()) {
 	return func() { b.pending.staged[id] = record }
 }
 
+// lateToo adds winners to the pack whose record is not staged.
+func (b *repairBench) lateToo(n int) {
+	for i := range n {
+		b.pack.Winners = append(b.pack.Winners, store.Winner{AuthorizationID: fmt.Sprintf("late-%04d", i), Kind: "settle",
+			Work: encoded(Work{V: 1, Digest: []byte("d")})})
+	}
+	b.found()
+}
+
 // sweep sweeps once after a while, and returns what was told and said.
 func (b *repairBench) sweep(after time.Duration) (alerts, lines []string) {
 	b.now = b.now.Add(after)
@@ -128,6 +137,22 @@ func TestAPackTakesARecordStagedAsItGivesUp(t *testing.T) {
 	}
 }
 
+// One of the first part that is staged after all leaves the pack to do, whatever the
+// last part says, and then only that one is left of it.
+func TestAPackInPartsWaitsForTheOneStagedAsItGivesUp(t *testing.T) {
+	b := newRepairBench(t, 1)
+	b.lateToo(store.MaxRepair)
+	b.pending.staging = b.late("lease-000")
+	b.sweep(0)
+	if b.sweep(RecordWait); len(b.store.kept) != store.MaxRepair || len(b.pending.marked) != 0 {
+		t.Fatalf("%d kept, marked %v", len(b.store.kept), b.pending.marked)
+	}
+	b.pending.calls = nil
+	if b.sweep(time.Second); slices.Contains(b.pending.calls, "QuarantineUnstaged") || !slices.Equal(b.pending.marked, []int64{9}) {
+		t.Fatalf("called %v, marked %v", b.pending.calls, b.pending.marked)
+	}
+}
+
 // Whatever fails as a pack gives up on a record leaves it as it was, and the next
 // sweep does what is left.
 func TestAPackGivesUpAgainAfterAFailure(t *testing.T) {
@@ -148,12 +173,8 @@ func TestAPackGivesUpAgainAfterAFailure(t *testing.T) {
 // the table is read in pages.
 func TestManyLateRecordsGoInParts(t *testing.T) {
 	b := newRepairBench(t, 1)
-	for i := range store.MaxRepair {
-		b.pack.Winners = append(b.pack.Winners, store.Winner{AuthorizationID: fmt.Sprintf("late-%04d", i), Kind: "settle",
-			Work: encoded(Work{V: 1, Digest: []byte("d")})})
-	}
+	b.lateToo(store.MaxRepair)
 	b.late("lease-000")
-	b.found()
 	b.sweep(0)
 	b.pending.calls = nil
 	if b.sweep(RecordWait); len(b.store.kept) != store.MaxRepair+1 || !slices.Equal(b.pending.marked, []int64{9}) {

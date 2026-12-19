@@ -32,7 +32,7 @@ func (p *Pending) missing(ctx context.Context, ref store.LeaseRef, version int64
 		}
 		every = every && len(kept) == len(some)
 		for _, id := range kept {
-			work.rows[id], work.done[id] = true, true
+			work.done[id] = true
 		}
 		p.settles.add(settleTally{missing: len(kept)})
 	}
