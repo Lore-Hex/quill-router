@@ -583,6 +583,15 @@ type settleCompare struct {
 	harmless bool
 }
 
+// outlive makes a difference of a record that what defers it cannot get through,
+// and stops nothing: a record can hold anything, and the process has leases of its
+// own.
+func (c *settleCompare) outlive() {
+	if recover() != nil {
+		c.diffs.add("comparison")
+	}
+}
+
 // authorizationOf is the authorization that a record is of. Where it states
 // more ids than one, that is the one whose row carries the envelope sealed for
 // the winner, so that a wrong copy hides neither the rows nor what is in them.
@@ -610,15 +619,8 @@ func (c *settleCompare) hold(payload map[string]any) (SealedHold, bool) {
 // itself, and Python's rows to the record. A payload of the record that cannot
 // be read hides nothing of the row's: that one is held to the same facts in its
 // place.
-//
-// The process has leases of its own, and a record can hold anything: one that
-// this cannot get through is a difference, and stops nothing.
 func (c *settleCompare) compare() {
-	defer func() {
-		if recover() != nil {
-			c.diffs.add("comparison")
-		}
-	}()
+	defer c.outlive()
 	c.generationID = generationIDForAuthorization(c.id)
 	auth, found := c.rows.auths[c.id]
 	row, _ := decodePayload(auth.Payload.StringVal)

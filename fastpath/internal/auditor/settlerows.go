@@ -380,7 +380,7 @@ func (w *settleWriter) tell(s *wonSettle, reason string) bool {
 	w.told++
 	w.mu.Unlock()
 	subject := s.AuthorizationID
-	if s.own && s.id != s.AuthorizationID {
+	if s.own {
 		subject = s.id + " lease_auth=" + s.AuthorizationID
 	}
 	subject += " reason=" + reason
@@ -435,10 +435,6 @@ func readKeys[T any](ctx context.Context, of keys, read func(context.Context, []
 // which has Python's rows to hold it to.
 func (c *settleCompare) unwritable() (reason string, names []string) {
 	c.compare()
-	// Python gives one admitted without a request id its generation's
-	// (GatewayAuthorization._record_generation_facts).
-	c.diffs.when(!c.rows.auths[c.id].GatewayRequestID.Valid && c.product != nil && c.requestID != c.product["gateway_request_id"],
-		"record.authorization.gateway_request_id")
 	c.repeated()
 	missing := map[string]bool{}
 	for _, name := range c.missing.list {
@@ -449,7 +445,7 @@ func (c *settleCompare) unwritable() (reason string, names []string) {
 		return store.QuarantineNotItsRow, c.diffs.list
 	case !missing["generation"]:
 		return store.QuarantineNotItsRow, []string{"generation"}
-	case !missing["reservation_unsettled"] || missing["reservation"]:
+	case !missing["reservation_unsettled"]:
 		return store.QuarantineReservation, nil
 	}
 	return "", nil
@@ -476,12 +472,17 @@ var (
 // ProviderBenchmarkSample.from_generation in src/trusted_router/storage_models.py
 // make them: each goes to the shard of its outbox that its id gives, and says what
 // the generation does. No row keeps either once it is drained, so nothing would show
-// a wrong one.
+// a wrong one. The authorization's request id is the generation's too, if it had none.
 func (c *settleCompare) repeated() {
+	defer c.outlive()
 	g := c.product
 	if g == nil {
 		return
 	}
+	// Python gives one admitted without a request id its generation's
+	// (GatewayAuthorization._record_generation_facts).
+	c.diffs.when(!c.rows.auths[c.id].GatewayRequestID.Valid && c.requestID != g["gateway_request_id"],
+		"record.authorization.gateway_request_id")
 	surrogate := func(of, id string) string {
 		sum := sha256.Sum256([]byte("trustedrouter:" + of + ":" + id))
 		return hex.EncodeToString(sum[:])
@@ -540,8 +541,8 @@ func (c *settleCompare) settleRows(staged []string, shards int64) (*store.Settle
 		tree, _ := pyjson.Decode([]byte(payload))
 		members, _ := tree.(pyjson.Object)
 		at := slices.IndexFunc(members, func(m pyjson.Member) bool { return m.Key == "created_at" })
-		if at < 0 || members[at].Value != rec.finishedAt {
-			failed = errors.New("auditor: a record's generation or event has another time than its settle's end")
+		if at < 0 { // unwritable found the settle's end there.
+			failed = errors.New("auditor: a record's generation or event has no time")
 			return ""
 		}
 		members[at].Value = pyjson.ISOFormat(c.created)

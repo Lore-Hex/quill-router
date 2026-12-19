@@ -271,12 +271,21 @@ func TestSettleRowsAreWhatPythonWrites(t *testing.T) {
 
 // The winner's origin comes first, and then each other that staged the record.
 func TestSettleRowsKeepEveryOrigin(t *testing.T) {
-	for _, c := range []struct{ staged, want []string }{
-		{nil, []string{"older"}},
-		{[]string{"drain", "older", "edge"}, []string{"older", "drain", "edge"}},
+	for _, c := range []struct {
+		untimed      bool
+		staged, want []string
+	}{
+		{false, nil, []string{"older"}},
+		{false, []string{"drain", "older", "edge"}, []string{"older", "drain", "edge"}},
+		// One whose winner kept neither its publish's time nor its origin.
+		{true, []string{"drain"}, []string{"drain"}},
+		{true, nil, nil},
 	} {
 		b := newSettleBench(t)
 		b.seed(t, "lease-1", loadFullRecordVectors(t)[0].Record)
+		if c.untimed {
+			b.store.packs[0].Winners[0].Work = wonWork([]byte(b.store.body("lease-1")), time.Time{}, "")
+		}
 		if err := b.write(b.winners(c.staged...)); err != nil {
 			t.Fatal(err)
 		}
@@ -890,12 +899,19 @@ func TestSettleWriterTellsOfUsageThatIsNotBooked(t *testing.T) {
 // takes, but for one record alone.
 func TestSettleWriterKeepsToTheStoresBounds(t *testing.T) {
 	b := newSettleBench(t)
-	b.seedMany(t, store.MaxSettleWinners+1)
+	b.seedMany(t, store.MaxCompareBatch+1)
 	if err := b.write(b.winners()); err != nil {
 		t.Fatal(err)
 	}
-	if len(b.store.sent) != 2 || len(b.store.sent[0]) != store.MaxSettleWinners || len(b.store.sent[1]) != 1 {
-		t.Fatalf("sent %d batches", len(b.store.sent))
+	const full, rest = store.MaxCompareBatch / store.MaxSettleWinners, store.MaxCompareBatch%store.MaxSettleWinners + 1
+	if sizes := b.sizes(); len(sizes) != full+1 || slices.Max(sizes) != store.MaxSettleWinners || sizes[full] != rest {
+		t.Fatalf("sent batches of %v", sizes)
+	}
+	for of, reads := range map[string][][]string{"authorizations": b.store.readAuthIDs, "reservations": b.store.readResIDs,
+		"generations": b.store.readGenIDs} {
+		if len(reads) != 2 || len(reads[0]) != store.MaxCompareBatch || len(reads[1]) != 1 {
+			t.Errorf("%d reads of %s", len(reads), of)
+		}
 	}
 	half := make([]byte, store.MaxSettleBytes/2)
 	sized := func(sizes ...int) (out []*wonSettle) {
@@ -1126,6 +1142,21 @@ func TestAPackWaitsForEachSettlesRows(t *testing.T) {
 	b.p.sweepPacks(context.Background())
 	if _, kept := b.p.under.Load(key); kept {
 		t.Error("what was done of a pack that is done is kept")
+	}
+}
+
+// The sweep says what the writer did since the last one, if that was anything.
+func TestPendingSaysWhatTheSettleWriterDid(t *testing.T) {
+	b := newPackBench(t, 2)
+	var lines []string
+	b.p.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	b.pending.events = new([]string)
+	b.p.sweep(context.Background())
+	b.do(t, true)
+	b.p.sweep(context.Background())
+	b.p.sweep(context.Background())
+	if want := (settleTally{written: 2}).line(); !slices.Equal(lines, []string{want}) {
+		t.Errorf("said %q, want %q", lines, want)
 	}
 }
 
