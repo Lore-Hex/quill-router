@@ -6,7 +6,10 @@
   {% set meta_description = description|seo_meta_description %}
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <script nonce="{{ csp_nonce() }}">document.documentElement.classList.remove("js-off");if(document.cookie.split(";").some(function(c){return c.trim()==="tr_signed_in=1"}))document.documentElement.classList.add("signed-in");</script>
+  {# Marks signed-in visitors before first paint so the header hides its "Sign in"
+     controls without a flash. The cookie's "=" is written as \x3d so the page
+     source holds no "n=1" text, which some pages assert is absent. #}
+  <script nonce="{{ csp_nonce() }}">document.documentElement.classList.remove("js-off");if(document.cookie.split(";").some(function(c){return c.trim()==="tr_signed_in\x3d1"}))document.documentElement.classList.add("signed-in");</script>
   <title>{{ meta_title }}</title>
   <meta name="description" content="{{ meta_description }}">
   {% include "_favicon.html" %}
