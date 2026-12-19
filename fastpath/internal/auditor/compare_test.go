@@ -322,8 +322,8 @@ func loadFullRecordVectors(t *testing.T) []vectorCase {
 	if err := json.Unmarshal(b, &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(out) != 21 {
-		t.Fatalf("loaded %d full record vectors, want 21", len(out))
+	if len(out) != 23 {
+		t.Fatalf("loaded %d full record vectors, want 23", len(out))
 	}
 	return out
 }
@@ -608,8 +608,8 @@ func (f *compareFixture) wantDiffs(t *testing.T, subject string, fields ...strin
 	}
 }
 
-// ownKeyVector is of a settle on the customer's own provider key. No lease lets
-// one in: it is there for how each part of a record is written.
+// ownKeyVector is of a request that was let in to the customer's own provider
+// key. No lease does that: it is there for how each part of a record is written.
 const ownKeyVector = "byok_zero_lease_charge"
 
 func TestCompareFindsEveryVectorEqual(t *testing.T) {
@@ -644,8 +644,7 @@ func TestCompareFindsEveryVectorEqual(t *testing.T) {
 			})
 			if vc.Name == ownKeyVector {
 				const payload = "record.authorization.payload."
-				f.wantDiffs(t, "gwa-vec-byok lease_auth=lease-1", "record.usage_type", "record.generation.payload.usage_type", payload+"endpoint_id", payload+"candidate_endpoint_ids",
-					payload+"finalized_usage_type", "reservation.settled_usage_type")
+				f.wantDiffs(t, "gwa-vec-byok lease_auth=lease-1", payload+"endpoint_id", payload+"candidate_endpoint_ids")
 				return
 			}
 			f.want(t, one(counted{compared: 1, equal: 1}))
@@ -1205,8 +1204,12 @@ func TestCompareReportsWhatIsWrongWithARecord(t *testing.T) {
 			[]string{"record.generation.key_hash", "record.generation.payload.key_hash", "record.authorization.payload.key_hash",
 				"record.key_usage.key_hash", "authorization.key_hash", "reservation.key_hash", "reservation.idempotency_scope",
 				"generation.key_hash"}},
-		{"another_usage_type", change(func(r map[string]any) { r["usage_type"] = "BYOK" }), row, []string{"record.usage_type"}},
-		{"no_usage_type_of_pythons", change(func(r map[string]any) { r["usage_type"] = "credits" }), row, []string{"record.usage_type"}},
+		{"another_usage_type", change(func(r map[string]any) { r["usage_type"] = "BYOK" }), row,
+			[]string{"record.usage_type", "record.generation.payload.usage_type", "record.authorization.payload.finalized_usage_type",
+				"reservation.settled_usage_type"}},
+		{"no_usage_type_of_pythons", change(func(r map[string]any) { r["usage_type"] = "credits" }), row,
+			[]string{"record.usage_type", "record.generation.payload.usage_type", "record.authorization.payload.finalized_usage_type",
+				"reservation.settled_usage_type"}},
 		{"another_estimate", change(func(r map[string]any) { r["estimate"] = 1 }), row,
 			[]string{"record.authorization.payload.estimated_microdollars", "authorization.estimated_microdollars"}},
 		{"another_boot", change(func(r map[string]any) { r["boot"] = "YW5vdGhlcg==" }), row, []string{"record.boot"}},
@@ -2142,45 +2145,101 @@ func TestCompareHoldsTheReservationToTheRequest(t *testing.T) {
 	}
 }
 
-// A lease lets in only what is paid for in credits, and a settle that says the
-// customer's own provider key served it is charged nothing, whatever it cost.
-// Every row agrees with that one's record.
-func TestCompareTakesNoSettleForOneOfTheCustomersOwnKey(t *testing.T) {
-	older := loadFullRecordVectors(t)[0].Record
-	for _, charge := range []int64{0, 200} {
-		onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
-			if a := admission(t, rec.Authorization.Payload); rec.Charge != 200 || a.UsageType != "Credits" {
-				t.Fatalf("charge %d, admitted for %s", rec.Charge, a.UsageType)
-			}
-			says := func(usage, cost string) func(map[string]any) {
-				return func(p map[string]any) { p[usage], p[cost] = "BYOK", charge }
-			}
-			authorization, generation := says("finalized_usage_type", "finalized_cost_microdollars"), says("usage_type", "total_cost_microdollars")
-			f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) {
-				r["usage_type"], r["charge"] = "BYOK", charge
-				part(r, "authorization")["finalized_cost_microdollars"] = charge
-				inPayload(t, r, "authorization", authorization)
-				inPayload(t, r, "generation", generation)
-				if part(r, "key_usage")["book_to_byok"] = true; charge == 0 {
-					r["key_usage"] = nil
+// A settle by its model alone can come to be of the customer's own provider key,
+// and is then charged nothing. One that is charged is not of it, nor is a stream
+// that its frozen prices bill, whatever every row says with the record.
+func TestCompareHoldsASettleOfTheCustomersOwnKeyToNoCharge(t *testing.T) {
+	vectors := loadFullRecordVectors(t)
+	const payload = "record.authorization.payload."
+	for _, tc := range []struct {
+		vector string
+		charge int64
+		fee    int64
+		fields []string
+	}{
+		{"older_wire_basic", 0, 0, nil},
+		{"older_wire_basic", 200, 0, []string{"record.usage_type", "record.key_usage.book_to_byok"}},
+		{"stream_with_heartbeats", 0, 0, []string{"record.usage_type"}},
+		{"stream_with_heartbeats", 0, receiptFee, nil},
+	} {
+		t.Run(fmt.Sprintf("%s/%d/%d", tc.vector, tc.charge, tc.fee), func(t *testing.T) {
+			raw := vectors[slices.IndexFunc(vectors, func(v vectorCase) bool { return v.Name == tc.vector })].Record
+			f := onlySettle(t, raw, func(f *compareFixture, rec vectorRecord) {
+				if a := admission(t, rec.Authorization.Payload); rec.Charge == 0 || a.UsageType != "Credits" {
+					t.Fatalf("charge %d, admitted for %s", rec.Charge, a.UsageType)
 				}
-			}))
-			winner := &f.store.packs[0].Winners[0]
-			winner.Charge = charge
-			kept := f.store.records["lease-1"]
-			kept.Cost.Int64 = charge
-			f.store.records["lease-1"] = kept
-			row, gen := f.store.auths[rec.AuthorizationID], f.store.gens[rec.Generation.GenerationID]
-			row.FinalizedCostMicrodollars.Int64 = charge
-			row.Payload.StringVal = edited(t, row.Payload.StringVal, authorization)
-			gen.Payload = edited(t, gen.Payload, generation)
-			f.store.auths[rec.AuthorizationID], f.store.gens[rec.Generation.GenerationID] = row, gen
+				authorization := func(p map[string]any) {
+					p["finalized_usage_type"], p["finalized_cost_microdollars"] = "BYOK", tc.charge
+					p["receipt_fee_basis_points"] = tc.fee
+				}
+				generation := func(p map[string]any) { p["usage_type"], p["total_cost_microdollars"] = "BYOK", tc.charge }
+				f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) {
+					r["usage_type"], r["charge"] = "BYOK", tc.charge
+					part(r, "authorization")["finalized_cost_microdollars"] = tc.charge
+					inPayload(t, r, "authorization", authorization)
+					inPayload(t, r, "generation", generation)
+					if part(r, "key_usage")["book_to_byok"] = true; tc.charge == 0 {
+						r["key_usage"] = nil
+					}
+				}))
+				f.store.packs[0].Winners[0].Charge = tc.charge
+				kept := f.store.records["lease-1"]
+				kept.Cost.Int64 = tc.charge
+				f.store.records["lease-1"] = kept
+				row, gen := f.store.auths[rec.AuthorizationID], f.store.gens[rec.Generation.GenerationID]
+				row.FinalizedCostMicrodollars.Int64 = tc.charge
+				row.Payload.StringVal = edited(t, row.Payload.StringVal, authorization)
+				gen.Payload = edited(t, gen.Payload, generation)
+				f.store.auths[rec.AuthorizationID], f.store.gens[rec.Generation.GenerationID] = row, gen
+				res := f.store.res[*rec.ReservationID]
+				res.SettledUsageType = text("BYOK")
+				f.store.res[*rec.ReservationID] = res
+			})
+			if tc.fields == nil {
+				f.want(t, one(counted{compared: 1, equal: 1}))
+				return
+			}
+			f.wantDiffs(t, parseVector(t, raw).AuthorizationID+" lease_auth=lease-1", tc.fields...)
+		})
+	}
+
+	// Each copy of it is held to the record's.
+	own := vectors[slices.IndexFunc(vectors, func(v vectorCase) bool { return v.Name == "a_fallback_to_the_customers_key" })].Record
+	subject := parseVector(t, own).AuthorizationID + " lease_auth=lease-1"
+	for name, tc := range map[string]struct {
+		change func(*compareFixture, vectorRecord)
+		fields []string
+	}{
+		"the_records": {func(f *compareFixture, _ vectorRecord) {
+			f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) { r["usage_type"] = credits }))
+		}, []string{"record.generation.payload.usage_type", payload + "finalized_usage_type", "reservation.settled_usage_type"}},
+		"the_records_in_another_form": {func(f *compareFixture, _ vectorRecord) {
+			f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) { r["usage_type"] = "byok" }))
+		}, []string{"record.usage_type", "record.generation.payload.usage_type", payload + "finalized_usage_type",
+			"reservation.settled_usage_type"}},
+		"the_generations": {func(f *compareFixture, rec vectorRecord) {
+			as := func(p map[string]any) { p["usage_type"] = credits }
+			f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) { inPayload(t, r, "generation", as) }))
+			gen := f.store.gens[rec.Generation.GenerationID]
+			gen.Payload = edited(t, gen.Payload, as)
+			f.store.gens[rec.Generation.GenerationID] = gen
+		}, []string{"record.generation.payload.usage_type"}},
+		"the_authorizations": {func(f *compareFixture, rec vectorRecord) {
+			as := func(p map[string]any) { p["finalized_usage_type"] = credits }
+			f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) { inPayload(t, r, "authorization", as) }))
+			row := f.store.auths[rec.AuthorizationID]
+			row.Payload.StringVal = edited(t, row.Payload.StringVal, as)
+			f.store.auths[rec.AuthorizationID] = row
+		}, []string{payload + "finalized_usage_type"}},
+		"the_reservations": {func(f *compareFixture, rec vectorRecord) {
 			res := f.store.res[*rec.ReservationID]
-			res.SettledUsageType = text("BYOK")
+			res.SettledUsageType = text(credits)
 			f.store.res[*rec.ReservationID] = res
-		}).wantDiffs(t, "gwa-vec-older lease_auth=lease-1", slices.Concat([]string{"record.usage_type", "record.generation.payload.usage_type",
-			"record.authorization.payload.finalized_usage_type"}, map[int64][]string{200: {"record.key_usage.book_to_byok"}}[charge],
-			[]string{"reservation.settled_usage_type"})...)
+		}, []string{"reservation.settled_usage_type"}},
+	} {
+		t.Run("another_copy/"+name, func(t *testing.T) {
+			onlySettle(t, own, tc.change).wantDiffs(t, subject, tc.fields...)
+		})
 	}
 }
 
@@ -2366,6 +2425,24 @@ func TestCompareLooksUpNoIDTooLongForARow(t *testing.T) {
 			if got := slices.Contains(slices.Concat(read...), long); got != (length == maxKeyLength) {
 				t.Errorf("an id of %d characters was looked up: %t", length, got)
 			}
+		}
+	}
+}
+
+// Nor is a winner's own, which a pack states and no more of it is told than a row
+// could have.
+func TestCompareLooksUpNoWinnerTooLongForARow(t *testing.T) {
+	older := loadFullRecordVectors(t)[0].Record
+	whole := strings.Repeat("é", maxKeyLength)
+	for _, long := range []string{whole, whole + "é", whole + strings.Repeat("x", 1<<17)} {
+		f := onlySettle(t, older, func(f *compareFixture, _ vectorRecord) { f.store.packs[0].Winners[0].AuthorizationID = long })
+		subject, looked := whole, long == whole
+		if !looked {
+			subject += "..."
+		}
+		f.want(t, one(counted{recordMissing: 1}), compareAlert{subject + " record_missing", AlertRecordCompareDiff})
+		if got := slices.Concat(f.store.readRecIDs...); slices.Contains(got, long) != looked || !looked && len(got) != 0 {
+			t.Errorf("a winner's id of %d bytes: %d looked up", len(long), len(got))
 		}
 	}
 }
@@ -2849,6 +2926,7 @@ func TestCompareOfWorkItCannotReadWhole(t *testing.T) {
 func TestCompareHoldsTheOriginToTheRecord(t *testing.T) {
 	older := loadFullRecordVectors(t)[0].Record
 	short := shortRecord("gwa-vec-older", "ws-vec-1", 200)
+	const load = `{"boot":"AAAA","charge":200,"request":"r-1"}`
 	run := func(body, origin string, began time.Time) *compareFixture {
 		return onlySettle(t, older, func(f *compareFixture, _ vectorRecord) {
 			if body != older {
@@ -2864,7 +2942,13 @@ func TestCompareHoldsTheOriginToTheRecord(t *testing.T) {
 	run(older, "", time.Time{}).want(t, counted{settles: 1, compared: 1, equal: 1, untimed: 1}.line())
 	run(short, "", compareBegan).want(t, one(counted{short: 1, shortTimed: 1}))
 	run(short, "older", compareBegan).wantDiffs(t, "lease-1", "winner.origin")
-	run(`{"boot":"AAAA","charge":200,"request":"r-1"}`, "sync", compareBegan).want(t, one(counted{short: 1, shortTimed: 1, shortLoad: 1}))
+	// The load generator settles as the synchronous route does.
+	for _, origin := range []string{"", "sync"} {
+		run(load, origin, compareBegan).want(t, one(counted{short: 1, shortTimed: 1, shortLoad: 1}))
+	}
+	for _, origin := range []string{"async_v1", "older", "drain"} {
+		run(load, origin, compareBegan).wantDiffs(t, "lease-1", "winner.origin")
+	}
 }
 
 // When a hold should have ended is told by what the row says of it, so that is
@@ -3794,8 +3878,8 @@ func loadPythonRows(t *testing.T) map[string]pythonRows {
 	for _, rows := range all {
 		out[rows.Name] = rows
 	}
-	if len(out) != 21 {
-		t.Fatalf("loaded the rows of %d cases, want 21", len(out))
+	if len(out) != 23 {
+		t.Fatalf("loaded the rows of %d cases, want 23", len(out))
 	}
 	return out
 }
@@ -3965,7 +4049,7 @@ func TestCompareFindsPythonsOwnRowsEqualOnEmulator(t *testing.T) {
 	c.round(ctx)
 	// Three have no elapsed time; the others differ in the generation's time
 	// alone, for the named reason.
-	want := counted{settles: 17, compared: 17, equal: 3, harmless: 14, timed: 17, p99: 5000, maxLag: 5000}.line()
+	want := counted{settles: 18, compared: 18, equal: 3, harmless: 15, timed: 18, p99: 5000, maxLag: 5000}.line()
 	if len(lines) != 1 || lines[0] != want || len(alerts) != 0 {
 		t.Fatalf("lines=%q alerts=%+v\nwant=%q", lines, alerts, want)
 	}

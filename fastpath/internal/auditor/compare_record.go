@@ -178,7 +178,7 @@ type fullRecordV1 struct {
 	authorizationID, workspaceID, keyHash string
 	reservationID                         *string
 	charge, estimate                      int64
-	finishedAt                            string
+	usageType, finishedAt                 string
 	// Nil when the record has none, which is a difference for the first three.
 	// The two events' shards and what is in their payloads are held by the golden
 	// vectors alone: their rows are gone in seconds.
@@ -277,10 +277,12 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readR
 	full.estimate = r.whole("record", top, "estimate")
 	r.want(full.estimate >= 0, "record.estimate")
 	// A lease lets in only what every candidate of is paid for in credits
-	// (_authorize_gateway in gateway.py, snap.CreditsOnly in edge/decide.go), and
-	// a settle is served by one of them. On the customer's own provider key it
-	// would charge nothing (fastpath_settle.charge_for).
-	r.want(top["usage_type"] == credits, "record.usage_type")
+	// (_authorize_gateway in gateway.py, snap.CreditsOnly in edge/decide.go). A
+	// settle by its model alone can still come to be of the customer's own provider
+	// key, where the catalog of the day has that model by no other
+	// (default_endpoint_for_model). It charges nothing (fastpath_settle.charge_for).
+	full.usageType = r.text("record", top, "usage_type")
+	r.want(full.usageType == credits || full.usageType == ownKey && s.charge == 0, "record.usage_type")
 	full.finishedAt = r.text("record", top, "finished_at")
 	// A full record is sent with its origin, and its winner keeps that where it
 	// keeps when the record was published.
@@ -357,6 +359,9 @@ func readShortRecord(top map[string]any, s packSettle, diffs *names) {
 		r.want(s.origin.Origin == "", "winner.origin")
 	case hasExactly(top, loadRecordFields):
 		r.text("record", top, "request")
+		// It settles as the control plane's synchronous route does
+		// (internal/loadgen), by a node that keeps origins or one from before.
+		r.want(s.origin.Origin == "" || s.origin.Origin == "sync", "winner.origin")
 	default:
 		diffs.add("record.v")
 		return
@@ -713,6 +718,7 @@ func (c *settleCompare) record() {
 	// its idempotency key.
 	diffs.when(rec.reservationID == nil, "record.reservation_id")
 	diffs.when(rec.workspaceID != s.lease.Workspace, "record.workspace_id")
+	diffs.when(c.frozen() && rec.usageType != credits, "record.usage_type")
 	if auth := rec.authorization; auth != nil {
 		diffs.when(auth.authorizationID != c.id, "record.authorization.authorization_id")
 		diffs.when(auth.outcome != "settled", "record.authorization.finalization_outcome")
@@ -823,7 +829,7 @@ func (c *settleCompare) holdAdmission(prefix string, settled bool) {
 	}
 	diffs.twice(prefix, auth, []twice{
 		{"settled", true}, {"finalization_outcome", "settled"}, {"finalized_cost_microdollars", number(s.charge)},
-		{"finalized_usage_type", credits}, {"gateway_request_id", c.requestID},
+		{"finalized_usage_type", c.rec.usageType}, {"gateway_request_id", c.requestID},
 		{"finalized_generation_id", c.generationID},
 	})
 	if g := c.product; g != nil {
@@ -837,18 +843,17 @@ func (c *settleCompare) holdAdmission(prefix string, settled bool) {
 			{"finalized_reasoning_tokens", count(g["reasoning_tokens"])},
 			{"finalized_cached_input_tokens", count(g["cached_input_tokens"])},
 		})
-		// Served by one of its candidates' models, and where its frozen prices bill
-		// it, at one of its endpoints, since it has prices for no other. Anything
-		// else that is settled by its model alone can be served where the catalog of
-		// the day has that model, once the endpoint it was let in to is gone
+		// Served by one of its candidates' models, and one with frozen prices at
+		// one of its endpoints, since it has prices for no other. Anything else
+		// that is settled by its model alone can be served where the catalog of the
+		// day has that model, once the endpoint it was let in to is gone
 		// (_select_authorized_endpoint). A generation that does not say which model
 		// is told of by itself.
 		if given(g["model"]) {
 			models, _ := auth["candidate_model_ids"].([]any)
 			endpoints, _ := auth["candidate_endpoint_ids"].([]any)
 			diffs.when(!slices.Contains(models, g["model"]), prefix+"candidate_model_ids")
-			frozen := auth["stage_d_reason"] == gwauth.StageDOK && auth["receipt_fee_basis_points"] != number(receiptFee)
-			diffs.when(frozen && !slices.Contains(endpoints, endpointOf(g["model"], g["provider"])), prefix+"candidate_endpoint_ids")
+			diffs.when(c.frozen() && !slices.Contains(endpoints, endpointOf(g["model"], g["provider"])), prefix+"candidate_endpoint_ids")
 		}
 	}
 }
@@ -876,8 +881,20 @@ func holdNoOneElse(diffs *names, prefix string, payload map[string]any, amounts 
 	}
 }
 
-// credits is how every request that a lease lets in is paid for.
-const credits = "Credits"
+// credits is how every request that a lease lets in is paid for, and ownKey how
+// one on the customer's own provider key is.
+const (
+	credits = "Credits"
+	ownKey  = "BYOK"
+)
+
+// frozen is whether a settle is billed by the prices frozen when it was let in: a
+// stream's, unless it has a receipt's fee, which they do not price
+// (billing_pricing_snapshot in stage_d.py). At OpenAI's priority tier it is billed
+// by the catalog all the same, though only at an endpoint it was let in to.
+func (c *settleCompare) frozen() bool {
+	return c.admission["stage_d_reason"] == gwauth.StageDOK && c.admission["receipt_fee_basis_points"] != number(receiptFee)
+}
 
 // receiptFee is what a signed receipt costs, in basis points
 // (SIGNED_RECEIPT_TOTAL_FEE_BASIS_POINTS in pricing.py).
@@ -896,11 +913,9 @@ func endpointOf(model, provider any) any {
 // served by the one that these say (_select_authorized_endpoint).
 //
 // A stream has its prices frozen for each of them, as both write them to the
-// byte. Python bills it by those, but not one with a receipt's fee, which they do
-// not price (billing_pricing_snapshot in stage_d.py). Streams are all that Stage
-// A is to take over (fastpath_marks.lease_mark), so the prices of anything else
-// are held to Python's row alone: how Python prices its own routes is not
-// compared here.
+// byte, whether or not they come to bill it. Streams are all that Stage A is to
+// take over (fastpath_marks.lease_mark), so the prices of anything else are held
+// to Python's row alone: how Python prices its own routes is not compared here.
 func (c *settleCompare) holdCandidates(prefix string) {
 	diffs, auth := &c.diffs, c.admission
 	endpoints, _ := auth["candidate_endpoint_ids"].([]any)
@@ -936,7 +951,7 @@ func (c *settleCompare) holdProduct(prefix string) {
 	s, rec, diffs, g := c.s, c.rec, &c.diffs, c.product
 	diffs.twice(prefix, g, []twice{
 		{"id", c.generationID}, {"workspace_id", s.lease.Workspace}, {"key_hash", rec.keyHash},
-		{"total_cost_microdollars", number(s.charge)}, {"usage_type", credits},
+		{"total_cost_microdollars", number(s.charge)}, {"usage_type", rec.usageType},
 		// Python says a request is the monitor's by this app's name or by its
 		// metadata, and gives it the name (resolve_synthetic).
 		{"synthetic", g["app"] == syntheticApp},
@@ -1075,7 +1090,7 @@ func (c *settleCompare) reservation(id string) {
 	c.missing.when(!res.Settled, "reservation_unsettled")
 	// One that is not settled has these two empty, or as the settle writes them.
 	diffs.when((res.Settled || res.ActualMicro.Valid) && res.ActualMicro != none, "reservation.actual_micro")
-	diffs.when((res.Settled || res.SettledUsageType.Valid) && res.SettledUsageType != spanner.NullString{StringVal: credits, Valid: true},
+	diffs.when((res.Settled || res.SettledUsageType.Valid) && res.SettledUsageType != spanner.NullString{StringVal: rec.usageType, Valid: true},
 		"reservation.settled_usage_type")
 }
 

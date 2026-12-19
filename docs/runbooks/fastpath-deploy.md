@@ -760,11 +760,13 @@ settles has it on. In order:
 
    The regions are `TR_CONTROL_PLANE_REGIONS` in `scripts/deploy/_lib.sh`. One
    that is refused has traffic on two revisions, and is read again once its
-   rollout ends.
+   rollout ends. This reads where requests go. The settle drain works without
+   any, so also check that the revisions before have drained away, its own above
+   all: one that still runs can settle what it had claimed with a short record.
 5. **Gate: no short record of Python's.** In the comparer's lines
    (`fastpath-alerts.md`, "The record comparer"), two windows, one right after
-   the other, that began after the last revision without the setting stopped
-   serving, each have a line with `complete=true`, `compared` above 0, and no
+   the other, that began after the last revision without the setting had
+   drained away, each have a line with `complete=true`, `compared` above 0, and no
    short record of Python's: `short` is the same as `short_load`, or each of the
    others is one that was too large. Each has a `fastpath record compare short:`
    line, whose `authorization_id` is then in a service's `fastpath full record
