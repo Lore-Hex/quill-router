@@ -5589,7 +5589,7 @@ def test_the_dead_route_report_needs_proof_that_only_this_route_is_dead(
     # A burst of funding errors that only the structural rule reports.
     ([("error", "provider_funding", 402, 0)] * 6, ["structural"]),
     ([("unsupported", "probe_config_error", 400, hour) for hour in range(6)], ["configuration"]),
-    ([("unsupported", "provider_auth_config", 401, 0)] * 6, ["configuration"]),
+    ([("unsupported", "provider_auth_config", 401, 0)] * 20, ["configuration"]),
     ([("error", "provider_error", 503, hour) for hour in range(6)], ["availability"]),
     ([("unsupported", "provider_funding", 402, 0)], []),
 ], ids=["recovered", "funding-burst", "configuration", "refused-key", "outage", "one-402"])
