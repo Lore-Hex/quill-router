@@ -725,7 +725,9 @@ transaction (step 4 for the reaper).
   finds the winner already recorded, its row settled with that outcome and
   cost, so a worker that finds missing a record another worker already wrote
   and dropped does nothing. A missing row, or one settled otherwise, is
-  quarantined whatever its state.
+  quarantined whatever its state. An entry is kept by the lease's id for the
+  authorization, which the pack has: the row has an id of its own (§3), which
+  only the record or the row's envelope ties to it.
 - A batch's size is set from the worst case per winner (every table, its
   indexes, the open rows' index entries that settling moves, and the follow-up
   rows) under Spanner's mutation limit, not today's thousand rows. A
