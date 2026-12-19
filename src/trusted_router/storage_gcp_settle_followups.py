@@ -9,8 +9,8 @@ that are due, claims those of one check, and ends it.
 
 A claim writes an id on its rows that is never used again, and when it runs out,
 after which another worker may claim them. Only the id lets a worker touch a row
-again, or send its email (holds). A row keeps its place among the due ones while
-it is claimed. The batch that finds a claimed row leaves the claim and adds to the
+again, or send its email (holds). One whose claim ran out goes behind those that have
+been due since before it did. The batch that finds a claimed row leaves the claim and adds to the
 generation, so its worker sees that there is more to check and leaves the row due.
 No worker has a claim on a row but while it makes that row's check, so a check that
 takes long is in no other's way.
@@ -43,14 +43,16 @@ _WRITTEN = (
 )
 _TOLD = (*_KEY, "generation", "due_at", "pending_since", "total", "alerted")
 
-# The rows that may be claimed, longest due first. The index holds the pending
-# rows alone, so reading it whole reads no more than waits.
+# The rows that may be claimed, first the one that could have been for longest: a
+# check that takes longer than its claim, each time that it is made, is then in the
+# way of no other. The index holds the pending rows alone, so reading it whole reads
+# no more than waits.
 _DUE_SQL = (
     "SELECT workspace_id, key_hash, spend_window, window_start "
     "FROM tr_settle_followup@{FORCE_INDEX=tr_settle_followup_by_due} "
     "WHERE due_shard IS NOT NULL AND due_at IS NOT NULL AND due_at <= @now "
     "AND (claimed_until IS NULL OR claimed_until <= @now) "
-    "ORDER BY due_at LIMIT @limit"
+    "ORDER BY GREATEST(due_at, COALESCE(claimed_until, due_at)) LIMIT @limit"
 )
 
 Key = tuple[str, str, str, datetime]
@@ -134,7 +136,7 @@ class SpannerSettleFollowups:
         self.clock = clock
 
     def due(self, *, limit: int) -> list[Key]:
-        """The rows that may be claimed, those that have been due longest first."""
+        """The rows that may be claimed, those that could have been for longest first."""
         with self._database.snapshot() as snapshot:
             return [tuple(row) for row in snapshot.execute_sql(
                 _DUE_SQL, params={"now": self.clock(), "limit": limit},

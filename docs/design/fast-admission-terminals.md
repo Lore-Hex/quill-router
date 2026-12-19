@@ -1280,14 +1280,18 @@ follow-ups are per workspace and per key:
   counts the workspace's row and one row per key and window instance it booked,
   as it counts the records' tables (§4.4).
 - The control plane's follow-up drain claims the rows of one check at a time, the
-  one that has waited longest first, just before it makes it, and ends it at once.
-  A check takes a workspace's row, or a key's rows that are due, one of each window.
-  So a check that takes long, or fails, or whose worker stops, is in no other's way:
-  every process that runs the drain goes on with the others. A claim is an id
+  one that could have been claimed for longest first, just before it makes it, and
+  ends it at once. A check takes a workspace's row, or a key's rows that are due, one
+  of each window. So a check that takes long, or fails, or whose worker stops, is in
+  no other's way: every process that runs the drain goes on with the others, and one
+  whose claim ran out goes behind those that have been due since before that. A
+  claim is an id
   written on the rows, 16 random bytes, new on every claim and never reused, and
   when the claim runs out, five minutes later, after which the next claim takes them
-  with a new id. A claimed row keeps its due time, and so its place in line and its
-  lateness.
+  with a new id. A claimed row keeps its due time, and so its lateness. An email is
+  sent only under a claim that nobody has taken since, so if the store were so slow
+  that everything before it took longer than a claim each time, none would go: that
+  is told of as late, every hour, and the email goes once the store is itself again.
   The drain reads the current settings and decides: the refill check and the
   milestone for a workspace's row, the budget check for a key's. It reads a
   balance with every charge of those settles booked, which their lease's books

@@ -78,7 +78,7 @@ BUILTIN_HEARTBEAT_TARGETS = frozenset(
 
 # Of the settle follow-ups' drain, which runs on the control plane alone and only
 # where fastpath_settle_followups is on: every process with that setting
-# registers it (main.py).
+# registers it (main.py), but for the settle outbox's drain, which reads none.
 SETTLE_FOLLOWUPS_HEARTBEAT = "scheduler:settle-followups"
 
 

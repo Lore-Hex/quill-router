@@ -53,7 +53,7 @@ class Rows:
         now = params["now"]
         due = [row for row in self.rows.values() if row["due_at"] is not None and row["due_at"] <= now
                and (row["claimed_until"] is None or row["claimed_until"] <= now)]
-        due.sort(key=lambda row: row["due_at"])
+        due.sort(key=lambda row: max(row["due_at"], row["claimed_until"] or row["due_at"]))
         return [tuple(row[name] for name in _KEY) for row in due[:params["limit"]]]
 
     def read(self, table: str, columns: tuple[str, ...], keyset: Any) -> list[tuple[Any, ...]]:
@@ -196,6 +196,22 @@ def a_claim_holds_its_rows_until_it_runs_out(table: Table) -> None:
         # Nor once those are finished.
         before = table.rows()
     assert table.holds(second) == [False, False]
+
+
+def what_a_claim_ran_out_on_goes_behind_the_rest(table: Table) -> None:
+    """It has been due for longer, and is as late as it was."""
+    table.batch()
+    for _ in range(3):
+        table.claimed(limit=1)
+        table.batch(windows={("daily", TODAY): 7}, workspace=False)
+        table.now += LEASE
+        assert _only(table.claimed(limit=1)).window == "daily"
+        found = table.queue.due(limit=1)
+        assert [key[1] for key in found] == [""]
+        table.queue.told(table.workspace, table.key, [("daily", TODAY, 7)])
+        row = table.row()
+        assert row is not None and row["due_at"] == NOW
+        table.key += "-"
 
 
 def a_finished_row_keeps_what_it_knows(table: Table) -> None:
@@ -420,6 +436,7 @@ def a_stalled_claim_ends_nothing_that_was_asked_for_since(table: Table) -> None:
 
 CASES = (
     a_claim_takes_what_has_waited_longest, a_claim_holds_its_rows_until_it_runs_out,
+    what_a_claim_ran_out_on_goes_behind_the_rest,
     a_finished_row_keeps_what_it_knows, a_window_that_was_told_of_is_checked_no_more,
     what_the_settle_path_told_of_is_checked_no_more, a_check_put_off_is_due_again_later,
     the_half_of_a_check_that_was_made_is_not_put_off_with_the_other, a_check_answers_for_no_settle_after_its_claim,

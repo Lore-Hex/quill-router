@@ -104,16 +104,21 @@ class SettleFollowupDrainPass:
 def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups | None = None) -> dict[str, int]:
     """Make the checks that are due, the one that has waited longest first. Returns how
     many rows had each end. What is due again meanwhile, as a busy workspace's is, goes
-    behind the rest."""
+    behind the rest. One whose claim or end the store did not take is in no other's
+    way, and its failure is the pass's once the others are made."""
     if settings.service_surface not in {"control", "combined"}:
         raise RuntimeError("the settle follow-ups are the control plane's")
     queue = queue if queue is not None else settle_followups()
     counts: Counter[str] = Counter()
+    failure: Exception | None = None
     ends, asked = queue.clock() + timedelta(seconds=PASS_SECONDS), set[str]()
     for _ in range(LOOKS_PER_PASS):
         due = queue.due(limit=ROWS_PER_LOOK)
         for keys in _together(due):
-            counts.update(_make(keys, settings, queue, asked))
+            try:
+                counts.update(_make(keys, settings, queue, asked))
+            except Exception as exc:  # noqa: BLE001 - raised below
+                failure = failure or exc
             if queue.clock() >= ends:
                 break
         if len(due) < ROWS_PER_LOOK or queue.clock() >= ends:
@@ -123,6 +128,8 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups 
             logger, logging.INFO, "settle_followups.pass ended=%s",
             ",".join(f"{end}:{count}" for end, count in sorted(counts.items())),
         )
+    if failure is not None:
+        raise failure
     return dict(counts)
 
 
@@ -156,17 +163,20 @@ def _make(keys: list[Key], settings: Settings, queue: SpannerSettleFollowups, as
 
 
 def _check_budgets(claim: Claim, settings: Settings, queue: SpannerSettleFollowups) -> list[Checked]:
+    """One end for each row. A window in which the key is not over a budget has nothing
+    to be told of, whatever became of the email for the others."""
     rows = claim.rows
     try:
-        told = tell_of_window_totals(
+        over, failure = tell_of_window_totals(
             api_key_hash=rows[0].key_hash, workspace_id=rows[0].workspace_id,
             totals=[(row.window, row.window_start, row.total) for row in rows], settings=settings,
             before_dispatch=lambda: queue.holds(claim),
         )
     except Exception as exc:  # noqa: BLE001 - the others' checks go on, and this one is made again
-        why = _failed(rows[0], exc)
-        return [Checked(row, why, PUT_OFF) for row in rows]
-    return [Checked(row, told=each) for row, each in zip(rows, told, strict=True)]
+        over, failure = [True] * len(rows), exc
+    why = _failed(rows[0], failure) if failure is not None else ""
+    return [Checked(row, why, PUT_OFF, told=not why) if each else Checked(row)
+            for row, each in zip(rows, over, strict=True)]
 
 
 def _check_workspace(row: Followup, settings: Settings) -> Checked:

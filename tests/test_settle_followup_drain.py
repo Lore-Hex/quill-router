@@ -16,7 +16,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import stripe
-from google.api_core.exceptions import ServiceUnavailable
+from google.api_core.exceptions import DeadlineExceeded, ServiceUnavailable
 
 from tests import settle_followup_cases as cases
 from tests.settle_followup_cases import NOW, TODAY, TOMORROW, Rows, Table
@@ -124,7 +124,10 @@ class Payments:
     def __init__(self, drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:
         self.drain = drain
         self.charges: list[str] = []
+        self.asked_for: dict[str, Any] = {}
         self.answers: list[Any] = []
+        # The keys that Stripe was asked for another payment under, which it refuses.
+        self.unlike: list[str] = []
         table = drain.table
         for module in (refill_claim, auto_refill, storage_module):
             monkeypatch.setattr(module, "refill_now", lambda: table.now)
@@ -157,8 +160,10 @@ class Payments:
         self.books(dollars)
         self.drain.table.batch(charged=dollars > 0)
 
-    def _create(self, *, idempotency_key: str, **_params: Any) -> Any:
+    def _create(self, *, idempotency_key: str, **params: Any) -> Any:
         self.charges.append(idempotency_key)
+        if self.asked_for.setdefault(idempotency_key, params) != params:
+            self.unlike.append(idempotency_key)
         if self.answers:
             raise self.answers.pop(0)
         return MagicMock(id=f"pi_{len(self.charges)}")
@@ -170,8 +175,10 @@ class Payments:
 
 
 @pytest.fixture
-def payments(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> Payments:
-    return Payments(drain, monkeypatch)
+def payments(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> Iterator[Payments]:
+    made = Payments(drain, monkeypatch)
+    yield made
+    assert not made.unlike
 
 
 def _alerts(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -726,6 +733,42 @@ def test_a_check_is_in_no_others_way_however_long_it_takes(drain: Drain) -> None
     # The second worker's own check was as slow, and its row was nobody's by then.
     assert others == [{"finished": 1}, {"finished": 1}, {"finished": 1}] and len(drain.mail) == 3
     assert drain.refills == [drain.refill(1)] * 2
+
+
+@pytest.mark.parametrize("step", ["claim", "finish"])
+def test_a_check_that_the_store_does_not_take_is_in_no_others_way(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch, step: str,
+) -> None:
+    """The pass still says that it could not."""
+    take = getattr(drain.table.queue, step)
+
+    def refused(of: Any, *rest: Any) -> Any:
+        keys = of if step == "claim" else [row.key for row in of.rows]
+        if keys[0][1] == "":
+            raise DeadlineExceeded("no")
+        return take(of, *rest)
+
+    monkeypatch.setattr(drain.table.queue, step, refused)
+    drain.table.batch()
+    drain.table.now += dt.timedelta(seconds=1)
+    drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
+    with pytest.raises(DeadlineExceeded):
+        drain.run()
+    assert len(drain.mail) == 1 and len(drain.refills) == (step == "finish")
+
+
+def test_a_mail_that_was_not_sent_puts_off_no_window_that_was_not_crossed(
+    drain: Drain, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Nor is it told of as one that waits."""
+    drain.sending = [False] * 7
+    drain.table.batch(windows={("daily", TODAY): 1_200, ("monthly", cases.MONTH): 1_200}, workspace=False)
+    assert drain.run() == {"finished": 1, "put_off": 1}
+    for _ in range(6):
+        drain.table.now += dt.timedelta(minutes=5)
+        assert drain.run() == {"put_off": 1}
+    (told,) = _alerts(caplog)
+    assert "settle follow-up held" in told and "window=daily" in told
 
 
 # SES says the last of an address of ours too.
