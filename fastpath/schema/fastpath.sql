@@ -4,7 +4,7 @@
 -- holds the two equal), and copies of the production tables and indexes it
 -- shares (tr_credit_balance, tr_key_limit, tr_reservation and its indexes
 -- by expiry, by idempotency scope and by authorization, tr_entities,
--- tr_gateway_authorization), which the
+-- tr_gateway_authorization, tr_generation), which the
 -- migration leaves alone. The emulator's databases in CI are made from it
 -- whole.
 --
@@ -183,6 +183,21 @@ CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_zero_reap
 -- the open ones are counted by a seek on (a mark's value, settled = false).
 CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_mark
     ON tr_gateway_authorization (lease_mark, settled);
+
+-- Production's generations, as scripts/deploy/migrate_generation_records.sh
+-- makes the table, word for word, so the emulator's rows meet production's
+-- columns, types and nullability. Production's 30-day row deletion policy on
+-- terminal_at is left out, as it is from tr_reservation and
+-- tr_gateway_authorization here. The service only reads it by primary key; a
+-- test holds the two equal, and the migration leaves it alone.
+CREATE TABLE tr_generation (
+  generation_id STRING(128) NOT NULL,
+  workspace_id STRING(64) NOT NULL,
+  key_hash STRING(128) NOT NULL,
+  created_at TIMESTAMP NOT NULL,
+  terminal_at TIMESTAMP NOT NULL,
+  payload STRING(MAX) NOT NULL,
+) PRIMARY KEY (generation_id);
 
 -- Production's entity table, as scripts/deploy/infra.sh creates
 -- it, word for word: the edge reads an enclave's registered boot from it

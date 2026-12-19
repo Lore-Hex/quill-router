@@ -1398,12 +1398,79 @@ difference:
 - The requests compared start from a count the comparer does not keep, not
   from the ones both sides happen to have: the lease's own books for
   records, and what arrived for answers (§8.1, a day that counts). One
-  missing after ten minutes is a difference.
+  missing when it is looked for, ten minutes or more after the window its work
+  was done in, is a difference. Step 7 compares what a row says and not when it
+  came, so one that came late and before that is none: how late Python's rows
+  are is what the settle drain's own alerts tell
+  (`infra/settle_outbox_age_alerts.tf`).
 - Step 7 compares the authorization, the reservation and the generation, read
   by key. The activity and benchmark events are gone in seconds and a key's
   usage is a running total, so golden vectors from Python's own statements
-  hold those.
-- Step 7 compares every settle the lease says won.
+  hold those. The lease's own record is stored twice, as the generation's and
+  as the activity's, in one commit: the comparer reads the first, which is the
+  one an answer is taken from, and the tests of the node that writes both
+  (`fastpath/internal/auditor/pending_test.go`) hold the second to it.
+- Step 7 compares every settle the lease says won. The lease's pack says which
+  record that is, by its digest, and what it cost; the row is the settle's only
+  if it carries the envelope sealed for that winner; and the row names its
+  reservation and makes its generation's id. A record chooses none of them.
+  Each member a record has is held to the lease, to Python's row or to another
+  of its own, but for the shard and the payload of its two events. The
+  day's coverage is the `window_start` of the `complete=true` lines. A window
+  holds the packs whose work was done in it, so a settle the auditor has not
+  committed yet, or whose pack still waits, is in none. Each window counts
+  once, by the last of its `complete=true` lines: a node that takes the key
+  reads the last windows again, and to add their lines up would count some
+  settles twice. A difference that any of a window's lines has is one to
+  explain, though a later line has it no more. The day's settles are
+  therefore closed off in two steps once it has ended. First the auditor has
+  committed all that the settle log took in the day, which it acknowledges only
+  then, but for a lease that a gap in its records stopped, whose records it
+  acknowledges without (`gap` pages): no day counts with one until that lease is
+  recovered ([section 4.8 of the lease's design](fast-admission-and-batched-settlement.md)).
+  At some time T, a sample of `oldest_unacked_message_age` for the
+  `auditor` subscription is less than the time from the day's end to T. The
+  drain log has no such sample, and no length of time stands in for one: a
+  settle there wins only when the auditor drains its lease, which a gap, a hold
+  or a node that is down can put off. So the second step is one strong read-only
+  transaction, after T, that does two things. It shows that no lease that is
+  open or draining, by `tr_lease_by_state`, has a row in `tr_lease_drain`
+  committed before the day's end whose authorization is in none of that lease's
+  packs, both read by the lease's key. While one has, the day is not closed off
+  and the read is made again later. A closed lease has none: its close refuses
+  while there is one (`undecidedRows` in `fastpath/internal/store/close.go`),
+  and it takes no more. And in the same transaction it lists the packs that
+  wait, from `tr_lease_winners_by_work` where `work_done_at` is null. The
+  windows that count run on past the day: to the one
+  that read was made in, since a pack done before the read is not on the list,
+  and to the last one a listed pack was done in. Each of them, from the day's
+  first, has a `complete=true` line, or the day does not count. The comparer
+  takes the packs to decide each authorization once, and does not check it. The
+  fleet audit does (`winners`), so the day also needs a pass of it that began after
+  the last of those windows ended, with `complete=true` and `faults=0`, and
+  `fastpathctl audit` of any workspace turned off too long before it to be in
+  it (26 hours). The age of a record is taken from
+  when a front door began to publish its settle, which the winner keeps, and a
+  settle that kept none is counted apart, as untimed: the 99% is of those timed,
+  and needs none untimed. Every settle has a generation, whatever it charges, so
+  one that every copy has lost is a difference too. Python's rows differ from
+  the record in three ways that its statements explain
+  (`fastpath/testdata/leased_rows_v1.json` holds them, run by Python):
+  - a leased reservation's `actual_micro` is 0, because the lease holds the
+    credit, so the row is held to 0 and the record's charge to the lease's
+    own books;
+  - the settled authorization's payload has the row's live heartbeat columns,
+    which the settle does not know: they are passed over in the row, and one
+    in a record is a difference;
+  - the generation has its authorization's `created_at`, in its column and its
+    payload, where the record has the settle's end. It is counted apart, as
+    harmless and by name, and only when both values are exactly those.
+  Stage C writes the first two as Python does, and keeps the heartbeat columns
+  it finds; which `created_at` it writes is decided with it (step 16).
+  One more is known, and counts as a difference: an older-wire settle whose
+  metadata marks it synthetic with spaces around the `true` is synthetic in its
+  record, and not in the generation that the route writes (`synthetic` and
+  `app`). A day with one does not count until the two read the mark alike.
 - Step 10 compares the answer, the charge and the full record for every marked
   `async-v1` settle with a live ticket. Every other marked settle the lease
   says won is accounted for by its winning origin, kept on its row (§4.3), and
