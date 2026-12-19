@@ -651,7 +651,7 @@ def _seed_store_leased(
     return dataclasses.replace(auth, created_at="2026-10-14T12:00:00Z")
 
 
-def test_setting_defaults_false_and_rollout_leaves_it_off(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_setting_defaults_false_and_rollout_turns_it_on(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in list(os.environ):
         if name.upper() == "TR_FASTPATH_FULL_RECORD":
             monkeypatch.delenv(name)
@@ -659,7 +659,7 @@ def test_setting_defaults_false_and_rollout_leaves_it_off(monkeypatch: pytest.Mo
     monkeypatch.setenv("TR_FASTPATH_FULL_RECORD", "true")
     assert Settings(_env_file=None, environment="test").fastpath_full_record is True
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text(encoding="utf-8")
-    assert "TR_FASTPATH_FULL_RECORD" not in rollout
+    assert re.findall(r'"TR_FASTPATH_FULL_RECORD=[^"]*"', rollout) == ['"TR_FASTPATH_FULL_RECORD=true"']
 
 
 def test_frontdoor_settle_sends_origin_only_when_given() -> None:

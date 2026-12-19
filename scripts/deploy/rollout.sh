@@ -914,6 +914,15 @@ ENV_VARS=(
   # a reap: the release before it drops them, and any older one refuses the
   # heartbeat. Way back: revert #3592 and deploy, before any node goes back.
   "TR_FASTPATH_HEARTBEAT_FIELDS=true"
+  # A leased settle sends its full record and where it came from, which the
+  # record comparer holds to the rows Python writes (step 7 of
+  # docs/design/fast-admission-terminals.md, section 8). It settles as it did:
+  # nothing writes a row from the record. On since every node and the load
+  # generator run f09be9f6d (#3695), which takes both; an older front door
+  # refuses the settle. The settle drain copies it when it is deployed next.
+  # Way back: false here and the drain deployed again, before any node goes back
+  # (docs/runbooks/fastpath-deploy.md, "Turning the full record on").
+  "TR_FASTPATH_FULL_RECORD=true"
   # Arms the authorize-time billing-pause gate (trust_eligibility
   # .billing_paused_tx) on both the typed and legacy paths. The name predates
   # the spend-lease pilot's removal (2026-09); Settings keeps it False so only

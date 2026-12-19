@@ -741,10 +741,10 @@ settles has it on. In order:
 1. Every node and the load generator run a release whose defaults send origins
    (above, what refuses one), and the gate of "Turning the
    record comparer on" has passed.
-2. Roll the routers of every region out with the setting on. The change that does
-   puts `TR_FASTPATH_FULL_RECORD` into `scripts/deploy/rollout.sh`, which
-   `test_setting_defaults_false_and_rollout_leaves_it_off` in
-   `tests/test_fastpath_full_record.py` refuses until it is changed with it.
+2. Roll the routers of every region out with the setting on:
+   `TR_FASTPATH_FULL_RECORD=true` in `scripts/deploy/rollout.sh`, which
+   `test_setting_defaults_false_and_rollout_turns_it_on` in
+   `tests/test_fastpath_full_record.py` holds there.
 3. Deploy the settle drain, which copies the setting as it is deployed.
 4. **Gate: every revision that serves has it on.** Each line ends `['true']`:
 
