@@ -64,7 +64,9 @@ def register_activity_routes(router: APIRouter) -> None:
             raise api_error(404, "Billing outcome unavailable for this request", ErrorType.NOT_FOUND, headers=headers)
         if authorization is None:
             assert damaged is not None
-            raise unreadable(damaged) from damaged
+            retry = unreadable(damaged)
+            retry.headers = {**(retry.headers or {}), **headers}
+            raise retry from damaged
         outcome = authorization.finalization_outcome
         status = "pending" if not authorization.settled else "unknown"
         cost = None

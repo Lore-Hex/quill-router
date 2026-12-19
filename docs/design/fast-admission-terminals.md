@@ -462,8 +462,8 @@ fee), or an end in none of the ways there are, such as with another request's
 generation or in another region. The one reader of a row refuses it, so no wire
 charges by it or tells of it, and an error names the row. Each answers 503, which
 is a retry: a settle and a refund on either wire, a heartbeat, a settlement's
-status, the gateway's reads of a row, and the customer's own read of a request's
-billing. A row whose payload and columns differ in its mark, its id or whose it is
+status, the gateway's reads of what became of a request, by the authorization's id
+and by the request's, and the customer's own read of a request's billing. A row whose payload and columns differ in its mark, its id or whose it is
 is refused so too, marked or not, and so is any that
 its column says is a lease's and that has no envelope to ask that lease by:
 settled as an ordinary one, it would charge the workspace beside the lease. Only

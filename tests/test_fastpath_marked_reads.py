@@ -269,6 +269,8 @@ def test_a_row_that_cannot_be_read_is_a_retry_at_each_route_that_reads_one(env: 
         with pytest.raises(HTTPException) as caught:
             ask()
         assert caught.value.status_code == told
+        if ask is bill:
+            assert caught.value.headers == {"Retry-After": "1", "Cache-Control": "private, no-store"}
     held.store.get_gateway_authorization = held.store.get_gateway_authorization_by_gateway_request_id = None
     for ask in (beat, evidence, bill):
         with pytest.raises(TypeError):
