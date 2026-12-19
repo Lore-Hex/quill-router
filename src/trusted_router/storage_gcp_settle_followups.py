@@ -191,7 +191,8 @@ class SpannerSettleFollowups:
         return Claim(claim_id, now, until, row) if row is not None else None
 
     def holds(self, claim: Claim) -> bool:
-        """Whether its row is still its own, and nobody was told of it since."""
+        """Whether nobody has taken its row since, or was told of it: one that has run
+        out holds until another claims the row."""
         with self._database.snapshot() as snapshot:
             found = [tuple(row) for row in snapshot.read(_TABLE, ("claim_id", "alerted"), self._keys([claim.row.key]))]
         return found == [(claim.id, False)]

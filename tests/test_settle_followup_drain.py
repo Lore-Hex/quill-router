@@ -694,7 +694,7 @@ def test_a_budget_crossed_just_before_midnight_is_told_of_after_it(drain: Drain)
 def test_both_days_over_the_budget_are_two_mails(
     drain: Drain, asked: tuple[dt.datetime, ...], together: bool,
 ) -> None:
-    """Whichever is checked first, by one worker or by two."""
+    """Whichever is checked first, in one pass or in two."""
     for second, day in enumerate(asked):
         drain.table.now = TOMORROW + dt.timedelta(seconds=second)
         drain.table.batch(windows={("daily", day): 1_200}, workspace=False)
@@ -704,21 +704,26 @@ def test_both_days_over_the_budget_are_two_mails(
     assert drain.marker() == {"daily": TOMORROW.isoformat()}
 
 
+@pytest.mark.parametrize("last", [TODAY, TOMORROW])
 def test_the_older_days_mark_that_comes_last_changes_nothing(
-    drain: Drain, monkeypatch: pytest.MonkeyPatch,
+    drain: Drain, last: dt.datetime,
 ) -> None:
-    """Its worker read the key, and sent its mail, before another told of the next day."""
-    drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
+    """Its worker read the key, and sent its mail, before another told of the next day,
+    or that one's before another told of the older."""
+    first = TOMORROW if last == TODAY else TODAY
+    drain.table.now = max(drain.table.now, last)
+    drain.table.batch(windows={("daily", last): 1_200}, workspace=False)
 
     def meanwhile() -> bool:
         drain.table.now = TOMORROW
-        drain.table.batch(windows={("daily", TOMORROW): 1_200}, workspace=False)
-        assert drain.run(drain.table.worker()) == {"finished": 1}
-        assert drain.marker() == {"daily": TOMORROW.isoformat()}
+        drain.table.batch(windows={("daily", first): 1_200}, workspace=False)
+        told.append((drain.run(drain.table.worker()), drain.marker()))
         return True
 
+    told: list[Any] = []
     drain.sending = [meanwhile]
     assert drain.run() == {"finished": 1} and len(drain.mail) == 2
+    assert told == [({"finished": 1}, {"daily": first.isoformat()})]
     assert drain.marker() == {"daily": TOMORROW.isoformat()}
 
 
@@ -994,14 +999,22 @@ def test_a_mail_that_was_not_sent_is_sent_later(drain: Drain, sent: Any) -> None
     assert ["monthly" in each.subject for each in drain.mail] == [True, False]
 
 
-def test_an_address_that_is_blocked_until_its_next_try_is_not_tried_again(
-    drain: Drain, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("blocked", ["before", "as it is sent"])
+def test_an_address_that_is_blocked_is_not_tried_again(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch, blocked: str,
 ) -> None:
-    """Its mail is as old as that by then."""
+    """Nor once it is let in again."""
     with monkeypatch.context() as blocks:
-        blocks.setattr(STORE.target, "is_email_blocked", lambda _to: True)
+        def block() -> bool:
+            blocks.setattr(STORE.target, "is_email_blocked", lambda _to: True)
+            return False
+
+        if blocked == "before":
+            block()
+        else:
+            drain.sending = [block]
         drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
-        assert drain.run() == {"finished": 1} and drain.marker()
+        assert drain.run() == {"finished": 1} and drain.marker() and not drain.sending
     drain.table.now += dt.timedelta(minutes=5)
     drain.table.batch(windows={("daily", TODAY): 1_300}, workspace=False)
     assert drain.run() == {} and not drain.mail

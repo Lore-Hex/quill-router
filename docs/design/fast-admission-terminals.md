@@ -1290,7 +1290,7 @@ follow-ups are per workspace and per key:
   when the claim runs out, five minutes later, after which the next claim takes it
   with a new id. A claimed row keeps its due time, and so its lateness. An email is
   sent only under a claim that nobody has taken since, so if the store were so slow
-  that everything before it took longer than a claim each time, none would go: that
+  that another worker took each claim over before its email, none would go: that
   is told of as late, every hour, and the email goes once the store is itself again.
   (What this section tells of every hour is told of by each pass of a process for as
   long as the store cannot take that it was: rather too often than not at all.)
@@ -1348,10 +1348,13 @@ follow-ups are per workspace and per key:
   the row is marked at once. An email that was not sent is sent again five minutes
   later, or with the next batch that books into the same window instance if that is
   sooner, unless the owner's address is one that no mail can have, or one that we
-  send nothing to since mail to it bounced or was complained of, which the worker
-  looks at once an email was not sent. That ends the check, as it does today, and it
-  stays ended if the address is let in again. Each window instance has an email of
-  its own, where today's path tells of all that a settle crossed in one.
+  send nothing to since mail to it bounced or was complained of. The worker looks at
+  that list only once an email was not sent, and an address that is on it ends the
+  check, as it does today. One that was blocked and let in again before the worker
+  looked, or while a send that failed otherwise waits for its next try, gets the
+  email then, which is as true as it was. No email goes to an address that is on the
+  list as it is sent. Each window instance has an email of its own, where today's
+  path tells of all that a settle crossed in one.
 - A key can have settles of both kinds in one window, and today's path tells of
   it too. The row is where both write that the owner was told: today's path does
   once its email is sent, and only then, as the marker that it writes on the key
