@@ -53,9 +53,12 @@ _CONFIGURATION_ERROR_TYPES = frozenset({
 # the customer's own key.
 ACCOUNT_REFUSAL_STATUSES = frozenset({401, 403})
 # provider_auth_config: probes; provider_auth_error: inline inference
-# (services/inference_errors.py); provider_error: other organic writers.
+# (services/inference_errors.py); provider_error: other organic writers;
+# probe_config_error: a probe whose provider labels a dead key
+# invalid_request_error (Inceptron, Sentry QUILL-ROUTER-PQ). Only the status
+# above makes that one a refusal, and our own router's 401/403 never has it.
 ACCOUNT_REFUSAL_ERROR_TYPES = frozenset({
-    "provider_auth_config", "provider_auth_error", "provider_error",
+    "provider_auth_config", "provider_auth_error", "provider_error", "probe_config_error",
 })
 ACCOUNT_REFUSAL_MIN_SAMPLES = 3
 # A streak qualifies when it spans this long, or when every one of a route's
