@@ -58,6 +58,7 @@ from trusted_router.storage_gcp_request_records import (
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
 from trusted_router.storage_models import (
     GatewayAuthorization,
+    Generation,
     generation_id_for_authorization,
 )
 from trusted_router.types import UsageType
@@ -938,6 +939,19 @@ def test_the_values_that_the_auditor_can_write() -> None:
         for held in (value, [value], {"a": {"b": [0, value]}}, (0, value)):
             assert not fits(held)
     assert not fits({"\ud800": 1})
+
+
+def test_a_record_names_what_served_it_as_a_pair_that_its_row_let_in(lease: Lease) -> None:
+    """A model's name can have an @, so one text can name two pairs."""
+    row = Marked().row()
+    _one_more("b@y@q/prepaid", "b@y")(row)
+    for model, provider, why in (("b@y", "q", None), ("b", "y@q", "generation")):
+        served = Generation(
+            id="gen-1", request_id="req-1", workspace_id=WORKSPACE, key_hash="key", app="app", provider_name="Q",
+            provider=provider, model=model, usage_type=UsageType.CREDITS, tokens_prompt=1, tokens_completion=1,
+            total_cost_microdollars=2, finish_reason="stop", status="success", speed_tokens_per_second=0.0,
+            streamed=True, created_at=row.created_at)
+        assert fastpath_settle._unrecordable(row, served, 2) == why
 
 
 def test_a_request_that_froze_its_prices_for_another_reason_is_no_marked_one(lease: Lease) -> None:
