@@ -1020,6 +1020,7 @@ NOT_AS_WRITTEN: dict[str, tuple[Any, str]] = {
         ("lease_id", LEASE_ID), ("zero_reap_at", "2026-10-01T00:00:00Z"))},
     "a member spelled out at its default": (_payload(custom_model_id=None), "custom_model_id"),
     "an empty list spelled out": (_payload(tags={}), "tags"),
+    "no lease": (_column("lease_id", None), "lease_id"),
     "no envelope": (_payload(fastpath_envelope=_GONE), "fastpath_envelope"),
     "an empty envelope": (_payload(fastpath_envelope=""), "fastpath_envelope"),
     "no text for an envelope": (_payload(fastpath_envelope=["sealed"]), "fastpath_envelope"),
@@ -1476,6 +1477,7 @@ def test_the_drain_sends_no_marked_settle_whose_counts_no_row_can_hold(
     # However old it is, and however often it was tried: it waits for a person.
     intent.update(attempts=7, created_at="2020-01-01T00:00:00Z")
     assert _drain(marked) == "pending" and len(lease.seen) == asked
+    (intent,) = marked.database.settle_outbox.values()
     assert intent["attempts"] == 7
     assert f"no record to write by authorization_id={marked.id} why=numbers" in caplog.text
 
@@ -1500,7 +1502,29 @@ def test_a_marked_settles_intent_is_held_to_its_row_as_it_is_once_claimed(
     with monkeypatch.context() as late:
         late.setattr(SpannerSettleOutbox, "_claim_one", changed_before_it)
         assert _drain(marked) == "pending"
+    (intent,) = marked.database.settle_outbox.values()
     assert len(lease.seen) == asked and not marked.database.generation_records and intent["attempts"] == 0
+
+
+@pytest.mark.parametrize("since", [{"status": "dead"}, {"status": "done"}, {"lease_owner": "soworker_other"}], ids=str)
+def test_a_worker_that_lost_its_claim_asks_no_lease(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, since: dict[str, str],
+) -> None:
+    """It stalled between the two, and another has the intent, or is done with it."""
+    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
+    claim, asked = SpannerSettleOutbox._claim_one, len(lease.seen)
+
+    def stalled_after_it(outbox: Any, row: Any, **kwargs: Any) -> bool:
+        claimed = claim(outbox, row, **kwargs)
+        (intent,) = marked.database.settle_outbox.values()
+        intent.update(since)
+        return claimed
+
+    with monkeypatch.context() as late:
+        late.setattr(SpannerSettleOutbox, "_claim_one", stalled_after_it)
+        assert _drain(marked) == since.get("status", "pending")
+    (intent,) = marked.database.settle_outbox.values()
+    assert len(lease.seen) == asked and {name: intent[name] for name in since} == since
 
 
 def test_a_settles_intent_left_by_a_process_that_reads_no_mark_is_the_auditors_too(

@@ -148,14 +148,15 @@ def _marked_settlement(auth: GatewayAuthorization, settings: Settings) -> dict[s
 
 def _ended(auth: GatewayAuthorization) -> str | None:
     """When a marked row's settle ended, by its generation. The row says how it did,
-    so one that cannot be read, or is not the row's, leaves only this unknown."""
+    so whatever keeps its generation from being read, or one that is not the row's,
+    leaves only this unknown."""
     from trusted_router.services import fastpath_settle
 
     if auth.finalized_generation_id is None:
         return None
     try:
         generation = STORE.get_generation(auth.finalized_generation_id)
-    except (TypeError, ValueError) as broken:  # what its payload says
+    except Exception as broken:  # noqa: BLE001 - as above; what its payload says is not logged
         logger.error("generation %s cannot be read: %s", auth.finalized_generation_id, type(broken).__name__)
         return None
     if generation is None or type(generation.elapsed_milliseconds) not in (int, type(None)) or (

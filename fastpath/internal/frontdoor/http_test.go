@@ -161,8 +161,7 @@ func TestANodeServesItsGatewaysOverTheNetwork(t *testing.T) {
 func TestAGatewaysAuthorizeCrossesTheNetworkWhole(t *testing.T) {
 	f := newDoor(t, 1)
 	f.door.cfg.OwnerWait = time.Minute
-	_, sealed := envelope(t)
-	f.owners.admitted[0] = OwnerAdmitted{Status: Admitted, Envelope: sealed, EndOfLife: start.Add(time.Hour)}
+	e, _ := envelope(t)
 	srv := httptest.NewServer(Handler(f.door, nil))
 	t.Cleanup(srv.Close)
 	gw := Gateway{Client: &http.Client{Timeout: time.Minute}, Base: srv.URL}
@@ -172,6 +171,12 @@ func TestAGatewaysAuthorizeCrossesTheNetworkWhole(t *testing.T) {
 		{Workspace: "ws-1", Request: "r", Estimate: 40, Stream: true, Boot: []byte("boot"), Ceiling: 90},
 		{Workspace: "ws-1", Request: "r", Estimate: 40, Stream: true, Boot: []byte("boot"), Admission: strings.Repeat("a1", 32)},
 	} {
+		e.Admission = a.Admission
+		sealed, err := Seal(key, e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.owners.admitted[0] = OwnerAdmitted{Status: Admitted, Envelope: sealed, EndOfLife: start.Add(time.Hour)}
 		got, err := gw.Authorize(context.Background(), a)
 		if err != nil || got.Status != Admitted {
 			t.Fatalf("the authorize: %+v %v", got, err)

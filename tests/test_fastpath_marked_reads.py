@@ -12,11 +12,13 @@ from collections.abc import Iterator
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
 from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from google.api_core.exceptions import DeadlineExceeded
 
 from tests.fakes.spanner import FakeSpannerDatabase
 from tests.test_async_settle_handler import _env_context
@@ -407,6 +409,10 @@ def test_a_settle_that_won_reads_as_finished_until_and_after_it_is_written(env: 
             changed and {**json.loads(kept["payload"]), **changed})
         assert _status(held) == _view(held, "settled", sent["Charge"])
         kept["payload"] = was
+    with pytest.MonkeyPatch.context() as unread:
+        for why in (DeadlineExceeded("slow"), RecursionError()):
+            unread.setattr(held.store, "get_generation", MagicMock(side_effect=why))
+            assert _status(held) == _view(held, "settled", sent["Charge"])
     # The row answers, and the lease is asked no more.
     assert len(door.seen) == asked
 

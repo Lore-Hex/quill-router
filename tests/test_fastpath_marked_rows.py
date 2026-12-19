@@ -57,7 +57,10 @@ def test_there_are_admitted_rows_to_read() -> None:
 def test_a_row_as_an_authorize_writes_it_is_taken(vectors: Any, row: dict[str, Any]) -> None:
     """Refused, its settles would be retried for ever. One that its own case did not
     mark is as it would be, marked."""
-    row = {**row, "lease_mark": "settle", "payload": json_body({**json.loads(row["payload"]), "lease_mark": "settle"}),
+    if not row.get("lease_mark"):
+        row = {**row, "lease_mark": "settle",
+               "payload": json_body({**json.loads(row["payload"]), "lease_mark": "settle"})}
+    row = {**row, "lease_id": "a-lease",
            "created_at": dt.datetime.fromtimestamp(row["created_at_us"] / 1_000_000, tz=dt.UTC)}
     read = read_gateway_authorization(vectors._OneRow(row), param_types, row["authorization_id"])
     assert read is not None and read.lease_mark == "settle"

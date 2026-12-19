@@ -46,10 +46,7 @@ from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
 from trusted_router.storage_models import GatewayAuthorization
 
 # What the gateway's own tests hold it to take, as the design's table has it.
-ANSWERS = {
-    (entry["mode"], entry["name"]): (entry["status"], entry["body"])
-    for entry in json.loads((Path(__file__).parent / "fixtures/marked_settle_answers.json").read_text())
-}
+ANSWERS = json.loads((Path(__file__).parent / "fixtures/marked_settle_answers.json").read_text())
 MODEL, ENDPOINT = "openai/billing-v1", "openai/billing-v1@openai/prepaid"
 PRICES = ModelEndpoint(
     id=ENDPOINT, model_id=MODEL, provider="openai", usage_type="Credits",
@@ -156,8 +153,10 @@ def _without_source(detail: Any) -> dict[str, Any]:
                       for name, value in detail["error"].items()}}
 
 
-def _golden(mode: str, name: str) -> tuple[int, Any]:
-    status, body = copy.deepcopy(ANSWERS[mode, name])
+def _golden(mode: str, name: str, row: str = "") -> tuple[int, Any]:
+    """The one answer of that name, or the table row's if two have it."""
+    (entry,) = [each for each in ANSWERS if (each["mode"], each["name"]) == (mode, name) and row in ("", each["row"])]
+    status, body = entry["status"], copy.deepcopy(entry["body"])
     data = body.get("data", {})
     if "finalization_outcome" in data and data["finalization_outcome"] != "refunded":
         # The generator's authorization has no region.
@@ -191,9 +190,13 @@ def lease(monkeypatch: pytest.MonkeyPatch) -> Iterator[Lease]:
 MODES = ("async_v1", "sync")
 
 
+@pytest.mark.parametrize("handoff", ["outbox", "memory"])
 @pytest.mark.parametrize("mode,name", [("async_v1", "settled_duplicate"), ("sync", "settled")])
-def test_a_settle_that_won_is_finished_and_writes_nothing(env: Any, lease: Lease, mode: str, name: str) -> None:
+def test_a_settle_that_won_is_finished_and_writes_nothing(
+    env: Any, lease: Lease, mode: str, name: str, handoff: str,
+) -> None:
     held = Held(env)
+    kept = held.hand_off(handoff)
     status, body = _golden(mode, name)
     if mode == "async_v1":
         # The generator's key has another hash.
@@ -201,7 +204,7 @@ def test_a_settle_that_won_is_finished_and_writes_nothing(env: Any, lease: Lease
             handler.parse(json.dumps(held.sent).encode()).terminal)
     for _ in range(2):
         assert held.ask(mode) == (status, body)
-    assert not held.written()
+    assert not held.written() and not kept
     one, two = lease.settles()
     assert one == two and one["Origin"] == mode and one["Charge"] == 2
 
@@ -241,15 +244,17 @@ UNDECIDED = {
 }
 
 
+@pytest.mark.parametrize("handoff", ["outbox", "memory"])
 @pytest.mark.parametrize("answer", UNDECIDED.values(), ids=UNDECIDED)
 def test_marked_async_v1_settle_without_decision_answers_sync_required(
-    env: Any, lease: Lease, answer: dict[str, Any] | None,
+    env: Any, lease: Lease, answer: dict[str, Any] | None, handoff: str,
 ) -> None:
     held = Held(env)
+    kept = held.hand_off(handoff)
     lease.instead, lease.down = answer, answer is None
     assert held.ask("async_v1") == _golden("async_v1", "sync_required")
     assert held.ask("sync") == _golden("sync", "unavailable")
-    assert not held.written()
+    assert not held.written() and not kept
     lease.instead, lease.down = None, False
     assert held.ask("sync") == _golden("sync", "settled")
 
@@ -344,7 +349,7 @@ def test_a_settle_that_is_not_fresh_is_refused_as_today_and_never_asked_of_the_l
         later.setattr(handler.time, "time", lambda: 1791245101, raising=False)
         refused("ticket_expired")
     epoch, runtime.epoch = runtime.epoch, runtime.epoch + 1
-    assert held.ask("async_v1") == _golden("async_v1", "unauthorized")
+    assert held.ask("async_v1") == _golden("async_v1", "unauthorized", "ticket_refused_epoch_or_region")
     runtime.epoch = epoch
     settings.async_settle_fastpath_overlap_workspaces = ""
     settings.parse_fastpath_overlap_workspaces()
@@ -461,7 +466,7 @@ def test_a_ticket_that_differs_from_its_row_is_refused(
     held = Held(env, kind=kind)
     row = dataclasses.replace(held.row(), **{field: value})
     monkeypatch.setattr(held.store, "get_gateway_authorization", lambda _id: row)
-    assert held.ask(mode) == _golden(mode, "unauthorized")
+    assert held.ask(mode) == _golden(mode, "unauthorized", "ticket_refused_signature_or_binding")
     assert not lease.seen and not held.written()
 
 
@@ -558,7 +563,7 @@ def test_a_marked_refund_that_an_intent_has_is_held_to_its_ticket_too(
     assert held.ask("async_v1")[1]["data"]["acceptance"]["status"] == "sync_required"
     row = dataclasses.replace(held.row(), key_hash="another")
     monkeypatch.setattr(held.store, "get_gateway_authorization", lambda _id: row)
-    assert held.ask(mode) == _golden(mode, "unauthorized") and not lease.seen
+    assert held.ask(mode) == _golden(mode, "unauthorized", "ticket_refused_signature_or_binding") and not lease.seen
 
 
 @pytest.mark.parametrize("handoff", ["outbox", "memory"])
@@ -596,7 +601,7 @@ def test_a_marked_refunds_intent_is_at_what_its_row_let_in(
         kept[at].update(changed)
     else:
         kept[at] = dataclasses.replace(kept[at], row=dataclasses.replace(kept[at].row, **changed))
-    assert held.ask(mode) == _golden(mode, "unauthorized") and not lease.seen
+    assert held.ask(mode) == _golden(mode, "unauthorized", "ticket_refused_signature_or_binding") and not lease.seen
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -613,7 +618,7 @@ def test_a_marked_settle_reads_its_row_once(
 def _refused_then_replayed(held: Held, lease: Lease, body: dict[str, Any]) -> None:
     """Its older-wire copy carries no ticket, and finishes it."""
     for mode in MODES:
-        assert held.ask(mode, body) == _golden(mode, "unauthorized")
+        assert held.ask(mode, body) == _golden(mode, "unauthorized", "ticket_refused_signature_or_binding")
     assert not lease.seen and not held.written()
     data = held.older()
     assert data == _golden("older_wire", "settled")[1]["data"] and not held.written()
