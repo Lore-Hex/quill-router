@@ -20,6 +20,7 @@ from tests.test_fastpath_marked_settle import DOOR, write_winner
 from trusted_router.routes import settlements
 from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_frontdoor as fd
+from trusted_router.services import fastpath_marked
 
 ASKED = ("/v1/disposition", {"Envelope": "sealed-marked", "Decided": True})
 PENDING = {"Status": "pending"}
@@ -112,6 +113,15 @@ def test_an_open_row_reads_as_its_lease_has_it(
     assert _status(held) == _view(held, status, cost)
     assert _recovered(held) == recovered
     assert door.seen == [ASKED, ASKED] and not held.written()
+
+
+def test_a_read_leaves_the_row_it_was_given_as_it_was(env: Any, door: Door) -> None:
+    """The lease's answer is told on a copy: a store may hand out the row it keeps."""
+    held = Held(env)
+    door.decided = {"Status": "settled", "Outcome": "settled", "Cost": 2, "CostKnown": True}
+    row = held.row()
+    told = fastpath_marked.as_decided(gateway._fastpath_front_door(held.settings), row)
+    assert told.settled and row == held.row() and not row.settled
 
 
 def test_a_settle_that_won_reads_as_finished_until_and_after_it_is_written(env: Any, door: Door) -> None:

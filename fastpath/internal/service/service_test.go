@@ -428,6 +428,12 @@ func TestARequestFindsItsOwnerOnAnotherNode(t *testing.T) {
 	if err != nil || settled.Status != frontdoor.Won || settled.Charge != 30 {
 		t.Fatalf("the settle through the other node: %+v %v", settled, err)
 	}
+	// What it decided is asked of the other node's owner too, so it is known
+	// at once, whether or not the auditor has booked it.
+	decided, err := gw.Disposition(ctx, frontdoor.DispositionOf{Envelope: sealed, Decided: true})
+	if err != nil || decided.Status != frontdoor.Settled || decided.Outcome != "settled" || decided.Cost != 30 {
+		t.Fatalf("what the other node's owner decided: %+v %v", decided, err)
+	}
 	s, err := store.New(db, config(a).Store)
 	if err != nil {
 		t.Fatal(err)

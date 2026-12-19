@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import HTTPException
+from google.api_core.exceptions import ServiceUnavailable
 
 from tests.test_async_settle_handler import _env_context, call, prepare
 from tests.test_fastpath_marked_settle import DOOR, LEASE_ID, Lease, write_winner
@@ -27,6 +28,7 @@ from trusted_router.services import async_settle_handler as handler
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services import fastpath_marked, leased_wire, refill_followups, settle_followups
 from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document
+from trusted_router.storage_gcp_analytics_outbox import SpannerAnalyticsOutbox
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
 from trusted_router.storage_models import GatewayAuthorization
 
@@ -236,6 +238,35 @@ def test_a_hold_that_ended_otherwise_is_recorded_and_told(
     assert held.ask("async_v1") == _golden("async_v1", "conflict")
     assert held.ask("sync") == _golden("sync", name)
     assert len(lease.settles()) == 1
+
+
+@pytest.mark.parametrize("answer,asked", [
+    ({"Status": "won", "Kind": "refund", "Charge": 0}, 0),
+    ({"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True, "SnapshotSeq": 0}, 2),
+], ids=["refunded", "reaped at nothing"])
+def test_the_zero_cost_records_of_a_hold_reaped_at_nothing_are_asked_for_until_written(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, answer: dict[str, Any], asked: int,
+) -> None:
+    """The first try settles the row and fails at the records, the second writes
+    them, and the third, as every retry of any other settled row, asks for none."""
+    held, calls = Held(env), 0
+    held.store.generation_store._analytics_outbox = SpannerAnalyticsOutbox(held.database, held.store._param_types)
+    lease.instead = answer
+    record = type(held.store).typed_record_zero_reap_settle
+
+    def failing_once(store: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ServiceUnavailable("down")
+        return record(store, *args, **kwargs)
+
+    monkeypatch.setattr(type(held.store), "typed_record_zero_reap_settle", failing_once)
+    first = held.ask("async_v1")
+    assert held.row().settled and not held.database.generation_records
+    assert first[0] == (200 if asked else 409)
+    assert held.ask("async_v1") == held.ask("async_v1") == _golden("async_v1", "conflict")
+    assert calls == asked and len(held.database.generation_records) == (1 if asked else 0)
 
 
 def test_a_settle_that_is_not_fresh_is_refused_as_today_and_never_asked_of_the_lease(env: Any, lease: Lease) -> None:
