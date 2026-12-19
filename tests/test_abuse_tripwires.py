@@ -496,12 +496,38 @@ def test_a_skipped_pair_still_settles_an_old_count_claim(monkeypatch: pytest.Mon
     assert len(_pair_sweep([*pair, joined], 1)) == 1
 
 
-def test_a_pair_alerts_once_it_spends_past_the_free_credit(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("spend", "on_record", "signal"), [
+    (1_000_000, False, None),
+    (1_000_001, False, "shared_session"),
+    (0, True, "shared_session"),  # a purchase on record alone makes the pair a ring
+])
+def test_a_funded_pair_alerts_at_two(
+    monkeypatch: pytest.MonkeyPatch, spend: int, on_record: bool, signal: str | None,
+) -> None:
     alerts = _capture(monkeypatch)
-    pair = [_workspace("u1@example.com"), _workspace("u2@example.com")]
-    assert _pair_sweep(pair, 0, FUNDED_LINE) == [] and alerts == []
-    assert len(_pair_sweep(pair, 1, FUNDED_LINE + 1)) == 1
-    assert [tags["abuse_signal"] for _, _, tags in alerts] == ["shared_session"]
+    paid = NOW - dt.timedelta(days=1) if on_record else None
+    _pair_sweep([_workspace("u1@example.com", first_topup=paid), _workspace("u2@example.com")], 0, spend)
+    assert [tags["abuse_signal"] for _, _, tags in alerts] == ([signal] if signal else [])
+
+
+@pytest.mark.parametrize("why", ["paid", "paused", "ledger unreadable", "no ledger"])
+def test_a_pair_that_may_have_paid_still_alerts(monkeypatch: pytest.MonkeyPatch, why: str) -> None:
+    # No purchase on the acquisition record and little spend, as for a customer
+    # who opted out of acquisition records or whose record could not be read.
+    alerts = _capture(monkeypatch)
+    pair = [_workspace("q1@example.com"), _workspace("q2@example.com", paused=why == "paused")]
+    if why == "paid":
+        assert STORE.credit_workspace_once(pair[1], 5 * USD, "payment-1")
+    elif why == "ledger unreadable":
+        def unreadable(*_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError("store unavailable")
+
+        monkeypatch.setattr(tw, "live_credit_summary", unreadable)
+    elif why == "no ledger":
+        monkeypatch.setattr(tw, "live_credit_summary", lambda *_a, **_k: None)
+
+    assert len(_pair_sweep(pair, 0)) == 1
+    assert [tags["abuse_signal"] for _, _, tags in alerts] == ["starter_credit_farm"]
 
 
 def test_a_broken_log_does_not_cost_the_sweep_its_other_findings(

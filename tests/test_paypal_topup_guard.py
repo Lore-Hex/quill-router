@@ -742,6 +742,24 @@ def test_spent_credit_lost_to_a_reversal_alerts_unless_already_paused(
     assert f"trust.unrecovered_principal workspace_id={workspace_id} unrecovered_micro=" in reported
 
 
+def test_each_dispute_on_a_paused_workspace_is_recorded_under_its_own_reference(
+    alerts: list[str],
+) -> None:
+    # One reference per dispute, so each has to be cleared before the pause lifts.
+    with TestClient(create_app(_settings(), init_observability=False)) as client:
+        workspace_id, user_id = _account()
+        for capture in ("CAP-1", "CAP-2"):
+            assert _webhook(client, _capture_event(workspace_id, user_id, capture))["credited"] is True
+        actions = [
+            _webhook(client, _reversal_event(capture, f"WH-REV-{capture}"))["latches"][0]["action"]
+            for capture in ("CAP-1", "CAP-2")
+        ]
+    assert actions == ["latched", "already_latched"]
+    assert len(alerts) == 1
+    recorded = {event.adverse_ref for event in STORE.target.trust_events.values() if event.kind == "abuse"}
+    assert recorded == {"paypal-adverse:reversal:CAP-1", "paypal-adverse:reversal:CAP-2"}
+
+
 def test_a_dispute_after_the_pause_was_lifted_alerts_again(alerts: list[str]) -> None:
     with TestClient(create_app(_settings(), init_observability=False)) as client:
         workspace_id, user_id = _account()

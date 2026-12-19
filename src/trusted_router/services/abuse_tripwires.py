@@ -73,18 +73,18 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Protocol
 
 from trusted_router.config import Settings
+from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
 from trusted_router.safe_logging import safe_log
 from trusted_router.synthetic.alerts import ops_alert
+from trusted_router.typed_balance import live_credit_summary
 
 log = logging.getLogger(__name__)
 
 SHARED_SESSION_WINDOW = dt.timedelta(days=7)
 SHARED_SESSION_MIN_WORKSPACES = 2
 # Unfunded accounts on one conversation before it is a farm worth a person's
-# time. Two cost one extra signup credit and leave nothing to decide, so they
-# are logged. A pair that did pay, without a purchase on record, reads as
-# unfunded only while neither spends FUNDED_MIN_WORKSPACE_SPEND in the window;
-# past that it is a funded ring and alerts at two.
+# time. Two that never held more than free credit cost one extra signup credit
+# and leave nothing to decide, so they are logged (``_only_free_credit``).
 STARTER_CREDIT_FARM_MIN_WORKSPACES = 3
 # How far back a pause looks for workspaces that shared a session with it.
 LINKED_LOOKBACK_WINDOW = dt.timedelta(days=30)
@@ -422,6 +422,26 @@ def _session_funded(row: Mapping[str, Any], contexts: Iterable[WorkspaceContext]
         return True
 
 
+def _only_free_credit(store: Any, contexts: Iterable[WorkspaceContext]) -> bool:
+    """Whether the ledger rules out that any of these ever paid.
+
+    ``_session_funded`` infers payment from acquisition records and spend, which
+    can miss one. Unknown is False, and so is a paused workspace: its credit may
+    have been taken back, and a link to it is worth a look.
+    """
+    for item in contexts:
+        if item.billing_paused:
+            return False
+        try:
+            credit = live_credit_summary(item.workspace_id, store=store)
+        except Exception:  # noqa: BLE001 - unknown, so the pair still alerts
+            safe_log(log, logging.WARNING, "abuse_tripwire.credit_read_failed", exc_info=True)
+            return False
+        if credit is None or credit["total_credits"] > DEFAULT_SIGNUP_CREDIT_MICRODOLLARS:
+            return False
+    return True
+
+
 def evaluate_concentration(
     rows: Iterable[Mapping[str, Any]],
     *,
@@ -541,7 +561,11 @@ def run_tripwire_sweep(
         try:
             if not _is_news(store, finding):
                 continue
-            if signal == "starter_credit_farm" and len(finding.workspace_ids) < STARTER_CREDIT_FARM_MIN_WORKSPACES:
+            if (
+                signal == "starter_credit_farm"
+                and len(finding.workspace_ids) < STARTER_CREDIT_FARM_MIN_WORKSPACES
+                and _only_free_credit(store, [context(workspace_id) for workspace_id in finding.workspace_ids])
+            ):
                 # After _is_news, which settles old count claims, and unclaimed:
                 # one more account still alerts and names them all.
                 safe_log(
