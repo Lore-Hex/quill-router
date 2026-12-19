@@ -762,6 +762,25 @@ func TestASettleIsRefusedForGoodOnceOthersAreWritten(t *testing.T) {
 	}
 }
 
+// What was refused together is sent in halves at the next sweep too, and not each by
+// itself, which a sweep's batches would not be enough for.
+func TestARefusedBatchIsSentAgainInHalves(t *testing.T) {
+	w, work := newSettleBench(t).writer, newPackWork()
+	all := make([]*wonSettle, store.MaxSettleWinners)
+	for i := range all {
+		all[i] = &wonSettle{winnerWork: &winnerWork{Winner: store.Winner{AuthorizationID: fmt.Sprintf("lease-%03d", i)}}}
+	}
+	for want := store.MaxSettleWinners; want > 0; want /= 2 {
+		parts := settleParts(all, work)
+		if len(parts[0]) != want || slices.ContainsFunc(parts, func(part []*wonSettle) bool { return len(part) > want }) {
+			t.Fatalf("%d batches, the first of %d, want none over %d", len(parts), len(parts[0]), want)
+		}
+		for _, part := range parts {
+			w.refusedAgain(part, work)
+		}
+	}
+}
+
 // The store can find, as it commits, what the writer did not: its reason is the
 // one told, without the names of another.
 func TestSettleWriterTellsTheStoresReason(t *testing.T) {

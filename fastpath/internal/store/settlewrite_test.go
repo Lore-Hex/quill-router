@@ -501,7 +501,9 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	want[3] = SettleResult{Done: SettleAlready}
 	set(4, map[string]any{"settled": true, "finalization_outcome": "settled", "finalized_cost_microdollars": won[4].Winner.Charge + 1})
 	want[4].Reason = QuarantineSettledOtherwise
-	set(5, map[string]any{"settled": true, "finalization_outcome": "refunded", "finalized_cost_microdollars": won[5].Winner.Charge})
+	// Reaped at nothing, with the records of the settle that came after it.
+	set(5, map[string]any{"settled": true, "finalization_outcome": "refunded", "finalized_cost_microdollars": 0,
+		"zero_reap_at": time.Date(2026, 10, 14, 12, 5, 0, 0, time.UTC), "finalized_generation_id": "gen-5"})
 	want[5].Reason = QuarantineSettledOtherwise
 	// Settled for what another lease's winner cost, and by its settle.
 	set(6, map[string]any{"lease_id": "another", "settled": true, "finalization_outcome": "settled",
