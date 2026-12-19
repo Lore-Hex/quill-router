@@ -1411,7 +1411,10 @@ difference:
 - Step 7 compares the authorization, the reservation and the generation, read
   by key. The activity and benchmark events are gone in seconds and a key's
   usage is a running total, so golden vectors from Python's own statements
-  hold those.
+  hold those. The lease's own record is stored twice, as the generation's and
+  as the activity's, in one commit: the comparer reads the first, which is the
+  one an answer is taken from, and the tests of the node that writes both
+  (`fastpath/internal/auditor/pending_test.go`) hold the second to it.
 - Step 7 compares every settle the lease says won. The lease's pack says which
   record that is, by its digest, and what it cost; the row is the settle's only
   if it carries the envelope sealed for that winner; and the row names its
@@ -1420,10 +1423,17 @@ difference:
   of its own, but for the shard and the payload of its two events. The
   day's coverage is the `window_start` of the `complete=true` lines. A window
   holds the packs whose work was done in it, so a settle the auditor has not
-  committed yet, or whose pack still waits, is in none. The day's settles are
+  committed yet, or whose pack still waits, is in none. Each window counts
+  once, by the last of its `complete=true` lines: a node that takes the key
+  reads the last windows again, and to add their lines up would count some
+  settles twice. A difference that any of a window's lines has is one to
+  explain, though a later line has it no more. The day's settles are
   therefore closed off in two steps once it has ended. First the auditor has
   committed all that the settle log took in the day, which it acknowledges only
-  then: at some time T, a sample of `oldest_unacked_message_age` for the
+  then, but for a lease that a gap in its records stopped, whose records it
+  acknowledges without (`gap` pages): no day counts with one until that lease is
+  recovered ([section 4.8 of the lease's design](fast-admission-and-batched-settlement.md)).
+  At some time T, a sample of `oldest_unacked_message_age` for the
   `auditor` subscription is less than the time from the day's end to T. The
   drain log has no such sample, and no length of time stands in for one: a
   settle there wins only when the auditor drains its lease, which a gap, a hold

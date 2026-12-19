@@ -135,13 +135,13 @@ func TestHoldOfOpensWhatTheNodesKeysSealed(t *testing.T) {
 	old, stranger := bytes.Repeat([]byte{7}, frontdoor.MinKeySize), bytes.Repeat([]byte{8}, frontdoor.MinKeySize)
 	open := holdOf([][]byte{key, old})
 	want := auditor.SealedHold{Auth: "lease-auth", Lease: store.LeaseRef{Workspace: "ws", LeaseID: "l-1"},
-		EndOfLife: time.Date(2026, 10, 14, 14, 0, 0, 123456789, time.UTC)}
+		Estimate: 640, EndOfLife: time.Date(2026, 10, 14, 14, 0, 0, 123456789, time.UTC)}
 	for name, tc := range map[string]struct {
 		by   []byte
 		want bool
 	}{"its_own": {key, true}, "one_it_accepts": {old, true}, "another": {stranger, false}} {
 		sealed, err := frontdoor.Seal(tc.by, frontdoor.Envelope{Auth: "lease-auth", Workspace: "ws", Lease: "l-1", Owner: "node-a",
-			EndOfLife: want.EndOfLife})
+			Estimate: 640, EndOfLife: want.EndOfLife})
 		if err != nil {
 			t.Fatal(err)
 		}

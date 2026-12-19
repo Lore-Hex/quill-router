@@ -550,19 +550,20 @@ func workDigest(work []byte) []byte {
 }
 
 // SettleWork reads what the record comparer holds a settle to from its winner's
-// work: the digest of the full record that won, and the settle's origin, with
-// when a front door published that record, all zero if the owner kept none. Work
+// work: the digest of the full record that won, what the lease held for the
+// request, and the settle's origin, with when a front door published that
+// record, all zero if the owner kept none. Work
 // that is not one version 1 object with each member once, or whose origin and
 // publish times no settle's record could have (record.SettleOrigin), is an
 // error, and gives no origin. It gives its digest all the same where it has
 // one, since the auditor did the work by that (auditor.Pending).
-func SettleWork(work []byte) (digest []byte, origin record.SettleOrigin, err error) {
+func SettleWork(work []byte) (digest []byte, estimate int64, origin record.SettleOrigin, err error) {
 	f := readStrict(work, workKeys)
 	f.noNulls(workKeys)
 	f.require(f.num("v") == 1, "unsupported version")
 	digest = f.bytes("digest")
 	f.require(len(digest) == record.DigestSize, "digest is not %d bytes", record.DigestSize)
-	f.num("est") // The comparer needs none, but every winner states one.
+	estimate = f.num("est")
 	var o record.SettleOrigin
 	if f.has("origin") {
 		o.Origin = f.text("origin")
@@ -578,9 +579,9 @@ func SettleWork(work []byte) (digest []byte, origin record.SettleOrigin, err err
 		f.err = o.Validate()
 	}
 	if f.err != nil {
-		return onlyDigest(work), record.SettleOrigin{}, f.err
+		return onlyDigest(work), 0, record.SettleOrigin{}, f.err
 	}
-	return digest, o, nil
+	return digest, estimate, o, nil
 }
 
 // onlyDigest is the digest that version 1 work states, whatever else is wrong

@@ -46,6 +46,12 @@
       "supported_efforts": [],
       "default_effort": null
     },
+    "amazon/ergo-1.0:batch": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [],
+      "default_effort": null
+    },
     "amazon/ergo-1.0:tee": {
       "mandatory": true,
       "default_enabled": true,

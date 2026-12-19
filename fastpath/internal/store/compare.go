@@ -120,7 +120,8 @@ const donePacksAfterSQL = `SELECT workspace_id, lease_id, commit_version, work_d
 // DonePacks reads up to limit finished packs whose work_done_at lies in
 // [start, end), strictly after after (or from the beginning when after is nil),
 // and reports whether there can be more: a page ends at limit or past
-// maxDonePackBytes. It is one strong single-use read at low priority through
+// maxDonePackBytes. A page that fails gives the packs read before it did. It is
+// one strong single-use read at low priority through
 // tr_lease_winners_by_work. Strong reads keep paging monotonic across pages
 // (unlike max-staleness reads, which can pick an older replica on a later page)
 // and preserve the comparer's full ten-minute delay without taking locks.
@@ -165,22 +166,22 @@ func (s *Store) DonePacks(ctx context.Context, start, end time.Time, after *Done
 			return packs, len(packs) == limit, nil
 		}
 		if err != nil {
-			return nil, false, err
+			return packs, false, err
 		}
 		var p DonePack
 		var body []byte
 		var winnerCount int64
 		if err := row.Columns(&p.Ref.Workspace, &p.Ref.LeaseID, &p.CommitVersion, &p.WorkDoneAt, &body, &winnerCount); err != nil {
-			return nil, false, err
+			return packs, false, err
 		}
 		p.WorkDoneAt = p.WorkDoneAt.UTC()
 		if p.Winners, err = decodePackStrict(body, winnerCount); err != nil {
-			return nil, false, fmt.Errorf("store: pack %d of %v: %w", p.CommitVersion, p.Ref, err)
+			return packs, false, fmt.Errorf("store: pack %d of %v: %w", p.CommitVersion, p.Ref, err)
 		}
 		won := make(map[string]bool, len(p.Winners))
 		for _, w := range p.Winners {
 			if won[w.AuthorizationID] {
-				return nil, false, fmt.Errorf("store: pack %d of %v decides an authorization twice", p.CommitVersion, p.Ref)
+				return packs, false, fmt.Errorf("store: pack %d of %v decides an authorization twice", p.CommitVersion, p.Ref)
 			}
 			won[w.AuthorizationID] = true
 		}
