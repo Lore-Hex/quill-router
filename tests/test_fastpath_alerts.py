@@ -201,8 +201,8 @@ def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
     assert "## Retirement overdue" in runbook
     unavailable = re.search(r"^\| `edge_decide_unavailable` \| .*$", runbook, re.M)
     assert unavailable and "notifies no one (`fastpath_alert_kinds_unnotified`" in unavailable.group(0)
-    # All seven alert policies point at the runbook, and the service's comment names it.
-    assert policies.count("docs/runbooks/fastpath-alerts.md") == 7
+    # All eight alert policies point at the runbook, and the service's comment names it.
+    assert policies.count("docs/runbooks/fastpath-alerts.md") == 8
     assert "docs/runbooks/fastpath-alerts.md" in _read("fastpath", "internal", "service", "service.go")
 
 
@@ -263,14 +263,14 @@ def test_the_channels_are_read_not_managed() -> None:
     for script in ("gateway_reliability.sh", "clickhouse_reliability.sh"):
         assert 'ALERT_CHANNEL_DISPLAY_NAME:-TrustedRouter Spanner on-call}' in _read("scripts", "deploy", script)
     assert 'display_name = "TrustedRouter Spanner on-call"' in tf
-    # The on-call channel alone is the list every policy notifies: six
+    # The on-call channel alone is the list every policy notifies: seven
     # policies always, the per-kind one but for its unnotified kinds.
     assert (
         "fastpath_alert_channels = [\n"
         "    data.google_monitoring_notification_channel.fastpath_oncall.name,\n"
         "  ]"
     ) in tf
-    assert tf.count("notification_channels = local.fastpath_alert_channels") == 6
+    assert tf.count("notification_channels = local.fastpath_alert_channels") == 7
     assert (
         tf.count(
             "notification_channels = contains(local.fastpath_alert_kinds_unnotified, each.key)"

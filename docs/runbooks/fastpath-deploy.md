@@ -272,10 +272,11 @@ census over ("Running the lease census" below).
 The winning full record's SHA-256 (`Digest`, 32 bytes in standard padded base64,
 omitted when absent) on `OwnerTerminalAnswer`, `TerminalAnswer` and
 `DispositionAnswer` (docs/design/fast-admission-terminals.md section 4.2 and
-section 8 step 6) is switched by the front door's `AnswerDigest`, which starts
-off in `service.Defaults()`. It is allowed only on answers stating a winner with
-a full record (`won` with `settle` or `reap`, or `settled` with outcome
-`settled` or `reaped_snapshot`), and an answer without it stays valid. While
+section 8 step 6) is switched by the front door's `AnswerDigest`, on in
+`service.Defaults()` from the release after #3661's. It is allowed only on
+answers stating a winner with a full record (`won` with `settle` or `reap`, or
+`settled` with outcome `settled` or `reaped_snapshot`), and an answer without
+it stays valid. While
 `AnswerDigest` is off, `Handler` clears `Digest` on `POST /owner/terminal` (and
 whenever its `FrontDoor` is nil), `RelayTerminal` clears it on
 `POST /peer/terminal`, and `FrontDoor` leaves it out of `/v1/settle`,
@@ -298,7 +299,8 @@ rolls back.
 A settle's origin and its full record's publish interval (from when the front
 door began publishing to when Pub/Sub acknowledged it;
 `docs/design/fast-admission-terminals.md` section 4.3 and section 8 step 6) are
-switched by two booleans that both start off in `service.Defaults()`:
+switched by two booleans, both on in `service.Defaults()` from the release
+after #3661's:
 
 - `frontdoor.Config.SendOrigin` sends `Origin`, `PublishBegan` and
   `PublishAcked` (omitted when empty or zero) on `OwnerTerminal` across
@@ -327,11 +329,11 @@ columns (and `tr_lease_staged.origins`) already exist before this release runs.
 Because owners, peers and auditors decode strictly and refuse unknown fields,
 run this release on every node (front door, owner and auditor) before running
 it on the load generator (which sends `Origin: "sync"`) and before turning on
-`SendOrigin` and `RecordOrigin` in a later release. Terraform has one pin for
-the nodes and the load generator, so this is the order in which they are
-restarted onto it. A front door of the release
-before refuses a settle that states an origin, whatever the two switches say.
-On rollback, first stop every sender of an origin, before any front door goes
+`SendOrigin` and `RecordOrigin`, which the next release does by default, and
+`AnswerDigest` with them. Terraform has one pin for the nodes and the load
+generator, so this is the order in which they are restarted onto it. A front
+door of the release before refuses a settle that states an origin, whatever the
+two switches say. On rollback, first stop every sender of an origin, before any front door goes
 back:
 
 1. stop the load generator or put it back;

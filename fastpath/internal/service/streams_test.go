@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"net"
@@ -233,6 +234,7 @@ func TestAReapAnswersWithTheHeartbeatItChargedAt(t *testing.T) {
 		at           frontdoor.Envelope
 		seq          int64
 		last         *record.ReapSnapshot
+		digest       []byte // of the full record its reap won with
 	}
 	counts := record.Counts{CacheCreationInputTokens: 1, CacheReadInputTokens: 2, InputTokens: 3, OutputTokens: 4,
 		PriceTierInputTokens: 5, ReasoningTokens: 6}
@@ -296,8 +298,17 @@ func TestAReapAnswersWithTheHeartbeatItChargedAt(t *testing.T) {
 	}
 	for _, x := range streams {
 		reaped(x)
+		// Its reap's record in the log names the digest.
+		for _, m := range log.Messages() {
+			if r, err := record.Decode(m.Data); err == nil && r.Auth == x.at.Auth && r.Kind == record.Reap {
+				x.digest = r.Digest
+			}
+		}
+		if len(x.digest) != record.DigestSize {
+			t.Fatalf("%s: its reap's record names the digest %x", x.name, x.digest)
+		}
 		want := frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Reap, Charge: x.last.Charge,
-			SnapshotSeq: &x.seq, Snapshot: x.last}
+			SnapshotSeq: &x.seq, Snapshot: x.last, Digest: x.digest}
 		if got := settle(x); !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s: its owner answers a late settle\n%+v, want\n%+v", x.name, got, want)
 		}
@@ -321,7 +332,7 @@ func TestAReapAnswersWithTheHeartbeatItChargedAt(t *testing.T) {
 			}
 			disposition, err := gw.Disposition(ctx, frontdoor.DispositionOf{Envelope: x.sealed})
 			if want := (frontdoor.DispositionAnswer{Status: frontdoor.Settled, Outcome: "reaped_snapshot", Cost: charge,
-				CostKnown: true, SnapshotSeq: &x.seq, Snapshot: x.last}); err != nil || !reflect.DeepEqual(disposition, want) {
+				CostKnown: true, SnapshotSeq: &x.seq, Snapshot: x.last, Digest: x.digest}); err != nil || !reflect.DeepEqual(disposition, want) {
 				t.Errorf("%s: its disposition from the lease's %s\n%+v %v, want\n%+v", x.name, from, disposition, err, want)
 			}
 			if d, err := s.Disposition(ctx, x.at.Auth); err != nil || d.From != from {
@@ -345,6 +356,22 @@ func TestAReapAnswersWithTheHeartbeatItChargedAt(t *testing.T) {
 			return err == nil && state == "closed" && retire.Valid, err
 		})
 	}
+	// Every answer names the record that was written, byte for byte.
+	for _, x := range streams {
+		row, err := db.Single().ReadRow(ctx, "tr_lease_record", spanner.Key{x.at.Auth, "generation"}, []string{"body"})
+		if err != nil {
+			t.Fatalf("%s: its full record: %v", x.name, err)
+		}
+		var body []byte
+		if err := row.Columns(&body); err != nil {
+			t.Fatal(err)
+		}
+		written := sha256.Sum256(body)
+		if x.digest != nil && !bytes.Equal(x.digest, written[:]) {
+			t.Fatalf("%s: its reap named %x and the record written is %x", x.name, x.digest, written)
+		}
+		x.digest = written[:]
+	}
 	checkAnswers("winner")
 	stopAuditor()
 	for lease := range leases {
@@ -355,7 +382,7 @@ func TestAReapAnswersWithTheHeartbeatItChargedAt(t *testing.T) {
 	checkAnswers("record")
 	for _, x := range streams {
 		want := frontdoor.TerminalAnswer{Status: frontdoor.Settled, Outcome: "reaped_snapshot", CostKnown: true,
-			SnapshotSeq: &x.seq, Snapshot: x.last}
+			SnapshotSeq: &x.seq, Snapshot: x.last, Digest: x.digest}
 		if x.last != nil {
 			want.Cost = x.last.Charge
 		}

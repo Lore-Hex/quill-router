@@ -481,3 +481,74 @@ resource "google_monitoring_alert_policy" "fastpath_fleet_audit_absent" {
 
   notification_channels = local.fastpath_alert_channels
 }
+
+# The record comparer's line (CompareSummaryLine in
+# fastpath/internal/auditor/compare.go), which whichever node owns the ring
+# key record-compare writes once a window is read, whether it finished or
+# not and a quiet window too: a line every ten minutes while the comparer
+# keeps up. No line for 45 minutes is no node comparing, or a window that
+# takes too long to read for it to keep up. A node that takes the key reads
+# the hour before, so a window is missed only if no node compares for longer
+# than that. A node cannot see its own silence, so this is Cloud
+# Monitoring's to see, as the fleet audit's is, and is summed over the nodes
+# for the same reason. The policy is on with the pin of a release that
+# compares (local.fastpath_record_compare in infra/fastpath.tf).
+locals {
+  fastpath_record_compare_filter = join(" AND ", [
+    "logName=\"projects/${local.gcp_project_id}/logs/fastpath_journal\"",
+    "jsonPayload.MESSAGE:\"fastpath record compare: window_start=\"",
+  ])
+}
+
+resource "google_logging_metric" "fastpath_record_compare_window" {
+  project     = local.gcp_project_id
+  name        = "fastpath_record_compare_window"
+  description = "A fast path node read a window of settles and compared their full records with Python's rows (docs/design/fast-admission-terminals.md section 8, step 7)."
+  filter      = local.fastpath_record_compare_filter
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+  }
+}
+
+resource "google_monitoring_alert_policy" "fastpath_record_compare_absent" {
+  project      = local.gcp_project_id
+  display_name = "TR Fast path: record comparer, no window read"
+  combiner     = "OR"
+  severity     = "ERROR"
+  enabled      = local.fastpath_record_compare
+
+  conditions {
+    display_name = "No fast path node wrote a record comparer line for 45 minutes"
+    condition_absent {
+      filter = join(" AND ", [
+        "resource.type = \"gce_instance\"",
+        "metric.type = \"logging.googleapis.com/user/${google_logging_metric.fastpath_record_compare_window.name}\"",
+      ])
+      duration = "2700s"
+
+      aggregations {
+        alignment_period     = "600s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  alert_strategy {
+    auto_close = "1800s"
+  }
+
+  documentation {
+    content   = "No fast path node has written the record comparer's line (`fastpath record compare: window_start=...`) for 45 minutes, so settles are not being compared. After an hour, windows are missed. What to do: docs/runbooks/fastpath-alerts.md in Lore-Hex/quill-router."
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = local.fastpath_alert_channels
+}

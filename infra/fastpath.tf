@@ -817,6 +817,13 @@ locals {
   # nodes 13 and 14 run the reading script, bd4398c21 takes -fleet-audit, and
   # each node takes the flag by the runbook's unit rewrite, not a reset.
   fastpath_fleet_audit = true
+  # Whether the pinned release runs the record comparer by itself
+  # (docs/design/fast-admission-terminals.md section 8, step 7), which it does
+  # from the release after #3661's: true turns on the policy on its line's
+  # absence (infra/fastpath_alerts.tf) and changes no node. The pin of the
+  # first release that does makes it true, and a pin of one that does not
+  # makes it false again.
+  fastpath_record_compare = false
   # The money settings (docs/design/fast-admission-widening.md (b), WS0 of
   # section 8.2): a lease needs effective trust tier 3 (1 since 2026-11-13,
   # with the lower tiers' allowances below), a tier-3 workspace's

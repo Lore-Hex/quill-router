@@ -48,6 +48,14 @@ policy opens an incident at `WARNING` and notifies no one:
   `fastpath-fleet-audit` attribute (`local.fastpath_fleet_audit` in
   `infra/fastpath.tf`), so it is off while the audit is dark. See
   [The fleet audit](#the-fleet-audit).
+- **TR Fast path: record comparer, no window read**, when no node has
+  written the record comparer's line (one for each ten minutes of settles)
+  for 45 minutes (a log-based metric,
+  `logging.googleapis.com/user/fastpath_record_compare_window`, summed over
+  the nodes, absent): no node compares, the one that should cannot read the
+  members, or a window takes it too long to read. It is on while the pinned
+  release compares by itself (`local.fastpath_record_compare` in
+  `infra/fastpath.tf`). See [The record comparer](#the-record-comparer).
 
 The auditor's two are tighter than the others' because a member that
 stops acknowledging holds its leases' keys shut (the settle log is
@@ -395,6 +403,40 @@ line at all is a node started without `-fleet-audit` (check its unit's
 arguments) or one whose start failed; a repeated `reading the workspaces due
 failed` is Spanner from that node. Meanwhile run `fastpathctl audit` by hand
 on each workspace with a lease (`fastpathctl status` shows its leases).
+
+## The record comparer
+
+Whichever node owns the ring key `record-compare` reads the settles whose work
+was done in each ten minutes (UTC), ten minutes after they end, and compares
+their full records with Python's rows
+(`docs/design/fast-admission-terminals.md` section 8, step 7). It writes
+nothing but its lines and its alerts, so a fault in it charges nobody. Each
+window has one line, whether it finished or not and if nothing settled in it:
+
+```bash
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath record compare: window_start="' \
+  --project=quill-cloud-proxy --freshness=3h --limit=20 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+```
+
+`complete=false` is a window that stopped early. One whose read failed (the
+node's `auditor: record compare:` lines give the error's class) is read again
+a minute later, three times at most. One whose node lost the key is read by
+the node that has it now. One that was still being read when it fell an hour
+behind is not read again. The step 7 gate needs every window of its day to
+have a line with `complete=true`.
+
+For **TR Fast path: record comparer, no window read**: find which node should
+own the key (the last lines' node, or the live serving members), then on it
+read `sudo journalctl -u fastpath --since '-2h' | grep 'record compare'`. No
+line at all is a node that runs a release from before the comparer, was
+started with `-compare-records=false` (check its unit's arguments), or has not
+read the members for a minute (its other lines say so). Lines that stop after
+windows of very many settles are a comparer too slow for them: at most 200
+packs and settles are read a second (`Compare.Rate` in `service.Defaults()`).
+A node that takes the
+key reads the hour before, so windows are missed only once no node has
+compared for longer than that: then the gate's day begins again.
 
 ## The control plane's lines
 
