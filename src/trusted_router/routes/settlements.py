@@ -139,7 +139,11 @@ def _marked_settlement(auth: GatewayAuthorization, settings: Settings) -> dict[s
     ended = None
     if auth.finalized_generation_id is not None:
         generation = STORE.get_generation(auth.finalized_generation_id)
-        ended = fastpath_settle.finished_at(auth, generation) if generation is not None else None
+        # The row says how it ended. One that is not its generation says nothing of when.
+        if generation is not None and isinstance(generation.elapsed_milliseconds, int | None) and (
+            generation.id, generation.workspace_id, generation.key_hash
+        ) == (auth.finalized_generation_id, auth.workspace_id, auth.key_hash):
+            ended = fastpath_settle.finished_at(auth, generation)
     auth = fastpath_marked.as_decided(_fastpath_front_door(settings), auth)
     view = settlement(SettleOutboxRow(
         authorization_id=auth.id, intent_kind="settle", settle_origin="typed", actual_cost_micro=0), _auth=auth)

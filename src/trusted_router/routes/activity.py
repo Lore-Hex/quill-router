@@ -59,8 +59,8 @@ def register_activity_routes(router: APIRouter) -> None:
         if (
             owner is None
             or owner[0] != principal.workspace.id
-            or (principal.api_key is not None and (principal.scopes or damaged is not None)
-                and owner[1] != principal.api_key.hash)
+            or ((damaged is not None or (principal.api_key is not None and principal.scopes))
+                and owner[1] != (principal.api_key.hash if principal.api_key is not None else None))
         ):
             raise api_error(404, "Billing outcome unavailable for this request", ErrorType.NOT_FOUND, headers=headers)
         if authorization is None:

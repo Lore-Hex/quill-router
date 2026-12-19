@@ -414,7 +414,9 @@ every winner of its pack, refunds too (§4.3). A retry is told `recorded` until
 the record is written or the lease closes, and each one publishes its body
 again and reads the lease and the log again. The read of the record is of one
 authorization's own rows: the stored winner is in its lease's packs, which can
-be thousands, and only an append a closed lease refuses reads those. A bad
+be thousands, and of the settles only an append a closed lease refuses reads
+those. A status or recovery read (§4.6) of a row that is still open does too, by
+the lease's own key, each time it is asked and the owner has no winner to tell. A bad
 minute is then the gateway's retry, not an error, and a lease whose owner is
 gone decides once it drains.
 
@@ -518,8 +520,11 @@ such a release opens no envelope that has one. So every node, and the load
 generator, runs this release before any router answers marked settles, which is
 before the first workspace is marked, and none goes back to an older one until the
 last hold with an admission has ended and no router names its rows. A router of an
-older release would write the payload of a row that ends without its mark, so none
-of those goes back either while a marked row is open (§4.1).
+older release writes the payload of a row without its mark, also of one that ended
+at nothing long ago and whose settle comes late (§4.4), and then nobody can read
+that row. So once a row was marked no router goes back to one while any marked row
+is left, open or settled, which is 30 days after the last (§4.4): the way back is
+the setting and the lists (§4.1), in this release or a later one.
 
 On a wire that carries a ticket a settle has two seconds for its own work, as
 today. The time that its call is with the front door is not part of them, since

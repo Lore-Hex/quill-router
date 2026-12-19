@@ -393,6 +393,8 @@ def test_a_replay_is_forwarded_again_with_the_same_bytes(monkeypatch: pytest.Mon
 @pytest.mark.parametrize("damage", [
     {"delivered_usage": '{"input_tokens":1}'}, {"delivered_usage": None}, {"delivered_usage": "{"},
     {"delivered_usage": "[]"}, {"delivered_usage": '{"input_tokens":null}'}, {"delivered_usage": '{"input_tokens":1e400}'},
+    {"delivered_usage": '{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":100,'
+                        '"output_tokens":10.8,"price_tier_input_tokens":0,"reasoning_tokens":0}'},
     {"selected_endpoint_id": "another/endpoint"}, {"selected_endpoint_id": None},
 ], ids=str)
 @pytest.mark.parametrize("leased", [True, False])

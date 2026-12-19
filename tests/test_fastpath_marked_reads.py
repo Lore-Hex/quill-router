@@ -259,17 +259,20 @@ def test_a_row_that_cannot_be_read_is_a_retry_at_each_route_that_reads_one(env: 
     activity.register_activity_routes(router)
     [billing] = [route.endpoint for route in router.routes if getattr(route, "name", "") == "request_billing"]
 
-    def bill(workspace: str = "ws-v1", key: str = held.key, scopes: Any = ("x",)) -> Any:
-        by: Any = SimpleNamespace(workspace=SimpleNamespace(id=workspace), api_key=SimpleNamespace(hash=key), scopes=scopes)
+    def bill(workspace: str = "ws-v1", key: str | None = held.key, scopes: Any = ("x",)) -> Any:
+        by: Any = SimpleNamespace(workspace=SimpleNamespace(id=workspace), scopes=scopes,
+                                  api_key=SimpleNamespace(hash=key) if key is not None else None)
         return billing(TRACE, by)
 
     assert evidence().status_code == bill().status_code == 200
-    # A key with no scopes reads what each of its workspace's keys was billed, but
-    # is told of no row that cannot be read unless it is its own.
-    assert bill(key="another", scopes=()).status_code == 200
+    # A key with no scopes, and a person who signed in, reads what each of the
+    # workspace's keys was billed, but is told of no row that cannot be read unless
+    # it is the key's own.
+    assert bill(key="another", scopes=()).status_code == bill(key=None, scopes=()).status_code == 200
     held.database.gateway_authorizations["auth-v1"]["lease_mark"] = None
     for ask, told in ((beat, 503), (evidence, 503), (bill, 503), (lambda: bill("ws-other"), 404),
                       (lambda: bill(key="another"), 404), (lambda: bill(key="another", scopes=()), 404),
+                      (lambda: bill(key=None, scopes=()), 404),
                       (lambda: bill(scopes=()), 503)):
         with pytest.raises(HTTPException) as caught:
             ask()
@@ -395,6 +398,13 @@ def test_a_settle_that_won_reads_as_finished_until_and_after_it_is_written(env: 
     assert (_instant(ended) - _instant(began)).total_seconds() == (45.0 if took == 45.0 else 0.0)
     assert _status(held) == _view(held, "settled", sent["Charge"], ended)
     assert _recovered(held) == "already_finalized"
+    # A generation that is another's, or damaged, says nothing of when it ended.
+    (kept,) = held.database.generation_records.values()
+    for changed in ({"workspace_id": "ws-other"}, {"key_hash": "other"}, {"id": "gen-other"},
+                    {"elapsed_milliseconds": "92000"}, {"elapsed_milliseconds": 92000.5}):
+        was, kept["payload"] = kept["payload"], json.dumps({**json.loads(kept["payload"]), **changed})
+        assert _status(held) == _view(held, "settled", sent["Charge"])
+        kept["payload"] = was
     # The row answers, and the lease is asked no more.
     assert len(door.seen) == asked
 

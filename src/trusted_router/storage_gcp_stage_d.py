@@ -104,10 +104,10 @@ def heartbeat_gateway_atomic(
                 return reject("stale_seq")
             if stored_seq == 0:
                 return reject("stale_seq")
-            stored_usage = _kept_usage(authorization)
-            if stored_usage != usage or authorization.selected_endpoint_id != selected_endpoint_id:
+            if (authorization.delivered_usage, authorization.selected_endpoint_id) != (
+                    delivered_usage, selected_endpoint_id):
                 # The hash is of both. What is forwarded is this heartbeat's, and its
-                # charge is of what the row kept.
+                # charge must be of what the row kept.
                 raise _unlike_its_heartbeat(authorization)
             document = parse_pricing_snapshot(authorization.pricing_snapshot)
             cap_micro = _cap_micro(authorization)
@@ -121,7 +121,7 @@ def heartbeat_gateway_atomic(
                     document,
                     _selected_provider(authorization, selected_endpoint_id),
                     selected_endpoint_id,
-                    stored_usage,
+                    usage,
                 ),
                 replay=True,
             )
