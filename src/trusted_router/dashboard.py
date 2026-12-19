@@ -6944,7 +6944,7 @@ QUILL_CLOUD_PROXY_SOURCE_URL = "https://github.com/Lore-Hex/quill-cloud-proxy"
 LLMS_CHECK_A_KEY = (
     "- Check a key: GET /v1/key returns 200 with the key's details, or 401 when the "
     "key is missing or invalid. Do not validate a key with GET /v1/models: the catalog "
-    "is public and returns 200 whatever key is sent. GET /v1/models/{id}, "
+    "is public and returns 200 whatever key is sent. On api.trustedrouter.com, GET /v1/models/{id}, "
     "/v1/models/count, /v1/endpoints and /v1/providers need a key and answer 401 "
     '"Invalid API key" when none is sent.'
 )

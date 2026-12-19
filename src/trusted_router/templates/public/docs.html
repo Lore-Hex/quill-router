@@ -270,7 +270,7 @@ GET /v1/models/changes?upcoming=true</code></pre>
         <li><a href="https://api.trustedrouter.com/v1/models"><code>GET /v1/models</code></a> <span class="muted">public, no API key</span></li>
         <li><code>GET /v1/key</code> — check a key: <code>200</code> with the key's details, <code>401</code> when the key is missing or invalid</li>
       </ul>
-      <p id="check-a-key">To check that a key works, call <code>GET /v1/key</code>. Don't use <code>GET /v1/models</code> for this: the catalog is public and returns <code>200</code> whatever key you send. Other read endpoints, including <code>GET /v1/models/{id}</code>, <code>/v1/models/count</code>, <code>/v1/endpoints</code> and <code>/v1/providers</code>, need a key. Without one they return <code>401</code> with the message <code>Invalid API key</code>, even though no key was sent.</p>
+      <p id="check-a-key">To check that a key works, call <code>GET /v1/key</code>. Don't use <code>GET /v1/models</code> for this: the catalog is public and returns <code>200</code> whatever key you send. On the inference host, other read endpoints, including <code>GET /v1/models/{id}</code>, <code>/v1/models/count</code>, <code>/v1/endpoints</code> and <code>/v1/providers</code>, need a key. Without one they return <code>401</code> with the message <code>Invalid API key</code>, even though no key was sent.</p>
       <p style="margin-top:14px"><a class="card-link" href="/api/reference">Interactive API reference →</a></p>
     </div>
     <div class="marketing-card">
