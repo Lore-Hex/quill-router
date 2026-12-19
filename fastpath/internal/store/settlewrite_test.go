@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,10 +18,14 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
+	sppb "cloud.google.com/go/spanner/apiv1/spannerpb"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/keywindow"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
 
@@ -177,7 +182,7 @@ func (p pythonSettle) won(t *testing.T) WonSettle {
 	}
 	rows := &SettleRows{
 		KeyHash: p.Authorize[1].text("key_hash"), UsageType: reservation.text("sut"),
-		Origins: []string{"python:settle"},
+		Origins: []string{"async_v1"},
 		Generation: &SettledGeneration{ID: generation.text("generation_id"), WorkspaceID: generation.text("workspace_id"),
 			KeyHash: generation.text("key_hash"), CreatedAt: created, Payload: generation.text("payload")},
 	}
@@ -209,9 +214,19 @@ func (p pythonSettle) won(t *testing.T) WonSettle {
 	return WonSettle{
 		Ref: LeaseRef{Workspace: p.Authorize[1].text("workspace_id"), LeaseID: vectorLease},
 		Row: id, Envelope: admitted.Envelope,
-		Winner: Winner{AuthorizationID: "lease's " + id, Kind: "settle", Charge: settled.whole(t, "finalized_cost_microdollars"), RecordID: "o1", Work: json.RawMessage(`{"v":1}`)},
+		Winner: Winner{AuthorizationID: "lease's " + id, Kind: "settle", Charge: settled.whole(t, "finalized_cost_microdollars"), RecordID: "o1", Work: settleWorkOf(t, rows.Origins[0])},
 		Record: []byte("the record of " + id), Payload: payload, Rows: rows,
 	}
+}
+
+// settleWorkOf is a settle's work, as its pack has it, of one that came from origin.
+func settleWorkOf(t *testing.T, origin string) json.RawMessage {
+	t.Helper()
+	work := fmt.Sprintf(`{"v":1,"digest":%q,"est":5,"origin":%q}`, base64.StdEncoding.EncodeToString(make([]byte, record.DigestSize)), origin)
+	if _, _, got, err := SettleWork([]byte(work)); err != nil || got.Origin != origin {
+		t.Fatalf("%s is of %+v, %v", work, got, err)
+	}
+	return json.RawMessage(work)
 }
 
 // settleDB is a database of its own with the golden settles admitted, each
@@ -251,13 +266,34 @@ func rewrite(t *testing.T, db *spanner.Client, id string, columns map[string]any
 	apply(t, db, spanner.UpdateMap("tr_gateway_authorization", columns))
 }
 
-// asEnded has the row of a settle as WriteSettles leaves it.
+// asEnded has the row of a settle and its reservation as WriteSettles leaves them.
 func asEnded(t *testing.T, db *spanner.Client, w WonSettle) {
 	t.Helper()
+	rowEnded(t, db, w)
+	run(t, db, spanner.Statement{SQL: `UPDATE tr_reservation SET settled = true, actual_micro = 0, settled_usage_type = @type
+		WHERE authorization_id = @id`, Params: map[string]any{"id": w.Row, "type": w.usageType(t)}})
+}
+
+// rowEnded has the row alone so.
+func rowEnded(t *testing.T, db *spanner.Client, w WonSettle) {
+	t.Helper()
 	run(t, db, spanner.Statement{SQL: `UPDATE tr_gateway_authorization AS a SET settled = true, finalization_outcome = 'settled',
-		finalized_cost_microdollars = @cost, payload = (SELECT ` + settledPayloadSQL("PARSE_JSON") + ` FROM UNNEST(@rows) AS r)
-		WHERE a.authorization_id = @id`, Params: map[string]any{"id": w.Row, "cost": w.Winner.Charge,
+		finalized_cost_microdollars = @cost, gateway_request_id = JSON_VALUE(@payload, '$.gateway_request_id'),
+		settle_origins = ['async_v1'], payload = (SELECT ` + settledPayloadSQL("PARSE_JSON") + ` FROM UNNEST(@rows) AS r)
+		WHERE a.authorization_id = @id`, Params: map[string]any{"id": w.Row, "cost": w.Winner.Charge, "payload": w.Payload,
 		"rows": []settledRow{{ID: w.Row, Payload: w.Payload}}}})
+}
+
+// usageType is what its payload says that the settle was charged as.
+func (w WonSettle) usageType(t *testing.T) string {
+	t.Helper()
+	var says struct {
+		Type string `json:"finalized_usage_type"`
+	}
+	if err := json.Unmarshal([]byte(w.Payload), &says); err != nil || says.Type == "" {
+		t.Fatalf("%s was charged as %q, %v", w.Row, says.Type, err)
+	}
+	return says.Type
 }
 
 // inPayload changes the payload of an authorization's row, and none of its columns.
@@ -471,7 +507,7 @@ func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 	// What Python has no statement for: where each settle came from.
 	var origins int64
 	if err := ours.Single().Query(context.Background(), spanner.Statement{SQL: `SELECT COUNT(*) FROM tr_gateway_authorization
-		 WHERE ARRAY_LENGTH(settle_origins) = 1 AND settle_origins[OFFSET(0)] = 'python:settle'`}).Do(func(r *spanner.Row) error {
+		 WHERE ARRAY_LENGTH(settle_origins) = 1 AND settle_origins[OFFSET(0)] = 'async_v1'`}).Do(func(r *spanner.Row) error {
 		return r.Columns(&origins)
 	}); err != nil || origins != int64(len(won)) {
 		t.Errorf("%d rows have their origin, %v", origins, err)
@@ -609,7 +645,7 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	at := time.Date(2026, 10, 14, 12, 5, 0, 0, time.UTC)
 	for i, columns := range []map[string]any{
 		{"zero_reap_at": at}, {"finalized_generation_id": won[34].Rows.Generation.ID}, {"terminal_at": at},
-		{"settle_origins": []string{"python:settle"}}, {"finalization_outcome": "settled"},
+		{"settle_origins": []string{"async_v1"}}, {"finalization_outcome": "settled"},
 		{"finalized_cost_microdollars": won[38].Winner.Charge}, {"finalized_cost_microdollars": 0},
 	} {
 		set(33+i, columns)
@@ -799,6 +835,13 @@ func TestWriteSettlesFindsOnlyAWholeRowWritten(t *testing.T) {
 		name             string
 		python           bool
 		columns, payload map[string]any
+		// reservation is of the row's, and gone whether it has been deleted.
+		reservation map[string]any
+		gone        bool
+		// unknown is whether the lease knew no origin of the winner's.
+		unknown bool
+		// written is whether it is the winner's all the same.
+		written bool
 	}
 	zeroReap := []change{{name: "a zero reap's time", columns: map[string]any{"zero_reap_at": at}},
 		{name: "a zero reap's generation", columns: map[string]any{"finalized_generation_id": "gen-1"}}}
@@ -812,6 +855,27 @@ func TestWriteSettlesFindsOnlyAWholeRowWritten(t *testing.T) {
 		changes = append(changes, change{name: column, columns: map[string]any{column: value}},
 			change{name: column, python: true, columns: map[string]any{column: value}})
 	}
+	// The request id is in two places, and the first origin is the winner's: another
+	// wire's request can be noted after it.
+	for name, columns := range map[string]map[string]any{
+		"no request id in its column": {"gateway_request_id": spanner.NullString{}}, "another request id": {"gateway_request_id": "another"},
+		"no origin": {"settle_origins": []string(nil)}, "none of its origins": {"settle_origins": []string{}},
+		"another origin": {"settle_origins": []string{"another", "async_v1"}},
+	} {
+		changes = append(changes, change{name: name, columns: columns}, change{name: name, python: true, columns: columns})
+	}
+	changes = append(changes, change{name: "one more origin", written: true,
+		columns: map[string]any{"settle_origins": []string{"async_v1", "another"}}},
+		change{name: "another origin, and the lease knew none", written: true, unknown: true,
+			columns: map[string]any{"settle_origins": []string{"another"}}})
+	// Its reservation ends with it, and is deleted by a retention of its own.
+	for name, columns := range map[string]map[string]any{
+		"an open reservation": {"settled": false}, "a reservation that was charged": {"actual_micro": int64(1)}, "one that does not say what": {"actual_micro": spanner.NullInt64{}},
+		"one of another usage": {"settled_usage_type": "BYOK"}, "one of no usage": {"settled_usage_type": spanner.NullString{}},
+	} {
+		changes = append(changes, change{name: name, reservation: columns}, change{name: name, python: true, reservation: columns})
+	}
+	changes = append(changes, change{name: "no reservation", gone: true, written: true})
 	var members map[string]any
 	if err := json.Unmarshal([]byte(first.won(t).Payload), &members); err != nil {
 		t.Fatal(err)
@@ -848,10 +912,20 @@ func TestWriteSettlesFindsOnlyAWholeRowWritten(t *testing.T) {
 		if c.payload != nil {
 			inPayload(t, db, won[i].Row, func(p map[string]any) { maps.Copy(p, c.payload) })
 		}
+		if c.unknown {
+			won[i].Winner.Work = json.RawMessage(`{"v":1}`)
+		}
+		held := settles[i].Settle[1].text("rid")
+		if c.reservation != nil {
+			apply(t, db, spanner.UpdateMap("tr_reservation", with(c.reservation, "reservation_id", held)))
+		}
+		if c.gone {
+			apply(t, db, spanner.Delete("tr_reservation", spanner.Key{held}))
+		}
 	}
 	for i, got := range writeSettles(t, s, won...).Winners {
 		want := SettleResult{Done: SettleAlready}
-		if !changes[i].python && i > 0 {
+		if !changes[i].python && !changes[i].written && i > 0 {
 			want = SettleResult{Done: SettleQuarantined, Reason: QuarantineNotItsRow}
 		}
 		if got != want {
@@ -977,6 +1051,10 @@ func TestWriteSettlesKeepsAQuarantineUntilItsSettleIsWritten(t *testing.T) {
 	if kept := want("mended otherwise than it is written", waits[1:], SettleResult{Done: SettleQuarantined, Reason: QuarantineNotItsRow}); len(kept) != 1 {
 		t.Errorf("mended otherwise than it is written: kept %+v", kept)
 	}
+	rowEnded(t, db, second)
+	if kept := want("mended, but for its reservation", waits[1:], SettleResult{Done: SettleQuarantined, Reason: QuarantineNotItsRow}); len(kept) != 1 {
+		t.Errorf("mended, but for its reservation: kept %+v", kept)
+	}
 	asEnded(t, db, second)
 	if kept := want("found written", waits[1:], SettleResult{Done: SettleAlready}); len(kept) != 0 {
 		t.Errorf("found written: kept %+v", kept)
@@ -992,6 +1070,17 @@ func charging(t *testing.T, w *WonSettle, cost int64) {
 		t.Fatalf("the payload of %s has no %s", w.Row, was)
 	}
 	w.Winner.Charge, w.Payload = cost, strings.Replace(w.Payload, was, fmt.Sprintf(member, cost), 1)
+}
+
+// chargedAs has a settle charged as another usage, as its rows and its payload say.
+func chargedAs(t *testing.T, w *WonSettle, usage string) {
+	t.Helper()
+	const member = `"finalized_usage_type":%q,`
+	was := fmt.Sprintf(member, w.usageType(t))
+	if strings.Count(w.Payload, was) != 1 || w.Rows.UsageType != w.usageType(t) {
+		t.Fatalf("the payload of %s has no %s, or its rows have another", w.Row, was)
+	}
+	w.Rows.UsageType, w.Payload = usage, strings.Replace(w.Payload, was, fmt.Sprintf(member, usage), 1)
 }
 
 // rekey makes a settle another key's, in its row and in what is to be written.
@@ -1019,12 +1108,12 @@ func TestWriteSettlesBooksEachShardOnce(t *testing.T) {
 	for i, p := range settles {
 		won[i] = p.won(t)
 		charging(t, &won[i], 1<<i)
-		won[i].Rows.UsageType = "Credits"
+		chargedAs(t, &won[i], "Credits")
 	}
 	for i, shard := range []int64{0, 1, 1, 0, 9, 3, 9, 5} {
 		won[i].Rows.Shard = shard
 	}
-	won[3].Rows.UsageType = "BYOK"
+	chargedAs(t, &won[3], "BYOK")
 	for _, i := range []int{5, 6} {
 		rekey(t, db, &won[i], "deleted")
 	}
@@ -1181,32 +1270,55 @@ func TestWriteSettlesOfKeysThatChangeUnderIt(t *testing.T) {
 	}
 }
 
+// listening is a store of the database's that tells of each stream's request before it
+// is sent, in the order they are.
+func listening(t *testing.T, db *spanner.Client, hears func(request any)) *Store {
+	t.Helper()
+	name := db.DatabaseName()
+	client, err := emulator.Client(context.Background(), name[strings.LastIndex(name, "/")+1:], option.WithGRPCDialOption(
+		grpc.WithChainStreamInterceptor(storetest.FaultStreamInterceptor(func(_ context.Context, _ string, request any) error {
+			hears(request)
+			return nil
+		}))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
 // A key's usage is booked in the windows of the time just before it is, not of
 // the claims', which may have waited since.
 func TestWriteSettlesBooksInTheWindowsOfItsTime(t *testing.T) {
 	settle := pythonSettles(t)[0]
-	s, db := settleDB(t, []pythonSettle{settle})
-	var read time.Time
+	_, db := settleDB(t, []pythonSettle{settle})
+	var asked []string
+	s := listening(t, db, func(request any) {
+		switch r := request.(type) {
+		case *sppb.ReadRequest:
+			asked = append(asked, "read "+r.Table)
+		case *sppb.ExecuteSqlRequest:
+			asked = append(asked, strings.Join(strings.Fields(r.Sql), " "))
+		}
+	})
 	booked := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
-	s.booksAt = func(now time.Time) time.Time {
-		read = now
-		return booked
-	}
+	s.booksAt = func(time.Time) time.Time { return booked }
 	// Usage of another day, week and month.
 	apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{Time: booked.AddDate(0, -1, 0), Valid: true}, nil))
 	won := settle.won(t)
-	if got := writeSettles(t, s, won); !reflect.DeepEqual(got.Winners, results(SettleWritten)) || read.IsZero() {
+	if got := writeSettles(t, s, won); !reflect.DeepEqual(got.Winners, results(SettleWritten)) {
 		t.Fatalf("%+v", got.Winners)
 	}
-	// The time it reads is of no statement before the claims', which gave the rows
-	// theirs.
-	at, err := db.Single().ReadRow(context.Background(), "tr_generation", spanner.Key{won.Rows.Generation.ID}, []string{"terminal_at"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var terminal time.Time
-	if err := at.Columns(&terminal); err != nil || !read.After(terminal) {
-		t.Errorf("booked by the time %v, %v, want one after the claims' %v", read, err, terminal)
+	// It asks for the time once the claims and the key's rows are its own, and before
+	// it reads what the key has then.
+	claims := slices.IndexFunc(asked, func(sql string) bool { return strings.Contains(sql, " UPDATE tr_gateway_authorization ") })
+	clock, counters := slices.Index(asked, "SELECT CURRENT_TIMESTAMP()"), slices.Index(asked, "read tr_key_limit")
+	if claims < 0 || counters < claims || clock < counters || slices.Index(asked[clock:], "read tr_key_limit") < 0 {
+		t.Errorf("it asked, in this order:\n%s", strings.Join(asked, "\n"))
 	}
 	charge := won.Winner.Charge
 	if got := keyUsage(t, db, "key-vec-1", 0); got != [5]int64{1000 + charge, 500, charge, charge, charge} {

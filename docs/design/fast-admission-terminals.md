@@ -885,11 +885,14 @@ reaper, starts it in its own transaction (step 4 for the reaper).
 - One whose rows Spanner refuses is not moved: nothing says whether it is the
   settle or the tables. Every settle of a batch that failed, for whatever reason, is
   from then on written by itself, after all the others, the one that has waited
-  longest for its turn first. So it holds up no other, and it waits in its pack and
-  is tried again, as one does whose record is late. The same page names the pack, and
-  a line of the auditor's names the settle. A sweep has only so many batches of a
-  pack refused, and ends at a failure that is no refusal, which the next batch would
-  most likely have too.
+  longest for its turn first, and so is each of a group whose reads were refused. So
+  it holds up no other, and it waits in its pack and is tried again, as one does
+  whose record is late. The same page names the pack, and a line of the auditor's
+  names the settle. A sweep has only so many groups of a pack refused, and ends at a
+  failure that is no refusal, which the next would most likely have too. After a read
+  that failed so, which says nothing of a settle, half as many are read at a time,
+  down to one, which then waits for its turn, and twice as many again with each read
+  that succeeds.
 - Only the envelope sealed on a row says whose winner it is. A record names its
   row by an id that its writer chose, and the row's workspace, lease, outcome and
   cost can all be another request's with the same. So nothing is settled, found
@@ -901,9 +904,13 @@ reaper, starts it in its own transaction (step 4 for the reaper).
   repeats it harmlessly. A quarantine is skipped only when its transaction
   finds the winner already recorded, its row settled with that outcome and
   cost, so a worker that finds missing a record another worker already wrote
-  and dropped does nothing. A marked row is so recorded only if its payload is, to
-  the letter, the one that the settle writes of its record and the row's heartbeat:
-  Python reads no row that is damaged, so none is to pass for done. What its
+  and dropped does nothing. A marked row is so recorded only if it has what that
+  transaction writes: its payload is, to the letter, the one that the settle writes
+  of its record and the row's heartbeat, its request id is in its column too, its
+  first origin is the one that the winner came by, if the lease knew that, and its
+  reservation, unless retention has deleted it, is settled with it. Python reads no
+  row that is damaged, so none is to pass for done. Its generation is not looked for,
+  which retention can have deleted too. What its
   admission wrote in other columns is not compared again, nor what it was admitted
   with: that payload has the envelope, which was opened as this winner's, and no
   lease takes a terminal of a marked row that does not name it. A missing row, or one settled otherwise, is
