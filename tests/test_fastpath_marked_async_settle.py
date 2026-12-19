@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import dataclasses
 import hashlib
 import json
 from collections.abc import Iterator
@@ -18,6 +19,8 @@ from fastapi import HTTPException
 from google.api_core.exceptions import ServiceUnavailable
 
 from tests.test_async_settle_handler import _env_context, call, prepare
+from tests.test_async_settle_memory import Clock as MemoryClock
+from tests.test_async_settle_memory import ParkedThread
 from tests.test_fastpath_marked_settle import DOOR, LEASE_ID, Lease, write_winner
 from tests.test_settle_outbox_drain import _client
 from trusted_router import billing_snapshot as billing
@@ -25,8 +28,15 @@ from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewaySettleRequest
 from trusted_router.services import async_settle_handler as handler
+from trusted_router.services import (
+    async_settle_memory,
+    fastpath_marked,
+    fastpath_settle,
+    leased_wire,
+    refill_followups,
+    settle_followups,
+)
 from trusted_router.services import fastpath_frontdoor as fd
-from trusted_router.services import fastpath_marked, leased_wire, refill_followups, settle_followups
 from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document
 from trusted_router.storage_gcp_analytics_outbox import SpannerAnalyticsOutbox
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
@@ -68,7 +78,7 @@ class Held:
         self.sent, self.authorization, _key = prepare(env, kind=kind, authorize={
             "authorization_id": "auth-v1", "fastpath_envelope": "sealed-marked", "stage_d_boot_kid": "boot-marked",
             "fastpath_end_of_life": "2099-01-01T00:00:00Z", "fastpath_lease_id": LEASE_ID,
-            "fastpath_mark": lambda _row: "settle", "stage_d_reason": "ok",
+            "fastpath_mark": lambda _row: "settle", "stage_d_reason": "ok", "invocation_nonce": "nonce-v1",
             "pricing_snapshot": canonical_pricing_snapshot(endpoint_pricing_document([PRICES])), **authorize})
         self.other = copy.deepcopy(self.sent)
         self.other["raw_usage"] = dict(OTHER_USAGE)
@@ -91,6 +101,26 @@ class Held:
 
     def written(self) -> bool:
         return self.held() != self.before
+
+    def hand_off(self, mode: str) -> dict[Any, Any]:
+        """Have async-v1 keep its settles as `mode` does, and what it keeps them in."""
+        self.settings.async_settle_handoff_mode = mode
+        if mode == "outbox":
+            return self.database.settle_outbox
+        self.runtime.memory = async_settle_memory.MemoryHandoff(clock=MemoryClock())
+        self.runtime.memory.thread = ParkedThread()
+        return self.runtime.memory.index
+
+    def reads(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        """Every read of an authorization from here on."""
+        read, seen = self.store.get_gateway_authorization, []
+
+        def noted(authorization_id: str) -> Any:
+            seen.append(authorization_id)
+            return read(authorization_id)
+
+        monkeypatch.setattr(self.store, "get_gateway_authorization", noted)
+        return seen
 
     def ask(self, mode: str, body: dict[str, Any] | None = None) -> tuple[int, Any]:
         """The answer's status and body, as each leaves the route."""
@@ -279,7 +309,11 @@ def test_a_settle_that_is_not_fresh_is_refused_as_today_and_never_asked_of_the_l
         assert body["data"]["acceptance"]["status"] == "sync_required"
 
     settings.async_settle_enabled = False
-    refused("disabled")
+    with pytest.MonkeyPatch.context() as unread:
+        # Nor is its row asked for.
+        seen = held.reads(unread)
+        refused("disabled")
+        assert not seen
     settings.async_settle_enabled = True
     with pytest.MonkeyPatch.context() as later:
         later.setattr(handler.time, "time", lambda: 1791245101, raising=False)
@@ -332,10 +366,10 @@ def test_a_marked_rows_refund_is_kept_by_no_process(
     env: Any, lease: Lease, caplog: pytest.LogCaptureFixture, handoff: str,
 ) -> None:
     held = Held(env, kind="refund")
-    held.settings.async_settle_handoff_mode = handoff
+    kept = held.hand_off(handoff)
     status, body = held.ask("async_v1")
     assert status == 200 and body["data"]["acceptance"]["status"] == "sync_required"
-    assert not lease.seen and not held.written()
+    assert not lease.seen and not held.written() and not kept
     # It is not taken for a settle that the lease left undecided.
     assert "marked settle undecided" not in caplog.text
     status, body = held.ask("sync")
@@ -352,52 +386,71 @@ def test_a_marked_rows_refund_waits_for_the_settle_that_won(env: Any, lease: Lea
 
 
 @pytest.mark.parametrize("handoff", ["outbox", "memory"])
-def test_with_the_setting_off_an_async_settle_reads_no_row(
-    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, handoff: str,
+@pytest.mark.parametrize(("marked_settles", "mark"), [(False, "settle"), (True, None)], ids=["off", "unmarked"])
+def test_an_async_settle_is_kept_as_it_was(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, handoff: str, marked_settles: bool, mark: str | None,
 ) -> None:
-    held = Held(env)
-    held.settings.fastpath_marked_settles = False
-    held.settings.async_settle_handoff_mode = handoff
-    monkeypatch.setattr(handler, "_marked_row", lambda _claims: pytest.fail("it read the row"))
-    for module in (refill_followups.FOLLOW_UPS, settle_followups.SETTLE_FOLLOW_UPS):
-        monkeypatch.setattr(module, "note", lambda *_args, **_kwargs: None)
-    held.ask("async_v1")
-    assert not lease.seen
-
-
-def test_an_unmarked_rows_settle_is_as_it_was(env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch) -> None:
-    held = Held(env, fastpath_mark=lambda _row: None)
+    """With the setting off, and for a row that has no mark. Only the setting has it
+    read the row."""
+    held = Held(env, fastpath_mark=lambda _row: mark)
+    held.settings.fastpath_marked_settles = marked_settles
+    kept, seen = held.hand_off(handoff), held.reads(monkeypatch)
     for module in (refill_followups.FOLLOW_UPS, settle_followups.SETTLE_FOLLOW_UPS):
         monkeypatch.setattr(module, "note", lambda *_args, **_kwargs: None)
     status, body = held.ask("async_v1")
     assert status == 202 and body["data"]["acceptance"]["status"] == "accepted"
-    assert [row["status"] for row in held.database.settle_outbox.values()] == ["pending"] and not lease.seen
+    assert len(kept) == 1 and not lease.seen and len(seen) == int(marked_settles)
 
 
-@pytest.mark.parametrize("field", ["workspace_id", "key_hash"])
+@pytest.mark.parametrize(("kind", "marked_settles", "reads"), [
+    ("refund", False, 2), ("refund", True, 2), ("settle", False, 2), ("settle", True, 3),
+])
+def test_sync_mode_reads_the_row_once_more_for_a_settle_alone(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, kind: str, marked_settles: bool, reads: int,
+) -> None:
+    held = Held(env, kind=kind, fastpath_mark=lambda _row: None)
+    held.settings.fastpath_marked_settles = marked_settles
+    for module in (refill_followups.FOLLOW_UPS, settle_followups.SETTLE_FOLLOW_UPS):
+        monkeypatch.setattr(module, "note", lambda *_args, **_kwargs: None)
+    seen = held.reads(monkeypatch)
+    assert held.ask("sync")[0] == 200 and len(seen) == reads
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("workspace_id", "another"), ("key_hash", "another"), ("credit_reservation_id", "another"),
+    ("invocation_nonce", "another"), ("invocation_nonce", None),
+    ("candidate_endpoint_ids", ["openai/billing-v1@other/prepaid"]), ("candidate_endpoint_ids", []),
+    ("candidate_model_ids", ["openai/other"]), ("candidate_model_ids", []),
+])
 @pytest.mark.parametrize("mode", MODES)
-def test_a_ticket_for_another_row_is_refused(env: Any, lease: Lease, mode: str, field: str) -> None:
+def test_a_ticket_that_differs_from_its_row_is_refused(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str, field: str, value: Any,
+) -> None:
+    """It agrees with its terminal, and its key signed it. The auditor would refuse
+    the record, which the lease would have charged by then."""
     held = Held(env)
-    row = held.database.gateway_authorizations["auth-v1"]
-    row["payload"] = json.dumps({**json.loads(row["payload"]), field: "another"})
+    row = dataclasses.replace(held.row(), **{field: value})
+    monkeypatch.setattr(held.store, "get_gateway_authorization", lambda _id: row)
     assert held.ask(mode) == _golden(mode, "unauthorized")
-    assert not lease.seen
+    assert not lease.seen and not held.written()
 
 
-def test_a_row_that_cannot_be_read_is_a_retry(env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("found", ["nothing", "no answer"])
+def test_a_row_that_cannot_be_read_is_a_retry(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str, found: str,
+) -> None:
     """Never taken for an unmarked one, whose settle memory alone would hold."""
-    from google.api_core.exceptions import ServiceUnavailable
-
     held = Held(env)
-    held.settings.async_settle_handoff_mode = "memory"
+    kept = held.hand_off("memory")
 
-    def down(_id: str) -> None:
-        raise ServiceUnavailable("down")
+    def read(_id: str) -> None:
+        if found == "no answer":
+            raise ServiceUnavailable("down")
 
-    monkeypatch.setattr(held.store, "get_gateway_authorization", down)
-    for mode in MODES:
-        assert held.ask(mode) == _golden("sync", "unavailable")
-    assert not lease.seen
+    monkeypatch.setattr(held.store, "get_gateway_authorization", read)
+    assert held.ask(mode) == _golden("sync", "unavailable")
+    assert not lease.seen and not kept
 
 
 def _refused_then_replayed(held: Held, lease: Lease, body: dict[str, Any]) -> None:
@@ -470,6 +523,69 @@ def test_only_the_call_to_the_lease_may_go_past_the_routes_two_seconds(
     # Its own work took it all: the lease is not asked.
     work = 2.0
     assert held.ask(mode) == _golden("sync", "unavailable") and len(lease.settles()) == 1
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_no_lease_is_asked_once_making_the_record_took_the_two_seconds(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    held, clock, make = Held(env), Clock(monkeypatch), fastpath_settle.full_record_v1
+
+    def slow(*args: Any, **kwargs: Any) -> bytes:
+        clock.now += 2.0
+        return make(*args, **kwargs)
+
+    monkeypatch.setattr(fastpath_settle, "full_record_v1", slow)
+    assert held.ask(mode) == _golden("sync", "unavailable") and not lease.seen
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("decided", [True, False])
+def test_an_answer_that_is_late_by_its_own_work_is_a_retry(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str, decided: bool,
+) -> None:
+    """As any other settle's. What the lease took is not counted."""
+    held, clock, forward = Held(env), Clock(monkeypatch), fastpath_settle.forward_terminal
+    lease.instead = None if decided else {"Status": "recorded"}
+    late = 1.9
+
+    def asked(*args: Any, **kwargs: Any) -> Any:
+        clock.now += 5.0
+        return forward(*args, **kwargs)
+
+    def counted(*_args: Any, **_kwargs: Any) -> None:
+        clock.now += late
+
+    monkeypatch.setattr(fastpath_settle, "forward_terminal", asked)
+    monkeypatch.setattr(fastpath_marked.logger, "warning", counted)
+    monkeypatch.setattr(leased_wire, "settled", counted)
+    in_time = (("settled_duplicate" if mode == "async_v1" else "settled") if decided
+               else "sync_required" if mode == "async_v1" else "unavailable")
+    assert held.ask(mode)[0] == _golden(mode, in_time)[0]
+    late = 2.0
+    assert held.ask(mode) == _golden("sync", "unavailable")
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_the_zero_cost_records_of_a_settled_row_have_the_two_seconds_too(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    from trusted_router import storage_gcp_io
+
+    held, clock, deadlines = Held(env), Clock(monkeypatch), []
+    lease.instead = {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True, "SnapshotSeq": 0}
+    record = type(held.store).typed_record_zero_reap_settle
+
+    def failing_once(store: Any, *args: Any, **kwargs: Any) -> Any:
+        deadlines.append(storage_gcp_io._SPANNER_RPC_DEADLINE.get())
+        if len(deadlines) == 1:
+            raise ServiceUnavailable("down")
+        return record(store, *args, **kwargs)
+
+    monkeypatch.setattr(type(held.store), "typed_record_zero_reap_settle", failing_once)
+    for _ in range(2):
+        held.ask(mode)
+    assert deadlines == [clock.now + 2.0] * 2 and len(lease.settles()) == 1
 
 
 def test_what_follows_the_leases_answer_has_what_is_left_of_the_two_seconds(

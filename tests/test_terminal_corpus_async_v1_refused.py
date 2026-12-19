@@ -588,7 +588,6 @@ _PRE_COUNT_BOUNDARY_CAUSES: frozenset[_PreCountCauseKey] = frozenset({
     ("parse", "Frozen", (), "type_error:unsupported_option: extra"),
     ("parse", "Frozen", (), "type_error:unsupported_option: JSON context must be a dict or None"),
     ("parse", "Frozen", (), "type_error:JSON text must be bytes or str"),
-    ("verify", "handler.verify", (), "ticket key unavailable"),
     ("verify", "handler.verify", (), "terminal binding"),
     ("verify", "handler.verify", (), "ticket lookup validity"),
     ("verify", "handler.verify", (), "snapshot_hash_mismatch"),
@@ -801,9 +800,6 @@ _UNREACHABLE_PRE_COUNT_CAUSES: dict[_PreCountCauseKey, str] = {
     ("parse", "Frozen", (), "type_error:JSON text must be bytes or str"): (
         "handler.parse always passes json.dumps(...) str output to parse_*"
     ),
-    ("verify", "handler.verify", (), "ticket key unavailable"): (
-        "handler._handle returns 200 sync_required('not_eligible') before calling verify when runtime.signer is None"
-    ),
     ("verify", "detached_jws", (), "purpose"): (
         "TicketSigner.__init__ enforces trusted.purpose == PURPOSE, matching verify_lookup_ticket's constant PURPOSE"
     ),
@@ -932,17 +928,6 @@ def _run_unreachable_pre_count_precedence_probes(monkeypatch: pytest.MonkeyPatch
 
         return _probe
 
-    def _probe_ticket_key_unavailable() -> None:
-        no_signer_fx = async_v1.HandlerFixture.no_signer()
-        with pytest.raises(HTTPException) as direct_exc:
-            handler.verify(base_parsed, no_signer_fx.build_runtime(), "settle", async_v1.NOW)
-        assert direct_exc.value.status_code == 401 and str(direct_exc.value.__cause__) == "ticket key unavailable"
-        _assert_handle_blocked(
-            monkeypatch, base.wire_bytes(), fixture=no_signer_fx,
-            expect_status=200, expect_counts=0, expect_reason="not_eligible",
-            blocked=((handler, "verify"),), label="ticket_key_unavailable",
-        )
-
     def _probe_jws_purpose() -> None:
         wrong_purpose_key = TrustedKey(
             signer.trusted.kid, "wrong-purpose", signer.trusted.public_key_b64url,
@@ -1024,7 +1009,6 @@ def _run_unreachable_pre_count_precedence_probes(monkeypatch: pytest.MonkeyPatch
             "JSON text must be bytes or str", billing.Frozen, "model_validate_json",
             lambda calls: _assert_all(len(calls) == 3 and all(type(r.args[1]) is str for r in calls)),
         ),
-        ("verify", "handler.verify", (), "ticket key unavailable"): _probe_ticket_key_unavailable,
         ("verify", "detached_jws", (), "purpose"): _probe_jws_purpose,
         ("verify", "TicketClaims", (), "model_type"): _probe_ticket_model_type,
         ("verify", "TicketClaims", (), "value_error:invalid_string"): _probe_ticket_invalid_string,
@@ -1042,7 +1026,7 @@ def _run_unreachable_pre_count_precedence_probes(monkeypatch: pytest.MonkeyPatch
 def test_pre_count_unreachable_precedence_probes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Run all 16 executable precedence probes for the unreachable pre-count causes."""
+    """Run all 15 executable precedence probes for the unreachable pre-count causes."""
     _run_unreachable_pre_count_precedence_probes(monkeypatch)
 
 
@@ -1120,7 +1104,7 @@ def test_pre_count_refusals_cover_every_cause_enumerated_from_source(
         f"unreachable causes were observed: "
         f"{[(k, observed_by_cause[k]) for k in sorted(observed & unreachable)]}"
     )
-    assert len(unreachable) == 16
+    assert len(unreachable) == 15
 
 
 _POST_COUNT_IMPLIED_GUARDS: dict[str, str] = {

@@ -11,8 +11,9 @@ once a minute by each process, with the settle and heartbeat kinds
 
 - `settle wire=<async-v1|older> age=<live|expired|unknown> seq=<0|1|2-9|10+>`,
   once for each leased settle the lease let win, where its records are
-  written: by the request, or by the drain that writes them for it. `age`
-  is an estimate of whether a ticket would still have verified when the
+  written: by the request, or by the drain that writes them for it. A marked
+  row's are written by the lease's auditor, so it is counted each time the
+  request is told that it won (services/fastpath_marked.py). `age` is an estimate of whether a ticket would still have verified when the
   settle arrived: the hold's age then, by the row's creation time, against
   the time a ticket is good for after it is issued (its life less the
   minute it is backdated by, services/async_settle.py). Real tickets are

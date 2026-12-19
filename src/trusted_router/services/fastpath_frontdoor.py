@@ -571,12 +571,21 @@ class FrontDoorClient:
         """An authorization's disposition by its envelope
         (docs/design/fast-admission-streams.md section 6.4), the front
         door's read-only POST /v1/disposition. With `decided` its owner is asked
-        first, which alone knows a winner that the auditor has not stored yet. Raises FrontDoorUnavailable
-        when no front door answered, the answer does not parse, or the front
-        doors do not serve the path (a release from before it): every one of
-        them is pending to the caller, never a refund."""
-        asked = {"Envelope": envelope, "Decided": True} if decided else {"Envelope": envelope}
-        answer = self._call("/v1/disposition", asked, unserved_ok=True, strict_json=True)
+        first, which alone knows a winner that the auditor has not stored yet; a
+        front door from before that question is asked the plain one. Raises
+        FrontDoorUnavailable when no front door answered, the answer does not
+        parse, or the front doors do not serve the path (a release from before
+        it): every one of them is pending to the caller, never a refund."""
+        deadline = self._clock() + self._budget
+
+        def ask(**more: bool) -> dict[str, Any] | None:
+            return self._call(
+                "/v1/disposition", {"Envelope": envelope, **more}, unserved_ok=True, deadline=deadline,
+                strict_json=True)
+
+        answer = ask(Decided=True) if decided else ask()
+        if decided and answer is not None and answer.get("Status") == UNSERVED:
+            answer = ask()
         if answer is None:
             raise FrontDoorUnavailable("/v1/disposition")
         if answer.get("Status") == UNSERVED:
@@ -666,7 +675,9 @@ class FrontDoorClient:
         remains of the budget. Past the deadline nothing is sent, and an
         answer that comes late changes no breaker: the caller has gone. With
         `unserved_ok`, a 404 is answered {"Status": "unserved"} and moves no
-        breaker: a front door from before a read-only path."""
+        breaker: a front door from before a read-only path. So is a 400 to the
+        question of what was decided: one from before that question refuses a
+        body with a field that it does not know."""
         if self._clock() >= deadline:
             return None
         addresses = tuple(self._front_doors(self._budget))
@@ -698,7 +709,7 @@ class FrontDoorClient:
                 self._failed(breaker, deadline)
                 logger.warning("fastpath %s via %s failed: %s", path, address, type(exc).__name__)
                 continue
-            if response.status_code == 404 and unserved_ok:
+            if unserved_ok and (response.status_code == 404 or response.status_code == 400 and "Decided" in body):
                 # A front door from before the path: it is up, and does not
                 # serve this. Neither its health nor a failure; the caller
                 # reads it as no answer of the path's own.

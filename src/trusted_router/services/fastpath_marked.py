@@ -80,8 +80,9 @@ def settle(
 ) -> Answer:
     """Ask the lease of a settle that has the frozen inputs of `intent`, which is
     written nowhere. Raises Undecided when the hold's outcome is not known, or is
-    another body's win whose record is not written yet. With a budget, what is read
-    and written after the lease's answer is held to what is left of it."""
+    another body's win whose record is not written yet. With a budget, the lease is
+    asked only while some of it is left, and what is read and written is held to
+    that."""
     try:
         return _settle(client, store, typed_store, authorization, intent, origin=origin, settings=settings,
                        budget=budget)
@@ -102,9 +103,13 @@ def _settle(
     settings: Settings,
     budget: Budget | None,
 ) -> Answer:
+    def within_budget() -> contextlib.AbstractContextManager[None]:
+        return spanner_rpc_deadline(budget.deadline) if budget is not None else contextlib.nullcontext()
+
     generation = _frozen_generation(authorization, intent)
     if authorization.settled:
-        _record_at_no_cost(typed_store, authorization, generation)
+        with within_budget():
+            _record_at_no_cost(typed_store, authorization, generation)
         return Answer(authorization, ours=False)
     charge = fastpath_settle.charge_for(
         success=True, actual_cost=intent.actual_cost_micro, selected_usage_type=UsageType.CREDITS)
@@ -112,6 +117,8 @@ def _settle(
         authorization, generation=generation, charge=charge, usage_type=UsageType.CREDITS)
     # Its count's, read before the lease is asked, which can take the time a ticket has left.
     arrived = dt.datetime.now(dt.UTC)
+    if budget is not None and budget.spent():
+        raise Undecided("settle: no time is left to ask the lease")
     with budget.at_the_lease() if budget is not None else contextlib.nullcontext():
         decision = fastpath_settle.forward_terminal(
             client, authorization, success=True, charge=charge, generation=generation, origin=origin, full=full)
@@ -123,7 +130,7 @@ def _settle(
             authorization, wire=leased_wire.WIRE_OLDER if origin == "older" else leased_wire.WIRE_ASYNC,
             settings=settings, arrived_at=arrived, closed=decision.closed)
         return Answer(won.authorization, ours=True)
-    with spanner_rpc_deadline(budget.deadline) if budget is not None else contextlib.nullcontext():
+    with within_budget():
         if decision.success and decision.outcome is None:
             # Another body's win, or one whose record is not told: the row has its
             # facts once the auditor has written it.

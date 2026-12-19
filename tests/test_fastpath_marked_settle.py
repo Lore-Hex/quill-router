@@ -27,6 +27,7 @@ from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services import fastpath_marks, fastpath_settle, settle_outbox_drain
 from trusted_router.storage_errors import LeasedAuthorizationSettled, StoreError
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
+from trusted_router.storage_gcp_request_records import _payload_timestamp
 from trusted_router.storage_models import GatewayAuthorization
 from trusted_router.types import UsageType
 
@@ -44,6 +45,8 @@ class Lease:
         # What a settle, or a refund, is answered in place of the lease's decision.
         self.instead: dict[str, Any] | None = None
         self.instead_refund: dict[str, Any] | None = None
+        # What its first winner's charge is over the one it was sent.
+        self.over = 0
         self.down = False
         self.seen: list[tuple[str, dict[str, Any]]] = []
 
@@ -61,7 +64,7 @@ class Lease:
             return httpx.Response(200, json=instead)
         if self.winner is None:
             self.winner = {"Status": "won", "Kind": "refund", "Charge": 0} if path == "/v1/refund" else {
-                "Status": "won", "Kind": "settle", "Charge": sent["Charge"], "Digest": base64.b64encode(
+                "Status": "won", "Kind": "settle", "Charge": sent["Charge"] + self.over, "Digest": base64.b64encode(
                     hashlib.sha256(base64.b64decode(sent["Full"])).digest()).decode()}
         return httpx.Response(200, json=self.winner)
 
@@ -88,16 +91,17 @@ def settings(**changes: Any) -> Settings:
 class Marked:
     """A marked stream, and what its store holds of it."""
 
-    def __init__(self) -> None:
+    def __init__(self, mark: str | None = "settle") -> None:
         self.store, self.database, self.key = _seed()
         _declared_boot(self.store, declares=True)
         self.database.fastpath_leases[LEASE_ID] = {
             "workspace_id": WORKSPACE, "state": "open", "retire_at": None, "admit_floor": None}
         self.authorized = gateway._authorize_gateway_sync(
-            _request(), _body(self.key.hash, stream=True), settings())["data"]
+            _request(), _body(self.key.hash, stream=True),
+            settings(**({} if mark else {"fastpath_settle_mark_workspaces": ""})))["data"]
         self.id = self.authorized["authorization_id"]
         self.before = self.held()
-        assert self.row().lease_mark == "settle" and not self.row().settled
+        assert self.row().lease_mark == mark and not self.row().settled
 
     def row(self) -> GatewayAuthorization:
         row = self.store.get_gateway_authorization(self.id)
@@ -130,12 +134,17 @@ class Marked:
 
 
 def write_winner(database: Any, authorization_id: str, sent: dict[str, Any]) -> None:
-    """What the auditor does with the winner's record, as far as a retry sees: the
-    row gets the record's facts."""
+    """What the auditor does with the winner's record, as far as a retry or a read
+    sees: the row gets the record's facts, and the generation is written at the
+    row's time (fastpath/internal/auditor/settlerows.go)."""
     record = json.loads(base64.b64decode(sent["Full"]))
-    database.gateway_authorizations[authorization_id].update(
+    row, generation = database.gateway_authorizations[authorization_id], record["generation"]
+    row.update(
         {name: value for name, value in record["authorization"].items() if name != "authorization_id"},
-        settled=True, finalized_generation_id=record["generation"]["generation_id"])
+        settled=True, finalized_generation_id=generation["generation_id"])
+    database.generation_records[generation["generation_id"]] = {
+        **generation, "payload": json.dumps({
+            **json.loads(generation["payload"]), "created_at": _payload_timestamp(row["created_at"])})}
 
 
 def _refused(marked: Marked, **changes: Any) -> HTTPException:
@@ -208,21 +217,52 @@ def test_a_win_that_does_not_tell_its_record_waits_for_the_row(lease: Lease) -> 
     assert _refused(marked).status_code == 503 and not marked.written()
 
 
-@pytest.mark.parametrize("answer", [
-    {"Status": "recorded"}, {"Status": "failed"}, {"Status": "settled", "Outcome": "pending"}, None,
-], ids=["drain_log", "failed", "closed_lease_with_no_outcome", "no_answer"])
+def _reason(caplog: pytest.LogCaptureFixture) -> str:
+    (line,) = [each.getMessage() for each in caplog.records if "async_settle.unavailable" in each.getMessage()]
+    return line.partition("reason=")[2]
+
+
+@pytest.mark.parametrize(("answer", "reason"), [
+    ({"Status": "recorded"}, "lease_recorded"),
+    ({"Status": "failed"}, "lease_undecided"),
+    ({"Status": "settled", "Outcome": "pending"}, "lease_undecided"),
+    ({"Status": "won", "Charge": 300}, "lease_undecided"),
+    (None, "lease_undecided"),
+], ids=["drain_log", "failed", "closed_lease_with_no_outcome", "a_winner_of_no_kind", "no_answer"])
 def test_until_the_lease_decides_the_answer_is_a_retry_and_nothing_is_kept(
-    lease: Lease, caplog: pytest.LogCaptureFixture, answer: dict[str, Any] | None,
+    lease: Lease, caplog: pytest.LogCaptureFixture, answer: dict[str, Any] | None, reason: str,
 ) -> None:
+    """Only a settle that the lease has durably gives the reason that the alert on
+    a surge of these leaves out."""
     marked = Marked()
     lease.instead, lease.down = answer, answer is None
     refused = _refused(marked)
     assert refused.status_code == 503 and refused.headers == {"Retry-After": "1"}
-    assert not marked.written()
+    assert not marked.written() and _reason(caplog) == reason
     assert any("fastpath marked settle undecided" in record.getMessage() for record in caplog.records)
     # The lease decides later, and the retry is told so.
     lease.instead, lease.down = None, False
     assert marked.settle()["disposition"] == "finalized" and not marked.written()
+
+
+def test_its_own_record_at_another_charge_is_a_retry(lease: Lease, caplog: pytest.LogCaptureFixture) -> None:
+    """No owner answers so. The auditor would refuse to write that record, so the
+    customer is not told a charge that nothing will have."""
+    marked = Marked()
+    lease.over = 1
+    assert _refused(marked).status_code == 503 and not marked.written()
+    (told,) = [each for each in caplog.records if each.levelno == logging.ERROR]
+    assert "won at another charge" in told.getMessage()
+
+
+def test_an_unmarked_settle_is_booked_at_the_charge_that_won(lease: Lease) -> None:
+    """As before marks: Python writes its rows, and at the lease's charge."""
+    unmarked = Marked(mark=None)
+    lease.over = 1
+    data = unmarked.settle()
+    (sent,) = lease.settles()
+    assert data["disposition"] == "already_finalized" and data["cost_microdollars"] == sent["Charge"] + 1
+    assert unmarked.row().finalized_cost_microdollars == sent["Charge"] + 1
 
 
 @pytest.mark.parametrize("answer", [
@@ -471,14 +511,60 @@ def _refund(marked: Marked) -> dict[str, Any]:
 
 
 def test_a_refund_whose_settle_won_is_done_with_nothing_written(lease: Lease) -> None:
+    """Its answer stays pending until the auditor has written the winner, also once
+    the drain is done with its intent."""
     marked = Marked()
     won = marked.settle()
     data = _refund(marked)
-    assert data["disposition"] == "intent_durable" and data.get("settled") is not True
+    assert (data["disposition"], data["settled"], data["already_settled"]) == ("intent_durable", False, False)
     assert _drain(marked) == "done"
     assert not marked.row().settled and not marked.database.generation_records
+    assert _refund(marked) == data
     marked.write_winner(lease.settles()[0])
     assert _refund(marked)["cost_microdollars"] == won["cost_microdollars"]
+
+
+def test_a_refund_whose_settle_is_written_as_it_asks_is_told_the_charge(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marked = Marked()
+    won = marked.settle()
+    _refund(marked)
+    assert _drain(marked) == "done"
+    read, reads = marked.store.get_gateway_authorization, 0
+
+    def written_meanwhile(authorization_id: str) -> Any:
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            marked.write_winner(lease.settles()[0])
+        return read(authorization_id)
+
+    monkeypatch.setattr(marked.store, "get_gateway_authorization", written_meanwhile)
+    data = _refund(marked)
+    assert reads > 1 and data["disposition"] == "already_finalized"
+    assert data["cost_microdollars"] == won["cost_microdollars"]
+
+
+@pytest.mark.parametrize("mark", ["settle", None])
+def test_an_open_row_whose_refunds_intent_has_ended(lease: Lease, mark: str | None) -> None:
+    """An unmarked one is answered as before marks."""
+    marked = Marked(mark=mark)
+    lease.instead_refund = {"Status": "recorded"}
+    assert _refund(marked)["disposition"] == "intent_durable"
+    (intent,) = marked.database.settle_outbox.values()
+    intent["status"] = "dead"
+    data = _refund(marked)
+    assert (data["disposition"], data["already_settled"]) == ("intent_durable", mark is None)
+
+
+def test_a_refund_that_is_answered_with_a_winner_of_no_kind_is_asked_again(lease: Lease) -> None:
+    """Nobody is known to write such a hold's records, so its intent stays."""
+    marked = Marked()
+    lease.instead_refund = {"Status": "won", "Charge": 0}
+    assert _refund(marked)["disposition"] == "intent_durable" and _drain(marked) == "pending"
+    lease.instead_refund = None
+    assert _drain(marked) == "done" and marked.row().finalization_outcome == "refunded"
 
 
 def test_a_settles_intent_left_by_a_process_that_reads_no_mark_is_the_auditors_too(

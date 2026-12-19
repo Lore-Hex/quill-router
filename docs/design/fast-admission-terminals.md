@@ -420,6 +420,13 @@ priced by the priority prices in the code. Those change only with a deploy. A
 retry across one can propose another charge, and the lease answers it with the
 charge that won.
 
+A marked settle's ticket has to agree with the row, and not just with the
+terminal: the workspace, the key, the reservation, the invocation nonce, and an
+endpoint and a model that the row admitted. The auditor holds the record to the
+row, and would refuse it after the lease had charged it. A ticket that differs is
+refused, 401, in both modes. A row that is not there could be marked, so that is
+a retry, 503, and never the memory handoff.
+
 Python asks the lease only for a settle it would accept fresh today. On
 `async-v1` outside `sync` mode the checks run in today's order: the switch
 that turns the wire off and the ticket's expiry, then the ticket itself (a
@@ -557,9 +564,10 @@ decoder against a test server, asserting each cell's outcome, the pending 202's
 finality included, as the check that the test can fail.
 
 A marked row's refund never goes through the memory handoff (above): on
-`async-v1` it gets `sync_required`. In `sync` mode and on the older wire it
-keeps today's intent, committed before it answers, and meets a settle at the
-lease as it does today. When the settle won, the refund's own answer is today's,
+`async-v1` it gets `sync_required`. Otherwise it is as today, and meets a settle
+at the lease as it does today: on the older wire its intent is committed before
+it answers, and a fresh one in `sync` mode writes none, so that one the lease has
+not decided gets a retry. When the settle won, the refund's own answer is today's,
 a retry in `sync` mode and pending on the older wire, until the winner's row is
 written, and its intent is marked done with nothing written by the drain, since
 the auditor writes the winner; today that refund is left undecided (§3).
@@ -574,12 +582,14 @@ in any case, and need no switch.
 A finished answer, on either wire, states the winner's facts, never a losing
 body's. The owner's answer carries the winning record's digest (step 6). When
 it is the digest of the record Python sent, the answer is built from that
-record and the row Python read. When it is not, a retry whose body differs, it
-is built from the row, once the auditor has written the winner's record there,
-and until then is a retry. A staged record that does not match its row is never
-written (§4.3), and the retry waits until a person writes the row.
-Python does not read the row again for a winner it sent, as today's
-already-settled reply does, since the auditor may not have written it.
+record and the row Python read; with that digest and another charge, which no
+owner answers, it is a retry, since the auditor would refuse the record. When
+it is not, a retry whose body differs, it is built from the row, once the
+auditor has written the winner's record there, and until then is a retry. A
+staged record that does not match its row is never written (§4.3), and the
+retry waits until a person writes the row. Python does not read the row again
+for a winner it sent, as today's already-settled reply does, since the auditor
+may not have written it.
 
 ### 4.3 The full record
 
@@ -1205,8 +1215,10 @@ writes none. From step 8 it reads a marked request too: while its row is
 open, it asks the lease read-only, the owner first and then the stored
 winner, since today's read-only disposition asks no owner (§3); once the row
 is settled, the row. A settle that won is finished, with the lease's cost,
-created at the row's time. When it finished is the settle's own time, which its
-generation has, so it is null until the row is written. The read asks the owner
+created at the row's time. When it finished is the row's time and what its
+generation says elapsed, as the record has it, so it is null until the row is
+written. A front door from before the question, which refuses it, is asked for the
+stored winner alone, and neither answer counts against it. The read asks the owner
 what it decided (`/owner/decided`), which decides nothing, and an owner not
 reached by it is no evidence against the owner or its lease, as a terminal's is.
 An owner that cannot answer, after a crash, or one of a release that has no such

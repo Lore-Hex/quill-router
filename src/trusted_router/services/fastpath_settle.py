@@ -258,6 +258,27 @@ def full_record(authorization: GatewayAuthorization, *, generation: Generation |
     ).encode("utf-8")
 
 
+def finished_at(authorization: GatewayAuthorization, generation: Generation | None) -> str:
+    """When a settle ended: the row's time and what the settle says elapsed. The
+    auditor writes the generation itself at the row's time, as Python does."""
+    from trusted_router.storage_gcp_generation_records import _timestamp
+    from trusted_router.storage_gcp_request_records import _payload_timestamp
+
+    ended = _timestamp(authorization.created_at)
+    if (
+        generation is not None
+        and generation.elapsed_milliseconds is not None
+        and generation.elapsed_milliseconds > 0
+    ):
+        try:
+            ended = ended + dt.timedelta(milliseconds=int(generation.elapsed_milliseconds))
+        except OverflowError:
+            # An elapsed time past what a timestamp holds, which the settle's
+            # schema allows: the row's own time, the same on every path.
+            pass
+    return str(_payload_timestamp(ended))
+
+
 def full_record_v1(
     authorization: GatewayAuthorization,
     *,
@@ -269,10 +290,7 @@ def full_record_v1(
     statements would bind if the lease books ``charge``, with fixed fields in a
     fixed order and times derived from the row and settle rather than the clock."""
     from trusted_router.storage_gcp_analytics_outbox import SpannerAnalyticsOutbox
-    from trusted_router.storage_gcp_generation_records import (
-        _timestamp,
-        generation_insert_statement,
-    )
+    from trusted_router.storage_gcp_generation_records import generation_insert_statement
     from trusted_router.storage_gcp_operational_analytics_outbox import (
         SpannerOperationalAnalyticsOutbox,
     )
@@ -282,22 +300,10 @@ def full_record_v1(
     )
 
     booked = int(charge)
-    created = _timestamp(authorization.created_at)
-    if (
-        generation is not None
-        and generation.elapsed_milliseconds is not None
-        and generation.elapsed_milliseconds > 0
-    ):
-        try:
-            created = created + dt.timedelta(milliseconds=int(generation.elapsed_milliseconds))
-        except OverflowError:
-            # An elapsed time past what a timestamp holds, which the settle's
-            # schema allows: the row's own time, the same on every path.
-            pass
-    finished_at = str(_payload_timestamp(created))
+    ended = finished_at(authorization, generation)
     recorded = _recorded_generation(generation, booked_success=True, booked=booked)
     if recorded is not None:
-        recorded = dataclasses.replace(recorded, created_at=finished_at)
+        recorded = dataclasses.replace(recorded, created_at=ended)
     composed = compose_leased_finalization(
         authorization,
         success=True,
@@ -364,7 +370,7 @@ def full_record_v1(
             "charge": booked,
             "estimate": int(authorization.estimated_microdollars),
             "usage_type": str(composed.usage_type),
-            "finished_at": finished_at,
+            "finished_at": ended,
             "authorization": authorization_record,
             "generation": generation_record,
             "activity": activity_record,
@@ -461,6 +467,9 @@ def forward_terminal(
             )
             return Decision(success=False, charge=0, generation=None)
         if terminal.kind != kind:
+            if terminal.kind != "settle":
+                # It names no winner, so it is no proof that there is one.
+                raise Undecided(f"{kind}: won by {terminal.kind or 'a terminal of no kind'}")
             # A settle won over this refund: its own intent writes the records.
             raise SettleWon(f"{kind}: lost to {terminal.kind}")
         booked_success, booked = success, int(terminal.charge)
@@ -515,6 +524,16 @@ def forward_terminal(
         )
     recorded = _recorded_generation(generation, booked_success=booked_success, booked=booked)
     ours = terminal.digest == sent if booked_success and terminal.digest is not None else None
+    if ours and booked != charge and authorization.lease_mark is not None:
+        # The auditor has this record alone to write the rows from, and refuses one
+        # whose charge is not the lease's.
+        logger.error(
+            "fastpath marked settle's record won at another charge authorization_id=%s won=%d sent=%d",
+            authorization.id,
+            booked,
+            charge,
+        )
+        raise Undecided(f"{kind}: its own record is answered with another charge")
     return Decision(success=booked_success, charge=booked, generation=recorded, closed=closed, ours=ours)
 
 

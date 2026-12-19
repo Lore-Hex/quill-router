@@ -50,30 +50,39 @@ func TestADispositionAsksTheOwnerFirstWhenToldTo(t *testing.T) {
 			DispositionAnswer{Status: Settled, Outcome: "reaped_snapshot", Cost: 31, CostKnown: true}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			_, sealed := envelope(t)
-			for _, on := range []bool{true, false} {
-				f := newDoor(t, 1)
-				f.door.cfg.AnswerDigest, f.door.cfg.AnswerReapSnapshot = on, on
-				f.owners.decided = c.decided
-				want := c.plain
-				if on {
-					want = c.want
+			bubble.Test(t, func(t *testing.T) {
+				_, sealed := envelope(t)
+				for _, on := range []bool{true, false} {
+					f := newDoor(t, 1)
+					f.door.cfg.AnswerDigest, f.door.cfg.AnswerReapSnapshot = on, on
+					f.owners.decided = c.decided
+					want := c.plain
+					if on {
+						want = c.want
+					}
+					if got := f.door.Disposition(context.Background(), DispositionOf{Envelope: sealed, Decided: true}); !reflect.DeepEqual(got, want) {
+						t.Fatalf("answers on %v: %+v, want %+v", on, got, want)
+					}
+					checkEvents(t, f.ev, askedOwner)
 				}
-				if got := f.door.Disposition(context.Background(), DispositionOf{Envelope: sealed, Decided: true}); !reflect.DeepEqual(got, want) {
-					t.Fatalf("answers on %v: %+v, want %+v", on, got, want)
-				}
-				checkEvents(t, f.ev, askedOwner)
-			}
+			})
 		})
 	}
-	_, sealed := envelope(t)
-	f := newDoor(t, 1)
-	f.owners.decided = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
-	f.store.disposition = store.Disposition{Outcome: "pending", From: "nowhere"}
-	if got := f.door.Disposition(context.Background(), DispositionOf{Envelope: sealed}); got.Status != Pending {
-		t.Fatalf("a request that does not say so: %+v", got)
-	}
-	checkEvents(t, f.ev, readStore)
+	bubble.Test(t, func(t *testing.T) {
+		_, sealed := envelope(t)
+		f := newDoor(t, 1)
+		f.owners.decided = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
+		f.store.disposition = store.Disposition{Outcome: "pending", From: "nowhere"}
+		for _, c := range []struct{ asked, told string }{
+			{`{"Envelope":"` + sealed + `"}`, `{"Status":"pending"}`},
+			{`{"Envelope":"` + sealed + `","Decided":true}`, `{"Status":"settled","Outcome":"settled","Cost":55,"CostKnown":true}`},
+		} {
+			if got := posted(t, Handler(f.door, nil), "/v1/disposition", c.asked); got != c.told {
+				t.Fatalf("%s is answered %s, want %s", c.asked, got, c.told)
+			}
+		}
+		checkEvents(t, f.ev, readStore, askedOwner)
+	})
 }
 
 // TestAnOwnerWithNothingToTellLeavesTheStoresAnswer: an owner that is not
@@ -98,17 +107,19 @@ func TestAnOwnerWithNothingToTellLeavesTheStoresAnswer(t *testing.T) {
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			f := newDoor(t, 1)
-			f.door.cfg.RevokeAfter = time.Nanosecond
-			c.setUp(f)
-			f.store.disposition = store.Disposition{Outcome: "settled", Cost: spanner.NullInt64{Int64: 12, Valid: true}, From: "winner"}
-			if got := f.door.Disposition(context.Background(), DispositionOf{Envelope: sealed, Decided: true}); !reflect.DeepEqual(got, stored) {
-				t.Fatalf("%+v, want the store's %+v", got, stored)
-			}
-			checkEvents(t, f.ev, askedOwner, readStore)
-			if len(f.door.failing) != 0 || len(f.door.here) != 0 || len(f.door.reachedAt) != 0 {
-				t.Fatalf("a question told of the owner: failing %v, here %v, reached %v", f.door.failing, f.door.here, f.door.reachedAt)
-			}
+			bubble.Test(t, func(t *testing.T) {
+				f := newDoor(t, 1)
+				f.door.cfg.RevokeAfter = time.Nanosecond
+				c.setUp(f)
+				f.store.disposition = store.Disposition{Outcome: "settled", Cost: spanner.NullInt64{Int64: 12, Valid: true}, From: "winner"}
+				if got := f.door.Disposition(context.Background(), DispositionOf{Envelope: sealed, Decided: true}); !reflect.DeepEqual(got, stored) {
+					t.Fatalf("%+v, want the store's %+v", got, stored)
+				}
+				checkEvents(t, f.ev, askedOwner, readStore)
+				if len(f.door.failing) != 0 || len(f.door.here) != 0 || len(f.door.reachedAt) != 0 {
+					t.Fatalf("a question told of the owner: failing %v, here %v, reached %v", f.door.failing, f.door.here, f.door.reachedAt)
+				}
+			})
 		})
 	}
 }

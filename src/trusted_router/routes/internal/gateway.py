@@ -6228,7 +6228,7 @@ def _settle_marked_authorization(
     from trusted_router.services.async_settle_handler import marked_settle_undecided, unavailable
 
     if settle_intent is None:
-        raise unavailable("lease_recorded")
+        raise unavailable("lease_undecided")
     try:
         answer = fastpath_marked.settle(
             _fastpath_front_door(settings), STORE, typed_store, authorization, settle_intent, origin="older",
@@ -6336,6 +6336,10 @@ def _settle_leased_authorization(
     # A terminal authorization answers its stored disposition and the front
     # door is not asked: a reaped hold ends uncharged at its end of life.
     if enqueued == ENQ_EXISTS_TERMINAL or current.settled:
+        if not current.settled and current.lease_mark is not None:
+            # A refund's intent, done since a settle won. The lease's auditor has
+            # not written that yet, and until then the answer is as it was.
+            return {"data": _intent_durable_gateway_data(authorization, intent)}
         refreshed = current
         if success:
             refreshed = _record_zero_reap_settle_route(

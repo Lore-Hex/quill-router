@@ -144,6 +144,11 @@ policy:
   no row yet: the gateway's retry resolves it or a later enqueue makes one).
   `trustedrouter_gateway_settle_unavailable_503` counts it and
   `trustedrouter_gateway_settle_unavailable_surge_503` leaves it out.
+  `lease_undecided` is the same answer for a marked settle
+  (`docs/design/fast-admission-terminals.md` section 4.2) that its lease has
+  neither decided nor recorded, such as when the front door answered `failed` or
+  could not be reached, or when another body won and its record is not written
+  yet. Nothing is kept here, and both counters count it.
   `finish_unconfirmed` means synchronous `finish` left the terminal
   unsettled for any other reason, such as the front door answering `failed` or
   `invalid`, no front door reachable, losing to the sibling terminal kind, an

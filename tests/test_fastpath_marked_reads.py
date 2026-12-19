@@ -4,7 +4,7 @@ and at the gateway's recovery read."""
 
 from __future__ import annotations
 
-import datetime as dt
+import base64
 import json
 from collections.abc import Iterator
 from types import SimpleNamespace
@@ -16,33 +16,37 @@ from fastapi import HTTPException
 
 from tests.test_async_settle_handler import _env_context
 from tests.test_fastpath_marked_async_settle import COUNTS, ENDPOINT, Held
-from tests.test_fastpath_marked_settle import DOOR, write_winner
+from tests.test_fastpath_marked_settle import DOOR, Lease, write_winner
 from trusted_router.routes import settlements
 from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services import fastpath_marked
+from trusted_router.services.leased_wire import _instant
 
 ASKED = ("/v1/disposition", {"Envelope": "sealed-marked", "Decided": True})
+STORED = ("/v1/disposition", {"Envelope": "sealed-marked"})
 PENDING = {"Status": "pending"}
 REAPED = {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 7, "CostKnown": True, "SnapshotSeq": 3,
           "Snapshot": {"counts": COUNTS, "endpoint": ENDPOINT, "charge": 7}}
 
 
-class Door:
-    """The front door: it takes every settle, and tells `decided` of the hold."""
+class Door(Lease):
+    """The front door: its lease takes a settle, and it tells `decided` of the hold.
+    One from before that question refuses it, 400, and tells what is `stored`."""
 
     def __init__(self) -> None:
-        self.decided: dict[str, Any] | None = PENDING
-        self.seen: list[tuple[str, dict[str, Any]]] = []
+        super().__init__()
+        self.decided: dict[str, Any] = PENDING
+        self.stored: dict[str, Any] | None = None
 
     def handle(self, request: httpx.Request) -> httpx.Response:
-        path, sent = request.url.path, json.loads(request.content)
-        self.seen.append((path, sent))
-        if path == "/v1/settle":
-            return httpx.Response(200, json={"Status": "won", "Kind": "settle", "Charge": sent["Charge"]})
-        if self.decided is None:
-            return httpx.Response(400)
-        return httpx.Response(200, json=self.decided)
+        if request.url.path != "/v1/disposition" or self.down:
+            return super().handle(request)
+        sent = json.loads(request.content)
+        self.seen.append((request.url.path, sent))
+        if self.stored is None:
+            return httpx.Response(200, json=self.decided)
+        return httpx.Response(400) if "Decided" in sent else httpx.Response(200, json=self.stored)
 
 
 @pytest.fixture
@@ -101,11 +105,10 @@ def _view(held: Held, status: str, cost: int | None, ended: str | None = None) -
     ({"Status": "settled", "Outcome": "pending"}, "pending", None, "intent_durable"),
     ({"Status": "settled", "Outcome": "settled"}, "pending", None, "intent_durable"),
     ({"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 7, "CostKnown": True}, "pending", None, "intent_durable"),
-    (None, "pending", None, "intent_durable"),
 ], ids=["settled", "settled_at_nothing", "refunded", "released", "reaped", "reaped_at_nothing", "undecided", "failed",
-        "closed_with_no_outcome", "no_cost", "reap_without_its_snapshot", "not_served"])
+        "closed_with_no_outcome", "no_cost", "reap_without_its_snapshot"])
 def test_an_open_row_reads_as_its_lease_has_it(
-    env: Any, door: Door, decided: dict[str, Any] | None, status: str, cost: int | None, recovered: str,
+    env: Any, door: Door, decided: dict[str, Any], status: str, cost: int | None, recovered: str,
 ) -> None:
     """Before the auditor's first commit, and nothing is written by a read."""
     held = Held(env)
@@ -113,6 +116,44 @@ def test_an_open_row_reads_as_its_lease_has_it(
     assert _status(held) == _view(held, status, cost)
     assert _recovered(held) == recovered
     assert door.seen == [ASKED, ASKED] and not held.written()
+
+
+@pytest.mark.parametrize(("stored", "status", "cost"), [
+    (PENDING, "pending", None), ({"Status": "settled", "Outcome": "settled", "Cost": 2, "CostKnown": True}, "settled", 2),
+], ids=["nothing_stored", "a_stored_winner"])
+def test_a_front_door_from_before_the_question_tells_the_stored_winner(
+    env: Any, door: Door, stored: dict[str, Any], status: str, cost: int | None,
+) -> None:
+    """However often it is asked, nothing counts against it: settles and refunds
+    go through the same breaker."""
+    held = Held(env)
+    door.stored = stored
+    for _ in range(fd.BREAKER_THRESHOLD + 1):
+        assert _status(held) == _view(held, status, cost)
+    assert door.seen == [ASKED, STORED] * (fd.BREAKER_THRESHOLD + 1)
+    assert held.ask("async_v1")[0] == 200 and len(door.settles()) == 1
+
+
+@pytest.mark.parametrize(("status", "asked"), [(404, fd.BREAKER_THRESHOLD + 1), (400, fd.BREAKER_THRESHOLD)])
+def test_the_plain_question_is_asked_once_and_its_400_is_a_failure(status: int, asked: int) -> None:
+    seen: list[httpx.Request] = []
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(status)
+
+    client = fd.FrontDoorClient(
+        lambda _budget: (DOOR,), timeout_seconds=60.0, clock=lambda: 0.0, transport=httpx.MockTransport(refuse))
+    for _ in range(fd.BREAKER_THRESHOLD + 1):
+        with pytest.raises(fd.FrontDoorUnavailable):
+            client.disposition(envelope="sealed")
+    assert len(seen) == asked
+
+
+def test_a_front_door_that_does_not_answer_leaves_the_hold_pending(env: Any, door: Door) -> None:
+    held = Held(env)
+    door.down = True
+    assert _status(held) == _view(held, "pending", None) and _recovered(held) == "intent_durable"
 
 
 def test_a_read_leaves_the_row_it_was_given_as_it_was(env: Any, door: Door) -> None:
@@ -124,16 +165,21 @@ def test_a_read_leaves_the_row_it_was_given_as_it_was(env: Any, door: Door) -> N
     assert told.settled and row == held.row() and not row.settled
 
 
-def test_a_settle_that_won_reads_as_finished_until_and_after_it_is_written(env: Any, door: Door) -> None:
+@pytest.mark.parametrize("took", [45.0, 1e300], ids=["45 s", "past what a timestamp holds"])
+def test_a_settle_that_won_reads_as_finished_until_and_after_it_is_written(env: Any, door: Door, took: float) -> None:
+    """When it ended is the time that its record says. The generation, which the
+    auditor writes at the row's time, has what elapsed."""
     held = Held(env)
-    held.ask("async_v1")
-    ((_path, sent),) = door.seen
+    assert held.older(elapsed_seconds=took)["disposition"] == "finalized"
+    (sent,) = door.settles()
+    record = json.loads(base64.b64decode(sent["Full"]))
     door.decided = {"Status": "settled", "Outcome": "settled", "Cost": sent["Charge"], "CostKnown": True}
     assert _status(held) == _view(held, "settled", sent["Charge"])
     write_winner(held.database, "auth-v1", sent)
-    asked, ended = len(door.seen), dt.datetime(2026, 10, 4, 12, 0, tzinfo=dt.UTC).isoformat()
-    held.store.get_generation = lambda found: SimpleNamespace(created_at=ended) if (
-        found == held.row().finalized_generation_id) else None
+    asked, began, ended = len(door.seen), held.row().created_at, record["finished_at"]
+    generation = held.store.get_generation(record["generation"]["generation_id"])
+    assert _instant(generation.created_at) == _instant(began)
+    assert (_instant(ended) - _instant(began)).total_seconds() == (45.0 if took == 45.0 else 0.0)
     assert _status(held) == _view(held, "settled", sent["Charge"], ended)
     assert _recovered(held) == "already_finalized"
     # The row answers, and the lease is asked no more.
