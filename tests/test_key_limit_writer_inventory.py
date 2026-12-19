@@ -230,7 +230,7 @@ REVIEWED_FINGERPRINTS = {
     ('src/trusted_router/storage_gcp_counters.py', 'key_limit_mirror_rows'): "6b6ce28598f6101740c081d57350b0253df69eb4e0963f56a93f95b6438c605c",
     ('src/trusted_router/storage_key_usage.py', 'api_key_usage_snapshot'): "4683ac05c272a0173e6130b0d375e609e238bfa8ed38495620fc3fef3011a542",
     ('src/trusted_router/storage_gcp_authorize.py', 'key_window_limit_decision'): "f53e6c86d4f78f815b7caf7d2f5fa87a2d11f3b1def5b846f5a6fc3e2c45cdeb",
-    ('src/trusted_router/storage_gcp.py', 'SpannerStore.typed_key_usage'): "63caf34eda6d27d8dc66ce131ff4537eaee16cc39341981bf081c4206d5a1b1f",
+    ('src/trusted_router/storage_gcp.py', 'SpannerStore.typed_key_usage'): "9f727a70201f8c5021ac956970999b1b88b75cdee4239c95266cb371dad07a4d",
     ('scripts/fastpath/authorize_vectors.py', 'build_world'): "02bae8644493a3797807596564153ccab72c192ff19e8f0553286b40d8d30484",
     ('scripts/fastpath/key_cap_vectors.py', '_scratch_table'): "4ba4859868f1230fe662e28d5efe2d487bcd3fa8d7139d06143c9cd008b2d5dc",
     ('scripts/fastpath/key_window_vectors.py', '_Snapshot.execute_sql'): "2147f0aeee09c61d52aa69bd1663ba11eabed6f548320f961aa40fd0b0f127bb",
