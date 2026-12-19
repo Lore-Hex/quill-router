@@ -10,7 +10,8 @@ that are due, claims those of one check, and ends it.
 A claim writes an id on its rows that is never used again, and when it runs out,
 after which another worker may claim them. Only the id lets a worker touch a row
 again, or send its email (holds). One whose claim ran out goes behind those that have
-been due since before it did. The batch that finds a claimed row leaves the claim and adds to the
+been due since before it did, and so does one that the store did not let this worker
+claim. The batch that finds a claimed row leaves the claim and adds to the
 generation, so its worker sees that there is more to check and leaves the row due.
 No worker has a claim on a row but while it makes that row's check, so a check that
 takes long is in no other's way.
@@ -25,7 +26,7 @@ import secrets
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from trusted_router.storage_gcp_io import run_in_transaction_with_retry
 
@@ -48,14 +49,23 @@ _TOLD = (*_KEY, "generation", "due_at", "pending_since", "total", "alerted")
 # way of no other. The index holds the pending rows alone, so reading it whole reads
 # no more than waits.
 _DUE_SQL = (
-    "SELECT workspace_id, key_hash, spend_window, window_start "
+    "SELECT workspace_id, key_hash, spend_window, window_start, due_at, "
+    "GREATEST(due_at, COALESCE(claimed_until, due_at)) AS since "
     "FROM tr_settle_followup@{FORCE_INDEX=tr_settle_followup_by_due} "
     "WHERE due_shard IS NOT NULL AND due_at IS NOT NULL AND due_at <= @now "
     "AND (claimed_until IS NULL OR claimed_until <= @now) "
-    "ORDER BY GREATEST(due_at, COALESCE(claimed_until, due_at)) LIMIT @limit"
+    "ORDER BY since LIMIT @limit"
 )
 
 Key = tuple[str, str, str, datetime]
+
+
+class Due(NamedTuple):
+    """A row that may be claimed, and could have been since."""
+
+    key: Key
+    due_at: datetime
+    since: datetime
 
 
 @dataclass(frozen=True)
@@ -134,14 +144,22 @@ class SpannerSettleFollowups:
         self._database = database
         self._pt = param_types
         self.clock = clock
+        # The due rows that the store did not let this worker claim, and when it last
+        # tried.
+        self._refused: dict[Key, datetime] = {}
 
-    def due(self, *, limit: int) -> list[Key]:
-        """The rows that may be claimed, those that could have been for longest first."""
+    def due(self, *, limit: int) -> list[Due]:
+        """The rows that may be claimed, those first that could have been for longest, or
+        whose claim the store refused this worker the longest ago: one that it always
+        refuses is then in the way of no other."""
         with self._database.snapshot() as snapshot:
-            return [tuple(row) for row in snapshot.execute_sql(
-                _DUE_SQL, params={"now": self.clock(), "limit": limit},
+            found = [Due(tuple(row[:-2]), *row[-2:]) for row in snapshot.execute_sql(
+                _DUE_SQL, params={"now": self.clock(), "limit": limit + len(self._refused)},
                 param_types={"now": self._pt.TIMESTAMP, "limit": self._pt.INT64},
             )]
+        self._refused = {row.key: self._refused[row.key] for row in found if row.key in self._refused}
+        found.sort(key=lambda row: self._refused.get(row.key, row.since))
+        return found[:limit]
 
     def claim(self, keys: list[Key]) -> Claim | None:
         """Claim those of the rows that may still be. None if none may: another worker
@@ -166,7 +184,11 @@ class SpannerSettleFollowups:
                 for row in rows
             )
 
-        rows = self._run(txn)
+        try:
+            rows = self._run(txn)
+        except Exception:
+            self._refused.update(dict.fromkeys(keys, now))
+            raise
         return Claim(claim_id, now, until, rows) if rows else None
 
     def holds(self, claim: Claim) -> bool:

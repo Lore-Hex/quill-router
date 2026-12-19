@@ -54,6 +54,7 @@ from trusted_router.storage_gcp_settle_followups import (
     CLAIM_SECONDS,
     Checked,
     Claim,
+    Due,
     Ended,
     Followup,
     Key,
@@ -76,14 +77,16 @@ LATE_AFTER_SECONDS = STALE_AFTER_SECONDS + CLAIM_SECONDS
 
 @dataclass
 class SettleFollowupDrainPass:
-    """A pass, whose store's passing failures are told of once they last."""
+    """A process's passes, whose store's passing failures are told of once they last."""
 
     failures: int = 0
+    queue: SpannerSettleFollowups | None = None
 
     def run(self, settings: Settings) -> dict[str, int] | None:
         """What the pass ended, or None if it could not reach its store."""
         try:
-            counts = drain_settle_followups(settings)
+            self.queue = self.queue or settle_followups()
+            counts = drain_settle_followups(settings, queue=self.queue)
         except Exception as exc:
             if not is_transient_store_error(exc):
                 raise
@@ -101,27 +104,30 @@ class SettleFollowupDrainPass:
         return counts
 
 
-def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups | None = None) -> dict[str, int]:
+def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups) -> dict[str, int]:
     """Make the checks that are due, the one that has waited longest first. Returns how
     many rows had each end. What is due again meanwhile, as a busy workspace's is, goes
     behind the rest. One whose claim or end the store did not take is in no other's
-    way, and its failure is the pass's once the others are made."""
+    way, and its failure is the pass's once the others it looked at are made: the next
+    pass begins with others."""
     if settings.service_surface not in {"control", "combined"}:
         raise RuntimeError("the settle follow-ups are the control plane's")
-    queue = queue if queue is not None else settle_followups()
     counts: Counter[str] = Counter()
     failure: Exception | None = None
     ends, asked = queue.clock() + timedelta(seconds=PASS_SECONDS), set[str]()
     for _ in range(LOOKS_PER_PASS):
+        at = queue.clock()
         due = queue.due(limit=ROWS_PER_LOOK)
-        for keys in _together(due):
+        with alerts_once(_once_an_hour(asked, at)):
+            _alert_late(due, at)
+        for keys in _together(row.key for row in due):
             try:
                 counts.update(_make(keys, settings, queue, asked))
             except Exception as exc:  # noqa: BLE001 - raised below
                 failure = failure or exc
             if queue.clock() >= ends:
                 break
-        if len(due) < ROWS_PER_LOOK or queue.clock() >= ends:
+        if failure is not None or len(due) < ROWS_PER_LOOK or queue.clock() >= ends:
             break
     if counts:
         safe_log(
@@ -151,10 +157,8 @@ def _make(keys: list[Key], settings: Settings, queue: SpannerSettleFollowups, as
     claim = queue.claim(keys)
     if claim is None:
         return []
-    with alerts_once(_once_an_hour(asked, claim.at)):
-        _alert_late(claim)
-        checked = _check_budgets(claim, settings, queue) if claim.rows[0].key_hash else [
-            _check_workspace(claim.rows[0], settings)]
+    checked = _check_budgets(claim, settings, queue) if claim.rows[0].key_hash else [
+        _check_workspace(claim.rows[0], settings)]
     at = queue.clock()
     ended = queue.finish(claim, checked)
     with alerts_once(_once_an_hour(asked, at)):
@@ -232,9 +236,11 @@ def _once_an_hour(asked: set[str], at: datetime) -> Callable[[list[str]], bool]:
     return first
 
 
-def _alert_late(claim: Claim) -> None:
-    """As of the claim: this worker may have stopped since, and another made the check."""
-    late = max((claim.at - row.due_at).total_seconds() for row in claim.rows)
+def _alert_late(due: Iterable[Due], at: datetime) -> None:
+    """As of the look, at, and before any claim: a claim whose answer is lost each time
+    would hide that its rows wait, and this worker may have stopped since the look, and
+    another made the check."""
+    late = max(((at - row.due_at).total_seconds() for row in due), default=0)
     if late >= LATE_AFTER_SECONDS:
         ops_alert(
             f"ALERT settle follow-ups late overdue_seconds={int(late)}; the refill checks, budget "

@@ -54,7 +54,8 @@ class Rows:
         due = [row for row in self.rows.values() if row["due_at"] is not None and row["due_at"] <= now
                and (row["claimed_until"] is None or row["claimed_until"] <= now)]
         due.sort(key=lambda row: max(row["due_at"], row["claimed_until"] or row["due_at"]))
-        return [tuple(row[name] for name in _KEY) for row in due[:params["limit"]]]
+        return [(*(row[name] for name in (*_KEY, "due_at")), max(row["due_at"], row["claimed_until"] or row["due_at"]))
+                for row in due[:params["limit"]]]
 
     def read(self, table: str, columns: tuple[str, ...], keyset: Any) -> list[tuple[Any, ...]]:
         assert table == "tr_settle_followup"
@@ -135,7 +136,7 @@ class Table:
 
     def claim(self, limit: int = 50) -> Claim | None:
         """All that is due, as one check's."""
-        return self.queue.claim(self.queue.due(limit=limit))
+        return self.queue.claim([row.key for row in self.queue.due(limit=limit)])
 
     def claimed(self, limit: int = 50) -> Claim:
         claim = self.claim(limit)
@@ -206,8 +207,7 @@ def what_a_claim_ran_out_on_goes_behind_the_rest(table: Table) -> None:
         table.batch(windows={("daily", TODAY): 7}, workspace=False)
         table.now += LEASE
         assert _only(table.claimed(limit=1)).window == "daily"
-        found = table.queue.due(limit=1)
-        assert [key[1] for key in found] == [""]
+        assert [(row.key[1], row.due_at, row.since) for row in table.queue.due(limit=1)] == [("", NOW, table.now)]
         table.queue.told(table.workspace, table.key, [("daily", TODAY, 7)])
         row = table.row()
         assert row is not None and row["due_at"] == NOW
@@ -401,7 +401,7 @@ def a_check_of_a_window_that_is_no_clocks_ends_too(table: Table) -> None:
 def two_that_look_at_once_do_not_both_claim(table: Table) -> None:
     table.batch(windows={("daily", TODAY): 7, ("weekly", TODAY): 7})
     late = table.worker()
-    due = late.due(limit=50)
+    due = [row.key for row in late.due(limit=50)]
     won = table.claimed()
     before = table.rows()
     assert late.claim(due) is None and table.rows() == before and table.holds(won) == [True] * 3

@@ -1284,7 +1284,8 @@ follow-ups are per workspace and per key:
   ends it at once. A check takes a workspace's row, or a key's rows that are due, one
   of each window. So a check that takes long, or fails, or whose worker stops, is in
   no other's way: every process that runs the drain goes on with the others, and one
-  whose claim ran out goes behind those that have been due since before that. A
+  whose claim ran out goes behind those that have been due since before that, as
+  does one whose claim the store refuses a process, in that process's own order. A
   claim is an id
   written on the rows, 16 random bytes, new on every claim and never reused, and
   when the claim runs out, five minutes later, after which the next claim takes them
@@ -1344,7 +1345,7 @@ follow-ups are per workspace and per key:
   once told asks for no more checks. Just before it is sent the worker looks
   that the row is still its own and that nobody was told of it, and once it is
   the row is marked at once. An email that was not sent is sent again five minutes
-  later, unless the owner's address is one that no mail can have, or one that we
+  later, or with the key's next batch if that is sooner, unless the owner's address is one that no mail can have, or one that we
   send nothing to since mail to it bounced or was complained of, which the worker
   looks at before it sends. That ends the check, as it does today, and it stays
   ended if the address is let in again.
