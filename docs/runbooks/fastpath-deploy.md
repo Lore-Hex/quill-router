@@ -336,7 +336,11 @@ door of the release before refuses a settle that states an origin, whatever the
 two switches say. On rollback, first stop every sender of an origin, before any front door goes
 back:
 
-1. stop the load generator or put it back;
+1. stop the load generator, and leave it stopped until the nodes are back. One
+   put back to the readers' release still states an origin; one from before it
+   states none, but refuses an answer that has a `digest` and sends its settle
+   again, so that one starts only once `AnswerDigest` is off on every node too
+   (above);
 2. set `TR_FASTPATH_FULL_RECORD` to false on the routers of every region, then
    deploy the settle drain, which keeps its copied value until then;
 3. check that no revision with the setting on still serves, of the routers in
@@ -581,6 +585,12 @@ gcloud compute instances describe NODE --zone=ZONE --project=quill-cloud-proxy \
   --format='value(metadata.startup-script)' | grep -c 'attribute fastpath-release-sha256)'
 ```
 
+A pin whose release compares records (`CompareRecords` in
+`service.Defaults()`) has `local.fastpath_record_compare = true` in the same
+change, and one whose release does not has `false`:
+`tests/test_fastpath_record_compare_alert.py` holds the two together. The pin
+that turns it true is followed by "Turning the record comparer on" below.
+
 The workflow never overwrites a published object: each upload carries
 `--if-generation-match=0`, a run for an already published commit leaves a
 byte-identical object alone and fails on one that differs, and
@@ -678,6 +688,44 @@ take stops it before either role starts, on both nodes, restarted into the
 same refusal. So a new flag lands with or after the pin of a release that
 takes it, never before: `tests/test_fastpath_p1.py` holds the unit's flags
 to the command of the release `infra/fastpath.tf` pins.
+
+## Turning the record comparer on
+
+The record comparer (`docs/design/fast-admission-terminals.md` section 8, step
+7; `fastpath-alerts.md`, "The record comparer") runs on every node of a release
+whose defaults have it, with no flag in the unit. Whoever owns the ring key
+`record-compare` reads. The policy on its lines' absence goes on with the pin
+(`local.fastpath_record_compare`), and cannot see a comparer that never began:
+an absence is only of a series that had a point after the policy was last
+changed. So the literal set `true` proves nothing by itself, and the gate below
+is what does. In order:
+
+1. Apply the pin with `local.fastpath_record_compare = true`. The policy is on
+   from here and sees nothing yet.
+2. Restart every node onto the release ("Taking a pinned release"), and read from
+   each one's process that `-compare-records=false` is not in its arguments.
+3. **Gate: a line from the owner, counted after the policy was changed.** A node
+   that takes the key reads the hour before within a minute or two, so the
+   command in `fastpath-alerts.md`, "The record comparer", has a line from a node
+   on the new release that soon. Then the metric has it too, which takes a few
+   minutes:
+
+   ```bash
+   gcloud monitoring policies list --project=quill-cloud-proxy \
+     --filter='displayName="TR Fast path: record comparer, no window read"' \
+     --format='value(enabled,mutationRecord.mutateTime)'
+   curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+     https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+     --data-urlencode 'filter=metric.type="logging.googleapis.com/user/fastpath_record_compare_window"' \
+     --data-urlencode "interval.startTime=$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))')" \
+     --data-urlencode "interval.endTime=$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" \
+     | jq '.timeSeries[]?.points[0]'
+   ```
+
+   The step is done once the policy is enabled and a point with a value above 0
+   ends after its `mutateTime`. No line means that the owner does not compare:
+   read its lines (`fastpath-alerts.md`) before going on. Any later change of the
+   policy needs the second half again.
 
 ## Turning the fleet audit on
 

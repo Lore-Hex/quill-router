@@ -1188,7 +1188,9 @@ def test_no_exclusion_matches_a_line_a_fast_path_alert_or_log_metric_reads() -> 
             assert not matches_either_way(_filter(exclusion), entry), (read_filter, exclusion)
     # The fixture of each kind matches only its own policy.
     assert not matches(reads[0][0], reads[1][1])
-    assert not matches(reads[3][0], reads[5][1])
+    by_kind = dict(zip([entry["labels"]["fastpath_alert"] for entry in COMMIT_BUDGET_ALERTS],
+                       reads[-len(COMMIT_BUDGET_ALERTS) :], strict=True))
+    assert not matches(by_kind["commit_too_large"][0], by_kind["lease_quarantined"][1])
 
 
 SYNTHETIC_CANARY_NODE = "node-canary"

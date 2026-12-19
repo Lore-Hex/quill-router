@@ -74,6 +74,13 @@ def test_the_policy_fires_before_a_window_is_missed() -> None:
     runbook = _read("docs", "runbooks", "fastpath-alerts.md")
     assert f'display_name = "{display}"' in policy
     assert f"**{display}**" in runbook and "\n## The record comparer\n" in runbook
+    # An absence is only of a series that has had a point, so the pin that
+    # turns the policy on is followed by a look for the first one.
+    deploy = _read("docs", "runbooks", "fastpath-deploy.md")
+    turning_on = deploy[deploy.index("\n## Turning the record comparer on\n") :]
+    turning_on = turning_on[: turning_on.index("\n## ", 4)]
+    assert "**Gate: a line from the owner, counted after the policy was changed.**" in turning_on
+    assert "logging.googleapis.com/user/fastpath_record_compare_window" in turning_on and display in turning_on
     assert 'severity     = "ERROR"' in policy
     assert "notification_channels = local.fastpath_alert_channels" in policy
 

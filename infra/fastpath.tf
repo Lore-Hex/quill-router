@@ -822,7 +822,9 @@ locals {
   # from the release after #3661's: true turns on the policy on its line's
   # absence (infra/fastpath_alerts.tf) and changes no node. The pin of the
   # first release that does makes it true, and a pin of one that does not
-  # makes it false again.
+  # makes it false again. The policy sees nothing until a line is counted after
+  # it is turned on (docs/runbooks/fastpath-deploy.md, "Turning the record
+  # comparer on").
   fastpath_record_compare = false
   # The money settings (docs/design/fast-admission-widening.md (b), WS0 of
   # section 8.2): a lease needs effective trust tier 3 (1 since 2026-11-13,

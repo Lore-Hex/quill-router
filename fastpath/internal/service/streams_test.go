@@ -7,8 +7,10 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -207,27 +209,46 @@ func TestAReapAnswersWithTheHeartbeatItChargedAt(t *testing.T) {
 	t.Cleanup(db.Close)
 	ps, log := fakePubSub(t)
 	a, b := listen(t), listen(t)
+	// Nothing here is a matter of how fast the machine is. Every time that a
+	// part waits for another, and every life of a lease, a hold or a heartbeat,
+	// is far longer than the test takes; and what is to end by its time ends
+	// once the test moves the clock that tells it: b's, for a stream that b
+	// reaps, and the auditor's, for what b leaves behind.
+	const far = time.Hour
+	var ahead atomic.Int64
+	bsClock := func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
 	configured := func(ln net.Listener) Config {
-		cfg := short(config(ln))
+		cfg := config(ln)
 		cfg.Owner.StreamReap = owner.StreamReap{}
-		cfg.Store.MaxLife = 15 * time.Second
+		cfg.Store.LiveFor, cfg.Store.PublishDeadline, cfg.Store.Grace = far, far, 2*far
+		cfg.Store.Window, cfg.Store.MaxLife = 24*far, 24*far
+		cfg.Owner.HeartbeatEvery, cfg.Owner.AnswerWait = far, far
+		cfg.FrontDoor.OwnerWait, cfg.FrontDoor.PeerWait, cfg.FrontDoor.PublishWait, cfg.FrontDoor.PublishMax = far, far, far, far
+		cfg.FrontDoor.AppendWithin, cfg.FrontDoor.AnswerWithin = far, 5*far
+		cfg.Owner.TopUps.IdleAfter, cfg.Owner.TopUps.MaxLife = 24*far, 24*far
+		cfg.Owner.RenewEvery, cfg.Runtime.CommitEvery, cfg.Ticker.Every, cfg.Pending.Every = 200*time.Millisecond,
+			200*time.Millisecond, 200*time.Millisecond, 200*time.Millisecond
 		return cfg
 	}
 	stops := map[net.Listener]func(){}
 	for _, ln := range []net.Listener{a, b} {
 		cfg := configured(ln)
 		cfg.Auditor = false
+		if ln == b {
+			cfg.ownerClock = bsClock
+		}
 		stops[ln] = start(t, cfg, Clients{Spanner: db, PubSub: ps})
 	}
 	member := configured(a)
 	member.Admission, member.Address, member.Listener = false, storetest.UniqueID("auditor"), nil
-	stopAuditor := start(t, member, Clients{Spanner: db, PubSub: ps})
+	// Past the end of every lease of b's, and of every hold of them.
+	member.auditorClock = func() time.Time { return bsClock().Add(72 * far) }
 	s, err := store.New(db, member.Store)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ws := ownedBy(t, db, b, a, b)
-	gw := frontdoor.Gateway{Client: &http.Client{Timeout: 10 * time.Second}, Base: "http://" + a.Addr().String()}
+	gw := frontdoor.Gateway{Client: &http.Client{Timeout: far}, Base: "http://" + a.Addr().String()}
 
 	type stream struct {
 		name, sealed string
@@ -244,7 +265,7 @@ func TestAReapAnswersWithTheHeartbeatItChargedAt(t *testing.T) {
 	streamed := func(name string, to net.Listener, last *record.ReapSnapshot) *stream {
 		t.Helper()
 		x := &stream{name: name, last: last}
-		eventually(t, 20*time.Second, "an admission by b", func() (bool, error) {
+		eventually(t, 2*time.Minute, "an admission by b", func() (bool, error) {
 			got, err := gw.Authorize(ctx, frontdoor.AuthorizeOf{Workspace: ws, Request: name, Estimate: 40, Stream: true,
 				Boot: []byte("boot")})
 			if err != nil || got.Status != frontdoor.Admitted {
@@ -284,26 +305,24 @@ func TestAReapAnswersWithTheHeartbeatItChargedAt(t *testing.T) {
 		}
 		return got
 	}
-	reaped := func(x *stream) {
-		t.Helper()
-		eventually(t, time.Minute, x.name+" reaped", func() (bool, error) {
-			d, err := s.Disposition(ctx, x.at.Auth)
-			return err == nil && d.Outcome == "reaped_snapshot", err
-		})
-	}
-
 	streams := []*stream{
 		streamed("the owner's", b, &record.ReapSnapshot{Counts: counts, Endpoint: strings.Repeat("<", record.MaxEndpoint), Charge: 25}),
 		streamed("the owner's at nothing", a, &record.ReapSnapshot{Endpoint: "endpoint"}),
 	}
+	// No auditor runs yet, so it is b that reaps them, once the heartbeats'
+	// time and the grace are up.
+	ahead.Add(int64(4 * far))
 	for _, x := range streams {
-		reaped(x)
 		// Its reap's record in the log names the digest.
-		for _, m := range log.Messages() {
-			if r, err := record.Decode(m.Data); err == nil && r.Auth == x.at.Auth && r.Kind == record.Reap {
-				x.digest = r.Digest
+		eventually(t, 2*time.Minute, x.name+" reaped by its owner", func() (bool, error) {
+			for _, m := range log.Messages() {
+				if r, err := record.Decode(m.Data); err == nil && r.Auth == x.at.Auth && r.Kind == record.Reap {
+					x.digest = r.Digest
+					return true, nil
+				}
 			}
-		}
+			return false, nil
+		})
 		if len(x.digest) != record.DigestSize {
 			t.Fatalf("%s: its reap's record names the digest %x", x.name, x.digest)
 		}
@@ -318,9 +337,21 @@ func TestAReapAnswersWithTheHeartbeatItChargedAt(t *testing.T) {
 		streamed("the auditor's at nothing", b, &record.ReapSnapshot{Endpoint: "endpoint"}),
 		streamed("silent", a, nil),
 	}
+	// b's clock has not moved since, so it leaves them as they are, and the
+	// auditor's first look is past the end of each.
 	stops[b]()
+	for _, m := range log.Messages() {
+		if r, err := record.Decode(m.Data); err == nil && r.Kind == record.Reap &&
+			slices.ContainsFunc(handedOff, func(x *stream) bool { return x.at.Auth == r.Auth }) {
+			t.Fatalf("b reaped %s", r.Auth)
+		}
+	}
+	stopAuditor := start(t, member, Clients{Spanner: db, PubSub: ps})
 	for _, x := range handedOff {
-		reaped(x)
+		eventually(t, 2*time.Minute, x.name+" reaped", func() (bool, error) {
+			d, err := s.Disposition(ctx, x.at.Auth)
+			return err == nil && d.Outcome == "reaped_snapshot", err
+		})
 	}
 	streams = append(streams, handedOff...)
 	checkAnswers := func(from string) {
@@ -345,7 +376,7 @@ func TestAReapAnswersWithTheHeartbeatItChargedAt(t *testing.T) {
 		leases[x.at.Lease] = true
 	}
 	for lease := range leases {
-		eventually(t, time.Minute, "the lease closed and its records written", func() (bool, error) {
+		eventually(t, 2*time.Minute, "the lease closed and its records written", func() (bool, error) {
 			row, err := db.Single().ReadRow(ctx, "tr_lease", spanner.Key{ws, lease}, []string{"state", "retire_at"})
 			if err != nil {
 				return false, err

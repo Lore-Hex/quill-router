@@ -169,6 +169,10 @@ type Config struct {
 	// edgeClock, when set, is the edge's clock (time.Now otherwise): the
 	// tests' clock ahead of the emulator's.
 	edgeClock func() time.Time
+	// ownerClock and auditorClock, when set, are the owner's clock and the
+	// auditor's, its ticker's too (time.Now otherwise): a test's, which makes
+	// a stream's reap or a lease's end come when the test says.
+	ownerClock, auditorClock func() time.Time
 }
 
 // Defaults is the spike's configuration, but for what a deployment names:
@@ -1109,7 +1113,15 @@ func (p *parts) leave() {
 
 // ownersClock is a reading of the owner's clock, offset as the
 // configuration says.
-func (c Config) ownersClock() time.Time { return time.Now().Add(c.ClockOffset) }
+func (c Config) ownersClock() time.Time { return orNow(c.ownerClock)().Add(c.ClockOffset) }
+
+// orNow is a clock, time.Now for nil.
+func orNow(clock func() time.Time) func() time.Time {
+	if clock == nil {
+		return time.Now
+	}
+	return clock
+}
 
 func (p *parts) wait() {
 	<-p.ctx.Done()
@@ -1364,7 +1376,7 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 		p.stop(node.Stop)
 	}
 	rc := cfg.Runtime
-	rc.Store, rc.Records, rc.Alert, rc.Clock = s, auditor.FromRecords(records), cfg.Alert, time.Now
+	rc.Store, rc.Records, rc.Alert, rc.Clock = s, auditor.FromRecords(records), cfg.Alert, orNow(cfg.auditorClock)
 	rt, err := auditor.New(rc)
 	if err != nil {
 		return err
@@ -1392,7 +1404,7 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 	})
 
 	tc := cfg.Ticker
-	tc.Store, tc.Log, tc.Region, tc.Clock = s, auditor.FromLog(settle), cfg.Region, time.Now
+	tc.Store, tc.Log, tc.Region, tc.Clock = s, auditor.FromLog(settle), cfg.Region, orNow(cfg.auditorClock)
 	ticker, err := auditor.NewTicker(tc)
 	if err != nil {
 		return err
@@ -1665,7 +1677,7 @@ func holdOf(keys [][]byte) func(sealed string) (auditor.SealedHold, bool) {
 	return func(sealed string) (auditor.SealedHold, bool) {
 		e, err := frontdoor.OpenWith(keys, sealed)
 		return auditor.SealedHold{Auth: e.Auth, Lease: store.LeaseRef{Workspace: e.Workspace, LeaseID: e.Lease},
-			Estimate: e.Estimate, EndOfLife: e.EndOfLife}, err == nil
+			Estimate: e.Estimate, Stream: e.Stream, EndOfLife: e.EndOfLife}, err == nil
 	}
 }
 

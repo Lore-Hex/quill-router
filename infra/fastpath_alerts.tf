@@ -488,8 +488,12 @@ resource "google_monitoring_alert_policy" "fastpath_fleet_audit_absent" {
 # not and a quiet window too: a line every ten minutes while the comparer
 # keeps up. No line for 45 minutes is no node comparing, or a window that
 # takes too long to read for it to keep up. A node that takes the key reads
-# the hour before, so a window is missed only if no node compares for longer
-# than that. A node cannot see its own silence, so this is Cloud
+# the hour before, so a silence misses a window only if no node compares for
+# longer than that; three failed reads miss one too, with lines that say
+# complete=false, which this does not see. Nor does it see a comparer that
+# never wrote a line since the policy was last changed: an absence is of a
+# series that had a point since (docs/runbooks/fastpath-deploy.md, "Turning the
+# record comparer on"). A node cannot see its own silence, so this is Cloud
 # Monitoring's to see, as the fleet audit's is, and is summed over the nodes
 # for the same reason. The policy is on with the pin of a release that
 # compares (local.fastpath_record_compare in infra/fastpath.tf).
