@@ -23,7 +23,6 @@ from tests.fakes.spanner import make_fake_store
 from trusted_router import (
     catalog,
     config,
-    stage_d,
     storage_gcp,
     storage_gcp_authorize,
     storage_gcp_batch_dml,
@@ -1590,25 +1589,6 @@ def test_golden_vectors_match_script_and_literal_digests() -> None:
     assert dt.datetime.fromisoformat(minimal["finished_at"].replace("Z", "+00:00")) == dt.datetime(
         2026, 10, 14, 12, 0, 0, tzinfo=dt.UTC,
     )
-
-
-def test_the_comparer_has_every_route_whose_prices_python_freezes() -> None:
-    """The list that it has is Python's, and Python bills by the prices frozen at
-    each of them and at no other."""
-    assert VEC.OUTPUT_ROUTES.read_text(encoding="utf-8") == VEC.render_routes(), (
-        f"{VEC.OUTPUT_ROUTES.name} is stale: run "
-        "PYTHONPATH=src .venv/bin/python scripts/fastpath/full_record_vectors.py"
-    )
-    for reason, routes in VEC.frozen_routes().items():
-        for endpoint_id in (*routes, "fixture-lab/model-v1@fixture-provider/prepaid"):
-            model, at = endpoint_id.split("@")
-            endpoint = VEC._priced_as_the_fixture(model, at.removesuffix("/prepaid"))
-            auth = VEC._authorization(
-                "gwa-frozen", model_id=model, provider=endpoint.provider, endpoint_id=endpoint_id,
-                candidate_model_ids=[model], candidate_endpoint_ids=[endpoint_id], stage_d_reason=reason,
-                pricing_snapshot=stage_d.canonical_pricing_snapshot(stage_d.endpoint_pricing_document([endpoint])),
-            )
-            assert (stage_d.billing_pricing_snapshot(auth) is not None) == (endpoint_id in routes), (reason, endpoint_id)
 
 
 def test_the_comparer_requires_what_python_cannot_read_a_generation_without() -> None:

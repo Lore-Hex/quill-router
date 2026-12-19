@@ -705,10 +705,12 @@ is what does. In order:
 2. Restart every node onto the release ("Taking a pinned release"), and read from
    each one's process that `-compare-records=false` is not in its arguments.
 3. **Gate: a line from the owner, counted after the policy was changed.** A node
-   that takes the key reads the hour before within a minute or two, so the
-   command in `fastpath-alerts.md`, "The record comparer", has a line from a node
-   on the new release that soon. Then the metric has it too, which takes a few
-   minutes:
+   that takes the key begins to read the hour before within a minute or two, and
+   writes a window's line once it has read it, at most 200 packs and settles a
+   second: the command in `fastpath-alerts.md`, "The record comparer", has a line
+   from a node on the new release that soon after, seconds for a quiet window and
+   minutes for one of tens of thousands of settles. Then the metric has it too,
+   which takes a few minutes:
 
    ```bash
    gcloud monitoring policies list --project=quill-cloud-proxy \
@@ -723,8 +725,9 @@ is what does. In order:
    ```
 
    The step is done once the policy is enabled and a point with a value above 0
-   ends after its `mutateTime`. No line means that the owner does not compare:
-   read its lines (`fastpath-alerts.md`) before going on. Any later change of the
+   ends after its `mutateTime`. No line in twenty minutes means that the owner
+   does not compare, or is too slow for what it reads: read its lines
+   (`fastpath-alerts.md`) before going on. Any later change of the
    policy needs the second half again.
 
 ## Turning the full record on
@@ -732,7 +735,7 @@ is what does. In order:
 `TR_FASTPATH_FULL_RECORD` makes Python send, with each leased settle, the record
 that the comparer compares (`docs/design/fast-admission-terminals.md` section 8,
 step 7). A service that has it off sends a short one, which nothing is compared
-of and nothing pages for. So the step is not done until every service that
+of, and nothing pages for but work done late. So the step is not done until every service that
 settles has it on. In order:
 
 1. Every node and the load generator run a release whose defaults send origins
@@ -767,8 +770,10 @@ settles has it on. In order:
    line, whose `authorization_id` is then in a service's `fastpath full record
    too large, sent short` (the same section has both commands). When a window
    fails, the two are looked for again from the one after it:
-   - `compared=0` is a window without traffic of the fast path's. It shows
-     nothing, and is no fault.
+   - `settles` the same as `short_load` is a window without traffic of the fast
+     path's. It shows nothing, and is no fault. `compared=0` with more settles
+     than that is a window of nothing but short records of Python's, and is read
+     as they are, below.
    - A short record that no service says was too large was sent by a revision
      that had the setting off. It was sent no later than `terminal_at` of its
      row in `tr_gateway_authorization`, read by its key, `authorization_id`. If
