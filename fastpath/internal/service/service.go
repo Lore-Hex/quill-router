@@ -1262,7 +1262,7 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	if cfg.CompareRecords {
 		cc := cfg.Compare
 		cc.Store, cc.Members, cc.Self, cc.Alert = s, members, cfg.Address, cfg.Alert
-		cc.Open = holdOf(append([][]byte{cfg.Key}, cfg.AcceptKeys...))
+		cc.Open = cfg.openHold
 		comparer, err := auditor.NewComparer(cc)
 		if err != nil {
 			return err
@@ -1423,7 +1423,7 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 	pc := cfg.Pending
 	pc.Store, pc.Records, pc.Alert = s, auditor.FromRecords(records), cfg.Alert
 	if cfg.WriteSettles {
-		pc.Settles = &auditor.SettleRowsConfig{Store: s, Open: holdOf(append([][]byte{cfg.Key}, cfg.AcceptKeys...))}
+		pc.Settles = &auditor.SettleRowsConfig{Store: s, Open: cfg.openHold}
 	}
 	pending, err := auditor.NewPending(pc)
 	if err != nil {
@@ -1694,14 +1694,12 @@ func ownerTallyLine(t owner.Tally, c settlelog.Calls) string {
 		c.Batches, c.Hedges, c.Won, c.Withheld, c.WithheldSize)
 }
 
-// holdOf opens an envelope any of the keys sealed, for the record comparer and
-// the settle writer.
-func holdOf(keys [][]byte) func(sealed string) (auditor.SealedHold, bool) {
-	return func(sealed string) (auditor.SealedHold, bool) {
-		e, err := frontdoor.OpenWith(keys, sealed)
-		return auditor.SealedHold{Auth: e.Auth, Lease: store.LeaseRef{Workspace: e.Workspace, LeaseID: e.Lease},
-			Estimate: e.Estimate, Stream: e.Stream, EndOfLife: e.EndOfLife}, err == nil
-	}
+// openHold opens an envelope that any of the keys a process takes sealed, for
+// the record comparer and the settle writer.
+func (c Config) openHold(sealed string) (auditor.SealedHold, bool) {
+	e, err := frontdoor.OpenWith(append([][]byte{c.Key}, c.AcceptKeys...), sealed)
+	return auditor.SealedHold{Auth: e.Auth, Lease: store.LeaseRef{Workspace: e.Workspace, LeaseID: e.Lease},
+		Estimate: e.Estimate, Stream: e.Stream, EndOfLife: e.EndOfLife}, err == nil
 }
 
 // frontDoorTallyLine is the front door's period line: the settles whose

@@ -134,9 +134,9 @@ func TestAnAdmissionNodeWithRecordCompareAlertsMissingRecord(t *testing.T) {
 
 // The comparer ties a row to its winner by the envelope the row carries, which
 // any key the node takes may have sealed.
-func TestHoldOfOpensWhatTheNodesKeysSealed(t *testing.T) {
+func TestOpenHoldOpensWhatTheNodesKeysSealed(t *testing.T) {
 	old, stranger := bytes.Repeat([]byte{7}, frontdoor.MinKeySize), bytes.Repeat([]byte{8}, frontdoor.MinKeySize)
-	open := holdOf([][]byte{key, old})
+	cfg := Config{Key: key, AcceptKeys: [][]byte{old}}
 	want := auditor.SealedHold{Auth: "lease-auth", Lease: store.LeaseRef{Workspace: "ws", LeaseID: "l-1"},
 		Estimate: 640, Stream: true, EndOfLife: time.Date(2026, 10, 14, 14, 0, 0, 123456789, time.UTC)}
 	for name, tc := range map[string]struct {
@@ -148,7 +148,7 @@ func TestHoldOfOpensWhatTheNodesKeysSealed(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if hold, ok := open(sealed); ok != tc.want || ok && hold != want {
+		if hold, ok := cfg.openHold(sealed); ok != tc.want || ok && hold != want {
 			t.Errorf("%s: %+v, %t", name, hold, ok)
 		}
 	}
