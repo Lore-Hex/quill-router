@@ -634,8 +634,6 @@ def _is_deployed(api_key: str, native_id: str) -> bool | None:
 def _apply_deployment_holds(discovered: dict[str, dict[str, Any]]) -> None:
     held = {row["id"] for row in _held_rows()} & discovered.keys()
     on_sale = {row["id"] for row in _manifest_rows() if row.get("routable") is not False}
-    for model_id in held:
-        discovered[model_id].update(routable=False, routable_reason=_UNDEPLOYED_REASON)
     doubtful = {
         model_id for model_id in on_sale & discovered.keys()
         if discovered[model_id].get("upstream_id") in _DOUBTFUL_NATIVE_IDS
