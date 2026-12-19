@@ -478,8 +478,8 @@ def _unrecordable(authorization: GatewayAuthorization, generation: Generation | 
 
 
 def _numbers_fit(value: Any) -> bool:
-    """Whether Spanner keeps every number in it: a whole one as an INT64, and a float
-    that JSON has. The commit that writes the rows would fail on any other."""
+    """Whether a row can hold every number in it: a whole one that is an INT64, and a
+    float that JSON has. The commit that writes the rows can fail on any other."""
     if isinstance(value, int):
         return -(2**63) <= value < 2**63
     if isinstance(value, float):

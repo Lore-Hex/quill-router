@@ -455,9 +455,9 @@ served the request is held to what the row let in, before a lease is asked of it
 and before a hold reaped at nothing gets its records from it. So is the endpoint that a
 reap says it charged at: one that the row did not let in is an error and a retry,
 with nothing written, for a settle, a refund, the drain and the reaper. And a whole
-number past an INT64, the row's or the settle's, is in no record that is sent, since
-Spanner keeps none and the rows could never be written. These are the
-auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
+number past an INT64, the row's or the settle's, is in no record that is sent: no
+column holds one, and Spanner refuses the JSON of most, so the rows could never be
+written. These are the auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
 Python takes of some two thousand changed ones, and the auditor has to write each.
 
 What a row was admitted with cannot all be told by the row: its estimate, its
