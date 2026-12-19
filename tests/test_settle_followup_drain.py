@@ -676,6 +676,22 @@ def test_a_mail_is_written_down_before_the_rest_of_its_claim_is_checked(drain: D
     assert drain.run() == {"finished": 2, "lost": 1} and len(drain.mail) == 1
 
 
+def test_all_that_no_mail_told_of_is_written_down_at_once(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A claim of keys that are under their budgets is one transaction, and not one a key."""
+    for used in (1, 2, 3):
+        drain.table.key = drain.new_key()
+        drain.table.batch(windows={("daily", TODAY): used}, workspace=False)
+    parts: list[int] = []
+    finish = drain.table.queue.finish
+
+    def counted(claim: Any, checked: Any) -> Any:
+        parts.append(len(claim.rows))
+        return finish(claim, checked)
+
+    monkeypatch.setattr(drain.table.queue, "finish", counted)
+    assert drain.run() == {"finished": 3} and parts == [3] and not drain.mail
+
+
 # SES says the last of an address of ours too.
 @pytest.mark.parametrize("sent", [False, RuntimeError("SES"), EmailAddressRejected()])
 def test_a_mail_that_was_not_sent_is_sent_later(drain: Drain, sent: Any) -> None:
