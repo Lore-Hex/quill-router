@@ -28,7 +28,11 @@ from pydantic import TypeAdapter, ValidationError
 
 from trusted_router.storage_gcp_batch_dml import DmlStatement
 from trusted_router.storage_gcp_codec import json_body
-from trusted_router.storage_models import AmbiguousGatewayRequestId, GatewayAuthorization
+from trusted_router.storage_models import (
+    AmbiguousGatewayRequestId,
+    GatewayAuthorization,
+    generation_id_for_authorization,
+)
 from trusted_router.types import UsageType
 
 AUTHORIZATION_TABLE = "tr_gateway_authorization"
@@ -89,6 +93,10 @@ _REQUIRED_AUTHORIZATION_FIELDS: tuple[str, ...] = tuple(
 
 class AuthorizationDataError(ValueError):
     """A persisted authorization value violates the typed-column contract."""
+
+    # The workspace and the key hash by the row's columns, when a read of it
+    # raised this: nobody else is to be told that there is such a row.
+    owner: tuple[str, str] | None = None
 
 
 def authorization_typed_columns(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -435,19 +443,20 @@ def _let_in_as_written(row: GatewayAuthorization) -> bool:
 def _ended_as_written(row: GatewayAuthorization, reaped_at_nothing: bool) -> bool:
     """Whether a marked row is open, or ended as one of the writes of its end
     leaves it: settled, or reaped at a heartbeat, with a generation, or refunded
-    at no cost and with none, unless a zero reap's settle came after it."""
+    at no cost and with none, unless a zero reap's settle came after it. Each
+    of them makes the generation's id of the row's own."""
     outcome, cost, generation = row.finalization_outcome, row.finalized_cost_microdollars, row.finalized_generation_id
-    by = (row.finalized_model_id, row.finalized_provider, row.finalized_region)
+    by = (row.finalized_model_id, row.finalized_provider)
     tokens = (row.finalized_input_tokens, row.finalized_output_tokens, row.finalized_reasoning_tokens,
               row.finalized_cached_input_tokens)
     if not row.settled:
-        return not reaped_at_nothing and (outcome, cost, generation, row.finalized_usage_type, *by, *tokens) == (None,) * 11
-    if cost is None or cost < 0 or row.finalized_usage_type != UsageType.CREDITS:
+        return not reaped_at_nothing and (
+            outcome, cost, generation, row.finalized_usage_type, row.finalized_region, *by, *tokens) == (None,) * 11
+    if cost is None or cost < 0 or row.finalized_usage_type != UsageType.CREDITS or row.finalized_region != row.region:
         return False
     if generation is None:
-        return outcome == "refunded" and cost == 0 and (*by, *tokens) == (
-            row.model_id, row.provider, row.region, 0, 0, 0, 0)
-    if not generation or f"{by[0]}@{by[1]}/prepaid" not in row.candidate_endpoint_ids or any(
+        return outcome == "refunded" and cost == 0 and (*by, *tokens) == (row.model_id, row.provider, 0, 0, 0, 0)
+    if generation != generation_id_for_authorization(row.id) or f"{by[0]}@{by[1]}/prepaid" not in row.candidate_endpoint_ids or any(
             count is None or count < 0 for count in tokens):
         return False
     if reaped_at_nothing:
@@ -479,6 +488,14 @@ def read_gateway_authorization(
     )
     if not rows:
         return None
+    try:
+        return _authorization_of(rows[0], require_reservation_match=require_reservation_match)
+    except AuthorizationDataError as broken:
+        broken.owner = (str(rows[0][1]), str(rows[0][2]))
+        raise
+
+
+def _authorization_of(row: Any, *, require_reservation_match: bool) -> GatewayAuthorization:
     (
         row_id,
         workspace_id,
@@ -492,7 +509,7 @@ def read_gateway_authorization(
         created_at,
         payload,
         *typed_values,
-    ) = rows[0]
+    ) = row
     typed = dict(zip(AUTHORIZATION_READ_TYPED_COLUMNS, typed_values, strict=True))
     zero_reap_at = typed.get("zero_reap_at")
     zero_reap_at_str = _timestamp_string(zero_reap_at) if zero_reap_at is not None else None

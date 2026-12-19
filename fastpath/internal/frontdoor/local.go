@@ -39,6 +39,9 @@ func NewLocal(o *owner.Owner, address, region string, key []byte) (*Local, error
 // owner's switch does not enable is Off: a caller that reaches the owner
 // directly admits nothing for it either.
 func (l *Local) Authorize(req OwnerAuthorize) OwnerAdmitted {
+	if !admissible(req.Admission) {
+		return OwnerAdmitted{Status: Invalid}
+	}
 	got, err := l.owner.Admit(owner.ShardKey{Workspace: req.Workspace, Region: l.region, Shard: req.Shard},
 		owner.Admission{Estimate: req.Estimate, Stream: req.Stream, Boot: req.Boot, OpenHeartbeat: req.OpenHeartbeat,
 			Ceiling: req.Ceiling})
@@ -51,7 +54,7 @@ func (l *Local) Authorize(req OwnerAuthorize) OwnerAdmitted {
 		return OwnerAdmitted{Status: Invalid}
 	}
 	sealed, err := Seal(l.key, Envelope{Auth: got.Auth, Workspace: req.Workspace, Lease: got.Lease, Owner: l.address,
-		Estimate: req.Estimate, Stream: req.Stream, EndOfLife: got.EndOfLife})
+		Estimate: req.Estimate, Stream: req.Stream, EndOfLife: got.EndOfLife, Admission: req.Admission})
 	if err != nil {
 		// The hold stays, unanswered: it ends uncharged at its lease's
 		// close, as a hold whose answer was lost does (§4.3).

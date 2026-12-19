@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -19,12 +20,10 @@ from tests.test_fastpath_marked_async_settle import COUNTS, ENDPOINT, Held
 from tests.test_fastpath_marked_settle import DOOR, LEASE_ID, Lease, write_refund, write_winner
 from trusted_router.routes import settlements
 from trusted_router.routes.internal import gateway
-from trusted_router.services import async_settle_handler, fastpath_marked
+from trusted_router.services import async_settle_handler, fastpath_marked, fastpath_marks
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services.leased_wire import _instant
 
-ROW = {"Workspace": "ws-v1", "Lease": LEASE_ID, "EndOfLife": "2099-01-01T00:00:00Z"}
-ASKED = ("/v1/disposition", {"Envelope": "sealed-marked", "Row": ROW, "Decided": True})
 PENDING = {"Status": "pending"}
 REAPED = {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 7, "CostKnown": True, "SnapshotSeq": 3,
           "Snapshot": {"counts": COUNTS, "endpoint": ENDPOINT, "charge": 7}}
@@ -45,6 +44,16 @@ class Door(Lease):
         sent = json.loads(request.content)
         self.seen.append((request.url.path, sent))
         return httpx.Response(400) if self.before else httpx.Response(200, json=self.decided)
+
+
+def _asked(held: Held) -> tuple[str, dict[str, Any]]:
+    row = held.row()
+    admitted = fastpath_marks.admission(
+        authorization_id="auth-v1", reservation_id=str(row.credit_reservation_id), workspace_id="ws-v1", key_hash=held.key,
+        idempotency_key="held", fingerprint="f" * 64, estimate=row.estimated_microdollars)
+    return "/v1/disposition", {
+        "Envelope": "sealed-marked", "Decided": True,
+        "Row": {"Admission": admitted, "Lease": LEASE_ID, "EndOfLife": "2099-01-01T00:00:00Z"}}
 
 
 @pytest.fixture
@@ -115,7 +124,7 @@ def test_an_open_row_reads_as_its_lease_has_it(
     door.decided = decided
     assert _status(held) == _view(held, status, cost)
     assert _recovered(held) == recovered
-    assert door.seen == [ASKED, ASKED] and not held.written()
+    assert door.seen == [_asked(held)] * 2 and not held.written()
 
 
 def test_a_front_door_from_before_the_question_leaves_the_hold_pending(env: Any, door: Door) -> None:
@@ -125,7 +134,7 @@ def test_a_front_door_from_before_the_question_leaves_the_hold_pending(env: Any,
     door.before = True
     for _ in range(fd.BREAKER_THRESHOLD + 1):
         assert _status(held) == _view(held, "pending", None)
-    assert door.seen == [ASKED] * (fd.BREAKER_THRESHOLD + 1)
+    assert door.seen == [_asked(held)] * (fd.BREAKER_THRESHOLD + 1)
     assert held.ask("async_v1")[0] == 200 and len(door.settles()) == 1
 
 
@@ -155,17 +164,36 @@ def test_an_uncharged_end_that_tells_a_cost_is_no_answer(env: Any, door: Door, d
     assert _status(held) == _view(held, "pending", None) and _recovered(held) == "intent_durable"
 
 
-@pytest.mark.parametrize("column", ["workspace_id", "key_hash", "reservation_id"])
-def test_a_row_whose_columns_say_otherwise_is_nobodys(env: Any, door: Door, column: str) -> None:
-    """The caller is held to the payload's copies, and the lease to the columns."""
+@pytest.mark.parametrize(("column", "status"), [("workspace_id", 404), ("key_hash", 404), ("reservation_id", 503)])
+def test_a_row_that_cannot_be_read_is_told_of_to_its_owner_alone(
+    env: Any, door: Door, column: str, status: int,
+) -> None:
+    """Whose it is its columns say, which every other read of it goes by."""
     held = Held(env)
     held.database.gateway_authorizations["auth-v1"][column] = "another"
-    with pytest.raises(HTTPException) as caught:
-        settlements.status("auth-v1.settle", _principal("ws-v1", held.key), held.settings)
-    assert caught.value.status_code == 503
+    owner, key = ("another" if column == each else own for each, own in (("workspace_id", "ws-v1"), ("key_hash", held.key)))
+    for workspace, by, expected in (
+        ("ws-v1", held.key, status), (owner, key, 503), ("ws-other", key, 404), (owner, "other", 404), (owner, None, 404),
+    ):
+        principal = _principal(workspace, by or "")
+        if by is None:
+            principal.api_key = None
+        with pytest.raises(HTTPException) as caught:
+            settlements.status("auth-v1.settle", principal, held.settings)
+        assert caught.value.status_code == expected
     with pytest.raises(HTTPException) as caught:
         _recovered(held)
     assert caught.value.status_code == 503 and not door.seen
+
+
+def test_an_envelope_that_is_not_its_rows_is_told_of_and_leaves_it_pending(
+    env: Any, door: Door, caplog: pytest.LogCaptureFixture,
+) -> None:
+    held = Held(env)
+    door.decided = {"Status": "invalid"}
+    assert _status(held) == _view(held, "pending", None) and _recovered(held) == "intent_durable"
+    told = [each.getMessage() for each in caplog.records if each.levelno == logging.ERROR]
+    assert told == ["fastpath marked row's envelope is not its own authorization_id=auth-v1"] * 2
 
 
 def test_a_front_door_that_does_not_answer_leaves_the_hold_pending(env: Any, door: Door) -> None:

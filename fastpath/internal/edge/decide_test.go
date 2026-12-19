@@ -170,6 +170,9 @@ type authorizeExpect struct {
 	// stream's estimate above its hold (docs/design/fast-admission-streams.md
 	// section 12.4, PR 4): zero, the member absent, when it sent none.
 	Ceiling int64 `json:"ceiling_microdollars"`
+	// Admission is what Python told the lease that the row is admitted with, the
+	// member absent where the workspace's settles are not marked.
+	Admission string `json:"admission"`
 }
 
 type affinityExpect struct {

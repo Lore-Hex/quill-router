@@ -22,6 +22,7 @@ import (
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
@@ -237,9 +238,14 @@ const heldTest = 90
 // sealFor and openTest are the envelopes of these tests, which name what they
 // were sealed for in the clear, but for what was held and the end of life: every
 // record of these tests has that one, cut to what Python's time holds. One for a
-// request that streams ends in streamsToo.
+// request that streams ends in streamsToo, after what it was admitted with, if
+// its row is marked (sealedRow).
 func sealFor(leaseAuth string, lease store.LeaseRef) string {
 	return strings.Join([]string{"SEALED", leaseAuth, lease.Workspace, lease.LeaseID}, "|")
+}
+
+func sealedRow(leaseAuth string, rec vectorRecord) string {
+	return sealFor(leaseAuth, store.LeaseRef{Workspace: rec.WorkspaceID, LeaseID: "l-1"}) + "|" + rec.admission()
 }
 
 const streamsToo = "|streams"
@@ -247,10 +253,11 @@ const streamsToo = "|streams"
 func openTest(sealed string) (SealedHold, bool) {
 	sealed, stream := strings.CutSuffix(sealed, streamsToo)
 	parts := strings.Split(sealed, "|")
-	if len(parts) != 4 || parts[0] != "SEALED" {
+	if len(parts) < 4 || len(parts) > 5 || parts[0] != "SEALED" {
 		return SealedHold{}, false
 	}
-	return SealedHold{Auth: parts[1], Lease: store.LeaseRef{Workspace: parts[2], LeaseID: parts[3]},
+	return SealedHold{Admission: strings.Join(parts[4:], ""),
+		Auth: parts[1], Lease: store.LeaseRef{Workspace: parts[2], LeaseID: parts[3]},
 		Estimate: heldTest, Stream: stream, EndOfLife: time.Date(2026, 10, 14, 14, 0, 0, 999, time.UTC)}, true
 }
 
@@ -405,6 +412,16 @@ func parseVector(t *testing.T, raw string) vectorRecord {
 		t.Fatal(err)
 	}
 	return rec
+}
+
+// admission is what the settle's row was admitted with, by its payload.
+func (r vectorRecord) admission() string {
+	var a admitted
+	if err := json.Unmarshal([]byte(r.Authorization.Payload), &a); err != nil || a.IdempotencyKey == nil || a.Fingerprint == nil {
+		return ""
+	}
+	return marks.Admission(r.AuthorizationID, *r.ReservationID, gwauth.ScopeOf(r.WorkspaceID, r.KeyHash, *a.IdempotencyKey),
+		*a.Fingerprint, a.Estimate)
 }
 
 func nullable(p *string) spanner.NullString {
@@ -2948,6 +2965,48 @@ func TestCompareHoldsTheOriginToTheRecord(t *testing.T) {
 	}
 	for _, origin := range []string{"async_v1", "older", "drain"} {
 		run(load, origin, compareBegan).wantDiffs(t, "lease-1", "winner.origin")
+	}
+}
+
+// What a row was admitted with is in its envelope where settles are marked, and the
+// row is held to it, though every copy agrees. A marked row's always says it.
+func TestCompareHoldsWhatARowWasAdmittedWithToTheEnvelope(t *testing.T) {
+	older := loadFullRecordVectors(t)[0].Record
+	rec := parseVector(t, older)
+	admitted := admission(t, rec.Authorization.Payload)
+	scope := gwauth.ScopeOf(rec.WorkspaceID, rec.KeyHash, *admitted.IdempotencyKey)
+	of := func(id, reservation, scope, fingerprint string, estimate int64) string {
+		return "|" + marks.Admission(id, reservation, scope, fingerprint, estimate)
+	}
+	id, reservation, fingerprint, estimate := rec.AuthorizationID, *rec.ReservationID, *admitted.Fingerprint, admitted.Estimate
+	for name, tc := range map[string]struct {
+		sealed string
+		marked bool
+		ok     bool
+	}{
+		"its own":             {of(id, reservation, scope, fingerprint, estimate), false, true},
+		"its own, marked":     {of(id, reservation, scope, fingerprint, estimate), true, true},
+		"none":                {"", false, true},
+		"none, marked":        {"", true, false},
+		"another id":          {of("gwa-x", reservation, scope, fingerprint, estimate), false, false},
+		"another reservation": {of(id, "x", scope, fingerprint, estimate), false, false},
+		"another key":         {of(id, reservation, gwauth.ScopeOf(rec.WorkspaceID, rec.KeyHash, "x"), fingerprint, estimate), false, false},
+		"another fingerprint": {of(id, reservation, scope, "x", estimate), false, false},
+		"another estimate":    {of(id, reservation, scope, fingerprint, estimate-1), false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sealed := sealFor("lease-1", store.LeaseRef{Workspace: rec.WorkspaceID, LeaseID: "l-1"}) + tc.sealed
+			f := onlySettle(t, strings.ReplaceAll(older, "ENVELOPE", sealed), func(f *compareFixture, _ vectorRecord) {
+				row := f.store.auths[id]
+				row.Marked = tc.marked
+				f.store.auths[id] = row
+			})
+			if tc.ok {
+				f.want(t, one(counted{compared: 1, equal: 1}))
+			} else {
+				f.wantDiffs(t, id+" lease_auth=lease-1", "record.authorization.payload.fastpath_envelope")
+			}
+		})
 	}
 }
 

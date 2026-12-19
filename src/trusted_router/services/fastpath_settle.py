@@ -25,6 +25,7 @@ from typing import Any
 
 from trusted_router.client_context import parse_gateway_request_id
 from trusted_router.services import fastpath_frontdoor as frontdoor
+from trusted_router.services import fastpath_marks
 from trusted_router.stage_d import billing_pricing_snapshot, frozen_pricing_text
 from trusted_router.storage_models import (
     GatewayAuthorization,
@@ -432,7 +433,6 @@ def marked_record(authorization: GatewayAuthorization, *, generation: Generation
     raise Undecided(f"settle: no record for the auditor to write by ({wrong})")
 
 
-_FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 _END_OF_LIFE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{6})?(Z|[+-]\d\d:\d\d)", re.ASCII)
 
 
@@ -442,18 +442,15 @@ def _unrecordable(authorization: GatewayAuthorization, generation: Generation | 
     record alone (holdAdmission, holdCandidates and record in
     fastpath/internal/auditor/compare_record.go). Every marked admission writes
     all of it, so this is a row gone wrong, or an intent that is not the row's. What
-    its read holds already (storage_gcp_request_records._not_as_written) is left out.
+    its read holds already (storage_gcp_request_records._not_as_written) is left out,
+    and what the front door holds to the envelope (row_of).
     scripts/fastpath/marked_row_vectors.py holds the two to each other."""
     prices = billing_pricing_snapshot(authorization)
     prompt, output = authorization.stage_d_prompt_tokens, authorization.stage_d_max_output_tokens
-    key = authorization.idempotency_key or ""
     held = {
         "pricing_snapshot": authorization.stage_d_reason == "ok" and prices is not None
         and frozen_pricing_text(prices) == authorization.pricing_snapshot,
         "stage_d_tokens": prompt is not None and prompt >= 0 and output is not None and output > 0,
-        "idempotency_key": 0 < len(key) <= 256 and key.strip() == key,
-        "idempotency_fingerprint": _FINGERPRINT.fullmatch(authorization.idempotency_fingerprint or "") is not None,
-        "credit_reservation_id": bool(authorization.credit_reservation_id),
         "gateway_request_id": authorization.gateway_request_id is None
         or parse_gateway_request_id(authorization.gateway_request_id) is not None,
         "stage_d_boot_kid": bool(authorization.stage_d_boot_kid),
@@ -477,11 +474,16 @@ def let_in(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> bool
 
 def row_of(authorization: GatewayAuthorization) -> dict[str, str] | None:
     """What a marked row says of its hold beside the envelope on it, which only a
-    front door can open: it acts on no envelope that is another request's."""
+    front door can open: it acts on none that was not sealed for this row as it was
+    admitted."""
     if authorization.lease_mark is None:
         return None
-    return {"Workspace": authorization.workspace_id, "Lease": str(authorization.lease_id),
-            "EndOfLife": str(authorization.fastpath_end_of_life)}
+    admitted = fastpath_marks.admission(
+        authorization_id=authorization.id, reservation_id=authorization.credit_reservation_id or "",
+        workspace_id=authorization.workspace_id, key_hash=authorization.key_hash,
+        idempotency_key=authorization.idempotency_key or "", fingerprint=authorization.idempotency_fingerprint or "",
+        estimate=authorization.estimated_microdollars)
+    return {"Admission": admitted, "Lease": str(authorization.lease_id), "EndOfLife": str(authorization.fastpath_end_of_life)}
 
 
 def _is_end_of_life(text: str) -> bool:

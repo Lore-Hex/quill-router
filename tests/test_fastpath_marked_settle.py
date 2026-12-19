@@ -50,7 +50,11 @@ from trusted_router.storage_gcp_request_records import (
     _payload_timestamp,
     gateway_authorization_settled_statement,
 )
-from trusted_router.storage_models import GatewayAuthorization, Generation
+from trusted_router.storage_models import (
+    GatewayAuthorization,
+    Generation,
+    generation_id_for_authorization,
+)
 from trusted_router.types import UsageType
 
 DOOR = "10.0.0.1:8080"
@@ -70,17 +74,23 @@ class Lease:
         # What its first winner's charge is over the one it was sent.
         self.over = 0
         self.down = False
+        # What the last marked row's envelope was sealed with.
+        self.sealed: dict[str, Any] | None = None
         self.seen: list[tuple[str, dict[str, Any]]] = []
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path, sent = request.url.path, json.loads(request.content)
         self.seen.append((path, sent))
         if path == "/v1/authorize":
+            if "Admission" in sent:
+                self.sealed = {"Admission": sent["Admission"], "Lease": LEASE_ID, "EndOfLife": "2026-10-14T20:00:00Z"}
             return httpx.Response(200, json={
                 "Status": "admitted", "Envelope": "sealed-pilot", "EndOfLife": "2026-10-14T20:00:00Z",
                 "Lease": LEASE_ID})
         if self.down:
             raise httpx.ConnectError("down", request=request)
+        if self.sealed is not None and sent.get("Row", self.sealed) != self.sealed:
+            return httpx.Response(200, json={"Status": "invalid"})
         instead = self.instead if path == "/v1/settle" else self.instead_refund
         if instead is not None:
             return httpx.Response(200, json=instead)
@@ -508,20 +518,50 @@ def test_a_zero_reap_that_another_settle_records_first_is_told_by_its_row(
     assert _refused(marked).status_code == 503 and not marked.database.generation_records
 
 
-def _row_sent(marked: Marked) -> dict[str, str]:
-    return {"Workspace": WORKSPACE, "Lease": LEASE_ID, "EndOfLife": str(marked.row().fastpath_end_of_life)}
-
-
 def test_the_front_door_is_told_the_row_that_an_envelope_is_on(lease: Lease) -> None:
     """It alone can open one, and acts on none that is another request's. A front
     door from before a marked row takes nothing that it does not know."""
     for mark in ("settle", None):
         for terminal in (Marked.settle, _refund):
-            lease.winner, lease.seen = None, []
+            lease.winner, lease.seen, lease.sealed = None, [], None
             marked = Marked(mark=mark)
             terminal(marked)
-            (asked,) = [sent for path, sent in lease.seen if path != "/v1/authorize"]
-            assert asked.get("Row") == (_row_sent(marked) if mark else None)
+            (admitted, asked) = [sent for _path, sent in lease.seen]
+            assert ("Admission" in admitted, "Row" in asked) == (mark is not None,) * 2
+            if mark:
+                row = marked.row()
+                assert asked["Row"] == lease.sealed and admitted["Admission"] == fastpath_marks.admission(
+                    authorization_id=marked.id, reservation_id=str(row.credit_reservation_id), workspace_id=WORKSPACE,
+                    key_hash=marked.key.hash, idempotency_key=str(row.idempotency_key),
+                    fingerprint=str(row.idempotency_fingerprint), estimate=row.estimated_microdollars)
+                (reservation,) = marked.database.reservations.values()
+                assert reservation["reservation_id"] == row.credit_reservation_id
+
+
+@pytest.mark.parametrize("damage", [
+    lambda row: _both("estimated_microdollars", 1)(row), lambda row: _payload(idempotency_key="another")(row),
+    lambda row: _both("idempotency_fingerprint", "0f" * 32)(row),
+    lambda row: (row.update(reservation_id="another"), _payload(credit_reservation_id="another")(row)),
+], ids=["its estimate", "its key", "its fingerprint", "its reservation"])
+def test_a_row_that_is_not_as_it_was_admitted_is_never_settled_or_refunded(lease: Lease, damage: Any) -> None:
+    """In every place that says it, so that only the envelope on it tells."""
+    marked = Marked()
+    damage(marked.database.gateway_authorizations[marked.id])
+    marked.before = marked.held()
+    assert marked.row().lease_mark == "settle"
+    assert _refused(marked).status_code == 503 and not marked.written()
+    assert _refund(marked)["disposition"] == "intent_durable" and _drain(marked) == "pending"
+    assert lease.winner is None and not marked.row().settled
+
+
+def test_a_row_with_the_envelope_of_another_of_its_lease_is_never_settled(lease: Lease) -> None:
+    """Both end at one time, and the lease would charge the other."""
+    Marked()
+    another = lease.sealed
+    marked = Marked()
+    assert lease.sealed != another
+    lease.sealed = another
+    assert _refused(marked).status_code == 503 and lease.winner is None and not marked.written()
 
 
 def test_an_envelope_that_is_not_its_rows_is_told_of_and_tried_again(
@@ -600,7 +640,7 @@ def _a_model_too_few(row: GatewayAuthorization) -> None:
     row.candidate_endpoint_ids = [*row.candidate_endpoint_ids, "b/y@q/prepaid"]
 
 
-def _another_first(row: GatewayAuthorization) -> None:
+def _one_before_it(row: GatewayAuthorization) -> None:
     row.candidate_endpoint_ids = ["b/y@q/prepaid", *row.candidate_endpoint_ids]
     row.candidate_model_ids = ["b/y", *row.candidate_model_ids]
 
@@ -677,11 +717,6 @@ def _with(name: str, value: Any) -> Any:
         ("stage_d_reason", "speech", "pricing_snapshot"),
         ("stage_d_prompt_tokens", None, "stage_d_tokens"), ("stage_d_prompt_tokens", -1, "stage_d_tokens"),
         ("stage_d_max_output_tokens", None, "stage_d_tokens"), ("stage_d_max_output_tokens", 0, "stage_d_tokens"),
-        ("idempotency_key", None, "idempotency_key"), ("idempotency_key", " padded", "idempotency_key"),
-        ("idempotency_key", "k" * 257, "idempotency_key"),
-        ("idempotency_fingerprint", None, "idempotency_fingerprint"),
-        ("idempotency_fingerprint", "F" * 64, "idempotency_fingerprint"),
-        ("idempotency_fingerprint", "f" * 64 + "\n", "idempotency_fingerprint"),
         ("stage_d_boot_kid", None, "stage_d_boot_kid"),
         *(("fastpath_end_of_life", text, "fastpath_end_of_life") for text in (
             None, "not-a-time", "2026-10-14T20:00:00+00:00", "2026-10-14T20:00:00.000000Z", "2026-10-14T20:00:00.5Z",
@@ -767,13 +802,17 @@ _GONE = object()
 REAPED_AT, REAPED_TEXT = dt.datetime(2026, 10, 1, tzinfo=dt.UTC), "2026-10-01T00:00:00Z"
 
 
+ITS_OWN = "the row's own generation"
+
+
 def _ended(zero_reap_at: Any = None, column: str | None = None, *, refunded: bool = False, **changes: Any) -> Any:
     """Both a row's payload and its columns say that a settle ended it, or a refund,
     but for `changes`. `column` is its generation's, which few ends write."""
     def changed(row: dict[str, Any]) -> None:
         ended = _authorization_from_payload(row["payload"])
         served: Any = SimpleNamespace(
-            id="gen-1", model=ended.model_id, provider=ended.provider, region="us-east4", tokens_prompt=9,
+            id=generation_id_for_authorization(ended.id) if column in (None, ITS_OWN) else column,
+            model=ended.model_id, provider=ended.provider, region=ended.region, tokens_prompt=9,
             tokens_completion=4, reasoning_tokens=1, cached_input_tokens=2, gateway_request_id=None)
         ended.record_finalization(
             success=not refunded, actual_microdollars=3, selected_usage_type=UsageType.CREDITS,
@@ -784,7 +823,7 @@ def _ended(zero_reap_at: Any = None, column: str | None = None, *, refunded: boo
             setattr(ended, name, value)
         row.update(
             payload=_authorization_payload_json(ended), settled=True, zero_reap_at=zero_reap_at,
-            finalization_outcome=ended.finalization_outcome, finalized_generation_id=column,
+            finalization_outcome=ended.finalization_outcome, finalized_generation_id=column and served.id,
             finalized_cost_microdollars=ended.finalized_cost_microdollars)
     return changed
 
@@ -832,7 +871,7 @@ NOT_AS_WRITTEN: dict[str, tuple[Any, str]] = {
     # The endpoints that a row lets in are those it froze prices for, each with its model.
     **{f"let in: {name}": (_admitted(broken), "candidate_endpoint_ids") for name, broken in {
         "none": _no_candidates, "no models": _no_models, "a model too few": _a_model_too_few,
-        "another model beside it": _another_model_beside_it, "another first": _another_first,
+        "another model beside it": _another_model_beside_it, "another before it": _one_before_it,
         "prices for one more": _prices_for_one_more, "prices in another order": _prices_in_another_order,
         "another provider": _with("provider", "another"), "no prices": _with("pricing_snapshot", None),
         "prices for nothing": _with("pricing_snapshot", "{}"), "prices of no form": _with("pricing_snapshot", "x"),
@@ -867,10 +906,15 @@ NOT_AS_WRITTEN: dict[str, tuple[Any, str]] = {
     "settled with less than no tokens": (_ended(finalized_cached_input_tokens=-1), "finalization_outcome"),
     "settled by a model not let in": (_ended(finalized_model_id="b/y"), "finalization_outcome"),
     "settled by a provider not let in": (_ended(finalized_provider="another"), "finalization_outcome"),
-    "settled with its generation's column": (_ended(column="gen-1"), "finalized_generation_id"),
-    "settled and reaped at nothing": (_ended(REAPED_AT, "gen-1"), "finalization_outcome"),
+    # Its generation is another customer's to read.
+    "settled with another's generation": (_ended(finalized_generation_id="gen-1"), "finalization_outcome"),
+    "reaped at nothing and then settled with another's": (
+        _ended(REAPED_AT, "gen-1", refunded=True), "finalization_outcome"),
+    "settled in another region": (_ended(finalized_region="europe-west4"), "finalization_outcome"),
+    "settled with its generation's column": (_ended(column=ITS_OWN), "finalized_generation_id"),
+    "settled and reaped at nothing": (_ended(REAPED_AT, ITS_OWN), "finalization_outcome"),
     "settled at no cost and reaped at nothing": (
-        _ended(REAPED_AT, "gen-1", finalized_cost_microdollars=0), "finalization_outcome"),
+        _ended(REAPED_AT, ITS_OWN, finalized_cost_microdollars=0), "finalization_outcome"),
     "refunded by another word": (_ended(refunded=True, finalization_outcome="settled"), "finalization_outcome"),
     "refunded at a cost": (_ended(refunded=True, finalized_cost_microdollars=3), "finalization_outcome"),
     "refunded with a generation": (_ended(
@@ -879,9 +923,9 @@ NOT_AS_WRITTEN: dict[str, tuple[Any, str]] = {
     "refunded by another model": (_ended(refunded=True, finalized_model_id="b/y"), "finalization_outcome"),
     "refunded in another region": (_ended(refunded=True, finalized_region="europe-west4"), "finalization_outcome"),
     "reaped at nothing at a cost": (_ended(
-        REAPED_AT, "gen-1", refunded=True, finalized_cost_microdollars=3), "finalization_outcome"),
+        REAPED_AT, ITS_OWN, refunded=True, finalized_cost_microdollars=3), "finalization_outcome"),
     "a reaped one's generation in its payload alone": (
-        lambda row: (_ended(REAPED_AT, "gen-1", refunded=True)(row), row.update(finalized_generation_id=None)),
+        lambda row: (_ended(REAPED_AT, ITS_OWN, refunded=True)(row), row.update(finalized_generation_id=None)),
         "finalized_generation_id"),
     "a reaped one's generation in its column alone": (
         lambda row: (_ended(REAPED_AT, refunded=True)(row), row.update(finalized_generation_id="gen-1")),
@@ -919,7 +963,7 @@ def test_a_marked_row_that_is_not_as_it_is_written_is_a_retry(
 
 @pytest.mark.parametrize("ended", [
     _ended(), _ended(finalization_outcome="reaped_snapshot"), _ended(finalized_cost_microdollars=0),
-    _ended(refunded=True), _ended(REAPED_AT, refunded=True), _ended(REAPED_AT, "gen-1", refunded=True),
+    _ended(refunded=True), _ended(REAPED_AT, refunded=True), _ended(REAPED_AT, ITS_OWN, refunded=True),
     lambda row: (_ended()(row), _text(lambda text: json.dumps(json.loads(text), separators=(", ", ":")))(row)),
     lambda row: (row.update(
         heartbeat_seq=3, heartbeat_at=REAPED_AT, heartbeat_hash="h", started_at=REAPED_AT, delivered_usage="{}",
@@ -998,6 +1042,46 @@ def test_a_settle_at_a_route_that_is_gone_waits_where_its_heartbeats_do_not_say_
         assert not lease.settles() and not marked.written()
     else:
         assert marked.settle()["endpoint_id"] == endpoint and len(lease.settles()) == 1
+
+
+@pytest.mark.parametrize("recorded", ["nothing", "it", "another"])
+def test_a_settle_names_a_second_route_that_is_gone(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, recorded: str,
+) -> None:
+    """A gateway that does not know which endpoint served names the first, so one
+    that names another knows, and needs no heartbeat to say so."""
+    monkeypatch.delitem(catalog_registry.DELISTED_CHAT_SETTLEMENT_ROUTES, "b/y@q/prepaid", raising=False)
+    marked = Marked()
+    row = marked.database.gateway_authorizations[marked.id]
+    _admitted(_one_more("b/y@q/prepaid", "b/y"))(row)
+    row["selected_endpoint_id"] = {
+        "nothing": None, "it": "b/y@q/prepaid", "another": marked.authorized["endpoint_id"]}[recorded]
+    marked.before = marked.held()
+    if recorded == "another":
+        assert _refused(marked, selected_endpoint="b/y@q/prepaid").status_code == 503
+        assert _reason(caplog) == "endpoint_not_in_this_catalog" and not lease.settles()
+    else:
+        told = marked.settle(selected_endpoint="b/y@q/prepaid")
+        assert (told["model"], told["provider"], len(lease.settles())) == ("b/y", "q", 1)
+    assert not marked.written()
+
+
+@pytest.mark.parametrize("recorded", ["nothing", "another"])
+def test_a_settle_after_a_reap_at_nothing_names_a_route_that_is_gone(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, recorded: str,
+) -> None:
+    """No heartbeat comes to a row that has ended, so a retry would never end, and
+    it costs nothing at any endpoint."""
+    marked = Marked()
+    endpoint, row = marked.authorized["endpoint_id"], marked.database.gateway_authorizations[marked.id]
+    _admitted(_one_more("b/y@q/prepaid", "b/y"))(row)
+    if recorded == "another":
+        row["selected_endpoint_id"] = "b/y@q/prepaid"
+    _reaped(marked)
+    monkeypatch.delitem(catalog.MODEL_ENDPOINTS, endpoint)
+    told, ended = marked.settle(), marked.row()
+    assert told["cost_microdollars"] == 0 and ended.finalized_generation_id == generation_id_for_authorization(marked.id)
+    assert f"{ended.finalized_model_id}@{ended.finalized_provider}/prepaid" == endpoint and not lease.settles()
 
 
 def test_a_refund_of_a_marked_row_is_as_it_was(lease: Lease) -> None:

@@ -539,6 +539,23 @@ def test_a_settles_caller_has_its_own_time_until_each_send_and_from_its_answer(
     assert done[len(before):] == ["stopped", "sent", "started"] * sent + ["read"] * (sent == 2)
 
 
+def test_a_failures_telling_is_its_callers_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the send itself is not: a log that is slow would keep a caller past its budget."""
+    done: list[str] = []
+
+    def fails(request: httpx.Request) -> httpx.Response:
+        done.append("sent")
+        raise httpx.ConnectError("down", request=request)
+
+    client = fd.FrontDoorClient(
+        lambda _b: ("10.0.0.1:8080",), timeout_seconds=60.0, clock=lambda: 0.0, transport=httpx.MockTransport(fails))
+    failed = client._failed
+    monkeypatch.setattr(client, "_failed", lambda *args: (done.append("told"), failed(*args)))
+    with pytest.raises(fd.FrontDoorUnavailable):
+        client.settle(envelope="sealed", charge=1, full=b"{}", money={}, budget=_CallersBudget(done))
+    assert done == ["stopped", "sent", "started", "told"]
+
+
 def test_a_settle_that_its_caller_waits_for_no_more_is_its_callers_time_again(monkeypatch: pytest.MonkeyPatch) -> None:
     """The worker is still at the front door, and what it does there moves nothing."""
     from trusted_router.services.fastpath_marked import Budget

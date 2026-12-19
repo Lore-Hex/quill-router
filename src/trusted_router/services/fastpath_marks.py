@@ -12,9 +12,11 @@ whatever the settings say by then.
 from __future__ import annotations
 
 import hashlib
+import uuid
 from typing import TYPE_CHECKING
 
 from trusted_router.stage_d import billing_pricing_snapshot
+from trusted_router.storage_gcp_keys import _gateway_authorization_idempotency_index_id
 
 if TYPE_CHECKING:
     from trusted_router.config import Settings
@@ -46,6 +48,27 @@ def marks_settles_of(workspace_id: str, *, workspaces: frozenset[str], percent: 
     """Whether a workspace's settles are to be marked: it is named, or it is
     one of the percent of all workspaces."""
     return workspace_id in workspaces or share(workspace_id, STEP_SETTLES) < percent
+
+
+def new_reservation_id() -> str:
+    """The id of the reservation that an authorization is about to write."""
+    return str(uuid.uuid4())
+
+
+def admission(
+    *, authorization_id: str, reservation_id: str, workspace_id: str, key_hash: str, idempotency_key: str,
+    fingerprint: str, estimate: int,
+) -> str:
+    """A digest of what an authorization was admitted with that nothing on its
+    row can show to be wrong: its own id, its reservation's, the idempotency scope
+    and the fingerprint that the reservation has too, and the estimate. The
+    lease's owner seals it in the envelope, and a marked row's settle is held to
+    it before the lease is asked (section 4.2). Go's is marks.Admission."""
+    # No key that was admitted has what cannot be encoded.
+    key = idempotency_key.encode(errors="replace").decode()
+    scope = _gateway_authorization_idempotency_index_id(workspace_id, key_hash, key)
+    said = "\n".join((authorization_id, reservation_id, scope, fingerprint, str(estimate)))
+    return hashlib.sha256(said.encode(errors="replace")).hexdigest()
 
 
 def lease_mark(settings: Settings, authorization: GatewayAuthorization) -> str | None:
