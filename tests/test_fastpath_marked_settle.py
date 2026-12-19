@@ -756,8 +756,9 @@ def test_no_lease_is_asked_of_a_settle_at_what_its_row_did_not_let_in(
 
 def test_a_marked_settle_names_only_what_its_row_authorized(lease: Lease) -> None:
     marked = Marked()
-    for changes in ({"selected_endpoint": "openai/gpt-5@openai/prepaid"},
-                    {"selected_endpoint": None, "selected_model": "openai/gpt-5"}):
+    other = next(endpoint for endpoint in catalog.MODEL_ENDPOINTS.values()
+                 if endpoint.id.endswith("/prepaid") and endpoint.model_id != marked.authorized["model"])
+    for changes in ({"selected_endpoint": other.id}, {"selected_endpoint": None, "selected_model": other.model_id}):
         assert _refused(marked, **changes).status_code == 400
     assert not lease.settles() and not marked.written()
 

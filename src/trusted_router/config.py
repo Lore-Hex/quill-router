@@ -2301,8 +2301,8 @@ class Settings(BaseSettings):
 
     def fastpath_marks_settles_of(self, workspace_id: str) -> bool:
         """Whether a leased settle of the workspace is to be marked
-        (services/fastpath_marks), as the edge's EdgePolicy.MarksSettles."""
-        from trusted_router.services.fastpath_marks import marks_settles_of
+        (services/fastpath_shares), as the edge's EdgePolicy.MarksSettles."""
+        from trusted_router.services.fastpath_shares import marks_settles_of
 
         return marks_settles_of(
             workspace_id, workspaces=self._fastpath_settle_mark_workspace_ids,
