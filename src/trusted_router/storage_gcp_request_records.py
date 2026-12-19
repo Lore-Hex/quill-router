@@ -67,7 +67,7 @@ AUTHORIZATION_TYPED_COLUMNS = (
 # are no part of the authorize INSERT: zero_reap_at is a commit-timestamp column
 # that only zero-reap refund writers stamp, and finalized_generation_id is NULL
 # at admission. lease_mark and lease_id are written with a leased row, and never
-# after.
+# after, but for an open row that the lease's backfill finds without its lease_id.
 AUTHORIZATION_READ_ONLY_TYPED_COLUMNS = (
     "zero_reap_at",
     "finalized_generation_id",
@@ -573,6 +573,14 @@ def _payload_members(payload: Any) -> Mapping[str, Any]:
     return decoded
 
 
+def _hold_heartbeat_seq(merged: Mapping[str, Any]) -> None:
+    """A row with a sequence below 0, in its column or for want of one in its
+    payload, could not be written again (authorization_typed_columns)."""
+    seq = merged.get("heartbeat_seq")
+    if isinstance(seq, int | float) and seq < 0:
+        raise AuthorizationDataError("authorization heartbeat_seq is negative")
+
+
 def _authorization_of(row: Any, *, require_reservation_match: bool) -> GatewayAuthorization:
     (
         row_id,
@@ -626,9 +634,9 @@ def _authorization_of(row: Any, *, require_reservation_match: bool) -> GatewayAu
                 raise AuthorizationDataError(
                     "authorization payload usage_type must be a string for reservation consistency check"
                 )
-        authorization = _authorization_from_payload(
-            json.dumps(merge_authorization_typed_columns(decoded, typed))
-        )
+        merged = merge_authorization_typed_columns(decoded, typed)
+        _hold_heartbeat_seq(merged)
+        authorization = _authorization_from_payload(json.dumps(merged))
         authorization.settled = bool(settled)
         authorization.created_at = _timestamp_string(created_at)
         authorization.zero_reap_at = zero_reap_at_str
@@ -638,6 +646,7 @@ def _authorization_of(row: Any, *, require_reservation_match: bool) -> GatewayAu
             "authorization payload missing for reservation consistency check"
         )
     merged = merge_authorization_typed_columns(None, typed)
+    _hold_heartbeat_seq(merged)
     return GatewayAuthorization(
         id=str(row_id),
         workspace_id=str(workspace_id),

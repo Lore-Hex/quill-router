@@ -1182,6 +1182,38 @@ def test_a_marked_row_that_is_not_as_it_is_written_is_a_retry(
     assert not lease.seen[1:] and not marked.written() and not marked.database.settle_outbox
 
 
+@pytest.mark.parametrize("beats", [{}, A_HEARTBEAT], ids=["no heartbeat", "a heartbeat"])
+def test_a_marked_row_of_a_heartbeat_before_the_first_is_a_retry(
+    lease: Lease, caplog: pytest.LogCaptureFixture, beats: dict[str, Any],
+) -> None:
+    marked = Marked()
+    marked.database.gateway_authorizations[marked.id].update({**beats, "heartbeat_seq": -1})
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(gateway.settle_gateway(_request(), marked.body(), settings()))
+    assert caught.value.status_code == 503 and _reason(caplog) == "authorization_unreadable"
+    # As half a heartbeat, or by itself.
+    told = "heartbeat_seq is negative" if beats else "not as it was written: heartbeat_seq"
+    assert told in caplog.text and not lease.seen[1:]
+
+
+@pytest.mark.parametrize(("column", "in_payload", "read"), [(-1, 1, False), (None, -1, False), (1, -1, True), (None, 1, True)])
+def test_a_row_with_no_mark_is_held_to_the_sequence_that_is_read_of_it(
+    lease: Lease, caplog: pytest.LogCaptureFixture, column: int | None, in_payload: int, read: bool,
+) -> None:
+    """A row of an older release has its heartbeat in its payload alone."""
+    marked = Marked(None)
+    row = marked.database.gateway_authorizations[marked.id]
+    in_column = {**A_HEARTBEAT, "heartbeat_seq": column} if column is not None else dict.fromkeys([*A_HEARTBEAT, "heartbeat_seq"])
+    row.update({**in_column, "payload": json.dumps({**json.loads(row["payload"]), "heartbeat_seq": in_payload})})
+    if read:
+        assert marked.settle()["settled"] and marked.row().settled
+        return
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(gateway.settle_gateway(_request(), marked.body(), settings()))
+    assert caught.value.status_code == 503 and _reason(caplog) == "authorization_unreadable"
+    assert "heartbeat_seq is negative" in caplog.text and not lease.seen[1:]
+
+
 @pytest.mark.parametrize("ended", [
     _ended(), _ended(finalization_outcome="reaped_snapshot"), _ended(finalized_cost_microdollars=0),
     _ended(refunded=True), _ended(REAPED_AT, refunded=True), _ended(REAPED_AT, ITS_OWN, refunded=True),
@@ -1536,7 +1568,9 @@ def test_the_drain_sends_no_marked_settle_whose_values_no_row_can_hold(
 @pytest.mark.parametrize("ended", [False, True], ids=["open", "reaped at nothing"])
 @pytest.mark.parametrize(("body", "changed"), [
     (None, {"workspace_id": "ws-other", "async_version": 1}), (None, {"async_version": 1}), (None, {"model_id": "b/y"}),
-    ("{", {"async_version": 1})], ids=str)
+    ("{", {"async_version": 1}), ('{"a":%s}' % ("9" * 5000), {"async_version": 1}),
+    ("[" * 100_000, {"async_version": 1})],
+    ids=["another's", "another wire's", "another model's", "cut short", "a number too long", "nested too deep"])
 def test_a_marked_settles_intent_is_held_to_its_row_as_it_is_once_claimed(
     lease: Lease, monkeypatch: pytest.MonkeyPatch, body: str | None, changed: dict[str, Any], ended: bool,
 ) -> None:
@@ -1545,7 +1579,8 @@ def test_a_marked_settles_intent_is_held_to_its_row_as_it_is_once_claimed(
     if ended:
         _reaped(marked)
     (intent,) = marked.database.settle_outbox.values()
-    intent["settle_body"] = body or intent["settle_body"]
+    # Its last attempt, were it spent.
+    intent.update(settle_body=body or intent["settle_body"], attempts=7)
     claim = SpannerSettleOutbox._claim_one
 
     def changed_before_it(outbox: Any, row: Any, **kwargs: Any) -> bool:
@@ -1555,11 +1590,13 @@ def test_a_marked_settles_intent_is_held_to_its_row_as_it_is_once_claimed(
     asked = len(lease.seen)
     with monkeypatch.context() as late:
         late.setattr(SpannerSettleOutbox, "_claim_one", changed_before_it)
-        assert _drain(marked) == "pending"
+        intent["next_attempt_at"] = "2020-01-01T00:00:00Z"
+        assert settle_outbox_drain.drain_settle_outbox(10)["outcomes"] == {"candidate_superseded": 1}
     (intent,) = marked.database.settle_outbox.values()
-    assert len(lease.seen) == asked and not marked.database.generation_records and intent["attempts"] == 0
+    assert len(lease.seen) == asked and not marked.database.generation_records
+    assert (intent["status"], intent["attempts"]) == ("pending", 7)
     # The next worker can have it at once.
-    assert (intent["lease_owner"], intent["leased_until"]) == (None, None)
+    assert (intent["lease_owner"], intent["leased_until"], intent["next_attempt_at"]) == (None, None, "2020-01-01T00:00:00Z")
 
 
 @pytest.mark.parametrize("since", [{"status": "dead"}, {"status": "done"}, {"lease_owner": "soworker_other"}], ids=str)
