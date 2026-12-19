@@ -73,6 +73,7 @@ from trusted_router.receipt_keys import (
     receipt_key_kid_collides,
     with_receipt_attestation_sha256,
 )
+from trusted_router.refill_claim import RefillClaim
 from trusted_router.routable_payouts import (
     EARNINGS_CASHOUT_EXTERNAL_KIND,
     EARNINGS_CASHOUT_IDEMPOTENCY_KIND,
@@ -7246,9 +7247,8 @@ class PostgresStore(OperationalAnalyticsReads):
         self._not_implemented("clear_stripe_payment_method")
 
     def claim_auto_refill(
-        self, expected: CreditAccount, *, candidate: str, payload_hash: str,
-        still_ours: Callable[[Any], bool] | None = None,
-    ) -> tuple[str, str | None]:
+        self, expected: CreditAccount, *, candidate: str | Callable[[Any], str | None], payload_hash: str,
+    ) -> tuple[str, RefillClaim | None]:
         self._not_implemented("claim_auto_refill")
 
     def record_auto_refill_outcome(

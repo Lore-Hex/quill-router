@@ -10,7 +10,7 @@ SOURCE_DIGESTS = {'scripts/deploy/infra.sh': '8fa8fd928a979facb20c9f3eb737c7c408
  'scripts/deploy/migrate_async_settle_drain_health.sh': '588828c2e795532cf485fd3c771bf524a133015d57e0bdfad0d3208fc62bfb61',
  'scripts/deploy/migrate_clickhouse_node_role.sh': 'f99add3916f65e14ba3d61fb02c027553a8ba1bbb9319ca744d9ae5894006254',
  'scripts/deploy/migrate_entity_ttl.sh': 'ad4f59b3608ff39a158244b71405ed427b5e47542665afb85370afd2cbebaa9f',
- 'scripts/deploy/migrate_fastpath.sh': '1341377d84cad62165c4499838969da3a3c7b720d36eb2707cd39a476759916f',
+ 'scripts/deploy/migrate_fastpath.sh': '4aa635efc6f3b33ba336393bd860a24140cee1a64e4f85d47a26d12bff054f49',
  'scripts/deploy/migrate_gateway_request_index.sh': '5b9a4b18007649f3108214ab2274d216b989909a5098cf38944cad7c7ad480f2',
  'scripts/deploy/migrate_generation_records.sh': 'de31377ce0ddc13926509564bf93426edb3f5fe897072ef9886db160864c0951',
  'scripts/deploy/migrate_money_primitives.sh': 'a35e4012706fa88f48be8f8d6b5abc7a3f828d36bceea59191784b58007d7e41',
@@ -99,15 +99,14 @@ DDL = ('CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT N
  'CREATE TABLE tr_settle_followup ( workspace_id STRING(64) NOT NULL, key_hash STRING(64) NOT '
  'NULL, spend_window STRING(8) NOT NULL, window_start TIMESTAMP NOT NULL, generation INT64 NOT '
  'NULL, due_at TIMESTAMP, pending_since TIMESTAMP, claim_id STRING(32), claimed_until '
- 'TIMESTAMP, attempts INT64 NOT NULL DEFAULT (0), refill_generation INT64, model STRING(200), '
- 'provider STRING(100), called_at TIMESTAMP, total INT64, alerted BOOL NOT NULL DEFAULT '
- "(FALSE), expires_at TIMESTAMP AS (IF(key_hash = '', NULL, TIMESTAMP_ADD(window_start, "
- 'INTERVAL 40 DAY))) STORED, due_shard INT64 NOT NULL AS ( '
- "MOD(MOD(FARM_FINGERPRINT(CONCAT(workspace_id, '#', key_hash)), 16) + 16, 16) ) STORED, "
- "CONSTRAINT tr_settle_followup_kind CHECK ((key_hash = '') = (spend_window = '') AND "
- "spend_window IN ('', 'daily', 'weekly', 'monthly') AND (key_hash = '') = (total IS NULL)), ) "
- 'PRIMARY KEY (workspace_id, key_hash, spend_window, window_start), ROW DELETION POLICY '
- '(OLDER_THAN(expires_at, INTERVAL 0 DAY))',
+ 'TIMESTAMP, refill_generation INT64, model STRING(200), provider STRING(100), called_at '
+ 'TIMESTAMP, total INT64, alerted BOOL NOT NULL DEFAULT (FALSE), expires_at TIMESTAMP AS ( '
+ "IF(key_hash = '' OR due_at IS NOT NULL, NULL, TIMESTAMP_ADD(window_start, INTERVAL 40 DAY)) "
+ ") STORED, due_shard INT64 NOT NULL AS ( MOD(MOD(FARM_FINGERPRINT(CONCAT(workspace_id, '#', "
+ 'key_hash)), 16) + 16, 16) ) STORED, CONSTRAINT tr_settle_followup_kind CHECK ((key_hash = '
+ "'') = (spend_window = '') AND spend_window IN ('', 'daily', 'weekly', 'monthly') AND "
+ "(key_hash = '') = (total IS NULL)), ) PRIMARY KEY (workspace_id, key_hash, spend_window, "
+ 'window_start), ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))',
  'CREATE TABLE tr_fastpath_workspace ( workspace_id STRING(64) NOT NULL, enabled BOOL NOT '
  'NULL, changed_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true), ) PRIMARY KEY '
  '(workspace_id)',

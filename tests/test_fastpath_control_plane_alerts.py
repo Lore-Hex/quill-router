@@ -66,6 +66,8 @@ def _authorization() -> GatewayAuthorization:
 
 
 class _Client:
+    names_every_row = False
+
     def __init__(self, heartbeat: fd.HeartbeatAnswer | None = None, disposition: fd.Disposition | None = None) -> None:
         self._heartbeat, self._disposition = heartbeat, disposition
 

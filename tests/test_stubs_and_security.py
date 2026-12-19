@@ -1156,10 +1156,14 @@ def test_production_config_requires_ses_delivery_credentials() -> None:
         )
 
 
-@pytest.mark.parametrize("missing", [
-    "stripe_secret_key", "aws_access_key_id", "aws_secret_access_key", "ses_from_email", "ses_alert_from_email",
-    "ses_alert_configuration_set"])
-def test_a_deployed_process_that_takes_settle_followups_can_charge_and_mail(missing: str) -> None:
+@pytest.mark.parametrize(("setting", "value"), [
+    *((name, None) for name in (
+        "stripe_secret_key", "aws_access_key_id", "aws_secret_access_key", "ses_from_email", "ses_alert_from_email",
+        "ses_alert_configuration_set")),
+    ("stripe_secret_key", " "), ("ses_alert_from_email", " "), ("ses_alert_configuration_set", " "),
+    ("storage_backend", "memory"), ("storage_backend", "postgres"),
+])
+def test_a_deployed_process_that_takes_settle_followups_can_read_charge_and_mail(setting: str, value: str | None) -> None:
     values = {
         "environment": "canary", "service_surface": "control", "fastpath_settle_followups": True,
         "attribution_cookie_secret": "attribution-cookie-" + "a" * 32,
@@ -1169,7 +1173,7 @@ def test_a_deployed_process_that_takes_settle_followups_can_charge_and_mail(miss
     }
     assert Settings(**values)
     with pytest.raises(ValidationError, match="for TR_FASTPATH_SETTLE_FOLLOWUPS"):
-        Settings(**{**values, missing: None})
+        Settings(**{**values, setting: value})
 
 
 def test_production_spanner_clickhouse_config_is_explicit() -> None:

@@ -9,8 +9,11 @@ booked, off the hot path via BackgroundTasks.
 Dedup: at most one email per window per window-instance in the common case. The
 key carries a JSON `budget_alerted` marker ({window: window_start_iso}); we mark
 before sending so a sequential retry doesn't re-notify, and a window reset (new
-floor) re-arms the alert. A marker only moves forward, but is read before it is
-written (storage_key_patch), so two
+floor) re-arms the alert. A marker only moves forward (storage_key_patch), as the
+drain of section 4.5 also tells of windows that have ended. It says that someone
+went to send, not that it was sent: once it was, the settle path writes that in
+tr_settle_followup, which the drain reads. The marker is read before it is
+written, so two
 settles crossing the same window in the same instant can both send a duplicate
 alert. Accepted BY DESIGN (Joseph): an occasional extra "heads up" email is
 harmless (no money effect — the enforcement gate is unaffected) and strict
@@ -21,6 +24,7 @@ key row, not worth the complexity for an alert.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 from trusted_router.config import Settings
@@ -59,8 +63,8 @@ def maybe_send_budget_alerts(*, api_key_hash: str, workspace_id: str, settings: 
         if used < limit:
             continue
         floor_iso = floors[window].isoformat()
-        if alerted.get(window, "") >= floor_iso:
-            continue  # already alerted for THIS window instance, or a later one
+        if alerted.get(window) == floor_iso:
+            continue  # already alerted for THIS window instance
         crossings.append((window, used, limit))
         told[window] = floor_iso
     if not crossings:
@@ -68,20 +72,30 @@ def maybe_send_budget_alerts(*, api_key_hash: str, workspace_id: str, settings: 
     # Mark before sending so a sequential retry doesn't re-notify. Not
     # transactional -> a rare concurrent duplicate is accepted (see module docstring).
     STORE.update_key(api_key_hash, {"budget_alerted_at_least": told})
-    _deliver(api_key_hash, key.name, workspace_id, crossings, settings)
+    sent = _deliver(api_key_hash, key.name, workspace_id, crossings, settings)
+    if sent and settings.fastpath_settle_followups:
+        # Not told again by the drain, if the key has marked settles too.
+        from trusted_router.storage_gcp_settle_followups import settle_followups
+
+        try:
+            settle_followups().told(workspace_id, api_key_hash, [(window, floors[window], used) for window, used, _ in crossings])
+        except Exception:
+            log.exception("budget_alert.told_write_failed key=%s ws=%s", api_key_hash, workspace_id)
 
 
 def tell_of_window_totals(
-    *, api_key_hash: str, workspace_id: str, totals: list[tuple[str, datetime, int]], settings: Settings
+    *, api_key_hash: str, workspace_id: str, totals: list[tuple[str, datetime, int]], settings: Settings,
+    before_dispatch: Callable[[], bool],
 ) -> list[bool]:
     """As maybe_send_budget_alerts, of totals already read: the key's usage in
     each window instance, by its window and start, with no window twice. An
-    instance may have ended since (settle_followup_drain).
+    instance may have ended since, so the email says when each began
+    (settle_followup_drain).
 
-    Returns of which instances the key's owner is told, now or before. The email
-    is sent before the key is marked, and one that was not sent raises: the
-    caller tries again, and knows itself what it told of, as a key's marker says
-    nothing of an instance older than its last."""
+    Returns of which instances the key's owner is now told. One email that was not
+    sent raises, as does one that before_dispatch, asked just before, says not to
+    send: the caller tries again. It also knows what was told before, as a key's
+    marker does not say that."""
     from trusted_router.storage import STORE
 
     key = STORE.get_key_by_hash(api_key_hash)
@@ -92,26 +106,29 @@ def tell_of_window_totals(
     marks: dict[str, str] = {}
     told = []
     for window, start, used in totals:
-        floor_iso = start.astimezone(UTC).isoformat()
-        before = (key.budget_alerted or {}).get(window) == floor_iso
-        crossed = not before and window in limits and used >= limits[window]
+        crossed = window in limits and used >= limits[window]
         if crossed:
-            crossings.append((window, used, limits[window]))
-            marks[window] = floor_iso
-        told.append(before or crossed)
+            began = start.astimezone(UTC)
+            crossings.append((f"{window} (from {began:%Y-%m-%d} UTC)", used, limits[window]))
+            marks[window] = began.isoformat()
+        told.append(crossed)
     if crossings:
         message = _message(api_key_hash, key.name, workspace_id, crossings)
         if message is not None:
-            _send(message, settings)
-        STORE.update_key(api_key_hash, {"budget_alerted_at_least": marks})
+            _send(message, settings, before_dispatch)
+        try:
+            # For the settle path, which would tell of the window that is open.
+            STORE.update_key(api_key_hash, {"budget_alerted_at_least": marks})
+        except Exception:  # the email is sent: at worst that path sends its own
+            log.exception("budget_alert.mark_failed key=%s ws=%s", api_key_hash, workspace_id)
     return told
 
 
-def _send(message: EmailMessage, settings: Settings) -> None:
+def _send(message: EmailMessage, settings: Settings, before_dispatch: Callable[[], bool]) -> None:
     """Send it, or raise. An address that takes no mail gets none, which is no
     reason to try again."""
     try:
-        sent = get_email_service(settings).send(message)
+        sent = get_email_service(settings).send(message, before_dispatch=before_dispatch)
     except EmailAddressRejected:
         return
     if not sent and get_email_service(settings).can_receive_product_email(message.to):
@@ -124,16 +141,18 @@ def _deliver(
     workspace_id: str,
     crossings: list[tuple[str, int, int]],
     settings: Settings,
-) -> None:
+) -> bool:
+    """Returns whether it was sent."""
     message = _message(api_key_hash, key_name, workspace_id, crossings)
     if message is None:
-        return
+        return False
     try:
-        get_email_service(settings).send(message)
+        return get_email_service(settings).send(message)
     except (
         Exception
     ):  # best-effort: the window is already marked (at-most-once); make a drop observable
         log.exception("budget_alert.delivery_failed key=%s ws=%s", api_key_hash, workspace_id)
+        return False
 
 
 def _message(

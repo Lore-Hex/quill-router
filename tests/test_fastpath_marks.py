@@ -19,6 +19,7 @@ from scripts.fastpath import edge_policy_vectors
 from tests.fakes.spanner import make_fake_store
 from tests.test_settle_outbox_drain import _seed_credit
 from trusted_router.config import Settings
+from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_marks
 from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document
 from trusted_router.storage_gcp_request_records import (
@@ -228,14 +229,21 @@ def test_the_row_keeps_the_mark_it_was_admitted_with(mark: str | None) -> None:
     # The lease is told beside the mark that names it, and only there.
     assert first.lease_id == again.lease_id == (LEASE_ID if mark else None)
     assert asked == [first.id]
-    # A row with no payload is read by its columns, unless it is marked.
-    for payload in (database.gateway_authorizations[first.id]["payload"], *(() if mark else (None,))):
-        database.gateway_authorizations[first.id]["payload"] = payload
-        with database.snapshot() as reader:
-            read = read_gateway_authorization(reader, param_types, first.id)
-        assert read is not None and read.lease_mark == mark
+    with database.snapshot() as reader:
+        read = read_gateway_authorization(reader, param_types, first.id)
+    assert read is not None and read.lease_mark == mark
     # A lease whose id the front door did not tell, and no lease at all.
     for number, admitted in ((3, {**leased, "fastpath_lease_id": None}), (4, {})):
         _, row = authorize("settle", number, key_of=f"marks-key-{number}", **admitted)
         assert row.id == f"gwa-{number:032x}" and row.lease_mark is None and asked == [first.id]
         assert (row.fastpath_envelope is None) is (number == 4)
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_a_router_names_every_row_once_it_answers_marked_settles(monkeypatch: pytest.MonkeyPatch, marked: bool) -> None:
+    """A front door from before marks refuses a call that names one."""
+    monkeypatch.setattr(gateway, "_fastpath_client", None)
+    monkeypatch.setattr(gateway, "STORE", SimpleNamespace(_database=object()))
+    changes = {} if marked else {"fastpath_settle_mark_workspaces": "", "fastpath_marked_settles": False}
+    client = gateway._fastpath_front_door(_settings(**changes))
+    assert client is not None and client.names_every_row is marked

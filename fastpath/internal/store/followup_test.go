@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"fmt"
-	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -44,26 +43,21 @@ func TestFollowUpWithWhatABatchAsks(t *testing.T) {
 			refill: whole64(6), calledAt: at(before)}, free,
 			followUp{generation: 8, dueAt: at(before), pendingSince: at(before), refill: whole64(6), model: text("m2"),
 				provider: text("p2"), calledAt: at(now)}},
-		{"put off", followUp{generation: 7, dueAt: at(later), pendingSince: at(before), attempts: 3, refill: whole64(7),
+		{"put off", followUp{generation: 7, dueAt: at(later), pendingSince: at(before), refill: whole64(7),
 			calledAt: at(before)}, charged,
 			followUp{generation: 8, dueAt: at(now), pendingSince: at(before), refill: whole64(8), model: text("m2"),
 				provider: text("p2"), calledAt: at(now)}},
 		{"a worker has it", followUp{generation: 7, dueAt: at(before), pendingSince: at(before), claimID: text("c"),
-			claimedUntil: at(later), attempts: 11, refill: whole64(7), calledAt: at(before)}, charged,
+			claimedUntil: at(later), refill: whole64(7), calledAt: at(before)}, charged,
 			followUp{generation: 8, dueAt: at(before), pendingSince: at(before), claimID: text("c"), claimedUntil: at(later),
 				refill: whole64(8), model: text("m2"), provider: text("p2"), calledAt: at(now)}},
 		{"its settle was later", followUp{generation: 7, model: text("m1"), provider: text("p1"), calledAt: at(later)}, charged,
 			followUp{generation: 8, dueAt: at(now), pendingSince: at(now), refill: whole64(8), model: text("m1"),
 				provider: text("p1"), calledAt: at(later)}},
-		{"a key's first", followUp{}, asked{added: 4, total: whole64(9)},
+		{"a key's first", followUp{}, asked{total: whole64(9)},
 			followUp{generation: 1, dueAt: at(now), pendingSince: at(now), total: whole64(9)}},
-		{"a key's", followUp{generation: 7, total: whole64(5)}, asked{added: 4, total: whole64(11)},
+		{"a key's", followUp{generation: 7, total: whole64(5)}, asked{total: whole64(11)},
 			followUp{generation: 8, dueAt: at(now), pendingSince: at(now), total: whole64(11)}},
-		{"a key's whose other shards have turned", followUp{generation: 7, total: whole64(900)}, asked{added: 200, total: whole64(500)},
-			followUp{generation: 8, dueAt: at(now), pendingSince: at(now), total: whole64(1_100)}},
-		{"a key's of more than there is room for", followUp{generation: 7, total: whole64(math.MaxInt64 - 1)},
-			asked{added: 2, total: whole64(2)},
-			followUp{generation: 8, dueAt: at(now), pendingSince: at(now), total: whole64(math.MaxInt64)}},
 	} {
 		if got := tc.f.with(tc.a, now); got != tc.want {
 			t.Errorf("%s: %+v, want %+v", tc.name, got, tc.want)
@@ -213,10 +207,11 @@ func TestWriteSettlesAsksForEachWindowItBooksIn(t *testing.T) {
 	}
 
 	// Two more that are booked late, by a node whose time was read before
-	// midnight. One goes to the day its shard has turned to, and asks for that
-	// one. The other's has not turned, and the day that ended has what all its
-	// shards had, though one of them says so no more.
-	for shard, total := range []int64{charge[2], charge[0] + charge[1]} {
+	// midnight, on each of the key's shards: the one that has turned to the next
+	// day, and the one that has not. The day that ended is not whole any more, so
+	// both go to the next.
+	total, yesterday := charge[2], followUpKey{ws, "key-vec-1", keywindow.Daily, midnight.AddDate(0, 0, -1)}
+	for shard := range 2 {
 		more := pythonSettles(t)[0].as(t, fmt.Sprintf("late-%d", shard))
 		run(t, db, more.Authorize[0].with(t, nil), more.Authorize[1].with(t, nil), spanner.Statement{
 			SQL: `UPDATE tr_gateway_authorization SET lease_mark = 'settle' WHERE lease_mark IS NULL`})
@@ -226,15 +221,62 @@ func TestWriteSettlesAsksForEachWindowItBooksIn(t *testing.T) {
 		s.booksAt = func(time.Time) time.Time { return midnight.Add(-time.Second) }
 		writeSettles(t, s, late)
 		got = checks(t, db, false)
-		for i, start := range []time.Time{midnight, midnight.AddDate(0, 0, -1)} {
-			k := followUpKey{ws, "key-vec-1", keywindow.Daily, start}
-			if i != shard {
-				if got[k] != before[k] {
-					t.Errorf("shard %d: the day from %v: %+v, was %+v", shard, start, got[k], before[k])
-				}
-			} else if got[k].generation != 2 || got[k].total != whole64(total+late.Winner.Charge) {
-				t.Errorf("shard %d: the day from %v: %+v, want %d more than %d", shard, start, got[k], late.Winner.Charge, total)
-			}
+		if got[yesterday] != before[yesterday] {
+			t.Errorf("shard %d: the day before: %+v, was %+v", shard, got[yesterday], before[yesterday])
+		}
+		total += late.Winner.Charge
+		if today := got[followUpKey{ws, "key-vec-1", keywindow.Daily, midnight}]; today.generation != int64(shard+2) || today.total != whole64(total) {
+			t.Errorf("shard %d: the day: %+v, want %d", shard, today, total)
+		}
+	}
+}
+
+// A key's usage goes to the windows of the time, or to those that a row of its own
+// has just turned to, and to no others: not another key's, nor those of a clock
+// that is far ahead.
+func TestUsageIsBookedInNoWindowThatARowHasLeft(t *testing.T) {
+	midnight := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := midnight.Add(-time.Second)
+	day, week, month := keywindow.Floors(now)
+	row := func(day, week, month time.Time) keyCounter {
+		return keyCounter{start: [3]spanner.NullTime{at(day), at(week), at(month)}}
+	}
+	old := row(day, week, month)
+	for _, tc := range []struct {
+		name string
+		rows map[keyShard]keyCounter
+		want time.Time
+	}{
+		{"none", nil, now},
+		{"not turned", map[keyShard]keyCounter{{"key", 0}: old, {"key", 1}: {}}, now},
+		{"one turned", map[keyShard]keyCounter{{"key", 0}: old, {"key", 1}: row(midnight, week, midnight)}, midnight},
+		{"only its month turned", map[keyShard]keyCounter{{"key", 0}: row(day, week, midnight), {"key", 1}: old}, midnight},
+		{"another key's", map[keyShard]keyCounter{{"key", 0}: old, {"other", 0}: row(midnight, week, midnight)}, now},
+		{"far ahead", map[keyShard]keyCounter{{"key", 0}: row(now.Add(clocksApart), week, month)}, now},
+		{"just short of that", map[keyShard]keyCounter{{"key", 0}: row(now.Add(clocksApart-1), week, month),
+			{"key", 1}: row(midnight, week, midnight), {"key", 2}: row(now.Add(clocksApart), week, month)}, now.Add(clocksApart - 1)},
+	} {
+		if got := bookedAt(now, "key", tc.rows); !got.Equal(tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// One settle of a batch that charged asks for the refill check of them all,
+// whichever comes last. The row keeps as much of a name as its column takes.
+func TestWriteSettlesAsksForARefillIfOneSettleCharged(t *testing.T) {
+	for free := range 2 {
+		settles := pythonSettles(t)[:2]
+		s, db := settleDB(t, settles)
+		won := []WonSettle{settles[0].won(t), settles[1].won(t)}
+		won[free].Winner.Charge = 0
+		for i := range won {
+			won[i].Rows.Model, won[i].Rows.Provider = strings.Repeat("é", 300), strings.Repeat("é", 300)
+		}
+		writeSettles(t, s, won...)
+		if got := checks(t, db, true)[followUpOf(won[0].Ref.Workspace)]; got.generation != 1 || got.refill != whole64(1) ||
+			got.model != text(strings.Repeat("é", 200)) || got.provider != text(strings.Repeat("é", 100)) {
+			t.Errorf("settle %d at no cost: %+v", free, got)
 		}
 	}
 }
@@ -285,12 +327,12 @@ func TestWriteSettlesKeepsWhatAWorkerWrote(t *testing.T) {
 		return spanner.UpdateMap("tr_settle_followup", says)
 	}
 	told := followUpKey{ws, "key-vec-1", keywindow.Daily, day}
-	apply(t, db, row(followUpOf(ws), map[string]any{"claim_id": "a worker's", "claimed_until": until, "attempts": int64(2)}),
+	apply(t, db, row(followUpOf(ws), map[string]any{"claim_id": "a worker's", "claimed_until": until}),
 		row(told, map[string]any{"alerted": true, "due_at": nil, "pending_since": nil}))
 	writeSettles(t, s, second)
 	got := checks(t, db, false)
 	if f := got[followUpOf(ws)]; f.generation != 2 || f.claimID != text("a worker's") || !f.claimedUntil.Time.Equal(until) ||
-		f.attempts != 0 || f.dueAt != before[followUpOf(ws)].dueAt {
+		f.dueAt != before[followUpOf(ws)].dueAt {
 		t.Errorf("a claimed row: %+v, was %+v", f, before[followUpOf(ws)])
 	}
 	if f := got[told]; f.generation != 1 || f.dueAt.Valid || !f.alerted || f.total != before[told].total {

@@ -9,10 +9,13 @@ and ends each one's check.
 
 A claim writes an id on its rows that is never used again, and when it runs out,
 after which another worker may claim them. Only the id lets a worker touch a row
-again, or take the payment claim its check is for (holds). A row keeps its place
-among the due ones while it is claimed. The batch that finds a claimed row
-leaves the claim and adds to the generation, so its worker sees that there is
-more to check and leaves the row due.
+again, take the payment its check is for (refill_asked) or send its email
+(holds). A row keeps its place among the due ones while it is claimed. The batch
+that finds a claimed row leaves the claim and adds to the generation, so its
+worker sees that there is more to check and leaves the row due.
+
+A key's row is also where both paths that tell its owner of a budget write that
+they did (told): the settle path's email is then not sent again for the auditor.
 """
 
 from __future__ import annotations
@@ -31,12 +34,11 @@ CLAIM_SECONDS = 300
 _TABLE = "tr_settle_followup"
 _KEY = ("workspace_id", "key_hash", "spend_window", "window_start")
 _COLUMNS = (
-    *_KEY, "generation", "due_at", "pending_since", "claim_id", "claimed_until", "attempts", "refill_generation",
+    *_KEY, "generation", "due_at", "pending_since", "claim_id", "claimed_until", "refill_generation",
     "model", "provider", "called_at", "total", "alerted",
 )
-_WRITTEN = (
-    *_KEY, "due_at", "pending_since", "claim_id", "claimed_until", "attempts", "refill_generation", "alerted",
-)
+_WRITTEN = (*_KEY, "due_at", "pending_since", "claim_id", "claimed_until", "refill_generation", "alerted")
+_TOLD = (*_KEY, "generation", "due_at", "pending_since", "total", "alerted")
 
 # The rows that may be claimed, longest due first. The index holds the pending
 # rows alone, so reading it whole reads no more than waits.
@@ -65,7 +67,6 @@ class Followup:
     generation: int
     due_at: datetime
     pending_since: datetime
-    attempts: int = 0
     refill_generation: int | None = None
     model: str = ""
     provider: str = ""
@@ -87,13 +88,14 @@ class Claim:
 @dataclass(frozen=True)
 class Checked:
     """What became of a row's check. With nothing failed it was made; else that is
-    why not, and it is made again after retry_after, or with none is given up."""
+    why not, and it is made again after retry_after."""
 
     row: Followup
     failed: str = ""
-    retry_after: timedelta | None = None
-    # Whether putting it off is one of the row's attempts.
-    counted: bool = True
+    retry_after: timedelta = timedelta(0)
+    # The latest generation whose refill check is made, whatever else failed: it
+    # is not made again.
+    refilled: int | None = None
     # Whether a key's owner was told of the row's window instance, which is then
     # never checked again.
     told: bool = False
@@ -103,7 +105,18 @@ class Checked:
 # left it due; "unmade" when its check was not come to, which left it as it was;
 # and "lost" when the claim had run out and another worker has the row, or has
 # finished it.
-Ended = Literal["finished", "put_off", "given_up", "asked_again", "unmade", "lost"]
+Ended = Literal["finished", "put_off", "asked_again", "unmade", "lost"]
+
+
+def settle_followups() -> SpannerSettleFollowups:
+    """The rows of this process's store."""
+    from trusted_router.storage import STORE
+
+    database = getattr(STORE, "_database", None)
+    param_types = getattr(STORE, "_param_types", None)
+    if database is None or param_types is None:
+        raise RuntimeError("the settle follow-ups require the Spanner store")
+    return SpannerSettleFollowups(database, param_types)
 
 
 class SpannerSettleFollowups:
@@ -137,7 +150,7 @@ class SpannerSettleFollowups:
                 Followup(
                     workspace_id=row["workspace_id"], key_hash=row["key_hash"], window=row["spend_window"],
                     window_start=row["window_start"], generation=row["generation"], due_at=row["due_at"],
-                    pending_since=row["pending_since"] or row["due_at"], attempts=row["attempts"],
+                    pending_since=row["pending_since"],
                     refill_generation=row["refill_generation"], model=row["model"] or "",
                     provider=row["provider"] or "", called_at=row["called_at"], total=row["total"] or 0,
                 )
@@ -146,9 +159,34 @@ class SpannerSettleFollowups:
 
         return Claim(claim_id, until, self._run(txn))
 
-    def holds(self, transaction: Any, claim: Claim, row: Followup) -> bool:
-        """Whether the row is still the claim's, as the transaction has it."""
-        return [tuple(each) for each in transaction.read(_TABLE, ("claim_id",), self._keys([row.key]))] == [(claim.id,)]
+    def refill_asked(self, transaction: Any, claim: Claim, row: Followup) -> int | None:
+        """The latest generation of a workspace's row whose refill check is to be
+        made, as the transaction has it, and none if the row is not the claim's any
+        more. Every charge up to that generation, and no later one, is in a balance
+        that the transaction reads, as each batch writes both."""
+        found = transaction.read(_TABLE, ("claim_id", "refill_generation"), self._keys([row.key]))
+        return next((generation for claim_id, generation in found if claim_id == claim.id), None)
+
+    def holds(self, claim: Claim, rows: Iterable[Followup]) -> bool:
+        """Whether the rows are all still the claim's, and nobody was told of any of
+        them since."""
+        keys = [row.key for row in rows]
+        with self._database.snapshot() as snapshot:
+            found = [tuple(row) for row in snapshot.read(_TABLE, ("claim_id", "alerted"), self._keys(keys))]
+        return found == [(claim.id, False)] * len(keys)
+
+    def told(self, workspace_id: str, key_hash: str, totals: Iterable[tuple[str, datetime, int]]) -> None:
+        """Write that the settle path has told the key's owner that it is over its
+        budget in these window instances, so that the drain does not."""
+        of = {(workspace_id, key_hash, window, start): total for window, start, total in totals}
+
+        def txn(transaction: Any) -> None:
+            found = {tuple(row[:len(_KEY)]): row[-1] for row in transaction.read(
+                _TABLE, (*_KEY, "generation"), self._keys(of))}
+            transaction.insert_or_update(
+                _TABLE, _TOLD, [[*key, found.get(key, 0), None, None, total, True] for key, total in of.items()])
+
+        self._run(txn)
 
     def finish(self, claim: Claim, checked: Iterable[Checked]) -> list[Ended]:
         """End the checks of the claim's rows, in one transaction, each only under
@@ -198,18 +236,19 @@ def _end(row: dict[str, Any], claimed: Followup, end: Checked | None, now: datet
     """Write the end of a claimed row's check in what the row says now."""
     if end is None:
         return "unmade"
+    if end.refilled is not None and (row["refill_generation"] or 0) <= end.refilled:
+        # Else a batch has asked for another since.
+        row["refill_generation"] = None
+    if end.told or row["alerted"]:
+        row.update(alerted=True, due_at=None, pending_since=None)
+        return "finished"
     again = row["generation"] != claimed.generation
     if not end.failed:
-        if row["refill_generation"] == claimed.refill_generation:
-            # Else a batch has asked for another since.
-            row["refill_generation"] = None
-        row["pending_since"] = now if again else None
-    row["alerted"] = end.told
-    if again and not end.told:
-        row["due_at"] = now
+        row.update(due_at=None, pending_since=None)
+    if again:
+        row.update(due_at=now, pending_since=row["pending_since"] or now)
         return "asked_again"
-    if end.retry_after is not None:
-        row.update(due_at=now + end.retry_after, attempts=row["attempts"] + int(end.counted))
+    if end.failed:
+        row["due_at"] = now + end.retry_after
         return "put_off"
-    row.update(due_at=None, pending_since=None, refill_generation=None)
-    return "given_up" if end.failed else "finished"
+    return "finished"

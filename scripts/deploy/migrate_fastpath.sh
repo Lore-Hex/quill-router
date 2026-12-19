@@ -444,14 +444,15 @@ else
     pending_since TIMESTAMP,
     claim_id STRING(32),
     claimed_until TIMESTAMP,
-    attempts INT64 NOT NULL DEFAULT (0),
     refill_generation INT64,
     model STRING(200),
     provider STRING(100),
     called_at TIMESTAMP,
     total INT64,
     alerted BOOL NOT NULL DEFAULT (FALSE),
-    expires_at TIMESTAMP AS (IF(key_hash = '', NULL, TIMESTAMP_ADD(window_start, INTERVAL 40 DAY))) STORED,
+    expires_at TIMESTAMP AS (
+      IF(key_hash = '' OR due_at IS NOT NULL, NULL, TIMESTAMP_ADD(window_start, INTERVAL 40 DAY))
+    ) STORED,
     due_shard INT64 NOT NULL AS (
       MOD(MOD(FARM_FINGERPRINT(CONCAT(workspace_id, '#', key_hash)), 16) + 16, 16)
     ) STORED,

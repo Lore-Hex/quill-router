@@ -600,7 +600,7 @@ def create_app(
             register_heartbeat_target,
         )
 
-        register_heartbeat_target(SETTLE_FOLLOWUPS_HEARTBEAT)
+        register_heartbeat_target(SETTLE_FOLLOWUPS_HEARTBEAT, expected=True)
     if surface in {"combined", "control"} and settings.fastpath_settle_followups:
 
         @app.on_event("startup")

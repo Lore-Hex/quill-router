@@ -95,7 +95,8 @@ def status(settlement_id: str, principal: Principal, settings: Settings) -> dict
         raise missing
     asker = (principal.workspace.id, principal.api_key and principal.api_key.hash)
     with spanner_rpc_deadline(time.monotonic() + 2):
-        row = spanner_settle_outbox().get(aid, kind)
+        outbox = spanner_settle_outbox()
+        row = outbox.get(aid, kind)
         if row is not None and row.async_version != 1:
             row = None
         another = row is not None and row.workspace_id != principal.workspace.id
@@ -105,9 +106,11 @@ def status(settlement_id: str, principal: Principal, settings: Settings) -> dict
         # more of the lease: only the row tells of one that is not there, so a
         # settle's status always reads it. Also where the intent is another's: the
         # answer tells how many reads it took, and it is the one for a settlement
-        # that nobody has.
+        # that nobody has. So only the caller's own intent has an older row read for.
         try:
-            auth = STORE.get_gateway_authorization(aid)
+            auth = outbox.authorization(aid)
+            if auth is None and row is not None and not another:
+                auth = STORE.get_gateway_authorization(aid)
         except AuthorizationDataError as broken:
             raise (unreadable(broken) if broken.owner == asker else missing) from broken
         if another or auth is None or (auth.workspace_id, auth.key_hash) != asker:

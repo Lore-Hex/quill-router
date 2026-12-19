@@ -5184,17 +5184,19 @@ class SpannerStore(OperationalAnalyticsReads):
         return self._run_in_transaction(txn)
 
     def claim_auto_refill(
-        self, expected: CreditAccount, *, candidate: str, payload_hash: str,
-        still_ours: Callable[[Any], bool] | None = None,
-    ) -> tuple[str, str | None]:
+        self, expected: CreditAccount, *, candidate: str | Callable[[Any], str | None], payload_hash: str,
+    ) -> tuple[str, RefillClaim | None]:
         ws = expected.workspace_id
 
-        def txn(transaction: Any) -> tuple[str, str | None]:
+        def txn(transaction: Any) -> tuple[str, RefillClaim | None]:
             account = self._read_entity_tx(transaction, "credit", ws, CreditAccount)
             if not account:
                 return "no_account", None
             current = self._read_entity_tx(transaction, "refill_claim", ws, RefillClaim)
-            used = self._read_entity_tx(transaction, "refill_trigger", candidate, dict)
+            key = candidate(transaction) if callable(candidate) else candidate
+            if key is None:
+                return "lost", None
+            used = self._read_entity_tx(transaction, "refill_trigger", key, dict)
             # The balance the check compared (typed_refill_balance): what
             # open fast-path leases hold unspent is not counted as spent.
             # The leases are read first, in the order the fast-path auditor's
@@ -5204,11 +5206,9 @@ class SpannerStore(OperationalAnalyticsReads):
             reserved -= held
             reason, claim = decide_claim(
                 account, expected, (credits, usage, reserved), current,
-                candidate=candidate, used=used is not None, payload_hash=payload_hash,
+                candidate=key, used=used is not None, payload_hash=payload_hash,
                 now=refill_now(),
             )
-            if claim and still_ours is not None and not still_ours(transaction):
-                return "lost", None
             if claim:
                 self._write_entity_tx(transaction, "refill_claim", ws, claim)
                 if current is None or claim.key != current.key:
@@ -5216,7 +5216,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 account.last_auto_refill_at = claim.dispatched_at
                 account.last_auto_refill_status = "pending"
                 self._write_entity_tx(transaction, "credit", ws, account)
-            return reason, claim.key if claim else None
+            return reason, claim
 
         return self._run_in_transaction(txn)
 

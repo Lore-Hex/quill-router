@@ -134,7 +134,7 @@ def unavailable(reason: UnavailableReason) -> ExpectedHTTPException:
 def unreadable(broken: AuthorizationDataError) -> ExpectedHTTPException:
     """The answer to a terminal whose row is not as any write leaves one: no body
     is at fault, so none is refused for good."""
-    logger.error("gateway authorization cannot be read: %s", broken)
+    logger.error("gateway authorization %s cannot be read: %s", broken.authorization_id, broken)
     return unavailable("authorization_unreadable")
 
 

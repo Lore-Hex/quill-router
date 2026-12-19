@@ -1688,7 +1688,9 @@ class Settings(BaseSettings):
     # (docs/design/fast-admission-terminals.md section 8): a router that does not
     # read the mark answers such a settle from its own intent, in memory, which a
     # crash loses. It needs fastpath_full_record, whose record the auditor writes
-    # the settle from.
+    # the settle from. With it on, the calls of every leased row say what the row
+    # was admitted with, so every node first runs the release that takes that: an
+    # older front door refuses a member it does not know, and no call is answered.
     fastpath_marked_settles: bool = False
     # The control plane makes the checks that follow the settles a lease's
     # auditor wrote: refills, budget emails and milestones
@@ -3207,12 +3209,14 @@ class Settings(BaseSettings):
             if surface in email_surfaces and not self.ses_from_email:
                 missing.append("TR_SES_FROM_EMAIL")
         if self.fastpath_settle_followups and surface in account_surfaces and not (
-            self.stripe_secret_key and self.ses_enabled
-            and self.ses_alert_from_email and self.ses_alert_configuration_set
+            self.storage_backend == "spanner-clickhouse" and self.ses_enabled and all(
+                (value or "").strip() for value in (
+                    self.stripe_secret_key, self.ses_alert_from_email, self.ses_alert_configuration_set))
         ):
-            # A process that takes a check must be able to charge, and to mail as
-            # the sender of the budget alerts.
-            missing.append("the Stripe key and SES with its alert sender, for TR_FASTPATH_SETTLE_FOLLOWUPS")
+            # A process that takes a check must be able to read it, to charge, and
+            # to mail as the sender of the budget alerts.
+            missing.append(
+                "Spanner, the Stripe key and SES with its alert sender, for TR_FASTPATH_SETTLE_FOLLOWUPS")
 
         for field_name, owners in SERVICE_SURFACE_SECRET_OWNERS.items():
             configured_value = getattr(self, field_name)

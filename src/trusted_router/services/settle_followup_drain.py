@@ -10,14 +10,20 @@ that owns the payments and the email. It reads the settings as they are now.
 - A workspace's row: the milestones of its latest settle, and, if one of its
   settles charged, a refill check, which reads the balance with every settled
   charge booked. The check's Stripe key is the workspace and the generation of
-  the batch that asked, which never comes again: a check that a crash cut short
-  is made again under the key it had, and a later settle's under another. The
-  payment is claimed only while this worker still has the row. What the refill
-  outbox's drain tries again is put off here for as long, as many times.
+  the last batch that charged, which never comes again. The transaction that
+  claims the payment reads that generation with the balance, and only while this
+  worker still has the row: the one payment answers for every charge in it. A
+  check that a crash cut short is made again under the key it had, and one that a
+  later settle asks for under another.
 - A key's rows: a budget check of each window instance, against the key's total
   in it as the row has it, so a crossing just before midnight is told of after.
   Its email is sent before the row says so, and so is sent twice rather than not
-  at all.
+  at all. One email tells of all the windows that one claim took.
+
+Neither holds up the other, and the half of a workspace's check that was made is
+not made again with the half that was not. A check that cannot be made is put off
+for as long as the refill outbox's drain puts it off, and is never given up: one
+that waits for half an hour is told of, every hour.
 """
 
 from __future__ import annotations
@@ -25,8 +31,9 @@ from __future__ import annotations
 import logging
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from typing import Any
 
 from trusted_router.acquisition import record_successful_api_call_safely
 from trusted_router.config import Settings
@@ -50,6 +57,7 @@ from trusted_router.storage_gcp_settle_followups import (
     Ended,
     Followup,
     SpannerSettleFollowups,
+    settle_followups,
 )
 from trusted_router.synthetic.alerts import alerts_once, ops_alert
 
@@ -58,8 +66,7 @@ logger = logging.getLogger(__name__)
 PASS_INTERVAL_SECONDS = 5.0
 ROWS_PER_CLAIM = 50
 CLAIMS_PER_PASS = 20
-# As the settle outbox gives a refill check up (resolve_auto_refill).
-MAX_ATTEMPTS = 12
+PUT_OFF = timedelta(seconds=RETRY_AFTER_SECONDS)
 # A row whose worker stopped waits for its claim to run out, and is not late yet.
 LATE_AFTER_SECONDS = STALE_AFTER_SECONDS + CLAIM_SECONDS
 
@@ -89,14 +96,6 @@ class SettleFollowupDrainPass:
             return None
         self.failures = 0
         return counts
-
-
-def settle_followups() -> SpannerSettleFollowups:
-    database = getattr(STORE, "_database", None)
-    param_types = getattr(STORE, "_param_types", None)
-    if database is None or param_types is None:
-        raise RuntimeError("the settle follow-ups require the Spanner store")
-    return SpannerSettleFollowups(database, param_types)
 
 
 def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups | None = None) -> dict[str, int]:
@@ -137,22 +136,13 @@ def _check(claim: Claim, settings: Settings, queue: SpannerSettleFollowups) -> I
             return
         try:
             if rows[0].key_hash:
-                yield from _check_budgets(rows, settings)
+                yield from _check_budgets(rows, claim, settings, queue)
             else:
                 yield _check_workspace(rows[0], claim, settings, queue)
         except Exception as exc:  # noqa: BLE001 - the others' checks go on, and this one is made again
             logger.exception("settle follow-up failed workspace_id=%s", rows[0].workspace_id)
             for row in rows:
-                yield _put_off(row, RETRY_AFTER_SECONDS, type(exc).__name__)
-
-
-def _put_off(row: Followup, seconds: int, reason: str) -> Checked:
-    """As the refill outbox's drain: an account that changed under its check
-    spends no attempt, and a check that has none left is given up."""
-    counted = reason != "account_changed"
-    if counted and row.attempts + 1 >= MAX_ATTEMPTS:
-        return Checked(row, reason)
-    return Checked(row, reason, timedelta(seconds=seconds), counted)
+                yield Checked(row, type(exc).__name__, PUT_OFF)
 
 
 def _together(rows: Iterable[Followup]) -> list[list[Followup]]:
@@ -168,10 +158,13 @@ def _together(rows: Iterable[Followup]) -> list[list[Followup]]:
     return sorted(groups.values(), key=lambda group: min(row.due_at for row in group))
 
 
-def _check_budgets(rows: list[Followup], settings: Settings) -> list[Checked]:
+def _check_budgets(
+    rows: list[Followup], claim: Claim, settings: Settings, queue: SpannerSettleFollowups,
+) -> list[Checked]:
     told = tell_of_window_totals(
         api_key_hash=rows[0].key_hash, workspace_id=rows[0].workspace_id,
         totals=[(row.window, row.window_start, row.total) for row in rows], settings=settings,
+        before_dispatch=lambda: queue.holds(claim, rows),
     )
     return [Checked(row, told=each) for row, each in zip(rows, told, strict=True)]
 
@@ -181,20 +174,38 @@ def _check_workspace(row: Followup, claim: Claim, settings: Settings, queue: Spa
         row.workspace_id, model=row.model, provider=row.provider,
         occurred_at=row.called_at.isoformat() if row.called_at is not None else None,
     )
-    if row.refill_generation is not None:
-        key = f"auto-refill-followup:{row.workspace_id}:{row.refill_generation}"
-        outcome = maybe_charge_after_settle(
-            row.workspace_id, settings=settings, idempotency_key=key,
-            still_ours=lambda transaction: queue.holds(transaction, claim, row),
-        )
-        if outcome.retryable:
-            changed = outcome.reason == "account_changed"
-            return _put_off(row, ACCOUNT_CHANGED_RETRY_AFTER_SECONDS if changed else RETRY_AFTER_SECONDS, outcome.reason)
-        if outcome.attempt_key not in (None, key):
-            # It sent an earlier check's payment again, whose answer was lost. The
-            # balance can have fallen below the level once more since that one.
-            return _put_off(row, RETRY_AFTER_SECONDS, "earlier_payment")
-    return Checked(row) if recorded else _put_off(row, RETRY_AFTER_SECONDS, "milestone")
+    made = Checked(row) if row.refill_generation is None else _check_refill(
+        row, row.refill_generation, claim, settings, queue)
+    return made if recorded or made.failed else replace(made, failed="milestone", retry_after=PUT_OFF)
+
+
+def _check_refill(
+    row: Followup, generation: int, claim: Claim, settings: Settings, queue: SpannerSettleFollowups,
+) -> Checked:
+    """The refill check of every charge up to the generation, or up to a later
+    one's that landed before the payment was decided."""
+    def key_in(transaction: Any) -> str | None:
+        nonlocal generation
+        asked = queue.refill_asked(transaction, claim, row)
+        if asked is None:
+            return None
+        generation = asked
+        return _refill_key(row, asked)
+
+    outcome = maybe_charge_after_settle(row.workspace_id, settings=settings, key_in=key_in)
+    if outcome.retryable:
+        changed = outcome.reason == "account_changed"
+        wait = timedelta(seconds=ACCOUNT_CHANGED_RETRY_AFTER_SECONDS) if changed else PUT_OFF
+        return Checked(row, outcome.reason, wait)
+    if outcome.attempt_key not in (None, _refill_key(row, generation)):
+        # It sent an earlier check's payment again, whose answer was lost. The
+        # balance can have fallen below the level once more since that one.
+        return Checked(row, "earlier_payment", PUT_OFF)
+    return Checked(row, refilled=generation)
+
+
+def _refill_key(row: Followup, generation: int) -> str:
+    return f"auto-refill-followup:{row.workspace_id}:{generation}"
 
 
 def _once_an_hour(clock: Callable[[], datetime]) -> Callable[[list[str]], bool]:
@@ -222,17 +233,11 @@ def _alert_ended(claim: Claim, checked: Iterable[Checked], ended: Iterable[Ended
         if check is None or not check.failed:
             continue
         waited = (now - row.pending_since).total_seconds()
-        if end == "given_up":
-            ops_alert(
-                f"ALERT settle follow-up exhausted retries workspace_id={row.workspace_id} "
-                f"window={row.window or 'none'} reason={check.failed}; the next settle asks for another check",
-                fingerprint=["settle-followups", "dead"],
-                tags={"workspace_id": row.workspace_id},
-            )
-        elif end in {"put_off", "asked_again"} and waited >= HELD_AFTER_SECONDS:
+        if end in {"put_off", "asked_again"} and waited >= HELD_AFTER_SECONDS:
             ops_alert(
                 f"ALERT settle follow-up held pending_seconds={int(waited)} workspace_id={row.workspace_id} "
-                f"reason={check.failed}; its refill or its budget check has been put off for half an hour",
+                f"window={row.window or 'none'} reason={check.failed}; its check is put off again, and will be "
+                "until it can be made",
                 fingerprint=["settle-followups", "held"],
                 tags={"workspace_id": row.workspace_id},
             )

@@ -3231,28 +3231,28 @@ class InMemoryStore:
             return account
 
     def claim_auto_refill(
-        self, expected: CreditAccount, *, candidate: str, payload_hash: str,
-        still_ours: Callable[[Any], bool] | None = None,
-    ) -> tuple[str, str | None]:
+        self, expected: CreditAccount, *, candidate: str | Callable[[Any], str | None], payload_hash: str,
+    ) -> tuple[str, RefillClaim | None]:
         ws = expected.workspace_id
         with self._lock:
             account = self.credits.get(ws)
             balance = self.credit_money_snapshot(ws)
             if not account or balance is None:
                 return "no_account", None
+            key = candidate(None) if callable(candidate) else candidate
+            if key is None:
+                return "lost", None
             reason, claim = decide_claim(
-                account, expected, balance, self.refill_claims.get(ws), candidate=candidate,
-                used=candidate in self.refill_trigger_keys, payload_hash=payload_hash,
+                account, expected, balance, self.refill_claims.get(ws), candidate=key,
+                used=key in self.refill_trigger_keys, payload_hash=payload_hash,
                 now=refill_now(),
             )
-            if claim and still_ours is not None and not still_ours(None):
-                return "lost", None
             if claim:
                 self.refill_claims[ws] = claim
                 self.refill_trigger_keys.add(claim.key)
                 account.last_auto_refill_at = claim.dispatched_at
                 account.last_auto_refill_status = "pending"
-            return reason, claim.key if claim else None
+            return reason, claim
 
     def record_auto_refill_outcome(
         self,
