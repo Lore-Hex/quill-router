@@ -1533,6 +1533,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def open_multi_agent_docs() -> str:
         return public_page_html(settings, "docs/open-multi-agent")
 
+    @public_html_route("/docs/capy")
+    def capy_docs() -> str:
+        return public_page_html(settings, "docs/capy")
+
     @public_html_route("/docs/cut-llm-api-costs")
     def cut_llm_api_costs_docs() -> str:
         return public_page_html(settings, "docs/cut-llm-api-costs")
