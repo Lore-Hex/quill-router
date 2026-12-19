@@ -474,8 +474,8 @@ settled as an ordinary one, it would charge the workspace beside the lease. Only
 the workspace and key in the columns are told that such a row is there. An
 intent for one stays until the row is mended. What an intent of an older process says
 served the request is held to what the row let in, before a lease is asked of it
-and before a hold reaped at nothing gets its records from it. So is the endpoint that a
-reap says it charged at: one that the row did not let in is an error and a retry,
+and before a hold reaped at nothing gets its records from it. The endpoint that a
+reap says it charged at is held so too: one that the row did not let in is an error and a retry,
 with nothing written, for a settle, a refund, the drain and the reaper, and so is one
 whose counts add up to more than a column holds. Any lease's heartbeat of such counts
 is refused, 400. A heartbeat sent again is held to what the row kept of it, its usage
@@ -484,7 +484,9 @@ number past an INT64, the row's or the settle's, is in no record that is sent: n
 column holds one, and Spanner refuses the JSON of most, so the rows could never be
 written. Nor is such a number in the records of a hold reaped at nothing, also when
 they are made of an intent from before, which waits for a person with the attempts
-that it has. These are the auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
+that it has. Beyond these an intent's columns are the settle, as they are for the
+drain today: its charge is not made again from its body's counts, nor its endpoint
+held to the body's. These are the auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
 Python takes of some two thousand changed ones, and the auditor has to write each.
 
 What a row was admitted with cannot all be told by the row: its estimate, its
@@ -681,7 +683,8 @@ it answers, and a fresh one in `sync` mode writes none, so that one the lease ha
 not decided gets a retry. When the settle won, the refund's own answer is today's,
 a retry in `sync` mode and pending on the older wire, until the winner's row is
 written, and its intent is marked done with nothing written by the drain, since
-the auditor writes the winner; today that refund is left undecided (§3).
+the auditor writes the winner; today that refund is left undecided (§3). A body
+in `sync` mode that meets an intent of the older wire gets today's 409.
 
 All of it is behind `fastpath_marked_settles`, which the settings require before
 they mark anyone, and which requires `fastpath_full_record`: with it on, each settle that carries a ticket reads its row

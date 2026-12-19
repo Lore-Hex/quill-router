@@ -956,6 +956,8 @@ def test_a_record_names_what_served_it_as_a_pair_that_its_row_let_in(lease: Leas
             total_cost_microdollars=2, finish_reason="stop", status="success", speed_tokens_per_second=0.0,
             streamed=True, created_at=row.created_at)
         assert fastpath_settle._unrecordable(row, served, 2) == why
+        # Nor is its charge another than its generation's.
+        assert fastpath_settle._unrecordable(row, served, 3) == (why or "charge")
 
 
 def test_a_request_that_froze_its_prices_for_another_reason_is_no_marked_one(lease: Lease) -> None:
@@ -1531,16 +1533,18 @@ def test_the_drain_sends_no_marked_settle_whose_values_no_row_can_hold(
 
 
 @pytest.mark.parametrize("ended", [False, True], ids=["open", "reaped at nothing"])
-@pytest.mark.parametrize("changed", [
-    {"workspace_id": "ws-other", "async_version": 1}, {"async_version": 1}, {"model_id": "b/y"}], ids=str)
+@pytest.mark.parametrize(("body", "changed"), [
+    (None, {"workspace_id": "ws-other", "async_version": 1}), (None, {"async_version": 1}), (None, {"model_id": "b/y"}),
+    ("{", {"async_version": 1})], ids=str)
 def test_a_marked_settles_intent_is_held_to_its_row_as_it_is_once_claimed(
-    lease: Lease, monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any], ended: bool,
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, body: str | None, changed: dict[str, Any], ended: bool,
 ) -> None:
     """What a claim returns was read before it."""
     marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
     if ended:
         _reaped(marked)
     (intent,) = marked.database.settle_outbox.values()
+    intent["settle_body"] = body or intent["settle_body"]
     claim = SpannerSettleOutbox._claim_one
 
     def changed_before_it(outbox: Any, row: Any, **kwargs: Any) -> bool:

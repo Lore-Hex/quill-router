@@ -756,12 +756,14 @@ def test_an_oversized_settle_goes_short_from_the_route_and_the_drain() -> None:
 
 def test_a_marked_settles_record_is_an_unmarked_ones_but_for_its_mark_on_every_wire() -> None:
     """The golden stream's is one that the Go auditor writes rows from
-    (fastpath/internal/auditor), so a marked one's are right too: nothing else writes them."""
+    (fastpath/internal/auditor), so a marked one's are right too: nothing else writes them.
+    What the lease answers to it, and Python then, is in tests/test_fastpath_marked_settle.py
+    and tests/test_fastpath_marked_async_settle.py."""
     [golden] = [case for case in json.loads(VEC.OUTPUT.read_text(encoding="utf-8"))
                 if case["name"] == "stream_with_heartbeats"]
     auth = VEC._authorization(**{
         "authorization_id": golden["inputs"]["authorization"]["id"], **golden["inputs"]["authorization"],
-        "usage_type": UsageType.CREDITS, "lease_mark": "settle"})
+        "usage_type": UsageType.CREDITS, "lease_mark": "settle", "lease_id": "lease-1"})
     cfg = VEC._settings(fastpath_marked_settles=True)
 
     def sent_by(row: GatewayAuthorization, settle: Any) -> bytes:
