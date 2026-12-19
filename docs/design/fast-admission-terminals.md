@@ -56,8 +56,10 @@ in either order, and a switch can move between them at any time.
 10. **Regions:** one billing region per customer.
 11. **Proof before scaling up:** synthetic first (2026-12-12: weeks, not
     months): the synthetic match of §8.1, then a day of real traffic at each
-    gate and each size. Until then it was real growth alone, a week at each,
-    with a load test only before a customer who would triple our traffic.
+    gate and, since 2026-12-18, two for each step that cuts over: its first
+    two sizes in one day, then everyone in the next. Until then it was real
+    growth alone, a week at each, with a load test only before a customer who
+    would triple our traffic.
 12. **Our own monitoring traffic:** stays off Go. The workspace the gateway's
     rollout gate uses counts as ours.
 
@@ -1387,9 +1389,12 @@ it (step 5).
 
 Steps 1 to 4 and 7a can be built at once. The rest are turned on in order,
 and each one's code is written, reviewed and merged ahead of its turn, off
-behind its switch, while the step before it is held. Each size in steps 8,
-11, 12 and 14 holds for a day that counts, with a hundredth of its
-authorizations left on the path before it as the reference (§8.1).
+behind its switch, while the step before it is held. Steps 8, 11, 12 and 14
+each take two days that count: one workspace and then a tenth in the first,
+and all in the second, with a hundredth of their authorizations left on the
+path before them as the reference (§8.1). The gates of steps 11 and 14 read
+the second day of the step before: step 10's comparison runs on step 8's, and
+step 13's on step 12's, so that each adds no day.
 
 **Match** means the synthetic match (§8.1) passes on the releases being
 gated, and then a day that counts (§8.1), in production, with no unexplained
@@ -1525,8 +1530,15 @@ a fault breaks, and, once a step has cut over, that the new writer stays
 right. Each is now shown on purpose, on the releases being gated. A week
 did not promise a month's busiest hour either: the faults make what such
 an hour breaks, and do not show it was sustained (Load, below). The fifteen
-waits come to fifteen days, most of them spent building the step after,
-and step 12's gate adds none.
+waits came to fifteen days, and step 12's gate added none.
+
+On 2026-12-18 they became nine, most of them spent building the step after:
+step 7's gate, and two for each of steps 8, 11, 12 and 14. A step's first two
+sizes share a day, and the gates of steps 11 and 14 share the last day of the
+step before. What that gives up is time: a fault in the new path that neither
+the corpus nor the hundredth shows reaches a tenth after some hours, where it
+had a day to show itself at one workspace. No step goes from one workspace to
+everyone in a day.
 
 #### The corpus
 
@@ -1774,8 +1786,10 @@ on the releases being gated: the fast path's, the gateway's, and the
 router's code on the path compared, which is the list of paths that starts
 the corpus's job. A release that changes any of those starts the match and
 the day again. One that changes none does not, and a node replaced within
-the day reports for the time it served. The day is twenty-four hours in a
-row, and it counts when:
+the day reports for the time it served. So the release that brings the
+comparison of step 10 is on every node before the last day of step 8 starts,
+and step 13's before step 12's, or that gate takes a day of its own. The day
+is twenty-four hours in a row, and it counts when:
 
 - every count the gate reads was reported for every ten minutes of it, by
   every node and service serving then;
@@ -1810,7 +1824,10 @@ row, and it counts when:
   requests across the size's workspaces together, and its hundredth
   compared at least ten. The first size's one workspace is chosen busy
   enough for that alone; no workspace of a later size has to be, most of
-  them being quiet (`scripts/deploy/fastpath_enabler_job.sh`);
+  them being quiet (`scripts/deploy/fastpath_enabler_job.sh`). In the day
+  that a step's first two sizes share, each reaches these numbers by itself:
+  the tenth is marked once the one workspace has, with nothing paged and no
+  difference, and it has the rest of the day, twelve hours at least;
 - nothing in §4.6 that pages did, and no latency it bounds was passed.
 
 What a day then adds is what nothing above has: the customers' own mix and
