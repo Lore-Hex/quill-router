@@ -13,6 +13,7 @@ import base64
 import copy
 import dataclasses
 import datetime as dt
+import hashlib
 import json
 import logging
 import time
@@ -74,6 +75,9 @@ class Decision:
     zero_reap: bool = False
     # The answer's snapshot when outcome is REAPED_SNAPSHOT.
     reap_snapshot: frontdoor.ReapSnapshot | None = None
+    # Whether the settle that won is the one this call sent, by the SHA-256 of
+    # its record; None when the answer does not say which won, or none did.
+    ours: bool | None = None
 
 
 REAPED_SNAPSHOT = "reaped_snapshot"
@@ -98,6 +102,12 @@ class Undecided(Exception):
         super().__init__(message)
         self.frontdoor_failed = frontdoor_failed
         self.frontdoor_recorded = frontdoor_recorded
+
+
+class SettleWon(Undecided):
+    """A settle won over this refund, or had before it. To a row whose settle
+    Python writes that is undecided: the settle's own intent records it. A marked
+    row has no such intent, and its auditor writes the records."""
 
 
 def _read_reap(
@@ -379,6 +389,7 @@ def forward_terminal(
         raise Undecided("no front door")
     envelope = str(authorization.fastpath_envelope)
     kind = "settle" if success else "refund"
+    sent: bytes | None = None
     money = {"charge": charge, "estimate": int(authorization.estimated_microdollars)}
     try:
         if success:
@@ -392,6 +403,7 @@ def forward_terminal(
                 full = None
             if full is None:
                 full, origin = full_record(authorization, generation=generation, charge=charge), None
+            sent = hashlib.sha256(full).digest()
             terminal = client.settle(envelope=envelope, charge=charge, full=full, money=money, origin=origin)
         else:
             # The drain log may have nothing else to read the boot from.
@@ -435,7 +447,7 @@ def forward_terminal(
             return Decision(success=False, charge=0, generation=None)
         if terminal.kind != kind:
             # A settle won over this refund: its own intent writes the records.
-            raise Undecided(f"{kind}: lost to {terminal.kind}")
+            raise SettleWon(f"{kind}: lost to {terminal.kind}")
         booked_success, booked = success, int(terminal.charge)
         if booked != charge:
             logger.warning(
@@ -466,7 +478,7 @@ def forward_terminal(
             return decision
         if terminal.outcome in SETTLED_OUTCOMES and terminal.cost_known:
             if not success:
-                raise Undecided(f"{kind}: answered with a booking")
+                raise SettleWon(f"{kind}: answered with a booking")
             booked_success, booked = True, int(terminal.cost)
         elif terminal.outcome in REFUNDED_OUTCOMES:
             booked_success, booked = False, 0
@@ -487,7 +499,8 @@ def forward_terminal(
             frontdoor_recorded=terminal.status == frontdoor.RECORDED,
         )
     recorded = _recorded_generation(generation, booked_success=booked_success, booked=booked)
-    return Decision(success=booked_success, charge=booked, generation=recorded, closed=closed)
+    ours = terminal.digest == sent if booked_success and terminal.digest is not None else None
+    return Decision(success=booked_success, charge=booked, generation=recorded, closed=closed, ours=ours)
 
 
 # What reconcile_reaped did with a leased row the reaper found expired. A
@@ -542,7 +555,9 @@ def reconcile_reaped(
       alone (sequence 0 records a marked credit refund, positive sequence with
       a snapshot records from that snapshot, and anything else stays pending);
     - refunded or released: refunded;
-    - settled: a settle the lease booked with no Python intent left to
+    - settled: for a marked row, pending until the auditor writes its records,
+      which tells by itself when it is late (pending_work_overdue). For any other,
+      a settle the lease booked with no Python intent left to
       write it (the reaper's scan passes over a row with a pending intent),
       told as fastpath.settled_without_intent and left;
     - anything else, a front door that does not answer, answers an error, or
@@ -617,6 +632,8 @@ def reconcile_reaped(
             if finalized is None:
                 return RECONCILED_SKIPPED
             return RECONCILED_REFUND_SYNTHETIC if authorization_is_synthetic(authorization) else RECONCILED_REFUND
+        elif answer.outcome == "settled" and authorization.lease_mark is not None:
+            return asked_again_later(RECONCILED_PENDING)
         elif answer.outcome == "settled":
             # The intent first, then the row: the settle's intent is written
             # before it asks the lease, and resolved in the commit that

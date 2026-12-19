@@ -1,0 +1,150 @@
+"""A marked row's settle (docs/design/fast-admission-terminals.md section 4.2).
+
+The lease's auditor writes the records of a marked row's settle, from the full
+record that the settle goes to the lease with. So Python writes no intent for
+one: it asks the lease, and answers only what the lease says. A settle that the
+lease decided against, a refund or a reap that came first, has its records
+written here, as any leased settle's. Whatever else the lease says is Undecided,
+which each wire answers with a retry and never with an acceptance.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from trusted_router.money import money_pair
+from trusted_router.services import fastpath_settle
+from trusted_router.services.fastpath_frontdoor import FrontDoorClient
+from trusted_router.services.fastpath_settle import Undecided
+from trusted_router.storage_errors import (
+    LeasedAuthorizationSettled,
+    StoreError,
+    uncertain_store_error_types,
+)
+from trusted_router.storage_models import GatewayAuthorization, Generation, SettleOutboxRow
+from trusted_router.types import SettleOrigin, UsageType
+
+__all__ = ["Answer", "Undecided", "finished", "settle"]
+
+
+@dataclass(frozen=True)
+class Answer:
+    """What became of the hold, with the row's facts to answer by."""
+
+    authorization: GatewayAuthorization
+    # This body is the one that won. The row may not say so yet, and
+    # `authorization` is what the auditor makes of it. Otherwise it is the row's.
+    ours: bool
+    # The lease had decided it before this try (fastpath_settle.Decision).
+    closed: bool = False
+
+
+def settle(
+    client: FrontDoorClient | None,
+    store: Any,
+    typed_store: Any,
+    authorization: GatewayAuthorization,
+    intent: SettleOutboxRow,
+    *,
+    origin: SettleOrigin,
+) -> Answer:
+    """Ask the lease of a settle that has the frozen inputs of `intent`, which is
+    written nowhere. Raises Undecided when the hold's outcome is not known, or is
+    another body's win whose record is not written yet."""
+    generation = _frozen_generation(authorization, intent)
+    if authorization.settled:
+        return Answer(_with_zero_reap_records(store, typed_store, authorization, generation), ours=False)
+    charge = fastpath_settle.charge_for(
+        success=True, actual_cost=intent.actual_cost_micro, selected_usage_type=UsageType.CREDITS)
+    decision = fastpath_settle.forward_terminal(
+        client, authorization, success=True, charge=charge, generation=generation, origin=origin,
+        full=fastpath_settle.full_record_v1(
+            authorization, generation=generation, charge=charge, usage_type=UsageType.CREDITS),
+    )
+    if decision.success and decision.outcome is None:
+        if decision.ours:
+            won = fastpath_settle.compose_leased_finalization(
+                authorization, success=True, actual_microdollars=decision.charge,
+                selected_usage_type=UsageType.CREDITS, generation=decision.generation)
+            return Answer(won.authorization, ours=True, closed=decision.closed)
+        # Another body's win, or one whose record is not told: the row has its
+        # facts once the auditor has written it.
+        return Answer(_settled_row(store, authorization), ours=False, closed=decision.closed)
+    try:
+        written = typed_store.typed_finalize_leased_result(
+            authorization.id, success=decision.success, actual_microdollars=decision.charge,
+            selected_usage_type=UsageType.CREDITS, generation=None, authorization_snapshot=authorization,
+            outcome=decision.outcome, zero_reap=decision.zero_reap, reap_snapshot=decision.reap_snapshot,
+            # No intent's resolution starts it.
+            start_retention=True,
+        )
+    except LeasedAuthorizationSettled as race:
+        settled = race.authorization
+    except uncertain_store_error_types() as exc:
+        raise Undecided("settle: the lease's decision is not written") from exc
+    else:
+        # A zero reap is read back, since its commit stamps the time of it.
+        settled = written[1] if written is not None and not decision.zero_reap else _settled_row(store, authorization)
+    return Answer(
+        _with_zero_reap_records(store, typed_store, settled, generation), ours=False, closed=decision.closed)
+
+
+def finished(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> dict[str, Any]:
+    """The plain settle shape for a settle that won, from the facts of the
+    finalized row (Answer.authorization): what an unleased settle answers."""
+    return {
+        "authorization_id": authorization.id,
+        "settled": True,
+        "disposition": "finalized",
+        "finalization_outcome": authorization.finalization_outcome,
+        "generation_id": authorization.finalized_generation_id,
+        **money_pair("cost", int(authorization.finalized_cost_microdollars or 0)),
+        "usage_type": authorization.finalized_usage_type,
+        "limit_usage_type": UsageType.coerce(authorization.usage_type).value,
+        "model": authorization.finalized_model_id,
+        "endpoint_id": intent.selected_endpoint_id,
+        "provider": authorization.finalized_provider,
+        "region": authorization.region,
+        "input_tokens": int(authorization.finalized_input_tokens or 0),
+        "output_tokens": int(authorization.finalized_output_tokens or 0),
+        "reasoning_tokens": int(authorization.finalized_reasoning_tokens or 0),
+        "cache_read_input_tokens": int(authorization.finalized_cached_input_tokens or 0),
+    }
+
+
+def _frozen_generation(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> Generation:
+    """The generation that an intent drain would build, from frozen facts alone."""
+    from trusted_router.services.settle_outbox_apply import frozen_generation_for_row
+
+    generation = frozen_generation_for_row(authorization, intent)
+    if generation is None:
+        raise Undecided("settle: its frozen inputs make no generation")
+    return generation
+
+
+def _settled_row(store: Any, authorization: GatewayAuthorization) -> GatewayAuthorization:
+    try:
+        row = store.get_gateway_authorization(authorization.id)
+    except uncertain_store_error_types() as exc:
+        raise Undecided("settle: the row cannot be read") from exc
+    if row is None or not row.settled:
+        raise Undecided("settle: the winner's record is not written")
+    return row
+
+
+def _with_zero_reap_records(
+    store: Any, typed_store: Any, row: GatewayAuthorization, generation: Generation,
+) -> GatewayAuthorization:
+    """A hold that the lease reaped with nothing delivered ends uncharged, and the
+    settle that comes after it writes its records at no cost."""
+    if row.zero_reap_at is None or row.finalized_generation_id is not None:
+        return row
+    try:
+        recorded = typed_store.typed_record_zero_reap_settle(row.id, generation=generation)
+    except uncertain_store_error_types() as exc:
+        raise Undecided("settle: its zero-cost records are not written") from exc
+    except StoreError as exc:
+        # An intent, which no marked settle writes, has them to write.
+        raise Undecided(f"settle: {exc}") from exc
+    return recorded[1] if recorded is not None else _settled_row(store, row)

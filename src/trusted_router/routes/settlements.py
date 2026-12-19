@@ -37,9 +37,10 @@ from trusted_router.storage_gcp_io import spanner_rpc_deadline
 logger = logging.getLogger(__name__)
 
 
-def _log_settle_frontdoor_failed(authorization_id: str, *, trace_id: str = "-") -> None:
-    """Gate mark for a leased snapshot settle 503 caused by the fast-path front
-    door answering `failed` (fastpath_settle.Undecided.frontdoor_failed). Paired
+def log_settle_frontdoor_failed(authorization_id: str, *, trace_id: str = "-") -> None:
+    """Gate mark for a leased settle 503 caused by the fast-path front door
+    answering `failed` (fastpath_settle.Undecided.frontdoor_failed): a snapshot
+    settle's, or a marked row's on either wire. Paired
     by trace in scripts/deploy/billing_5xx_lease_headroom.py; carries no key,
     amount or model."""
     logger.info(
@@ -75,7 +76,7 @@ class AsyncSettlementRoute(APIRoute):
                 raise unavailable("route_deadline") from exc
             except SettleFrontDoorFailed as exc:
                 if time.monotonic() < started + 2:
-                    _log_settle_frontdoor_failed(exc.authorization_id, trace_id=cloud_trace_id(request))
+                    log_settle_frontdoor_failed(exc.authorization_id, trace_id=cloud_trace_id(request))
                 raise
 
         return dispatch

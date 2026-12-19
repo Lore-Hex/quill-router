@@ -460,7 +460,7 @@ def _rendered_owner_retry_line(trace_header: dict[str, str] | None) -> tuple[str
 
 
 def _rendered_settle_frontdoor_failed_line(trace_header: dict[str, str] | None) -> tuple[str, str]:
-    """The INFO line _log_settle_frontdoor_failed writes for a request, as
+    """The INFO line log_settle_frontdoor_failed writes for a request, as
     Cloud Run keeps it, and the trace it was given."""
     headers = [(name.lower().encode(), value.encode()) for name, value in (trace_header or {}).items()]
     request = Request({"type": "http", "method": "POST", "path": "/", "headers": headers})
@@ -476,7 +476,7 @@ def _rendered_settle_frontdoor_failed_line(trace_header: dict[str, str] | None) 
     settlements.logger.addHandler(handler)
     settlements.logger.setLevel(logging.INFO)
     try:
-        settlements._log_settle_frontdoor_failed("gwa-1", trace_id=trace_id)
+        settlements.log_settle_frontdoor_failed("gwa-1", trace_id=trace_id)
     finally:
         settlements.logger.removeHandler(handler)
         settlements.logger.setLevel(previous)

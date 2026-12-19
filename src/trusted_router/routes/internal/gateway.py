@@ -665,19 +665,27 @@ async def settle_gateway(
     """Run one settlement off-loop behind the process-local per-key gate."""
     require_internal_gateway(request, settings)
     boot_auth = await _terminal_boot_auth_input(request)
-    if settings.async_settle_shadow_workspace_ids:
-        from trusted_router.services.async_settle_shadow import observe_entry
-        return await observe_entry(request, body, settings, background_tasks,
-            lambda: run_in_threadpool(_settle_gateway_with_admission_sync, body,
-                settings=settings, background_tasks=background_tasks, _shadow_request=request,
-                _boot_auth=boot_auth), kind="settle")
-    return await run_in_threadpool(
-        _settle_gateway_with_admission_sync,
-        body,
-        settings=settings,
-        background_tasks=background_tasks,
-        _boot_auth=boot_auth,
-    )
+    from trusted_router.services.async_settle_handler import SettleFrontDoorFailed
+
+    try:
+        if settings.async_settle_shadow_workspace_ids:
+            from trusted_router.services.async_settle_shadow import observe_entry
+            return await observe_entry(request, body, settings, background_tasks,
+                lambda: run_in_threadpool(_settle_gateway_with_admission_sync, body,
+                    settings=settings, background_tasks=background_tasks, _shadow_request=request,
+                    _boot_auth=boot_auth), kind="settle")
+        return await run_in_threadpool(
+            _settle_gateway_with_admission_sync,
+            body,
+            settings=settings,
+            background_tasks=background_tasks,
+            _boot_auth=boot_auth,
+        )
+    except SettleFrontDoorFailed as exc:
+        from trusted_router.routes.settlements import log_settle_frontdoor_failed
+
+        log_settle_frontdoor_failed(exc.authorization_id, trace_id=_cloud_trace_id(request))
+        raise
 
 
 async def refund_gateway(
@@ -4673,7 +4681,14 @@ def _settle_gateway_authorization(
     settle_body.pop(PROVIDER_NAME_SETTLE_FIELD, None)
 
     user_model_pair = _authorized_user_model_pair(authorization)
-    selected_endpoint = _select_authorized_endpoint(authorization, body)
+    # A marked row's settle is priced from the row alone, and tells the lease's
+    # answer (services/fastpath_marked.py).
+    marked_row = success and authorization.lease_mark is not None
+    selected_endpoint = (
+        _marked_settlement_endpoint(authorization, body)
+        if marked_row
+        else _select_authorized_endpoint(authorization, body)
+    )
     held_route = False
     if selected_endpoint is None:
         missing_here = _authorized_endpoint_missing_here(authorization, body)
@@ -4736,6 +4751,12 @@ def _settle_gateway_authorization(
         if user_model_pair is not None
         else _model_for_authorized_endpoint(selected_endpoint)
     )
+    if model is None and marked_row:
+        # Only its id is used, and the row has that.
+        model = Model(
+            id=selected_endpoint.model_id, name=selected_endpoint.model_id,
+            provider=selected_endpoint.provider, context_length=0,
+        )
     if model is None:
         raise api_error(500, "Authorized model is no longer configured", ErrorType.INTERNAL_ERROR)
     auth_ms = (perf_counter() - timing_start) * 1000
@@ -5122,7 +5143,11 @@ def _settle_gateway_authorization(
     generation_provider = (
         "parasail" if partner_mode == PartnerBillingMode.TOP_LEVEL else selected_endpoint.provider
     )
-    generation_provider_name = PROVIDERS[generation_provider].name
+    generation_provider_name = (
+        generation_provider
+        if marked_row and generation_provider not in PROVIDERS
+        else PROVIDERS[generation_provider].name
+    )
 
     generation_id: str | None = None
     generation: Generation | None = None
@@ -5237,7 +5262,7 @@ def _settle_gateway_authorization(
     if settings.settle_outbox_enabled:
         try:
             frozen_settle_body = _settle_repair_metadata(settle_body)
-            if settings.fastpath_full_record and success:
+            if marked_row or (settings.fastpath_full_record and success):
                 from trusted_router.services.settle_outbox_apply import (
                     PROVIDER_NAME_SETTLE_FIELD,
                     provider_name_to_freeze,
@@ -5299,6 +5324,10 @@ def _settle_gateway_authorization(
                 exc_info=True,
             )
 
+    if marked_row:
+        return _settle_marked_authorization(
+            authorization, settle_intent=settle_intent, typed_store=_typed_store, settings=settings,
+        )
     # Happy path: the intent, the charge, the done-mark and the benchmark in
     # ONE commit. Any failure (declined, aborted, deadline, unknown outcome)
     # falls through to the durable two-commit settle below; the store method
@@ -6180,6 +6209,47 @@ def _fastpath_release_after_failure(
     )
 
 
+def _settle_marked_authorization(
+    authorization: GatewayAuthorization,
+    *,
+    settle_intent: SettleOutboxRow | None,
+    typed_store: Any,
+    settings: Settings,
+) -> dict[str, Any]:
+    """A marked row's settle on the older wire (services/fastpath_marked.py): the
+    lease is asked, and what it decided is the answer. Until it has decided the
+    answer is a 503 and nothing is kept here, since any answer below 400 ends the
+    gateway's copy. `settle_intent` holds the settle's frozen inputs, and is not
+    written."""
+    from trusted_router.services import fastpath_marked
+    from trusted_router.services.async_settle_handler import SettleFrontDoorFailed, unavailable
+
+    if settle_intent is None or typed_store is None:
+        raise unavailable("lease_recorded")
+    # Before the lease is asked, as _settle_leased_authorization's.
+    arrived = dt.datetime.now(dt.UTC)
+    try:
+        answer = fastpath_marked.settle(
+            _fastpath_front_door(settings), STORE, typed_store, authorization, settle_intent, origin="older",
+        )
+    except fastpath_marked.Undecided as undecided:
+        logger.warning(
+            "fastpath marked settle undecided, to be retried authorization_id=%s why=%s",
+            authorization.id,
+            undecided,
+        )
+        retry = unavailable("lease_recorded")
+        if undecided.frontdoor_failed:
+            raise SettleFrontDoorFailed(retry, authorization_id=authorization.id) from None
+        raise retry from None
+    if not answer.ours:
+        return {"data": _already_settled_gateway_data(answer.authorization)}
+    leased_wire.settled(
+        authorization, wire=leased_wire.WIRE_OLDER, settings=settings, arrived_at=arrived, closed=answer.closed,
+    )
+    return {"data": fastpath_marked.finished(answer.authorization, settle_intent)}
+
+
 def _settle_leased_authorization(
     authorization: GatewayAuthorization,
     *,
@@ -6985,6 +7055,37 @@ def _select_authorized_endpoint(
         return None
     model = MODELS.get(selected_model_id)
     return default_endpoint_for_model(model) if model is not None else None
+
+
+def _marked_settlement_endpoint(
+    authorization: GatewayAuthorization, body: GatewaySettleRequest
+) -> ModelEndpoint | None:
+    """The endpoint of a marked row's settle, chosen among the ids that the row
+    froze, as _select_authorized_endpoint chooses, but never by what today's
+    catalog lists: a retry after a deploy must cost what the first try did. An
+    endpoint that the catalog no longer lists is made from its id, and has no
+    price: the row has that. None when the row did not authorize the one that
+    the body names."""
+    endpoint_ids = list(authorization.candidate_endpoint_ids or ())
+    if not endpoint_ids and authorization.endpoint_id:
+        endpoint_ids = [authorization.endpoint_id]
+    model_id = body.selected_model_id or authorization.model_id
+    if body.selected_endpoint_id is not None:
+        endpoint_ids = [each for each in endpoint_ids if each == body.selected_endpoint_id]
+    elif model_id == authorization.model_id and authorization.endpoint_id:
+        endpoint_ids = [authorization.endpoint_id]
+    else:
+        endpoint_ids = [each for each in endpoint_ids if each.rpartition("@")[0] == model_id]
+    if not endpoint_ids:
+        return None
+    listed = _endpoint_for_id_compat(endpoint_ids[0])
+    if listed is not None or (named := endpoint_provider_and_model(endpoint_ids[0])) is None:
+        return listed
+    return ModelEndpoint(
+        id=endpoint_ids[0], model_id=named[1], provider=named[0],
+        # A lease admits a request to prepaid endpoints alone.
+        usage_type=UsageType.CREDITS.value,
+    )
 
 
 # The reason= of the designed 503 a settle or refund answers when its
