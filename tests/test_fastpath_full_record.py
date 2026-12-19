@@ -1570,6 +1570,25 @@ def test_a_settle_marked_synthetic_is_so_in_its_row_its_record_and_its_repair(
         assert settle_outbox_apply.apply_frozen_settle(intent) == settle_outbox_apply.ApplyOutcome.SETTLED_NOW
     assert base64.b64decode(drain_sent[0]["body"]["Full"]).decode("utf-8") == route_record_text
 
+    # Nor does its refund: a provider's failure under a monitor is none of a customer's.
+    samples: list[Any] = []
+    real_sample = gateway._refund_benchmark_sample_safely
+
+    def spy_sample(*args: Any, **kwargs: Any) -> Any:
+        samples.append(real_sample(*args, **kwargs))
+        return samples[-1]
+
+    monkeypatch.setattr(gateway, "_refund_benchmark_sample_safely", spy_sample)
+    with VEC._patched_env(auth, cfg):
+        gateway._settle_gateway_authorization(
+            GatewaySettleRequest.model_validate({
+                "authorization_id": auth.id, **_older_basic_body(), "status": "error", "finish_reason": "error",
+                "error_type": "provider_error", "metadata": {"trustedrouter_synthetic": mark}}),
+            success=False,
+            settings=cfg,
+        )
+    assert [sample.error_type for sample in samples] == ([] if synthetic else ["provider_error"])
+
 
 def test_byok_zero_charge_synthetic_and_none_generation() -> None:
     auth = VEC._authorization("gwa-edge-1")
