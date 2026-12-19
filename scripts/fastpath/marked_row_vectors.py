@@ -50,6 +50,8 @@ COLUMNS = {name: name for name in (
     "idempotency_fingerprint", "finalization_outcome", "finalized_cost_microdollars", "pricing_snapshot",
     "stage_d_boot_kid", "invocation_nonce", "gateway_request_id", "finalized_generation_id", "lease_mark",
 )} | {"id": "authorization_id", "credit_reservation_id": "reservation_id"}
+# The columns that hold no text.
+KINDS = {"settled": bool, "estimated_microdollars": int, "finalized_cost_microdollars": int, "created_at": dt.datetime}
 
 
 def _prices() -> dict[str, Any]:
@@ -101,8 +103,9 @@ def _row(payload: str, columns: dict[str, Any]) -> dict[str, Any]:
 def _columns(row: dict[str, Any]) -> dict[str, Any]:
     """What the row's columns say, but for its lease, which the auditor's tests name."""
     at = row["created_at"]
+    said, finer = at.isoformat(timespec="microseconds"), getattr(at, "nanosecond", 0) % 1000
     return {**{name: value for name, value in row.items() if name not in ("payload", "lease_id")},
-            "created_at": at.isoformat(timespec="microseconds")}
+            "created_at": said.replace("+", f"{finer:03d}+") if finer else said}
 
 
 def _changes(good: dict[str, Any]) -> Iterator[tuple[str, str, dict[str, Any]]]:
@@ -138,6 +141,8 @@ def _changed_members(good: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]
             # Only the front door can read an envelope.
             if field != "fastpath_envelope" or not isinstance(value, str):
                 yield f"{field} {called}", payload, good
+                if field in COLUMNS and type(value) is KINDS.get(field, str) and value != good.get(field):
+                    yield f"{field} {called}, in its column alone", good, {**good, field: value}
                 if field in COLUMNS:
                     yield f"{field} {called}, its column too", payload, payload
     yield from (both(name, **changes) for name, changes in _named(good))
@@ -168,6 +173,11 @@ def _named(good: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
         prices["candidates"] = [{**prices["candidates"][0], "endpoint_id": endpoint} for endpoint in endpoints]
         yield f"let in to {called}", {"candidate_endpoint_ids": endpoints, "candidate_model_ids": models,
                                       "pricing_snapshot": canonical_pricing_snapshot(prices)}
+        if len(endpoints) > 1:
+            prices["candidates"].reverse()
+            yield f"let in to {called}, priced in another order", {
+                "candidate_endpoint_ids": endpoints, "candidate_model_ids": models,
+                "pricing_snapshot": canonical_pricing_snapshot(prices)}
     for called, text in _price_texts(good["pricing_snapshot"]):
         yield f"prices {called}", {"pricing_snapshot": text}
 

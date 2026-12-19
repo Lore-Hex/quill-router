@@ -67,7 +67,7 @@ AUTHORIZATION_TYPED_COLUMNS = (
 # are no part of the authorize INSERT: zero_reap_at is a commit-timestamp column
 # that only zero-reap refund writers stamp, and finalized_generation_id is NULL
 # at admission. lease_mark and lease_id are written with a leased row, and never
-# after.
+# after, but for an open row that the lease's backfill finds without its lease_id.
 AUTHORIZATION_READ_ONLY_TYPED_COLUMNS = (
     "zero_reap_at",
     "finalized_generation_id",
@@ -589,6 +589,8 @@ def _authorization_of(row: Any, *, require_reservation_match: bool) -> GatewayAu
         *typed_values,
     ) = row
     typed = dict(zip(AUTHORIZATION_READ_TYPED_COLUMNS, typed_values, strict=True))
+    if (typed["heartbeat_seq"] or 0) < 0:
+        raise AuthorizationDataError("authorization typed heartbeat_seq is negative")
     zero_reap_at = typed.get("zero_reap_at")
     zero_reap_at_str = _timestamp_string(zero_reap_at) if zero_reap_at is not None else None
     if typed["lease_mark"] is not None:

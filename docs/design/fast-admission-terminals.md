@@ -484,13 +484,16 @@ number past an INT64, the row's or the settle's, is in no record that is sent: n
 column holds one, and Spanner refuses the JSON of most, so the rows could never be
 written. Nor is such a number in the records of a hold reaped at nothing, also when
 they are made of an intent from before, which waits for a person with the attempts
-that it has. Beyond these an intent's columns are the settle, as they are for the
+that it has. A heartbeat's facts are in its
+columns alone until the row ends, so the reader holds only that they are all there
+or none is: what they say is held by what goes by them, the next heartbeat and a
+reap. A settle goes by none of them. Beyond these an intent's columns are the settle, as they are for the
 drain today: its charge is not made again from its body's counts, nor its endpoint
 held to the body's. The rules above are the auditor's own: `fastpath/testdata/marked_rows_v1.json` has every row that
 Python takes of some two thousand changed ones, and the auditor has to write each.
 
 What a row was admitted with cannot all be told by the row: its estimate, its
-idempotency key and its reservation's id read as well changed as not, and the
+idempotency key, of any form, its fingerprint and its reservation's id read as well changed as not, and the
 auditor, which has the reservation too, would not write by them. So the authorize
 of a workspace whose settles are marked sends the lease a digest of them, the
 *admission*: the SHA-256 of the authorization's id, the reservation's, the
@@ -683,7 +686,7 @@ it answers, and a fresh one in `sync` mode writes none, so that one the lease ha
 not decided gets a retry. When the settle won, the refund's own answer is today's,
 a retry in `sync` mode and pending on the older wire, until the winner's row is
 written, and its intent is marked done with nothing written by the drain, since
-the auditor writes the winner; today that refund is left undecided (§3). A body
+the auditor writes the winner; today that refund is left undecided (§3). A refund
 in `sync` mode that meets an intent of the older wire gets today's 409.
 
 All of it is behind `fastpath_marked_settles`, which the settings require before

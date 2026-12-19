@@ -127,9 +127,10 @@ def heartbeat_gateway_atomic(
                 replay=True,
             )
 
+        # First: what is told of a row that cannot be read ends no stream.
+        stored_usage = _kept_usage(authorization, usage)
         if seq > 1 and selected_endpoint_id != authorization.selected_endpoint_id:
             return reject("endpoint_mismatch")
-        stored_usage = _kept_usage(authorization, usage)
         if any(int(usage[name]) < stored_usage[name] for name in usage):
             return reject("usage_regression")
         if _usage_exceeds_authorized_tokens(authorization, usage, selected_endpoint_id):
