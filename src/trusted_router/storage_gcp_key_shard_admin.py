@@ -8,10 +8,9 @@ authorized requests can settle normally after new shards are added.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import timedelta
 from typing import Any
 
-from trusted_router.spend_windows import utcnow, window_floors
+from trusted_router.spend_windows import CLOCKS_APART, utcnow, window_floors
 from trusted_router.storage_gcp_codec import json_body
 from trusted_router.storage_gcp_counters import (
     KEY_LIMIT_TABLE,
@@ -29,10 +28,6 @@ from trusted_router.storage_models import (
     iso_now,
     workspace_billing_paused,
 )
-
-# How far ahead of this clock another process's can be that turned a window, as the
-# settle writer has it (clocksApart in fastpath/internal/store/keyusage.go).
-_CLOCKS_APART = timedelta(minutes=1)
 
 _KEY_RESHARD_COLUMNS = (
     "key_hash",
@@ -235,12 +230,11 @@ def reshard_key_usage(
         return status
     target_count = status.target_shard_count
     pt = store._param_types
-    unchanged = "atomic key reshard preconditions changed; workspace remains paused"
-    refused = unchanged
+    refused = changed_meanwhile = "atomic key reshard preconditions changed; workspace remains paused"
 
     def txn(transaction: Any) -> dict[str, int] | None:
         nonlocal refused
-        refused = unchanged
+        refused = changed_meanwhile
         # Derive floors per transaction attempt so a calendar-boundary crossing
         # (including one during an abort retry) cannot rewrite a current window
         # to a stale floor.
@@ -297,8 +291,8 @@ def reshard_key_usage(
 
         # A start further ahead than clocks are apart is no clock's: the other rows
         # would follow it, and lose the usage of the window that is now.
-        ahead = utcnow() + _CLOCKS_APART
-        if any(row[start] is not None and row[start] > ahead for row in rows for start in (10, 12, 14)):
+        ahead = utcnow() + CLOCKS_APART
+        if any(row[start] is not None and row[start] >= ahead for row in rows for start in (10, 12, 14)):
             refused = "a usage window of the key starts in the future; mend its row first"
             return None
 

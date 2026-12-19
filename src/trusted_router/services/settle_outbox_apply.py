@@ -506,7 +506,7 @@ def _release_user_model_slot_safely(auth: GatewayAuthorization) -> None:
 def _parse_settle_body(raw: str | None) -> dict[str, Any] | None:
     try:
         parsed = json.loads(raw) if raw is not None else None
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # also a number of more digits than Python reads
         return None
     return parsed if isinstance(parsed, dict) else None
 

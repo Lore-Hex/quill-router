@@ -7680,7 +7680,7 @@ class SpannerStore(OperationalAnalyticsReads):
         (post-flip the JSON api_key copies are frozen/stale) + the lazy window
         usage (stale windows read as zero). None when the row is missing —
         callers fall back to the JSON values."""
-        from trusted_router.spend_windows import utcnow, window_floors
+        from trusted_router.spend_windows import CLOCKS_APART, utcnow, window_floors
 
         pt = self._param_types
         # Display callers opt into five-second staleness. The default remains
@@ -7708,7 +7708,8 @@ class SpannerStore(OperationalAnalyticsReads):
             return None
         if [int(row[0]) for row in rows] != list(range(shard_count)):
             raise RuntimeError("configured tr_key_limit usage shard set is incomplete")
-        floors = window_floors(utcnow())
+        now = utcnow()
+        floors = window_floors(now)
         usage = sum(int(row[1]) for row in rows)
         byok = sum(int(row[2]) for row in rows)
         reserved = sum(int(row[3]) for row in rows)
@@ -7717,8 +7718,13 @@ class SpannerStore(OperationalAnalyticsReads):
             # A shard that a process with a clock a moment ahead has turned is in
             # the next window already, and the rest are still in this one: the
             # usage is the later one's, and no sum of two.
-            floors[window] = max([floors[window], *(row[start_index] for row in rows if row[start_index] is not None)])
-            return sum(int(row[usage_index] or 0) for row in rows if row[start_index] == floors[window])
+            starts = [row[start_index] for row in rows if row[start_index] is not None]
+            floors[window] = max([floors[window], *(start for start in starts if start - now < CLOCKS_APART)])
+            return sum(
+                int(row[usage_index] or 0)
+                for row in rows
+                if row[start_index] is not None and row[start_index] >= floors[window]
+            )
 
         return {
             "usage": usage,

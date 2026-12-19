@@ -59,6 +59,15 @@ def test_the_settle_that_the_writer_is_held_to_is_of_a_row_that_python_reads(vec
     assert read is not None and (read.settled, read.finalized_cost_microdollars) == (True, 100)
 
 
+def test_each_column_is_taken_away_alone_too(vectors: Any) -> None:
+    """Python takes no such row, so the list of those that it takes does not show
+    that they were tried."""
+    good = json.loads(vectors._authorization_payload_json(vectors.BASE))
+    tried = {name for name, *_ in vectors._changes(good)}
+    filled = {name for name in vectors.COLUMNS if good.get(name) is not None} - {"created_at"}
+    assert len(filled) >= 14 and {f"{name} null, in its column alone" for name in filled} <= tried
+
+
 def _admitted() -> list[Any]:
     """Every golden request let in by a lease whose settles can be marked, which
     the edge writes the same rows for (fastpath/internal/authorize)."""
@@ -82,9 +91,9 @@ def test_there_are_admitted_rows_to_read() -> None:
 def test_a_row_as_an_authorize_writes_it_is_taken(vectors: Any, row: dict[str, Any]) -> None:
     """Refused, its settles would be retried for ever. One that its own case did not
     mark is as it would be, marked."""
-    if not row.get("lease_mark"):
-        row = {**row, "lease_mark": "settle",
-               "payload": json_body({**json.loads(row["payload"]), "lease_mark": "settle"})}
+    payload = json.loads(row["payload"])
+    if row.get("lease_mark") is None and "lease_mark" not in payload:
+        row = {**row, "lease_mark": "settle", "payload": json_body({**payload, "lease_mark": "settle"})}
     row = {**row, "lease_id": "a-lease",
            "created_at": dt.datetime.fromtimestamp(row["created_at_us"] / 1_000_000, tz=dt.UTC)}
     read = read_gateway_authorization(vectors._OneRow(row), param_types, row["authorization_id"])

@@ -49,6 +49,7 @@ from trusted_router.storage_codec import fits_a_row, json_body
 from trusted_router.storage_errors import LeasedAuthorizationSettled, StoreError
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
 from trusted_router.storage_gcp_request_records import (
+    AuthorizationDataError,
     _authorization_from_payload,
     _authorization_payload_json,
     _payload_timestamp,
@@ -1182,6 +1183,55 @@ def test_a_marked_row_that_is_not_as_it_is_written_is_a_retry(
     assert not lease.seen[1:] and not marked.written() and not marked.database.settle_outbox
 
 
+@pytest.mark.parametrize("beats", [{}, A_HEARTBEAT], ids=["no heartbeat", "a heartbeat"])
+def test_a_marked_row_of_a_heartbeat_before_the_first_is_a_retry(
+    lease: Lease, caplog: pytest.LogCaptureFixture, beats: dict[str, Any],
+) -> None:
+    marked = Marked()
+    marked.database.gateway_authorizations[marked.id].update({**beats, "heartbeat_seq": -1})
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(gateway.settle_gateway(_request(), marked.body(), settings()))
+    assert caught.value.status_code == 503 and _reason(caplog) == "authorization_unreadable"
+    # As half a heartbeat, or by itself.
+    told = "heartbeat_seq is nothing that its column holds" if beats else "not as it was written: heartbeat_seq"
+    assert told in caplog.text and not lease.seen[1:]
+
+
+@pytest.mark.parametrize(("column", "in_payload", "read"), [
+    (-1, {"heartbeat_seq": 1}, False), (1, {"heartbeat_seq": -1}, True), (None, {"heartbeat_seq": 1}, True),
+    *((None, {"heartbeat_seq": seq}, False) for seq in (-1, "-1", "x", [1], 2**63)),
+    *((None, {name: "x"}, False) for name in ("heartbeat_at", "started_at")),
+    *((None, {name: value}, False) for name in ("heartbeat_hash", "delivered_usage") for value in (5, {}, "\ud800"))], ids=ascii)
+def test_a_row_with_no_mark_is_held_to_what_a_row_can_be_written_with(
+    lease: Lease, caplog: pytest.LogCaptureFixture, column: int | None, in_payload: dict[str, Any], read: bool,
+) -> None:
+    """A row of an older release has its heartbeat in its payload alone. Were it read,
+    the lease would be asked, and nothing could be written of its answer."""
+    marked = Marked(None)
+    row = marked.database.gateway_authorizations[marked.id]
+    in_column = {**A_HEARTBEAT, "heartbeat_seq": column} if column is not None else dict.fromkeys([*A_HEARTBEAT, "heartbeat_seq"])
+    row.update({**in_column, "payload": json.dumps({**json.loads(row["payload"]), **in_payload})})
+    if read:
+        assert marked.settle()["settled"] and marked.row().settled
+        return
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(gateway.settle_gateway(_request(), marked.body(), settings()))
+    assert caught.value.status_code == 503 and _reason(caplog) == "authorization_unreadable"
+    assert not lease.seen[1:]
+
+
+@pytest.mark.parametrize(("seq", "read"), [(-1, False), (0, True), (None, True)])
+def test_a_row_with_no_payload_is_held_to_that_too(lease: Lease, seq: int | None, read: bool) -> None:
+    marked = Marked(None)
+    row = marked.database.gateway_authorizations[marked.id]
+    row.update(payload=None, lease_id=None, heartbeat_seq=seq)
+    if read:
+        assert marked.row().heartbeat_seq == seq
+        return
+    with pytest.raises(AuthorizationDataError, match="heartbeat_seq is nothing that its column holds"):
+        marked.row()
+
+
 @pytest.mark.parametrize("ended", [
     _ended(), _ended(finalization_outcome="reaped_snapshot"), _ended(finalized_cost_microdollars=0),
     _ended(refunded=True), _ended(REAPED_AT, refunded=True), _ended(REAPED_AT, ITS_OWN, refunded=True),
@@ -1535,8 +1585,10 @@ def test_the_drain_sends_no_marked_settle_whose_values_no_row_can_hold(
 
 @pytest.mark.parametrize("ended", [False, True], ids=["open", "reaped at nothing"])
 @pytest.mark.parametrize(("body", "changed"), [
-    (None, {"workspace_id": "ws-other", "async_version": 1}), (None, {"async_version": 1}), (None, {"model_id": "b/y"}),
-    ("{", {"async_version": 1})], ids=str)
+    (None, {"workspace_id": "ws-other"}), (None, {"async_version": 1}), (None, {"model_id": "b/y"}),
+    ("{", {"async_version": 1}), ('{"a":%s}' % ("9" * 5000), {"async_version": 1}),
+    ("[" * 100_000, {"async_version": 1})],
+    ids=["another's", "another wire's", "another model's", "cut short", "a number too long", "nested too deep"])
 def test_a_marked_settles_intent_is_held_to_its_row_as_it_is_once_claimed(
     lease: Lease, monkeypatch: pytest.MonkeyPatch, body: str | None, changed: dict[str, Any], ended: bool,
 ) -> None:
@@ -1545,7 +1597,8 @@ def test_a_marked_settles_intent_is_held_to_its_row_as_it_is_once_claimed(
     if ended:
         _reaped(marked)
     (intent,) = marked.database.settle_outbox.values()
-    intent["settle_body"] = body or intent["settle_body"]
+    # Its last attempt, were it spent.
+    intent.update(settle_body=body or intent["settle_body"], attempts=7)
     claim = SpannerSettleOutbox._claim_one
 
     def changed_before_it(outbox: Any, row: Any, **kwargs: Any) -> bool:
@@ -1555,11 +1608,13 @@ def test_a_marked_settles_intent_is_held_to_its_row_as_it_is_once_claimed(
     asked = len(lease.seen)
     with monkeypatch.context() as late:
         late.setattr(SpannerSettleOutbox, "_claim_one", changed_before_it)
-        assert _drain(marked) == "pending"
+        intent["next_attempt_at"] = "2020-01-01T00:00:00Z"
+        assert settle_outbox_drain.drain_settle_outbox(10)["outcomes"] == {"candidate_superseded": 1}
     (intent,) = marked.database.settle_outbox.values()
-    assert len(lease.seen) == asked and not marked.database.generation_records and intent["attempts"] == 0
+    assert len(lease.seen) == asked and not marked.database.generation_records
+    assert (intent["status"], intent["attempts"]) == ("pending", 7)
     # The next worker can have it at once.
-    assert (intent["lease_owner"], intent["leased_until"]) == (None, None)
+    assert (intent["lease_owner"], intent["leased_until"], intent["next_attempt_at"]) == (None, None, "2020-01-01T00:00:00Z")
 
 
 @pytest.mark.parametrize("since", [{"status": "dead"}, {"status": "done"}, {"lease_owner": "soworker_other"}], ids=str)

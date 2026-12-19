@@ -513,6 +513,20 @@ def test_a_total_is_never_of_two_days(monkeypatch: pytest.MonkeyPatch, reader: s
     assert usage["window_starts"] == {**floors, "daily": tomorrow}
 
 
+@pytest.mark.parametrize(("ahead", "daily"), [(59, 6), (60, 13)])
+def test_a_start_that_is_no_clocks_moves_no_window(monkeypatch: pytest.MonkeyPatch, ahead: int, daily: int) -> None:
+    """One further ahead than clocks are apart is counted with this day's, as it is
+    by the limits, and hides none of it."""
+    store, database, key = _seed(key_shards=2)
+    today, tomorrow = (dt.datetime(2026, 12, day, tzinfo=dt.UTC) for day in (19, 20))
+    monkeypatch.setattr(spend_windows, "utcnow", lambda: tomorrow - dt.timedelta(seconds=ahead))
+    for shard, (start, used) in enumerate([(tomorrow, 6), (today, 7)]):
+        database.typed[KEY_LIMIT_TABLE][(key.hash, shard)].update(day_usage=used, day_start=start)
+    usage = store.typed_key_usage(key.hash)
+    assert usage is not None and usage["windows"]["daily"] == daily
+    assert usage["window_starts"]["daily"] == (tomorrow if daily == 6 else today)
+
+
 def test_a_memory_stores_usage_is_of_the_windows_that_it_says(monkeypatch: pytest.MonkeyPatch) -> None:
     """One reading of the clock tells both, also when a day ends between two."""
     store = InMemoryStore()
@@ -923,7 +937,7 @@ def test_key_reshard_keeps_a_window_that_turned_after_its_clock_was_read(
 
 
 @pytest.mark.parametrize("window", ["day", "week", "month"])
-@pytest.mark.parametrize(("ahead", "refused"), [(60, False), (61, True)])
+@pytest.mark.parametrize(("ahead", "refused"), [(59, False), (60, True)])
 def test_key_reshard_follows_no_window_of_the_future(
     monkeypatch: pytest.MonkeyPatch, window: str, ahead: int, refused: bool
 ) -> None:

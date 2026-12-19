@@ -57,13 +57,13 @@ def _admitted(database: Any, created_at: dt.datetime) -> GatewayAuthorization:
     return _read(database, row.id)
 
 
-def _beat(database: Any, row: GatewayAuthorization, at: dt.datetime) -> None:
+def _beat(database: Any, row: GatewayAuthorization, started: dt.datetime, at: dt.datetime) -> None:
     """As record_heartbeat's own update (storage_gcp_stage_d.py)."""
     _write(database, (
         "UPDATE tr_gateway_authorization SET heartbeat_seq=3, heartbeat_at=@at, heartbeat_hash=@hash, "
-        "delivered_usage=@usage, started_at=@at, selected_endpoint_id=@endpoint WHERE authorization_id=@id",
-        {"id": row.id, "at": at, "hash": "a" * 64, "usage": '{"input_tokens":1}', "endpoint": row.endpoint_id},
-        {"id": pt.STRING, "at": pt.TIMESTAMP, "hash": pt.STRING, "usage": pt.STRING, "endpoint": pt.STRING}))
+        "delivered_usage=@usage, started_at=@started, selected_endpoint_id=@endpoint WHERE authorization_id=@id",
+        {"id": row.id, "started": started, "at": at, "hash": "a" * 64, "usage": '{"input_tokens":1}', "endpoint": row.endpoint_id},
+        {"id": pt.STRING, "started": pt.TIMESTAMP, "at": pt.TIMESTAMP, "hash": pt.STRING, "usage": pt.STRING, "endpoint": pt.STRING}))
 
 
 def _generation(row: GatewayAuthorization) -> Generation:
@@ -77,14 +77,16 @@ def _generation(row: GatewayAuthorization) -> Generation:
     dt.datetime(2026, 12, 19, 10, 0, tzinfo=dt.UTC), dt.datetime(2026, 12, 19, 10, 0, 0, 120_000, tzinfo=dt.UTC),
     dt.datetime(2026, 12, 19, 10, 0, 0, 123_456, tzinfo=dt.UTC), dt.datetime(2026, 12, 19, 10, 0, 0, 1, tzinfo=dt.UTC),
 ], ids=["no fraction", "hundredths", "microseconds", "one microsecond"])
-@pytest.mark.parametrize("beats", [False, True], ids=["no heartbeat", "heartbeats"])
+@pytest.mark.parametrize("beats", [
+    None, (dt.timedelta(seconds=1), dt.timedelta(seconds=1, microseconds=10)),
+    (dt.timedelta(microseconds=10), dt.timedelta(seconds=1))], ids=["no heartbeat", "begun on a second", "last on a second"])
 def test_a_marked_row_reads_in_each_state_that_its_writes_leave_it_in(
-    database: Any, created_at: dt.datetime, beats: bool,
+    database: Any, created_at: dt.datetime, beats: tuple[dt.timedelta, dt.timedelta] | None,
 ) -> None:
     settled, reaped = _admitted(database, created_at), _admitted(database, created_at)
     if beats:
         for row in (settled, reaped):
-            _beat(database, row, created_at + dt.timedelta(microseconds=10))
+            _beat(database, row, *(created_at.replace(microsecond=0) + after for after in beats))
             assert _read(database, row.id).heartbeat_seq == 3
     for row, success in ((settled, True), (reaped, False)):
         row.record_finalization(
