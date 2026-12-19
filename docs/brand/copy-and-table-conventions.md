@@ -2,7 +2,7 @@
 
 Rules for public pages. They apply to TrustedRouter pages first and to NY Token
 Exchange (NYTE) pages after that. Source: the "NYTE Additions to the Brand Guide"
-document and the brand review of 2026-12-15. Last updated 2026-12-16.
+document and the brand review of 2026-12-15. Last updated 2026-12-18.
 
 Sources:
 
@@ -31,8 +31,8 @@ whole site in one change.
 | Order | Page category | Reference page | Status |
 | :- | :- | :- | :- |
 | 1 | Compare pages | `/compare/models/deepseek/deepseek-v4-pro/vs/z-ai/glm-5.3` | In review |
-| 2 | Model pages | `/models/z-ai/glm-5.3` | Not started |
-| 3 | Provider pages | `/providers/google-vertex` | Not started |
+| 2 | Model pages, including performance pages | `/models/z-ai/glm-5.3` and `/models/z-ai/glm-5.3/performance` | Not started |
+| 3 | Provider pages, including performance pages | `/providers/google-vertex` and `/providers/google-vertex/performance` | Not started |
 | 4 | Models list | `/models` | Not started |
 | 5 | Guide pages | `/abliterated-deepseek` | Not started |
 | 6 | Home | `/` | Not started |
@@ -155,6 +155,13 @@ Where the table rules apply:
 - Provider page, models table: all rules; the row is the model instead of the provider.
 - Models list: rules 1 to 7, 9 and 10.
 - Guide pages: all rules, for any table on the page.
+- Performance pages, model and provider: all rules, for any table on the page,
+  except the column list in rule 5 and the section list in rule 8. Those two
+  are open for performance tables (see "Open, do not apply yet").
+
+Any new public page, or new page type, follows all the table rules above from its
+first version, unless this list gives its page type a narrower set. This list and
+the progress table only track existing pages being brought up to the rules.
 
 ### Band on phones
 
@@ -188,4 +195,6 @@ Leave existing pages as they are on these points until a decision is recorded he
 
 - **Quality tiers** (AAA · Frontier, A · Advanced, B · Professional,
   C · Efficient). They may be dropped. Do not build new UI on them.
+- **Performance tables.** Which speed figures stay in the row on phones, and what
+  the expanded row holds. The other table rules apply now.
 - **Home hero colour.** Whether the move away from purple was intended.
