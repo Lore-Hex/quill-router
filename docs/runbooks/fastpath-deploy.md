@@ -827,7 +827,9 @@ with, so no setting changes one that is open. Whom new marks go to is
    **Gate:** the loop of "Turning the full record on", step 4, with each of the
    two names in place of `TR_FASTPATH_FULL_RECORD`, prints `['true']` for every
    service, and the revisions before have drained away. The fleet page's
-   `scheduler:settle-followups` is fresh.
+   `scheduler:settle-followups` has a `last_beat_at`, of the last ten minutes: with
+   none the drain has never run, which the page calls stale only once the process
+   that serves it has waited for eleven minutes.
 4. Before the first mark, the rest of the gate of step 8 in the design: step 7's
    day has counted, and the calendar's cases, the faults and the models' traces
    have passed on the releases that run (section 8.1).
