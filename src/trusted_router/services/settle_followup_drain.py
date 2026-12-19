@@ -34,6 +34,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 
 from trusted_router.acquisition import record_successful_api_call
 from trusted_router.config import Settings
@@ -120,7 +121,7 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups)
         due = queue.due(limit=ROWS_PER_LOOK)
         with alerts_once(_once_an_hour(asked, at)):
             _alert_late(due, at)
-        for keys in _together(row.key for row in due):
+        for keys in _together(due):
             try:
                 counts.update(_make(keys, settings, queue, asked))
             except Exception as exc:  # noqa: BLE001 - raised below
@@ -139,16 +140,21 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups)
     return dict(counts)
 
 
-def _together(due: Iterable[Key]) -> list[list[Key]]:
+def _together(due: Iterable[Due]) -> list[list[Key]]:
     """The rows that one check takes: a workspace's by itself, and a key's, so that
     one email tells of all its windows. One check has one instance of each window.
-    The one that has waited longest is first, as it is among those that are due."""
-    groups: dict[tuple[str, str, int], list[Key]] = {}
+    One whose claim the store refused is claimed by itself the next time, so that it
+    holds up no other of its key's. The one that has waited longest is first, as it is
+    among those that are due."""
+    groups: dict[tuple[Any, ...], list[Key]] = {}
     seen: Counter[tuple[str, str, str]] = Counter()
-    for key in due:
-        workspace_id, key_hash, window, _start = key
+    for row in due:
+        workspace_id, key_hash, window, _start = row.key
+        if row.refused:
+            groups[row.key] = [row.key]
+            continue
         seen[workspace_id, key_hash, window] += 1
-        groups.setdefault((workspace_id, key_hash, seen[workspace_id, key_hash, window]), []).append(key)
+        groups.setdefault((workspace_id, key_hash, seen[workspace_id, key_hash, window]), []).append(row.key)
     return list(groups.values())
 
 
@@ -160,9 +166,14 @@ def _make(keys: list[Key], settings: Settings, queue: SpannerSettleFollowups, as
     checked = _check_budgets(claim, settings, queue) if claim.rows[0].key_hash else [
         _check_workspace(claim.rows[0], settings)]
     at = queue.clock()
-    ended = queue.finish(claim, checked)
-    with alerts_once(_once_an_hour(asked, at)):
-        _alert_ended(checked, ended, at)
+    # One whose end raised is told of as if it was put off, which it may be: were the
+    # answer lost each time, nothing else would say that the check is never made.
+    ended: list[Ended] = ["put_off"] * len(checked)
+    try:
+        ended = queue.finish(claim, checked)
+    finally:
+        with alerts_once(_once_an_hour(asked, at)):
+            _alert_ended(checked, ended, at)
     return ended
 
 

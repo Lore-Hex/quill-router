@@ -30,6 +30,7 @@ from trusted_router.services.email import EmailAddressRejected
 from trusted_router.services.settle_followup_drain import drain_settle_followups
 from trusted_router.spend_windows import window_floors
 from trusted_router.storage import STORE
+from trusted_router.storage_gcp_settle_followups import Due
 from trusted_router.storage_models import AcquisitionAttribution
 from trusted_router.synthetic import fleet, remediator
 
@@ -860,6 +861,102 @@ def test_claims_that_the_store_refuses_quickly_are_in_no_others_way(
     assert refusing.asked[2:4] == [keys[2], keys[2]]
 
 
+def test_a_check_whose_claim_was_refused_once_has_no_turn_before_others(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nor one that the store refuses now and then, whose due time goes on meanwhile."""
+    refusing = Refusing(drain, monkeypatch)
+    drain.table.batch()
+    refusing.keys.add("")
+    with pytest.raises(DeadlineExceeded):
+        drain.run()
+    refusing.keys.clear()
+    drain.table.now += dt.timedelta(seconds=1)
+    drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
+
+    def slow() -> AutoRefillOutcome:
+        drain.table.now += dt.timedelta(seconds=61)
+        drain.table.batch()
+        return CHARGED
+
+    drain.outcomes = [slow] * 2
+    for made in (0, 1):
+        assert drain.run() == {"asked_again": 1, **({"finished": 1} if made else {})}
+        assert len(drain.mail) == made
+
+
+def test_a_claim_that_the_store_refuses_again_is_due_since_it_could_be_claimed(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Not since it was refused, if its claim was written for all that."""
+    queue = drain.table.queue
+    drain.table.batch()
+    with monkeypatch.context() as loses:
+        run = queue._run
+
+        def lost(txn: Any) -> Any:
+            run(txn)
+            raise DeadlineExceeded("its answer was lost")
+
+        loses.setattr(queue, "_run", lost)
+        with pytest.raises(DeadlineExceeded):
+            queue.claim([row.key for row in queue.due(limit=1)])
+    at = drain.table.now
+    drain.table.now += cases.LEASE
+    assert queue.due(limit=1) == [
+        Due((drain.workspace, "", "", cases.EPOCH), cases.NOW, at + cases.LEASE, refused=True)]
+
+
+@pytest.mark.parametrize("by", ["itself", "another"])
+def test_a_row_that_was_claimed_after_all_is_as_any_other(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch, by: str,
+) -> None:
+    """Whoever claimed it: its check is again its key's other windows' too."""
+    queue, refusing = drain.table.queue, Refusing(drain, monkeypatch)
+    drain.table.batch(windows={("daily", TODAY): 1}, workspace=False)
+    refusing.keys.add(drain.table.key)
+    with pytest.raises(DeadlineExceeded):
+        drain.run()
+    (row,) = queue.due(limit=1)
+    assert row.refused
+    refusing.keys.clear()
+    assert drain.run(queue if by == "itself" else drain.table.worker()) == {"finished": 1}
+    assert by == "itself" or queue.due(limit=1) == []
+    drain.table.batch(windows={("daily", TODAY): 1}, workspace=False)
+    (row,) = queue.due(limit=1)
+    assert not row.refused
+
+
+def test_a_window_whose_claim_is_refused_holds_up_no_other_of_its_key(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The two are one check, till the store refuses one."""
+    claim, month = drain.table.queue.claim, ("monthly", cases.MONTH)
+
+    def refused(keys: Any) -> Any:
+        run = drain.table.queue._run
+
+        def runs(txn: Any) -> Any:
+            if any(key[2] == "monthly" for key in keys):
+                raise DeadlineExceeded("no")
+            return run(txn)
+
+        with monkeypatch.context() as refuses:
+            refuses.setattr(drain.table.queue, "_run", runs)
+            return claim(keys)
+
+    with monkeypatch.context() as refuses:
+        refuses.setattr(drain.table.queue, "claim", refused)
+        for passes in range(3):
+            drain.table.batch(windows={("daily", TODAY + dt.timedelta(days=passes)): 1_200, month: 1_200}, workspace=False)
+            for _ in range(2):
+                with pytest.raises(DeadlineExceeded):
+                    drain.run()
+            assert len(drain.mail) == passes + 1
+            drain.table.now += dt.timedelta(days=1)
+    assert drain.run() == {"finished": 1}
+
+
 def test_a_claim_whose_answer_is_lost_each_time_is_told_of(
     drain: Drain, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1244,6 +1341,36 @@ def test_a_check_that_stays_put_off_is_told_of_after_half_an_hour(
     drain.table.now += dt.timedelta(minutes=5)
     # One that is made after all is not.
     assert drain.run() == {"finished": 1} and len(_alerts(caplog)) == 1
+
+
+def test_a_check_whose_end_is_lost_each_time_is_told_of(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """It is put off each time, so it is never late."""
+    finish = drain.table.queue.finish
+
+    def lost(*of: Any) -> Any:
+        finish(*of)
+        raise DeadlineExceeded("its answer was lost")
+
+    monkeypatch.setattr(drain.table.queue, "finish", lost)
+    drain.sending, drain.table.now = [False] * 24, TODAY
+    drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
+    told = []
+    for _ in range(24):
+        with pytest.raises(DeadlineExceeded):
+            drain.run()
+        assert drain.run() == {}
+        told.append(len(_alerts(caplog)))
+        drain.table.now += dt.timedelta(minutes=5)
+    assert told == [0] * 6 + [1] * 6 + [2] * 12
+    assert all("settle follow-up held" in each for each in _alerts(caplog))
+    # One that was made is not told of, whatever became of its end.
+    caplog.clear()
+    drain.table.now += dt.timedelta(hours=1)
+    with pytest.raises(DeadlineExceeded):
+        drain.run()
+    assert len(drain.mail) == 1 and "held" not in "".join(_alerts(caplog))
 
 
 @pytest.mark.parametrize("end", ["asked_again", "lost"])

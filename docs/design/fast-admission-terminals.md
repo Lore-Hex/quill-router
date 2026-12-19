@@ -1301,14 +1301,16 @@ follow-ups are per workspace and per key:
   of each window. So a check that takes long, or fails, or whose worker stops, is in
   no other's way: every process that runs the drain goes on with the others, and one
   whose claim ran out goes behind those that have been due since before that, as
-  does one whose claim the store refuses a process, in that process's own order. A
-  claim is an id
+  does one whose claim the store refuses a process, in that process's own order,
+  which then claims it by itself, with no other of its key's rows. A claim is an id
   written on the rows, 16 random bytes, new on every claim and never reused, and
   when the claim runs out, five minutes later, after which the next claim takes them
   with a new id. A claimed row keeps its due time, and so its lateness. An email is
   sent only under a claim that nobody has taken since, so if the store were so slow
   that everything before it took longer than a claim each time, none would go: that
   is told of as late, every hour, and the email goes once the store is itself again.
+  (What this section tells of every hour is told of at each look of a process for as
+  long as the store cannot take that it was: rather too often than not at all.)
   The drain reads the current settings and decides: the refill check and the
   milestone for a workspace's row, the budget check for a key's. It reads a
   balance with every charge of those settles booked, which their lease's books
@@ -1361,7 +1363,8 @@ follow-ups are per workspace and per key:
   once told asks for no more checks. Just before it is sent the worker looks
   that the row is still its own and that nobody was told of it, and once it is
   the row is marked at once. An email that was not sent is sent again five minutes
-  later, or with the key's next batch if that is sooner, unless the owner's address is one that no mail can have, or one that we
+  later, or with the next batch that books into the same window instance if that is
+  sooner, unless the owner's address is one that no mail can have, or one that we
   send nothing to since mail to it bounced or was complained of, which the worker
   looks at before it sends. That ends the check, as it does today, and it stays
   ended if the address is let in again.

@@ -53,9 +53,9 @@ class Rows:
         now = params["now"]
         due = [row for row in self.rows.values() if row["due_at"] is not None and row["due_at"] <= now
                and (row["claimed_until"] is None or row["claimed_until"] <= now)]
-        due.sort(key=lambda row: max(row["due_at"], row["claimed_until"] or row["due_at"]))
-        return [(*(row[name] for name in (*_KEY, "due_at")), max(row["due_at"], row["claimed_until"] or row["due_at"]))
-                for row in due[:params["limit"]]]
+        found = [(*(row[name] for name in (*_KEY, "due_at")), max(row["due_at"], row["claimed_until"] or row["due_at"]))
+                 for row in due]
+        return sorted(found, key=lambda row: (row[-1], *row[:len(_KEY)]))[:params["limit"]]
 
     def read(self, table: str, columns: tuple[str, ...], keyset: Any) -> list[tuple[Any, ...]]:
         assert table == "tr_settle_followup"
@@ -212,6 +212,18 @@ def what_a_claim_ran_out_on_goes_behind_the_rest(table: Table) -> None:
         row = table.row()
         assert row is not None and row["due_at"] == NOW
         table.key += "-"
+
+
+def those_due_since_one_moment_have_one_order(table: Table) -> None:
+    """Else one that looks for a few at a time could find the same few for ever."""
+    key, windows = table.key, {("weekly", TODAY): 7, ("daily", TOMORROW): 7, ("daily", TODAY): 7}
+    for last in ("b", "a"):
+        table.key = key + last
+        table.batch(windows=windows, workspace=last == "a")
+    in_order = [("", "", EPOCH)] + [
+        (key + last, *each) for last in ("a", "b") for each in (("daily", TODAY), ("daily", TOMORROW), ("weekly", TODAY))]
+    for limit in range(1, len(in_order) + 1):
+        assert [row.key[1:] for row in table.queue.due(limit=limit)] == in_order[:limit]
 
 
 def a_finished_row_keeps_what_it_knows(table: Table) -> None:
@@ -436,7 +448,7 @@ def a_stalled_claim_ends_nothing_that_was_asked_for_since(table: Table) -> None:
 
 CASES = (
     a_claim_takes_what_has_waited_longest, a_claim_holds_its_rows_until_it_runs_out,
-    what_a_claim_ran_out_on_goes_behind_the_rest,
+    what_a_claim_ran_out_on_goes_behind_the_rest, those_due_since_one_moment_have_one_order,
     a_finished_row_keeps_what_it_knows, a_window_that_was_told_of_is_checked_no_more,
     what_the_settle_path_told_of_is_checked_no_more, a_check_put_off_is_due_again_later,
     the_half_of_a_check_that_was_made_is_not_put_off_with_the_other, a_check_answers_for_no_settle_after_its_claim,
