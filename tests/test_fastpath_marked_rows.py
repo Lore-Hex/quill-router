@@ -34,6 +34,15 @@ def test_the_rows_that_python_takes_are_the_ones_that_the_auditor_is_held_to(vec
     assert (TESTDATA / "marked_rows_v1.json").read_text(encoding="utf-8") == vectors.render()
 
 
+def test_each_column_is_taken_away_alone_too(vectors: Any) -> None:
+    """Python takes no such row, so the list of those that it takes does not show
+    that they were tried."""
+    good = json.loads(vectors._authorization_payload_json(vectors.BASE))
+    tried = {name for name, *_ in vectors._changes(good)}
+    filled = {name for name in vectors.COLUMNS if good.get(name) is not None} - {"created_at"}
+    assert len(filled) >= 14 and {f"{name} null, in its column alone" for name in filled} <= tried
+
+
 def _admitted() -> list[Any]:
     """Every golden request let in by a lease whose settles can be marked, which
     the edge writes the same rows for (fastpath/internal/authorize)."""

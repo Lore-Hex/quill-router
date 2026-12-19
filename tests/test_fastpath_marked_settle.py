@@ -49,6 +49,7 @@ from trusted_router.storage_codec import fits_a_row, json_body
 from trusted_router.storage_errors import LeasedAuthorizationSettled, StoreError
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
 from trusted_router.storage_gcp_request_records import (
+    AuthorizationDataError,
     _authorization_from_payload,
     _authorization_payload_json,
     _payload_timestamp,
@@ -1192,26 +1193,43 @@ def test_a_marked_row_of_a_heartbeat_before_the_first_is_a_retry(
         asyncio.run(gateway.settle_gateway(_request(), marked.body(), settings()))
     assert caught.value.status_code == 503 and _reason(caplog) == "authorization_unreadable"
     # As half a heartbeat, or by itself.
-    told = "heartbeat_seq is negative" if beats else "not as it was written: heartbeat_seq"
+    told = "heartbeat_seq is nothing that its column holds" if beats else "not as it was written: heartbeat_seq"
     assert told in caplog.text and not lease.seen[1:]
 
 
-@pytest.mark.parametrize(("column", "in_payload", "read"), [(-1, 1, False), (None, -1, False), (1, -1, True), (None, 1, True)])
-def test_a_row_with_no_mark_is_held_to_the_sequence_that_is_read_of_it(
-    lease: Lease, caplog: pytest.LogCaptureFixture, column: int | None, in_payload: int, read: bool,
+@pytest.mark.parametrize(("column", "in_payload", "read"), [
+    (-1, {"heartbeat_seq": 1}, False), (1, {"heartbeat_seq": -1}, True), (None, {"heartbeat_seq": 1}, True),
+    *((None, {"heartbeat_seq": seq}, False) for seq in (-1, "-1", "x", [1], 2**63)),
+    *((None, {name: "x"}, False) for name in ("heartbeat_at", "started_at")),
+    *((None, {name: value}, False) for name in ("heartbeat_hash", "delivered_usage") for value in (5, {}, "\ud800"))], ids=ascii)
+def test_a_row_with_no_mark_is_held_to_what_a_row_can_be_written_with(
+    lease: Lease, caplog: pytest.LogCaptureFixture, column: int | None, in_payload: dict[str, Any], read: bool,
 ) -> None:
-    """A row of an older release has its heartbeat in its payload alone."""
+    """A row of an older release has its heartbeat in its payload alone. Were it read,
+    the lease would be asked, and nothing could be written of its answer."""
     marked = Marked(None)
     row = marked.database.gateway_authorizations[marked.id]
     in_column = {**A_HEARTBEAT, "heartbeat_seq": column} if column is not None else dict.fromkeys([*A_HEARTBEAT, "heartbeat_seq"])
-    row.update({**in_column, "payload": json.dumps({**json.loads(row["payload"]), "heartbeat_seq": in_payload})})
+    row.update({**in_column, "payload": json.dumps({**json.loads(row["payload"]), **in_payload})})
     if read:
         assert marked.settle()["settled"] and marked.row().settled
         return
     with pytest.raises(HTTPException) as caught:
         asyncio.run(gateway.settle_gateway(_request(), marked.body(), settings()))
     assert caught.value.status_code == 503 and _reason(caplog) == "authorization_unreadable"
-    assert "heartbeat_seq is negative" in caplog.text and not lease.seen[1:]
+    assert not lease.seen[1:]
+
+
+@pytest.mark.parametrize(("seq", "read"), [(-1, False), (0, True), (None, True)])
+def test_a_row_with_no_payload_is_held_to_that_too(lease: Lease, seq: int | None, read: bool) -> None:
+    marked = Marked(None)
+    row = marked.database.gateway_authorizations[marked.id]
+    row.update(payload=None, lease_id=None, heartbeat_seq=seq)
+    if read:
+        assert marked.row().heartbeat_seq == seq
+        return
+    with pytest.raises(AuthorizationDataError, match="heartbeat_seq is nothing that its column holds"):
+        marked.row()
 
 
 @pytest.mark.parametrize("ended", [
@@ -1567,7 +1585,7 @@ def test_the_drain_sends_no_marked_settle_whose_values_no_row_can_hold(
 
 @pytest.mark.parametrize("ended", [False, True], ids=["open", "reaped at nothing"])
 @pytest.mark.parametrize(("body", "changed"), [
-    (None, {"workspace_id": "ws-other", "async_version": 1}), (None, {"async_version": 1}), (None, {"model_id": "b/y"}),
+    (None, {"workspace_id": "ws-other"}), (None, {"async_version": 1}), (None, {"model_id": "b/y"}),
     ("{", {"async_version": 1}), ('{"a":%s}' % ("9" * 5000), {"async_version": 1}),
     ("[" * 100_000, {"async_version": 1})],
     ids=["another's", "another wire's", "another model's", "cut short", "a number too long", "nested too deep"])
