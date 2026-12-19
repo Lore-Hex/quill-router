@@ -393,7 +393,9 @@
       "input_token_price_per_m": 100000,
       "output_token_price_per_m": 2000000,
       "cached_input_token_price_per_m": 20000,
-      "missing_since": "2026-12-19"
+      "missing_since": "2026-12-19",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen: Qwen3.8-Flash-Next",
@@ -564,11 +566,12 @@
         "seed",
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 160000,
       "cached_input_token_price_per_m": 2400,
-      "missing_since": "2026-12-19"
+      "missing_since": "2026-12-19",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek: DeepSeek V4.1 Flash 1214",
@@ -653,13 +656,14 @@
         "seed",
         "max_tokens"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 300000,
       "cached_input_token_price_per_m": 3000,
-      "missing_since": "2026-12-19"
+      "missing_since": "2026-12-19",
+      "routable_reason": "delisted-upstream"
     }
   ],
-  "generated_at": "2026-12-19T22:25:12Z",
+  "generated_at": "2026-12-19T23:07:42Z",
   "model_count": 15
 }
