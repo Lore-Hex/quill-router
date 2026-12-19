@@ -344,11 +344,15 @@ an empty copy today, so a setting that may be empty, such as a workspace
 list, is named there as one that may, and both the copy and the check after
 its deploy read a setting Cloud Run stores with no value as empty.
 
-To roll back past a reader, unmark first, then wait until no marked row is
-open (the mark's index, §4.1) and no follow-up row (§4.5) is pending, claimed or
-waiting to retry; today's drains cannot read either. The settlement status
-reads (§4.6) are not rolled back: a settled marked row has no intent, so
-today's status read would call it not found. An open marked row is
+To roll back past a reader, unmark first, on every router, and wait two minutes
+for the edge policies that still mark to run out (§5.2). A process that paused
+between its admission and its insert may write a marked row long after that, so
+no count holds yet: run §4.1's census (`fastpathctl lease-census -yes`) with a T
+past those two minutes, until it passes. Its floors refuse such a row. Then wait
+until no marked row is open (the mark's index, §4.1) and no follow-up row (§4.5)
+is pending, claimed or waiting to retry; today's drains cannot read either. The
+settlement status reads (§4.6) are not rolled back: a settled marked row has no
+intent, so today's status read would call it not found. An open marked row is
 one whose records nobody has written: one in flight, one whose winner the
 auditor has not reached, or one held in §4.4's table, which stays unsettled
 until it is written, so its entry stays among the open ones too. Both are counted, not timed.
