@@ -18,20 +18,26 @@ func TestSettleWriterWritesWhatPythonTakes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cases []struct{ Name, Payload, Record string }
+	var cases []struct{ Name, Payload, Record, Admission string }
 	if err := json.Unmarshal(b, &cases); err != nil {
 		t.Fatal(err)
 	}
 	if len(cases) < 50 {
 		t.Fatalf("%d rows", len(cases))
 	}
+	// The authorize wrote the reservation beside the row, and nothing that
+	// changed the row changed it.
+	admitted := newSettleBench(t)
+	reservation := *admitted.seed(t, "lease-1", cases[0].Record).ReservationID
 	for _, c := range cases {
 		t.Run(c.Name, func(t *testing.T) {
 			b := newSettleBench(t)
-			rec := b.seed(t, "lease-1", c.Record)
+			lease := store.LeaseRef{Workspace: parseVector(t, c.Record).WorkspaceID, LeaseID: "l-1"}
+			sealed := sealFor("lease-1", lease) + "|" + c.Admission
+			rec := b.seed(t, "lease-1", strings.ReplaceAll(c.Record, "ENVELOPE", sealed))
+			b.store.res[reservation] = admitted.store.res[reservation]
 			b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) {
-				lease := store.LeaseRef{Workspace: r.WorkspaceID, LeaseID: r.LeaseID.StringVal}
-				r.Payload.StringVal = strings.ReplaceAll(c.Payload, "ENVELOPE", sealFor("lease-1", lease))
+				r.Payload.StringVal = strings.ReplaceAll(c.Payload, "ENVELOPE", sealed)
 				var admitted struct {
 					Request *string `json:"gateway_request_id"`
 				}

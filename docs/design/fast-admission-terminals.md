@@ -375,6 +375,10 @@ what the lease says:
 | the lease decided otherwise (refunded, released, reaped, or a closed lease's zero reap) | writes those records and says so |
 | anything else: recorded in the drain log, failed, a closed lease with no outcome yet, no answer | writes no intent or records and answers retry: `sync_required` on `async-v1`, and a 503 in `sync` mode and on the older wire, as `sync` mode's is today; never pending (below) |
 
+An answer that contradicts itself is no answer, such as an uncharged end that
+tells an amount. That holds for a settle that is not marked too, which takes one
+as it takes a front door that failed; no owner gives such an answer.
+
 So a marked settle never writes an intent, and every answer Python gives it is
 the lease's decision or a retry. Its only write is the front door's: a
 drain-log row when the owner is out of reach, which may raise the lease's
@@ -435,7 +439,8 @@ a retry, 503, and never the memory handoff, also when an intent for it is there.
 
 Nor is a marked row taken that is not as its authorize or its end writes one: a
 column that says something else than the payload, a member that is missing, of
-another kind, or one that no row has, or an end in none of the ways there are.
+another kind, or one that no row has, or an end in none of the ways there are,
+such as with another request's generation or in another region.
 The one reader of a row refuses it, so no wire charges by it or tells of it, each
 answers 503, and an error names the row. What an intent of an older process says
 served the request is held to what the row let in, before a lease is asked of it
@@ -443,12 +448,28 @@ and before a hold reaped at nothing gets its records from it. Both are the
 auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
 Python takes of some two thousand changed ones, and the auditor has to write each.
 
+What a row was admitted with cannot all be told by the row: its estimate, its
+idempotency key and its reservation's id read as well changed as not, and the
+auditor, which has the reservation too, would not write by them. So the authorize
+of a workspace whose settles are marked sends the lease a digest of them, the
+*admission*: the SHA-256 of the authorization's id, the reservation's, the
+idempotency scope, the fingerprint and the estimate. The owner seals it in the
+envelope. The authorize of any other workspace sends none, and its envelope is as
+it was.
+
 Python cannot open the envelope on a row, so it sends what the row says of its
-hold with every call for a marked row: the workspace, the lease and the end of
-life. The front door opens the envelope and answers `invalid`, and asks no owner,
-when it is another request's. That is a retry, and an error that names the row. A
-front door of a release before this one refuses a call that has it, 400, and the
-call is a retry too, so every node runs this release before the first mark.
+hold with every call for a marked row: the admission made again from the row, the
+lease and the end of life. The front door opens the envelope and answers
+`invalid`, and asks no owner, when it was not sealed for that row as it now is,
+which includes another request's envelope and one with no admission. That is a
+retry, and an error that names the row. The auditor holds each row to the
+admission in its envelope too, and a marked row always.
+
+A front door of a release before this one refuses a call that has it, 400, and
+the call is a retry too. One refuses an authorize that sends an admission, and
+such a release opens no envelope that has one. So every node, and the load
+generator, runs this release before the first workspace is marked, and none goes
+back to an older one until the last hold with an admission has ended.
 
 On a wire that carries a ticket a settle has two seconds for its own work, as
 today. The time that its call is with the front door is not part of them, since

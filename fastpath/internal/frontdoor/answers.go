@@ -70,6 +70,8 @@ type OwnerAuthorize struct {
 	OpenHeartbeat bool `json:",omitempty"`
 	// Ceiling is the authorize's, sent only when set (AuthorizeOf).
 	Ceiling int64 `json:",omitempty"`
+	// Admission is the authorize's, sent only when set (AuthorizeOf).
+	Admission string `json:",omitempty"`
 }
 
 // OwnerAdmitted is an owner's answer to an authorize: Admitted with the

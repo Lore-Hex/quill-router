@@ -78,7 +78,7 @@ from trusted_router.main import create_app
 from trusted_router.receipt_keys import b64url_encode, normalize_receipt_jwk
 from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_frontdoor as fd
-from trusted_router.services import settle_outbox_drain
+from trusted_router.services import fastpath_marks, settle_outbox_drain
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp_codec import workspace_key_id
 from trusted_router.storage_gcp_counters import (
@@ -268,7 +268,8 @@ def _given_ids(ids: dict[str, str]) -> Iterator[None]:
     reservation = uuid.UUID(ids["reservation_id"])
     with _patched(gateway, "_new_gateway_authorization_id", lambda: ids["authorization_id"]), \
             _patched(gateway, "uuid", types.SimpleNamespace(uuid4=lambda: minted)), \
-            _patched(storage_gcp, "uuid", types.SimpleNamespace(uuid4=lambda: reservation)):
+            _patched(storage_gcp, "uuid", types.SimpleNamespace(uuid4=lambda: reservation)), \
+            _patched(fastpath_marks, "uuid", types.SimpleNamespace(uuid4=lambda: reservation)):
         yield
 
 
@@ -933,7 +934,8 @@ def _asked_of_its_hold(case: dict[str, Any]) -> list[Any]:
     envelope what it has of the hold."""
     asked, row = {"Envelope": case["admitted"]["envelope"]}, case["expect"]["authorization_row"]
     if row.get("lease_mark") is not None:
-        asked["Row"] = {"Workspace": row["workspace_id"], "Lease": POPULATED_LEASE_ID, "EndOfLife": case["admitted"]["end_of_life"]}
+        asked["Row"] = {"Admission": case["expect"]["admission"], "Lease": POPULATED_LEASE_ID,
+                        "EndOfLife": case["admitted"]["end_of_life"]}
     return [["/v1/disposition", asked]]
 
 

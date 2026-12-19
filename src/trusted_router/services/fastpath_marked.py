@@ -22,7 +22,11 @@ from typing import Any
 from trusted_router.config import Settings
 from trusted_router.money import money_pair
 from trusted_router.services import fastpath_settle, leased_wire
-from trusted_router.services.fastpath_frontdoor import FrontDoorClient, FrontDoorUnavailable
+from trusted_router.services.fastpath_frontdoor import (
+    INVALID,
+    FrontDoorClient,
+    FrontDoorUnavailable,
+)
 from trusted_router.services.fastpath_settle import Undecided
 from trusted_router.storage_errors import (
     LeasedAuthorizationSettled,
@@ -211,6 +215,8 @@ def as_decided(client: FrontDoorClient | None, authorization: GatewayAuthorizati
     except FrontDoorUnavailable as exc:
         logger.warning("fastpath marked row's lease unanswered authorization_id=%s why=%s", authorization.id, exc)
         return authorization
+    if answer.status == INVALID:
+        logger.error("fastpath marked row's envelope is not its own authorization_id=%s", authorization.id)
     decision = fastpath_settle.disposed(authorization.id, answer)
     if decision is None:
         return authorization

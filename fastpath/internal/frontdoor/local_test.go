@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -314,19 +315,22 @@ func TestAStreamsCeilingReachesItsOwner(t *testing.T) {
 					}
 					return got
 				}
+				// And what the row is admitted with, which the owner seals.
+				admitted := strings.Repeat("a1", 32)
 				got := authorize(OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot"),
-					Ceiling: 90})
+					Ceiling: 90, Admission: admitted})
 				if got.Status != Admitted {
 					t.Fatalf("a stream with a ceiling above its hold: %+v", got)
 				}
 				e, err := Open(key, got.Envelope)
-				if err != nil || e.Estimate != 40 || !e.Stream {
+				if err != nil || e.Estimate != 40 || !e.Stream || e.Admission != admitted {
 					t.Fatalf("the envelope %+v: %v", e, err)
 				}
 				if l, ok := f.owner.Lease(e.Lease); !ok || l.Books().Held != 40 {
 					t.Fatalf("the hold under its lease: %v", ok)
 				}
 				for _, bad := range []OwnerAuthorize{
+					{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot"), Admission: "a1"},
 					{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot"), Ceiling: 39},
 					{Workspace: "ws-1", Estimate: 40, Boot: []byte("boot"), Ceiling: 90},
 					{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot"), Ceiling: -1},
@@ -334,6 +338,9 @@ func TestAStreamsCeilingReachesItsOwner(t *testing.T) {
 					if got := authorize(bad); got.Status != Invalid {
 						t.Fatalf("%+v: %+v", bad, got)
 					}
+				}
+				if l, _ := f.owner.Lease(e.Lease); l.Books().Held != 40 {
+					t.Fatalf("held %d after the refused", l.Books().Held)
 				}
 			})
 		})

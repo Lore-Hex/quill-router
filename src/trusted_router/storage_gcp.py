@@ -5885,6 +5885,7 @@ class SpannerStore(OperationalAnalyticsReads):
         fastpath_end_of_life: str | None,
         fastpath_lease_id: str | None = None,
         fastpath_mark: Callable[[GatewayAuthorization], str | None] | None = None,
+        fastpath_reservation_id: str | None = None,
         created_at: dt.datetime | None,
         window_decision: Any,
     ) -> tuple[Any, GatewayAuthorization | None]:
@@ -5970,7 +5971,8 @@ class SpannerStore(OperationalAnalyticsReads):
         if replayed is not None:
             return replayed
         when = created_at if created_at is not None else dt.datetime.now(dt.UTC)
-        reservation_id = str(uuid.uuid4())
+        # Made for this attempt too, where its caller told the lease of it.
+        reservation_id = fastpath_reservation_id or str(uuid.uuid4())
         authorization = build_authorization(authorization_id, reservation_id)
         authorization.fastpath_envelope = fastpath_envelope
         authorization.fastpath_end_of_life = fastpath_end_of_life
@@ -6898,6 +6900,7 @@ class SpannerStore(OperationalAnalyticsReads):
         fastpath_end_of_life: str | None = None,
         fastpath_lease_id: str | None = None,
         fastpath_mark: Callable[[GatewayAuthorization], str | None] | None = None,
+        fastpath_reservation_id: str | None = None,
         lease_headroom_503: bool = False,
         lease_headroom_floor: int = 0,
     ) -> tuple[str, GatewayAuthorization | None]:
@@ -7103,6 +7106,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 fastpath_end_of_life=fastpath_end_of_life,
                 fastpath_lease_id=fastpath_lease_id,
                 fastpath_mark=fastpath_mark,
+                fastpath_reservation_id=fastpath_reservation_id,
                 created_at=created_at,
                 window_decision=window_decision,
             )

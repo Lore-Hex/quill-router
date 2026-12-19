@@ -122,6 +122,7 @@ func newSettleBench(t *testing.T) *settleBench {
 // them, marked.
 func (b *settleBench) seed(t *testing.T, leaseAuth, raw string) vectorRecord {
 	t.Helper()
+	raw = strings.ReplaceAll(raw, "ENVELOPE", sealedRow(leaseAuth, parseVector(t, raw)))
 	rec := seedSettle(t, b.store.fakeCompareStore, leaseAuth, raw, int64(len(b.store.packs)+1), compareDone, compareBegan)
 	row := b.store.auths[rec.AuthorizationID]
 	row.Settled, row.FinalizationOutcome, row.FinalizedCostMicrodollars = false, spanner.NullString{}, spanner.NullInt64{}
@@ -259,7 +260,7 @@ func TestSettleRowsAreWhatPythonWrites(t *testing.T) {
 				}
 				return
 			}
-			want := python[vc.Name].python(t, sealFor("lease-1", b.store.packs[0].Ref))
+			want := python[vc.Name].python(t, sealedRow("lease-1", rec))
 			want.Origins = []string{"older"}
 			if !reflect.DeepEqual(got.Rows, want) {
 				t.Errorf("rows\n%s\nwant\n%s", encoded(got.Rows), encoded(want))

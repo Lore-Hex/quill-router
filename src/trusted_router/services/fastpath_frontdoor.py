@@ -407,6 +407,7 @@ class FrontDoorClient:
 
     def authorize(
         self, *, workspace_id: str, request: str, estimate: int, stream: bool, boot: bytes, ceiling: int = 0,
+        admission: str = "",
     ) -> Admitted | None:
         """An admission under a lease, or None: today's path. None covers
         `off`, `busy`, `invalid`, a front door that failed, no front door at
@@ -428,7 +429,11 @@ class FrontDoorClient:
         authorize without one is the body it was before the field
         (docs/design/fast-admission-streams.md section 12.4). The owner
         refuses a ceiling below the hold or on a hold that is not a stream,
-        so neither is sent."""
+        so neither is sent.
+
+        ``admission`` is what the row is admitted with
+        (``fastpath_marks.admission``), sealed in the envelope, and sent only for
+        a workspace whose settles are marked."""
         if estimate < 0 or not boot or not workspace_id:
             return None
         if ceiling < 0 or (ceiling and (not stream or ceiling < estimate)):
@@ -441,6 +446,7 @@ class FrontDoorClient:
             "Stream": bool(stream),
             "Boot": base64.b64encode(boot).decode("ascii"),
             **({"Ceiling": int(ceiling)} if ceiling else {}),
+            **({"Admission": admission} if admission else {}),
         }
         answer = self._call("/v1/authorize", body)
         if answer is None:
@@ -725,19 +731,21 @@ class FrontDoorClient:
                 logger.warning("fastpath %s: its caller's budget spent before %s", path, address)
                 break
             try:
-                response = self._client.post(
-                    f"http://{address}{path}",
-                    content=payload,
-                    headers={"Content-Type": "application/json"},
-                    timeout=httpx.Timeout(remaining, connect=min(CONNECT_TIMEOUT_SECONDS, remaining)),
-                )
+                try:
+                    response = self._client.post(
+                        f"http://{address}{path}",
+                        content=payload,
+                        headers={"Content-Type": "application/json"},
+                        timeout=httpx.Timeout(remaining, connect=min(CONNECT_TIMEOUT_SECONDS, remaining)),
+                    )
+                finally:
+                    # What a failure takes to tell of is the caller's time.
+                    if budget is not None:
+                        budget.asked()
             except httpx.HTTPError as exc:
                 self._failed(breaker, deadline)
                 logger.warning("fastpath %s via %s failed: %s", path, address, type(exc).__name__)
                 continue
-            finally:
-                if budget is not None:
-                    budget.asked()
             if unserved_ok and (response.status_code == 404 or response.status_code == 400 and "Row" in body):
                 # A front door from before the path: it is up, and does not
                 # serve this. Neither its health nor a failure; the caller

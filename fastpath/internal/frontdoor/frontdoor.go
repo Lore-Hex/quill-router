@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
@@ -283,6 +284,18 @@ type AuthorizeOf struct {
 	// they are equal. It is sent only when set, in the order OpenHeartbeat
 	// is: owners and front doors take it before gateways send it.
 	Ceiling int64 `json:",omitempty"`
+	// Admission is what the stored authorization will be held to
+	// (marks.Admission), which the owner seals in the envelope. It is sent only
+	// for a workspace whose settles are marked: a release from before it opens no
+	// envelope that has one, so every node runs this one before the first mark,
+	// and none an older one until the last envelope with one has ended.
+	Admission string `json:",omitempty"`
+}
+
+// admissible says whether an authorize can carry the admission.
+func admissible(admission string) bool {
+	b, err := hex.DecodeString(admission)
+	return admission == "" || err == nil && len(admission) == marks.AdmissionSize && hex.EncodeToString(b) == admission
 }
 
 // Authorized is an authorize's answer: Admitted with the sealed envelope,
@@ -320,7 +333,7 @@ func (f *FrontDoor) Enabled(workspace string) bool {
 // Busy at once. A withdrawn front door takes no new request: Busy.
 func (f *FrontDoor) Authorize(ctx context.Context, a AuthorizeOf) Authorized {
 	k := f.cfg.Shards(a.Workspace)
-	if a.Workspace == "" || k < 1 || a.Estimate < 0 || a.Ceiling < 0 || len(a.Boot) == 0 {
+	if a.Workspace == "" || k < 1 || a.Estimate < 0 || a.Ceiling < 0 || len(a.Boot) == 0 || !admissible(a.Admission) {
 		return Authorized{Status: Invalid}
 	}
 	if !f.cfg.Enabled(a.Workspace) {
@@ -348,7 +361,8 @@ func (f *FrontDoor) Authorize(ctx context.Context, a AuthorizeOf) Authorized {
 		}
 		octx, cancel, full := hop(hops, f.cfg.OwnerWait)
 		got, err := f.cfg.Owners.Authorize(octx, m.Address, OwnerAuthorize{Workspace: a.Workspace, Shard: s,
-			Estimate: a.Estimate, Stream: a.Stream, Boot: a.Boot, OpenHeartbeat: a.OpenHeartbeat, Ceiling: a.Ceiling})
+			Estimate: a.Estimate, Stream: a.Stream, Boot: a.Boot, OpenHeartbeat: a.OpenHeartbeat, Ceiling: a.Ceiling,
+			Admission: a.Admission})
 		cancel()
 		switch {
 		case err == nil:
@@ -473,7 +487,9 @@ func (f *FrontDoor) Heartbeat(ctx context.Context, hb HeartbeatOf) HeartbeatAnsw
 // envelope, so only it can tell that one is on another request's row: it then
 // answers Invalid, and asks and sends nothing.
 type RowOf struct {
-	Workspace string
+	// Admission is what the row says it was admitted with (marks.Admission). One
+	// that was not sealed with its own is no row of this envelope's.
+	Admission string
 	Lease     string
 	// EndOfLife is the hold's, in the microseconds that a row keeps.
 	EndOfLife time.Time
@@ -483,7 +499,7 @@ type RowOf struct {
 // caller names one.
 func (f *FrontDoor) open(sealed string, row *RowOf) (Envelope, error) {
 	env, err := OpenWith(f.keys(), sealed)
-	if err == nil && row != nil && (row.Workspace != env.Workspace || row.Lease != env.Lease ||
+	if err == nil && row != nil && (env.Admission == "" || row.Admission != env.Admission || row.Lease != env.Lease ||
 		!row.EndOfLife.Equal(env.EndOfLife.Truncate(time.Microsecond))) {
 		return Envelope{}, errors.New("frontdoor: an envelope on another request's row")
 	}

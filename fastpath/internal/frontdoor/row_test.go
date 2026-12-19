@@ -17,7 +17,8 @@ import (
 // One that names none is answered as before.
 func TestAnEnvelopeOnAnotherRequestsRowIsInvalid(t *testing.T) {
 	ends := start.Add(time.Hour + 1234567*time.Nanosecond)
-	own := map[string]any{"Workspace": "ws-1", "Lease": "lease-1", "EndOfLife": "2026-10-08T13:00:00.001234Z"}
+	admitted, another := strings.Repeat("a1", 32), strings.Repeat("b2", 32)
+	own := map[string]any{"Admission": admitted, "Lease": "lease-1", "EndOfLife": "2026-10-08T13:00:00.001234Z"}
 	if at, err := time.Parse(time.RFC3339Nano, own["EndOfLife"].(string)); err != nil || !at.Equal(ends.Truncate(time.Microsecond)) {
 		t.Fatalf("the row ends at %v, its hold at %v", at, ends)
 	}
@@ -30,17 +31,21 @@ func TestAnEnvelopeOnAnotherRequestsRowIsInvalid(t *testing.T) {
 		return row
 	}
 	rows := []struct {
-		name string
-		row  any
-		own  bool
+		name   string
+		sealed string
+		row    any
+		own    bool
 	}{
-		{"no row named", nil, true},
-		{"its own", own, true},
-		{"its own, by another clock", but("EndOfLife", "2026-10-08T14:00:00.001234+01:00"), true},
-		{"another workspace's", but("Workspace", "ws-2"), false},
-		{"another lease's", but("Lease", "lease-2"), false},
-		{"another hold's of that lease", but("EndOfLife", "2026-10-08T13:00:00.001235Z"), false},
-		{"of nothing", map[string]any{}, false},
+		{"no row named", admitted, nil, true},
+		{"no row named, nor sealed for one", "", nil, true},
+		{"its own", admitted, own, true},
+		{"its own, by another clock", admitted, but("EndOfLife", "2026-10-08T14:00:00.001234+01:00"), true},
+		{"another's that ends with it", another, own, false},
+		{"one sealed for no row", "", own, false},
+		{"of a row that does not say, nor the envelope", "", but("Admission", ""), false},
+		{"another lease's", admitted, but("Lease", "lease-2"), false},
+		{"one that ends at another time", admitted, but("EndOfLife", "2026-10-08T13:00:00.001235Z"), false},
+		{"of nothing", admitted, map[string]any{}, false},
 	}
 	calls := []struct {
 		path string
@@ -58,7 +63,12 @@ func TestAnEnvelopeOnAnotherRequestsRowIsInvalid(t *testing.T) {
 					f := newDoor(t, 1)
 					f.owners.decided = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 5}
 					f.store.disposition = store.Disposition{Outcome: "pending", From: "nowhere"}
-					body := map[string]any{"Envelope": sealedUntil(t, "node-b", "lease-1", "gwa-1", ends)}
+					sealed, err := Seal(key, Envelope{Auth: "gwa-1", Workspace: "ws-1", Lease: "lease-1", Owner: "node-b",
+						Estimate: 40, Stream: true, EndOfLife: ends, Admission: c.sealed})
+					if err != nil {
+						t.Fatal(err)
+					}
+					body := map[string]any{"Envelope": sealed}
 					for k, v := range call.body {
 						body[k] = v
 					}
