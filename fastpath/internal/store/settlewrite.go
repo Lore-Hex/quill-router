@@ -153,43 +153,46 @@ type SettleWrites struct {
 // heartbeatMembers are the members of an authorization's payload that a
 // heartbeat writes after the row was admitted
 // (_AUTHORIZATION_HEARTBEAT_FIELDS in
-// src/trusted_router/storage_gcp_request_records.py), and whether each is a
-// time. A settle keeps the row's.
-var heartbeatMembers = []struct {
-	name string
-	time bool
-}{
-	{"heartbeat_seq", false}, {"heartbeat_at", true}, {"heartbeat_hash", false}, {"started_at", true},
-	{"selected_endpoint_id", false}, {"delivered_usage", false},
+// src/trusted_router/storage_gcp_request_records.py), each with the column that
+// it wrote it in, as the payload says it. A settle keeps the row's. The 0 of a row
+// that had none is its authorize's, which writes it in the payload too.
+var heartbeatMembers = []struct{ name, value string }{
+	{"heartbeat_seq", "COALESCE(a.heartbeat_seq, IF(JSON_VALUE(a.payload, '$.heartbeat_seq') = '0', 0, NULL))"},
+	{"heartbeat_at", timeText("a.heartbeat_at")},
+	{"heartbeat_hash", "a.heartbeat_hash"}, {"started_at", timeText("a.started_at")},
+	{"selected_endpoint_id", "a.selected_endpoint_id"}, {"delivered_usage", "a.delivered_usage"},
+}
+
+// timeText is a time as Python writes one.
+func timeText(column string) string {
+	return "FORMAT_TIMESTAMP(IF(MOD(UNIX_MICROS(" + column + "), 1000000) = 0, " +
+		"'%Y-%m-%dT%H:%M:%SZ', '%Y-%m-%dT%H:%M:%E6SZ'), " + column + ", 'UTC')"
 }
 
 // settledPayloadSQL is the payload a settle writes: the record's, with the
 // row's live heartbeat members, as _settled_payload_sql in
-// src/trusted_router/storage_gcp_request_records.py has it. A heartbeat that
-// commits first is in it, and one that commits beside it aborts one of them.
+// src/trusted_router/storage_gcp_request_records.py has it, but that they are the
+// columns' alone: a heartbeat of a marked row writes nothing in its payload, and
+// Python reads no settled one that tells another. A heartbeat that commits first
+// is in it, and one that commits beside it aborts one of them.
 func settledPayloadSQL() string {
 	members := ""
 	for _, m := range heartbeatMembers {
-		value := "a." + m.name
-		if m.time {
-			value = "FORMAT_TIMESTAMP(IF(MOD(UNIX_MICROS(" + value + "), 1000000) = 0, " +
-				"'%Y-%m-%dT%H:%M:%SZ', '%Y-%m-%dT%H:%M:%E6SZ'), " + value + ", 'UTC')"
-		}
-		live := "IF(a." + m.name + " IS NULL, JSON_QUERY(PARSE_JSON(a.payload), '$." + m.name + "'), TO_JSON(" + value + "))"
-		members += ", IF(COALESCE(JSON_TYPE(" + live + "), 'null') = 'null', '', " +
-			"CONCAT(',\"" + m.name + "\":', TO_JSON_STRING(" + live + ")))"
+		members += ", IF(" + m.value + " IS NULL, '', CONCAT(',\"" + m.name + "\":', TO_JSON_STRING(TO_JSON(" + m.value + "))))"
 	}
 	return "TO_JSON_STRING(PARSE_JSON(CONCAT(SUBSTR(r.payload, 1, LENGTH(r.payload) - 1)" + members + ", '}')))"
 }
 
 // asWrittenSQL is whether an authorization's payload names what its columns do: the
-// request, its workspace, key and reservation, and whether the row is marked. Python
-// reads no row that does not (_authorization_of in
+// request, its workspace, key and reservation, and whether the row is marked, and
+// none of the columns of an end is filled in an open row. Python reads no marked row
+// that is otherwise (_authorization_of in
 // src/trusted_router/storage_gcp_request_records.py), so none is left to it.
 const asWrittenSQL = `(COALESCE(JSON_VALUE(a.payload, '$.id') = a.authorization_id
    AND JSON_VALUE(a.payload, '$.workspace_id') = a.workspace_id AND JSON_VALUE(a.payload, '$.key_hash') = a.key_hash
    AND JSON_VALUE(a.payload, '$.credit_reservation_id') = a.reservation_id, false)
-   AND COALESCE(JSON_VALUE(a.payload, '$.lease_mark'), '') = COALESCE(a.lease_mark, ''))`
+   AND COALESCE(JSON_VALUE(a.payload, '$.lease_mark'), '') = COALESCE(a.lease_mark, '')
+   AND (a.settled OR a.lease_mark IS NULL OR a.zero_reap_at IS NULL AND a.finalized_generation_id IS NULL))`
 
 // claimSettlesSQL settles the batch's rows: each only if it is open and
 // marked, is as it was written (asWrittenSQL) with the envelope that the caller

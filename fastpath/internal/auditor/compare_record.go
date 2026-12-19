@@ -1062,8 +1062,8 @@ func (c *settleCompare) authorization(auth store.CompareAuthRow, payload map[str
 		diffs.when(admitted != nil && columnValue(column.value) != admitted[column.name], "authorization."+column.name)
 	}
 	diffs.when(auth.ZeroReapAt.Valid, "authorization.zero_reap_at")
-	diffs.when(auth.FinalizedGenerationID.Valid && auth.FinalizedGenerationID.StringVal != c.generationID,
-		"authorization.finalized_generation_id")
+	// Only the settle of a row that was reaped at nothing fills it.
+	diffs.when(auth.FinalizedGenerationID.Valid, "authorization.finalized_generation_id")
 	passed := append([]string{"created_at"}, heartbeatFields...)
 	if auth.Settled {
 		diffs.when(auth.FinalizationOutcome.StringVal != "settled", "authorization.finalization_outcome")

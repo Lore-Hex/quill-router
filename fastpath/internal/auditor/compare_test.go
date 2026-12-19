@@ -941,12 +941,12 @@ func TestCompareReportsEachFieldOfARow(t *testing.T) {
 			})).wantDiffs(t, "gwa-vec-estimated-usage lease_auth=lease-1", "authorization."+column)
 		})
 	}
-	// Nothing settles with the generation's id in its column before step 8.
+	// Its own too.
 	t.Run("auth_column_finalized_generation_id", func(t *testing.T) {
 		onlySettle(t, older, auth(func(r *store.CompareAuthRow) {
 			p, _ := decodePayload(r.Payload.StringVal)
 			r.FinalizedGenerationID = text(p["finalized_generation_id"].(string))
-		})).want(t, one(counted{compared: 1, equal: 1}))
+		})).wantDiffs(t, subject, "authorization.finalized_generation_id")
 	})
 	// A settle that left them out of its record and of Python's payload.
 	t.Run("auth_columns_the_payloads_lost", func(t *testing.T) {

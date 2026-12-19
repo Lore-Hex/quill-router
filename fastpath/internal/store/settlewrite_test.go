@@ -379,8 +379,7 @@ func writeSettles(t *testing.T, s *Store, won ...WonSettle) SettleWrites {
 // The writer's rows are Python's, cell for cell: a batch of every golden
 // settle, all of one key, against the statements Python commits for each one
 // by itself when no intent is there to finish. The rows have what can be on
-// them by then: heartbeats in the columns and in the payload alone, and
-// intents finished and not.
+// them by then: heartbeats, and intents finished and not.
 func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 	settles := pythonSettles(t)
 	ids := make([]string, len(settles))
@@ -396,9 +395,6 @@ func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 				"heartbeat_at": beat, "heartbeat_hash": "hash-7", "started_at": beat.Truncate(time.Second),
 				"selected_endpoint_id": "endpoint \"7\"", "delivered_usage": `{"output_tokens":5}`}),
 			spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": ids[1], "heartbeat_seq": int64(1)}))
-		run(t, db, spanner.Statement{SQL: `UPDATE tr_gateway_authorization
-		      SET payload = CONCAT('{"heartbeat_seq":3,"heartbeat_hash":"old","delivered_usage":null,', SUBSTR(payload, 2))
-		    WHERE authorization_id IN UNNEST(@ids)`, Params: map[string]any{"ids": ids[1:3]}})
 		for i, status := range []string{"pending", "dead", "done", "release_approved", "abandoned"} {
 			apply(t, db, spanner.InsertMap("tr_settle_outbox", map[string]any{"authorization_id": ids[3+i], "intent_kind": "refund",
 				"settle_origin": "typed", "actual_cost_micro": int64(0), "status": status}))
@@ -482,7 +478,7 @@ func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	settles := pythonSettles(t)[:12]
 	// More of the first, each by itself under an id of its own.
-	for i := range 21 {
+	for i := range 23 {
 		settles = append(settles, settles[0].as(t, fmt.Sprintf("more-%d", i)))
 	}
 	s, db := settleDB(t, settles)
@@ -561,7 +557,7 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	for i, member := range []string{"id", "workspace_id", "key_hash", "credit_reservation_id", "lease_mark"} {
 		inPayload(t, db, id(23+i), func(p map[string]any) { p[member] = "another" })
 	}
-	for i := 23; i < 33; i++ {
+	for i := 23; i < 35; i++ {
 		want[i].Reason = QuarantineNotItsRow
 	}
 	// A mark in one of its two places, of an open row and of one as it was won.
@@ -576,6 +572,12 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	for i := 31; i < 33; i++ {
 		inPayload(t, db, id(i), func(p map[string]any) { p["fastpath_envelope"] = "another" })
 	}
+	// Nor an open one with a column that only an end fills.
+	set(33, map[string]any{"zero_reap_at": time.Date(2026, 10, 14, 12, 5, 0, 0, time.UTC)})
+	set(34, map[string]any{"finalized_generation_id": won[34].Rows.Generation.ID})
+	// A heartbeat that no column has is none, and its authorize's 0 is no heartbeat.
+	inPayload(t, db, id(22), func(p map[string]any) { p["heartbeat_seq"], p["heartbeat_hash"] = 3, "old" })
+	inPayload(t, db, id(0), func(p map[string]any) { p["heartbeat_seq"] = 0 })
 
 	apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{}, nil))
 	before := wrote(t, db)
@@ -604,8 +606,15 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 		t.Errorf("the key's usage is %d", usage[0])
 	}
 	kept := readQuarantine(t, db)
-	if len(kept) != 27 {
-		t.Errorf("%d quarantined, want 27", len(kept))
+	if len(kept) != 29 {
+		t.Errorf("%d quarantined, want 29", len(kept))
+	}
+	for i, seq := range map[int]any{22: nil, 0: json.Number("0")} {
+		inPayload(t, db, id(i), func(p map[string]any) {
+			if p["settled"] != true || p["heartbeat_seq"] != seq || p["heartbeat_hash"] != nil {
+				t.Errorf("%d: settled with a heartbeat that its columns do not have: %v", i, p)
+			}
+		})
 	}
 	for i, w := range won {
 		q, has := kept[w.Winner.AuthorizationID]
