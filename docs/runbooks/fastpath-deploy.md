@@ -341,8 +341,10 @@ back:
    states none, but refuses an answer that has a `digest` and sends its settle
    again, so that one starts only once `AnswerDigest` is off on every node too
    (above);
-2. set `TR_FASTPATH_FULL_RECORD` to false on the routers of every region, then
-   deploy the settle drain, which keeps its copied value until then;
+2. set `TR_FASTPATH_FULL_RECORD` to false on the routers of every region
+   (`scripts/deploy/rollout.sh`, and with it the test that holds the line there,
+   `test_setting_defaults_false_and_rollout_turns_it_on`), then deploy the settle
+   drain, which keeps its copied value until then;
 3. check that no revision with the setting on still serves, of the routers in
    any region or of `trusted-router-settle-drain` in `us-central1`, and that the
    revisions before have drained away. A drain still sending origins to a front
@@ -770,8 +772,10 @@ settles has it on. In order:
    short record of Python's: `short` is the same as `short_load`, or each of the
    others is one that was too large. Each has a `fastpath record compare short:`
    line, whose `authorization_id` is then in a service's `fastpath full record
-   too large, sent short` (the same section has both commands). When a window
-   fails, the two are looked for again from the one after it:
+   too large, sent short` (the same section has both commands). One that a
+   service names as `fastpath full record not made, sent short` is a fault in
+   that service, which is mended first. When a window fails, the two are looked
+   for again from the one after it:
    - `settles` the same as `short_load` is a window without traffic of the fast
      path's. It shows nothing, and is no fault. With more settles than that,
      `compared=0` is a window of nothing but short records if `settles` is the

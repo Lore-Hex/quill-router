@@ -920,8 +920,9 @@ ENV_VARS=(
   # nothing writes a row from the record. On since every node and the load
   # generator run f09be9f6d (#3695), which takes both; an older front door
   # refuses the settle. The settle drain copies it when it is deployed next.
-  # Way back: false here and the drain deployed again, before any node goes back
-  # (docs/runbooks/fastpath-deploy.md, "Turning the full record on").
+  # Way back: false here and in the test that holds this line
+  # (tests/test_fastpath_full_record.py), and the drain deployed again, before any
+  # node goes back (docs/runbooks/fastpath-deploy.md, "Turning the full record on").
   "TR_FASTPATH_FULL_RECORD=true"
   # Arms the authorize-time billing-pause gate (trust_eligibility
   # .billing_paused_tx) on both the typed and legacy paths. The name predates

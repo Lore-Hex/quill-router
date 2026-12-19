@@ -6297,12 +6297,12 @@ def _settle_leased_authorization(
         from trusted_router.services.settle_outbox_apply import frozen_generation_for_row
 
         # From the intent, as the drain builds it, so that both send the same bytes.
-        full = fastpath_settle.full_record_v1(
+        full = fastpath_settle.record_or_short(authorization.id, lambda: fastpath_settle.full_record_v1(
             authorization,
             generation=frozen_generation_for_row(authorization, intent) or generation,
             charge=charge,
             usage_type=selected_usage_type,
-        )
+        ))
     try:
         decision = fastpath_settle.forward_terminal(
             _fastpath_front_door(settings),

@@ -1508,7 +1508,8 @@ difference:
   a whole path out of the day, and the day look whole. So the day needs none
   (`short` the same as `short_load` in every window that counts), but for one
   whose record was too large, which the service that sent it names (`fastpath
-  full record too large, sent short`), and begins only once every revision that
+  full record too large, sent short`; one `not made, sent short` is a fault in the
+  service, and the day needs none), and begins only once every revision that
   serves has the setting on (`docs/runbooks/fastpath-deploy.md`, "Turning the
   full record on", whose last gate is two such windows in a row). A window past the
   day's end holds the next day's settles among this day's, and no line tells the

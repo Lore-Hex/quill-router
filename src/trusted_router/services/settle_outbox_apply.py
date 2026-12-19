@@ -721,7 +721,8 @@ def _apply_leased(
             charge=charge,
             generation=generation,
             full=(
-                fastpath_settle.full_record_v1(auth, generation=generation, charge=charge, usage_type=usage_type)
+                fastpath_settle.record_or_short(auth.id, lambda: fastpath_settle.full_record_v1(
+                    auth, generation=generation, charge=charge, usage_type=usage_type))
                 if settings.fastpath_full_record and success
                 else None
             ),
