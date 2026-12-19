@@ -91,9 +91,9 @@ def status(settlement_id: str, principal: Principal, settings: Settings) -> dict
     aid, sep, kind = settlement_id.rpartition(".")
     if not sep or not 1 <= len(aid) <= 64 or kind not in {"settle", "refund"}:
         raise missing
-    if getattr(STORE, "_database", None) is None or principal.api_key is None:
+    if getattr(STORE, "_database", None) is None:
         raise missing
-    asker = (principal.workspace.id, principal.api_key.hash)
+    asker = (principal.workspace.id, principal.api_key and principal.api_key.hash)
     with spanner_rpc_deadline(time.monotonic() + 2):
         row = spanner_settle_outbox().get(aid, kind)
         if row is not None and row.async_version == 1:

@@ -375,6 +375,10 @@ what the lease says:
 | the lease decided otherwise (refunded, released, reaped, or a closed lease's zero reap) | writes those records and says so |
 | anything else: recorded in the drain log, failed, a closed lease with no outcome yet, no answer | writes no intent or records and answers retry: `sync_required` on `async-v1`, and a 503 in `sync` mode and on the older wire, as `sync` mode's is today; never pending (below) |
 
+An answer that contradicts itself is no answer, such as an uncharged end that
+tells an amount. That holds for a settle that is not marked too, which takes one
+as it takes a front door that failed; no owner gives such an answer.
+
 So a marked settle never writes an intent, and every answer Python gives it is
 the lease's decision or a retry. Its only write is the front door's: a
 drain-log row when the owner is out of reach, which may raise the lease's
