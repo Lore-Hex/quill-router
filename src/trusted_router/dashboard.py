@@ -6843,6 +6843,7 @@ def llms_txt(settings: Settings) -> str:
         "- Responses: POST /v1/responses",
         "- Video generation: POST /v1/videos, GET /v1/videos/{job_id}, GET /v1/videos/{job_id}/content",
         "- Models: GET /v1/models",
+        LLMS_CHECK_A_KEY,
         "- Providers: GET /v1/providers",
         "- Advisor primitive: use model trustedrouter/advisor only with explicit worker_models and advisor_models.",
         "- Socrates: use model trustedrouter/socrates for the rolling advisor preset, or trustedrouter/socrates-1.1 for the current pinned version. trustedrouter/socrates-1.0 remains available for old pinned integrations.",
@@ -6937,6 +6938,16 @@ def llms_txt(settings: Settings) -> str:
 # is published separately.
 QUILL_ROUTER_SOURCE_URL = "https://github.com/Lore-Hex/quill-router"
 QUILL_CLOUD_PROXY_SOURCE_URL = "https://github.com/Lore-Hex/quill-cloud-proxy"
+
+# Integrations that validated a key by listing models accepted bad keys,
+# because the catalog is public.
+LLMS_CHECK_A_KEY = (
+    "- Check a key: GET /v1/key returns 200 with the key's details, or 401 when the "
+    "key is missing or invalid. Do not validate a key with GET /v1/models: the catalog "
+    "is public and returns 200 whatever key is sent. GET /v1/models/{id}, "
+    "/v1/models/count, /v1/endpoints and /v1/providers need a key and answer 401 "
+    '"Invalid API key" when none is sent.'
+)
 
 # Same boundary as /who-can-see-your-data: the gateway sees plaintext inside the
 # enclave, and the upstream provider still processes the prompt.
@@ -7200,6 +7211,7 @@ def docs_llms_txt(settings: Settings) -> str:
                 f"Fetch {PUBLIC_MODELS_URL} before recommending a current model. "
                 "This compact document is not an exhaustive model list."
             ),
+            LLMS_CHECK_A_KEY.removeprefix("- "),
             (
                 "Fixed ordered routing pools: trustedrouter/frontier, trustedrouter/advanced, "
                 "trustedrouter/professional, and trustedrouter/efficient. The first member is "
@@ -7278,6 +7290,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         f"- Homepage: https://{domain}/",
         "- API base: https://api.trustedrouter.com/v1",
         f"- Live model catalog (public, no API key): {PUBLIC_MODELS_URL}",
+        LLMS_CHECK_A_KEY,
         f"- AI gateway comparison directory: https://{domain}/compare",
         "- EU regional API base: https://api-europe-west4.quillrouter.com/v1",
         "- Trust: https://trust.trustedrouter.com/",
