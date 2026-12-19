@@ -152,7 +152,8 @@ policy:
   the surge alert. The deploy gate (`scripts/deploy/assert_no_billing_5xx.sh`)
   excuses a settle 503 only when paired by trace and request lifetime with
   `billing.settle_frontdoor_failed` (written at the route boundary only when
-  the fast-path front door answered `failed` to a leased snapshot settle),
+  the fast-path front door answered `failed` to a leased snapshot settle, or to
+  a settle of a row with a `lease_mark` on any wire),
   capped at three per region per rollout
   (`TR_BILLING_5XX_SETTLE_UNAVAILABLE_ALLOWANCE`). An unmarked settle 503 gets
   the mark-ingestion retries before failing; refund 503s and other settle 5xx

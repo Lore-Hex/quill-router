@@ -410,21 +410,24 @@ removed its endpoint from the catalog, or the gateway's replay would get an
 error and the hold would end uncharged (§3). So a marked settle on the older
 wire is priced and composed from the row's frozen facts, as today's intent
 drain composes one: the pricing snapshot the row stores, the endpoint and
-model ids it froze, and a retired endpoint's provider read from its id. It
-never looks the endpoint up in today's catalog. A row with no pricing
-snapshot is not marked. An `async-v1` settle carries its frozen prices
-already.
+model ids it froze, and a retired endpoint's provider read from its id. Which
+of the row's endpoints it is never depends on what today's catalog lists. A row
+with no pricing snapshot is not marked. An `async-v1` settle carries its frozen
+prices already. One price is not the row's, as today: a stream that the
+provider says it served at its priority tier, though the request asked for
+none, is priced by the priority prices in the code, for an endpoint that the
+row authorized. Those change only with a deploy.
 
 Python asks the lease only for a settle it would accept fresh today. On
 `async-v1` outside `sync` mode the checks run in today's order: the switch
 that turns the wire off and the ticket's expiry, then the ticket itself (a
 live ticket with the wrong authority epoch or journal region is refused, 401,
 as today), then the pilot's workspaces. A settle that fails one gets today's
-answer from the row, or from the lease's read-only disposition (§4.6), never a
-settle at the lease, so turning the wire off, revoking tickets or removing a
-workspace still refuses new settles. An expired ticket gets `sync_required`
-until the lease decides or the row is written, never pending, and the gateway
-then uses `sync` mode, which asks the lease. `sync` mode verifies the ticket's
+refusal, `sync_required` or the 401, and is never asked of the lease, so turning
+the wire off, revoking tickets or removing a workspace still refuses new
+settles. It is told no more, though the row may be settled: the gateway asks in
+`sync` mode at once, which has the answer. An expired ticket is one of them.
+`sync` mode verifies the ticket's
 signature and its binding to the terminal, allowing expiry, as today, and not
 the epoch or journal region. Both modes therefore need the key that signed the
 ticket for as long as the gateway can replay it (§5.1).
@@ -440,7 +443,8 @@ the gateway takes
   but an ordinary settle-shaped 200 would not do: that mode reads a 200 only as
   a duplicate acceptance or `sync_required`, and anything else as unknown,
   which it tries in `async-v1` three times in all and then asks in `sync` mode
-  (lines 434, 259 and 268).
+  (lines 434, 259 and 268). Once the row is settled the lease is not asked, and
+  every body gets the 409, the winner's own too.
 - **`sync` and the older wire:** the plain settle shape, settled or already
   settled, with `cost_microdollars` even when it is zero, which the gateway
   takes as final; without it the `sync` decoder refuses the answer
@@ -518,8 +522,8 @@ within one to two minutes (`DefaultSweepInterval`, `DefaultLease` and
 `backoff`, `sweeper.go:45`, `:50` and `:469`). Each replay asks the lease,
 priced from the row's frozen facts (above), so the settle is final at the first
 replay after the decision, once the winner's facts are readable: a replay whose
-body is not the winner's is answered from the winner's record, and gets retry
-until that record is staged or written (below). If the lease decided otherwise
+body is not the winner's is answered from the row, and gets retry until the
+winner's record is written there (below). If the lease decided otherwise
 first, the replay gets that decision (§4.4). A replay after retention deleted
 the rows, 30 days after they were written, gets a 404, which the sweeper files
 as dead (`sweeper.go:584`); the rows were recorded first, since only a writer
@@ -531,8 +535,8 @@ which the `sync` answer is a 401, with nothing written and no lease asked, and
 the same settle's older-wire body then asks the lease and is answered finished;
 and `test_marked_settle_lost_reply_other_body_waits_for_winner_record`, in
 which body A wins at the lease and its reply is lost, a ticket refusal sends
-body B, which differs, through the bucket while A's record is not yet staged,
-and B's replays get a 503 until that record is staged, then are answered
+body B, which differs, through the bucket while A's record is not yet written,
+and B's replays get a 503 until it is on the row, then are answered
 finished with A's facts, never B's. The golden cells cover the gateway's side.
 
 So no answer is final before the lease decides, and every answer before then
@@ -550,21 +554,28 @@ through `asyncSettlementAttempt`, `snapshotSyncAttempt` and the older wire's
 decoder against a test server, asserting each cell's outcome, the pending 202's
 finality included, as the check that the test can fail.
 
-A refund of a marked row whose settle won is answered with the settle's
-outcome, and its intent is marked done with nothing written, since the
-auditor writes the winner; today that refund is left undecided (§3).
-Otherwise a refund keeps today's intent, committed before it answers, as the
-outbox mode commits one, never through the memory handoff (above), and meets a
-settle at the lease as it does today.
+A marked row's refund never goes through the memory handoff (above): on
+`async-v1` it gets `sync_required`. In `sync` mode and on the older wire it
+keeps today's intent, committed before it answers, and meets a settle at the
+lease as it does today. When the settle won, the refund's own answer is today's,
+a retry in `sync` mode and pending on the older wire, until the winner's row is
+written, and its intent is marked done with nothing written by the drain, since
+the auditor writes the winner; today that refund is left undecided (§3).
+
+All of it is behind `fastpath_marked_settles`, which the settings require before
+they mark anyone: with it on, each settle that carries a ticket reads its row
+for the mark before the handler keeps it, and gets a retry when that read fails.
+It is on in every router before the first mark, and goes off only once no marked
+row is open. A settle on the older wire, the drain and the reaper read the row
+in any case, and need no switch.
 
 A finished answer, on either wire, states the winner's facts, never a losing
 body's. The owner's answer carries the winning record's digest (step 6). When
 it is the digest of the record Python sent, the answer is built from that
 record and the row Python read. When it is not, a retry whose body differs, it
-is built from the winner's record, read from the staged records or, once the
-auditor has written it, the row; a winner not yet readable answers retry. A
-staged record that does not match its row, or cannot be read, is not readable:
-it is never written (§4.3), and the retry waits until a person writes the row.
+is built from the row, once the auditor has written the winner's record there,
+and until then is a retry. A staged record that does not match its row is never
+written (§4.3), and the retry waits until a person writes the row.
 Python does not read the row again for a winner it sent, as today's
 already-settled reply does, since the auditor may not have written it.
 
