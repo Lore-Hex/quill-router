@@ -40,6 +40,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -5194,6 +5195,85 @@ def test_azure_deploy_with_no_secret_files_carries_the_running_apps_values_forwa
     assert written["observer-token"] == _APP_OBSERVER
     assert written["monitor-key"] == _APP_MONITOR
     assert {"observer-token", "monitor-key", "internal-token"} <= set(_app_secret_reads(run))
+
+
+def _az_fails(harness: DeployScriptHarness, pattern: str, times: int, after: str = "") -> None:
+    """Make the stub az fail its first `times` calls matching `pattern`,
+    counting from the image build when `after` is set."""
+    stub = harness.bin / "az"
+    # The stub answers by its own file name, so it keeps it.
+    original = harness.bin / "original" / "az"
+    original.parent.mkdir()
+    stub.rename(original)
+    count = harness.bin / "az-failures"
+    built = harness.bin / "az-built"
+    stub.write_text(
+        "#!/bin/bash\n"
+        f'pattern={shlex.quote(pattern)}\n'
+        f'[ "$1 $2" = "acr build" ] && touch {shlex.quote(str(built))}\n'
+        f'if [[ "$*" =~ $pattern ]] && {{ [ -z "{after}" ] || [ -e {shlex.quote(str(built))} ]; }} && [ "$(cat {shlex.quote(str(count))} 2>/dev/null | wc -l)" -lt {times} ]; then\n'
+        f"  echo failed >> {shlex.quote(str(count))}\n"
+        '  echo "ERROR: temporary failure" >&2\n'
+        "  exit 3\n"
+        "fi\n"
+        f'exec {shlex.quote(str(original))} "$@"\n'
+    )
+    stub.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["^acr.build", "secret.show.*pg-password", "^containerapp.show.-g.[^.]*$", "^acr.show", "^postgres.*show",
+     "^acr.repository.show-manifests"],
+)
+def test_azure_deploy_survives_a_temporary_failure_before_it_changes_the_app(
+    tmp_path: Path, pattern: str
+) -> None:
+    harness = DeployScriptHarness(tmp_path / "azure-temporary-failure")
+    _az_fails(harness, pattern, times=2)
+
+    run = harness.run(_AZURE, verifier_rc=0)
+
+    assert run.returncode == 0, summarise(run)
+    assert (harness.bin / "az-failures").read_text().splitlines() == ["failed"] * 2
+    assert "trying again in 20 s" in run.stderr or "containerapp.show" in pattern
+    updates = [c for c in run.calls if c[:3] == ["az", "containerapp", "update"]]
+    assert updates
+    assert not [c for c in run.calls if c[:3] == ["az", "containerapp", "create"]]
+
+
+def test_azure_deploy_still_stops_when_the_image_build_keeps_failing(tmp_path: Path) -> None:
+    harness = DeployScriptHarness(tmp_path / "azure-build-failure")
+    _az_fails(harness, "^acr.build", times=99)
+
+    run = harness.run(_AZURE, verifier_rc=0)
+
+    assert run.returncode == 3, summarise(run)
+    assert len((harness.bin / "az-failures").read_text().splitlines()) == 3
+    assert not [c for c in run.calls if c[:2] == ["az", "containerapp"] and c[2] in ("update", "create")]
+
+
+def test_azure_deploy_never_creates_an_app_it_already_saw(tmp_path: Path) -> None:
+    harness = DeployScriptHarness(tmp_path / "azure-app-unreadable")
+    _az_fails(harness, "^containerapp.show.-g.[^.]*$", times=99, after="acr-build")
+
+    run = harness.run(_AZURE, verifier_rc=0)
+
+    assert run.returncode != 0, summarise(run)
+    assert "refusing to create it" in run.stderr
+    assert len((harness.bin / "az-failures").read_text().splitlines()) == 3
+    assert not [c for c in run.calls if c[:2] == ["az", "containerapp"] and c[2] in ("update", "create")]
+
+
+def test_azure_deploy_refuses_when_it_cannot_list_the_group_of_a_missing_app(tmp_path: Path) -> None:
+    harness = DeployScriptHarness(tmp_path / "azure-group-unreadable")
+    _az_fails(harness, "^containerapp.(show.-g.[^.]*$|list)", times=99)
+
+    run = harness.run(_AZURE, verifier_rc=0)
+
+    assert run.returncode != 0, summarise(run)
+    assert not [c for c in run.calls if c[:3] == ["az", "acr", "build"]]
+    assert not [c for c in run.calls if c[:2] == ["az", "containerapp"] and c[2] in ("update", "create")]
 
 
 def test_azure_deploy_prefers_the_operators_secret_files_over_the_running_app(
