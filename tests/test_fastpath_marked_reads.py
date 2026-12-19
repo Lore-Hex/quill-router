@@ -5,6 +5,7 @@ and at the gateway's recovery read."""
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import logging
 from collections.abc import Iterator
@@ -207,10 +208,20 @@ def test_a_row_whose_payload_cannot_be_read_is_told_of_to_its_owner_alone(
     assert not door.seen
 
 
-def test_another_customers_settlement_is_told_of_as_one_that_is_not_there(env: Any, door: Door) -> None:
-    """To the last byte: what it took to find out is not told either. Its owner's
-    answers have it."""
-    held = Held(env)
+def test_another_customers_settlement_is_told_of_as_one_that_is_not_there(
+    env: Any, door: Door, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The answer tells how many reads it took, so they are as many: one of the
+    intent and, for a settle, one of the row."""
+    held, outbox = Held(env), settlements.spanner_settle_outbox()
+    rows, intents = held.reads(monkeypatch), []
+
+    def counted(aid: str, kind: str) -> Any:
+        intents.append(aid)
+        return outbox.get(aid, kind)
+
+    monkeypatch.setattr(settlements, "spanner_settle_outbox", lambda: SimpleNamespace(get=counted))
+    monkeypatch.setattr(settlements, "_scope", contextlib.nullcontext)
     router, asks = APIRouter(), {"by": _principal("ws-other", held.key)}
     settlements.register_settlement_routes(router)
     app = FastAPI()
@@ -218,14 +229,28 @@ def test_another_customers_settlement_is_told_of_as_one_that_is_not_there(env: A
     app.dependency_overrides[require_inference_key] = lambda: asks["by"]
     app.dependency_overrides[settings_from_request] = lambda: held.settings
     client = TestClient(app)
-    missing = [client.get(f"/settlements/{each}") for each in ("auth-v1.settle", "auth-none.settle", "auth-v1", "none.refund")]
+
+    def told(settlement: str) -> tuple[int, bytes, int, int]:
+        rows.clear()
+        intents.clear()
+        answer = client.get(f"/settlements/{settlement}")
+        return answer.status_code, answer.content, len(intents), len(rows)
+
+    nobodys = told("auth-none.settle")
+    assert nobodys[0] == 404 and nobodys[2:] == (1, 1)
+    refund = told("auth-none.refund")
+    assert refund == (*nobodys[:2], 1, 0)
+    assert told("auth-v1.settle") == nobodys and told("auth-v1.refund") == refund
+    held.settings.fastpath_marked_settles = False
+    assert held.ask("async_v1")[0] == 202
+    assert told("auth-v1.settle") == nobodys
+    (intent,) = held.database.settle_outbox.values()
+    held.database.settle_outbox[("auth-v1", "refund")] = {**intent, "intent_kind": "refund"}
+    assert told("auth-v1.refund") == refund
     held.database.gateway_authorizations["auth-v1"]["payload"] = "{}"
-    missing.append(client.get("/settlements/auth-v1.settle"))
-    assert {(each.status_code, each.content) for each in missing} == {(404, missing[0].content)}
-    assert "timing" not in missing[0].text and "Settlement not found" in missing[0].text
+    assert told("auth-v1.settle") == nobodys
     asks["by"] = _principal("ws-v1", held.key)
-    unreadable = client.get("/settlements/auth-v1.settle")
-    assert unreadable.status_code == 503 and "timing" in unreadable.text
+    assert told("auth-v1.settle")[0] == 503
 
 
 def test_an_envelope_that_is_not_its_rows_is_told_of_and_leaves_it_pending(
@@ -359,7 +384,7 @@ def test_a_refund_that_was_never_kept_reads_no_row(
 
 
 @pytest.mark.parametrize("kind", ["settle", "refund"])
-def test_another_workspaces_settlement_is_missing_by_its_intent_alone(
+def test_another_workspaces_settlement_is_missing_by_its_intent(
     env: Any, door: Door, monkeypatch: pytest.MonkeyPatch, kind: str,
 ) -> None:
     held = Held(env, kind=kind, fastpath_mark=None)
@@ -369,7 +394,7 @@ def test_another_workspaces_settlement_is_missing_by_its_intent_alone(
     seen = held.reads(monkeypatch)
     with pytest.raises(HTTPException) as caught:
         _status(held, kind, workspace="another")
-    assert caught.value.status_code == 404 and not seen
+    assert caught.value.status_code == 404 and len(seen) == int(kind == "settle")
     # Its own is read, as is a settle that no intent tells of.
     assert _status(held, kind)["settlement_status"] == "pending" and seen
     held.database.settle_outbox.clear()

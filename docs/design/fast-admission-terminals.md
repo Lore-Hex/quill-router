@@ -1305,10 +1305,12 @@ crash, which pages past two minutes, and never as not found or another
 outcome; a test reads it before the auditor's first commit. A settle with no
 `async-v1` intent has its row read for the mark each time, also while nothing is
 marked. Nobody but a row's owner is told that it is there, whether or not it can be
-read: for anyone else the answer is the same 404 as for a row that is not, which
-tells no timing, since the reads that it counts would differ. A refund's status keeps today's answers. The gateway's recovery read
-(`/internal/gateway/authorizations/{id}/disposition`) asks the lease the same
-way, so it answers finished, not `intent_durable`, for a settle that won.
+read: for anyone else the answer is the same 404 as for a row that is not, after
+as many reads, since the answer counts them. So a settle's row is read also where
+its intent is another workspace's. A refund's status keeps today's answers. The
+gateway's recovery read (`/internal/gateway/authorizations/{id}/disposition`)
+asks the lease the same way, so it answers finished, not `intent_durable`, for a
+settle that won.
 
 Step 7 measures how soon a record is ready to write, and step 8's first
 workspace how soon it is written. Neither goes on unless 99% are under 30

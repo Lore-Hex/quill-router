@@ -11,7 +11,7 @@ from collections.abc import Callable, Coroutine
 from typing import Any
 
 import anyio
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, Request, Response
 from fastapi.routing import APIRoute
 from starlette.concurrency import run_in_threadpool
 
@@ -96,25 +96,27 @@ def status(settlement_id: str, principal: Principal, settings: Settings) -> dict
     asker = (principal.workspace.id, principal.api_key and principal.api_key.hash)
     with spanner_rpc_deadline(time.monotonic() + 2):
         row = spanner_settle_outbox().get(aid, kind)
-        if row is not None and row.async_version == 1:
-            if row.workspace_id != principal.workspace.id:
-                raise missing
-        elif kind == "refund":
+        if row is not None and row.async_version != 1:
+            row = None
+        another = row is not None and row.workspace_id != principal.workspace.id
+        if kind == "refund" and (row is None or another):
             raise missing
         # A marked row's settle has no intent, also once its settles are asked no
         # more of the lease: only the row tells of one that is not there, so a
-        # settle's status always reads it.
+        # settle's status always reads it. Also where the intent is another's: the
+        # answer tells how many reads it took, and it is the one for a settlement
+        # that nobody has.
         try:
             auth = STORE.get_gateway_authorization(aid)
         except AuthorizationDataError as broken:
             raise (unreadable(broken) if broken.owner == asker else missing) from broken
-        if auth is None or (auth.workspace_id, auth.key_hash) != asker:
+        if another or auth is None or (auth.workspace_id, auth.key_hash) != asker:
             raise missing
         if kind == "settle" and auth.lease_mark is not None:
             # A marked row's settle writes no intent, and one that an older
             # process left says nothing of what the lease decided.
             row = None
-        elif row is None or row.async_version != 1:
+        elif row is None:
             raise missing
         if row is not None:
             view = settlement(row)
@@ -151,12 +153,4 @@ def register_settlement_routes(router: APIRouter) -> None:
         settlement_id: str, principal: InferencePrincipal, settings: SettingsDep,
     ) -> dict[str, Any]:
         with _scope():
-            try:
-                return await run_in_threadpool(status, settlement_id, principal, settings)
-            except HTTPException as exc:
-                if exc.status_code != 404:
-                    raise
-                missing = exc
-        # Without the scope's timing, which counts the reads: those of a settlement
-        # that is another's are not those of one that nobody has.
-        raise missing
+            return await run_in_threadpool(status, settlement_id, principal, settings)
