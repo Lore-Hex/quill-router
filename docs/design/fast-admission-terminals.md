@@ -570,10 +570,10 @@ generation, the activity event, the benchmark and the key usage. It reads no
 setting for them that today's settle does not, and the record says nothing
 about follow-ups (§4.5), so a setting changed between retries cannot change
 its bytes. The auditor composes nothing, so it cannot disagree with Python
-about what happened. It picks only the key's usage shard, from a bounded cache
-of each key's shard count, read from the key, with today's fallback to shard 0
-for a deleted key or a missing shard. Each wire's record carries what today's
-settle on that wire writes, no more: an `async-v1` settle carries no app,
+about what happened. It picks only the key's usage shard, from the key's shard
+count, which it reads by primary key with each batch, with today's fallback to
+shard 0 for a deleted key or a missing shard. Each wire's record carries what
+today's settle on that wire writes, no more: an `async-v1` settle carries no app,
 metadata, client, latency or gateway request id, which its strict shape
 refuses. Its record then has what today's `async-v1` generation has for them:
 the default app, the authorization's app id, and the default elapsed times
@@ -642,8 +642,10 @@ A record whose lease, authorization, workspace or key is not that row's,
 whose charge is not the winner's, or that cannot be read, is never written: it
 moves to §4.4's table and pages, and does not hold up its batch. So does a
 winner whose record is not staged ten minutes after its pack was committed, a
-time step 8 adds to the pack, which has none today; until then it waits, and
-the pack's other winners are written. The record topic, the stager's
+time step 8 adds to the pack, which has none today, and only in a transaction
+that reads that it is still not staged; until then it waits, and the pack's
+other winners are written. That move comes with the repair worker, which is its
+way back: before it, such a winner waits, and `pending_work_overdue` pages. The record topic, the stager's
 subscription and the archive's subscription keep messages 31 days, Pub/Sub's
 most (`infra/fastpath.tf`), and the archive keeps every record it has
 written. Two pages watch the two subscriptions that keep a
@@ -1383,7 +1385,7 @@ it (step 5).
 | 7 | The auditor compares that record with Python's rows, writing none | Go | a flag |
 | 7a | The prerequisites in §3: leased and `async-v1` settles check the refill once booked, lease-aware in the check and the claim; `async-v1` settles send budget emails and record milestones | router | revert |
 | | **Gate: match** | | |
-| 8 | **Stage A:** the auditor can write, on every node, with the envelope keys passed to it, the key shard cache, its writes made per batch (§4.4), the pack's commit time, the repair worker and its archive search (§4.3), the record archive's read access, and the follow-up rows (§4.5), whose DDL is run by hand before the change merges; the control plane drains the follow-ups, for the refill, the budget email and the milestone; the settlement status and recovery reads ask the owner, then the stored winner, then the row (§4.6); the older wire's marked settle is priced from the row's frozen facts (§4.2); the edge policy's mark list reaches every node before the router publishes it; Python verifies tickets with a key set that keeps a retired key 55 hours (§5.1); a test holds every workspace the enabler leaves out, the probes' and the rollout's among them, off every edge policy workspace list (§5.2). Then mark one workspace, then 10%, then all | DDL, then Go, then router | unmark (§4.1); the status reads stay |
+| 8 | **Stage A:** the auditor can write, on every node, with the envelope keys passed to it, its writes made per batch (§4.4), the pack's commit time, the repair worker and its archive search (§4.3), the record archive's read access, and the follow-up rows (§4.5), whose DDL is run by hand before the change merges; the control plane drains the follow-ups, for the refill, the budget email and the milestone; the settlement status and recovery reads ask the owner, then the stored winner, then the row (§4.6); the older wire's marked settle is priced from the row's frozen facts (§4.2); the edge policy's mark list reaches every node before the router publishes it; Python verifies tickets with a key set that keeps a retired key 55 hours (§5.1); a test holds every workspace the enabler leaves out, the probes' and the rollout's among them, off every edge policy workspace list (§5.2). Then mark one workspace, then 10%, then all | DDL, then Go, then router | unmark (§4.1); the status reads stay |
 | 9 | The owner enforces what the row's heartbeat transaction does (§5.2, item 2), answers a check of a heartbeat without logging or keeping it, and says in each answer the sequence it held before, as the row's transaction now returns the row's (§8, step 12's gate) | Go, then router | revert |
 | 10 | Settles reach the edge, on replaced nodes, which prices beside Python; the policy publisher stops tying the route's decision to hosted decide; the billing 5xx alert reads the edge's answers, and the 5xx gate counts the edge's own 5xx, not every balancer log; the per-source request ceiling is checked for room | Go on every node, then router (the policy's fields), then infra: new nodes, then the old ones marked retiring and removed by a second hand apply (the automated one refuses a delete), then the watchdog and URL map script, then the route (§5.1) | the route, and the policy's settle workspaces emptied |
 | | **Gate: match** | | |

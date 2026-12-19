@@ -769,6 +769,33 @@ func TestWriteSettlesBooksInTheWindowsOfItsTime(t *testing.T) {
 	}
 }
 
+// A settle that charges nothing leaves its key alone, as Python does: its
+// windows are not turned, and a deleted key is not told of.
+func TestWriteSettlesOfNoChargeLeavesTheKeyAlone(t *testing.T) {
+	settles := pythonSettles(t)[:2]
+	s, db := settleDB(t, settles)
+	apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{Time: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC), Valid: true}, nil))
+	key := func() (out []string) {
+		for _, row := range whole(t, db) {
+			if strings.HasPrefix(row, "tr_key_limit") {
+				out = append(out, row)
+			}
+		}
+		return out
+	}
+	before := key()
+	first, second := settles[0].won(t), settles[1].won(t)
+	first.Winner.Charge, second.Winner.Charge = 0, 0
+	second.Rows.KeyHash = first.Rows.KeyHash
+	got := writeSettles(t, s, first, second)
+	if !reflect.DeepEqual(got.Winners, results(SettleWritten, SettleWritten)) || len(got.Missed) != 0 {
+		t.Fatalf("%+v", got)
+	}
+	if after := key(); len(before) != 1 || !slices.Equal(after, before) {
+		t.Errorf("the key has %v, want %v", after, before)
+	}
+}
+
 // What fails one winner's rows past its claim fails the batch, whole.
 func TestWriteSettlesWritesAllOrNothing(t *testing.T) {
 	settles := pythonSettles(t)[:3]

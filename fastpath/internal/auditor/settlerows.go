@@ -94,32 +94,20 @@ type wonSettle struct {
 // an error it has finished with each: it has written it, or found it written,
 // left it to Python, or quarantined it. done has those it finished with before,
 // by the lease's id, and gains those it does now, so a pack that waits for
-// another's record writes none of them again. One that fails holds up no other.
+// another's record writes none of them again. One that cannot be written holds
+// up no other.
 func (w *settleWriter) write(ctx context.Context, ref store.LeaseRef, winners []winnerWork, done map[string]bool) error {
-	var todo []*winnerWork
-	for i := range winners {
-		if w := &winners[i]; w.Kind == "settle" && w.found && !done[w.AuthorizationID] {
-			todo = append(todo, w)
-		}
-	}
-	var failed error
-	for batch := range slices.Chunk(todo, store.MaxSettleWinners) {
-		if failed = errors.Join(failed, w.batch(ctx, ref, batch, done)); ctx.Err() != nil {
-			return ctx.Err()
-		}
-	}
-	return failed
-}
-
-// batch is write for as many settles as one transaction takes.
-func (w *settleWriter) batch(ctx context.Context, ref store.LeaseRef, batch []*winnerWork, done map[string]bool) error {
 	var send, read []*wonSettle
 	quarantine := func(s *wonSettle, reason string, names ...string) {
 		s.reason, s.names = reason, names
 		send = append(send, s)
 	}
 	var auths keys
-	for _, winner := range batch {
+	for i := range winners {
+		winner := &winners[i]
+		if winner.Kind != "settle" || !winner.found || done[winner.AuthorizationID] {
+			continue
+		}
 		s := &wonSettle{winnerWork: winner}
 		digest, estimate, origin, err := store.SettleWork(winner.Work)
 		s.s = packSettle{lease: ref, leaseAuth: winner.AuthorizationID, charge: winner.Charge, digest: digest,

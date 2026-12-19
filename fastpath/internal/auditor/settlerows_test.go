@@ -296,6 +296,19 @@ func TestSettleWriterLeavesAloneWhatIsNotMarked(t *testing.T) {
 	if line := (settleTally{unmarked: 3}).line(); line != "" {
 		t.Errorf("a line for nothing done: %q", line)
 	}
+
+	// Nor is a winner of another kind a settle, though its row is marked and
+	// its record is staged: a reap's row and charge are the reap's.
+	for _, kind := range []string{"reap", "refund", "release"} {
+		b = newSettleBench(t)
+		b.seed(t, "lease-1", older)
+		winners := b.winners()
+		winners[0].Kind = kind
+		if err := b.write(winners); err != nil || len(b.store.sent) != 0 || len(b.alerts) != 0 || len(b.done) != 0 ||
+			b.writer.take() != (settleTally{}) {
+			t.Errorf("a %s: %v, sent %+v, told %v, finished with %v", kind, err, b.store.sent, b.alerts, b.done)
+		}
+	}
 }
 
 // A settle that breaks a rule is given to the store with no rows and why, and a
@@ -323,6 +336,12 @@ func TestSettleWriterQuarantinesWhatItCannotWrite(t *testing.T) {
 		"another charge": {func(t *testing.T, b *settleBench, _ vectorRecord) {
 			b.store.write("lease-1", edited(t, b.store.body("lease-1"), func(r map[string]any) { r["charge"] = 7 }))
 		}, row + " reason=record_not_its_rows diff=record.charge", store.QuarantineNotItsRow},
+		// Its row is the one the lease sealed, and not the first it names, which
+		// has a row too.
+		"a record that names another request first": {func(t *testing.T, b *settleBench, rec vectorRecord) {
+			b.store.auths["gwa-other"] = store.CompareAuthRow{AuthorizationID: "gwa-other"}
+			b.store.write("lease-1", edited(t, b.store.body("lease-1"), func(r map[string]any) { r["authorization_id"] = "gwa-other" }))
+		}, row + " reason=record_not_its_rows diff=record.authorization_id", store.QuarantineNotItsRow},
 		"a generation there already": {func(_ *testing.T, b *settleBench, rec vectorRecord) {
 			g := rec.Generation
 			b.store.gens[g.GenerationID] = store.CompareGenerationRow{GenerationID: g.GenerationID, WorkspaceID: g.WorkspaceID,

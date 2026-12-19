@@ -872,6 +872,15 @@ sudo journalctl -u fastpath --since '-1h' --no-pager | grep -E 'auditor:|stopped
   none and is not listed. `drain_overdue` follows.
 - `auditor: omitting undecodable snapshot usage on reap of lease ID`, a reap
   made at the stored charge, whose full record has no usage or counts.
+- `auditor: settle rows: written=N already=N unmarked=N quarantined=N
+  usage_off_its_shard=N usage_unbooked=N`, what a sweep of the pending work did
+  with the settles it finished with (`-write-settles`), and no line for a sweep
+  that left every one to Python: rows it wrote, rows it found written (a commit
+  whose answer was lost, or another member's), rows that are Python's, settles
+  it kept in `tr_lease_quarantine` (each one's `settle_quarantined` alert says
+  why), and in microdollars the key usage booked on shard 0 or nowhere because
+  its shard has no row, and the part of it booked nowhere because the key has
+  none left, as after a key is deleted.
 - the watchdog's lines above.
 
 ### The auditor's minute summary line
