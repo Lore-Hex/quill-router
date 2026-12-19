@@ -245,8 +245,8 @@ def test_fetch_keeps_committed_models_outside_discovery_window(catalog):
     )
 
 
-@pytest.mark.parametrize("missing", [False, True], ids=["unavailable", "404"])
-def test_unavailable_committed_detail_follows_normal_delisting(catalog, missing):
+@pytest.mark.parametrize("problem", ["unavailable", "404", "not_deployed", "not_deployed_unknown_plan"])
+def test_unavailable_committed_detail_follows_normal_delisting(catalog, problem):
     details, listing, _, manifest = catalog
     # The committed aged-out row may already have a miss from the old loader.
     # Start without that marker to exercise both steps of normal delisting.
@@ -257,13 +257,19 @@ def test_unavailable_committed_detail_follows_normal_delisting(catalog, missing)
     manifest.write_text(json.dumps(committed))
     # A stale listing must not override an unavailable/missing model detail.
     listing.append(deepcopy(details[AGED_OUT_NATIVE]))
-    if missing:
+    if problem == "404":
         response = httpx.Response(404, request=httpx.Request("GET", featherless.URL))
         details[AGED_OUT_NATIVE] = httpx.HTTPStatusError(
             "missing model", request=response.request, response=response,
         )
-    else:
+    elif problem == "unavailable":
         details[AGED_OUT_NATIVE]["available_on_current_plan"] = False
+    else:
+        # On our plan, priced, and refusing every request: Qwen3 235B Thinking
+        # stayed on sale for 16 days like this (December 2026).
+        details[AGED_OUT_NATIVE]["status"] = "not_deployed"
+        if problem == "not_deployed_unknown_plan":
+            details[AGED_OUT_NATIVE].pop("available_on_current_plan")
 
     for miss in (1, 2):
         result = featherless.fetch()
@@ -280,6 +286,21 @@ def test_unavailable_committed_detail_follows_normal_delisting(catalog, missing)
         else:
             assert row["routable"] is False
             assert row["routable_reason"] == "delisted-upstream"
+
+
+def test_committed_route_stays_on_sale_while_deployed(catalog):
+    details, _, _, _ = catalog
+    # Only the explicit refusal counts: an absent or new status changes nothing.
+    for status in ("active", "some-new-status", None):
+        details[AGED_OUT_NATIVE]["status"] = status
+        assert AGED_OUT_MODEL in featherless.fetch().prices
+
+
+def test_undeployed_curated_model_fails_closed(catalog):
+    details, _, _, _ = catalog
+    details[featherless.CURATED_NATIVE_MODELS[0]]["status"] = "not_deployed"
+    with pytest.raises(RuntimeError, match="is not deployed"):
+        featherless.fetch()
 
 
 @pytest.mark.parametrize("status", [401, 429, 500])

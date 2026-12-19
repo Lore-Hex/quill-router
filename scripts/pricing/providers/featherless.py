@@ -351,10 +351,17 @@ def _load_rows(api_key: str) -> list[dict[str, Any]]:
         if not isinstance(payload, dict):
             raise RuntimeError(f"featherless: invalid model detail for {native_id}")
         available = payload.get("available_on_current_plan")
-        if available is not True:
+        # The plan flag says what we may call, not what is running. Featherless
+        # marked Qwen3 235B Thinking "not_deployed" on December 3, 2026 and
+        # refused every request for it, while it stayed on sale here. Discovery
+        # asks for active models only; a committed route is rechecked here. It
+        # returns once Featherless deploys the model again.
+        undeployed = payload.get("status") == "not_deployed"
+        if available is not True or undeployed:
             if native_id in CURATED_NATIVE_MODELS:
-                raise RuntimeError(f"featherless: {native_id} is not available on current plan")
-            if available is not False:
+                reason = "deployed" if undeployed else "available on current plan"
+                raise RuntimeError(f"featherless: {native_id} is not {reason}")
+            if available is not False and not undeployed:
                 _PRESERVED_NATIVE_IDS.add(native_id)
                 emit_workflow_warning(
                     f"featherless: malformed availability for {native_id}; "

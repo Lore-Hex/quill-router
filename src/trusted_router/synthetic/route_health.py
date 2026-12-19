@@ -152,6 +152,7 @@ def evaluate_route_health(
     """Return provider/model routes whose recent failure rate is too high."""
     now = dt.datetime.now(dt.UTC)
     cutoff = now - dt.timedelta(hours=window_hours)
+    configuration_cutoff = min(cutoff, now - CONFIGURATION_WINDOW)
     if routes is None:
         routes = [
             (provider, model)
@@ -162,11 +163,12 @@ def evaluate_route_health(
         return []
 
     route_set = set(routes)
+    lifted = recently_lifted_routes(now=now)
     samples_by_route: dict[tuple[str, str], list[ProviderBenchmarkSample]] = {
         route: [] for route in route_set
     }
     samples = store.provider_route_benchmark_samples(
-        cutoff=cutoff.isoformat().replace("+00:00", "Z"),
+        cutoff=configuration_cutoff.isoformat().replace("+00:00", "Z"),
         per_route_limit=_SAMPLES_PER_ROUTE_LIMIT,
         limit=min(_BATCH_SAMPLE_LIMIT, len(route_set) * _SAMPLES_PER_ROUTE_LIMIT),
     )
@@ -188,7 +190,11 @@ def evaluate_route_health(
             flags.append(refusal)
             continue
         configuration = _configuration_flag(
-            provider, model, route_samples, now, cutoff, min_samples,
+            provider, model, route_samples, now,
+            # Failures from before a hold belong to an earlier episode: after
+            # a lift, the longer look back would page on the first new probe.
+            cutoff if (provider, model) in lifted else configuration_cutoff,
+            min_samples,
         )
         if configuration is not None:
             flags.append(configuration)
@@ -626,6 +632,13 @@ def _iso_z(value: dt.datetime) -> str:
 # once a day at the digest hour; a stale one is only logged.
 CONFIGURATION_REPORT_INTERVAL = dt.timedelta(hours=1)
 _CONFIGURATION_MAX_AGE = dt.timedelta(hours=6)
+# How far back this rule, and only this rule, looks for its unbroken run. Most
+# routes are probed one to three times a day, so one that never works could
+# stay under six failures in 48 hours indefinitely: atlas-cloud/z-ai/
+# glm-5v-turbo had no success from at least November 8, 2026 and first alerted
+# on December 19 (Sentry QUILL-ROUTER-PV). One success still ends the run, and
+# its newest failure must still be fresh.
+CONFIGURATION_WINDOW = dt.timedelta(days=7)
 _CONFIGURATION_MIN_SPAN = dt.timedelta(minutes=30)
 
 

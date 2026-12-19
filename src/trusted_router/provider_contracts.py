@@ -185,6 +185,18 @@ OPERATOR_HELD_PROVIDER_MODELS = frozenset(
         # both canaries on this exact ID before restoring it. Other hosts and
         # Atlas's other Qwen sizes are unaffected.
         ("atlas-cloud", "qwen/qwen3.5-122b-a10b"),
+        # QUILL-ROUTER-PV: Atlas lists GLM 5V Turbo, with a price, but answers
+        # every request for it with HTTP 400 "invalid request params": text,
+        # image, streaming, with or without max_tokens (December 19, 2026). No
+        # probe or customer request has succeeded since at least November 8.
+        # Require a successful canary on this exact ID. SiliconFlow, Venice
+        # and Z.ai serve the model.
+        ("atlas-cloud", "z-ai/glm-5v-turbo"),
+        # December 19, 2026: Jina's model list still prices its first English
+        # model, but its API schema no longer accepts the name and every
+        # request gets HTTP 422. Embedding routes are not probed, so nothing
+        # alerted. No other host serves it; Jina's other 18 models work.
+        ("jina", "jina-ai/jina-embedding-b-en-v1"),
         # QUILL-ROUTER-P8: the undated Particle route still returns 503 after
         # a timed hold. Require a successful canary on this exact ID. The
         # separately billed 1017 release works; never substitute it here.

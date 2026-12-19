@@ -5496,6 +5496,54 @@ def test_configuration_alert_requires_fresh_sustained_evidence(
     ) == []
 
 
+def _rarely_probed_dead_route() -> list[ProviderBenchmarkSample]:
+    # QUILL-ROUTER-PV: a route that never works, probed about once a day.
+    return [
+        _route_health_sample(
+            f"config-{i}", provider="atlas-cloud", model="m", status="unsupported",
+            age_hours=1 + 25 * i, error_type="probe_config_error", error_status=400,
+        ) for i in range(6)
+    ]
+
+
+def test_a_rarely_probed_route_that_never_works_alerts() -> None:
+    routes = [("atlas-cloud", "m")]
+    samples = _rarely_probed_dead_route()
+    [flag] = evaluate_route_health(_RouteHealthStore(samples), routes=routes)  # type: ignore[arg-type]
+    assert (flag.kind, flag.samples) == ("configuration", 6)
+    # Five are still too few, and so is a run that one success interrupts.
+    assert evaluate_route_health(_RouteHealthStore(samples[:5]), routes=routes) == []  # type: ignore[arg-type]
+    served = _route_health_sample(
+        "served", provider="atlas-cloud", model="m", status="success", age_hours=60,
+    )
+    assert evaluate_route_health(_RouteHealthStore([*samples, served]), routes=routes) == []  # type: ignore[arg-type]
+
+
+def test_failures_from_before_a_hold_do_not_alert_on_the_first_probe_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trusted_router.synthetic import route_health
+
+    route = ("atlas-cloud", "m")
+    lifted_at = dt.datetime.now(dt.UTC) - dt.timedelta(hours=2)
+    monkeypatch.setattr(route_health, "recently_lifted_routes", lambda **_: {route: lifted_at})
+    store = _RouteHealthStore(_rarely_probed_dead_route())
+    assert evaluate_route_health(store, routes=[route]) == []  # type: ignore[arg-type]
+
+
+def test_the_longer_window_is_for_configured_route_failures_only() -> None:
+    # The structural rule judges a failure rate, which a week-old outage would
+    # keep high long after a recovery, so it stays at 48 hours.
+    samples = [
+        _route_health_sample(
+            f"structural-{i}", provider="atlas-cloud", model="m", status="error",
+            age_hours=1 + 25 * i, error_type="provider_error", error_status=400,
+        ) for i in range(6)
+    ]
+    store = _RouteHealthStore(samples)
+    assert evaluate_route_health(store, routes=[("atlas-cloud", "m")]) == []  # type: ignore[arg-type]
+
+
 def test_configuration_flag_carries_newest_sanitized_error_message() -> None:
     # Sentry QUILL-ROUTER-FF (alibaba qwen-plus, probe_config_error) carried
     # only the error class, so the provider's reason was unrecoverable.

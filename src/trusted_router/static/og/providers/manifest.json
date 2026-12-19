@@ -73,10 +73,10 @@
   },
   "atlas-cloud": {
     "card_version": 2,
-    "model_count": 34,
+    "model_count": 33,
     "name": "Atlas Cloud",
     "privacy": "Policy documented",
-    "route_count": 34,
+    "route_count": 33,
     "route_mode": "Prepaid",
     "slug": "atlas-cloud"
   },
@@ -478,10 +478,10 @@
   },
   "jina": {
     "card_version": 2,
-    "model_count": 19,
+    "model_count": 18,
     "name": "Jina AI",
     "privacy": "Policy documented",
-    "route_count": 19,
+    "route_count": 18,
     "route_mode": "Prepaid",
     "slug": "jina"
   },
