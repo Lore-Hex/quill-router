@@ -40,8 +40,9 @@ type followUp struct {
 	refill          spanner.NullInt64
 	model, provider spanner.NullString
 	calledAt        spanner.NullTime
-	// A key's: the most it was found to have used in the window instance, and whether its owner has been
-	// told that it is over a budget there, by the drain or by Python's own settle.
+	// A key's: the most it was found to have used in the window instance, until its
+	// owner has been told that it is over a budget there, by the drain or by
+	// Python's own settle, and whether it has.
 	total   spanner.NullInt64
 	alerted bool
 }

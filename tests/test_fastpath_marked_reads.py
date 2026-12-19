@@ -31,12 +31,14 @@ from trusted_router.routes import activity, settlements
 from trusted_router.routes.internal import gateway
 from trusted_router.services import (
     async_settle_handler,
+    auto_refill,
     fastpath_marked,
     fastpath_marks,
     refill_followups,
 )
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services.leased_wire import _instant
+from trusted_router.storage_models import CreditAccount
 from trusted_router.types import UsageType
 
 PENDING = {"Status": "pending"}
@@ -350,15 +352,45 @@ def test_an_envelope_that_is_not_its_rows_is_told_of_and_leaves_it_pending(
     assert told == ["fastpath marked row's envelope is not its own authorization_id=auth-v1"] * 2
 
 
-def test_a_refills_read_of_the_charge_says_what_row_its_envelope_is_on(env: Any, door: Door) -> None:
+@pytest.mark.parametrize("on", [True, False])
+@pytest.mark.parametrize("ended", ["open", "settled", "refunded"])
+def test_todays_checks_are_not_made_for_a_marked_row(env: Any, door: Door, ended: str, on: bool) -> None:
+    """What follows its settle its auditor asks for (section 4.5), also where the
+    settings are off again."""
+    held = Held(env)
+    if ended == "settled":
+        held.older()
+        write_winner(held.database, "auth-v1", door.settles()[0])
+    elif ended == "refunded":
+        write_refund(held.database, "auth-v1")
+    held.settings.fastpath_marked_settles = on
+    door.seen, door.decided = [], {"Status": "settled", "Outcome": "settled", "Cost": 7, "CostKnown": True}
+    assert held.row().settled is (ended != "open")
+    assert refill_followups.booked_outcome(held.row(), held.settings) == (refill_followups.DROP, "")
+    assert not door.seen
+
+
+def test_a_late_copy_of_a_settle_refills_nothing_after_a_rollback(
+    env: Any, door: Door, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The drain has made its check, under another key, and the balance may still be low."""
     held = Held(env)
     held.older()
     write_winner(held.database, "auth-v1", door.settles()[0])
-    door.seen, door.decided = [], {"Status": "settled", "Outcome": "settled", "Cost": 7, "CostKnown": True}
-    assert refill_followups.booking_evidence(held.row(), held.settings) == refill_followups.BOOKED
-    path, asked = _asked(held)
-    del asked["Decided"]
-    assert door.seen == [(path, asked)]
+    held.settings.fastpath_marked_settles = False
+    follow_ups = refill_followups.RefillFollowUps(clock=lambda: 1_000.0)
+    follow_ups.enable()
+    monkeypatch.setattr(refill_followups, "FOLLOW_UPS", follow_ups)
+    checks: list[Any] = []
+    monkeypatch.setattr(auto_refill, "maybe_charge_after_settle", lambda *args, **_kwargs: checks.append(args))
+    monkeypatch.setattr(held.store, "get_credit_account", lambda workspace: CreditAccount(
+        workspace_id=workspace, auto_refill_enabled=True, auto_refill_threshold_microdollars=9_000_000,
+        auto_refill_amount_microdollars=10_000_000))
+    door.decided = {"Status": "settled", "Outcome": "settled", "Cost": 7, "CostKnown": True}
+    assert held.ask("sync")[0] == 200 and follow_ups.pending() == 1
+    follow_ups._work["ws-v1"].unbooked["auth-v1"].next_poll = 0
+    passed = follow_ups.run_pass(held.settings)
+    assert (passed.dropped, passed.checks, follow_ups.pending()) == (1, 0, 0) and not checks
 
 
 @pytest.mark.parametrize("named", [False, True])

@@ -1255,7 +1255,8 @@ follow-ups are per workspace and per key:
   so a redelivered record adds nothing. It reads no setting. Each workspace gets
   one row, which asks for a milestone, and for a refill check if one of the
   batch's settles charged, as today, and carries the latest settle's model,
-  provider and time, until its milestone is recorded. Each key whose usage the
+  provider and time, until its milestone is recorded. The time is when its request
+  was let in, as an async settle's milestones take it today. Each key whose usage the
   batch booked gets one row per window instance it booked into, keyed by the
   window and its start, under its workspace, with the key's total in that
   instance after the batch, or the most that it has been, for its budget check.
@@ -1288,8 +1289,14 @@ follow-ups are per workspace and per key:
   have before their records are written. It ends a row's check only if the row
   still carries its claim id; one whose generation moved while claimed is due at
   once, so a batch that lands during a check is checked again. A stalled worker
-  finds another claim id or none, and writes nothing. The drain never runs after
+  finds another claim id or none, and writes nothing of the row's. A worker begins
+  checks for the first half of its claim, a workspace's refill check after its
+  milestone among them, and leaves the rest due. The drain never runs after
   a refund or a reap, which ask for nothing.
+- Today's refill check, its milestones and its budget check are never made for a
+  marked row, whatever the settings say by then: after a rollback (§4.1) a
+  gateway's late copy of a settle finds its row settled and is answered as today,
+  and asks for nothing that the drain has done.
 - The refill check is today's own (`maybe_charge_after_settle`), and by today's
   rule: it pays if the balance is below the level that the workspace is refilled
   at, as the transaction that claims the payment reads it, and no payment is
@@ -1344,9 +1351,12 @@ follow-ups are per workspace and per key:
   window moved back to an older one. A lost email is what this must not have. A
   second one is possible, and allowed: when the two paths send or mark in the
   same moment, when a process stops between an email and its mark or the mark
-  cannot be written, when one claim takes a key's daily row and another its
-  monthly one, and once for each window that today's path told of before
-  `TR_FASTPATH_SETTLE_FOLLOWUPS` was on.
+  cannot be written, when a worker stops between that last look at its row and the
+  send until another has made the check, when one claim takes a key's daily row and
+  another its monthly one, once for each window that today's path told of before
+  `TR_FASTPATH_SETTLE_FOLLOWUPS` was on, and at midnight, as today, when a
+  process whose clock is a moment behind tells of the day that has ended, and marks
+  it, after another has told of the next one.
 
 The drain is `services/settle_followup_drain.py`, over the rows of
 `tr_settle_followup`, in every process that owns the payments and the email,

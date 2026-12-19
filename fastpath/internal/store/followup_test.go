@@ -302,7 +302,9 @@ func TestWriteSettlesAsksForNoCheckItsSettlesDoNotCallFor(t *testing.T) {
 	free.Winner.Charge = 0
 	of := followUpOf(free.Ref.Workspace)
 	writeSettles(t, s, free)
-	if got := checks(t, db, true); len(got) != 1 || got[of].generation != 1 || got[of].refill.Valid {
+	if got := checks(t, db, true); len(got) != 1 || got[of].generation != 1 || got[of].refill.Valid ||
+		got[of].calledAt.Time.IsZero() || !got[of].calledAt.Time.Equal(free.Rows.Generation.CreatedAt) ||
+		got[of].model != text(free.Rows.Model) || got[of].provider != text(free.Rows.Provider) {
 		t.Errorf("at no cost: %+v", got)
 	}
 	if got := writeSettles(t, s, unbooked); got.Winners[0].Reason != QuarantineUnbooked {

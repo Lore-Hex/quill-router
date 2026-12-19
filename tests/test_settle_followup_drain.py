@@ -229,6 +229,22 @@ def test_only_the_half_of_a_check_that_failed_is_made_again(
     assert (len(drain.milestones), len(drain.refills)) == (1 + (milestone is not None), 1 + (refill is not CHARGED))
 
 
+@pytest.mark.parametrize(("taken", "ended"), [(149, "finished"), (150, "put_off")])
+def test_a_refill_check_that_its_milestone_left_no_time_for_is_made_next(
+    drain: Drain, taken: int, ended: str,
+) -> None:
+    """With the claim's other half still to end what was made in: the refill's check
+    could take more than that."""
+    def slow() -> None:
+        drain.table.now += dt.timedelta(seconds=taken)
+
+    drain.recorded = [slow]
+    drain.table.batch()
+    assert drain.run() == {ended: 1} and len(drain.refills) == (ended == "finished")
+    assert drain.run() == ({"finished": 1} if ended == "put_off" else {})
+    assert (drain.refills, len(drain.milestones)) == ([drain.refill(1)], 1)
+
+
 def test_a_milestone_that_failed_with_no_refill_to_check_is_made_again(drain: Drain) -> None:
     drain.recorded = [RuntimeError("store")]
     drain.table.batch(charged=False)
@@ -393,7 +409,7 @@ def test_a_worker_that_stopped_once_it_had_charged_charges_no_second_time(paymen
 @pytest.mark.parametrize("paid", [True, False])
 @pytest.mark.parametrize("below", [True, False])
 def test_a_worker_whose_claim_ran_out_pays_once_at_most_and_by_the_rule(
-    payments: Payments, paid: bool, below: bool,
+    payments: Payments, monkeypatch: pytest.MonkeyPatch, paid: bool, below: bool,
 ) -> None:
     """It stalls before the payment claim. Meanwhile another makes the same check,
     and is paid, or finds nothing to pay. The stalled one's check is then one more
@@ -401,8 +417,12 @@ def test_a_worker_whose_claim_ran_out_pays_once_at_most_and_by_the_rule(
     drain = payments.drain
     payments.opens_with(10, level=9, refill=10)
     payments.settles(2 if paid else 1)
+    charge, stalls = settle_followup_drain.maybe_charge_after_settle, [True]
 
-    def stall() -> None:
+    def stall(*args: Any, **kwargs: Any) -> AutoRefillOutcome:
+        if not stalls:
+            return charge(*args, **kwargs)
+        stalls.clear()
         drain.table.now += cases.LEASE
         assert drain.run(drain.table.worker()) == {"finished": 1}
         assert payments.charges == [drain.refill(1)] * paid
@@ -410,8 +430,9 @@ def test_a_worker_whose_claim_ran_out_pays_once_at_most_and_by_the_rule(
             payments.webhook(drain.refill(1), 10)
         if below:
             payments.books(10)
+        return charge(*args, **kwargs)
 
-    drain.recorded = [stall]
+    monkeypatch.setattr(settle_followup_drain, "maybe_charge_after_settle", stall)
     assert drain.run() == {"lost": 1} and payments.charges == [drain.refill(1)] * (paid or below)
 
 
@@ -868,6 +889,46 @@ def test_workers_that_keep_stopping_are_told_of(drain: Drain, caplog: pytest.Log
     assert drain.run() == {"finished": 1}
     (told,) = _alerts(caplog)
     assert "settle follow-ups late overdue_seconds=900" in told
+
+
+def test_a_worker_that_stopped_tells_of_no_row_that_another_has_finished(
+    drain: Drain, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Or the hour's alert would be spent on it."""
+    drain.table.batch()
+    claim = drain.table.queue.claim
+
+    def stall(*, limit: int) -> Any:
+        claimed = claim(limit=limit)
+        monkeypatch.undo()
+        drain.table.now += cases.LEASE
+        assert drain.run(drain.table.worker()) == {"finished": 1}
+        drain.table.now += cases.LEASE
+        return claimed
+
+    with monkeypatch.context() as stalls:
+        stalls.setattr(drain.table.queue, "claim", stall)
+        stalls.setattr(monkeypatch, "undo", stalls.undo)
+        assert drain.run() == {"lost": 1}
+    assert not _alerts(caplog)
+
+
+def test_a_pass_asks_once_whether_an_hours_alert_was_raised(
+    drain: Drain, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """However many of its rows call for it: each time is a write."""
+    asked: list[str] = []
+    monkeypatch.setattr(STORE.target, "record_webhook_event_once", lambda _kind, key: bool(asked.append(key)))
+    monkeypatch.setattr(settle_followup_drain, "ROWS_PER_CLAIM", 2)
+    for _ in range(5):
+        drain.table.key = drain.new_key()
+        drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
+    for held in (0, 1):
+        drain.table.now += dt.timedelta(minutes=30)
+        drain.sending = [False] * 5
+        assert drain.run() == {"put_off": 5}
+        assert [each.split("@")[0] for each in asked] == ["settle-followups|late", "settle-followups|held"] * (held + 1)
+    assert not _alerts(caplog)
 
 
 def test_a_check_that_cannot_be_made_is_told_of_though_settles_keep_asking(
