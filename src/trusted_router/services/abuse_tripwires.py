@@ -83,8 +83,9 @@ log = logging.getLogger(__name__)
 SHARED_SESSION_WINDOW = dt.timedelta(days=7)
 SHARED_SESSION_MIN_WORKSPACES = 2
 # Unfunded accounts on one conversation before it is a farm worth a person's
-# time. Two that never held more than free credit cost one extra signup credit
-# and leave nothing to decide, so they are logged (``_only_free_credit``).
+# time. Two with no more than free credit each have cents at stake and leave
+# nothing to decide, so they are logged (``_only_free_credit``). This is a limit
+# on what is worth an alert, not proof that neither ever paid.
 STARTER_CREDIT_FARM_MIN_WORKSPACES = 3
 # How far back a pause looks for workspaces that shared a session with it.
 LINKED_LOOKBACK_WINDOW = dt.timedelta(days=30)
@@ -423,7 +424,7 @@ def _session_funded(row: Mapping[str, Any], contexts: Iterable[WorkspaceContext]
 
 
 def _only_free_credit(store: Any, workspace_ids: Iterable[str]) -> bool:
-    """Whether none of these holds more than free credit, on the ledger.
+    """Whether the credit on each ledger, spent or not, is within free credit.
 
     ``_session_funded`` infers payment from acquisition records and spend, which
     can miss one. Unknown is False. So is a paused workspace: its credit may have

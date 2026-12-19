@@ -510,14 +510,16 @@ def test_a_funded_pair_alerts_at_two(
     assert [tags["abuse_signal"] for _, _, tags in alerts] == ([signal] if signal else [])
 
 
-@pytest.mark.parametrize("why", ["paid", "paused", "deleted", "ledger unreadable", "no ledger"])
+@pytest.mark.parametrize("why", ["paid", "paid and spent", "paused", "deleted", "ledger unreadable", "no ledger"])
 def test_a_pair_that_may_have_paid_still_alerts(monkeypatch: pytest.MonkeyPatch, why: str) -> None:
     # No purchase on the acquisition record and little spend, as for a customer
     # who opted out of acquisition records or whose record could not be read.
     alerts = _capture(monkeypatch)
     pair = [_workspace("q1@example.com"), _workspace("q2@example.com", paused=why == "paused")]
-    if why == "paid":
-        assert STORE.credit_workspace_once(pair[1], 5 * USD, "payment-1")
+    if why.startswith("paid"):
+        assert STORE.credit_workspace_once(pair[1], USD, "payment-1")
+        if why == "paid and spent":
+            STORE.target.credit_money[pair[1]].total_usage_microdollars += USD
     elif why == "deleted":
         workspace = STORE.get_workspace(pair[1])
         assert workspace is not None

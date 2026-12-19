@@ -580,6 +580,22 @@ def _reversal_event(capture_id: str = "CAPTURE-W", event_id: str = "WH-REV") -> 
     }
 
 
+def _dispute_event(capture_id: str = "CAPTURE-W", event_id: str = "WH-DISPUTE") -> dict[str, Any]:
+    return {
+        "id": event_id,
+        "event_type": "CUSTOMER.DISPUTE.CREATED",
+        "create_time": "2026-11-24T00:00:00Z",
+        "resource": {
+            "dispute_id": f"PP-D-{capture_id}",
+            "status": "OPEN",
+            "disputed_transactions": [{"seller_transaction_id": capture_id}],
+            "dispute_amount": {"currency_code": "USD", "value": "26.06"},
+            "create_time": "2026-11-24T00:00:00Z",
+            "update_time": "2026-11-24T00:00:00Z",
+        },
+    }
+
+
 def _refund_event(capture_id: str = "CAPTURE-W") -> dict[str, Any]:
     return {
         "id": "WH-REFUND",
@@ -742,33 +758,41 @@ def test_spent_credit_lost_to_a_reversal_alerts_unless_already_paused(
     assert f"trust.unrecovered_principal workspace_id={workspace_id} unrecovered_micro=" in reported
 
 
+ADVERSE = {"reversal": (_reversal_event, "paypal-adverse:reversal:{}"),
+           "dispute": (_dispute_event, "paypal-adverse:dispute:PP-D-{}")}
+
+
+@pytest.mark.parametrize("kind", ADVERSE)
 def test_each_dispute_on_a_paused_workspace_is_recorded_under_its_own_reference(
-    alerts: list[str],
+    alerts: list[str], kind: str,
 ) -> None:
+    event, reference = ADVERSE[kind]
     with TestClient(create_app(_settings(), init_observability=False)) as client:
         workspace_id, user_id = _account()
         for capture in ("CAP-1", "CAP-2"):
             assert _webhook(client, _capture_event(workspace_id, user_id, capture))["credited"] is True
         actions = [
-            _webhook(client, _reversal_event(capture, f"WH-REV-{capture}"))["latches"][0]["action"]
+            _webhook(client, event(capture, f"WH-ADV-{capture}"))["latches"][0]["action"]
             for capture in ("CAP-1", "CAP-2")
         ]
     assert actions == ["latched", "already_latched"]
     assert len(alerts) == 1
     recorded = {event.adverse_ref for event in STORE.target.trust_events.values() if event.kind == "abuse"}
-    assert recorded == {"paypal-adverse:reversal:CAP-1", "paypal-adverse:reversal:CAP-2"}
+    assert recorded == {reference.format("CAP-1"), reference.format("CAP-2")}
 
 
-def test_a_dispute_after_the_pause_was_lifted_alerts_again(alerts: list[str]) -> None:
+@pytest.mark.parametrize("kind", ADVERSE)
+def test_a_dispute_after_the_pause_was_lifted_alerts_again(alerts: list[str], kind: str) -> None:
+    event, _ = ADVERSE[kind]
     with TestClient(create_app(_settings(), init_observability=False)) as client:
         workspace_id, user_id = _account()
         for capture in ("CAP-1", "CAP-2"):
             assert _webhook(client, _capture_event(workspace_id, user_id, capture))["credited"] is True
-        _webhook(client, _reversal_event("CAP-1", "WH-REV-1"))
+        _webhook(client, event("CAP-1", "WH-ADV-1"))
         assert STORE.clear_workspace_abuse_pause(
             workspace_id, abuse_ref=_abuse_ref(workspace_id), operator_identity="ops", reason="reviewed",
         )
-        data = _webhook(client, _reversal_event("CAP-2", "WH-REV-2"))
+        data = _webhook(client, event("CAP-2", "WH-ADV-2"))
     assert data["latches"] == [{"workspace_id": workspace_id, "action": "latched"}]
     assert len(alerts) == 2
 
