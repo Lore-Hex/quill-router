@@ -871,6 +871,36 @@ func TestWriteSettlesOfNoChargeLeavesTheKeyAlone(t *testing.T) {
 	if after := key(); len(before) != 1 || !slices.Equal(after, before) {
 		t.Errorf("the key has %v, want %v", after, before)
 	}
+
+	// Nor is it kept for a hand beside one of the key's whose usage no counter took.
+	s, _ = settleDB(t, settles)
+	first, second = settles[0].won(t), settles[1].won(t)
+	second.Winner.Charge = 0
+	got = writeSettles(t, s, first, second)
+	if want := []SettleResult{{Done: SettleWritten, Reason: QuarantineUnbooked}, {Done: SettleWritten}}; first.usageOf() != second.usageOf() ||
+		!reflect.DeepEqual(got.Winners, want) {
+		t.Errorf("%+v, want %+v", got.Winners, want)
+	}
+}
+
+// A claimed settle's reservation is settled in the same commit, or neither is.
+func TestWriteSettlesNeedsEachReservation(t *testing.T) {
+	settles := pythonSettles(t)[:2]
+	s, db := settleDB(t, settles)
+	before := wrote(t, db)
+	won := []WonSettle{settles[0].won(t), settles[1].won(t)}
+	_, err := db.ReadWriteTransaction(context.Background(), func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		claimed, now, err := claimSettles(ctx, txn, won)
+		if err != nil || len(claimed) != 2 {
+			t.Fatalf("claimed %v, %v", claimed, err)
+		}
+		claimed[won[1].Row] = claimedSettle{reservation: "gone"}
+		return s.writeClaimed(ctx, txn, won, claimed, now, nil, &SettleWrites{Winners: make([]SettleResult, 2)})
+	})
+	if err == nil || !strings.Contains(err.Error(), "1 reservations of 2 settles") {
+		t.Errorf("wrote them, %v", err)
+	}
+	same(t, wrote(t, db), before)
 }
 
 // What fails one winner's rows past its claim fails the batch, whole.
