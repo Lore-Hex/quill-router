@@ -319,9 +319,7 @@ func (w *settleWriter) othersWritten(s *wonSettle, work *packWork) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	first, again := work.refused[s.AuthorizationID]
-	if !again {
-		work.refused[s.AuthorizationID] = w.batches
-	}
+	work.refused[s.AuthorizationID] = w.batches
 	return again && w.batches > first
 }
 

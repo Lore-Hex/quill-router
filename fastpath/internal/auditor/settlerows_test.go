@@ -747,6 +747,35 @@ func TestSettleWriterFindsTheSettleThatIsRefused(t *testing.T) {
 	}
 }
 
+// One that is quarantined for a reason of its own keeps that reason while the
+// store refuses it too, and waits.
+func TestSettleWriterKeepsTheReasonOfOneThatIsRefused(t *testing.T) {
+	b := newSettleBench(t)
+	b.seedMany(t, 2)
+	delete(b.store.auths, "gwa-000")
+	b.store.fail = func(won []store.WonSettle) error {
+		for _, w := range won {
+			if w.Unwritable != "" {
+				return status.Error(codes.FailedPrecondition, "")
+			}
+		}
+		return nil
+	}
+	for range 3 {
+		if err := b.write(b.winners()); err != nil || b.work.rows["lease-000"] || !b.work.rows["lease-001"] {
+			t.Fatalf("%v, finished with %v", err, b.work.rows)
+		}
+	}
+	for _, won := range b.store.sent {
+		if w := won[0]; w.Unwritable != "" && w.Unwritable != store.QuarantineRowMissing {
+			t.Errorf("sent with the reason %s", w.Unwritable)
+		}
+	}
+	if tally := b.writer.take(); tally != (settleTally{written: 1, refused: 3}) || len(b.alerts) != 0 {
+		t.Errorf("%+v, told %q", tally, b.alerts)
+	}
+}
+
 // Refused while nobody's rows are written, a settle waits: it can be the tables
 // that take none. One of another pack says that they do.
 func TestSettleWriterQuarantinesNothingWhileNoRowsAreTaken(t *testing.T) {
