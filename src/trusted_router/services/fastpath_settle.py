@@ -130,9 +130,9 @@ def _read_reap(
     """Read a reap answer from its snapshot sequence and snapshot alone.
 
     Returns None when the reap is undecided (no sequence, or a positive
-    sequence without a snapshot, or at an endpoint that a marked row did not let
-    in, whose records no read of the row would take; each of the two is logged as
-    an error once per attempt).
+    sequence without a snapshot, or one of a marked row that no read of the row
+    would take the records of: at an endpoint that it did not let in, or of counts
+    that no row holds; each is logged as an error once per attempt).
     Contradictory sequences, costs and snapshot charges are refused earlier by
     fastpath_frontdoor._read_answer. Never reads the row's heartbeat fields,
     which may hold an unforwarded heartbeat.
@@ -159,6 +159,13 @@ def _read_reap(
     if authorization.lease_mark is not None and snapshot.endpoint not in authorization.candidate_endpoint_ids:
         logger.error(
             "fastpath leased reap at an endpoint its row did not let in authorization_id=%s snapshot_seq=%d",
+            authorization.id,
+            seq,
+        )
+        return None
+    if authorization.lease_mark is not None and not frontdoor.counts_fit(snapshot.counts):
+        logger.error(
+            "fastpath leased reap of counts that no row holds authorization_id=%s snapshot_seq=%d",
             authorization.id,
             seq,
         )
@@ -565,7 +572,7 @@ def forward_terminal(
             if terminal.kind != "settle":
                 # It names no winner, so it is no proof that there is one.
                 raise Undecided(f"{kind}: won by {terminal.kind or 'a terminal of no kind'}")
-            # A settle won over this refund: its own intent writes the records.
+            # A settle won over this refund: its own intent, or a marked row's auditor, writes the records.
             raise SettleWon(f"{kind}: lost to {terminal.kind}", charge=int(terminal.charge))
         booked_success, booked = success, int(terminal.charge)
         if booked != charge:

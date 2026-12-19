@@ -463,7 +463,9 @@ generation or in another region. The one reader of a row refuses it, so no wire
 charges by it or tells of it, and an error names the row. Each answers 503, which
 is a retry: a settle and a refund on either wire, a heartbeat, a settlement's
 status, the gateway's reads of what became of a request, by the authorization's id
-and by the request's, and the customer's own read of a request's billing. A row whose payload and columns differ in its mark, its id or whose it is
+and by the request's, and the customer's own read of a request's billing. So no
+request that this reader would refuse is marked: its authorize goes by the same rule,
+and one that asks for more tokens than a column holds is settled as today. A row whose payload and columns differ in its mark, its id or whose it is
 is refused so too, marked or not, and so is any that
 its column says is a lease's and that has no envelope to ask that lease by:
 settled as an ordinary one, it would charge the workspace beside the lease. Only
@@ -472,11 +474,15 @@ intent for one stays until the row is mended. What an intent of an older process
 served the request is held to what the row let in, before a lease is asked of it
 and before a hold reaped at nothing gets its records from it. So is the endpoint that a
 reap says it charged at: one that the row did not let in is an error and a retry,
-with nothing written, for a settle, a refund, the drain and the reaper. And a whole
+with nothing written, for a settle, a refund, the drain and the reaper, and so is one
+whose counts add up to more than a column holds. Any lease's heartbeat of such counts
+is refused, 400. A heartbeat sent again is held to what the row kept of it, its usage
+and its endpoint, and where they differ the row cannot be read. And a whole
 number past an INT64, the row's or the settle's, is in no record that is sent: no
 column holds one, and Spanner refuses the JSON of most, so the rows could never be
 written. Nor is such a number in the records of a hold reaped at nothing, also when
-they are made of an intent from before. These are the auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
+they are made of an intent from before, which waits for a person with the attempts
+that it has. These are the auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
 Python takes of some two thousand changed ones, and the auditor has to write each.
 
 What a row was admitted with cannot all be told by the row: its estimate, its
@@ -647,8 +653,9 @@ lease again, or, for a signature or binding refusal or a spent budget, toward
 the older-wire copy alone. The gateway tries `async-v1` only on a settle's
 first call, and only with the ticket's margin left (line 251), so an expired
 ticket mostly arrives in `sync` mode already. The tests:
-`test_marked_async_v1_settle_without_decision_answers_sync_required`, for an
-expired ticket, a drain-log row, a closed lease with no outcome and no answer,
+`test_marked_async_v1_settle_without_decision_answers_sync_required`, for a
+drain-log row, a closed lease with no outcome and no answer, and
+`test_an_expired_tickets_marked_settle_is_answered_sync_required_and_then_finished`,
 each a 200 with `sync_required` and never a 202; and golden answers, one per
 cell of the table above, which a router test writes and a gateway test,
 `TestMarkedSettleGoldenAnswersClassify`, shipped in step 5's release, runs

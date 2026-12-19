@@ -99,8 +99,9 @@ def status(settlement_id: str, principal: Principal, settings: Settings) -> dict
         row = outbox.get(aid, kind)
         if row is not None and row.async_version != 1:
             row = None
-        another = row is not None and row.workspace_id != principal.workspace.id
-        if kind == "refund" and (row is None or another):
+        if row is not None and row.workspace_id != principal.workspace.id:
+            row = None
+        if kind == "refund" and row is None:
             raise missing
         # A marked row's settle has no intent, also once its settles are asked no
         # more of the lease: only the row tells of one that is not there, so a
@@ -111,7 +112,7 @@ def status(settlement_id: str, principal: Principal, settings: Settings) -> dict
             auth = outbox.authorization(aid)
         except AuthorizationDataError as broken:
             raise (unreadable(broken) if broken.owner == asker else missing) from broken
-        if another or auth is None or (auth.workspace_id, auth.key_hash) != asker:
+        if auth is None or (auth.workspace_id, auth.key_hash) != asker:
             raise missing
         if kind == "settle" and auth.lease_mark is not None:
             # A marked row's settle writes no intent, and one that an older

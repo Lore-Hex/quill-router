@@ -412,7 +412,14 @@ def apply_frozen_settle(row: SettleOutboxRow) -> str:
 
     # Do not short-circuit auth.settled here. The claim/finalize layer is the
     # authority; this pre-read is only for body construction and is TOCTOU-prone.
-    rebuilt = _reconstruct_frozen_settle(auth, row, parsed=parsed)
+    try:
+        rebuilt = _reconstruct_frozen_settle(auth, row, parsed=parsed)
+    except OverflowError:  # a time that has no whole number of milliseconds
+        if auth.lease_mark is None:
+            raise
+        # An older process left it: it waits for a person, and keeps its attempts.
+        logger.error("settle intent makes no generation that can be kept authorization_id=%s", auth.id)
+        return ApplyOutcome.PARK_TYPED_UNAVAILABLE
     if rebuilt is None or _not_let_in(auth, row):
         # MF3: deterministic-bad frozen rows dead-letter cleanly. Inline would
         # 500 at request time where the enclave retries; the drain must classify.

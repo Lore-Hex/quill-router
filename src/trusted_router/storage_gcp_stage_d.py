@@ -17,7 +17,10 @@ from trusted_router.stage_d import (
     parse_pricing_snapshot,
 )
 from trusted_router.storage_gcp_io import run_in_transaction_with_retry
-from trusted_router.storage_gcp_request_records import read_gateway_authorization
+from trusted_router.storage_gcp_request_records import (
+    AuthorizationDataError,
+    read_gateway_authorization,
+)
 
 HeartbeatReason = Literal[
     "unknown_authorization",
@@ -101,10 +104,13 @@ def heartbeat_gateway_atomic(
                 return reject("stale_seq")
             if stored_seq == 0:
                 return reject("stale_seq")
-            stored_usage = delivered_usage_counts(authorization.delivered_usage)
+            stored_usage = _kept_usage(authorization)
+            if stored_usage != usage or authorization.selected_endpoint_id != selected_endpoint_id:
+                # The hash is of both. What is forwarded is this heartbeat's, and its
+                # charge is of what the row kept.
+                raise _unlike_its_heartbeat(authorization)
             document = parse_pricing_snapshot(authorization.pricing_snapshot)
             cap_micro = _cap_micro(authorization)
-            stored_endpoint_id = str(authorization.selected_endpoint_id)
             return HeartbeatResult(
                 accepted=True,
                 seq=seq,
@@ -113,8 +119,8 @@ def heartbeat_gateway_atomic(
                 running_micro=delivered_usage_charge_microdollars(
                     authorization,
                     document,
-                    _selected_provider(authorization, stored_endpoint_id),
-                    stored_endpoint_id,
+                    _selected_provider(authorization, selected_endpoint_id),
+                    selected_endpoint_id,
                     stored_usage,
                 ),
                 replay=True,
@@ -122,7 +128,7 @@ def heartbeat_gateway_atomic(
 
         if seq > 1 and selected_endpoint_id != authorization.selected_endpoint_id:
             return reject("endpoint_mismatch")
-        stored_usage = delivered_usage_counts(authorization.delivered_usage)
+        stored_usage = _kept_usage(authorization)
         if any(int(usage[name]) < int(stored_usage[name]) for name in usage):
             return reject("usage_regression")
         if _usage_exceeds_authorized_tokens(authorization, usage, selected_endpoint_id):
@@ -213,6 +219,19 @@ def heartbeat_gateway_atomic(
         )
     except _RollbackHeartbeat as rejected:
         return rejected.result
+
+
+def _unlike_its_heartbeat(authorization: Any) -> AuthorizationDataError:
+    broken = AuthorizationDataError("authorization's delivered usage is not as its heartbeat left it")
+    broken.owner, broken.authorization_id = (authorization.workspace_id, authorization.key_hash), authorization.id
+    return broken
+
+
+def _kept_usage(authorization: Any) -> dict[str, int]:
+    try:
+        return delivered_usage_counts(authorization.delivered_usage)
+    except (ValueError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
+        raise _unlike_its_heartbeat(authorization) from exc
 
 
 def delivered_usage_counts(value: str | None) -> dict[str, int]:

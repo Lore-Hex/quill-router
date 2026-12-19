@@ -428,12 +428,12 @@ def _not_as_written(
         wrong.append("candidate_endpoint_ids")
     if not _ended_as_written(row, reaped_at_nothing):
         wrong.append("finalization_outcome")
-    return wrong or _not_admitted_so(row)
+    return wrong or not_admitted_so(row)
 
 
-def _not_admitted_so(row: GatewayAuthorization) -> list[str]:
-    """The members of a row that no request which is marked was admitted with
-    (fastpath_marks.lease_mark). A settle goes by them to how it is billed, where one
+def not_admitted_so(row: GatewayAuthorization) -> list[str]:
+    """The members of a row that no request which is marked was admitted with, since
+    one with any is not marked (fastpath_marks.lease_mark). A settle goes by them to how it is billed, where one
     that is billed otherwise can be refused for good, and the auditor holds a record to
     them (holdAdmission and holdCandidates in
     fastpath/internal/auditor/compare_record.go)."""

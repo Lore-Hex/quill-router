@@ -38,7 +38,10 @@ from trusted_router.services import shape_counts
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp_authorize import reap_expired_reservations_result
 from trusted_router.storage_gcp_counter_dml import insert_reservation
-from trusted_router.storage_gcp_request_records import insert_gateway_authorization
+from trusted_router.storage_gcp_request_records import (
+    AuthorizationDataError,
+    insert_gateway_authorization,
+)
 from trusted_router.storage_gcp_stage_d import HeartbeatResult
 from trusted_router.storage_models import GatewayAuthorization
 from trusted_router.types import UsageType
@@ -385,6 +388,37 @@ def test_a_replay_is_forwarded_again_with_the_same_bytes(monkeypatch: pytest.Mon
 # answered 503 though the record was acknowledged moments later. The client
 # now sends a heartbeat answered retry once more, the same bytes, within the
 # same budget; the owner answers it as a replay of the first.
+
+
+@pytest.mark.parametrize("damage", [
+    {"delivered_usage": '{"input_tokens":1}'}, {"delivered_usage": None}, {"delivered_usage": "{"},
+    {"delivered_usage": "[]"}, {"delivered_usage": '{"input_tokens":null}'}, {"delivered_usage": '{"input_tokens":1e400}'},
+    {"selected_endpoint_id": "another/endpoint"}, {"selected_endpoint_id": None},
+], ids=str)
+@pytest.mark.parametrize("leased", [True, False])
+def test_a_replay_that_its_row_does_not_bear_out_is_a_retry(
+    monkeypatch: pytest.MonkeyPatch, damage: dict[str, Any], leased: bool,
+) -> None:
+    """The row has the replay's hash, and what it says of the usage, or of what
+    served it, is another's: its charge would be too."""
+    db, private, boot = _store(leased=leased)
+    door = _Door(ACCEPT)
+    _use(monkeypatch, _client(door))
+    _beat(private, boot, _raw())
+    sent = len(door.seen)
+    stored = db.gateway_authorizations[AUTH_ID]
+    kept = {name: stored[name] for name in damage}
+    stored.update(damage)
+    with pytest.raises(AuthorizationDataError) as broken:
+        _beat(private, boot, _raw())
+    assert (broken.value.owner, broken.value.authorization_id) == (("workspace", "key"), AUTH_ID)
+    assert "input_tokens" not in str(broken.value) and len(door.seen) == sent
+    if damage.get("delivered_usage", "") in ("{", "[]"):
+        # Nor can the next be held to what it is to be more than.
+        with pytest.raises(AuthorizationDataError):
+            _beat(private, boot, _raw(2, output_tokens=20))
+    stored.update(kept)
+    assert _beat(private, boot, _raw())["accepted"] is True
 
 
 def test_a_retry_then_an_accepted_resend_answers_the_heartbeat(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1143,6 +1177,10 @@ def test_a_client_is_never_given_counts_or_an_endpoint_alone(
     ({"reasoning_tokens": 1 << 63}, False),
     ({"input_tokens": 1 << 62, "output_tokens": (1 << 62) - 1}, True),
     ({"input_tokens": 1 << 62, "output_tokens": 1 << 62}, False),
+    # The prompt of a generation that a reap makes of them.
+    ({"input_tokens": 1, "cache_read_input_tokens": (1 << 63) - 2}, True),
+    ({"input_tokens": 1, "cache_read_input_tokens": (1 << 63) - 1}, False),
+    ({"cache_creation_input_tokens": 1 << 62, "cache_read_input_tokens": 1 << 62}, False),
 ])
 def test_counts_an_owner_could_not_keep_are_refused_before_the_row_is_written(
     monkeypatch: pytest.MonkeyPatch, on: bool, leased: bool, usage: dict[str, int], fits: bool,

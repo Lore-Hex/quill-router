@@ -1008,6 +1008,7 @@ def _expect_marked_settle(case: dict[str, Any], steps: dict[str, dict[str, Any]]
         data = _data(observed)
         ((asked, sent),) = observed["door"]
         assert asked == "/v1/settle" and sent["Envelope"] == case["admitted"]["envelope"], observed
+        _names_its_row(case, sent)
         assert (data["disposition"], data["cost_microdollars"]) == ("finalized", sent["Charge"]), observed
         _writes_nothing(observed)
     assert steps["settle_again"]["body"] == steps["settle"]["body"]

@@ -253,6 +253,17 @@ def test_marked_async_v1_settle_without_decision_answers_sync_required(
     assert held.ask("sync") == _golden("sync", "settled")
 
 
+def test_an_expired_tickets_marked_settle_is_answered_sync_required_and_then_finished(env: Any, lease: Lease) -> None:
+    """In `sync` mode, with the same ticket, however long it has run out."""
+    held = Held(env)
+    with pytest.MonkeyPatch.context() as later:
+        later.setattr(handler.time, "time", lambda: 1791245101, raising=False)
+        status, body = held.ask("async_v1")
+        assert status == 200 and body["data"]["acceptance"]["status"] == "sync_required"
+        assert body["data"]["reason"] == "ticket_expired" and not lease.settles() and not held.written()
+        assert held.ask("sync") == _golden("sync", "settled") and len(lease.settles()) == 1
+
+
 ENDED = {
     "refunded": ({"Status": "won", "Kind": "refund", "Charge": 0}, "refunded"),
     "released": ({"Status": "won", "Kind": "release", "Charge": 0}, "released"),
