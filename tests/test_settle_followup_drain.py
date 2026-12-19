@@ -408,9 +408,15 @@ def test_what_the_settle_path_told_of_is_not_told_of_again(drain: Drain, monkeyp
     assert len(drain.mail) == 1
     drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
     assert drain.run() == {"finished": 1} and len(drain.mail) == 1
+    row = drain.table.row("daily", TODAY)
+    assert row is not None and row["alerted"]
     drain.table.key = drain.new_key()
     drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
     assert drain.run() == {"finished": 1} and len(drain.mail) == 2
+    live(api_key_hash=drain.table.key)
+    assert len(drain.mail) == 2
+    # Nor is a day before the last one told of, by a process whose midnight comes late.
+    STORE.update_key(drain.table.key, {"budget_alerted_at_least": {"daily": TOMORROW.isoformat()}})
     live(api_key_hash=drain.table.key)
     assert len(drain.mail) == 2
 
@@ -620,6 +626,29 @@ def test_a_check_that_stays_put_off_is_told_of_after_half_an_hour(
     drain.table.now += dt.timedelta(minutes=5)
     # One that is made after all is not.
     assert drain.run() == {"finished": 1} and len(_alerts(caplog)) == 1
+
+
+@pytest.mark.parametrize("end", ["asked_again", "lost"])
+def test_a_check_that_was_made_or_is_anothers_is_not_put_off(
+    drain: Drain, caplog: pytest.LogCaptureFixture, end: str,
+) -> None:
+    """One made while a settle asked for another, and one whose claim ran out."""
+    drain.table.batch()
+    for _ in range(6):
+        drain.outcomes = [PENDING]
+        assert drain.run() == {"put_off": 1}
+        drain.table.now += dt.timedelta(minutes=5)
+
+    def meanwhile() -> AutoRefillOutcome:
+        if end == "asked_again":
+            drain.table.batch()
+            return CHARGED
+        drain.table.now += dt.timedelta(minutes=5)
+        drain.table.claimed()
+        return PENDING
+
+    drain.outcomes = [meanwhile]
+    assert drain.run() == {end: 1} and not _alerts(caplog)
 
 
 def test_a_store_that_cannot_be_reached_is_told_of_once_it_lasts(

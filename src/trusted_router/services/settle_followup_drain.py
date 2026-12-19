@@ -161,7 +161,7 @@ def _together(rows: Iterable[Followup]) -> list[list[Followup]]:
     window. The one that has waited longest is first."""
     groups: dict[tuple[str, str, int], list[Followup]] = {}
     seen: Counter[tuple[str, str, str]] = Counter()
-    for row in sorted(rows, key=lambda row: row.window_start):
+    for row in rows:
         of = row.workspace_id, row.key_hash, row.window
         seen[of] += 1
         groups.setdefault((row.workspace_id, row.key_hash, seen[of]), []).append(row)
