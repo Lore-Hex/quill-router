@@ -1280,7 +1280,9 @@ publisher today drops when hosted decide is off, a tie step 10 removes; and
 the workspaces it answers for. All are in the edge policy the router signs.
 Its parser refuses a field it does not know, so every node reads the new
 fields before the router publishes them. Python, which verifies a retried
-ticket in either mode, learns a set too, and keeps a retired key 55 hours
+ticket in either mode, learns a set too (`TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS`, the
+gateway's own setting and text, beside the key it signs with). It has the next key
+in every router before one signs with it, and keeps a retired key 55 hours
 after it last signed. That is more than it needs: the gateway sends an
 `async-v1` body only within its request's own retry budget, 28 seconds
 (`qcp:enclave-go/internal/trustedrouter/settlement_retry.go:13`), and its queue

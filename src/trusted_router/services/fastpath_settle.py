@@ -165,9 +165,7 @@ def _read_reap(
 
 def disposed(authorization_id: str, answer: frontdoor.Disposition) -> Decision | None:
     """The decision that a disposition tells of, with no generation; None for one
-    still pending, or told without what its records need."""
-    if answer.status != frontdoor.SETTLED:
-        return None
+    still pending, which has no outcome, or told without what its records need."""
     if answer.outcome == REAPED_SNAPSHOT:
         return _read_reap(authorization_id, answer)
     if answer.outcome in REFUNDED_OUTCOMES:

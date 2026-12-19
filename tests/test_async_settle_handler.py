@@ -1736,6 +1736,40 @@ def test_lookup_ticket_rejects_other_audience(env):
         verify_lookup_ticket(token, [replace(signer.trusted, aud='another-purpose')], NOW)
 
 
+@pytest.mark.parametrize('synchronous', [False, True])
+def test_a_ticket_of_a_retired_key_is_taken_while_the_key_is_listed(env, synchronous):
+    """The router signs by another key now, and the gateway still replays a settle
+    whose ticket the last one signed."""
+    from dataclasses import replace
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from trusted_router.async_settle_ticket import TicketSigner
+    from trusted_router.detached_jws import b64encode
+
+    body, _, _ = prepare(env)
+    store, database, rt, cfg = env
+    retired = rt.signer.trusted
+    private = Ed25519PrivateKey.from_private_bytes(bytes([7]) * 32)
+    rt.signer = TicketSigner(private, replace(
+        retired, kid='key-now', iss='issuer-now', public_key_b64url=b64encode(private.public_key().public_bytes_raw())))
+    with pytest.raises(HTTPException) as refused:
+        call(env, body, synchronous=synchronous)
+    assert refused.value.status_code == 401 and not database.settle_outbox
+    # Not by another key of that name, nor for another issuer.
+    for other in (replace(retired, public_key_b64url=rt.signer.trusted.public_key_b64url),
+                  replace(retired, iss='issuer-now')):
+        rt.other_ticket_keys = (other,)
+        with pytest.raises(HTTPException) as refused:
+            call(env, body, synchronous=synchronous)
+        assert refused.value.status_code == 401 and not database.settle_outbox
+    rt.other_ticket_keys = (retired,)
+    assert call(env, body, synchronous=synchronous).status_code == (200 if synchronous else 202)
+    aid = body['terminal']['authorization_id']
+    assert store.get_gateway_authorization(aid).settled is synchronous
+    assert list(database.settle_outbox) == ([] if synchronous else [(aid, 'settle')])
+
+
 @pytest.mark.parametrize('admission,protection', [(False, False), (False, True), (True, False)])
 def test_runtime_admission_fails_closed(env, admission, protection):
     body, _, _ = prepare(env)

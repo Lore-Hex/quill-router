@@ -1464,6 +1464,12 @@ class Settings(BaseSettings):
     # Independently mounted purpose key. Empty by default; rollout.sh NEVER
     # inherits this path from a previous revision (like the image break-glass).
     async_settle_ticket_private_key_file: str = ""
+    # The public keys whose tickets are taken, beside the signer's own: the key
+    # that comes next, and one that is retired, for 55 hours after it last
+    # signed (docs/design/fast-admission-terminals.md section 5.1). The same text
+    # as the gateway's setting of this name, {"kid":"issuer~base64url_key"}.
+    async_settle_ticket_public_keys: str = ""
+    _async_settle_ticket_public_keys: dict[str, tuple[str, str]] = PrivateAttr(default_factory=dict)
     async_settle_pilot_cap_micro: int = Field(default=0, ge=0)
     async_settle_ticket_ttl_seconds: int = Field(default=300, ge=1, le=300)
     # Operator-owned local settlement epoch, NOT the billing pause epoch or
@@ -2345,6 +2351,36 @@ class Settings(BaseSettings):
             and ("*" in self._fastpath_edge_async_ticket_workspace_ids
                  or workspace_id in self._fastpath_edge_async_ticket_workspace_ids)
         )
+
+    @model_validator(mode="after")
+    def parse_async_settle_ticket_public_keys(self) -> Settings:
+        """By kid, the issuer and the key, as the gateway reads them
+        (qcp:enclave-go/internal/trustedrouter/async_settlement.go,
+        parseAsyncPublicKeys). One bad entry refuses the whole setting."""
+        from trusted_router.detached_jws import b64decode
+
+        def once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            if len(dict(pairs)) != len(pairs):
+                raise ValueError("duplicate kid")
+            return dict(pairs)
+
+        keys: dict[str, tuple[str, str]] = {}
+        if self.async_settle_ticket_public_keys:
+            identity = re.compile(r"[A-Za-z0-9_./:@+\-]{1,512}")
+            try:
+                for kid, entry in json.loads(self.async_settle_ticket_public_keys, object_pairs_hook=once).items():
+                    issuer, _, key = entry.partition("~")
+                    if not (identity.fullmatch(kid) and identity.fullmatch(issuer) and len(b64decode(key)) == 32):
+                        raise ValueError("entry")
+                    keys[kid] = (issuer, key)
+            except (ValueError, AttributeError) as exc:
+                raise ValueError("invalid async settle ticket public keys") from exc
+        self._async_settle_ticket_public_keys = keys
+        return self
+
+    @property
+    def async_settle_ticket_public_keys_by_kid(self) -> dict[str, tuple[str, str]]:
+        return self._async_settle_ticket_public_keys
 
     @model_validator(mode="after")
     def parse_fastpath_overlap_workspaces(self) -> Settings:

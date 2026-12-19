@@ -178,9 +178,7 @@ def parse(raw: bytes) -> Input:
 
 def verify(value: Input, runtime: Runtime, kind: str, now: int) -> TicketClaims:
     try:
-        if runtime.signer is None:
-            raise ValueError("ticket key unavailable")
-        claims = verify_lookup_ticket(value.ticket, [runtime.signer.trusted], now)
+        claims = verify_lookup_ticket(value.ticket, runtime.ticket_keys, now)
         terminal = value.terminal.model_dump(mode="json")
         bindings = claims.model_dump(mode="json")
         if (value.terminal.terminal_kind != kind or any(
@@ -748,9 +746,10 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 return finish_here(row)
             if not synchronous:
                 expected = claims.model_dump(mode="json")
+                # Its issuer is the one of the key that signed it, which verify holds it to.
                 expected.update(journal_region=runtime.effective_journal_region, epoch=runtime.epoch,
-                                iss=runtime.signer.trusted.iss, aud="router-settlement")
-                verify_ticket(value.ticket, [runtime.signer.trusted], expected, now)
+                                aud="router-settlement")
+                verify_ticket(value.ticket, runtime.ticket_keys, expected, now)
                 if marked is not None:
                     # What follows protects an intent, and a marked settle writes
                     # none. Nor may its refund be one that only this process's

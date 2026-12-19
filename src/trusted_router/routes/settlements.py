@@ -122,8 +122,7 @@ def _marked_settlement(auth: GatewayAuthorization, settings: Settings) -> dict[s
     if auth.finalized_generation_id is not None:
         generation = STORE.get_generation(auth.finalized_generation_id)
         ended = generation.created_at if generation is not None else None
-    if not auth.settled:
-        auth = fastpath_marked.as_decided(_fastpath_front_door(settings), auth)
+    auth = fastpath_marked.as_decided(_fastpath_front_door(settings), auth)
     view = settlement(SettleOutboxRow(
         authorization_id=auth.id, intent_kind="settle", settle_origin="typed", actual_cost_micro=0), _auth=auth)
     if not auth.settled:
