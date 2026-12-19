@@ -1526,6 +1526,23 @@ def test_a_worker_that_lost_its_claim_asks_no_lease(
     assert len(lease.seen) == asked and {name: intent[name] for name in since} == since
 
 
+def test_a_worker_whose_intent_is_gone_asks_no_lease(lease: Lease, monkeypatch: pytest.MonkeyPatch) -> None:
+    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
+    claim, asked = SpannerSettleOutbox._claim_one, len(lease.seen)
+
+    def stalled_after_it(outbox: Any, row: Any, **kwargs: Any) -> bool:
+        claimed = claim(outbox, row, **kwargs)
+        marked.database.settle_outbox.clear()
+        return claimed
+
+    with monkeypatch.context() as late:
+        late.setattr(SpannerSettleOutbox, "_claim_one", stalled_after_it)
+        (intent,) = marked.database.settle_outbox.values()
+        intent["next_attempt_at"] = "2020-01-01T00:00:00Z"
+        settle_outbox_drain.drain_settle_outbox(10)
+    assert len(lease.seen) == asked and not marked.written()
+
+
 def test_a_settles_intent_left_by_a_process_that_reads_no_mark_is_the_auditors_too(
     lease: Lease, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
