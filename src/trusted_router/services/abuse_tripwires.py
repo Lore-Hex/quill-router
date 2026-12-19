@@ -81,7 +81,10 @@ log = logging.getLogger(__name__)
 SHARED_SESSION_WINDOW = dt.timedelta(days=7)
 SHARED_SESSION_MIN_WORKSPACES = 2
 # Unfunded accounts on one conversation before it is a farm worth a person's
-# time. Two cost one extra signup credit and leave nothing to decide.
+# time. Two cost one extra signup credit and leave nothing to decide, so they
+# are logged. A pair that did pay, without a purchase on record, reads as
+# unfunded only while neither spends FUNDED_MIN_WORKSPACE_SPEND in the window;
+# past that it is a funded ring and alerts at two.
 STARTER_CREDIT_FARM_MIN_WORKSPACES = 3
 # How far back a pause looks for workspaces that shared a session with it.
 LINKED_LOOKBACK_WINDOW = dt.timedelta(days=30)
@@ -285,7 +288,9 @@ def evaluate_shared_sessions(
         digest = _session_digest(session_id)
         signal = "shared_session" if _session_funded(row, contexts) else "starter_credit_farm"
         if signal == "starter_credit_farm" and len(workspace_ids) < STARTER_CREDIT_FARM_MIN_WORKSPACES:
-            continue  # not claimed, so one more account still alerts and names them all
+            # Not claimed, so one more account still alerts and names them all.
+            log.info("abuse_tripwire.unfunded_pair session=%s ws=%s", digest, " ".join(workspace_ids))
+            continue
         latch_candidates: tuple[str, ...] = ()
         if signal == "shared_session" and any(item.abuse_latched for item in contexts):
             latch_candidates = tuple(item.workspace_id for item in contexts if not item.billing_paused)

@@ -11,6 +11,7 @@ import asyncio
 import datetime as dt
 import threading
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -458,22 +459,34 @@ def test_funded_classification(
     assert [tags["abuse_signal"] for _, _, tags in alerts] == [signal]
 
 
-def test_two_unfunded_accounts_wait_for_a_third(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_two_unfunded_accounts_wait_for_a_third(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
     alerts = _capture(monkeypatch)
-    pair = [_workspace("p1@example.com"), _workspace("p2@example.com")]
-    sweep = lambda members, hour: tw.run_tripwire_sweep(  # noqa: E731
-        FakeReader(sessions=[_session("ses_pair", members, max_spend="280000")]),
-        STORE, now=NOW + dt.timedelta(hours=hour),
-    )
-    assert sweep(pair, 0) == [] and alerts == []
-    # Nothing was claimed, so the third account's alert names all three.
+    pair = sorted([_workspace("p1@example.com"), _workspace("p2@example.com")])
     third = _workspace("p3@example.com")
+
+    def sweep(members: list[str], hour: int, spend: int = 280_000) -> list[tw.Finding]:
+        reader = FakeReader(sessions=[_session("ses_pair", members, max_spend=spend)])
+        return tw.run_tripwire_sweep(reader, STORE, now=NOW + dt.timedelta(hours=hour))
+
+    claims = Mock(wraps=STORE.record_webhook_event_once)
+    monkeypatch.setattr(STORE, "record_webhook_event_once", claims)
+    with caplog.at_level("INFO", logger=tw.__name__):
+        assert sweep(pair, 0) == [] and alerts == []
+    claims.assert_not_called()
+    assert f"unfunded_pair session={tw._session_digest('ses_pair')} ws={' '.join(pair)}" in caplog.text
+    # So the third account's alert names all three.
     assert len(sweep([*pair, third], 1)) == 1
     assert all(workspace in alerts[0][0] for workspace in (*pair, third))
-    # A funded pair still alerts at once.
-    alerts.clear()
-    ring = [_workspace("q1@example.com"), _workspace("q2@example.com")]
-    tw.run_tripwire_sweep(FakeReader(sessions=[_session("ses_q", ring, max_spend=str(9 * USD))]), STORE, now=NOW)
+
+
+def test_a_pair_alerts_once_it_spends_past_the_free_credit(monkeypatch: pytest.MonkeyPatch) -> None:
+    alerts = _capture(monkeypatch)
+    pair = [_workspace("u1@example.com"), _workspace("u2@example.com")]
+    for hour, spend in enumerate((FUNDED_LINE, FUNDED_LINE + 1)):
+        reader = FakeReader(sessions=[_session("ses_paid", pair, max_spend=spend)])
+        tw.run_tripwire_sweep(reader, STORE, now=NOW + dt.timedelta(hours=hour))
     assert [tags["abuse_signal"] for _, _, tags in alerts] == ["shared_session"]
 
 

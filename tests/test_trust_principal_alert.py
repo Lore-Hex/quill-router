@@ -52,6 +52,7 @@ def test_a_workspace_already_paused_for_abuse_is_logged_not_paged(
 ) -> None:
     store = _store("abuse", "principal_recovery")
     assert trust_recovery.alert_unrecovered_principal(_loss(), store) is False
+    store.get_workspace.assert_called_once_with("workspace")
     notify.assert_not_called()
     assert "unrecovered_micro=4790000 paused_for_abuse=true" in caplog.text
 

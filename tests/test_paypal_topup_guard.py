@@ -826,13 +826,15 @@ def test_tripwire_latches_linked_siblings_when_enabled(monkeypatch: pytest.Monke
 def test_unfunded_farm_never_latches_siblings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(abuse_tripwires, "ops_alert", lambda *_a, **_k: True)
     latched, sibling, _ = _ring()
+    third, _ = _account("third@example.com")
     reader = _Reader([{
-        "session_id": "sess-farm", "workspace_ids": [latched, sibling],
+        "session_id": "sess-farm", "workspace_ids": [latched, sibling, third],
         "app": "cli", "max_workspace_microdollars": 100_000,
     }])
-    abuse_tripwires.run_tripwire_sweep(
+    emitted = abuse_tripwires.run_tripwire_sweep(
         reader, STORE, now=NOW, emit=lambda _f: True, auto_latch_linked=True,
     )
+    assert [finding.tags["abuse_signal"] for finding in emitted] == ["starter_credit_farm"]
     workspace = STORE.get_workspace(sibling)
     assert workspace is not None and not workspace.billing_paused
 
