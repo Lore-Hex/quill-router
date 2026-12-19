@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -391,10 +391,13 @@ def test_a_worker_that_stopped_once_it_had_charged_charges_no_second_time(paymen
 
 
 @pytest.mark.parametrize("paid", [True, False])
-def test_a_worker_whose_claim_ran_out_does_not_pay_for_its_check_again(payments: Payments, paid: bool) -> None:
+@pytest.mark.parametrize("below", [True, False])
+def test_a_worker_whose_claim_ran_out_pays_once_at_most_and_by_the_rule(
+    payments: Payments, paid: bool, below: bool,
+) -> None:
     """It stalls before the payment claim. Meanwhile another makes the same check,
-    and is paid, or finds nothing to pay, and then the balance goes below the
-    level."""
+    and is paid, or finds nothing to pay. The stalled one's check is then one more
+    of the balance as it is by now, under the key that it shares with the other."""
     drain = payments.drain
     payments.opens_with(10, level=9, refill=10)
     payments.settles(2 if paid else 1)
@@ -405,10 +408,25 @@ def test_a_worker_whose_claim_ran_out_does_not_pay_for_its_check_again(payments:
         assert payments.charges == [drain.refill(1)] * paid
         if paid:
             payments.webhook(drain.refill(1), 10)
-        payments.books(10)
+        if below:
+            payments.books(10)
 
     drain.recorded = [stall]
-    assert drain.run() == {"lost": 1} and payments.charges == [drain.refill(1)] * paid
+    assert drain.run() == {"lost": 1} and payments.charges == [drain.refill(1)] * (paid or below)
+
+
+def test_a_payment_whose_answer_is_lost_twice_is_still_the_earlier_checks(payments: Payments) -> None:
+    drain = payments.drain
+    payments.opens_with(10, level=9, refill=10)
+    payments.books(2)
+    payments.answers = [ConnectionError("its answer was lost")] * 2
+    outcomes = []
+    for settle in (1, 2):
+        outcomes.append(auto_refill.maybe_charge_after_settle(
+            drain.workspace, settings=SETTINGS, idempotency_key=payments.own_key(settle)))
+        drain.table.now += dt.timedelta(minutes=5)
+    assert payments.charges == [payments.own_key(1)] * 2
+    assert [(outcome.retryable, outcome.resent) for outcome in outcomes] == [(True, False), (True, True)]
 
 
 @pytest.mark.parametrize("declined", [False, True])
@@ -710,8 +728,9 @@ def test_a_mail_that_no_one_can_get_is_not_tried_again(drain: Drain, monkeypatch
         owner = STORE.get_user(drain.user.id)
         monkeypatch.setattr(STORE.target, "get_user", lambda _id: replace(owner, email="no address"))
     elif why == "blocked":
-        drain.sending = [False]
-        monkeypatch.setattr(STORE.target, "is_email_blocked", lambda _to: True)
+        # As it is looked up; it may be let in again at once.
+        blocked = iter([True])
+        monkeypatch.setattr(STORE.target, "is_email_blocked", lambda _to: next(blocked, False))
     elif why == "no workspace":
         monkeypatch.setattr(STORE.target, "get_workspace", lambda _id: None)
     else:
@@ -772,11 +791,10 @@ def test_a_pass_ends_in_time_for_its_heartbeat(drain: Drain, monkeypatch: pytest
 
 
 def test_what_a_claim_had_no_time_for_is_first_in_the_next(drain: Drain, caplog: pytest.LogCaptureFixture) -> None:
-    """Workspaces that settle all the while, with checks that each take a claim's
-    whole time, hold up no key's: what has waited longest goes first. The check's
-    end is still this worker's to write, as nobody has claimed its row since."""
+    """Workspaces that settle all the while, with checks that each take half of a
+    claim's time, hold up no key's: what has waited longest goes first."""
     def slow() -> AutoRefillOutcome:
-        drain.table.now += cases.LEASE
+        drain.table.now += cases.LEASE / 2
         drain.table.batch()
         return CHARGED
 
@@ -788,6 +806,24 @@ def test_what_a_claim_had_no_time_for_is_first_in_the_next(drain: Drain, caplog:
     row = drain.table.row("daily", TODAY)
     assert row is not None and (row["claim_id"], row["due_at"]) == (None, NOW + dt.timedelta(seconds=1))
     assert drain.run() == {"asked_again": 1, "finished": 1} and len(drain.mail) == 1
+
+
+def test_checks_that_are_slow_together_are_all_made(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A claim ends what it made while its rows are its own, however many it took,
+    so the next one, whoever makes it, goes on from there."""
+    for number in range(9):
+        drain.table.key = drain.new_key()
+        drain.table.batch(windows={("daily", TODAY): 1 if number < 8 else 1_200}, workspace=False)
+    read = STORE.target.get_key_by_hash
+
+    def slow(key_hash: str) -> Any:
+        drain.table.now += cases.LEASE / 6
+        return read(key_hash)
+
+    monkeypatch.setattr(STORE.target, "get_key_by_hash", slow)
+    ended = [drain.run(drain.table.worker()) for _ in range(3)]
+    assert ended == [{"finished": 3, "unmade": 6}, {"finished": 3, "unmade": 3}, {"finished": 3}]
+    assert len(drain.mail) == 1
 
 
 @pytest.mark.parametrize("surface", ["internal", "public", "settle-drain"])
@@ -938,11 +974,21 @@ def test_a_store_that_cannot_be_reached_is_told_of_once_it_lasts(
 # -- where the pass runs (main.py) ---------------------------------------------
 
 
+@pytest.fixture
+def heartbeats() -> Iterator[None]:
+    """Those of this process, as none is when it starts."""
+    STORE.reset()
+    fleet.reset_for_tests()
+    yield
+    STORE.reset()
+    fleet.reset_for_tests()
+
+
 @pytest.mark.parametrize(("surface", "on", "runs"), [
     ("combined", True, True), ("control", True, True), ("control", False, False), ("internal", True, False),
 ])
+@pytest.mark.usefixtures("heartbeats")
 def test_the_drain_runs_only_where_the_checks_are_made(surface: str, on: bool, runs: bool) -> None:
-    fleet.reset_for_tests()
     settings = Settings(environment="test", service_surface=surface, fastpath_settle_followups=on)
     app = create_app(settings, configure_store_arg=False, init_observability=False)
     names = [getattr(started, "__name__", "") for started in app.router.on_startup]
@@ -953,10 +999,9 @@ def test_the_drain_runs_only_where_the_checks_are_made(surface: str, on: bool, r
     assert fleet.SETTLE_FOLLOWUPS_HEARTBEAT not in fleet.BUILTIN_HEARTBEAT_TARGETS
 
 
+@pytest.mark.usefixtures("heartbeats")
 def test_a_drain_that_never_made_a_pass_is_stale_in_time(monkeypatch: pytest.MonkeyPatch) -> None:
     """A heartbeat that nobody expects has no row till it has beaten."""
-    STORE.reset()
-    fleet.reset_for_tests()
     now = [NOW]
     monkeypatch.setattr(fleet, "utcnow", lambda: now[0])
     monkeypatch.setattr(fleet.time, "time", lambda: now[0].timestamp())
@@ -979,6 +1024,7 @@ def test_a_drain_that_never_made_a_pass_is_stale_in_time(monkeypatch: pytest.Mon
     assert beat is not None and age < fleet.HEARTBEAT_BUCKET_SECONDS and not stale
 
 
+@pytest.mark.usefixtures("heartbeats")
 def test_the_started_drain_runs_every_interval_and_survives_a_failure(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:

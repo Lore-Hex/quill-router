@@ -121,7 +121,12 @@ def tell_of_window_totals(
         if message is not None:
             _send(message, settings, before_dispatch)
         try:
-            STORE.update_key(api_key_hash, {"budget_alerted_at_least": told_of})
+            # As it is by now, and each window's on to this start and never back to
+            # an older one, or that path tells again of the window that is open.
+            # Both are UTC midnights in one form.
+            marker = (STORE.get_key_by_hash(api_key_hash) or key).budget_alerted or {}
+            STORE.update_key(api_key_hash, {"budget_alerted": {
+                **marker, **{window: max(start, marker.get(window, "")) for window, start in told_of.items()}}})
         except Exception:  # the email is sent: at worst that path sends its own
             log.exception("budget_alert.mark_failed key=%s ws=%s", api_key_hash, workspace_id)
     return told
@@ -130,14 +135,17 @@ def tell_of_window_totals(
 def _send(message: EmailMessage, settings: Settings, before_dispatch: Callable[[], bool]) -> None:
     """Send it, or raise. An address that can get no mail gets none, which is no
     reason to try again."""
+    service = get_email_service(settings)
+    if not service.can_receive_product_email(message.to):
+        return
     try:
-        sent = get_email_service(settings).send(message, before_dispatch=before_dispatch)
+        sent = service.send(message, before_dispatch=before_dispatch)
     except EmailAddressRejected:
         # SES says the same of a sender of ours that it cannot read.
         if sendable_address(message.to) is None:
             return
         raise
-    if not sent and get_email_service(settings).can_receive_product_email(message.to):
+    if not sent:
         raise RuntimeError("a budget alert was not sent")
 
 

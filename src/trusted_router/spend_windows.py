@@ -96,12 +96,6 @@ class KeyLimitExceeded(ValueError):
         self.decision = decision
 
 
-# How far ahead of this clock the clock of another process that books usage can be.
-# Those are milliseconds apart, so a window that starts further ahead is no clock's
-# (clocksApart in fastpath/internal/store/keyusage.go).
-CLOCKS_APART = dt.timedelta(minutes=1)
-
-
 def utcnow() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
 

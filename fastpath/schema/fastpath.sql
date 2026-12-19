@@ -573,7 +573,7 @@ CREATE TABLE tr_lease_quarantine (
 -- charged. It is never deleted, so no generation comes again.
 --
 -- A key has a row for each window instance its usage was booked in, for its
--- budget check: total is what it has used there, and alerted says that its owner
+-- budget check: total is the most it was found to have used there, and alerted says that its owner
 -- was told, by the check or by the settle path. It outlives the instance, so that
 -- no one is told twice, and goes forty days after the instance began, though not
 -- while its check is still to be made.
@@ -599,7 +599,8 @@ CREATE TABLE tr_settle_followup (
   total INT64,
   alerted BOOL NOT NULL DEFAULT (FALSE),
   expires_at TIMESTAMP AS (
-    IF(key_hash = '' OR due_at IS NOT NULL, NULL, TIMESTAMP_ADD(window_start, INTERVAL 40 DAY))
+    IF(key_hash = '' OR due_at IS NOT NULL OR window_start >= TIMESTAMP '9999-01-01 00:00:00+00', NULL,
+      TIMESTAMP_ADD(window_start, INTERVAL 40 DAY))
   ) STORED,
   due_shard INT64 NOT NULL AS (
     MOD(MOD(FARM_FINGERPRINT(CONCAT(workspace_id, '#', key_hash)), 16) + 16, 16)

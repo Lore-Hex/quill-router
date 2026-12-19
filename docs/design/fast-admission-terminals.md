@@ -1259,14 +1259,14 @@ follow-ups are per workspace and per key:
   provider and time, until its milestone is recorded. Each key whose usage the
   batch booked gets one row per window instance it booked into, keyed by the
   window and its start, under its workspace, with the key's total in that
-  instance after the batch, for its budget check. The total is over all of the
-  key's shards, which the transaction reads and locks before it books, in one
-  order, so two batches of one key cannot each miss the other's. A shard that
-  Python has turned to the next window, its clock a moment ahead, has lost what
-  it had of this one, so the batch's usage is booked in the next window then,
-  and not in one whose total would be short. That holds for clocks less than a
-  minute apart, and they are milliseconds apart: a start further ahead than that
-  is no clock's, and is not followed.
+  instance after the batch, or the most that it has been, for its budget check.
+  The total is over all of the key's shards, which the transaction reads and
+  locks before it books, in one order, so two batches of one key cannot each
+  miss the other's. A shard that Python has turned to the next window, its clock
+  a moment ahead, has lost what it had of this one, so the batch's usage is
+  booked in the next window then, and not in one whose total would be short.
+  That holds for clocks less than a minute apart, and they are milliseconds
+  apart: a start further ahead than that is no clock's, and is not followed.
 - Every row has a fixed size. An upsert bumps the row's generation, keeps the
   earliest due time, and keeps a worker's claim. A workspace's row keeps the
   generation of the latest batch that charged until that generation's refill
@@ -1306,12 +1306,14 @@ follow-ups are per workspace and per key:
   charged, which is never reused. A retry of the check, or a later claim of it
   after a crash, has the same key, and so does a worker that stalled and lost
   the row, so that one check pays once at the most; a later batch's check has
-  another. Just before the check the worker looks that the row is still its own,
-  so that one which stalled does not pay after another made the check and found
-  nothing to pay. A failed attempt still waits out today's five minutes. A check
-  that finds an earlier one's payment unanswered sends that one again, under its
-  key, and the drain then makes its own check again, whether that one went through
-  or was declined. Today's checks take such an answer for their own, and still do.
+  another. A worker that stalled, and then makes a check that another has made
+  and found nothing to pay for, pays if the balance has gone below the level
+  since. That is right: the rule is of the balance as the payment is claimed,
+  and the next charged settle's check would pay the same. A failed attempt still
+  waits out today's five minutes. A check that finds an earlier one's payment
+  unanswered sends that one again, under its key, and the drain then makes its
+  own check again, whether that one went through or was declined. Today's checks
+  take such an answer for their own, and still do.
 - A process that stops for a day between its claim of a payment and the send,
   and then goes on, could send one whose key Stripe has forgotten, as today's
   checks can. This design leaves it at that.
@@ -1336,15 +1338,15 @@ follow-ups are per workspace and per key:
   it too. The row is where both write that the owner was told: today's path does
   once its email is sent, and only then, as the marker that it writes on the key
   beforehand says that it went to send and not that it did. It names the window
-  that the usage it read was summed for, which is one day's and never two: when a
-  process with a clock a moment ahead has turned a shard to the next day, the
-  total is that day's. The drain marks the key as well, so that today's path does
-  not tell again, and the write itself never moves that marker back to an older
-  window. A lost email is what this must not have. A second one is
-  possible, and allowed: when the two paths send or mark in the same moment,
-  when a process stops between an email and its mark or the mark cannot be
-  written, when one claim takes a key's daily row and another its monthly one,
-  and once for each window that today's path told of before
+  that the usage it read was summed for, by one reading of the clock. (As today,
+  the usage of a shard that a process with a clock a moment ahead has turned to
+  the next day counts in that sum too, which can only tell too early.) The drain
+  marks the key as well, so that today's path does not tell again, with no
+  window moved back to an older one. A lost email is what this must not have. A
+  second one is possible, and allowed: when the two paths send or mark in the
+  same moment, when a process stops between an email and its mark or the mark
+  cannot be written, when one claim takes a key's daily row and another its
+  monthly one, and once for each window that today's path told of before
   `TR_FASTPATH_SETTLE_FOLLOWUPS` was on.
 
 The drain is `services/settle_followup_drain.py`, over the rows of
@@ -1365,8 +1367,7 @@ midnight before the drain's first claim, two refills a generation apart, checks 
 both paths in either order, a generation that
 moves while a payment is pending, a refill outcome that is
 retried, a settle that costs nothing, and a stalled worker, which neither pays
-again for a check that another has made nor finishes a row that another has
-claimed.
+a second time for one check nor finishes a row that another has claimed.
 
 No fence in this design is a generation or version on a row that can be deleted
 and written again. A key's follow-up row goes only when its window instance

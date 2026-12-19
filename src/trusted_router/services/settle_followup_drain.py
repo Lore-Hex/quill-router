@@ -134,18 +134,19 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups 
 def _check(
     claim: Claim, settings: Settings, queue: SpannerSettleFollowups,
 ) -> Iterator[tuple[Claim, list[Checked]]]:
-    """Make the checks of a claim, until the claim runs out, and give the parts of
-    it to finish. The rows that an email told of are one at once: the others' checks
+    """Make the checks of a claim, for half of its time, so that the last has the
+    other half to end in, and give the parts of it to finish. The rows that an email told of are one at once: the others' checks
     can take until another worker may claim them, and send it again. All the rest is
     the last, where finish lets go of what was not come to, which keeps its place in
     line."""
+    until = claim.until - timedelta(seconds=CLAIM_SECONDS / 2)
     made: list[Checked] = []
     told: set[Key] = set()
     for rows in _together(claim.rows):
-        if queue.clock() >= claim.until:
+        if queue.clock() >= until:
             break
         checked = _check_budgets(rows, claim, settings, queue) if rows[0].key_hash else [
-            _check_workspace(rows[0], claim, settings, queue)]
+            _check_workspace(rows[0], settings)]
         if any(check.told for check in checked):
             told.update(row.key for row in rows)
             yield replace(claim, rows=tuple(rows)), checked
@@ -182,11 +183,11 @@ def _check_budgets(
     return [Checked(row, told=each) for row, each in zip(rows, told, strict=True)]
 
 
-def _check_workspace(
-    row: Followup, claim: Claim, settings: Settings, queue: SpannerSettleFollowups,
-) -> Checked:
+def _check_workspace(row: Followup, settings: Settings) -> Checked:
     """Record the milestones and make the refill check, each if it is still to be,
-    and neither for the other."""
+    and neither for the other. The refill check needs no look whether the row is
+    still the claim's: whenever it is made, and by whom, it pays only if the balance
+    is below its level as the payment is claimed, and once under its key."""
     failed, wait = "", PUT_OFF
     if row.called_at is not None:
         try:
@@ -198,8 +199,6 @@ def _check_workspace(
     if row.refill_generation is None:
         return Checked(row, failed, wait, recorded=recorded)
     try:
-        if not queue.holds(claim, [row]):
-            return Checked(row, "claim_lost", wait, recorded=recorded)
         outcome = maybe_charge_after_settle(
             row.workspace_id, settings=settings,
             idempotency_key=f"auto-refill-followup:{row.workspace_id}:{row.refill_generation}",
