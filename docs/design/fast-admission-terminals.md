@@ -1279,21 +1279,20 @@ follow-ups are per workspace and per key:
   time a window turns, and a drain that falls behind pages. A batch's size
   counts the workspace's row and one row per key and window instance it booked,
   as it counts the records' tables (§4.4).
-- The control plane's follow-up drain claims the rows of one check at a time, the
-  one that could have been claimed for longest first, just before it makes it, and
-  ends it at once. A check takes a workspace's row, or a key's rows that are due, one
-  of each window. So a check that takes long, or fails, or whose worker stops, is in
+- The control plane's follow-up drain claims one row at a time, the one that could
+  have been claimed for longest first, just before it makes its check, and ends it
+  at once. So a check that takes long, or fails, or whose worker stops, is in
   no other's way: every process that runs the drain goes on with the others, and one
   whose claim ran out goes behind those that have been due since before that, as
-  does one whose claim the store refuses a process, in that process's own order,
-  which then claims it by itself, with no other of its key's rows. A claim is an id
-  written on the rows, 16 random bytes, new on every claim and never reused, and
-  when the claim runs out, five minutes later, after which the next claim takes them
+  does one whose claim the store refuses a process, in that process's own order.
+  A claim is an id
+  written on the row, 16 random bytes, new on every claim and never reused, and
+  when the claim runs out, five minutes later, after which the next claim takes it
   with a new id. A claimed row keeps its due time, and so its lateness. An email is
   sent only under a claim that nobody has taken since, so if the store were so slow
   that everything before it took longer than a claim each time, none would go: that
   is told of as late, every hour, and the email goes once the store is itself again.
-  (What this section tells of every hour is told of at each look of a process for as
+  (What this section tells of every hour is told of by each pass of a process for as
   long as the store cannot take that it was: rather too often than not at all.)
   The drain reads the current settings and decides: the refill check and the
   milestone for a workspace's row, the budget check for a key's. It reads a
@@ -1350,8 +1349,9 @@ follow-ups are per workspace and per key:
   later, or with the next batch that books into the same window instance if that is
   sooner, unless the owner's address is one that no mail can have, or one that we
   send nothing to since mail to it bounced or was complained of, which the worker
-  looks at before it sends. That ends the check, as it does today, and it stays
-  ended if the address is let in again.
+  looks at once an email was not sent. That ends the check, as it does today, and it
+  stays ended if the address is let in again. Each window instance has an email of
+  its own, where today's path tells of all that a settle crossed in one.
 - A key can have settles of both kinds in one window, and today's path tells of
   it too. The row is where both write that the owner was told: today's path does
   once its email is sent, and only then, as the marker that it writes on the key
@@ -1361,12 +1361,11 @@ follow-ups are per workspace and per key:
   the next day counts in that sum too, which can only tell too early.) The drain
   marks the key as well, so that today's path does not tell again, with no
   window moved back to an older one. A lost email is what this must not have. A
-  second one is possible, and allowed: when the two paths send or mark in the
+  second one is possible, and allowed: when two processes send or mark in the
   same moment, when a process stops between an email and its mark or the mark
   cannot be written, when the sender takes an email and its answer is lost, when a
   worker stops between that last look at its row and the
-  send until another has made the check, when one check takes a key's daily row and
-  another its monthly one, once for each window that today's path told of before
+  send until another has made the check, once for each window that today's path told of before
   `TR_FASTPATH_SETTLE_FOLLOWUPS` was on, and at midnight, as today, when a
   process whose clock is a moment behind tells of the day that has ended, and marks
   it, after another has told of the next one.

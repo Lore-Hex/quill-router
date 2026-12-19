@@ -18,9 +18,9 @@ that owns the payments and the email. It reads the settings as they are now.
   in it as the row has it, so a crossing just before midnight is told of after.
   Just before its email goes the worker looks that the row is still its own. The
   email is sent before the row says so, and so is sent twice rather than not at
-  all. One email tells of all the windows that were due together.
+  all.
 
-A worker claims the rows of one check at a time, so no check holds up another,
+A worker claims one row at a time, so no check holds up another,
 however long it takes or often it fails, and the half of a workspace's that was made
 is not made again with the half that was not. A check that cannot be made is put
 off for as long as the refill outbox's drain puts it off, and is never given up: one
@@ -34,7 +34,6 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
 
 from trusted_router.acquisition import record_successful_api_call
 from trusted_router.config import Settings
@@ -48,7 +47,7 @@ from trusted_router.services.auto_refill_outbox_drain import (
     TRANSIENT_FAILURE_ALERT_THRESHOLD,
     TRANSIENT_FAILURE_REMINDER_INTERVAL,
 )
-from trusted_router.services.budget_alerts import tell_of_window_totals
+from trusted_router.services.budget_alerts import tell_of_window_total
 from trusted_router.storage import STORE
 from trusted_router.storage_errors import is_transient_store_error
 from trusted_router.storage_gcp_settle_followups import (
@@ -121,11 +120,13 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups)
         due = queue.due(limit=ROWS_PER_LOOK)
         with alerts_once(_once_an_hour(asked, at)):
             _alert_late(due, at)
-        for keys in _together(due):
+        for row in due:
             try:
-                counts.update(_make(keys, settings, queue, asked))
+                ended = _make(row.key, settings, queue, asked)
             except Exception as exc:  # noqa: BLE001 - raised below
                 failure = failure or exc
+            else:
+                counts.update([ended] if ended else [])
             if queue.clock() >= ends:
                 break
         if failure is not None or len(due) < ROWS_PER_LOOK or queue.clock() >= ends:
@@ -140,58 +141,33 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups)
     return dict(counts)
 
 
-def _together(due: Iterable[Due]) -> list[list[Key]]:
-    """The rows that one check takes: a workspace's by itself, and a key's, so that
-    one email tells of all its windows. One check has one instance of each window.
-    One whose claim the store refused is claimed by itself the next time, so that it
-    holds up no other of its key's. The one that has waited longest is first, as it is
-    among those that are due."""
-    groups: dict[tuple[Any, ...], list[Key]] = {}
-    seen: Counter[tuple[str, str, str]] = Counter()
-    for row in due:
-        workspace_id, key_hash, window, _start = row.key
-        if row.refused:
-            groups[row.key] = [row.key]
-            continue
-        seen[workspace_id, key_hash, window] += 1
-        groups.setdefault((workspace_id, key_hash, seen[workspace_id, key_hash, window]), []).append(row.key)
-    return list(groups.values())
-
-
-def _make(keys: list[Key], settings: Settings, queue: SpannerSettleFollowups, asked: set[str]) -> list[Ended]:
-    """Claim the rows of one check, make it and end it, unless another worker has them."""
-    claim = queue.claim(keys)
+def _make(key: Key, settings: Settings, queue: SpannerSettleFollowups, asked: set[str]) -> Ended | None:
+    """Claim the row, make its check and end it, unless another worker has it."""
+    claim = queue.claim(key)
     if claim is None:
-        return []
-    checked = _check_budgets(claim, settings, queue) if claim.rows[0].key_hash else [
-        _check_workspace(claim.rows[0], settings)]
+        return None
+    checked = _check_budget(claim, settings, queue) if claim.row.key_hash else _check_workspace(claim.row, settings)
     at = queue.clock()
     # One whose end raised is told of as if it was put off, which it may be: were the
     # answer lost each time, nothing else would say that the check is never made.
-    ended: list[Ended] = ["put_off"] * len(checked)
+    ended: Ended = "put_off"
     try:
         ended = queue.finish(claim, checked)
     finally:
         with alerts_once(_once_an_hour(asked, at)):
-            _alert_ended(checked, ended, at)
+            _alert_ended(claim.row, checked, ended, at)
     return ended
 
 
-def _check_budgets(claim: Claim, settings: Settings, queue: SpannerSettleFollowups) -> list[Checked]:
-    """One end for each row. A window in which the key is not over a budget has nothing
-    to be told of, whatever became of the email for the others."""
-    rows = claim.rows
+def _check_budget(claim: Claim, settings: Settings, queue: SpannerSettleFollowups) -> Checked:
+    row = claim.row
     try:
-        over, failure = tell_of_window_totals(
-            api_key_hash=rows[0].key_hash, workspace_id=rows[0].workspace_id,
-            totals=[(row.window, row.window_start, row.total) for row in rows], settings=settings,
-            before_dispatch=lambda: queue.holds(claim),
-        )
+        return Checked(told=tell_of_window_total(
+            api_key_hash=row.key_hash, workspace_id=row.workspace_id, window=row.window, start=row.window_start,
+            used=row.total, settings=settings, before_dispatch=lambda: queue.holds(claim),
+        ))
     except Exception as exc:  # noqa: BLE001 - the others' checks go on, and this one is made again
-        over, failure = [True] * len(rows), exc
-    why = _failed(rows[0], failure) if failure is not None else ""
-    return [Checked(row, why, PUT_OFF, told=not why) if each else Checked(row)
-            for row, each in zip(rows, over, strict=True)]
+        return Checked(_failed(row, exc), PUT_OFF)
 
 
 def _check_workspace(row: Followup, settings: Settings) -> Checked:
@@ -223,7 +199,7 @@ def _check_workspace(row: Followup, settings: Settings) -> Checked:
         except Exception as exc:  # noqa: BLE001 - as above
             recorded = False
             failed = failed or f"milestone:{_failed(row, exc)}"
-    return Checked(row, failed, wait, refilled=refilled, recorded=recorded)
+    return Checked(failed, wait, refilled=refilled, recorded=recorded)
 
 
 def _failed(row: Followup, exc: Exception) -> str:
@@ -260,17 +236,16 @@ def _alert_late(due: Iterable[Due], at: datetime) -> None:
         )
 
 
-def _alert_ended(checked: Iterable[Checked], ended: Iterable[Ended], at: datetime) -> None:
+def _alert_ended(row: Followup, checked: Checked, ended: Ended, at: datetime) -> None:
     """Told of once it is written: a batch that landed meanwhile has asked for another
     check, and another worker's row is its own to tell of. And as of before, at: this
     worker may have stopped since, as in _alert_late."""
-    for check, end in zip(checked, ended, strict=True):
-        row, waited = check.row, (at - check.row.pending_since).total_seconds()
-        if check.failed and end in {"put_off", "asked_again"} and waited >= HELD_AFTER_SECONDS:
-            ops_alert(
-                f"ALERT settle follow-up held row_pending_seconds={int(waited)} workspace_id={row.workspace_id} "
-                f"window={row.window or 'none'} reason={check.failed}; its check is put off again, and will be "
-                "until it can be made",
-                fingerprint=["settle-followups", "held"],
-                tags={"workspace_id": row.workspace_id},
-            )
+    waited = (at - row.pending_since).total_seconds()
+    if checked.failed and ended in {"put_off", "asked_again"} and waited >= HELD_AFTER_SECONDS:
+        ops_alert(
+            f"ALERT settle follow-up held row_pending_seconds={int(waited)} workspace_id={row.workspace_id} "
+            f"window={row.window or 'none'} reason={checked.failed}; its check is put off again, and will be "
+            "until it can be made",
+            fingerprint=["settle-followups", "held"],
+            tags={"workspace_id": row.workspace_id},
+        )
