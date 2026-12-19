@@ -130,8 +130,9 @@ class SpannerSettleFollowups:
         self.clock = clock
 
     def claim(self, *, limit: int) -> Claim | None:
-        """Claim the rows that have been due longest. None if none is due; a
-        claim of fewer than limit is of all that were."""
+        """Claim the rows that have been due longest. None if none is due. It has fewer
+        than limit if fewer are, or if another worker claimed some of them in the same
+        moment, and then more can be due."""
         now = self.clock()
         with self._database.snapshot() as snapshot:
             due = [tuple(row) for row in snapshot.execute_sql(

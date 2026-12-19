@@ -2,7 +2,7 @@
 // settles' records are the auditor's to write, in place of Python's
 // (docs/design/fast-admission-terminals.md, section 4.1). The edge and
 // Python's own lease admission mark by one rule
-// (src/trusted_router/services/fastpath_marks.py), and
+// (src/trusted_router/services/fastpath_shares.py), and
 // fastpath/testdata/settle_marks_v1.json holds the two to it.
 package marks
 

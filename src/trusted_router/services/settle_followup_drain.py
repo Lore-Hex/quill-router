@@ -114,10 +114,12 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups 
         with alerts_once(once):
             _alert_late(claim)
             for part, checked in _check(claim, settings, queue):
+                at = queue.clock()
                 ended = queue.finish(part, checked)
                 # Told of once it is written: a batch that landed meanwhile has asked
-                # for another check, and another worker's row is its own to tell of.
-                _alert_ended(part, checked, ended, queue.clock())
+                # for another check, and another worker's row is its own to tell of. And
+                # as of before: this worker may have stopped since, as in _alert_late.
+                _alert_ended(part, checked, ended, at)
                 counts.update(ended)
         # What is due again by now, as a busy workspace's is, waits for the
         # next pass.
@@ -139,16 +141,13 @@ def _check(
     told of are one at once: the others' checks can take until another worker may
     claim them, and send it again. All the rest is the last, where finish lets go of
     what was not come to, which keeps its place in line."""
-    def in_time() -> bool:
-        return queue.clock() < claim.until - timedelta(seconds=CLAIM_SECONDS / 2)
-
     made: list[Checked] = []
     told: set[Key] = set()
     for rows in _together(claim.rows):
-        if not in_time():
+        if queue.clock() >= claim.until - timedelta(seconds=CLAIM_SECONDS / 2):
             break
         checked = _check_budgets(rows, claim, settings, queue) if rows[0].key_hash else [
-            _check_workspace(rows[0], settings, in_time)]
+            _check_workspace(rows[0], settings)]
         if any(check.told for check in checked):
             told.update(row.key for row in rows)
             yield replace(claim, rows=tuple(rows)), checked
@@ -185,36 +184,36 @@ def _check_budgets(
     return [Checked(row, told=each) for row, each in zip(rows, told, strict=True)]
 
 
-def _check_workspace(row: Followup, settings: Settings, in_time: Callable[[], bool]) -> Checked:
-    """Record the milestones and make the refill check, each if it is still to be,
-    and neither for the other: where the first took what time there was, the second
-    is due again at once. The refill check needs no look whether the row is
-    still the claim's: whenever it is made, and by whom, it pays only if the balance
-    is below its level as the payment is claimed, and once under its key."""
-    failed, wait = "", PUT_OFF
+def _check_workspace(row: Followup, settings: Settings) -> Checked:
+    """Make the refill check and record the milestones, each if it is still to be,
+    and neither for the other. The refill check is first, so that no milestone,
+    however long it takes, is in its way. It needs no look whether the row is still
+    the claim's: whenever it is made, and by whom, it pays only if the balance is
+    below its level as the payment is claimed, and once under its key."""
+    failed, wait, refilled = "", PUT_OFF, False
+    if row.refill_generation is not None:
+        try:
+            outcome = maybe_charge_after_settle(
+                row.workspace_id, settings=settings,
+                idempotency_key=f"auto-refill-followup:{row.workspace_id}:{row.refill_generation}",
+            )
+        except Exception as exc:  # noqa: BLE001 - the others' checks go on, and this one is made again
+            failed = _failed(row, exc)
+        else:
+            refilled = not outcome.retryable and not outcome.resent
+            if not refilled:
+                failed = outcome.reason
+            if failed == "account_changed":
+                wait = timedelta(seconds=ACCOUNT_CHANGED_RETRY_AFTER_SECONDS)
+    recorded = True
     if row.called_at is not None:
         try:
             record_successful_api_call(
                 row.workspace_id, model=row.model, provider=row.provider, occurred_at=row.called_at.isoformat())
         except Exception as exc:  # noqa: BLE001 - as above
-            failed = f"milestone:{_failed(row, exc)}"
-    recorded = not failed
-    if row.refill_generation is None:
-        return Checked(row, failed, wait, recorded=recorded)
-    if not in_time():
-        return Checked(row, failed or "no_time", timedelta(0), recorded=recorded)
-    try:
-        outcome = maybe_charge_after_settle(
-            row.workspace_id, settings=settings,
-            idempotency_key=f"auto-refill-followup:{row.workspace_id}:{row.refill_generation}",
-        )
-    except Exception as exc:  # noqa: BLE001 - as above
-        return Checked(row, _failed(row, exc), wait, recorded=recorded)
-    if not outcome.retryable and not outcome.resent:
-        return Checked(row, failed, wait, refilled=True, recorded=recorded)
-    if outcome.reason == "account_changed":
-        wait = timedelta(seconds=ACCOUNT_CHANGED_RETRY_AFTER_SECONDS)
-    return Checked(row, outcome.reason, wait, recorded=recorded)
+            recorded = False
+            failed = failed or f"milestone:{_failed(row, exc)}"
+    return Checked(row, failed, wait, refilled=refilled, recorded=recorded)
 
 
 def _failed(row: Followup, exc: Exception) -> str:
