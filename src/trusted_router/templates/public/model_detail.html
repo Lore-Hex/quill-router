@@ -339,7 +339,7 @@ print(response.choices[0].message.content)
   {% if page.rows %}
   {% if page.rows|length > 1 %}
   {# The initial selection matches the server order, even without script. #}
-  <div class="md-sort" role="radiogroup" aria-label="Sort providers" data-md-sort hidden>
+  <div class="md-sort" role="radiogroup" aria-label="Sort providers" data-md-sort data-scroll-row hidden>
     <span class="md-sort-label" aria-hidden="true">Sort by</span>
     <button type="button" role="radio" aria-checked="true" data-md-sort-key="privacy">Privacy</button>
     {% if page.token_priced and not model.supports_rerank %}

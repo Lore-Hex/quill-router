@@ -318,14 +318,11 @@
   font-size: 15px;
 }
 
-/* Phones: four choices fit on one line without the "Sort by" label. */
+/* Phones: the choices stay on one line; the strip scrolls sideways when a
+ * fourth choice (Speed) does not fit. */
 @media (max-width: 429px) {
   .md-sort {
-    gap: 0 12px;
-  }
-
-  .md-sort-label {
-    display: none;
+    gap: 0 14px;
   }
 }
 
