@@ -112,10 +112,10 @@ def test_same_model_can_have_different_weights_and_cache_formats() -> None:
     assert near["label"] == "W4AFP8 (INT4 + FP8)"
     assert near["model_repository"] == "graphistry/GLM-5.3-Flash-W4AFP8"
     assert near["model_revision"] == "99f1fa70408c52b007d4fd69e02e5a522422e755"
-    assert near["reviewed_on"] == "2026-10-02"
-    assert "W4AFP8.yaml" in near["sources"][0]["url"]
-    assert near["sources"][0]["sha256"] == "5745db6b0d3e4a4f1ff6872acbf90da254ef83ca834c0bfd4cffb86f540ff781"
-    assert near["kv_cache_dtype"] == "bfloat16"
+    assert near["reviewed_on"] == "2026-12-19"
+    assert "glm-5.3-flash-vllm-pd2x2.yaml" in near["sources"][0]["url"]
+    assert near["sources"][0]["sha256"] == "41e6a743c1632eedd51f509f64cd35d84079bf77468f5662bb7fff5d80548869"
+    assert near["kv_cache_dtype"] is None
     assert private["kv_cache_dtype"] == "fp8"
     assert len({r["model_revision"] for r in (private, near)}) == 2
     # Tinfoil's GLM 5.3 NVFP4 weights differ from Privatemode's NVFP4 + FP8.
@@ -244,8 +244,9 @@ def test_model_page_exposes_reviewed_sources_without_claiming_runtime_proof(
     html = public_model_detail_html(test_settings, "z-ai/glm-5.3-flash")
     assert html is not None
     for text in ("Weight format", "Unknown", "Pinned weight configuration",
-                 "Per-request precision is not verified", "KV cache: bfloat16", "2026-10-22",
-                 "W4AFP8 (INT4 + FP8)", "2026-10-02"):
+                 "Per-request precision is not verified", "KV cache: unspecified", "2026-10-22",
+                 "W4AFP8 (INT4 + FP8)", "2026-12-19", "glm-5.3-flash-vllm-pd2x2.yaml",
+                 "The serving command selects KV cache precision automatically."):
         assert text in html
     assert "04c4e9e95c5da8862dced7e5056455116f83a7e0" in html
 

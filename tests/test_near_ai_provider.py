@@ -183,7 +183,7 @@ def test_near_gateway_requires_hosted_identity_and_all_prices(
     assert (price.prompt_micro_per_m, price.completion_micro_per_m) == (80_000, 500_000)
     assert price.tiers[0].prompt_cached_micro_per_m == 12_000
     assert near_ai._DISCOVERED_MANIFEST_ROWS[model]["upstream_id"] == model
-    assert provider_model_operator_held("near-ai", model)
+    assert not provider_model_operator_held("near-ai", model)
 
 
 def test_near_ai_fetch_fails_closed_on_direct_domain_drift(
@@ -322,7 +322,8 @@ def test_near_ai_is_attested_prepaid_only_and_its_catalog_follows_the_manifest()
     assert provider.provider_e2ee is True
     assert provider.provider_headquarters_country == "US"
     assert provider.provider_policy_url == "https://near.ai/"
-    assert "release-pinned direct Private TEE routes" in provider.provider_policy
+    assert "the pinned worker" in provider.provider_policy
+    assert "separated by workspace" in provider.provider_policy
     assert "not NEAR AI's Incognito or Attested Third-Party routes" in provider.provider_policy
     assert "not account, billing or operational metadata" in provider.provider_policy
     assert "section 7.2" in provider.provider_policy
@@ -348,28 +349,13 @@ def test_near_ai_is_attested_prepaid_only_and_its_catalog_follows_the_manifest()
     }
 
 
-def test_near_ai_glm_53_flash_route_is_held_while_requests_do_not_get_through() -> None:
-    # Held again November 20: every probe fails and direct requests hang
-    # while NEAR keeps sending connections to its unpinned shared member,
-    # which the sidecar refuses by design. The route stays dark everywhere
-    # until a reviewed re-pin or a live recovery.
-    assert ("near-ai", "z-ai/glm-5.3-flash") in provider_contracts.OPERATOR_HELD_PROVIDER_MODELS
-    assert provider_model_operator_held("near-ai", "z-ai/glm-5.3-flash")
-    assert catalog_vehicles.registry_endpoints().get("z-ai/glm-5.3-flash@near-ai/prepaid") is None
-
-
-@pytest.fixture
-def near_ai_route_unheld(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Lift only the November 20 operator hold on NEAR AI GLM 5.3 Flash.
-
-    The live catalog keeps that route dark until a reviewed re-pin or a live
-    recovery; these tests exercise how a routable NEAR AI row behaves.
-    """
-    monkeypatch.setattr(
-        provider_contracts,
-        "OPERATOR_HELD_PROVIDER_MODELS",
-        provider_contracts.OPERATOR_HELD_PROVIDER_MODELS - {("near-ai", "z-ai/glm-5.3-flash")},
-    )
+def test_near_ai_only_exact_gateway_model_is_eligible() -> None:
+    model = "z-ai/glm-5.3-flash"
+    assert not provider_model_operator_held("near-ai", model, model)
+    for other in ("z-ai/glm-5.2", "openai/gpt-oss-120b", "unreviewed"):
+        assert provider_model_operator_held("near-ai", other)
+        assert provider_model_operator_held("near-ai", model, other)
+        assert provider_model_operator_held("near-ai", other, model)
 
 
 @pytest.mark.parametrize(
@@ -392,9 +378,8 @@ def near_ai_route_unheld(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_near_ai_glm_53_flash_routes_only_from_gcp_gateways(
     gateway_region: str, available: bool,
 ) -> None:
-    # Only the GCP fleet runs the November 12 NEAR re-pin (QCP #755,
-    # 4a17b292). AWS (45ff2be8) and Azure (629438f2) gateways would refuse
-    # NEAR's attestation and return 502, so they stay held.
+    # Only GCP carries the attested v4 helper; rotating credentials is not
+    # enough to admit AWS or Azure.
     assert provider_contracts.EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL[
         ("near-ai", "z-ai/glm-5.3-flash")
     ] == frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
@@ -404,7 +389,7 @@ def test_near_ai_glm_53_flash_routes_only_from_gcp_gateways(
 
 
 def test_near_ai_routes_are_attested_prepaid_only(
-    near_ai_route_unheld: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     # Routes the catalog's own ingestion builds from a pinned NEAR AI row.
     _models, built = build_manifest_rows(monkeypatch, tmp_path, "near-ai", [NEAR_AI_GLM_53_FLASH])
@@ -439,7 +424,7 @@ def test_near_ai_serves_a_verified_model() -> None:
 
 @pytest.mark.parametrize("expired", [False, True])
 def test_near_ai_satisfies_scoped_zdr_and_e2e_only_with_fresh_catalog_evidence(
-    near_ai_route_unheld: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, expired: bool,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, expired: bool,
 ) -> None:
     model_id = "z-ai/glm-5.3-flash"
     # NEAR AI's route built from a pinned row, whatever NEAR AI lists today.
@@ -481,6 +466,10 @@ def test_near_ai_satisfies_scoped_zdr_and_e2e_only_with_fresh_catalog_evidence(
         assert {endpoint.provider for _model, endpoint in e2e} == {"near-ai"}
 
     for provider_filter in (
+        {
+            "only": ["near-ai"], "allow_fallbacks": False, "usage": "credits",
+            "data_collection": "deny", "min_privacy": "confidential",
+        },
         {"only": ["near-ai"], "min_privacy": "zdr"},
         {"only": ["near-ai"], "min_privacy": "no_store"},
         {"only": ["near-ai"], "data_collection": "deny", "min_privacy": "e2e"},
@@ -492,13 +481,15 @@ def test_near_ai_satisfies_scoped_zdr_and_e2e_only_with_fresh_catalog_evidence(
             assert exc_info.value.status_code == 400
         else:
             candidates = chat_route_endpoint_candidates(request, settings)
-            assert {endpoint.provider for _model, endpoint in candidates} == {"near-ai"}
+            assert [endpoint.id for _model, endpoint in candidates] == [
+                "z-ai/glm-5.3-flash@near-ai/prepaid"
+            ]
             assert all(endpoint_zero_data_retention(endpoint) is True for _model, endpoint in candidates)
 
 
 @pytest.mark.parametrize("zdr", [None, False])
 def test_near_ai_attestation_alone_does_not_imply_zdr(
-    near_ai_route_unheld: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, zdr: bool | None,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, zdr: bool | None,
 ) -> None:
     serve_manifest_rows(monkeypatch, tmp_path, "near-ai", [NEAR_AI_GLM_53_FLASH])
     monkeypatch.setitem(PROVIDERS, "near-ai", replace(
@@ -518,7 +509,7 @@ def test_near_ai_attestation_alone_does_not_imply_zdr(
 
 
 def test_near_ai_public_metadata_has_zdr_and_links_to_scoped_evidence(
-    near_ai_route_unheld: None, client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     serve_manifest_rows(monkeypatch, tmp_path, "near-ai", [NEAR_AI_GLM_53_FLASH])
     providers = {row["id"]: row for row in client.get("/v1/providers").json()["data"]}
@@ -546,7 +537,11 @@ def test_near_ai_public_metadata_has_zdr_and_links_to_scoped_evidence(
     assert "https://near.ai/terms-of-service" in detail.text
     assert "https://near.ai/privacy-policy" in detail.text
     assert "https://near.ai/near-ai-data-processing-agreement-for-customers" in detail.text
-    assert "https://docs.near.ai/cloud/experimental/direct-completions" in detail.text
+    assert "https://docs.near.ai/cloud/verification" in detail.text
+    assert "https://near.ai/models/z-ai/glm-5.3-flash" in detail.text
+    assert "https://near.ai/sovereign-compute" in detail.text
+    assert "experimental/direct-completions" not in detail.text
+    assert "Bring your own NEAR AI key" not in detail.text
 
 
 def test_near_ai_hourly_refresh_secret_and_authority_wiring_are_complete() -> None:
