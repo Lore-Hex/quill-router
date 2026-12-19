@@ -22,7 +22,12 @@ from tests.test_fastpath_marked_settle import DOOR, LEASE_ID, Lease, write_refun
 from trusted_router.auth import require_inference_key, settings_from_request
 from trusted_router.routes import settlements
 from trusted_router.routes.internal import gateway
-from trusted_router.services import async_settle_handler, fastpath_marked, fastpath_marks
+from trusted_router.services import (
+    async_settle_handler,
+    fastpath_marked,
+    fastpath_marks,
+    refill_followups,
+)
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services.leased_wire import _instant
 
@@ -231,6 +236,17 @@ def test_an_envelope_that_is_not_its_rows_is_told_of_and_leaves_it_pending(
     assert _status(held) == _view(held, "pending", None) and _recovered(held) == "intent_durable"
     told = [each.getMessage() for each in caplog.records if each.levelno == logging.ERROR]
     assert told == ["fastpath marked row's envelope is not its own authorization_id=auth-v1"] * 2
+
+
+def test_a_refills_read_of_the_charge_says_what_row_its_envelope_is_on(env: Any, door: Door) -> None:
+    held = Held(env)
+    held.older()
+    write_winner(held.database, "auth-v1", door.settles()[0])
+    door.seen, door.decided = [], {"Status": "settled", "Outcome": "settled", "Cost": 7, "CostKnown": True}
+    assert refill_followups.booking_evidence(held.row(), held.settings) == refill_followups.BOOKED
+    path, asked = _asked(held)
+    del asked["Decided"]
+    assert door.seen == [(path, asked)]
 
 
 def test_a_front_door_that_does_not_answer_leaves_the_hold_pending(env: Any, door: Door) -> None:

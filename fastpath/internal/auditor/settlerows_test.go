@@ -541,6 +541,11 @@ func TestSettleWriterQuarantinesWhatItCannotWrite(t *testing.T) {
 				inPayload(t, r, "authorization", func(p map[string]any) { p["gateway_request_id"] = id })
 			}))
 		}, row + " reason=record_not_its_rows diff=record.authorization.gateway_request_id", store.QuarantineNotItsRow},
+		"a count of the row's that no row holds": {func(t *testing.T, b *settleBench, rec vectorRecord) {
+			count := func(p map[string]any) { p["stage_d_prompt_tokens"] = json.Number("9223372036854775808") }
+			b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) { r.Payload.StringVal = edited(t, r.Payload.StringVal, count) })
+			b.store.write("lease-1", edited(t, b.store.body("lease-1"), func(r map[string]any) { inPayload(t, r, "authorization", count) }))
+		}, row + " reason=record_not_its_rows diff=record.numbers", store.QuarantineNotItsRow},
 		"a count that no row holds": {func(t *testing.T, b *settleBench, _ vectorRecord) {
 			b.store.write("lease-1", edited(t, b.store.body("lease-1"), func(r map[string]any) {
 				for _, of := range []string{"generation", "activity", "benchmark"} {
@@ -586,7 +591,7 @@ func TestWholeNumbersFitWhatARowHolds(t *testing.T) {
 		"9223372036854775807": true, "-9223372036854775808": true, "0": true, "-0": true, "1e300": true, "9223372036854775808.5": true,
 		"9223372036854775808": false, "-9223372036854775809": false, "18446744073709551617": false,
 	} {
-		for _, in := range []string{`{"a":%s}`, `{"a":[0,%s]}`, `{"a":{"b":[{"c":%s}]},"d":1}`} {
+		for _, in := range []string{`{"a":%s}`, `{"a":[0,%s]}`, `{"a":{"b":[{"c":%s,"e":0}],"f":0},"d":1}`} {
 			tree, ok := decodePayload(fmt.Sprintf(in, text))
 			if got := wholeNumbersFit(tree); !ok || got != want {
 				t.Errorf("%s in %s: %v", text, in, got)
