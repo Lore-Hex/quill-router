@@ -1302,7 +1302,7 @@
       "routable_reason": "unsupported-vertex-api"
     },
     {
-      "display_name": "google/gemini-helium",
+      "display_name": "Gemini Helium",
       "title": "gemini-helium",
       "model_type": "chat",
       "input_modalities": [
@@ -1318,7 +1318,14 @@
       "id": "google/gemini-helium",
       "upstream_id": "gemini-helium",
       "routable": false,
-      "routable_reason": "unsupported-vertex-api"
+      "routable_reason": "price-unavailable",
+      "context_length": 1048576,
+      "max_output_tokens": 65536,
+      "features": [
+        "function-calling",
+        "tool-choice",
+        "reasoning-effort"
+      ]
     }
   ],
   "price_scale": "microdollars_per_million"
