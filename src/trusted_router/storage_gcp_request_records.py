@@ -87,7 +87,6 @@ AUTHORIZATION_READ_TYPED_COLUMNS = (
     *AUTHORIZATION_READ_ONLY_TYPED_COLUMNS,
 )
 _TIMESTAMP_COLUMNS = ("started_at", "heartbeat_at")
-_WHOLE_NUMBER_COLUMNS = ("heartbeat_seq", "finalized_cost_microdollars")
 _REQUIRED_AUTHORIZATION_FIELDS: tuple[str, ...] = tuple(
     item.name
     for item in dataclasses.fields(GatewayAuthorization)
@@ -107,26 +106,16 @@ class AuthorizationDataError(ValueError):
 
 
 def authorization_typed_columns(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Map JSON payload facts to the authorization's typed columns, as long as each
-    is something that its column holds."""
+    """Map JSON payload facts to the authorization's typed columns."""
     values = {column: payload.get(column) for column in AUTHORIZATION_TYPED_COLUMNS}
-    for column, value in values.items():
-        if value is None:
-            continue
-        if column in _TIMESTAMP_COLUMNS:
-            values[column] = _authorization_timestamp_from_payload(value)
-        elif not (_holds_number(column, value) if column in _WHOLE_NUMBER_COLUMNS
-                  else isinstance(value, str) and fits_a_row(value)):
-            raise AuthorizationDataError(f"authorization {column} is nothing that its column holds")
+    for column in _TIMESTAMP_COLUMNS:
+        timestamp = values[column]
+        if timestamp is not None:
+            values[column] = _authorization_timestamp_from_payload(timestamp)
+    heartbeat_seq = values["heartbeat_seq"]
+    if heartbeat_seq is not None and int(heartbeat_seq) < 0:
+        raise AuthorizationDataError("heartbeat_seq must be NULL or non-negative")
     return values
-
-
-def _holds_number(column: str, value: Any) -> bool:
-    try:
-        number = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    return fits_a_row(number) and (number >= 0 or column != "heartbeat_seq")
 
 
 def authorization_typed_param_types(param_types: Any) -> dict[str, Any]:
@@ -423,9 +412,10 @@ def _not_as_written(
     reaped_at_nothing = typed["zero_reap_at"] is not None
     if typed["finalized_generation_id"] != (row.finalized_generation_id if reaped_at_nothing else None):
         return ["finalized_generation_id"]
-    # The first heartbeat writes all of its columns, and none before it any.
-    if any((typed[name] is not None) != bool(typed["heartbeat_seq"])
-           for name in _AUTHORIZATION_HEARTBEAT_FIELDS if name != "heartbeat_seq"):
+    # The first heartbeat is 1 and writes all of its columns, and none before it any.
+    beaten = typed["heartbeat_seq"] or 0
+    if beaten < 0 or any((typed[name] is not None) != bool(beaten)
+                         for name in _AUTHORIZATION_HEARTBEAT_FIELDS if name != "heartbeat_seq"):
         return ["heartbeat_seq"]
     wrong = [name for name, value in {**columns, **beats}.items() if decoded.get(name) != value]
     written = _authorization_payload_json(row)
@@ -584,15 +574,6 @@ def _payload_members(payload: Any) -> Mapping[str, Any]:
     return decoded
 
 
-def _merged(payload: Mapping[str, Any] | None, typed: Mapping[str, Any]) -> dict[str, Any]:
-    """The row's facts of both its places, as long as they are some that a row can be
-    written with: one that could never be ended is not read either, and no lease is
-    asked for it."""
-    merged = merge_authorization_typed_columns(payload, typed)
-    authorization_typed_columns(merged)
-    return merged
-
-
 def _authorization_of(row: Any, *, require_reservation_match: bool) -> GatewayAuthorization:
     (
         row_id,
@@ -646,7 +627,9 @@ def _authorization_of(row: Any, *, require_reservation_match: bool) -> GatewayAu
                 raise AuthorizationDataError(
                     "authorization payload usage_type must be a string for reservation consistency check"
                 )
-        authorization = _authorization_from_payload(json.dumps(_merged(decoded, typed)))
+        authorization = _authorization_from_payload(
+            json.dumps(merge_authorization_typed_columns(decoded, typed))
+        )
         authorization.settled = bool(settled)
         authorization.created_at = _timestamp_string(created_at)
         authorization.zero_reap_at = zero_reap_at_str
@@ -655,7 +638,7 @@ def _authorization_of(row: Any, *, require_reservation_match: bool) -> GatewayAu
         raise AuthorizationDataError(
             "authorization payload missing for reservation consistency check"
         )
-    merged = _merged(None, typed)
+    merged = merge_authorization_typed_columns(None, typed)
     return GatewayAuthorization(
         id=str(row_id),
         workspace_id=str(workspace_id),

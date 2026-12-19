@@ -129,7 +129,7 @@ def heartbeat_gateway_atomic(
 
         # First, so that a row that cannot be read is a retry, which the gateway
         # makes while it has time to, and not an end.
-        stored_usage = _kept_usage(authorization, usage)
+        stored_usage = _kept_usage(authorization, stored_seq, usage)
         if seq > 1 and selected_endpoint_id != authorization.selected_endpoint_id:
             return reject("endpoint_mismatch")
         if any(int(usage[name]) < stored_usage[name] for name in usage):
@@ -230,10 +230,10 @@ def _unlike_its_heartbeat(authorization: Any) -> AuthorizationDataError:
     return broken
 
 
-def _kept_usage(authorization: Any, named: Iterable[str]) -> dict[str, int]:
+def _kept_usage(authorization: Any, stored_seq: int, named: Iterable[str]) -> dict[str, int]:
     """What the row's last heartbeat delivered, by the counts that the next one
     names, each of which every heartbeat writes."""
-    if not authorization.heartbeat_seq:
+    if stored_seq < 1:
         if authorization.delivered_usage is not None:
             raise _unlike_its_heartbeat(authorization)
         return dict.fromkeys(named, 0)

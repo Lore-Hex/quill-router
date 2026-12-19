@@ -486,11 +486,10 @@ written. Nor is such a number in the records of a hold reaped at nothing, also w
 they are made of an intent from before, which waits for a person with the attempts
 that it has. A heartbeat's facts are in its
 columns alone until the row ends, so the reader holds only that they are all there
-or none is, and, as of any row, that each is something that its column can hold, since
-the row could not be ended otherwise: what they say is held by what goes by them, the
-next heartbeat, and a settle of an open row on the older wire at a retired endpoint, which is refused against
-another that they name (above). Every other settle goes by none of them, and a leased
-row is reaped at its owner's snapshot. Beyond these an intent's columns are the settle, as they are for the
+or none is, from a count of 1 on: what they say is held by what goes by them, the next
+heartbeat, and a settle of an open row on the older wire at a retired endpoint, which
+is refused against another that they name (above). Every other settle goes by none of
+them, and a leased row is reaped at its owner's snapshot. Beyond these an intent's columns are the settle, as they are for the
 drain today: its charge is not made again from its body's counts, nor its endpoint
 held to the body's. The rules above are the auditor's own: `fastpath/testdata/marked_rows_v1.json` has every row that
 Python takes of some two thousand changed ones, and the auditor has to write each.
