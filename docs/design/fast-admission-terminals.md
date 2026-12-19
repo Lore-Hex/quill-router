@@ -1376,8 +1376,10 @@ and 12) and Go's settles and heartbeats (steps 10, 11, 13 and 14). A percent
 names no workspace, so while any settle is marked the settings refuse a pilot
 that covers a probe's workspace or an excluded one, and no lease admits one. The
 exclude list is what holds a probe out, so a probe's key moves to another
-workspace only once the list names that one too: the enabler, which finds it by
-the key, turns it off at a later run and may hold that back.
+workspace only once the list names that one too, on every serving revision of
+every router, and a minute after the last of them, since an edge keeps the policy
+it has until it expires, 60 seconds after it was issued. The enabler, which finds
+the workspace by the key, turns it off at a later run and may hold that back.
 
 ## 6. Stage C: no row
 

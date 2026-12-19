@@ -147,14 +147,18 @@ def test_no_workspace_that_is_left_out_can_have_its_settles_marked(workspace: st
     deployed: dict[str, Any] = {
         "environment": "test", "storage_backend": "spanner-clickhouse", "fastpath_pilot_all": True,
         "fastpath_pilot_exclude": _assignments()["TR_FASTPATH_PILOT_EXCLUDE"], "fastpath_full_record": True,
-        "fastpath_marked_settles": True}
+        "fastpath_marked_settles": True,
+        "fastpath_pilot_workspaces": "", "fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 0}
     covered = _assignments()["TR_FASTPATH_ENABLER_INCLUDE"].split(",")[0]
-    assert Settings(_env_file=None, **deployed, fastpath_settle_mark_workspaces=covered)
+
+    def settings(**changes: Any) -> Settings:
+        return Settings(_env_file=None, **{**deployed, **changes})
+
+    assert settings(fastpath_settle_mark_workspaces=covered)
     with pytest.raises(ValueError, match="one the pilot covers"):
-        Settings(_env_file=None, **deployed, fastpath_settle_mark_workspaces=f"{covered},{workspace}")
+        settings(fastpath_settle_mark_workspaces=f"{covered},{workspace}")
     # Nor does a percent, which names none: the pilot leases it nothing.
-    everyone = Settings(_env_file=None, **deployed, fastpath_settle_mark_percent=100)
-    assert not everyone.fastpath_covers(workspace)
+    assert not settings(fastpath_settle_mark_percent=100).fastpath_covers(workspace)
     with pytest.raises(ValueError, match="none it excludes"):
-        Settings(_env_file=None, **{**deployed, "fastpath_pilot_all": False},
-                 fastpath_pilot_workspaces=f"{covered},{workspace}", fastpath_settle_mark_percent=100)
+        settings(fastpath_pilot_all=False, fastpath_pilot_workspaces=f"{covered},{workspace}",
+                 fastpath_settle_mark_percent=100)
