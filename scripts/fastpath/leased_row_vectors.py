@@ -3,7 +3,6 @@
 For every case of full_record_vectors.py this runs the store's own
 _authorize_gateway_leased, then typed_finalize_leased_result with the arguments
 the settle path gave it, and keeps the statements they hand to Spanner: the
-<<<<<<< HEAD
 authorization's and its reservation's inserts, the settle's for the two and
 the generation, and the rest of what a settle with no intent commits: the two
 events, the key's usage, first as its windows are current and then as they are
@@ -12,13 +11,6 @@ is ENVELOPE. The record comparer's tests (fastpath/internal/auditor) and the
 settle writer's (fastpath/internal/store) run them against the Spanner
 emulator, so their rules are held to what Python writes and not to what the
 record says. tests/test_fastpath_full_record.py holds
-=======
-authorization's and its reservation's inserts, and the settle's for the two and
-the generation. The lease's id is LEASE-ID here as its envelope is ENVELOPE.
-The record comparer's tests (fastpath/internal/auditor) run them against the
-Spanner emulator, so its rules are held to what Python writes and not to what
-the record says. tests/test_fastpath_full_record.py holds
->>>>>>> origin/main
 fastpath/testdata/leased_rows_v1.json to this script.
 
     PYTHONPATH=src .venv/bin/python scripts/fastpath/leased_row_vectors.py
@@ -45,22 +37,16 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from trusted_router import (  # noqa: E402
-<<<<<<< HEAD
     storage_gcp_authorize,
-=======
->>>>>>> origin/main
     storage_gcp_batch_dml,
     storage_gcp_counter_dml,
     storage_gcp_request_records,
 )
 from trusted_router.storage_gcp import SpannerStore  # noqa: E402
-<<<<<<< HEAD
 from trusted_router.storage_gcp_analytics_outbox import SpannerAnalyticsOutbox  # noqa: E402
 from trusted_router.storage_gcp_operational_analytics_outbox import (  # noqa: E402
     SpannerOperationalAnalyticsOutbox,
 )
-=======
->>>>>>> origin/main
 from trusted_router.storage_models import GatewayAuthorization  # noqa: E402
 
 OUTPUT = ROOT / "fastpath" / "testdata" / "leased_rows_v1.json"
@@ -171,7 +157,6 @@ def _settle_statements(
     return rows
 
 
-<<<<<<< HEAD
 class _Commits:
     """A transaction in which every statement finds its one row, but for a
     key's whose windows are to be current."""
@@ -217,27 +202,18 @@ def _rest_of_the_settle(
     return commits.statements[len(settle):]
 
 
-=======
->>>>>>> origin/main
 def cases() -> list[dict[str, Any]]:
     vectors = _full_record_vectors()
     result = []
     for case in vectors.cases():
         authorization_id, auth, call = vectors.finalize_by_case[case["name"]]
-<<<<<<< HEAD
         settle = _settle_statements(authorization_id, auth, call)
-=======
->>>>>>> origin/main
         result.append(
             {
                 "name": case["name"],
                 "authorize": _authorize_statements(auth),
-<<<<<<< HEAD
                 "settle": settle,
                 "rest": _rest_of_the_settle(authorization_id, auth, call, settle),
-=======
-                "settle": _settle_statements(authorization_id, auth, call),
->>>>>>> origin/main
             }
         )
     return result
