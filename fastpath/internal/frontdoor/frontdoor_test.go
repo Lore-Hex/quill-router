@@ -2,6 +2,7 @@ package frontdoor
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -190,8 +191,8 @@ func (f *fakeStore) Disposition(ctx context.Context, authorization string) (stor
 		<-ctx.Done()
 		return store.Disposition{}, ctx.Err()
 	}
-	if f.failDisp {
-		return store.Disposition{}, errInjected
+	if err := ctx.Err(); err != nil || f.failDisp {
+		return store.Disposition{}, cmp.Or(err, errInjected)
 	}
 	return f.disposition, nil
 }

@@ -65,5 +65,6 @@ def test_a_row_as_an_authorize_writes_it_is_taken(vectors: Any, row: dict[str, A
     read = read_gateway_authorization(vectors._OneRow(row), param_types, row["authorization_id"])
     assert read is not None and read.lease_mark == "settle"
     assert billing_pricing_snapshot(read) is not None  # as a mark asks (services/fastpath_marks.py)
-    served: Any = SimpleNamespace(usage_type=UsageType.CREDITS, model=read.model_id, provider=read.provider)
-    assert fastpath_settle._unrecordable(read, served) is None
+    served: Any = SimpleNamespace(usage_type=UsageType.CREDITS, model=read.model_id, provider=read.provider,
+                                  total_cost_microdollars=3)
+    assert fastpath_settle._unrecordable(read, served, 3) is None

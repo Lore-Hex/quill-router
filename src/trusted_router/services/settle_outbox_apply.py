@@ -351,7 +351,8 @@ def _superseded(row: SettleOutboxRow, *, held: bool = False) -> str | None:
     """What a claimed candidate is when the live intent's inputs are others, or
     cannot be read; None when they are as the advisory scan before the claim read
     them. The claim keeps any refresh of them away. With `held`, it is superseded
-    too once the claim is another's, or the intent is finished with."""
+    too once the claim is another's, or the intent is finished with, or is another
+    wire's."""
     if row.lease_owner is None:
         return None
     database = getattr(STORE, "_database", None)
@@ -367,7 +368,8 @@ def _superseded(row: SettleOutboxRow, *, held: bool = False) -> str | None:
         if row.settle_origin == "typed":
             return ApplyOutcome.PARK_TYPED_UNAVAILABLE
         return ApplyOutcome.ERROR
-    if held and (live is None or (live.status, live.lease_owner) != ("pending", row.lease_owner)):
+    if held and (live is None or (live.status, live.lease_owner, live.async_version) != (
+            "pending", row.lease_owner, row.async_version)):
         return ApplyOutcome.CANDIDATE_SUPERSEDED
     if (
         live is not None

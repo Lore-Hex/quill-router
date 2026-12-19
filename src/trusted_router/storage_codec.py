@@ -39,13 +39,20 @@ def json_body(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), sort_keys=True)
 
 
-def numbers_fit(value: Any) -> bool:
-    """Whether a row can hold every number in it: a whole one that is an INT64, and a
-    float that JSON has. The commit that writes the rows can fail on any other."""
+def fits_a_row(value: Any) -> bool:
+    """Whether a row can hold every number and text in it: a whole number that is an
+    INT64, a float that JSON has, and a text that has a UTF-8 form. The commit that
+    writes the rows can fail on any other."""
+    if isinstance(value, str):
+        try:
+            value.encode()
+        except UnicodeEncodeError:
+            return False
+        return True
     if isinstance(value, int):
         return -(2**63) <= value < 2**63
     if isinstance(value, float):
         return math.isfinite(value)
     if isinstance(value, dict):
-        value = value.values()
-    return not isinstance(value, Iterable) or isinstance(value, str | bytes) or all(map(numbers_fit, value))
+        value = [*value, *value.values()]
+    return not isinstance(value, Iterable) or isinstance(value, bytes) or all(map(fits_a_row, value))

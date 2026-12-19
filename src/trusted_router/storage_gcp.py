@@ -115,7 +115,7 @@ from trusted_router.storage import (
     normalize_provider_access_slug,
 )
 from trusted_router.storage_auth_context import build_session_auth_context
-from trusted_router.storage_codec import numbers_fit
+from trusted_router.storage_codec import fits_a_row
 from trusted_router.storage_design_jobs import spanner_design_jobs
 from trusted_router.storage_errors import (
     CreditHeadroomRaced,
@@ -6630,7 +6630,7 @@ class SpannerStore(OperationalAnalyticsReads):
                             "Pending settlement intent body is invalid"
                         )
                     effective_recorded = self._zero_reap_generation(authorization_id, rebuilt)
-            if live.lease_mark is not None and not numbers_fit(vars(effective_recorded)):
+            if live.lease_mark is not None and not fits_a_row(vars(effective_recorded)):
                 # Whichever settle it is made of: this one, or the one before it.
                 raise _unkept_generation(authorization_id)
             statements = self._zero_reap_settle_record_statements(

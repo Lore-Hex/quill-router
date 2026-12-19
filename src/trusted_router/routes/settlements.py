@@ -101,17 +101,16 @@ def status(settlement_id: str, principal: Principal, settings: Settings) -> dict
             row = None
         if row is not None and row.workspace_id != principal.workspace.id:
             row = None
-        if kind == "refund" and row is None:
-            raise missing
         # A marked row's settle has no intent, also once its settles are asked no
-        # more of the lease: only the row tells of one that is not there, so a
-        # settle's status always reads it. Also where the intent is another's: the
-        # answer tells how many reads it took, and it is the one for a settlement
-        # that nobody has.
+        # more of the lease: only the row tells of one that is not there. It is read
+        # for every status, whoever asks, as the answer tells how many reads it took,
+        # and for one that is not the asker's it is the one for a settlement that
+        # nobody has.
         try:
             auth = outbox.authorization(aid)
         except AuthorizationDataError as broken:
-            raise (unreadable(broken) if broken.owner == asker else missing) from broken
+            theirs = broken.owner == asker and (kind == "settle" or row is not None)
+            raise (unreadable(broken) if theirs else missing) from broken
         if auth is None or (auth.workspace_id, auth.key_hash) != asker:
             raise missing
         if kind == "settle" and auth.lease_mark is not None:
@@ -147,12 +146,13 @@ def _marked_settlement(auth: GatewayAuthorization, settings: Settings) -> dict[s
 
 
 def _ended(auth: GatewayAuthorization) -> str | None:
-    """When a marked row's settle ended, by its generation. The row says how it did,
-    so whatever keeps its generation from being read, or one that is not the row's,
-    leaves only this unknown."""
+    """When a marked row's settle ended, by its generation, which says it of a settle
+    that won alone: a reap's has no time, and a refund's is of a settle that came
+    after. The row says how it ended, so whatever keeps its generation from being
+    read, or one that is not the row's, leaves only this unknown."""
     from trusted_router.services import fastpath_settle
 
-    if auth.finalized_generation_id is None:
+    if auth.finalization_outcome != "settled" or auth.finalized_generation_id is None:
         return None
     try:
         generation = STORE.get_generation(auth.finalized_generation_id)

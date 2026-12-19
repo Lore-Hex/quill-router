@@ -26,7 +26,7 @@ from typing import Any
 
 from trusted_router.services import fastpath_frontdoor as frontdoor
 from trusted_router.services import fastpath_marks
-from trusted_router.storage_codec import numbers_fit
+from trusted_router.storage_codec import fits_a_row
 from trusted_router.storage_models import (
     GatewayAuthorization,
     Generation,
@@ -441,7 +441,7 @@ def marked_record(authorization: GatewayAuthorization, *, generation: Generation
     sent, short or whole: the lease would have charged it by then. Raises
     Unrecordable, and no body is at fault."""
     try:
-        wrong = _unrecordable(authorization, generation)
+        wrong = _unrecordable(authorization, generation, charge)
         if wrong is None:
             full = full_record_v1(authorization, generation=generation, charge=charge, usage_type=UsageType.CREDITS)
             if len(full) <= FULL_RECORD_MAX_BYTES:
@@ -454,7 +454,7 @@ def marked_record(authorization: GatewayAuthorization, *, generation: Generation
     raise Unrecordable(f"settle: no record for the auditor to write by ({wrong})")
 
 
-def _unrecordable(authorization: GatewayAuthorization, generation: Generation | None) -> str | None:
+def _unrecordable(authorization: GatewayAuthorization, generation: Generation | None, charge: int) -> str | None:
     """What the auditor would refuse a settle's record for, of the generation: what
     it holds what served a marked request to, by the record alone (holdCandidates and
     record in fastpath/internal/auditor/compare_record.go). An intent that is not the
@@ -462,10 +462,14 @@ def _unrecordable(authorization: GatewayAuthorization, generation: Generation | 
     (storage_gcp_request_records._not_as_written) is left out, and what the front door
     holds to the envelope (row_of). scripts/fastpath/marked_row_vectors.py holds the
     two to each other."""
-    if generation is None or generation.usage_type != UsageType.CREDITS or (
-            f"{generation.model}@{generation.provider}/prepaid" not in authorization.candidate_endpoint_ids):
+    from trusted_router.storage_gcp_request_records import let_in_at
+
+    if generation is None or generation.usage_type != UsageType.CREDITS or not let_in_at(
+            authorization, generation.model, generation.provider):
         return "generation"
-    return None if numbers_fit(vars(generation)) else "numbers"
+    if charge != generation.total_cost_microdollars or charge < 0:
+        return "charge"
+    return None if fits_a_row(vars(generation)) else "values"
 
 
 def let_in(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> bool:

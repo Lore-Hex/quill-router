@@ -30,7 +30,7 @@ from pydantic import TypeAdapter, ValidationError
 from trusted_router.client_context import parse_gateway_request_id
 from trusted_router.partner_billing import NATIVE_BATCH_IDEMPOTENCY_PREFIX, partner_billing_mode
 from trusted_router.stage_d import billing_pricing_snapshot, frozen_pricing_text
-from trusted_router.storage_codec import numbers_fit
+from trusted_router.storage_codec import fits_a_row
 from trusted_router.storage_gcp_batch_dml import DmlStatement
 from trusted_router.storage_gcp_codec import json_body
 from trusted_router.storage_models import (
@@ -460,7 +460,7 @@ def not_admitted_so(row: GatewayAuthorization) -> list[str]:
         # Beside what billing_pricing_snapshot takes no row with (admittedAtNone).
         "key_reserved_microdollars": not row.key_reserved_microdollars,
         "rampart_fee_basis_points": not row.rampart_fee_basis_points,
-        "a number": numbers_fit(vars(row)),
+        "a value": fits_a_row(vars(row)),
     }
     return [name for name, holds in held.items() if not holds]
 
@@ -489,7 +489,14 @@ def _let_in_as_written(row: GatewayAuthorization) -> bool:
         return False
     return (
         endpoints[:1] == [row.endpoint_id] == [f"{row.model_id}@{row.provider}/prepaid"]
-        and priced == endpoints and [each and each[1] for each in served] == row.candidate_model_ids)
+        and row.candidate_model_ids[:1] == [row.model_id] and priced == endpoints and [each and each[1] for each in served] == row.candidate_model_ids)
+
+
+def let_in_at(row: GatewayAuthorization, model: str | None, provider: str | None) -> bool:
+    """Whether a row let in a model's endpoint at a provider. The endpoint alone does
+    not tell the two apart, as a model's name can have an @."""
+    return any(pair == (f"{model}@{provider}/prepaid", model)
+               for pair in zip(row.candidate_endpoint_ids, row.candidate_model_ids, strict=False))
 
 
 def _ended_as_written(row: GatewayAuthorization, reaped_at_nothing: bool) -> bool:
@@ -508,7 +515,7 @@ def _ended_as_written(row: GatewayAuthorization, reaped_at_nothing: bool) -> boo
         return False
     if generation is None:
         return outcome == "refunded" and cost == 0 and (*by, *tokens) == (row.model_id, row.provider, 0, 0, 0, 0)
-    if generation != generation_id_for_authorization(row.id) or f"{by[0]}@{by[1]}/prepaid" not in row.candidate_endpoint_ids or any(
+    if generation != generation_id_for_authorization(row.id) or not let_in_at(row, *by) or any(
             count is None or count < 0 for count in tokens):
         return False
     if reaped_at_nothing:
