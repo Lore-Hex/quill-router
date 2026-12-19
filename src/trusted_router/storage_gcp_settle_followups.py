@@ -205,7 +205,7 @@ class SpannerSettleFollowups:
             self._write(transaction, changed)
             return ended
 
-        return self._run(txn) if claim.rows else []
+        return self._run(txn)
 
     def _run(self, txn: Callable[[Any], Any]) -> Any:
         return run_in_transaction_with_retry(self._database, txn, transaction_tag="app=settle-followups")
