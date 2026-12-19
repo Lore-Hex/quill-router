@@ -3,8 +3,11 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -148,5 +151,93 @@ func TestHoldOfOpensWhatTheNodesKeysSealed(t *testing.T) {
 		if hold, ok := open(sealed); ok != tc.want || ok && hold != want {
 			t.Errorf("%s: %+v, %t", name, hold, ok)
 		}
+	}
+}
+
+func TestSettlesRowsArePythonsByDefault(t *testing.T) {
+	cfg := Defaults()
+	if cfg.WriteSettles || cfg.Pending.Settles != nil {
+		t.Fatal("the defaults write settles' rows")
+	}
+	cfg.Address, cfg.Region = "127.0.0.1:1", "us-central1"
+	cfg.SettleTopic, cfg.RecordTopic = "projects/spike/topics/settle-log", "projects/spike/topics/records"
+	cfg.Admission, cfg.Key, cfg.WriteSettles = true, key, true
+	refused := func(which string) {
+		t.Helper()
+		if err := cfg.valid(); err == nil || !strings.Contains(err.Error(), "settles' rows are written by an auditor member") {
+			t.Errorf("%s: %v", which, err)
+		}
+	}
+	refused("on an admission node alone")
+	cfg.Auditor = true
+	cfg.SettleSubscription, cfg.RecordSubscription = "projects/spike/subscriptions/auditor", "projects/spike/subscriptions/stager"
+	if err := cfg.valid(); err != nil {
+		t.Errorf("on an auditor member: %v", err)
+	}
+	cfg.Admission, cfg.Key = false, nil
+	refused("on an auditor member with no key")
+}
+
+// An auditor member with WriteSettles writes a marked settle's rows with its
+// pending work, or keeps it and tells a person, as here, of one whose
+// authorization is gone; without, it leaves the settle alone.
+func TestAnAuditorMemberWritesSettlesWhenAsked(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	for _, writes := range []bool{false, true} {
+		t.Run(fmt.Sprintf("writes=%v", writes), func(t *testing.T) {
+			ctx := context.Background()
+			db, err := emulator.Database(ctx, storetest.UniqueID("wset")[:20], nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(db.Close)
+			ref := store.LeaseRef{Workspace: storetest.UniqueID("ws"), LeaseID: store.NewLeaseID()}
+			body := []byte(`{"boot":"Ym9vdA==","v":1,"authorization_id":"gwa-gone"}`)
+			digest := sha256.Sum256(body)
+			pack, err := json.Marshal(map[string]any{"v": 1, "winners": []map[string]any{{"a": "lease-auth", "kind": "settle",
+				"charge": 10, "record_id": "o1", "work": auditor.Work{V: 1, Estimate: 10, Digest: digest[:]}}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Apply(ctx, []*spanner.Mutation{
+				spanner.InsertMap("tr_lease", map[string]any{"workspace_id": ref.Workspace, "lease_id": ref.LeaseID, "region": "us-central1",
+					"workspace_shard": int64(0), "owner_node": "node-a", "owner_epoch": int64(1), "state": "open", "granted": int64(100),
+					"allocation": int64(100), "expiry": time.Now().Add(time.Hour), "key_status_version": int64(0)}),
+				spanner.InsertMap("tr_lease_staged", map[string]any{"authorization_id": "lease-auth", "record_digest": digest[:],
+					"workspace_id": ref.Workspace, "lease_id": ref.LeaseID, "body": body, "message_id": "m1",
+					"publish_time": time.Now()}),
+				spanner.InsertMap("tr_lease_winners", map[string]any{"workspace_id": ref.Workspace, "lease_id": ref.LeaseID,
+					"commit_version": int64(1), "pack": pack, "winner_count": int64(1)}),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			ps, _ := fakePubSub(t)
+			cfg := config(listen(t))
+			cfg.WriteSettles = writes
+			start(t, cfg, Clients{Spanner: db, PubSub: ps})
+			eventually(t, time.Minute, "the pack's work done", func() (bool, error) {
+				row, err := db.Single().ReadRow(ctx, "tr_lease_winners", spanner.Key{ref.Workspace, ref.LeaseID, int64(1)}, []string{"work_done_at"})
+				if err != nil {
+					return false, err
+				}
+				var at spanner.NullTime
+				err = row.Columns(&at)
+				return at.Valid, err
+			})
+			var kept []string
+			if err := db.Single().Read(ctx, "tr_lease_quarantine", spanner.AllKeys(), []string{"reason"}).Do(func(row *spanner.Row) error {
+				var reason string
+				err := row.Columns(&reason)
+				kept = append(kept, reason)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if want := map[bool][]string{true: {store.QuarantineRowMissing}}[writes]; !slices.Equal(kept, want) {
+				t.Errorf("settles kept for %v, want %v", kept, want)
+			}
+		})
 	}
 }

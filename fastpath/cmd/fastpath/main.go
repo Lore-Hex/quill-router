@@ -145,6 +145,10 @@ func run() error {
 		"compare settled full records with Python's rows, writing nothing, while this node owns the ring key "+
 			"record-compare (docs/design/fast-admission-terminals.md section 8, step 7); needs -roles admission; "+
 			"off compares nothing")
+	flag.BoolVar(&cfg.WriteSettles, "write-settles", false,
+		"write the rows of the leased settles whose authorization is marked, with the pending work "+
+			"(docs/design/fast-admission-terminals.md section 8, step 8); needs -roles auditor and the envelope key; "+
+			"off leaves every settle's to Python, and is right only while no open authorization is marked")
 	debugAddress := flag.String("debug-address", service.DebugAddress,
 		"where the goroutine dump is served, GET /debug/goroutines (docs/runbooks/fastpath-alerts.md): a loopback IP address "+
 			"and port only; empty serves none")

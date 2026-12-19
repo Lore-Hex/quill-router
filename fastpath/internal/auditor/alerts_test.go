@@ -31,9 +31,10 @@ func TestEveryAlertHasAKindOfItsOwn(t *testing.T) {
 		"auditor commits failed repeatedly without a request-local cause":                  "commit_failures_repeated",
 		"a settle's full record differs from or is missing against its rows":               "record_compare_diff",
 		"a settle's full record was ready past two minutes after terminal time":            "record_compare_late",
+		"a won settle whose rows the auditor cannot write was quarantined":                 "settle_quarantined",
 	}
-	if len(want) != 20 {
-		t.Fatalf("expected 20 alert kinds, got %d", len(want))
+	if len(want) != 21 {
+		t.Fatalf("expected 21 alert kinds, got %d", len(want))
 	}
 	if got := AlertKinds(); !maps.Equal(got, want) {
 		t.Fatalf("the kinds are %v, want %v", got, want)
@@ -47,7 +48,8 @@ func TestEveryAlertHasAKindOfItsOwn(t *testing.T) {
 		AlertRetireOverdue: "retire_overdue", AlertCommitTooLarge: "commit_too_large",
 		AlertCommitMutationUnderestimate: "commit_mutation_underestimate", AlertLeaseQuarantined: "lease_quarantined",
 		AlertCommitFailuresRepeated: "commit_failures_repeated",
-		AlertRecordCompareDiff:      "record_compare_diff", AlertRecordCompareLate: "record_compare_late"} {
+		AlertRecordCompareDiff:      "record_compare_diff", AlertRecordCompareLate: "record_compare_late",
+		AlertSettleQuarantined: "settle_quarantined"} {
 		if AlertKind(message) != kind || want[message] != kind {
 			t.Errorf("%q: AlertKind says %q, want %q", message, AlertKind(message), kind)
 		}

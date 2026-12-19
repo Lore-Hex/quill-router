@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -17,9 +16,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
-	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
 
 // fakeSettles is the settle writer's store: the comparer's, whose rows a test
@@ -670,6 +667,78 @@ func TestAPackWaitsForEachSettlesRows(t *testing.T) {
 	}
 }
 
-var _ = maps.Clone[map[string]int]
-var _ = pyjson.Canonical
-var _ = storetest.UniqueID
+// The whole work of a pack on Spanner: the settles whose rows are marked are
+// written from their staged records, the one that is not is left to Python, and
+// the record comparer, which then reads every row, finds them as it finds
+// Python's own.
+func TestPendingWritesTheRowsOfAPackOnEmulator(t *testing.T) {
+	v := newVectorDB(t)
+	ctx := context.Background()
+	python := parseVector(t, string(v.bodies[2]))
+	for shard := range int64(4) {
+		v.apply(t, spanner.InsertMap("tr_key_limit", map[string]any{"key_hash": python.KeyHash, "shard": shard, "usage": int64(0),
+			"byok_usage": int64(0), "reserved": int64(0), "include_byok": true}))
+	}
+	v.apply(t, spanner.InsertMap("tr_entities", map[string]any{"kind": "api_key", "id": python.KeyHash,
+		"body": `{"usage_shard_count":4}`, "updated_at": spanner.CommitTimestamp}))
+	var staged []store.StagedRecord
+	var usage int64
+	for i, w := range v.winners {
+		id := parseVector(t, string(v.bodies[i])).AuthorizationID
+		digest := sha256.Sum256(v.bodies[i])
+		staged = append(staged, store.StagedRecord{AuthorizationID: w.AuthorizationID, Digest: digest[:], Ref: v.ref,
+			Body: v.bodies[i], MessageID: fmt.Sprintf("m%d", i), Origin: "drain"})
+		if id == python.AuthorizationID {
+			continue
+		}
+		usage += w.Charge
+		v.apply(t, spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": id, "lease_mark": "settle"}))
+	}
+	if errs, err := v.s.StageRecords(ctx, staged); err != nil || slices.ContainsFunc(errs, func(err error) bool { return err != nil }) {
+		t.Fatal(errs, err)
+	}
+	var alerts []string
+	topic := &fakeTopic{}
+	p, err := NewPending(PendingConfig{Store: v.s, Records: topic, Every: time.Hour, Limit: 1, Wait: time.Minute,
+		Alert:   func(subject, what string) { alerts = append(alerts, what+": "+subject) },
+		Settles: &SettleRowsConfig{Store: v.s, Open: openTest}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	packs, _, err := v.s.LoadWinners(ctx, v.ref)
+	if err != nil || len(packs) != 1 {
+		t.Fatal(packs, err)
+	}
+	if done, err := p.Do(ctx, v.ref, packs[0]); !done || err != nil || len(alerts) != 0 {
+		t.Fatalf("done %v, %v, told %v", done, err, alerts)
+	}
+	if got := p.settles.take(); got != (settleTally{written: 11, unmarked: 1}) {
+		t.Errorf("%+v", got)
+	}
+	// Python writes its own, which nobody else did.
+	v.run(t, v.settle[2])
+	if lines, alerts := v.compare(t); len(lines) != 1 || lines[0] != vectorsAlike() || len(alerts) != 0 {
+		t.Errorf("lines=%q alerts=%+v\nwant=%q", lines, alerts, vectorsAlike())
+	}
+	one := func(sql string) (n int64) {
+		t.Helper()
+		if err := v.db.Single().Query(ctx, spanner.Statement{SQL: sql}).Do(func(r *spanner.Row) error { return r.Columns(&n) }); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	for sql, want := range map[string]int64{
+		"SELECT SUM(usage) FROM tr_key_limit":                                                                      usage,
+		"SELECT COUNT(*) FROM tr_key_limit WHERE usage > 0":                                                        4,
+		"SELECT COUNT(*) FROM tr_operational_analytics_outbox":                                                     11,
+		"SELECT COUNT(*) FROM tr_analytics_outbox":                                                                 10,
+		"SELECT COUNT(*) FROM tr_lease_quarantine":                                                                 0,
+		"SELECT COUNT(*) FROM tr_lease_staged":                                                                     0,
+		"SELECT COUNT(*) FROM tr_lease_record WHERE outcome='settled'":                                             24,
+		`SELECT COUNT(*) FROM tr_gateway_authorization WHERE ARRAY_TO_STRING(settle_origins, ',') = 'older,drain'`: 11,
+	} {
+		if got := one(sql); got != want {
+			t.Errorf("%s: %d, want %d", sql, got, want)
+		}
+	}
+}

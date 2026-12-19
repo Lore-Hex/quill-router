@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -128,5 +129,33 @@ func TestKeyUsageShardIsPythons(t *testing.T) {
 		if got, err := KeyUsageShard("a", shards); err == nil {
 			t.Errorf("of %d shards: %d", shards, got)
 		}
+	}
+}
+
+// A key's count is read as Python reads it, and one that Python would refuse,
+// or a key that is gone, has one shard.
+func TestReadKeyUsageShards(t *testing.T) {
+	s, db := isolatedCompareStore(t)
+	want := map[string]int64{"deleted": 1}
+	for body, shards := range map[string]int64{
+		`{}`: 1, `{"usage_shard_count":null}`: 1, `{"usage_shard_count":1}`: 1, `{"usage_shard_count":16}`: 16, `{"usage_shard_count":64}`: 64,
+		`{"usage_shard_count":65}`: 1, `{"usage_shard_count":0}`: 1, `{"usage_shard_count":-2}`: 1, `{"usage_shard_count":true}`: 1,
+		`{"usage_shard_count":4,"budget_strict":true}`: 1, `{"usage_shard_count":4,"budget_strict":false}`: 4, `no JSON`: 1,
+	} {
+		key := fmt.Sprintf("key %d", len(want))
+		want[key] = shards
+		apply(t, db, spanner.InsertMap("tr_entities", map[string]any{"kind": "api_key", "id": key, "body": body,
+			"updated_at": spanner.CommitTimestamp}))
+	}
+	// Another kind of entity under the deleted key's id is not it.
+	apply(t, db, spanner.InsertMap("tr_entities", map[string]any{"kind": "workspace", "id": "deleted", "body": `{"usage_shard_count":8}`,
+		"updated_at": spanner.CommitTimestamp}))
+	keys := slices.Sorted(maps.Keys(want))
+	got, err := s.ReadKeyUsageShards(context.Background(), append(keys, keys[0]))
+	if err != nil || !maps.Equal(got, want) {
+		t.Errorf("%v, %v, want %v", got, err, want)
+	}
+	if got, err := s.ReadKeyUsageShards(context.Background(), nil); err != nil || len(got) != 0 {
+		t.Errorf("of no keys: %v, %v", got, err)
 	}
 }
