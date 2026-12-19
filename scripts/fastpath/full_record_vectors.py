@@ -155,6 +155,25 @@ def _settings(**overrides: Any) -> Settings:
         return Settings(**values)
 
 
+def _admission(idempotency_key: str) -> dict[str, Any]:
+    """What every leased authorization is admitted with besides its money: the
+    request's key, the caller's or one the authorize made, with the fingerprint
+    of what was asked for; the boot whose enclave asked, without which the fast
+    path passes a request over; and what its lease sealed."""
+    request, _ = gateway._gateway_authorize_body(GatewayAuthorizeRequest(
+        model=MODEL_ID, estimated_input_tokens=30, max_output_tokens=10, api_key_hash="key-vec-1",
+    ))
+    return {
+        "idempotency_key": idempotency_key,
+        "idempotency_fingerprint": gateway._gateway_authorize_fingerprint(
+            workspace_id="ws-vec-1", key_hash="key-vec-1", body=request, idempotency_key=idempotency_key,
+        ),
+        "stage_d_boot_kid": "boot-vec-1",
+        "fastpath_envelope": "ENVELOPE",
+        "fastpath_end_of_life": END_OF_LIFE,
+    }
+
+
 def _authorization(authorization_id: str, **overrides: Any) -> GatewayAuthorization:
     values: dict[str, Any] = {
         "id": authorization_id,
@@ -171,10 +190,8 @@ def _authorization(authorization_id: str, **overrides: Any) -> GatewayAuthorizat
         "region": "us-central1",
         "endpoint_id": ENDPOINT_CREDITS_ID,
         "candidate_endpoint_ids": [ENDPOINT_CREDITS_ID],
-        "stage_d_boot_kid": "boot-vec-1",
         "invocation_nonce": f"nonce-{authorization_id}",
-        "fastpath_envelope": "ENVELOPE",
-        "fastpath_end_of_life": END_OF_LIFE,
+        **_admission(f"idem-{authorization_id}"),
     }
     values.update(overrides)
     return GatewayAuthorization(**values)
@@ -357,9 +374,8 @@ def _auth_input(auth: GatewayAuthorization) -> dict[str, Any]:
         "delivered_usage": auth.delivered_usage,
         "fastpath_envelope": auth.fastpath_envelope,
         "fastpath_end_of_life": auth.fastpath_end_of_life,
-        **({} if auth.idempotency_key is None else {
-            "idempotency_key": auth.idempotency_key, "idempotency_fingerprint": auth.idempotency_fingerprint,
-        }),
+        "idempotency_key": auth.idempotency_key,
+        "idempotency_fingerprint": auth.idempotency_fingerprint,
     }
 
 
@@ -740,9 +756,7 @@ def cases() -> list[dict[str, Any]]:
         credit_reservation_id="res-gwa-vec-minimal",
         created_at=CREATED_AT,
         endpoint_id=ENDPOINT_CREDITS_ID,
-        # A leased request's authorization always has these two.
-        fastpath_envelope="ENVELOPE",
-        fastpath_end_of_life=END_OF_LIFE,
+        **_admission("idem-gwa-vec-minimal"),
     )
     minimal_case, _ = _older_case(
         "all_optional_fields_absent",
@@ -750,31 +764,6 @@ def cases() -> list[dict[str, Any]]:
         {},
     )
     result.append(minimal_case)
-
-    # The fingerprint is of what was asked for, not of the key.
-    request, _ = gateway._gateway_authorize_body(GatewayAuthorizeRequest(
-        model=MODEL_ID, estimated_input_tokens=30, max_output_tokens=10,
-        api_key_hash="key-vec-1",
-    ))
-    idempotent_case, _ = _older_case(
-        "idempotent_request",
-        _authorization(
-            "gwa-vec-idempotent",
-            idempotency_key="idem-vec-1",
-            idempotency_fingerprint=gateway._gateway_authorize_fingerprint(
-                workspace_id="ws-vec-1", key_hash="key-vec-1", body=request, idempotency_key="idem-vec-1",
-            ),
-        ),
-        {
-            "actual_input_tokens": 30,
-            "actual_output_tokens": 10,
-            "request_id": "req-vec-idempotent",
-            "elapsed_seconds": 0.5,
-            "selected_model": MODEL_ID,
-            "selected_endpoint": ENDPOINT_CREDITS_ID,
-        },
-    )
-    result.append(idempotent_case)
 
     # The two older names for cached tokens are not held to nought: the
     # generation keeps what they say, and its authorization does not.

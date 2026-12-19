@@ -1398,7 +1398,11 @@ difference:
 - The requests compared start from a count the comparer does not keep, not
   from the ones both sides happen to have: the lease's own books for
   records, and what arrived for answers (§8.1, a day that counts). One
-  missing after ten minutes is a difference.
+  missing when it is looked for, ten minutes or more after the window its work
+  was done in, is a difference. Step 7 compares what a row says and not when it
+  came, so one that came late and before that is none: how late Python's rows
+  are is what the settle drain's own alerts tell
+  (`infra/settle_outbox_age_alerts.tf`).
 - Step 7 compares the authorization, the reservation and the generation, read
   by key. The activity and benchmark events are gone in seconds and a key's
   usage is a running total, so golden vectors from Python's own statements
@@ -1415,12 +1419,19 @@ difference:
   therefore closed off in two steps once it has ended. First the auditor has
   committed all that the settle log took in the day, which it acknowledges only
   then: at some time T, a sample of `oldest_unacked_message_age` for the
-  `auditor` subscription is less than the time from the day's end to T, and T is at least
-  2 hours 40 minutes after that end, since a settle that waits in a drain log
-  wins only when the auditor closes its lease (`LEASED_REAP_OVERDUE` in
-  `services/fastpath_settle.py` has the same bound). Then, after T, the packs
-  that wait are listed by one strong read of `tr_lease_winners_by_work` where
-  `work_done_at` is null. The windows that count run on past the day: to the one
+  `auditor` subscription is less than the time from the day's end to T. The
+  drain log has no such sample, and no length of time stands in for one: a
+  settle there wins only when the auditor drains its lease, which a gap, a hold
+  or a node that is down can put off. So the second step is one strong read-only
+  transaction, after T, that does two things. It shows that no lease that is
+  open or draining, by `tr_lease_by_state`, has a row in `tr_lease_drain`
+  committed before the day's end whose authorization is in none of that lease's
+  packs, both read by the lease's key. While one has, the day is not closed off
+  and the read is made again later. A closed lease has none: its close refuses
+  while there is one (`undecidedRows` in `fastpath/internal/store/close.go`),
+  and it takes no more. And in the same transaction it lists the packs that
+  wait, from `tr_lease_winners_by_work` where `work_done_at` is null. The
+  windows that count run on past the day: to the one
   that read was made in, since a pack done before the read is not on the list,
   and to the last one a listed pack was done in. Each of them, from the day's
   first, has a `complete=true` line, or the day does not count. The comparer
