@@ -1,6 +1,7 @@
 package auditor
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -365,6 +366,10 @@ func TestSettleWriterQuarantinesWhatItCannotWrite(t *testing.T) {
 			r.Body = append(slices.Clone(r.Body), ' ')
 			b.store.records["lease-1"] = r
 		}, "lease-1 reason=record_unreadable diff=record.digest", store.QuarantineUnreadable},
+		"a winner whose work cannot be read": {func(_ *testing.T, b *settleBench, _ vectorRecord) {
+			won := &b.store.packs[0].Winners[0]
+			won.Work = bytes.Replace(won.Work, []byte(`{`), []byte(`{"began":"yesterday",`), 1)
+		}, row + " reason=record_not_its_rows diff=winner.work", store.QuarantineNotItsRow},
 		"an event of another time": {func(t *testing.T, b *settleBench, _ vectorRecord) {
 			b.store.write("lease-1", edited(t, b.store.body("lease-1"), func(r map[string]any) {
 				inPayload(t, r, "activity", func(p map[string]any) { p["created_at"] = "2026-10-14T12:00:09Z" })
