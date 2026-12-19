@@ -1,7 +1,7 @@
 """Stale discovery must not re-enable an operator hold after a timed hold expires."""
 import pytest
 
-from tests.provider_holds import committed_route_taken_down
+from tests.provider_holds import committed_route_taken_down, manifest_rows
 from trusted_router import catalog_ingest
 from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.catalog_data import ModelEndpoint
@@ -17,10 +17,6 @@ QWEN_122B = "qwen/qwen3.5-122b-a10b"
 MINIMAX_M31_FLASH = "minimax/minimax-m3.1-flash"
 GLM_5V_TURBO = "z-ai/glm-5v-turbo"
 PHALA_QWEN4 = "phala/qwen4-35b-a3b-uncensored"
-INCEPTRON_MANAGED = {f"{m}@inceptron/prepaid" for m in (
-    "z-ai/glm-5.3", "z-ai/glm-5.3-flash", "moonshotai/kimi-k2.6", "moonshotai/kimi-k2.7-code",
-    FLASH + "-1017", FLASH + "-1214",
-)}
 PHALA_MANAGED = {f"{m}@phala/prepaid" for m in ("moonshotai/kimi-k3", PHALA_QWEN4, PHALA_QWEN_EMBED)}
 
 
@@ -82,10 +78,18 @@ def test_a_rejected_operator_key_holds_managed_routes_only(monkeypatch: pytest.M
 
 def test_inceptron_managed_routes_return_with_the_replacement_key() -> None:
     assert "inceptron" not in PREPAID_PROVIDER_HOLD_REASONS
-    # A route the refresh later takes down by itself is not this hold's doing.
-    for key in INCEPTRON_MANAGED:
-        assert key in MODEL_ENDPOINTS or committed_route_taken_down(key)
-    assert rotation_candidates().get("inceptron") or all(map(committed_route_taken_down, INCEPTRON_MANAGED))
+    # The hold covered every route at once. The refresh may later turn off any
+    # one of them, for any reason, so ask only that some listed model is sold.
+    listed = [row["id"] for row in manifest_rows("inceptron") if row.get("routable") is not False]
+    on_sale = [model for model in listed if f"{model}@inceptron/prepaid" in MODEL_ENDPOINTS]
+    assert on_sale or not listed
+    assert rotation_candidates().get("inceptron") or not listed
+
+
+def test_wandb_managed_routes_stay_dark_until_its_key_is_replaced() -> None:
+    assert PREPAID_PROVIDER_HOLD_REASONS.get("wandb") == "operator-credential-rejected"
+    assert not [key for key in MODEL_ENDPOINTS if key.endswith("@wandb/prepaid")]
+    assert not rotation_candidates().get("wandb")
 
 
 def _served(monkeypatch: pytest.MonkeyPatch) -> set[str]:

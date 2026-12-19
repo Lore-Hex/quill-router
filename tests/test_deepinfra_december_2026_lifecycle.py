@@ -7,6 +7,7 @@ from scripts.pricing.providers import deepinfra
 from tests.provider_holds import manifest_rows, row_taken_down_by_refresh
 from trusted_router import provider_lifecycle
 from trusted_router.catalog_registry import MODEL_ENDPOINTS
+from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
 
 # DeepInfra's notice of 2026-11-26: ibm-granite/granite-4.2-8b "is being
 # deprecated on 2026-12-03", no time given, so 00:00 UTC. Requests are then
@@ -74,7 +75,11 @@ def test_wandb_keeps_granite_8b() -> None:
     after = _live_providers(_GRANITE_8B[0], _CUTOFF + timedelta(days=1))
     assert "deepinfra" not in after
     assert after == before - {"deepinfra"}
-    # W&B keeps serving it, unless the refresh itself holds that row as unserved.
+    # W&B keeps serving it, unless the refresh itself holds that row as unserved
+    # or W&B as a whole is on a reviewed hold.
+    if "wandb" in PREPAID_PROVIDER_HOLD_REASONS:
+        assert "wandb" not in after
+        return
     wandb = {row["id"]: row for row in manifest_rows("wandb")}
     assert "wandb" in after or row_taken_down_by_refresh(wandb.get(_GRANITE_8B[0], {}))
 

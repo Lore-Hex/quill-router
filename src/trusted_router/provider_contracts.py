@@ -162,6 +162,11 @@ PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
     # confirm the account's limits with Muna, pass a paid-path recovery
     # canary, and delete this line.
     "muna": "provider-access-unavailable",
+    # December 19, 2026: W&B (now CoreWeave Forge) has refused our key on every
+    # model since some time after 15:57 UTC with "Invalid Authentication".
+    # Delete this line after a replacement key is on the gateways and passes a
+    # paid-path canary.
+    "wandb": "operator-credential-rejected",
 }
 # Lightning revoked platform access during its October 16 security incident.
 # This applies to both managed and customer keys. Require reviewed recovery,

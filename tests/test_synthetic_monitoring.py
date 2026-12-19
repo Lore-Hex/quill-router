@@ -3683,6 +3683,8 @@ def test_rotation_candidates_cover_the_routes_we_probe() -> None:
     """Live provider state: which hosts list these models today.
     provider-catalog-health.yml reports it hourly, and the price refresh does
     not wait on it."""
+    from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
+
     pool = rotation_candidates()
     # Both a snapshot provider and a supplemental-manifest provider are reachable.
     assert "openai" in pool
@@ -3692,7 +3694,11 @@ def test_rotation_candidates_cover_the_routes_we_probe() -> None:
     assert "z-ai/glm-5.3" in pool.get("tinfoil", [])
     assert "z-ai/glm-5.3-flash" in pool.get("fireworks", [])
     assert "z-ai/glm-5.3-fast" in pool.get("fireworks", [])
-    assert "z-ai/glm-5.3-flash" in pool.get("wandb", [])
+    # A provider on a reviewed hold is not probed at all.
+    if "wandb" in PREPAID_PROVIDER_HOLD_REASONS:
+        assert "wandb" not in pool
+    else:
+        assert "z-ai/glm-5.3-flash" in pool.get("wandb", [])
     assert "google/gemma-4-31b-it" in pool.get("tinfoil", [])
 
 
