@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import re
+from collections.abc import Iterator
 from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
 from pathlib import Path
@@ -476,6 +478,29 @@ def test_corpus_sync_client_matches_front_door_client_for_immediate_budget_and_p
             client._permits.release()
         permit_results.append((raw, still_busy, raised, door.seen, fd_calls[0]))
     assert permit_results[0] == permit_results[1] == (None, True, True, [], 0)
+
+
+def test_a_settles_body_is_spelled_out_before_the_callers_time_is_extended(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What `around` covers is the call alone: spelling a long record out takes
+    none of it, and is not done over within."""
+    done: list[str] = []
+    spelled = fd._spelled
+    monkeypatch.setattr(fd, "_spelled", lambda body: (done.append("spelled"), spelled(body))[1])
+
+    @contextlib.contextmanager
+    def around() -> Iterator[None]:
+        done.append("extended")
+        yield
+        done.append("over")
+
+    def answers(request: httpx.Request) -> httpx.Response:
+        done.append("sent")
+        return httpx.Response(503)
+
+    client = fd.FrontDoorClient(lambda _b: ("10.0.0.1:8080",), timeout_seconds=30.0, transport=httpx.MockTransport(answers))
+    with pytest.raises(fd.FrontDoorUnavailable):
+        client.settle(envelope="sealed", charge=1, full=b"{}", money={}, around=around)
+    assert done == ["spelled", "extended", "sent", "over"]
 
 
 def test_a_body_that_is_not_json_counts_as_a_failure() -> None:
