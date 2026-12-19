@@ -58,7 +58,9 @@ def lease_mark(settings: Settings, authorization: GatewayAuthorization) -> str |
     request whose records have what the full record has not: one with a receipt
     fee, a markup, a video or another price that is not of its tokens. The
     reason leaves out speech, transcription and fetch, which freeze prices for
-    other reasons.
+    other reasons. A tag that says the request is synthetic changes nothing: a
+    customer may set it, and the record says what the settle makes of it. The
+    monitor's key and the probes' workspaces are never leased.
     """
     if not settings.fastpath_marks_settles_of(authorization.workspace_id):
         return None

@@ -1668,6 +1668,12 @@ func ns(v interface{ IsNull() bool }, value any) any {
 func authorizationDifferences(g gwauth.AuthorizationRow, p store.StoredAuthorization, pyPayload pyjson.Object,
 	moved bool) []string {
 	var out []string
+	// Only a lease marks a row. One that moved on before it was read may have
+	// been admitted without, its payload no longer saying so (compareRows).
+	mark := nullString(&g.LeaseMark)
+	if g.LeaseMark == "" || !p.LeaseID.Valid {
+		mark = nil
+	}
 	cols := []struct {
 		name     string
 		go_, py_ any
@@ -1696,7 +1702,7 @@ func authorizationDifferences(g gwauth.AuthorizationRow, p store.StoredAuthoriza
 		{"stage_d_boot_kid", g.StageDBootKid, ns(p.StageDBootKid, p.StageDBootKid.StringVal)},
 		{"invocation_nonce", nullString(g.InvocationNonce), ns(p.InvocationNonce, p.InvocationNonce.StringVal)},
 		{"gateway_request_id", nullString(g.GatewayRequestID), ns(p.GatewayRequestID, p.GatewayRequestID.StringVal)},
-		{"lease_mark", g.LeaseMark, p.LeaseMark.StringVal},
+		{"lease_mark", mark, ns(p.LeaseMark, p.LeaseMark.StringVal)},
 	}
 	for _, c := range cols {
 		if moved && !settleStable[c.name] {

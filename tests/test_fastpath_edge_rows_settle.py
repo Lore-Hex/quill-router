@@ -102,19 +102,21 @@ TTL = real_dt.timedelta(seconds=7_200)
 # relying on a column default. pricing_snapshot and heartbeat_seq hold a
 # value only on a stream's row (docs/design/fast-admission-streams.md
 # section 8.4), NULL on any other; gateway_request_id only when the body
-# sends the enclave's request-log id.
+# sends the enclave's request-log id. With the lease's id goes lease_mark, NULL
+# unless the policy marks the workspace's settles
+# (docs/design/fast-admission-terminals.md section 4.1).
 GO_AUTHORIZATION_COLUMNS = (
     "authorization_id", "workspace_id", "key_hash", "reservation_id", "model_id", "provider", "usage_type",
     "estimated_microdollars", "settled", "created_at", "terminal_at", "payload",
     "idempotency_fingerprint", "stage_d_boot_kid", "invocation_nonce", "pricing_snapshot", "heartbeat_seq",
     "gateway_request_id",
 )
-GO_AUTHORIZATION_COLUMNS_WITH_LEASE = (*GO_AUTHORIZATION_COLUMNS, "lease_id")
+GO_AUTHORIZATION_COLUMNS_WITH_LEASE = (*GO_AUTHORIZATION_COLUMNS, "lease_id", "lease_mark")
 AUTHORIZATION_COLUMNS = (
     "authorization_id", "workspace_id", "key_hash", "reservation_id", "model_id", "provider", "usage_type",
     "estimated_microdollars", "settled", "created_at", "terminal_at", "payload", *AUTHORIZATION_TYPED_COLUMNS,
 )
-AUTHORIZATION_COLUMNS_WITH_LEASE = (*AUTHORIZATION_COLUMNS, "lease_id")
+AUTHORIZATION_COLUMNS_WITH_LEASE = (*AUTHORIZATION_COLUMNS, "lease_id", "lease_mark")
 POPULATED_LEASE_ID = "AbCdEfGhIjKlMnOpQrSt0_"
 LEASE_ID_PARITY_CASES = (
     "answer:tags:overlap",
@@ -150,6 +152,15 @@ def _vectors() -> dict[str, Any]:
 
 def _answers() -> list[dict[str, Any]]:
     return [case for case in _vectors()["cases"] if case["expect"]["outcome"] == "answer"]
+
+
+# A row is marked or not by what admitted it, and only a lease marks one, so
+# these are run with one.
+MARK_CASES = tuple(case["name"] for case in _answers() if case["name"].startswith("answer:mark:"))
+
+
+def _unleased() -> list[dict[str, Any]]:
+    return [case for case in _answers() if case["name"] not in MARK_CASES]
 
 
 def _case(name: str) -> dict[str, Any]:
@@ -330,6 +341,11 @@ def _settings(case: dict[str, Any]) -> Settings:
         # publisher writes exactly when the setting is on
         # (docs/design/fast-admission-streams.md section 12.4, PR 4).
         fastpath_stream_ceiling=policy.get("fastpath_stream_ceiling") is True,
+        # A marked case's policy names its workspace or a percent, which the
+        # settings take only with the full record on.
+        fastpath_settle_mark_workspaces=",".join(policy.get("fastpath_settle_mark_workspaces", ())),
+        fastpath_settle_mark_percent=policy.get("fastpath_settle_mark_percent", 0),
+        fastpath_full_record=any(name.startswith("fastpath_settle_mark_") for name in policy),
     )
 
 
@@ -447,13 +463,15 @@ def go_rows(case: dict[str, Any], *, lease_id: str | None = None) -> tuple[dict[
     golden_reservation = stored(case["expect"]["reservation_row"])
     assert golden_reservation["created_at"] == GOLDEN_COMMIT_TIMESTAMP, case["name"]
     golden_reservation["created_at"] = _SpannerModule.COMMIT_TIMESTAMP
+    mark = golden_authorization.pop("lease_mark", None)
+    assert mark is None or lease_id is not None, f"{case['name']}: only a leased row has a mark"
     assert set(golden_authorization) == set(AUTHORIZATION_COLUMNS), case["name"]
     assert set(golden_reservation) == set(GO_RESERVATION_COLUMNS), case["name"]
     columns = AUTHORIZATION_COLUMNS_WITH_LEASE if lease_id is not None else AUTHORIZATION_COLUMNS
     authorization = {column: None for column in columns}
     authorization.update({column: golden_authorization[column] for column in GO_AUTHORIZATION_COLUMNS})
     if lease_id is not None:
-        authorization["lease_id"] = lease_id
+        authorization["lease_id"], authorization["lease_mark"] = lease_id, mark
     reservation = {column: golden_reservation[column] for column in GO_RESERVATION_COLUMNS}
     reservation.update(RESERVATION_DEFAULTS)
     return authorization, reservation
@@ -704,6 +722,7 @@ class Observer:
             "door": json.loads(json.dumps(doors)),
             "authorization": None if authorization is None else {
                 "lease_id": authorization.get("lease_id"),
+                "lease_mark": authorization.get("lease_mark"),
                 "changed": _wall({column: value for column, value in authorization.items()
                                   if column != "payload" and value != self._initial_authorization.get(column)},
                                  _terminal_at),
@@ -952,7 +971,7 @@ def _ids(case: dict[str, Any]) -> str:
     return case["name"].removeprefix("answer:")
 
 
-@pytest.mark.parametrize("case", _answers(), ids=_ids)
+@pytest.mark.parametrize("case", _unleased(), ids=_ids)
 def test_go_rows_are_the_rows_python_writes(case: dict[str, Any]) -> None:
     """§5: the rows Go writes are, column for column, the rows Python's
     leased path writes in this process (and the golden's), and Python reads
@@ -984,7 +1003,7 @@ def test_go_rows_are_the_rows_python_writes(case: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize("scenario", tuple(SCENARIOS))
-@pytest.mark.parametrize("case", _answers(), ids=_ids)
+@pytest.mark.parametrize("case", _unleased(), ids=_ids)
 def test_python_settles_go_rows_as_its_own(case: dict[str, Any], scenario: str) -> None:
     steps = compare(case, scenario)
     if scenario == "reap":
@@ -993,7 +1012,7 @@ def test_python_settles_go_rows_as_its_own(case: dict[str, Any], scenario: str) 
         EXPECT[scenario](case, steps)
 
 
-@pytest.mark.parametrize("case_name", LEASE_ID_PARITY_CASES)
+@pytest.mark.parametrize("case_name", (*LEASE_ID_PARITY_CASES, *MARK_CASES))
 def test_go_rows_with_lease_id_are_the_rows_python_writes(case_name: str) -> None:
     """With a front door sending Lease, Python writes lease_id onto the
     authorization row matching Go's updated column set, and both worlds read
@@ -1014,23 +1033,28 @@ def test_go_rows_with_lease_id_are_the_rows_python_writes(case_name: str) -> Non
         go_view = dataclasses.asdict(go_world.store.get_gateway_authorization(go_world.authorization_id))
     assert set(python_authorization) == set(AUTHORIZATION_COLUMNS_WITH_LEASE), case_name
     assert python_authorization["lease_id"] == POPULATED_LEASE_ID
+    # The mark a case is named for is there to compare.
+    unmarked = case_name not in MARK_CASES or any(part in case_name for part in ("held_back", "not_streamed", "percent:34"))
+    assert python_authorization["lease_mark"] == (None if unmarked else "settle"), case_name
     assert python_authorization == authorization, case_name
     assert python_reservation == reservation, case_name
     assert go_view == python_view, case_name
 
 
 @pytest.mark.parametrize("scenario", tuple(SCENARIOS))
-@pytest.mark.parametrize("case_name", LEASE_ID_PARITY_CASES)
+@pytest.mark.parametrize("case_name", (*LEASE_ID_PARITY_CASES, *MARK_CASES))
 def test_python_settles_go_rows_with_lease_id_as_its_own(case_name: str, scenario: str) -> None:
     """Cross-language settlement, refund, reap, replay, and drain parity with
     populated lease ids on both Go-shaped and Python-written rows."""
     case = _case(case_name)
     steps = compare(case, scenario, lease_id=POPULATED_LEASE_ID)
     assert steps
+    admitted, _ = go_rows(case, lease_id=POPULATED_LEASE_ID)
     for step_name, observed in steps.items():
-        assert observed["authorization"]["lease_id"] == POPULATED_LEASE_ID, (
-            case_name, scenario, step_name,
-        )
+        # No terminal writes either.
+        assert {name: observed["authorization"][name] for name in ("lease_id", "lease_mark")} == {
+            "lease_id": POPULATED_LEASE_ID, "lease_mark": admitted["lease_mark"],
+        }, (case_name, scenario, step_name)
     EXPECT[scenario](case, steps)
 
 

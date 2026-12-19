@@ -171,7 +171,9 @@ func storedRows(t *testing.T, c authorizeCase) store.AuthorizationForCompare {
 		DeliveredUsage: nstr(a, "delivered_usage"), PricingSnapshot: nstr(a, "pricing_snapshot"),
 		StageDBootKid: nstr(a, "stage_d_boot_kid"), InvocationNonce: nstr(a, "invocation_nonce"),
 		GatewayRequestID: nstr(a, "gateway_request_id"),
-		LeaseMark:        nstr(a, "lease_mark"),
+		// The goldens leave out the lease that admitted each.
+		LeaseID:   spanner.NullString{StringVal: "lease", Valid: true},
+		LeaseMark: nstr(a, "lease_mark"),
 	}}
 	if len(r) > 0 {
 		rs, _ := r["settled"].(bool)
@@ -1308,6 +1310,34 @@ func TestEveryRowColumnIsCompared(t *testing.T) {
 		v.change(&rows)
 		outcome, fields := compareRows(d.ForShadow(), rows, nil, time.Second)
 		if outcome != v.outcome || strings.Join(fields, ",") != strings.Join(v.want, ",") {
+			t.Errorf("%s: %s %v, want %s %v", v.name, outcome, fields, v.outcome, v.want)
+		}
+	}
+	// A row Go marks has the mark if a lease admitted it, and none if none did.
+	c = authorizeCaseNamed(t, "answer:mark:named:0")
+	in, _ = caseInputs(t, f, c)
+	if d = Decide(in); d.ForShadow() == nil {
+		t.Fatalf("not a marked decision: %q", d.Pass)
+	}
+	none := spanner.NullString{}
+	for _, v := range []struct {
+		name        string
+		lease, mark spanner.NullString
+		settled     bool
+		outcome     string
+		want        []string
+	}{
+		{"marked", set("lease"), set("settle"), false, "agree", nil},
+		{"settled first", set("lease"), set("settle"), true, "moved_on", nil},
+		{"no mark", set("lease"), none, false, "differ", []string{"row.lease_mark"}},
+		{"a mark of nothing", set("lease"), set(""), false, "differ", []string{"row.lease_mark"}},
+		{"settled first, no mark", set("lease"), none, true, "moved_on_differ", []string{"row.lease_mark"}},
+		{"settled first, admitted by no lease", none, none, true, "moved_on", nil},
+		{"admitted by no lease, marked", none, set("settle"), true, "moved_on_differ", []string{"row.lease_mark"}},
+	} {
+		rows := storedRows(t, c)
+		rows.Authorization.LeaseID, rows.Authorization.LeaseMark, rows.Authorization.Settled = v.lease, v.mark, v.settled
+		if outcome, fields := compareRows(d.ForShadow(), rows, nil, time.Second); outcome != v.outcome || !slices.Equal(fields, v.want) {
 			t.Errorf("%s: %s %v, want %s %v", v.name, outcome, fields, v.outcome, v.want)
 		}
 	}

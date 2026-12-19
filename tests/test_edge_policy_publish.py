@@ -2716,6 +2716,15 @@ def test_the_settle_mark_vectors_are_what_the_python_publisher_writes_now() -> N
     )
 
 
+def test_the_marked_workspaces_are_published_in_order() -> None:
+    # The settings keep a set, whose order is another in every process.
+    named = [f"ws-{n:02}" for n in range(20)]
+    settings = Settings(
+        _env_file=None, environment="test", fastpath_pilot_enabled=True, fastpath_pilot_workspaces=",".join(named),
+        fastpath_full_record=True, fastpath_settle_mark_workspaces=",".join(reversed(named)))
+    assert publisher_module.settle_marks(settings) == {"fastpath_settle_mark_workspaces": named}
+
+
 def test_every_settle_mark_vector_is_what_python_reads() -> None:
     cases = json.loads(VECTORS.OUTPUT_SETTLE_MARKS.read_text())["cases"]
     accepted = [c for c in cases if c["accept"]]

@@ -640,8 +640,9 @@ func (p *EdgePolicy) validatePilotAll() error {
 	return nil
 }
 
-// validateSettleMarks holds the two members to one encoding per answer, as
-// parse_edge_policy does.
+// validateSettleMarks holds each of the two members to one encoding of what it
+// says, as parse_edge_policy does. A workspace that is named can be one of the
+// percent too.
 func (p *EdgePolicy) validateSettleMarks() error {
 	if percent := p.FastpathSettleMarkPercent; percent != nil && (*percent < 1 || *percent > 100) {
 		return errors.New("fastpath_settle_mark_percent is 1 to 100, and absent for none")

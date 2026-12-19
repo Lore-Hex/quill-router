@@ -2242,6 +2242,10 @@ class Settings(BaseSettings):
             raise ValueError("invalid fast path settle mark workspace set")
         if not all(self.fastpath_covers(value) for value in marked):
             raise ValueError("a fast path settle mark workspace is one the pilot covers")
+        # The enabler leaves these out of the fast path as probes', and the
+        # probes wait for a row that this service settles (section 5.2).
+        if marked.intersection(self.client_events_synthetic_workspace_ids):
+            raise ValueError("a fast path settle mark workspace is not a probe's")
         if (marked or self.fastpath_settle_mark_percent) and not self.fastpath_full_record:
             raise ValueError("fast path settle marks require fastpath_full_record")
         self._fastpath_settle_mark_workspace_ids = marked
