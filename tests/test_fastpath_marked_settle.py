@@ -364,12 +364,18 @@ def test_a_settle_whose_record_cannot_be_made_is_a_retry(lease: Lease, monkeypat
     assert _refused(marked).status_code == 503 and not lease.settles() and not marked.written()
 
 
-def test_a_settle_whose_record_is_too_large_is_not_sent_short(lease: Lease) -> None:
+def test_a_settle_whose_record_is_too_large_is_not_sent_short(lease: Lease, monkeypatch: pytest.MonkeyPatch) -> None:
     """The short one that an unmarked settle sends would win with nothing for the
     auditor to write the rows from."""
     marked = Marked()
     refused = _refused(marked, finish_reason="x" * fastpath_settle.FULL_RECORD_MAX_BYTES)
     assert refused.status_code == 503 and not lease.settles() and not marked.written()
+    assert marked.settle()["disposition"] == "finalized"
+    size = len(base64.b64decode(lease.settles()[0]["Full"]))
+    monkeypatch.setattr(fastpath_settle, "FULL_RECORD_MAX_BYTES", size)
+    assert marked.settle()["disposition"] == "finalized" and len(lease.settles()) == 2
+    monkeypatch.setattr(fastpath_settle, "FULL_RECORD_MAX_BYTES", size - 1)
+    assert _refused(marked).status_code == 503 and len(lease.settles()) == 2
 
 
 # -- the records of a hold that ended otherwise, when the store does not take them --
