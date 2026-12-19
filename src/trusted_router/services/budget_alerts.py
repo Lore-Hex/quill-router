@@ -110,7 +110,7 @@ def tell_of_window_total(
     began = start.astimezone(UTC)
     message = _message(
         api_key_hash, key.name, workspace_id, [(f"{window} (from {began:%Y-%m-%d} UTC)", used, limit)],
-        disabled=key.disabled)
+        late=True)
     if message is not None:
         _send(message, settings, before_dispatch)
     try:
@@ -162,7 +162,7 @@ def _deliver(
 
 def _message(
     api_key_hash: str, key_name: str, workspace_id: str, crossings: list[tuple[str, int, int]], *,
-    disabled: bool = False,
+    late: bool = False,
 ) -> EmailMessage | None:
     """The email to the workspace's owner, if it has one with an address."""
     from trusted_router.storage import STORE
@@ -184,7 +184,7 @@ def _message(
         acquisition_source=touch.get("utm_source"),
         acquisition_medium=touch.get("utm_medium"),
         acquisition_campaign=touch.get("utm_campaign"),
-        disabled=disabled,
+        late=late,
     )
 
 
@@ -202,17 +202,17 @@ def build_budget_alert_email(
     acquisition_source: str | None = None,
     acquisition_medium: str | None = None,
     acquisition_campaign: str | None = None,
-    disabled: bool = False,
+    late: bool = False,
 ) -> EmailMessage:
-    """disabled says that the key has been since, so that it does not work."""
+    """One that is late does not say that the key still works: it can have ended since."""
     windows = ", ".join(w for w, _, _ in crossings)
     subject = f"[{from_name}] Budget alert: key “{key_name}” crossed its {windows} budget"
     lines = [
         f"Heads up — the API key “{key_name}” in workspace “{workspace_name}” has "
         "crossed a spend budget you set as an alert.",
         "",
-        ("The key has been disabled since. This is "
-         if disabled else "The key is STILL WORKING (alert mode does not block requests). This is ")
+        ("Alert mode does not block requests. This is "
+         if late else "The key is STILL WORKING (alert mode does not block requests). This is ")
         + "just so you know spend is higher than expected:",
         "",
     ]
@@ -231,7 +231,7 @@ def build_budget_alert_email(
     html = (
         f"<p>Heads up — the API key “<strong>{key_name}</strong>” in workspace "
         f"“{workspace_name}” has crossed a spend budget you set as an alert.</p>"
-        + ("<p>The key has been disabled since. This is" if disabled else
+        + ("<p>Alert mode does not block requests. This is" if late else
            "<p>The key is <strong>still working</strong> (alert mode does not block requests). This is")
         + " just so you know spend is higher than expected:</p>"
         f"<ul>{html_rows}</ul>"

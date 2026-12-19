@@ -999,18 +999,19 @@ def test_a_mail_that_was_not_sent_is_sent_later(drain: Drain, sent: Any) -> None
     assert ["monthly" in each.subject for each in drain.mail] == [True, False]
 
 
-@pytest.mark.parametrize("disabled", [False, True])
-def test_a_mail_says_whether_the_key_still_works(drain: Drain, disabled: bool) -> None:
-    """Its owner can have disabled the key since, and is told what it spent all the same."""
+def test_a_mail_does_not_say_that_the_key_still_works(drain: Drain) -> None:
+    """Its owner can have disabled the key since, or it has ended, and is told what it
+    spent all the same."""
     drain.sending = [False]
     drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
     assert drain.run() == {"put_off": 1}
-    STORE.update_key(drain.key, {"disabled": disabled})
+    STORE.update_key(drain.key, {"disabled": True})
     drain.table.now += dt.timedelta(minutes=5)
     assert drain.run() == {"finished": 1}
     (mail,) = drain.mail
-    for body, works in ((mail.text_body, "STILL WORKING"), (mail.html_body, "<strong>still working</strong>")):
-        assert (works in body, "has been disabled since" in body) == (not disabled, disabled)
+    assert mail.html_body is not None
+    for body in (mail.text_body, mail.html_body):
+        assert "still working" not in body.lower() and "Alert mode does not block requests." in body and "$0.0012" in body
 
 
 @pytest.mark.parametrize("blocked", ["before", "as it is sent"])
