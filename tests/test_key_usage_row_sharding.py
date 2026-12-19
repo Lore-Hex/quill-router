@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 import pytest
+from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -914,6 +915,7 @@ def test_key_reshard_keeps_a_window_that_turned_after_its_clock_was_read(
         (-43_200, dt.datetime(2026, 6, 1, 0, 0, 1, tzinfo=dt.UTC), True),
         (-43_200, dt.datetime(2026, 5, 31, 23, 59, 59, tzinfo=dt.UTC), True),
         (59, dt.datetime(2026, 6, 1, 0, 0, 0, 1, tzinfo=dt.UTC), True),
+        (59, DatetimeWithNanoseconds(2026, 6, 1, nanosecond=1, tzinfo=dt.UTC), True),
     ],
 )
 def test_key_reshard_follows_no_start_that_no_clock_wrote(

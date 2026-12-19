@@ -839,7 +839,9 @@ was acknowledged, beside its digest: on the owner's terminal, on the drain-log
 row and in the pack. The message's own publish time lies inside it. The search
 goes through the files in name order from a minute before the interval begins,
 for clock skew, to 31 days and a minute after it ends, and matches each
-message's authorization attribute and the digest of its bytes. The owner's
+message's authorization attribute and the digest of its bytes. The interval is the
+winning terminal's, and an earlier try of the same settle can have published the
+same bytes: only a search of the whole archive says that there is none. The owner's
 terminal record gains the interval as it gains heartbeat fields (§5.2): every
 reader takes the new fields in one release, and the owner writes them in the
 next. A reap's record carries no interval, and its row is Python's to end.
@@ -881,11 +883,13 @@ reaper, starts it in its own transaction (step 4 for the reaper).
   the transaction that finishes its batch, so neither blocks the other nor
   expires with the lease.
 - One whose rows Spanner refuses is not moved: nothing says whether it is the
-  settle or the tables. Its batch is sent in halves until it is alone, so it holds
-  up no other, and it waits in its pack and is tried each sweep, as one does whose
-  record is late. The same page names the pack, and a line of the auditor's names
-  the settle. A sweep has only so many batches of a pack refused, shared by all of
-  the pack's settles, each of which has its turn within a few sweeps.
+  settle or the tables. Every settle of a batch that failed, for whatever reason, is
+  from then on written by itself, after all the others, the one that has waited
+  longest for its turn first. So it holds up no other, and it waits in its pack and
+  is tried again, as one does whose record is late. The same page names the pack, and
+  a line of the auditor's names the settle. A sweep has only so many batches of a
+  pack refused, and ends at a failure that is no refusal, which the next batch would
+  most likely have too.
 - Only the envelope sealed on a row says whose winner it is. A record names its
   row by an id that its writer chose, and the row's workspace, lease, outcome and
   cost can all be another request's with the same. So nothing is settled, found
@@ -897,7 +901,12 @@ reaper, starts it in its own transaction (step 4 for the reaper).
   repeats it harmlessly. A quarantine is skipped only when its transaction
   finds the winner already recorded, its row settled with that outcome and
   cost, so a worker that finds missing a record another worker already wrote
-  and dropped does nothing. A missing row, or one settled otherwise, is
+  and dropped does nothing. A marked row is so recorded only if its payload is, to
+  the letter, the one that the settle writes of its record and the row's heartbeat:
+  Python reads no row that is damaged, so none is to pass for done. What its
+  admission wrote in other columns is not compared again, nor what it was admitted
+  with: that payload has the envelope, which was opened as this winner's, and no
+  lease takes a terminal of a marked row that does not name it. A missing row, or one settled otherwise, is
   quarantined whatever its state, marked or not, and the entry of an open row
   with no mark in either of its places goes, since Python writes it: however else
   that row is damaged, such as by a member its payload lost, is Python's to find,
@@ -910,8 +919,12 @@ reaper, starts it in its own transaction (step 4 for the reaper).
 - A batch's size is set from the worst case per winner (every table, its
   indexes, the open rows' index entries that settling moves, and the follow-up
   rows) under Spanner's mutation limit, not today's thousand rows. A
-  quarantine write is idempotent, so a batch retried in parts writes each
-  once. A batch takes workspace and key rows in one order, so the pending
+  quarantine write is idempotent, so a batch sent again, or each of its settles by
+  itself, writes each once. A member tells of an entry once its commit is answered.
+  One that stops in between leaves that to the pack's next sweep, by any member, which
+  finds the entry and tells of it. Only if another had finished the pack by then is it
+  told of by nobody, and for that the pack must have waited past its rows' thirty
+  days, and its page with it. A batch takes workspace and key rows in one order, so the pending
   workers do not deadlock. A key's shard that has no row fails the commit,
   which is made again with that usage on shard 0, as a read between the two
   finds. A key with no row of counters at all, which deleting a key does not

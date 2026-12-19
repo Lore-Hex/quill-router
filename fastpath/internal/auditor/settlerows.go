@@ -73,9 +73,8 @@ type settleWriter struct {
 // settleTally is what the writer did since its last line.
 type settleTally struct {
 	written, already, unmarked, quarantined int
-	// refused are the settles left for the next sweep since Spanner refused their
-	// rows, or others' that they were to be written with, and untold the quarantined
-	// settles that maxAlerts held back.
+	// refused are the settles that wait since a write that they were in failed, and
+	// untold the quarantined settles that maxAlerts held back.
 	refused, untold int
 	// missed is the key usage whose shard had no row, and unbooked the part of
 	// it on keys that have no row left.
@@ -118,7 +117,10 @@ type wonSettle struct {
 	// reason is why it cannot be written, with the names of what was wrong.
 	reason string
 	names  []string
-	rows   *store.SettleRows
+	// settled is the payload that its row has once it is settled, as its record says
+	// it, and rows the rest; empty and nil if nothing can be made of the record.
+	settled string
+	rows    *store.SettleRows
 }
 
 // find picks the settle's row of those its record names: the one whose envelope
@@ -186,10 +188,9 @@ func (s *wonSettle) python() bool {
 // write writes the rows of the settles among some winners of a pack whose
 // records are staged. One it has finished with is in work.rows, and is passed
 // over the next time: it has written it, or found it written, left it to Python,
-// or quarantined it. One whose rows Spanner refuses is not, and holds up no
-// other: share is how many batches may be refused. An error says nothing of any one
-// settle, and ends the write.
-func (w *settleWriter) write(ctx context.Context, ref store.LeaseRef, winners []winnerWork, work *packWork, share int) error {
+// or quarantined it. It sends all the others in one batch, and one that Spanner
+// refuses writes none of them. A line names the settle of one that was alone.
+func (w *settleWriter) write(ctx context.Context, ref store.LeaseRef, winners []winnerWork, work *packWork) error {
 	var send, read []*wonSettle
 	quarantine := func(s *wonSettle, reason string, names ...string) {
 		s.reason, s.names = reason, names
@@ -229,6 +230,11 @@ func (w *settleWriter) write(ctx context.Context, ref store.LeaseRef, winners []
 	var open []*wonSettle
 	for _, s := range read {
 		w.find(s, rows.auths)
+		if s.read.full != nil {
+			if a := s.read.full.authorization; a != nil && store.CheckPayload(a.payload) == nil {
+				s.settled = a.payload
+			}
+		}
 		switch {
 		case s.id == "":
 			quarantine(s, store.QuarantineRowMissing)
@@ -239,14 +245,16 @@ func (w *settleWriter) write(ctx context.Context, ref store.LeaseRef, winners []
 		case s.python():
 			pythons = append(pythons, s)
 			entries.add(s.AuthorizationID)
-		case s.row.Settled:
-			quarantine(s, store.QuarantineSettledOtherwise)
 		case s.read.full == nil:
 			names := s.read.diffs.list
 			if s.read.short {
 				names = []string{"record.v"}
 			}
 			quarantine(s, store.QuarantineUnreadable, names...)
+		case s.row.Settled && s.settled == "":
+			quarantine(s, store.QuarantineUnreadable, "record.rows")
+		case s.row.Settled:
+			quarantine(s, store.QuarantineSettledOtherwise)
 		default:
 			s.c = &settleCompare{s: s.s, rec: s.read.full, rows: &rows, open: w.open, diffs: s.read.diffs, id: s.id}
 			payload, _ := decodePayload(s.row.Payload.StringVal)
@@ -287,95 +295,27 @@ func (w *settleWriter) write(ctx context.Context, ref store.LeaseRef, winners []
 			continue
 		}
 		built, wrong := s.c.settleRows(s.origins, shards[s.row.KeyHash])
-		if wrong != nil {
+		if wrong != nil || s.settled == "" {
 			quarantine(s, store.QuarantineUnreadable, "record.rows")
 			continue
 		}
 		s.rows = built
 		send = append(send, s)
 	}
-	return w.send(ctx, ref, send, work, share)
-}
-
-// settleParts are the settles in batches that WriteSettles takes: first those
-// that were not refused, then the others by when they last were, each in a batch of
-// no more than its refusal says.
-func settleParts(all []*wonSettle, work *packWork) (parts [][]*wonSettle) {
-	all = slices.Clone(all)
-	slices.SortStableFunc(all, func(a, b *wonSettle) int {
-		return cmp.Compare(work.refused[a.AuthorizationID].turn, work.refused[b.AuthorizationID].turn)
-	})
-	for len(all) > 0 {
-		n, size, most := 0, 0, store.MaxSettleWinners
-		for ; n < len(all); n++ {
-			s := all[n]
-			most = min(most, cmp.Or(work.refused[s.AuthorizationID].most, most))
-			if size += len(s.body); n > 0 && (n >= most || size > store.MaxSettleBytes) {
-				break
-			}
-		}
-		parts = append(parts, all[:n])
-		all = all[n:]
+	if len(send) == 0 {
+		return nil
 	}
-	return parts
-}
-
-// maxRefused bounds the batches of a pack's settles that Spanner refuses in one
-// sweep, which the pack's groups share: one settle of 200 is alone after eight. Those
-// that it takes have no bound, since each finishes a settle.
-const maxRefused = 48
-
-// send writes the settles in batches. One that is refused is sent in halves,
-// after all the others, so that a settle whose rows Spanner does not take holds up
-// no other: what is left once share batches were refused has its turn at the next
-// sweep, in batches as small. One that is refused alone waits in its pack, as one
-// whose record is late does, and is tried again each sweep: nothing says that it is
-// the settle, and not the tables. The pack is told of for as long as it waits
-// (Pending.overdue), and a line names the settle. Any other failure ends the write,
-// and the rest waits for the next.
-func (w *settleWriter) send(ctx context.Context, ref store.LeaseRef, all []*wonSettle, work *packWork, share int) error {
-	parts, named := settleParts(all, work), false
-	defer func() {
-		t := settleTally{}
-		for _, s := range all {
-			if work.refused[s.AuthorizationID].turn > 0 && !work.rows[s.AuthorizationID] {
-				t.refused++
-			}
-		}
-		w.add(t)
-	}()
-	for ; len(parts) > 0 && share > 0; parts = parts[1:] {
-		part := parts[0]
-		work.sent++
-		err := w.batch(ctx, ref, part, work)
-		if err == nil {
-			continue
-		}
-		if ctx.Err() != nil || !refused(err) {
-			return err
-		}
-		share--
-		work.refusals--
-		half := len(part) / 2
-		for _, s := range part {
-			r := work.refused[s.AuthorizationID]
-			r.turn, r.most = work.sent, max(half, 1)
-			work.refused[s.AuthorizationID] = r
-		}
-		if half > 0 {
-			parts = append(parts, part[:half], part[half:])
-			continue
-		}
-		// A line names each, once an overdueAgain and one a write, with the kind of the
-		// error alone: its text can be a row's.
-		r, now := work.refused[part[0].AuthorizationID], w.clock()
-		if !named && (r.named.IsZero() || now.Sub(r.named) >= overdueAgain) {
-			named, r.named = true, now
-			work.refused[part[0].AuthorizationID] = r
-			w.logf("auditor: settle rows refused: %s error=%s", part[0].subject(), errorClass(err))
-		}
+	err = w.batch(ctx, ref, send, work)
+	if err == nil || len(send) > 1 || ctx.Err() != nil || !refused(err) {
+		return err
 	}
-	return nil
+	// Once an overdueAgain, with the kind of the error alone: its text can be a row's.
+	if f, now := work.failed[send[0].AuthorizationID], w.clock(); f.named.IsZero() || now.Sub(f.named) >= overdueAgain {
+		f.named = now
+		work.failed[send[0].AuthorizationID] = f
+		w.logf("auditor: settle rows refused: %s error=%s", send[0].subject(), errorClass(err))
+	}
+	return err
 }
 
 // refused is whether a failed write says that Spanner, or the store, does not take
@@ -391,7 +331,7 @@ func (w *settleWriter) batch(ctx context.Context, ref store.LeaseRef, batch []*w
 	for i, s := range batch {
 		won[i] = store.WonSettle{Ref: ref, Winner: s.Winner, Record: s.body, Rows: s.rows, Unwritable: s.reason}
 		if s.own {
-			won[i].Row = s.id
+			won[i].Row, won[i].Payload = s.id, s.settled
 			won[i].Envelope, _ = s.payload["fastpath_envelope"].(string)
 		}
 	}
@@ -624,7 +564,7 @@ func (c *settleCompare) settleRows(staged []string, shards int64) (*store.Settle
 		payload, _ := of["payload"].(string)
 		return &store.SettleEvent{Shard: wholeOf(of["shard"]), Kind: kind, ID: id, Payload: timed(payload)}
 	}
-	rows := &store.SettleRows{KeyHash: rec.keyHash, Payload: rec.authorization.payload, UsageType: rec.usageType,
+	rows := &store.SettleRows{KeyHash: rec.keyHash, UsageType: rec.usageType,
 		Generation: &store.SettledGeneration{ID: rec.generation.generationID, WorkspaceID: rec.generation.workspaceID,
 			KeyHash: rec.generation.keyHash, CreatedAt: c.created, Payload: timed(rec.generation.payload)},
 		Activity: event(rec.activity), Benchmark: event(rec.benchmark)}

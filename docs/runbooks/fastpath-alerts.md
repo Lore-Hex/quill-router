@@ -866,7 +866,9 @@ refuses: it is tried again each sweep, and is written once the cause is mended.
    of the lease was admitted (the earliest `created_at` among its rows, step 6),
    and go on to the newest file. Its rows go 30 days after they are settled, so if
    any may have gone, begin with the archive's first file instead: it keeps every
-   file there was.
+   file there was. Before you call any record lost, go through the whole archive for
+   the same `authorization` and SHA-256: an earlier try of the same settle can have
+   published the same bytes before `began`.
 5. Publish the message's `data` to the `records` topic again, byte for byte, with
    the same attributes. The stager stages it and the next sweep writes the winner.
    A wrong one does no harm, since a pack takes only the bytes that its digest
@@ -1016,13 +1018,13 @@ sudo journalctl -u fastpath --since '-1h' --no-pager | grep -E 'auditor:|stopped
   that left every one to Python: rows it wrote, rows it found written (a commit
   whose answer was lost, or another member's), rows that are Python's, settles
   it kept in `tr_lease_quarantine` (each one's `settle_quarantined` alert says
-  why, but for those in `untold`), settles whose rows Spanner refused, or others'
-  in their batch, and that wait for the next sweep, and in microdollars the key usage booked on shard 0 or
+  why, but for those in `untold`), settles that wait for another sweep since a write
+  that they were in failed or was refused, and in microdollars the key usage booked on shard 0 or
   nowhere because its shard has no row, and the part of it booked nowhere because
   the key has no row of counters at all (its settles are in the table as
   `usage_unbooked`, with their rows written).
 - `auditor: settle rows refused: AUTHORIZATION lease_auth=ID error=CLASS`, a
-  settle whose rows Spanner refuses when they are sent alone, told again each
+  settle whose rows Spanner refuses when they are written by themselves, told again each
   hour: `FailedPrecondition` points at a table that is not as the release needs
   it, `OutOfRange` or `InvalidArgument` at a value of that settle's,
   `AlreadyExists` at a row of its that is there already. It waits in its pack

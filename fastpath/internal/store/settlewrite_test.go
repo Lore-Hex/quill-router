@@ -176,7 +176,7 @@ func (p pythonSettle) won(t *testing.T) WonSettle {
 		t.Fatal(err)
 	}
 	rows := &SettleRows{
-		KeyHash: p.Authorize[1].text("key_hash"), Payload: settled.text("payload"), UsageType: reservation.text("sut"),
+		KeyHash: p.Authorize[1].text("key_hash"), UsageType: reservation.text("sut"),
 		Origins: []string{"python:settle"},
 		Generation: &SettledGeneration{ID: generation.text("generation_id"), WorkspaceID: generation.text("workspace_id"),
 			KeyHash: generation.text("key_hash"), CreatedAt: created, Payload: generation.text("payload")},
@@ -199,18 +199,18 @@ func (p pythonSettle) won(t *testing.T) WonSettle {
 			rows.Shard = s.whole(t, "shard")
 		}
 	}
-	id := settled.text("authorization_id")
+	id, payload := settled.text("authorization_id"), settled.text("payload")
 	var admitted struct {
 		Envelope string `json:"fastpath_envelope"`
 	}
-	if err := json.Unmarshal([]byte(rows.Payload), &admitted); err != nil || admitted.Envelope == "" {
+	if err := json.Unmarshal([]byte(payload), &admitted); err != nil || admitted.Envelope == "" {
 		t.Fatalf("%s has no envelope, %v", p.Name, err)
 	}
 	return WonSettle{
 		Ref: LeaseRef{Workspace: p.Authorize[1].text("workspace_id"), LeaseID: vectorLease},
 		Row: id, Envelope: admitted.Envelope,
 		Winner: Winner{AuthorizationID: "lease's " + id, Kind: "settle", Charge: settled.whole(t, "finalized_cost_microdollars"), RecordID: "o1", Work: json.RawMessage(`{"v":1}`)},
-		Record: []byte("the record of " + id), Rows: rows,
+		Record: []byte("the record of " + id), Payload: payload, Rows: rows,
 	}
 }
 
@@ -249,6 +249,15 @@ func rewrite(t *testing.T, db *spanner.Client, id string, columns map[string]any
 	columns = maps.Clone(columns)
 	columns["authorization_id"] = id
 	apply(t, db, spanner.UpdateMap("tr_gateway_authorization", columns))
+}
+
+// asEnded has the row of a settle as WriteSettles leaves it.
+func asEnded(t *testing.T, db *spanner.Client, w WonSettle) {
+	t.Helper()
+	run(t, db, spanner.Statement{SQL: `UPDATE tr_gateway_authorization AS a SET settled = true, finalization_outcome = 'settled',
+		finalized_cost_microdollars = @cost, payload = (SELECT ` + settledPayloadSQL("PARSE_JSON") + ` FROM UNNEST(@rows) AS r)
+		WHERE a.authorization_id = @id`, Params: map[string]any{"id": w.Row, "cost": w.Winner.Charge,
+		"rows": []settledRow{{ID: w.Row, Payload: w.Payload}}}})
 }
 
 // inPayload changes the payload of an authorization's row, and none of its columns.
@@ -500,7 +509,7 @@ func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	settles := pythonSettles(t)[:12]
 	// More of the first, each by itself under an id of its own.
-	for i := range 40 {
+	for i := range 42 {
 		settles = append(settles, settles[0].as(t, fmt.Sprintf("more-%d", i)))
 	}
 	s, db := settleDB(t, settles)
@@ -519,7 +528,7 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	want[1].Reason = QuarantineRowMissing
 	set(2, map[string]any{"lease_mark": spanner.NullString{}})
 	want[2] = SettleResult{Done: SettleUnmarked}
-	set(3, maps.Clone(asWon))
+	asEnded(t, db, won[3])
 	want[3] = SettleResult{Done: SettleAlready}
 	set(4, map[string]any{"settled": true, "finalization_outcome": "settled", "finalized_cost_microdollars": won[4].Winner.Charge + 1})
 	want[4].Reason = QuarantineSettledOtherwise
@@ -569,7 +578,7 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	won[19].Rows, won[19].Unwritable = nil, QuarantineUnreadable
 	want[19].Reason = QuarantineUnreadable
 	won[20].Rows, won[20].Unwritable = nil, QuarantineNotItsRow
-	set(20, map[string]any{"settled": true, "finalization_outcome": "settled", "finalized_cost_microdollars": won[20].Winner.Charge})
+	asEnded(t, db, won[20])
 	want[20] = SettleResult{Done: SettleAlready}
 	// Others' rows, named by what they were won for.
 	set(21, map[string]any{"lease_mark": spanner.NullString{}, "workspace_id": "another"})
@@ -627,8 +636,15 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	set(50, map[string]any{"lease_mark": spanner.NullString{}})
 	won[50].Rows, won[50].Unwritable = nil, QuarantineUnreadable
 	want[50] = SettleResult{Done: SettleUnmarked}
-	set(51, maps.Clone(asWon))
+	asEnded(t, db, won[51])
 	want[51] = SettleResult{Done: SettleAlready}
+	// One whose record says nothing of how it ended is not found to be the winner's, and
+	// nor is one that ended as it did but is not what its settle writes.
+	asEnded(t, db, won[52])
+	won[52].Payload, won[52].Rows, won[52].Unwritable = "", nil, QuarantineUnreadable
+	want[52].Reason = QuarantineUnreadable
+	set(53, maps.Clone(asWon))
+	want[53].Reason = QuarantineNotItsRow
 	// A heartbeat that no column has is none, and its authorize's 0 is no heartbeat.
 	inPayload(t, db, id(22), func(p map[string]any) { p["heartbeat_seq"], p["heartbeat_hash"] = 3, "old" })
 	inPayload(t, db, id(0), func(p map[string]any) { p["heartbeat_seq"] = 0 })
@@ -660,8 +676,8 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 		t.Errorf("the key's usage is %d", usage[0])
 	}
 	kept := readQuarantine(t, db)
-	if len(kept) != 44 {
-		t.Errorf("%d quarantined, want 44", len(kept))
+	if len(kept) != 46 {
+		t.Errorf("%d quarantined, want 46", len(kept))
 	}
 	for i, seq := range map[int]any{22: nil, 0: json.Number("0")} {
 		inPayload(t, db, id(i), func(p map[string]any) {
@@ -742,6 +758,9 @@ func TestWriteSettlesHoldsAHeartbeatsColumnsToOneAnother(t *testing.T) {
 				}
 			}
 			rewrite(t, db, won[i].Row, columns)
+			if _, python := columns["lease_mark"]; settled && !python {
+				asEnded(t, db, won[i])
+			}
 		}
 		for i, got := range writeSettles(t, s, won...).Winners {
 			if got != want[i] {
@@ -770,54 +789,82 @@ func saidOf(columns map[string]any) map[string]any {
 	return out
 }
 
-// A marked row that says it was settled is found written only if all of it is: its
-// payload has the heartbeat that its columns have, and it has nothing that only a
-// zero reap writes. How one with no mark is damaged is Python's to find.
+// A marked row that says it was settled is found written only if it is what the settle
+// writes, to the letter, with the heartbeat that its columns have, and has nothing that
+// only a zero reap writes. How one with no mark is damaged is Python's to find.
 func TestWriteSettlesFindsOnlyAWholeRowWritten(t *testing.T) {
 	first := pythonSettles(t)[0]
 	at := time.Date(2026, 10, 14, 12, 0, 3, 250_000_000, time.UTC)
 	type change struct {
 		name             string
+		python           bool
 		columns, payload map[string]any
 	}
-	changes := []change{{name: "whole"}, {name: "a zero reap's time", columns: map[string]any{"zero_reap_at": at}},
+	zeroReap := []change{{name: "a zero reap's time", columns: map[string]any{"zero_reap_at": at}},
 		{name: "a zero reap's generation", columns: map[string]any{"finalized_generation_id": "gen-1"}}}
-	for member := range saidOf(aHeartbeat(at)) {
-		changes = append(changes, change{name: "no " + member, payload: map[string]any{member: nil}},
-			change{name: "another " + member, payload: map[string]any{member: "another"}})
+	changes := append([]change{{name: "whole"}, {name: "whole", python: true}}, zeroReap...)
+	for _, c := range zeroReap {
+		c.python = true
+		changes = append(changes, c)
 	}
-	if len(changes) != 3+2*len(heartbeatMembers) {
-		t.Fatalf("%d changes", len(changes))
+	for column, value := range map[string]any{"heartbeat_seq": int64(8), "heartbeat_at": at.Add(time.Microsecond), "heartbeat_hash": "another",
+		"started_at": at, "selected_endpoint_id": "another", "delivered_usage": "{}"} {
+		changes = append(changes, change{name: column, columns: map[string]any{column: value}},
+			change{name: column, python: true, columns: map[string]any{column: value}})
 	}
+	var members map[string]any
+	if err := json.Unmarshal([]byte(first.won(t).Payload), &members); err != nil {
+		t.Fatal(err)
+	}
+	maps.Copy(members, aHeartbeat(at))
+	members["one more"] = nil
+	for member := range members {
+		changes = append(changes, change{name: "another " + member, payload: map[string]any{member: "another"}})
+	}
+	changes = append(changes, change{name: "another model_id", python: true, payload: map[string]any{"model_id": "another"}})
 	var settles []pythonSettle
-	for i := range 2 * len(changes) {
+	for i := range changes {
 		settles = append(settles, first.as(t, fmt.Sprintf("ended-%d", i)))
 	}
 	s, db := settleDB(t, settles)
-	won, want := make([]WonSettle, len(settles)), make([]SettleResult, len(settles))
+	apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{}, nil))
+	won := make([]WonSettle, len(settles))
 	for i, p := range settles {
 		won[i] = p.won(t)
-		won[i].Rows, won[i].Unwritable = nil, QuarantineSettledOtherwise
-		columns := aHeartbeat(at)
-		maps.Copy(columns, map[string]any{"settled": true, "finalization_outcome": "settled", "finalized_cost_microdollars": won[i].Winner.Charge})
-		c, python := changes[i/2], i%2 == 1
-		maps.Copy(columns, c.columns)
-		if want[i].Done = SettleAlready; python {
-			columns["lease_mark"] = spanner.NullString{}
-		} else if i > 0 {
-			want[i] = SettleResult{Done: SettleQuarantined, Reason: QuarantineNotItsRow}
-		}
-		rewrite(t, db, won[i].Row, columns)
-		inPayload(t, db, won[i].Row, func(p map[string]any) {
-			maps.Copy(p, saidOf(columns))
-			maps.Copy(p, c.payload)
-		})
+		rewrite(t, db, won[i].Row, aHeartbeat(at))
 	}
 	for i, got := range writeSettles(t, s, won...).Winners {
-		if got != want[i] {
-			t.Errorf("%s, python's %v: %+v, want %+v", changes[i/2].name, i%2 == 1, got, want[i])
+		if got != (SettleResult{Done: SettleWritten}) {
+			t.Fatalf("%d: %+v", i, got)
 		}
 	}
+	for i, c := range changes {
+		if won[i].Rows, won[i].Unwritable = nil, QuarantineSettledOtherwise; c.python {
+			rewrite(t, db, won[i].Row, map[string]any{"lease_mark": spanner.NullString{}})
+		}
+		if c.columns != nil {
+			apply(t, db, spanner.UpdateMap("tr_gateway_authorization", with(c.columns, "authorization_id", won[i].Row)))
+		}
+		if c.payload != nil {
+			inPayload(t, db, won[i].Row, func(p map[string]any) { maps.Copy(p, c.payload) })
+		}
+	}
+	for i, got := range writeSettles(t, s, won...).Winners {
+		want := SettleResult{Done: SettleAlready}
+		if !changes[i].python && i > 0 {
+			want = SettleResult{Done: SettleQuarantined, Reason: QuarantineNotItsRow}
+		}
+		if got != want {
+			t.Errorf("%s, python's %v: %+v, want %+v", changes[i].name, changes[i].python, got, want)
+		}
+	}
+}
+
+// with is a map with one more.
+func with(of map[string]any, name string, value any) map[string]any {
+	out := maps.Clone(of)
+	out[name] = value
+	return out
 }
 
 // keptWinner is a row of tr_lease_quarantine.
@@ -927,6 +974,10 @@ func TestWriteSettlesKeepsAQuarantineUntilItsSettleIsWritten(t *testing.T) {
 		t.Errorf("mended in its columns alone: kept %+v", kept)
 	}
 	rewrite(t, db, second.Row, ended)
+	if kept := want("mended otherwise than it is written", waits[1:], SettleResult{Done: SettleQuarantined, Reason: QuarantineNotItsRow}); len(kept) != 1 {
+		t.Errorf("mended otherwise than it is written: kept %+v", kept)
+	}
+	asEnded(t, db, second)
 	if kept := want("found written", waits[1:], SettleResult{Done: SettleAlready}); len(kept) != 0 {
 		t.Errorf("found written: kept %+v", kept)
 	}
@@ -937,21 +988,21 @@ func charging(t *testing.T, w *WonSettle, cost int64) {
 	t.Helper()
 	const member = `"finalized_cost_microdollars":%d,`
 	was := fmt.Sprintf(member, w.Winner.Charge)
-	if strings.Count(w.Rows.Payload, was) != 1 {
+	if strings.Count(w.Payload, was) != 1 {
 		t.Fatalf("the payload of %s has no %s", w.Row, was)
 	}
-	w.Winner.Charge, w.Rows.Payload = cost, strings.Replace(w.Rows.Payload, was, fmt.Sprintf(member, cost), 1)
+	w.Winner.Charge, w.Payload = cost, strings.Replace(w.Payload, was, fmt.Sprintf(member, cost), 1)
 }
 
 // rekey makes a settle another key's, in its row and in what is to be written.
 func rekey(t *testing.T, db *spanner.Client, w *WonSettle, key string) {
 	t.Helper()
 	was, is := fmt.Sprintf(`"key_hash":%q`, w.Rows.KeyHash), fmt.Sprintf(`"key_hash":%q`, key)
-	if strings.Count(w.Rows.Payload, was) != 1 {
+	if strings.Count(w.Payload, was) != 1 {
 		t.Fatalf("the payload of %s has no %s", w.Row, was)
 	}
 	rewrite(t, db, w.Row, map[string]any{"key_hash": key})
-	w.Rows.KeyHash, w.Rows.Payload = key, strings.Replace(w.Rows.Payload, was, is, 1)
+	w.Rows.KeyHash, w.Payload = key, strings.Replace(w.Payload, was, is, 1)
 }
 
 // A batch's usage is summed for each shard of each key. A shard that is gone,
@@ -1154,8 +1205,8 @@ func TestWriteSettlesBooksInTheWindowsOfItsTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	var terminal time.Time
-	if err := at.Columns(&terminal); err != nil || read.Before(terminal) {
-		t.Errorf("booked by the time %v, %v, want none before the claims' %v", read, err, terminal)
+	if err := at.Columns(&terminal); err != nil || !read.After(terminal) {
+		t.Errorf("booked by the time %v, %v, want one after the claims' %v", read, err, terminal)
 	}
 	charge := won.Winner.Charge
 	if got := keyUsage(t, db, "key-vec-1", 0); got != [5]int64{1000 + charge, 500, charge, charge, charge} {
@@ -1447,19 +1498,21 @@ func TestWriteSettlesRefusesABatch(t *testing.T) {
 		"no_rows_and_no_why": {won(func(w *WonSettle) { w.Rows = nil }), "or why it has none"},
 		"rows_and_a_why":     {won(func(w *WonSettle) { w.Unwritable = QuarantineUnreadable }), "or why it has none"},
 		"no_record":          {won(func(w *WonSettle) { w.Record = nil }), "has no record"},
-		"no_payload":         {rows(func(r *SettleRows) { r.Payload = "" }), "not a JSON object with a member"},
-		"an_empty_payload":   {rows(func(r *SettleRows) { r.Payload = "{}" }), "not a JSON object with a member"},
-		"a_list":             {rows(func(r *SettleRows) { r.Payload = "[1]" }), "not a JSON object with a member"},
-		"cut_short":          {rows(func(r *SettleRows) { r.Payload = r.Payload[:len(r.Payload)-1] }), "not a JSON object with a member"},
-		"a_space_before":     {rows(func(r *SettleRows) { r.Payload = " " + r.Payload }), "not a JSON object with a member"},
-		"a_space_after":      {rows(func(r *SettleRows) { r.Payload += " " }), "not a JSON object with a member"},
-		"a_heartbeat":        {rows(func(r *SettleRows) { r.Payload = `{"a":1,"delivered_usage":null}` }), "a heartbeat's delivered_usage"},
-		"no_key":             {rows(func(r *SettleRows) { r.KeyHash = "" }), "no key or no usage type"},
-		"no_usage_type":      {rows(func(r *SettleRows) { r.UsageType = "" }), "no key or no usage type"},
-		"a_shard_below":      {rows(func(r *SettleRows) { r.Shard = -1 }), "on no shard"},
-		"a_shard_past":       {rows(func(r *SettleRows) { r.Shard = keywindow.MaxShards }), "on no shard"},
-		"no_generation":      {rows(func(r *SettleRows) { r.Generation = nil }), "no generation or no activity event"},
-		"no_activity":        {rows(func(r *SettleRows) { r.Activity = nil }), "no generation or no activity event"},
+		"no_payload":         {won(func(w *WonSettle) { w.Payload = "" }), "not a JSON object with a member"},
+		"an_empty_payload":   {won(func(w *WonSettle) { w.Payload = "{}" }), "not a JSON object with a member"},
+		"a_list":             {won(func(w *WonSettle) { w.Payload = "[1]" }), "not a JSON object with a member"},
+		"cut_short":          {won(func(w *WonSettle) { w.Payload = w.Payload[:len(w.Payload)-1] }), "not a JSON object with a member"},
+		"a_space_before":     {won(func(w *WonSettle) { w.Payload = " " + w.Payload }), "not a JSON object with a member"},
+		"a_space_after":      {won(func(w *WonSettle) { w.Payload += " " }), "not a JSON object with a member"},
+		"a_heartbeat":        {won(func(w *WonSettle) { w.Payload = `{"a":1,"delivered_usage":null}` }), "a heartbeat's delivered_usage"},
+		"nor_of_one_with_no_rows": {won(func(w *WonSettle) { w.Payload, w.Rows, w.Unwritable = "[1]", nil, QuarantineUnreadable }),
+			"not a JSON object with a member"},
+		"no_key":        {rows(func(r *SettleRows) { r.KeyHash = "" }), "no key or no usage type"},
+		"no_usage_type": {rows(func(r *SettleRows) { r.UsageType = "" }), "no key or no usage type"},
+		"a_shard_below": {rows(func(r *SettleRows) { r.Shard = -1 }), "on no shard"},
+		"a_shard_past":  {rows(func(r *SettleRows) { r.Shard = keywindow.MaxShards }), "on no shard"},
+		"no_generation": {rows(func(r *SettleRows) { r.Generation = nil }), "no generation or no activity event"},
+		"no_activity":   {rows(func(r *SettleRows) { r.Activity = nil }), "no generation or no activity event"},
 	} {
 		_, err := s.WriteSettles(context.Background(), tc.won)
 		if local := (LocalError{}); !errors.As(err, &local) || !strings.Contains(err.Error(), tc.why) {
