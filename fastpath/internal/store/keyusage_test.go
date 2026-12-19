@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -47,7 +48,6 @@ func TestBookUsageSQLGivesUsageAlone(t *testing.T) {
 func TestAddUsageBooksWhatPythonBooks(t *testing.T) {
 	var vectors struct {
 		Now     time.Time       `json:"now"`
-		KeyHash string          `json:"key_hash"`
 		Micro   int64           `json:"micro"`
 		Credits []sentStatement `json:"credits"`
 		BYOK    []sentStatement `json:"byok"`
@@ -59,43 +59,52 @@ func TestAddUsageBooksWhatPythonBooks(t *testing.T) {
 	at := func(t time.Time) spanner.NullTime { return spanner.NullTime{Time: t, Valid: true} }
 	starts := []spanner.NullTime{{}, at(month.Add(-time.Microsecond)), at(month), at(week.Add(-time.Microsecond)), at(week),
 		at(day.Add(-time.Microsecond)), at(day), at(vectors.Now.Add(48 * time.Hour))}
-	n := 0
+	var rows []*spanner.Mutation
+	var python []spanner.Statement
+	var order []usageRow
+	usage := map[usageRow]int64{}
+	waits := map[usageRow]bool{}
 	for _, byok := range []bool{false, true} {
 		statements := vectors.Credits
 		if byok {
 			statements = vectors.BYOK
 		}
-		for _, start := range starts {
+		for i, start := range starts {
 			for name, more := range map[string]map[string]any{
 				"all": nil, "excluded": {"include_byok": false}, "held_below_nought": {"reserved": int64(-1)},
 				"another_day": {"day_start": at(day.Add(-24 * time.Hour))}, "no_month": {"month_start": spanner.NullTime{}},
 			} {
-				row := keyRow(vectors.KeyHash, 0, start, more)
-				apply(t, ours, row)
-				apply(t, theirs, row)
-				var missed []usageRow
-				if _, err := ours.ReadWriteTransaction(context.Background(), func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
-					var err error
-					missed, err = addUsage(ctx, txn, map[usageRow]int64{{vectors.KeyHash, 0, byok}: vectors.Micro}, vectors.Now)
-					return err
-				}); err != nil {
-					t.Fatal(err)
+				r := usageRow{fmt.Sprintf("key byok=%v start=%d %s", byok, i, name), 0, byok}
+				rows = append(rows, keyRow(r.keyHash, 0, start, more))
+				order = append(order, r)
+				usage[r], waits[r] = vectors.Micro, name == "held_below_nought"
+				for _, s := range statements {
+					python = append(python, s.with(t, map[string]any{"kh": r.keyHash}))
 				}
-				booked := run(t, theirs, statements[0].with(t, nil))[0] == 1 || run(t, theirs, statements[1].with(t, nil))[0] == 1
-				if booked != (len(missed) == 0) || booked == (name == "held_below_nought") {
-					t.Errorf("byok=%v from %v, %s: Python booked is %v, missed %v", byok, start, name, booked, missed)
-				}
-				same(t, wrote(t, ours), wrote(t, theirs))
-				if t.Failed() {
-					t.Fatalf("byok=%v from %v, %s", byok, start, name)
-				}
-				n++
 			}
 		}
 	}
-	if n != 80 {
-		t.Fatalf("%d rows tried", n)
+	if len(order) != 80 || len(python) != 160 || python[0].Params["kh"] != order[0].keyHash {
+		t.Fatalf("%d rows, and %d statements of %v", len(order), len(python), python[0].Params)
 	}
+	apply(t, ours, rows...)
+	apply(t, theirs, rows...)
+	var missed []usageRow
+	if _, err := ours.ReadWriteTransaction(context.Background(), func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		var err error
+		missed, err = addUsage(ctx, txn, usage, vectors.Now)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range order {
+		// Python sends the second statement only if the first found no row.
+		booked := run(t, theirs, python[2*i])[0] == 1 || run(t, theirs, python[2*i+1])[0] == 1
+		if booked == slices.Contains(missed, r) || booked == waits[r] {
+			t.Errorf("%s: Python booked is %v, and ours missed %v", r.keyHash, booked, missed)
+		}
+	}
+	same(t, wrote(t, ours), wrote(t, theirs))
 }
 
 func TestKeyUsageShardIsPythons(t *testing.T) {

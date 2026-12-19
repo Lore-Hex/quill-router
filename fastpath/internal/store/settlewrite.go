@@ -495,14 +495,14 @@ func settleTheRest(ctx context.Context, txn *spanner.ReadWriteTransaction, won [
 			quarantine(QuarantineRowMissing)
 		case !got.marked:
 			result.Done = SettleUnmarked
+		case got.workspace != w.Ref.Workspace || got.lease.StringVal != w.Ref.LeaseID || w.Rows != nil && got.keyHash != w.Rows.KeyHash:
+			quarantine(QuarantineNotItsRow)
 		case got.settled && got.outcome.StringVal == "settled" && got.cost.Valid && got.cost.Int64 == w.Winner.Charge:
 			result.Done = SettleAlready
 		case got.settled:
 			quarantine(QuarantineSettledOtherwise)
 		case w.Rows == nil:
 			quarantine(w.Unwritable)
-		case got.workspace != w.Ref.Workspace || got.keyHash != w.Rows.KeyHash || got.lease.StringVal != w.Ref.LeaseID:
-			quarantine(QuarantineNotItsRow)
 		default:
 			quarantine(QuarantineReservation)
 		}

@@ -393,13 +393,15 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	want[1].Reason = QuarantineRowMissing
 	set(2, map[string]any{"lease_mark": spanner.NullString{}})
 	want[2] = SettleResult{Done: SettleUnmarked}
-	set(3, asWon)
+	set(3, maps.Clone(asWon))
 	want[3] = SettleResult{Done: SettleAlready}
 	set(4, map[string]any{"settled": true, "finalization_outcome": "settled", "finalized_cost_microdollars": won[4].Winner.Charge + 1})
 	want[4].Reason = QuarantineSettledOtherwise
 	set(5, map[string]any{"settled": true, "finalization_outcome": "refunded", "finalized_cost_microdollars": won[5].Winner.Charge})
 	want[5].Reason = QuarantineSettledOtherwise
-	set(6, map[string]any{"lease_id": "another"})
+	// Settled for what another lease's winner cost, and by its settle.
+	set(6, map[string]any{"lease_id": "another", "settled": true, "finalization_outcome": "settled",
+		"finalized_cost_microdollars": won[6].Winner.Charge})
 	want[6].Reason = QuarantineNotItsRow
 	set(7, map[string]any{"key_hash": "another"})
 	want[7].Reason = QuarantineNotItsRow
