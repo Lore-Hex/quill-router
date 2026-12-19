@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from bs4 import BeautifulSoup
 from fastapi import HTTPException
@@ -122,6 +123,67 @@ def test_near_ai_fetch_intersects_catalog_direct_registry_and_release_policy(
     assert "unreviewed/new-model" not in near_ai._DISCOVERED_MANIFEST_ROWS
     assert third_party not in result.prices
     assert near_ai._DISCOVERED_MANIFEST_ROWS[third_party]["routable"] is False
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["none", "direct-gone", "not-ready", "third-party", "no-attestation", "no-verification",
+     "wrong-model", "duplicate", "missing-cache", "not-owned"],
+)
+def test_near_gateway_requires_hosted_identity_and_all_prices(
+    monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    model = near_ai.GATEWAY_MODEL
+    row = _catalog_row(model, prompt="0.00000008", completion="0.0000005", cached="0.000000012")
+    row["is_ready"] = True
+    meta: dict[str, Any] = {
+        "providerType": "vllm", "ownedBy": "nearai",
+        "attestationSupported": True, "verifiable": True, "isReady": True,
+    }
+    if change == "not-ready":
+        meta["isReady"] = False
+    elif change == "third-party":
+        meta["providerType"] = "third-party"
+    elif change == "no-attestation":
+        meta["attestationSupported"] = "true"
+    elif change == "no-verification":
+        meta.pop("verifiable")
+    elif change == "missing-cache":
+        row["pricing"].pop("input_cache_read")
+    elif change == "not-owned":
+        meta["ownedBy"] = "other"
+    rows = [row]
+    if change == "duplicate":
+        rows.append(row)
+    if change == "direct-gone":
+        rows.append(_catalog_row("Qwen/Qwen3.8-27B"))
+
+    def get(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == near_ai.CATALOG_URL:
+            assert request.headers["authorization"] == "Bearer test-key"
+            return httpx.Response(200, json={"data": rows})
+        assert "authorization" not in request.headers
+        if str(request.url) == near_ai.ENDPOINTS_URL and change == "direct-gone":
+            return httpx.Response(410)
+        assert str(request.url) == near_ai.GATEWAY_DETAIL_URL
+        return httpx.Response(200, json={
+            "modelId": "other" if change == "wrong-model" else model, "metadata": meta,
+        })
+
+    monkeypatch.setenv("NEAR_API_KEY", "test-key")
+    monkeypatch.setattr(near_ai.httpx, "HTTPTransport", lambda **_: httpx.MockTransport(get))
+    if change not in {"none", "direct-gone"}:
+        with pytest.raises(RuntimeError, match="empty pricing dict|missing expected models"):
+            near_ai.fetch()
+        assert near_ai._DISCOVERED_MANIFEST_ROWS == {}
+        return
+    result = near_ai.fetch()
+    assert set(result.prices) == {model}
+    price = result.prices[model]
+    assert (price.prompt_micro_per_m, price.completion_micro_per_m) == (80_000, 500_000)
+    assert price.tiers[0].prompt_cached_micro_per_m == 12_000
+    assert near_ai._DISCOVERED_MANIFEST_ROWS[model]["upstream_id"] == model
+    assert provider_model_operator_held("near-ai", model)
 
 
 def test_near_ai_fetch_fails_closed_on_direct_domain_drift(
@@ -268,7 +330,7 @@ def test_near_ai_is_attested_prepaid_only_and_its_catalog_follows_the_manifest()
     raw = json.loads(near_ai.MANIFEST_PATH.read_text(encoding="utf-8"))
     manifest_ids = {row["id"] for row in raw["models"]}
     assert manifest_ids == {
-        canonical for canonical, _domain in near_ai._VERIFIED_DIRECT_MODELS.values()
+        canonical for canonical, _domain in near_ai._REVIEWED_MODELS.values()
     }
     # The catalog serves exactly the manifest's routable, unretired rows that no
     # operator hold keeps dark, which may be none: whether NEAR AI still lists one
