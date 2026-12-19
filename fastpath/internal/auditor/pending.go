@@ -28,6 +28,10 @@ type PendingStore interface {
 	MarkPackDone(ctx context.Context, ref store.LeaseRef, version int64) (bool, error)
 	DropStaged(ctx context.Context, keys ...store.StagedKey) error
 	RetiredStaged(ctx context.Context, limit int) ([]store.StagedKey, error)
+	QuarantineUnstaged(ctx context.Context, ref store.LeaseRef, version int64, winners []store.UnstagedWinner) ([]string, error)
+	ReadQuarantine(ctx context.Context, after string, limit int) ([]store.QuarantineEntry, error)
+	ClearMissing(ctx context.Context, ids []string) error
+	Retired(ctx context.Context, refs []store.LeaseRef) (map[store.LeaseRef]bool, error)
 }
 
 // PendingConfig is the pending work's.
@@ -52,7 +56,8 @@ type PendingConfig struct {
 	// them; 0 is DefaultPendingWorkers.
 	Workers int
 	// DropEvery is how often, at most, a sweep drops the staged records of
-	// leases that have retired or gone (store.RetiredStaged), timed by
+	// leases that have retired or gone (store.RetiredStaged), and before that
+	// finishes the winners whose record came late (repair), timed by
 	// Clock; 0 is DefaultDropEvery.
 	DropEvery time.Duration
 	// Settles, unless nil, has the work write the rows of the settles whose
@@ -126,6 +131,9 @@ type Pending struct {
 	// done are forgotten with told's.
 	settles *settleWriter
 	under   sync.Map
+	// repairs is the work done of the winners that wait in tr_lease_quarantine
+	// for their record; only the sweep's goroutine has it.
+	repairs *packWork
 	logf    func(format string, args ...any)
 }
 
@@ -162,7 +170,7 @@ func NewPending(cfg PendingConfig) (*Pending, error) {
 		if err != nil {
 			return nil, err
 		}
-		p.settles = w
+		p.settles, p.repairs = w, newPackWork()
 	}
 	return p, nil
 }
@@ -188,13 +196,17 @@ func (p *Pending) Run(ctx context.Context) error {
 // once rather than wait for it to come round again.
 func (p *Pending) sweep(ctx context.Context) {
 	p.sweepPacks(ctx)
+	now := p.cfg.Clock()
+	drops := p.dropped.IsZero() || now.Sub(p.dropped) >= p.cfg.DropEvery || now.Before(p.dropped)
 	if p.settles != nil {
+		if drops {
+			p.repair(ctx)
+		}
 		if line := p.settles.take().line(); line != "" {
 			p.logf("%s", line)
 		}
 	}
-	now := p.cfg.Clock()
-	if p.dropped.IsZero() || now.Sub(p.dropped) >= p.cfg.DropEvery || now.Before(p.dropped) {
+	if drops {
 		p.dropped = now
 		p.dropRetired(ctx)
 	}
@@ -250,12 +262,12 @@ func (p *Pending) sweepPacks(ctx context.Context) {
 		now := p.cfg.Clock()
 		for _, pp := range page {
 			p.overdue(pp, now, seen)
-			if len(held.versions) > 0 && pp.Ref != held.ref {
+			if len(held.packs) > 0 && pp.Ref != held.ref {
 				w.start(ctx, held, p.work)
 				held = leaseWork{}
 			}
 			held.ref = pp.Ref
-			held.versions = append(held.versions, pp.CommitVersion)
+			held.packs = append(held.packs, packToWork{pp.CommitVersion, now.Sub(seen[packKey(pp.Ref, pp.CommitVersion)]) >= RecordWait})
 		}
 		if len(page) < p.cfg.Limit {
 			complete = ctx.Err() == nil
@@ -264,16 +276,23 @@ func (p *Pending) sweepPacks(ctx context.Context) {
 		// The page's last lease is held: the next page may carry it on.
 		after = page[len(page)-1]
 	}
-	if len(held.versions) > 0 {
+	if len(held.packs) > 0 {
 		w.start(ctx, held, p.work)
 	}
 }
 
-// leaseWork is a lease's packs a sweep read together, by commit version,
-// in the order it read them.
+// leaseWork is a lease's packs a sweep read together, in the order it read
+// them.
 type leaseWork struct {
-	ref      store.LeaseRef
-	versions []int64
+	ref   store.LeaseRef
+	packs []packToWork
+}
+
+// packToWork is a pack by its commit version, and whether it has waited for
+// RecordWait.
+type packToWork struct {
+	version int64
+	waited  bool
 }
 
 // work does a lease's packs' work: it reads the lease's packs once, and
@@ -284,10 +303,10 @@ func (p *Pending) work(ctx context.Context, lw leaseWork) {
 	if err != nil {
 		return
 	}
-	for _, v := range lw.versions {
+	for _, w := range lw.packs {
 		for _, pack := range packs {
-			if pack.CommitVersion == v {
-				_, _ = p.Do(ctx, lw.ref, pack)
+			if pack.CommitVersion == w.version {
+				_, _ = p.do(ctx, lw.ref, pack, w.waited)
 			}
 		}
 	}
@@ -518,14 +537,20 @@ func bootOf(body []byte) []byte {
 // staged (workEach), after its rows are written (settleWriter); the pack is
 // marked done once every one's is.
 func (p *Pending) Do(ctx context.Context, ref store.LeaseRef, pack store.Pack) (bool, error) {
+	return p.do(ctx, ref, pack, false)
+}
+
+// do is Do, and of a pack that has waited for RecordWait, with Settles, it leaves
+// the winners whose record is still not staged to repair. It drops no staged
+// record of that pack's: one of those can have been staged since.
+func (p *Pending) do(ctx context.Context, ref store.LeaseRef, pack store.Pack, waited bool) (bool, error) {
 	if pack.WorkDoneAt.Valid {
 		return true, nil
 	}
 	winners := make([]winnerWork, 0, len(pack.Winners))
 	for _, w := range pack.Winners {
-		ww := winnerWork{Winner: w, outcome: outcomes[w.Kind]}
-		if err := json.Unmarshal(w.Work, &ww.work); err != nil || ww.work.V != 1 || ww.outcome == "" ||
-			(ww.staged() && len(ww.work.Digest) == 0) {
+		ww, ok := readWork(w)
+		if !ok {
 			p.cfg.Alert(w.AuthorizationID, AlertUnreadableWork)
 			return false, errors.New("auditor: a winner's pending work cannot be read")
 		}
@@ -535,7 +560,13 @@ func (p *Pending) Do(ctx context.Context, ref store.LeaseRef, pack store.Pack) (
 	if p.settles != nil {
 		kept, _ := p.under.LoadOrStore(packKey(ref, pack.CommitVersion), work)
 		work = kept.(*packWork)
-		if every, err := p.workEach(ctx, ref, winners, work); err != nil || !every {
+		late, every, err := p.workEach(ctx, ref, winners, work)
+		if err == nil && waited && len(late) > 0 {
+			var none bool
+			none, err = p.missing(ctx, ref, pack.CommitVersion, late, work)
+			every = every && none
+		}
+		if err != nil || !every || len(late) > 0 && !waited {
 			return false, err
 		}
 	} else {
@@ -560,6 +591,10 @@ func (p *Pending) Do(ctx context.Context, ref store.LeaseRef, pack store.Pack) (
 		return false, err
 	}
 	drop, _ := stagedKeys(winners)
+	if waited && p.settles != nil {
+		// repair can need them: they go once the lease retires.
+		drop = nil
+	}
 	for len(drop) > 0 {
 		n := min(len(drop), stagedBatch)
 		if p.cfg.Store.DropStaged(ctx, drop[:n]...) != nil {
@@ -587,14 +622,35 @@ func newPackWork() *packWork {
 	return &packWork{rows: map[string]bool{}, done: map[string]bool{}, refused: map[string]int64{}}
 }
 
-// workEach does the work of each winner whose record is staged, and reports
-// whether every one's is done. It reads and works them in groups, a group at most
-// what one batch of settles' rows takes and its records no more than one write's,
-// so a pack of long records is never held whole; and it reads no record again of a
-// winner that is done, so one that is late costs only its own read each sweep.
-func (p *Pending) workEach(ctx context.Context, ref store.LeaseRef, winners []winnerWork, work *packWork) (bool, error) {
+// workEach does the work of each winner whose record is staged, and returns those
+// whose record is not, and whether every other one's work is done. It reads no
+// record again of a winner that is done, so one that is late costs only its own
+// read each sweep.
+func (p *Pending) workEach(ctx context.Context, ref store.LeaseRef, winners []winnerWork, work *packWork) (late []winnerWork, every bool, err error) {
 	left := slices.DeleteFunc(slices.Clone(winners), func(w winnerWork) bool { return work.done[w.AuthorizationID] })
-	every := true
+	every = true
+	err = p.inGroups(ctx, left, func(group []winnerWork) error {
+		if err := p.settles.write(ctx, ref, group, work); err != nil {
+			return err
+		}
+		return p.record(ctx, ref, slices.DeleteFunc(group, func(w winnerWork) bool {
+			if w.staged() && !w.found {
+				late = append(late, w)
+				return true
+			}
+			waits := w.Kind == "settle" && !work.rows[w.AuthorizationID]
+			every = every && !waits
+			return waits
+		}), work)
+	})
+	return late, every, err
+}
+
+// inGroups reads the winners' staged records, and has each group of them worked
+// in turn: a group is at most what one batch of settles' rows takes, and its
+// records no more than one write's, so a pack of long records is never held whole.
+func (p *Pending) inGroups(ctx context.Context, winners []winnerWork, work func([]winnerWork) error) error {
+	left := slices.Clone(winners)
 	for len(left) > 0 {
 		n := min(len(left), store.MaxSettleWinners)
 		group := slices.Clone(left[:n])
@@ -602,7 +658,7 @@ func (p *Pending) workEach(ctx context.Context, ref store.LeaseRef, winners []wi
 		keys, take := stagedKeys(group)
 		records, more, err := p.cfg.Store.ReadStagedUpTo(ctx, recordBatch.bytes, keys...)
 		if err != nil {
-			return false, err
+			return err
 		}
 		take(records)
 		if more {
@@ -615,19 +671,11 @@ func (p *Pending) workEach(ctx context.Context, ref store.LeaseRef, winners []wi
 				return false
 			})
 		}
-		if err := p.settles.write(ctx, ref, group, work); err != nil {
-			return false, err
-		}
-		ready := slices.DeleteFunc(group, func(w winnerWork) bool {
-			waits := w.staged() && !w.found || w.Kind == "settle" && !work.rows[w.AuthorizationID]
-			every = every && !waits
-			return waits
-		})
-		if err := p.record(ctx, ref, ready, work); err != nil {
-			return false, err
+		if err := work(group); err != nil {
+			return err
 		}
 	}
-	return every, nil
+	return nil
 }
 
 // record publishes the winners' outcomes, and once every one is acknowledged

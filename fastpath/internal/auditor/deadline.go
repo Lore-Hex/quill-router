@@ -382,6 +382,31 @@ func (s boundPendingStore) RetiredStaged(ctx context.Context, limit int) ([]stor
 	})
 }
 
+func (s boundPendingStore) QuarantineUnstaged(ctx context.Context, ref store.LeaseRef, version int64, winners []store.UnstagedWinner) ([]string, error) {
+	return call(s.bound, ctx, "quarantine unstaged", ref.LeaseID, func(ctx context.Context) ([]string, error) {
+		return s.s.QuarantineUnstaged(ctx, ref, version, winners)
+	})
+}
+
+func (s boundPendingStore) ReadQuarantine(ctx context.Context, after string, limit int) ([]store.QuarantineEntry, error) {
+	return call(s.bound, ctx, "read quarantine", "", func(ctx context.Context) ([]store.QuarantineEntry, error) {
+		return s.s.ReadQuarantine(ctx, after, limit)
+	})
+}
+
+func (s boundPendingStore) ClearMissing(ctx context.Context, ids []string) error {
+	_, err := call(s.bound, ctx, "clear missing", "", func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, s.s.ClearMissing(ctx, ids)
+	})
+	return err
+}
+
+func (s boundPendingStore) Retired(ctx context.Context, refs []store.LeaseRef) (map[store.LeaseRef]bool, error) {
+	return call(s.bound, ctx, "retired leases", "", func(ctx context.Context) (map[store.LeaseRef]bool, error) {
+		return s.s.Retired(ctx, refs)
+	})
+}
+
 // boundSettleRowStore is the settle writer's SettleRowStore, each call under
 // the deadline.
 type boundSettleRowStore struct {

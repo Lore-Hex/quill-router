@@ -30,7 +30,7 @@ const MaxSettleBytes = 4 << 20
 // The reasons a won settle is kept in tr_lease_quarantine
 // (docs/design/fast-admission-terminals.md, section 4.4). None of its rows is
 // written, but for QuarantineUnbooked. WriteSettles finds the first five; the
-// rest are its caller's.
+// rest are its caller's, and QuarantineUnstaged has one more.
 const (
 	// QuarantineRowMissing: no authorization row.
 	QuarantineRowMissing = "row_missing"
@@ -622,15 +622,9 @@ func settleTheRest(ctx context.Context, txn *spanner.ReadWriteTransaction, won [
 // quarantine keeps a winner for a person, with its record. One that
 // is there for another reason keeps its place in the archive and its time.
 func quarantine(w WonSettle, reason string, has bool) (*spanner.Mutation, error) {
-	row := map[string]any{"authorization_id": w.Winner.AuthorizationID, "reason": reason, "record": w.Record}
 	if has {
-		return spanner.UpdateMap("tr_lease_quarantine", row), nil
+		return spanner.UpdateMap("tr_lease_quarantine", map[string]any{"authorization_id": w.Winner.AuthorizationID,
+			"reason": reason, "record": w.Record}), nil
 	}
-	entry, err := json.Marshal(w.Winner)
-	if err != nil {
-		return nil, err
-	}
-	row["workspace_id"], row["lease_id"], row["winner"] = w.Ref.Workspace, w.Ref.LeaseID, entry
-	row["quarantined_at"] = spanner.CommitTimestamp
-	return spanner.InsertMap("tr_lease_quarantine", row), nil
+	return quarantineEntry(w.Ref, w.Winner, reason, w.Record)
 }

@@ -77,6 +77,10 @@ type settleTally struct {
 	// missed is the key usage whose shard had no row, and unbooked the part of
 	// it on keys that have no row left.
 	missed, unbooked int64
+	// missing is the winners whose record never came in time, repaired those
+	// that had one after all, retired those whose lease has retired, and waiting
+	// those still in the table.
+	missing, repaired, retired, waiting int
 }
 
 func newSettleWriter(cfg SettleRowsConfig, b bound, alert func(subject, what string), clock func() time.Time) (*settleWriter, error) {
@@ -369,6 +373,19 @@ func (w *settleWriter) batch(ctx context.Context, ref store.LeaseRef, batch []*w
 // subject has the lease's id for it, the row's once its envelope has shown whose it
 // is, the reason, and the fixed names of what was wrong, never a value.
 func (w *settleWriter) tell(s *wonSettle, reason string) bool {
+	subject := s.AuthorizationID
+	if s.own {
+		subject = s.id + " lease_auth=" + s.AuthorizationID
+	}
+	subject += " reason=" + reason
+	if reason == s.reason {
+		subject += shownDiffs(s.names)
+	}
+	return w.tellOf(subject)
+}
+
+// tellOf is tell, of a subject.
+func (w *settleWriter) tellOf(subject string) bool {
 	w.mu.Lock()
 	if now := w.clock(); now.Sub(w.spanStart) >= alertSpan {
 		w.spanStart, w.told = now, 0
@@ -379,14 +396,6 @@ func (w *settleWriter) tell(s *wonSettle, reason string) bool {
 	}
 	w.told++
 	w.mu.Unlock()
-	subject := s.AuthorizationID
-	if s.own {
-		subject = s.id + " lease_auth=" + s.AuthorizationID
-	}
-	subject += " reason=" + reason
-	if reason == s.reason {
-		subject += shownDiffs(s.names)
-	}
 	w.alert(subject, AlertSettleQuarantined)
 	return true
 }
@@ -405,6 +414,10 @@ func (w *settleWriter) add(t settleTally) {
 	w.tally.untold += t.untold
 	w.tally.missed += t.missed
 	w.tally.unbooked += t.unbooked
+	w.tally.missing += t.missing
+	w.tally.repaired += t.repaired
+	w.tally.retired += t.retired
+	w.tally.waiting += t.waiting
 }
 
 // readKeys reads the rows of some primary keys, a batch at a time.
@@ -591,6 +604,7 @@ func (t settleTally) line() string {
 		return ""
 	}
 	return fmt.Sprintf("auditor: settle rows: written=%d already=%d unmarked=%d quarantined=%d untold=%d refused=%d "+
-		"usage_off_its_shard=%d usage_unbooked=%d",
-		t.written, t.already, t.unmarked, t.quarantined, t.untold, t.refused, t.missed, t.unbooked)
+		"usage_off_its_shard=%d usage_unbooked=%d record_missing=%d repaired=%d retired=%d waiting=%d",
+		t.written, t.already, t.unmarked, t.quarantined, t.untold, t.refused, t.missed, t.unbooked,
+		t.missing, t.repaired, t.retired, t.waiting)
 }
