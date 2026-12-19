@@ -12,7 +12,9 @@ that submits its work, and one that joins a thread or takes a result is as late.
 
 Two threads that wait at once, each for a clock of its own, are not told from
 two that wait in turn: once one has joined the other, a clock may be later by
-both, and is never earlier than by the longer.
+both, and is never earlier than by the longer. And a plain event, a queue or a
+lock that one thread ends another's wait on hands on none of its waits: a test
+that needs those has a PatientEvent.
 
 tests/conftest.py imports this before the application, which keeps references
 of its own to time.sleep.
@@ -31,13 +33,14 @@ import time
 from collections.abc import Callable, Iterator
 from typing import Any, NamedTuple
 
+from anyio._backends._asyncio import CancelScope
+
 _SLEEP = time.sleep
 _COND_WAIT = threading.Condition.wait
 _START = threading.Thread.start
 _JOIN = threading.Thread.join
 _LOOP_TIME = asyncio.BaseEventLoop.time
 _CALL_AT = asyncio.BaseEventLoop.call_at
-_RESCHEDULE = asyncio.Timeout.reschedule
 _FUTURE = concurrent.futures.Future
 _FUTURE_INIT = _FUTURE.__init__
 _FUTURE_RUN = _FUTURE.set_running_or_notify_cancel
@@ -240,15 +243,19 @@ def _loop_time(self: asyncio.BaseEventLoop) -> float:
     return float(own["metered_read"])
 
 
-@functools.wraps(_RESCHEDULE)
-def _reschedule(self: asyncio.Timeout, when: float | None) -> None:
-    # `when` is so long after the time that its caller has just read.
-    own = asyncio.get_running_loop().__dict__
-    own["metered_held"] = True
-    try:
-        _RESCHEDULE(self, when)
-    finally:
-        own["metered_held"] = False
+def _at_the_time_read(start: Callable[..., None]) -> Callable[..., None]:
+    """One that starts a timer for an instant, which its caller has worked out
+    from the loop's time, and reads that again for itself: here it stands."""
+    @functools.wraps(start)
+    def starts(*args: Any) -> None:
+        own = asyncio.get_running_loop().__dict__
+        own["metered_held"] = True
+        try:
+            start(*args)
+        finally:
+            own["metered_held"] = False
+
+    return starts
 
 
 @functools.wraps(_CALL_AT)
@@ -261,7 +268,8 @@ def _call_at(
         return _CALL_AT(self, when, callback, *args, context=context)
     if self.get_debug():
         self._check_callback(callback, "call_at")  # type: ignore[attr-defined]
-    began, delay = mark(), when - self.__dict__.get("metered_read", when)
+    # An instant has lost some of what was added to make it: rounded, it is that.
+    began, delay = mark(), round(when - self.__dict__.get("metered_read", when), 9)
 
     def ran_out(*args: Any) -> None:
         _ran_out(delay, began)  # Timers run side by side.
@@ -280,7 +288,8 @@ queue.Queue.get = _in_full(queue.Queue.get, queue.Empty)  # type: ignore[method-
 queue.Queue.put = _in_full(queue.Queue.put, queue.Full)  # type: ignore[method-assign]
 asyncio.BaseEventLoop.time = _loop_time  # type: ignore[method-assign]
 asyncio.BaseEventLoop.call_at = _call_at  # type: ignore[method-assign]
-asyncio.Timeout.reschedule = _reschedule  # type: ignore[method-assign]
+asyncio.Timeout.reschedule = _at_the_time_read(asyncio.Timeout.reschedule)  # type: ignore[method-assign]
+CancelScope._timeout = _at_the_time_read(CancelScope._timeout)  # type: ignore[method-assign]
 _FUTURE.__init__ = _future_init  # type: ignore[method-assign]
 _FUTURE.set_running_or_notify_cancel = _future_run  # type: ignore[method-assign]
 _FUTURE.set_result = _future_end(_FUTURE.set_result)  # type: ignore[method-assign]

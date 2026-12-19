@@ -11,6 +11,7 @@ import itertools
 import queue
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
@@ -31,7 +32,11 @@ from tests.real_time_free import (
 )
 from trusted_router import request_body_limit, storage_gcp_io
 from trusted_router import storage_gcp_leased_key_usage as usage
+from trusted_router.routes.token_exchange_not_found import NewYorkNotFound
 from trusted_router.services import fastpath_frontdoor, safe_egress
+from trusted_router.services.trust_release import TrustReleaseResolver
+from trusted_router.storage_gcp_credit_shards import CreditShardCountCache
+from trusted_router.workspace_billing_gate import FifoKeyedGate
 
 SHORT = 1e-6
 
@@ -442,27 +447,43 @@ def test_a_loops_timer_is_as_long_as_it_was_asked_for(loop, limit, waits: int) -
     assert clock.monotonic() == pytest.approx(waits * SHORT, rel=1e-2)
 
 
-def test_anyios_timer_spends_its_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    """AnyIO looks at the loop's time for itself; here that moves only while the
-    loop waits."""
-    clock, moved = FakeClock(0.0), [100.0]
-    monkeypatch.setattr(metered_waits, "_LOOP_TIME", lambda loop: moved[0])
+async def _asyncio_limit(seconds: float) -> None:
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(seconds):
+            await asyncio.Event().wait()
+
+
+async def _anyio_limit(seconds: float) -> None:
+    with anyio.move_on_after(seconds):
+        await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("wait", [asyncio.sleep, _asyncio_limit, _anyio_limit])
+def test_a_timer_is_exactly_as_long_as_it_was_asked_for(wait, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Though the time goes on between two looks at the loop's clock, as AnyIO
+    takes, and a float cannot hold all of the sum that the timer is set for."""
+    clock, now = FakeClock(0.0), [32760.01]
+    assert now[0] + 15.0 - now[0] != 15.0
+
+    def look(loop: object) -> float:
+        now[0] += 2**-10
+        return now[0]
+
+    monkeypatch.setattr(metered_waits, "_LOOP_TIME", look)
 
     async def main() -> None:
         loop = asyncio.get_running_loop()
         select = loop._selector.select
 
         def skip(timeout: float | None = None):
-            moved[0] += timeout or 0.0
+            now[0] += timeout or 0.0
             return select(0)
 
         monkeypatch.setattr(loop._selector, "select", skip)
-        with anyio.move_on_after(2.0) as scope:
-            await asyncio.Event().wait()
-        assert scope.cancelled_caught
+        await wait(15.0)
 
     asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop)
-    assert clock.monotonic() == 2.0
+    assert clock.monotonic() == 15.0
 
 
 @contextlib.asynccontextmanager
@@ -573,3 +594,15 @@ def test_what_is_here_already_comes_in_any_limit_that_is_not_spent(module) -> No
     with pytest.raises(TimeoutError):
         asyncio.run(module.asyncio.wait_for(late, timeout=0))
     assert inspect.getcoroutinestate(late) == inspect.CORO_CLOSED
+
+
+def test_production_goes_by_the_machines_clock(
+    front_door_default_clock: Callable[[], float], cold_shard_counts_wait_for_their_read: Callable[[], float]
+) -> None:
+    """The tests of these give them a clock of their own. Each measures how long
+    ago something was, which a clock of the process's work would not."""
+    assert front_door_default_clock is cold_shard_counts_wait_for_their_read is time.monotonic
+    for of, name in ((CreditShardCountCache, "clock"), (FifoKeyedGate, "clock"), (NewYorkNotFound, "clock"),
+                     (TrustReleaseResolver, "monotonic")):
+        assert inspect.signature(of).parameters[name].default is time.monotonic, of
+    assert inspect.signature(TrustReleaseResolver).parameters["wall_clock"].default is time.time

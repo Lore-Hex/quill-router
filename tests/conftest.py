@@ -602,15 +602,18 @@ def cold_shard_counts_wait_for_their_read():
     the key's shard count, and books on shard 0 without it. Here it waits until
     the read is done, however late the thread starts, and a count read once
     does not expire unless the test moves a clock of its own: a busy machine
-    changes neither the shard nor the reads a test counts."""
+    changes neither the shard nor the reads a test counts. Yields the clock
+    that production gives the cache."""
     from tests.real_time_free import PatientThreading, StillTime
     from trusted_router import storage_gcp_leased_key_usage as usage
 
+    defaults = usage.LeasedKeyUsageShardCache.__init__.__kwdefaults__
+    clock = defaults['clock']
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(usage, 'threading', PatientThreading())
         patch.setattr(usage, 'time', StillTime())
-        patch.setitem(usage.LeasedKeyUsageShardCache.__init__.__kwdefaults__, 'clock', StillTime.monotonic)
-        yield
+        patch.setitem(defaults, 'clock', StillTime.monotonic)
+        yield clock
 
 
 @pytest.fixture(autouse=True)
