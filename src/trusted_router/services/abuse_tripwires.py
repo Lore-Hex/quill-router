@@ -15,7 +15,8 @@ Primary signals (each one alone raises an alert):
   (a top-up on record, or over ``FUNDED_MIN_WORKSPACE_SPEND`` of Credits spend
   in the window). An operator hopping between freshly funded accounts carries
   the same conversation along.
-* ``starter_credit_farm``: the same shared session where no workspace is
+* ``starter_credit_farm``: the same shared session, in
+  ``STARTER_CREDIT_FARM_MIN_WORKSPACES`` or more workspaces, where none is
   funded. One client conversation walks through fresh accounts one after
   another, spending each signup credit and moving on. A different abuse with
   a different remedy (the signup gate), so it is its own Sentry issue and
@@ -72,12 +73,20 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Protocol
 
 from trusted_router.config import Settings
+from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
+from trusted_router.safe_logging import safe_log
 from trusted_router.synthetic.alerts import ops_alert
+from trusted_router.typed_balance import live_credit_summary
 
 log = logging.getLogger(__name__)
 
 SHARED_SESSION_WINDOW = dt.timedelta(days=7)
 SHARED_SESSION_MIN_WORKSPACES = 2
+# Unfunded accounts on one conversation before it is a farm worth a person's
+# time. Two with no more than free credit each have cents at stake and leave
+# nothing to decide, so they are logged (``_only_free_credit``). This is a limit
+# on what is worth an alert, not proof that neither ever paid.
+STARTER_CREDIT_FARM_MIN_WORKSPACES = 3
 # How far back a pause looks for workspaces that shared a session with it.
 LINKED_LOOKBACK_WINDOW = dt.timedelta(days=30)
 # Sessions the lookback takes, newest first. Far past real volume (tens a
@@ -128,7 +137,6 @@ ALERT_FINGERPRINTS: dict[str, list[str]] = {
         "starter_credit_farm",
         "linked_to_latched",
         "single_model_concentration",
-        "new_github_account",
         "linked_latch",
         "deferred",
     )
@@ -415,6 +423,30 @@ def _session_funded(row: Mapping[str, Any], contexts: Iterable[WorkspaceContext]
         return True
 
 
+def _only_free_credit(store: Any, workspace_ids: Iterable[str]) -> bool:
+    """Whether the credit on each ledger, spent or not, is within free credit.
+
+    ``_session_funded`` infers payment from acquisition records and spend, which
+    can miss one. Unknown is False. So is a paused workspace: its credit may have
+    been taken back, and a link to it is worth a look. The pause is read again,
+    because this sweep may have just set it. The balances are read one after the
+    other: credit moved between the two in those milliseconds can hide a pair,
+    which is not worth a read across both.
+    """
+    for workspace_id in workspace_ids:
+        try:
+            workspace = store.get_workspace(workspace_id)
+            if workspace is None or workspace.billing_paused:
+                return False
+            credit = live_credit_summary(workspace_id, store=store)
+        except Exception:  # noqa: BLE001 - unknown, so the pair still alerts
+            safe_log(log, logging.WARNING, "abuse_tripwire.credit_read_failed", exc_info=True)
+            return False
+        if credit is None or credit["total_credits"] > DEFAULT_SIGNUP_CREDIT_MICRODOLLARS:
+            return False
+    return True
+
+
 def evaluate_concentration(
     rows: Iterable[Mapping[str, Any]],
     *,
@@ -533,6 +565,18 @@ def run_tripwire_sweep(
         signal = finding.tags["abuse_signal"]
         try:
             if not _is_news(store, finding):
+                continue
+            if (
+                signal == "starter_credit_farm"
+                and len(finding.workspace_ids) < STARTER_CREDIT_FARM_MIN_WORKSPACES
+                and _only_free_credit(store, finding.workspace_ids)
+            ):
+                # After _is_news, which settles old count claims, and unclaimed:
+                # one more account still alerts and names them all.
+                safe_log(
+                    log, logging.INFO, "abuse_tripwire.unfunded_pair session=%s ws=%s",
+                    session, " ".join(finding.workspace_ids),
+                )
                 continue
             if sent.get(signal, 0) >= MAX_ALERTS_PER_SIGNAL:
                 # Unclaimed, so a later hourly sweep picks these up.
@@ -762,25 +806,27 @@ def run_hourly_tripwire_sweep(
     )
 
 
-def alert_new_github_signup(
+def log_new_github_signup(
     *,
     workspace_id: str,
     github_created_at: str | None,
     now: dt.datetime | None = None,
 ) -> bool:
-    """Signup-time context alert for a GitHub account under a day old.
+    """Log a signup whose GitHub account is under a day old. True when it was.
 
-    Detect only: the signup proceeds (it already receives no starter credit).
+    Not an alert: the signup proceeds, it already receives no starter credit,
+    and alone it leaves nobody anything to do. It is context. The hourly sweep
+    reads the same fact from the owner's record and names it beside a real
+    finding, and the PayPal guard refuses such an account's top-up.
     """
     current = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
     if not github_account_was_new(github_created_at, current):
         return False
     created = parse_time(github_created_at)
     age_minutes = int((current - created).total_seconds() // 60) if created else -1
-    return ops_alert(
-        "abuse.signal new_github_account "
-        f"workspace={workspace_id} signals=new_github_account github_age_minutes={age_minutes}",
-        fingerprint=ALERT_FINGERPRINTS["new_github_account"],
-        tags={"tr_component": "abuse_tripwire", "abuse_signal": "new_github_account", "workspace_id": workspace_id},
-        claim_detail=workspace_id,
+    # Runs inside the signup: a failing log handler must not stop it.
+    safe_log(
+        log, logging.INFO, "abuse.signal new_github_account workspace=%s github_age_minutes=%s",
+        workspace_id, age_minutes,
     )
+    return True

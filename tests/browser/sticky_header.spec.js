@@ -19,17 +19,15 @@ for (const width of [1440, 1280, 1201, 1200, 881, 880, 601, 600, 390, 320]) {
       await expect(mark).toHaveCSS("width", "27px");
       await expect(mark).toHaveCSS("height", "27px");
       const search = await page.locator(".trnav .search").boundingBox();
-      // The lockup is the name plus "from NY Token Exchange": one line at 1201px and up,
-      // stacked under the name from 601px to 1200px. At 600px and under the name is hidden
-      // and the byline moves into the menu instead.
+      // The lockup is the name with "from NY Token Exchange" stacked under it. At 600px
+      // and under the name is hidden and the byline moves into the menu instead.
       const lockup = await page.locator(".trnav .brand-lockup").boundingBox();
       const byline = page.locator(".trnav .brand-parent");
       if (width > 600) {
         await expect(byline).toBeVisible();
         await expect(byline).toHaveAccessibleName("from NY Token Exchange (opens nytokenexchange.com in a new tab)");
         const bylineBox = await byline.boundingBox();
-        if (width <= 1200) expect(bylineBox.y).toBeGreaterThanOrEqual(brand.y + brand.height / 2);
-        else expect(Math.abs(bylineBox.y + bylineBox.height / 2 - brand.y - brand.height / 2)).toBeLessThan(1);
+        expect(bylineBox.y).toBeGreaterThanOrEqual(brand.y + brand.height / 2);
       } else {
         await expect(byline).toBeHidden();
       }
@@ -138,6 +136,66 @@ for (const width of [600, 390, 320]) {
     await expect(menuByline).toHaveAttribute("target", "_blank");
   });
 }
+
+for (const width of [1440, 1280, 1100]) {
+  test(`header pairs an outlined Sign in with Sign up at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    for (const path of ["/", "/models", "/pricing"]) {
+      await page.goto(path);
+      const signIn = page.locator(".trnav .signin-alt");
+      const signUp = page.locator(".trnav .signin");
+      await expect(signIn).toHaveText("Sign in");
+      await expect(signUp).toHaveText("Sign up");
+      const [inBox, upBox] = [await signIn.boundingBox(), await signUp.boundingBox()];
+      expect(Math.abs(inBox.width - upBox.width)).toBeLessThan(1);
+      expect(Math.abs(inBox.height - upBox.height)).toBeLessThan(1);
+      expect(Math.abs(upBox.x - inBox.x - inBox.width - 10)).toBeLessThan(1);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0);
+    }
+    await page.locator(".trnav .signin-alt").click();
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+  });
+}
+
+for (const width of [1099, 881]) {
+  test(`header keeps one account button at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto("/");
+    await expect(page.locator(".trnav .signin-alt")).toBeHidden();
+    await expect(page.locator("#homepage-nav .nav-signin")).toBeHidden();
+    await expect(page.locator(".trnav .signin")).toHaveText("Sign up");
+  });
+}
+
+for (const width of [880, 390]) {
+  test(`menu opens with Sign in first at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto("/");
+    await expect(page.locator(".trnav .signin-alt")).toBeHidden();
+    await page.locator(".trnav .menu").click();
+    const first = page.locator("#homepage-nav > *").first();
+    await expect(first).toHaveText("Sign in");
+    await first.click();
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+    await expect(page.locator("#homepage-nav")).toBeHidden();
+    // Closing the dialog returns focus to the menu button, since the item is hidden again.
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".trnav .menu")).toBeFocused();
+  });
+}
+
+test("signed-in visitors get one Console link and no Sign in controls", async ({ context, page, baseURL }) => {
+  await context.addCookies([{ name: "tr_signed_in", value: "1", url: baseURL }]);
+  // Hidden by the stylesheet before any script runs, so the buttons never flash.
+  await page.route("**/static/dashboard.js*", route => route.abort());
+  await page.goto("/pricing");
+  await expect(page.locator("html")).toHaveClass(/signed-in/);
+  await expect(page.locator(".trnav .signin-alt")).toBeHidden();
+  await page.unroute("**/static/dashboard.js*");
+  await page.goto("/");
+  await expect(page.locator(".trnav [data-header-signin]")).toHaveCount(0);
+  await expect(page.locator(".trnav .signin")).toHaveText("Console");
+});
 
 for (const width of [880, 601]) {
   test(`menu does not repeat the NY Token Exchange byline at ${width}px`, async ({ page }) => {

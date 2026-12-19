@@ -18,6 +18,7 @@ from trusted_router.services import (
     paused_topup,
     paypal_billing,
     paypal_topup_guard,
+    trust_recovery,
 )
 from trusted_router.services.auto_refill import AutoRefillOutcome, maybe_charge_after_settle
 from trusted_router.services.paused_topup import (
@@ -38,6 +39,7 @@ from trusted_router.services.paypal_topup_guard import (
     owner_is_established,
 )
 from trusted_router.storage import STORE, InMemoryStore
+from trusted_router.typed_balance import live_credit_summary
 
 NOW = dt.datetime(2026, 11, 25, 12, 0, tzinfo=dt.UTC)
 
@@ -578,6 +580,22 @@ def _reversal_event(capture_id: str = "CAPTURE-W", event_id: str = "WH-REV") -> 
     }
 
 
+def _dispute_event(capture_id: str = "CAPTURE-W", event_id: str = "WH-DISPUTE") -> dict[str, Any]:
+    return {
+        "id": event_id,
+        "event_type": "CUSTOMER.DISPUTE.CREATED",
+        "create_time": "2026-11-24T00:00:00Z",
+        "resource": {
+            "dispute_id": f"PP-D-{capture_id}",
+            "status": "OPEN",
+            "disputed_transactions": [{"seller_transaction_id": capture_id}],
+            "dispute_amount": {"currency_code": "USD", "value": "26.06"},
+            "create_time": "2026-11-24T00:00:00Z",
+            "update_time": "2026-11-24T00:00:00Z",
+        },
+    }
+
+
 def _refund_event(capture_id: str = "CAPTURE-W") -> dict[str, Any]:
     return {
         "id": "WH-REFUND",
@@ -666,6 +684,117 @@ def test_reversal_on_established_workspace_alerts_without_latching(alerts: list[
     workspace = STORE.get_workspace(workspace_id)
     assert workspace is not None and "abuse" not in workspace.billing_pause_causes
     assert len(alerts) == 1 and "alert_only_established" in alerts[0]
+
+
+@pytest.mark.parametrize("established", [True, False])
+@pytest.mark.parametrize("auto_latch", [True, False])
+def test_a_further_dispute_on_a_paused_workspace_does_not_alert_again(
+    alerts: list[str], caplog: pytest.LogCaptureFixture, established: bool, auto_latch: bool,
+) -> None:
+    settings = _settings(paypal_adverse_auto_latch=auto_latch)
+    with TestClient(create_app(settings, init_observability=False)) as client:
+        workspace_id, user_id = _account()
+        if established:
+            _make_established(user_id)
+        _webhook(client, _capture_event(workspace_id, user_id))
+        _latch(workspace_id, "ops-earlier")
+        data = _webhook(client, _reversal_event())
+    assert data["adverse"] == ["applied"]
+    assert data["latches"] == [{"workspace_id": workspace_id, "action": "already_latched"}]
+    assert alerts == []
+    assert f"paypal.adverse already_latched workspace={workspace_id}" in caplog.text
+    # The dispute still goes on the record wherever it would have latched.
+    refs = {event.adverse_ref for event in STORE.target.trust_events.values() if event.kind == "abuse"}
+    assert len(refs - {"ops-earlier"}) == (1 if auto_latch and not established else 0)
+
+
+def test_a_first_dispute_alerts_when_the_credit_was_already_spent(
+    alerts: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The reversal itself pauses the workspace to recover the money. That is
+    # not a review for abuse, so the dispute still latches and still alerts.
+    with TestClient(create_app(_settings(), init_observability=False)) as client:
+        workspace_id, user_id = _account()
+        _webhook(client, _capture_event(workspace_id, user_id))
+        balance = live_credit_summary(workspace_id, store=STORE)
+        assert balance is not None
+        spent = int(balance["total_credits"]) - 1
+        assert STORE.debit_workspace_guarded(workspace_id, spent, "spend:all", kind="transfer_out")
+        causes_seen: list[list[str]] = []
+        record = InMemoryStore.record_workspace_abuse_and_demote
+
+        def watched(self: InMemoryStore, workspace_id: str, **kwargs: Any) -> bool:
+            workspace = self.get_workspace(workspace_id)
+            assert workspace is not None
+            causes_seen.append(list(workspace.billing_pause_causes))
+            return record(self, workspace_id, **kwargs)
+
+        monkeypatch.setattr(InMemoryStore, "record_workspace_abuse_and_demote", watched)
+        data = _webhook(client, _reversal_event())
+    assert causes_seen == [["principal_recovery"]]
+    assert data["latches"] == [{"workspace_id": workspace_id, "action": "latched"}]
+    assert len(alerts) == 1 and "latched" in alerts[0]
+
+
+@pytest.mark.parametrize("paused", [True, False])
+def test_spent_credit_lost_to_a_reversal_alerts_unless_already_paused(
+    alerts: list[str], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, paused: bool,
+) -> None:
+    # Both alerts a reversal can raise: the dispute, and the loss the store reports.
+    losses: list[str] = []
+    monkeypatch.setattr(trust_recovery, "ops_alert", lambda message, **_k: losses.append(message) or True)
+    with TestClient(create_app(_settings(), init_observability=False)) as client:
+        workspace_id, user_id = _account()
+        _webhook(client, _capture_event(workspace_id, user_id))
+        balance = live_credit_summary(workspace_id, store=STORE)
+        assert balance is not None
+        spent = int(balance["total_credits"]) - 1
+        assert STORE.debit_workspace_guarded(workspace_id, spent, "spend:all", kind="transfer_out")
+        if paused:
+            _latch(workspace_id, "ops-earlier")
+        _webhook(client, _reversal_event())
+    assert (len(losses), len(alerts)) == ((0, 0) if paused else (1, 1))
+    reported = caplog.text if paused else losses[0]
+    assert f"trust.unrecovered_principal workspace_id={workspace_id} unrecovered_micro=" in reported
+
+
+ADVERSE = {"reversal": (_reversal_event, "paypal-adverse:reversal:{}"),
+           "dispute": (_dispute_event, "paypal-adverse:dispute:PP-D-{}")}
+
+
+@pytest.mark.parametrize("kind", ADVERSE)
+def test_each_dispute_on_a_paused_workspace_is_recorded_under_its_own_reference(
+    alerts: list[str], kind: str,
+) -> None:
+    event, reference = ADVERSE[kind]
+    with TestClient(create_app(_settings(), init_observability=False)) as client:
+        workspace_id, user_id = _account()
+        for capture in ("CAP-1", "CAP-2"):
+            assert _webhook(client, _capture_event(workspace_id, user_id, capture))["credited"] is True
+        actions = [
+            _webhook(client, event(capture, f"WH-ADV-{capture}"))["latches"][0]["action"]
+            for capture in ("CAP-1", "CAP-2")
+        ]
+    assert actions == ["latched", "already_latched"]
+    assert len(alerts) == 1
+    recorded = {event.adverse_ref for event in STORE.target.trust_events.values() if event.kind == "abuse"}
+    assert recorded == {reference.format("CAP-1"), reference.format("CAP-2")}
+
+
+@pytest.mark.parametrize("kind", ADVERSE)
+def test_a_dispute_after_the_pause_was_lifted_alerts_again(alerts: list[str], kind: str) -> None:
+    event, _ = ADVERSE[kind]
+    with TestClient(create_app(_settings(), init_observability=False)) as client:
+        workspace_id, user_id = _account()
+        for capture in ("CAP-1", "CAP-2"):
+            assert _webhook(client, _capture_event(workspace_id, user_id, capture))["credited"] is True
+        _webhook(client, event("CAP-1", "WH-ADV-1"))
+        assert STORE.clear_workspace_abuse_pause(
+            workspace_id, abuse_ref=_abuse_ref(workspace_id), operator_identity="ops", reason="reviewed",
+        )
+        data = _webhook(client, event("CAP-2", "WH-ADV-2"))
+    assert data["latches"] == [{"workspace_id": workspace_id, "action": "latched"}]
+    assert len(alerts) == 2
 
 
 def test_auto_latch_off_only_alerts_would_latch(alerts: list[str]) -> None:
@@ -762,13 +891,15 @@ def test_tripwire_latches_linked_siblings_when_enabled(monkeypatch: pytest.Monke
 def test_unfunded_farm_never_latches_siblings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(abuse_tripwires, "ops_alert", lambda *_a, **_k: True)
     latched, sibling, _ = _ring()
+    third, _ = _account("third@example.com")
     reader = _Reader([{
-        "session_id": "sess-farm", "workspace_ids": [latched, sibling],
+        "session_id": "sess-farm", "workspace_ids": [latched, sibling, third],
         "app": "cli", "max_workspace_microdollars": 100_000,
     }])
-    abuse_tripwires.run_tripwire_sweep(
+    emitted = abuse_tripwires.run_tripwire_sweep(
         reader, STORE, now=NOW, emit=lambda _f: True, auto_latch_linked=True,
     )
+    assert [finding.tags["abuse_signal"] for finding in emitted] == ["starter_credit_farm"]
     workspace = STORE.get_workspace(sibling)
     assert workspace is not None and not workspace.billing_paused
 
