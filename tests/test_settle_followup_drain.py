@@ -708,8 +708,8 @@ def test_both_days_over_the_budget_are_two_mails(
 def test_the_older_days_mark_that_comes_last_changes_nothing(
     drain: Drain, last: dt.datetime,
 ) -> None:
-    """Its worker read the key, and sent its mail, before another told of the next day,
-    or that one's before another told of the older."""
+    """Its worker read the key, and was sending its mail, as another told of the next
+    day, or that one's as another told of the older."""
     first = TOMORROW if last == TODAY else TODAY
     drain.table.now = max(drain.table.now, last)
     drain.table.batch(windows={("daily", last): 1_200}, workspace=False)
@@ -997,6 +997,20 @@ def test_a_mail_that_was_not_sent_is_sent_later(drain: Drain, sent: Any) -> None
     drain.table.now += dt.timedelta(minutes=5)
     assert drain.run() == {"finished": 1} and len(drain.marker()) == 2
     assert ["monthly" in each.subject for each in drain.mail] == [True, False]
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_a_mail_says_whether_the_key_still_works(drain: Drain, disabled: bool) -> None:
+    """Its owner can have disabled the key since, and is told what it spent all the same."""
+    drain.sending = [False]
+    drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
+    assert drain.run() == {"put_off": 1}
+    STORE.update_key(drain.key, {"disabled": disabled})
+    drain.table.now += dt.timedelta(minutes=5)
+    assert drain.run() == {"finished": 1}
+    (mail,) = drain.mail
+    for body, works in ((mail.text_body, "STILL WORKING"), (mail.html_body, "<strong>still working</strong>")):
+        assert (works in body, "has been disabled since" in body) == (not disabled, disabled)
 
 
 @pytest.mark.parametrize("blocked", ["before", "as it is sent"])

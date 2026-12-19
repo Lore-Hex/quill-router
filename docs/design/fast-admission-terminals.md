@@ -1352,9 +1352,10 @@ follow-ups are per workspace and per key:
   that list only once an email was not sent, and an address that is on it ends the
   check, as it does today. One that was blocked and let in again before the worker
   looked, or while a send that failed otherwise waits for its next try, gets the
-  email then, which is as true as it was. No email goes to an address that is on the
-  list as it is sent. Each window instance has an email of its own, where today's
-  path tells of all that a settle crossed in one.
+  email then, which is as true as it was, and says so if the key has been disabled
+  since. The email service looks at the list at the start of each send, as it does
+  for every email. Each window instance has an email of its own, where today's path
+  tells of all that a settle crossed in one.
 - A key can have settles of both kinds in one window, and today's path tells of
   it too. The row is where both write that the owner was told: today's path does
   once its email is sent, and only then, as the marker that it writes on the key
