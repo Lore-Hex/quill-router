@@ -14,6 +14,7 @@
   -H "Authorization: Bearer $TR_MANAGEMENT_KEY"</code></pre>
   <p>Rerank is served on the GCP API hosts: the default <code>{{ api_base_url }}</code> and EU regional <code>https://api-europe-west4.quillrouter.com/v1</code>. It is not yet served on the AWS API host <code>https://api-aws.trustedrouter.com/v1</code> or Azure API host <code>https://api-azure.trustedrouter.com/v1</code>.</p>
   <p>Keep management keys on your server. Use an inference key in your model client.</p>
+  <p id="egress-allowlist"><strong>Sandboxed agents and network allowlists.</strong> If your agent runs where outbound traffic is restricted (a cloud coding agent, a sandbox such as Daytona, or CI), allow <code>api.trustedrouter.com</code> on port 443. That is all an inference-only agent needs. Allow <code>trustedrouter.com</code> on port 443 as well only if the agent reads the docs or <code>llms.txt</code>, or if that environment manages keys. If your base URL is a regional, cloud-specific or Verified-only hostname, allow that hostname in place of the default. A blocked host fails as a connection or proxy error from the sandbox, not as a TrustedRouter JSON error.</p>
 </section>
 
 <section id="nyte-api" class="routing-feature-section" style="margin-top:40px">

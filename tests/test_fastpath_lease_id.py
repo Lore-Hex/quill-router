@@ -365,7 +365,7 @@ def test_leased_insert_without_lease_id_writes_null_and_exact_todays_sql_trace(
     assert "lease_id" not in auth_param_keys
 
 
-def test_leased_insert_with_lease_id_reads_tr_lease_and_uses_26_col_insert(
+def test_leased_insert_with_lease_id_reads_tr_lease_and_names_the_mark(
     seeded: Any, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _store, database, key = seeded
@@ -399,7 +399,10 @@ def test_leased_insert_with_lease_id_reads_tr_lease_and_uses_26_col_insert(
     assert read_idx < batch_idx
     auth_sql, auth_param_keys = batch_entry[2][1]
     assert auth_sql == _INSERT_GATEWAY_AUTHORIZATION_WITH_LEASE_SQL
-    assert "lease_id" in auth_param_keys
+    columns = [each.strip() for each in auth_sql.partition("(")[2].partition(")")[0].split(",")]
+    assert (len(columns), columns[-2:]) == (27, ["lease_id", "lease_mark"])
+    assert {"lease_id", "lease_mark"} <= set(auth_param_keys)
+    assert "lease_mark" in auth_row and auth_row["lease_mark"] is None
 
 
 def test_leased_insert_nanosecond_admit_floor_refuses_and_equal_admits(
