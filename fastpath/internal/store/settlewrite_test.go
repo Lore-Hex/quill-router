@@ -370,8 +370,9 @@ func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 	same(t, wrote(t, ours), before)
 }
 
-// Each winner's end is its own: whatever is wrong with one, the others of its
-// batch are written, and of it nothing is but its quarantine.
+// Each winner's end is its own: whatever is wrong with the others of its
+// batch, the one that can be is written, and of them nothing is but their
+// quarantine.
 func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	settles := pythonSettles(t)
 	s, db := settleDB(t, settles)
@@ -410,7 +411,6 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	want[10].Reason = QuarantineReservation
 	won[11].Rows, won[11].Record, won[11].Unwritable = nil, nil, QuarantineNoRecord
 	want[11].Reason = QuarantineNoRecord
-	want[12] = SettleResult{Done: SettleWritten}
 
 	apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{}, nil))
 	before := wrote(t, db)
@@ -422,20 +422,17 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 			}
 		}
 	}
-	// Only the two written changed a row or made one, but for the quarantine.
+	// Only the one written changed a row or made one, but for the quarantine.
 	for _, row := range wrote(t, db) {
 		if slices.Contains(before, row) || strings.HasPrefix(row, "tr_lease_quarantine ") || strings.HasPrefix(row, "tr_key_limit ") {
 			continue
 		}
-		of := func(w WonSettle) bool {
-			return strings.Contains(row, w.Winner.AuthorizationID+" ") || strings.Contains(row, w.Rows.Generation.ID) ||
-				w.Rows.Benchmark != nil && strings.Contains(row, w.Rows.Benchmark.ID)
-		}
-		if !of(won[0]) && !of(won[12]) {
+		if w := won[0]; !strings.Contains(row, w.Winner.AuthorizationID+" ") && !strings.Contains(row, w.Rows.Generation.ID) &&
+			(w.Rows.Benchmark == nil || !strings.Contains(row, w.Rows.Benchmark.ID)) {
 			t.Errorf("a row of a settle not written:\n%s", row)
 		}
 	}
-	if usage := keyUsage(t, db, "key-vec-1", 0); usage[0] != 1000+won[0].Rows.Usage+won[12].Rows.Usage {
+	if usage := keyUsage(t, db, "key-vec-1", 0); usage[0] != 1000+won[0].Rows.Usage {
 		t.Errorf("the key's usage is %d", usage[0])
 	}
 	kept := readQuarantine(t, db)
