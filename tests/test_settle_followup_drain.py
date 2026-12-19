@@ -217,6 +217,13 @@ def test_a_milestone_that_could_not_be_written_is_tried_again(drain: Drain) -> N
     assert drain.run() == {"finished": 1} and len(drain.milestones) == 2 and not drain.refills
 
 
+def test_a_gate_that_is_forgotten_leaves_nothing_behind(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(acquisition, "_USAGE_CHECK_CACHE_MAX", 1)
+    for workspace in ("ws-first", "ws-second"):
+        acquisition._defer_usage_check(workspace, 60, unwritten=True)
+    assert list(acquisition._usage_check_after) == ["ws-second"] == list(acquisition._usage_check_unwritten)
+
+
 def test_a_milestone_is_told_of_as_unwritten_only_if_it_was(monkeypatch: pytest.MonkeyPatch) -> None:
     """The settle path reads no answer; the drain does."""
     STORE.reset()
