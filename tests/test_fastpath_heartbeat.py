@@ -427,6 +427,27 @@ def test_a_replay_that_its_row_does_not_bear_out_is_a_retry(
     assert _beat(private, boot, _raw())["accepted"] is True
 
 
+@pytest.mark.parametrize("leased", [True, False])
+@pytest.mark.parametrize(("seq", "after"), [(-1, 0), ("0", 0), ("1", 1)], ids=str)
+def test_the_count_of_an_unmarked_row_is_read_as_before(
+    monkeypatch: pytest.MonkeyPatch, seq: Any, after: int, leased: bool,
+) -> None:
+    """One that nothing writes, in its column or as a text in its payload alone,
+    ends no stream."""
+    db, private, boot = _store(leased=leased)
+    _use(monkeypatch, _client(_Door(ACCEPT)))
+    if after:
+        _beat(private, boot, _raw())
+    stored = db.gateway_authorizations[AUTH_ID]
+    if isinstance(seq, int):
+        stored["heartbeat_seq"] = seq
+    else:
+        stored["heartbeat_seq"] = None
+        stored["payload"] = json.dumps({**json.loads(stored["payload"]), "heartbeat_seq": seq})
+    assert _beat(private, boot, _raw(after + 1, output_tokens=20))["accepted"] is True
+    assert db.gateway_authorizations[AUTH_ID]["heartbeat_seq"] == after + 1
+
+
 def test_a_retry_then_an_accepted_resend_answers_the_heartbeat(monkeypatch: pytest.MonkeyPatch) -> None:
     """The positive control: retry once, then accepted. Without the resend
     this request is a 503 (the test above, before this change)."""
