@@ -163,7 +163,7 @@ class SpannerSettleFollowups:
                         made.append(end.row.key)
                         continue
                     # Kept for its generation, which names the refill checks.
-                    row.update(due_at=None, pending_since=None, attempts=0)
+                    row.update(due_at=None, pending_since=None)
                 changed.append(row)
             self._write(transaction, changed)
             if made:

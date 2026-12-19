@@ -183,6 +183,9 @@ def a_claim_holds_its_rows_until_it_runs_out(table: Table) -> None:
     late = [Checked(row, dt.timedelta(minutes=5)) if row.window else Checked(row) for row in first.rows]
     assert table.queue.finish(first, late) == ["lost", "lost"] and table.rows() == before
     assert table.queue.finish(second, _all(second)) == ["finished", "finished"]
+    # Nor once those are gone, or finished.
+    before = table.rows()
+    assert table.queue.finish(first, late) == ["lost", "lost"] and table.rows() == before
 
 
 def a_finished_key_row_is_gone_and_a_workspaces_keeps_its_generation(table: Table) -> None:
@@ -233,6 +236,9 @@ def a_batch_during_a_check_is_checked_after_it(table: Table) -> None:
     for made in (True, False):
         table.batch(windows={("daily", TODAY): 7})
         claim = table.claimed()
+        assert table.queue.finish(claim, [Checked(row, dt.timedelta(0)) for row in claim.rows]) == ["put_off"] * 2
+        claim = table.claimed()
+        assert {row.attempts for row in claim.rows} == {1}
         table.now += dt.timedelta(seconds=2)
         table.batch(windows={("daily", TODAY): 9})
         # Nobody else takes it meanwhile.

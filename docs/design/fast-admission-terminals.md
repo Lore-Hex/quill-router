@@ -1154,8 +1154,9 @@ follow-ups are per workspace and per key:
 - Every row has a fixed size. An upsert to a pending row keeps the earliest
   due time and the latest model and provider, or the larger of its instance's
   totals (a shard that has since turned to the next window has lost what it
-  had of this one), and bumps that row's generation. A workspace's row is never deleted: it
-  finishes in place and keeps its generation, so that generation only grows.
+  had of this one), and bumps that row's generation. A workspace's row is
+  never deleted: it finishes in place and keeps its generation, so that
+  generation only grows.
   A key's row is deleted when it finishes, and a later batch that books into
   the same instance writes it again from generation one, so a key's
   generation alone fences nothing (below). A batch in a new window instance
@@ -1169,8 +1170,8 @@ follow-ups are per workspace and per key:
   names its claimant and checks it before it finishes an intent
   (`src/trusted_router/storage_gcp_settle_outbox.py:798`). It also moves the
   row's due time to when the claim runs out, five minutes later, after which
-  the next claim takes the row, with a new id. The drain reads
-  the current settings and decides: the refill check and the milestone for a
+  the next claim takes the row, with a new id. The drain reads the current
+  settings and decides: the refill check and the milestone for a
   workspace's row, the budget check for a key's. It reads a balance with
   every settled charge booked. It finishes a row only if the row still
   carries its claim id and its generation has not moved, a key's row by
