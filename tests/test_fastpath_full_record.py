@@ -1679,6 +1679,7 @@ def test_leased_rows_match_script_and_the_reservation_holds_and_is_charged_nothi
         # What a settle with no intent commits besides, and in this order.
         booked = [] if case["name"] in {
             "byok_zero_lease_charge", "zero_charge_credits", "all_optional_fields_absent",
+            "a_fallback_to_the_customers_key", "drain_of_a_fallback_to_the_customers_key",
         } else ["tr_key_limit", "tr_key_limit"]
         sampled = [] if case["name"] == "synthetic_request" else ["tr_analytics_outbox"]
         assert [
