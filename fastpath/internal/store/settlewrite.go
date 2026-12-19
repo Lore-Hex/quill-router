@@ -265,8 +265,8 @@ func (s *Store) WriteSettles(ctx context.Context, won []WonSettle) (SettleWrites
 		return SettleWrites{}, nil
 	}
 	// A shard that has no row is found out by the commit it fails, and where
-	// its usage goes by a read outside it: so a commit takes its keys' rows in
-	// one order, and holds them through no read.
+	// its usage goes by a read outside it, so every commit locks its keys' rows
+	// in the one order.
 	moved := map[keyShard]movedUsage{}
 	for range 3 {
 		out, err := s.writeSettles(ctx, won, moved)

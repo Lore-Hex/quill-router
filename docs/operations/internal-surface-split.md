@@ -244,7 +244,8 @@ that follow the settles a lease's auditor wrote
 `tr_settle_followup`. Its heartbeat is `scheduler:settle-followups`, and each of its
 alerts is raised once an hour over all processes:
 
-- `settle-followups/late`: a row was due five minutes ago. Every process that should
+- `settle-followups/late`: a row was due ten minutes ago, five more than a stopped
+  worker's claim holds it. Every process that should
   run the drain has stopped or cannot keep up; refills, budget emails and
   milestones of marked settles wait meanwhile, and none is lost.
 - `settle-followups/held`: a refill or a budget check has been put off for half an

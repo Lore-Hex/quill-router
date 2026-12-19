@@ -1178,61 +1178,61 @@ follow-ups are per workspace and per key:
 - In the transaction that writes a batch's records, the auditor upserts the
   follow-ups for the marked settles that transaction moved from open to
   settled, so a redelivered record adds nothing. It reads no setting. Each
-  workspace gets one row, which asks for a refill check and a milestone and
-  carries the latest settle's model and provider, which the milestone logs.
-  Each key whose usage the batch booked gets one row per window instance it
-  booked into, keyed by the window and its start, under its workspace, with
-  the key's total in that instance after the batch, read in that transaction,
-  for its budget check.
-- Every row has a fixed size. An upsert to a pending row keeps the earliest
-  due time and the latest model and provider, or the larger of its instance's
-  totals (a shard that has since turned to the next window has lost what it
-  had of this one), and bumps that row's generation. A workspace's row is
-  never deleted: it finishes in place and keeps its generation, so that
-  generation only grows.
-  A key's row is deleted when it finishes, and a later batch that books into
-  the same instance writes it again from generation one, so a key's
-  generation alone fences nothing (below). A batch in a new window instance
-  writes a new row and leaves the last instance's row as it is. A key has
-  more than one pending row per window only while the drain has not reached
-  it, one more each time a window turns, and a drain that falls behind pages.
-  A batch's size counts the workspace's row and one row per key and window
-  instance it booked, as it counts the records' tables (§4.4).
-- The control plane's follow-up drain claims a row by writing a claim id on
-  it, 16 random bytes, new on every claim and never reused, as today's drain
-  names its claimant and checks it before it finishes an intent
-  (`src/trusted_router/storage_gcp_settle_outbox.py:798`). It also moves the
-  row's due time to when the claim runs out, five minutes later, after which
-  the next claim takes the row, with a new id. The drain reads the current
-  settings and decides: the refill check and the milestone for a
-  workspace's row, the budget check for a key's. It reads a balance with
-  every settled charge booked. It finishes a row only if the row still
-  carries its claim id and its generation has not moved, a key's row by
-  deleting it in the same transaction; one whose generation moved while
-  claimed goes back to pending, due at once, again only under its claim id,
-  so a batch that lands during a check is checked again. A batch's upsert
-  keeps the claim id on a row it finds, so the claimant sees the generation
-  move, and a row it writes anew carries none. So a stalled worker whose row
-  was finished, deleted and written again finds no claim id of its own, at
-  any generation, and writes nothing. The drain never runs after a refund or
-  a reap, which write no such rows.
-- The refill check's key is the workspace and the generation the drain
-  claimed, which is never reused, since the workspace's row is never
-  deleted. A retry of that claim, or a later claim of the same generation
-  after a crash, reuses it and the next generation gets a new
-  one, so a key used for a charge is never offered again, and a later refill
-  is never refused as already attempted. Today's in-flight check still stops a
-  second charge while one is pending, and a failed attempt still waits out
-  today's five minutes. An outcome today's refill drain retries keeps the
-  workspace's row pending, with that drain's backoff, and is given up as
-  there after twelve, with an alert; the next settle asks again. The milestone
-  is recorded with a generation's first attempt, and the keys' rows finish on
-  their own.
+  workspace gets one row, which asks for a milestone, and for a refill check if
+  one of the batch's settles charged, as today, and carries the latest settle's
+  model, provider and time, which the milestone records. Each key whose usage
+  the batch booked gets one row per window instance it booked into, keyed by
+  the window and its start, under its workspace, with the key's total in that
+  instance after the batch, for its budget check. The total is over all of the
+  key's shards, which the transaction reads and locks before it books, in one
+  order, so two batches of one key cannot each miss the other's.
+- Every row has a fixed size. An upsert bumps the row's generation, starts its
+  attempts anew, keeps the earliest due time, and keeps a worker's claim. A
+  workspace's row keeps the latest settle's facts and the generation of the
+  latest batch that charged, until that generation's refill check is made. A
+  key's keeps the larger of two totals: what its shards say, and the last total
+  with what this batch added, since a shard that has turned to the next window
+  has lost what it had of this one. No row is deleted when its checks are made:
+  it finishes in place, so a generation only grows. A key's row goes forty days
+  after its window instance began, by a deletion policy, when nothing can book
+  into that instance any more. A key has more than one pending row per window
+  only while the drain has not reached it, one more each time a window turns,
+  and a drain that falls behind pages. A batch's size counts the workspace's
+  row and one row per key and window instance it booked, as it counts the
+  records' tables (§4.4).
+- The control plane's follow-up drain claims rows by writing a claim id on
+  them, 16 random bytes, new on every claim and never reused, and when the
+  claim runs out, five minutes later, after which the next claim takes them
+  with a new id. A claimed row keeps its due time, and so its place in line and
+  its lateness. The drain reads the current settings and decides: the refill
+  check and the milestone for a workspace's row, the budget check for a key's.
+  It reads a balance with every settled charge booked. It ends a row's check
+  only if the row still carries its claim id; one whose generation moved while
+  claimed is due at once, so a batch that lands during a check is checked
+  again. A stalled worker finds another claim id or none, and writes nothing.
+  The drain never runs after a refund or a reap, which ask for nothing.
+- The refill check's Stripe key is the workspace and the generation of the
+  batch that asked for it, which is never reused. A retry of the check, or a
+  later claim of it after a crash, has the same key, and a later batch's check
+  another. The transaction that claims the payment reads the row, and claims
+  nothing for a worker whose claim has run out, so a worker that stalled before
+  its payment cannot pay a second time for a balance that another has refilled
+  since. Nor is a payment sent an hour after it was claimed, when Stripe could
+  soon forget its key: it is left to the next check. Today's in-flight check
+  still stops a second charge while one is pending, and a check that finds an
+  earlier one's payment unanswered sends that one again, under its key, and is
+  then made again itself. A failed attempt still waits out today's five
+  minutes. An outcome today's refill drain retries puts the row off, with that
+  drain's backoff, and the check is given up as there after twelve, with an
+  alert; the next settle asks again. The milestone and the keys' checks are
+  made and finish on their own.
 - A budget check reads the total its row carries for its window instance,
   not the key's current window, so a batch that crosses a daily threshold
   just before midnight still alerts after it, even when another batch books
-  the next day before the drain claims either. It never moves a key's alert
-  marker back to an older window.
+  the next day before the drain claims either. Its email is sent before the
+  key and the row are marked as told, so a crash in between sends it twice and
+  never not at all, and a row once told asks for no more checks. It never moves
+  a key's alert marker back to an older window.
 
 The drain is `services/settle_followup_drain.py`, over the rows of
 `tr_settle_followup`, in every process that owns the payments and the email,
@@ -1247,19 +1247,15 @@ settle Go answers later drops none of them. Step 8 marks nothing until the
 follow-up drain does all three, and its tests cover both wires, both orders
 of the auditor's batch and the drain's claim, a single request that crosses a
 budget threshold, whose records commit after its answer, with no request
-after it, a threshold crossed just before a window ends, batches on both
-sides of midnight before the drain's first claim, two refills a generation
-apart, a generation that moves while a payment is pending, a refill outcome
-that is retried, and a stalled worker:
-`test_followup_stalled_claim_cannot_finish_a_rewritten_key_row` and
-`test_followup_stalled_claim_cannot_requeue_a_rewritten_key_row`, in which a
-worker claims a key's row at generation one and stalls, another claims it
-again, finishes and deletes it, and a batch writes it again at generation
-one; the stalled worker's finish and its return to pending both write
-nothing, and the new row's budget check runs.
+after it, a threshold crossed just before a window ends, batches on both sides of
+midnight before the drain's first claim, two refills a generation apart, a
+generation that moves while a payment is pending, a refill outcome that is
+retried, a settle that costs nothing, and a stalled worker, which neither pays
+nor finishes a row that another has claimed.
 
-No other fence in this design is a generation or version on a row that can
-be deleted and written again. Leases, their packs and their drain-log rows
+No fence in this design is a generation or version on a row that can be deleted
+and written again. A key's follow-up row goes only when its window instance
+takes no more usage. Leases, their packs and their drain-log rows
 are keyed by a lease id of 16 random bytes
 (`fastpath/internal/store/ids.go`), and an authorization by an id that holds
 its lease's, so none is written again once gone.
