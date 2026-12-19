@@ -42,7 +42,7 @@
     github: ["GitHub", "Star the repository", "Star"],
     x_trustedrouter: ["X", "Follow @TrustedRouter", "Follow"],
     x_founder: ["X", "Follow @jperla", "Follow"],
-    linkedin: ["LinkedIn", "Follow TrustedRouter", "Follow"],
+    linkedin: ["LinkedIn", "Follow NY Token Exchange", "Follow"],
     youtube: ["YouTube", "New York Token Exchange", "Subscribe"],
   };
   function platformIcon(id) {
@@ -126,13 +126,6 @@
     const actions = state.actions || [];
     const count = actions.filter((action) => action.claimed).length;
     dialog.querySelector("[data-rewards-progress]").textContent = `${count} of ${total} rewards claimed`;
-    if (total > 0) {
-      const thousands = total * 200;
-      const upTo = thousands >= 1000 ? `${thousands / 1000}\u00a0million` : `${thousands}K`;
-      const amount = document.createElement("strong");
-      amount.textContent = `${upTo} free tokens`;
-      dialog.querySelector("h2").replaceChildren("Earn up to ", amount);
-    }
     dialog.querySelector("[data-rewards-meter]").max = total || 1;
     dialog.querySelector("[data-rewards-meter]").value = count;
     Array.from(list.children).forEach((row) => {
@@ -155,7 +148,7 @@
         title.className = "social-rewards-action-title";
         title.textContent = copy[1];
         const amount = document.createElement("p");
-        amount.textContent = `${copy[0]} · 200K tokens`;
+        amount.textContent = `${copy[0]} · API credit`;
         info.append(title, amount);
         const button = document.createElement("button");
         button.type = "button";

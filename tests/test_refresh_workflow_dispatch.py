@@ -160,8 +160,8 @@ def remove_publication_guard(script: str, guard: str) -> str:
         before, after = script[start:end], 'if [ "${push_try}" -ge 4 ]'
     elif guard == "accept_red_main":
         # Build on main whatever its own CI concluded.
-        before = 'if ! accept_check "${main_sha}" || ! main_not_red "${main_sha}"; then'
-        after = 'if ! accept_check "${main_sha}"; then'
+        before = 'if [ "${parent_ci}" != green ]; then'
+        after = "if false; then"
     elif guard == "accept_parser":
         # Accept a snapshot that changes a self-healed parser.
         before, after = 'if [ -z "${snapshot_data_only}" ]; then', "if false; then"
@@ -332,7 +332,7 @@ def stepped(point: int | str, wall: int | None) -> tuple[int | str, int] | None:
     """A run's wall_step: WALL seconds at POINT, or none."""
     return None if wall is None else (point, wall)
 
-# The wall-clock limit of a wait of hundreds of polls (up to 480). Each poll
+# The wall-clock limit of a wait of hundreds of polls. Each poll
 # runs about a dozen short processes (the step's jq, timeout and git, the
 # fake gh and sleep) and no real sleep: about 15 seconds for 182 polls and
 # 40 for 480 on an idle machine, about 45 for 480 beside three other test
@@ -412,6 +412,7 @@ class PublicationRepo:
         inputs: bool = True,
         checked: bool = True,
         quarantined: bool = False,
+        lifted: bool = False,
         model_changes: str | None = None,
         run_states: list[tuple[str, str | None] | tuple[str, str | None, int]] | None = None,
         status_fault: str | None = None,
@@ -551,10 +552,12 @@ class PublicationRepo:
         inputs_path = self.root / "refresh-inputs.txt"
         listing = list(QUARANTINE_INPUTS) if quarantined else REFRESH_INPUTS
         inputs_path.write_text("".join(f"{spec}\n" for spec in listing) if inputs else "")
+        (self.root / "refresh-lifts.json").write_text(
+            json.dumps(["tests/test_recovered.py::test_prices"] if lifted else []))
         if checked:
-            # Written but empty while a quarantine is in force.
+            paths = ["."] if lifted else ([] if quarantined else CHECKED_INPUTS)
             (self.root / "refresh-checked-inputs.txt").write_text(
-                "" if quarantined else "".join(f"{spec}\n" for spec in CHECKED_INPUTS))
+                "".join(f"{spec}\n" for spec in paths))
         if model_changes is not None:
             # The carried snapshot's model-change check (fake uv): passes (the default) or fails.
             scenario["model_changes"] = model_changes
@@ -579,7 +582,7 @@ class PublicationRepo:
         # polling iterations run verbatim; the fake sleep moves the fake
         # clock on instead of waiting.
         for name in ("spike-summary.txt", "refresh-summary.txt", "commit-msg.txt", "refresh-inputs.txt",
-                     "refresh-checked-inputs.txt"):
+                     "refresh-checked-inputs.txt", "refresh-lifts.json"):
             script = script.replace(
                 f"/tmp/{name}", shlex.quote(str(self.root / name)),  # noqa: S108 -- relocate workflow paths
             )
@@ -667,6 +670,7 @@ def publication_repo(tmp_path: Path, publication_script: str) -> PublicationRepo
     for name in (
         "src/trusted_router/data/openrouter_snapshot.json",
         "src/trusted_router/data/openrouter_reasoning.json",
+        "src/trusted_router/data/featherless_directory.json",
         "src/trusted_router/data/speech_pricing.json",
         "src/trusted_router/data/transcription_pricing.json",
         "src/trusted_router/data/provider_routing_evidence.json",
@@ -680,6 +684,7 @@ def publication_repo(tmp_path: Path, publication_script: str) -> PublicationRepo
         "scripts/pricing/parsers/fixture.py",
         "scripts/pricing/providers/fixture.py",
         "src/trusted_router/money.py",
+        "tests/test_token_exchange_not_found.py",
         "docs/unrelated.md",
     ):
         path = repo.clone / name
@@ -811,8 +816,76 @@ def test_snapshot_waits_for_ci_beyond_45_minutes(publication_repo: PublicationRe
     assert_ci_completed_before_publication(publication_repo, states)
 
 
+@pytest.mark.parametrize("queued", [1, 3, 4])
+def test_only_observed_queue_polls_extend_the_exact_snapshot_wait(
+    publication_repo: PublicationRepo, queued: int,
+) -> None:
+    # Scale the two counters down together, not the clock or the validation steps.
+    publication_repo.script = publication_repo.script.replace("ci_poll_limit=480", "ci_poll_limit=8").replace(
+        "ci_queue_allowance=240", "ci_queue_allowance=3")
+    states = [("queued", None)] * queued + [("in_progress", None)] * 7 + [("completed", "success")]
+    result = publication_repo.run(run_states=states)
+    if queued <= 3:
+        assert_snapshot_published(publication_repo, result)
+        assert_ci_completed_before_publication(publication_repo, states)
+    else:
+        assert_snapshot_withheld(publication_repo, result)
+        assert len(ci_polls(publication_repo)) == 11
+        assert_cancelled(publication_repo, result)
+
+
+def test_queue_allowance_never_moves_the_refresh_deadline(publication_repo: PublicationRepo) -> None:
+    result = publication_repo.run(run_states=[("queued", None)], started_minutes_ago=209)
+    assert_snapshot_withheld(publication_repo, result)
+    assert "CI did not pass within the refresh's time limit (minute 210)" in result.stdout
+    assert len(ci_polls(publication_repo)) == 4
+    assert_cancelled(publication_repo, result)
+
+
+def test_a_queued_rerun_cannot_refill_the_poll_budget(publication_repo: PublicationRepo) -> None:
+    # One failed poll and the 40 polls required to start a rerun.
+    publication_repo.script = publication_repo.script.replace("ci_poll_limit=480", "ci_poll_limit=41")
+    result = publication_repo.run(run_states=[("completed", "failure", 1), ("queued", None, 2)])
+    assert_snapshot_withheld(publication_repo, result)
+    assert len(reruns(publication_repo)) == 1
+    assert len(ci_polls(publication_repo)) == 41
+    assert_cancelled(publication_repo, result)
+
+
 def test_publication_promotes_only_the_successful_generated_sha(publication_repo: PublicationRepo) -> None:
     assert_snapshot_published(publication_repo, publication_repo.run())
+
+
+@pytest.mark.parametrize("failed_reads,cut_off", [
+    ("1 2", None),  # Run 50373751570 failed before the first CI dispatch.
+    ("2", None),  # Re-read after CI, not the previously fetched main.
+    ("3", "landed"),  # A timed-out push landed. Do not push it again.
+])
+def test_publication_retries_only_the_failed_read(
+    publication_repo: PublicationRepo, failed_reads: str, cut_off: str | None,
+) -> None:
+    publication_repo.env["FAIL_FETCHES"] = failed_reads
+    result = publication_repo.run(main_push_cut_off=cut_off)
+    assert_snapshot_published(publication_repo, result)
+    assert result.stderr.count("Snapshot fetch retry") == len(failed_reads.split())
+
+
+@pytest.mark.parametrize("failed_reads,error,attempts,dispatches", [
+    ("1 2 3", "Could not resolve host: github.com", 3, 0),
+    ("1", "Authentication failed", 1, 0),
+    ("2 3 4", "The requested URL returned error: 503", 4, 1),
+])
+def test_publication_never_uses_stale_main_on_fetch_failure(
+    publication_repo: PublicationRepo, failed_reads: str, error: str, attempts: int, dispatches: int,
+) -> None:
+    publication_repo.env.update(FAIL_FETCHES=failed_reads, FETCH_ERROR=error)
+    result = publication_repo.run()
+    assert result.returncode == 128
+    assert int((publication_repo.root / "main-fetch-count").read_text()) == attempts
+    assert len(publication_repo.dispatched_shas) == dispatches
+    assert publication_repo.main == publication_repo.base
+    assert not any(event[:2] == ["gh", "api"] for event in publication_repo.events)
+    assert not any("HEAD:refs/heads/main" in event for event in publication_repo.events)
 
 
 def test_publication_step_has_no_deploy_dispatch(publication_script: str) -> None:
@@ -1772,10 +1845,18 @@ def test_the_publication_time_limits_fit_the_job_timeout() -> None:
     # Every GitHub call is bounded; the arithmetic below charges each call
     # the most its own timeout(1) lets it take (the limit plus the kill delay).
     calls: dict[str, list[Fraction]] = {}
+    # The timeout must enclose the entire retry loop, including its sleeps.
+    fetch = re.search(r"fetch_main\(\) \{\s+timeout -k (\d+) (\d+) bash -c '([^']+)'\s+\}", code)
+    assert fetch and fetch[3].index("for attempt in 1 2 3") < fetch[3].index("git fetch -q origin main")
+    assert "sleep" in fetch[3]
     for match in GITHUB_CALL.finditer(code):
         name = match[1]
         assert name in LONG_CALLS | SHORT_CALLS, f"unclassified GitHub call: {name}"
-        bound = re.search(r"timeout -k (\d+) (\d+) $", code[max(0, match.start() - 40):match.start()])
+        if name == "git fetch":
+            assert fetch.start(3) <= match.start() < fetch.end(3)
+            bound = fetch
+        else:
+            bound = re.search(r"timeout -k (\d+) (\d+) $", code[max(0, match.start() - 40):match.start()])
         assert bound is not None, f"unbounded: {code[match.start():match.start() + 60]}"
         calls.setdefault(name, []).append(Fraction(int(bound[1]) + int(bound[2]), 60))
     assert set(calls) == LONG_CALLS | SHORT_CALLS
@@ -1800,12 +1881,12 @@ def test_the_publication_time_limits_fit_the_job_timeout() -> None:
     assert re.search(r"publish_time_left\(\) \{\s+\[ \"\$\(elapsed\)\" -lt \"\$\{PUBLISH_DEADLINE\}\" \]\s+\}",
                      script)
     assert re.search(r'if ! publish_time_left; then\s+queue_recompute "no time remains to publish the checked '
-                     r'snapshot"\s+exit 0\s+fi\s+timeout -k 5 25 git fetch -q origin main\s+'
+                     r'snapshot"\s+exit 0\s+fi\s+fetch_main\s+'
                      r'main_sha=\$\(git rev-parse origin/main\)\s+if \[ "\$\{main_sha\}" = "\$\{PUBLISH_BASE\}" \]; '
                      r'then\s+publish_snapshot ', script)
     assert re.search(r'for accept_try in \$\(seq 1 "\$\{MAX_ACCEPT_TRIES\}"\); do\s+if ! publish_time_left; then\s+'
                      r'queue_recompute "no time remains to accept the checked snapshot onto main"\s+exit 0\s+fi\s+'
-                     r'timeout -k 5 25 git fetch', script)
+                     r'fetch_main\s+main_sha=\$\(git rev-parse origin/main\)', script)
     accepted = re.search(r'--job-started "\$\{REFRESH_STARTED_UPTIME:-\}" --deadline-minutes (\d+)\n',
                          steps["Wait for the accepted snapshot's own CI run"]["run"])
     assert accepted is not None
@@ -1842,7 +1923,8 @@ def test_the_publication_time_limits_fit_the_job_timeout() -> None:
     # The loop runs the poll budget: a search fits it (rerun_time_left), so
     # neither the budget nor the loop's end can cut one off.
     assert script.count("ci_poll_limit=480\n") == 1
-    loop = script.index("for poll in $(seq 1 480); do")
+    assert script.count("ci_queue_allowance=240\n") == 1
+    loop = script.index("for poll in $(seq 1 $(( ci_poll_limit + ci_queue_allowance ))); do")
     checks = [script.index(check, loop) for check in (
         'if [ -n "${ci_rerun_requested_at}" ] && [ "$(since "${ci_rerun_requested_at}")" -ge $(( 10 * 60 )) ]; then',
         'if [ "${poll}" -gt "${ci_poll_limit}" ]; then',
@@ -1874,7 +1956,7 @@ def test_the_publication_time_limits_fit_the_job_timeout() -> None:
     # publication). The last starts before minute 292. At most a fetch and
     # three bounded calls follow: the next round's branch push, a dispatch
     # (the accepted snapshot's, or a recompute) and the branch's deletion.
-    check_bound = re.search(r'timeout -k (\d+) (\d+) \\\n\s+uv run python "\$\{scratch\}/tree/scripts/update_model_changes\.py"',
+    check_bound = re.search(r'timeout -k (\d+) (\d+) \\\n\s+uv run python "\$\{scratch\}/tree/scripts/pricing/refresh_inputs\.py" --verify-carry',
                             code)
     assert check_bound is not None
     check = Fraction(int(check_bound[1]) + int(check_bound[2]), 60)
@@ -2360,10 +2442,9 @@ def test_refresh_inputs_step_feeds_publication() -> None:
     assert steps.index(record) == steps.index(publication) - 1
     assert record["run"].splitlines() == [
         "set -euo pipefail",
-        "uv run python -m scripts.pricing.refresh_inputs > /tmp/refresh-inputs.txt",
+        "uv run python -m scripts.pricing.refresh_inputs --record /tmp",
         "# Renamed into place only once complete: publication reads the file,",
         "# which may be empty, as the list.",
-        "uv run python -m scripts.pricing.refresh_inputs --checked > /tmp/refresh-checked-inputs.partial",
         "mv /tmp/refresh-checked-inputs.partial /tmp/refresh-checked-inputs.txt",
     ]
     # A failed listing falls back to recomputation; it never blocks publication.
@@ -2532,7 +2613,9 @@ def test_price_refresh_checks_exact_branch_sha_before_advancing_main() -> None:
     exact_guard = 'if [ "${main_sha}" = "${PUBLISH_BASE}" ]; then'
     assert rounds.index(branch_ci_dispatch) < rounds.index('if [ "${conclusion}" = "success" ]') \
         < rounds.index(exact_guard) < rounds.index('publish_snapshot "Exact snapshot CI passed"') \
-        < rounds.index('if ! accept_check "${main_sha}" || ! main_not_red "${main_sha}"; then') \
+        < rounds.index('if ! accept_check "${main_sha}"; then') \
+        < rounds.index('parent_ci=$(main_ci_state "${main_sha}")') \
+        < rounds.index('if [ "${parent_ci}" != green ]; then') \
         < rounds.index("publish_snapshot \"Snapshot CI passed on")
     assert deploy_dispatch in workflow
     assert workflow.index(main_push) < workflow.index(deploy_dispatch)
@@ -2598,6 +2681,17 @@ def test_refresh_still_requires_billing_proofs_in_exact_snapshot_ci() -> None:
     assert "continue-on-error" not in proof_steps[0]
 
 
+def test_requeued_snapshot_cannot_reconcile_published_coverage(tmp_path: Path) -> None:
+    step = job_scripts()["Reconcile model-discovery coverage issue"]
+    result = subprocess.run(  # noqa: S603 - run the actual workflow step without gh or credentials
+        ["/bin/bash", "-c", step], cwd=tmp_path, text=True, capture_output=True,
+        env={"JOB_STATUS": "success", "COVERAGE_OUTCOME": "success", "VALIDATED": "", "PATH": str(tmp_path)},
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Catalog publication deferred" in result.stdout
+
+
 def test_model_discovery_gap_alerts_without_freezing_safe_provider_updates() -> None:
     workflow = (ROOT / ".github/workflows/refresh-prices.yml").read_text(
         encoding="utf-8"
@@ -2640,6 +2734,7 @@ def test_model_discovery_gap_alerts_without_freezing_safe_provider_updates() -> 
     held_price = workflow.index("- name: Reconcile held-price issue")
     assert workflow.index(final_alert) < held_price < workflow.index(deploy_check)
     alert = workflow[workflow.index(final_alert) : workflow.index(deploy_check)]
+    assert "VALIDATED: ${{ steps.publication.outputs.validated }}" in alert
     assert "COVERAGE_OUTCOME: ${{ steps.coverage_audit.outcome }}" in alert
     assert 'title="[bot] Model discovery coverage gaps"' in alert
     assert "gh issue create" in alert
@@ -2845,11 +2940,12 @@ def assert_snapshot_accepted(
     passed = [i for i, answer in answers if answer["headSha"] == tested_sha
               and answer["status"] == "completed" and answer["conclusion"] == "success"]
     assert passed
-    # Main's head was checked for a red CI run before the push.
+    # The latest check of the actual parent must be green, not merely present.
     checks = [i for i, event in enumerate(events) if event[0] == "main-ci" and event[1] == parent]
     pushes = [i for i, event in enumerate(events) if event[0] == "git" and "HEAD:refs/heads/main" in event]
     assert len(pushes) == main_pushes
     assert checks and passed[0] < checks[-1] < pushes[-1]
+    assert events[checks[-1]][2] == "green"
     # Statuses name the accepted SHA and the run that checked its data.
     status_posts = [(i, event) for i, event in enumerate(events) if event[:2] == ["gh", "api"] and "POST" in event]
     assert len(status_posts) == posts
@@ -2916,21 +3012,22 @@ def test_snapshot_ci_failure_after_a_kept_run_still_withholds(publication_repo: 
     assert not any(call[0] == "api" for call in publication_repo.calls)
 
 
-@pytest.mark.parametrize("main_ci", [
-    [{"status": "in_progress", "conclusion": None, "event": "push"}],
-    [],  # not listed yet, a moment after the merge
-    [{"status": "completed", "conclusion": "failure", "event": "push"},
-     {"status": "completed", "conclusion": "success", "event": "workflow_dispatch"}],
-    [{"status": "completed", "conclusion": "failure", "event": "pull_request"}],
-])
-def test_a_main_whose_ci_is_not_red_is_built_on(
-    publication_repo: PublicationRepo, main_ci: list[dict[str, object]],
-) -> None:
-    result = publication_repo.run(advance_main={"dispatches": 1, "path": None}, main_ci=main_ci)
+def test_pending_main_can_finish_without_another_snapshot_round(publication_repo: PublicationRepo) -> None:
+    main_ci = [{"status": "completed", "conclusion": "success", "event": "workflow_dispatch"},
+               {"status": "completed", "conclusion": "failure", "event": "push"}]
+    result = publication_repo.run(advance_main={"dispatches": 1, "path": None}, main_ci=main_ci,
+                                  main_ci_fault="pending_once")
     assert_snapshot_accepted(publication_repo, result)
+    assert [e[2] for e in publication_repo.events if e[0] == "main-ci"] == ["pending", "green"]
 
 
 @pytest.mark.parametrize("main_ci, fault", [
+    ([], None),
+    ([{"status": "completed", "conclusion": "success", "event": "pull_request"}], None),
+    ([{"status": "in_progress", "conclusion": None, "event": "push"}], None),
+    ([{"status": "completed", "conclusion": "failure", "event": "push"}], "pending_once"),
+    ([{"status": "completed", "conclusion": "failure", "event": "workflow_dispatch"},
+      {"status": "completed", "conclusion": "success", "event": "push"}], None),
     ([{"status": "completed", "conclusion": "failure", "event": "push"}], None),
     ([{"status": "completed", "conclusion": "cancelled", "event": "push"}], None),
     (None, "error"),
@@ -2945,13 +3042,15 @@ def test_a_red_or_unknown_main_takes_the_exact_sha_path(
     assert_snapshot_published(publication_repo, result, rounds=2)
     assert_carried_onto(publication_repo, (publication_repo.root / "main-moved").read_text().strip())
     assert "not accepting ci run 1234" in result.stdout
+    if main_ci and main_ci[0]["status"] == "in_progress":
+        assert result.stdout.count("waiting for main ") == 4
 
 
 def test_accepting_a_red_main_is_detected(publication_repo: PublicationRepo) -> None:
     red = [{"status": "completed", "conclusion": "failure", "event": "push"}]
     result = publication_repo.run(advance_main={"dispatches": 1, "path": None}, main_ci=red,
                                   mutation="accept_red_main")
-    # Built on the red main: the accepted SHA is main, with no red-main check.
+    # Built on the red main: the check ran but its result was ignored.
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"accepted_sha={publication_repo.main}" in Path(publication_repo.env["GITHUB_OUTPUT"]).read_text()
     with pytest.raises(AssertionError):
@@ -3050,7 +3149,7 @@ BLOCK_ACCESS_MERGE = {
 
 def model_change_checks(repo: PublicationRepo) -> list[list[str]]:
     return [event for event in repo.events
-            if event[0] == "uv" and event[-1] == "--check"]
+            if event[0] == "uv" and "--verify-carry" in event]
 
 
 @pytest.mark.parametrize("path, checked", BLOCK_ACCESS_MERGE.items())
@@ -3210,3 +3309,25 @@ def test_while_a_quarantine_is_in_force_only_untestable_paths_are_carried_over(
     else:
         assert_snapshot_withheld(publication_repo, result, rounds=1)
         assert "main gained changes to refresh inputs:" in result.stdout
+
+
+@pytest.mark.parametrize("outcome", ["passes", "fails", "timeout"])
+def test_recovered_providers_require_replay_before_carry(
+    publication_repo: PublicationRepo, outcome: str,
+) -> None:
+    repo = publication_repo
+    result = repo.run(advance_main={"dispatches": 1, "path": "tests/test_token_exchange_not_found.py"},
+                      lifted=True, model_changes=outcome, run_states=SLOW_RUN)
+    moved = (repo.root / "main-moved").read_text().strip()
+    assert moved != repo.base
+    checks = model_change_checks(repo)
+    assert checks and checks[0][-1] == str(repo.root / "refresh-lifts.json")
+    assert not cancels(repo)
+    if outcome == "passes":
+        assert_snapshot_accepted(repo, result)
+        assert_carried_onto(repo, moved)
+        assert repo.events.index(checks[0]) < next(
+            i for i, event in enumerate(repo.events) if event[:2] == ["gh", "api"])
+    else:
+        assert_snapshot_withheld(repo, result, rounds=1)
+        assert "quarantine lift failed verification" in result.stdout

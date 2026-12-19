@@ -11,13 +11,13 @@
 #
 # Idempotent: every table, index and later column is guarded by an
 # INFORMATION_SCHEMA existence check, and every index is checked read-write
-# on every run. The
-# tables are new and empty: nothing reads or writes them until a fast path
-# node runs, and none admits for a workspace the switch, tr_fastpath_workspace,
-# does not enable, which none is. tr_fastpath_edge_decide, empty, has no
-# workspace decide at the edge. tr_fastpath_workspace_hold and
-# tr_fastpath_kill, empty, hold nobody: only the enabler reads them, which
-# writes nothing until an operator arms it
+# on every run. On
+# a database that has none of them the tables are new and empty: nothing
+# reads or writes them until a fast path node runs, and none admits for a
+# workspace the switch, tr_fastpath_workspace, does not enable.
+# tr_fastpath_edge_decide, empty, has no workspace decide at the edge.
+# tr_fastpath_workspace_hold and tr_fastpath_kill, empty, hold nobody: only
+# the enabler reads them, which writes nothing until an operator arms it
 # (docs/design/fast-admission-widening.md, section 5.6). The holds that
 # rows disabled before them need are data, not schema: fastpathctl
 # hold-backfill writes them, an operator's step, never this job's.
@@ -27,12 +27,14 @@
 #
 # Each statement is its own schema update, as in the other migrations: the
 # conformance extractor (tests/conformance/spanner_schema_source.py) reads
-# one statement per dispatch. So on the first run each index is added to a
-# table made by an earlier update: twenty updates, each waited on, and six
-# of them index builds, which add schema versions Spanner keeps and throttles
-# on, and whose version changes can abort a transaction in flight, which its
-# client retries. The tables are empty and nothing reads or writes them yet.
-# Reruns apply nothing.
+# one statement per dispatch. So on a database that has none of them each
+# index is added to a table made by an earlier update: twenty-seven updates,
+# each waited on, and seven of them index builds, which add schema versions
+# Spanner keeps and throttles on, and whose version changes can abort a
+# transaction in flight, which its client retries. On a database whose
+# tables are in use, an index added since (tr_lease_by_retirement) is built
+# over the leases that exist, and a column added since is nullable with no
+# default, which writes no row. Reruns apply nothing.
 #
 # A column a table gains later is nullable and has no default, so it needs
 # no backfill, and a database whose table predates it gets it from the same
@@ -57,7 +59,7 @@ SCHEMA_PRESENCE=""
 if [ "${TR_BATCH_SCHEMA_CHECKS:-}" = true ]; then
   SCHEMA_PRESENCE="$(python3 "$(dirname "${BASH_SOURCE[0]}")/schema_presence.py" \
     "$DATABASE" "$INSTANCE" "${GCP_PROJECT_ID:-}" tr_lease tr_lease_donor tr_lease_hold tr_lease_handoff tr_lease_winners \
-  tr_lease_drain tr_lease_record tr_lease_staged tr_fastpath_workspace tr_fastpath_member \
+  tr_lease_drain tr_lease_record tr_lease_staged tr_lease_quarantine tr_fastpath_workspace tr_fastpath_member \
     tr_fastpath_edge_decide tr_fastpath_workspace_hold tr_fastpath_kill)" || SCHEMA_PRESENCE=""
 fi
 
@@ -193,6 +195,31 @@ else
 fi
 wait_index_read_write tr_lease_by_id
 
+# docs/design/fast-admission-terminals.md, section 4.1: the auditor's
+# retirement sweep lists the closed leases not yet retired by a seek on
+# (state = 'closed', retire_at IS NULL), and the rotation runbook lists every
+# lease not yet retired the same way, a state at a time. No column is
+# derived for it: a stored generated column would rewrite every lease.
+if index_exists tr_lease_by_retirement; then
+  log "tr_lease_by_retirement: already present"
+else
+  apply_ddl "CREATE INDEX tr_lease_by_retirement ON tr_lease (state, retire_at)"
+  log "tr_lease_by_retirement: created"
+fi
+wait_index_read_write tr_lease_by_retirement
+
+# Section 4.1: the earliest admission a lease still takes. The census that
+# asks whether an open row was admitted before a time sets it in the
+# transaction that looks, and a leased insert reads it with retire_at, so a
+# row the census did not see cannot be written after it looked. Nullable,
+# no default: no lease's row is written by adding it.
+if column_exists tr_lease admit_floor; then
+  log "tr_lease.admit_floor: already present"
+else
+  apply_ddl "ALTER TABLE tr_lease ADD COLUMN admit_floor TIMESTAMP"
+  log "tr_lease.admit_floor: added"
+fi
+
 if table_exists tr_lease_donor; then
   log "tr_lease_donor: already present"
 else
@@ -297,6 +324,30 @@ else
   log "tr_lease_drain: created"
 fi
 
+# docs/design/fast-admission-terminals.md, section 4.3: where a settle came
+# from, and when its full record was published: from when the front door began
+# to when Pub/Sub acknowledged it, which bounds the archive files a repair
+# reads. They go beside the record's digest, as on the owner's terminal. No
+# index stores them: a row's few readers take them from the row.
+if column_exists tr_lease_drain origin; then
+  log "tr_lease_drain.origin: already present"
+else
+  apply_ddl "ALTER TABLE tr_lease_drain ADD COLUMN origin STRING(32)"
+  log "tr_lease_drain.origin: added"
+fi
+if column_exists tr_lease_drain publish_began; then
+  log "tr_lease_drain.publish_began: already present"
+else
+  apply_ddl "ALTER TABLE tr_lease_drain ADD COLUMN publish_began TIMESTAMP"
+  log "tr_lease_drain.publish_began: added"
+fi
+if column_exists tr_lease_drain publish_acked; then
+  log "tr_lease_drain.publish_acked: already present"
+else
+  apply_ddl "ALTER TABLE tr_lease_drain ADD COLUMN publish_acked TIMESTAMP"
+  log "tr_lease_drain.publish_acked: added"
+fi
+
 if index_exists tr_lease_drain_by_commit; then
   log "tr_lease_drain_by_commit: already present"
 else
@@ -341,6 +392,15 @@ else
   log "tr_lease_staged: created"
 fi
 
+# Section 4.3: the origins of every message that carried this record, which
+# the stager merges.
+if column_exists tr_lease_staged origins; then
+  log "tr_lease_staged.origins: already present"
+else
+  apply_ddl "ALTER TABLE tr_lease_staged ADD COLUMN origins ARRAY<STRING(32)>"
+  log "tr_lease_staged.origins: added"
+fi
+
 if index_exists tr_lease_staged_by_lease; then
   log "tr_lease_staged_by_lease: already present"
 else
@@ -348,6 +408,25 @@ else
   log "tr_lease_staged_by_lease: created"
 fi
 wait_index_read_write tr_lease_staged_by_lease
+
+# Section 4.4: the winners the auditor could not write to their rows, for the
+# repair worker or a person. Not a child of the lease, so it does not expire
+# with it, and no policy deletes a row: what settles the authorization does.
+if table_exists tr_lease_quarantine; then
+  log "tr_lease_quarantine: already present"
+else
+  apply_ddl "CREATE TABLE tr_lease_quarantine (
+    authorization_id STRING(64) NOT NULL,
+    workspace_id STRING(64) NOT NULL,
+    lease_id STRING(32) NOT NULL,
+    reason STRING(32) NOT NULL,
+    winner BYTES(MAX) NOT NULL,
+    record BYTES(MAX),
+    searched_to STRING(1024),
+    quarantined_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true),
+    ) PRIMARY KEY (authorization_id)"
+  log "tr_lease_quarantine: created"
+fi
 
 if table_exists tr_fastpath_workspace; then
   log "tr_fastpath_workspace: already present"

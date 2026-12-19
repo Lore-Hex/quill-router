@@ -1,7 +1,7 @@
 {% extends "public/_base.html" %}
 {% block body %}
 <section class="public-proof-strip">
-  <div><strong>Support</strong><span><a href="mailto:{{ support_email }}">{{ support_email }}</a></span></div>
+  <div><strong>Support</strong><span><a href="#support-inquiry">Send a request</a></span></div>
   <div><strong>Security</strong><span><a href="mailto:{{ entity.security_contact_email }}">{{ entity.security_contact_email }}</a></span></div>
   <div><strong>Status</strong><span><a href="https://status.trustedrouter.com">Live status</a></span></div>
   <div><strong>Community</strong><span><a href="https://discord.gg/FREVts9KAG" target="_blank" rel="noopener noreferrer">Join Discord</a></span></div>
@@ -15,12 +15,12 @@
         <h2 id="support-heading">Contact support</h2>
       </div>
       <div class="support-head-actions">
-        <a href="mailto:{{ support_email }}">{{ support_email }}</a>
         <a class="btn" href="/support?category=feature#support-inquiry">Feature request</a>
       </div>
     </div>
     <div class="panel-body">
       <form class="support-form" id="support-inquiry" novalidate>
+        <p class="support-provider">Have GPUs? Are you looking to become a provider? <a href="/providers/marketplace">Visit the provider marketplace</a>.</p>
         <div class="support-grid">
           <label>
             Name
@@ -59,11 +59,10 @@
         <p>Replies go to the email you enter. When you're signed in, support also receives your verified account email.</p>
         <div class="support-actions">
           <button class="btn primary" type="submit" data-role="submit">Send support request</button>
-          <span>Or email <a href="mailto:{{ support_email }}">{{ support_email }}</a>.</span>
         </div>
         <p class="support-status" data-role="status" role="status" aria-live="polite" hidden></p>
       </form>
-      <noscript><p>Email <a href="mailto:{{ support_email }}">{{ support_email }}</a> for support.</p></noscript>
+      <noscript><p>Enable JavaScript to send a request, or <a href="/contact">see other contact options</a>.</p></noscript>
     </div>
   </div>
 
@@ -113,6 +112,7 @@
   .support-panel { margin: 0; }
   .support-form { scroll-margin-top: 200px; }
   .support-panel .panel-head { align-items: end; }
+  .support-form .support-provider { margin: 0 0 18px; }
   .support-head-actions {
     display: flex;
     gap: 12px;
@@ -228,10 +228,13 @@
       defaultButtonText = button.textContent;
     }
 
-    if (["feature", "model"].includes(params.get("category"))) {
+    if (["feature", "model", "provider", "billing", "other"].includes(params.get("category"))) {
       category.value = params.get("category");
     }
     if (category.value === "model") subject.value = (params.get("model") || "").slice(0, 200);
+    if (category.value === "other" && params.get("listing")) {
+      subject.value = ("Claim this listing: " + params.get("listing")).slice(0, 200);
+    }
     updateCategory();
     category.addEventListener("change", updateCategory);
 
@@ -284,17 +287,17 @@
           updateCategory();
           show(isModel ? "Your model request was sent. We will reply by email." : "Your request was sent. We will reply by email.", "ok");
         } else if (signedIn && (response.type === "opaqueredirect" || response.status === 401 || response.status === 403)) {
-          show("We couldn't verify your session. Sign in again or email {{ support_email }}.", "err");
+          show("We couldn't verify your session. Please sign in again and retry.", "err");
         } else if (response.status === 429) {
-          show("Too many requests just now. Please email {{ support_email }}.", "err");
+          show("Too many requests. Wait a few minutes and try again.", "err");
         } else if (response.status === 503) {
-          show("The form cannot send right now. Please email {{ support_email }}.", "err");
+          show("Support is temporarily unavailable. Please try again later.", "err");
         } else {
           show("Please check your details and try again.", "err");
         }
         restoreButton();
       }).catch(function () {
-        show("Network error. Please email {{ support_email }}.", "err");
+        show("Network error. Check your connection and try again.", "err");
         restoreButton();
       });
     });

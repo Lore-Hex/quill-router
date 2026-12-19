@@ -5,8 +5,8 @@ import hashlib
 import logging
 import re
 import threading
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
 
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.probed_routes import rotation_candidates as rotation_candidates
@@ -19,6 +19,11 @@ from trusted_router.storage_models import (
     scrub_provider_error_message,
 )
 from trusted_router.store_protocol import Store
+from trusted_router.unserved_route_hold_plan import (
+    REQUALIFY_WINDOW,
+    recently_lifted_routes,
+    unserved_hold_hours,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -189,11 +194,18 @@ def evaluate_route_health(
         failure_count = 0
         newest_error: tuple[dt.datetime, str | None, str | None] | None = None
         recent: list[tuple[dt.datetime, ProviderBenchmarkSample]] = []
+        probed: list[dt.datetime] = []
         for sample in samples_by_route[(provider, model)]:
             if sample.source != "synthetic":
                 continue
             created_at = _parse_created_at(sample.created_at)
-            if created_at is None or created_at < cutoff or sample.status == "unsupported":
+            if created_at is None or created_at < cutoff:
+                continue
+            if created_at <= now:
+                # Every probe, whatever it found: only a pause in probing
+                # ends an episode, not a probe the availability rule skips.
+                probed.append(created_at)
+            if sample.status == "unsupported":
                 continue
             if sample.status not in {"error", "success"}:
                 continue
@@ -216,7 +228,9 @@ def evaluate_route_health(
                     )
 
         if sample_count < min_samples or failure_count / sample_count < failure_threshold:
-            availability = _availability_flag(provider, model, recent, now, min_samples)
+            availability = _availability_flag(
+                provider, model, recent, now, min_samples, since=_probing_since(probed),
+            )
             if availability is not None:
                 flags.append(availability)
             continue
@@ -281,6 +295,21 @@ UNSERVED_MAX_PROBE_GAP = dt.timedelta(hours=16)
 # Router- and monitor-origin failures and probe_config_error still break the
 # streak: they are our failures, not the provider's.
 UNAVAILABLE_MIN_SPAN = dt.timedelta(hours=6)
+# A route whose hold lifted within REQUALIFY_WINDOW is on trial. The hold
+# already proved hours of nothing but failure, and the lift only guessed that
+# it had ended, so fewer failures confirm that it has not. They must be every
+# probe since the lift: one success ends the trial and the full rules above
+# apply again, so a route that is merely flaky is not held on three bad probes.
+# Sentry QUILL-ROUTER-PJ: Chutes' dealignai/glm-5.3-flash-uncensored was lifted
+# 2026-12-17 10:57Z and failed its next four probes, at 20:41, 01:01, 05:01 and
+# 07:39Z. One route gets only a few random probes a day, so six had not arrived
+# by 17:00Z, while customer requests to it failed for 22 hours.
+TRIAL_MIN_SAMPLES = 3
+TRIAL_MIN_SPAN = dt.timedelta(hours=3)
+# The hold rules read REQUALIFY_WINDOW, and a trial needs every probe since the
+# lift. The busiest route had 230 samples in 96 hours on 2026-12-18 (19,458 in
+# all), so this leaves room; a route that still reaches it gets no trial.
+_HOLD_SAMPLES_PER_ROUTE_LIMIT = 480
 
 
 @dataclass(frozen=True)
@@ -299,6 +328,15 @@ class UnservedRoute:
     # been due. Empty on rows built without it; readers fall back to
     # last_failure_at.
     qualified_at: str = ""
+    # The lift this route is on trial for, when it meets the trial rule.
+    trial_lifted_at: str = ""
+    # It meets no other rule. Whoever places the hold then confirms that its
+    # manifest shows the same lift (drop_unproven_trials), no alert rule may
+    # have flagged it (trial_hold_flags), and the overdue clock, which is the
+    # full rules', has not started.
+    trial_only: bool = False
+    newest_error_type: str | None = None
+    newest_error_status: int | None = None
 
 
 def _breaks_outage_streak(sample: ProviderBenchmarkSample) -> bool:
@@ -353,6 +391,7 @@ def evaluate_unserved_routes(
     routes: list[tuple[str, str]] | None = None,
     now: dt.datetime | None = None,
     window_hours: int = 48,
+    lifted: Mapping[tuple[str, str], dt.datetime] | None = None,
 ) -> list[UnservedRoute]:
     """Routable routes the provider lists but has refused for hours.
 
@@ -361,12 +400,24 @@ def evaluate_unserved_routes(
     sibling success, so a provider-wide or TrustedRouter-side failure is never
     held one route at a time.
 
+    ``lifted`` maps each route whose hold lifted recently to the lift time;
+    by default it is read from the deployed manifests. Such a route is on
+    trial: TRIAL_MIN_SAMPLES failures over TRIAL_MIN_SPAN hold it again when
+    every probe since the lift failed. The trial reads back over the whole
+    REQUALIFY_WINDOW, so a success since the lift cannot leave the read while
+    the trial lasts; the full rules keep to ``window_hours``. Without every
+    probe since the lift in hand there is no trial, and none when the failures
+    run on from before the lift: the full rules judge that outage.
+
     Reads the same bounded per-route sample query as evaluate_route_health.
     Raises whatever the analytics read raises: callers must treat an error as
     "no evidence", never as "no unserved routes".
     """
     now = now or dt.datetime.now(dt.UTC)
-    cutoff = now - dt.timedelta(hours=window_hours)
+    window_start = now - dt.timedelta(hours=window_hours)
+    cutoff = min(window_start, now - REQUALIFY_WINDOW)
+    if lifted is None:
+        lifted = recently_lifted_routes(now=now)
     if routes is None:
         routes = [
             (provider, model)
@@ -378,13 +429,19 @@ def evaluate_unserved_routes(
     route_set = set(routes)
     samples = store.provider_route_benchmark_samples(
         cutoff=cutoff.isoformat().replace("+00:00", "Z"),
-        per_route_limit=_SAMPLES_PER_ROUTE_LIMIT,
-        limit=min(_BATCH_SAMPLE_LIMIT, len(route_set) * _SAMPLES_PER_ROUTE_LIMIT),
+        per_route_limit=_HOLD_SAMPLES_PER_ROUTE_LIMIT,
+        limit=min(_BATCH_SAMPLE_LIMIT, len(route_set) * _HOLD_SAMPLES_PER_ROUTE_LIMIT),
     )
     by_route: dict[tuple[str, str], list[tuple[dt.datetime, ProviderBenchmarkSample]]] = {}
+    # The full rules judge their own window and sample count, as before the
+    # trial needed a longer read.
+    recent_by_route: dict[tuple[str, str], list[tuple[dt.datetime, ProviderBenchmarkSample]]] = {}
+    read_counts: dict[tuple[str, str], int] = {}
     successes: dict[str, list[tuple[dt.datetime, str]]] = {}
     sibling_cutoff = now - UNSERVED_SIBLING_SUCCESS_WINDOW
-    for sample in samples:
+    for sample in sorted(samples, key=lambda sample: sample.created_at, reverse=True):
+        read_route = (sample.provider, sample.model)
+        read_counts[read_route] = read_counts.get(read_route, 0) + 1
         created = _parse_created_at(sample.created_at)
         if created is None or created < cutoff or created > now:
             continue
@@ -395,49 +452,43 @@ def evaluate_unserved_routes(
             # a non-probe success, should one ever arrive, is kept as the
             # conservative reading: it breaks this route's streak but is
             # never sibling proof, which only our own probe credential gives.
-            if created >= sibling_cutoff and sample.source == "synthetic":
+            # Only a sibling's newest samples count, as when that was the read.
+            if (
+                created >= sibling_cutoff and sample.source == "synthetic"
+                and read_counts[read_route] <= _SAMPLES_PER_ROUTE_LIMIT
+            ):
                 successes.setdefault(sample.provider, []).append((created, sample.model))
         elif sample.source != "synthetic":
             continue
         route = (sample.provider, sample.model)
         if route in route_set:
             by_route.setdefault(route, []).append((created, sample))
+            if created >= window_start and read_counts[read_route] <= _SAMPLES_PER_ROUTE_LIMIT:
+                recent_by_route.setdefault(route, []).append((created, sample))
 
     unserved: list[UnservedRoute] = []
     for provider, model in sorted(route_set):
-        recent = sorted(by_route.get((provider, model), []), key=lambda pair: pair[0], reverse=True)
-        streak: list[tuple[dt.datetime, ProviderBenchmarkSample]] = []
-        for created, sample in recent:
-            if (
-                sample.status not in {"unsupported", "error"}
-                or sample.error_type not in _UNSERVED_ERROR_TYPES
-                # A passed-through 429/5xx keeps its model-ish error type;
-                # it is still capacity, not a refusal to serve.
-                or _is_transient_failure(sample)
-                # Probes stop while a route is held. Failures from before a
-                # gap belong to an earlier episode and must not re-arm a
-                # freshly lifted route on its first new probe.
-                or (streak and streak[-1][0] - created > UNSERVED_MAX_PROBE_GAP)
-            ):
-                break
-            streak.append((created, sample))
-        outage: list[tuple[dt.datetime, ProviderBenchmarkSample]] = []
-        for created, sample in recent:
-            if _breaks_outage_streak(sample) or (
-                outage and outage[-1][0] - created > UNSERVED_MAX_PROBE_GAP
-            ):
-                break
-            outage.append((created, sample))
+        history = sorted(by_route.get((provider, model), []), key=lambda pair: pair[0], reverse=True)
+        recent = sorted(
+            recent_by_route.get((provider, model), []), key=lambda pair: pair[0], reverse=True,
+        )
+        # Probes stop while a route is held. Failures from before a gap belong
+        # to an earlier episode and must not re-arm a freshly lifted route on
+        # its first new probe.
+        streak = _newest_run(recent, _is_refusal_to_serve)
+        outage = _newest_run(recent, _is_outage_failure)
+        whole_outage = _newest_run(history, _is_outage_failure)
 
         def qualifies(
             run: list[tuple[dt.datetime, ProviderBenchmarkSample]],
             min_span: dt.timedelta,
             *,
+            min_samples: int = UNSERVED_MIN_SAMPLES,
             _provider: str = provider,
             _model: str = model,
         ) -> bool:
             return not (
-                len(run) < UNSERVED_MIN_SAMPLES
+                len(run) < min_samples
                 or now - run[0][0] > UNSERVED_MAX_AGE
                 or run[0][0] - run[-1][0] < min_span
                 # The sibling success must come after this route began failing:
@@ -448,9 +499,27 @@ def evaluate_unserved_routes(
                 )
             )
 
+        lifted_at = lifted.get((provider, model))
+        trial = (
+            lifted_at is not None
+            and lifted_at >= cutoff
+            # The read returned every sample since the lift.
+            and len(samples) < _BATCH_SAMPLE_LIMIT
+            and (
+                read_counts.get((provider, model), 0) < _HOLD_SAMPLES_PER_ROUTE_LIMIT
+                or history[-1][0] <= lifted_at
+            )
+            # They are all failures, and this outage began among them.
+            and not any(
+                not _is_outage_failure(sample) for created, sample in history if created > lifted_at
+            )
+            and bool(whole_outage) and whole_outage[-1][0] > lifted_at
+            and qualifies(whole_outage, TRIAL_MIN_SPAN, min_samples=TRIAL_MIN_SAMPLES)
+        )
+
         if qualifies(streak, UNSERVED_MIN_SPAN):
             evidence, kind = streak, "unserved"
-            qualified_at = _qualified_at(streak, UNSERVED_MIN_SPAN)
+            qualified_at: dt.datetime | None = _qualified_at(streak, UNSERVED_MIN_SPAN)
         elif qualifies(outage, UNAVAILABLE_MIN_SPAN) and (
             # Refusal answers may sit inside an outage, but a streak that is
             # mostly refusals is judged by the model-not-served rule above
@@ -460,6 +529,12 @@ def evaluate_unserved_routes(
             evidence, kind = outage, "unavailable"
             qualified_at = _qualified_at(
                 outage, UNAVAILABLE_MIN_SPAN, min_errors=UNSERVED_MIN_SAMPLES,
+            )
+        elif trial:
+            evidence, qualified_at = whole_outage, None
+            kind = (
+                "unserved" if all(_is_refusal_to_serve(sample) for _, sample in whole_outage)
+                else "unavailable"
             )
         else:
             continue
@@ -472,10 +547,67 @@ def evaluate_unserved_routes(
                 last_failure_at=_iso_z(evidence[0][0]),
                 error_types=tuple(sorted({str(sample.error_type) for _, sample in evidence})),
                 kind=kind,
-                qualified_at=_iso_z(qualified_at),
+                qualified_at="" if qualified_at is None else _iso_z(qualified_at),
+                trial_lifted_at=_iso_z(lifted_at) if trial and lifted_at is not None else "",
+                trial_only=qualified_at is None,
+                newest_error_type=evidence[0][1].error_type,
+                newest_error_status=evidence[0][1].error_status,
             )
         )
     return unserved
+
+
+def _is_refusal_to_serve(sample: ProviderBenchmarkSample) -> bool:
+    return (
+        sample.status in {"unsupported", "error"}
+        and sample.error_type in _UNSERVED_ERROR_TYPES
+        # A passed-through 429/5xx keeps its model-ish error type; it is still
+        # capacity, not a refusal to serve.
+        and not _is_transient_failure(sample)
+    )
+
+
+def _is_outage_failure(sample: ProviderBenchmarkSample) -> bool:
+    return not _breaks_outage_streak(sample)
+
+
+def _newest_run(
+    history: list[tuple[dt.datetime, ProviderBenchmarkSample]],
+    belongs: Callable[[ProviderBenchmarkSample], bool],
+) -> list[tuple[dt.datetime, ProviderBenchmarkSample]]:
+    """The newest unbroken run of samples that belong, newest first."""
+    run: list[tuple[dt.datetime, ProviderBenchmarkSample]] = []
+    for created, sample in history:
+        if not belongs(sample) or (run and run[-1][0] - created > UNSERVED_MAX_PROBE_GAP):
+            break
+        run.append((created, sample))
+    return run
+
+
+def trial_hold_flags(
+    flags: Iterable[RouteHealthFlag],
+    held: Mapping[tuple[str, str], UnservedRoute],
+) -> list[RouteHealthFlag]:
+    """A flag for each pending trial hold that nothing else will announce.
+
+    A trial hold needs fewer failures than any alert rule, so without this the
+    route would be taken off sale with nothing said. Only the kinds a hold
+    supersedes announce it (split_held_flags): a configuration flag pages as
+    itself and a degradation flag waits for the daily digest.
+    """
+    announced = {
+        (flag.provider, flag.model) for flag in flags if flag.kind in _HOLD_SUPERSEDES_KINDS
+    }
+    return [
+        RouteHealthFlag(
+            provider=route.provider, model=route.model, samples=route.samples,
+            failures=route.samples, failure_rate=1.0,
+            newest_error_type=route.newest_error_type, newest_error_message=None,
+            kind=_TRIAL_HOLD_KIND, newest_error_status=route.newest_error_status,
+        )
+        for key, route in sorted(held.items())
+        if route.trial_lifted_at and key not in announced
+    ]
 
 
 def _iso_z(value: dt.datetime) -> str:
@@ -754,19 +886,38 @@ def _error_detail_context(message: str | None) -> tuple[dict[str, str], dict[str
     return tags, extra
 
 
+def _probing_since(probed: Iterable[dt.datetime]) -> dt.datetime | None:
+    """The start of the newest run of probes with no gap over
+    UNSERVED_MAX_PROBE_GAP, or None without probes."""
+    since: dt.datetime | None = None
+    for created in sorted(probed, reverse=True):
+        if since is not None and since - created > UNSERVED_MAX_PROBE_GAP:
+            break
+        since = created
+    return since
+
+
 def _availability_flag(
     provider: str,
     model: str,
     recent: list[tuple[dt.datetime, ProviderBenchmarkSample]],
     now: dt.datetime,
     min_samples: int,
+    *,
+    since: dt.datetime | None,
 ) -> RouteHealthFlag | None:
     recent.sort(key=lambda pair: pair[0], reverse=True)
-    streak = []
+    failing: list[tuple[dt.datetime, ProviderBenchmarkSample]] = []
     for pair in recent:
         if pair[1].status == "success":
             break
-        streak.append(pair)
+        failing.append(pair)
+    # Probes stop while a route is held, so failures from before the pause are
+    # the last episode's, as in evaluate_unserved_routes: joining them paged
+    # "6 consecutive probes" on the first probe after a lift, then went quiet
+    # when they left the 48-hour window although the route was still down
+    # (Sentry QUILL-ROUTER-PJ).
+    streak = [pair for pair in failing if since is None or pair[0] >= since]
     if (
         len(streak) >= min_samples
         and now - streak[0][0] <= dt.timedelta(hours=6)
@@ -774,7 +925,7 @@ def _availability_flag(
     ):
         if streak[0][1].error_type == PROVIDER_FUNDING_ERROR_TYPE and all(
             pair[1].error_type == PROVIDER_FUNDING_ERROR_TYPE or _is_transient_failure(pair[1])
-            for pair in streak
+            for pair in failing
         ):
             # The newest answer is the provider's out-of-funds answer, every
             # other failure is one too or a transient (which says nothing
@@ -999,7 +1150,10 @@ def report_route_health(
 
 # Flag kinds a hold supersedes. Configuration flags keep their own alert (auth
 # and probe setup stay observable) and degradation goes to the daily digest.
-_HOLD_SUPERSEDES_KINDS = frozenset({"availability", "structural"})
+# A trial hold that no alert rule flagged (trial_hold_flags) is announced, but
+# has no overdue clock: no alert rule dated it.
+_TRIAL_HOLD_KIND = "trial-hold"
+_HOLD_SUPERSEDES_KINDS = frozenset({"availability", "structural", _TRIAL_HOLD_KIND})
 
 # How long a route may stay routable in production after it qualified for the
 # unserved-route hold before the route-hold alert says the hold has not
@@ -1081,13 +1235,21 @@ def report_route_holds(
     A flag without evidence (none is expected) keeps the hourly claim.
     """
     from trusted_router.synthetic.alerts import ops_alert
-    from trusted_router.unserved_route_hold_plan import REQUALIFY_WINDOW, unserved_hold_hours
 
     now = now or dt.datetime.now(dt.UTC)
     for flag in flags:
         route = (evidence or {}).get((flag.provider, flag.model))
+        if route is not None and route.newest_error_type is not None:
+            # The flag may rest on an earlier outage than the hold does.
+            flag = replace(
+                flag, newest_error_type=route.newest_error_type,
+                newest_error_status=route.newest_error_status,
+            )
         tags = {"route_provider": flag.provider, "route_model": flag.model}
-        stage = 0 if route is None else route_hold_overdue_stage(route, now)
+        stage = (
+            0 if route is None or route.trial_only or flag.kind == _TRIAL_HOLD_KIND
+            else route_hold_overdue_stage(route, now)
+        )
         claim_detail = (
             f"hour={now.astimezone(dt.UTC):%Y-%m-%dT%H}" if route is None
             else f"episode={route.first_failure_at};stage={stage}"
@@ -1107,8 +1269,13 @@ def report_route_holds(
                 "scripts/pricing/providers module) until the provider confirms a fix",
                 fingerprint=["route-hold-repeat", flag.provider, flag.model],
                 tags={**tags, "hold_count": str(count)},
-                # Once per episode, whatever the overdue stage.
-                claim_detail=f"episode={route.first_failure_at}" if route is not None else None,
+                # Once per episode, whatever the overdue stage. A trial is one
+                # episode from its lift: nothing has succeeded since.
+                claim_detail=(
+                    None if route is None
+                    else f"lift={route.trial_lifted_at}" if route.trial_lifted_at
+                    else f"episode={route.first_failure_at}"
+                ),
             )
         if route is not None and stage > 0:
             deadline_hours = int(ROUTE_HOLD_APPLY_DEADLINE.total_seconds() // 3600)
@@ -1131,8 +1298,12 @@ def report_route_holds(
             f"while {flag.provider} serves other models{_availability_cause(flag)}; the hourly "
             "price refresh holds it from routing and the catalog "
             f"(provider-route-unserved) for {hold_hours}h, then re-probes it",
-            fingerprint=["route-hold", flag.provider, flag.model],
+            # The same Sentry issue as the route-availability page that led
+            # here: one outage, one issue. The hold is its next step, not a
+            # second fault to triage and close.
+            fingerprint=["route-availability", flag.provider, flag.model],
             tags=tags,
+            claim_fingerprint=["route-hold", flag.provider, flag.model],
             claim_detail=claim_detail,
         )
 
@@ -1217,7 +1388,7 @@ def report_catalog_freshness(
                 f"catalog-freshness: {provider} models {models} "
                 f"{'expired' if expired else f'expire within {window} hours'}; "
                 f"deadline={deadline.isoformat()}. Only these models' routes are affected; "
-                "the next price refresh after the deadline restores them at the current price."
+                "verify a current tariff and confirm the refreshed routes are eligible before resuming service."
             )
         ops_alert(message, fingerprint=["catalog-freshness", provider], tags={"route_provider": provider})
         flagged.append(provider)

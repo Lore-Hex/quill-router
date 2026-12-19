@@ -418,6 +418,20 @@ def run_worker(settings: Settings, stop: threading.Event, *, limit: int = 500,
 
 SHUTDOWN_JOIN_SECONDS = 8.0
 MONITOR_INTERVAL_SECONDS = 0.1
+_WORKERS_LOCK = threading.Lock()
+_STARTED_WORKERS: list[tuple[threading.Thread, threading.Event]] = []
+
+
+def all_workers_finished() -> bool:
+    """True when every dedicated drain worker started by this process has exited."""
+    with _WORKERS_LOCK:
+        active = [
+            (worker_thread, finished)
+            for worker_thread, finished in _STARTED_WORKERS
+            if worker_thread.is_alive() or not finished.is_set()
+        ]
+        _STARTED_WORKERS[:] = active
+        return not active
 
 
 def _exit_stalled_worker() -> None:
@@ -447,6 +461,7 @@ def create_worker_app(settings: Settings) -> FastAPI:
     monitor: threading.Thread | None = None
     cleanup_lock = threading.Lock()
     cleanups: list[Any] = []
+    worker_finished = threading.Event()
 
     def cleanup() -> None:
         with cleanup_lock:
@@ -457,8 +472,11 @@ def create_worker_app(settings: Settings) -> FastAPI:
         try:
             run_worker(settings, stop, cadence=cadence)
         finally:
-            if stop.is_set():
-                cleanup()
+            try:
+                if stop.is_set():
+                    cleanup()
+            finally:
+                worker_finished.set()
 
 
     @app.on_event("startup")
@@ -474,9 +492,22 @@ def create_worker_app(settings: Settings) -> FastAPI:
         if not settings.settle_outbox_fast_drain_enabled:
             logger.info("async_drain.idle fast mode disabled")
             return
+        from trusted_router.services import shape_counts
+
+        shape_counts.start()
         cadence.progress_at = time.monotonic()
+        worker_finished.clear()
         thread = threading.Thread(target=loop, name="settle-drain-loop", daemon=True)
-        thread.start()
+        with _WORKERS_LOCK:
+            _STARTED_WORKERS.append((thread, worker_finished))
+        try:
+            thread.start()
+        except Exception:
+            with _WORKERS_LOCK:
+                _STARTED_WORKERS[:] = [
+                    entry for entry in _STARTED_WORKERS if entry[0] is not thread
+                ]
+            raise
         monitor = threading.Thread(target=monitor_worker, args=(settings, stop, cadence),
                                    name="settle-drain-monitor", daemon=True)
         monitor.start()

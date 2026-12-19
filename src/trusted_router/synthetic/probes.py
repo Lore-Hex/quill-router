@@ -32,6 +32,7 @@ from trusted_router.catalog_privacy import endpoint_meets_privacy_requirement
 from trusted_router.config import Settings, parse_gateway_region_targets
 from trusted_router.enclave_regions import ENCLAVE_REGIONS
 from trusted_router.gateway_confidential_routes import gateway_supports_floor
+from trusted_router.probed_routes import SINGLE_TOKEN_ROUTES
 from trusted_router.probed_routes import rotation_candidates as rotation_candidates
 from trusted_router.provider_contracts import TASK_INPUT_PROVIDER_MODELS
 from trusted_router.provider_error_detail import (
@@ -2554,6 +2555,7 @@ async def provider_rotation_probe(
     if (
         isinstance(attempt, _RotationStream)
         and _rotation_budget_exhausted(attempt.observation)
+        and (provider, model) not in SINGLE_TOKEN_ROUTES
         and max_tokens < _ROTATION_ESCALATED_MAX_TOKENS
     ):
         first_max_tokens = max_tokens
@@ -2805,9 +2807,11 @@ async def _rotation_stream_attempt(
 
 
 _THROUGHPUT_PROMPT = (
-    "Continue writing the lowercase word benchmark separated by single spaces "
-    "until the response token limit stops you. Do not count, explain, use "
-    "punctuation, or stop early."
+    "Draft a plain English handbook for new library volunteers. Write a heading "
+    "and a short paragraph of about four sentences for each topic, including a "
+    "practical tip. Start directly with the first heading. Topics: Welcome desk, "
+    "Library cards, Returns, Shelving, Donations, Study rooms, Computers, Story "
+    "time, Closing duties."
 )
 
 
@@ -2820,24 +2824,21 @@ async def provider_throughput_probe(
     provider: str,
     model: str,
     max_tokens: int = 512,
-    minimum_output_tokens: int = 128,
     total_timeout_seconds: float | None = None,
     clock: Callable[[], float] = time.perf_counter,
 ) -> ProviderBenchmarkSample:
     """Measure effective output throughput from request start to completion.
 
     Unlike the tiny PONG rotation probe, this requires provider-reported final
-    usage and enough output tokens for a stable sample. Measuring the complete
+    usage for the benchmark task, even for concise answers. Measuring the complete
     request makes the result insensitive to HTTP/SSE buffering: a provider
     cannot appear artificially fast because many token events arrived in one
     network chunk. It records metadata only. The response bytes are discarded
     inside this function and are never returned to the control plane ingest
     payload.
     """
-    if max_tokens <= 1:
-        raise ValueError("max_tokens must be greater than one")
-    if minimum_output_tokens <= 1 or minimum_output_tokens > max_tokens:
-        raise ValueError("minimum_output_tokens must be between 2 and max_tokens")
+    if max_tokens <= 0:
+        raise ValueError("max_tokens must be positive")
 
     url = _api_url(target.api_base_url, "/chat/completions")
     body: dict[str, Any] = {
@@ -2912,8 +2913,11 @@ async def provider_throughput_probe(
 
     usage = observation.usage
     first_token_ms = observation.first_token_milliseconds
+    # The cap is not a target. Count all nonempty answers at their actual
+    # length, including overshoots, but never score reasoning-only responses.
     if (
-        usage.output_tokens < minimum_output_tokens
+        usage.output_tokens <= 0
+        or usage.reasoning_tokens >= usage.output_tokens
         or first_token_ms is None
         or observation.elapsed_milliseconds <= 0
     ):
@@ -2984,6 +2988,8 @@ def _benchmark_route_cost_microdollars(
 
 
 def _rotation_max_tokens(provider: str, model: str) -> int:
+    if (provider, model) in SINGLE_TOKEN_ROUTES:
+        return 1
     model_l = model.lower()
     if "/o1" in model_l or "/o3" in model_l or "/o4" in model_l or "/gpt-5" in model_l:
         return 512

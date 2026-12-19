@@ -145,7 +145,11 @@ def decision_cost(model_id: str, endpoint: ModelEndpoint) -> Decimal | None:
     tokens = DECISION_TOKENS.get(model_id)
     if tokens is None:
         return None
-    prompt_tokens, completion_tokens = tokens
+    return decision_sample_cost(endpoint, *tokens)
+
+
+def decision_sample_cost(endpoint: ModelEndpoint, prompt_tokens: int, completion_tokens: int) -> Decimal | None:
+    """Price observed decision tokens at the current prepaid route's rates."""
     rates = resolve_request_rates(
         endpoint.price_tiers,
         headline_prompt_micro_per_m=endpoint.prompt_price_microdollars_per_million_tokens,
@@ -465,6 +469,21 @@ def _runs_on(found: list[DecisionModelHosts]) -> list[dict[str, str]]:
     ]
 
 
+def _public_decision_ids() -> set[str]:
+    return {
+        m.id for m in MODELS.values()
+        if m.supports_decide and "decision" in m.output_modalities and is_publicly_listed(m)
+    }
+
+
+def dedicated_decision_models() -> list[str]:
+    """Public dedicated decision routes with a current prepaid offer."""
+    return sorted(
+        key for key in _public_decision_ids() if not MODELS[key].supports_chat
+        and any(e.usage_type == "Credits" for e in endpoints_for_model(key))
+    )
+
+
 def decide_page_context() -> dict[str, Any]:
     found = decision_model_hosts()
     by_id = {hosts.model_id: hosts for hosts in found}
@@ -475,15 +494,21 @@ def decide_page_context() -> dict[str, Any]:
     rows = [_row(hosts, trev_cost) for hosts in found]
     trev_row = next((row for row in rows if row.model_id == TREV_1_0_MODEL_ID), None)
     # Discovery follows the catalog, not the fixed cohort in the measured comparison.
-    dedicated = sorted(
-        model.id for model in MODELS.values()
-        if model.supports_decide and not model.supports_chat and "decision" in model.output_modalities
-        and is_publicly_listed(model)
-        and any(endpoint.usage_type == "Credits" for endpoint in endpoints_for_model(model.id))
+    public = _public_decision_ids()
+    dedicated = dedicated_decision_models()
+    # Named routes have no direct endpoints. Use their backing chains instead.
+    named = sorted(
+        item.model_id for item in found
+        if item.model_id in public and item.backing_model_id != item.model_id and item.live
     )
+    remaining = public.difference(dedicated, named)
+    byok = sorted(key for key in remaining if any(e.usage_type == "BYOK" for e in endpoints_for_model(key)))
     return {
         "decide_models": {
             "dedicated": dedicated,
+            "named": named,
+            "byok": byok,
+            "unavailable": sorted(remaining.difference(byok)),
             "rows": _fastest_first(rows),
             "fast_sentence": _fast_sentence(rows),
             "start_with": _start_with(trev, trev_row),

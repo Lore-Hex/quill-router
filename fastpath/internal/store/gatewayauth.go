@@ -51,6 +51,17 @@ const (
 	// and the code is one only a commit that did not apply is answered with
 	// (ClassifyInsert). The caller refunds and passes.
 	Failed
+	// LeaseMissing: on the callback's first run the lease's row was absent
+	// from tr_lease, so nothing was buffered or applied. The caller refunds
+	// and passes.
+	LeaseMissing
+	// LeaseRetired: on the callback's first run the lease's retire_at was
+	// set, so nothing was buffered or applied. The caller refunds and passes.
+	LeaseRetired
+	// AdmitFloor: on the callback's first run the row's created_at was before
+	// the lease's admit_floor, so nothing was buffered or applied. The caller
+	// refunds and passes.
+	AdmitFloor
 )
 
 func (o InsertOutcome) String() string {
@@ -65,6 +76,12 @@ func (o InsertOutcome) String() string {
 		return "unknown"
 	case Failed:
 		return "failed"
+	case LeaseMissing:
+		return "lease_missing"
+	case LeaseRetired:
+		return "lease_retired"
+	case AdmitFloor:
+		return "admit_floor"
 	}
 	return "InsertOutcome(?)"
 }
@@ -98,21 +115,22 @@ var reservationColumns = []string{
 	"created_at",
 }
 
-// authorizationColumns are the columns Python's authorization insert names
-// (storage_gcp_request_records.py, _INSERT_GATEWAY_AUTHORIZATION_SQL), in
-// its order: settled false and terminal_at NULL as constants, then the
-// payload and the 13 typed columns (AUTHORIZATION_TYPED_COLUMNS), of which
-// the edge's rows set three, a fourth (gateway_request_id) when the body
-// sends the enclave's request-log id, and a stream's two more
-// (pricing_snapshot and heartbeat_seq). The retired spend-lease columns are not named,
-// so they are NULL, as Python leaves them.
+// authorizationColumns are the columns Python's leased authorization insert
+// names (storage_gcp_request_records.py,
+// _INSERT_GATEWAY_AUTHORIZATION_WITH_LEASE_SQL), in its order: settled false
+// and terminal_at NULL as constants, then the payload, the 13 typed columns
+// (AUTHORIZATION_TYPED_COLUMNS), of which the edge's rows set three, a fourth
+// (gateway_request_id) when the body sends the enclave's request-log id, and a
+// stream's two more (pricing_snapshot and heartbeat_seq), and lease_id. The
+// retired spend-lease columns are not named, so they are NULL, as Python
+// leaves them.
 var authorizationColumns = []string{
 	"authorization_id", "workspace_id", "key_hash", "reservation_id", "model_id",
 	"provider", "usage_type", "estimated_microdollars", "settled", "created_at",
 	"terminal_at", "payload", "idempotency_fingerprint", "finalization_outcome",
 	"finalized_cost_microdollars", "started_at", "heartbeat_seq", "heartbeat_at",
 	"heartbeat_hash", "selected_endpoint_id", "delivered_usage", "pricing_snapshot",
-	"stage_d_boot_kid", "invocation_nonce", "gateway_request_id",
+	"stage_d_boot_kid", "invocation_nonce", "gateway_request_id", "lease_id",
 }
 
 // leasedMutations are the two inserts, the reservation first, as Python's
@@ -120,6 +138,7 @@ var authorizationColumns = []string{
 // constants.
 func leasedMutations(a gwauth.AuthorizationRow, r gwauth.ReservationRow) []*spanner.Mutation {
 	nonce, pricing, seq, requestID := leasedNullables(a)
+	leaseID := spanner.NullString{StringVal: a.LeaseID, Valid: a.LeaseID != ""}
 	return []*spanner.Mutation{
 		spanner.Insert("tr_reservation", reservationColumns, []any{
 			r.ReservationID, r.WorkspaceID, r.KeyHash, int64(0), int64(0), int64(0),
@@ -133,7 +152,7 @@ func leasedMutations(a gwauth.AuthorizationRow, r gwauth.ReservationRow) []*span
 			spanner.NullTime{}, a.Payload, a.IdempotencyFingerprint, spanner.NullString{},
 			spanner.NullInt64{}, spanner.NullTime{}, seq, spanner.NullTime{},
 			spanner.NullString{}, spanner.NullString{}, spanner.NullString{}, pricing,
-			a.StageDBootKid, nonce, requestID,
+			a.StageDBootKid, nonce, requestID, leaseID,
 		}),
 	}
 }
@@ -172,6 +191,8 @@ func checkLeasedRows(a gwauth.AuthorizationRow, r gwauth.ReservationRow) error {
 		// Never NULL in the cohort: a key is always presented or minted, and
 		// a NULL scope is outside the unique index that arbitrates retries.
 		return errors.New("store: no idempotency scope")
+	case a.LeaseID == "":
+		return errors.New("store: no lease id")
 	}
 	return nil
 }
@@ -213,7 +234,7 @@ func (s *Store) WaitLeasedInserts() { s.leased.running.Wait() }
 // then the take's), so the take is never served on an ended context. An
 // error is a client with no session: the process does not start.
 func (s *Store) WarmSession() error {
-	ctx, cancel := context.WithTimeout(context.Background(), WarmSessionWait)
+	ctx, cancel := withTimeout(context.Background(), WarmSessionWait)
 	defer cancel()
 	ro := s.client.Single()
 	defer ro.Close()
@@ -229,9 +250,30 @@ const WarmSessionWait = 2 * time.Minute
 // test stretches the moment to the deadline.
 var leasedBegun = func() {}
 
+// withTimeout bounds the session's warm-up, an insert, its read-back, and a
+// transaction of the backfill or the census; a test ends those contexts
+// itself.
+var withTimeout = context.WithTimeout
+
+// ended is whether a bound has come, by the clock: its context learns of it
+// a moment after.
+func ended(ctx context.Context) bool {
+	at, bounded := ctx.Deadline()
+	return ctx.Err() != nil || bounded && !time.Now().Before(at)
+}
+
 // errAbandoned is the callback's refusal once its insert has ended without
 // it: the transaction it would have committed was answered Failed.
 var errAbandoned = errors.New("store: the insert ended before its transaction began")
+
+// Lease admission refusals returned by the callback when the keyed read of
+// tr_lease finds the lease missing, retired, or with admit_floor after
+// created_at (docs/design/fast-admission-terminals.md, section 4.1).
+var (
+	errLeaseMissing = errors.New("store: lease missing")
+	errLeaseRetired = errors.New("store: lease retired")
+	errAdmitFloor   = errors.New("store: authorization created_at before lease admit_floor")
+)
 
 // The states of an insert's transaction, which the callback and the
 // deadline settle between them once: the first callback run marks it
@@ -246,9 +288,12 @@ const (
 
 // InsertLeasedAuthorization inserts an authorization's two rows in one
 // read-write transaction tagged LeasedEdgeTag, and reports what its error,
-// and one read-back, prove (§8.4). The callback only buffers the two
-// inserts. Never Apply and never ApplyAtLeastOnce, which may replay a commit
-// that applied.
+// and one read-back, prove (§8.4). Before buffering the two inserts, the
+// callback reads the lease's row by key for retire_at and admit_floor
+// (docs/design/fast-admission-terminals.md, section 4.1), buffering only if
+// the lease exists, retire_at is NULL, and created_at is not before
+// admit_floor when set. Never Apply and never ApplyAtLeastOnce, which may
+// replay a commit that applied.
 //
 // The transaction runs detached from ctx (context.WithoutCancel), so an
 // enclave that hangs up mid-commit cannot turn a commit into Canceled, and
@@ -268,7 +313,8 @@ func (s *Store) InsertLeasedAuthorization(ctx context.Context, a gwauth.Authoriz
 	if checkLeasedRows(a, r) != nil {
 		return Failed, codes.InvalidArgument
 	}
-	deadline := time.Now().Add(InsertDeadline)
+	deadline, stop := withTimeout(context.Background(), InsertDeadline)
+	defer stop()
 	mutations := leasedMutations(a, r)
 	// The transaction's context ends when its goroutine is done with it, or
 	// at the deadline once the callback has begun; never while its session
@@ -304,22 +350,38 @@ func (s *Store) InsertLeasedAuthorization(ctx context.Context, a gwauth.Authoriz
 						return errAbandoned
 					}
 					leasedBegun()
+					row, err := txn.ReadRowWithOptions(ctx, "tr_lease", spanner.Key{a.WorkspaceID, a.LeaseID},
+						[]string{"retire_at", "admit_floor"}, &spanner.ReadOptions{RequestTag: LeasedEdgeTag})
+					if errors.Is(err, spanner.ErrRowNotFound) {
+						return errLeaseMissing
+					}
+					if err != nil {
+						return err
+					}
+					var retireAt, admitFloor spanner.NullTime
+					if err := row.Columns(&retireAt, &admitFloor); err != nil {
+						return err
+					}
+					if retireAt.Valid {
+						return errLeaseRetired
+					}
+					if admitFloor.Valid && a.CreatedAt.Before(admitFloor.Time) {
+						return errAdmitFloor
+					}
 					return txn.BufferWrite(mutations)
 				}, spanner.TransactionOptions{TransactionTag: LeasedEdgeTag})
 			// Retried once, only while nothing was sent and the deadline has
 			// not come: never a take for an insert already answered.
-			if err == nil || runs.Load() > 0 || state.Load() == txAbandoned || !time.Now().Before(deadline) {
+			if err == nil || runs.Load() > 0 || state.Load() == txAbandoned || ended(deadline) {
 				break
 			}
 		}
 		done <- result{err, runs.Load(), leasedInsertReportCode(err, context.Cause(txCtx))}
 	}()
-	timer := time.NewTimer(time.Until(deadline))
-	defer timer.Stop()
 	var res result
 	select {
 	case res = <-done:
-	case <-timer.C:
+	case <-deadline.Done():
 		if state.CompareAndSwap(txPending, txAbandoned) {
 			// The callback never began: nothing was sent, and the callback
 			// refuses before it buffers anything if the session comes later.
@@ -406,6 +468,28 @@ func ClassifyInsert(err error, runs int32) (outcome InsertOutcome, alreadyExists
 	if runs == 0 {
 		return Failed, false
 	}
+	// A lease refusal on the callback's first run proves nothing applied: no
+	// mutation was buffered and no commit was sent. On a later run an earlier
+	// run's commit may have applied (for example a census raised admit_floor
+	// after our row landed, or the lease retired after our row settled), so
+	// read back like any Unknown.
+	switch {
+	case errors.Is(err, errLeaseMissing):
+		if runs == 1 {
+			return LeaseMissing, false
+		}
+		return Unknown, false
+	case errors.Is(err, errLeaseRetired):
+		if runs == 1 {
+			return LeaseRetired, false
+		}
+		return Unknown, false
+	case errors.Is(err, errAdmitFloor):
+		if runs == 1 {
+			return AdmitFloor, false
+		}
+		return Unknown, false
+	}
 	// The context's own end is Unknown whatever the client wrapped it in: a
 	// commit in flight when the deadline passed may still apply.
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
@@ -434,8 +518,8 @@ type rowUnderOurID int
 
 const (
 	rowAbsent rowUnderOurID = iota
-	// rowOurs: every column of the row (but the retired spend-lease ones,
-	// NULL on every row and read by neither path) is what we wrote.
+	// rowOurs: the row has not ended, and every column StoredAuthorization
+	// has is what we wrote.
 	rowOurs
 	// rowTheirs: the row names another reservation.
 	rowTheirs
@@ -450,7 +534,7 @@ const (
 // NULL told from an empty string: a 200 is answered only for a row whose
 // content is ours.
 func (s *Store) readOurRow(a gwauth.AuthorizationRow) (rowUnderOurID, error) {
-	readCtx, cancel := context.WithTimeout(context.Background(), ReadBackDeadline)
+	readCtx, cancel := withTimeout(context.Background(), ReadBackDeadline)
 	defer cancel()
 	row, err := s.client.Single().ReadRowWithOptions(readCtx, "tr_gateway_authorization",
 		spanner.Key{a.AuthorizationID}, storedAuthorizationColumns, &spanner.ReadOptions{RequestTag: LeasedEdgeTag})
@@ -485,16 +569,19 @@ func isOurs(a gwauth.AuthorizationRow, got StoredAuthorization) bool {
 		!got.TerminalAt.Valid && got.Payload == some(a.Payload) &&
 		got.IdempotencyFingerprint == some(a.IdempotencyFingerprint) && got.StageDBootKid == some(a.StageDBootKid) &&
 		got.InvocationNonce == nonce && got.PricingSnapshot == pricing && got.HeartbeatSeq == seq &&
-		got.GatewayRequestID == requestID &&
-		// The typed columns the edge's insert leaves NULL.
+		got.GatewayRequestID == requestID && got.LeaseID == some(a.LeaseID) &&
+		// The typed columns the edge's insert leaves NULL. A mark is one of
+		// them until the edge marks rows (docs/design/fast-admission-terminals.md,
+		// section 4.1, step 8).
 		!got.FinalizationOutcome.Valid && !got.FinalizedCostMicrodollars.Valid && !got.StartedAt.Valid &&
 		!got.HeartbeatAt.Valid && !got.HeartbeatHash.Valid &&
-		!got.SelectedEndpointID.Valid && !got.DeliveredUsage.Valid
+		!got.SelectedEndpointID.Valid && !got.DeliveredUsage.Valid && !got.LeaseMark.Valid
 }
 
 // StoredAuthorization is every column of an authorization's row but the
 // retired spend-lease ones (NULL on every row written since the pilot's
-// removal, and read by neither path), as stored.
+// removal, and read by neither path) and those written only with the row's
+// end (zero_reap_at, finalized_generation_id, settle_origins), as stored.
 type StoredAuthorization struct {
 	AuthorizationID       string
 	WorkspaceID           string
@@ -522,6 +609,8 @@ type StoredAuthorization struct {
 	StageDBootKid             spanner.NullString
 	InvocationNonce           spanner.NullString
 	GatewayRequestID          spanner.NullString
+	LeaseID                   spanner.NullString
+	LeaseMark                 spanner.NullString
 }
 
 var storedAuthorizationColumns = []string{
@@ -530,7 +619,7 @@ var storedAuthorizationColumns = []string{
 	"terminal_at", "payload", "idempotency_fingerprint", "finalization_outcome",
 	"finalized_cost_microdollars", "started_at", "heartbeat_seq", "heartbeat_at",
 	"heartbeat_hash", "selected_endpoint_id", "delivered_usage", "pricing_snapshot",
-	"stage_d_boot_kid", "invocation_nonce", "gateway_request_id",
+	"stage_d_boot_kid", "invocation_nonce", "gateway_request_id", "lease_id", "lease_mark",
 }
 
 func (a *StoredAuthorization) fields() []any {
@@ -540,7 +629,7 @@ func (a *StoredAuthorization) fields() []any {
 		&a.TerminalAt, &a.Payload, &a.IdempotencyFingerprint, &a.FinalizationOutcome,
 		&a.FinalizedCostMicrodollars, &a.StartedAt, &a.HeartbeatSeq, &a.HeartbeatAt,
 		&a.HeartbeatHash, &a.SelectedEndpointID, &a.DeliveredUsage, &a.PricingSnapshot,
-		&a.StageDBootKid, &a.InvocationNonce, &a.GatewayRequestID,
+		&a.StageDBootKid, &a.InvocationNonce, &a.GatewayRequestID, &a.LeaseID, &a.LeaseMark,
 	}
 }
 

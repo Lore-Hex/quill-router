@@ -29,6 +29,16 @@ def document(schedule: str = SCHEDULE) -> str:
     )
 
 
+def test_solar_pins_inherit_only_standard_rates(monkeypatch):
+    monkeypatch.setattr(upstage, "_PRICING_VALID_UNTIL", None)
+    monkeypatch.setattr(upstage, "fetch_html", lambda _: document() + document().replace("Solar Pro 4", "Solar Mini 4.5"))
+    prices = upstage._load_prices()
+    for native, family in (("solar-pro4-260806", "solar-pro4"), ("solar-mini-4-5-261203", "solar-mini-4-5")):
+        assert prices[f"upstage/{native}"] == prices[f"upstage/{family}"]
+        assert upstage.CATALOG.model_id(native) == f"upstage/{native}"
+        assert f"upstage/{native}-contributor" not in prices
+
+
 @pytest.mark.parametrize(
     ("date", "prompt", "cached", "completion", "deadline"),
     [
@@ -408,8 +418,15 @@ def test_decide_has_no_chat_or_byok_route(monkeypatch, tmp_path):
 
     from scripts.pricing.providers import _direct_openai
     from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
-    from trusted_router.provider_manifest_policy import decision_manifest_price_is_valid
+    from trusted_router.provider_manifest_policy import (
+        decision_manifest_price_is_valid,
+        provider_manifest_valid_until,
+    )
 
+    # MODEL_ENDPOINTS uses the published manifest, not the frozen refresh below.
+    published = json.loads(upstage.MANIFEST_PATH.read_text(encoding="utf-8"))
+    deadline = provider_manifest_valid_until("upstage", published)
+    assert deadline is not None and deadline != EXPIRED_PROVIDER_MANIFEST
     _freeze_clock(monkeypatch, "2026-12-09T00:00:00")
     native = ["solar-decide", "solar-decide-flash"]
     catalog, path = _stub_refresh(
@@ -438,7 +455,9 @@ def test_decide_has_no_chat_or_byok_route(monkeypatch, tmp_path):
         assert (route.provider, route.upstream_id, route.usage_type) == ("upstage", name, "Credits")
         assert route.prompt_price_microdollars_per_million_tokens == 105_500
         assert route.completion_price_microdollars_per_million_tokens == 0
-        assert not route.catalog_is_current(at=datetime(2027, 1, 1, tzinfo=UTC))
+        assert route.catalog_valid_until == deadline
+        assert route.catalog_is_current(at=deadline - timedelta(microseconds=1))
+        assert not route.catalog_is_current(at=deadline)
     _freeze_clock(monkeypatch, "2026-12-24T00:00:00")
     pages["https://console.upstage.ai/docs/models/solar-decide"] = _decision_page("solar-decide").replace("0.1", "0.12")
     updated = upstage.fetch()
@@ -466,7 +485,12 @@ def test_live_page_refresh_with_stubbed_discovery_renews_manifest(monkeypatch, t
     assert raw["pricing_valid_until"] == "2026-12-16T00:00:00+00:00"
     rows = {row["id"]: row for row in raw["models"]}
     assert rows["upstage/solar-mini-4-5"]["upstream_id"] == "solar-mini-4-5"
-    assert not any("261203" in i or "contributor" in i for i in rows)
+    pin = rows["upstage/solar-mini-4-5-261203"]
+    assert pin["upstream_id"] == "solar-mini-4-5-261203"
+    for axis in ("input", "cached_input", "output"):
+        field = f"{axis}_token_price_per_m"
+        assert pin[field] == rows["upstage/solar-mini-4-5"][field]
+    assert not any("contributor" in i for i in rows)
     assert rows["upstage/solar-pro4"]["input_token_price_per_m"] == 150_000
     assert rows["upstage/solar-pro4"]["cached_input_token_price_per_m"] == 30_000
     assert rows["upstage/solar-pro4"]["output_token_price_per_m"] == 600_000

@@ -20,6 +20,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
+from trusted_router.safe_logging import safe_log
+
 logger = logging.getLogger(__name__)
 
 STREAK_THRESHOLD = 3
@@ -116,7 +118,7 @@ def alert_claimed(fingerprint: list[str]) -> bool:
     try:
         return claim(fingerprint)
     except Exception:  # noqa: BLE001 - dedupe must never suppress an alert on its own failure
-        logger.warning("alert claim failed; emitting", exc_info=True)
+        safe_log(logger, logging.WARNING, "alert claim failed; emitting", exc_info=True)
         return True
 
 
@@ -126,6 +128,7 @@ def ops_alert(
     fingerprint: list[str],
     tags: dict[str, str] | None = None,
     claim_detail: str | None = None,
+    claim_fingerprint: list[str] | None = None,
     extra: dict[str, str] | None = None,
 ) -> bool:
     """A page-worthy operational alarm: logged AND captured as a Sentry issue.
@@ -147,15 +150,19 @@ def ops_alert(
 
     ``claim_detail`` distinguishes alerts that share a fingerprint but not
     their contents (a digest listing different routes) inside alerts_once.
+    ``claim_fingerprint`` replaces the fingerprint in the claim key, for an
+    alert filed under another alert's Sentry issue that keeps its own claims.
     The claim precedes the capture; capture_message queues to an async
     transport and does not raise on delivery failure, so a capture that is
     lost after its claim is lost the same way without one.
     """
-    claim_key = fingerprint if claim_detail is None else [*fingerprint, claim_detail]
+    claim_key = fingerprint if claim_fingerprint is None else claim_fingerprint
+    if claim_detail is not None:
+        claim_key = [*claim_key, claim_detail]
     if not alert_claimed(claim_key):
-        logger.info("alert already emitted by a peer: %s", message)
+        safe_log(logger, logging.INFO, "alert already emitted by a peer: %s", message)
         return False
-    logger.error(message)
+    safe_log(logger, logging.ERROR, message)
     try:
         import sentry_sdk
 
@@ -167,6 +174,6 @@ def ops_alert(
                 scope.set_extra(key, value)
             sentry_sdk.capture_message(message, level="error")
     except Exception:  # noqa: BLE001 - Sentry unavailable must not break the caller
-        logger.exception("ops alert capture failed")
+        safe_log(logger, logging.ERROR, "ops alert capture failed", exc_info=True)
         return False
     return True

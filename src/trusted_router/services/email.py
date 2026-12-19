@@ -15,8 +15,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from botocore.config import Config
 from botocore.exceptions import ClientError
@@ -43,6 +44,13 @@ _SES_CLIENT_CONFIG = Config(
     connect_timeout=5,
     read_timeout=10,
     retries={"mode": "standard", "total_max_attempts": 2},
+)
+# Sends gated by a before_dispatch claim must reach SES at most once: a retry
+# would reuse an authorization decided before the first attempt.
+_SES_SINGLE_ATTEMPT_CONFIG = Config(
+    connect_timeout=5,
+    read_timeout=10,
+    retries={"mode": "standard", "total_max_attempts": 1},
 )
 
 
@@ -99,6 +107,7 @@ class EmailService:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._client = None
+        self._single_attempt_client: Any = None
         if settings.ses_enabled:
             try:
                 import boto3
@@ -113,6 +122,23 @@ class EmailService:
             except ImportError:  # pragma: no cover - boto3 is in dependencies.
                 log.warning("boto3 not installed; email sending disabled")
 
+    def _single_attempt_ses_client(self) -> Any:
+        """SES client that never retries, created on first use."""
+        if self._single_attempt_client is None and self._settings.ses_enabled:
+            try:
+                import boto3
+
+                self._single_attempt_client = boto3.client(
+                    "ses",
+                    region_name=self._settings.aws_region,
+                    aws_access_key_id=self._settings.aws_access_key_id,
+                    aws_secret_access_key=self._settings.aws_secret_access_key,
+                    config=_SES_SINGLE_ATTEMPT_CONFIG,
+                )
+            except Exception:
+                return None
+        return self._single_attempt_client
+
     @property
     def enabled(self) -> bool:
         return self._client is not None
@@ -121,11 +147,19 @@ class EmailService:
         """Check local bounce/complaint feedback; SES enforces account suppression on send."""
         return not STORE.is_email_blocked(email)
 
-    def send(self, message: EmailMessage) -> bool:
+    def send(
+        self,
+        message: EmailMessage,
+        *,
+        before_dispatch: Callable[[], bool] | None = None,
+    ) -> bool:
         """Returns True iff the message was handed off to SES. False means
         the caller should display the URL inline (dev), refuse the action
         (prod with no SES configured), or skip silently (the address is on
-        our suppression list from a prior bounce/complaint)."""
+        our suppression list from a prior bounce/complaint).
+
+        ``before_dispatch`` runs immediately before the SES call; if it returns
+        False or raises, nothing is sent and the result is False."""
         if STORE.is_email_blocked(message.to):
             block = STORE.get_email_block(message.to)
             log.warning(
@@ -175,8 +209,29 @@ class EmailService:
         # config set so local dev with a half-set-up SES doesn't 400.
         if configuration_set:
             kwargs["ConfigurationSetName"] = configuration_set
+        client = self._client
+        if before_dispatch is not None:
+            # A claimed send must never go through the retrying client, and the
+            # client must exist before the claim is taken.
+            client = self._single_attempt_ses_client()
+            if client is None:
+                log.warning(
+                    "email_send.single_attempt_client_unavailable class=%s", message.mail_class
+                )
+                return False
+            try:
+                allowed = before_dispatch()
+            except Exception:
+                allowed = False
+            if not allowed:
+                log.info(
+                    "email_send.cancelled_before_dispatch recipient=%s class=%s",
+                    _recipient_fingerprint(message.to),
+                    message.mail_class,
+                )
+                return False
         try:
-            response = self._client.send_email(**kwargs)
+            response = client.send_email(**kwargs)
         except ClientError as exc:
             error = exc.response.get("Error", {})
             if error.get("Code") != "InvalidParameterValue":

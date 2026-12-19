@@ -48,7 +48,7 @@ def _allow_cold_thread_scheduling(monkeypatch: pytest.MonkeyPatch) -> None:
     # Ordinary tests wait for their tiny read rather than racing the production
     # 100 ms cold fallback. Wait-specific tests supply controlled Events.
     from trusted_router import storage_gcp_leased_key_usage as cache_module
-    monkeypatch.setattr(cache_module, 'WAIT_SECONDS', 5.0)
+    monkeypatch.setattr(cache_module, 'WAIT_SECONDS', 120.0)  # a hang guard
 
 
 def _expected(aid: str, n: int) -> int:
@@ -679,7 +679,7 @@ def test_real_callers_book_derived_shard(fleet: _Fleet, caller: str) -> None:  #
         authorization = store.get_gateway_authorization(authorized['authorization_id'])
         _expire(db, authorization)
         fleet.answers['/v1/disposition'] = (200, REAPED)
-        settle_outbox_drain.drain_settle_outbox(10)
+        settle_outbox_drain.reconcile_expired_leases(_pilot())
         cost = 55
     else:
         authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())['data']

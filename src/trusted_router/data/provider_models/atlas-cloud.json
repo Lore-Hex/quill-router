@@ -23,7 +23,10 @@
       "max_output_tokens": 64000,
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 5000000,
-      "cached_input_token_price_per_m": 100000
+      "cached_input_token_price_per_m": 100000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Haiku 4.5 20251001 Coding",
@@ -45,7 +48,10 @@
       "max_output_tokens": 64000,
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 5000000,
-      "cached_input_token_price_per_m": 100000
+      "cached_input_token_price_per_m": 100000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4 20250514",
@@ -92,7 +98,10 @@
       "max_output_tokens": 32000,
       "input_token_price_per_m": 15000000,
       "output_token_price_per_m": 75000000,
-      "cached_input_token_price_per_m": 1500000
+      "cached_input_token_price_per_m": 1500000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.1 20250805",
@@ -139,7 +148,10 @@
       "max_output_tokens": 32000,
       "input_token_price_per_m": 15000000,
       "output_token_price_per_m": 75000000,
-      "cached_input_token_price_per_m": 1500000
+      "cached_input_token_price_per_m": 1500000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.5 20251101",
@@ -186,7 +198,10 @@
       "max_output_tokens": 32000,
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
-      "cached_input_token_price_per_m": 500000
+      "cached_input_token_price_per_m": 500000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.6",
@@ -208,7 +223,9 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
-      "cached_input_token_price_per_m": 500000
+      "cached_input_token_price_per_m": 500000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Claude Opus 4.6 Coding",
@@ -230,7 +247,10 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
-      "cached_input_token_price_per_m": 500000
+      "cached_input_token_price_per_m": 500000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.7",
@@ -252,7 +272,9 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
-      "cached_input_token_price_per_m": 500000
+      "cached_input_token_price_per_m": 500000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Claude Opus 4.7 Coding",
@@ -274,7 +296,10 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
-      "cached_input_token_price_per_m": 500000
+      "cached_input_token_price_per_m": 500000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.8",
@@ -296,7 +321,10 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
-      "cached_input_token_price_per_m": 500000
+      "cached_input_token_price_per_m": 500000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.8 Coding",
@@ -318,7 +346,9 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
-      "cached_input_token_price_per_m": 500000
+      "cached_input_token_price_per_m": 500000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Claude Sonnet 4 20250514",
@@ -379,7 +409,10 @@
           "output_token_price_per_m": 22500000,
           "cached_input_token_price_per_m": 600000
         }
-      ]
+      ],
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Sonnet 4.5 20250929",
@@ -415,7 +448,10 @@
           "output_token_price_per_m": 22500000,
           "cached_input_token_price_per_m": 600000
         }
-      ]
+      ],
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Sonnet 4.5 20250929 Coding",
@@ -451,7 +487,10 @@
           "output_token_price_per_m": 22500000,
           "cached_input_token_price_per_m": 600000
         }
-      ]
+      ],
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Sonnet 4.6",
@@ -473,7 +512,9 @@
       "max_output_tokens": 64000,
       "input_token_price_per_m": 3000000,
       "output_token_price_per_m": 15000000,
-      "cached_input_token_price_per_m": 300000
+      "cached_input_token_price_per_m": 300000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Claude Sonnet 4.6 Coding",
@@ -495,7 +536,10 @@
       "max_output_tokens": 64000,
       "input_token_price_per_m": 3000000,
       "output_token_price_per_m": 15000000,
-      "cached_input_token_price_per_m": 300000
+      "cached_input_token_price_per_m": 300000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Doubao Seed 1.6",
@@ -531,7 +575,10 @@
           "output_token_price_per_m": 4000000,
           "cached_input_token_price_per_m": 50000
         }
-      ]
+      ],
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Doubao Seed 1.6 Flash",
@@ -567,7 +614,10 @@
           "output_token_price_per_m": 800000,
           "cached_input_token_price_per_m": 15000
         }
-      ]
+      ],
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Doubao Seed 1.8",
@@ -603,7 +653,10 @@
           "output_token_price_per_m": 4000000,
           "cached_input_token_price_per_m": 50000
         }
-      ]
+      ],
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Doubao Seed 2.0 Code Preview",
@@ -639,14 +692,18 @@
           "output_token_price_per_m": 6000000,
           "cached_input_token_price_per_m": 200000
         }
-      ]
+      ],
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Doubao Seed 2.0 Lite",
       "title": "bytedance/doubao-seed-2.0-lite-260428",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -664,7 +721,7 @@
       "cached_input_token_price_per_m": 50000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 131072,
+          "max_prompt_tokens": 131071,
           "input_token_price_per_m": 250000,
           "output_token_price_per_m": 2000000,
           "cached_input_token_price_per_m": 50000
@@ -675,14 +732,17 @@
           "output_token_price_per_m": 4000000,
           "cached_input_token_price_per_m": 100000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Doubao Seed 2.0 Mini",
       "title": "bytedance/doubao-seed-2.0-mini-260428",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -700,7 +760,7 @@
       "cached_input_token_price_per_m": 20000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 131072,
+          "max_prompt_tokens": 131071,
           "input_token_price_per_m": 100000,
           "output_token_price_per_m": 400000,
           "cached_input_token_price_per_m": 20000
@@ -711,14 +771,17 @@
           "output_token_price_per_m": 800000,
           "cached_input_token_price_per_m": 40000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Doubao Seed 2.0 Pro",
       "title": "bytedance/doubao-seed-2.0-pro-260215",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -736,7 +799,7 @@
       "cached_input_token_price_per_m": 100000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 131072,
+          "max_prompt_tokens": 131071,
           "input_token_price_per_m": 500000,
           "output_token_price_per_m": 3000000,
           "cached_input_token_price_per_m": 100000
@@ -747,14 +810,17 @@
           "output_token_price_per_m": 6000000,
           "cached_input_token_price_per_m": 200000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Doubao Seed 2.1 Pro",
       "title": "bytedance/doubao-seed-2.1-pro-260628",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -769,14 +835,17 @@
       "max_output_tokens": 262144,
       "input_token_price_per_m": 900000,
       "output_token_price_per_m": 4500000,
-      "cached_input_token_price_per_m": 180000
+      "cached_input_token_price_per_m": 180000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Doubao Seed 2.1 Turbo",
       "title": "bytedance/doubao-seed-2.1-turbo-260628",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -791,7 +860,9 @@
       "max_output_tokens": 262144,
       "input_token_price_per_m": 450000,
       "output_token_price_per_m": 2250000,
-      "cached_input_token_price_per_m": 90000
+      "cached_input_token_price_per_m": 90000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Doubao Seed Evolving",
@@ -799,8 +870,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -813,9 +883,11 @@
       "upstream_id": "bytedance/doubao-seed-evolving",
       "context_length": 262144,
       "max_output_tokens": 262144,
-      "input_token_price_per_m": 900000,
-      "output_token_price_per_m": 4500000,
-      "cached_input_token_price_per_m": 180000
+      "input_token_price_per_m": 990000,
+      "output_token_price_per_m": 4950000,
+      "cached_input_token_price_per_m": 198000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "DeepSeek OCR",
@@ -969,21 +1041,29 @@
         "reasoning"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
-        "presence_penalty",
-        "repetition_penalty",
-        "stop",
-        "seed",
+        "json_mode",
+        "logit_bias",
         "max_tokens",
-        "logit_bias"
+        "min_p",
+        "presence_penalty",
+        "reasoning",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 260000,
       "output_token_price_per_m": 380000,
-      "cached_input_token_price_per_m": 130000
+      "cached_input_token_price_per_m": 130000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-17",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek V3.2 Exp",
@@ -1010,21 +1090,26 @@
         "reasoning"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
-        "presence_penalty",
-        "repetition_penalty",
-        "stop",
-        "seed",
+        "json_mode",
+        "logit_bias",
         "max_tokens",
-        "logit_bias"
+        "min_p",
+        "presence_penalty",
+        "reasoning",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 260000,
       "output_token_price_per_m": 380000,
-      "cached_input_token_price_per_m": 130000
+      "cached_input_token_price_per_m": 130000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "DeepSeek V4 Flash",
@@ -1050,21 +1135,27 @@
         "structured_outputs"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
         "repetition_penalty",
-        "stop",
         "seed",
-        "max_tokens",
-        "logit_bias"
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 140000,
       "output_token_price_per_m": 280000,
-      "cached_input_token_price_per_m": 28000
+      "cached_input_token_price_per_m": 28000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": false,
+      "routable_reason": "awaiting-canary"
     },
     {
       "display_name": "DeepSeek V4 Pro",
@@ -1090,21 +1181,25 @@
         "structured_outputs"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
         "repetition_penalty",
-        "stop",
         "seed",
-        "max_tokens",
-        "logit_bias"
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 1680000,
       "output_token_price_per_m": 3380000,
-      "cached_input_token_price_per_m": 130000
+      "cached_input_token_price_per_m": 130000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Gemini 2.0 Flash",
@@ -1176,7 +1271,9 @@
       "max_output_tokens": 65536,
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 2500000,
-      "cached_input_token_price_per_m": 30000
+      "cached_input_token_price_per_m": 30000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Gemini 2.5 Flash Image",
@@ -1223,7 +1320,9 @@
       "max_output_tokens": 65536,
       "input_token_price_per_m": 100000,
       "output_token_price_per_m": 400000,
-      "cached_input_token_price_per_m": 10000
+      "cached_input_token_price_per_m": 10000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Gemini 2.5 Pro",
@@ -1248,7 +1347,7 @@
       "cached_input_token_price_per_m": 125000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 200000,
+          "max_prompt_tokens": 199999,
           "input_token_price_per_m": 1250000,
           "output_token_price_per_m": 10000000,
           "cached_input_token_price_per_m": 125000
@@ -1259,7 +1358,9 @@
           "output_token_price_per_m": 15000000,
           "cached_input_token_price_per_m": 250000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Gemini 3 Flash Preview",
@@ -1281,7 +1382,9 @@
       "max_output_tokens": 65536,
       "input_token_price_per_m": 500000,
       "output_token_price_per_m": 3000000,
-      "cached_input_token_price_per_m": 50000
+      "cached_input_token_price_per_m": 50000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Gemini 3 Pro Image Preview",
@@ -1364,8 +1467,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -1380,7 +1482,9 @@
       "max_output_tokens": 65536,
       "input_token_price_per_m": 250000,
       "output_token_price_per_m": 1500000,
-      "cached_input_token_price_per_m": 25000
+      "cached_input_token_price_per_m": 25000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Gemini 3.1 Pro Preview",
@@ -1388,8 +1492,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -1407,7 +1510,7 @@
       "cached_input_token_price_per_m": 200000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 200000,
+          "max_prompt_tokens": 199999,
           "input_token_price_per_m": 2000000,
           "output_token_price_per_m": 12000000,
           "cached_input_token_price_per_m": 200000
@@ -1418,7 +1521,9 @@
           "output_token_price_per_m": 18000000,
           "cached_input_token_price_per_m": 400000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Gemini 3.5 Flash",
@@ -1426,9 +1531,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "audio",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -1443,7 +1546,9 @@
       "max_output_tokens": 65536,
       "input_token_price_per_m": 1500000,
       "output_token_price_per_m": 9000000,
-      "cached_input_token_price_per_m": 150000
+      "cached_input_token_price_per_m": 150000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "KAT Coder Air V2.5",
@@ -1486,7 +1591,10 @@
       ],
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
-      "cached_input_token_price_per_m": 30000
+      "cached_input_token_price_per_m": 30000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "KAT Coder Pro V2",
@@ -1602,21 +1710,98 @@
         "reasoning"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
+        "reasoning",
         "repetition_penalty",
         "seed",
-        "max_tokens",
-        "logit_bias",
-        "stop"
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
-      "input_token_price_per_m": 750000,
-      "output_token_price_per_m": 3000000,
-      "cached_input_token_price_per_m": 15000
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1200000,
+      "cached_input_token_price_per_m": 6000,
+      "pricing_source": "https://api.atlascloud.ai/api/v1/models"
+    },
+    {
+      "id": "midjourney/niji-8",
+      "upstream_id": "midjourney/niji-8/text-to-image",
+      "title": "midjourney/niji-8/text-to-image",
+      "pricing_source": "https://api.atlascloud.ai/api/v1/model/calculate",
+      "display_name": "Midjourney Niji 8 (Youchuan)",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 85714
+      },
+      "status": 1
+    },
+    {
+      "id": "midjourney/v8.1",
+      "upstream_id": "midjourney/v8.1/text-to-image",
+      "title": "midjourney/v8.1/text-to-image",
+      "pricing_source": "https://api.atlascloud.ai/api/v1/model/calculate",
+      "display_name": "Midjourney V8.1 (Youchuan)",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 85714
+      },
+      "status": 1
+    },
+    {
+      "id": "midjourney/v8.2",
+      "upstream_id": "midjourney/v8.2/text-to-image",
+      "title": "midjourney/v8.2/text-to-image",
+      "pricing_source": "https://api.atlascloud.ai/api/v1/model/calculate",
+      "display_name": "Midjourney V8.2 (Youchuan)",
+      "model_type": "image",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "endpoints": [
+        "images"
+      ],
+      "supported_features": [
+        "image-generation"
+      ],
+      "fixed_output_price_microdollars": {
+        "1k": 85714
+      },
+      "status": 1
     },
     {
       "display_name": "MiniMax M2.5",
@@ -1739,8 +1924,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -1760,20 +1944,25 @@
         "reasoning"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
+        "reasoning",
         "repetition_penalty",
         "seed",
-        "max_tokens",
-        "logit_bias"
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 490000,
       "output_token_price_per_m": 2500000,
-      "cached_input_token_price_per_m": 200000
+      "cached_input_token_price_per_m": 200000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Kimi K2.6",
@@ -1781,8 +1970,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -1802,20 +1990,25 @@
         "reasoning"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
+        "reasoning",
         "repetition_penalty",
         "seed",
-        "max_tokens",
-        "logit_bias"
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 950000,
       "output_token_price_per_m": 4000000,
-      "cached_input_token_price_per_m": 160000
+      "cached_input_token_price_per_m": 160000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Kimi K2.7 Code",
@@ -1843,21 +2036,26 @@
         "reasoning"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
-        "presence_penalty",
-        "repetition_penalty",
-        "stop",
-        "seed",
+        "json_mode",
+        "logit_bias",
         "max_tokens",
-        "logit_bias"
+        "min_p",
+        "presence_penalty",
+        "reasoning",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 950000,
       "output_token_price_per_m": 4000000,
-      "cached_input_token_price_per_m": 160000
+      "cached_input_token_price_per_m": 160000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 4.1",
@@ -2459,7 +2657,7 @@
       "cached_input_token_price_per_m": 500000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 5000000,
           "output_token_price_per_m": 30000000,
           "cached_input_token_price_per_m": 500000
@@ -2470,7 +2668,9 @@
           "output_token_price_per_m": 45000000,
           "cached_input_token_price_per_m": 1000000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 5.6 Luna",
@@ -2496,7 +2696,7 @@
       "cached_input_token_price_per_m": 20000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 200000,
           "output_token_price_per_m": 1200000,
           "cached_input_token_price_per_m": 20000
@@ -2507,7 +2707,9 @@
           "output_token_price_per_m": 1800000,
           "cached_input_token_price_per_m": 40000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 5.6 Sol",
@@ -2528,23 +2730,25 @@
       "upstream_id": "openai/gpt-5.6-sol",
       "context_length": 1050000,
       "max_output_tokens": 131072,
-      "input_token_price_per_m": 4000000,
-      "output_token_price_per_m": 20000000,
-      "cached_input_token_price_per_m": 400000,
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 30000000,
+      "cached_input_token_price_per_m": 500000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
-          "input_token_price_per_m": 4000000,
-          "output_token_price_per_m": 20000000,
-          "cached_input_token_price_per_m": 400000
+          "max_prompt_tokens": 271999,
+          "input_token_price_per_m": 5000000,
+          "output_token_price_per_m": 30000000,
+          "cached_input_token_price_per_m": 500000
         },
         {
           "max_prompt_tokens": null,
-          "input_token_price_per_m": 8000000,
-          "output_token_price_per_m": 30000000,
-          "cached_input_token_price_per_m": 800000
+          "input_token_price_per_m": 10000000,
+          "output_token_price_per_m": 45000000,
+          "cached_input_token_price_per_m": 1000000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 5.6 Terra",
@@ -2570,7 +2774,7 @@
       "cached_input_token_price_per_m": 200000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 2000000,
           "output_token_price_per_m": 12000000,
           "cached_input_token_price_per_m": 200000
@@ -2581,7 +2785,9 @@
           "output_token_price_per_m": 18000000,
           "cached_input_token_price_per_m": 400000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT Image 2",
@@ -2827,8 +3033,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -2848,20 +3053,24 @@
         "reasoning"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
+        "reasoning",
         "repetition_penalty",
         "seed",
-        "max_tokens",
-        "logit_bias"
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 2400000,
-      "cached_input_token_price_per_m": 300000
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Qwen3.5 27B",
@@ -2869,8 +3078,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -2890,20 +3098,24 @@
         "reasoning"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
+        "reasoning",
         "repetition_penalty",
         "seed",
-        "max_tokens",
-        "logit_bias"
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 270000,
       "output_token_price_per_m": 2160000,
-      "cached_input_token_price_per_m": 270000
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Qwen3.5 35B A3B",
@@ -2911,8 +3123,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -2932,20 +3143,24 @@
         "reasoning"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
+        "reasoning",
         "repetition_penalty",
         "seed",
-        "max_tokens",
-        "logit_bias"
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 225000,
       "output_token_price_per_m": 1800000,
-      "cached_input_token_price_per_m": 225000
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Qwen3.5 397BA17B",
@@ -2953,8 +3168,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -2974,21 +3188,26 @@
         "reasoning"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
-        "presence_penalty",
-        "repetition_penalty",
-        "stop",
-        "seed",
+        "json_mode",
+        "logit_bias",
         "max_tokens",
-        "logit_bias"
+        "min_p",
+        "presence_penalty",
+        "reasoning",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 550000,
       "output_token_price_per_m": 3500000,
-      "cached_input_token_price_per_m": 550000
+      "cached_input_token_price_per_m": 550000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Qwen3.5 Flash",
@@ -3011,7 +3230,8 @@
       "max_output_tokens": 67072,
       "input_token_price_per_m": 100000,
       "output_token_price_per_m": 400000,
-      "cached_input_token_price_per_m": 100000
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Qwen3.5 Plus",
@@ -3036,7 +3256,7 @@
       "cached_input_token_price_per_m": 40000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 262144,
+          "max_prompt_tokens": 262143,
           "input_token_price_per_m": 400000,
           "output_token_price_per_m": 2400000,
           "cached_input_token_price_per_m": 40000
@@ -3047,7 +3267,9 @@
           "output_token_price_per_m": 3000000,
           "cached_input_token_price_per_m": 50000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Qwen3.6 35B A3B",
@@ -3055,8 +3277,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -3075,20 +3296,23 @@
         "reasoning"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
+        "reasoning",
         "repetition_penalty",
         "seed",
-        "max_tokens",
-        "logit_bias"
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 186000,
       "output_token_price_per_m": 1113750,
-      "cached_input_token_price_per_m": 186000
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Qwen3.6 Plus",
@@ -3114,23 +3338,26 @@
         "reasoning"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
+        "reasoning",
         "repetition_penalty",
         "seed",
-        "max_tokens",
-        "logit_bias"
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 325000,
       "output_token_price_per_m": 1950000,
       "cached_input_token_price_per_m": 32500,
       "price_tiers": [
         {
-          "max_prompt_tokens": 256000,
+          "max_prompt_tokens": 255999,
           "input_token_price_per_m": 325000,
           "output_token_price_per_m": 1950000,
           "cached_input_token_price_per_m": 32500
@@ -3141,7 +3368,8 @@
           "output_token_price_per_m": 3900000,
           "cached_input_token_price_per_m": 130000
         }
-      ]
+      ],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Qwen3.7 Max",
@@ -3163,7 +3391,9 @@
       "max_output_tokens": 67072,
       "input_token_price_per_m": 2500000,
       "output_token_price_per_m": 7500000,
-      "cached_input_token_price_per_m": 500000
+      "cached_input_token_price_per_m": 500000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Qwen3.7 Plus",
@@ -3189,7 +3419,7 @@
       "cached_input_token_price_per_m": 80000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 262144,
+          "max_prompt_tokens": 262143,
           "input_token_price_per_m": 400000,
           "output_token_price_per_m": 1600000,
           "cached_input_token_price_per_m": 80000
@@ -3200,7 +3430,9 @@
           "output_token_price_per_m": 4800000,
           "cached_input_token_price_per_m": 240000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Hunyuan 3",
@@ -3227,21 +3459,26 @@
         "structured_outputs"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
-        "presence_penalty",
-        "repetition_penalty",
-        "stop",
-        "seed",
+        "json_mode",
+        "logit_bias",
         "max_tokens",
-        "logit_bias"
+        "min_p",
+        "presence_penalty",
+        "reasoning",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 800000,
-      "cached_input_token_price_per_m": 50000
+      "cached_input_token_price_per_m": 50000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Grok 4.3",
@@ -3262,23 +3499,25 @@
       "upstream_id": "xai/grok-4.3",
       "context_length": 1000000,
       "max_output_tokens": 1000000,
-      "input_token_price_per_m": 1250000,
-      "output_token_price_per_m": 2500000,
-      "cached_input_token_price_per_m": 200000,
+      "input_token_price_per_m": 1375000,
+      "output_token_price_per_m": 2750000,
+      "cached_input_token_price_per_m": 220000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 200000,
-          "input_token_price_per_m": 1250000,
-          "output_token_price_per_m": 2500000,
-          "cached_input_token_price_per_m": 200000
+          "max_prompt_tokens": 199999,
+          "input_token_price_per_m": 1375000,
+          "output_token_price_per_m": 2750000,
+          "cached_input_token_price_per_m": 220000
         },
         {
           "max_prompt_tokens": null,
-          "input_token_price_per_m": 2500000,
-          "output_token_price_per_m": 5000000,
-          "cached_input_token_price_per_m": 400000
+          "input_token_price_per_m": 2750000,
+          "output_token_price_per_m": 5500000,
+          "cached_input_token_price_per_m": 440000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Grok 4.5",
@@ -3299,23 +3538,25 @@
       "upstream_id": "xai/grok-4.5",
       "context_length": 500000,
       "max_output_tokens": 500000,
-      "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 6000000,
-      "cached_input_token_price_per_m": 300000,
+      "input_token_price_per_m": 2200000,
+      "output_token_price_per_m": 6600000,
+      "cached_input_token_price_per_m": 330000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 200000,
-          "input_token_price_per_m": 2000000,
-          "output_token_price_per_m": 6000000,
-          "cached_input_token_price_per_m": 300000
+          "max_prompt_tokens": 199999,
+          "input_token_price_per_m": 2200000,
+          "output_token_price_per_m": 6600000,
+          "cached_input_token_price_per_m": 330000
         },
         {
           "max_prompt_tokens": null,
-          "input_token_price_per_m": 4000000,
-          "output_token_price_per_m": 12000000,
-          "cached_input_token_price_per_m": 600000
+          "input_token_price_per_m": 4400000,
+          "output_token_price_per_m": 13200000,
+          "cached_input_token_price_per_m": 660000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Grok Build 0.1",
@@ -3335,23 +3576,28 @@
       "upstream_id": "xai/grok-build-0.1",
       "context_length": 262144,
       "max_output_tokens": 262144,
-      "input_token_price_per_m": 1000000,
-      "output_token_price_per_m": 2000000,
-      "cached_input_token_price_per_m": 200000,
+      "input_token_price_per_m": 1100000,
+      "output_token_price_per_m": 2200000,
+      "cached_input_token_price_per_m": 220000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 204800,
-          "input_token_price_per_m": 1000000,
-          "output_token_price_per_m": 2000000,
-          "cached_input_token_price_per_m": 200000
+          "max_prompt_tokens": 204799,
+          "input_token_price_per_m": 1100000,
+          "output_token_price_per_m": 2200000,
+          "cached_input_token_price_per_m": 220000
         },
         {
           "max_prompt_tokens": null,
-          "input_token_price_per_m": 2000000,
-          "output_token_price_per_m": 4000000,
-          "cached_input_token_price_per_m": 400000
+          "input_token_price_per_m": 2200000,
+          "output_token_price_per_m": 4400000,
+          "cached_input_token_price_per_m": 440000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-18",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "MiMo V2.5",
@@ -3373,7 +3619,10 @@
       "max_output_tokens": 131072,
       "input_token_price_per_m": 140000,
       "output_token_price_per_m": 280000,
-      "cached_input_token_price_per_m": 2800
+      "cached_input_token_price_per_m": 2800,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "MiMo V2.5 Pro",
@@ -3395,7 +3644,10 @@
       "max_output_tokens": 131072,
       "input_token_price_per_m": 435000,
       "output_token_price_per_m": 870000,
-      "cached_input_token_price_per_m": 3600
+      "cached_input_token_price_per_m": 3600,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GLM 4.6",
@@ -3510,21 +3762,26 @@
         "structured_outputs"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
-        "presence_penalty",
-        "repetition_penalty",
-        "stop",
-        "seed",
+        "json_mode",
+        "logit_bias",
         "max_tokens",
-        "logit_bias"
+        "min_p",
+        "presence_penalty",
+        "reasoning",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 950000,
       "output_token_price_per_m": 3150000,
-      "cached_input_token_price_per_m": 190000
+      "cached_input_token_price_per_m": 190000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GLM 5 Turbo",
@@ -3594,21 +3851,26 @@
         "structured_outputs"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
-        "presence_penalty",
-        "repetition_penalty",
-        "stop",
-        "seed",
+        "json_mode",
+        "logit_bias",
         "max_tokens",
-        "logit_bias"
+        "min_p",
+        "presence_penalty",
+        "reasoning",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 1260000,
       "output_token_price_per_m": 3960000,
-      "cached_input_token_price_per_m": 234000
+      "cached_input_token_price_per_m": 234000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GLM 5.2",
@@ -3635,21 +3897,26 @@
         "structured_outputs"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
-        "presence_penalty",
-        "repetition_penalty",
-        "stop",
-        "seed",
+        "json_mode",
+        "logit_bias",
         "max_tokens",
-        "logit_bias"
+        "min_p",
+        "presence_penalty",
+        "reasoning",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
-      "input_token_price_per_m": 1400000,
-      "output_token_price_per_m": 4400000,
-      "cached_input_token_price_per_m": 260000
+      "input_token_price_per_m": 938000,
+      "output_token_price_per_m": 2948000,
+      "cached_input_token_price_per_m": 174000,
+      "pricing_source": "https://api.atlascloud.ai/api/v1/models"
     },
     {
       "display_name": "GLM 5v Turbo",
@@ -3657,8 +3924,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -3677,20 +3943,24 @@
         "reasoning"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
+        "reasoning",
         "repetition_penalty",
         "seed",
-        "max_tokens",
-        "logit_bias"
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 1200000,
       "output_token_price_per_m": 4000000,
-      "cached_input_token_price_per_m": 240000
+      "cached_input_token_price_per_m": 240000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Kimi K3",
@@ -3698,8 +3968,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -3719,20 +3988,25 @@
         "reasoning"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
+        "reasoning",
         "repetition_penalty",
         "seed",
-        "max_tokens",
-        "logit_bias"
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 3000000,
       "output_token_price_per_m": 15000000,
-      "cached_input_token_price_per_m": 300000
+      "cached_input_token_price_per_m": 300000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Claude Opus 4.8 CC Max",
@@ -3817,8 +4091,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -3836,7 +4109,7 @@
       "cached_input_token_price_per_m": 40000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 32768,
+          "max_prompt_tokens": 32767,
           "input_token_price_per_m": 200000,
           "output_token_price_per_m": 800000,
           "cached_input_token_price_per_m": 40000
@@ -3847,7 +4120,9 @@
           "output_token_price_per_m": 1600000,
           "cached_input_token_price_per_m": 40000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "DeepSeek V4 Flash 0731",
@@ -3873,21 +4148,25 @@
         "structured_outputs"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
         "repetition_penalty",
-        "stop",
         "seed",
-        "max_tokens",
-        "logit_bias"
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 440000,
       "output_token_price_per_m": 1320000,
-      "cached_input_token_price_per_m": 28000
+      "cached_input_token_price_per_m": 28000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Claude Opus 5",
@@ -3910,7 +4189,10 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
-      "cached_input_token_price_per_m": 500000
+      "cached_input_token_price_per_m": 500000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Sonnet 5",
@@ -3933,7 +4215,9 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 200000
+      "cached_input_token_price_per_m": 200000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 5.6 Sol",
@@ -3954,23 +4238,25 @@
       "upstream_id": "openai/gpt-5.6-sol-az",
       "context_length": 1050000,
       "max_output_tokens": 131072,
-      "input_token_price_per_m": 4000000,
-      "output_token_price_per_m": 20000000,
-      "cached_input_token_price_per_m": 400000,
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 30000000,
+      "cached_input_token_price_per_m": 500000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
-          "input_token_price_per_m": 4000000,
-          "output_token_price_per_m": 20000000,
-          "cached_input_token_price_per_m": 400000
+          "max_prompt_tokens": 271999,
+          "input_token_price_per_m": 5000000,
+          "output_token_price_per_m": 30000000,
+          "cached_input_token_price_per_m": 500000
         },
         {
           "max_prompt_tokens": null,
-          "input_token_price_per_m": 8000000,
-          "output_token_price_per_m": 30000000,
-          "cached_input_token_price_per_m": 800000
+          "input_token_price_per_m": 10000000,
+          "output_token_price_per_m": 45000000,
+          "cached_input_token_price_per_m": 1000000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Qwen3.8 Max",
@@ -3978,8 +4264,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -3994,7 +4279,9 @@
       "max_output_tokens": 131072,
       "input_token_price_per_m": 1400000,
       "output_token_price_per_m": 4200000,
-      "cached_input_token_price_per_m": 175000
+      "cached_input_token_price_per_m": 175000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 5.6 Luna",
@@ -4031,7 +4318,10 @@
           "output_token_price_per_m": 1800000,
           "cached_input_token_price_per_m": 40000
         }
-      ]
+      ],
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "GPT 5.6 Terra",
@@ -4068,7 +4358,10 @@
           "output_token_price_per_m": 18000000,
           "cached_input_token_price_per_m": 400000
         }
-      ]
+      ],
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Haiku 4.5 20251001 AWS",
@@ -4090,7 +4383,10 @@
       "max_output_tokens": 64000,
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 5000000,
-      "cached_input_token_price_per_m": 100000
+      "cached_input_token_price_per_m": 100000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Opus 4.6 AWS",
@@ -4112,7 +4408,9 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
-      "cached_input_token_price_per_m": 500000
+      "cached_input_token_price_per_m": 500000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Claude Opus 4.7 AWS",
@@ -4134,7 +4432,9 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
-      "cached_input_token_price_per_m": 500000
+      "cached_input_token_price_per_m": 500000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Claude Opus 4.8 AWS",
@@ -4156,7 +4456,10 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
-      "cached_input_token_price_per_m": 500000
+      "cached_input_token_price_per_m": 500000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Sonnet 4.6 AWS",
@@ -4178,7 +4481,9 @@
       "max_output_tokens": 64000,
       "input_token_price_per_m": 3000000,
       "output_token_price_per_m": 15000000,
-      "cached_input_token_price_per_m": 300000
+      "cached_input_token_price_per_m": 300000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Dots 3 Note Preview",
@@ -4200,8 +4505,9 @@
       "context_length": 512000,
       "max_output_tokens": 512000,
       "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-08-13"
+      "routable_reason": "delisted-upstream",
+      "unresolved_since": "2026-08-13",
+      "missing_since": "2026-12-15"
     },
     {
       "display_name": "Grok 4.6",
@@ -4222,23 +4528,25 @@
       "upstream_id": "xai/grok-4.6",
       "context_length": 500000,
       "max_output_tokens": 500000,
-      "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 6000000,
-      "cached_input_token_price_per_m": 500000,
+      "input_token_price_per_m": 2200000,
+      "output_token_price_per_m": 6600000,
+      "cached_input_token_price_per_m": 550000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 200000,
-          "input_token_price_per_m": 2000000,
-          "output_token_price_per_m": 6000000,
-          "cached_input_token_price_per_m": 500000
+          "max_prompt_tokens": 199999,
+          "input_token_price_per_m": 2200000,
+          "output_token_price_per_m": 6600000,
+          "cached_input_token_price_per_m": 550000
         },
         {
           "max_prompt_tokens": null,
-          "input_token_price_per_m": 4000000,
-          "output_token_price_per_m": 12000000,
-          "cached_input_token_price_per_m": 1000000
+          "input_token_price_per_m": 4400000,
+          "output_token_price_per_m": 13200000,
+          "cached_input_token_price_per_m": 1100000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "DeepSeek V4 Pro 0813",
@@ -4264,21 +4572,25 @@
         "structured_outputs"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
         "repetition_penalty",
-        "stop",
         "seed",
-        "max_tokens",
-        "logit_bias"
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 1320000,
       "output_token_price_per_m": 3960000,
-      "cached_input_token_price_per_m": 132000
+      "cached_input_token_price_per_m": 132000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GLM 5.3",
@@ -4305,21 +4617,26 @@
         "structured_outputs"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
-        "presence_penalty",
-        "repetition_penalty",
-        "stop",
-        "seed",
+        "json_mode",
+        "logit_bias",
         "max_tokens",
-        "logit_bias"
+        "min_p",
+        "presence_penalty",
+        "reasoning",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 1400000,
       "output_token_price_per_m": 4400000,
-      "cached_input_token_price_per_m": 260000
+      "cached_input_token_price_per_m": 260000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Claude Opus 5 AWS",
@@ -4342,7 +4659,9 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 5000000,
       "output_token_price_per_m": 25000000,
-      "cached_input_token_price_per_m": 500000
+      "cached_input_token_price_per_m": 500000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Claude Sonnet 5 AWS",
@@ -4365,7 +4684,9 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 200000
+      "cached_input_token_price_per_m": 200000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "DeepSeek V4 Flash Vision Exp",
@@ -4417,8 +4738,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -4438,21 +4758,26 @@
         "structured_outputs"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
-        "presence_penalty",
-        "repetition_penalty",
-        "stop",
-        "seed",
+        "json_mode",
+        "logit_bias",
         "max_tokens",
-        "logit_bias"
+        "min_p",
+        "presence_penalty",
+        "reasoning",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 500000,
-      "cached_input_token_price_per_m": 30000
+      "cached_input_token_price_per_m": 30000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Qwen3.8 27B",
@@ -4460,8 +4785,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -4476,7 +4800,9 @@
       "max_output_tokens": 131072,
       "input_token_price_per_m": 500000,
       "output_token_price_per_m": 3000000,
-      "cached_input_token_price_per_m": 50000
+      "cached_input_token_price_per_m": 50000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6 Astra",
@@ -4502,7 +4828,7 @@
       "cached_input_token_price_per_m": 1000000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 10000000,
           "output_token_price_per_m": 50000000,
           "cached_input_token_price_per_m": 1000000
@@ -4513,7 +4839,9 @@
           "output_token_price_per_m": 75000000,
           "cached_input_token_price_per_m": 2000000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "DeepSeek V4.1 Flash",
@@ -4540,21 +4868,25 @@
         "structured_outputs"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
         "repetition_penalty",
-        "stop",
         "seed",
-        "max_tokens",
-        "logit_bias"
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 1200000,
-      "cached_input_token_price_per_m": 30000
+      "cached_input_token_price_per_m": 30000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 5.6 Sol",
@@ -4575,23 +4907,25 @@
       "upstream_id": "openai/gpt-5.6-sol-codex",
       "context_length": 1050000,
       "max_output_tokens": 131072,
-      "input_token_price_per_m": 4000000,
-      "output_token_price_per_m": 20000000,
-      "cached_input_token_price_per_m": 400000,
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 30000000,
+      "cached_input_token_price_per_m": 500000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
-          "input_token_price_per_m": 4000000,
-          "output_token_price_per_m": 20000000,
-          "cached_input_token_price_per_m": 400000
+          "max_prompt_tokens": 271999,
+          "input_token_price_per_m": 5000000,
+          "output_token_price_per_m": 30000000,
+          "cached_input_token_price_per_m": 500000
         },
         {
           "max_prompt_tokens": null,
-          "input_token_price_per_m": 8000000,
-          "output_token_price_per_m": 30000000,
-          "cached_input_token_price_per_m": 800000
+          "input_token_price_per_m": 10000000,
+          "output_token_price_per_m": 45000000,
+          "cached_input_token_price_per_m": 1000000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Gemini 3.8 Flash",
@@ -4599,9 +4933,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "audio",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -4616,7 +4948,9 @@
       "max_output_tokens": 65536,
       "input_token_price_per_m": 750000,
       "output_token_price_per_m": 3750000,
-      "cached_input_token_price_per_m": 75000
+      "cached_input_token_price_per_m": 75000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/api/v1/models"
     },
     {
       "display_name": "Claude Opus 5.5",
@@ -4639,7 +4973,9 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 4000000,
       "output_token_price_per_m": 20000000,
-      "cached_input_token_price_per_m": 200000
+      "cached_input_token_price_per_m": 200000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6 Sol Codex",
@@ -4665,7 +5001,7 @@
       "cached_input_token_price_per_m": 200000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 2000000,
           "output_token_price_per_m": 10000000,
           "cached_input_token_price_per_m": 200000
@@ -4676,7 +5012,9 @@
           "output_token_price_per_m": 15000000,
           "cached_input_token_price_per_m": 400000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Claude Fable 5",
@@ -4699,7 +5037,10 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 10000000,
       "output_token_price_per_m": 50000000,
-      "cached_input_token_price_per_m": 1000000
+      "cached_input_token_price_per_m": 1000000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Fable 5 AWS",
@@ -4722,7 +5063,10 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 10000000,
       "output_token_price_per_m": 50000000,
-      "cached_input_token_price_per_m": 1000000
+      "cached_input_token_price_per_m": 1000000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Fable 5 CC Max",
@@ -4745,7 +5089,10 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 10000000,
       "output_token_price_per_m": 50000000,
-      "cached_input_token_price_per_m": 1000000
+      "cached_input_token_price_per_m": 1000000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Fable 5 Coding",
@@ -4768,7 +5115,10 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 10000000,
       "output_token_price_per_m": 50000000,
-      "cached_input_token_price_per_m": 1000000
+      "cached_input_token_price_per_m": 1000000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Fable 5 Z",
@@ -4791,7 +5141,9 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 10000000,
       "output_token_price_per_m": 50000000,
-      "cached_input_token_price_per_m": 1000000
+      "cached_input_token_price_per_m": 1000000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Claude Fable 5.1",
@@ -4814,7 +5166,10 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 10000000,
       "output_token_price_per_m": 50000000,
-      "cached_input_token_price_per_m": 250000
+      "cached_input_token_price_per_m": 250000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Fable 5.1 CC MAX",
@@ -4837,7 +5192,9 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 10000000,
       "output_token_price_per_m": 50000000,
-      "cached_input_token_price_per_m": 250000
+      "cached_input_token_price_per_m": 250000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Claude Fable 5.1 Z",
@@ -4860,7 +5217,10 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 10000000,
       "output_token_price_per_m": 50000000,
-      "cached_input_token_price_per_m": 250000
+      "cached_input_token_price_per_m": 250000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Fable 5.2 CC MAX",
@@ -4883,7 +5243,9 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 8000000,
       "output_token_price_per_m": 40000000,
-      "cached_input_token_price_per_m": 200000
+      "cached_input_token_price_per_m": 200000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Claude Haiku 5.5 CC Max",
@@ -4908,7 +5270,7 @@
       "cached_input_token_price_per_m": 10000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 100000,
+          "max_prompt_tokens": 99999,
           "input_token_price_per_m": 100000,
           "output_token_price_per_m": 500000,
           "cached_input_token_price_per_m": 10000
@@ -4919,7 +5281,9 @@
           "output_token_price_per_m": 2500000,
           "cached_input_token_price_per_m": 50000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Claude Sonnet 4.5 20250929 CC Max",
@@ -4955,7 +5319,10 @@
           "output_token_price_per_m": 22500000,
           "cached_input_token_price_per_m": 600000
         }
-      ]
+      ],
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Claude Sonnet 5.5 AWS",
@@ -4978,7 +5345,9 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 100000
+      "cached_input_token_price_per_m": 100000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Claude Sonnet 5.5 CC Max",
@@ -5001,7 +5370,9 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 100000
+      "cached_input_token_price_per_m": 100000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "DeepSeek V4.1 Flash 1017",
@@ -5028,21 +5399,25 @@
         "structured_outputs"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
         "repetition_penalty",
-        "stop",
         "seed",
-        "max_tokens",
-        "logit_bias"
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 1200000,
-      "cached_input_token_price_per_m": 6000
+      "cached_input_token_price_per_m": 6000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Gemini 3 Flash Preview Developer",
@@ -5064,7 +5439,9 @@
       "max_output_tokens": 65536,
       "input_token_price_per_m": 500000,
       "output_token_price_per_m": 3000000,
-      "cached_input_token_price_per_m": 50000
+      "cached_input_token_price_per_m": 50000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Gemini 3 Flash Preview Developer AiStudio",
@@ -5072,10 +5449,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "audio",
-        "image",
-        "pdf",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -5090,7 +5464,9 @@
       "max_output_tokens": 65536,
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 1200000,
-      "cached_input_token_price_per_m": 20000
+      "cached_input_token_price_per_m": 20000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/api/v1/models"
     },
     {
       "display_name": "Gemini 3.8 Flash Developer",
@@ -5115,7 +5491,10 @@
       "max_output_tokens": 65536,
       "input_token_price_per_m": 750000,
       "output_token_price_per_m": 3750000,
-      "cached_input_token_price_per_m": 75000
+      "cached_input_token_price_per_m": 75000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Gemini 3.8 Flash Developer AiStudio",
@@ -5123,10 +5502,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "audio",
-        "image",
-        "pdf",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -5141,7 +5517,9 @@
       "max_output_tokens": 65536,
       "input_token_price_per_m": 600000,
       "output_token_price_per_m": 3000000,
-      "cached_input_token_price_per_m": 60000
+      "cached_input_token_price_per_m": 60000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/api/v1/models"
     },
     {
       "display_name": "Gemini 4 Argon",
@@ -5166,7 +5544,10 @@
       "max_output_tokens": 65536,
       "input_token_price_per_m": 1600000,
       "output_token_price_per_m": 8000000,
-      "cached_input_token_price_per_m": 80000
+      "cached_input_token_price_per_m": 80000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Gemini 4 Argon Developer",
@@ -5191,7 +5572,10 @@
       "max_output_tokens": 65536,
       "input_token_price_per_m": 1200000,
       "output_token_price_per_m": 6000000,
-      "cached_input_token_price_per_m": 60000
+      "cached_input_token_price_per_m": 60000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Gemini 4 Carbon Developer",
@@ -5216,7 +5600,10 @@
       "max_output_tokens": 1048576,
       "input_token_price_per_m": 1200000,
       "output_token_price_per_m": 6000000,
-      "cached_input_token_price_per_m": 60000
+      "cached_input_token_price_per_m": 60000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Gemini 4 Hydrogen",
@@ -5241,7 +5628,10 @@
       "max_output_tokens": 1048576,
       "input_token_price_per_m": 1500000,
       "output_token_price_per_m": 7500000,
-      "cached_input_token_price_per_m": 75000
+      "cached_input_token_price_per_m": 75000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Gemini 4 Neon Developer",
@@ -5267,7 +5657,10 @@
       "max_output_tokens": 65536,
       "input_token_price_per_m": 3000000,
       "output_token_price_per_m": 15000000,
-      "cached_input_token_price_per_m": 150000
+      "cached_input_token_price_per_m": 150000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Kimi K3.1 Pro",
@@ -5275,8 +5668,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -5296,20 +5688,25 @@
         "reasoning"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
+        "reasoning",
         "repetition_penalty",
         "seed",
-        "max_tokens",
-        "logit_bias"
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 200000
+      "cached_input_token_price_per_m": 200000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Kimi K3.1 Pro HighSpeed",
@@ -5317,8 +5714,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -5338,20 +5734,28 @@
         "reasoning"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
         "presence_penalty",
+        "reasoning",
         "repetition_penalty",
         "seed",
-        "max_tokens",
-        "logit_bias"
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 4000000,
       "output_token_price_per_m": 20000000,
-      "cached_input_token_price_per_m": 200000
+      "cached_input_token_price_per_m": 200000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": true,
+      "unserved_hold_count": 1,
+      "unserved_lifted_at": "2026-12-17T21:04:11Z"
     },
     {
       "display_name": "GPT 5.6 Sol Z",
@@ -5372,23 +5776,25 @@
       "upstream_id": "openai/gpt-5.6-sol-z",
       "context_length": 1050000,
       "max_output_tokens": 131072,
-      "input_token_price_per_m": 4000000,
-      "output_token_price_per_m": 20000000,
-      "cached_input_token_price_per_m": 400000,
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 30000000,
+      "cached_input_token_price_per_m": 500000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
-          "input_token_price_per_m": 4000000,
-          "output_token_price_per_m": 20000000,
-          "cached_input_token_price_per_m": 400000
+          "max_prompt_tokens": 271999,
+          "input_token_price_per_m": 5000000,
+          "output_token_price_per_m": 30000000,
+          "cached_input_token_price_per_m": 500000
         },
         {
           "max_prompt_tokens": null,
-          "input_token_price_per_m": 8000000,
-          "output_token_price_per_m": 30000000,
-          "cached_input_token_price_per_m": 800000
+          "input_token_price_per_m": 10000000,
+          "output_token_price_per_m": 45000000,
+          "cached_input_token_price_per_m": 1000000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6 Astra Codex",
@@ -5414,7 +5820,7 @@
       "cached_input_token_price_per_m": 1000000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 10000000,
           "output_token_price_per_m": 50000000,
           "cached_input_token_price_per_m": 1000000
@@ -5425,7 +5831,9 @@
           "output_token_price_per_m": 75000000,
           "cached_input_token_price_per_m": 2000000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6 Astra Developer AZ",
@@ -5451,7 +5859,7 @@
       "cached_input_token_price_per_m": 1000000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 10000000,
           "output_token_price_per_m": 50000000,
           "cached_input_token_price_per_m": 1000000
@@ -5462,7 +5870,9 @@
           "output_token_price_per_m": 75000000,
           "cached_input_token_price_per_m": 2000000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6 Astra OAI",
@@ -5488,7 +5898,7 @@
       "cached_input_token_price_per_m": 1000000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 10000000,
           "output_token_price_per_m": 50000000,
           "cached_input_token_price_per_m": 1000000
@@ -5499,7 +5909,9 @@
           "output_token_price_per_m": 75000000,
           "cached_input_token_price_per_m": 2000000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6 Astra Z",
@@ -5525,7 +5937,7 @@
       "cached_input_token_price_per_m": 1000000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 10000000,
           "output_token_price_per_m": 50000000,
           "cached_input_token_price_per_m": 1000000
@@ -5536,7 +5948,9 @@
           "output_token_price_per_m": 75000000,
           "cached_input_token_price_per_m": 2000000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6 Luna",
@@ -5562,7 +5976,7 @@
       "cached_input_token_price_per_m": 10000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 100000,
           "output_token_price_per_m": 500000,
           "cached_input_token_price_per_m": 10000
@@ -5573,7 +5987,9 @@
           "output_token_price_per_m": 750000,
           "cached_input_token_price_per_m": 20000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6 Luna Codex",
@@ -5599,7 +6015,7 @@
       "cached_input_token_price_per_m": 10000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 100000,
           "output_token_price_per_m": 500000,
           "cached_input_token_price_per_m": 10000
@@ -5610,7 +6026,9 @@
           "output_token_price_per_m": 750000,
           "cached_input_token_price_per_m": 20000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6 Luna Developer AZ",
@@ -5636,7 +6054,7 @@
       "cached_input_token_price_per_m": 10000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 100000,
           "output_token_price_per_m": 500000,
           "cached_input_token_price_per_m": 10000
@@ -5647,7 +6065,9 @@
           "output_token_price_per_m": 750000,
           "cached_input_token_price_per_m": 20000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6 Luna OAI",
@@ -5673,7 +6093,7 @@
       "cached_input_token_price_per_m": 10000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 100000,
           "output_token_price_per_m": 500000,
           "cached_input_token_price_per_m": 10000
@@ -5684,7 +6104,9 @@
           "output_token_price_per_m": 750000,
           "cached_input_token_price_per_m": 20000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6 Sol",
@@ -5710,7 +6132,7 @@
       "cached_input_token_price_per_m": 200000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 2000000,
           "output_token_price_per_m": 10000000,
           "cached_input_token_price_per_m": 200000
@@ -5721,7 +6143,9 @@
           "output_token_price_per_m": 15000000,
           "cached_input_token_price_per_m": 400000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6 Sol Developer AZ",
@@ -5747,7 +6171,7 @@
       "cached_input_token_price_per_m": 200000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 2000000,
           "output_token_price_per_m": 10000000,
           "cached_input_token_price_per_m": 200000
@@ -5758,7 +6182,9 @@
           "output_token_price_per_m": 15000000,
           "cached_input_token_price_per_m": 400000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6 Sol OAI",
@@ -5784,7 +6210,7 @@
       "cached_input_token_price_per_m": 200000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 2000000,
           "output_token_price_per_m": 10000000,
           "cached_input_token_price_per_m": 200000
@@ -5795,7 +6221,9 @@
           "output_token_price_per_m": 15000000,
           "cached_input_token_price_per_m": 400000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6 Sol Z",
@@ -5821,7 +6249,7 @@
       "cached_input_token_price_per_m": 200000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 2000000,
           "output_token_price_per_m": 10000000,
           "cached_input_token_price_per_m": 200000
@@ -5832,7 +6260,9 @@
           "output_token_price_per_m": 15000000,
           "cached_input_token_price_per_m": 400000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6.1 Sol",
@@ -5858,7 +6288,7 @@
       "cached_input_token_price_per_m": 100000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 2000000,
           "output_token_price_per_m": 10000000,
           "cached_input_token_price_per_m": 100000
@@ -5869,7 +6299,9 @@
           "output_token_price_per_m": 15000000,
           "cached_input_token_price_per_m": 200000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6.1 Sol Codex",
@@ -5895,7 +6327,7 @@
       "cached_input_token_price_per_m": 100000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 2000000,
           "output_token_price_per_m": 10000000,
           "cached_input_token_price_per_m": 100000
@@ -5906,7 +6338,9 @@
           "output_token_price_per_m": 15000000,
           "cached_input_token_price_per_m": 200000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6.1 Terra",
@@ -5932,7 +6366,7 @@
       "cached_input_token_price_per_m": 50000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 1000000,
           "output_token_price_per_m": 5000000,
           "cached_input_token_price_per_m": 50000
@@ -5943,7 +6377,9 @@
           "output_token_price_per_m": 7500000,
           "cached_input_token_price_per_m": 100000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6.1 Terra Codex",
@@ -5969,7 +6405,7 @@
       "cached_input_token_price_per_m": 50000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 1000000,
           "output_token_price_per_m": 5000000,
           "cached_input_token_price_per_m": 50000
@@ -5980,7 +6416,9 @@
           "output_token_price_per_m": 7500000,
           "cached_input_token_price_per_m": 100000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6.2 Astra",
@@ -6006,7 +6444,7 @@
       "cached_input_token_price_per_m": 400000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 8000000,
           "output_token_price_per_m": 40000000,
           "cached_input_token_price_per_m": 400000
@@ -6017,7 +6455,9 @@
           "output_token_price_per_m": 60000000,
           "cached_input_token_price_per_m": 800000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6.2 Astra Codex",
@@ -6043,7 +6483,7 @@
       "cached_input_token_price_per_m": 400000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 8000000,
           "output_token_price_per_m": 40000000,
           "cached_input_token_price_per_m": 400000
@@ -6054,7 +6494,9 @@
           "output_token_price_per_m": 60000000,
           "cached_input_token_price_per_m": 800000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6.2 Astra Developer AZ",
@@ -6080,7 +6522,7 @@
       "cached_input_token_price_per_m": 400000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 8000000,
           "output_token_price_per_m": 40000000,
           "cached_input_token_price_per_m": 400000
@@ -6091,7 +6533,9 @@
           "output_token_price_per_m": 60000000,
           "cached_input_token_price_per_m": 800000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6.2 Sol",
@@ -6117,7 +6561,7 @@
       "cached_input_token_price_per_m": 100000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 2000000,
           "output_token_price_per_m": 10000000,
           "cached_input_token_price_per_m": 100000
@@ -6128,7 +6572,9 @@
           "output_token_price_per_m": 15000000,
           "cached_input_token_price_per_m": 200000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6.2 Sol Codex",
@@ -6154,7 +6600,7 @@
       "cached_input_token_price_per_m": 100000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 2000000,
           "output_token_price_per_m": 10000000,
           "cached_input_token_price_per_m": 100000
@@ -6165,7 +6611,9 @@
           "output_token_price_per_m": 15000000,
           "cached_input_token_price_per_m": 200000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "GPT 6.2 Sol Developer AZ",
@@ -6191,7 +6639,7 @@
       "cached_input_token_price_per_m": 100000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 272000,
+          "max_prompt_tokens": 271999,
           "input_token_price_per_m": 2000000,
           "output_token_price_per_m": 10000000,
           "cached_input_token_price_per_m": 100000
@@ -6202,7 +6650,9 @@
           "output_token_price_per_m": 15000000,
           "cached_input_token_price_per_m": 200000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Hy4",
@@ -6230,21 +6680,26 @@
         "reasoning"
       ],
       "supported_sampling_parameters": [
-        "temperature",
-        "top_p",
-        "top_k",
-        "min_p",
         "frequency_penalty",
-        "presence_penalty",
-        "repetition_penalty",
-        "stop",
-        "seed",
+        "json_mode",
+        "logit_bias",
         "max_tokens",
-        "logit_bias"
+        "min_p",
+        "presence_penalty",
+        "reasoning",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
       ],
       "input_token_price_per_m": 417000,
       "output_token_price_per_m": 1250500,
-      "cached_input_token_price_per_m": 21000
+      "cached_input_token_price_per_m": 21000,
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Hunyuan 4 Preview",
@@ -6286,7 +6741,10 @@
       ],
       "input_token_price_per_m": 834000,
       "output_token_price_per_m": 2501000,
-      "cached_input_token_price_per_m": 42000
+      "cached_input_token_price_per_m": 42000,
+      "missing_since": "2026-12-15",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Grok 4.7",
@@ -6312,7 +6770,7 @@
       "cached_input_token_price_per_m": 500000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 200000,
+          "max_prompt_tokens": 199999,
           "input_token_price_per_m": 2000000,
           "output_token_price_per_m": 6000000,
           "cached_input_token_price_per_m": 500000
@@ -6323,7 +6781,9 @@
           "output_token_price_per_m": 12000000,
           "cached_input_token_price_per_m": 1000000
         }
-      ]
+      ],
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Gemini 3.5 Flash Lite",
@@ -6331,9 +6791,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "audio",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -6348,7 +6806,9 @@
       "max_output_tokens": 65536,
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 2500000,
-      "cached_input_token_price_per_m": 30000
+      "cached_input_token_price_per_m": 30000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models"
     },
     {
       "display_name": "Gemini 3.6 Flash",
@@ -6356,9 +6816,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "audio",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -6371,9 +6829,11 @@
       "upstream_id": "google/gemini-3.6-flash",
       "context_length": 1048576,
       "max_output_tokens": 65536,
-      "input_token_price_per_m": 1500000,
-      "output_token_price_per_m": 7500000,
-      "cached_input_token_price_per_m": 150000
+      "input_token_price_per_m": 750000,
+      "output_token_price_per_m": 3750000,
+      "cached_input_token_price_per_m": 75000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/api/v1/models"
     },
     {
       "display_name": "Gemini 3.7 Flash",
@@ -6381,9 +6841,7 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "audio",
-        "image",
-        "video"
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -6396,11 +6854,430 @@
       "upstream_id": "google/gemini-3.7-flash",
       "context_length": 1048576,
       "max_output_tokens": 65536,
+      "input_token_price_per_m": 750000,
+      "output_token_price_per_m": 3750000,
+      "cached_input_token_price_per_m": 75000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/api/v1/models"
+    },
+    {
+      "display_name": "Ergo 1.0",
+      "title": "amazon/ergo-1.0",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "amazon/ergo-1.0",
+      "upstream_id": "amazon/ergo-1.0",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_sampling_parameters": [
+        "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
+        "presence_penalty",
+        "reasoning",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
+      ],
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 3000000,
+      "cached_input_token_price_per_m": 30000
+    },
+    {
+      "display_name": "Claude Fable 5.2 AWS",
+      "title": "anthropic/claude-fable-5.2-aws",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-fable-5.2-aws",
+      "upstream_id": "anthropic/claude-fable-5.2-aws",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 8000000,
+      "output_token_price_per_m": 40000000,
+      "cached_input_token_price_per_m": 200000
+    },
+    {
+      "display_name": "Claude Haiku 5.5 AWS",
+      "title": "anthropic/claude-haiku-5.5-aws",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "anthropic/claude-haiku-5.5-aws",
+      "upstream_id": "anthropic/claude-haiku-5.5-aws",
+      "context_length": 1000000,
+      "max_output_tokens": 128000,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 500000,
+      "cached_input_token_price_per_m": 10000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 99999,
+          "input_token_price_per_m": 100000,
+          "output_token_price_per_m": 500000,
+          "cached_input_token_price_per_m": 10000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 500000,
+          "output_token_price_per_m": 2500000,
+          "cached_input_token_price_per_m": 50000
+        }
+      ]
+    },
+    {
+      "display_name": "DeepSeek V4.1 Flash 1214",
+      "title": "deepseek-ai/deepseek-v4.1-flash-1214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-ai/deepseek-v4.1-flash-1214",
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "supported_sampling_parameters": [
+        "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
+        "presence_penalty",
+        "reasoning",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
+      ],
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1200000,
+      "cached_input_token_price_per_m": 6000
+    },
+    {
+      "display_name": "GPT 6.3 Astra Codex",
+      "title": "openai/gpt-6.3-astra-codex",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6.3-astra-codex",
+      "upstream_id": "openai/gpt-6.3-astra-codex",
+      "context_length": 1050000,
+      "max_output_tokens": 131072,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 8000000,
+      "output_token_price_per_m": 40000000,
+      "cached_input_token_price_per_m": 400000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 271999,
+          "input_token_price_per_m": 8000000,
+          "output_token_price_per_m": 40000000,
+          "cached_input_token_price_per_m": 400000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 16000000,
+          "output_token_price_per_m": 60000000,
+          "cached_input_token_price_per_m": 800000
+        }
+      ]
+    },
+    {
+      "display_name": "MiMo V2.6 Flash",
+      "title": "xiaomi/mimo-v2.6-flash",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "xiaomi/mimo-v2.6-flash",
+      "upstream_id": "xiaomi/mimo-v2.6-flash",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_sampling_parameters": [
+        "frequency_penalty",
+        "json_mode",
+        "max_tokens",
+        "presence_penalty",
+        "reasoning",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_p"
+      ],
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 140000,
+      "output_token_price_per_m": 280000,
+      "cached_input_token_price_per_m": 2800
+    },
+    {
+      "display_name": "MiMo V2.6 Pro",
+      "title": "xiaomi/mimo-v2.6-pro",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "xiaomi/mimo-v2.6-pro",
+      "upstream_id": "xiaomi/mimo-v2.6-pro",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_sampling_parameters": [
+        "frequency_penalty",
+        "json_mode",
+        "max_tokens",
+        "presence_penalty",
+        "reasoning",
+        "stop",
+        "temperature",
+        "tools",
+        "top_p"
+      ],
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 435000,
+      "output_token_price_per_m": 870000,
+      "cached_input_token_price_per_m": 3600
+    },
+    {
+      "display_name": "MiMo V2.6 Pro Ultraspeed",
+      "title": "xiaomi/mimo-v2.6-pro-ultraspeed",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "xiaomi/mimo-v2.6-pro-ultraspeed",
+      "upstream_id": "xiaomi/mimo-v2.6-pro-ultraspeed",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_sampling_parameters": [
+        "frequency_penalty",
+        "json_mode",
+        "max_tokens",
+        "presence_penalty",
+        "reasoning",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_p"
+      ],
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 4350000,
+      "output_token_price_per_m": 8700000,
+      "cached_input_token_price_per_m": 36000
+    },
+    {
+      "display_name": "GLM 5.4",
+      "title": "zai-org/glm-5.4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.4",
+      "upstream_id": "zai-org/glm-5.4",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_sampling_parameters": [
+        "frequency_penalty",
+        "json_mode",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
+        "presence_penalty",
+        "reasoning",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "structured_outputs",
+        "temperature",
+        "tools",
+        "top_k",
+        "top_p"
+      ],
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000
+    },
+    {
+      "display_name": "GPT 6.3 Astra OAI",
+      "title": "openai/gpt-6.3-astra-oai",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openai/gpt-6.3-astra-oai",
+      "upstream_id": "openai/gpt-6.3-astra-oai",
+      "context_length": 1050000,
+      "max_output_tokens": 131072,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 8000000,
+      "output_token_price_per_m": 40000000,
+      "cached_input_token_price_per_m": 400000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 271999,
+          "input_token_price_per_m": 8000000,
+          "output_token_price_per_m": 40000000,
+          "cached_input_token_price_per_m": 400000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 16000000,
+          "output_token_price_per_m": 60000000,
+          "cached_input_token_price_per_m": 800000
+        }
+      ]
+    },
+    {
+      "display_name": "Gemini Nano Banana 3",
+      "title": "google/gemini-nano-banana-3",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemini-nano-banana-3",
+      "upstream_id": "google/gemini-nano-banana-3",
+      "context_length": 131072,
+      "max_output_tokens": 131072,
+      "supported_sampling_parameters": [],
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "routable": false,
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 1500000,
       "output_token_price_per_m": 7500000,
       "cached_input_token_price_per_m": 150000
     }
   ],
-  "generated_at": "2026-11-24T02:36:58Z",
-  "model_count": 204
+  "generated_at": "2026-12-19T03:16:29Z",
+  "model_count": 218
 }

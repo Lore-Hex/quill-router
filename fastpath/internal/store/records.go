@@ -1,13 +1,20 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"cloud.google.com/go/spanner"
-	"google.golang.org/grpc/codes"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 )
 
 // stagingTag marks the staging table's writes, counted apart from the
@@ -24,6 +31,10 @@ type StagedRecord struct {
 	Body            []byte
 	MessageID       string
 	PublishTime     time.Time
+	// Origin is the record-topic message's origin attribute when set.
+	// StageRecords adds each distinct one to tr_lease_staged.origins, in the
+	// order they are staged; an empty one leaves those there as they are.
+	Origin string
 }
 
 // ErrRetired means the lease has retired: it closed with every pack's work
@@ -79,8 +90,9 @@ func (s *Store) StageRecords(ctx context.Context, rs []StagedRecord) (errs []err
 	seen := map[LeaseRef]bool{}
 	var keys []spanner.KeySet
 	for i, r := range rs {
-		if r.AuthorizationID == "" || len(r.Digest) == 0 || len(r.Body) == 0 || r.MessageID == "" {
-			valid[i] = errors.New("store: a staged record has an authorization, a digest, a body and a message ID")
+		if r.AuthorizationID == "" || len(r.Digest) == 0 || len(r.Body) == 0 || r.MessageID == "" ||
+			(r.Origin != "" && !record.ValidOrigin(r.Origin)) {
+			valid[i] = errors.New("store: a staged record has an authorization, a digest, a body, a message ID and a valid origin if set")
 			continue
 		}
 		if !seen[r.Ref] {
@@ -109,7 +121,12 @@ func (s *Store) StageRecords(ctx context.Context, rs []StagedRecord) (errs []err
 		if err != nil {
 			return err
 		}
-		var mutations []*spanner.Mutation
+		type stageKey struct {
+			auth   string
+			digest string
+		}
+		var originKeys []spanner.KeySet
+		seenOrigin := map[stageKey]bool{}
 		for i, r := range rs {
 			if errs[i] != nil {
 				continue
@@ -120,11 +137,63 @@ func (s *Store) StageRecords(ctx context.Context, rs []StagedRecord) (errs []err
 				errs[i] = fmt.Errorf("%w: %v", ErrNoLease, r.Ref)
 			case gone:
 				errs[i] = fmt.Errorf("%w: %v", ErrRetired, r.Ref)
-			default:
-				mutations = append(mutations, spanner.InsertOrUpdate("tr_lease_staged",
-					[]string{"authorization_id", "record_digest", "workspace_id", "lease_id", "body", "message_id", "publish_time"},
-					[]any{r.AuthorizationID, r.Digest, r.Ref.Workspace, r.Ref.LeaseID, r.Body, r.MessageID, r.PublishTime}))
+			case r.Origin != "":
+				k := stageKey{r.AuthorizationID, string(r.Digest)}
+				if !seenOrigin[k] {
+					seenOrigin[k] = true
+					originKeys = append(originKeys, spanner.Key{r.AuthorizationID, r.Digest})
+				}
 			}
+		}
+		var origins map[stageKey][]string
+		if len(originKeys) > 0 {
+			origins = make(map[stageKey][]string, len(originKeys))
+			err := txn.ReadWithOptions(ctx, "tr_lease_staged", spanner.KeySets(originKeys...),
+				[]string{"authorization_id", "record_digest", "origins"},
+				&spanner.ReadOptions{RequestTag: stagingTag}).Do(func(row *spanner.Row) error {
+				var auth string
+				var digest []byte
+				var existing []spanner.NullString
+				if err := row.Columns(&auth, &digest, &existing); err != nil {
+					return err
+				}
+				list := make([]string, 0, len(existing))
+				for _, v := range existing {
+					if v.Valid {
+						list = append(list, v.StringVal)
+					}
+				}
+				origins[stageKey{auth, string(digest)}] = list
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			for i, r := range rs {
+				if errs[i] != nil || r.Origin == "" {
+					continue
+				}
+				k := stageKey{r.AuthorizationID, string(r.Digest)}
+				if !slices.Contains(origins[k], r.Origin) {
+					origins[k] = append(origins[k], r.Origin)
+				}
+			}
+		}
+		var mutations []*spanner.Mutation
+		for i, r := range rs {
+			if errs[i] != nil {
+				continue
+			}
+			k := stageKey{r.AuthorizationID, string(r.Digest)}
+			if seenOrigin[k] {
+				mutations = append(mutations, spanner.InsertOrUpdate("tr_lease_staged",
+					[]string{"authorization_id", "record_digest", "workspace_id", "lease_id", "body", "message_id", "publish_time", "origins"},
+					[]any{r.AuthorizationID, r.Digest, r.Ref.Workspace, r.Ref.LeaseID, r.Body, r.MessageID, r.PublishTime, origins[k]}))
+				continue
+			}
+			mutations = append(mutations, spanner.InsertOrUpdate("tr_lease_staged",
+				[]string{"authorization_id", "record_digest", "workspace_id", "lease_id", "body", "message_id", "publish_time"},
+				[]any{r.AuthorizationID, r.Digest, r.Ref.Workspace, r.Ref.LeaseID, r.Body, r.MessageID, r.PublishTime}))
 		}
 		if len(mutations) == 0 {
 			return nil
@@ -150,7 +219,7 @@ func (s *Store) ReadStaged(ctx context.Context, authorization string, digest []b
 	row, err := s.client.Single().ReadRowWithOptions(ctx, "tr_lease_staged", spanner.Key{authorization, digest},
 		[]string{"workspace_id", "lease_id", "body", "message_id", "publish_time"},
 		&spanner.ReadOptions{RequestTag: stagingTag})
-	if spanner.ErrCode(err) == codes.NotFound {
+	if errors.Is(err, spanner.ErrRowNotFound) {
 		return StagedRecord{}, false, nil
 	}
 	if err != nil {
@@ -334,10 +403,22 @@ type Disposition struct {
 	// From says where the answer came from: the stored winner, the written
 	// record, the lease the auditor closed without a winner for it, or
 	// nowhere.
-	From string
+	From        string
+	SnapshotSeq spanner.NullInt64
+	Snapshot    *record.ReapSnapshot
+	// Digest is the winning full record's SHA-256 for settled and
+	// reaped_snapshot, read from the winner's pack work or from
+	// tr_lease_record.winner_digest; nil when absent, malformed or for any
+	// other outcome.
+	Digest []byte
 }
 
 var outcomes = map[string]string{"settle": "settled", "refund": "refunded", "reap": "reaped_snapshot", "release": "released"}
+
+func validWinnerKind(kind string) bool {
+	_, ok := outcomes[kind]
+	return ok
+}
 
 // Disposition answers for an authorization: from its stored winner while
 // the winner is kept, then from its written records, then, for a lease the
@@ -378,32 +459,276 @@ func (s *Store) Disposition(ctx context.Context, authorization string) (Disposit
 			for _, p := range packs {
 				for _, w := range p.Winners {
 					if w.AuthorizationID == authorization {
-						return Disposition{Outcome: outcomes[w.Kind], Cost: spanner.NullInt64{Int64: w.Charge, Valid: true},
-							From: "winner"}, nil
+						d := Disposition{Outcome: outcomes[w.Kind], Cost: spanner.NullInt64{Int64: w.Charge, Valid: true},
+							From: "winner"}
+						if w.Kind == "reap" {
+							seq, snap, err := parseWinnerReapSnapshot(ctx, ro, l.Ref, w)
+							if err != nil {
+								return Disposition{}, err
+							}
+							d.SnapshotSeq, d.Snapshot = seq, snap
+						}
+						if w.Kind == "settle" || w.Kind == "reap" {
+							d.Digest = workDigest(w.Work)
+						}
+						return d, nil
 					}
 				}
 			}
 		}
 	}
-	var d Disposition
-	found := false
-	err := ro.QueryWithOptions(ctx, spanner.Statement{
-		SQL: `SELECT outcome, cost FROM tr_lease_record WHERE authorization_id = @a
-		       ORDER BY CASE kind WHEN 'generation' THEN 0 WHEN 'disposition' THEN 1 ELSE 2 END LIMIT 1`,
-		Params: map[string]any{"a": authorization},
-	}, spanner.QueryOptions{RequestTag: tag("disposition")}).Do(func(row *spanner.Row) error {
-		found = true
-		return row.Columns(&d.Outcome, &d.Cost)
-	})
-	if err != nil {
-		return Disposition{}, err
-	}
+	d, found, err := recordDisposition(ctx, ro, authorization, lease)
 	switch {
+	case err != nil:
+		return Disposition{}, err
 	case found:
-		d.From = "record"
 		return d, nil
 	case lease != nil && lease.State == "closed" && lease.CloseKind.StringVal == "auditor":
 		return Disposition{Outcome: "released", Cost: spanner.NullInt64{Int64: 0, Valid: true}, From: "closed"}, nil
 	}
 	return pending, nil
+}
+
+// WrittenDisposition is Disposition's answer from the authorization's written
+// record alone, pending until there is one. It reads one authorization's
+// rows by their key, where Disposition reads every winner its lease has: up
+// to a pack a second for the lease's life. An append that finds an earlier row
+// asks it (§4.5), since many can repeat at once while an owner is gone.
+func (s *Store) WrittenDisposition(ctx context.Context, authorization string) (Disposition, error) {
+	ro := s.client.Single()
+	defer ro.Close()
+	d, found, err := recordDisposition(ctx, ro, authorization, nil)
+	if err == nil && !found {
+		d = Disposition{Outcome: "pending", From: "nowhere"}
+	}
+	return d, err
+}
+
+// recordDisposition is the answer an authorization's written record gives,
+// and whether it has one. lease is its lease's row, nil when not read.
+func recordDisposition(ctx context.Context, ro *spanner.ReadOnlyTransaction, authorization string,
+	lease *Lease) (Disposition, bool, error) {
+	var d Disposition
+	var rowKind, rowLeaseID string
+	var winnerDigest, body []byte
+	found := false
+	err := ro.QueryWithOptions(ctx, spanner.Statement{
+		SQL: `SELECT kind, lease_id, outcome, cost, winner_digest, IF(outcome = 'reaped_snapshot', body, NULL)
+		        FROM tr_lease_record WHERE authorization_id = @a
+		       ORDER BY CASE kind WHEN 'generation' THEN 0 WHEN 'disposition' THEN 1 ELSE 2 END LIMIT 1`,
+		Params: map[string]any{"a": authorization},
+	}, spanner.QueryOptions{RequestTag: tag("disposition")}).Do(func(row *spanner.Row) error {
+		found = true
+		return row.Columns(&rowKind, &rowLeaseID, &d.Outcome, &d.Cost, &winnerDigest, &body)
+	})
+	if err != nil || !found {
+		return Disposition{}, false, err
+	}
+	if d.Outcome == "reaped_snapshot" {
+		d.SnapshotSeq, d.Snapshot, err = parseRecordReapSnapshot(authorization, lease, rowKind, rowLeaseID, winnerDigest, body, d.Cost)
+		if err != nil {
+			return Disposition{}, false, err
+		}
+	}
+	if (d.Outcome == "settled" || d.Outcome == "reaped_snapshot") && len(winnerDigest) == record.DigestSize {
+		d.Digest = winnerDigest
+	}
+	d.From = "record"
+	return d, true, nil
+}
+
+// workDigest is the full record's digest in a settle's or a reap's work. Work
+// that cannot be read has none: it costs the answer its digest alone.
+func workDigest(work []byte) []byte {
+	f := readStrict(work, workKeys)
+	digest := f.bytes("digest")
+	f.require(f.num("v") == 1 && len(digest) == record.DigestSize, "unsupported version or digest")
+	if f.err != nil {
+		return nil
+	}
+	return digest
+}
+
+// SettleWork reads what the record comparer holds a settle to from its winner's
+// work: the digest of the full record that won, what the lease held for the
+// request, and the settle's origin, with when a front door published that
+// record, all zero if the owner kept none. Work
+// that is not one version 1 object with each member once, or whose origin and
+// publish times no settle's record could have (record.SettleOrigin), is an
+// error, and gives no origin. It gives its digest all the same where it has
+// one, since the auditor did the work by that (auditor.Pending).
+func SettleWork(work []byte) (digest []byte, estimate int64, origin record.SettleOrigin, err error) {
+	f := readStrict(work, workKeys)
+	f.noNulls(workKeys)
+	f.require(f.num("v") == 1, "unsupported version")
+	digest = f.bytes("digest")
+	f.require(len(digest) == record.DigestSize, "digest is not %d bytes", record.DigestSize)
+	estimate = f.num("est")
+	var o record.SettleOrigin
+	if f.has("origin") {
+		o.Origin = f.text("origin")
+		f.require(record.ValidOrigin(o.Origin), "origin %q", o.Origin)
+	}
+	if f.has("began") {
+		o.PublishBegan = f.time("began")
+	}
+	if f.has("acked") {
+		o.PublishAcked = f.time("acked")
+	}
+	if f.err == nil {
+		f.err = o.Validate()
+	}
+	if f.err != nil {
+		return onlyDigest(work), 0, record.SettleOrigin{}, f.err
+	}
+	return digest, estimate, o, nil
+}
+
+// onlyDigest is the digest that version 1 work states, whatever else is wrong
+// with the work, or nil if it states none or more than one. A name is matched
+// in any case, as encoding/json matches it for Pending.
+func onlyDigest(work []byte) []byte {
+	var stated struct {
+		V      int    `json:"v"`
+		Digest []byte `json:"digest"`
+	}
+	if json.Unmarshal(work, &stated) != nil || stated.V != 1 || len(stated.Digest) != record.DigestSize {
+		return nil
+	}
+	versions, digests := 0, 0
+	dec := json.NewDecoder(bytes.NewReader(work))
+	if _, err := dec.Token(); err != nil {
+		return nil
+	}
+	for dec.More() {
+		name, err := dec.Token()
+		var value json.RawMessage
+		if err != nil || dec.Decode(&value) != nil {
+			return nil
+		}
+		switch {
+		case strings.EqualFold(name.(string), "v"):
+			versions++
+		case strings.EqualFold(name.(string), "digest"):
+			digests++
+		}
+	}
+	if versions != 1 || digests != 1 {
+		return nil
+	}
+	return stated.Digest
+}
+
+var (
+	workKeys = []string{"v", "est", "digest", "boot", "snap", "money", "cause",
+		"counts", "endpoint", "gseq", "usage", "hash", "basis", "origin", "began", "acked"}
+	reapRecordKeys = []string{"v", "lease", "a", "est", "ceil", "charge", "deadline", "at",
+		"gseq", "hash", "usage", "snap", "basis", "boot", "counts", "endpoint"}
+	// heartbeatKeys are what a reap at a heartbeat's snapshot may carry and a
+	// zero reap, of a hold that never heartbeated, may not.
+	heartbeatKeys = []string{"counts", "endpoint", "gseq", "usage", "hash", "basis"}
+)
+
+// parseWinnerReapSnapshot reads a reap winner's work: the owner sequence of the
+// heartbeat it charged at, with that heartbeat's counts and endpoint when they
+// were kept. A drain row's reap with no sequence is a zero reap only if its
+// drain row says so too: 0 is the answer then. A winner stored without its work
+// has none of this, which is not an error.
+func parseWinnerReapSnapshot(ctx context.Context, ro *spanner.ReadOnlyTransaction, ref LeaseRef,
+	w Winner) (spanner.NullInt64, *record.ReapSnapshot, error) {
+	if len(w.Work) == 0 {
+		return spanner.NullInt64{}, nil, nil
+	}
+	f := readStrict(w.Work, workKeys)
+	f.noNulls(workKeys)
+	f.require(f.num("v") == 1 && w.Charge >= 0, "unsupported version or charge")
+	estimate, digest := f.num("est"), f.bytes("digest")
+	f.require(len(digest) == record.DigestSize, "digest is not %d bytes", record.DigestSize)
+	seq, snap := f.snapshot(w.Charge)
+	var money []byte
+	if w.FromDrain {
+		f.require(w.RecordID == "reap-"+w.AuthorizationID && f.text("cause") == "reap" && !f.has("boot"),
+			"not the reap of a drain row")
+		money = f.bytes("money")
+		m := readStrict(money, nil)
+		m.require(m.num("charge") == w.Charge && m.num("est") == estimate && w.Charge <= m.bound(estimate) &&
+			(len(m.raw) == 2 || len(m.raw) == 3 && m.has("ceil")), "it is not the winner's")
+		f.require(m.err == nil, "money: %w", m.err)
+		f.require(seq > 0 || w.Charge == 0 && !f.has(heartbeatKeys...), "a charge or a snapshot with no sequence")
+	} else {
+		// The owner's own record, which is numbered after the heartbeat's.
+		n, _ := strconv.ParseInt(strings.TrimPrefix(w.RecordID, "o"), 10, 64)
+		f.require(w.RecordID == fmt.Sprintf("o%d", n) && 0 < seq && seq < n && !f.has("money", "cause"),
+			"not the reap of an owner's record")
+	}
+	if f.err != nil {
+		return spanner.NullInt64{}, nil, fmt.Errorf("store: reap winner's work: %w", f.err)
+	}
+	if seq > 0 {
+		return spanner.NullInt64{Int64: seq, Valid: true}, snap, nil
+	}
+	row, err := ro.ReadRowWithOptions(ctx, "tr_lease_drain",
+		spanner.Key{ref.Workspace, ref.LeaseID, w.AuthorizationID, w.RecordID},
+		[]string{"kind", "charge", "estimate", "door_raise", "record_digest", "money", "snapshot_owner_seq", "cause"},
+		&spanner.ReadOptions{RequestTag: tag("disposition")})
+	if err != nil {
+		return spanner.NullInt64{}, nil, fmt.Errorf("store: a zero reap's drain row: %w", err)
+	}
+	var kind, cause string
+	var charge, rowEstimate, doorRaise int64
+	var rowDigest, rowMoney []byte
+	var ownerSeq spanner.NullInt64
+	if err := row.Columns(&kind, &charge, &rowEstimate, &doorRaise, &rowDigest, &rowMoney, &ownerSeq, &cause); err != nil {
+		return spanner.NullInt64{}, nil, err
+	}
+	zero := spanner.NullInt64{Int64: 0, Valid: true}
+	if kind != "reap" || cause != "reap" || charge != 0 || rowEstimate != estimate || doorRaise != 0 ||
+		!bytes.Equal(rowDigest, digest) || !bytes.Equal(rowMoney, money) || ownerSeq != zero {
+		return spanner.NullInt64{}, nil, errors.New("store: a zero reap's drain row is not a zero reap")
+	}
+	return zero, nil, nil
+}
+
+// parseRecordReapSnapshot reads the same from a reap's full record, once its
+// winner is gone: the owner's (owner.dueReap), which is always at a heartbeat,
+// or the auditor's (auditor.reapRecord), which with no sequence and no trace of
+// a heartbeat is a zero reap.
+func parseRecordReapSnapshot(auth string, lease *Lease, rowKind, rowLeaseID string, winnerDigest, body []byte,
+	cost spanner.NullInt64) (spanner.NullInt64, *record.ReapSnapshot, error) {
+	named, nameErr := LeaseOfAuthorization(auth)
+	sum := sha256.Sum256(body)
+	f := readStrict(body, reapRecordKeys)
+	f.require(rowKind == "generation" || rowKind == "activity", "a record of kind %q", rowKind)
+	f.require(bytes.Equal(sum[:], winnerDigest), "the body is not its winner's")
+	f.require(record.ValidLease(rowLeaseID) && (lease == nil || lease.Ref.LeaseID == rowLeaseID) &&
+		(nameErr != nil || named == rowLeaseID) && f.text("lease") == rowLeaseID && f.text("a") == auth,
+		"another lease's or authorization's record")
+	estimate, charge := f.num("est"), f.num("charge")
+	f.require(cost.Valid && cost.Int64 == charge && charge <= f.bound(estimate), "charge is not its row's, or is past its bound")
+	seq, snap := f.snapshot(charge)
+	switch {
+	case f.has("deadline") && !f.has("v", "at"):
+		f.time("deadline")
+		f.num("usage")
+		f.require(f.num("gseq") > 0 && len(f.bytes("hash")) == record.DigestSize && len(f.bytes("basis")) > 0 &&
+			len(f.bytes("boot")) > 0 && seq > 0, "an owner's reap without its heartbeat")
+	case f.has("v") && f.has("at") && !f.has("deadline"):
+		f.require(f.num("v") == 1, "unsupported version")
+		f.time("at")
+		for _, k := range []string{"boot", "usage", "hash", "basis"} {
+			if f.has(k) {
+				f.bytes(k)
+			}
+		}
+		if f.has("gseq") {
+			f.num("gseq")
+		}
+		f.require(seq > 0 || nameErr == nil && charge == 0 && !f.has(heartbeatKeys...), "neither a snapshot's reap nor a zero reap")
+	default:
+		f.require(false, "neither an owner's reap nor an auditor's")
+	}
+	if f.err != nil {
+		return spanner.NullInt64{}, nil, fmt.Errorf("store: reap record: %w", f.err)
+	}
+	return spanner.NullInt64{Int64: seq, Valid: true}, snap, nil
 }

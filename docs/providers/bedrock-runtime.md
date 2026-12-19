@@ -15,6 +15,23 @@ missing, unknown or unavailable policy evidence. The reviewed canonical/profile
 pairs alone qualify for ZDR; BYOK, Mantle, global profiles and future models do
 not inherit that claim. This is not confidential compute or E2EE.
 
+## Client-side function tools
+
+On the managed US Runtime profiles for Claude [Haiku 5.5](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-5-5.html),
+[Sonnet 5.5](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-5-5.html)
+and [Opus 5.5](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-opus-5-5.html),
+send OpenAI-style `tools` to `/v1/chat/completions`. Omit `tool_choice` or use
+`"auto"`; do not rely on forcing a particular function. These profiles also
+accept image inputs. To require ZDR and pin Bedrock, include:
+
+```json
+{"provider":{"min_privacy":"zdr","only":["amazon-bedrock"],"allow_fallbacks":false}}
+```
+
+The client runs the function. Send the assistant's tool call and a matching
+`role: "tool"` result back with the same provider settings. The inference
+retention policy does not apply to external services called by the client.
+
 ## Pricing and discovery
 
 The existing Bedrock refresh now joins the five reviewed Runtime profiles to

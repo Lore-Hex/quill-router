@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 
 from markupsafe import Markup
 
+from trusted_router.money import STARTER_CREDIT_OFFER
+
 # Drawings from the brand kit icon set (24px grid, 1.5px stroke). Strokes use
 # currentColor so the icon is Cream on the Ink header.
 _ICON_PATHS: dict[str, str] = {
@@ -121,12 +123,15 @@ SHORT_LINES: dict[str, str] = {
     "docs/deepseek-harness": "One custom provider, then keep your code where the GPU host can't read it.",
     "docs/gomodel": "One environment variable, then pick a model or privacy pool.",
     "docs/agentrun": "One TrustedRouter key for every AgentRun harness.",
+    "docs/term-llm": "One provider block, then pick a model or privacy pool.",
+    "docs/freefall": "Choose who sees your screen, with one config file.",
+    "docs/open-multi-agent": "One endpoint for the team, a model per agent.",
     "docs/cut-llm-api-costs": "Change the model, measure the saving.",
-    "abliterated-deepseek": "Abliterated DeepSeek for cyberdefense via Maple's Confidential API.",
+    "abliterated-deepseek": "Compare DeepSeek V4.1 Flash versions and choose a provider.",
     "about": "The company, its legal identity, and checkable trust evidence.",
-    "anonymous-llm-api": "Pay for 600+ models with crypto by x402 or MetaMask sign-in.",
+    "anonymous-llm-api": "Pay for [[catalog-models]] with crypto by x402 or MetaMask sign-in.",
     "apps": "Apps routing through TrustedRouter can self-identify and appear here.",
-    "aws-bedrock-alternative": "Claude and 600+ models through a hardware-attested TEE gateway.",
+    "aws-bedrock-alternative": "Claude and [[catalog-models]] through a hardware-attested TEE gateway.",
     "azure-openai-alternative": "Hardware-attested inference with automatic provider fallback.",
     "benchmarks": "Benchmark scores, cited sources, and provider route measurements.",
     "benchmarks/reports": "Monthly reports of measured availability, speed, and throughput.",
@@ -135,7 +140,7 @@ SHORT_LINES: dict[str, str] = {
     "china-ai-models": "Chinese-lab models and the providers that serve each one.",
     "chinese-ai-models-us-hosted": "Qwen, GLM, Kimi, and DeepSeek on US-hosted attested infrastructure.",
     "claude-api-privacy": "Call Claude through a hardware-attested, open-source router.",
-    "cline-api-provider": "Point Cline or Roo Code at 600+ models with automatic fallback.",
+    "cline-api-provider": "Point Cline or Roo Code at [[catalog-models]] with automatic fallback.",
     "compare": "TrustedRouter beside marketplaces, gateways, and cloud platforms.",
     "compare/litellm": "Compare hosted or self-managed routing, failover, and privacy.",
     "compare/models": "Compare context, routes, pricing, privacy, and performance.",
@@ -147,7 +152,7 @@ SHORT_LINES: dict[str, str] = {
     "docs": "Quickstarts, Python and TypeScript SDKs, and API reference.",
     "docs/agent-setup": "Set the base URL for Claude Code, Codex, Cursor, and SDK agents.",
     "docs/migrate-from-openai": "Change the base URL and key. Keep the OpenAI SDK.",
-    "free-llm-api": "Up to 1 million free tokens. No card required.",
+    "free-llm-api": f"{STARTER_CREDIT_OFFER.capitalize()}. No card required.",
     "docs/batch": "Submit inline batches and poll encrypted results by batch ID.",
     "docs/byok": "List, create, update, and delete upstream provider keys.",
     "docs/decide": "Typed boolean, choice, and score questions with probabilities.",
@@ -175,7 +180,7 @@ SHORT_LINES: dict[str, str] = {
     "gemini-flash-alternative": "Compare Gemini Flash with low-cost open and proprietary alternatives.",
     "glm-5-api": "GLM-5 and GLM-5.2 on attested hardware, with ZDR and TEE tiers.",
     "gpt-oss-120b-api": "A Cerebras-served fast route with TEE-attested privacy tiers.",
-    "groq-alternative": "600+ models, measured fast routes, and automatic failover.",
+    "groq-alternative": "[[catalog-models]], measured fast routes, and automatic failover.",
     "hipaa-llm-api": "An auditable LLM API for HIPAA covered entities.",
     "kimi-k2-api": "Kimi K2.7 Code and Kimi K2.6 with multiple provider routes.",
     "latest-model-apis": "Kimi K3, GLM 5.2, DeepSeek V4, and Gemini 3.6 Flash through one API.",
@@ -197,7 +202,7 @@ SHORT_LINES: dict[str, str] = {
     "model-precision": "Compare reviewed model weight formats by provider.",
     "new-york-token-exchange": "Compare AI models, pricing, privacy, and inference providers.",
     "no-log-llm-api": "Content-stateless real-time inference on attested TEE routes.",
-    "openai-compatible-llm-api": "Keep the OpenAI SDK, change base_url once, and call 600+ models.",
+    "openai-compatible-llm-api": "Keep the OpenAI SDK, change base_url once, and call [[catalog-models]].",
     "performance-routing": "Prefer routes by time to first token and output speed.",
     "portkey-alternative": "Usage metering that is verifiable in source.",
     "privacy": "How Lore Hex Corp collects, uses, and protects your information.",
@@ -216,7 +221,7 @@ SHORT_LINES: dict[str, str] = {
     "terms": "The terms governing TrustedRouter services, accounts, and billing.",
     "tinfoil-alternative": "An attested gateway across 100+ providers with one API.",
     "us-ai-models": "Open-weight models from US labs and US-operated providers.",
-    "vertex-ai-alternative": "600+ models, Gemini included, with one key and automatic fallback.",
+    "vertex-ai-alternative": "[[catalog-models]], Gemini included, with one key and automatic fallback.",
     "x402-llm-api": "Your agent gets a 402, signs a payment, and retries.",
 }
 

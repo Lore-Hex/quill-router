@@ -68,7 +68,10 @@
         onCopy?.();
       } catch {
         const selection = window.getSelection();
-        if (node && selection) {
+        if (node instanceof HTMLTextAreaElement) {
+          node.focus();
+          node.select();
+        } else if (node && selection) {
           const range = document.createRange();
           range.selectNodeContents(node);
           selection.removeAllRanges();

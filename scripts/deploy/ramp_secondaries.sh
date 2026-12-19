@@ -4,6 +4,7 @@
 # is diagnostic context only.
 
 set -euo pipefail
+export CLOUDSDK_CORE_LOG_HTTP=false
 
 PROJECT_ID="${PROJECT_ID:-quill-cloud-proxy}"
 SERVICE="${SERVICE:-trusted-router}"
@@ -15,6 +16,12 @@ source "${SCRIPT_DIR}/_deploy_hold.sh"
 source "${SCRIPT_DIR}/deploy_mutex.sh"
 # shellcheck source=scripts/deploy/_revision_ordinal.sh
 source "${SCRIPT_DIR}/_revision_ordinal.sh"
+if ! declare -F redact_addresses >/dev/null 2>&1; then
+  TR_LIB_HELPERS_ONLY=1
+  # shellcheck source=scripts/deploy/_lib.sh
+  source "${SCRIPT_DIR}/_lib.sh"
+  unset TR_LIB_HELPERS_ONLY
+fi
 
 watchdog_extra=()
 if [ -n "${WD_EXTRA:-}" ]; then
@@ -57,10 +64,11 @@ print(",".join(parts) or "<none>")
 
 resolve_current_revision() {
   local region="$1"
-  local service_json
-  if ! service_json="$(gcloud run services describe "${SERVICE}" \
-      --region="${region}" --project="${PROJECT_ID}" --format=json)"; then
-    echo "::error::${region} traffic lookup failed" >&2
+  local service_json status=0
+  service_json="$(gcloud run services describe "${SERVICE}" \
+      --region="${region}" --project="${PROJECT_ID}" --format=json 2>/dev/null)" || status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "::error::${region} traffic lookup failed (exit ${status})" >&2
     return 1
   fi
   if ! CURRENT_REVISION="$(python3 "${SCRIPT_DIR}/resolve_active_revision.py" \
@@ -127,7 +135,7 @@ rollback_region() {
 
   echo "${region} canary failed; rolling traffic back to ${target}"
   deploy_mutex_assert || return 1
-  gcloud run services update-traffic "${SERVICE}" \
+  redact_addresses -- gcloud run services update-traffic "${SERVICE}" \
     --region="${region}" --project="${PROJECT_ID}" \
     --to-revisions="${target}=100" --quiet
 }

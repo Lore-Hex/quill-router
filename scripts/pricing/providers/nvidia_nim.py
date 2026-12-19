@@ -34,6 +34,7 @@ from scripts.pricing.manifest import (
 )
 from scripts.pricing.model_ids import canonicalize_native_model_id
 from scripts.pricing.openai_catalog import probe_openai_chat
+from trusted_router.provider_contracts import NEMOTRON_DECISION
 
 SLUG = "nvidia-nim"
 BASE_URL = "https://integrate.api.nvidia.com/v1"
@@ -151,7 +152,7 @@ def parse_llm_reference_model_ids(html: str) -> frozenset[str]:
 def _looks_like_chat_model(model_id: str) -> bool:
     """Select plausible chat rows; the paid-path response canary is definitive."""
 
-    return not any(marker in model_id for marker in _NON_CHAT_MARKERS)
+    return model_id != NEMOTRON_DECISION and not any(marker in model_id for marker in _NON_CHAT_MARKERS)
 
 
 def _input_modalities(model_id: str) -> list[str]:

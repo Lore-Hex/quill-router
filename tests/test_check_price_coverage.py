@@ -84,6 +84,7 @@ _NEW_AUTOMATIC_FEED_MODELS = {
     "perplexity/sonar",
     "z-ai/glm-5.2",
     "sakana-ai/fugu-ultra-v1.1",
+    "general-reasoning/relic-y2k-20b-chat",
     "sakana-ai/sakana-namazu-v1.0",
     "dealignai/deepseek-v4.1-flash-1017-uncensored-fp8",
     "decisionmodelsio/s1-fast",
@@ -118,10 +119,29 @@ def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict
     if url == "https://api.perceptron.inc/v1/models":
         assert _env_names == ("PERCEPTRON_INC_API_KEY",)
         return {"data": [{"id": "perceptron-mk1.5"}]}
+    if url == "https://inference.hetzner.com/v1/models":
+        assert _env_names == ("HETZNER_API_KEY",)
+        return {"data": [{"id": "Qwen/Qwen4-35B-A3B"}]}
+    if url == "https://api.lithosai.cloud/v1/models":
+        assert _env_names == ("LITHOS_API_KEY",)
+        return {"data": [{"id": "zai-org/GLM-5.3"}]}
     if url == "https://api.doubleword.ai/v1/models?include=pricing":
         assert _env_names == ("DOUBLEWORD_API_KEY",)
         return {"data": [{"id": "moonshotai/Kimi-K3.1-Pro"}, {"id": "batch/only", "tariffs": [
             {"api_key_purpose": "batch", "is_active": True}]}]}
+    if url == "https://api.liquid.ai/openai/v1/models":
+        assert _env_names == ("LIQUID_API_KEY",)
+        return {"data": [{"id": "lfm3-1.7b"}]}
+    if url == "https://api.particle.ai/v1/models":
+        assert _env_names == ("PARTICLE_API_KEY",)
+        return {"data": [{"id": "deepseek-ai/deepseek-v41-flash-1017", "is_ready": True},
+                         {"id": "tier/only", "service_tier": "flex", "is_ready": True}]}
+    if url == "https://api.primalabs.ai/v1/models":
+        assert _env_names == ("PRIMA_LABS_API_KEY",)
+        return {"data": [{"id": "primalabs-ai/Ergo"}]}
+    if url == "https://api.gr.inc/v1/models":
+        assert _env_names == ()
+        return {"data": [{"id": "relic-y2k-20b-chat", "object": "model", "owned_by": "chaty2k"}]}
     if url == "https://api.lyber.ai/v1/models":
         assert _env_names == ("LYBER_API_KEY",)
         return {"data": [{"id": "hy4-abliterated", "object": "model", "owned_by": "lyber",
@@ -150,6 +170,9 @@ def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict
     if url == "https://inference.negbeta.com/v1/models":
         assert _env_names == ("NEGBETA_API_KEY",)
         return {"data": [{"id": "qwen/qwen3.8-27b"}, {"id": "deepseek/deepseek-v4.1-flash-1017"}]}
+    if url == check_price_coverage.onton.URL:
+        assert _env_names == ("ONTON_API_KEY",)
+        return {"data": [{"id": "onton/ontology"}]}
     if "inference.coralbricks.ai" in url:
         return {"data": [{"id": "deepseek-v4.1-flash-fast"}]}
     if "api.inference.boundless.network" in url or "zro.moonmath.ai" in url:
@@ -1131,6 +1154,8 @@ def test_model_discovery_reports_match_when_docs_models_are_published(
     assert any(item.startswith("siliconflow: model discovery matched catalog") for item in info)
     assert any(item.startswith("minimax: model discovery matched catalog") for item in info)
     assert any(item.startswith("negbeta: model discovery matched catalog") for item in info)
+    assert any(item.startswith("general-reasoning: model discovery matched catalog") for item in info)
+    assert any(item.startswith("onton: model discovery matched catalog") for item in info)
     assert any(item.startswith("perceptron-inc: model discovery matched catalog") for item in info)
     assert any(item.startswith("lyber: model discovery matched catalog") for item in info)
     assert any(item.startswith("doubleword: model discovery matched catalog (1 ") for item in info)

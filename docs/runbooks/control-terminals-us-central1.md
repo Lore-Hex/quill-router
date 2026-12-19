@@ -303,9 +303,17 @@ checking Spanner contention, pool/admission limits and the existing CPU budget.
 
 `assert_no_billing_5xx.sh` checks candidate revision request logs separately per
 region, after its grace period, for any gateway HTTP status >=500. It sets
-aside only the designed 503s it pairs, by trace, with the app's marks: the
-four authorize marks, and a leased heartbeat the fast-path owner answered
-`retry` (`billing.heartbeat_owner_retry`). Do not loosen it further for
+aside only the designed 503s it pairs, by trace and request lifetime, with the
+app's marks: the four authorize marks, a leased heartbeat the fast-path owner
+answered `retry` (`billing.heartbeat_owner_retry`), and a leased snapshot
+settle the fast-path front door answered `failed`
+(`billing.settle_frontdoor_failed`, capped at three per region per rollout, as
+the heartbeat retry mark is; an unmarked settle 503 gets the mark-ingestion
+retries before failing, while refund 503s and other settle 5xx fail at once).
+The gate judges 503s that started by its cutoff. Once one read returns such a
+503, it counts for the rest of that gate call. A mark that a 503 started after
+the cutoff may have written excuses nothing.
+Do not loosen it further for
 centralization. Once terminals centralize, non-Iowa regions see fewer terminal
 calls; a clean regional gate can mean no traffic, not healthy terminal billing.
 Require successful terminal samples in Iowa and end-to-end enclave probes from

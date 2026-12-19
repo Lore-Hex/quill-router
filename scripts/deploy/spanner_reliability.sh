@@ -16,7 +16,7 @@ BACKUP_WORKFLOW="${TR_SPANNER_BACKUP_WORKFLOW:-tr-spanner-cross-project-backup}"
 BACKUP_REGION="${TR_SPANNER_BACKUP_REGION:-us-central1}"
 BACKUP_SERVICE_ACCOUNT="${TR_SPANNER_BACKUP_SERVICE_ACCOUNT:-tr-spanner-backup-copy}"
 BACKUP_SERVICE_ACCOUNT_EMAIL="${BACKUP_SERVICE_ACCOUNT}@${PROJECT_ID}.iam.gserviceaccount.com"
-ALERT_EMAIL="${TR_SPANNER_ALERT_EMAIL:-security@trustedrouter.com}"
+ALERT_EMAIL="${TR_SPANNER_ALERT_EMAIL:-ops-alerts@nytex.com}"
 ALERT_CHANNEL_DISPLAY_NAME="TrustedRouter Spanner on-call"
 APPLY=0
 

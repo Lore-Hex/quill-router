@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"slices"
@@ -9,6 +10,12 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
+	sppb "cloud.google.com/go/spanner/apiv1/spannerpb"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/structpb"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
 
 func TestAnAuthorizationNamesItsLease(t *testing.T) {
@@ -76,9 +83,12 @@ func TestAReapNeedsItsOpenHold(t *testing.T) {
 	s := spikeStore(t)
 	ctx := context.Background()
 	ref, version := drained(t, s, 100)
+	a2 := hold("a2", 10)
+	a2.Listed = true
+	a4 := hold("a4", 10)
 	got := commitOne(t, s, CommitRequest{Ref: ref, ReadVersion: version, AppliedSeq: 2, Money: []MoneyOp{Book(4, 0)},
 		Winners:  []Winner{{AuthorizationID: "a1", Kind: "settle", Charge: 4, RecordID: "o2"}},
-		PutHolds: []HoldRow{hold("a2", 10), snapped("a3", 10, 15, 2)}})
+		PutHolds: []HoldRow{a2, snapped("a3", 10, 15, 2), a4}})
 	for _, a := range []string{"a1", "a9"} {
 		if r, _, err := s.Reap(ctx, ref, got.NewVersion, due, reapOf(a, 3)); err != nil || r != RefusedNoHold {
 			t.Fatalf("a reap of %s, which has no open hold: %q %v", a, r, err)
@@ -92,7 +102,9 @@ func TestAReapNeedsItsOpenHold(t *testing.T) {
 			Digest: []byte("d"), Money: []byte("{}")},
 		"another snapshot": {AuthorizationID: "a3", RecordID: "x", Charge: 10, Estimate: 10, SnapshotOwnerSeq: 1,
 			Digest: []byte("d"), Money: []byte("{}")},
-		"a charge on no snapshot":      reapOf("a2", 1),
+		"a charge on no snapshot": reapOf("a2", 1),
+		"an unlisted hold with no snapshot": {AuthorizationID: "a4", RecordID: "reap-a4", Estimate: 10,
+			Digest: []byte("d"), Money: []byte("{}")},
 		"no digest of its full record": noDigest,
 	} {
 		if _, _, err := s.Reap(ctx, ref, got.NewVersion, due, r); err == nil {
@@ -469,5 +481,332 @@ func TestCloseUsesTheSameDonorOrderAsReturn(t *testing.T) {
 			t.Fatalf("after %v: headroom %v, rows %+v", ref, h, rows)
 		}
 		identityHolds(t, s, ref.Workspace)
+	}
+}
+
+func TestReapGuardsOffline(t *testing.T) {
+	ctx := context.Background()
+	fake, client := storetest.StartFakeSpanner(t)
+	s, err := New(client, testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := LeaseRef{Workspace: "ws-reap", LeaseID: "lease-reap"}
+	holdDeadline := time.Date(2026, 10, 8, 0, 0, 0, 0, time.UTC)
+
+	type fakeHold struct {
+		present  bool
+		notFound bool
+		estimate int64
+		listed   bool
+		running  spanner.NullInt64
+		ownerSeq spanner.NullInt64
+		snapSeq  spanner.NullInt64
+		hasHash  bool
+		hasUsage bool
+		hasBasis bool
+	}
+	var cur fakeHold
+	var insertedSeq string
+	var sawHoldSQL string
+
+	fake.SetHandlers(storetest.FakeHandlers{
+		StreamingRead: func(req *sppb.ReadRequest, stream sppb.Spanner_StreamingReadServer) error {
+			if req.GetTable() != "tr_lease" {
+				t.Errorf("unexpected StreamingRead on table %q", req.GetTable())
+			}
+			fields := []*sppb.StructType_Field{
+				storetest.Field("commit_version", sppb.TypeCode_INT64),
+				storetest.Field("state", sppb.TypeCode_STRING),
+				storetest.Field("gap_seq", sppb.TypeCode_INT64),
+				storetest.Field("boundary_seq", sppb.TypeCode_INT64),
+			}
+			rows := [][]*structpb.Value{{
+				storetest.Int64Val(1), storetest.StrVal("draining"), storetest.NullVal(), storetest.Int64Val(2),
+			}}
+			return storetest.SendRows(stream, fake.BeginMetadata(req.GetTransaction(), fields), rows, nil)
+		},
+		ExecuteStreamingSql: func(req *sppb.ExecuteSqlRequest, stream sppb.Spanner_ExecuteStreamingSqlServer) error {
+			sql := req.GetSql()
+			meta := fake.BeginMetadata(req.GetTransaction(), nil)
+			if strings.Contains(sql, "FROM tr_lease_drain") {
+				meta.RowType = &sppb.StructType{Fields: []*sppb.StructType_Field{
+					storetest.Field("record_id", sppb.TypeCode_STRING),
+				}}
+				return storetest.SendRows(stream, meta, nil, nil)
+			}
+			if !strings.Contains(sql, "FROM tr_lease_hold") {
+				t.Fatalf("unexpected streaming SQL: %s", sql)
+			}
+			sawHoldSQL = sql
+			if got := req.GetRequestOptions().GetRequestTag(); got != "fastpath-reap" {
+				t.Errorf("hold SELECT request tag = %q, want fastpath-reap", got)
+			}
+			if cur.notFound {
+				return status.Error(codes.NotFound, "Table not found: tr_lease_hold (injected)")
+			}
+			meta.RowType = &sppb.StructType{Fields: []*sppb.StructType_Field{
+				storetest.Field("estimate", sppb.TypeCode_INT64),
+				storetest.Field("ceiling", sppb.TypeCode_INT64),
+				storetest.Field("deadline", sppb.TypeCode_TIMESTAMP),
+				storetest.Field("listed", sppb.TypeCode_BOOL),
+				storetest.Field("running_charge", sppb.TypeCode_INT64),
+				storetest.Field("snapshot_owner_seq", sppb.TypeCode_INT64),
+				storetest.Field("snapshot_seq", sppb.TypeCode_INT64),
+				storetest.Field("has_hash", sppb.TypeCode_BOOL),
+				storetest.Field("has_usage", sppb.TypeCode_BOOL),
+				storetest.Field("has_basis", sppb.TypeCode_BOOL),
+			}}
+			var rows [][]*structpb.Value
+			if cur.present {
+				rows = append(rows, []*structpb.Value{
+					storetest.Int64Val(cur.estimate), storetest.NullVal(), storetest.TimeVal(holdDeadline),
+					storetest.BoolVal(cur.listed), nullInt64Val(cur.running), nullInt64Val(cur.ownerSeq),
+					nullInt64Val(cur.snapSeq), storetest.BoolVal(cur.hasHash), storetest.BoolVal(cur.hasUsage),
+					storetest.BoolVal(cur.hasBasis),
+				})
+			}
+			return storetest.SendRows(stream, meta, rows, nil)
+		},
+		ExecuteSql: func(_ context.Context, req *sppb.ExecuteSqlRequest) (*sppb.ResultSet, error) {
+			if strings.Contains(req.GetSql(), "INSERT INTO tr_lease_drain") {
+				insertedSeq = req.GetParams().GetFields()["seq"].GetStringValue()
+			}
+			return storetest.DMLResult(1, fake.BeginMetadata(req.GetTransaction(), nil)), nil
+		},
+	})
+
+	// Negative SnapshotOwnerSeq is rejected before any RPC.
+	fake.Reset()
+	neg := reapOf("a1", 0)
+	neg.SnapshotOwnerSeq = -1
+	if _, _, err := s.Reap(ctx, ref, 1, due, neg); err == nil || fake.RPCCount() != 0 {
+		t.Fatalf("negative seq: err=%v rpcs=%d", err, fake.RPCCount())
+	}
+
+	// Empty iterator on PK SELECT returns RefusedNoHold.
+	cur = fakeHold{present: false}
+	if r, _, err := s.Reap(ctx, ref, 1, due, reapOf("a1", 3)); err != nil || r != RefusedNoHold {
+		t.Fatalf("empty iterator: refused=%q err=%v", r, err)
+	}
+	// Verify SQL projects listed and IS NOT NULL, not raw payload columns, with full PK predicate.
+	norm := strings.Join(strings.Fields(sawHoldSQL), " ")
+	for _, want := range []string{
+		"listed",
+		"snapshot_hash IS NOT NULL",
+		"snapshot_usage IS NOT NULL",
+		"reap_basis IS NOT NULL",
+		"WHERE workspace_id = @w AND lease_id = @l AND authorization_id = @a",
+	} {
+		if !strings.Contains(norm, want) {
+			t.Fatalf("hold SQL missing %q: %s", want, norm)
+		}
+	}
+	stripped := strings.NewReplacer(
+		"snapshot_hash IS NOT NULL", "",
+		"snapshot_usage IS NOT NULL", "",
+		"reap_basis IS NOT NULL", "",
+	).Replace(norm)
+	for _, forbidden := range []string{"snapshot_hash", "snapshot_usage", "reap_basis"} {
+		if strings.Contains(stripped, forbidden) {
+			t.Fatalf("hold SQL fetches raw payload column %q: %s", forbidden, norm)
+		}
+	}
+
+	// Non-row NotFound propagates instead of returning RefusedNoHold.
+	cur = fakeHold{notFound: true}
+	if r, _, err := s.Reap(ctx, ref, 1, due, reapOf("a1", 3)); spanner.ErrCode(err) != codes.NotFound || r != "" {
+		t.Fatalf("non-row NotFound: refused=%q err=%v", r, err)
+	}
+
+	zeroRow := ReapRow{AuthorizationID: "a1", RecordID: "reap-a1", Estimate: 10, Digest: []byte("d"), Money: []byte("{}")}
+	cases := []struct {
+		name    string
+		hold    fakeHold
+		req     ReapRow
+		wantOK  bool
+		wantSeq string
+	}{
+		{
+			name:    "listed zero reap without evidence",
+			hold:    fakeHold{present: true, estimate: 10, listed: true},
+			req:     zeroRow,
+			wantOK:  true,
+			wantSeq: "0",
+		},
+		{
+			name:   "unlisted zero reap rejected",
+			hold:   fakeHold{present: true, estimate: 10, listed: false},
+			req:    zeroRow,
+			wantOK: false,
+		},
+		{
+			name: "zero reap with snapshot_seq evidence",
+			hold: fakeHold{present: true, estimate: 10, listed: true, snapSeq: spanner.NullInt64{Int64: 1, Valid: true}},
+			req:  zeroRow,
+		},
+		{
+			name: "zero reap with running_charge evidence",
+			hold: fakeHold{present: true, estimate: 10, listed: true, running: spanner.NullInt64{Int64: 0, Valid: true}},
+			req:  zeroRow,
+		},
+		{
+			name: "zero reap with snapshot_hash evidence",
+			hold: fakeHold{present: true, estimate: 10, listed: true, hasHash: true},
+			req:  zeroRow,
+		},
+		{
+			name: "zero reap with snapshot_usage evidence",
+			hold: fakeHold{present: true, estimate: 10, listed: true, hasUsage: true},
+			req:  zeroRow,
+		},
+		{
+			name: "zero reap with reap_basis evidence",
+			hold: fakeHold{present: true, estimate: 10, listed: true, hasBasis: true},
+			req:  zeroRow,
+		},
+		{
+			name: "zero reap with nonzero request seq",
+			hold: fakeHold{present: true, estimate: 10, listed: true},
+			req:  ReapRow{AuthorizationID: "a1", RecordID: "reap-a1", Estimate: 10, SnapshotOwnerSeq: 1, Digest: []byte("d"), Money: []byte("{}")},
+		},
+		{
+			name: "zero reap with nonzero charge",
+			hold: fakeHold{present: true, estimate: 10, listed: true},
+			req:  ReapRow{AuthorizationID: "a1", RecordID: "reap-a1", Charge: 1, Estimate: 10, Digest: []byte("d"), Money: []byte("{}")},
+		},
+		{
+			name: "hold owner seq zero rejected",
+			hold: fakeHold{present: true, estimate: 10, listed: true, ownerSeq: spanner.NullInt64{Int64: 0, Valid: true},
+				snapSeq: spanner.NullInt64{Int64: 1, Valid: true}, running: spanner.NullInt64{Int64: 0, Valid: true}},
+			req: zeroRow,
+		},
+		{
+			name: "hold owner seq negative rejected",
+			hold: fakeHold{present: true, estimate: 10, listed: true, ownerSeq: spanner.NullInt64{Int64: -1, Valid: true},
+				snapSeq: spanner.NullInt64{Int64: 1, Valid: true}, running: spanner.NullInt64{Int64: 0, Valid: true}},
+			req: zeroRow,
+		},
+		{
+			name: "hold owner seq without snapSeq rejected",
+			hold: fakeHold{present: true, estimate: 10, ownerSeq: spanner.NullInt64{Int64: 2, Valid: true},
+				running: spanner.NullInt64{Int64: 3, Valid: true}},
+			req: reapOf("a1", 3),
+		},
+		{
+			name: "hold owner seq without running_charge rejected",
+			hold: fakeHold{present: true, estimate: 10, ownerSeq: spanner.NullInt64{Int64: 2, Valid: true},
+				snapSeq: spanner.NullInt64{Int64: 1, Valid: true}},
+			req: reapOf("a1", 0),
+		},
+		{
+			name: "hold owner seq mismatch rejected",
+			hold: fakeHold{present: true, estimate: 10, ownerSeq: spanner.NullInt64{Int64: 3, Valid: true},
+				snapSeq: spanner.NullInt64{Int64: 1, Valid: true}, running: spanner.NullInt64{Int64: 3, Valid: true}},
+			req: reapOf("a1", 3),
+		},
+		{
+			name: "unlisted snapshot hold accepted",
+			hold: fakeHold{present: true, estimate: 10, listed: false, ownerSeq: spanner.NullInt64{Int64: 2, Valid: true},
+				snapSeq: spanner.NullInt64{Int64: 1, Valid: true}, running: spanner.NullInt64{Int64: 3, Valid: true}},
+			req:     reapOf("a1", 3),
+			wantOK:  true,
+			wantSeq: "2",
+		},
+		{
+			name: "zero-cost snapshot hold accepted",
+			hold: fakeHold{present: true, estimate: 10, listed: false, ownerSeq: spanner.NullInt64{Int64: 2, Valid: true},
+				snapSeq: spanner.NullInt64{Int64: 1, Valid: true}, running: spanner.NullInt64{Int64: 0, Valid: true}},
+			req:     reapOf("a1", 0),
+			wantOK:  true,
+			wantSeq: "2",
+		},
+	}
+	for _, tc := range cases {
+		cur = tc.hold
+		insertedSeq = ""
+		r, _, err := s.Reap(ctx, ref, 1, due, tc.req)
+		if tc.wantOK {
+			if err != nil || r != "" || insertedSeq != tc.wantSeq {
+				t.Errorf("%s: refused=%q err=%v insertedSeq=%q, want ok seq=%q", tc.name, r, err, insertedSeq, tc.wantSeq)
+			}
+		} else if err == nil {
+			t.Errorf("%s: got refused=%q err=nil, want error", tc.name, r)
+		}
+	}
+}
+
+func TestReapGuardsEmulator(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	ref, version := drained(t, s, 100)
+	insertHold := func(auth string, cols map[string]any) {
+		t.Helper()
+		m := map[string]any{
+			"workspace_id":     ref.Workspace,
+			"lease_id":         ref.LeaseID,
+			"authorization_id": auth,
+			"estimate":         int64(10),
+			"deadline":         hold(auth, 10).Deadline,
+			"listed":           true,
+		}
+		for k, v := range cols {
+			m[k] = v
+		}
+		if _, err := shared.Apply(ctx, []*spanner.Mutation{spanner.InsertMap("tr_lease_hold", m)}); err != nil {
+			t.Fatalf("insert hold %s: %v", auth, err)
+		}
+	}
+	zeroReap := func(auth string) ReapRow {
+		return ReapRow{AuthorizationID: auth, RecordID: "reap-" + auth, Estimate: 10, Digest: []byte("d"), Money: []byte("{}")}
+	}
+
+	// Missing hold returns RefusedNoHold.
+	if r, _, err := s.Reap(ctx, ref, version, due, zeroReap("missing")); err != nil || r != RefusedNoHold {
+		t.Fatalf("missing hold: %q %v", r, err)
+	}
+	// Negative SnapshotOwnerSeq rejected.
+	neg := zeroReap("a1")
+	neg.SnapshotOwnerSeq = -1
+	if _, _, err := s.Reap(ctx, ref, version, due, neg); err == nil {
+		t.Fatal("negative SnapshotOwnerSeq accepted")
+	}
+
+	// Listed zero-reap hold with boot_binding is accepted and writes explicit 0.
+	insertHold("ok-boot", map[string]any{"boot_binding": []byte("boot")})
+	if r, _, err := s.Reap(ctx, ref, version, due, zeroReap("ok-boot")); err != nil || r != "" {
+		t.Fatalf("listed boot zero reap: %q %v", r, err)
+	}
+	rows, _, err := s.ReadHoldDrainRows(ctx, ref, "ok-boot")
+	if err != nil || len(rows) != 1 || !rows[0].SnapshotOwnerSeq.Valid || rows[0].SnapshotOwnerSeq.Int64 != 0 {
+		t.Fatalf("zero reap drain row: %+v %v", rows, err)
+	}
+
+	// Unlisted hold with valid zero-cost snapshot is accepted.
+	insertHold("ok-unlisted-snap", map[string]any{
+		"listed": false, "snapshot_seq": int64(1), "running_charge": int64(0), "snapshot_owner_seq": int64(2),
+	})
+	if r, _, err := s.Reap(ctx, ref, version, due, reapOf("ok-unlisted-snap", 0)); err != nil || r != "" {
+		t.Fatalf("unlisted snapshot zero-cost reap: %q %v", r, err)
+	}
+
+	// Malformed rows that must be rejected (including present-but-empty []byte{}).
+	badHolds := map[string]map[string]any{
+		"unlisted":       {"listed": false},
+		"snap-no-owner":  {"snapshot_seq": int64(1), "running_charge": int64(0)},
+		"empty-hash":     {"snapshot_hash": []byte{}},
+		"empty-usage":    {"snapshot_usage": []byte{}},
+		"empty-basis":    {"reap_basis": []byte{}},
+		"nonempty-hash":  {"snapshot_hash": bytes.Repeat([]byte{1}, 32)},
+		"nonempty-usage": {"snapshot_usage": []byte(`{"tokens":0}`)},
+		"nonempty-basis": {"reap_basis": []byte("b")},
+		"owner-seq-zero": {"snapshot_seq": int64(1), "running_charge": int64(0), "snapshot_owner_seq": int64(0)},
+		"owner-seq-neg":  {"snapshot_seq": int64(1), "running_charge": int64(0), "snapshot_owner_seq": int64(-1)},
+	}
+	for name, cols := range badHolds {
+		insertHold(name, cols)
+		if r, _, err := s.Reap(ctx, ref, version, due, zeroReap(name)); err == nil {
+			t.Errorf("bad hold %q accepted: refused=%q", name, r)
+		}
 	}
 }

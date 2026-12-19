@@ -315,6 +315,12 @@
   font-size: 15px;
 }
 
+@media (max-width: 374px) {
+  .md-sort-label {
+    display: none;
+  }
+}
+
 .md-sort button {
   min-height: 44px;
   padding: 10px 0 8px;
@@ -335,9 +341,46 @@
   color: var(--md-text);
 }
 
-.md-sort button:focus-visible {
+.md-sort button:focus-visible,
+.md-speed select:focus-visible {
   outline: 2px solid var(--md-link);
   outline-offset: 2px;
+}
+
+.md-speed:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 10px 0 16px;
+  color: var(--md-label);
+  font-size: 14px;
+}
+
+.md-speed select {
+  width: auto;
+  max-width: 100%;
+  min-height: 40px;
+  padding: 6px 10px;
+  border: 1px solid var(--md-control-line);
+  border-radius: 6px;
+  background: var(--md-bg);
+  color: var(--md-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.md-speed [role="status"]:empty,
+.md-timing:empty {
+  display: none;
+}
+
+.md-timing {
+  display: block;
+  margin: 6px 0 0 44px;
+  color: var(--md-secondary);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
 }
 
 /* The provider table: a real <table> so search engines and answer engines
@@ -1044,6 +1087,17 @@
     grid-area: badges;
     margin-top: -2px;
     padding-left: 0;
+  }
+
+  .md-speed select {
+    flex: 1 1 auto;
+    min-height: 44px;
+    font-size: 16px;
+  }
+
+  .md-timing {
+    grid-column: 1 / -1;
+    margin: 0;
   }
 
   /* An open card: the main row and its detail row read as one card. */

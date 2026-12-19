@@ -9,13 +9,13 @@ def _money_to_micro_per_m(value: str) -> int:
     return int(round(float(value) * 1_000_000))
 
 
-def parse(html: str) -> dict[str, dict[str, object]]:
+def parse(html: str) -> dict:
     html = html.replace(r"\$", "$")
     # A tab inside the Legacy Models accordion has a second Markdown quote
     # prefix. Normalize only line prefixes, not ">" comparisons in price cells.
     html = re.sub(r"^[ \t]*(?:>[ \t]*){2,}", "> ", html, flags=re.M)
     text = re.sub(r"\s+", " ", html)
-    prices: dict[str, dict[str, object]] = {}
+    prices: dict = {}
 
     standard_match = re.search(
         r'<Tab\s+title="Standard">(.*?)</Tab>',
@@ -24,23 +24,27 @@ def parse(html: str) -> dict[str, dict[str, object]]:
     )
     markdown_tabs = re.search(r"^[ \t]*>[ \t]*\[tab\]", html, flags=re.I | re.M)
     if standard_match is None and markdown_tabs:
-        standard_sections = list(re.finditer(
-            r"^[ \t]*>[ \t]*\[tab\][ \t]+Standard[ \t]*\r?\n(.*?)"
-            r"(?=^[ \t]*>[ \t]*\[|^#{1,6}[ \t]|\Z)",
-            html,
-            flags=re.I | re.S | re.M,
-        ))
-        # The Image section gained its own "[tab] Standard" on 2026-11-10;
-        # only a Standard tab with MiniMax-M3 rows prices the LLM.
+        standard_sections = list(
+            re.finditer(
+                r"^[ \t]*>[ \t]*\[tab\][ \t]+Standard[ \t]*\r?\n(.*?)"
+                r"(?=^[ \t]*>[ \t]*\[|^#{1,6}[ \t]|\Z)",
+                html,
+                flags=re.I | re.S | re.M,
+            )
+        )
         standard_sections = [
-            section for section in standard_sections
-            if re.search(r"^[ \t]*>?[ \t]*\|\s*\*{0,2}MiniMax-M3\*{0,2}(?=\s|<br)",
-                         section.group(1), flags=re.I | re.M)
+            section
+            for section in standard_sections
+            if re.search(
+                r"^[ \t]*>?[ \t]*\|\s*\*{0,2}MiniMax-M3\*{0,2}(?=\s|<br)",
+                section.group(1),
+                flags=re.I | re.M,
+            )
         ]
         if len(standard_sections) == 1:
             standard_match = standard_sections[0]
     if standard_match:
-        tiers: list[dict[str, int | None]] = []
+        tiers: list = []
         invalid_tiers = False
         for line in standard_match.group(1).splitlines():
             line = re.sub(r"^[ \t]*>[ \t]?", "", line)
@@ -79,7 +83,7 @@ def parse(html: str) -> dict[str, dict[str, object]]:
         text,
     )
     if len(m3_tiers) >= 2 and standard_match is None and not markdown_tabs:
-        tiers: list[dict[str, int | None]] = []
+        tiers = []
         for (
             label,
             _input_list,
@@ -100,6 +104,11 @@ def parse(html: str) -> dict[str, dict[str, object]]:
             )
         prices["minimax/minimax-m3"] = {"tiers": tiers}
 
+    # Aliases: some flash models are rebranded; emit under both native and alias slugs.
+    alias_map = {
+        "minimax-m3.1-flash": ("minimax/minimax-m3.1-flash", "minimax/deepseek-flash"),
+    }
+
     markdown_row_re = re.compile(
         r"^[ \t]*\|\s*\**(?P<native>MiniMax-[A-Za-z0-9._-]+)\**\s*\|"
         r"(?P<input>[^|]+)\|(?P<output>[^|]+)\|(?P<cached>[^|]+)\|",
@@ -115,14 +124,15 @@ def parse(html: str) -> dict[str, dict[str, object]]:
         ]
         if any(not item for item in values):
             continue
-        prices.setdefault(
-            f"minimax/{native.casefold()}",
-            {
-                "prompt_micro_per_m": _money_to_micro_per_m(values[0][-1]),
-                "completion_micro_per_m": _money_to_micro_per_m(values[1][-1]),
-                "prompt_cached_micro_per_m": _money_to_micro_per_m(values[2][-1]),
-            },
-        )
+        entry = {
+            "prompt_micro_per_m": _money_to_micro_per_m(values[0][-1]),
+            "completion_micro_per_m": _money_to_micro_per_m(values[1][-1]),
+            "prompt_cached_micro_per_m": _money_to_micro_per_m(values[2][-1]),
+        }
+        key = native.casefold()
+        slugs = alias_map.get(key, (f"minimax/{key}",))
+        for slug in slugs:
+            prices.setdefault(slug, dict(entry))
 
     simple_row_re = re.compile(
         r"\b(?P<native>MiniMax-[A-Za-z0-9._-]+)\s+"
@@ -133,11 +143,14 @@ def parse(html: str) -> dict[str, dict[str, object]]:
     )
     for match in simple_row_re.finditer(text):
         native = match.group("native")
-        model_id = f"minimax/{native.casefold()}"
-        prices.setdefault(model_id, {
+        entry = {
             "prompt_micro_per_m": _money_to_micro_per_m(match.group("input")),
             "completion_micro_per_m": _money_to_micro_per_m(match.group("output")),
             "prompt_cached_micro_per_m": _money_to_micro_per_m(match.group("cached")),
-        })
+        }
+        key = native.casefold()
+        slugs = alias_map.get(key, (f"minimax/{key}",))
+        for slug in slugs:
+            prices.setdefault(slug, dict(entry))
 
     return prices

@@ -33,12 +33,21 @@ def test_new_featherless_routes_cannot_qualify_with_only_http_200():
 
 @pytest.fixture
 def catalog(monkeypatch, tmp_path):
+    monkeypatch.setenv("TR_FEATHERLESS_DISCOVER", "1")
     committed = json.loads(featherless.MANIFEST_PATH.read_text())
     # These tests replay Featherless's API from the committed routes. A route
     # the hourly refresh holds as unserved is still listed by Featherless, so
     # start from the manifest with that hold lifted, the way the refresh's own
     # step lifts it. A row that is unroutable for any other reason stays so.
     lift_expired_unserved_holds(committed["models"], now=datetime.max.replace(tzinfo=UTC), provider=featherless.SLUG)
+    # Replay a qualified 1214 route even before the first snapshot lands.
+    # A failed live canary should not change this offline fixture's inputs.
+    native_1214 = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    committed["models"] = [r for r in committed["models"] if r.get("upstream_id") != native_1214]
+    committed["models"].append({
+        "id": "deepseek/deepseek-v4.1-flash-1214", "upstream_id": native_1214, "routable": True,
+        "input_token_price_per_m": 100000, "output_token_price_per_m": 600000,
+    })
     manifest = tmp_path / "featherless.json"
     manifest.write_text(json.dumps(committed))
     # Only curated models remain in the recent-model listing. All other
@@ -199,6 +208,16 @@ def test_incomplete_pagination_refuses_partial_listing(monkeypatch, broken):
     monkeypatch.setattr(featherless, "fetch_json", listing)
     with pytest.raises(RuntimeError, match="featherless:"):
         featherless._listed_candidates("test-key")
+
+
+def test_hourly_refresh_reads_only_curated_and_existing_details(monkeypatch, catalog):
+    monkeypatch.delenv("TR_FEATHERLESS_DISCOVER")
+    assert "deepseek-ai/DeepSeek-V4.1-Flash-1214" in featherless.CURATED_NATIVE_MODELS
+    details, _, requests, _ = catalog
+    featherless.fetch()
+    assert Counter(requests) == Counter(
+        f"{featherless.URL}/{quote(native, safe='')}" for native in details
+    )
 
 
 def test_fetch_keeps_committed_models_outside_discovery_window(catalog):

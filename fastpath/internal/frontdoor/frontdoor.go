@@ -3,8 +3,9 @@
 // the request's heartbeats, settle and refund to the owner and lease its
 // envelope names. A terminal the owner does not take, because it cannot be
 // reached or answers past its cutoff, goes to the lease's drain log and is
-// answered recorded; a heartbeat it does not take gets retry, which stops
-// the stream. Local is the owner's part of each request, on its node.
+// answered recorded, or settled when the authorization already had a row and
+// its winner's record is written; a heartbeat it does not take gets retry,
+// which stops the stream. Local is the owner's part of each request, on its node.
 package frontdoor
 
 import (
@@ -24,12 +25,13 @@ import (
 )
 
 // Store is what a front door writes and reads in Spanner: the drain log's
-// appends, an authorization's disposition when an append is refused, and
-// the revocation of a lease whose owner no one reaches. *store.Store is
-// one.
+// appends, an authorization's disposition when an append is refused, its
+// written record when an append finds an earlier row, and the revocation of a
+// lease whose owner no one reaches. *store.Store is one.
 type Store interface {
 	Append(ctx context.Context, t store.DrainTerminal) (store.AppendResult, error)
 	Disposition(ctx context.Context, authorization string) (store.Disposition, error)
+	WrittenDisposition(ctx context.Context, authorization string) (store.Disposition, error)
 	Revoke(ctx context.Context, ref store.LeaseRef) (bool, time.Time, error)
 }
 
@@ -41,7 +43,7 @@ type Waiter interface {
 // RecordLog publishes the record topic (settlelog.Records): a settle's full
 // record goes there before the settle is recorded (§4.9).
 type RecordLog interface {
-	Publish(authorization, kind string, data []byte) Waiter
+	Publish(authorization, kind, origin string, data []byte) Waiter
 }
 
 // FromRecords is the record topic's publisher as a RecordLog.
@@ -49,8 +51,8 @@ func FromRecords(r *settlelog.Records) RecordLog { return recordLog{r} }
 
 type recordLog struct{ r *settlelog.Records }
 
-func (r recordLog) Publish(authorization, kind string, data []byte) Waiter {
-	return r.r.Publish(authorization, kind, data)
+func (r recordLog) Publish(authorization, kind, origin string, data []byte) Waiter {
+	return r.r.PublishWithOrigin(authorization, kind, origin, data)
 }
 
 // Members is a front door's view of the members; *ring.Watcher is one.
@@ -107,8 +109,8 @@ type Config struct {
 	// context.
 	AnswerWithin time.Duration
 	// AppendWithin is the end of AnswerWithin a terminal keeps for its
-	// drain log append and a refused append's disposition read: the calls
-	// to the owner and the peer end before it.
+	// drain log append and any disposition read: the calls to the owner and
+	// the peer end before it.
 	AppendWithin time.Duration
 
 	// Self is this node's address, Peers the other nodes' front doors: a
@@ -136,7 +138,34 @@ type Config struct {
 	RevokeAfter time.Duration
 	RevokeEvery time.Duration
 	HoldLife    time.Duration
-	Clock       func() time.Time
+	// AnswerReapSnapshot puts SnapshotSeq and Snapshot in a reap's answers,
+	// a terminal's and a disposition's. A router from before them passes
+	// over both, but a Go client from before them refuses the answer, so the
+	// load generator takes the release too. An owner's answer that a peer
+	// relays (RelayTerminal) has them either way.
+	AnswerReapSnapshot bool
+	// AnswerDigest puts Digest, the winning full record's 32-byte SHA-256, in
+	// answers that state a winner with a full record (Won with a settle or a
+	// reap; Settled with outcome settled or reaped_snapshot), across every
+	// wire: /owner/terminal (through Handler, which also leaves it out when
+	// fd is nil), /peer/terminal (RelayTerminal), /v1/settle, /v1/refund and
+	// /v1/disposition. Every reader of those answers decodes strictly and
+	// refuses an unknown field, so every front door that reads an owner's or
+	// a peer's answer, the load generator (which shares this Go client) and
+	// the control plane must run a release that accepts Digest before this is
+	// turned on. While it is off, no answer on any wire carries Digest.
+	AnswerDigest bool
+	// SendOrigin puts a settle's Origin, PublishBegan and PublishAcked on
+	// OwnerTerminal when sending to an owner (terminalAt and RelayTerminal)
+	// or a peer (terminalAt). Owners and peers decode strictly and refuse
+	// unknown fields, so every front door, owner and auditor node must run
+	// a release that accepts them before this is turned on. While it is
+	// off, none of the three is sent on Owners.Terminal or Peers.Terminal
+	// (including when a peer relays a terminal or when Owners routes in
+	// process); receiving them needs no switch. Drain-log appends write the
+	// three without this switch because those columns already exist.
+	SendOrigin bool
+	Clock      func() time.Time
 }
 
 // publishMax is the longest a settle waits for its full record's
@@ -256,12 +285,19 @@ type AuthorizeOf struct {
 	Ceiling int64 `json:",omitempty"`
 }
 
-// Authorized is an authorize's answer: Admitted with the sealed envelope and
-// the hold's end of life, Busy, Invalid or Failed.
+// Authorized is an authorize's answer: Admitted with the sealed envelope,
+// the hold's end of life, and the lease id that admitted it; or Busy,
+// Invalid, Off or Failed.
 type Authorized struct {
 	Status    Status
 	Envelope  string
 	EndOfLife time.Time
+	// Lease is the lease id that admitted the hold, read from the sealed
+	// envelope so older owners need no new wire field. Production Python
+	// ignores unknown fields; Go clients decode answers with
+	// DisallowUnknownFields (http.go), so the load generator takes the same
+	// release pin as the nodes.
+	Lease string `json:",omitempty"`
 }
 
 // keys are the keys an envelope may be sealed with: the fleet's, then those
@@ -328,7 +364,17 @@ func (f *FrontDoor) Authorize(ctx context.Context, a AuthorizeOf) Authorized {
 		switch {
 		case err != nil, got.Status == Busy:
 		case got.Status == Admitted:
-			return Authorized{Status: Admitted, Envelope: got.Envelope, EndOfLife: got.EndOfLife}
+			env, err := OpenWith(f.keys(), got.Envelope)
+			if err != nil {
+				// An upgraded front door never answers Admitted without its
+				// lease id. Because OpenWith failed, neither Auth nor Lease
+				// is authenticated, so no refund can be sent to the owner;
+				// the hold ends uncharged at its lease's close, as when the
+				// owner cannot seal it (Local.Authorize).
+				f.tally.failed(failedAdmitEnvelope)
+				return Authorized{Status: Failed}
+			}
+			return Authorized{Status: Admitted, Envelope: got.Envelope, EndOfLife: got.EndOfLife, Lease: env.Lease}
 		default:
 			return Authorized{Status: got.Status}
 		}
@@ -386,7 +432,10 @@ func pick(request string, k int64) int64 {
 // EchoGranted (owner.HeartbeatOf) is sent only when set, here and to the
 // owner: a node from before it refuses a request carrying it, so owners
 // take it before front doors, and front doors before the control plane
-// sends it (docs/design/fast-admission-streams.md section 4.6).
+// sends it (docs/design/fast-admission-streams.md section 4.6). Counts and
+// Endpoint, the request's token counts so far and the endpoint serving it,
+// are sent both or neither. A node from before them refuses them as well, so
+// they are taken, and then sent, in the same order.
 type HeartbeatOf struct {
 	Envelope    string
 	GatewaySeq  int64
@@ -396,6 +445,8 @@ type HeartbeatOf struct {
 	Echoed      time.Time
 	EchoGranted bool `json:",omitempty"`
 	Basis       []byte
+	Counts      *record.Counts `json:",omitempty"`
+	Endpoint    string         `json:",omitempty"`
 }
 
 // Heartbeat sends a heartbeat to the owner its envelope names, through a
@@ -410,7 +461,7 @@ func (f *FrontDoor) Heartbeat(ctx context.Context, hb HeartbeatOf) HeartbeatAnsw
 	defer cancel()
 	got, ok := f.heartbeatAt(ctx, hops, env, OwnerHeartbeat{Lease: env.Lease, Auth: env.Auth,
 		GatewaySeq: hb.GatewaySeq, Hash: hb.Hash, Usage: hb.Usage, Running: hb.Running, Echoed: hb.Echoed,
-		EchoGranted: hb.EchoGranted, Basis: hb.Basis})
+		EchoGranted: hb.EchoGranted, Basis: hb.Basis, Counts: hb.Counts, Endpoint: hb.Endpoint})
 	if !ok {
 		return HeartbeatAnswer{Status: Retry}
 	}
@@ -426,12 +477,19 @@ type DispositionOf struct {
 // DispositionAnswer is a disposition's answer: Settled with the stored
 // outcome (settled, refunded, reaped_snapshot or released) and its cost
 // when known; Pending when no winner or record is found; Invalid for an
-// envelope whose seal does not hold; Failed when the store was not read.
+// envelope whose seal does not hold; Failed when the store was not read, or
+// holds what no reap can be.
 type DispositionAnswer struct {
 	Status    Status
 	Outcome   string `json:",omitempty"`
 	Cost      int64  `json:",omitempty"`
 	CostKnown bool   `json:",omitempty"`
+	// SnapshotSeq and Snapshot are a reap's (TerminalAnswer).
+	SnapshotSeq *int64               `json:",omitempty"`
+	Snapshot    *record.ReapSnapshot `json:",omitempty"`
+	// Digest is the winning full record's 32-byte SHA-256 for settled and
+	// reaped_snapshot, omitted unless known and Config.AnswerDigest is on.
+	Digest []byte `json:",omitempty"`
 }
 
 // Disposition reads an authorization's disposition, the read a refused
@@ -454,7 +512,13 @@ func (f *FrontDoor) Disposition(ctx context.Context, d DispositionOf) Dispositio
 	case got.Outcome == "" || got.Outcome == string(Pending):
 		return DispositionAnswer{Status: Pending}
 	}
-	return DispositionAnswer{Status: Settled, Outcome: got.Outcome, Cost: got.Cost.Int64, CostKnown: got.Cost.Valid}
+	ans := DispositionAnswer{Status: Settled, Outcome: got.Outcome, Cost: got.Cost.Int64, CostKnown: got.Cost.Valid}
+	ans.SnapshotSeq, ans.Snapshot = f.reapSnapshot(got)
+	ans.Digest = f.answerDigest(got)
+	if ans.Validate() != nil {
+		return DispositionAnswer{Status: Failed}
+	}
+	return ans
 }
 
 // SettleOf is a gateway's settle: the envelope it echoes, its charge, its
@@ -464,6 +528,9 @@ type SettleOf struct {
 	Charge   int64
 	Full     []byte
 	Money    []byte
+	// Origin names the route, wire or worker that sent the settle
+	// (record.ValidOrigin). Empty is allowed; an invalid value is Invalid.
+	Origin string `json:",omitempty"`
 }
 
 // RefundOf is a gateway's refund, with the envelope it echoes and its money
@@ -485,6 +552,16 @@ type TerminalAnswer struct {
 	Outcome   string
 	Cost      int64
 	CostKnown bool
+	// SnapshotSeq is the owner's sequence of the heartbeat a reap charged
+	// at, 0 if the request never had one and was charged nothing, and
+	// Snapshot that heartbeat's counts, endpoint and charge. Without them a
+	// reap's answer does not say which (Config.AnswerReapSnapshot).
+	SnapshotSeq *int64               `json:",omitempty"`
+	Snapshot    *record.ReapSnapshot `json:",omitempty"`
+	// Digest is the winning full record's 32-byte SHA-256 for a Won settle or
+	// reap, or a Settled disposition with outcome settled or reaped_snapshot;
+	// omitted unless known and Config.AnswerDigest is on.
+	Digest []byte `json:",omitempty"`
 }
 
 // Settle records a settle (§4.5, §4.9): its full record is published to the
@@ -492,7 +569,8 @@ type TerminalAnswer struct {
 // to its owner, or to the drain log, with the full record's digest.
 func (f *FrontDoor) Settle(ctx context.Context, s SettleOf) TerminalAnswer {
 	env, err := OpenWith(f.keys(), s.Envelope)
-	if err != nil || s.Charge < 0 || len(s.Full) == 0 || len(s.Money) == 0 {
+	if err != nil || s.Charge < 0 || len(s.Full) == 0 || len(s.Money) == 0 ||
+		(s.Origin != "" && !record.ValidOrigin(s.Origin)) {
 		return TerminalAnswer{Status: Invalid}
 	}
 	// The publish may outlive the request: it publishes its own copy.
@@ -508,7 +586,9 @@ func (f *FrontDoor) Settle(ctx context.Context, s SettleOf) TerminalAnswer {
 	defer cancelBudget()
 	pctx, cancel := context.WithTimeout(hops, f.cfg.publishMax())
 	began := time.Now()
-	_, err = f.cfg.Records.Publish(env.Auth, settlelog.FullRecord, full).Wait(pctx)
+	pubBegan := f.cfg.Clock().UTC()
+	_, err = f.cfg.Records.Publish(env.Auth, settlelog.FullRecord, s.Origin, full).Wait(pctx)
+	pubAcked := f.cfg.Clock().UTC()
 	took, waitEnded := time.Since(began), pctx.Err() != nil
 	cancel()
 	switch {
@@ -524,7 +604,11 @@ func (f *FrontDoor) Settle(ctx context.Context, s SettleOf) TerminalAnswer {
 		f.tally.failed(failedPublishError)
 		return TerminalAnswer{Status: Failed}
 	}
-	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Settle, Charge: s.Charge, Digest: digest[:]}
+	if (record.SettleOrigin{PublishBegan: pubBegan, PublishAcked: pubAcked}).Validate() != nil {
+		pubBegan, pubAcked = time.Time{}, time.Time{}
+	}
+	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Settle, Charge: s.Charge, Digest: digest[:],
+		Origin: s.Origin, PublishBegan: pubBegan, PublishAcked: pubAcked}
 	return f.terminal(ctx, answer, hops, env, req, rowID(req, s.Money), s.Money)
 }
 
@@ -568,7 +652,18 @@ func (f *FrontDoor) terminal(ctx, answer, hops context.Context, env Envelope, re
 	case got.Status == PastCutoff:
 		cause = "past_cutoff"
 	case got.Status == Won:
-		return TerminalAnswer{Status: Won, Kind: got.Kind, Charge: got.Charge}
+		ans := TerminalAnswer{Status: Won, Kind: got.Kind, Charge: got.Charge}
+		if f.cfg.AnswerReapSnapshot && got.Kind == record.Reap {
+			ans.SnapshotSeq, ans.Snapshot = got.SnapshotSeq, got.Snapshot
+		}
+		if f.cfg.AnswerDigest && (got.Kind == record.Settle || got.Kind == record.Reap) {
+			ans.Digest = got.Digest
+		}
+		if ans.Validate() != nil {
+			f.tally.failed(failedOwner)
+			return TerminalAnswer{Status: Failed}
+		}
+		return ans
 	default:
 		if got.Status == Failed {
 			f.tally.failed(failedOwner)
@@ -585,25 +680,64 @@ func (f *FrontDoor) terminal(ctx, answer, hops context.Context, env Envelope, re
 
 // appendTerminal appends a terminal to its lease's drain log, with the
 // hold's estimate its envelope carries, so a charge above it raises the
-// lease's allocation in the same transaction (§4.2). The terminal is then
-// Recorded: the lease's order decides it. A closed lease refuses the
-// append, and the authorization's disposition answers.
+// lease's allocation in the same transaction for the authorization's first
+// row (§4.2). The terminal is then Recorded: the lease's order decides it.
+// A closed lease refuses the append, and the authorization's disposition
+// answers. An append that finds an earlier row of the authorization is
+// Settled once its winner's record is written, and Recorded until then or if
+// that read fails.
 func (f *FrontDoor) appendTerminal(ctx context.Context, env Envelope, req OwnerTerminal, recordID string,
 	money []byte, cause string) TerminalAnswer {
 	got, err := f.cfg.Store.Append(ctx, store.DrainTerminal{Ref: store.LeaseRef{Workspace: env.Workspace,
 		LeaseID: env.Lease}, AuthorizationID: env.Auth, RecordID: recordID, Kind: string(req.Kind),
-		Charge: req.Charge, Estimate: env.Estimate, Digest: req.Digest, Money: money, Cause: cause})
+		Charge: req.Charge, Estimate: env.Estimate, Digest: req.Digest, Money: money, Cause: cause,
+		Origin: req.Origin, PublishBegan: req.PublishBegan, PublishAcked: req.PublishAcked})
 	switch {
 	case err != nil:
 		f.tally.failed(failedAppend)
 		return TerminalAnswer{Status: Failed}
 	case got.Refused != "":
 		d, err := f.cfg.Store.Disposition(ctx, env.Auth)
-		if err != nil {
-			f.tally.failed(failedDisposition)
-			return TerminalAnswer{Status: Failed}
+		if ans, ok := f.settledAs(d); err == nil && ok {
+			return ans
 		}
-		return TerminalAnswer{Status: Settled, Outcome: d.Outcome, Cost: d.Cost.Int64, CostKnown: d.Cost.Valid}
+		f.tally.failed(failedDisposition)
+		return TerminalAnswer{Status: Failed}
+	case got.HadRow:
+		d, err := f.cfg.Store.WrittenDisposition(ctx, env.Auth)
+		if ans, ok := f.settledAs(d); err == nil && ok && d.Outcome != string(Pending) {
+			return ans
+		}
 	}
 	return TerminalAnswer{Status: Recorded}
+}
+
+// settledAs is the answer d gives a terminal, and whether it is a valid one.
+func (f *FrontDoor) settledAs(d store.Disposition) (TerminalAnswer, bool) {
+	ans := TerminalAnswer{Status: Settled, Outcome: d.Outcome, Cost: d.Cost.Int64, CostKnown: d.Cost.Valid}
+	ans.SnapshotSeq, ans.Snapshot = f.reapSnapshot(d)
+	ans.Digest = f.answerDigest(d)
+	return ans, ans.Validate() == nil
+}
+
+// reapSnapshot is what a disposition's answer says of the heartbeat a reap
+// charged at, which is nothing unless Config.AnswerReapSnapshot.
+func (f *FrontDoor) reapSnapshot(d store.Disposition) (*int64, *record.ReapSnapshot) {
+	if !f.cfg.AnswerReapSnapshot || d.Outcome != outcomeReapedSnapshot {
+		return nil, nil
+	}
+	var seq *int64
+	if d.SnapshotSeq.Valid {
+		seq = &d.SnapshotSeq.Int64
+	}
+	return seq, d.Snapshot
+}
+
+// answerDigest is the winning full record's SHA-256 a disposition's answer
+// carries: none unless Config.AnswerDigest is on and the outcome has one.
+func (f *FrontDoor) answerDigest(d store.Disposition) []byte {
+	if !f.cfg.AnswerDigest || (d.Outcome != outcomeSettled && d.Outcome != outcomeReapedSnapshot) {
+		return nil
+	}
+	return d.Digest
 }

@@ -27,6 +27,7 @@ from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.routing import video_route_endpoint_candidates
 from trusted_router.security import lookup_hash_api_key
 from trusted_router.storage import STORE
+from trusted_router.storage_models import VideoJob
 
 VIDEO_MODELS = {
     "bytedance/seedance-2.5",
@@ -42,6 +43,7 @@ VIDEO_MODELS = {
     "alibaba/wan-2.7",
     "shengshu/vidu-q3",
     "pixverse/c1",
+    "sand-ai/magi-2",
     "lightricks/ltx-2.3",
     "lightricks/ltx-2.3-fast",
     "x-ai/grok-imagine-video",
@@ -58,6 +60,7 @@ NATIVE_VIDEO_PROVIDERS = {
     "lightricks/ltx-2.3-fast": ("ltx",),
     "minimax/hailuo-3": ("atlas-cloud",),
     "minimax/h3-max": ("fal",),
+    "sand-ai/magi-2": ("fal",),
     "google/veo-3.1": ("google-vertex", "google-ai-studio"),
     "google/veo-3.1-fast": ("google-vertex", "google-ai-studio"),
     "alibaba/wan-2.7": ("alibaba",),
@@ -73,6 +76,7 @@ NATIVE_VIDEO_PROVIDERS = {
 }
 
 NATIVE_ONLY_VIDEO_MODELS = {
+    "sand-ai/magi-2",
     "minimax/h3-max",
     "x-ai/grok-imagine-video",
     "decart/lucy-2.5",
@@ -164,6 +168,9 @@ def test_launch_video_catalog_is_explicit_and_credits_only() -> None:
     )
     assert MODELS["minimax/h3-max"].name == "MiniMax H3 Max"
     assert MODELS["minimax/h3-max"].input_modalities == ("text", "image")
+    assert MODELS["sand-ai/magi-2"].input_modalities == ("text", "image", "audio", "video")
+    assert closed_weight_route_disallowed("venice", "sand-ai/magi-2")
+    assert not closed_weight_route_disallowed("fal", "sand-ai/magi-2")
 
 
 @pytest.mark.catalog_as_built
@@ -222,8 +229,12 @@ def test_video_router_rejects_text_models_and_honors_provider_filters() -> None:
 
 @pytest.mark.usefixtures("archived_video_routes")
 @pytest.mark.parametrize(
-    ("model_id", "provider", "resolution"),
-    [("minimax/hailuo-3", "atlas-cloud", "2K"), ("bytedance/seedance-2.5", "venice", "480p")],
+    ("model_id", "provider", "resolution", "quote"),
+    [
+        ("minimax/hailuo-3", "atlas-cloud", "2K", 850_500),
+        ("bytedance/seedance-2.5", "venice", "480p", 850_500),
+        ("sand-ai/magi-2", "fal", "1080p", 600_000),
+    ],
 )
 def test_video_authorize_and_settle_bill_exact_fixed_microdollars(
     client: TestClient,
@@ -231,8 +242,8 @@ def test_video_authorize_and_settle_bill_exact_fixed_microdollars(
     model_id: str,
     provider: str,
     resolution: str,
+    quote: int,
 ) -> None:
-    quote = 850_500
     auth = _authorize_video(client, inference_key, model=model_id, quote=quote, provider=provider)
     authorization = STORE.get_gateway_authorization(str(auth["authorization_id"]))
     assert authorization is not None
@@ -337,6 +348,35 @@ def test_video_idempotency_binds_request_not_fresh_provider_quote(
         },
     )
     assert mismatch.status_code == 409
+
+
+def test_magi_only_capable_workers_can_poll(client: TestClient, inference_key: str) -> None:
+    lookup_hash = lookup_hash_api_key(inference_key)
+    key = STORE.get_key_by_lookup_hash(lookup_hash)
+    assert key is not None
+    job, _ = STORE.prepare_video_job(VideoJob(
+        id="job-1234567890abcdef", workspace_id=key.workspace_id, key_hash=key.hash,
+        model="sand-ai/magi-2", provider="fal", provider_model="sand-ai/magi-2/text-to-video",
+        endpoint_id="sand-ai/magi-2@fal/prepaid", authorization_id="auth-video",
+        quoted_microdollars=480_000, status="pending", provider_job_id="fal-test",
+    ))
+    job.next_poll_at = "2000-01-01T00:00:00Z"
+    base = "/v1/internal/gateway/video/jobs"
+    lookup = f"{base}/{job.id}/lookup"
+    credentials = {"api_key_lookup_hash": lookup_hash}
+    lease = {"lease_owner": "worker-1", "limit": 1, "lease_seconds": 60}
+    for headers in ({}, {"X-Quill-Video-Poll-Models": "sand-ai/magi-20"}):
+        assert client.post(f"{base}/claim", json=lease, headers=headers).json()["data"] == []
+        cached = client.post(lookup, json=credentials, headers=headers).json()["data"]
+        assert cached["status"] == "pending" and cached["provider_job_id"] is None
+        assert job.lease_owner is None and job.provider_job_id == "fal-test"
+    capable = {"X-Quill-Video-Poll-Models": "future, sand-ai/magi-2"}
+    claimed = client.post(f"{base}/claim", json=lease, headers=capable).json()["data"]
+    assert [j["id"] for j in claimed] == [job.id]
+    assert client.post(lookup, json=credentials, headers=capable).json()["data"]["provider_job_id"] == "fal-test"
+    STORE.update_video_job(job.id, status="completed", lease_owner="worker-1")
+    assert client.post(lookup, json=credentials).status_code == 503
+    assert client.post(lookup, json=credentials, headers=capable).status_code == 200
 
 
 @pytest.mark.usefixtures("archived_video_routes")

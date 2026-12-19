@@ -1,5 +1,5 @@
 {% extends "console/_layout.html" %}
-{% from "console/_api_key_reveal.html" import agent_chat_prompt, api_key_reveal %}
+{% from "console/_api_key_reveal.html" import agent_chat_prompt, agent_intro, agent_rotation_note, api_key_reveal %}
 {% block head_extra %}<link rel="stylesheet" href="/static/welcome.css?v={{ static_version|default('local') }}">{% endblock %}
 {% block body %}
 {% if revealed_key %}
@@ -26,9 +26,10 @@
     </div>
     <div class="panel-body">
       <div class="activation-code-panel activation-onboarding-agent">
-        <div class="activation-code-head"><strong>Paste this short message into a Claude Code, Codex, or your favorite agent chat.</strong><button class="btn" type="button" data-copy-template-target="welcome-agent-message" data-secret-source="welcome-api-key" aria-describedby="welcome-agent-copy-status">Copy message</button></div>
+        <div class="activation-code-head"><strong>{{ agent_intro }}</strong><button class="btn" type="button" data-copy-template-target="welcome-agent-message" data-secret-source="welcome-api-key" aria-describedby="welcome-agent-copy-status">Copy message</button></div>
         <pre id="welcome-agent-message" data-copy-lines>{{ agent_chat_prompt(revealed_key) }}</pre>
         <p class="copy-status" id="welcome-agent-copy-status" role="status" aria-live="polite"></p>
+        <p class="activation-rotation-note">{{ agent_rotation_note }}</p>
       </div>
       {{ api_key_reveal(revealed_key, "welcome", workspace_name, False) }}
       <p class="activation-security-note">This one-time reveal contains the complete key. TrustedRouter stores its salted hash.</p>

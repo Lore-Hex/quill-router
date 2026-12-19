@@ -17,8 +17,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/keywindow"
@@ -424,17 +426,13 @@ func warmCache(t *testing.T, w *fakeWorld, lookupHash string, at time.Time) *gws
 	if lookupHash == "" {
 		return cache
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		r := cache.Lookup(lookupHash, at)
-		if r.Key != gwstate.Cold && r.Credit != gwstate.Cold {
+	for range 2 {
+		if r := cache.LookupWithin(lookupHash, at, time.Minute); r.Key != gwstate.Cold && r.Credit != gwstate.Cold {
 			return cache
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the cache did not fill: %+v", r)
-		}
-		time.Sleep(time.Millisecond)
 	}
+	t.Fatalf("the cache did not fill: %+v", cache.Lookup(lookupHash, at))
+	return nil
 }
 
 func lookupHashOf(body []byte) string {
@@ -1544,45 +1542,54 @@ func TestTheFingerprintCorpusThroughThePipeline(t *testing.T) {
 // interval; a copy whose reads fail is stale (every request cache.decide)
 // once three intervals have passed since the last good read.
 func TestTheDecideCopyAgesOut(t *testing.T) {
-	var mu sync.Mutex
-	now := time.Date(2026, 10, 19, 2, 0, 0, 0, time.UTC)
-	clock := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
-	}
-	r := &fakeDecides{rows: []store.DecideRow{{Workspace: "ws_a", Cloud: "gcp", Region: "us-central1", Decide: true},
-		{Workspace: "ws_b", Cloud: "gcp", Region: "us-central1", Decide: false}}}
-	d := newDecideCopy(r, 10*time.Millisecond, clock, func(string, ...any) {})
-	if got := d.view().gate("ws_a", "gcp", "us-central1", now); got != PassCacheDecide {
-		t.Fatalf("before the first read: %q", got)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		d.run(ctx)
-	}()
-	defer func() {
-		cancel()
-		<-done
-	}()
-	waitFor(t, func() bool { return d.reads.Load() >= 1 && d.current.Load() != nil })
-	v := d.view()
-	if v.gate("ws_a", "gcp", "us-central1", now) != "" || v.gate("ws_b", "gcp", "us-central1", now) != PassDecideOff ||
-		v.gate("ws_a", "gcp", "us-east4", now) != PassDecideOff {
-		t.Fatalf("the copy: %+v", v)
-	}
-	r.fail.Store(true)
-	before := d.reads.Load()
-	waitFor(t, func() bool { return d.failed.Load() >= 1 && d.reads.Load() > before })
-	v = d.view()
-	if got := v.gate("ws_a", "gcp", "us-central1", now.Add(30*time.Millisecond)); got != "" {
-		t.Fatalf("within three intervals of the last good read: %q", got)
-	}
-	if got := v.gate("ws_a", "gcp", "us-central1", now.Add(31*time.Millisecond)); got != PassCacheDecide {
-		t.Fatalf("past three intervals: %q", got)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		now := time.Date(2026, 10, 19, 2, 0, 0, 0, time.UTC)
+		clock := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+		r := &fakeDecides{rows: []store.DecideRow{{Workspace: "ws_a", Cloud: "gcp", Region: "us-central1", Decide: true},
+			{Workspace: "ws_b", Cloud: "gcp", Region: "us-central1", Decide: false}}}
+		d := newDecideCopy(r, 10*time.Millisecond, clock, func(string, ...any) {})
+		if got := d.view().gate("ws_a", "gcp", "us-central1", now); got != PassCacheDecide {
+			t.Fatalf("before the first read: %q", got)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			d.run(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		synctest.Wait()
+		if d.reads.Load() < 1 || d.current.Load() == nil {
+			t.Fatalf("first read did not finish: reads=%d", d.reads.Load())
+		}
+		v := d.view()
+		if v.gate("ws_a", "gcp", "us-central1", now) != "" || v.gate("ws_b", "gcp", "us-central1", now) != PassDecideOff ||
+			v.gate("ws_a", "gcp", "us-east4", now) != PassDecideOff {
+			t.Fatalf("the copy: %+v", v)
+		}
+		r.fail.Store(true)
+		before := d.reads.Load()
+		time.Sleep(10 * time.Millisecond)
+		synctest.Wait()
+		if d.failed.Load() < 1 || d.reads.Load() <= before {
+			t.Fatalf("failed read did not finish: failed=%d reads=%d", d.failed.Load(), d.reads.Load())
+		}
+		v = d.view()
+		if got := v.gate("ws_a", "gcp", "us-central1", now.Add(30*time.Millisecond)); got != "" {
+			t.Fatalf("within three intervals of the last good read: %q", got)
+		}
+		if got := v.gate("ws_a", "gcp", "us-central1", now.Add(31*time.Millisecond)); got != PassCacheDecide {
+			t.Fatalf("past three intervals: %q", got)
+		}
+	})
 }
 
 type fakeDecides struct {
@@ -1597,17 +1604,6 @@ func (f *fakeDecides) ReadDecide(ctx context.Context) ([]store.DecideRow, time.T
 		return nil, time.Time{}, errors.New("spanner away")
 	}
 	return slices.Clone(f.rows), time.Time{}, nil
-}
-
-func waitFor(t *testing.T, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatal("timed out")
-		}
-		time.Sleep(time.Millisecond)
-	}
 }
 
 func readTestdata(name string) ([]byte, error) {

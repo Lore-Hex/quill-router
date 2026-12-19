@@ -61,13 +61,17 @@ from scripts.pricing.providers import (
     doubleword,
     fal,
     featherless,
+    general_reasoning,
     greenference,
+    hetzner,
     hixtube,
     inception,
     inceptron,
     io_net,
     jina,
     krea,
+    liquid,
+    lithosai,
     lyber,
     lyceum,
     mancer,
@@ -81,9 +85,12 @@ from scripts.pricing.providers import (
     nextbit_eu,
     nscale,
     nvidia_nim,
+    onton,
+    particle,
     perceptron_inc,
     perplexity,
     phala,
+    primalabs,
     privatemode,
     recraft,
     regolo,
@@ -546,6 +553,8 @@ _DISCOVERABLE_MANIFEST_PROVIDERS_BASE: tuple[
     ("hixtube", hixtube.URL, ("HIXTUBE_API_KEY",), hixtube.canonical_model_id),
     ("muna", muna.URL, ("MUNA_API_KEY",), muna.canonical_model_id),
     ("negbeta", negbeta.URL, ("NEGBETA_API_KEY",), negbeta.canonical_model_id),
+    ("general-reasoning", general_reasoning.URL, (), general_reasoning.canonical_model_id),
+    ("onton", onton.URL, ("ONTON_API_KEY",), onton.canonical_model_id),
     ("boundless", boundless.URL, ("BOUNDLESS_API_KEY",), boundless.canonical_model_id),
     ("zro", zro.URL, ("ZRO_API_KEY",), zro.canonical_model_id),
     ("byteplus", byteplus.URL, ("BYTEPLUS_API_KEY",), byteplus.canonical_model_id),
@@ -558,7 +567,12 @@ _DISCOVERABLE_MANIFEST_PROVIDERS_BASE: tuple[
 # deployment error, not an intentionally skipped discovery check.
 _CI_DIRECT_OPENAI_DISCOVERY_MODULES = (
     doubleword,
+    hetzner,
+    lithosai,
     lyber,
+    liquid,
+    particle,
+    primalabs,
     abliteration,
     coralbricks,
     meta,
@@ -599,10 +613,12 @@ _STALE_MANIFEST_PROVIDER_MODULES = (
     nvidia_nim,
     lyceum,
     amazon_bedrock,
+    general_reasoning,
     greenference,
     hixtube,
     muna,
     negbeta,
+    onton,
     boundless,
     zro,
     byteplus,
@@ -866,6 +882,8 @@ _STANDARD_GEMINI_TEXT_ID_RE = re.compile(r"^google/gemini-\d+(?:\.\d+)?-(?:pro|f
 
 
 def _required_discovery_model(slug: str, model_id: str) -> bool:
+    if slug == "general-reasoning":
+        return model_id == general_reasoning.RELIC_MODEL
     if slug == "doubleword":
         return True
     if slug == "lyber":
@@ -1050,7 +1068,11 @@ def _model_discovery_audit(
         for row in catalog_rows:
             if slug == "doubleword" and not doubleword.eligible_inventory_row(row):
                 continue
-            if not _active_discovery_row(row):
+            if slug == "particle":
+                # Particle represents modalities as objects and repeats IDs by tier.
+                if row.get("is_ready") is not True or row.get("service_tier") is not None:
+                    continue
+            elif not _active_discovery_row(row):
                 continue
             if slug == "lyber" and not lyber.eligible_checkpoint(row):
                 continue
@@ -1349,6 +1371,9 @@ def _run_audit(
             if not check_model_discovery:
                 info.append(f"{slug}: official fixed-cost video price gate (network skipped) ✓")
             continue
+        # The preview uses the same native price source and expiry checks.
+        if slug == "stealth":
+            slug = "onton"
         uses_stale_manifest_fallback = slug in _OPTIONAL_STALE_MANIFEST_PROVIDER_SLUGS
         if slug in scrapers and not uses_stale_manifest_fallback:
             info.append(f"{slug}: live scraper ✓")

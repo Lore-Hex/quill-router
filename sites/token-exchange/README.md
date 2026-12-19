@@ -16,9 +16,13 @@ picker and footer share one ordered directory and highlight the current market.
 
 ## Architecture
 
-- Public GCS bucket `quill-token-exchange-public`, containing only generated site assets.
-  It stays public while it serves New York's custom 404: Google serves custom error
-  responses only from publicly readable buckets (see `infra/token_exchange_static.tf`).
+- GCS bucket `quill-token-exchange-public`, containing only generated site assets, read
+  by the load balancer and the public app. Despite its name it is private (public access
+  prevention enforced, `infra/token_exchange_static.tf`).
+- New York's branded 404 is relayed by the public app at `/token-exchange/new-york-not-found`
+  (backend service `token-exchange-not-found`), which reads the published
+  `new-york/404.html` and keeps it five minutes: Google serves custom error responses
+  only from publicly readable buckets.
 - Cloud CDN backend bucket `token-exchange-static`. Both are Terraform's
   (`infra/token_exchange_static.tf`); `deploy.py publish` uploads to the bucket and makes neither.
 - Existing global HTTPS load balancer, address `35.241.14.18`.
@@ -355,7 +359,7 @@ The signed webhook intercepts `kind=reserved_tokens_2027` before all credit
 handling, even if a session contains workspace/refill metadata. It verifies the
 paid USD amount against locked metadata, logs `acquisition.reserved_tokens_recorded`
 and emails the existing enterprise inquiry recipient: `TR_PARTNER_INQUIRY_EMAIL`
-(`joseph@jperla.com` in rollout), falling back to `enterprise@trustedrouter.com`
+(bound to the `trustedrouter-partner-inquiry-email` secret by the deploy), falling back to `enterprise@trustedrouter.com`
 just like the enterprise brief. No buyer email/name is included. Stripe remains the payment/contact record. When resale is enabled, every completed purchase also
 creates a durable NYTE position. With resale disabled, checkout retains the
 original notification-only path without accessing the resale ledger. No token
@@ -555,7 +559,7 @@ Keep company facts free of invented funding, launch dates, office locations,
 customer endorsements or performance figures. Privacy properties are scoped to
 routes; roadmap capacity derivatives are not live products. For interviews and
 approved founder photography, the existing press contact is
-`help@trustedrouter.com`.
+[the support form](https://trustedrouter.com/support).
 
 ### Private provider deck request page
 
@@ -741,14 +745,17 @@ requires it.
 For New York's branded 404, publish the built `assets/nyte-v2/not-found.css`
 first with the normal asset cache policy, then publish the built `404.html`
 as **`new-york/404.html`** with `Content-Type: text/html; charset=utf-8` and
-**`Cache-Control: private,no-store,max-age=0`**. The two markets share a CDN
-backend: a cacheable error body served on a missing New York URL can otherwise
-be served on the same path on the global host. Use the generation preconditions
-above. Do not publish either root `404` alias or
-set an error document on the shared bucket. The Terraform rule belongs only
-to the serving New York matcher. Include `[nyte-404-only]` in the squash
-merge title for a 404 routing release: the apply workflow rejects any other
-resource write or URL map change in its saved plan. Verify shallow and nested
+**`Cache-Control: private,no-store,max-age=0`**. The public app's relay serves
+it as New York's 404 and reads it again within five minutes. The markets share
+a CDN backend, whose negative caching policy leaves 404s out: a cached error
+body served on a missing New York URL could otherwise be served on the same
+path on the global host. Use the generation preconditions above. Do not publish
+either root `404` alias or set an error document on the shared bucket. The
+Terraform rule belongs only to the serving New York matcher. Include
+`[nyte-404-only]` in the squash merge title for a 404 routing release: the
+apply workflow rejects any other resource write or URL map change in its saved
+plan. The bucket is private, so the rule cannot point back at it; a rollback
+keeps the relay and changes the page in the bucket. Verify shallow and nested
 missing paths with GET (status 404, branded HTML, noindex), known paths with
 200, and an unchanged missing response on the global market. For the cache
 check, GET one fresh identical missing path on New York, global, then New York;

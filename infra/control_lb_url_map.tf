@@ -195,10 +195,14 @@ resource "google_compute_url_map" "control" {
       dynamic "default_custom_error_response_policy" {
         for_each = path_matcher.value.name == "exchange-new-york" && path_matcher.value.redirect == null ? [1] : []
         content {
-          error_service = local.exchange_bucket
+          # The public app's relay of new-york/404.html
+          # (src/trusted_router/routes/token_exchange_not_found.py): Google
+          # takes custom error content from a bucket only if it is publicly
+          # readable, and the sites' bucket is going private.
+          error_service = google_compute_backend_service.token_exchange_not_found.id
           error_response_rule {
             match_response_codes   = ["404"]
-            path                   = "/new-york/404.html"
+            path                   = "/token-exchange/new-york-not-found"
             override_response_code = 404
           }
         }

@@ -3,8 +3,8 @@
   "source": "https://api.novita.ai/openai/v1/models",
   "price_source": "https://novita.ai/pricing",
   "price_scale_to_microdollars_per_million_tokens": 100,
-  "generated_at": "2026-12-12T12:02:16Z",
-  "model_count": 192,
+  "generated_at": "2026-12-19T03:16:29Z",
+  "model_count": 194,
   "models": [
     {
       "id": "Sao10K/L3-8B-Stheno-v3.2",
@@ -770,7 +770,8 @@
       ],
       "status": 1,
       "upstream_id": "deepseek/deepseek-v4-pro",
-      "cached_input_token_price_per_m": 1350
+      "cached_input_token_price_per_m": 1350,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "elephant",
@@ -1477,7 +1478,9 @@
       "upstream_id": "minimax/minimax-m2.7",
       "retirement_at": "2026-12-10T00:00:00Z",
       "replacement_model_id": "minimax/minimax-m3.1-flash",
-      "cached_input_token_price_per_m": 600
+      "cached_input_token_price_per_m": 600,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
     },
     {
       "id": "minimaxai/minimax-m1-80k",
@@ -1566,7 +1569,9 @@
         "anthropic"
       ],
       "status": 1,
-      "upstream_id": "moonshotai/kimi-k2-0905"
+      "upstream_id": "moonshotai/kimi-k2-0905",
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
     },
     {
       "id": "moonshotai/kimi-k2-instruct",
@@ -1593,7 +1598,9 @@
         "anthropic"
       ],
       "status": 1,
-      "upstream_id": "moonshotai/kimi-k2-instruct"
+      "upstream_id": "moonshotai/kimi-k2-instruct",
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
     },
     {
       "id": "moonshotai/kimi-k2-thinking",
@@ -1693,7 +1700,8 @@
       ],
       "status": 1,
       "upstream_id": "moonshotai/kimi-k2.6",
-      "cached_input_token_price_per_m": 1600
+      "cached_input_token_price_per_m": 1600,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "moonshotai/kimi-k3",
@@ -1726,7 +1734,8 @@
         "responses"
       ],
       "status": 1,
-      "upstream_id": "moonshotai/kimi-k3"
+      "upstream_id": "moonshotai/kimi-k3",
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "nousresearch/hermes-2-pro-llama-3-8b",
@@ -1903,7 +1912,8 @@
         "chat/completions"
       ],
       "status": 1,
-      "upstream_id": "qwen/qwen-mt-plus"
+      "upstream_id": "qwen/qwen-mt-plus",
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "qwen/qwen2.5-7b-instruct",
@@ -2660,7 +2670,8 @@
         "chat/completions"
       ],
       "status": 1,
-      "upstream_id": "qwen/qwen3.5-27b"
+      "upstream_id": "qwen/qwen3.5-27b",
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "qwen/qwen3.5-35b-a3b",
@@ -3039,7 +3050,8 @@
       ],
       "status": 1,
       "upstream_id": "zai-org/glm-4.5-air",
-      "cached_input_token_price_per_m": 250
+      "cached_input_token_price_per_m": 250,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "zai-org/glm-4.5v",
@@ -3105,7 +3117,8 @@
       ],
       "status": 1,
       "upstream_id": "zai-org/glm-4.6",
-      "cached_input_token_price_per_m": 1100
+      "cached_input_token_price_per_m": 1100,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "zai-org/glm-4.6v",
@@ -3170,7 +3183,8 @@
       ],
       "status": 1,
       "upstream_id": "tencent/hy3",
-      "cached_input_token_price_per_m": 350
+      "cached_input_token_price_per_m": 350,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "zai-org/glm-4.7",
@@ -3201,7 +3215,8 @@
       ],
       "status": 1,
       "upstream_id": "zai-org/glm-4.7",
-      "cached_input_token_price_per_m": 1100
+      "cached_input_token_price_per_m": 1100,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "zai-org/glm-4.7-flash",
@@ -3263,7 +3278,8 @@
       ],
       "status": 1,
       "upstream_id": "zai-org/glm-5",
-      "cached_input_token_price_per_m": 2000
+      "cached_input_token_price_per_m": 2000,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "z-ai/glm-5.2",
@@ -3293,7 +3309,8 @@
         "chat/completions",
         "anthropic"
       ],
-      "status": 1
+      "status": 1,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "zai-org/glm-5.1",
@@ -3323,7 +3340,8 @@
       ],
       "status": 1,
       "upstream_id": "zai-org/glm-5.1",
-      "cached_input_token_price_per_m": 2600
+      "cached_input_token_price_per_m": 2600,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "baidu/cobuddy",
@@ -3613,7 +3631,8 @@
       "routable": true,
       "input_token_price_per_m": 3000,
       "output_token_price_per_m": 12000,
-      "cached_input_token_price_per_m": 600
+      "cached_input_token_price_per_m": 600,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "minimax/minimax-m3.1-flash",
@@ -3647,7 +3666,8 @@
       "routable": true,
       "input_token_price_per_m": 1500,
       "output_token_price_per_m": 6000,
-      "cached_input_token_price_per_m": 150
+      "cached_input_token_price_per_m": 150,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "moonshotai/kimi-k2.7-code",
@@ -3966,7 +3986,8 @@
       "max_output_tokens": 256000,
       "input_token_price_per_m": 2000,
       "output_token_price_per_m": 11500,
-      "cached_input_token_price_per_m": 400
+      "cached_input_token_price_per_m": 400,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "teknium/openhermes-2.5-mistral-7b",
@@ -4208,7 +4229,8 @@
       "max_output_tokens": 32768,
       "input_token_price_per_m": 600,
       "output_token_price_per_m": 1800,
-      "cached_input_token_price_per_m": 120
+      "cached_input_token_price_per_m": 120,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "mindai/macaron-v1-venti",
@@ -4238,7 +4260,8 @@
       "max_output_tokens": 131072,
       "input_token_price_per_m": 8250,
       "output_token_price_per_m": 24750,
-      "cached_input_token_price_per_m": 1650
+      "cached_input_token_price_per_m": 1650,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "mindai/macaron-v1-tall",
@@ -4267,7 +4290,8 @@
       "max_output_tokens": 32768,
       "input_token_price_per_m": 2475,
       "output_token_price_per_m": 14300,
-      "cached_input_token_price_per_m": 440
+      "cached_input_token_price_per_m": 440,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "deepseek/deepseek-v4-flash-0731",
@@ -4298,7 +4322,8 @@
       "max_output_tokens": 393216,
       "input_token_price_per_m": 4400,
       "output_token_price_per_m": 13200,
-      "cached_input_token_price_per_m": 280
+      "cached_input_token_price_per_m": 280,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "qwen/qwen3.8-max",
@@ -4331,7 +4356,8 @@
       "max_output_tokens": 131072,
       "input_token_price_per_m": 20000,
       "output_token_price_per_m": 60000,
-      "cached_input_token_price_per_m": 2500
+      "cached_input_token_price_per_m": 2500,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "inclusionai/ling-3.0-tiny",
@@ -4390,7 +4416,8 @@
       "max_output_tokens": 393216,
       "input_token_price_per_m": 13200,
       "output_token_price_per_m": 39600,
-      "cached_input_token_price_per_m": 440
+      "cached_input_token_price_per_m": 440,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "inclusionai/ling-3.0-flash-fast",
@@ -4452,7 +4479,8 @@
       "max_output_tokens": 131072,
       "input_token_price_per_m": 14000,
       "output_token_price_per_m": 44000,
-      "cached_input_token_price_per_m": 2600
+      "cached_input_token_price_per_m": 2600,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "deepseek/deepseek-v4-flash-vision-exp",
@@ -4513,8 +4541,8 @@
       "created": 1787726682,
       "context_length": 262144,
       "max_output_tokens": 32768,
-      "routable": false,
-      "routable_reason": "zero-price-unbillable",
+      "routable": true,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
       "input_token_price_per_m": 750,
       "output_token_price_per_m": 2200,
       "cached_input_token_price_per_m": 150
@@ -4547,7 +4575,8 @@
       "max_output_tokens": 131072,
       "input_token_price_per_m": 20000,
       "output_token_price_per_m": 60000,
-      "cached_input_token_price_per_m": 2500
+      "cached_input_token_price_per_m": 2500,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "z-ai/glm-5.3-flash",
@@ -4580,7 +4609,8 @@
       "max_output_tokens": 131072,
       "input_token_price_per_m": 1500,
       "output_token_price_per_m": 5000,
-      "cached_input_token_price_per_m": 300
+      "cached_input_token_price_per_m": 300,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "qwen/qwen3.8-27b",
@@ -4613,7 +4643,8 @@
       "max_output_tokens": 131072,
       "input_token_price_per_m": 4200,
       "output_token_price_per_m": 30000,
-      "cached_input_token_price_per_m": 850
+      "cached_input_token_price_per_m": 850,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "qwen/qwen3.8-flash",
@@ -4646,7 +4677,8 @@
       "max_output_tokens": 131072,
       "input_token_price_per_m": 1500,
       "output_token_price_per_m": 4700,
-      "cached_input_token_price_per_m": 160
+      "cached_input_token_price_per_m": 160,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "inclusionai/ling-3.0-flash-sante",
@@ -4674,8 +4706,8 @@
       "created": 1788406672,
       "context_length": 262144,
       "max_output_tokens": 32768,
-      "routable": false,
-      "routable_reason": "zero-price-unbillable",
+      "routable": true,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
       "input_token_price_per_m": 750,
       "output_token_price_per_m": 2200,
       "cached_input_token_price_per_m": 150
@@ -4707,8 +4739,8 @@
       "created": 1788406767,
       "context_length": 262144,
       "max_output_tokens": 32768,
-      "routable": false,
-      "routable_reason": "zero-price-unbillable",
+      "routable": true,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
       "input_token_price_per_m": 750,
       "output_token_price_per_m": 2200,
       "cached_input_token_price_per_m": 150
@@ -4775,7 +4807,8 @@
       "max_output_tokens": 393216,
       "input_token_price_per_m": 3000,
       "output_token_price_per_m": 12000,
-      "cached_input_token_price_per_m": 60
+      "cached_input_token_price_per_m": 60,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "hermes/mercury-oss-120b",
@@ -4872,7 +4905,9 @@
       "max_output_tokens": 131072,
       "input_token_price_per_m": 14000,
       "output_token_price_per_m": 44000,
-      "cached_input_token_price_per_m": 2600
+      "cached_input_token_price_per_m": 2600,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
     },
     {
       "id": "deepseek/deepseek-v4.1-flash-z",
@@ -5036,7 +5071,9 @@
       "max_output_tokens": 393216,
       "input_token_price_per_m": 3000,
       "output_token_price_per_m": 12000,
-      "cached_input_token_price_per_m": 60
+      "cached_input_token_price_per_m": 60,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
     },
     {
       "id": "deepseek/deepseek-v4-flash-0731-p",
@@ -5067,7 +5104,9 @@
       "max_output_tokens": 393216,
       "input_token_price_per_m": 4400,
       "output_token_price_per_m": 13200,
-      "cached_input_token_price_per_m": 148
+      "cached_input_token_price_per_m": 148,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
     },
     {
       "id": "deepseek/deepseek-v4-pro-0813-p",
@@ -5098,7 +5137,9 @@
       "max_output_tokens": 393216,
       "input_token_price_per_m": 13200,
       "output_token_price_per_m": 39600,
-      "cached_input_token_price_per_m": 440
+      "cached_input_token_price_per_m": 440,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
     },
     {
       "id": "deepseek/deepseek-v4.1-flash-dst",
@@ -5130,7 +5171,9 @@
       "max_output_tokens": 393216,
       "input_token_price_per_m": 3000,
       "output_token_price_per_m": 12000,
-      "cached_input_token_price_per_m": 60
+      "cached_input_token_price_per_m": 60,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
     },
     {
       "id": "inclusionai/ling-3.1-flash",
@@ -5157,8 +5200,8 @@
       "created": 1790563605,
       "context_length": 1000000,
       "max_output_tokens": 262144,
-      "routable": false,
-      "routable_reason": "zero-price-unbillable",
+      "routable": true,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
       "input_token_price_per_m": 3000,
       "output_token_price_per_m": 9000,
       "cached_input_token_price_per_m": 600
@@ -5194,7 +5237,9 @@
       "max_output_tokens": 1048576,
       "input_token_price_per_m": 30000,
       "output_token_price_per_m": 150000,
-      "cached_input_token_price_per_m": 3000
+      "cached_input_token_price_per_m": 3000,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
     },
     {
       "id": "apodex/apodex-1.1-mini",
@@ -5257,7 +5302,8 @@
       "max_output_tokens": 64000,
       "input_token_price_per_m": 10000,
       "output_token_price_per_m": 27000,
-      "cached_input_token_price_per_m": 1000
+      "cached_input_token_price_per_m": 1000,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "deepseek/deepseek-v4.1-flash-1017",
@@ -5289,7 +5335,8 @@
       "max_output_tokens": 393216,
       "input_token_price_per_m": 3000,
       "output_token_price_per_m": 12000,
-      "cached_input_token_price_per_m": 60
+      "cached_input_token_price_per_m": 60,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "moonshotai/kimi-k3.1-pro",
@@ -5322,7 +5369,8 @@
       "max_output_tokens": 1048576,
       "input_token_price_per_m": 20000,
       "output_token_price_per_m": 100000,
-      "cached_input_token_price_per_m": 2000
+      "cached_input_token_price_per_m": 2000,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "moonshotai/kimi-k3.1-pro-highspeed",
@@ -5355,7 +5403,8 @@
       "max_output_tokens": 1048576,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 200000,
-      "cached_input_token_price_per_m": 2000
+      "cached_input_token_price_per_m": 2000,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "nvrouter/auto",
@@ -5451,7 +5500,8 @@
       "max_output_tokens": 64000,
       "input_token_price_per_m": 4170,
       "output_token_price_per_m": 12505,
-      "cached_input_token_price_per_m": 210
+      "cached_input_token_price_per_m": 210,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "z-ai/glm-5.3-flashx",
@@ -5484,7 +5534,8 @@
       "max_output_tokens": 131072,
       "input_token_price_per_m": 3700,
       "output_token_price_per_m": 12500,
-      "cached_input_token_price_per_m": 750
+      "cached_input_token_price_per_m": 750,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "qwen/qwen4-max",
@@ -5517,7 +5568,8 @@
       "max_output_tokens": 131072,
       "input_token_price_per_m": 14130,
       "output_token_price_per_m": 42400,
-      "cached_input_token_price_per_m": 710
+      "cached_input_token_price_per_m": 710,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "tencent/hy4-flash",
@@ -5549,7 +5601,8 @@
       "max_output_tokens": 64000,
       "input_token_price_per_m": 700,
       "output_token_price_per_m": 2810,
-      "cached_input_token_price_per_m": 30
+      "cached_input_token_price_per_m": 30,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "qwen/qwen3-vl-plus",
@@ -5582,7 +5635,8 @@
       "max_output_tokens": 32000,
       "input_token_price_per_m": 10000,
       "output_token_price_per_m": 10000,
-      "cached_input_token_price_per_m": 10000
+      "cached_input_token_price_per_m": 10000,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "z-ai/glm-new",
@@ -5890,7 +5944,9 @@
       "max_output_tokens": 393216,
       "input_token_price_per_m": 13200,
       "output_token_price_per_m": 39600,
-      "cached_input_token_price_per_m": 440
+      "cached_input_token_price_per_m": 440,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "routable": true
     },
     {
       "id": "z-ai/glm-5.3-flash-z-ai",
@@ -5923,7 +5979,8 @@
       "max_output_tokens": 131072,
       "input_token_price_per_m": 1500,
       "output_token_price_per_m": 5000,
-      "cached_input_token_price_per_m": 300
+      "cached_input_token_price_per_m": 300,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "qwen/qwen4-35b-a3b",
@@ -5956,7 +6013,8 @@
       "max_output_tokens": 128000,
       "input_token_price_per_m": 570,
       "output_token_price_per_m": 3390,
-      "cached_input_token_price_per_m": 200
+      "cached_input_token_price_per_m": 200,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
     },
     {
       "id": "stepfun/step-5",
@@ -5989,7 +6047,75 @@
       "max_output_tokens": 64000,
       "input_token_price_per_m": 10000,
       "output_token_price_per_m": 27000,
-      "cached_input_token_price_per_m": 1000
+      "cached_input_token_price_per_m": 1000,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek/deepseek-v4.1-flash-1214",
+      "display_name": "DeepSeek V4.1 Flash 1214",
+      "title": "deepseek/deepseek-v4.1-flash-1214",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1797262910,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "input_token_price_per_m": 3000,
+      "output_token_price_per_m": 12000,
+      "cached_input_token_price_per_m": 60,
+      "pricing_source": "https://api.novita.ai/openai/v1/models"
+    },
+    {
+      "id": "z-ai/glm-5.4",
+      "upstream_id": "zai-org/glm-5.4",
+      "display_name": "GLM 5.4",
+      "title": "zai-org/glm-5.4",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "structured-outputs",
+        "reasoning",
+        "serverless"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1795487252,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "pricing_source": "https://api.novita.ai/openai/v1/models",
+      "input_token_price_per_m": 14000,
+      "output_token_price_per_m": 44000,
+      "cached_input_token_price_per_m": 2600
     }
   ]
 }

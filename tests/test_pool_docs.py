@@ -698,7 +698,7 @@ def test_pool_providers_page_metadata_links_and_sitemap(pool_client: TestClient)
     assert main is not None
     links = {str(a.get("href")) for a in main.find_all("a")}
     assert {
-        "/docs/pool", "/providers/marketplace", "/support#support-inquiry", "/provider", "/index"
+        "/docs/pool", "/providers/marketplace", "/support?category=provider#support-inquiry", "/provider", "/index"
     } <= links
     for link in ("/docs/pool", "/providers/marketplace", "/support", "/index"):
         assert pool_client.get(link).status_code == 200, link
@@ -725,11 +725,16 @@ def test_pool_providers_page_states_the_fee_and_the_rate_card(
     text = _collapsed_text(main)
     assert f"You keep {share} of what the buyer pays." in text
     assert f"Pool's fee of {fee} comes out of your side." in text
-    # Two auctions per grade, and what an Instant order pays.
+    assert "the work can go to you. The cheapest offers are filled first." in text
+    # Two auctions per grade, each with its own price, and what an Instant order pays.
+    assert (
+        "Each grade has two auctions, confidential and open. When a minute's auction matches "
+        "work, it has one price, and every provider that gets work in it is paid that price."
+    ) in text
     assert "Pool has two auctions for each grade." in text
     assert (
-        "The confidential one takes only models on a confidential-compute route that "
-        "TrustedRouter has verified, and serves every buyer."
+        "The confidential one is the default for buyers, and takes only models on a "
+        "confidential-compute route that TrustedRouter has verified."
     ) in text
     assert (
         "The open one takes any model of the grade that you already serve for TrustedRouter "
@@ -740,10 +745,11 @@ def test_pool_providers_page_states_the_fee_and_the_rate_card(
         "A Pool Instant order is matched at once against the offers that have free capacity, "
         "cheapest first, and pays its own max price for the work you take, which is at or "
         "above the price you set. That price is at least 10% above the cheapest offer, and at "
-        "least 10% above the highest max price among the other buyers' orders waiting in the "
-        "grade for the minute auction, as the match reads them (other Instant orders are not "
-        "counted, an order funded after that read is not counted, and neither is one past its "
-        "deadline by then, even if a minute auction already under way can still match it)."
+        "least 10% above the highest max price among the other buyers' orders waiting for the "
+        "same minute auction, as the match reads them (other Instant orders are not counted, an "
+        "order funded after that read is not counted, and neither is one past its deadline by "
+        "then, even if a minute auction already under way can still match it). In the rare case "
+        "that a minute auction fills an Instant order first, you are paid that auction's price."
     ) in text
     assert (
         "The index is updated once a day from real usage on TrustedRouter at ordinary (spot) "
@@ -762,6 +768,57 @@ def test_pool_providers_page_states_the_fee_and_the_rate_card(
         else [row["label"], "not published"]
         for row in pool_rate_card_rows(token_index.QUOTES)
     ]
+
+
+def test_pool_providers_page_explains_the_request_headers(pool_client: TestClient) -> None:
+    """The gateway sends these two headers; the page's worked example follows the real weights."""
+    from trusted_router.routes.provider_pool import _CSV_HEADER
+    from trusted_router.token_auction import pricing
+
+    soup = BeautifulSoup(pool_client.get("/docs/pool/providers").text, "html.parser")
+    heading = soup.find("h2", string="Tell Pool requests from your other requests")
+    assert heading is not None
+    panel = heading.find_parent("div", class_="panel")
+    example = panel.find("pre").get_text()
+    sent = re.search(r"^X-TrustedRouter-Pool-Price: (\d+); unit=(\S+)$", example, re.MULTILINE)
+    assert sent is not None
+    assert re.search(r"^X-TrustedRouter-Pool-Grant: grant-", example, re.MULTILINE)
+
+    # The two values are columns of the statement's CSV file, the price's unit included. The
+    # gateway spells the unit with hyphens, the column with underscores.
+    (price_column,) = [name for name in _CSV_HEADER if name.startswith("price_")]
+    assert sent.group(2) == price_column.removeprefix("price_").replace("_", "-")
+    assert "grant_id" in _CSV_HEADER
+
+    price = int(sent.group(1))
+    dollars_per_million = {
+        weight: Decimal(price * weight) / Decimal(10**9)
+        for weight in (pricing.CACHED_WEIGHT, pricing.INPUT_WEIGHT, pricing.OUTPUT_WEIGHT)
+    }
+    text = _collapsed_text(panel)
+    assert "The grant is the grant_id in your Pool statement's CSV file." in text
+    assert (
+        f"The price above is ${dollars_per_million[pricing.CACHED_WEIGHT].normalize()} cached input, "
+        f"${dollars_per_million[pricing.INPUT_WEIGHT].normalize()} input and "
+        f"${dollars_per_million[pricing.OUTPUT_WEIGHT].normalize()} output."
+    ) in text
+    assert pricing.CACHED_WEIGHT == 1
+    assert (
+        "To read the price as dollars per 1M tokens, "
+        f"divide it by 1,000,000,000 for cached input, then multiply by {pricing.INPUT_WEIGHT} "
+        f"for input or by {pricing.OUTPUT_WEIGHT} for output"
+    ) in text
+    assert (
+        "The price is what the buyer pays, before Pool's fee. It is the same number as the price "
+        "column of that CSV file."
+    ) in text
+
+    # Native adapters send neither header, and no ordinary request carries one.
+    assert (
+        "On an OpenAI-compatible endpoint, every Pool request carries these two headers. "
+        "Your other TrustedRouter requests carry neither."
+    ) in text
+    assert "On an OpenAI-compatible endpoint, two headers mark them as Pool work." in _collapsed_text(soup)
 
 
 def test_pool_providers_page_service_surface_isolation() -> None:

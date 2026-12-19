@@ -56,13 +56,25 @@
   <div class="marketing-card">
     <span class="card-label">Fail closed</span>
     <h3>Attestation failure stops the API path.</h3>
-    <p>If the gateway cannot satisfy the attestation boundary, production prompt traffic should stop rather than fall back to a weaker path.</p>
+    <p>If attestation fails, the request is rejected. There is no fallback to an unverified gateway.</p>
   </div>
   <div class="marketing-card">
     <span class="card-label">Verify</span>
     <h3>Trust page first.</h3>
     <p>The trust page publishes source commit, image reference, and image digest.</p>
     <a class="btn" href="https://trust.trustedrouter.com">Open trust page</a>
+  </div>
+</section>
+
+<section class="quote-feature" id="gcp-tls-custody">
+  <div>
+    <span class="eyebrow">GCP gateway</span>
+    <h2>How we protect TLS keys</h2>
+  </div>
+  <div>
+    <p>TLS connections terminate inside the confidential computing enclave. Private keys are encrypted at rest, and access is restricted to <a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/main/docs/runbooks/gcp-tls-cache-cutover.md">explicitly approved, attested gateway images</a>.</p>
+    <p>Cloud administrators cannot directly decrypt the keys under the current policy. Administrators who control that policy remain part of the trust model.</p>
+    <p>Review our <a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/main/infra/gcp/tls-cache/deny-direct-decrypt.json">key access policy</a> and <a href="https://trust.trustedrouter.com/">verify the running gateway</a>.</p>
   </div>
 </section>
 
@@ -88,10 +100,10 @@
 </section>
 
 <section class="limitation-band">
-  <span class="pill warn">Honest limitations</span>
+  <span class="pill">Provider privacy</span>
   <div>
-    <p>TrustedRouter can verify the hosted gateway path and reduce what the control plane can see. It cannot make every upstream model provider confidential. Provider retention and training claims remain provider specific.</p>
-    <p>The opt-in Batch API uses temporary encrypted artifact storage backed by GCS, Cloud KMS, and an image-pinned IAM policy. That is a different trust and retention boundary from ordinary content-stateless inference. <a href="/docs/batch">Review it before submitting sensitive batches.</a></p>
+    <p>TrustedRouter never logs your prompts or outputs. Choose Confidential or Trusted routes for verified confidential computing at the model provider, too.</p>
+    <p>Batch requests use temporary encrypted storage. See our <a href="/docs/batch">Batch API documentation</a> for retention details.</p>
   </div>
 </section>
 {% endblock %}

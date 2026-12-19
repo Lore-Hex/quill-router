@@ -331,3 +331,45 @@ def test_same_second_reinstatement_has_a_new_active_id(tmp_path, monkeypatch):
     active = history.active_history(rows)
     assert sorted(e["type"] for e in active) == ["retirement_scheduled", "schedule_cancelled"]
     assert len({e["recorded_at"] for e in rows}) == 1
+
+
+def test_grade_pool_ids_are_the_catalog_grade_routing_pools():
+    from trusted_router.catalog_data import GRADE_MEMBERS, TIER_MODEL_ORDERS
+
+    assert history.GRADE_POOL_IDS == set(GRADE_MEMBERS) == set(TIER_MODEL_ORDERS)
+
+
+def test_check_leaves_grade_pools_to_the_hourly_refresh(tmp_path, monkeypatch, capsys):
+    # The index refresh rewrites data/grade_members.json, which moves a grade
+    # routing pool; the check passes and the next update (the hourly refresh)
+    # records the change. Any other model's drift still fails the check.
+    pool = "trustedrouter/professional"
+    state_path, history_path = tmp_path / "state.json", tmp_path / "history.jsonl"
+    current = {**state(), pool: state(tier=3)[MODEL]}
+    planned: list = []
+    monkeypatch.setattr(recorder, "projection", lambda at: (copy.deepcopy(current), copy.deepcopy(planned)))
+    args = ["update_model_changes.py", "--state", str(state_path), "--history", str(history_path), "--at", AT]
+    monkeypatch.setattr("sys.argv", args)
+    assert recorder.main() == 0
+
+    current[pool]["privacy_tier"] = 4
+    monkeypatch.setattr("sys.argv", [*args, "--check"])
+    assert recorder.main() == 0
+
+    # Any other model's drift, and any schedule change (a pool's included: a
+    # dropped forecast must be cancelled before its time), still fails.
+    current[MODEL]["privacy_tier"] = 2
+    assert recorder.main() == 1
+    current[MODEL]["privacy_tier"] = 1
+    planned.append(history.change(pool, "retirement_scheduled", None, {"provider": "p"}, FUTURE,
+                                  source="scheduled"))
+    assert recorder.main() == 1
+    assert "Catalog change history is stale" in capsys.readouterr().err
+
+    monkeypatch.setattr("sys.argv", [*args[:-1], "2026-10-04T01:00:00Z"])
+    assert recorder.main() == 0
+    recorded = [json.loads(line) for line in history_path.read_text().splitlines()]
+    assert {(e["model"], e["type"]) for e in recorded} >= {
+        (pool, "privacy_tier_changed"), (pool, "retirement_scheduled"),
+    }
+    assert json.loads(state_path.read_text())["models"][pool]["privacy_tier"] == 4

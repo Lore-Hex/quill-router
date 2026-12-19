@@ -18,15 +18,21 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
+import time
 import uuid
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
 from trusted_router.config import Settings
 from trusted_router.refill_claim import recent_block, refill_now
+from trusted_router.safe_logging import safe_log
 from trusted_router.services.paused_topup import abuse_paused
 from trusted_router.services.stripe_fees import stripe_processing_fee
 from trusted_router.storage import STORE
+from trusted_router.synthetic.alerts import ops_alert
 from trusted_router.typed_balance import refill_balance
 
 log = logging.getLogger(__name__)
@@ -53,6 +59,63 @@ class AutoRefillOutcome:
 def settlement_auto_refill_idempotency_key(authorization_id: str) -> str:
     """Return the Stripe identity shared by every path for one settlement."""
     return f"auto-refill-settlement:{authorization_id}"
+
+
+# One stuck workspace meets reconcile_required on every check, and on the
+# combined surface that is every settle. Alert once per workspace per this
+# interval in each process; every check still retries as before.
+RECONCILE_ALERT_INTERVAL_SECONDS = 15 * 60
+_RECONCILE_ALERT_MAX_WORKSPACES = 1024
+_reconcile_alerted: OrderedDict[str, float] = OrderedDict()
+_reconcile_alert_lock = threading.Lock()
+
+
+def _reconcile_alert_due(workspace_id: str, now: float) -> bool:
+    with _reconcile_alert_lock:
+        last = _reconcile_alerted.get(workspace_id)
+        if last is not None and now - last < RECONCILE_ALERT_INTERVAL_SECONDS:
+            return False
+        _reconcile_alerted[workspace_id] = now
+        _reconcile_alerted.move_to_end(workspace_id)
+        while len(_reconcile_alerted) > _RECONCILE_ALERT_MAX_WORKSPACES:
+            _reconcile_alerted.popitem(last=False)
+        return True
+
+
+def alert_reconcile_required(
+    workspace_id: str,
+    *,
+    idempotency_key: str | None,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    """Raise the operator alert for a refill that needs reconciliation.
+
+    A stop condition (docs/runbooks/auto-refill-reconciliation.md): no retry
+    resolves it, so the alert is raised here, in maybe_charge_after_settle,
+    for every caller (the refill outbox drain, the per-settle check, the
+    follow-up checks). Fingerprinted per workspace, so one workspace's repeats
+    cannot use up Sentry's per-fingerprint cap (sentry_config) for another's
+    first alert, and sent at most once per workspace per
+    RECONCILE_ALERT_INTERVAL_SECONDS in this process, so repeats do not use up
+    the log budget either. The unresolved Stripe key is in the workspace's
+    refill_claim; the settlement that triggered this check may be a later one.
+    """
+    if not _reconcile_alert_due(workspace_id, clock()):
+        return
+    prefix = settlement_auto_refill_idempotency_key("")
+    trigger = (
+        idempotency_key.removeprefix(prefix)
+        if idempotency_key and idempotency_key.startswith(prefix)
+        else "none"
+    )
+    ops_alert(
+        "ALERT auto-refill reconcile required "
+        f"workspace_id={workspace_id} trigger_authorization_id={trigger}; "
+        "the unresolved Stripe key is in the workspace's refill_claim; "
+        "see docs/runbooks/auto-refill-reconciliation.md",
+        fingerprint=["auto-refill", "reconcile", workspace_id],
+        tags={"workspace_id": workspace_id},
+    )
 
 
 def maybe_charge_after_settle(
@@ -96,6 +159,8 @@ def maybe_charge_after_settle(
         return AutoRefillOutcome(fired=False, reason="no_payment_method")
     recent_attempt_reason = recent_block(account, refill_now())
     if recent_attempt_reason is not None:
+        if recent_attempt_reason == "reconcile_required":
+            alert_reconcile_required(workspace_id, idempotency_key=idempotency_key)
         return AutoRefillOutcome(fired=False, reason=recent_attempt_reason, retryable=True)
     if not settings.stripe_secret_key:
         return AutoRefillOutcome(fired=False, reason="stripe_not_configured", retryable=True)
@@ -166,6 +231,8 @@ def maybe_charge_after_settle(
     payload_hash = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()
     reason, key = STORE.claim_auto_refill(account, candidate=candidate, payload_hash=payload_hash)
     if key is None:
+        if reason == "reconcile_required":
+            alert_reconcile_required(workspace_id, idempotency_key=idempotency_key)
         return AutoRefillOutcome(
             False, reason, retryable=reason in {"pending", "account_changed", "rate_limited", "reconcile_required"},
         )
@@ -186,4 +253,7 @@ def maybe_charge_after_settle(
         )
 
     STORE.record_auto_refill_outcome(workspace_id, status="pending", attempt_key=key)
+    safe_log(
+        log, logging.INFO, "auto_refill.charged workspace=%s payment_intent=%s", workspace_id, intent.id
+    )
     return AutoRefillOutcome(fired=True, reason="charged", payment_intent_id=intent.id)

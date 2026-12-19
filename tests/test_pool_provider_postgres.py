@@ -30,6 +30,9 @@ from trusted_router.token_auction.service import (
     reset_auction_service_for_tests,
 )
 
+# Portal behaviour, not grade data: see FROZEN_POOL_GRADES in tests/conftest.py.
+pytestmark = pytest.mark.usefixtures("frozen_pool_grades")
+
 _ORIGIN = {"Origin": "http://testserver"}
 
 
@@ -78,7 +81,7 @@ def test_provider_pool_end_to_end_against_postgres(
         ttl_seconds=3600,
     )
     client.cookies.set("tr_session", raw_session)
-    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
     ws = STORE.list_workspaces_for_user(user.id)[0]
 
     # 1. Load offers page and extract real CSRF token from the rendered form.

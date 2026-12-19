@@ -28,6 +28,7 @@ class _Door:
         self.status_code = status_code
         self.raw = raw
         self.seen: list[tuple[str, dict[str, Any]]] = []
+        self.content_types: list[tuple[str, str | None]] = []
 
 
 def _transport(doors: dict[str, _Door], *, down: AbstractSet[str] = frozenset()) -> httpx.MockTransport:
@@ -37,6 +38,7 @@ def _transport(doors: dict[str, _Door], *, down: AbstractSet[str] = frozenset())
             raise httpx.ConnectError("down", request=request)
         door = doors[address]
         door.seen.append((request.url.path, json.loads(request.content)))
+        door.content_types.append((request.url.path, request.headers.get("content-type")))
         if door.raw is not None:
             return httpx.Response(door.status_code, content=door.raw)
         return httpx.Response(door.status_code, json=door.answers[request.url.path])
@@ -65,6 +67,7 @@ def test_an_admitted_authorize_carries_the_envelope_and_the_end_of_life() -> Non
     path, body = door.seen[0]
     assert path == "/v1/authorize"
     assert body == {"Workspace": "ws", "Request": "req-1", "Estimate": 42, "Stream": False, "Boot": base64.b64encode(b"boot-1").decode()}
+    assert door.content_types == [("/v1/authorize", "application/json")]
 
 
 def test_a_streams_ceiling_is_sent_only_when_set() -> None:
@@ -395,6 +398,86 @@ def test_a_call_whose_thread_cannot_start_is_never_sent(monkeypatch: pytest.Monk
     assert sent == ["/v1/authorize"]
 
 
+def test_corpus_sync_client_matches_front_door_client_for_immediate_budget_and_permit() -> None:
+    import threading
+
+    from tests.terminal_corpus.async_v1_answers import _SyncFrontDoorClient
+
+    answers = {
+        "/v1/settle": {"Status": "won", "Kind": "settle", "Charge": 75, "Outcome": "", "Cost": 0, "CostKnown": False},
+        "/v1/refund": {"Status": "won", "Kind": "refund", "Charge": 0, "Outcome": "", "Cost": 0, "CostKnown": False},
+    }
+
+    def _build(cls: type[fd.FrontDoorClient], *, timeout: float = 1.5, clock_now: float = 0.0) -> tuple[fd.FrontDoorClient, _Door, list[int]]:
+        door = _Door(answers)
+        fd_calls = [0]
+
+        def _doors(_budget: float) -> tuple[str, ...]:
+            fd_calls[0] += 1
+            return ("10.0.0.1:8080",)
+
+        client = cls(
+            _doors,
+            timeout_seconds=timeout,
+            clock=lambda: clock_now,
+            transport=_transport({"10.0.0.1:8080": door}),
+        )
+        return client, door, fd_calls
+
+    # Immediate response.
+    results = []
+    for cls in (fd.FrontDoorClient, _SyncFrontDoorClient):
+        client, door, fd_calls = _build(cls)
+        s_got = client.settle(envelope="sealed", charge=75, full=b'{"k":1}', money={"charge": 75, "estimate": 75})
+        r_got = client.refund(envelope="sealed", money={"charge": 0, "estimate": 1})
+        assert client._permits.acquire(blocking=False)
+        client._permits.release()
+        results.append((s_got, r_got, door.seen, door.content_types, fd_calls[0]))
+    assert results[0] == results[1]
+
+    # Exhausted initial budget (explicit deadline <= now, zero timeout with future deadline, and zero timeout).
+    for timeout, clock_now, deadline in ((1.5, 5.0, 5.0), (1.5, 5.0, 4.0), (0.0, 0.0, 1.0), (0.0, 0.0, None)):
+        budget_results = []
+        for cls in (fd.FrontDoorClient, _SyncFrontDoorClient):
+            client, door, fd_calls = _build(cls, timeout=timeout, clock_now=clock_now)
+            pool = threading.BoundedSemaphore(1)
+            raw = client._call("/v1/settle", {"Envelope": "sealed"}, permits=pool, deadline=deadline)
+            assert pool.acquire(blocking=False)
+            pool.release()
+            raised = None
+            if deadline is None:
+                raised = False
+                try:
+                    client.settle(envelope="sealed", charge=75, full=b"{}", money={})
+                except fd.FrontDoorUnavailable:
+                    raised = True
+            budget_results.append((raw, raised, door.seen, fd_calls[0]))
+        expected_raised = True if deadline is None else None
+        assert budget_results[0] == budget_results[1] == (None, expected_raised, [], 0)
+
+    # Busy permit (custom pool and default client pool).
+    permit_results = []
+    for cls in (fd.FrontDoorClient, _SyncFrontDoorClient):
+        client, door, fd_calls = _build(cls)
+        busy_pool = threading.BoundedSemaphore(1)
+        assert busy_pool.acquire(blocking=False)
+        raw = client._call("/v1/settle", {"Envelope": "sealed"}, permits=busy_pool)
+        still_busy = not busy_pool.acquire(blocking=False)
+        busy_pool.release()
+        held = 0
+        while client._permits.acquire(blocking=False):
+            held += 1
+        raised = False
+        try:
+            client.settle(envelope="sealed", charge=75, full=b"{}", money={})
+        except fd.FrontDoorUnavailable:
+            raised = True
+        for _ in range(held):
+            client._permits.release()
+        permit_results.append((raw, still_busy, raised, door.seen, fd_calls[0]))
+    assert permit_results[0] == permit_results[1] == (None, True, True, [], 0)
+
+
 def test_a_body_that_is_not_json_counts_as_a_failure() -> None:
     client = _client({"10.0.0.1:8080": _Door(raw=b"<html>")})
     assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
@@ -415,6 +498,7 @@ def test_a_settle_carries_the_charge_and_the_full_record_and_reads_the_owners_de
     # Both are Go []byte fields: base64 text that decodes to the bytes sent.
     assert json.loads(base64.b64decode(sent["Money"])) == {"charge": 7, "estimate": 9}
     assert base64.b64decode(sent["Full"]) == b'{"record":1}'
+    assert door.content_types == [("/v1/settle", "application/json")]
 
 
 def test_a_refund_carries_the_envelope() -> None:
@@ -422,6 +506,7 @@ def test_a_refund_carries_the_envelope() -> None:
     client = _client({"10.0.0.1:8080": door})
     assert client.refund(envelope="sealed", money={"charge": 0, "estimate": 3}).status == "recorded"
     assert door.seen[0] == ("/v1/refund", {"Envelope": "sealed", "Money": base64.b64encode(b'{"charge":0,"estimate":3}').decode()})
+    assert door.content_types == [("/v1/refund", "application/json")]
 
 
 def test_a_terminal_no_front_door_answers_is_raised_never_dropped() -> None:
@@ -674,3 +759,304 @@ def test_the_control_plane_waits_longer_than_the_front_door_takes_to_answer() ->
     connection = round(fd.CONNECT_TIMEOUT_SECONDS * 1000)
     for budget in (default, *deployed):
         assert round(budget * 1000) >= waits["AnswerWithin"] + connection, (budget, waits)
+
+
+VALID_LEASE_ID = "AbCdEfGhIjKlMnOpQrSt0_"
+
+
+def test_authorize_parses_valid_lease_id() -> None:
+    door = _Door({"/v1/authorize": {**ADMIT, "Lease": VALID_LEASE_ID}})
+    client = _client({"10.0.0.1:8080": door})
+    got = client.authorize(workspace_id="ws", request="req-lease-1", estimate=42, stream=False, boot=b"boot-1")
+    assert got == fd.Admitted(
+        envelope="sealed",
+        end_of_life=datetime(2026, 10, 14, 5, 0, 0, 123456, tzinfo=UTC),
+        lease_id=VALID_LEASE_ID,
+    )
+    assert client.malformed_lease_ids == 0
+
+
+def test_authorize_without_lease_id_is_todays_behaviour() -> None:
+    door = _Door({"/v1/authorize": dict(ADMIT)})
+    client = _client({"10.0.0.1:8080": door})
+    got = client.authorize(workspace_id="ws", request="req-lease-absent", estimate=42, stream=False, boot=b"boot-1")
+    assert got is not None
+    assert got.lease_id is None
+    assert client.malformed_lease_ids == 0
+
+
+@pytest.mark.parametrize(
+    "bad_lease",
+    [
+        "",
+        "a" * 21,
+        "a" * 23,
+        "a" * 21 + "+",
+        "a" * 21 + "/",
+        "a" * 21 + "=",
+        "a" * 21 + " ",
+        "a" * 22 + "\n",
+        None,
+        12345,
+        ["a" * 22],
+    ],
+    ids=[
+        "empty",
+        "len-21",
+        "len-23",
+        "plus",
+        "slash",
+        "padding",
+        "space",
+        "trailing-newline",
+        "null",
+        "int",
+        "list",
+    ],
+)
+def test_authorize_malformed_lease_id_raises_and_is_counted(
+    bad_lease: Any, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A present but malformed Lease raises MalformedLeaseId, increments the
+    counter, and logs a warning instead of falling back to lease_id=None.
+
+    Replaces the earlier expectation that a malformed Lease was treated as
+    absent: malformed-id fallback could write unguarded NULL lease_id rows
+    after all writers upgraded and defeat section 4.1's census and backfill.
+    """
+    door = _Door({"/v1/authorize": {**ADMIT, "Lease": bad_lease}})
+    client = _client({"10.0.0.1:8080": door})
+    with caplog.at_level("WARNING", logger="trusted_router.fastpath"):
+        with pytest.raises(fd.MalformedLeaseId) as caught:
+            client.authorize(workspace_id="ws", request="req-lease-bad", estimate=42, stream=False, boot=b"boot-1")
+    assert caught.value.admitted == fd.Admitted(
+        envelope="sealed",
+        end_of_life=datetime(2026, 10, 14, 5, 0, 0, 123456, tzinfo=UTC),
+        lease_id=None,
+    )
+    assert client.malformed_lease_ids == 1
+    assert "malformed lease id" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "bad_answer",
+    [
+        {"Status": "admitted", "EndOfLife": "2026-10-14T05:00:00Z", "Lease": "bad"},
+        {"Status": "admitted", "Envelope": "", "EndOfLife": "2026-10-14T05:00:00Z", "Lease": "bad"},
+        {"Status": "admitted", "Envelope": "sealed", "Lease": "bad"},
+        {"Status": "admitted", "Envelope": "sealed", "EndOfLife": "not-a-time", "Lease": "bad"},
+    ],
+    ids=["missing-envelope", "empty-envelope", "missing-eol", "invalid-eol"],
+)
+def test_authorize_invalid_envelope_or_eol_takes_precedence_over_malformed_lease(
+    bad_answer: dict[str, Any],
+) -> None:
+    """Missing or unusable Envelope/EndOfLife falls back to None before Lease
+    is inspected, so MalformedLeaseId is not raised and malformed_lease_ids
+    stays zero."""
+    door = _Door({"/v1/authorize": bad_answer})
+    client = _client({"10.0.0.1:8080": door})
+    got = client.authorize(workspace_id="ws", request="req-precedence", estimate=42, stream=False, boot=b"boot-1")
+    assert got is None
+    assert client.malformed_lease_ids == 0
+
+
+def _answered(raw: bytes) -> fd.FrontDoorClient:
+    """A client whose one front door answers `raw`. It calls on this thread:
+    what these tests read is the answer, and a worker's budget is real time."""
+    from tests.terminal_corpus.async_v1_answers import _SyncFrontDoorClient
+
+    return _SyncFrontDoorClient(
+        lambda _budget: ("10.0.0.1:8080",),
+        timeout_seconds=1.5,
+        clock=lambda: 0.0,
+        transport=_transport({"10.0.0.1:8080": _Door(raw=raw)}),
+    )
+
+
+@pytest.mark.parametrize("key", ["Charge ", "Later", "\u00e9"])
+def test_an_answer_with_a_key_the_gateway_does_not_know_is_refused(key: str) -> None:
+    won = {"Status": "won", "Kind": "settle", "Charge": 306}
+    assert _answered(json.dumps(won).encode()).refund(envelope="sealed", money={}).charge == 306
+    with pytest.raises(fd.FrontDoorUnavailable):
+        _answered(json.dumps(won | {key: 306}).encode()).refund(envelope="sealed", money={})
+    settled = {"Status": "settled", "Outcome": "reaped_snapshot", "CostKnown": True, "SnapshotSeq": 2}
+    assert _answered(json.dumps(settled).encode()).disposition(envelope="sealed").cost == 0
+    for wrong in (key, "Kind"):
+        with pytest.raises(fd.FrontDoorUnavailable):
+            _answered(json.dumps(settled | {wrong: ""}).encode()).disposition(envelope="sealed")
+
+
+@pytest.mark.parametrize("wrong", [
+    {"Status": 1}, {"Kind": 1}, {"Outcome": 1}, {"Kind": "settle", "CostKnown": 1}, {"SnapshotSeq": 1, "Snapshot": []},
+    {"SnapshotSeq": 1, "Snapshot": {"counts": [], "endpoint": "e", "charge": 0}},
+    {"SnapshotSeq": 1, "Snapshot": {"counts": dict.fromkeys(fd._COUNT_KEYS, 0), "endpoint": 1, "charge": 0}},
+])
+def test_an_answers_field_of_the_wrong_type_is_refused(wrong: dict[str, Any]) -> None:
+    right = {"Status": "won", "Kind": "reap", "Charge": 0, "Outcome": "", "Cost": 0, "CostKnown": False}
+    assert _answered(json.dumps(right).encode()).refund(envelope="sealed", money={}).kind == "reap"
+    with pytest.raises(fd.FrontDoorUnavailable):
+        _answered(json.dumps(right | wrong).encode()).refund(envelope="sealed", money={})
+
+
+def test_an_answer_is_read_up_to_the_size_go_reads() -> None:
+    raw = b'{"Status":"recorded"}'.ljust(4 << 20)
+    assert _answered(raw).refund(envelope="sealed", money={}).status == "recorded"
+    with pytest.raises(fd.FrontDoorUnavailable):
+        _answered(raw + b" ").refund(envelope="sealed", money={})
+
+
+def test_an_answer_that_does_not_parse_counts_against_its_front_door() -> None:
+    door = _Door(raw=b'{"Status":"recorded","Status":"recorded"}')
+    client = _client({"10.0.0.1:8080": door})
+    for _ in range(fd.BREAKER_THRESHOLD + 1):
+        with pytest.raises(fd.FrontDoorUnavailable):
+            client.refund(envelope="sealed", money={})
+    assert len(door.seen) == fd.BREAKER_THRESHOLD
+
+
+def test_an_authorizes_and_a_heartbeats_answers_are_read_as_before() -> None:
+    twice = b'{"Status":"off","Status":"stale_seq","\\u00e9":1}'
+    beat = _answered(twice).heartbeat(envelope="sealed", seq=2, digest=b"", usage=0, running=0, basis=None)
+    assert beat.status == "stale_seq"
+    admitted = json.dumps(ADMIT).encode().replace(b"{", b'{"Status":"off",', 1)
+    assert _answered(admitted).authorize(
+        workspace_id="ws", request="r", estimate=1, stream=False, boot=b"boot",
+    ) is not None
+
+
+def test_an_endpoints_ends_are_trimmed_of_the_same_characters_everywhere() -> None:
+    """An endpoint the heartbeat's request model let through is one its reap's
+    answer may have: what the model trims is what _SPACES says."""
+    from trusted_router.schemas import GatewayHeartbeatRequest
+
+    body = {"authorization_id": "a", "seq": 1, "started_at_ms": 0, "usage": {}, "elapsed_ms": 0, "stream": True}
+    trimmed = {
+        ch for ch in map(chr, range(0x3100))
+        if GatewayHeartbeatRequest(**body, selected_endpoint_id="x" + ch).selected_endpoint_id == "x"
+    }
+    assert trimmed == fd._SPACES
+
+
+_DIGEST_STD = bytes([
+    0xFB, 0xFF, 0xFE, 0x00, 0x01, 0x02, 0x03, 0x04,
+    0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C,
+    0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14,
+    0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C,
+])
+_DIGEST_STD_B64 = "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+_DIGEST_ZERO = b"\x00" * 32
+_DIGEST_ZERO_B64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+
+@pytest.mark.parametrize(
+    ("answer", "disposition", "want"),
+    [
+        ({"Status": "won", "Kind": "settle", "Charge": 55}, False, None),
+        ({"Status": "won", "Kind": "settle", "Charge": 55, "Digest": _DIGEST_STD_B64}, False, _DIGEST_STD),
+        ({"Status": "won", "Kind": "settle", "Charge": 0, "Digest": _DIGEST_ZERO_B64}, False, _DIGEST_ZERO),
+        ({"Status": "won", "Kind": "reap", "Charge": 31, "Digest": _DIGEST_STD_B64}, False, _DIGEST_STD),
+        ({"Status": "settled", "Outcome": "settled", "Cost": 55, "CostKnown": True, "Digest": _DIGEST_STD_B64}, False, _DIGEST_STD),
+        ({"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True, "SnapshotSeq": 0, "Digest": _DIGEST_STD_B64}, False, _DIGEST_STD),
+        ({"Status": "settled", "Outcome": "settled", "CostKnown": True}, True, None),
+        ({"Status": "settled", "Outcome": "settled", "CostKnown": True, "Digest": _DIGEST_STD_B64}, True, _DIGEST_STD),
+        ({"Status": "settled", "Outcome": "settled", "CostKnown": True, "Digest": _DIGEST_ZERO_B64}, True, _DIGEST_ZERO),
+        ({"Status": "settled", "Outcome": "reaped_snapshot", "CostKnown": True, "SnapshotSeq": 0, "Digest": _DIGEST_STD_B64}, True, _DIGEST_STD),
+    ],
+)
+def test_read_answer_accepts_valid_and_absent_digest(
+    answer: dict[str, Any], disposition: bool, want: bytes | None,
+) -> None:
+    assert fd._read_answer(answer, disposition=disposition).digest == want
+
+
+@pytest.mark.parametrize(
+    "bad_digest",
+    [
+        None,
+        123,
+        True,
+        [],
+        {},
+        "",
+        "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBka",
+        "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGw==",
+        "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd",
+        "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw",
+        "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw==",
+        "-__-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=",
+        "-//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=",
+        "+_/+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=",
+        "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxx=",
+        "+//+AAECAwQFBgcICQoL\nDA0ODxAREhMUFRYXGBkaGxw=",
+        "+//+AAECAwQFBgcICQoL\r\nDA0ODxAREhMUFRYXGBkaGxw=",
+        " +//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=",
+        "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw= ",
+        "!//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=",
+        "\u00e9//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=",
+    ],
+)
+@pytest.mark.parametrize("disposition", [False, True])
+def test_read_answer_refuses_bad_digest_value(bad_digest: Any, disposition: bool) -> None:
+    base: dict[str, Any] = (
+        {"Status": "settled", "Outcome": "settled", "CostKnown": True}
+        if disposition
+        else {"Status": "won", "Kind": "settle", "Charge": 55}
+    )
+    with pytest.raises(ValueError):
+        fd._read_answer(base | {"Digest": bad_digest}, disposition=disposition)
+
+
+@pytest.mark.parametrize(
+    ("answer", "disposition"),
+    [
+        ({"Status": "won", "Kind": "refund", "Charge": 0}, False),
+        ({"Status": "won", "Kind": "release", "Charge": 0}, False),
+        ({"Status": "won", "Kind": "", "Charge": 0}, False),
+        ({"Status": "won", "Kind": "", "Charge": 0, "Outcome": "settled"}, False),
+        ({"Status": "won", "Kind": "refund", "Charge": 0, "Outcome": "settled"}, False),
+        ({"Status": "won", "Kind": "other", "Charge": 0}, False),
+        ({"Status": "settled", "Outcome": "refunded", "Cost": 0, "CostKnown": True}, False),
+        ({"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True}, False),
+        ({"Status": "settled", "Outcome": "pending"}, False),
+        ({"Status": "settled", "Outcome": ""}, False),
+        ({"Status": "settled", "Kind": "settle", "Outcome": ""}, False),
+        ({"Status": "settled", "Outcome": "settle"}, False),
+        ({"Status": "recorded"}, False),
+        ({"Status": "recorded", "Kind": "settle"}, False),
+        ({"Status": "failed"}, False),
+        ({"Status": "invalid"}, False),
+        ({"Status": "pending"}, False),
+        ({"Status": "past_cutoff"}, False),
+        ({"Status": "settled", "Outcome": "refunded", "Cost": 0, "CostKnown": True}, True),
+        ({"Status": "settled", "Outcome": "released", "Cost": 0, "CostKnown": True}, True),
+        ({"Status": "settled", "Outcome": "pending"}, True),
+        ({"Status": "settled", "Outcome": ""}, True),
+        ({"Status": "settled", "Outcome": "settle"}, True),
+        ({"Status": "pending"}, True),
+        ({"Status": "failed"}, True),
+        ({"Status": "invalid"}, True),
+        ({"Status": "won"}, True),
+        ({"Status": "recorded"}, True),
+    ],
+)
+def test_read_answer_refuses_digest_on_disallowed_context(answer: dict[str, Any], disposition: bool) -> None:
+    with pytest.raises(ValueError):
+        fd._read_answer(answer | {"Digest": _DIGEST_STD_B64}, disposition=disposition)
+
+
+def test_frontdoor_client_exposes_and_refuses_digest() -> None:
+    won = json.dumps({"Status": "won", "Kind": "settle", "Charge": 55, "Digest": _DIGEST_STD_B64}).encode()
+    assert _answered(won).settle(envelope="sealed", charge=55, full=b"{}", money={}).digest == _DIGEST_STD
+    assert _answered(won).refund(envelope="sealed", money={}).digest == _DIGEST_STD
+    disp = json.dumps({"Status": "settled", "Outcome": "settled", "Cost": 55, "CostKnown": True, "Digest": _DIGEST_STD_B64}).encode()
+    assert _answered(disp).disposition(envelope="sealed").digest == _DIGEST_STD
+    for bad in (
+        b'{"Status":"won","Kind":"settle","Charge":55,"digest":"' + _DIGEST_STD_B64.encode() + b'"}',
+        b'{"Status":"won","Kind":"settle","Charge":55,"Digest":"' + _DIGEST_STD_B64.encode() + b'","Digest":"' + _DIGEST_STD_B64.encode() + b'"}',
+        b'{"Status":"won","Kind":"settle","Charge":55,"Digest":"-__-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="}',
+    ):
+        with pytest.raises(ValueError):
+            fd._read_answer(fd._strict_json(bad), disposition=False)
+        with pytest.raises(fd.FrontDoorUnavailable):
+            _answered(bad).settle(envelope="sealed", charge=55, full=b"{}", money={})

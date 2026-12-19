@@ -17,16 +17,25 @@ from bs4 import BeautifulSoup, Tag
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from trusted_router.provider_contracts import (
+    DEEPSEEK_FLASH_1214,
     MAPLE_ERGO_MODEL_ID,
     MAPLE_ERGO_NATIVE_ID,
+    MAPLE_FLASH_1214_NATIVE_ID,
     MAPLE_INKLING_MODEL_ID,
     MAPLE_INKLING_NATIVE_ID,
     MAPLE_MODEL_ID,
     MAPLE_NATIVE_ID,
+    MAPLE_UNCENSORED_1214_MODEL_ID,
+    MAPLE_UNCENSORED_1214_NATIVE_ID,
     maple_gateway_regions,
     maple_managed_endpoint,
 )
-from trusted_router.provider_manifest_policy import UNSERVED_ROUTE_HOLD_REASON
+from trusted_router.provider_manifest_policy import (
+    UNSERVED_ROUTE_HELD_AT_FIELD,
+    UNSERVED_ROUTE_HOLD_REASON,
+    UNSERVED_ROUTE_PRIOR_REASON_FIELD,
+    UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD,
+)
 
 SLUG = "maple"
 PRICING_URL = "https://maple.ai/pricing"
@@ -46,6 +55,8 @@ _CHAT_MODELS = {
     "glm-5-3": ("z-ai/glm-5.3", "GLM 5.3"),
     "kimi-k3-1-pro": ("moonshotai/kimi-k3.1-pro", "Kimi K3.1 Pro"),
     "deepseek-v4-1-flash": ("deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
+    MAPLE_FLASH_1214_NATIVE_ID: (DEEPSEEK_FLASH_1214, "DeepSeek V4.1 Flash 1214"),
+    MAPLE_UNCENSORED_1214_NATIVE_ID: (MAPLE_UNCENSORED_1214_MODEL_ID, "DeepSeek V4.1 Flash 1214 Uncensored"),
     "gpt-oss-120b": ("openai/gpt-oss-120b", "OpenAI GPT-OSS 120B"),
     "gemma4-31b": ("google/gemma-4-31b-it", "Gemma 4 31B"),
     "llama3-3-70b": ("meta-llama/llama-3.3-70b-instruct", "Llama 3.3 70B"),
@@ -72,40 +83,33 @@ _USD_PER_M_UNIT_PHRASES = (
 _UNIT_SCOPE_STOP = frozenset({"section", "article", "main", "body", "[document]"})
 _PRICE_HEADERS = frozenset({"model", "input", "cached input", "output"})
 _PRICE_CELL = "{price}"
-# Reviewed 2026-12-04: the visible text of the section that holds the price
-# table (section#prices), whitespace-normalized, with each price cell's value
-# replaced by {price}. Its lead and caption state USD per one million tokens.
-# Any other text change in that section (a unit, footnote, qualifier, new row
-# or renamed model) refuses until the new text is reviewed here. Price values
-# alone may change; the refresh's spike gates judge those.
-_REVIEWED_PRICING_SECTION = " ".join((
+# Pin the billing terms independently of the order and inventory of models.
+# A model row is removable from this comparison only after checking its shape
+# and exact name. Never discard a caption, tier, footnote or qualifier.
+_SALE_NOTICE = (
+    "New Lower prices across most models, on every plan. "
+    "Prices on every plan New, lower prices on every plan. The earlier price is crossed out."
+)
+_PRICING_TERMS = " ".join((
     "Prices, model by model",
     "USD per 1 million tokens. The same in Chat, Maple Work and the API.",
-    "New Lower prices across most models, on every plan.",
-    "Prices on every plan New, lower prices on every plan. The earlier price is crossed out.",
+    _SALE_NOTICE,
     "Model prices on every plan, in US dollars per one million tokens",
     "Model Input Cached input Output",
-    *(
-        f"{model} {_PRICE_CELL} {_PRICE_CELL} {_PRICE_CELL}"
-        for model in (
-            "DeepSeek V4.1 Flash",
-            "DeepSeek V4.1 Flash Uncensored",
-            "Amazon Ergo",
-            "Inkling 2 Small",
-            "Inkling 2 Small Uncensored",
-            "GLM-5.3 Flash",
-            "GLM 5.3",
-            "Kimi K3.1 Pro",
-            "OpenAI GPT-OSS 120B",
-            "Gemma 4 31B",
-            "Llama 3.3 70B",
-            "OpenAI GPT-OSS Safeguard 120B API only",
-        )
-    ),
     "Cached-input rates apply only to tokens reported as cached.",
     "\u2013 means the standard input price applies.",
     "Automatic model aliases are billed at the rate of the model selected for the request.",
 ))
+
+
+# 2026-12-15: the sale ended. This exact footnote is outside the chat
+# table and does not qualify either embedding route for encrypted serving.
+_REGULAR_TERMS = _PRICING_TERMS.replace(_SALE_NOTICE, "Prices on every plan")
+_QWEN_TERMS = _REGULAR_TERMS + (
+    " Embeddings (API only, per 1M input tokens): Qwen3 Embedding 0.6B (qwen-embed-text) $0.03"
+)
+_DECEMBER_TERMS = _QWEN_TERMS + "; Nomic Embed Text (nomic-embed-text) $0.02 until 15 December 2026."
+_PRICE_NAMES = frozenset(display for _, display in _CHAT_MODELS.values())
 
 
 def _price(text: str) -> int:
@@ -127,7 +131,7 @@ def _price_tables(soup: BeautifulSoup) -> list[Tag]:
     return tables
 
 
-def verify_pricing_page(html: str) -> None:
+def verify_pricing_page(html: str) -> set[str]:
     """Pin the reviewed pricing section, the page's only table."""
     soup = BeautifulSoup(html, "html.parser")
     for hidden in soup(["script", "style", "noscript", "template"]):
@@ -143,11 +147,24 @@ def verify_pricing_page(html: str) -> None:
     section = tables[0].find_parent("section")
     if section is None:
         raise RuntimeError("maple: pricing section text changed; review")
-    for cell in tables[0].find_all("td"):
-        cell.clear()
-        cell.append(_PRICE_CELL)
-    if " ".join(section.get_text(" ", strip=True).split()) != _REVIEWED_PRICING_SECTION:
+    seen: set[str] = set()
+    for row in tables[0].select("tbody tr"):
+        labels = row.find_all("th", recursive=False)
+        cells = row.find_all("td", recursive=False)
+        name = labels[0].get_text(" ", strip=True) if len(labels) == 1 else ""
+        if name not in _PRICE_NAMES or name in seen or len(cells) != 3:
+            raise RuntimeError("maple: pricing section text changed; review")
+        seen.add(name)
+        for cell in cells:
+            cell.clear()
+            cell.append(_PRICE_CELL)
+        if row.get_text(" ", strip=True) != f"{name} {_PRICE_CELL} {_PRICE_CELL} {_PRICE_CELL}":
+            raise RuntimeError("maple: pricing section text changed; review")
+        row.decompose()
+    terms = " ".join(section.get_text(" ", strip=True).split())
+    if not seen or terms not in {_PRICING_TERMS, _REGULAR_TERMS, _QWEN_TERMS, _QWEN_TERMS + ".", _DECEMBER_TERMS}:
         raise RuntimeError("maple: pricing section text changed; review")
+    return seen
 
 
 def _table_states_per_million(table: Tag) -> bool:
@@ -277,7 +294,8 @@ def parse_catalog(html: str) -> dict[str, dict[str, Any]]:
                 row.pop("routable_reason")
                 if not row["routable"]:
                     row["routable_reason"] = "attested-enclave-rollout-pending"
-                if native == MAPLE_ERGO_NATIVE_ID:
+                # Only these dedicated workers passed the encrypted tool round trip.
+                if native in {MAPLE_ERGO_NATIVE_ID, MAPLE_INKLING_NATIVE_ID}:
                     tools = values.get("tool calls")
                     row["supports_tools"] = bool(row["routable"] and tools and tools.get_text(strip=True) == "Yes")
                     row["supported_parameters"] = ["tools", "tool_choice"] if row["supports_tools"] else []
@@ -311,8 +329,11 @@ def fetch() -> ProviderPricingResult:
     global _DISCOVERED  # noqa: PLW0603
     _DISCOVERED = {}
     html = fetch_html(PRICING_URL)
-    verify_pricing_page(html)
+    priced_names = verify_pricing_page(html)
     discovered = parse_catalog(fetch_html(MODEL_DOCS_URL))
+    if any(row["model_type"] == "chat" and row["display_name"] not in priced_names
+           for row in discovered.values()):
+        raise RuntimeError("maple: release-pinned model price missing or duplicated")
     prices = {model: parse_prices(html, row["display_name"])
               for model, row in discovered.items() if row["model_type"] == "chat"}
     _DISCOVERED = discovered
@@ -321,6 +342,23 @@ def fetch() -> ProviderPricingResult:
         notes=["Published token rates only; no inferred credit minimum or rounding fee. "
                "New model discovery cannot clear encrypted transport, privacy or canary holds."],
     )
+
+
+def _retire_ergo(rows: list[Any]) -> None:
+    # Maple's 2026-12-15 registry explicitly retires i03 Ergo. Retain
+    # its historical tariff but never restore it from a stale page or timer.
+    for row in rows:
+        if (not isinstance(row, dict) or row.get("id") != MAPLE_ERGO_MODEL_ID
+                or row.get("upstream_id") != MAPLE_ERGO_NATIVE_ID):
+            continue
+        if row.get("routable") is False and row.get("routable_reason") not in {
+            UNSERVED_ROUTE_HOLD_REASON, "delisted-upstream",
+        }:
+            continue
+        row.update(routable=False, routable_reason="delisted-upstream")
+        row.setdefault("missing_since", "2026-12-15")
+        for field in (UNSERVED_ROUTE_HELD_AT_FIELD, UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD, UNSERVED_ROUTE_PRIOR_REASON_FIELD):
+            row.pop(field, None)
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
@@ -334,11 +372,12 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
             if row.get("routable") is False and row.get("routable_reason") == "provider-canary-failed":
                 holds[row["id"]] = "provider-canary-failed"
             elif (row.get("routable") is False and row.get("routable_reason") == UNSERVED_ROUTE_HOLD_REASON
+                  and row["id"] != MAPLE_ERGO_MODEL_ID
                   and _DISCOVERED.get(row["id"], {}).get("routable") is True):
                 # Only the route-health hold workflow may lift this hold.
                 holds[row["id"]] = UNSERVED_ROUTE_HOLD_REASON
     return write_discovered_chat_manifest(
         result, manifest_path=MANIFEST_PATH, discovered_rows=_DISCOVERED,
         source_url=MODEL_DOCS_URL, pricing_source_url=PRICING_URL,
-        operator_hold_reasons=holds,
+        operator_hold_reasons=holds, prepare_rows=_retire_ergo,
     )

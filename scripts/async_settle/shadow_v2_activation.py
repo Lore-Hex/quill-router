@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shlex
 import subprocess
 import time
@@ -32,7 +33,8 @@ from trusted_router.async_settle_shadow_v2_native_reads import (
 
 
 def command(argv: list[str]) -> dict[str, Any]:
-    result = subprocess.run(argv, capture_output=True, timeout=10, check=False)  # noqa: S603
+    env = {**os.environ, "CLOUDSDK_CORE_LOG_HTTP": "false"} if argv and argv[0] == "gcloud" else None
+    result = subprocess.run(argv, capture_output=True, timeout=10, check=False, env=env)  # noqa: S603
     absent = any(code in result.stderr.decode(errors='replace') for code in ('NOT_FOUND:', '(NOT_FOUND)'))
     if result.returncode and absent and 'describe' in argv and 'scheduler' in argv:
         return {'absent': True}

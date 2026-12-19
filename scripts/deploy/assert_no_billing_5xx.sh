@@ -10,8 +10,9 @@
 # a strict-budget key cannot get its per-process admission slot, and the one
 # answered when a workspace's own concurrent requests took its spread credit
 # from every bounded repair ("credit headroom changed concurrently").
-# The request log records only status and URL, so each such 503 must be
-# paired, by trace, with the line the app writes for it,
+# The request log records only status, URL, trace, start timestamp and latency,
+# so each such 503 must be paired, by trace and request lifetime window
+# [start, start + latency], with the line the app writes for it,
 # billing.lease_headroom_unavailable, billing.credit_rebalance_busy,
 # billing.strict_budget_busy or billing.credit_headroom_raced
 # (billing_5xx_lease_headroom.py).
@@ -21,13 +22,26 @@
 # because the lease's owner did not take it (unreached, past its cutoff, or
 # its record not acknowledged within the owner wait). That is the fast
 # path's state, not the candidate's, and the enclave retries it; on
-# 2026-12-05 one rolled a healthy revision back. It is paired, by trace,
-# with billing.heartbeat_owner_retry, and only with that line, and at most
-# TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE (3) are excused per call of this
-# gate: one region's candidate revision since its rollout there began. The
+# 2026-12-05 one rolled a healthy revision back. It is paired, by trace and
+# request lifetime, with billing.heartbeat_owner_retry, and only with that line,
+# and at most TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE (3) are excused per call
+# of this gate: one region's candidate revision since its rollout there began. The
 # other heartbeat 503s (no front door client, no front door answering, a
 # budget too short for the resend, a basis that failed, the kill switch)
 # are unmarked and count.
+#
+# One settle 503 is excused the same way: a leased snapshot settle whose
+# fast-path front door answered `failed` to the settle terminal (when its
+# full-record publish or owner call failed), which the gateway retries on the
+# same settlement identity. That is the fast path's state, not the candidate's.
+# It is paired, by trace and request lifetime, with
+# billing.settle_frontdoor_failed, and only with that line, and at most
+# TR_BILLING_5XX_SETTLE_UNAVAILABLE_ALLOWANCE (3) are excused per call of this
+# gate: one region's candidate revision since its rollout there began. Every
+# other settle 503 (invalid, missing client, unreachable front door, store
+# errors, deadlines, admission or legacy failures) is unmarked and gets the
+# mark-ingestion retries before failing; refund 503s and every other settle 5xx
+# still fail at once.
 #
 # A 503 from one of Pool's routes (/internal/gateway/auction/) is not read at
 # all. It is how Pool says it is switched off or its exchange database cannot
@@ -46,47 +60,87 @@ REVISION="${3:?usage: assert_no_billing_5xx.sh REGION SINCE_TIMESTAMP REVISION}"
 PROJECT_ID="${PROJECT_ID:-quill-cloud-proxy}"
 SERVICE="${SERVICE:-trusted-router}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# At this many authorize 503s (or lines) the read may be truncated; the gate
-# then fails rather than pass on a partial pairing.
+# At this many authorize, heartbeat and settle 503s (or lines) the read may
+# be truncated; the gate then fails rather than pass on a partial pairing.
 LEASE_503_LIMIT="${TR_BILLING_5XX_LEASE_503_LIMIT:-2000}"
 LINE_RETRIES="${TR_BILLING_5XX_LINE_RETRIES:-3}"
 LINE_RETRY_SECONDS="${TR_BILLING_5XX_LINE_RETRY_SECONDS:-15}"
+LOG_GRACE_SECONDS="${TR_BILLING_5XX_LOG_GRACE_SECONDS:-20}"
 # A count that is not a whole number would make the retry test below an
 # error, which `if` reads as false, and the loop would retry until the job's
 # timeout. Refuse it at once instead.
+case "${LEASE_503_LIMIT}" in
+  '' | *[!0-9]*)
+    echo "billing-path 5xx gate: TR_BILLING_5XX_LEASE_503_LIMIT must be a positive whole number; failing closed" >&2
+    exit 1
+    ;;
+esac
+LEASE_503_LIMIT="$((10#${LEASE_503_LIMIT}))"
+if [ "${LEASE_503_LIMIT}" -le 0 ]; then
+  echo "billing-path 5xx gate: TR_BILLING_5XX_LEASE_503_LIMIT must be a positive whole number; failing closed" >&2
+  exit 1
+fi
+LINE_LIMIT="$((LEASE_503_LIMIT * 2))"
 case "${LINE_RETRIES}" in
   '' | *[!0-9]*)
     echo "billing-path 5xx gate: TR_BILLING_5XX_LINE_RETRIES must be a whole number; failing closed" >&2
     exit 1
     ;;
 esac
+LINE_RETRIES="$((10#${LINE_RETRIES}))"
+case "${LOG_GRACE_SECONDS}" in
+  '' | *[!0-9]*)
+    echo "billing-path 5xx gate: TR_BILLING_5XX_LOG_GRACE_SECONDS must be a whole number; failing closed" >&2
+    exit 1
+    ;;
+esac
+LOG_GRACE_SECONDS="$((10#${LOG_GRACE_SECONDS}))"
 
 if [ "${TR_BILLING_5XX_GATE_SKIP:-false}" = "true" ]; then
   echo "hotfix mode: skipping historical billing-path 5xx gate for ${REGION}"
   exit 0
 fi
 
+# Fix the observation cutoff once before the ingestion grace: count only
+# requests that started at or before it, and reuse the same request cutoff on
+# every retry so late-visible requests get the same grace. Each line read is
+# bounded by the later of cutoff plus grace and the latest end
+# (start + latency) among the eligible requests read on that attempt.
+window="$(python3 -c '
+import datetime as dt, sys
+now = dt.datetime.now(dt.timezone.utc)
+grace = dt.timedelta(seconds=int(sys.argv[1], 10))
+fmt = "%Y-%m-%dT%H:%M:%S.%fZ"
+print(now.strftime(fmt), (now + grace).strftime(fmt))
+' "${LOG_GRACE_SECONDS}")"
+CUTOFF="${window%% *}"
+LINE_CUTOFF="${window#* }"
+
 # Give request logs time to become queryable before deciding the rollout is clean.
-sleep "${TR_BILLING_5XX_LOG_GRACE_SECONDS:-20}"
+sleep "${LOG_GRACE_SECONDS}"
 
 revision_scope="resource.type=\"cloud_run_revision\"
 resource.labels.service_name=\"${SERVICE}\"
 resource.labels.location=\"${REGION}\"
 resource.labels.revision_name=\"${REVISION}\"
 timestamp>=\"${SINCE}\""
-# The request-log shapes of the designed 503s: authorize (four marks) and
-# heartbeat (one). Only these are set aside below, and each is set aside
-# only when paired with its mark. The alert (gateway-alerts/billing-5xx.yaml)
-# sets aside the same authorize shape; it does not read heartbeats.
+request_scope="${revision_scope}
+timestamp<=\"${CUTOFF}\""
+# The request-log shapes of the designed 503s: authorize (four marks),
+# heartbeat (one) and settle (one). Only these are set aside below, and each
+# is set aside only when paired with its mark. The alert
+# (gateway-alerts/billing-5xx.yaml) sets aside the same authorize and settle
+# shapes; it does not read heartbeats.
 lease_503_shape='httpRequest.status=503
-httpRequest.requestUrl=~"/internal/gateway/(authorize|heartbeat)([?].*)?$"'
+httpRequest.requestUrl=~"^https?://[^/?#]+(/v1)?/internal/gateway/(authorize|heartbeat|settle)([?].*)?$"'
 
-query="${revision_scope}
+query="${request_scope}
 httpRequest.status>=500
 httpRequest.requestUrl:\"/internal/gateway/\"
-NOT (httpRequest.status=503 AND httpRequest.requestUrl=~\"/internal/gateway/authorize([?].*)?$\")
-NOT (httpRequest.status=503 AND httpRequest.requestUrl=~\"/internal/gateway/heartbeat([?].*)?$\")
-NOT (httpRequest.status=503 AND httpRequest.requestUrl=~\"^https?://[^/?]+(/v1)?/internal/gateway/auction/\")"
+NOT (httpRequest.status=503 AND httpRequest.requestUrl=~\"^https?://[^/?#]+(/v1)?/internal/gateway/authorize([?].*)?$\")
+NOT (httpRequest.status=503 AND httpRequest.requestUrl=~\"^https?://[^/?#]+(/v1)?/internal/gateway/heartbeat([?].*)?$\")
+NOT (httpRequest.status=503 AND httpRequest.requestUrl=~\"^https?://[^/?#]+(/v1)?/internal/gateway/settle([?].*)?$\")
+NOT (httpRequest.status=503 AND httpRequest.requestUrl=~\"^https?://[^/?#]+(/v1)?/internal/gateway/auction/\")"
 
 failure="$(gcloud logging read "${query}" \
   --project="${PROJECT_ID}" \
@@ -102,47 +156,144 @@ fi
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
-gcloud logging read "${revision_scope}
-${lease_503_shape}" \
-  --project="${PROJECT_ID}" \
-  --limit="${LEASE_503_LIMIT}" \
-  --order=desc \
-  --format='json(timestamp,trace,httpRequest.requestUrl,httpRequest.status)' >"${work}/requests.json"
-
-count="$(python3 -c 'import json,sys; t=open(sys.argv[1]).read().strip(); print(len(json.loads(t)) if t else 0)' "${work}/requests.json")"
-if [ "${count}" -eq 0 ]; then
-  echo "billing-path 5xx gate passed for ${REGION} revision ${REVISION}"
-  exit 0
-fi
-if [ "${count}" -ge "${LEASE_503_LIMIT}" ]; then
-  echo "billing-path 5xx gate: ${count} authorize and heartbeat 503s in ${REGION} revision ${REVISION} after ${SINCE} reach the read limit; cannot pair them all"
-  exit 1
-fi
-
-# Any of the app's five lines. The parentheses keep the ORs inside this one
+# Any of the app's six lines. The parentheses keep the ORs inside this one
 # term.
-line_query="${revision_scope}
-(textPayload:\"INFO trusted_router.routes.internal.gateway billing.lease_headroom_unavailable \" OR textPayload:\"INFO trusted_router.routes.internal.gateway billing.credit_rebalance_busy \" OR textPayload:\"INFO trusted_router.routes.internal.gateway billing.strict_budget_busy \" OR textPayload:\"INFO trusted_router.routes.internal.gateway billing.credit_headroom_raced \" OR textPayload:\"INFO trusted_router.routes.internal.gateway billing.heartbeat_owner_retry \")"
+line_filter='(textPayload:"INFO trusted_router.routes.internal.gateway billing.lease_headroom_unavailable " OR textPayload:"INFO trusted_router.routes.internal.gateway billing.credit_rebalance_busy " OR textPayload:"INFO trusted_router.routes.internal.gateway billing.strict_budget_busy " OR textPayload:"INFO trusted_router.routes.internal.gateway billing.credit_headroom_raced " OR textPayload:"INFO trusted_router.routes.internal.gateway billing.heartbeat_owner_retry " OR textPayload:"INFO trusted_router.routes.settlements billing.settle_frontdoor_failed ")'
+
+echo '[]' >"${work}/requests.json"
+echo '[]' >"${work}/overlap.json"
+echo '[]' >"${work}/marks.json"
+
+# Add the read in $1.new.json to what earlier attempts read. A 503 seen once
+# counts for the rest of this call, even when a later read leaves it out. Mark
+# lines are not kept: a pass needs its marks in the read that passes.
+keep_seen() {
+  python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --keep-seen \
+    "${work}/$1.json" "${work}/$1.new.json" >"${work}/$1.seen.json" &&
+    mv "${work}/$1.seen.json" "${work}/$1.json"
+}
 
 attempt=0
+confirmations=0
 while :; do
+  # Re-read requests together with lines on every attempt so a later retry's
+  # mark line cannot excuse an earlier unmarked 503 from a stale snapshot.
+  gcloud logging read "${request_scope}
+${lease_503_shape}" \
+    --project="${PROJECT_ID}" \
+    --limit="${LEASE_503_LIMIT}" \
+    --order=desc \
+    --format='json(insertId,timestamp,trace,httpRequest.requestUrl,httpRequest.status,httpRequest.latency)' >"${work}/requests.new.json"
+
+  if ! keep_seen requests || ! count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/requests.json")"; then
+    echo "billing-path 5xx gate could not read 503 request logs in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
+    exit 1
+  fi
+  if [ "${attempt}" -eq 0 ] && [ "${count}" -eq 0 ]; then
+    set +e
+    report="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" "${work}/requests.json" "${work}/requests.json")"
+    status=$?
+    set -e
+    if [ "${status}" -eq 0 ]; then
+      echo "billing-path 5xx gate passed for ${REGION} revision ${REVISION}"
+      exit 0
+    fi
+    echo "${report}"
+    echo "billing-path 5xx gate could not evaluate ${REGION} revision ${REVISION} after ${SINCE} (helper exit ${status}; 2 is an unreadable log read or setting); failing closed"
+    exit 1
+  fi
+  if [ "${count}" -ge "${LEASE_503_LIMIT}" ]; then
+    echo "billing-path 5xx gate: ${count} authorize, heartbeat and settle 503s in ${REGION} revision ${REVISION} after ${SINCE} reach the read limit; cannot pair them all"
+    exit 1
+  fi
+
+  if ! attempt_line_cutoff="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --line-cutoff "${work}/requests.json" "${LINE_CUTOFF}")"; then
+    echo "billing-path 5xx gate could not compute mark line cutoff in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
+    exit 1
+  fi
+  line_query="${revision_scope}
+timestamp<=\"${attempt_line_cutoff}\"
+${line_filter}"
   gcloud logging read "${line_query}" \
     --project="${PROJECT_ID}" \
-    --limit="$((LEASE_503_LIMIT * 2))" \
+    --limit="${LINE_LIMIT}" \
     --order=desc \
-    --format='json(timestamp,textPayload)' >"${work}/lines.json"
+    --format='json(insertId,timestamp,textPayload)' >"${work}/lines.json"
+  if ! line_count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/lines.json")"; then
+    echo "billing-path 5xx gate could not read mark lines in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
+    exit 1
+  fi
+  if [ "${line_count}" -ge "${LINE_LIMIT}" ]; then
+    echo "billing-path 5xx gate: ${line_count} mark lines in ${REGION} revision ${REVISION} after ${SINCE} reach the read limit; cannot pair them all"
+    exit 1
+  fi
+  # A request that started after the cutoff is not judged here, but a mark read
+  # for a request still running at the cutoff may be the later one's. Read those
+  # too, so such a mark is ambiguous and excuses neither.
+  if ! latest_end="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --line-cutoff "${work}/requests.json" "${CUTOFF}")"; then
+    echo "billing-path 5xx gate could not compute the overlap cutoff in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
+    exit 1
+  fi
+  if [ "${latest_end}" != "${CUTOFF}" ]; then
+    gcloud logging read "${revision_scope}
+timestamp>\"${CUTOFF}\"
+timestamp<=\"${latest_end}\"
+${lease_503_shape}" \
+      --project="${PROJECT_ID}" \
+      --limit="${LEASE_503_LIMIT}" \
+      --order=desc \
+      --format='json(insertId,timestamp,trace,httpRequest.requestUrl,httpRequest.status,httpRequest.latency)' >"${work}/overlap.new.json"
+    if ! keep_seen overlap || ! overlap_count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/overlap.json")"; then
+      echo "billing-path 5xx gate could not read overlapping 503 request logs in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
+      exit 1
+    fi
+    if [ "${overlap_count}" -ge "${LEASE_503_LIMIT}" ]; then
+      echo "billing-path 5xx gate: ${overlap_count} overlapping 503s in ${REGION} revision ${REVISION} after ${SINCE} reach the read limit; cannot pair them all"
+      exit 1
+    fi
+  fi
   set +e
-  report="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" "${work}/requests.json" "${work}/lines.json")"
+  report="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" "${work}/requests.json" "${work}/lines.json" "${work}/overlap.json")"
   status=$?
   set -e
+  # On every evaluated read, so that a mark an unpaired read returned counts as
+  # seen by the next.
+  if [ "${status}" -le 1 ]; then
+    if ! waiting="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --unconfirmed "${work}/requests.json" "${work}/lines.json" "${work}/overlap.json" "${CUTOFF}" "${work}/marks.json")"; then
+      echo "billing-path 5xx gate could not check the marks written after the cutoff in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
+      exit 1
+    fi
+    if [ "${status}" -eq 0 ] && [ "${waiting}" != "0" ]; then
+      # A mark written after the cutoff may be a later request's whose own log
+      # has not arrived yet. Pass only once each excused request has a mark that
+      # an earlier read returned too.
+      if [ "${confirmations}" -gt "${LINE_RETRIES}" ]; then
+        echo "${report}"
+        echo "billing-path 5xx gate: the marks written after the cutoff kept changing in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
+        exit 1
+      fi
+      confirmations=$((confirmations + 1))
+      sleep "${LINE_RETRY_SECONDS}"
+      continue
+    fi
+  fi
   if [ "${status}" -eq 0 ]; then
     echo "${report}"
-    echo "billing-path 5xx gate passed for ${REGION} revision ${REVISION} (authorize 503s all lease headroom, rebalance busy, strict budget busy or headroom raced; heartbeat 503s all owner retry)"
+    echo "billing-path 5xx gate passed for ${REGION} revision ${REVISION} (authorize 503s all lease headroom, rebalance busy, strict budget busy or headroom raced; heartbeat 503s all owner retry; settle 503s all frontdoor failed)"
     exit 0
   fi
   if [ "${status}" -eq 3 ]; then
     echo "${report}"
-    echo "billing-path 5xx detected in ${REGION} revision ${REVISION} after ${SINCE}: more heartbeat owner-retry 503s than one region's rollout may excuse (TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE)"
+    case "${report}" in
+      *"heartbeat owner-retry 503s:"*)
+        echo "billing-path 5xx detected in ${REGION} revision ${REVISION} after ${SINCE}: more heartbeat owner-retry 503s than one region's rollout may excuse (TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE)"
+        ;;
+    esac
+    case "${report}" in
+      *"settle frontdoor-failed 503s:"*)
+        echo "billing-path 5xx detected in ${REGION} revision ${REVISION} after ${SINCE}: more settle frontdoor-failed 503s than one region's rollout may excuse (TR_BILLING_5XX_SETTLE_UNAVAILABLE_ALLOWANCE)"
+        ;;
+    esac
     exit 1
   fi
   if [ "${status}" -ne 1 ]; then
@@ -152,7 +303,7 @@ while :; do
   fi
   if [ "${attempt}" -ge "${LINE_RETRIES}" ]; then
     echo "${report}"
-    echo "billing-path 5xx detected in ${REGION} revision ${REVISION} after ${SINCE}: authorize 503 not paired with a lease-headroom, rebalance-busy, strict-budget-busy or headroom-raced line, or heartbeat 503 not paired with an owner-retry line"
+    echo "billing-path 5xx detected in ${REGION} revision ${REVISION} after ${SINCE}: authorize 503 not paired with a lease-headroom, rebalance-busy, strict-budget-busy or headroom-raced line, or heartbeat 503 not paired with an owner-retry line, or settle 503 not paired with a frontdoor-failed line"
     exit 1
   fi
   attempt=$((attempt + 1))

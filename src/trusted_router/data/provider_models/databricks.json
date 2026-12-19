@@ -310,7 +310,7 @@
         "reasoning",
         "prompt_caching"
       ],
-      "routable": true,
+      "routable": false,
       "account_rate_limit_request": {
         "tier": 2,
         "status": "submitted",
@@ -320,9 +320,11 @@
       },
       "input_token_price_per_m": 1400000,
       "output_token_price_per_m": 4400000,
-      "cached_input_token_price_per_m": 260000
+      "cached_input_token_price_per_m": 260000,
+      "missing_since": "2026-12-18",
+      "routable_reason": "delisted-upstream"
     }
   ],
-  "generated_at": "2026-12-12T12:02:16Z",
+  "generated_at": "2026-12-19T03:16:29Z",
   "model_count": 11
 }

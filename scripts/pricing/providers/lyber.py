@@ -59,8 +59,21 @@ def normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         offering = meta.get("offering")
         policy = _OFFERING_POLICIES.get(offering) if isinstance(offering, str) else None
         billing = row.get("billing")
+        # One existing checkpoint changed offering without changing its
+        # self-hosted billing version. Withhold its price and canary until
+        # they agree; no other version or unknown contract is exempt.
+        conflicting = (
+            model == "ergo-abliterated" and offering == "hosted"
+            and isinstance(billing, dict)
+            and billing.get("price_version") == "ergo-abliterated-20261202-v1"
+            and billing.get("billing_policy") == _OFFERING_POLICIES["self_hosted"]
+        )
+        # The hosted service renamed its token meter. Keep the new version
+        # separate from self-hosted policies and validate the same three axes.
+        hosted_v1 = (offering == "hosted" and isinstance(billing, dict)
+                     and billing.get("billing_policy") == "lyber-hosted-usage-v1")
         if (not policy or not isinstance(billing, dict) or billing.get("currency") != "USDC"
-                or billing.get("billing_policy") != policy
+                or (billing.get("billing_policy") != policy and not hosted_v1 and not conflicting)
                 or not isinstance(billing.get("price_version"), str) or not billing["price_version"].strip()
                 or billing.keys() - (_RATES.keys() | {"currency", "billing_policy", "price_version", "reservation_preview_url"})):
             raise ValueError("lyber: unrecognized billing contract")
@@ -77,6 +90,10 @@ def normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         ctx, out = row.get("context_length"), meta.get("max_output_tokens")
         if type(ctx) is not int or type(out) is not int or not 0 < out <= ctx:
             raise ValueError("lyber: invalid model limits")
+        if conflicting:
+            # Shared discovery retains all-zero rows for immediate disablement
+            # but excludes them from the price index and paid-path probes.
+            prices = {"prompt": "0", "completion": "0"}
         result.append({"id": model, "name": row.get("name") or model, "pricing": prices,
                        "context_length": ctx, "max_output_tokens": out,
                        "input_modalities": ["text"], "output_modalities": ["text"],
@@ -87,6 +104,7 @@ def normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 CATALOG = DirectOpenAIProvider(DirectOpenAIProviderSpec(
     slug="lyber", base_url="https://api.lyber.ai/v1", api_key_env="LYBER_API_KEY",
     explicit_model_map={}, model_id_resolver=canonical_model_id, normalize_rows=normalize_rows,
+    reviewed_unpriced_model_ids=frozenset({"lyber/ergo-abliterated"}),
     canary_max_tokens=256, canary_prompt="Reply with only PONG.", canary_expected_content="PONG",
     canary_require_usage=True, canary_require_message=True, canary_require_model_match=True,
 ), manifest_path=MANIFEST_PATH)

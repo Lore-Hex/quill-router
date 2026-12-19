@@ -30,8 +30,9 @@ type CloseResult struct {
 // the remaining allocation as a commit's return does (applyMoney), from the
 // last donor first, each part freed on its shard, repaying debt first, and
 // lets the lease's row go, its packs with it, once no pack's work is
-// pending. Appends read the state the close writes, so one that races the
-// close is refused or lands before it.
+// pending and no open authorization row names the lease. Appends read the
+// state the close writes, so one that races the close is refused or lands
+// before it.
 func (s *Store) CloseLease(ctx context.Context, ref LeaseRef, readVersion int64, drainRead, now time.Time) (CloseResult, error) {
 	var out CloseResult
 	resp, err := s.client.ReadWriteTransactionWithOptions(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
@@ -113,7 +114,14 @@ func (s *Store) CloseLease(ctx context.Context, ref LeaseRef, readVersion int64,
 				return fmt.Errorf("store: donor %d of %v changed inside its close", d.Shard, ref)
 			}
 		}
-		params["released"], params["retire"] = out.Released, pending == 0
+		retire := pending == 0
+		if retire {
+			_, open, err := openRowForLease(ctx, txn, ref.LeaseID, "close")
+			if err != nil {
+				return err
+			}
+			retire = !open
+		}
 		rows := 0
 		err = txn.QueryWithOptions(ctx, spanner.Statement{
 			SQL: `UPDATE tr_lease
@@ -125,7 +133,7 @@ func (s *Store) CloseLease(ctx context.Context, ref LeaseRef, readVersion int64,
 			         AND gap_seq IS NULL
 			      THEN RETURN commit_version`,
 			Params: map[string]any{"w": ref.Workspace, "l": ref.LeaseID, "read": readVersion, "released": out.Released,
-				"retire": pending == 0},
+				"retire": retire},
 		}, spanner.QueryOptions{RequestTag: tag("close")}).Do(func(row *spanner.Row) error {
 			rows++
 			return row.Column(0, &out.NewVersion)
@@ -181,10 +189,11 @@ func undecidedRows(ctx context.Context, txn *spanner.ReadWriteTransaction, ref L
 }
 
 // MarkPackDone records that a pack's pending work is done (§4.8, §4.9): its
-// records are written and its outcome published. If the lease has closed and
-// this was its last pending pack, the lease's row may then go, its packs
-// with it. It reads the lease's state, which a close writes, so the two
-// settle in either order. It reports whether this call marked it.
+// records are written and its outcome published. If the lease has closed,
+// this was its last pending pack, and no open authorization row names the
+// lease, the lease's row may then go, its packs with it. It reads the
+// lease's state, which a close writes, so the two settle in either order.
+// It reports whether this call marked it.
 //
 // Every auditor member sweeps every pack whose work is pending
 // (auditor.Pending), so members mark one lease's packs at once: the same
@@ -246,7 +255,7 @@ const lockPendingPacks = `@{LOCK_SCANNED_RANGES=EXCLUSIVE} SELECT commit_version
        WHERE work_done_at IS NULL AND workspace_id = @w AND lease_id = @l`
 
 // retireLease lets a closed lease's row go, once the transaction has found
-// no pack's work pending but the one it marks.
+// no pack's work pending and no open authorization row naming the lease.
 const retireLease = `UPDATE tr_lease SET retire_at = CURRENT_TIMESTAMP()
        WHERE workspace_id = @w AND lease_id = @l AND state = 'closed' AND retire_at IS NULL`
 
@@ -287,8 +296,9 @@ func (s *Store) markOpenPack(ctx context.Context, ref LeaseRef, version int64) (
 
 // markClosedPack marks a pack of a closed lease: it first takes the lease's
 // pending packs exclusively, so its markers decide one at a time, then marks
-// the pack if it is pending, and lets the lease's row go if no other is. A
-// closed lease stays closed, and the retirement's own guard says so.
+// the pack if it is pending, and lets the lease's row go if no other pack is
+// pending and no open authorization row names the lease. A closed lease
+// stays closed, and the retirement's own guard says so.
 func (s *Store) markClosedPack(ctx context.Context, ref LeaseRef, version int64) (bool, error) {
 	var marked bool
 	_, err := s.client.ReadWriteTransactionWithOptions(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
@@ -317,13 +327,28 @@ func (s *Store) markClosedPack(ctx context.Context, ref LeaseRef, version int64)
 		if n != 1 {
 			return fmt.Errorf("store: pack %d of %v changed inside its mark", version, ref)
 		}
-		marked = true
 		if pending > 1 {
+			marked = true
+			return nil
+		}
+		_, open, err := openRowForLease(ctx, txn, ref.LeaseID, "mark-pack-done")
+		if err != nil {
+			return err
+		}
+		if open {
+			marked = true
 			return nil
 		}
 		_, err = txn.UpdateWithOptions(ctx, spanner.Statement{SQL: retireLease, Params: ref.params()},
 			spanner.QueryOptions{RequestTag: tag("mark-pack-done")})
-		return err
+		if err != nil {
+			return err
+		}
+		marked = true
+		return nil
 	}, spanner.TransactionOptions{TransactionTag: tag("mark-pack-done")})
-	return marked, err
+	if err != nil {
+		return false, err
+	}
+	return marked, nil
 }

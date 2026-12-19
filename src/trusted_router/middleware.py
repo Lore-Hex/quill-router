@@ -47,7 +47,7 @@ from trusted_router.domains import (
     request_hostname,
 )
 from trusted_router.errors import error_response
-from trusted_router.markdown_negotiation import MarkdownNegotiationMiddleware
+from trusted_router.markdown_negotiation import RELAYED_PAGE_PATHS, MarkdownNegotiationMiddleware
 from trusted_router.request_body_limit import (
     RequestBodyLimitMiddleware,
     UnreadRequestBodyCloseMiddleware,
@@ -153,8 +153,15 @@ COOKIE_FREE_PUBLIC_ANALYTICS_PATHS = frozenset(
         "/status",
         "/status.json",
         "/status/history",
+        # Pages relayed for another site's host: never a cookie.
+        *RELAYED_PAGE_PATHS,
     }
 )
+# Regional cloud hosts (aws./azure.<domain>) run the observer surface, which
+# mounts every public page. They keep serving them, so each cloud stays
+# standalone, and their HTML answers carry noindex so search engines and
+# agents cite trustedrouter.com.
+CLOUD_MIRROR_HOST_LABELS = ("aws", "azure")
 CAMPAIGN_LANDING_PATHS = {
     # The original X creative accidentally pointed at the Bedrock group-buy
     # page. Keep its campaign identifier useful while sending future clicks to
@@ -287,7 +294,12 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
         campaign_url = _canonical_campaign_url(request)
         if campaign_url is not None:
             return RedirectResponse(url=campaign_url, status_code=307)
-        return await call_next(request)
+        response = await call_next(request)
+        if _is_cloud_mirror_hostname(settings, hostname) and response.headers.get(
+            "content-type", ""
+        ).startswith("text/html"):
+            response.headers.setdefault("X-Robots-Tag", "noindex")
+        return response
 
     @app.middleware("http")
     async def public_pageview_middleware(
@@ -608,6 +620,12 @@ def _apex_public_url(settings: Settings, request: Request, hostname: str) -> str
     return f"https://{domain}{request.url.path}{suffix}"
 
 
+def _is_cloud_mirror_hostname(settings: Settings, hostname: str) -> bool:
+    return any(
+        hostname == f"{label}.{settings.trusted_domain}" for label in CLOUD_MIRROR_HOST_LABELS
+    )
+
+
 def _canonical_campaign_url(request: Request) -> str | None:
     if request.method.upper() not in {"GET", "HEAD"}:
         return None
@@ -839,7 +857,7 @@ def _is_public_html_response(path: str, response: Response) -> bool:
         "/ready",
         "/openapi",
     )
-    if path.startswith(excluded) or path.endswith("_oauth_callback"):
+    if path.startswith(excluded) or path.endswith("_oauth_callback") or path in RELAYED_PAGE_PATHS:
         return False
     return "text/html" in response.headers.get("content-type", "").lower()
 

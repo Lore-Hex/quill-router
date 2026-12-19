@@ -33,7 +33,7 @@ from trusted_router.storage_models import (
     User,
     Workspace,
 )
-from trusted_router.token_auction import lifecycle, plain_grade, pricing
+from trusted_router.token_auction import lifecycle, offerable, plain_grade, pricing
 from trusted_router.token_auction.book import (
     ConflictError,
     NotFoundError,
@@ -140,6 +140,12 @@ def _provider_switcher_grants(
     ]
 
 
+# The provider access role that may create, turn on, pause, reprice, resize and
+# withdraw offers. Viewers (for example operations staff) see offers and
+# statements only.
+PROVIDER_POOL_CHANGE_ROLE = "admin"
+
+
 @dataclass(frozen=True)
 class ProviderPoolContext:
     """Authenticated provider-portal session scoped to one granted provider."""
@@ -154,6 +160,11 @@ class ProviderPoolContext:
     @property
     def provider(self) -> str:
         return self.selected_grant.provider
+
+    @property
+    def can_change_offers(self) -> bool:
+        """Only an admin grant changes offers; a viewer grant only reads them."""
+        return self.selected_grant.role == PROVIDER_POOL_CHANGE_ROLE
 
 
 def require_provider_pool_context(
@@ -202,10 +213,17 @@ def require_provider_pool_post_context(
     provider: str,
     request: Request,
 ) -> ProviderPoolContext:
-    """Enforce same-origin before authentication and provider-grant checks on every POST."""
+    """Enforce same-origin, then authentication and the provider grant, then an
+    admin grant, on every POST: each one changes an offer."""
     settings: Settings = request.app.state.settings
     _same_origin(request, settings)
-    return require_provider_pool_context(provider, request)
+    context = require_provider_pool_context(provider, request)
+    if not context.can_change_offers:
+        raise HTTPException(
+            status_code=403,
+            detail="Only an admin of this provider can change its Pool offers.",
+        )
+    return context
 
 
 ProviderPoolDep = Annotated[
@@ -353,6 +371,18 @@ def _offer_view(
         offer.status is OfferStatus.PAUSED
         and offer.paused_for == OFFER_PAUSED_FOR_ERRORS
     )
+    # The grades follow the index every day, so a live offer's model can leave
+    # its grade. The book then leaves the offer out of matching (AuctionBook
+    # offerable_now) but keeps it, and it sells again if the model returns.
+    # The same test the book's matching applies (AuctionBook offerable_now), not
+    # can_be_offered: whether the grade is switched on is a separate matter.
+    not_selling = offer.status is OfferStatus.LIVE and not offerable.is_offerable(
+        offer.grade, offer.provider, offer.model
+    )
+    # Why: the model left the grade, or it is still in the grade but this
+    # provider's route for it no longer qualifies (expired, retired, or not
+    # confidential enough for a plain grade).
+    left_grade = not_selling and not offerable.in_grade(offer.grade, offer.model)
     can_turn_on = False
     turn_on_blocked_reason: str | None = None
     if offer.status is OfferStatus.PAUSED:
@@ -375,6 +405,8 @@ def _offer_view(
         "display_name": display_name,
         "status": offer.status.value,
         "paused_for_errors": paused_for_errors,
+        "not_selling": not_selling,
+        "left_grade": left_grade,
         "limit_primary": limit_primary,
         "limit_secondary": limit_secondary,
         "limit_kind": limit_kind,
@@ -560,6 +592,8 @@ def register_provider_pool_routes(app: FastAPI) -> None:
 
         if not choices:
             create_state = "no_models"
+        elif not context.can_change_offers:
+            create_state = "viewer"
         elif not managed_workspaces:
             create_state = "no_managed_account"
         elif not allowed_managed_workspaces:
@@ -567,10 +601,15 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         else:
             create_state = "ready"
 
-        csrf_token = pool_portal.pool_offers_csrf_token(
-            context.session,
-            context.user.id,
-            context.provider,
+        # A viewer gets no forms, so no token either.
+        csrf_token = (
+            pool_portal.pool_offers_csrf_token(
+                context.session,
+                context.user.id,
+                context.provider,
+            )
+            if context.can_change_offers
+            else ""
         )
         html = render_template(
             "provider/pool_offers.html",
@@ -594,6 +633,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
             static_version=settings.release,
             flash=flash,
             csrf_token=csrf_token,
+            can_change_offers=context.can_change_offers,
             fee_percent=pool_portal.format_fee_percent(settings.auction_fee_bps),
             grade_references=grade_references,
             offers=offer_views,

@@ -154,12 +154,13 @@ rebuild.
 ## A record field the auditors must read first
 
 A new field on a settle-log record is refused by an auditor from before
-it, which then marks the lease stopped at a gap: a heartbeat record it
-refuses leaves the settle after it acknowledged past a gap, its charge
-lost. So a new field takes two releases, and no flag. The first has every
-auditor read the field and the owner state nothing new; it is deployed as
-any release is, beside auditors from before it. The second has the owner
-state the field. It is pinned only once every member runs the first or a
+it, which passes over the record with an alert. The owner's next record
+that it can read shows the gap, and the lease stops there: a settle
+acknowledged past it has its charge lost. With no such record the lease
+can close without the one refused. So a new field takes two releases, and
+no flag. The first has every auditor read the field and the owner state
+nothing new; it is deployed as any release is, beside auditors from before
+it. The second has the owner state the field. It is pinned only once every member runs the first or a
 later one: check the release each node runs, as "Taking a pinned release"
 below does, before the pin, and if a node runs an earlier release, bring
 it to the first before the second is pinned anywhere. Nodes replaced by one apply, or one at a time,
@@ -198,6 +199,54 @@ past it, or the lease is closed), and while a hold may have a ceiling an
 owner below PR 3's cuts its stream at the hold, refused rather than
 overcharged (docs/design/fast-admission-streams.md section 12.4,
 "Rollback").
+The fourth is a heartbeat's token counts and endpoint
+(`record.Snapshot.Counts` and `Endpoint`), which a reap answers with
+beside its charge. The release that reads them (#3566) leaves two of the
+service's defaults off, and the one after it, pinned as above, turns both
+on: the owner's `RecordFullHeartbeat`, which keeps them in its heartbeat, hand-off
+and reap records, and the front door's `AnswerReapSnapshot`, which gives a
+reap's answers `SnapshotSeq` (0 for a hold no heartbeat reached) and, for a
+heartbeat that had counts, `Snapshot`. No column is added: an auditor keeps
+them in `tr_lease_hold.snapshot_usage`, behind two bytes that mark the new form.
+Pin either release on the serving nodes, one at a time, and then on
+the load generator. Before the first, audit each workspace with a lease
+with that release's own `fastpathctl`, since the one a node has installed
+does not look at the holds. On a node, with the release's commit and the
+`sha256sums` of its entry ("Pinning a release"):
+
+```bash
+(
+set -euo pipefail
+DB=projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router
+AUDIT="$(mktemp -d)"
+cd "$AUDIT"
+gcloud storage cp gs://tr-fastpath-releases-quill-cloud-proxy/fastpath/COMMIT/SHA256SUMS .
+gcloud storage cp gs://tr-fastpath-releases-quill-cloud-proxy/fastpath/COMMIT/fastpathctl .
+echo "SHA256SUMS_DIGEST  SHA256SUMS" | sha256sum -c -
+sha256sum --ignore-missing -c SHA256SUMS
+chmod +x fastpathctl
+./fastpathctl -database "$DB" audit WORKSPACE
+)
+```
+
+A digest that differs ends it before the audit, with exit 1. Pin only once
+every workspace's audit exits 0 (3 is a problem it lists). An auditor of
+that release refuses a commit that writes a hold whose snapshot is not
+whole, and never reaps a hold that has none and that no hand-off listed, so
+its lease cannot close.
+
+Once the second has run on any node, no node goes below the first: an
+auditor from before it cannot read the records and passes over them with an
+alert, so their lease stops at the gap or closes without them, and it reads
+the column's new form as the old, so that a reap's record loses the counts
+and the endpoint. Turning the two defaults off
+again is safe only while the router does not send the fields. Once it does,
+an owner with them off drops the counts, and a stream admitted then can be
+reaped without them; and step 4's last router release, whose reaper
+records what the answers say, takes one without `SnapshotSeq` as a hold
+not yet decided. So roll back in the order of "Later step 4 rollback
+sequence" (below), the senders before these two, and going forward again
+repeats its wait for older streams from the new start.
 
 The holds' tables are the same kind of gate, for the stops rather than
 the auditors: a release carrying holds is pinned, and its `fastpathctl`
@@ -205,12 +254,99 @@ and `fastpathwatch` used, only once `tr_fastpath_workspace_hold` and
 `tr_fastpath_kill` are found created or already present in a successful
 control-plane deploy's migration step ("Taking a pinned release").
 
-A field on a front door's or an owner's request (`EchoGranted` on a
-heartbeat) is refused by a node from before it, which decodes strictly. It
-is sent only when set, so nothing changes until a gateway sets it: owners
-take it before front doors, and the control plane sets it only once every
-owner and front door runs a release that takes it (check as "Taking a
-pinned release" below does).
+A field on a front door's or an owner's request (`EchoGranted`, or `Counts`
+and `Endpoint`, on a heartbeat) is refused by a node from before it, which
+decodes strictly. It is sent only when set, so nothing changes until a
+gateway sets it: owners take it before front doors, and the control plane
+sets it only once every owner and front door runs a release that takes it
+(check as "Taking a pinned release" below does). `Counts` and `Endpoint`
+wait longer: the first release of the fourth case above takes them, and its
+owners drop them. The control plane sets `TR_FASTPATH_HEARTBEAT_FIELDS` only
+once every node runs the second, with both defaults on, and the control
+plane's own readers of the answers serve everywhere. It is on (#3592). Before
+any node goes back to the release before the second, revert #3592, which sets
+it to false in `scripts/deploy/rollout.sh` and in the test that pins that line,
+and wait for that deploy in every region. Turning it on again starts step 4's
+census over ("Running the lease census" below).
+
+The winning full record's SHA-256 (`Digest`, 32 bytes in standard padded base64,
+omitted when absent) on `OwnerTerminalAnswer`, `TerminalAnswer` and
+`DispositionAnswer` (docs/design/fast-admission-terminals.md section 4.2 and
+section 8 step 6) is switched by the front door's `AnswerDigest`, which starts
+off in `service.Defaults()`. It is allowed only on answers stating a winner with
+a full record (`won` with `settle` or `reap`, or `settled` with outcome
+`settled` or `reaped_snapshot`), and an answer without it stays valid. While
+`AnswerDigest` is off, `Handler` clears `Digest` on `POST /owner/terminal` (and
+whenever its `FrontDoor` is nil), `RelayTerminal` clears it on
+`POST /peer/terminal`, and `FrontDoor` leaves it out of `/v1/settle`,
+`/v1/refund` and `/v1/disposition`, so no wire answer carries one. (One answer
+of this release differs with every switch off: a settle or refund that goes to
+the drain log, for an authorization that already has a row there, its own or
+another terminal's, is answered with the written disposition when that is
+final and can be read, where it was answered `recorded` before.)
+Because every reader decodes strictly and refuses an unknown field, pin the
+reader release on every front door and owner node and the load generator, and
+deploy the control plane's reader in every region, before turning `AnswerDigest`
+on. The settle drain is a reader with a deploy of its own, after the regions':
+check that the `trusted-router-settle-drain` service's serving revision in
+`us-central1` runs the reader too and the one before it has drained away, or
+its leased retries fail and are parked. No
+schema or settle-log record change is required; rolling back clears
+`AnswerDigest` on every node before any reader, the settle drain among them,
+rolls back.
+
+A settle's origin and its full record's publish interval (from when the front
+door began publishing to when Pub/Sub acknowledged it;
+`docs/design/fast-admission-terminals.md` section 4.3 and section 8 step 6) are
+switched by two booleans that both start off in `service.Defaults()`:
+
+- `frontdoor.Config.SendOrigin` sends `Origin`, `PublishBegan` and
+  `PublishAcked` (omitted when empty or zero) on `OwnerTerminal` across
+  `Owners.Terminal` and `Peers.Terminal` (in `terminalAt` and `RelayTerminal`).
+  While it is off, a front door sends none of the three to an owner or a peer
+  (including when relaying or routing to an in-process owner); receiving them on
+  `POST /owner/terminal`, `POST /peer/terminal` or `Local.Terminal` needs no
+  switch.
+- `owner.Config.RecordOrigin` writes `origin`, `began` and `acked` (omitted when
+  empty or zero) on a settle record in the settle log, for both direct settles
+  and adopted drain-log rows. While it is off, every settle-log record keeps its
+  prior bytes.
+
+The control plane has a switch of its own, `TR_FASTPATH_FULL_RECORD`. With it
+on, both the routers of every region and the settle drain
+(`trusted-router-settle-drain`, which copies the setting when it is deployed)
+state an `Origin` on each settle they send (but for one whose full record is
+over 2 MiB, which goes in the short form with none), and a front door of the
+release before answers 400.
+
+Two paths carry them without a switch: the record-topic message carries the
+`origin` attribute (`settlelog.OriginAttr`) whenever `SettleOf.Origin` is set,
+which an older stager ignores; and `store.Append` writes `origin`,
+`publish_began` and `publish_acked` to `tr_lease_drain` directly because those
+columns (and `tr_lease_staged.origins`) already exist before this release runs.
+Because owners, peers and auditors decode strictly and refuse unknown fields,
+run this release on every node (front door, owner and auditor) before running
+it on the load generator (which sends `Origin: "sync"`) and before turning on
+`SendOrigin` and `RecordOrigin` in a later release. Terraform has one pin for
+the nodes and the load generator, so this is the order in which they are
+restarted onto it. A front door of the release
+before refuses a settle that states an origin, whatever the two switches say.
+On rollback, first stop every sender of an origin, before any front door goes
+back:
+
+1. stop the load generator or put it back;
+2. set `TR_FASTPATH_FULL_RECORD` to false on the routers of every region, then
+   deploy the settle drain, which keeps its copied value until then;
+3. check that no revision with the setting on still serves, of the routers in
+   any region or of `trusted-router-settle-drain` in `us-central1`, and that the
+   revisions before have drained away. A drain still sending origins to a front
+   door that went back has its settles refused and parked;
+4. have the gateways send no origin.
+
+Then turn
+`SendOrigin` and `RecordOrigin` off before rolling back any reader, and keep
+auditors on a release that reads `origin`, `began` and `acked` while any settle
+record carrying them may still be unread.
 
 ## Turning the edge on
 
@@ -480,6 +616,23 @@ the migration step of a successful control-plane deploy at or after the
 merge. Until then, turn a workspace off with the `fastpathctl` of the
 release before holds (`fastpath-turn-off.md`, "When disable fails").
 
+**Never pin below the retirement guard release (`6cca24c2e`) once
+`lease_id` has been written.** Once any node has run the release that
+writes `lease_id` on leased authorization rows
+(`docs/design/fast-admission-terminals.md` section 4.1, step 4), never
+pin any node below `6cca24c2e`. An older retiring node does not check
+`tr_gateway_authorization_by_lease`, so it can retire a lease underneath
+an open row that already carries `lease_id`, and the later backfill for
+rows missing `lease_id` cannot repair that row. This floor overrides
+older rollback targets named in earlier sections of this runbook
+(including `ffb606338`, a release before #2903, a release before the
+publish-wait change, and any release below PR 4). Once the later full-heartbeat
+or reaper releases of step 4 are active, roll back the reaper and the zero-reap
+mark's writers on the router before rolling back any Go release, roll back the
+router's heartbeat senders before their Go writers, and keep Go readers that
+accept the newer records rather than pinning back to `6cca24c2e` (see
+"Writing `lease_id` on leased rows: the release order" below).
+
 For each node, one at a time, the other serving:
 
 1. Mark it leaving and wait for its leases, as "For each node replaced"
@@ -583,18 +736,32 @@ An owner sends a settle log batch whose Publish call is unanswered after
 three more times, each within the publish deadline, so a call the server
 holds does not hold the lease's key for the whole 5 s (2026-11-16, #2671).
 It never hedges a batch past 64 KiB, and hedges stay within about a tenth
-of calls beyond a burst of ten. The owner's minute line counts it:
+of calls beyond a burst of a hundred. A node runs the burst of a hundred,
+and logs `hedges_withheld_size`, only once it runs a release with that
+change; a release before it has a burst of ten and no such field ("Taking a
+pinned release", and `infra/fastpath.tf` for what is pinned). On 2026-12-11
+one owner node's settle log records waited seconds to be acknowledged while
+the other node's did not. The minute line measures that wait from hand-over,
+queueing and republishing included, not each call. The hedges that node sent
+nearly all won, and nearly every publish failure of the week before came in
+a minute in which a hedge was withheld. Minute totals cannot show the order
+within a minute, but they fit a bank of ten spent early in a stall, leaving
+later held batches with no further copy; the busiest minute asked for about
+ten times what that bank held. The owner's minute line counts it:
 `publish_calls` (batches sent), `publish_hedges`, `hedges_won` (batches a
-hedge acknowledged) and `hedges_withheld` (by size or budget). Hedges well
-past a tenth of `publish_calls`, or `hedges_withheld` climbing, mean the
-settle log is slow throughout, not a few held calls; hedge losers also show
-as `cancelled` in the topic's `send_request_count`.
+hedge acknowledged), `hedges_withheld` (by size or budget, a batch's first
+hedge or a later one) and `hedges_withheld_size` (of those, by size). None
+of these alone says the settle log is slow throughout: hedges
+past a tenth of `publish_calls` can be a short stall spending banked
+hedges, and `hedges_won=0` with hedges sent can be first calls that answered
+before their hedges did. Read them beside `publish_failures`, `ack_max_ms`
+and the topic's `send_request_count` by response code. Hedge losers can
+appear there as `cancelled`; a loser that had already answered or failed
+does not, and the topic does not say which requests were hedges.
 
-Turning it off, fastest first:
+Turning it off:
 
-1. **Any node:** pin the release before #2671 ("Taking a pinned release").
-   This works on every node whatever script it was created with.
-2. **A node created from the script that reads `fastpath-settle-hedge`**
+1. **A node created from the script that reads `fastpath-settle-hedge`**
    (check: `gcloud compute instances describe NODE --zone=ZONE
    --project=quill-cloud-proxy --format='value(metadata.items.startup-script)'
    | grep -c settle-hedge` is not 0): in `infra/fastpath.tf` set
@@ -609,6 +776,16 @@ Turning it off, fastest first:
    change: mark it leaving, wait for its leases and the balancer, stop the
    unit, run `sudo google_metadata_script_runner startup`, and read
    `-settle-hedge 0` back from the running process. A reset is not enough.
+2. **Back to a bank of ten, hedges still on:** pin the release before the
+   bank of a hundred (`ffb606338`, or any later release without it) and take
+   it as "Taking a pinned release" says. Not a release from before #2671:
+   today's nodes pass `-edge-decide-cache-wait`, which those releases do not
+   take, so their unit would not start ("A flag the unit passes"). Once the
+   release that writes `lease_id` has run on any node, never pin `ffb606338`
+   or any release below the retirement guard release (`6cca24c2e`):
+   `ffb606338` lacks the retirement guards ("Taking a pinned release"), so
+   use `fastpath_settle_hedge = "0"` above instead of pinning below
+   `6cca24c2e`.
 
 The script refuses any value but `0` or `1ms` to `9999ms` before writing the
 unit. The attribute is set only with a pinned release that takes
@@ -773,7 +950,10 @@ alone turns nothing off where a node carries one: with the fleet value
   does not take, and its unit then stops before either role starts ("A flag
   the unit passes"). Each node takes the pin by a reset whose script run
   writes the unit, so it writes none of the flag once the attribute is
-  absent.
+  absent. Once the release that writes `lease_id` has run on any node,
+  never pin a release before #2903 or any release below the retirement
+  guard release (`6cca24c2e`) ("Taking a pinned release"); turn the wait
+  off with the values above instead.
 
 The script refuses any value but `0` or `1ms` to `250ms`, and the attribute
 without `fastpath-edge-decide` `"true"`, before writing the unit.
@@ -803,18 +983,19 @@ appended to the drain log with the cause `budget`.
 Each node writes the front door's line once a minute, beside the owner's:
 
 ```
-fastpath front door: published=N publish_max_ms=N published_late=N calls_short=N failed_publish_timeout=N failed_publish_error=N failed_gone=N failed_owner=N failed_append=N failed_disposition=N
+fastpath front door: published=N publish_max_ms=N published_late=N calls_short=N failed_publish_timeout=N failed_publish_error=N failed_gone=N failed_owner=N failed_append=N failed_disposition=N failed_admit_envelope=N
 ```
 
 `published` counts settles whose full record was acknowledged,
 `publish_max_ms` the longest wait for one, and `published_late` those past
 0.25 s, each a settle the release before answered `failed`. `calls_short`
 counts calls to owners and peers left less than their wait that did not
-answer. The `failed_*` fields are the terminals answered `failed`, by why: a
+answer. The `failed_*` fields are the answers returned `failed`, by why: a
 publish not acknowledged within 0.7 s (`publish_timeout`) or failed
 (`publish_error`), the control plane's request ended first (`gone`), the
-owner's own `failed` (`owner`), the drain log append failed (`append`), or a
-refused append's disposition read failed (`disposition`). So the next
+owner's own `failed` (`owner`), the drain log append failed (`append`), a
+refused append's disposition read failed (`disposition`), or an owner's
+admitted envelope failed `OpenWith` (`admit_envelope`). So the next
 `why=settle: failed` names its cause in the node's journal:
 
 ```bash
@@ -826,7 +1007,9 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
 `failed_publish_timeout` climbing with `publish_max_ms` near 700 means the
 record topic is slower than any wait the budget allows; compare its
 `topic_send_request_latencies`. There is no flag: going back to the 0.25 s
-wait is pinning the release before it ("Pinning a release").
+wait is pinning the release before it ("Pinning a release"). Once the
+release that writes `lease_id` has run on any node, never pin below the
+retirement guard release (`6cca24c2e`) ("Taking a pinned release").
 
 ## The money settings: required tier, allowance and floor
 
@@ -860,8 +1043,8 @@ step done before the next starts:
    `--apply`; `shards_after` must read 3 on every shard:
 
    ```bash
-   uv run python scripts/provision_fastpath_p1_workspace.py --email joseph@jperla.com --tier 3 --identity-bypass
-   uv run python scripts/provision_fastpath_p1_workspace.py --email joseph@jperla.com --tier 3 --identity-bypass --apply
+   uv run python scripts/provision_fastpath_p1_workspace.py --email operator@example.com --tier 3 --identity-bypass
+   uv run python scripts/provision_fastpath_p1_workspace.py --email operator@example.com --tier 3 --identity-bypass --apply
    ```
 
    The production workspace holds two operator grants of $100 (provider
@@ -1132,7 +1315,9 @@ pinned release" does:
 3. While any leased stream is open, no node's release goes below 2b, and
    the control plane's below Python's increment 3. To go further back, turn
    the streams settings off and wait out a hold's life (2 h 20 min) plus
-   the grace plus the drain's overdue allowance first.
+   the grace plus the drain's overdue allowance first. Once the release
+   that writes `lease_id` has run on any node, never pin any Go node below
+   the retirement guard release (`6cca24c2e`) ("Taking a pinned release").
 
 ## Holds: the backfill, the arm, the pause and rolling back below them
 
@@ -1241,6 +1426,11 @@ transaction as its backfill. It exits:
 
 ### Rolling back below PR 4
 
+Once the release that writes `lease_id` has run on any node, never pin
+any Go node below the retirement guard release (`6cca24c2e`), which is
+past PR 4 ("Taking a pinned release"): this pre-PR 4 rollback applies
+only before any `lease_id` writer has run.
+
 1. Before any node or `fastpathctl` goes back to a release without PR 4,
    while PR 4's binary is still in hand: `fastpathctl -database $DB
    enabler pause`. Setting the enabler's mode to `off` is not enough: it
@@ -1278,3 +1468,1625 @@ transaction as its backfill. It exits:
 
 The hold tables are schema and stay through a rollback; an older binary
 does not read or write them.
+
+## Writing `lease_id` on leased rows: the release order
+
+`docs/design/fast-admission-terminals.md` section 4.1 (step 4). The release
+that writes `lease_id` on leased authorization rows and checks `tr_lease`
+(`retire_at` and `admit_floor`) in the admitting transaction has a strict
+release and rollback order:
+
+1. **The retirement guard release everywhere first.** Before any node runs
+   this release, every node that can retire a lease (every auditor and every
+   node whose close or last-pack path retires leases) must already be running
+   the retirement guard release (`6cca24c2e` or later). Verify every node as
+   "Taking a pinned release" checks it: `/opt/fastpath/release` at or past
+   `6cca24c2e`, and `sha256sum` of the running process's binary
+   (`/proc/$(systemctl show fastpath -p MainPID --value)/exe`) equal to the
+   installed `/opt/fastpath/fastpath`. An older retiring node does not check
+   `tr_gateway_authorization_by_lease`, so it can retire a lease after a
+   guarded insert commits a row naming it; section 4.1's later backfill
+   repairs only rows missing `lease_id`, so a row already carrying `lease_id`
+   under a prematurely retired lease escapes that repair.
+2. **Router deployment and activation.** The router side deploys with the
+   control plane in any order relative to step 1: while every front door is
+   on an older release (which omits `Lease` from `/v1/authorize`), Python
+   writes NULL `lease_id` and issues no `tr_lease` read, keeping today's
+   exact SQL trace. An upgraded front door always opens the owner's sealed
+   envelope and answers with `Lease` (answering `failed` if `OpenWith`
+   fails, never `admitted` without `Lease`), so the first node pinned to this
+   release turns on both writers at once (the edge's insert and Python's
+   leased admission).
+3. **Load generator pin.** Go front door clients (`frontdoor.Gateway`, used
+   by the load generator) decode `/v1/authorize` answers with
+   `DisallowUnknownFields`, so an older Go client rejects `Lease`. The load
+   generator takes the same release pin as the nodes.
+4. **Never roll Go back below the guard release, and separate this release's
+   immediate rollback from the later step 4 way back.** Once this release has
+   run on any node, never pin any Go node below `6cca24c2e` (this floor
+   overrides older rollback targets named elsewhere in this runbook,
+   including `ffb606338`, a release before #2903, a release before the
+   publish-wait change, and any release below PR 4).
+   - **Immediate rollback of this writer release** (before the later step 4
+     full-heartbeat readers, full-heartbeat writers, and reaper releases have
+     run): rolling Go back to the guard release `6cca24c2e` stops new
+     `lease_id` writes while keeping the retirement guards, the retirement
+     sweep, the columns, and the indexes active for rows already written with
+     `lease_id`. Rolling forward again repeats the wait for old writers and
+     the final backfill.
+   - **Later step 4 rollback sequence** (once the later full-heartbeat
+     releases or the reaper release of step 4 have run;
+     `docs/design/fast-admission-terminals.md` section 4.4, section 5.2
+     item 1, and section 8, step 4): first, roll back the reaper and the
+     mark's writers on the router (the reaper, a settle first, both refund
+     wires and the refund drain, together) before any Go rollback. Go's
+     `lease_id` writers and heartbeat/snapshot answers stay until those
+     router writers have gone back. Next, roll back the router's heartbeat
+     senders before their Go writers. Roll each Go and router release back
+     only to the one before it, never further, keeping readers that accept
+     the newer records: do not roll Go back to `6cca24c2e` once newer
+     full-heartbeat records exist, because `6cca24c2e` predates the
+     full-heartbeat readers and its decoder
+     (`fastpath/internal/record/record.go`, `Decode`) uses
+     `DisallowUnknownFields` and rejects unknown fields. The router never
+     rolls back past its readers release (the zero-reap settle handlers stay
+     until the zero-reap gate finds no marked row, and the `times` field
+     stays). Rolling forward again repeats the wait for old writers and the
+     final backfill, and repeats the wait for older streams (admitted before
+     the router sent the heartbeat fields) before the reaper changes.
+5. **Next steps are separate.** Verifying that no old admitting node or old
+   router revision serves traffic for the wait window and running the final
+   backfill of open rows missing `lease_id` are the next steps of
+   `docs/design/fast-admission-terminals.md` section 4.1, not this release's.
+
+## Backfilling `lease_id` and running the lease census
+
+`docs/design/fast-admission-terminals.md` section 4.1 covers the remaining
+steps after both writers (the edge and the router) are live. Run them in order:
+
+1. Confirm no old `lease_id` writer remains (the old-writer wait).
+2. Run `fastpathctl lease-id-backfill -yes` until it exits `0` (clean) to fill
+   `lease_id` on pre-writer open rows.
+3. Only after that applied backfill pass exits `0`, ask
+   `fastpathctl lease-census` (for envelope key rotation and, once its router
+   release is live, for step 4's wait for older streams).
+
+The reaper change requires **both** an applied `fastpathctl lease-id-backfill -yes`
+pass exiting `0` **and** an applied `fastpathctl lease-census -yes` pass
+exiting `0` (using step 4's heartbeat-fields `T` defined below), never one or
+the other.
+
+The fast path node service account (`tr-fastpath-node`, `infra/fastpath.tf`)
+already holds `roles/secretmanager.secretAccessor` on `fastpath-envelope-key`
+and `roles/spanner.databaseUser` on `trusted-router`, so no new secret or IAM
+role is required. Before running the commands on a node, confirm the node has
+taken a pinned release whose `/opt/fastpath/fastpathctl` includes
+`lease-id-backfill` and `lease-census` ("Taking a pinned release").
+
+### 1. The old-writer wait
+
+Confirm that every serving Cloud Run control-plane revision and every admitting
+fast path node is at or past the `lease_id` writer commit, and that no older
+Cloud Run revision has served a request for an hour. The fleet audit checks
+accounting, not releases, so it is not this check.
+
+1. **Record `STOPPED_AT`.** After the `lease_id` writer rollout puts every
+   region on a revision at or past `WRITER_COMMIT_SHA` and the serving-revision
+   listing shows no old-writer revision (and, after an exit `4` from
+   `lease-id-backfill`, once the newly found old writer has been stopped),
+   record that UTC RFC 3339 timestamp ending in uppercase `Z` as `STOPPED_AT`:
+
+   ```bash
+   date -u +%Y-%m-%dT%H:%M:%SZ
+   ```
+
+   Wait until at least 1 hour and 5 minutes after `STOPPED_AT` (1 hour for the
+   observation window plus the 5-minute Monitoring aging margin below) so the
+   observation window starts at or after `STOPPED_AT`. Do **not** reuse an
+   earlier `STOPPED_AT` after an exit `4` or after **any** incomplete
+   `lease-id-backfill` pass (interrupted, killed, failed, exited with anything
+   other than `0` or `4`, or whose output was lost): verify again that no old
+   writer serves, record a **new** `STOPPED_AT` (now), and run the full wait
+   from it (see "Recovering after an incomplete pass" below).
+
+2. **Active Cloud Run revisions, aged 1-hour Monitoring query anchored to
+   `STOPPED_AT`, and post-window re-check.** Use the deploy's active-revision
+   reader (`scripts/deploy/_active_revision.sh`), which insists on a single
+   100%-traffic revision per region and reads `TR_RELEASE` and
+   `TR_SOURCE_REVISION` directly from that revision (not from
+   `latestCreatedRevisionName` or `latestReadyRevisionName`). Then query
+   `run.googleapis.com/request_count` with `view=FULL` over a 1-hour window
+   whose start time is at or after `STOPPED_AT` and whose end time is at least
+   5 minutes in the past (Cloud Run records request count at request completion,
+   samples it every 60 seconds, and can delay availability by up to 120 seconds,
+   plus margin), grouped by location and revision name. The script refuses if
+   `STOPPED_AT` is in the future, does not end in uppercase `Z`, or the window
+   starts before `STOPPED_AT`. It requires GNU coreutils `timeout` (as on Cloud
+   Shell), runs every `gcloud` call (access token fetch and both the pre- and
+   post-window revision listings) under `timeout -k 10 60` (sending `KILL` 10
+   seconds after `TERM` if a child ignores `TERM`), fetches the access token
+   into a variable and fails before any query if that fails or is empty, bounds
+   the Monitoring HTTP request with `--connect-timeout 10 --max-time 60`, and
+   suppresses `CHECKED_AT` on any timeout or failure.
+   The parser refuses incomplete or out-of-window evidence: missing or malformed
+   RFC 3339 timestamps (or non-`Z` operator/window timestamps, or invalid
+   numeric offset components in Monitoring responses), `START` before
+   `STOPPED_AT`, a window shorter than 1 hour, `END` less than 5 minutes in the
+   past, `nextPageToken`, `executionErrors`, `unreachable`, missing or empty
+   `timeSeries`, missing or empty `points`, a point whose `interval` is missing,
+   lacks `startTime` or `endTime`, has `startTime >= endTime` (zero-duration or
+   inverted), or falls outside `[START, END]`, a series whose point intervals do
+   not cover the full requested `[START, END]` window without gaps or overlaps,
+   missing or malformed counts,
+   counts outside signed INT64 (`0` to `9223372036854775807`), duplicate series,
+   or missing positive-control traffic for the current revision (no data at all
+   is a refusal, not a pass). After the query, it lists the serving revisions
+   again and requires the exact same set.
+
+   Replace `WRITER_COMMIT_SHA` with the `lease_id` writer commit hash and
+   `STOPPED_AT_RFC3339_UTC` with the UTC timestamp (ending in uppercase `Z`)
+   recorded above, then run from the repository root:
+
+   ```bash
+   WRITER_COMMIT=WRITER_COMMIT_SHA STOPPED_AT=STOPPED_AT_RFC3339_UTC bash <<'EOF'
+   set -euo pipefail
+   : "${WRITER_COMMIT:?set WRITER_COMMIT}"
+   : "${STOPPED_AT:?set STOPPED_AT}"
+   log() { printf '%s\n' "$*" >&2; }
+   if ! command -v timeout >/dev/null 2>&1; then
+     log "refusing: timeout (GNU coreutils) is required to bound external calls"
+     exit 1
+   fi
+   PROJECT_ID=quill-cloud-proxy
+   SERVICE=trusted-router
+   REGIONS=(us-central1 us-east4 europe-west4 southamerica-east1)
+   source scripts/deploy/_active_revision.sh
+   gc() { timeout -k 10 60 gcloud --project "$PROJECT_ID" "$@"; }
+
+   git rev-parse --verify "${WRITER_COMMIT}^{commit}" >/dev/null
+   export STOPPED_AT
+
+   BEFORE="$(mktemp)"
+   AFTER="$(mktemp)"
+   trap 'rm -f "$BEFORE" "$AFTER"' EXIT
+
+   list_revs() {
+     local out="$1"
+     : > "$out"
+     for region in "${REGIONS[@]}"; do
+       local rev_json name rel src
+       rev_json="$(active_revision_json "$region" false)"
+       name="$(printf '%s\n' "$rev_json" | python3 -c 'import json, sys; print(json.load(sys.stdin)["metadata"]["name"])')"
+       rel="$(revision_env "$rev_json" TR_RELEASE)"
+       src="$(revision_env "$rev_json" TR_SOURCE_REVISION)"
+       if ! git merge-base --is-ancestor "$WRITER_COMMIT" "$src"; then
+         log "refusing: ${region} ${name} (${src}) is behind ${WRITER_COMMIT}"
+         return 1
+       fi
+       printf '%s %s %s %s\n' "$region" "$name" "$rel" "$src" >> "$out"
+     done
+     sort -o "$out" "$out"
+   }
+
+   list_revs "$BEFORE"
+   cat "$BEFORE"
+
+   WINDOW="$(python3 -c '
+   import datetime as d
+   import os
+   import re
+   import time
+
+   EPOCH = d.datetime(1970, 1, 1, tzinfo=d.timezone.utc)
+   NS = 1_000_000_000
+   UTC_TS_RE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z$")
+
+   def parse_utc_ts_ns(raw):
+       if not isinstance(raw, str):
+           raise SystemExit(f"refusing: non-string timestamp: {raw!r}")
+       m = UTC_TS_RE.fullmatch(raw)
+       if not m:
+           raise SystemExit(f"refusing: malformed UTC RFC 3339 timestamp (trailing Z required): {raw!r}")
+       base, frac = m.groups()
+       try:
+           dt = d.datetime.fromisoformat(base + "+00:00")
+       except ValueError as exc:
+           raise SystemExit(f"refusing: invalid UTC RFC 3339 timestamp {raw!r}: {exc}") from exc
+       return ((dt - EPOCH) // d.timedelta(seconds=1)) * NS + int((frac or "").ljust(9, "0"))
+
+   stopped_raw = os.environ.get("STOPPED_AT", "")
+   stopped_ns = parse_utc_ts_ns(stopped_raw)
+   if stopped_ns > time.time_ns():
+       raise SystemExit("refusing: STOPPED_AT is in the future")
+   end = d.datetime.now(d.timezone.utc).replace(microsecond=0) - d.timedelta(minutes=5)
+   start = end - d.timedelta(hours=1)
+   start_ns = ((start - EPOCH) // d.timedelta(seconds=1)) * NS
+   if start_ns < stopped_ns:
+       earliest_sec = (stopped_ns + NS - 1) // NS + 3900
+       earliest = EPOCH + d.timedelta(seconds=earliest_sec)
+       start_s = start.strftime("%Y-%m-%dT%H:%M:%SZ")
+       earliest_s = earliest.strftime("%Y-%m-%dT%H:%M:%SZ")
+       raise SystemExit(
+           f"refusing: window start {start_s} is before "
+           f"STOPPED_AT {stopped_raw}; wait until at least {earliest_s}"
+       )
+   print(start.strftime("%Y-%m-%dT%H:%M:%SZ"), end.strftime("%Y-%m-%dT%H:%M:%SZ"))
+   ')"
+   read -r START END <<<"$WINDOW"
+   export START END BEFORE
+
+   if ! ACCESS_TOKEN="$(timeout -k 10 60 gcloud auth print-access-token)"; then
+     log "refusing: failed to obtain access token"
+     exit 1
+   fi
+   case "$ACCESS_TOKEN" in
+     ""|*[[:space:]]*)
+       log "refusing: empty or malformed access token"
+       exit 1
+       ;;
+   esac
+
+   curl -fsS --connect-timeout 10 --max-time 60 -G \
+     -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+     "https://monitoring.googleapis.com/v3/projects/${PROJECT_ID}/timeSeries" \
+     --data-urlencode 'filter=resource.type = "cloud_run_revision" AND resource.labels.service_name = "trusted-router" AND metric.type = "run.googleapis.com/request_count"' \
+     --data-urlencode "interval.startTime=${START}" \
+     --data-urlencode "interval.endTime=${END}" \
+     --data-urlencode 'view=FULL' \
+     --data-urlencode 'aggregation.alignmentPeriod=3600s' \
+     --data-urlencode 'aggregation.perSeriesAligner=ALIGN_SUM' \
+     --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
+     --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
+     --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
+     | python3 -c '
+   import datetime as d
+   import json
+   import os
+   import re
+   import sys
+   import time
+
+   EPOCH = d.datetime(1970, 1, 1, tzinfo=d.timezone.utc)
+   NS = 1_000_000_000
+   MAX_INT64 = (1 << 63) - 1
+   TS_RE = re.compile(
+       r"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?"
+       r"(Z|[+-]([0-9]{2}):([0-9]{2}))$"
+   )
+
+   def parse_ts_ns(raw, require_z=False):
+       if not isinstance(raw, str):
+           raise SystemExit(f"refusing: non-string timestamp: {raw!r}")
+       m = TS_RE.fullmatch(raw)
+       if not m:
+           raise SystemExit(f"refusing: malformed RFC 3339 timestamp: {raw!r}")
+       base, frac, tz, off_h, off_m = m.groups()
+       if require_z and tz != "Z":
+           raise SystemExit(f"refusing: UTC RFC 3339 timestamp must end in Z: {raw!r}")
+       if tz != "Z" and (int(off_h) > 23 or int(off_m) > 59):
+           raise SystemExit(f"refusing: invalid RFC 3339 offset in {raw!r}")
+       try:
+           dt = d.datetime.fromisoformat(base + ("+00:00" if tz == "Z" else tz)).astimezone(d.timezone.utc)
+       except ValueError as exc:
+           raise SystemExit(f"refusing: invalid RFC 3339 timestamp {raw!r}: {exc}") from exc
+       return ((dt - EPOCH) // d.timedelta(seconds=1)) * NS + int((frac or "").ljust(9, "0"))
+
+   stopped_ns = parse_ts_ns(os.environ.get("STOPPED_AT", ""), require_z=True)
+   start_raw = os.environ.get("START", "")
+   end_raw = os.environ.get("END", "")
+   start_ns = parse_ts_ns(start_raw, require_z=True)
+   end_ns = parse_ts_ns(end_raw, require_z=True)
+   now_ns = time.time_ns()
+   if stopped_ns > now_ns:
+       raise SystemExit("refusing: STOPPED_AT is in the future")
+   if now_ns - end_ns < 5 * 60 * NS:
+       raise SystemExit("refusing: END must be at least 5 minutes in the past")
+   if end_ns - start_ns < 3600 * NS:
+       raise SystemExit("refusing: window must be at least 1 hour")
+   if start_ns < stopped_ns:
+       raise SystemExit("refusing: START must be at or after STOPPED_AT")
+
+   expected = {}
+   with open(os.environ["BEFORE"], encoding="utf-8") as fh:
+       for line in fh:
+           parts = line.split()
+           if len(parts) != 4:
+               raise SystemExit(f"refusing: malformed revision line: {line!r}")
+           region, rev, _, _ = parts
+           expected[region] = rev
+   required_regions = ("us-central1", "us-east4", "europe-west4")
+   all_regions = (*required_regions, "southamerica-east1")
+   if set(expected) != set(all_regions):
+       raise SystemExit(f"refusing: expected regions {sorted(all_regions)}, got {sorted(expected)}")
+
+   data = json.load(sys.stdin)
+   if not isinstance(data, dict):
+       raise SystemExit("refusing: monitoring response is not a JSON object")
+   if data.get("nextPageToken"):
+       raise SystemExit("refusing: response truncated (nextPageToken present)")
+   exec_errors = data.get("executionErrors")
+   if exec_errors:
+       raise SystemExit(f"refusing: partial response (executionErrors: {exec_errors})")
+   unreachable = data.get("unreachable")
+   if unreachable:
+       raise SystemExit(f"refusing: incomplete response (unreachable: {unreachable})")
+
+   series = data.get("timeSeries")
+   if not isinstance(series, list) or not series:
+       raise SystemExit("refusing: no timeSeries returned (positive control failed)")
+
+   counts = {}
+   for ts in series:
+       if not isinstance(ts, dict):
+           raise SystemExit("refusing: malformed timeSeries entry")
+       res = ts.get("resource")
+       labels = res.get("labels") if isinstance(res, dict) else None
+       if not isinstance(labels, dict):
+           raise SystemExit("refusing: timeSeries missing resource.labels")
+       loc = labels.get("location")
+       rev = labels.get("revision_name")
+       if not isinstance(loc, str) or not loc or not isinstance(rev, str) or not rev:
+           raise SystemExit(f"refusing: missing location or revision_name in {labels!r}")
+       points = ts.get("points")
+       if not isinstance(points, list) or not points:
+           raise SystemExit(f"refusing: series {(loc, rev)} has no points")
+       total = 0
+       intervals = []
+       for p in points:
+           if not isinstance(p, dict) or not isinstance(p.get("value"), dict):
+               raise SystemExit(f"refusing: series {(loc, rev)} has malformed point")
+           interval = p.get("interval")
+           if not isinstance(interval, dict) or "startTime" not in interval or "endTime" not in interval:
+               raise SystemExit(f"refusing: series {(loc, rev)} point missing interval")
+           p_start = parse_ts_ns(interval["startTime"])
+           p_end = parse_ts_ns(interval["endTime"])
+           if p_start >= p_end or p_start < start_ns or p_end > end_ns:
+               raise SystemExit(
+                   f"refusing: series {(loc, rev)} point interval {interval!r} is empty or outside requested window"
+               )
+           intervals.append((p_start, p_end))
+           val = p["value"]
+           if "int64Value" not in val:
+               raise SystemExit(f"refusing: series {(loc, rev)} point missing int64Value")
+           raw = val["int64Value"]
+           if isinstance(raw, bool):
+               raise SystemExit(f"refusing: series {(loc, rev)} has boolean count")
+           if isinstance(raw, int):
+               n = raw
+           elif isinstance(raw, str) and re.fullmatch(r"[0-9]+", raw):
+               n = int(raw)
+           else:
+               raise SystemExit(f"refusing: series {(loc, rev)} has malformed count {raw!r}")
+           if n < 0 or n > MAX_INT64:
+               raise SystemExit(f"refusing: series {(loc, rev)} count outside signed INT64: {n}")
+           total += n
+           if total > MAX_INT64:
+               raise SystemExit(f"refusing: series {(loc, rev)} total count outside signed INT64: {total}")
+       covered = start_ns
+       for iv_start, iv_end in sorted(intervals):
+           if iv_start != covered:
+               raise SystemExit(
+                   f"refusing: series {(loc, rev)} point intervals do not cover requested window {start_raw}..{end_raw}"
+               )
+           covered = iv_end
+       if covered != end_ns:
+           raise SystemExit(
+               f"refusing: series {(loc, rev)} point intervals do not cover requested window {start_raw}..{end_raw}"
+           )
+       key = (loc, rev)
+       if key in counts:
+           raise SystemExit(f"refusing: duplicate series for {key}")
+       counts[key] = total
+
+   for (loc, rev), total in sorted(counts.items()):
+       print(f"{loc} {rev} {total}")
+
+   missing_control = [r for r in required_regions if counts.get((r, expected[r]), 0) <= 0]
+   if missing_control:
+       raise SystemExit(f"refusing: current revision traffic missing in {missing_control} (positive control failed)")
+
+   unexpected = [
+       (loc, rev, total)
+       for (loc, rev), total in sorted(counts.items())
+       if total > 0 and expected.get(loc) != rev
+   ]
+   if unexpected:
+       raise SystemExit(f"refusing: non-current revisions served traffic in window: {unexpected}")
+   '
+
+   list_revs "$AFTER"
+   if ! diff -u "$BEFORE" "$AFTER"; then
+     log "refusing: serving revisions changed during the check"
+     exit 1
+   fi
+   echo "cloud run wait check passed for window ${START} .. ${END}"
+   echo "CHECKED_AT=${END}"
+   EOF
+   ```
+
+   `southamerica-east1` is a warm failover region (`scripts/deploy/_lib.sh`) so
+   it may legitimately report zero traffic when idle; it is still checked for
+   100% active revision identity (before and after) and against unexpected
+   revisions. The three active serving regions (`us-central1`, `us-east4`,
+   `europe-west4`) must each show positive traffic on their current revision as
+   a positive control. If the script refuses for any reason (incomplete
+   response, missing control traffic, non-current revision traffic, a window
+   starting before `STOPPED_AT`, a timeout, or a revision change), resolve the
+   cause, verify again that no old writer serves and record a new `STOPPED_AT`
+   (now) if an old writer was stopped (or after any incomplete backfill pass),
+   wait until a full aged hour starts at or after `STOPPED_AT` with only the
+   current revision serving, and re-run.
+
+3. **Every admitting and edge node's release and running binary.** List the
+   fast path instances (skip `tr-fastpath-loadgen`, which does not admit):
+
+   ```bash
+   (
+     set -eu
+     if ! command -v timeout >/dev/null 2>&1; then
+       echo "refusing: timeout (GNU coreutils) is required to bound external calls" >&2
+       exit 1
+     fi
+     timeout -k 10 60 gcloud compute instances list --project=quill-cloud-proxy \
+       --filter='name~^tr-fastpath- AND name!=tr-fastpath-loadgen' \
+       --format='table(name,zone,status)'
+   )
+   ```
+
+   On each running admission or edge node (for example `tr-fastpath-17` in
+   `us-central1-a` and `tr-fastpath-18` in `us-central1-b`), run the check from
+   "Taking a pinned release" step 3 (wrapped so a failure stops immediately
+   without leaking `set -eu` into your shell):
+
+   ```bash
+   (
+     set -eu
+     cat /opt/fastpath/release
+     pid="$(systemctl show fastpath -p MainPID --value)"
+     case "$pid" in
+       ''|[!123456789]*|*[!0123456789]*)
+         echo "refusing: invalid fastpath MainPID: ${pid}" >&2
+         exit 1
+         ;;
+     esac
+     sudo sha256sum "/proc/${pid}/exe" /opt/fastpath/fastpath
+   )
+   ```
+
+   `/opt/fastpath/release` must be at or past the writer commit, and the two
+   `sha256sum` digests must match (remember a reset alone leaves the old binary
+   running until `sudo systemctl restart fastpath` after marking leaving and
+   draining). If any node had to be replaced or restarted off an older binary,
+   record a new `STOPPED_AT` and repeat the aged wait above.
+
+4. **Record `CHECKED_AT`.** Once the Cloud Run check and node binary check both
+   pass, record `CHECKED_AT` as the verified window's `END` timestamp printed
+   by step 2 (`CHECKED_AT=...`), not the current time. This is enough because
+   the window proves no old writer ran from its start to its end, every old
+   writer stopped before its start, and any row lacking `lease_id` committed
+   after its end is reported late (the backfill treats commits at or after
+   `CHECKED_AT` as late).
+
+### 2. Running the final backfill on a node
+
+`fastpathctl lease-id-backfill` walks every open reservation through
+`tr_reservation_by_expiry` with `settled = false` in bounded pages (default 500
+rows per page; no limit on the total). The page limit bounds only each Spanner
+page read, not process memory: the run-wide identity and hold-tracking maps
+grow with the number of open authorizations walked (about 330 MiB per million
+on 64-bit Go for ordinary already-set rows, excluding transient allocations, GC
+headroom, Spanner buffers, and review lists), so the page limit does not bound
+them. The first page read fixes a Spanner read timestamp (`read_at`), and
+every later page across both phases (`expires_at IS NULL`, then
+`expires_at IS NOT NULL`) reads at that exact timestamp
+(`spanner.ReadTimestamp`), so each open reservation at that snapshot is counted
+once even if heartbeats move `expires_at` forward mid-walk. Rows inserted after
+that snapshot timestamp are new writers' rows and carry `lease_id` by
+construction once the old-writer wait passed. If `-checked-at` is later than
+`read_at`, the command refuses (exit `2`) without writing anything.
+
+For each walked open reservation, a NULL or empty `authorization_id` or an
+`authorization_id` absent from `tr_gateway_authorization` fails closed into
+`linkage_mismatch_ids` (listed by `reservation_id`), is never written, and
+blocks a clean result. For each found authorization, it checks
+`tr_gateway_authorization.reservation_id`, `tr_gateway_authorization.key_hash`,
+`tr_reservation.workspace_id` (must equal
+`tr_gateway_authorization.workspace_id`), `tr_reservation.key_hash` (must equal
+`tr_gateway_authorization.key_hash`), and (for open authorizations)
+`tr_reservation_by_authorization` at `read_at` to establish that the walked
+reservation is that authorization's own reservation, shares its workspace and
+key hash, and is the only reservation pointing at it before deduplicating,
+judging lateness, or writing. For every open authorization it also decodes
+`payload.id`, `payload.workspace_id`, `payload.key_hash`, and
+`payload.credit_reservation_id` using exact-key, last-key-wins JSON object
+decoding matching Python's `read_gateway_authorization` and requires them to
+equal `authorization_id`, the typed `tr_gateway_authorization.workspace_id` and
+`tr_reservation.workspace_id`, the typed `tr_gateway_authorization.key_hash`
+and `tr_reservation.key_hash`, the typed
+`tr_gateway_authorization.reservation_id`, and the walked `reservation_id`: all
+four are required on a leased payload (carries a non-null `fastpath_envelope`,
+rejecting missing, null, empty, or non-string values), while on an unleased
+payload every present identity field must be a matching non-empty string
+(rejecting explicit contradictions including null, empty, or non-string values,
+while genuinely absent legacy fields remain compatible). For an open
+authorization whose `lease_id` is already set and non-empty (with otherwise
+valid linkage and payload binding), it also opens `payload.fastpath_envelope`
+(checking the workspace and `store.LeaseOfAuthorization(env.Auth)`), requires
+`lease_id` to equal the envelope's lease and any present
+`payload.fastpath_end_of_life` to equal the envelope's signed `EndOfLife` at
+microsecond precision (matching the writers' truncation of sub-microsecond
+nanoseconds), and reads `tr_lease` by primary key (once per distinct
+`(workspace_id, lease_id)` per page snapshot) to verify the lease exists with
+`retire_at IS NULL`; if the payload is unreadable or the envelope does not open,
+the row is listed in `unopenable_ids`, if the payload is unleased, the opened
+lease differs from `lease_id`, or `fastpath_end_of_life` disagrees with the
+signed instant, it is listed in `linkage_mismatch_ids`,
+if the lease row is absent, it is listed in `missing_lease_ids`, and if
+`retire_at` is set, it is listed in `retired_lease_ids` (never rewritten, and
+the reported row's own action does not clear `retire_at`) rather than counted in
+`already_set`. A payload carrying `fastpath_end_of_life` while
+`fastpath_envelope` is missing or null is a contradiction neither production
+writer produces; it is listed in `unopenable_ids` (early or late, in the
+snapshot or candidate transaction) rather than counted as `unleased`, and is
+excluded from `after_checked_at` only when `fastpath_envelope` is absent or
+null at the snapshot (a late candidate that had a non-null `fastpath_envelope`
+at the snapshot and loses it before its fresh candidate transaction appears in
+both `after_checked_at_ids` and `unopenable_ids`). Every verified owner hold
+identity (`env.Auth` from `payload.fastpath_envelope`) opened in any phase
+(snapshot including already-set and otherwise ineligible or mismatched rows,
+fresh candidate resolution, and replacement checks whether valid or rejected)
+is tracked across all pages of one run with all claimants kept and never
+overwritten or dropped (a valid replacement adds its own fresh observation
+without erasing the snapshot claimant); if distinct open gateway authorizations
+share one owner hold, every colliding gateway authorization id (never
+`env.Auth`) is listed in `linkage_mismatch_ids` and blocks a clean result (also
+removing an earlier row's `already_set` count or a prior replacement's
+`changed_before_write` count), while distinct owner holds on one lease remain
+legitimate. Rows whose linkage or
+payload binding is missing or inconsistent are listed in `linkage_mismatch_ids`
+and never written.
+
+**Stated limit:** `tr_gateway_authorization` has no index that enumerates open
+rows lacking `lease_id`, and a full table scan of `tr_gateway_authorization` is
+not allowed on the serving instance. Because the walk starts from open rows of
+`tr_reservation`, two states cannot be visited: (1) an open leased authorization
+whose reservation is already `settled = true`, and (2) an open leased
+authorization whose open reservation instead points to another authorization
+that points back to that reservation (for example, an open unleased
+authorization). From consistent rows, no production writer (including a crash
+between the two commits of the two-commit fallback or the leased settle path)
+can produce either state. Starting from a hand-made `payload_only`
+inconsistency, the Python refund path can settle one authorization together with
+another's reservation; that state is likewise outside the walk. Those states are
+reachable only by a hand-made inconsistency, are not enumerable without a full
+table scan, and are invisible to every existing reservation-driven reaper
+(`reap_expired_reservations_result`) too.
+
+For each open authorization with no `lease_id` at `read_at` whose payload holds
+a non-null `fastpath_envelope`, if its own reservation committed at or after
+`-checked-at` (`tr_reservation.created_at`, the Spanner commit timestamp), or
+its `tr_reservation.created_at` is NULL or unreadable, its authorization id is
+recorded in `after_checked_at_ids` directly from the snapshot regardless of
+payload binding, workspace match, or opening the envelope (so a row can appear
+in both `after_checked_at_ids` and `unopenable_ids`, or in both
+`after_checked_at_ids` and `linkage_mismatch_ids`) and whatever the fresh
+per-row transaction later finds (settled, given a `lease_id`, or gone), and it
+is **left untouched** (neither `lease_id` written nor any `retire_at` update
+caused by the late row itself; repairing an early authorization on the same
+retired lease still clears that lease's `retire_at`) in dry run and apply alike,
+so a rerun, a lost commit reply, or an SDK retry of the callback can never turn
+it into `already_set`. It then opens `payload.fastpath_envelope` with the front
+door's current and accepted keys and checks that the envelope's workspace
+matches the row, its `Lease` matches `store.LeaseOfAuthorization(env.Auth)`,
+and any present `payload.fastpath_end_of_life` matches the envelope's signed
+`EndOfLife` at microsecond precision (truncating sub-microsecond nanoseconds).
+Each candidate is re-read fresh in its own transaction bounded to 20 seconds
+inside `-timeout`, at LOW Spanner priority (including commits). If the
+authorization row disappeared, it reads the walked `tr_reservation` by primary
+key and lists that `reservation_id` in `linkage_mismatch_ids` whenever it is
+still open (whatever its `authorization_id` now says: NULL, empty, the vanished
+id, or another id), unless that other id names an open authorization whose own
+pairing verifies (points back to that reservation, unique in
+`tr_reservation_by_authorization`, matching non-empty `workspace_id` and
+`key_hash`, readable payload without a stray `fastpath_end_of_life`, and either
+unleased or carrying a matching `lease_id` whose opened envelope verifies
+against an existing `tr_lease` with `retire_at IS NULL` and does not collide
+with another open authorization's owner hold), in which case it increments
+`changed_before_write`. Otherwise it reads `tr_reservation` by primary key and
+refuses the write as a linkage mismatch if `settled` (other than a normal
+concurrent atomic settle of both the reservation and the authorization
+together), `created_at`, `workspace_id`, `key_hash`, or `authorization_id`
+differs from the snapshot, or if the reservation was deleted; it also
+re-verifies `tr_reservation_by_authorization` uniqueness and payload binding
+(`payload.id`, `payload.workspace_id`, `payload.key_hash`, and
+`payload.credit_reservation_id`, all four required when leased and every
+present field checked when unleased). A still-open candidate must retain its
+snapshot-verified envelope identity: if its payload lost `fastpath_envelope`,
+its present `fastpath_end_of_life` disagrees with the signed instant, or
+its opened envelope now names a different lease, hold authorization, or
+end-of-life, it is listed in `linkage_mismatch_ids` (or `unopenable_ids` when
+`fastpath_end_of_life` remains without a non-null `fastpath_envelope`) and
+never written (a normal concurrent settlement still counts as
+`changed_before_write`). If `lease_id` was
+filled concurrently on an open row with the matching lease, it reads `tr_lease`
+by primary key: a missing lease is listed in `missing_lease_ids`, a lease with
+`retire_at` set is listed in `retired_lease_ids` (without clearing `retire_at`
+for that row), and only if the lease exists with `retire_at IS NULL` does it
+increment `changed_before_write` (missing or retired concurrent fills do not
+increment `changed_before_write`), while preserving the snapshot's late
+evidence.
+When `-yes` is set and the row is not late, one read-write transaction per row
+writes `lease_id` (guarding `authorization_id`, `workspace_id`, `key_hash`, and
+`reservation_id`) and clears `tr_lease.retire_at` if the lease was retired but
+not yet deleted. Without `-yes`, it writes nothing and reports what it would
+write. `-checked-at` must be a UTC RFC 3339 timestamp ending in uppercase `Z`,
+and `-key` is for local development only (use `-key-secret` in production).
+
+SSH into an admitting node and read the envelope key flag(s) the running node
+uses (so you pass the exact same pinned versions, including any accepted
+previous keys during a rotation; see `docs/runbooks/fastpath-key-rotation.md`):
+
+```bash
+(
+  set -eu
+  pid="$(systemctl show -p MainPID --value fastpath)"
+  case "$pid" in
+    ''|[!123456789]*|*[!0123456789]*)
+      echo "refusing: invalid fastpath MainPID: ${pid}" >&2
+      exit 1
+      ;;
+  esac
+  tr '\0' ' ' < "/proc/${pid}/cmdline"
+  echo
+)
+```
+
+Make sure `GOOGLE_SDK_GO_LOGGING_LEVEL` and `GRPC_GO_LOG_*`
+(`GRPC_GO_LOG_SEVERITY_LEVEL`, `GRPC_GO_LOG_VERBOSITY_LEVEL`,
+`GRPC_GO_LOG_FORMATTER`) are unset and `GODEBUG` does not contain `http2debug=1`
+or `http2debug=2`; both `lease-id-backfill` and `lease-census` refuse to run
+(exit `2`) before loading keys or opening Spanner if any of those is set. Also
+ensure `SPANNER_EMULATOR_HOST` is unset before collecting production evidence,
+because `fastpathctl` honors it even when given the production database resource
+name. Each command block below is self-contained and runs inside a subshell with
+`set -eu` and an explicit `SPANNER_EMULATOR_HOST` refusal first, so pasting a
+block with `SPANNER_EMULATOR_HOST` set exits non-zero without executing
+`fastpathctl` (and without terminating your interactive shell or leaving
+`set -eu` enabled). Substitute the placeholders (`CURRENT_VERSION` with a single
+positive integer version number, never `latest`; `ACCEPT_KEY_SECRET_VERSIONS` in
+the rotation blocks with the comma-separated full pinned secret version resource
+names from the running node's `-accept-key-secrets` flag, where each entry has
+the form `projects/quill-cloud-proxy/secrets/fastpath-envelope-key/versions/N`
+with a positive integer `N` and never `latest` or a bare version number such as
+`.../versions/11,10`; and `CHECKED_AT_RFC3339_UTC`, ending in uppercase `Z`,
+from the verified window's `END` recorded in step 1).
+
+Run a dry run first. Adjust `-timeout` if there are many open rows; `-timeout`
+covers loading keys (each secret keeps its own 15-second deadline inside it) as
+well as the Spanner walk. This database keeps versions for one day
+(`scripts/deploy/infra.sh`, `docs/spanner-reliability.md`), not Spanner's
+1-hour default, and `lease-id-backfill` and `lease-census` refuse `-timeout`
+above 6 hours so the first page's fixed read timestamp stays readable (other
+`fastpathctl` commands are uncapped):
+
+```bash
+(
+  set -eu
+  if [ -n "${SPANNER_EMULATOR_HOST:-}" ]; then
+    echo "SPANNER_EMULATOR_HOST is set: refusing" >&2
+    exit 1
+  fi
+  DB=projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router
+  KEY_SECRET=projects/quill-cloud-proxy/secrets/fastpath-envelope-key/versions/CURRENT_VERSION
+  CHECKED_AT=CHECKED_AT_RFC3339_UTC
+  /opt/fastpath/fastpathctl -database "$DB" -timeout 30m lease-id-backfill \
+    -checked-at "$CHECKED_AT" -key-secret "$KEY_SECRET"
+)
+```
+
+If an envelope key rotation is in progress (or a prior key is still within its
+55-hour acceptance window or has not yet passed a census), pass the pinned
+prior version(s) with `-accept-key-secrets` as comma-separated full resource
+names (for example
+`projects/quill-cloud-proxy/secrets/fastpath-envelope-key/versions/11` for one
+prior key, or
+`projects/quill-cloud-proxy/secrets/fastpath-envelope-key/versions/11,projects/quill-cloud-proxy/secrets/fastpath-envelope-key/versions/10`
+for two; never a bare version number after a comma):
+
+```bash
+(
+  set -eu
+  if [ -n "${SPANNER_EMULATOR_HOST:-}" ]; then
+    echo "SPANNER_EMULATOR_HOST is set: refusing" >&2
+    exit 1
+  fi
+  DB=projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router
+  KEY_SECRET=projects/quill-cloud-proxy/secrets/fastpath-envelope-key/versions/CURRENT_VERSION
+  ACCEPT_KEY_SECRETS=ACCEPT_KEY_SECRET_VERSIONS
+  CHECKED_AT=CHECKED_AT_RFC3339_UTC
+  /opt/fastpath/fastpathctl -database "$DB" -timeout 30m lease-id-backfill \
+    -checked-at "$CHECKED_AT" -key-secret "$KEY_SECRET" \
+    -accept-key-secrets "$ACCEPT_KEY_SECRETS"
+)
+```
+
+Review the dry-run summary, then apply with `-yes`. Because each block runs in
+its own subshell, variables such as `ACCEPT_KEY_SECRETS` do not carry from the
+dry-run block into the apply block. When no prior key is accepted, run:
+
+```bash
+(
+  set -eu
+  if [ -n "${SPANNER_EMULATOR_HOST:-}" ]; then
+    echo "SPANNER_EMULATOR_HOST is set: refusing" >&2
+    exit 1
+  fi
+  DB=projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router
+  KEY_SECRET=projects/quill-cloud-proxy/secrets/fastpath-envelope-key/versions/CURRENT_VERSION
+  CHECKED_AT=CHECKED_AT_RFC3339_UTC
+  /opt/fastpath/fastpathctl -database "$DB" -timeout 30m lease-id-backfill \
+    -checked-at "$CHECKED_AT" -key-secret "$KEY_SECRET" -yes
+)
+```
+
+Whenever a prior key is accepted (matching the rotation dry-run block above),
+run this self-contained rotation apply block instead, with the exact same
+`CURRENT_VERSION` and `ACCEPT_KEY_SECRET_VERSIONS` values (each comma-separated
+entry a full `projects/.../secrets/.../versions/N` resource name):
+
+```bash
+(
+  set -eu
+  if [ -n "${SPANNER_EMULATOR_HOST:-}" ]; then
+    echo "SPANNER_EMULATOR_HOST is set: refusing" >&2
+    exit 1
+  fi
+  DB=projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router
+  KEY_SECRET=projects/quill-cloud-proxy/secrets/fastpath-envelope-key/versions/CURRENT_VERSION
+  ACCEPT_KEY_SECRETS=ACCEPT_KEY_SECRET_VERSIONS
+  CHECKED_AT=CHECKED_AT_RFC3339_UTC
+  /opt/fastpath/fastpathctl -database "$DB" -timeout 30m lease-id-backfill \
+    -checked-at "$CHECKED_AT" -key-secret "$KEY_SECRET" \
+    -accept-key-secrets "$ACCEPT_KEY_SECRETS" -yes
+)
+```
+
+A single JSON object is written to stdout (authorization ids, or reservation
+ids in `linkage_mismatch_ids` when no authorization row exists, never envelopes,
+payloads, or workspace ids):
+
+- `applied`: `false` for a dry run, `true` with `-yes`.
+- `read_at`: the fixed Spanner read timestamp of the walk snapshot.
+- `refused`, `reason`: set when `CHECKED_AT` is later than `read_at` (nothing
+  was written).
+- `pages`, `reservations_scanned`, `open_authorizations`: total pages and rows
+  visited (each reservation at `read_at` counted once).
+- `already_set`, `unleased`, `settled_or_missing`, `changed_before_write`: rows
+  left untouched. `already_set` counts only open authorizations whose existing
+  `lease_id` matches their opened envelope, whose linkage and payload binding
+  (including `key_hash`) are valid, whose `tr_lease` row exists with
+  `retire_at IS NULL`, and whose verified owner hold (`env.Auth`) does not
+  collide with another distinct open gateway authorization in the run (if a
+  later row collides, the earlier row's count is removed). `settled_or_missing` counts only settled authorizations
+  whose `reservation_id`, `workspace_id`, and `key_hash` match the walked open
+  reservation (open reservations with a NULL or empty `authorization_id` or an
+  absent authorization go to `linkage_mismatch_ids` instead).
+  `changed_before_write` counts candidates that atomically settled (both rows
+  together), were deleted (authorization row gone without leaving the walked
+  reservation open, or leaving it pointing to an open authorization whose own
+  pairing and, when leased, `lease_id`, envelope, live-lease, and owner-hold
+  checks verify), or received a matching `lease_id` whose
+  `tr_lease` row exists with `retire_at IS NULL` between the page walk and the
+  fresh transaction without breaking linkage, payload binding, or envelope
+  identity.
+- `written` / `would_write`: eligible rows whose reservation committed strictly
+  before `CHECKED_AT` that were updated with `lease_id` (or would be updated in
+  dry run). Late rows are not counted here because they are never written.
+- `retirements_cleared` / `would_clear_retirements`: distinct retired leases
+  whose `retire_at` was cleared in the same transaction (or would be cleared in
+  dry run). A late authorization causes no retirement update itself; if an early
+  authorization and a late authorization share the same retired lease, repairing
+  the early authorization clears that lease's `retire_at` while the late
+  authorization causes no retirement update itself and remains untouched. The
+  auditor's retirement sweep will retire cleared leases again once their open
+  rows settle and their packs are done.
+- `after_checked_at`, `after_checked_at_ids`, `old_writer_alive`: open
+  authorizations lacking `lease_id` at `read_at` whose payload holds a non-null
+  `fastpath_envelope` and whose own reservation's `tr_reservation.created_at`
+  (commit timestamp) is at or after `CHECKED_AT`, or is NULL or unreadable.
+  Recorded directly from the snapshot regardless of payload binding, workspace
+  match, or opening the envelope (so a row can appear in both
+  `after_checked_at_ids` and `unopenable_ids`, or in both `after_checked_at_ids`
+  and `linkage_mismatch_ids`, and even if the fresh per-row transaction later
+  finds the row settled, given a `lease_id`, or gone), listed by authorization
+  id only, and left untouched in dry run and apply alike.
+- `missing_lease`, `missing_lease_ids`: open leased rows (including rows whose
+  `lease_id` is already set or was filled concurrently and matches the
+  envelope) whose lease row is already gone from `tr_lease`; nothing was
+  written.
+- `retired_lease`, `retired_lease_ids`: open authorizations whose `lease_id` is
+  already set (or was filled concurrently) and matches their opened envelope,
+  while the matching `tr_lease` row has `retire_at` set; nothing was written
+  and the reported row's own action did not clear `retire_at` (unlike an early
+  row lacking `lease_id`, whose lease's `retire_at` is cleared when `lease_id`
+  is written; repairing an eligible early sibling on that same lease during the
+  pass can still clear the lease's `retire_at`).
+- `unopenable`, `unopenable_ids`: open rows (including rows whose `lease_id` is
+  already set) whose `payload` was unreadable, whose `payload` carried
+  `fastpath_end_of_life` while `fastpath_envelope` was missing or null (in the
+  snapshot or candidate transaction, early or late; not counted as `unleased`,
+  and excluded from `after_checked_at` only when `fastpath_envelope` was absent
+  or null at the snapshot; a late candidate that lost its envelope between the
+  snapshot and its fresh candidate transaction appears in both
+  `after_checked_at_ids` and `unopenable_ids`),
+  whose `fastpath_envelope` could not be opened by any supplied key, whose
+  envelope workspace disagreed with the row's `workspace_id`, or whose envelope
+  `Lease` disagreed with `store.LeaseOfAuthorization(env.Auth)`; nothing was
+  written.
+- `linkage_mismatch`, `linkage_mismatch_ids`: open reservations whose
+  `authorization_id` is NULL or empty or absent from `tr_gateway_authorization`
+  (including when a candidate authorization disappeared before its fresh read
+  while the walked reservation remained open with `authorization_id` NULL,
+  empty, still naming the vanished row, or naming another id whose own open
+  pairing and lease/hold checks do not verify; listed by
+  `reservation_id`), and authorizations whose
+  `tr_gateway_authorization.reservation_id` is NULL or empty, names a different
+  reservation than the one walked, disagrees with `tr_reservation.workspace_id`
+  or `tr_reservation.key_hash`, has more than one reservation pointing at it in
+  `tr_reservation_by_authorization` (including across phases or settled
+  reservations), has a missing, null, empty, non-string, or mismatched
+  `payload.id`, `payload.workspace_id`, `payload.key_hash`, or
+  `payload.credit_reservation_id` on a leased payload (or a contradictory
+  present, null, empty, or non-string identity field on an unleased payload),
+  has a present `payload.fastpath_end_of_life` that disagrees with the
+  envelope's signed `EndOfLife` at microsecond precision (or is null, empty,
+  non-string, or unparseable), already carries a non-empty `lease_id` that
+  differs from its opened envelope's lease (or carries a `lease_id` with no
+  `fastpath_envelope`, never rewritten), or fails the fresh candidate
+  transaction's linkage, payload-binding, envelope-identity (a still-open
+  candidate that lost `fastpath_envelope`, whose present `fastpath_end_of_life`
+  disagrees with the signed instant, or whose opened envelope now names another
+  lease, hold authorization, or end-of-life), envelope-lease, or
+  `tr_reservation` primary-key check (`settled` without a matching settled
+  authorization, `created_at`, `workspace_id`, `key_hash`, `authorization_id`,
+  or missing reservation row, checked before `changed_before_write`), or share
+  a verified owner hold identity (`env.Auth`) with another distinct open gateway
+  authorization across any page of the run (every colliding gateway
+  authorization id is listed, never `env.Auth`); nothing was written for the
+  mismatched row (if an owner hold collision is discovered on a later row during
+  a single-pass `-yes` run, an earlier unwritten row visited before the
+  collision may already have been written with its own envelope's lease, which
+  is why dry run runs first; the later row is never written). If an open authorization's own reservation is also late with a
+  non-null envelope and no `lease_id`, it is also listed in
+  `after_checked_at_ids`.
+- `needs_review`: `missing_lease + retired_lease + unopenable + linkage_mismatch`.
+- `clean`: `true` when `refused` is `false`, `old_writer_alive` is `false`, and
+  `needs_review` is `0`.
+
+Exit codes and what each means:
+
+- `0`: clean (`refused` is `false`, `old_writer_alive` is `false`, and
+  `needs_review` is `0`). A second `-yes` run after a clean `-yes` run writes
+  nothing (`written` is `0`). An applied (`-yes`) run exiting `0` satisfies the
+  backfill gate and allows asking `lease-census` below. Do **not** proceed to
+  the reaper change on this exit code alone: the reaper change requires both
+  this applied backfill exit `0` and an applied `lease-census -yes` exit `0`
+  (step 3 below).
+- `4`: `old_writer_alive` is `true` (wins over `3` and `0`). At least one open
+  row lacking `lease_id` at `read_at` carried a non-null `fastpath_envelope`
+  and had its own reservation committed at or after `CHECKED_AT` (or NULL or
+  unreadable `tr_reservation.created_at`); it was recorded from the snapshot
+  before opening the envelope (even if the supplied keys could not open it, or
+  if it subsequently settled, received a `lease_id`, or disappeared), left
+  untouched, and caused no `retire_at` update itself (repairing an early
+  authorization on the same retired lease still clears that lease's `retire_at`).
+  Exit `4` means repeat the old-writer wait, then rerun: find and
+  stop the old writer (check `tr_gateway_authorization` and `tr_reservation` by
+  primary key at LOW priority if needed), verify no old writer serves, record a
+  new `STOPPED_AT` (now) once the newly found old writer is stopped, repeat step
+  1 so the Monitoring window starts at or after that `STOPPED_AT`, set
+  `CHECKED_AT` to the new verified window's `END`, then rerun
+  `lease-id-backfill`. A permanently `NULL` (or unreadable)
+  `tr_reservation.created_at` needs investigation and reconciliation before the
+  gate can pass; repeating the wait cannot clear it. (Also resolve any ids in
+  `missing_lease_ids`, `retired_lease_ids`, `unopenable_ids`, and
+  `linkage_mismatch_ids` if present.)
+- `3`: `needs_review > 0` (and `old_writer_alive` is `false`). Inspect the list
+  for a person (below); never guess a `lease_id`.
+- `2`: invalid arguments, a timestamp not in UTC RFC 3339 ending in uppercase
+  `Z`, unpinned secret version, key shorter than 32 bytes, `-timeout` above 6
+  hours, a disallowed debug-logging environment variable
+  (`GOOGLE_SDK_GO_LOGGING_LEVEL`, `GODEBUG=http2debug=1|2`, or `GRPC_GO_LOG_*`),
+  or `-checked-at` later than the walk's Spanner read timestamp (`refused` is
+  `true`, `read_at` printed). Nothing was written.
+- `1`: operational error loading keys, opening/querying/writing Spanner, or
+  writing stdout. Printed errors contain only a short code and, where
+  applicable, an authorization id (never a workspace id, key, or raw row key).
+  In particular, if a later page fails with `FailedPrecondition` (the fixed read
+  timestamp is too old), the command exits `1` without printing a clean result;
+  earlier committed repairs stay committed, and recovery follows the
+  incomplete-pass procedure below.
+
+#### Recovering after an incomplete pass
+
+After any `lease-id-backfill` pass that was interrupted or killed, failed,
+exited with anything other than `0` or `4` (including `1`, `2`, or `3`), or
+whose output was lost, do **not** reuse the earlier `STOPPED_AT`. The Monitoring
+script has no memory of an incomplete pass, and a late row seen or missed during
+it may have settled away. Verify again that no old writer serves, record a
+**new** `STOPPED_AT` (now), and run the full wait from it in this exact order:
+
+1. Resolve the cause of the failure (for example, add an omitted pinned key to
+   `-accept-key-secrets`, resolve `missing_lease_ids`, `retired_lease_ids`,
+   `unopenable_ids`, or `linkage_mismatch_ids`, or raise `-timeout` up to `6h`).
+2. Verify again that no old Cloud Run writer or old fast path node serves:
+
+   ```bash
+   WRITER_COMMIT=WRITER_COMMIT_SHA bash <<'EOF'
+   set -euo pipefail
+   : "${WRITER_COMMIT:?set WRITER_COMMIT}"
+   log() { printf '%s\n' "$*" >&2; }
+   if ! command -v timeout >/dev/null 2>&1; then
+     log "refusing: timeout (GNU coreutils) is required to bound external calls"
+     exit 1
+   fi
+   PROJECT_ID=quill-cloud-proxy
+   SERVICE=trusted-router
+   REGIONS=(us-central1 us-east4 europe-west4 southamerica-east1)
+   source scripts/deploy/_active_revision.sh
+   gc() { timeout -k 10 60 gcloud --project "$PROJECT_ID" "$@"; }
+   git rev-parse --verify "${WRITER_COMMIT}^{commit}" >/dev/null
+   for region in "${REGIONS[@]}"; do
+     rev_json="$(active_revision_json "$region" false)"
+     name="$(printf '%s\n' "$rev_json" | python3 -c 'import json, sys; print(json.load(sys.stdin)["metadata"]["name"])')"
+     src="$(revision_env "$rev_json" TR_SOURCE_REVISION)"
+     if ! git merge-base --is-ancestor "$WRITER_COMMIT" "$src"; then
+       log "refusing: ${region} ${name} (${src}) is behind ${WRITER_COMMIT}"
+       exit 1
+     fi
+     printf '%s %s %s\n' "$region" "$name" "$src"
+   done
+   EOF
+   ```
+
+   Then run step 1.3 (`timeout -k 10 60 gcloud compute instances list ...`, plus
+   the guarded release and `sha256sum` block on every running admitting and edge
+   node).
+3. Record a **new** `STOPPED_AT` (now, UTC RFC 3339 ending in uppercase `Z`),
+   stopping without printing or retaining a stale value if `date` fails or
+   returns empty:
+
+   ```bash
+   unset STOPPED_AT && STOPPED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)" && test -n "${STOPPED_AT}" && echo "STOPPED_AT=${STOPPED_AT}"
+   ```
+
+4. Wait until at least 1 hour and 5 minutes after that **new** `STOPPED_AT`,
+   then run the full step 1.2 Monitoring verification block with
+   `WRITER_COMMIT=WRITER_COMMIT_SHA STOPPED_AT="$STOPPED_AT"` (running early
+   with the new `STOPPED_AT` is refused) and record the newly printed
+   `CHECKED_AT`.
+5. Re-run the step 2 guarded `lease-id-backfill` dry-run block, then the
+   guarded `-yes` block, with that new `CHECKED_AT` (use the rotation dry-run
+   and rotation `-yes` blocks whenever a prior key is accepted).
+
+Handling the list for a person (`missing_lease_ids`, `retired_lease_ids`,
+`unopenable_ids`, and `linkage_mismatch_ids`):
+
+- For `unopenable_ids`, first verify you did not omit a pinned rotation key
+  from `-accept-key-secrets`. If a key was omitted, follow "Recovering after an
+  incomplete pass" above (recording a new `STOPPED_AT` and running the full wait
+  to obtain a new `CHECKED_AT`) and re-run with it included
+  (re-enabling a disabled version first if needed, as
+  `docs/runbooks/fastpath-key-rotation.md` describes). Otherwise read the row
+  by primary key (`authorization_id`) at LOW priority to inspect its state (for
+  example a malformed payload, a `fastpath_end_of_life` marker without a non-null
+  `fastpath_envelope`, or an envelope whose `Lease` disagrees with
+  `store.LeaseOfAuthorization(env.Auth)`) and resolve or settle it before
+  proceeding.
+- For `missing_lease_ids`, the lease row was already deleted (at least seven
+  days after `retire_at`), whether `lease_id` was missing, already set, or
+  filled concurrently. Never invent or assign a different `lease_id`. Read
+  each `authorization_id` by primary key at LOW priority, reconcile or settle
+  the row manually, follow "Recovering after an incomplete pass" above, and
+  re-run `lease-id-backfill -yes` until it exits `0` with `needs_review` equal
+  to `0`.
+- For `retired_lease_ids`, an open authorization whose `lease_id` was already
+  set (or filled concurrently) matches its envelope, yet its `tr_lease` row has
+  `retire_at` set (which normal `RetireLease` prevents while an open row names
+  the lease). Read the `authorization_id` and its `tr_lease` row
+  `(workspace_id, lease_id)` by primary key at LOW priority, investigate why
+  the lease was retired with an open authorization, and reconcile or settle the
+  row (or confirm it is safe before clearing `retire_at`) manually. Then follow
+  "Recovering after an incomplete pass" above until the applied pass exits `0`
+  with `needs_review` equal to `0`.
+- For `linkage_mismatch_ids`, each entry is an `authorization_id` (or a
+  `reservation_id` when an open reservation had a NULL or empty
+  `authorization_id` or named an absent authorization, including when a
+  candidate authorization disappeared before its fresh read while the
+  reservation stayed open without a verified open replacement pairing). Read the row by primary
+  key and inspect its `tr_reservation` rows via
+  `tr_reservation_by_authorization` at LOW priority to see why `authorization_id`
+  or `reservation_id` is missing or disagrees, whether `workspace_id`,
+  `key_hash`, or a leased payload's `id` / `workspace_id` / `key_hash` /
+  `credit_reservation_id` (or an unleased payload's present identity field)
+  differs, whether `payload.fastpath_end_of_life` disagrees with the envelope's
+  signed `EndOfLife`, whether an already-set `lease_id` disagrees with
+  `fastpath_envelope` (or lacks one), whether a still-open candidate lost
+  `fastpath_envelope` or changed its envelope's lease, hold authorization, or
+  end-of-life between reads, whether multiple distinct open gateway authorizations share the
+  same verified owner hold identity (`env.Auth`), or whether multiple
+  reservations point at the authorization. Reconcile the row pair manually,
+  follow "Recovering after an incomplete pass" above, and re-run
+  `lease-id-backfill -yes` until it exits `0` with `needs_review` equal to `0`.
+
+### 3. Running the lease census
+
+`fastpathctl lease-census` answers whether any open leased authorization row
+was admitted before `T` (checking `tr_gateway_authorization.created_at`, stored
+in `tr_gateway_authorization_by_lease`). Run it only after the final
+`fastpathctl lease-id-backfill -yes` above has exited `0`. Remember that the
+reaper change requires **both** the applied backfill pass exiting `0` **and**
+the applied census pass exiting `0` (for step 4's `T` below), never one or the
+other.
+
+The census has two askers (`docs/design/fast-admission-terminals.md` section
+4.1):
+
+1. **Envelope key rotation** (`docs/runbooks/fastpath-key-rotation.md`): before
+   removing an accepted key and disabling its secret version, in addition to
+   the 55-hour wait. `T` is when the last node sealing with that key stopped.
+2. **Step 4's wait for older streams**: before enabling the reaper change. `T`
+   is when every router revision sent the new heartbeat fields
+   (`docs/design/fast-admission-terminals.md` section 4.1, "step 4's wait for
+   older streams, whose T is when every router revision sent the new fields").
+   The router sends them from the deploy of #3592
+   (`TR_FASTPATH_HEARTBEAT_FIELDS=true`), so `T` is when the last revision
+   without it stopped serving in the last region, read from the revisions that
+   serve and not from when the deploy began; **the `lease_id` writers' rollout
+   is not that `T`**. If the setting is turned off and on again, `T` is the
+   second time, and an earlier census no longer counts.
+
+The cutoff is `T` plus one minute (covering admitting-process clock error on
+`tr_gateway_authorization.created_at`). The command refuses to run earlier than
+one hour after `T` (checked against both the local clock and Spanner's read
+timestamp of the listing transaction).
+
+In one read-only transaction it lists every unretired lease
+(`retire_at IS NULL`) through `tr_lease_by_retirement`, one state at a time
+(`open`, `draining`, `closed`). Then for each listed lease, with `-yes`, one
+read-write transaction (at LOW Spanner priority including commits, bounded to
+20 seconds inside `-timeout`) reads the lease row, skips it if it retired or
+was deleted since the listing, raises `admit_floor` to the cutoff without ever
+lowering it, and reads the full key prefix `(lease_id, false)` of
+`tr_gateway_authorization_by_lease` with no row limit (columns `created_at`,
+stored in the index, and `authorization_id`), stopping early only at the first
+row whose `created_at` is strictly before the cutoff.
+
+Without `-yes`, it reads only, raises no `admit_floor`, and reports what it
+would do. It needs no envelope key. Because `tr_gateway_authorization_by_lease`
+stores only `created_at` (not `payload` or `workspace_id`) and `lease-census`
+takes no envelope key, the census cannot inspect `fastpath_envelope` or verify
+that `lease_id` matches the envelope itself and names an existing, unretired
+lease; that check runs in `lease-id-backfill`, which must exit `0` with `-yes`
+before running `lease-census`.
+
+On a node (or any host with Spanner access), once at least one hour has passed
+since `T`, ensure `GOOGLE_SDK_GO_LOGGING_LEVEL` and `GRPC_GO_LOG_*` are unset,
+`GODEBUG` does not contain `http2debug=1` or `http2debug=2` (`lease-census`
+refuses with exit `2` before opening Spanner otherwise, so SDK debug logging
+cannot print workspace ids from DML parameters), and `SPANNER_EMULATOR_HOST` is
+unset before collecting production evidence (`fastpathctl` honors it even with
+the production database resource name). Substitute the operator-supplied UTC RFC
+3339 timestamp `T` ending in uppercase `Z`. The block runs inside a subshell
+with `set -eu` and the `SPANNER_EMULATOR_HOST` refusal first, checks the dry
+run's exit code explicitly, and runs `-yes` only when the dry run exits `0`:
+
+```bash
+(
+  set -eu
+  if [ -n "${SPANNER_EMULATOR_HOST:-}" ]; then
+    echo "SPANNER_EMULATOR_HOST is set: refusing" >&2
+    exit 1
+  fi
+  DB=projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router
+  T=MILESTONE_RFC3339_UTC
+  dry_rc=0
+  /opt/fastpath/fastpathctl -database "$DB" -timeout 30m lease-census -t "$T" || dry_rc=$?
+  if [ "$dry_rc" -ne 0 ]; then
+    echo "lease-census dry run exited ${dry_rc}: refusing to apply" >&2
+    exit "$dry_rc"
+  fi
+  /opt/fastpath/fastpathctl -database "$DB" -timeout 30m lease-census -t "$T" -yes
+)
+```
+
+Exit codes and what each means:
+
+- `0`: passed (`passed` is `true`, `leases_found` is empty). No unretired lease
+  listed by this pass has an open authorization row created before `T` plus one
+  minute, and with `-yes` every unretired lease listed now has `admit_floor` at
+  or above the cutoff (a lease granted after the listing transaction is not
+  checked by this pass; the design covers post-list grants by actual admission
+  time, and a later pass lists them). Only a `-yes` run that exits `0` enforces
+  the floor against paused admissions. For the reaper change, you need both this
+  applied pass exiting `0` (with `T` set to when every router revision sent the
+  new heartbeat fields) and the applied `lease-id-backfill -yes` pass exiting
+  `0`. For envelope key retirement, you need both the 55-hour wait and this
+  applied pass exiting `0` (with `T` set to when the key last sealed).
+- `3`: failed (`passed` is `false`). One or more leases still have at least one
+  open row created before the cutoff; `leases_found` lists those leases by
+  `lease_id` only. With `-yes`, the raised `admit_floor` values remain in place
+  and only rise, so no paused admission older than the cutoff can land under
+  those leases afterward. Wait for the open rows to finish (minutes for an
+  ordinary hold, up to a hold's life of 2 hours 20 minutes plus grace; inspect
+  any row that remains open longer), then rerun the complete guarded
+  `lease-census` block above with the same `T` (do not skip the dry run by
+  running `-yes` alone) so the dry run is re-checked and any lease granted
+  since the previous listing is also checked and floored.
+- `2`: invalid arguments, `T` not in UTC RFC 3339 ending in uppercase `Z`,
+  `-timeout` above 6 hours, a disallowed debug-logging
+  environment variable (`GOOGLE_SDK_GO_LOGGING_LEVEL`,
+  `GODEBUG=http2debug=1|2`, or `GRPC_GO_LOG_*`), or refused because it is
+  earlier than one hour after `T` (`refused` is `true` with `earliest` printed).
+  No floor was raised. Wait until at least `earliest` (or fix the flags or
+  environment) and re-run.
+- `1`: operational error opening, reading, or writing Spanner or writing
+  stdout. Printed errors contain only a short code and, where applicable, a
+  lease id (never a workspace id, key, or raw row key). Inspect stderr and
+  re-run.
+
+## One-node canary gate for auditor commit budgets
+
+There is no staging Spanner for the fast path. Run this gate on whichever
+production pin first introduces the auditor commit-budget, quarantine, and
+per-minute summary release (either a standalone prerequisite pin or the first
+full step-4 reader release), after:
+
+- the separate `NotFound`-mapping fix prerequisite is already deployed and
+  running on every serving node (that commit is the predecessor release; never
+  pin below it or below the retirement guard release `6cca24c2e`),
+- the complete atomic change is merged (never pin a partial split), published by
+  `.github/workflows/fastpath-release.yml`, and its `fastpath` and `sha256sums`
+  digests are verified ("Pinning a release"), and
+- `infra/fastpath_alerts.tf` (including `commit_too_large`,
+  `commit_mutation_underestimate`, `lease_quarantined`, and
+  `commit_failures_repeated`) is applied first so all four policies exist before
+  any node emits those labels.
+
+Because `Store.Commit` sets the fixed transaction tag `fastpath-commit-v2`
+(the predecessor keeps `fastpath-commit`; statement request tags remain
+`fastpath-commit`), Spanner hashes `fprint` from `transaction_tag` and isolates
+`$CANARY_NODE`'s commits in `SPANNER_SYS.TXN_STATS_TOP_10MINUTE`.
+
+**Placeholders in this section.** Set `PROJECT`, `INSTANCE`, `DATABASE`,
+`DB=projects/$PROJECT/instances/$INSTANCE/databases/$DATABASE`, `CANARY_NODE`
+and `CANARY_ZONE` (first serving node to roll), `PEER_NODE` and `PEER_ZONE`
+(second serving node, held on the predecessor release), `LOADGEN_NODE` (the
+load-generator VM), and `ADDRESS` (the serving address of the node being rolled). Inside
+single-quoted `gcloud logging read` filters below, substitute `PROJECT`,
+`CANARY_NODE`, `CHUNK_START_UTC`, and `CHUNK_END_UTC` with their literal values.
+
+**No per-node Terraform pin.** `infra/fastpath.tf` supplies one
+`fastpath-release` pin to both nodes, and the startup script installs it on
+boot. An unplanned reboot or restart of `$PEER_NODE` can take the new
+release mid-window, so the gate records and rechecks `$PEER_NODE`'s running
+executable digest and `boot_id` at both ends.
+
+**Live forced-handoff coverage is not observed.** Because normal rollouts wait
+for a retiring node to own zero open leases before reset ("For each node
+replaced" and "Taking a pinned release"), a 100-open-hold forced handoff is
+verified by the mandatory controlled integration fixture before merge rather
+than by this live gate. Live forced-handoff coverage (and its server-reported
+`CommitStats`) remains unobserved until an unplanned forced exit occurs in
+production (monitored by `commit_mutation_underestimate`, `underestimates`, and
+informational `shape_manifest_100`). **Never induce a production exit or bypass
+draining to zero open leases for this gate.**
+
+### 1. Roll `$CANARY_NODE` first
+
+Leave `$PEER_NODE` (`$PEER_ZONE`) on the deployed `NotFound`-fix
+predecessor release. Roll `$CANARY_NODE` (`$CANARY_ZONE`) using "Taking a
+pinned release" and the edge balancer drain rule in "Turning the edge on":
+
+1. Mark it leaving (`sudo systemctl kill -s USR1 fastpath`), wait for
+   `fastpathctl -database $DB node ADDRESS` to exit 0 (zero open leases), and
+   then wait for
+   `gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=$PROJECT`
+   to report the node `UNHEALTHY` followed by a further 24 seconds (the
+   authorize route's timeout).
+2. Reset it:
+   `gcloud compute instances reset $CANARY_NODE --zone=$CANARY_ZONE --project=$PROJECT`.
+3. Wait for `systemctl show google-startup-scripts -p ActiveState` to be
+   inactive and `/opt/fastpath/release` to match the pinned commit.
+4. Compare
+   `sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe /opt/fastpath/fastpath`
+   and confirm the hash equals the pinned release's `fastpath` digest.
+5. If they differ (systemd started the prior binary at boot), send `SIGUSR1`
+   (`sudo systemctl kill -s USR1 fastpath`), wait for
+   `fastpathctl -database $DB node ADDRESS` to exit 0, and wait for
+   `gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=$PROJECT`
+   to report the node `UNHEALTHY` followed by a further 24 seconds before
+   running `sudo systemctl restart fastpath`, then compare again.
+6. Verify from `$PEER_NODE` that `fastpathctl -database $DB node ADDRESS`
+   reports `"State": "serving"` and `"Live": true` at a new epoch and
+   `curl -sS -o /dev/null -w '%{http_code}\n' http://ADDRESS/owner/ping` returns
+   `204`.
+7. Verify `/opt/fastpath/loadgen` on `$CANARY_NODE` matches the pinned
+   release's verified `SHA256SUMS` and confirm no older `loadgen` process is
+   running on the node.
+
+Record `PROC_START_UTC` (`fastpath.service`'s UTC `ExecMainStartTimestamp`
+truncated down to the second) and `PROC_PID` (`MainPID`) on `$CANARY_NODE`.
+
+### 2. Record `$PEER_NODE` identity at `START_UTC` and recheck before proceeding
+
+On `$PEER_NODE`, run:
+
+```bash
+sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe && cat /proc/sys/kernel/random/boot_id
+```
+
+Confirm the start digest equals the deployed `NotFound`-fix predecessor's
+`fastpath` digest (not the new pin). Recheck that both the digest and `boot_id`
+still match the original start values at `COLLECT_UTC` **and again immediately
+before resetting `$PEER_NODE`** (including after any window extension). If
+either changed, or the start digest already matched the new pin, the
+observation is **void**.
+
+Also recheck that `$CANARY_NODE`'s `MainPID` and `ExecMainStartTimestamp`
+still match `PROC_PID` and `PROC_START_UTC` at `COLLECT_UTC` and immediately
+before proceeding.
+
+### 3. Choose the aligned window and freeze timestamps
+
+Compare aligned 10-minute UTC buckets only (do not decide on
+`TXN_STATS_TOP_MINUTE`, or on a byte aggregate in place of a bucket's own
+comparison). Let `truncate_to_minute(t)` truncate `t` down to its UTC
+minute (`:00Z`), and `minuteEnd(t) = truncate_to_minute(t) + 1m`.
+
+1. **`[START_UTC, END_UTC)`:** pick exact 10-minute UTC boundaries (`:00:00Z`,
+   `:10:00Z`, `:20:00Z`, `:30:00Z`, `:40:00Z`, `:50:00Z`) with `START_UTC`
+   strictly after `$CANARY_NODE` began serving (so the startup-partial minute
+   ends at or before `START_UTC`) and `END_UTC - START_UTC = 10m * K`
+   (`K >= 1`). Each bucket `B_j` (`j = 1..K`) has
+   `bucket_end_j = START_UTC + 10m * j` and owns the exact 10 minute-summary
+   `window_end` values `bucket_end_j - 9m .. bucket_end_j`.
+2. **`CUTOFF_UTC`:** the `window_end` of the **first** summary line with
+   `window_end >= END_UTC + 1m` and `in_flight == 0`. If `END_UTC + 1m` still
+   reports `in_flight > 0`, wait for the first subsequent `in_flight == 0` line
+   (or hold and investigate if stalled). Record `cutoff_emit_timestamp`, the
+   log entry's `timestamp` when `CUTOFF_UTC` emitted.
+3. **`FREEZE_UTC`:** once `CUTOFF_UTC` is observed, record the operator's UTC
+   timestamp `FREEZE_UTC` (current UTC time at the moment of freezing) in the
+   rollout log.
+4. **`DECISION_UTC`:** freeze an exact 1-minute-aligned (`:00Z`) UTC boundary
+   for the startup-to-decision stop checks satisfying:
+
+   ```text
+   DECISION_UTC >= max(CUTOFF_UTC + 1m, minuteEnd(cutoff_emit_timestamp), truncate_to_minute(FREEZE_UTC))
+   ```
+
+   Evaluate `truncate_to_minute(FREEZE_UTC)` against the **recorded**
+   `FREEZE_UTC`, not collection-time `now`. When `CUTOFF_UTC == END_UTC + 1m`,
+   this is at least `END_UTC + 2m`, so any failed or zero-timestamp malformed
+   attempt finishing during `CUTOFF_UTC`'s emission grace is included in
+   `CUTOFF_UTC + 1m`. When advancing after a positive-`in_flight` hold, also
+   require `DECISION_UTC' >= prior_DECISION_UTC + 1m`.
+5. **`COLLECT_UTC`:** wait until `COLLECT_UTC >= DECISION_UTC + 1m` (past
+   `DECISION_UTC + 20 s` `auditorTallyGrace`, log ingestion delay, and
+   `SPANNER_SYS` bucket lag; at least `END_UTC + 3m` when
+   `CUTOFF_UTC == END_UTC + 1m` and `DECISION_UTC == CUTOFF_UTC + 1m`).
+6. **`in_flight == 0` on `DECISION_UTC`:** require `in_flight == 0` on the
+   `DECISION_UTC` summary line as well. If `DECISION_UTC` reports
+   `in_flight > 0`, **hold**, record a new UTC freeze timestamp `FREEZE_UTC'`,
+   choose a later exact 1-minute-aligned
+   `DECISION_UTC' >= max(DECISION_UTC + 1m, truncate_to_minute(FREEZE_UTC'))`
+   while retaining the existing `[START_UTC, END_UTC)` and `CUTOFF_UTC`, wait
+   until `COLLECT_UTC' >= DECISION_UTC' + 1m`, and re-run the checks below (or
+   investigate if stalled).
+
+### 4. Query `SPANNER_SYS.TXN_STATS_TOP_10MINUTE`
+
+Run in contiguous bounded chunks of at most 1 hour (at most 6 buckets per
+chunk), setting `CHUNK_FIRST_10M_END = CHUNK_START + 10m` and
+`CHUNK_END_PLUS_10M = CHUNK_END + 10m` (using `>=` and `<`, never `BETWEEN`),
+at low priority with `--timeout=15s` and `--format=json` (preserving unrounded
+`avg_bytes`; do not use `ROUND()`):
+
+```bash
+gcloud spanner databases execute-sql $DATABASE \
+  --instance=$INSTANCE --project=$PROJECT \
+  --priority=low --timeout=15s --format=json --sql="
+SELECT interval_end, fprint, transaction_tag,
+       attempt_count, commit_attempt_count, commit_abort_count,
+       commit_retry_count, commit_failed_precondition_count,
+       avg_bytes, avg_participants, avg_commit_latency_seconds
+FROM SPANNER_SYS.TXN_STATS_TOP_10MINUTE
+WHERE transaction_tag = 'fastpath-commit-v2'
+  AND interval_end >= TIMESTAMP 'CHUNK_FIRST_10M_END'
+  AND interval_end < TIMESTAMP 'CHUNK_END_PLUS_10M'
+ORDER BY interval_end
+LIMIT 50"
+```
+
+Assert every chunk returns strictly fewer than 50 rows (else **hold**). Report
+raw `commit_abort_count`, `commit_retry_count`, and
+`commit_failed_precondition_count` alongside each bucket (`commit_abort_count`
+includes transactions aborted before `Commit`, which add to `attempt_count` and
+not to `commit_attempt_count`; `TXN_STATS_TOP_10MINUTE` has no mutation-count
+column and is top-N selective).
+
+### 5. Query `$CANARY_NODE` logs from `PROC_START_UTC` to `COLLECT_UTC`
+
+Run all three queries in contiguous non-overlapping bounded chunks of at most 1
+hour (`--limit=200` each), and assert **strictly fewer than 200 entries** per
+query (else **hold**). Plain stderr lines live in `jsonPayload.MESSAGE` and are
+not sampled by `infra/logging_sampling.tf`.
+
+```bash
+# (a) Minute summary lines (startup-partial, quiet, measured, and trailing lines
+# through DECISION_UTC; read to COLLECT_UTC so the window_end=DECISION_UTC line
+# emitted after the 20 s grace plus ingestion delay is included; match by parsed window_end=)
+gcloud logging read \
+  'logName="projects/PROJECT/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND labels."compute.googleapis.com/resource_name"="CANARY_NODE" AND jsonPayload.MESSAGE:"fastpath auditor: window_end=" AND timestamp>="CHUNK_START_UTC" AND timestamp<"CHUNK_END_UTC"' \
+  --project=$PROJECT --limit=200 --format='table(insertId,timestamp,jsonPayload.MESSAGE)'
+
+# (b) Structured alerts from PROC_START_UTC to COLLECT_UTC
+gcloud logging read \
+  'logName="projects/PROJECT/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND labels."compute.googleapis.com/resource_name"="CANARY_NODE" AND labels.fastpath_alert:* AND timestamp>="CHUNK_START_UTC" AND timestamp<"CHUNK_END_UTC"' \
+  --project=$PROJECT --limit=200 --format='table(timestamp,labels.fastpath_alert,jsonPayload.subject,jsonPayload.message)'
+
+# (c) Diagnostic slow-round, commit-failure, and watchdog lines from PROC_START_UTC to COLLECT_UTC
+gcloud logging read \
+  'logName="projects/PROJECT/logs/fastpath_journal" AND labels."unit"="fastpath.service" AND labels."compute.googleapis.com/resource_name"="CANARY_NODE" AND (jsonPayload.MESSAGE:"auditor: a round of commits took " OR jsonPayload.MESSAGE:"auditor: spanner commit failed:" OR jsonPayload.MESSAGE:"has been under way " OR jsonPayload.MESSAGE:"service: the process had not stopped") AND timestamp>="CHUNK_START_UTC" AND timestamp<"CHUNK_END_UTC"' \
+  --project=$PROJECT --limit=200 --format='table(timestamp,jsonPayload.MESSAGE)'
+```
+
+Also run query (b) without
+`AND labels."compute.googleapis.com/resource_name"="CANARY_NODE"` in 1-hour
+chunks (strictly fewer than 200 entries each) so alerts on `$PEER_NODE` are
+visible. Query (c)'s failure and slow-round lines are rate-limited to 1 per
+30 s per key; query (a)'s exact integer counters and query (b)'s alerts are
+authoritative. Because query (a) filters by log-entry `timestamp`, deduplicate
+strictly by `insertId` only if a manual retry overlaps chunk edges, then match
+lines by their parsed `window_end=` through `DECISION_UTC`; two distinct
+`insertId` entries sharing any `window_end` fail the completeness check, and if any later summary line returned before `COLLECT_UTC`
+shows a stop condition, hold as well. See `fastpath-alerts.md` ("The auditor's
+minute summary line") for every field's definition.
+
+Also check the auditor subscription's `oldest_unacked_message_age` (against
+`fastpath_auditor_lag` at 120 s / 60 s), redelivery counts, Spanner
+high-priority CPU against the 45% alarm
+(`scripts/deploy/spanner-alerts/high-priority-cpu.yaml`), and
+`fastpath-read-drain-since` latency via `SPANNER_SYS.QUERY_STATS_TOP_*` on
+multi-pack leases (against `DrainOverdue = 10 m`).
+
+### 6. Reconcile each 10-minute bucket (`B_1..B_K`)
+
+For each bucket `B_j`, sum its 10 `period_s=60` lines (`bucket_end_j - 9m ..
+bucket_end_j`) for `node_attempts`, `node_skipped`, `node_successes`, and
+`node_est_bytes_sum`, and write
+`node_invocations = node_attempts - node_skipped` (actual `Store.Commit`
+invocations). A bucket `B_j` is **reconciled** iff:
+
+1. The complete startup-to-decision sequence check (including `CUTOFF_UTC`)
+   passes (step 7, stop condition (c)), so `B_j` has exactly 10 complete,
+   parseable `period_s=60` lines with no missing, partial, or duplicate lines.
+2. Every line passes all accounting identities and zero-error/zero-late checks
+   (step 7, stop conditions (a) through (c)).
+3. `TXN_STATS_TOP_10MINUTE` has **exactly 1** row with
+   `interval_end == bucket_end_j` and
+   `transaction_tag == 'fastpath-commit-v2'`, or none if
+   `node_invocations == 0`, with all selected columns non-null and every
+   measurement finite and not negative.
+4. Aborts and retries balance within the bucket:
+   `commit_retry_count < attempt_count` (or both `0`),
+   `commit_abort_count == commit_retry_count`, and
+   `attempt_count - commit_retry_count <= commit_attempt_count <= attempt_count`.
+5. `transactions == node_invocations`, where
+   `transactions = attempt_count - commit_retry_count` (both `0` without a
+   row). The Spanner client retries an aborted attempt inside the node's one
+   invocation, and Spanner counts each attempt; without the retries its count
+   is of the transactions the node asked for.
+6. `avg_bytes * attempt_count <= node_est_bytes_sum`, and, for
+   `node_successes > 0`, `avg_bytes * node_successes <= node_est_bytes_sum`
+   (unrounded; empirical corroboration of the byte-estimation model, not proof
+   of a per-transaction maximum).
+
+**A commit under way at an edge.** The node counts a commit by its commit
+timestamp and Spanner when it completes, so one commit can be missing from its
+own bucket and extra in the next. Two neighbouring buckets `B_j` and `B_j+1`
+that meet items 1 to 4 but not 5 are reconciled together iff
+`transactions - node_invocations` is `-1` in `B_j` and `+1` in `B_j+1`, and the
+node's `bucket_end_j` line has `successes > 0`, with `node_invocations > 0` in
+`B_j+1` too. Each still meets item 6 alone.
+With `written = avg_bytes * attempt_count`, the commit that left `B_j` must also
+fit, whichever it was and whatever it wrote:
+
+- `written_j <= node_est_bytes_sum_j - est_bytes_max` of the `bucket_end_j`
+  line: what stayed fits without the largest estimate it can have lost.
+- `written_j + written_j+1 <= node_est_bytes_sum_j`: the bytes of the commit are
+  in `B_j+1`, so the two hold all that `B_j`'s own commits wrote.
+
+Every other difference holds: one in the other direction, one that the next
+bucket does not cancel, a larger one, and one at `START_UTC` or `END_UTC`. These
+are totals, so they cannot prove that the missing commit and the extra one are
+the same, or that the aborts and retries of item 4 are.
+
+**Retries.** `commit_retry_count` must be at most 5% of `transactions` in each
+bucket, or 3 if that is more, and at most 2% over the window. Healthy auditors
+stayed under 3% in any bucket and under 0.5% in any hour of four days (measured
+2026-12-16). More means that the commits contend or that Spanner is in trouble,
+and the release may be the cause.
+
+### 7. Decision rule
+
+Roll `$PEER_NODE` only when **Clear** holds. On active failures or quota
+rejections, roll `$CANARY_NODE` back to the `NotFound`-fix predecessor via
+pin revert (below).
+
+- **Void:** `$PEER_NODE`'s executable digest or `boot_id` changed between
+  the original `START_UTC` and the recheck at `COLLECT_UTC` or immediately
+  before resetting `$PEER_NODE`, or its start digest already matched the
+  new pin.
+- **Stop (hold on `$CANARY_NODE`):**
+  - *(a) Mutation underestimate:* on any summary line from `L_0` through
+    `DECISION_UTC` (inclusive, including the startup-partial minute, or any
+    later line returned before `COLLECT_UTC`), `underestimates > 0`, or any
+    `commit_mutation_underestimate` alert.
+  - *(b) Disqualifying failures, malformed results, cancellations, restarts, or
+    alerts (integrity-alert hold):* across `L_0..DECISION_UTC` (including
+    startup-partial, trailing-to-`CUTOFF_UTC`, and
+    `CUTOFF_UTC + 1m .. DECISION_UTC` lines, plus any later line returned before
+    `COLLECT_UTC`) and alerts from `PROC_START_UTC` through `COLLECT_UTC`:
+    `$CANARY_NODE`'s `MainPID` or `ExecMainStartTimestamp` changed;
+    `failures > 0`, `malformed > 0`, `skipped > 0`; any `lease_quarantined`
+    alert (including `code=pack_cell_limit`), any `commit_failures_repeated`
+    alert, any unexplained `commit_too_large` alert, any unexplained
+    `refusals > 0` (recognized conditional refusals; the evaluator holds on
+    every one, and its reason `conditional refusal` alone may be passed with
+    the explanation in the rollout log); or **any unresolved
+    `audit_fault`, `fault_usage`, `gap`, or other existing auditor integrity
+    alert** (`unreadable_record`, `unappliable_record`, `record_of_no_lease`,
+    `unreadable_pending_work`, `fleet_audit_fault`, or `other`, including alerts
+    in the unfiltered cross-node query (b)). A successful commit can pass
+    `acceptCommitResults` and supply valid `CommitStats` while publishing
+    `AuditFault` or `Faults`, and `stopAtGap` can raise `gap` after a
+    dirty-prefix commit succeeds, without incrementing `failures`, `malformed`,
+    `underestimates`, or `refusals`. Follow the incident procedures in
+    `fastpath-alerts.md` (`fastpathctl -database $DB status WORKSPACE` and
+    `fastpathctl -database $DB audit WORKSPACE`, turning off the
+    affected workspace where required); **write down in the rollout log any
+    determination that a historical or unrelated alert does not implicate the
+    candidate before proceeding.**
+  - *(c) Truncated, missing, late, null, or irreconcilable evidence:* any SQL
+    query returns 50 rows or any logging query returns 200 entries; any summary
+    line in `L_0..DECISION_UTC` (or returned before `COLLECT_UTC`) fails to
+    parse or violates `attempts == successes + failures + skipped`,
+    `sum(failure_classes) == failures`, `stats_callbacks == successes`,
+    `stats_missing_callbacks == 0`, `stats_nil == 0`,
+    `accepted_entries == committed_leases + refusals + malformed`,
+    `est_bytes_max <= est_bytes_sum <= attempts * est_bytes_max`,
+    `late_attempts >= 0`, `in_flight >= 0`, or cumulative `late_total`
+    monotonicity (`L_0.late_total == L_0.late_attempts`,
+    `L_k.late_total == L_{k-1}.late_total + L_k.late_attempts`, or more across
+    a line missing after `DECISION_UTC`); no `CUTOFF_UTC`
+    line (first line with `window_end >= END_UTC + 1m` and `in_flight == 0`) is
+    present (keep waiting, or hold and investigate if stalled); `FREEZE_UTC` is
+    not recorded, or `DECISION_UTC` is not on an exact 1-minute UTC boundary
+    `>= max(CUTOFF_UTC + 1m, minuteEnd(cutoff_emit_timestamp), truncate_to_minute(FREEZE_UTC))`
+    (evaluated against the recorded `FREEZE_UTC`, not collection-time `now`, and
+    `>= prior_DECISION_UTC + 1m` when advancing), or query (a) ran before
+    `COLLECT_UTC >= DECISION_UTC + 1m`; after deduplicating by `insertId` and
+    sorting by `window_end`, the earliest line `L_0` does not have `period_s` in
+    `0..59` and `minuteEnd(PROC_START_UTC) <= L_0.window_end <= START_UTC`; any
+    1-minute step from `L_0.window_end` through `DECISION_UTC` (inclusive) is
+    missing; any minute appears with two distinct `insertId` entries; any line after
+    `L_0` through `DECISION_UTC` has `period_s != 60`; `late_total > 0` on
+    `CUTOFF_UTC` or `DECISION_UTC`; `in_flight > 0` on `DECISION_UTC`
+    (intermediate lines need only `in_flight >= 0`; hold, record a new
+    `FREEZE_UTC'`, choose a later aligned `DECISION_UTC'` retaining
+    `[START_UTC, END_UTC)` and `CUTOFF_UTC`, wait until
+    `COLLECT_UTC' >= DECISION_UTC' + 1m`, and re-check `L_0..DECISION_UTC'`,
+    alerts/diagnostics through `COLLECT_UTC'`, and process identities); zero
+    active reconciled buckets (`sum(node_successes) == 0` across `B_1..B_K`); or
+    any bucket is not reconciled by step 6, alone or with one neighbour; or
+    retries exceed step 6's limit in a bucket or over the window.
+  - *(d) Per-bucket byte-model discrepancy:* step 6's item 6 fails in any
+    bucket.
+  - *(e) Liveness, watchdog, or CPU regression:* from `PROC_START_UTC` through
+    `COLLECT_UTC` (covering `L_0..DECISION_UTC`), any watchdog termination
+    (`has been under way `, `ErrCommitStalled`, or
+    `service: the process had not stopped`), monotonically growing
+    `pending_count`, `pending_bytes`, or `oldest_delivery_age_ms` (or
+    `fastpath_auditor_lag`) (never falling across the observation and rising
+    in at least three minute-to-minute steps; one or two late upticks are
+    work in flight), or Spanner high-priority CPU approaching or
+    breaching the 45% alarm
+    (`scripts/deploy/spanner-alerts/high-priority-cpu.yaml`).
+- **Count mismatch or retries:** if the only reason to hold is that the last bucket, which
+  has a row, differs by `-1` with `successes > 0` on its last line, a commit may
+  have been under way at `END_UTC`: extend `END_UTC` one bucket, past the cap
+  below if need be, and evaluate again.
+  Otherwise hold and find the transaction that one side cannot account for.
+  `SPANNER_SYS.TXN_STATS_TOP_MINUTE` has the same columns by the minute for 6
+  hours. For retries, find what aborted the commits: lock contention
+  (`SPANNER_SYS.LOCK_STATS_TOP_10MINUTE`), a schema change, high CPU or a network
+  fault. Neither is waived, and `START_UTC` never moves past a bucket that
+  failed. If the investigation clears the release, record it in the rollout
+  log, repeat step 1 on `$CANARY_NODE`, and observe from its new
+  `PROC_START_UTC`.
+- **Extend and 60-minute quiet-window cap (do not roll `$PEER_NODE` yet):**
+  no void or stop condition fired (so `sum(node_successes) >= 1`), but summing
+  **only inside reconciled buckets `B_1..B_K`** of the current window yields `0`
+  for either `shape_charged_accounting` (transaction with at least one accepted
+  lease having at least one winner with `Charge > 0`) or `shape_return_heavy`
+  (transaction with at least 5 executed positive return operations that actually
+  released money in the winning transaction callback, counted once per operation
+  even across multiple donors, summed across accepted leases).
+  `shape_manifest_100` is informational only and does not gate rollout. Extend
+  `END_UTC` in aligned 10-minute UTC increments, keeping additional SQL and log
+  queries in bounded 1-hour chunks (strictly fewer than 50 rows / 200 entries),
+  waiting for the new `CUTOFF_UTC`, recording a new `FREEZE_UTC` and freezing a
+  new aligned `DECISION_UTC`, waiting until `COLLECT_UTC >= DECISION_UTC + 1m`,
+  and re-checking `L_0..DECISION_UTC` continuity, `in_flight == 0` on
+  `DECISION_UTC` (advancing if positive while keeping the extended window and
+  its `CUTOFF_UTC`), alerts/failures (including integrity alerts), and process
+  identities, until both shapes are `>= 1` or the current aligned window reaches
+  **60 minutes** (`K = 6` aligned 10-minute buckets). If after 60 minutes either
+  shape is still `0` with no void or stop condition (and
+  `sum(node_successes) >= 1`), record `"not observed"` for the missing shape(s)
+  along with `START_UTC`, `END_UTC`, `CUTOFF_UTC`, `FREEZE_UTC`, `DECISION_UTC`,
+  and reconciled bucket counts in the rollout log, and proceed. Also record live
+  forced-handoff coverage (`shape_manifest_100`) as `"not observed"` unless an
+  unplanned forced handoff organically reported `>= 1` inside reconciled
+  buckets. **Never** induce a production exit for the gate, and **never** waive
+  `sum(node_successes) == 0`.
+- **Clear:** only when no void or stop condition holds, the extend rule is
+  satisfied, and both nodes' process identities (step 2) pass an immediate
+  pre-rollout recheck, roll `$PEER_NODE` (`$PEER_ZONE`) using every sub-step of
+  step 1. Before repeating step 1's commands for the peer, apply these role
+  substitutions: replace `$CANARY_NODE` with `$PEER_NODE`, `$CANARY_ZONE` with
+  `$PEER_ZONE`, `ADDRESS` with `$PEER_NODE`'s serving address, and run sub-step
+  6's verification from `$CANARY_NODE` instead of `$PEER_NODE` (the canary-only
+  `PROC_START_UTC` and `PROC_PID` capture after step 1 is not needed). Wait,
+  before both the reset
+  (`gcloud compute instances reset $PEER_NODE --zone=$PEER_ZONE --project=$PROJECT`)
+  and any second restart, for `fastpathctl -database $DB node ADDRESS` to exit 0
+  and for
+  `gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=$PROJECT`
+  to report `UNHEALTHY` followed by a further 24 seconds. Then update
+  `$LOADGEN_NODE`.
+
+### 8. Update `$LOADGEN_NODE` and rollback note
+
+`$LOADGEN_NODE` runs no `fastpath` systemd unit and joins no membership:
+do not run `systemctl show fastpath -p MainPID`, `SIGUSR1`, or
+`fastpathctl -database $DB node` on it. Because `ignore_changes = [metadata_startup_script]`
+means it may hold an older startup script that skips digest verification,
+checking `/opt/fastpath/release` alone is not enough:
+
+1. Inspect and quiesce running jobs (`pgrep -af 'loadgen|fastpathwatch'`).
+2. Update the installation after applying the pin (reset the VM, replace via
+   `terraform apply -replace` if its startup script predates verification, or
+   run `sudo google_metadata_script_runner startup` once quiesced).
+3. Download and verify the pinned release's `SHA256SUMS` against
+   `fastpath-release-sums-sha256`, verify `sha256sum /opt/fastpath/loadgen`
+   matches its `SHA256SUMS` line, and verify `/opt/fastpath/release` matches the
+   pin.
+4. Confirm no older `loadgen` process remains active (and any later `loadgen`
+   process's `/proc/<pid>/exe` matches `/opt/fastpath/loadgen`).
+
+To roll back a standalone prerequisite pin before later step-4 releases run,
+open a pin PR setting `local.fastpath_release` back to the deployed
+`NotFound`-fix predecessor release (never below `6cca24c2e` or the `NotFound`
+fix; keep the predecessor entry in `local.fastpath_release_digests`), apply
+Terraform, and roll each serving node on the new pin one at a time using step 1
+(substituting that node's name for `$CANARY_NODE`, its zone for `$CANARY_ZONE`,
+its serving address for `ADDRESS`, and the other serving node as the sub-step 6
+verifier, and waiting for `fastpathctl -database $DB node ADDRESS` exit 0 plus
+edge backend `UNHEALTHY` and a further 24 seconds before each reset and any
+second restart) plus `$LOADGEN_NODE`.
+Multi-pack `tr_lease_winners` rows remain readable by the predecessor release.
+Keep the four new alert policies in `infra/fastpath_alerts.tf` until the source
+change is reverted (they are inert when unemitted).

@@ -108,6 +108,9 @@ from trusted_router.routes.public import (
 from trusted_router.routes.ses_notifications import register_ses_notification_routes
 from trusted_router.routes.settlements import register_settlement_routes
 from trusted_router.routes.signup import register_signup_routes
+from trusted_router.routes.token_exchange_not_found import (
+    register as register_exchange_not_found,
+)
 from trusted_router.routes.verification_status import register_verification_status_routes
 from trusted_router.routes.wallet_oauth import register_wallet_oauth_routes
 from trusted_router.routes.workspaces import register_workspace_routes
@@ -270,19 +273,17 @@ def _configure_application_logging() -> None:
     app_logger.disabled = False
     app_logger.setLevel(logging.INFO)
     app_logger.propagate = True
-    if any(
+    if not any(
         getattr(handler, _APP_CONSOLE_HANDLER_MARKER, False)
         for handler in app_logger.handlers
     ):
-        return
-
-    handler = logging.StreamHandler(sys.stderr)
-    handler.setLevel(logging.INFO)
-    handler.setFormatter(
-        _ApplicationConsoleFormatter("%(levelname)s %(name)s %(message)s")
-    )
-    setattr(handler, _APP_CONSOLE_HANDLER_MARKER, True)
-    app_logger.addHandler(handler)
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(
+            _ApplicationConsoleFormatter("%(levelname)s %(name)s %(message)s")
+        )
+        setattr(handler, _APP_CONSOLE_HANDLER_MARKER, True)
+        app_logger.addHandler(handler)
 
 
 def _v2_install_hook(app: Any, settings: Settings, backend: Any, workspace: str) -> None:
@@ -378,6 +379,14 @@ def create_app(
     @app.on_event("shutdown")
     async def _close_post_commit() -> None:
         close_post_commit()
+
+    if surface in {"combined", "internal"}:
+
+        @app.on_event("startup")
+        async def _start_shape_counts() -> None:
+            from trusted_router.services import shape_counts
+
+            shape_counts.start()
 
     if surface in {"combined", "internal"} and settings.speculative_provider_shadow_enabled:
         from trusted_router.services.speculation_shadow import install
@@ -550,6 +559,34 @@ def create_app(
                         await _asyncio.to_thread(FOLLOW_UPS.run_pass, settings)
                     except Exception:
                         _logging.getLogger(__name__).exception("auto-refill follow-up pass failed")
+                    await _asyncio.sleep(PASS_INTERVAL_SECONDS)
+
+            _asyncio.create_task(loop())  # noqa: RUF006 - lifetime is the process
+
+    # Milestones and budget alerts for async-v1 settles once booked
+    # (services/settle_followups): the settle path notes them in memory, and
+    # this pass claims and checks once a settle's charge is booked. Only
+    # where budget emails are sent, which production's async settles reach.
+    if surface in {"combined", "control"} and settings.ses_enabled:
+
+        @app.on_event("startup")
+        async def _start_settle_follow_ups() -> None:
+            import asyncio as _asyncio
+            import logging as _logging
+
+            from trusted_router.services.settle_followups import (
+                PASS_INTERVAL_SECONDS,
+                SETTLE_FOLLOW_UPS,
+            )
+
+            SETTLE_FOLLOW_UPS.enable()
+
+            async def loop() -> None:
+                while True:
+                    try:
+                        await _asyncio.to_thread(SETTLE_FOLLOW_UPS.run_pass, settings)
+                    except Exception:
+                        _logging.getLogger(__name__).exception("settle follow-up pass failed")
                     await _asyncio.sleep(PASS_INTERVAL_SECONDS)
 
             _asyncio.create_task(loop())  # noqa: RUF006 - lifetime is the process
@@ -841,6 +878,7 @@ def create_app(
     if surface in {"combined", "public"}:
         register_bedrock_group_buy_public_routes(app, settings)
         register_advisor_mcp_routes(app, settings)
+        register_exchange_not_found(app)
     if surface in {"combined", "actions"}:
         register_public_action_routes(app, settings)
     if surface in {"combined", "control"}:

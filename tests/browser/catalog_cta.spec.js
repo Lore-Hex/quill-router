@@ -4,7 +4,7 @@ const { expect, test } = require("@playwright/test");
 // call to action in the hero. It must be the first thing a phone shows below
 // the header, and it must open the shared dialog in sign-up mode.
 const PAGES = [
-  { family: "model section", path: "/models/moonshotai/kimi-k3/pricing", label: null, pitch: /^Try Kimi K3 on us\. One key/ },
+  { family: "model section", path: "/models/moonshotai/kimi-k3/pricing", label: null, pitch: /^.+ has the lowest base cost for 1,000 uncached input and 1,000 output tokens at \$[\d.]+\. Rates are \$[\d.]+\/1M in and \$[\d.]+\/1M out\.$/ },
   { family: "provider", path: "/providers/tinfoil", hero: ".pd-hero", lead: ".pd-lead", label: null, pitch: /^Try Tinfoil on us\. One key/ },
 ];
 
@@ -149,12 +149,12 @@ test("a model with no Credits route makes no credit claim", async ({ page }) => 
 });
 
 // The provider hero and the homepage hero carry the same button label, and
-// the provider hero names the free tokens under it.
+// the provider hero names the starter credit under it.
 test("provider and homepage heroes read Start building", async ({ page }) => {
   await page.route("**/v1/models/picker", route => route.fulfill({ json: { data: [] } }));
   await page.goto("/providers/tinfoil");
   await expect(page.locator(".pd-hero [data-catalog-cta]")).toHaveText("Start building");
-  await expect(page.locator(".pd-hero .hero-free-note")).toHaveText("Up to 1 million free tokens. No card required.");
+  await expect(page.locator(".pd-hero .hero-free-note")).toHaveText("Free starter credit. No card required.");
   await page.goto("/");
   await expect(page.locator("#top .hero .button-primary")).toHaveText("Start building");
 });

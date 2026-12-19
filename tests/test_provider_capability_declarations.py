@@ -119,6 +119,8 @@ def _fetch_manifest(monkeypatch, tmp_path, provider, payload, *, list_failure=No
         ]}
 
     def respond(request):
+        if provider is atlas_cloud and str(request.url) == atlas_cloud.QUOTE_URL:
+            return httpx.Response(200, json={"code": 200, "data": {"price": "0.085714"}})
         if str(request.url) == LIST_URL:
             assert "authorization" not in request.headers
             if list_failure == "timeout":
@@ -169,7 +171,15 @@ def _fetch_manifest(monkeypatch, tmp_path, provider, payload, *, list_failure=No
             {"id": model_id, "features": existing_features} for model_id in result.prices
         ]}))
     provider.write_provider_manifest(result)
-    return json.loads(path.read_text())["models"]
+    models = json.loads(path.read_text())["models"]
+    if provider is atlas_cloud:
+        # These declarations come from the separate fixed-price media contract.
+        media = [row for row in models if row["id"] in atlas_cloud.ATLAS_IMAGES]
+        assert _manifest_features(media) == {
+            (mid, native): {"image-generation"} for mid, native in atlas_cloud.ATLAS_IMAGES.items()
+        }
+        models = [row for row in models if row["id"] not in atlas_cloud.ATLAS_IMAGES]
+    return models
 
 
 @pytest.mark.parametrize(("provider", "fixture", "expected"), CASES, ids=[c[0].SLUG for c in CASES])

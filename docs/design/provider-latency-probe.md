@@ -37,20 +37,53 @@ to `POST /internal/synthetic/benchmark` — deliberately separate from the
 (+ `TR_SYNTHETIC_ROTATION_PER_PASS`).
 
 ### Sustained throughput probe
-`provider_throughput_probe()` measures real post-first-token decode speed rather
-than dividing token count by total request latency. A deterministic selector
-chooses 200 routes: every active chat provider receives one slot, models used by
-TrustedRouter aliases and orchestration presets rank first, recent launches get
-a bounded bonus, and measured provider rank breaks ties.
+`provider_throughput_probe()` measures output tokens per second over the whole
+request, including startup. The isolated US job runs two concurrent text probes
+every five minutes. Each asks for a nine-topic volunteer handbook targeting
+roughly 1,000 tokens. Topic prompts avoid the extra planning and truncation
+seen with a word count. Request at most 2,000 tokens. Use the actual reported
+output even if a provider exceeds the request limit or finishes early.
+There is no answer-length cutoff. Exclude empty and reasoning-only usage,
+missing first-token observations and nonpositive elapsed times.
+At 800 routes a sweep takes 33 h 20 min.
+With a stable catalog each selected pair gets one turn, never a traffic bonus.
+Keep provider and comparison anchors, then exact routes in the reviewed seven-day
+non-synthetic usage evidence (presence, not volume). Fill the remaining fixed
+slots with one host per model, reserving space for the other eligible comparison
+hosts. Interleave those hosts one per model at a time, then put any deferred
+first hosts at the front of the rotating inventory.
+DeepSeek V4.1 Flash comparisons use 1214 instead of 1017. Keep separate
+measurements for Fast, Ultrafast, US, Ultra, Ultra Chat and the two fine-tunes.
+Older releases can still qualify through usage, breadth or rotation. The reviewed
+Featherless comparisons apply to sustained measurements only, without
+changing uptime or pricing probes. Alias utility, newness, provider speed and
+price order the remaining alternatives.
+The last 160 slots rotate through the remaining inventory so low-volume routes
+below the evidence threshold are not permanently omitted. Task and image-output
+models are not candidates. The budget test charges full token caps, both
+partial edge sweeps and the most expensive possible incomplete tail.
 
-An isolated US throughput job runs one sustained route every two minutes with a
-512-token cap. That is 3.6 samples per route per day, roughly 25 per week and
-108 per 30 days. The ordinary US/EU monitor jobs never run this long probe, so
+The ordinary US/EU monitor jobs never run this long probe, so
 slow streams cannot delay health, billing, fallback, TLS, or attestation checks.
 The probe requires final provider usage, discards response bytes, and persists
 only token counts, timing, route, finish reason, and calculated cost. These
-samples use `source="synthetic_throughput"` and contribute only throughput:
-they cannot change uptime, TTFT, API drift, route-health alerts, or app usage.
+samples use `source="synthetic_throughput"`. They cannot change uptime,
+leaderboard TTFT, API drift, route-health alerts, or app usage. In the seven-day
+snapshot, two valid sustained starts on one route can supply a separate median
+to the picker if that route lacks ordinary first-token measurements.
+
+For a one-time coverage check, use a single execution of the dedicated
+throughput job with arguments `-m trusted_router.synthetic.throughput_sweep`
+to preview the exact route and cost checksum. Only after reviewing the plan,
+pass `--confirm <checksum>` on a second execution with a longer task timeout.
+Never update the saved job or schedule. To verify a subset, repeat
+`--route PROVIDER:MODEL` for each exact pair on both preview and confirmation.
+Only routes in the scheduled sweep are eligible. Both passes use the same
+routes (800 by default),
+at most eight concurrent probes and one per provider. The worker rejects
+duplicate tasks, task retries, changed plans and projections above $15.
+Check recorded, accepted, paired and mismatched counts separately. Do not
+repeat a partially completed run automatically.
 
 ### Aggregation + surfaces
 `synthetic/leaderboard.py` aggregates organic and short synthetic samples for

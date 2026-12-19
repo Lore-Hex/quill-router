@@ -98,6 +98,122 @@ def test_choose_catalog_is_compact_endpoint_scoped_and_cached(client: TestClient
     assert not ({key.lower() for key, _value in _walk(payload)} & forbidden_keys)
 
 
+def test_picker_fusion_tasks_only_cover_latest_releases(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = client.get("/choose/catalog.json").json()
+    task = data["fusion_task"]
+    records = {row["id"]: row for row in task["models"]}
+    assert len(records) == len(task["models"]) == 3
+    assert records.keys().isdisjoint(model["id"] for model in data["models"])
+    assert task["baseline"]["id"] == "anthropic/claude-fable-5.2"
+    assert records.keys() == choose_catalog._latest_fusion_ids()
+    for record in records.values():
+        assert record["ms"] > 0 and record["cost_usd"] > 0
+        assert record["panel_grade"] in (1, 2, 3, 4)
+        assert 0 <= record["limited"] <= record["runs"]
+    assert records["trustedrouter/zeus-3.0"]["limited"] == 2
+    assert records["trustedrouter/prometheus-4.0"]["timeouts"] == 1
+    assert choose_catalog._fusion_task({})["models"] == []
+    # A new release must not inherit a measurement from its predecessor.
+    newer = "trustedrouter/liberty-4.10"
+    monkeypatch.setattr(choose_catalog, "META_MODEL_IDS", {*choose_catalog.META_MODEL_IDS, newer})
+    monkeypatch.setitem(MODELS, newer, MODELS["trustedrouter/liberty-4.1"])
+    updated = choose_catalog._fusion_task(choose_catalog._picker_grades())
+    assert {row["id"] for row in updated["models"]} == records.keys() - {"trustedrouter/liberty-4.1"}
+
+
+def test_picker_decisions_match_live_routes_without_exposing_hosts(client: TestClient) -> None:
+    from trusted_router.decision_model_page import decision_model_hosts, decision_sample_cost
+
+    data = client.get("/choose/catalog.json").json()
+    records = {r["id"]: r for r in data["decisions"]}
+    assert len(records) == len(data["decisions"])
+    assert records.keys().isdisjoint(m["id"] for m in data["models"])
+    documented = {item.model_id: item for item in decision_model_hosts() if item.live}
+    assert documented.keys() <= records.keys()
+    assert {k for k, row in records.items() if row["decision_index"]} == {
+        "typesafe-ai/jev", "cloudflare/clef-2", "cloudflare/clef-omni", "cloudflare/clef-flash",
+        "decisionmodelsio/s1-pro", "decisionmodelsio-eu/s1-pro-5", "decisionmodelsio/s1-fast-2",
+    }
+    for key, row in records.items():
+        ms, inputs, outputs = choose_catalog._DECISION_TASKS[key]
+        if row["decision_index"]:
+            label, reference, score, rank, host = choose_catalog._DECISION_INDEX[key]
+            benchmark = {"label": label, "reference": reference, "score": score, "rank": rank}
+            assert key in choose_catalog.dedicated_decision_models()
+            backing = key
+            grade = 4 if rank <= 38 else 3 if rank <= 96 else 2 if rank <= 192 else 1
+        else:
+            benchmark = None
+            backing = documented[key].backing_model_id
+            host = documented[key].live[0]
+            grade = choose_catalog._picker_grades()[backing]
+        endpoint = next(e for e in choose_catalog.endpoints_for_model(backing)
+                        if e.provider == host and e.usage_type == "Credits")
+        cost = decision_sample_cost(endpoint, inputs, outputs)
+        assert cost and ms > 0
+        assert row == {
+            "id": key,
+            "decision_ms": ms,
+            "usd_per_1k_decisions": float(cost * 1000),
+            "timing_scope": "client",
+            "picker_grade": grade,
+            "decision_index": benchmark,
+        }
+    assert records["cloudflare/clef-2"]["decision_index"]["score"] == 61.73
+    assert records["typesafe-ai/jev"]["decision_index"]["reference"] == "Jev 1.14"
+    assert records["decisionmodelsio-eu/s1-pro-5"]["decision_index"]["rank"] == 34
+
+
+def test_picker_decisions_never_reuse_a_retired_or_ungraded_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(choose_catalog, "dedicated_decision_models", lambda: ["cloudflare/clef-2"])
+    rows = choose_catalog._picker_decisions({})
+    assert [row["id"] for row in rows] == ["cloudflare/clef-2"]
+    monkeypatch.setattr(choose_catalog, "endpoints_for_model", lambda _: [])
+    assert choose_catalog._picker_decisions(choose_catalog._picker_grades()) == []
+
+
+def test_picker_grades_follow_the_index_without_rewriting_route_membership(client: TestClient) -> None:
+    from pathlib import Path
+
+    doc = json.loads((Path(choose_catalog.__file__).parent / "data/grade_members.json").read_text())
+    levels = {
+        model_id: level
+        for level, grade in enumerate(("efficient", "professional", "advanced", "frontier"), start=1)
+        for model_id in doc["grades"][grade]
+    }
+    assert len(levels) == sum(map(len, doc["grades"].values()))
+    grades = choose_catalog._picker_grades()
+    assert levels.items() <= grades.items()
+    assert "openai/gpt-oss-20b-finetune" not in grades
+    assert "unlisted/anything" not in grades
+    data = client.get("/choose/catalog.json").json()
+    assert data["picker_grades"] == {
+        model["id"]: grades[model["id"]] for model in data["models"] if model["id"] in grades
+    }
+    for model in data["models"]:
+        if not any(model["id"] in group for group in TIER_MODEL_ORDERS.values()):
+            assert model["quality"] is None
+
+
+def test_picker_variants_follow_base_grade_only() -> None:
+    grades = choose_catalog._picker_grades()
+    grouped = choose_catalog._PICKER_GRADE_VARIANTS
+    assert grades["deepseek/deepseek-v4.1-flash-1017"] == grades["deepseek/deepseek-v4-1-flash"]
+    assert grades["deepseek/deepseek-v4-1-flash-uncensored"] == grades["deepseek/deepseek-v4.1-flash-1017"]
+    assert grades["lyber/ergo-abliterated"] == grades["amazon/ergo"]
+    seen: set[str] = set()
+    for base, variants in grouped.items():
+        for variant in variants:
+            assert variant not in seen and variant not in grouped
+            seen.add(variant)
+            assert grades.get(variant) == grades.get(base)
+    # No substring matching or guesses for an unknown underlying checkpoint.
+    assert "deepseek/deepseek-v4-1-flash-unrelated" not in grades
+    assert "abliteration/abliterated-model" not in grades
+
+
 def test_choose_catalog_never_inherits_privacy_from_another_provider(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -223,6 +339,82 @@ def test_choose_catalog_uses_first_party_task_time_per_provider(
     unranked = build_choose_catalog_payload(catalog_models=[model], measured={"models": [measured]})
     assert unranked["models"][0]["quality"] is None
     assert unranked["models"][0]["endpoints"] == row["endpoints"]
+
+
+def test_weekly_timings_fill_only_missing_exact_credit_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = MODELS["openai/gpt-5.5"]
+    for key in TIER_MODEL_ORDERS:
+        monkeypatch.setitem(TIER_MODEL_ORDERS, key, ())
+    drop_routes(monkeypatch, model.id)
+    for provider in ("gmi", "together", "openai"):
+        serve_on_fixture_route(monkeypatch, model.id, provider, author="openai")
+    serve_on_fixture_route(monkeypatch, model.id, "gmi", author="openai", usage_type="BYOK")
+    base = {
+        "model": model.id, "provider": "gmi", "sample_count": 10, "uptime": 0.9,
+        "p50_tokens_per_second": 50, "throughput_sample_count": 3,
+        "p50_ttft_ms": 150, "ttft_sample_count": 5,
+    }
+    weekly = {"window": "7d", "models": [
+        base, dict(base, provider="together"), dict(base, provider="openai", model="other"),
+    ]}
+    payload = build_choose_catalog_payload(
+        catalog_models=[model], measured={"models": [
+            dict(base, provider="together", p50_ttft_ms=80, throughput_sample_count=1,
+                 p50_tokens_per_second=500, uptime=1),
+        ]}, weekly=weekly,
+        prepaid_rates={(model.id, "together"): 200},
+    )
+    endpoints = payload["models"][0]["endpoints"]
+    metrics = {(e["provider"], e["usage_type"]): e["performance"] for e in endpoints}
+    assert metrics["gmi", "BYOK"] is None
+    assert metrics["openai", "Credits"] is None
+    old = metrics["gmi", "Credits"]
+    assert old["uptime"] is None and old["last_seen"] is None and old["sample_count"] == 0
+    assert old["p50_ttft_ms"] == 150 and old["estimated_ttlt_ms"] == 20_000
+    assert old["ttft_source"] == old["ttlt_source"] == "benchmark_7d"
+    mixed = metrics["together", "Credits"]
+    assert mixed["p50_ttft_ms"] == 80 and "ttft_source" not in mixed
+    assert mixed["estimated_ttlt_ms"] == 20_000 and mixed["uptime"] == 1
+    assert mixed["ttlt_source"] == "benchmark_7d"
+
+    def metrics_for(today: dict[str, Any], week: dict[str, Any]) -> dict[str, Any]:
+        result = build_choose_catalog_payload(
+            catalog_models=[model], measured={"models": [today]},
+            weekly={"window": "7d", "models": [week]},
+        )
+        return next(e["performance"] for e in result["models"][0]["endpoints"]
+                    if e["provider"] == "gmi" and e["usage_type"] == "Credits")
+
+    fresh = metrics_for(dict(base, ttft_sample_count=1, p50_tokens_per_second=100), base)
+    assert fresh["estimated_ttlt_ms"] == 10_000 and "ttlt_source" not in fresh
+    assert fresh["ttft_source"] == "benchmark_7d"
+    assert metrics_for(dict(base, p50_ttft_ms=25_000), base)["estimated_ttlt_ms"] is None
+    thin = dict(base, throughput_sample_count=1, ttft_sample_count=1)
+    assert not build_choose_catalog_payload(
+        catalog_models=[model], measured={"models": [thin]},
+        weekly={"window": "7d", "models": [thin]},
+    )["models"]
+
+
+def test_public_picker_epoch_matches_do_not_invent_variant_scores() -> None:
+    scores, releases = choose_catalog._picker_benchmarks()
+    assert scores["anthropic/claude-fable-5.2"] > scores["amazon/ergo"]
+    assert releases["deepseek/deepseek-v4.1-flash-1017"].isoformat() == "2026-10-17"
+    assert "lyber/ergo-abliterated" not in scores
+    assert "deepseek/deepseek-v4-1-flash-uncensored" not in scores
+
+
+def test_picker_shortlist_uses_recent_ranked_or_fresh_popular_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 12, 13, tzinfo=UTC)
+    grades = {"new": 1, "old": 1, "used": 2, "high": 3, "best": 4, "future": 2}
+    dates = {"new": now.date() - timedelta(days=90), "old": now.date() - timedelta(days=91),
+             "future": now.date() + model_ranking.MAX_AGE + timedelta(days=1)}
+    monkeypatch.setattr(choose_catalog, "_picker_benchmarks", lambda: ({}, dates))
+    monkeypatch.setattr(choose_catalog, "_load_route_evidence", lambda: (
+        now, [{"model": "used", "ttft_samples": 123}, {"model": "other", "ttft_samples": 234}],
+    ))
+    assert choose_catalog._picker_highlights(grades, now) == ["used", "best", "high", "new"]
+    assert choose_catalog._picker_highlights(grades, now + model_ranking.MAX_AGE) == ["best", "high"]
 
 
 def test_task_time_requires_fresh_workload_evidence(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -165,8 +165,8 @@ def test_embeddings_catalog_lists_embedding_models(client: httpx.Client) -> None
     assert response.status_code == 200, response.text
     rows = response.json()["data"]
     ids = {row["id"] for row in rows}
-    assert {"openai/text-embedding-3-large", "cohere/embed-v4.0"}.issubset(ids), ids
-    assert {"openai", "google-ai-studio", "together", "cohere"}.issubset(
+    assert {"openai/text-embedding-3-large", "cohere/embed-v4.0", "intfloat/multilingual-e5-large-instruct"} <= ids
+    assert {"openai", "google-ai-studio", "deepinfra", "cohere"}.issubset(
         {row["trustedrouter"]["provider"] for row in rows}
     )
     for row in rows:

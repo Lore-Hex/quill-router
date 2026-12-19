@@ -145,6 +145,29 @@ def test_snapshot_builder_precomputes_video_and_status_inputs() -> None:
     assert snapshots["client_reliability"]["published"] is False
 
 
+def test_picker_receives_sustained_starts_without_changing_leaderboard_latency() -> None:
+    from trusted_router.choose_catalog import _latency_metrics
+
+    def probe(index: int, first: int, status: str = "success") -> ProviderBenchmarkSample:
+        return ProviderBenchmarkSample(
+            id=f"long-{index}", model="fixture/chat", provider="openai", provider_name="OpenAI",
+            status=status, usage_type="Credits", streamed=True, source="synthetic_throughput",
+            elapsed_milliseconds=2_000, output_tokens=200, first_token_milliseconds=first,
+        )
+
+    samples = [probe(1, 400), probe(2, 600), probe(3, 25, "error"), probe(4, 2_001)]
+    snapshots = build_snapshots(samples, generated_at="2026-12-12T00:00:00Z", evidence_samples=samples)
+    recent = snapshots["leaderboard"]["models"][0]
+    weekly = snapshots["leaderboard_evidence"]["models"][0]
+    assert "p50_probe_ttft_ms" not in recent
+    assert weekly["p50_ttft_ms"] is None and weekly["ttft_sample_count"] == 0
+    assert weekly["sample_count"] == 0
+    assert weekly["probe_ttft_sample_count"] == 2
+    assert _latency_metrics(weekly) == {"p50_ttft_ms": 500, "estimated_ttlt_ms": 10_000}
+    assert _latency_metrics(dict(weekly, probe_ttft_sample_count=1))["p50_ttft_ms"] is None
+    assert _latency_metrics(dict(weekly, p50_ttft_ms=250, ttft_sample_count=2))["p50_ttft_ms"] == 250
+
+
 def test_status_input_query_bounds_each_probe_dimension_independently(monkeypatch) -> None:
     queries: list[str] = []
 

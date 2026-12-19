@@ -67,6 +67,11 @@ func run() error {
 	topics := flag.String("topics", "settle-log,records", "the settle log's topic and the record topic")
 	subs := flag.String("subscriptions", "auditor,stager", "the auditor's subscriptions to the two topics")
 	flag.DurationVar(&cfg.Store.Window, "window", cfg.Store.Window, "a lease's expiry window")
+	flag.DurationVar(&cfg.SpannerKeepaliveTimeout, "spanner-keepalive-timeout", cfg.SpannerKeepaliveTimeout,
+		"how long a Spanner gRPC connection waits for a keepalive ping reply (also Linux TCP_USER_TIMEOUT) before closing, "+
+			"with Spanner's 120s ping interval; 0 leaves the Spanner client at its defaults")
+	flag.DurationVar(&cfg.SwitchAttempt, "switch-attempt", cfg.SwitchAttempt,
+		"bound on the first try of the fast path's switch read, inside its 1s budget; a timeout is tried once more under the rest; 0 tries once")
 	flag.DurationVar(&cfg.Store.Skew, "skew", cfg.Store.Skew, "the skew allowance for nodes' clocks")
 	flag.DurationVar(&cfg.Store.PublishDeadline, "publish-deadline", cfg.Store.PublishDeadline,
 		"the owner's deadline for a publish")
@@ -101,7 +106,9 @@ func run() error {
 	flag.StringVar(&cfg.Edge.Upstream, "edge-upstream", "", "the control plane's internal surface the edge passes calls to, a URL with no path")
 	edgeTokenSecret := flag.String("edge-token-secret", "",
 		"the internal service token the enclave sends, as a Secret Manager version pinned by its number")
-	flag.DurationVar(&cfg.Edge.BootWait, "edge-boot-wait", 2*time.Second, "how long the edge's boot read may take before its verdict is unread")
+	flag.DurationVar(&cfg.Edge.BootWait, "edge-boot-wait", cfg.Edge.BootWait, "how long the edge's boot read may take before its verdict is unread")
+	flag.DurationVar(&cfg.Edge.BootAttempt, "edge-boot-attempt", cfg.Edge.BootAttempt,
+		"bound on the first try of the edge's boot read, inside -edge-boot-wait; a timeout is tried once more under the rest; 0 tries once")
 	flag.StringVar(&cfg.Edge.SnapshotURL, "edge-snapshot-url", "",
 		"the routing snapshot the edge polls on its upstream, GET /internal/fastpath/routing-snapshot "+
 			"(docs/design/routing-snapshot-v1.md, E2); empty polls none")
@@ -134,6 +141,10 @@ func run() error {
 	flag.BoolVar(&cfg.FleetAudit, "fleet-audit", false,
 		"audit every workspace the switch names, an hour a pass, while this node owns the ring key fleet-audit "+
 			"(docs/design/fast-admission-widening.md section 7); needs -roles admission; off audits nothing")
+	flag.BoolVar(&cfg.CompareRecords, "compare-records", false,
+		"compare settled full records with Python's rows, writing nothing, while this node owns the ring key "+
+			"record-compare (docs/design/fast-admission-terminals.md section 8, step 7); needs -roles admission; "+
+			"off compares nothing")
 	debugAddress := flag.String("debug-address", service.DebugAddress,
 		"where the goroutine dump is served, GET /debug/goroutines (docs/runbooks/fastpath-alerts.md): a loopback IP address "+
 			"and port only; empty serves none")
@@ -181,7 +192,7 @@ func run() error {
 			reads++
 		}
 	}
-	unwatch := startWatch(startBudget(reads), os.Exit)
+	unwatch := armStartWatch(startBudget(reads), os.Exit)
 	var err error
 	if cfg.Key, cfg.AcceptKeys, err = keysOf(context.Background(), *keyPath, *keySecret, *acceptSecrets); err != nil {
 		return err
@@ -230,7 +241,7 @@ func run() error {
 	// A failed process exits within service.FailStop, so that systemd
 	// starts it again, though a part of it is wedged.
 	cfg.Exit = os.Exit
-	sp, err := spanner.NewClient(ctx, *database)
+	sp, err := newSpannerClient(ctx, *database, spannerOptions(cfg.SpannerKeepaliveTimeout)...)
 	if err != nil {
 		return err
 	}
@@ -277,8 +288,18 @@ func parsed(args []string, cfg service.Config) error {
 	if len(args) != 0 {
 		return fmt.Errorf("arguments %q after the flags: every setting is a flag, and the parser stops at the first", args)
 	}
-	return service.CheckMoney(cfg)
+	if err := service.CheckMoney(cfg); err != nil {
+		return err
+	}
+	return service.CheckSpanner(cfg)
 }
+
+// newSpannerClient and spannerOptions make the node's Spanner client; tests
+// replace them to check the exact options passed to spanner.NewClient.
+var (
+	newSpannerClient = spanner.NewClient
+	spannerOptions   = service.SpannerOptions
+)
 
 // startBudget is how long the start before service.Run may take: each of
 // its secret reads up to its deadline, one after another, and then
@@ -291,6 +312,10 @@ func startBudget(reads int) time.Duration {
 // watchLog is where the watch says why it exits; a test's writer that
 // never returns stands in for a stderr that blocks.
 var watchLog io.Writer = os.Stderr
+
+// armStartWatch is startWatch; a test that ends run before the watch is
+// disarmed replaces it, so that no watch outlives the test.
+var armStartWatch = startWatch
 
 // startWatch exits the process with code 1 unless the stop it returns is
 // called within d. Its line is written at most a second before the exit,

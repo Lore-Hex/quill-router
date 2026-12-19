@@ -375,7 +375,8 @@ _NATIVE_PROVIDER_LINEUPS = [
             # canaries follow the successors that notice names.
             "qwen/qwen3.8-27b",
             "deepseek/deepseek-v4.1-flash-1017",
-            "MiniMaxAI/MiniMax-M3",
+            # M3 retires on Dec 21; keep both funding modes under test.
+            "z-ai/glm-5.3",
             "moonshotai/kimi-k3",
         ],
     ),
@@ -1729,18 +1730,42 @@ def test_athena_catalog_hides_orchestration_configuration() -> None:
 
 
 @pytest.mark.provider_health
-def test_every_synth_preset_member_is_still_cataloged() -> None:
-    """A versioned synth preset whose member left the catalog runs without it
-    (meta_candidate_models skips a missing id). That must not hold up the price
-    refresh, but someone should know a frozen preset now runs a smaller graph."""
+def test_frozen_synth_presets_have_no_unreviewed_member_loss() -> None:
+    """Never substitute different weights in a frozen graph. Check the exact
+    remaining execution order as well as every unreviewed loss."""
+    from tests.provider_holds import committed_row, row_delisted_by_refresh
     from trusted_router import catalog_data
+    from trusted_router.provider_lifecycle import provider_model_retired
 
-    missing = {
-        name: [model_id for model_id in order if model_id not in MODELS]
+    orders = {
+        name: order
         for name, order in sorted(vars(catalog_data).items())
         if name.startswith("SYNTH_") and name.endswith("_MODEL_ORDER")
     }
-    assert not {name: model_ids for name, model_ids in missing.items() if model_ids}
+    # Atlas, the last host, delisted MiMo 2.5 Pro on Dec 15. No other
+    # model or future preset inherits this exception; a relisting ends it.
+    mimo = "xiaomi/mimo-v2.5-pro"
+    affected = {
+        "SYNTH_QUALITY_1M_MODEL_ORDER": PROMETHEUS_1_0_1M_MODEL_ID,
+        "SYNTH_PROMETHEUS_2_MODEL_ORDER": PROMETHEUS_2_0_MODEL_ID,
+        "SYNTH_PROMETHEUS_3_MODEL_ORDER": PROMETHEUS_3_0_MODEL_ID,
+        "SYNTH_FRONTIER_1_MODEL_ORDER": ZEUS_1_0_MODEL_ID,
+        "SYNTH_FRONTIER_MINI_MODEL_ORDER": ZEUS_1_0_MINI_MODEL_ID,
+        "SYNTH_FRONTIER_MODEL_ORDER": ZEUS_2_0_MODEL_ID,
+    }
+    expected_missing = {}
+    if mimo not in MODELS:
+        row = committed_row("atlas-cloud", mimo)
+        assert row and row_delisted_by_refresh(row) and row["missing_since"] == "2026-12-15"
+        assert provider_model_retired("xiaomi", mimo)
+        expected_missing = {name: [mimo] for name in affected}
+    missing = {name: [m for m in order if m not in MODELS] for name, order in orders.items()}
+    assert {name: ids for name, ids in missing.items() if ids} == expected_missing
+    for name, preset in affected.items():
+        expected = _cataloged_model_ids(list(orders[name]))
+        if preset == PROMETHEUS_1_0_1M_MODEL_ID:
+            expected = [mid for mid in expected if MODELS[mid].context_length >= 1_000_000]
+        assert expected and [m.id for m in meta_candidate_models(preset)] == expected, preset
 
 
 def test_zeus_versions_are_frozen_and_rolling_alias_uses_3_0() -> None:
@@ -2162,9 +2187,30 @@ def test_privacy_meta_models_force_endpoint_privacy_floor(
         for _model, endpoint in zdr_endpoints
     )
     assert all(
-        provider_privacy_tier(PROVIDERS[endpoint.provider]) >= PRIVACY_TIER_CONFIDENTIAL
+        endpoint_privacy_tier(endpoint) >= PRIVACY_TIER_CONFIDENTIAL
         for _model, endpoint in e2e_endpoints
     )
+    # Exact managed routes, not provider-wide privacy.
+    assert provider_privacy_tier(PROVIDERS["confidential-ai"]) == PRIVACY_TIER_ZERO_RETENTION
+    assert provider_privacy_tier(PROVIDERS["maple"]) < PRIVACY_TIER_CONFIDENTIAL
+    assert {
+        (endpoint.id, endpoint.provider, endpoint.upstream_id, endpoint.usage_type)
+        for _model, endpoint in e2e_endpoints
+        if provider_privacy_tier(PROVIDERS[endpoint.provider]) < PRIVACY_TIER_CONFIDENTIAL
+    } == {
+        (
+            "deepseek/deepseek-v4.1-flash-1017@confidential-ai/prepaid",
+            "confidential-ai",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "Credits",
+        ),
+        (
+            "deepseek/deepseek-v4.1-flash-1214@maple/prepaid",
+            "maple",
+            "deepseek-v4-1-flash-1214",
+            "Credits",
+        ),
+    }
     assert "venice" not in {endpoint.provider for _model, endpoint in e2e_endpoints}
     assert "phala" not in {endpoint.provider for _model, endpoint in e2e_endpoints}
 
@@ -2475,15 +2521,12 @@ def test_xiaomi_mimo_provider_models_present_and_routable() -> None:
 
 
 @pytest.mark.provider_health
-def test_xiaomi_mimo_v25_pro_advertises_its_first_hosts_window() -> None:
-    # Live provider state: provider-catalog-health.yml reports it hourly, and
-    # the price refresh does not wait on it.
-    # Xiaomi retired its own MiMo-V2.5-Pro route on 2026-10-14, so no maker
-    # window applies; the advertised window is the first serving host's.
-    # DigitalOcean, whose 262,144-token route was the default, retired it on
-    # 2026-11-23 (its November 18 notice). Atlas Cloud, the one host left,
-    # serves 1,024,000 tokens.
-    assert MODELS["xiaomi/mimo-v2.5-pro"].context_length == 1_024_000
+def test_xiaomi_mimo_pro_advertises_its_serving_window() -> None:
+    model = MODELS["xiaomi/mimo-v2.6-pro"]
+    maker = MODEL_ENDPOINTS[f"{model.id}@xiaomi/prepaid"]
+    assert model.context_length == maker.effective_context_length(model) == 1_048_576
+    if _listed_row("atlas-cloud", "xiaomi/mimo-v2.5-pro"):
+        assert MODELS["xiaomi/mimo-v2.5-pro"].context_length == 1_024_000
 
 
 def test_crusoe_provider_models_follow_authoritative_manifest() -> None:
@@ -2965,7 +3008,7 @@ def test_model_shape_without_routes_uses_its_own_cache_rate(monkeypatch, model_c
                 ("kimi-k3", "kimi"),
                 ("kimi-k3", "novita"),
                 ("kimi-k3", "gmi"),
-                ("kimi-k2.7-code", "novita"),
+                ("kimi-k3.1-pro", "novita"),
             )
             for usage in ("prepaid", "byok")
         ),
@@ -2981,7 +3024,7 @@ def test_model_shape_without_routes_uses_its_own_cache_rate(monkeypatch, model_c
                 ("google/gemini-3.8-flash", "google-ai-studio"),
                 ("deepseek/deepseek-v4-flash", "deepseek"),
                 ("mistralai/mistral-small-2603", "mistral"),
-                ("meta-llama/llama-3.1-8b-instruct", "novita"),
+                ("minimax/minimax-m3.1-flash", "novita"),
                 ("tencent/hy3", "novita"),
                 ("z-ai/glm-5.2", "zai"),
                 ("z-ai/glm-5.2", "deepinfra"),
@@ -3096,15 +3139,14 @@ def test_kimi_k3_is_still_served_across_its_hosts() -> None:
 
 
 @pytest.mark.provider_health
-def test_inkling_is_served_by_every_host_that_still_lists_it() -> None:
-    """Thinking Machines serves Inkling; every other host that still lists it
-    without a reviewed retirement or hold serves it too. Since 2026-11-06
-    (DeepInfra, Databricks and Together retired it) Thinking Machines is the
-    only host, so a fixed host count would assert something no longer true."""
+def test_inkling_small_is_served_by_every_host_that_still_lists_it() -> None:
+    """Tinker retired the first generation on Dec 14, not Inkling Small."""
     from tests.provider_holds import manifest_rows, row_on_reviewed_hold
     from trusted_router.provider_lifecycle import provider_model_retired
 
-    model_id = "thinkingmachines/inkling"
+    assert provider_model_retired("thinkingmachines", "thinkingmachines/inkling")
+    assert not any(e.provider == "thinkingmachines" for e in endpoints_for_model("thinkingmachines/inkling"))
+    model_id = "thinkingmachines/inkling-small"
     endpoints = endpoints_for_model(model_id)
     provider_ids = {endpoint.provider for endpoint in endpoints}
     listing_hosts = {
@@ -3117,10 +3159,8 @@ def test_inkling_is_served_by_every_host_that_still_lists_it() -> None:
         and not provider_model_retired(path.stem, model_id, row.get("upstream_id"))
     }
 
-    assert "thinkingmachines" in provider_ids
+    assert {e.usage_type for e in endpoints if e.provider == "thinkingmachines"} == {"Credits", "BYOK"}
     assert listing_hosts <= provider_ids, listing_hosts - provider_ids
-    assert any(endpoint.usage_type == "Credits" for endpoint in endpoints)
-    assert any(endpoint.usage_type == "BYOK" for endpoint in endpoints)
 
 
 @pytest.mark.provider_health
@@ -3129,7 +3169,11 @@ def test_venice_still_serves_its_private_and_anonymized_lineup() -> None:
         endpoint.model_id for endpoint in MODEL_ENDPOINTS.values() if endpoint.provider == "venice"
     }
 
-    assert _VENICE_PRIVATE_MODELS | _VENICE_ANONYMIZED_MODELS <= venice_models
+    # Keep the privacy contract for the historical rows above. The separate
+    # delisting check covers their absence and any later re-admission.
+    delisted = {"qwen/qwen3-235b-a22b-thinking-2507", "z-ai/glm-5", "z-ai/glm-5.1"}
+    required = (_VENICE_PRIVATE_MODELS - delisted) | _VENICE_ANONYMIZED_MODELS
+    assert required <= venice_models, required - venice_models
 
 
 @pytest.mark.provider_health

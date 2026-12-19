@@ -17,8 +17,9 @@ on its insufficient_credits 402 (the only header, held to the reserve
 call's hold; never on the memory store's). The frozen leg's
 chat candidate hook applies an independent specification of the subsequently approved model
 and host context limits. Its provider hook independently requires an explicit upgraded origin
-for the new native adapters, without changing the frozen file. Reservation
-quotes are compared too.
+for the new native adapters. Its quote hook independently enforces #3401's
+single-square image budget before any hold. Reservation quotes are compared
+too, without changing the frozen file.
 
 The frozen leg also applies an independent search-processor privacy contract:
 Trusted, NYTE aliases, suffixes and fallback lists cannot authorize search.
@@ -49,7 +50,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from starlette.requests import Request
 
-from tests.gateway_origin_contract import MODEL_REGIONS, PROVIDER_REGIONS
+from tests.gateway_origin_contract import CREDENTIAL_REGIONS, MODEL_REGIONS, PROVIDER_REGIONS
 from tests.lifecycle_clock import CATALOG_CLOCK
 from tests.pinned_manifests import serve_committed_route, serve_manifest_rows
 from tests.test_gateway_authorize_spanner_operations import _seed_typed_gateway_store
@@ -80,6 +81,9 @@ FROZEN_NAME = "tests_frozen_authorize_candidates_main_gateway"
 INSTANT = CATALOG_CLOCK.astimezone(real_dt.UTC)
 DURATIONS = frozenset({"key_lookup_ms", "routing_ms", "store_ms", "post_commit_ms", "total_ms"})
 GATEWAY_LOGGERS = ("trusted_router.routes.internal.gateway", FROZEN_NAME)
+# Independent of the implementation's provider table, including when the
+# seeded matrix samples a different set of models after a catalog refresh.
+SINGLE_SQUARE_IMAGES = {"google/gemini-3-pro-image", "google/gemini-3.1-flash-lite-image"}
 
 
 def _load_frozen() -> types.ModuleType:
@@ -96,8 +100,8 @@ FROZEN_GATEWAY = _load_frozen()
 
 # Independent reference: the measured gateway's table, verbatim, not the
 # control-plane implementation. A catalog refresh may not extend this ceiling.
-_GATEWAY_TABLE = (FROZEN.parent / "confidential_routes_05833d33.go.txt").read_bytes()
-assert hashlib.sha256(_GATEWAY_TABLE).hexdigest() == "bdb3392de0ba06f55030f945c0e0f6580da848ec8d5963e2d1595a192a28879b"
+_GATEWAY_TABLE = (FROZEN.parent / "confidential_routes_8101b022.go.txt").read_bytes()
+assert hashlib.sha256(_GATEWAY_TABLE).hexdigest() == "2eb4515fbfc23091c36c115949a1f19c61d0400a9090fa9f657678b8da98d60e"
 _PRIVATE_IDENTITIES = {
     (provider, model, upstream, usage)
     for provider, model, upstream, byok in re.findall(
@@ -105,6 +109,24 @@ _PRIVATE_IDENTITIES = {
     )
     for usage in (("Credits", "BYOK") if byok == "true" else ("Credits",))
 }
+# The multi-provider builds register one additional managed-only identity
+# outside the unchanged base table. Pin the exact QCP #1153 source too.
+_MULTI_REGISTRATION = (FROZEN.parent / "confidential_ai_multi_4ae66c8e.go.txt").read_bytes()
+assert hashlib.sha256(_MULTI_REGISTRATION).hexdigest() == "883c779e0607ae38313250af211e7903b6516f8c66b096e73bcaa03a8d7670ba"
+(_managed_identity,) = re.findall(
+    r'confidentialRoutes\[\[3\]string\{"([^"]+)", "([^"]+)", "([^"]+)"\}\] = false',
+    _MULTI_REGISTRATION.decode(),
+)
+_PRIVATE_IDENTITIES.add((*_managed_identity, "Credits"))
+
+# Separate GCP embedding-only registry, not an auction/chat route.
+_PHALA_REGISTRATION = (FROZEN.parent / "phala_multi_dd08b893.go.txt").read_bytes()
+assert hashlib.sha256(_PHALA_REGISTRATION).hexdigest() == "dd08b893f5ab3472eb67c20649f1315b8f7eebdb0eb0fceba62dce8eceead8f6"
+(_phala_identity,) = re.findall(
+    r'confidentialEmbeddingRoutes\[\[3\]string\{"([^"]+)", "([^"]+)", "([^"]+)"\}\] = false',
+    _PHALA_REGISTRATION.decode(),
+)
+_PRIVATE_IDENTITIES.add((*_phala_identity, "Credits"))
 
 
 def test_router_admission_table_matches_the_pinned_gateway() -> None:
@@ -376,16 +398,25 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     candidates = old_chat(normalized, *args[1:], **kwargs)
                 except HTTPException as exc:
                     raise _reference_decide_refusal(exc, body) from None
-                return _reference_private_candidates(_reference_context_candidates(candidates, body))
+                admitted = _reference_private_candidates(_reference_context_candidates(candidates, body))
+                # The frozen provider-only region predicate cannot distinguish
+                # a customer's key from a managed one. Check the raw origin here.
+                return RoutingCandidates([
+                    (m, e) for m, e in admitted
+                    if (e.provider, e.usage_type) not in CREDENTIAL_REGIONS
+                    or body.region in CREDENTIAL_REGIONS[e.provider, e.usage_type]
+                ], admitted.effective_preferences)
 
             scope.setattr(module, "chat_route_endpoint_candidates", reference_chat)
             old_available = module.provider_model_available_from_gateway_region
 
             def reference_available(provider: str, model: str, region: str) -> bool:
                 if provider == "maple":
-                    if model in {"amazon/ergo", "benthecarman/inkling-2-small-uncensored"}:
-                        # These dedicated workers have GCP-only contracts
-                        # (#3101, #3176); neither inherits DeepSeek's fleets.
+                    if model in {
+                        "amazon/ergo", "benthecarman/inkling-2-small-uncensored",
+                        "deepseek/deepseek-v4.1-flash-1214", "benthecarman/deepseek-v4.1-flash-1214-uncensored",
+                    }:
+                        # Dedicated GCP-only workers never inherit the 1017 fleets.
                         return body.region in {"us-central1", "us-east4", "us-west1", "europe-west4"}
                     return model == "dealignai/deepseek-v4.1-flash-1017-uncensored" and body.region in {
                         "us-central1", "us-east4", "us-west1", "europe-west4",
@@ -397,6 +428,23 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                 return old_available(provider, model, region)
 
             scope.setattr(module, "provider_model_available_from_gateway_region", reference_available)
+            # The frozen gateway quotes its final eligible list in order,
+            # before calling either store. The first quote is the selected
+            # endpoint. An image request must also cover every fallback.
+            old_cost = module._endpoint_cost_microdollars
+            first_quote = True
+
+            def reference_cost(endpoint: Any, input_tokens: int, output_tokens: int, **kwargs: Any) -> int:
+                nonlocal first_quote
+                selected = first_quote
+                first_quote = False
+                if selected or body.route_type == "images":
+                    if body.model in SINGLE_SQUARE_IMAGES or endpoint.model_id in SINGLE_SQUARE_IMAGES:
+                        if body.route_type != "images" or output_tokens != 1120:
+                            raise api_error(400, "Single 1K image requires exactly 1120 output tokens", "bad_request")
+                return old_cost(endpoint, input_tokens, output_tokens, **kwargs)
+
+            scope.setattr(module, "_endpoint_cost_microdollars", reference_cost)
             # The frozen route predates the three edge reasons pilot_reason
             # now requires (federated, async_shadow, monitor_key; widening
             # PR 5): its leg passes them as the frozen route had them, none
@@ -586,6 +634,27 @@ def test_native_decision_origin_contract_is_byte_identical(
     assert _compare([case], backend, monkeypatch, caplog) == {expected: 1}
 
 
+@pytest.mark.parametrize("region,extra,expected", [
+    (None, {}, 400), ("eu-west-1", {}, 400), ("uaenorth", {}, 400),
+    ("us-central1", {}, 200), ("us-east4", {}, 200), ("us-west1", {}, 200), ("europe-west4", {}, 200),
+    ("us-central1", {"min_privacy": "zdr"}, 400),
+    ("us-central1", {"min_privacy": "confidential"}, 400),
+    # The compatibility flag alone is soft; an explicit privacy floor is hard.
+    ("us-central1", {"data_collection": "deny"}, 200),
+    ("us-central1", {"data_collection": "deny", "min_privacy": "zdr"}, 400),
+    ("us-central1", {"data_collection": "deny", "min_privacy": "confidential"}, 400),
+    ("us-central1", {"only": ["onton"]}, 400),
+    ("us-central1", {"ignore": ["onton"]}, 400),
+    ("us-central1", {"usage": "byok"}, 400),
+])
+def test_onton_neural_pinned_open_credits_only(monkeypatch, caplog, tmp_path, region, extra, expected):
+    model = "stealth/red-dolphin"
+    serve_committed_route(monkeypatch, tmp_path, f"{model}@stealth/prepaid")
+    case = {"model": model, "route_type": "chat.completions", "region": region,
+            "provider": {"only": ["stealth"], "allow_fallbacks": False, "usage": "credits", **extra}}
+    assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}
+
+
 @pytest.mark.parametrize("region,expected", [(None, 400), ("eu-west-1", 400), ("us-central1", 200)])
 @pytest.mark.parametrize("model,route", [
     ("moonshotai/kimi-k3.1-pro", "chat.completions"), ("amazon/ergo", "chat.completions"),
@@ -600,25 +669,52 @@ def test_doubleword_zdr_requires_a_qualified_origin(monkeypatch, caplog, tmp_pat
 
 
 @pytest.mark.parametrize("region,expected", [(None, 400), ("eu-west-1", 400), ("us-central1", 200)])
+def test_relic_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, region, expected):
+    model = "general-reasoning/relic-y2k-20b-chat"
+    serve_committed_route(monkeypatch, tmp_path, f"{model}@general-reasoning/prepaid")
+    case = {"model": model, "route_type": "chat.completions", "region": region,
+            "provider": {"only": ["general-reasoning"], "allow_fallbacks": False, "usage": "credits"}}
+    assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}
+
+
+@pytest.mark.parametrize("region,expected", [(None, 400), ("eu-west-1", 400), ("us-central1", 200)])
 def test_lyber_ergo_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, region, expected):
-    serve_committed_route(monkeypatch, tmp_path, "lyber/ergo-abliterated@lyber/prepaid")
-    case = {"model": "lyber/ergo-abliterated", "route_type": "chat.completions", "region": region,
+    # Exercise origin qualification against the last priced offer. A refresh
+    # can withhold Ergo entirely when Lyber's two billing policies conflict.
+    model = "lyber/ergo-abliterated"
+    serve_manifest_rows(monkeypatch, tmp_path, "lyber", [{
+        "id": model, "upstream_id": "ergo-abliterated", "model_type": "chat", "routable": True,
+        "context_length": 1048576, "max_output_tokens": 524288, "endpoints": ["chat/completions"],
+        "input_modalities": ["text"], "output_modalities": ["text"], "supported_sampling_parameters": ["max_tokens"],
+        "input_token_price_per_m": 1100000, "output_token_price_per_m": 3330000, "cached_input_token_price_per_m": 330000,
+    }])
+    case = {"model": model, "route_type": "chat.completions", "region": region,
             "provider": {"only": ["lyber"], "allow_fallbacks": False, "usage": "credits"}}
     assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}
 
 
+@pytest.mark.parametrize("model,allows_tools", [
+    ("benthecarman/inkling-2-small-uncensored", True),
+    ("deepseek/deepseek-v4.1-flash-1214", False),
+    ("benthecarman/deepseek-v4.1-flash-1214-uncensored", False),
+])
 @pytest.mark.parametrize("backend", ["memory", "typed"])
 @pytest.mark.parametrize("region,expected", [
     (None, 400), ("unknown-region", 400), ("eu-west-1", 400), ("australiaeast", 400),
+    ("aws-eu-west-1", 400), ("azure-uaenorth", 400),
     ("us-central1", 200), ("us-east4", 200), ("us-west1", 200), ("europe-west4", 200),
 ])
-def test_dedicated_inkling_origin_contract_is_byte_identical(backend, region, expected, monkeypatch, caplog, tmp_path):
-    model = "benthecarman/inkling-2-small-uncensored"
+def test_dedicated_maple_origin_contract_is_byte_identical(
+    model, allows_tools, backend, region, expected, monkeypatch, caplog, tmp_path,
+):
     serve_committed_route(monkeypatch, tmp_path, f"{model}@maple/prepaid")
     case = {"model": model, "route_type": "chat.completions", "region": region,
             "provider": {"only": ["maple"], "allow_fallbacks": False, "usage": "credits",
                          "min_privacy": "confidential", "data_collection": "deny"}}
     assert _compare([case], backend, monkeypatch, caplog) == {expected: 1}
+    tools = {**case, "requested_parameters": ["tools", "tool_choice"],
+             "provider": {**case["provider"], "require_parameters": True}}
+    assert _compare([tools], backend, monkeypatch, caplog) == {(expected if allows_tools else 400): 1}
 
 
 @pytest.mark.parametrize("region,expected", [
@@ -670,6 +766,34 @@ def test_trusted_search_is_refused_before_any_reservation(backend, selection, mo
 def test_comparison_detects_a_missing_trusted_search_guard(monkeypatch, caplog):
     monkeypatch.setattr(gateway, "_is_web_search_restricted_model", lambda *args: False)
     case = {"model": "trustedrouter/trusted", "additional_cost_reservation_microdollars": 1000}
+    with pytest.raises(AssertionError, match="1 differences"):
+        _compare([case], "memory", monkeypatch, caplog)
+
+
+@pytest.mark.parametrize("backend", ["memory", "typed"])
+@pytest.mark.parametrize("model", [
+    "google/gemini-3-pro-image", "google/gemini-3.1-flash-lite-image", "google/gemini-3-pro-image-2026-01-01",
+])
+def test_single_square_image_authorization_contract(backend, model, monkeypatch, caplog) -> None:
+    base = {"model": model, "route_type": "images", "region": "us-central1", "estimated_input_tokens": 0,
+            "provider": {"only": ["google-ai-studio"], "allow_fallbacks": False}}
+    cases = [dict(base, max_output_tokens=n) for n in (1119, 1120, 1121)]
+    assert _compare(cases, backend, monkeypatch, caplog) == {400: 2, 200: 1}
+
+
+def test_single_square_image_rejects_chat_even_with_a_text_fallback(monkeypatch, caplog) -> None:
+    # Price refresh 49033107648, post-cutover case 699. A text candidate
+    # must not turn the explicitly requested image into a chat hold.
+    case = {"model": "google/gemini-3-pro-image", "models": ["anthropic/claude-haiku-4.5"],
+            "estimated_input_tokens": 1, "max_tokens": 1}
+    assert _compare([case], "memory", monkeypatch, caplog) == {400: 1}
+
+
+def test_comparison_rejects_missing_square_image_guard(monkeypatch, caplog) -> None:
+    case = {"model": "google/gemini-3-pro-image-2026-01-01", "route_type": "images",
+            "region": "us-central1", "max_output_tokens": 1119}
+    assert _compare([case], "memory", monkeypatch, caplog) == {400: 1}
+    monkeypatch.setattr(gateway._provider_contracts, "GEMINI_1K_IMAGES", ())
     with pytest.raises(AssertionError, match="1 differences"):
         _compare([case], "memory", monkeypatch, caplog)
 

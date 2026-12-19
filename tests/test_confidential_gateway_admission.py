@@ -13,17 +13,60 @@ from trusted_router.catalog_data import (
     ModelEndpoint,
 )
 from trusted_router.catalog_deployment import apply_gateway_admission_holds
+from trusted_router.catalog_privacy import endpoint_e2ee, endpoint_meets_privacy_requirement
 from trusted_router.config import Settings
 from trusted_router.gateway_confidential_routes import gateway_supports_floor
+from trusted_router.provider_contracts import provider_model_available_from_gateway_region
 
 MODEL = "deepseek/deepseek-v4.1-flash-1017"
 REGION = "europe-west4"
 
 
-def _resolve(model, provider):
-    req = CandidateRequest("chat.completions", model, {"model": model, "provider": provider}, REGION)
-    plan = plan_route(req, Settings(environment="test"), region=REGION)
-    return [e.id for _, e in resolve_candidates(plan, req, region=REGION, at=datetime.now(UTC)).candidates]
+def _resolve(model, provider, region=REGION):
+    req = CandidateRequest("chat.completions", model, {"model": model, "provider": provider}, region)
+    plan = plan_route(req, Settings(environment="test"), region=region)
+    return [e.id for _, e in resolve_candidates(plan, req, region=region, at=datetime.now(UTC)).candidates]
+
+
+@pytest.mark.parametrize("region", [
+    "us-central1", "europe-west4", "us-east4", "us-west1", "eu-west-1", "eu-west-3",
+    "aws-eu-west-1", "aws-eu-west-3", "uaenorth", "australiaeast", "azure-uaenorth", "azure-australiaeast",
+])
+def test_confidential_ai_pinned_managed_text_only(monkeypatch, region):
+    drop_routes(monkeypatch, MODEL)
+    managed = serve_on_fixture_route(
+        monkeypatch, MODEL, "confidential-ai", author="deepseek",
+        upstream_id="deepseek-ai/DeepSeek-V4.1-Flash-1017", input_modalities=("text",),
+    )
+    assert _resolve(MODEL, {
+        "only": ["confidential-ai"], "usage": "credits", "min_privacy": "confidential",
+        "allow_fallbacks": False, "data_collection": "deny",
+    }, region) == [managed.id]
+    assert gateway_supports_floor(managed, {PRIVACY_TIER_CONFIDENTIAL})
+    assert not gateway_supports_floor(managed, {PRIVACY_TIER_TRUSTED})
+    assert not endpoint_meets_privacy_requirement(managed, PRIVACY_TIER_TRUSTED)
+    monkeypatch.setenv("TR_SERVING_REGION", region)
+    for changed in (
+        replace(managed, id="alternate"), replace(managed, usage_type="BYOK"),
+        replace(managed, model_id="deepseek/new"), replace(managed, upstream_id=None),
+        replace(managed, upstream_id="deepseek-ai/DeepSeek-V4.1-Flash"),
+        replace(managed, input_modalities=None), replace(managed, input_modalities=("text", "image")),
+    ):
+        assert not gateway_supports_floor(changed, {PRIVACY_TIER_CONFIDENTIAL})
+        assert not endpoint_meets_privacy_requirement(changed, PRIVACY_TIER_CONFIDENTIAL)
+        assert endpoint_e2ee(changed) is False
+        endpoints = {changed.id: changed}
+        apply_gateway_admission_holds({}, endpoints)
+        assert not endpoints
+    endpoints = {managed.id: managed}
+    apply_gateway_admission_holds({}, endpoints)
+    assert managed.id in endpoints
+
+
+@pytest.mark.parametrize("region", ["", "unknown", "southamerica-east1", "eu-west-2", "azure-new"])
+def test_confidential_ai_rejects_unqualified_origins(region):
+    assert not provider_model_available_from_gateway_region("confidential-ai", MODEL, region)
+    assert not provider_model_available_from_gateway_region("confidential-ai", "deepseek/new", REGION)
 
 
 def test_unreviewed_sibling_does_not_poison_an_approved_primary(monkeypatch):

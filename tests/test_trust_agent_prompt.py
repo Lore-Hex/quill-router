@@ -16,6 +16,9 @@ def test_agent_verification_prompt_is_in_the_first_section_on_both_trust_surface
         response = client.get(url)
     assert response.status_code == 200
     page = BeautifulSoup(response.text, "html.parser")
+    assert "both the outgoing and incoming gateway measurements may be approved" in page.get_text()
+    assert "The signed release record lists all accepted measurements" in page.get_text()
+    assert "If attestation fails, the request is rejected. There is no fallback to an unverified gateway." in page.get_text()
     main = page.find("main")
     assert main is not None
     first = main.find("section", recursive=False)

@@ -29,20 +29,18 @@
 .compare-hero {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 16px;
   padding: 48px 0 48px;
 }
-.compare-title { display: flex; align-items: center; gap: 18px; }
-.compare-logos { display: flex; flex: none; }
+/* The logos sit above the title at every width, so the title keeps the full column. */
+.compare-title { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; }
+.compare-logos { display: flex; flex: none; gap: 14px; }
 .compare-logos img {
-  width: 48px;
-  height: 48px;
-  box-sizing: border-box;
-  border: 3px solid var(--tr-color-surface-bg);
-  border-radius: var(--tr-square, 12px);
+  width: 34px;
+  height: 34px;
+  border-radius: var(--tr-square, 10px);
   background: var(--tr-color-text-primary);
 }
-.compare-logos img + img { margin-left: -12px; }
 .compare-hero h1 {
   max-width: none;
   margin: 0;
@@ -81,7 +79,7 @@
 .compare-note { margin: 16px 0 0; color: var(--tr-color-text-secondary); font-size: 15px; line-height: 1.55; }
 /* The note closes its section, so it adds no space of its own: every gap
    between sections is the section padding alone. */
-.public-wrap .compare-section > .compare-note { margin-bottom: 0; }
+.public-wrap .compare-section > .compare-note { margin-top: 16px; margin-bottom: 0; }
 
 
 /* Two-item comparison table. Same shape as pattern A in the shared table
@@ -100,7 +98,7 @@
 .compare-table :is(th, td) {
   padding: 14px 12px;
   border: 0;
-  border-bottom: 1px solid var(--tr-color-line-rule-soft);
+  border-bottom: 1.5px solid var(--tr-color-line-rule-soft);
   background: transparent;
   color: inherit;
   font-size: 16px;
@@ -159,15 +157,27 @@
 @container (max-width: 640px) {
   .compare-table, .compare-table thead, .compare-table tbody { display: block; }
   .compare-table tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 16px; }
-  .compare-table thead tr { border-bottom: 1px solid var(--tr-color-line-rule); }
+  .compare-table thead tr { border-bottom: 1.5px solid var(--tr-color-line-rule); }
   .compare-table thead th { padding: 8px 8px 12px; border: 0; }
   .compare-table thead th.compare-table-label { display: none; }
-  .compare-table tbody tr { padding: 14px 0; border-bottom: 1px solid var(--tr-color-line-rule-soft); }
+  /* Names and ids share rows across the two columns, so a name that wraps leaves both ids on one line. */
+  .compare-table thead th.compare-table-item { display: grid; grid-template-rows: subgrid; grid-row: span 2; row-gap: 6px; align-items: start; }
+  .compare-table thead .compare-meta { margin-top: 0; }
+  /* The logo sits above the name, so a long name gets the full column and shares one left edge with its id. */
+  .compare-table thead .compare-item { flex-direction: column; gap: 8px; }
+  .compare-table thead .compare-item > span { padding-top: 0; text-wrap: balance; }
+  .compare-table tbody tr { padding: 20px 0; border-bottom: 1.5px solid var(--tr-color-line-rule-soft); }
   .compare-table tbody th { grid-column: 1 / -1; padding: 0 8px 6px; border: 0; }
   .compare-table tbody th:first-child { padding-left: 8px; }
   /* Every cell sits 8px in, so the winner's box fits inside the row edges and labels and values share one left edge. */
   .compare-table tbody td { padding: 6px 8px; border: 0; }
   .compare-table tbody td.is-win { border-radius: var(--tr-square, 6px); }
+  /* The mono face is wide: a smaller size keeps "$0.16 / $0.63" on one line in a half-width column. */
+  .compare-table :is(.compare-row-rates, .compare-row-cached) .compare-val { font-size: 15px; letter-spacing: -0.03em; }
+}
+/* The narrowest phones: tighter tracking keeps "$0.01 to $0.75" on one line at the same size. */
+@container (max-width: 340px) {
+  .compare-table :is(.compare-row-rates, .compare-row-cached) .compare-val { letter-spacing: -0.06em; }
 }
 
 /* Table header cells: logo, name, best-for line, copyable id */
@@ -179,8 +189,9 @@
 .compare-item > span { padding-top: 4px; padding-top: max(0px, calc((30px - 1lh) / 2)); }
 .compare-item:hover span { text-decoration: underline; text-underline-offset: 4px; }
 .compare-meta { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; margin-top: 6px; }
-.compare-best { color: var(--tr-color-text-primary); font-size: 15px; font-weight: 450; }
-.compare-id { display: inline-flex; align-items: center; gap: 2px; }
+/* The copy button sits on the id's first line, so two ids that wrap differently keep their buttons level. */
+.compare-id { display: inline-flex; align-items: flex-start; gap: 2px; }
+.compare-id .compare-copy { margin-top: calc((1lh - 36px) / 2); }
 .compare-id code { color: var(--tr-legacy-f2c879, #f2c879); font-size: 14px; overflow-wrap: anywhere; }
 .compare-copy {
   display: inline-flex;
@@ -215,15 +226,33 @@
 .compare-table a.compare-val:hover { text-decoration: underline; }
 .compare-table .compare-val.is-muted { color: var(--tr-color-text-tertiary); font-weight: 450; }
 .compare-table .is-win .compare-val { color: var(--compare-win); }
+/* Privacy chip: a rectangle in caps, one per cell, the strongest level
+   that applies (docs/brand/copy-and-table-conventions.md). */
 .compare-badge {
   display: inline-block;
-  margin-bottom: 4px;
-  padding: 2px 9px;
-  border-radius: 999px;
+  margin-bottom: 6px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 0;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  line-height: 1.2;
+  text-transform: uppercase;
+}
+.compare-badge-confidential {
+  border-color: var(--tr-color-privacy-verified-border);
+  background: var(--tr-color-privacy-verified-bg);
+  color: var(--tr-color-privacy-verified-text);
+}
+.compare-badge-zdr {
   background: var(--tr-color-accent-base);
   color: var(--tr-color-accent-ink);
-  font-size: 13px;
-  font-weight: 550;
+}
+/* Prices are set in the mono face. The headline price keeps the display
+   face: it is a headline figure, and the mono face spreads it too wide. */
+.compare-table :is(.compare-row-rates, .compare-row-cached) .compare-val {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Consolas, monospace);
 }
 /* One link per line: a column often fits two or three of them, so a
    wrapped row would leave one hanging. */
@@ -264,9 +293,7 @@
   scrollbar-width: none;
 }
 .compare-chip-track::-webkit-scrollbar { display: none; }
-/* Link chip: a rounded pill in the body font. The brand kit's square mono
-   "chip" is for copyable code values (trustedrouter/auto, zdr); these are
-   links to other pages, so they read as text, with the kit's colours. */
+/* Link chip: a rectangle in the body font. The brand has no pill shapes. */
 .compare-chip {
   display: inline-flex;
   align-items: center;
@@ -274,7 +301,7 @@
   box-sizing: border-box;
   padding: 0 16px;
   border: 1px solid var(--tr-color-line-rule);
-  border-radius: var(--tr-radius-round);
+  border-radius: 0;
   background: transparent;
   color: var(--tr-color-text-primary);
   font-size: 15px;
@@ -302,11 +329,8 @@
 
 
 @media (max-width: 640px) {
-  .compare-hero { gap: 16px; padding: 36px 0 36px; }
-  .compare-title { flex-direction: column; align-items: flex-start; gap: 16px; }
+  .compare-hero { padding: 36px 0 36px; }
   .compare-table .compare-row-price .compare-val { font-size: 30px; }
-  .compare-logos img { width: 40px; height: 40px; border-radius: var(--tr-square, 10px); }
-  .compare-logos img + img { margin-left: -10px; }
   .compare-hero h1 { font-stretch: 112%; }
   .compare-cta { align-self: stretch; align-items: stretch; }
   /* Phones: heading, button and free-tokens line only. */

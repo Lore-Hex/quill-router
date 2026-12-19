@@ -73,6 +73,8 @@ EXPECTED_MODELS = [
 # Together native model id → OR-canonical id. Add/extend as new models
 # get keyed providers in catalog.py.
 _NATIVE_TO_OR_ID = {
+    "ricursive-ai/Ripple-65B-Preview": "ricursiveai/ripple-65b-preview",
+    "arize-ai/qwen-2-1.5b-instruct": "arize-ai/qwen-2-1.5b-instruct",
     "elorian-labs/glimpse-1.0": "elorian/glimpse",
     "meta-llama/Llama-3-8b-chat-hf": "meta-llama/llama-3-8b-chat",
     "meta-llama/Llama-3.1-8B-Instruct-Turbo": "meta-llama/llama-3.1-8b-instruct",
@@ -214,9 +216,14 @@ def fetch() -> ProviderPricingResult:
             and row.get("type") == "chat"
             and isinstance(row.get("id"), str)
         }
-        # This model is callable and priced, but sometimes omitted from the
-        # serverless feed. A definitive unavailability must still retire it.
-        for model_id in (*EXPECTED_MODELS, "elorian/glimpse"):
+        # These priced chat models can be absent from the serverless feed.
+        # Keep them only while their native IDs still pass the availability probe.
+        for model_id in (
+            *EXPECTED_MODELS,
+            "elorian/glimpse",
+            "ricursiveai/ripple-65b-preview",
+            "arize-ai/qwen-2-1.5b-instruct",
+        ):
             native_id = UPSTREAM_ID_MAP.get(model_id)
             if (
                 native_id is None

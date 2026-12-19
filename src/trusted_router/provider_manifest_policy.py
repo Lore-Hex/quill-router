@@ -8,9 +8,12 @@ from typing import Any
 
 from trusted_router.pricing import provider_manifest_price_profile_is_valid
 from trusted_router.provider_contracts import (
-    DREX_DECISIONS,
+    DEEPINFRA_DECISIONS,
+    DEEPSEEK_FLASH_1214,
     KEV_DECISION,
     KEV_NATIVE,
+    NEMOTRON_DECISION,
+    ONTON_NEURAL,
     SOLAR_DECISIONS,
     baseten_systemone_model_reviewed,
 )
@@ -53,8 +56,15 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "general-reasoning",
+        "onton",
+        "particle",
+        "primalabs",
+        "liquid",
         "lyber",
         "doubleword",
+        "hetzner",
+        "lithosai",
         "coralbricks",
         "boundless",
         "zro",
@@ -76,10 +86,13 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "decisionmodelsio-eu",
     }
 )
-# These providers do not expire as a whole. Only the specified promotional
-# offers need a row deadline, and a missing deadline cannot extend an offer.
-ROW_ONLY_PRICE_DEADLINES = {"deepinfra": DREX_DECISIONS, "siliconflow": frozenset({KEV_DECISION}),
-                            "bfl": frozenset({"black-forest-labs/flux-3-1-image"})}
+# Only these offers need a row deadline, not their entire provider. This
+# includes the dated release mapped to DeepSeek's rolling Flash tariff.
+ROW_ONLY_PRICE_DEADLINES = {
+    "deepinfra": frozenset(DEEPINFRA_DECISIONS),
+    "siliconflow": frozenset({KEV_DECISION}),
+    "deepseek": frozenset({DEEPSEEK_FLASH_1214}),
+}
 PROVIDER_MANIFEST_MAX_AGE_DAYS = 14
 EXPIRED_PROVIDER_MANIFEST = datetime.min.replace(tzinfo=UTC)
 # The price refresh holds one listed route the provider has refused to serve
@@ -135,8 +148,13 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
                 and row.get("azure_model_name") == "Microsoft-Decision-1.1" and row.get("azure_model_version") == "1"
                 and row.get("azure_model_format") == "Microsoft" and row.get("azure_deployment_sku") == "GlobalStandard")
             or (row.get("upstream_id") == model_id and baseten_systemone_model_reviewed(model_id, model_id))
-            or (model_id in DREX_DECISIONS and row.get("upstream_id") == model_id
-                and isinstance(row.get("pricing_valid_until"), str))
+            or (model_id in DEEPINFRA_DECISIONS and row.get("upstream_id") == DEEPINFRA_DECISIONS[model_id]
+                and isinstance(row.get("pricing_valid_until"), str)
+                and (model_id != NEMOTRON_DECISION or (
+                    row.get("pricing_source") == "https://api.deepinfra.com/models/list"
+                    and row.get("context_length") == 131072 and prompt == 42_000
+                    and row.get("input_modalities") == ["text"] and row.get("output_modalities") == ["decision"]
+                )))
             or (model_id in SOLAR_DECISIONS and row.get("upstream_id") == model_id.removeprefix("upstage/")
                 and row.get("pricing_source") == f"https://console.upstage.ai/docs/models/{row['upstream_id']}")
             or (model_id == KEV_DECISION and row.get("upstream_id") == KEV_NATIVE
@@ -191,7 +209,22 @@ def request_billed_transcription_price_is_valid(row: dict[str, Any]) -> bool:
     )
 
 
-def _provider_manifest_row_price_is_valid(row: dict[str, Any]) -> bool:
+def onton_intro_price_is_valid(row: dict[str, Any]) -> bool:
+    """Only the reviewed Neural tariff may have two explicit zero rates."""
+    return (
+        row.get("id") == row.get("upstream_id") == ONTON_NEURAL
+        and row.get("model_type") == "chat"
+        and row.get("billing_unit", "tokens") == "tokens"
+        and all(type(row.get(field)) is int and row[field] == 0 for field in (
+            "input_token_price_per_m", "output_token_price_per_m",
+        ))
+        and not {"price_tiers", "cached_input_token_price_per_m", "fixed_request_price_microdollars"}.intersection(row)
+    )
+
+
+def _provider_manifest_row_price_is_valid(row: dict[str, Any], *, provider_slug: str = "") -> bool:
+    if provider_slug == "onton":
+        return onton_intro_price_is_valid(row)
     model_type = row.get("model_type") or "chat"
     try:
         if model_type == "chat":
@@ -330,7 +363,7 @@ def provider_manifest_valid_until(
         model_id = row.get("id")
         if not isinstance(model_id, str) or not model_id:
             return EXPIRED_PROVIDER_MANIFEST
-        if not _provider_manifest_row_price_is_valid(row):
+        if not _provider_manifest_row_price_is_valid(row, provider_slug=provider_slug):
             return EXPIRED_PROVIDER_MANIFEST
         usable_rows += 1
     if usable_rows == 0:
@@ -370,6 +403,6 @@ def provider_manifest_canary_quarantine_valid_until(
         model_id = row.get("id")
         if not isinstance(model_id, str) or not model_id:
             return EXPIRED_PROVIDER_MANIFEST
-        if not _provider_manifest_row_price_is_valid(row):
+        if not _provider_manifest_row_price_is_valid(row, provider_slug=provider_slug):
             return EXPIRED_PROVIDER_MANIFEST
     return _provider_manifest_generated_deadline(raw, max_age_days)

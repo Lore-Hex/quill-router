@@ -59,24 +59,23 @@ def _median_float(values: Sequence[float]) -> float | None:
     return (ordered[mid - 1] + ordered[mid]) / 2
 
 
-def _effective_throughput(sample: ProviderBenchmarkSample) -> float | None:
-    """Return a buffering-safe output rate for a long synthetic probe.
+def _effective_throughput(sample: ProviderBenchmarkSample) -> tuple[float | None, int | None]:
+    """Return the output rate and the elapsed time used to compute it.
 
     Rows written before the metric correction stored post-first-chunk delivery
     speed, which can be wildly inflated when an upstream buffers SSE events.
-    All long-probe rows already carry provider-reported output tokens and total
-    elapsed time, so derive the honest end-to-end rate at read time. The stored
-    speed remains a compatibility fallback for older tests or partial rows.
+    Only rates derived from reported tokens and total time at read time
+    qualify for completion statistics. Keep stored speeds for legacy rows.
     """
     if (
         sample.output_tokens > 0
         and sample.elapsed_milliseconds is not None
         and sample.elapsed_milliseconds > 0
     ):
-        return sample.output_tokens * 1000 / sample.elapsed_milliseconds
+        return sample.output_tokens * 1000 / sample.elapsed_milliseconds, sample.elapsed_milliseconds
     if sample.speed_tokens_per_second is not None and sample.speed_tokens_per_second > 0:
-        return sample.speed_tokens_per_second
-    return None
+        return sample.speed_tokens_per_second, None
+    return None, None
 
 
 @dataclass
@@ -104,6 +103,9 @@ class ProviderModelStats:
     p50_ttfb_ms: int | None = None
     p95_ttfb_ms: int | None = None
     p50_tokens_per_second: float | None = None
+    p50_completion_ms: float | None = None
+    p95_completion_ms: int | None = None
+    p50_completion_output_tokens: float | None = None
     last_seen: str | None = None
     errors: Counter[str] = field(default_factory=Counter)
     excluded_reasons: Counter[str] = field(default_factory=Counter)
@@ -201,6 +203,9 @@ class ProviderModelStats:
             "p95_ttft_ms": self.p95_ttft_ms,
             "p50_ttfb_ms": self.p50_ttfb_ms,
             "p95_ttfb_ms": self.p95_ttfb_ms,
+            "p50_completion_ms": self.p50_completion_ms,
+            "p95_completion_ms": self.p95_completion_ms,
+            "p50_completion_output_tokens": self.p50_completion_output_tokens,
             "p50_tokens_per_second": (
                 round(self.p50_tokens_per_second, 2)
                 if self.p50_tokens_per_second is not None
@@ -358,6 +363,8 @@ def aggregate_leaderboard(
     ttft: dict[tuple[str, str], list[int]] = {}
     ttfb: dict[tuple[str, str], list[int]] = {}
     sustained_tps: dict[tuple[str, str], list[float]] = {}
+    completion_ms: dict[tuple[str, str], list[int]] = {}
+    completion_output_tokens: dict[tuple[str, str], list[float]] = {}
     provider_ttft: dict[str, list[int]] = {}
     provider_ttfb: dict[str, list[int]] = {}
 
@@ -370,13 +377,18 @@ def aggregate_leaderboard(
             ttft[key] = []
             ttfb[key] = []
             sustained_tps[key] = []
+            completion_ms[key] = []
+            completion_output_tokens[key] = []
             provider_ttft.setdefault(sample.provider, [])
             provider_ttfb.setdefault(sample.provider, [])
         if sample.source == "synthetic_throughput":
-            effective_tps = _effective_throughput(sample)
+            effective_tps, elapsed = _effective_throughput(sample)
             if sample.status == "success" and effective_tps is not None:
                 sustained_tps[key].append(effective_tps)
                 stats.throughput_sample_count += 1
+                if elapsed is not None:
+                    completion_ms[key].append(elapsed)
+                    completion_output_tokens[key].append(sample.output_tokens)
             if stats.last_seen is None or sample.created_at > stats.last_seen:
                 stats.last_seen = sample.created_at
             # Long probes are intentionally excluded from availability and
@@ -448,6 +460,13 @@ def aggregate_leaderboard(
         stats.p50_ttfb_ms = _percentile(ttfb[key], 50)
         stats.p95_ttfb_ms = _percentile(ttfb[key], 95)
         stats.p50_tokens_per_second = _median_float(sustained_tps[key])
+        # Legacy speed-only rows still count toward throughput. Publish TTLT
+        # only for the same complete sample set, so its shared evidence count
+        # cannot overstate the number of timed completions.
+        if len(completion_ms[key]) == stats.throughput_sample_count:
+            stats.p50_completion_ms = _median_float(completion_ms[key])
+            stats.p95_completion_ms = _percentile(completion_ms[key], 95)
+            stats.p50_completion_output_tokens = _median_float(completion_output_tokens[key])
         stats.rank_eligible = (
             stats.sample_count >= model_rank_min_samples
             and stats.ttft_sample_count >= rank_min_ttft_samples

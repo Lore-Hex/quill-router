@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"reflect"
@@ -47,8 +48,9 @@ import (
 //     names each authorization; Drain is the drain log in commit order. An
 //     owner record's winner has record ID o<seq>, a drain row d<index>.
 //   - Raise is the owner's shortfall write; MarkDraining the owner's or the
-//     auditor's draining write; FrontDoorAppend an append whose charge is
-//     its estimate, so it raises nothing.
+//     auditor's draining write; FrontDoorAppend an append that raises
+//     nothing: an authorization's first has its estimate for its charge, and
+//     a later one is past its estimate, which the store must not raise for.
 
 // walkConfig is the shadow's bounds for the walks: every bound the State
 // holds, beyond the configurations TLC checks.
@@ -191,7 +193,8 @@ func TestTheStoreWalksWithAuditorCommit(t *testing.T) {
 		"a close past its time", "a stored hold's snapshot moved on", "a reap at a snapshot moved on",
 		"a commit of a tick's number", "S committed again with another time", "a later audit fault",
 		"drain rows whose IDs sort before an earlier row's", "drain rows whose IDs sort after an earlier row's",
-		"an empty drain read", "a winner beside an open hold", "a stored hold left unsent", "an audit fault answered"}
+		"an empty drain read", "a winner beside an open hold", "a stored hold left unsent", "an audit fault answered",
+		"append retry", "append other body"}
 	// Each guard the store has, refused at least once for its own reason.
 	for kind, reasons := range map[string][]Refusal{
 		"commit":         {RefusedVersion, RefusedClosed, RefusedGap, RefusedBoundary},
@@ -531,21 +534,37 @@ func (w *walker) markDraining(taken bool) {
 func (w *walker) appendDoor(a int8, record string, taken bool) {
 	w.t.Helper()
 	w.seen["append"]++
-	got, err := w.s.Append(context.Background(), detached(DrainTerminal{Ref: w.ref, AuthorizationID: w.c.Auths[a],
-		RecordID: record, Kind: "settle", Charge: ac.DoorCharge, Estimate: ac.DoorCharge, Digest: []byte(record),
+	auth := w.c.Auths[a]
+	hadPrior := false
+	for _, r := range w.rows {
+		if r.AuthorizationID == auth {
+			hadPrior = true
+			break
+		}
+	}
+	est := int64(ac.DoorCharge)
+	if taken && hadPrior {
+		// Charge exceeds estimate on a later row so any raise on it fails the walk.
+		est = int64(ac.DoorCharge - 1)
+	}
+	got, err := w.s.Append(context.Background(), detached(DrainTerminal{Ref: w.ref, AuthorizationID: auth,
+		RecordID: record, Kind: "settle", Charge: ac.DoorCharge, Estimate: est, Digest: []byte(record),
 		Money: []byte(`{}`), Cause: "walk"}))
 	switch {
 	case err != nil:
 		w.fatalf("the append: %v", err)
-	case taken && (got.Refused != "" || got.Raise != 0):
-		w.fatalf("the append: %+v", got)
-	case !taken && (got.Refused != RefusedClosed || got.Raise != 0 || !got.CommitTS.IsZero()):
-		w.fatalf("an append to a closed lease: %+v", got)
+	case taken && (got.Refused != "" || got.Raise != 0 || got.HadRow != hadPrior):
+		w.fatalf("the append (hadPrior=%v): %+v", hadPrior, got)
+	case !taken && (got.Refused != RefusedClosed || got.Raise != 0 || !got.CommitTS.IsZero() || got.HadRow != hadPrior):
+		w.fatalf("an append to a closed lease (hadPrior=%v): %+v", hadPrior, got)
 	}
 	if taken {
+		if hadPrior {
+			w.seen["append other body"]++
+		}
 		w.landed("append", got.CommitTS)
-		w.rows[record] = DrainRow{AuthorizationID: w.c.Auths[a], RecordID: record, Kind: "settle",
-			Charge: ac.DoorCharge, Estimate: ac.DoorCharge, Digest: []byte(record), Money: []byte(`{}`), Cause: "walk",
+		w.rows[record] = DrainRow{AuthorizationID: auth, RecordID: record, Kind: "settle",
+			Charge: ac.DoorCharge, Estimate: est, Digest: []byte(record), Money: []byte(`{}`), Cause: "walk",
 			CommitTS: got.CommitTS}
 	}
 }
@@ -989,6 +1008,30 @@ func (w *walker) probe() bool {
 			w.members[m].cursor = read
 		}
 	}
+	if s.St == ac.Draining && len(w.rows) > 0 && w.tries["append retry"] < probesPerKind {
+		var settles []DrainRow
+		for _, id := range slices.Sorted(maps.Keys(w.rows)) {
+			if r := w.rows[id]; r.Kind == "settle" {
+				settles = append(settles, r)
+			}
+		}
+		if len(settles) > 0 {
+			r := settles[w.aux.Intn(len(settles))]
+			w.tries["append retry"]++
+			w.seen["append retry"]++
+			w.probes++
+			tried = true
+			w.unchanged("append retry", func() {
+				got, err := w.s.Append(context.Background(), detached(DrainTerminal{
+					Ref: w.ref, AuthorizationID: r.AuthorizationID, RecordID: r.RecordID,
+					Kind: r.Kind, Charge: r.Charge, Estimate: r.Estimate, Digest: r.Digest, Money: r.Money, Cause: "walk",
+				}))
+				if err != nil || got.Refused != "" || !got.HadRow || got.Raise != r.DoorRaise || !got.CommitTS.Equal(r.CommitTS) {
+					w.fatalf("append retry for %s: %+v %v, want raise %d at %v", r.RecordID, got, err, r.DoorRaise, r.CommitTS)
+				}
+			})
+		}
+	}
 	if s.St != ac.Open && w.rng.Intn(4) == 0 {
 		try("draining write", "the lease is not open", func() { w.markDraining(false) })
 	}
@@ -1209,7 +1252,7 @@ func decoded(l Lease) map[string]any {
 
 // notDecoded are tr_lease's columns Lease does not carry: the store reads
 // them where it needs them.
-var notDecoded = []string{"revoked_at", "retire_at"}
+var notDecoded = []string{"revoked_at", "retire_at", "admit_floor"}
 
 // checkDecoded holds a decoded lease to the walk's expectations for its
 // row, every field of it the test reads (decoded), and requires those to
@@ -1681,6 +1724,7 @@ func (w *walker) leaseWant() leaseWant {
 		"boundary_publish_time": spanner.NullTime{},
 		"drained_by":            spanner.NullString{StringVal: w.drainedBy, Valid: w.drainedBy != ""},
 		"closed_at":             spanner.NullTime{}, "close_kind": spanner.NullString{}, "retire_at": spanner.NullTime{},
+		"admit_floor": spanner.NullTime{},
 	}
 	// An audit fault's commit revokes the lease's renewal; revoked_at is the
 	// time of a front door's revocation, which the walk never makes, so it

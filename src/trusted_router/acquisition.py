@@ -334,7 +334,7 @@ def record_signup_attribution(
                 attribution_id=context.anonymous_id,
             )
         except Exception as exc:  # noqa: BLE001 - attribution never blocks signup.
-            log.warning(
+            _safe_warn(
                 "acquisition.google_click_encrypt_failed",
                 extra={
                     "event": "acquisition.google_click_encrypt_failed",
@@ -363,7 +363,7 @@ def record_signup_attribution(
     try:
         created = STORE.create_acquisition_attribution(record)
     except Exception as exc:  # noqa: BLE001 - analytics must never block signup.
-        log.warning(
+        _safe_warn(
             "acquisition.signup_write_failed",
             extra={
                 "workspace_fingerprint": _fingerprint(workspace_id),
@@ -438,12 +438,18 @@ def record_successful_api_call(
     occurred_at: str | None = None,
 ) -> AcquisitionAttribution | None:
     """Claim first-use and seven-day retained-use milestones atomically."""
+    # A call with no time of its own was made now. It is dated to the whole
+    # second, as every milestone written here is, and its age is read to
+    # the fraction, as a call that brings its time is and as the gate
+    # opens: dated back to the start of its second, a call made just past
+    # the seventh day of a signup with a fraction would not count.
+    made_at = occurred_at or _wall_now().isoformat()
     occurred_at = occurred_at or iso_now()
     record = STORE.get_acquisition_attribution(workspace_id)
     if record is None:
         return None
     milestones = ["first_successful_api_call"]
-    if _age_seconds(record.signup_at, occurred_at) >= RETENTION_MILESTONE_SECONDS:
+    if _age_seconds(record.signup_at, made_at) >= RETENTION_MILESTONE_SECONDS:
         milestones.append("retained_api_usage_7d")
     record, claimed = STORE.claim_acquisition_milestones(
         workspace_id,
@@ -458,11 +464,20 @@ def record_successful_api_call(
     return record
 
 
+def usage_check_due(workspace_id: str) -> bool:
+    """Whether this process would claim the workspace's usage milestones
+    now: a read of the in-memory gate, which it leaves as it is."""
+    with _usage_check_lock:
+        check_after = _usage_check_after.get(workspace_id)
+        return check_after is None or check_after <= time.monotonic()
+
+
 def record_successful_api_call_safely(
     workspace_id: str,
     *,
     model: str,
     provider: str,
+    occurred_at: str | None = None,
 ) -> None:
     if not _usage_check_due(workspace_id):
         return
@@ -471,9 +486,10 @@ def record_successful_api_call_safely(
             workspace_id,
             model=model,
             provider=provider,
+            occurred_at=occurred_at,
         )
     except Exception as exc:  # noqa: BLE001 - analytics must never affect inference.
-        log.warning(
+        _safe_warn(
             "acquisition.milestone_write_failed",
             extra={
                 "workspace_fingerprint": _fingerprint(workspace_id),
@@ -488,8 +504,28 @@ def record_successful_api_call_safely(
     if "retained_api_usage_7d" in record.milestones:
         _defer_usage_check(workspace_id, 60 * 60 * 24 * 7)
         return
-    remaining = RETENTION_MILESTONE_SECONDS - _age_seconds(record.signup_at, iso_now())
-    _defer_usage_check(workspace_id, max(60, int(remaining)))
+    # The gate's clock is read before the wall's, so whatever passes between
+    # this and the gate's closing opens it that much early, never late.
+    anchor = time.monotonic()
+    remaining = _seconds_to_retention(record.signup_at, _wall_now())
+    if remaining <= 0:
+        # The seventh day has come and this call did not claim it: it was
+        # made before that day and recorded after (occurred_at). The gate
+        # stays open, so the workspace's next call claims it.
+        return
+    # To the seventh day and no further: a call made a moment past it finds
+    # the gate open.
+    _defer_usage_check(workspace_id, remaining, anchor=anchor)
+
+
+def _safe_warn(event: str, *, extra: dict[str, object] | None = None) -> None:
+    try:
+        if extra is None:
+            log.warning(event)
+        else:
+            log.warning(event, extra=extra)
+    except Exception:  # noqa: S110 - analytics logging must never interrupt callers.
+        pass
 
 
 def record_credit_purchase(
@@ -497,35 +533,50 @@ def record_credit_purchase(
     *,
     amount_microdollars: int,
     payment_method: str,
+    log_amount: bool = True,
 ) -> None:
-    """Record a credited purchase. Call only after payment-ledger dedupe wins."""
-    occurred_at = iso_now()
+    """Record a credited purchase. Call only after payment-ledger dedupe wins.
+
+    ``log_amount=False`` leaves the amount out of the log event when the payment
+    provider's charge does not confirm it.
+    """
     try:
-        record = STORE.record_acquisition_purchase(
-            workspace_id,
-            amount_microdollars=amount_microdollars,
-            occurred_at=occurred_at,
-        )
-    except Exception as exc:  # noqa: BLE001 - payment already committed; never fail webhook.
-        log.warning(
-            "acquisition.purchase_write_failed",
-            extra={
-                "workspace_fingerprint": _fingerprint(workspace_id),
-                "error": type(exc).__name__,
-            },
-        )
-        return
-    if record is None:
-        return
-    _log_conversion(
-        "acquisition.credit_purchase_completed",
-        record,
-        extra={
-            "amount_microdollars": amount_microdollars,
+        occurred_at = iso_now()
+        try:
+            record = STORE.record_acquisition_purchase(
+                workspace_id,
+                amount_microdollars=amount_microdollars,
+                occurred_at=occurred_at,
+            )
+        except Exception as exc:  # noqa: BLE001 - payment already committed; never fail webhook.
+            _safe_warn(
+                "acquisition.purchase_write_failed",
+                extra={
+                    "workspace_fingerprint": _fingerprint(workspace_id),
+                    "error": type(exc).__name__,
+                },
+            )
+            return
+        if record is None:
+            return
+        extra: dict[str, object] = {
             "payment_method": payment_method[:32],
             "purchase_number": record.purchase_count,
-        },
-    )
+        }
+        if log_amount:
+            extra["amount_microdollars"] = amount_microdollars
+        try:
+            _log_conversion("acquisition.credit_purchase_completed", record, extra=extra)
+        except Exception as exc:  # noqa: BLE001 - payment already committed; never fail webhook.
+            _safe_warn(
+                "acquisition.purchase_log_failed",
+                extra={
+                    "workspace_fingerprint": _fingerprint(workspace_id),
+                    "error": type(exc).__name__,
+                },
+            )
+    except Exception:  # noqa: S110 - analytics must never interrupt webhook callers.
+        pass
 
 
 def record_checkout_started(
@@ -533,17 +584,25 @@ def record_checkout_started(
     *,
     amount_microdollars: int,
     payment_method: str,
+    checkout_link_arm: str | None = None,
 ) -> bool:
     """Record the first successfully-created credit checkout for a workspace."""
-    record_free_credit_exhausted_safely(workspace_id)
-    return _record_post_signup_milestone_safely(
-        workspace_id,
-        "checkout_started",
-        extra={
+    try:
+        record_free_credit_exhausted_safely(workspace_id)
+        extra: dict[str, object] = {
             "amount_microdollars": max(0, amount_microdollars),
             "payment_method": payment_method[:32],
-        },
-    )
+        }
+        if checkout_link_arm:
+            extra["checkout_link_arm"] = checkout_link_arm
+        return _record_post_signup_milestone_safely(
+            workspace_id,
+            "checkout_started",
+            extra=extra,
+        )
+    except Exception:  # noqa: S110 - analytics must never interrupt checkout callers.
+        pass
+    return False
 
 
 def record_payment_method_saved(
@@ -552,11 +611,15 @@ def record_payment_method_saved(
     payment_method: str,
 ) -> bool:
     """Record the first reusable payment method confirmed by the processor."""
-    return _record_post_signup_milestone_safely(
-        workspace_id,
-        "payment_method_saved",
-        extra={"payment_method": payment_method[:32]},
-    )
+    try:
+        return _record_post_signup_milestone_safely(
+            workspace_id,
+            "payment_method_saved",
+            extra={"payment_method": payment_method[:32]},
+        )
+    except Exception:  # noqa: S110 - analytics must never interrupt billing callers.
+        pass
+    return False
 
 
 def record_free_credit_exhausted_safely(workspace_id: str) -> bool:
@@ -567,36 +630,40 @@ def record_free_credit_exhausted_safely(workspace_id: str) -> bool:
     successful inference hot path.
     """
     try:
-        record = STORE.get_acquisition_attribution(workspace_id)
-        if (
-            record is None
-            or record.starter_credit_microdollars <= 0
-            or "free_credit_exhausted" in record.milestones
-        ):
-            return False
-        from trusted_router.typed_balance import live_credit_summary
+        try:
+            record = STORE.get_acquisition_attribution(workspace_id)
+            if (
+                record is None
+                or record.starter_credit_microdollars <= 0
+                or "free_credit_exhausted" in record.milestones
+            ):
+                return False
+            from trusted_router.typed_balance import live_credit_summary
 
-        summary = live_credit_summary(workspace_id)
-        if summary is None:
+            summary = live_credit_summary(workspace_id)
+            if summary is None:
+                return False
+            if int(summary["total_usage"]) < record.starter_credit_microdollars:
+                return False
+        except Exception as exc:  # noqa: BLE001 - analytics never blocks billing.
+            _safe_warn(
+                "acquisition.free_credit_check_failed",
+                extra={
+                    "workspace_fingerprint": _fingerprint(workspace_id),
+                    "error": type(exc).__name__,
+                },
+            )
             return False
-        if int(summary["total_usage"]) < record.starter_credit_microdollars:
-            return False
-    except Exception as exc:  # noqa: BLE001 - analytics never blocks billing.
-        log.warning(
-            "acquisition.free_credit_check_failed",
+        return _record_post_signup_milestone_safely(
+            workspace_id,
+            "free_credit_exhausted",
             extra={
-                "workspace_fingerprint": _fingerprint(workspace_id),
-                "error": type(exc).__name__,
+                "starter_credit_microdollars": record.starter_credit_microdollars,
             },
         )
-        return False
-    return _record_post_signup_milestone_safely(
-        workspace_id,
-        "free_credit_exhausted",
-        extra={
-            "starter_credit_microdollars": record.starter_credit_microdollars,
-        },
-    )
+    except Exception:  # noqa: S110 - analytics never blocks billing or checkout.
+        pass
+    return False
 
 
 def _record_post_signup_milestone_safely(
@@ -615,7 +682,7 @@ def _record_post_signup_milestone_safely(
             occurred_at=occurred_at,
         )
     except Exception as exc:  # noqa: BLE001 - analytics never blocks product flows.
-        log.warning(
+        _safe_warn(
             "acquisition.milestone_write_failed",
             extra={
                 "workspace_fingerprint": _fingerprint(workspace_id),
@@ -626,7 +693,17 @@ def _record_post_signup_milestone_safely(
         return False
     if record is None or milestone not in claimed:
         return False
-    _log_conversion(f"acquisition.{milestone}", record, extra=extra)
+    try:
+        _log_conversion(f"acquisition.{milestone}", record, extra=extra)
+    except Exception as exc:  # noqa: BLE001 - analytics never blocks product flows.
+        _safe_warn(
+            "acquisition.milestone_log_failed",
+            extra={
+                "workspace_fingerprint": _fingerprint(workspace_id),
+                "milestone": milestone,
+                "error": type(exc).__name__,
+            },
+        )
     return True
 
 
@@ -719,7 +796,7 @@ def track_console(
             'observation_id': observation_id or str(uuid.uuid4()),
         })
     except Exception:  # noqa: BLE001 - observational analytics must fail open.
-        log.warning('console.telemetry_failed')
+        _safe_warn('console.telemetry_failed')
 
 
 def exchange_site_campaign(request: Request, campaign: object) -> dict[str, str]:
@@ -1162,6 +1239,25 @@ def _age_seconds(earlier: str, later: str) -> float:
     return max(0.0, (end - start).total_seconds())
 
 
+def _wall_now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+def _seconds_to_retention(signup_at: str, now: dt.datetime) -> float:
+    """Seconds from `now` until a call made then claims retained usage: to
+    the fraction of a second, on either wire, since a gate closed any
+    longer would shut out a call that counts."""
+    try:
+        signup = dt.datetime.fromisoformat(signup_at.replace("Z", "+00:00"))
+        if signup.tzinfo is None:
+            signup = signup.replace(tzinfo=dt.UTC)
+        eligible = signup + dt.timedelta(seconds=RETENTION_MILESTONE_SECONDS)
+    except (ValueError, OverflowError):
+        # A claim reads a signup it cannot use as just made (_age_seconds).
+        return float(RETENTION_MILESTONE_SECONDS)
+    return (eligible - now).total_seconds()
+
+
 def _fingerprint(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -1186,9 +1282,12 @@ def _usage_check_due(workspace_id: str) -> bool:
         return True
 
 
-def _defer_usage_check(workspace_id: str, seconds: int) -> None:
+def _defer_usage_check(workspace_id: str, seconds: float, *, anchor: float | None = None) -> None:
+    """Close the gate for `seconds` from `anchor`, a time.monotonic() reading
+    taken when they were measured, or from now."""
     with _usage_check_lock:
-        _usage_check_after[workspace_id] = time.monotonic() + max(seconds, 1)
+        start = time.monotonic() if anchor is None else anchor
+        _usage_check_after[workspace_id] = start + (seconds if seconds > 0 else 1)
         _usage_check_after.move_to_end(workspace_id)
         while len(_usage_check_after) > _USAGE_CHECK_CACHE_MAX:
             _usage_check_after.popitem(last=False)

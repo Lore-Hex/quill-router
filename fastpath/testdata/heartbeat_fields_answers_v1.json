@@ -1,0 +1,3683 @@
+{
+  "version": 1,
+  "generator": "go test ./internal/frontdoor -run TestTheSharedAnswerVectors -update",
+  "description": "Shared public answer vectors for TerminalAnswer and DispositionAnswer covering cases where Go and Python agree. Non-UTF-8, BOM, UTF-16 and UTF-32 payloads (and exact-byte UTF-8 probes) are encoded in raw_hex; all other payloads are UTF-8 strings in wire.",
+  "cases": [
+    {
+      "name": "terminal_won_snapshot_reap",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 2,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "ep-1",
+          "charge": 31
+        },
+        "digest": null
+      },
+      "reason": "Won snapshot reap with matching charge and positive sequence."
+    },
+    {
+      "name": "terminal_won_snapshot_reap_all_zero",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":1,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"input_tokens\":0,\"output_tokens\":0,\"price_tier_input_tokens\":0,\"reasoning_tokens\":0},\"endpoint\":\"ep-zero\",\"charge\":0}}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 0,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 1,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "price_tier_input_tokens": 0,
+            "reasoning_tokens": 0
+          },
+          "endpoint": "ep-zero",
+          "charge": 0
+        },
+        "digest": null
+      },
+      "reason": "Won snapshot reap with all-zero counts and explicit zero charge."
+    },
+    {
+      "name": "terminal_won_snapshot_reap_above_2p53_max_sum",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":9007199254740993,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":9007199254740993,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":9007199254740993,\"cache_read_input_tokens\":9007199254740994,\"input_tokens\":4611686018427387904,\"output_tokens\":4611686018427387903,\"price_tier_input_tokens\":9007199254740995,\"reasoning_tokens\":9223372036854775807},\"endpoint\":\"ep-big\",\"charge\":9007199254740993}}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 9007199254740993,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 9007199254740993,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 9007199254740993,
+            "cache_read_input_tokens": 9007199254740994,
+            "input_tokens": 4611686018427387904,
+            "output_tokens": 4611686018427387903,
+            "price_tier_input_tokens": 9007199254740995,
+            "reasoning_tokens": 9223372036854775807
+          },
+          "endpoint": "ep-big",
+          "charge": 9007199254740993
+        },
+        "digest": null
+      },
+      "reason": "Won snapshot reap with integers above 2^53 and input plus output equal to MaxInt64."
+    },
+    {
+      "name": "terminal_won_snapshot_reap_max_int64",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":9223372036854775807,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":9223372036854775807,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":9223372036854775807,\"cache_read_input_tokens\":9223372036854775807,\"input_tokens\":9223372036854775807,\"output_tokens\":9223372036854775807,\"price_tier_input_tokens\":9223372036854775807,\"reasoning_tokens\":9223372036854775807},\"endpoint\":\"ep-max\",\"charge\":9223372036854775807}}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 9223372036854775807,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 9223372036854775807,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 9223372036854775807,
+            "cache_read_input_tokens": 9223372036854775807,
+            "input_tokens": 9223372036854775807,
+            "output_tokens": 9223372036854775807,
+            "price_tier_input_tokens": 9223372036854775807,
+            "reasoning_tokens": 9223372036854775807
+          },
+          "endpoint": "ep-max",
+          "charge": 9223372036854775807
+        },
+        "digest": null
+      },
+      "reason": "Won snapshot reap with MaxInt64 counts, charge and sequence."
+    },
+    {
+      "name": "terminal_settled_snapshot_reap",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":4,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "kind": "",
+        "charge": 0,
+        "outcome": "reaped_snapshot",
+        "cost": 31,
+        "cost_known": true,
+        "snapshot_seq": 4,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "ep-1",
+          "charge": 31
+        },
+        "digest": null
+      },
+      "reason": "Settled snapshot reap with known matching cost."
+    },
+    {
+      "name": "terminal_settled_zero_reap",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":0,\"CostKnown\":true,\"SnapshotSeq\":0}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "kind": "",
+        "charge": 0,
+        "outcome": "reaped_snapshot",
+        "cost": 0,
+        "cost_known": true,
+        "snapshot_seq": 0,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Settled zero reap emits literal SnapshotSeq 0 with explicit zero Cost."
+    },
+    {
+      "name": "terminal_won_undecided_legacy_zero_charge",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 0,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Legacy won reap omits snapshot fields and stays undecided even when charge is 0."
+    },
+    {
+      "name": "terminal_won_undecided_seq_only",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 2,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Won reap with positive sequence and no snapshot stays undecided."
+    },
+    {
+      "name": "terminal_settled_undecided_legacy_known_zero",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":0,\"CostKnown\":true}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "kind": "",
+        "charge": 0,
+        "outcome": "reaped_snapshot",
+        "cost": 0,
+        "cost_known": true,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Legacy settled reap with known zero cost and absent sequence stays undecided."
+    },
+    {
+      "name": "terminal_settled_undecided_seq_only",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "kind": "",
+        "charge": 0,
+        "outcome": "reaped_snapshot",
+        "cost": 31,
+        "cost_known": true,
+        "snapshot_seq": 2,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Settled reap with positive sequence and no snapshot stays undecided."
+    },
+    {
+      "name": "terminal_settled_undecided_unknown_cost",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":0,\"CostKnown\":false}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "kind": "",
+        "charge": 0,
+        "outcome": "reaped_snapshot",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Legacy settled reap with unknown cost and zero Cost."
+    },
+    {
+      "name": "terminal_non_reap_won_settle",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "settle",
+        "charge": 55,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Non-reap won settle without snapshot fields."
+    },
+    {
+      "name": "terminal_non_reap_won_with_outcome_settle",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"settle\",\"Cost\":0,\"CostKnown\":false}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "",
+        "charge": 0,
+        "outcome": "settle",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Non-reap won answer carrying outcome settle and neither reap marker stays accepted."
+    },
+    {
+      "name": "terminal_non_reap_recorded",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"recorded\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}",
+      "accept": true,
+      "expected": {
+        "status": "recorded",
+        "kind": "",
+        "charge": 0,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Recorded terminal answer."
+    },
+    {
+      "name": "terminal_non_reap_failed",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"failed\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}",
+      "accept": true,
+      "expected": {
+        "status": "failed",
+        "kind": "",
+        "charge": 0,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Failed terminal answer."
+    },
+    {
+      "name": "terminal_non_reap_invalid",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"invalid\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}",
+      "accept": true,
+      "expected": {
+        "status": "invalid",
+        "kind": "",
+        "charge": 0,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Invalid terminal answer."
+    },
+    {
+      "name": "terminal_non_reap_settled_pending",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"pending\",\"Cost\":0,\"CostKnown\":false}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "kind": "",
+        "charge": 0,
+        "outcome": "pending",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Settled terminal answer with pending outcome."
+    },
+    {
+      "name": "disposition_settled_snapshot_reap",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":4,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "outcome": "reaped_snapshot",
+        "cost": 31,
+        "cost_known": true,
+        "snapshot_seq": 4,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "ep-1",
+          "charge": 31
+        },
+        "digest": null
+      },
+      "reason": "Settled disposition snapshot reap with known matching cost."
+    },
+    {
+      "name": "disposition_settled_snapshot_reap_omitted_zero_cost",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"CostKnown\":true,\"SnapshotSeq\":1,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"input_tokens\":0,\"output_tokens\":0,\"price_tier_input_tokens\":0,\"reasoning_tokens\":0},\"endpoint\":\"ep-zero\",\"charge\":0}}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "outcome": "reaped_snapshot",
+        "cost": 0,
+        "cost_known": true,
+        "snapshot_seq": 1,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "price_tier_input_tokens": 0,
+            "reasoning_tokens": 0
+          },
+          "endpoint": "ep-zero",
+          "charge": 0
+        },
+        "digest": null
+      },
+      "reason": "Disposition snapshot reap with zero charge omits Cost on the wire and stays accepted."
+    },
+    {
+      "name": "disposition_settled_snapshot_reap_above_2p53",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":9007199254740993,\"CostKnown\":true,\"SnapshotSeq\":9007199254740993,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":9007199254740993,\"cache_read_input_tokens\":9007199254740994,\"input_tokens\":4611686018427387904,\"output_tokens\":4611686018427387903,\"price_tier_input_tokens\":9007199254740995,\"reasoning_tokens\":9223372036854775807},\"endpoint\":\"ep-big\",\"charge\":9007199254740993}}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "outcome": "reaped_snapshot",
+        "cost": 9007199254740993,
+        "cost_known": true,
+        "snapshot_seq": 9007199254740993,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 9007199254740993,
+            "cache_read_input_tokens": 9007199254740994,
+            "input_tokens": 4611686018427387904,
+            "output_tokens": 4611686018427387903,
+            "price_tier_input_tokens": 9007199254740995,
+            "reasoning_tokens": 9223372036854775807
+          },
+          "endpoint": "ep-big",
+          "charge": 9007199254740993
+        },
+        "digest": null
+      },
+      "reason": "Disposition snapshot reap with integers above 2^53."
+    },
+    {
+      "name": "disposition_settled_zero_reap_omitted_cost",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"CostKnown\":true,\"SnapshotSeq\":0}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "outcome": "reaped_snapshot",
+        "cost": 0,
+        "cost_known": true,
+        "snapshot_seq": 0,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Disposition zero reap omits zero Cost and emits literal SnapshotSeq 0."
+    },
+    {
+      "name": "disposition_settled_undecided_legacy_omitted_cost",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"CostKnown\":true}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "outcome": "reaped_snapshot",
+        "cost": 0,
+        "cost_known": true,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Legacy disposition reap with CostKnown true and omitted zero Cost."
+    },
+    {
+      "name": "disposition_settled_undecided_seq_only",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":3}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "outcome": "reaped_snapshot",
+        "cost": 31,
+        "cost_known": true,
+        "snapshot_seq": 3,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Disposition reap with positive sequence and no snapshot stays undecided."
+    },
+    {
+      "name": "disposition_settled_undecided_unknown_cost",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\"}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "outcome": "reaped_snapshot",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Legacy disposition reap with unknown cost."
+    },
+    {
+      "name": "disposition_non_reap_released",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"released\",\"CostKnown\":true}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "outcome": "released",
+        "cost": 0,
+        "cost_known": true,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Released disposition with omitted zero Cost."
+    },
+    {
+      "name": "disposition_non_reap_pending",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"pending\"}",
+      "accept": true,
+      "expected": {
+        "status": "pending",
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Pending disposition without outcome, cost or snapshot fields."
+    },
+    {
+      "name": "disposition_non_reap_failed",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"failed\"}",
+      "accept": true,
+      "expected": {
+        "status": "failed",
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Failed disposition is returned rather than treated as a decode error."
+    },
+    {
+      "name": "disposition_non_reap_invalid",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"invalid\"}",
+      "accept": true,
+      "expected": {
+        "status": "invalid",
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Invalid disposition."
+    },
+    {
+      "name": "terminal_endpoint_non_bmp_4byte",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"😀\",\"charge\":31}}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 2,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "😀",
+          "charge": 31
+        },
+        "digest": null
+      },
+      "reason": "4-byte non-BMP Unicode scalar value in endpoint."
+    },
+    {
+      "name": "terminal_endpoint_128_ascii",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"charge\":31}}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 2,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "charge": 31
+        },
+        "digest": null
+      },
+      "reason": "Maximum length 128 ASCII endpoint."
+    },
+    {
+      "name": "terminal_endpoint_128_non_bmp",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\",\"charge\":31}}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 2,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+          "charge": 31
+        },
+        "digest": null
+      },
+      "reason": "Maximum length 128 four-byte non-BMP endpoint (512 UTF-8 bytes)."
+    },
+    {
+      "name": "terminal_endpoint_128_less_than",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\\u003c\",\"charge\":31}}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 2,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c",
+          "charge": 31
+        },
+        "digest": null
+      },
+      "reason": "128 less-than characters, HTML-escaped as \\u003c by Go encoding/json."
+    },
+    {
+      "name": "terminal_endpoint_genuine_fffd",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"�\",\"charge\":31}}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 2,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "�",
+          "charge": 31
+        },
+        "digest": null
+      },
+      "reason": "Genuine U+FFFD replacement character is accepted."
+    },
+    {
+      "name": "terminal_endpoint_literal_backslash_uD800",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"\\\\uD800\",\"charge\":31}}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 2,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "\\uD800",
+          "charge": 31
+        },
+        "digest": null
+      },
+      "reason": "Escaped backslash before uD800 is literal text, not a surrogate."
+    },
+    {
+      "name": "terminal_endpoint_interior_controls",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"a\\u0000b\\u0007cd\",\"charge\":31}}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 2,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "a\u0000b\u0007cd",
+          "charge": 31
+        },
+        "digest": null
+      },
+      "reason": "Interior C0/DEL control characters remain permitted."
+    },
+    {
+      "name": "terminal_endpoint_trailing_file_separator",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep\\u001c\",\"charge\":31}}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 2,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "ep\u001c",
+          "charge": 31
+        },
+        "digest": null
+      },
+      "reason": "Trailing U+001C is not in the 25 Unicode White_Space code points."
+    },
+    {
+      "name": "terminal_endpoint_interior_line_para_sep",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"a\\u2028b\\u2029c\",\"charge\":31}}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 2,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "a\u2028b\u2029c",
+          "charge": 31
+        },
+        "digest": null
+      },
+      "reason": "Interior U+2028 and U+2029 remain permitted."
+    },
+    {
+      "name": "terminal_endpoint_escaped_surrogate_pair",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"\\uD83D\\uDE00\",\"charge\":31}}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 2,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "😀",
+          "charge": 31
+        },
+        "digest": null
+      },
+      "reason": "Valid escaped UTF-16 surrogate pair decodes to U+1F600 over HTTP."
+    },
+    {
+      "name": "terminal_endpoint_raw_utf8_fffd",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22776f6e222c224b696e64223a2272656170222c22436861726765223a33312c224f7574636f6d65223a22222c22436f7374223a302c22436f73744b6e6f776e223a66616c73652c22536e617073686f74536571223a322c22536e617073686f74223a7b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a312c2263616368655f726561645f696e7075745f746f6b656e73223a322c22696e7075745f746f6b656e73223a332c226f75747075745f746f6b656e73223a342c2270726963655f746965725f696e7075745f746f6b656e73223a352c22726561736f6e696e675f746f6b656e73223a367d2c22656e64706f696e74223a22efbfbd222c22636861726765223a33317d7d",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 2,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "�",
+          "charge": 31
+        },
+        "digest": null
+      },
+      "reason": "Raw UTF-8 U+FFFD bytes are accepted."
+    },
+    {
+      "name": "terminal_endpoint_escaped_fffd",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"\\uFFFD\",\"charge\":31}}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 2,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "�",
+          "charge": 31
+        },
+        "digest": null
+      },
+      "reason": "Escaped \\uFFFD is accepted."
+    },
+    {
+      "name": "disposition_settled_zero_reap_explicit_cost_zero",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"CostKnown\":true,\"SnapshotSeq\":0,\"Cost\":0}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "outcome": "reaped_snapshot",
+        "cost": 0,
+        "cost_known": true,
+        "snapshot_seq": 0,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Disposition zero reap with explicit Cost 0 is accepted."
+    },
+    {
+      "name": "terminal_settled_undecided_unknown_cost_omitted",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"CostKnown\":false}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "kind": "",
+        "charge": 0,
+        "outcome": "reaped_snapshot",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": null
+      },
+      "reason": "Settled reap with CostKnown false may omit Cost."
+    },
+    {
+      "name": "terminal_reject_endpoint_lone_high_surrogate",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"a\\uD800b\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Unpaired high surrogate in Snapshot.endpoint is rejected."
+    },
+    {
+      "name": "terminal_reject_endpoint_lone_low_surrogate",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"a\\uDC00b\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Unpaired low surrogate in Snapshot.endpoint is rejected."
+    },
+    {
+      "name": "terminal_reject_endpoint_reversed_surrogate_pair",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"a\\uDC00\\uD800b\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Reversed surrogate pair in Snapshot.endpoint is rejected."
+    },
+    {
+      "name": "terminal_reject_endpoint_trailing_high_surrogate",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"a\\uD800\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Trailing unpaired high surrogate in Snapshot.endpoint is rejected."
+    },
+    {
+      "name": "terminal_reject_endpoint_raw_invalid_utf8_ff",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22776f6e222c224b696e64223a2272656170222c22436861726765223a33312c224f7574636f6d65223a22222c22436f7374223a302c22436f73744b6e6f776e223a66616c73652c22536e617073686f74536571223a322c22536e617073686f74223a7b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a312c2263616368655f726561645f696e7075745f746f6b656e73223a322c22696e7075745f746f6b656e73223a332c226f75747075745f746f6b656e73223a342c2270726963655f746965725f696e7075745f746f6b656e73223a352c22726561736f6e696e675f746f6b656e73223a367d2c22656e64706f696e74223a2261ff62222c22636861726765223a33317d7d",
+      "accept": false,
+      "reason": "Raw 0xFF byte in Snapshot.endpoint is rejected."
+    },
+    {
+      "name": "terminal_reject_endpoint_raw_invalid_utf8_truncated",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22776f6e222c224b696e64223a2272656170222c22436861726765223a33312c224f7574636f6d65223a22222c22436f7374223a302c22436f73744b6e6f776e223a66616c73652c22536e617073686f74536571223a322c22536e617073686f74223a7b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a312c2263616368655f726561645f696e7075745f746f6b656e73223a322c22696e7075745f746f6b656e73223a332c226f75747075745f746f6b656e73223a342c2270726963655f746965725f696e7075745f746f6b656e73223a352c22726561736f6e696e675f746f6b656e73223a367d2c22656e64706f696e74223a2261c362222c22636861726765223a33317d7d",
+      "accept": false,
+      "reason": "Truncated UTF-8 sequence in Snapshot.endpoint is rejected."
+    },
+    {
+      "name": "terminal_reject_endpoint_raw_invalid_utf8_overlong",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22776f6e222c224b696e64223a2272656170222c22436861726765223a33312c224f7574636f6d65223a22222c22436f7374223a302c22436f73744b6e6f776e223a66616c73652c22536e617073686f74536571223a322c22536e617073686f74223a7b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a312c2263616368655f726561645f696e7075745f746f6b656e73223a322c22696e7075745f746f6b656e73223a332c226f75747075745f746f6b656e73223a342c2270726963655f746965725f696e7075745f746f6b656e73223a352c22726561736f6e696e675f746f6b656e73223a367d2c22656e64706f696e74223a2261c0af62222c22636861726765223a33317d7d",
+      "accept": false,
+      "reason": "Overlong UTF-8 sequence in Snapshot.endpoint is rejected."
+    },
+    {
+      "name": "terminal_reject_endpoint_empty",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Empty Snapshot.endpoint is rejected."
+    },
+    {
+      "name": "terminal_reject_endpoint_blank_spaces",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"   \",\"charge\":31}}",
+      "accept": false,
+      "reason": "Whitespace-only Snapshot.endpoint is rejected."
+    },
+    {
+      "name": "terminal_reject_endpoint_blank_u2028",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"\\u2028\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Single U+2028 Snapshot.endpoint is rejected."
+    },
+    {
+      "name": "terminal_reject_endpoint_blank_u2029",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"\\u2029\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Single U+2029 Snapshot.endpoint is rejected."
+    },
+    {
+      "name": "terminal_reject_endpoint_leading_space",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\" ep\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Leading ASCII space in Snapshot.endpoint is rejected."
+    },
+    {
+      "name": "terminal_reject_endpoint_trailing_space",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep \",\"charge\":31}}",
+      "accept": false,
+      "reason": "Trailing ASCII space in Snapshot.endpoint is rejected."
+    },
+    {
+      "name": "terminal_reject_endpoint_leading_u2028",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"\\u2028ep\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Leading U+2028 in Snapshot.endpoint is rejected."
+    },
+    {
+      "name": "terminal_reject_endpoint_trailing_u2028",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep\\u2028\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Trailing U+2028 in Snapshot.endpoint is rejected."
+    },
+    {
+      "name": "terminal_reject_endpoint_leading_u2029",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"\\u2029ep\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Leading U+2029 in Snapshot.endpoint is rejected."
+    },
+    {
+      "name": "terminal_reject_endpoint_trailing_u2029",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep\\u2029\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Trailing U+2029 in Snapshot.endpoint is rejected."
+    },
+    {
+      "name": "terminal_reject_endpoint_129_ascii",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"charge\":31}}",
+      "accept": false,
+      "reason": "129-rune ASCII Snapshot.endpoint exceeds maximum length 128."
+    },
+    {
+      "name": "terminal_reject_endpoint_129_non_bmp",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀\",\"charge\":31}}",
+      "accept": false,
+      "reason": "129-rune non-BMP Snapshot.endpoint exceeds maximum length 128."
+    },
+    {
+      "name": "terminal_reject_seq_neg_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":-0}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token -0."
+    },
+    {
+      "name": "terminal_reject_charge_neg_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":-0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Charge token -0."
+    },
+    {
+      "name": "terminal_reject_cost_neg_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":-0,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token -0."
+    },
+    {
+      "name": "terminal_reject_snapshot_charge_neg_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":-0}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.charge token -0."
+    },
+    {
+      "name": "terminal_reject_count_neg_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":-0,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.counts token -0."
+    },
+    {
+      "name": "disposition_reject_seq_neg_zero",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":-0}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token -0."
+    },
+    {
+      "name": "disposition_reject_cost_neg_zero",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":-0,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token -0."
+    },
+    {
+      "name": "terminal_reject_seq_neg_one",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":-1}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token -1."
+    },
+    {
+      "name": "terminal_reject_charge_neg_one",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":-1,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Charge token -1."
+    },
+    {
+      "name": "terminal_reject_cost_neg_one",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":-1,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token -1."
+    },
+    {
+      "name": "terminal_reject_snapshot_charge_neg_one",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":-1}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.charge token -1."
+    },
+    {
+      "name": "terminal_reject_count_neg_one",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":-1,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.counts token -1."
+    },
+    {
+      "name": "disposition_reject_seq_neg_one",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":-1}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token -1."
+    },
+    {
+      "name": "disposition_reject_cost_neg_one",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":-1,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token -1."
+    },
+    {
+      "name": "terminal_reject_seq_float_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":0.0}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token 0.0."
+    },
+    {
+      "name": "terminal_reject_charge_float_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":0.0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Charge token 0.0."
+    },
+    {
+      "name": "terminal_reject_cost_float_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":0.0,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token 0.0."
+    },
+    {
+      "name": "terminal_reject_snapshot_charge_float_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":0.0}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.charge token 0.0."
+    },
+    {
+      "name": "terminal_reject_count_float_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":0.0,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.counts token 0.0."
+    },
+    {
+      "name": "disposition_reject_seq_float_zero",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":0.0}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token 0.0."
+    },
+    {
+      "name": "disposition_reject_cost_float_zero",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":0.0,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token 0.0."
+    },
+    {
+      "name": "terminal_reject_seq_float_neg_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":-0.0}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token -0.0."
+    },
+    {
+      "name": "terminal_reject_charge_float_neg_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":-0.0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Charge token -0.0."
+    },
+    {
+      "name": "terminal_reject_cost_float_neg_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":-0.0,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token -0.0."
+    },
+    {
+      "name": "terminal_reject_snapshot_charge_float_neg_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":-0.0}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.charge token -0.0."
+    },
+    {
+      "name": "terminal_reject_count_float_neg_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":-0.0,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.counts token -0.0."
+    },
+    {
+      "name": "disposition_reject_seq_float_neg_zero",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":-0.0}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token -0.0."
+    },
+    {
+      "name": "disposition_reject_cost_float_neg_zero",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":-0.0,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token -0.0."
+    },
+    {
+      "name": "terminal_reject_seq_float_one",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":1.0}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token 1.0."
+    },
+    {
+      "name": "terminal_reject_charge_float_one",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":1.0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Charge token 1.0."
+    },
+    {
+      "name": "terminal_reject_cost_float_one",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":1.0,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token 1.0."
+    },
+    {
+      "name": "terminal_reject_snapshot_charge_float_one",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":1.0}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.charge token 1.0."
+    },
+    {
+      "name": "terminal_reject_count_float_one",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":1.0,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.counts token 1.0."
+    },
+    {
+      "name": "disposition_reject_seq_float_one",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":1.0}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token 1.0."
+    },
+    {
+      "name": "disposition_reject_cost_float_one",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":1.0,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token 1.0."
+    },
+    {
+      "name": "terminal_reject_seq_exponent",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":1e2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token 1e2."
+    },
+    {
+      "name": "terminal_reject_charge_exponent",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":1e2,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Charge token 1e2."
+    },
+    {
+      "name": "terminal_reject_cost_exponent",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":1e2,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token 1e2."
+    },
+    {
+      "name": "terminal_reject_snapshot_charge_exponent",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":1e2}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.charge token 1e2."
+    },
+    {
+      "name": "terminal_reject_count_exponent",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":1e2,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.counts token 1e2."
+    },
+    {
+      "name": "disposition_reject_seq_exponent",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":1e2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token 1e2."
+    },
+    {
+      "name": "disposition_reject_cost_exponent",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":1e2,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token 1e2."
+    },
+    {
+      "name": "terminal_reject_seq_leading_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":01}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token 01."
+    },
+    {
+      "name": "terminal_reject_charge_leading_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":01,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Charge token 01."
+    },
+    {
+      "name": "terminal_reject_cost_leading_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":01,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token 01."
+    },
+    {
+      "name": "terminal_reject_snapshot_charge_leading_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":01}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.charge token 01."
+    },
+    {
+      "name": "terminal_reject_count_leading_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":01,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.counts token 01."
+    },
+    {
+      "name": "disposition_reject_seq_leading_zero",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":01}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token 01."
+    },
+    {
+      "name": "disposition_reject_cost_leading_zero",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":01,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token 01."
+    },
+    {
+      "name": "terminal_reject_seq_leading_plus",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":+1}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token +1."
+    },
+    {
+      "name": "terminal_reject_charge_leading_plus",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":+1,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Charge token +1."
+    },
+    {
+      "name": "terminal_reject_cost_leading_plus",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":+1,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token +1."
+    },
+    {
+      "name": "terminal_reject_snapshot_charge_leading_plus",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":+1}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.charge token +1."
+    },
+    {
+      "name": "terminal_reject_count_leading_plus",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":+1,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.counts token +1."
+    },
+    {
+      "name": "disposition_reject_seq_leading_plus",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":+1}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token +1."
+    },
+    {
+      "name": "disposition_reject_cost_leading_plus",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":+1,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token +1."
+    },
+    {
+      "name": "terminal_reject_seq_null",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":null}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token null."
+    },
+    {
+      "name": "terminal_reject_charge_null",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":null,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Charge token null."
+    },
+    {
+      "name": "terminal_reject_cost_null",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":null,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token null."
+    },
+    {
+      "name": "terminal_reject_snapshot_charge_null",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":null}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.charge token null."
+    },
+    {
+      "name": "terminal_reject_count_null",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":null,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.counts token null."
+    },
+    {
+      "name": "disposition_reject_seq_null",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":null}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token null."
+    },
+    {
+      "name": "disposition_reject_cost_null",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":null,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token null."
+    },
+    {
+      "name": "terminal_reject_seq_bool_true",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":true}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token true."
+    },
+    {
+      "name": "terminal_reject_charge_bool_true",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":true,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Charge token true."
+    },
+    {
+      "name": "terminal_reject_cost_bool_true",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":true,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token true."
+    },
+    {
+      "name": "terminal_reject_snapshot_charge_bool_true",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":true}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.charge token true."
+    },
+    {
+      "name": "terminal_reject_count_bool_true",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":true,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.counts token true."
+    },
+    {
+      "name": "disposition_reject_seq_bool_true",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":true}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token true."
+    },
+    {
+      "name": "disposition_reject_cost_bool_true",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":true,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token true."
+    },
+    {
+      "name": "terminal_reject_seq_string_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":\"0\"}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token \"0\"."
+    },
+    {
+      "name": "terminal_reject_charge_string_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":\"0\",\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Charge token \"0\"."
+    },
+    {
+      "name": "terminal_reject_cost_string_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":\"0\",\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token \"0\"."
+    },
+    {
+      "name": "terminal_reject_snapshot_charge_string_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":\"0\"}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.charge token \"0\"."
+    },
+    {
+      "name": "terminal_reject_count_string_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":\"0\",\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.counts token \"0\"."
+    },
+    {
+      "name": "disposition_reject_seq_string_zero",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":\"0\"}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token \"0\"."
+    },
+    {
+      "name": "disposition_reject_cost_string_zero",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":\"0\",\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token \"0\"."
+    },
+    {
+      "name": "terminal_reject_seq_nan",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":NaN}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token NaN."
+    },
+    {
+      "name": "terminal_reject_charge_nan",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":NaN,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Charge token NaN."
+    },
+    {
+      "name": "terminal_reject_cost_nan",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":NaN,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token NaN."
+    },
+    {
+      "name": "terminal_reject_snapshot_charge_nan",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":NaN}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.charge token NaN."
+    },
+    {
+      "name": "terminal_reject_count_nan",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":NaN,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.counts token NaN."
+    },
+    {
+      "name": "disposition_reject_seq_nan",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":NaN}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token NaN."
+    },
+    {
+      "name": "disposition_reject_cost_nan",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":NaN,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token NaN."
+    },
+    {
+      "name": "terminal_reject_seq_infinity",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":Infinity}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token Infinity."
+    },
+    {
+      "name": "terminal_reject_charge_infinity",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":Infinity,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Charge token Infinity."
+    },
+    {
+      "name": "terminal_reject_cost_infinity",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":Infinity,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token Infinity."
+    },
+    {
+      "name": "terminal_reject_snapshot_charge_infinity",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":Infinity}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.charge token Infinity."
+    },
+    {
+      "name": "terminal_reject_count_infinity",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":Infinity,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.counts token Infinity."
+    },
+    {
+      "name": "disposition_reject_seq_infinity",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":Infinity}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token Infinity."
+    },
+    {
+      "name": "disposition_reject_cost_infinity",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":Infinity,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token Infinity."
+    },
+    {
+      "name": "terminal_reject_seq_overflow_max_int64",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":9223372036854775808}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token 9223372036854775808."
+    },
+    {
+      "name": "terminal_reject_charge_overflow_max_int64",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":9223372036854775808,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Charge token 9223372036854775808."
+    },
+    {
+      "name": "terminal_reject_cost_overflow_max_int64",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":9223372036854775808,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token 9223372036854775808."
+    },
+    {
+      "name": "terminal_reject_snapshot_charge_overflow_max_int64",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":9223372036854775808}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.charge token 9223372036854775808."
+    },
+    {
+      "name": "terminal_reject_count_overflow_max_int64",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":9223372036854775808,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Snapshot.counts token 9223372036854775808."
+    },
+    {
+      "name": "disposition_reject_seq_overflow_max_int64",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":9223372036854775808}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range SnapshotSeq token 9223372036854775808."
+    },
+    {
+      "name": "disposition_reject_cost_overflow_max_int64",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":9223372036854775808,\"CostKnown\":true,\"SnapshotSeq\":2}",
+      "accept": false,
+      "reason": "Non-canonical or out-of-range Cost token 9223372036854775808."
+    },
+    {
+      "name": "terminal_reject_key_cost_long_s_escaped",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Co\\u017ft\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Unicode-folded / non-ASCII key Co\\u017ft is rejected."
+    },
+    {
+      "name": "terminal_reject_key_cost_long_s_raw",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22736574746c6564222c224b696e64223a22222c22436861726765223a302c224f7574636f6d65223a227265617065645f736e617073686f74222c22436fc5bf74223a33312c22436f73744b6e6f776e223a747275652c22536e617073686f74536571223a322c22536e617073686f74223a7b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a312c2263616368655f726561645f696e7075745f746f6b656e73223a322c22696e7075745f746f6b656e73223a332c226f75747075745f746f6b656e73223a342c2270726963655f746965725f696e7075745f746f6b656e73223a352c22726561736f6e696e675f746f6b656e73223a367d2c22656e64706f696e74223a2265702d31222c22636861726765223a33317d7d",
+      "accept": false,
+      "reason": "Raw UTF-8 Unicode-folded / non-ASCII key Co\\u017ft is rejected."
+    },
+    {
+      "name": "terminal_reject_key_seq_long_s_escaped",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"\\u017fnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Unicode-folded / non-ASCII key \\u017fnapshotSeq is rejected."
+    },
+    {
+      "name": "terminal_reject_key_seq_long_s_raw",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22736574746c6564222c224b696e64223a22222c22436861726765223a302c224f7574636f6d65223a227265617065645f736e617073686f74222c22436f7374223a33312c22436f73744b6e6f776e223a747275652c22c5bf6e617073686f74536571223a322c22536e617073686f74223a7b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a312c2263616368655f726561645f696e7075745f746f6b656e73223a322c22696e7075745f746f6b656e73223a332c226f75747075745f746f6b656e73223a342c2270726963655f746965725f696e7075745f746f6b656e73223a352c22726561736f6e696e675f746f6b656e73223a367d2c22656e64706f696e74223a2265702d31222c22636861726765223a33317d7d",
+      "accept": false,
+      "reason": "Raw UTF-8 Unicode-folded / non-ASCII key \\u017fnapshotSeq is rejected."
+    },
+    {
+      "name": "terminal_reject_key_kind_kelvin_escaped",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"\\u212aind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Unicode-folded / non-ASCII key \\u212aind is rejected."
+    },
+    {
+      "name": "terminal_reject_key_kind_kelvin_raw",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22776f6e222c22e284aa696e64223a2272656170222c22436861726765223a33312c224f7574636f6d65223a22222c22436f7374223a302c22436f73744b6e6f776e223a66616c73652c22536e617073686f74536571223a322c22536e617073686f74223a7b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a312c2263616368655f726561645f696e7075745f746f6b656e73223a322c22696e7075745f746f6b656e73223a332c226f75747075745f746f6b656e73223a342c2270726963655f746965725f696e7075745f746f6b656e73223a352c22726561736f6e696e675f746f6b656e73223a367d2c22656e64706f696e74223a2265702d31222c22636861726765223a33317d7d",
+      "accept": false,
+      "reason": "Raw UTF-8 Unicode-folded / non-ASCII key \\u212aind is rejected."
+    },
+    {
+      "name": "terminal_reject_key_costknown_kelvin_escaped",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"Cost\\u212anown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Unicode-folded / non-ASCII key Cost\\u212anown is rejected."
+    },
+    {
+      "name": "terminal_reject_key_costknown_kelvin_raw",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22736574746c6564222c224b696e64223a22222c22436861726765223a302c224f7574636f6d65223a227265617065645f736e617073686f74222c22436f7374223a33312c22436f7374e284aa6e6f776e223a747275652c22536e617073686f74536571223a322c22536e617073686f74223a7b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a312c2263616368655f726561645f696e7075745f746f6b656e73223a322c22696e7075745f746f6b656e73223a332c226f75747075745f746f6b656e73223a342c2270726963655f746965725f696e7075745f746f6b656e73223a352c22726561736f6e696e675f746f6b656e73223a367d2c22656e64706f696e74223a2265702d31222c22636861726765223a33317d7d",
+      "accept": false,
+      "reason": "Raw UTF-8 Unicode-folded / non-ASCII key Cost\\u212anown is rejected."
+    },
+    {
+      "name": "terminal_reject_key_unknown_non_ascii",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31},\"éxtra\":1}",
+      "accept": false,
+      "reason": "Unknown non-ASCII key is rejected by both Go and Python."
+    },
+    {
+      "name": "terminal_reject_key_ascii_wrong_case_cost",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "ASCII wrong-case known key cost is rejected."
+    },
+    {
+      "name": "terminal_reject_key_ascii_wrong_case_status",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "ASCII wrong-case known key status is rejected."
+    },
+    {
+      "name": "terminal_reject_key_duplicate_exact",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31},\"Cost\":31}",
+      "accept": false,
+      "reason": "Duplicate exact key is rejected."
+    },
+    {
+      "name": "terminal_reject_key_duplicate_escaped",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31},\"\\u0043ost\":31}",
+      "accept": false,
+      "reason": "Escaped duplicate key is rejected."
+    },
+    {
+      "name": "terminal_reject_null_status",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":null,\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "JSON null on Status is rejected."
+    },
+    {
+      "name": "terminal_reject_null_kind",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":null,\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "JSON null on Kind is rejected."
+    },
+    {
+      "name": "terminal_reject_null_outcome",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":null,\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "JSON null on Outcome is rejected."
+    },
+    {
+      "name": "terminal_reject_null_costknown",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":null,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "JSON null on CostKnown is rejected."
+    },
+    {
+      "name": "terminal_reject_null_snapshot",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":null}",
+      "accept": false,
+      "reason": "JSON null on Snapshot is rejected."
+    },
+    {
+      "name": "disposition_reject_key_cost_long_s_escaped",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Co\\u017ft\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Unicode-folded / non-ASCII key Co\\u017ft is rejected."
+    },
+    {
+      "name": "disposition_reject_key_cost_long_s_raw",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22736574746c6564222c224f7574636f6d65223a227265617065645f736e617073686f74222c22436fc5bf74223a33312c22436f73744b6e6f776e223a747275652c22536e617073686f74536571223a322c22536e617073686f74223a7b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a312c2263616368655f726561645f696e7075745f746f6b656e73223a322c22696e7075745f746f6b656e73223a332c226f75747075745f746f6b656e73223a342c2270726963655f746965725f696e7075745f746f6b656e73223a352c22726561736f6e696e675f746f6b656e73223a367d2c22656e64706f696e74223a2265702d31222c22636861726765223a33317d7d",
+      "accept": false,
+      "reason": "Raw UTF-8 Unicode-folded / non-ASCII key Co\\u017ft is rejected."
+    },
+    {
+      "name": "disposition_reject_key_seq_long_s_escaped",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"\\u017fnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Unicode-folded / non-ASCII key \\u017fnapshotSeq is rejected."
+    },
+    {
+      "name": "disposition_reject_key_seq_long_s_raw",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22736574746c6564222c224f7574636f6d65223a227265617065645f736e617073686f74222c22436f7374223a33312c22436f73744b6e6f776e223a747275652c22c5bf6e617073686f74536571223a322c22536e617073686f74223a7b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a312c2263616368655f726561645f696e7075745f746f6b656e73223a322c22696e7075745f746f6b656e73223a332c226f75747075745f746f6b656e73223a342c2270726963655f746965725f696e7075745f746f6b656e73223a352c22726561736f6e696e675f746f6b656e73223a367d2c22656e64706f696e74223a2265702d31222c22636861726765223a33317d7d",
+      "accept": false,
+      "reason": "Raw UTF-8 Unicode-folded / non-ASCII key \\u017fnapshotSeq is rejected."
+    },
+    {
+      "name": "disposition_reject_key_costknown_kelvin_escaped",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"Cost\\u212anown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Unicode-folded / non-ASCII key Cost\\u212anown is rejected."
+    },
+    {
+      "name": "disposition_reject_key_costknown_kelvin_raw",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22736574746c6564222c224f7574636f6d65223a227265617065645f736e617073686f74222c22436f7374223a33312c22436f7374e284aa6e6f776e223a747275652c22536e617073686f74536571223a322c22536e617073686f74223a7b22636f756e7473223a7b2263616368655f6372656174696f6e5f696e7075745f746f6b656e73223a312c2263616368655f726561645f696e7075745f746f6b656e73223a322c22696e7075745f746f6b656e73223a332c226f75747075745f746f6b656e73223a342c2270726963655f746965725f696e7075745f746f6b656e73223a352c22726561736f6e696e675f746f6b656e73223a367d2c22656e64706f696e74223a2265702d31222c22636861726765223a33317d7d",
+      "accept": false,
+      "reason": "Raw UTF-8 Unicode-folded / non-ASCII key Cost\\u212anown is rejected."
+    },
+    {
+      "name": "disposition_reject_key_ascii_wrong_case",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "ASCII wrong-case known key outcome is rejected."
+    },
+    {
+      "name": "disposition_reject_key_duplicate_exact",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31},\"Cost\":31}",
+      "accept": false,
+      "reason": "Duplicate exact key is rejected."
+    },
+    {
+      "name": "disposition_reject_zero_reap_kind_pascal",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"CostKnown\":true,\"SnapshotSeq\":0,\"Kind\":\"reap\"}",
+      "accept": false,
+      "reason": "Terminal-only Kind is rejected on a zero-reap disposition."
+    },
+    {
+      "name": "disposition_reject_zero_reap_kind_lower",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"CostKnown\":true,\"SnapshotSeq\":0,\"kind\":\"reap\"}",
+      "accept": false,
+      "reason": "Terminal-only lowercase kind is rejected on a zero-reap disposition."
+    },
+    {
+      "name": "disposition_reject_zero_reap_charge_pascal",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"CostKnown\":true,\"SnapshotSeq\":0,\"Charge\":0}",
+      "accept": false,
+      "reason": "Terminal-only Charge is rejected on a zero-reap disposition."
+    },
+    {
+      "name": "disposition_reject_zero_reap_charge_lower",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"CostKnown\":true,\"SnapshotSeq\":0,\"charge\":0}",
+      "accept": false,
+      "reason": "Terminal-only lowercase charge is rejected on a zero-reap disposition."
+    },
+    {
+      "name": "disposition_reject_null_status",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":null,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "JSON null on Status is rejected."
+    },
+    {
+      "name": "disposition_reject_null_outcome",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":null,\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "JSON null on Outcome is rejected."
+    },
+    {
+      "name": "disposition_reject_null_costknown",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":null,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "JSON null on CostKnown is rejected."
+    },
+    {
+      "name": "disposition_reject_null_snapshot",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":null}",
+      "accept": false,
+      "reason": "JSON null on Snapshot is rejected."
+    },
+    {
+      "name": "terminal_reject_missing_status",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Missing Status is rejected."
+    },
+    {
+      "name": "terminal_reject_empty_status",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"\"}",
+      "accept": false,
+      "reason": "Empty Status is rejected."
+    },
+    {
+      "name": "terminal_reject_won_reap_missing_charge_legacy",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false}",
+      "accept": false,
+      "reason": "Legacy won reap missing Charge is rejected."
+    },
+    {
+      "name": "terminal_reject_won_settle_missing_charge",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Outcome\":\"\",\"Cost\":306,\"CostKnown\":false}",
+      "accept": false,
+      "reason": "Won settle missing Charge is rejected."
+    },
+    {
+      "name": "terminal_reject_settled_settle_missing_cost",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":306,\"Outcome\":\"settled\",\"CostKnown\":true}",
+      "accept": false,
+      "reason": "Settled settle with a known cost missing Cost is rejected."
+    },
+    {
+      "name": "terminal_reject_won_reap_missing_charge_snapshot",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Won snapshot reap missing Charge is rejected."
+    },
+    {
+      "name": "terminal_reject_settled_reap_missing_cost_zero_reap",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"CostKnown\":true,\"SnapshotSeq\":0}",
+      "accept": false,
+      "reason": "TerminalAnswer zero reap with CostKnown true missing Cost is rejected."
+    },
+    {
+      "name": "terminal_reject_settled_reap_missing_cost_legacy",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"CostKnown\":true}",
+      "accept": false,
+      "reason": "Legacy TerminalAnswer settled reap with CostKnown true missing Cost is rejected."
+    },
+    {
+      "name": "terminal_reject_won_reap_seq_zero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":0}",
+      "accept": false,
+      "reason": "Won reap with SnapshotSeq 0 is rejected."
+    },
+    {
+      "name": "terminal_reject_snapshot_without_seq",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Snapshot without SnapshotSeq is rejected."
+    },
+    {
+      "name": "terminal_reject_zero_reap_with_snapshot",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":0,\"CostKnown\":true,\"SnapshotSeq\":0,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":0}}",
+      "accept": false,
+      "reason": "SnapshotSeq 0 with Snapshot is rejected."
+    },
+    {
+      "name": "terminal_reject_zero_reap_cost_unknown",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":0}",
+      "accept": false,
+      "reason": "SnapshotSeq 0 with CostKnown false is rejected."
+    },
+    {
+      "name": "terminal_reject_zero_reap_nonzero_cost",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":1,\"CostKnown\":true,\"SnapshotSeq\":0}",
+      "accept": false,
+      "reason": "SnapshotSeq 0 with nonzero Cost is rejected."
+    },
+    {
+      "name": "terminal_reject_snapshot_cost_unknown",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":0}}",
+      "accept": false,
+      "reason": "Snapshot with CostKnown false is rejected."
+    },
+    {
+      "name": "terminal_reject_unknown_cost_nonzero",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":false}",
+      "accept": false,
+      "reason": "Settled reap with CostKnown false and nonzero Cost is rejected."
+    },
+    {
+      "name": "terminal_reject_won_charge_mismatch",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":30,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Won reap Snapshot.charge mismatch is rejected."
+    },
+    {
+      "name": "terminal_reject_settled_cost_mismatch",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":30,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Settled reap Snapshot.charge mismatch is rejected."
+    },
+    {
+      "name": "terminal_reject_contradictory_won_outcome_reaped",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Outcome\":\"reaped_snapshot\"}",
+      "accept": false,
+      "reason": "Won status with reaped_snapshot outcome is rejected."
+    },
+    {
+      "name": "terminal_reject_contradictory_settled_kind_reap",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"reap\",\"Charge\":0}",
+      "accept": false,
+      "reason": "Settled status with reap kind is rejected."
+    },
+    {
+      "name": "terminal_reject_contradictory_settled_zero_kind",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"settle\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":0,\"CostKnown\":true,\"SnapshotSeq\":0}",
+      "accept": false,
+      "reason": "Settled zero reap carrying Kind is rejected."
+    },
+    {
+      "name": "terminal_reject_contradictory_settled_zero_charge",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":50,\"Outcome\":\"reaped_snapshot\",\"Cost\":0,\"CostKnown\":true,\"SnapshotSeq\":0}",
+      "accept": false,
+      "reason": "Settled zero reap carrying nonzero Charge is rejected."
+    },
+    {
+      "name": "terminal_reject_contradictory_won_reap_outcome",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"settled\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Won reap carrying nonempty Outcome is rejected."
+    },
+    {
+      "name": "terminal_reject_contradictory_won_reap_cost_known",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Won reap carrying CostKnown true is rejected."
+    },
+    {
+      "name": "terminal_reject_contradictory_won_reap_cost",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":1,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Won reap carrying nonzero Cost is rejected."
+    },
+    {
+      "name": "terminal_reject_non_reap_with_seq",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"SnapshotSeq\":1}",
+      "accept": false,
+      "reason": "Non-reap TerminalAnswer carrying SnapshotSeq is rejected."
+    },
+    {
+      "name": "terminal_reject_snapshot_extra_key",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31,\"extra\":1}}",
+      "accept": false,
+      "reason": "Extra key inside Snapshot object is rejected."
+    },
+    {
+      "name": "terminal_reject_snapshot_missing_key",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\"}}",
+      "accept": false,
+      "reason": "Missing key inside Snapshot object is rejected."
+    },
+    {
+      "name": "terminal_reject_counts_missing_key",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Missing key inside Snapshot.counts is rejected."
+    },
+    {
+      "name": "terminal_reject_counts_extra_key",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6,\"extra\":0},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Extra key inside Snapshot.counts is rejected."
+    },
+    {
+      "name": "disposition_reject_missing_status",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Missing Status is rejected."
+    },
+    {
+      "name": "disposition_reject_status_won",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\"}",
+      "accept": false,
+      "reason": "DispositionAnswer rejects status won."
+    },
+    {
+      "name": "disposition_reject_pending_with_outcome",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"pending\",\"Outcome\":\"pending\"}",
+      "accept": false,
+      "reason": "Non-settled disposition carrying Outcome is rejected."
+    },
+    {
+      "name": "disposition_reject_pending_with_cost_known",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"pending\",\"CostKnown\":true}",
+      "accept": false,
+      "reason": "Non-settled disposition carrying CostKnown is rejected."
+    },
+    {
+      "name": "disposition_reject_pending_with_nonzero_cost",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"pending\",\"Cost\":1}",
+      "accept": false,
+      "reason": "Non-settled disposition carrying nonzero Cost is rejected."
+    },
+    {
+      "name": "disposition_reject_pending_with_seq",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"pending\",\"SnapshotSeq\":1}",
+      "accept": false,
+      "reason": "Non-settled disposition carrying SnapshotSeq is rejected."
+    },
+    {
+      "name": "disposition_reject_non_reap_with_seq",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"SnapshotSeq\":1}",
+      "accept": false,
+      "reason": "Non-reap settled disposition carrying SnapshotSeq is rejected."
+    },
+    {
+      "name": "disposition_reject_snapshot_without_seq",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Snapshot without SnapshotSeq is rejected."
+    },
+    {
+      "name": "disposition_reject_zero_reap_with_snapshot",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"CostKnown\":true,\"SnapshotSeq\":0,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":0}}",
+      "accept": false,
+      "reason": "SnapshotSeq 0 with Snapshot is rejected."
+    },
+    {
+      "name": "disposition_reject_zero_reap_cost_unknown",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"CostKnown\":false,\"SnapshotSeq\":0}",
+      "accept": false,
+      "reason": "SnapshotSeq 0 with CostKnown false is rejected."
+    },
+    {
+      "name": "disposition_reject_zero_reap_nonzero_cost",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"CostKnown\":true,\"SnapshotSeq\":0,\"Cost\":1}",
+      "accept": false,
+      "reason": "SnapshotSeq 0 with nonzero Cost is rejected."
+    },
+    {
+      "name": "disposition_reject_cost_mismatch",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":30,\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Disposition Snapshot.charge mismatch is rejected."
+    },
+    {
+      "name": "disposition_reject_omitted_cost_nonzero_snapshot",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"CostKnown\":true,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31}}",
+      "accept": false,
+      "reason": "Disposition omitting Cost defaults to 0 and rejects nonzero Snapshot.charge."
+    },
+    {
+      "name": "disposition_reject_unknown_cost_nonzero",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":false}",
+      "accept": false,
+      "reason": "Disposition settled reap with CostKnown false and nonzero Cost is rejected."
+    },
+    {
+      "name": "terminal_digest_won_settle",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "settle",
+        "charge": 55,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Won settle with 32-byte digest whose standard base64 contains + and /."
+    },
+    {
+      "name": "terminal_digest_won_settle_zero",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"Digest\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "settle",
+        "charge": 0,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "reason": "Won settle with all-zero 32-byte digest."
+    },
+    {
+      "name": "terminal_digest_won_reap_snapshot",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31},\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 2,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "ep-1",
+          "charge": 31
+        },
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Won reap with snapshot and 32-byte digest."
+    },
+    {
+      "name": "terminal_digest_won_reap_no_snapshot",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Won reap without snapshot and with 32-byte digest."
+    },
+    {
+      "name": "terminal_digest_settled_settled",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "kind": "",
+        "charge": 0,
+        "outcome": "settled",
+        "cost": 55,
+        "cost_known": true,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Settled terminal answer with outcome settled and 32-byte digest."
+    },
+    {
+      "name": "terminal_digest_settled_reaped_snapshot",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":4,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31},\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "kind": "",
+        "charge": 0,
+        "outcome": "reaped_snapshot",
+        "cost": 31,
+        "cost_known": true,
+        "snapshot_seq": 4,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "ep-1",
+          "charge": 31
+        },
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Settled terminal answer with outcome reaped_snapshot, snapshot and 32-byte digest."
+    },
+    {
+      "name": "terminal_digest_settled_reaped_zero",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":0,\"CostKnown\":true,\"SnapshotSeq\":0,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "kind": "",
+        "charge": 0,
+        "outcome": "reaped_snapshot",
+        "cost": 0,
+        "cost_known": true,
+        "snapshot_seq": 0,
+        "snapshot": null,
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Settled terminal answer with zero reap and 32-byte digest."
+    },
+    {
+      "name": "disposition_digest_settled",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "outcome": "settled",
+        "cost": 55,
+        "cost_known": true,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Settled disposition with outcome settled and 32-byte digest containing + and /."
+    },
+    {
+      "name": "disposition_digest_settled_zero",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"CostKnown\":true,\"Digest\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "outcome": "settled",
+        "cost": 0,
+        "cost_known": true,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "reason": "Settled disposition with all-zero 32-byte digest."
+    },
+    {
+      "name": "disposition_digest_reaped_snapshot",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":4,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31},\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "outcome": "reaped_snapshot",
+        "cost": 31,
+        "cost_known": true,
+        "snapshot_seq": 4,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "ep-1",
+          "charge": 31
+        },
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Settled disposition with outcome reaped_snapshot, snapshot and 32-byte digest."
+    },
+    {
+      "name": "disposition_digest_reaped_zero",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"CostKnown\":true,\"SnapshotSeq\":0,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "outcome": "reaped_snapshot",
+        "cost": 0,
+        "cost_known": true,
+        "snapshot_seq": 0,
+        "snapshot": null,
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Settled disposition with zero reap and 32-byte digest."
+    },
+    {
+      "name": "terminal_reject_digest_null",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":null}",
+      "accept": false,
+      "reason": "JSON null Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_null",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":null}",
+      "accept": false,
+      "reason": "JSON null Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_int",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":123}",
+      "accept": false,
+      "reason": "Integer Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_int",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":123}",
+      "accept": false,
+      "reason": "Integer Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_bool",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":true}",
+      "accept": false,
+      "reason": "Boolean Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_bool",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":true}",
+      "accept": false,
+      "reason": "Boolean Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_array",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":[]}",
+      "accept": false,
+      "reason": "Array Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_array",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":[]}",
+      "accept": false,
+      "reason": "Array Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_object",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":{}}",
+      "accept": false,
+      "reason": "Object Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_object",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":{}}",
+      "accept": false,
+      "reason": "Object Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_empty_string",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"\"}",
+      "accept": false,
+      "reason": "Empty string Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_empty_string",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"\"}",
+      "accept": false,
+      "reason": "Empty string Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_len_30",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBka\"}",
+      "accept": false,
+      "reason": "30-byte Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_len_30",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBka\"}",
+      "accept": false,
+      "reason": "30-byte Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_len_31",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGw==\"}",
+      "accept": false,
+      "reason": "31-byte Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_len_31",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGw==\"}",
+      "accept": false,
+      "reason": "31-byte Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_len_33",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd\"}",
+      "accept": false,
+      "reason": "33-byte Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_len_33",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd\"}",
+      "accept": false,
+      "reason": "33-byte Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_unpadded",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw\"}",
+      "accept": false,
+      "reason": "Unpadded 32-byte base64 Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_unpadded",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw\"}",
+      "accept": false,
+      "reason": "Unpadded 32-byte base64 Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_extra_pad",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw==\"}",
+      "accept": false,
+      "reason": "Digest with extra padding is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_extra_pad",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw==\"}",
+      "accept": false,
+      "reason": "Digest with extra padding is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_urlsafe_both",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"-__-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "URL-safe base64 Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_urlsafe_both",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"-__-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "URL-safe base64 Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_urlsafe_dash",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"-//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "URL-safe dash in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_urlsafe_dash",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"-//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "URL-safe dash in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_urlsafe_underscore",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+_/+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "URL-safe underscore in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_urlsafe_underscore",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+_/+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "URL-safe underscore in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_nonzero_pad_bits",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxx=\"}",
+      "accept": false,
+      "reason": "Non-zero trailing padding bits in Digest are rejected."
+    },
+    {
+      "name": "disposition_reject_digest_nonzero_pad_bits",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxx=\"}",
+      "accept": false,
+      "reason": "Non-zero trailing padding bits in Digest are rejected."
+    },
+    {
+      "name": "terminal_reject_digest_embedded_lf",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoL\\nDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Embedded newline in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_embedded_lf",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoL\\nDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Embedded newline in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_embedded_crlf",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoL\\r\\nDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Embedded CRLF in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_embedded_crlf",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoL\\r\\nDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Embedded CRLF in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_leading_space",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\" +//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Leading space in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_leading_space",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\" +//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Leading space in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_trailing_space",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw= \"}",
+      "accept": false,
+      "reason": "Trailing space in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_trailing_space",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw= \"}",
+      "accept": false,
+      "reason": "Trailing space in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_bad_char",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"!//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Non-base64 character in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_bad_char",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"!//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Non-base64 character in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_non_ascii_escaped",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"\\u00e9//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Escaped non-ASCII character in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_non_ascii_escaped",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"\\u00e9//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Escaped non-ASCII character in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_non_ascii_raw",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22776f6e222c224b696e64223a22736574746c65222c22436861726765223a35352c22446967657374223a22c3a92f2f2b41414543417751464267634943516f4c4441304f4478415245684d554652595847426b614778773d227d",
+      "accept": false,
+      "reason": "Raw non-ASCII character in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_non_ascii_raw",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22736574746c6564222c224f7574636f6d65223a22736574746c6564222c22436f7374223a35352c22436f73744b6e6f776e223a747275652c22446967657374223a22c3a92f2f2b41414543417751464267634943516f4c4441304f4478415245684d554652595847426b614778773d227d",
+      "accept": false,
+      "reason": "Raw non-ASCII character in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_key_lower",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Lowercase digest key is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_key_long_s_escaped",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Dige\\u017ft\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Escaped Unicode-folded Digest key is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_key_long_s_raw",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22776f6e222c224b696e64223a22736574746c65222c22436861726765223a35352c2244696765c5bf74223a222b2f2f2b41414543417751464267634943516f4c4441304f4478415245684d554652595847426b614778773d227d",
+      "accept": false,
+      "reason": "Raw Unicode-folded Digest key is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_key_dup_exact",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Duplicate exact Digest key is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_key_dup_escaped",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\",\"\\u0044igest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Duplicate escaped Digest key is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_key_lower",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Lowercase digest key is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_key_long_s_escaped",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Dige\\u017ft\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Escaped Unicode-folded Digest key is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_key_long_s_raw",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22736574746c6564222c224f7574636f6d65223a22736574746c6564222c22436f7374223a35352c22436f73744b6e6f776e223a747275652c2244696765c5bf74223a222b2f2f2b41414543417751464267634943516f4c4441304f4478415245684d554652595847426b614778773d227d",
+      "accept": false,
+      "reason": "Raw Unicode-folded Digest key is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_key_dup_exact",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Duplicate exact Digest key is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_key_dup_escaped",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\",\"\\u0044igest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Duplicate escaped Digest key is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_won_refund",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"refund\",\"Charge\":0,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal won_refund."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_won_release",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"release\",\"Charge\":0,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal won_release."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_won_empty_kind",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"\",\"Charge\":0,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal won_empty_kind."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_won_empty_kind_outcome_settled",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"settled\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal won_empty_kind_outcome_settled."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_won_refund_outcome_settled",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"refund\",\"Charge\":0,\"Outcome\":\"settled\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal won_refund_outcome_settled."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_won_other_kind",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"other\",\"Charge\":0,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal won_other_kind."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_settled_refunded",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"refunded\",\"Cost\":0,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal settled_refunded."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_settled_released",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"released\",\"Cost\":0,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal settled_released."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_settled_pending",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"pending\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal settled_pending."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_settled_empty_outcome",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal settled_empty_outcome."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_settled_empty_outcome_kind_settle",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"settle\",\"Outcome\":\"\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal settled_empty_outcome_kind_settle."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_settled_outcome_settle",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settle\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal settled_outcome_settle."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_recorded",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"recorded\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal recorded."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_recorded_kind_settle",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"recorded\",\"Kind\":\"settle\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal recorded_kind_settle."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_failed",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"failed\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal failed."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_invalid",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"invalid\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal invalid."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_pending",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"pending\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal pending."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_past_cutoff",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"past_cutoff\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal past_cutoff."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_settled_refunded",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"refunded\",\"Cost\":0,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition settled_refunded."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_settled_released",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"released\",\"Cost\":0,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition settled_released."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_settled_pending",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"pending\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition settled_pending."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_settled_empty_outcome",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition settled_empty_outcome."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_settled_outcome_settle",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settle\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition settled_outcome_settle."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_pending",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"pending\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition pending."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_failed",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"failed\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition failed."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_invalid",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"invalid\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition invalid."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_won",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition won."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_recorded",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"recorded\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition recorded."
+    },
+    {
+      "name": "terminal_encoding_utf8_bom",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "efbbbf7b22537461747573223a22736574746c6564222c224b696e64223a22222c22436861726765223a302c224f7574636f6d65223a227265617065645f736e617073686f74222c22436f7374223a302c22436f73744b6e6f776e223a747275652c22536e617073686f74536571223a307d",
+      "accept": false,
+      "reason": "UTF-8 byte order mark is rejected."
+    },
+    {
+      "name": "terminal_encoding_utf16_le_bom",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "fffe7b00220053007400610074007500730022003a00220073006500740074006c006500640022002c0022004b0069006e00640022003a00220022002c00220043006800610072006700650022003a0030002c0022004f007500740063006f006d00650022003a0022007200650061007000650064005f0073006e0061007000730068006f00740022002c00220043006f007300740022003a0030002c00220043006f00730074004b006e006f0077006e0022003a0074007200750065002c00220053006e0061007000730068006f00740053006500710022003a0030007d00",
+      "accept": false,
+      "reason": "UTF-16 little-endian with BOM is rejected."
+    },
+    {
+      "name": "terminal_encoding_utf16_be_bom",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "feff007b00220053007400610074007500730022003a00220073006500740074006c006500640022002c0022004b0069006e00640022003a00220022002c00220043006800610072006700650022003a0030002c0022004f007500740063006f006d00650022003a0022007200650061007000650064005f0073006e0061007000730068006f00740022002c00220043006f007300740022003a0030002c00220043006f00730074004b006e006f0077006e0022003a0074007200750065002c00220053006e0061007000730068006f00740053006500710022003a0030007d",
+      "accept": false,
+      "reason": "UTF-16 big-endian with BOM is rejected."
+    },
+    {
+      "name": "terminal_encoding_utf16_le_no_bom",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "7b00220053007400610074007500730022003a00220073006500740074006c006500640022002c0022004b0069006e00640022003a00220022002c00220043006800610072006700650022003a0030002c0022004f007500740063006f006d00650022003a0022007200650061007000650064005f0073006e0061007000730068006f00740022002c00220043006f007300740022003a0030002c00220043006f00730074004b006e006f0077006e0022003a0074007200750065002c00220053006e0061007000730068006f00740053006500710022003a0030007d00",
+      "accept": false,
+      "reason": "UTF-16 little-endian without BOM is rejected."
+    },
+    {
+      "name": "terminal_encoding_utf16_be_no_bom",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "007b00220053007400610074007500730022003a00220073006500740074006c006500640022002c0022004b0069006e00640022003a00220022002c00220043006800610072006700650022003a0030002c0022004f007500740063006f006d00650022003a0022007200650061007000650064005f0073006e0061007000730068006f00740022002c00220043006f007300740022003a0030002c00220043006f00730074004b006e006f0077006e0022003a0074007200750065002c00220053006e0061007000730068006f00740053006500710022003a0030007d",
+      "accept": false,
+      "reason": "UTF-16 big-endian without BOM is rejected."
+    },
+    {
+      "name": "terminal_encoding_utf32_le_bom",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "fffe00007b00000022000000530000007400000061000000740000007500000073000000220000003a00000022000000730000006500000074000000740000006c0000006500000064000000220000002c000000220000004b000000690000006e00000064000000220000003a00000022000000220000002c00000022000000430000006800000061000000720000006700000065000000220000003a000000300000002c000000220000004f0000007500000074000000630000006f0000006d00000065000000220000003a000000220000007200000065000000610000007000000065000000640000005f000000730000006e000000610000007000000073000000680000006f00000074000000220000002c00000022000000430000006f0000007300000074000000220000003a000000300000002c00000022000000430000006f00000073000000740000004b0000006e0000006f000000770000006e000000220000003a000000740000007200000075000000650000002c00000022000000530000006e000000610000007000000073000000680000006f00000074000000530000006500000071000000220000003a000000300000007d000000",
+      "accept": false,
+      "reason": "UTF-32 little-endian with BOM is rejected."
+    },
+    {
+      "name": "terminal_encoding_utf32_be_bom",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "0000feff0000007b00000022000000530000007400000061000000740000007500000073000000220000003a00000022000000730000006500000074000000740000006c0000006500000064000000220000002c000000220000004b000000690000006e00000064000000220000003a00000022000000220000002c00000022000000430000006800000061000000720000006700000065000000220000003a000000300000002c000000220000004f0000007500000074000000630000006f0000006d00000065000000220000003a000000220000007200000065000000610000007000000065000000640000005f000000730000006e000000610000007000000073000000680000006f00000074000000220000002c00000022000000430000006f0000007300000074000000220000003a000000300000002c00000022000000430000006f00000073000000740000004b0000006e0000006f000000770000006e000000220000003a000000740000007200000075000000650000002c00000022000000530000006e000000610000007000000073000000680000006f00000074000000530000006500000071000000220000003a000000300000007d",
+      "accept": false,
+      "reason": "UTF-32 big-endian with BOM is rejected."
+    },
+    {
+      "name": "terminal_encoding_utf32_le_no_bom",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "7b00000022000000530000007400000061000000740000007500000073000000220000003a00000022000000730000006500000074000000740000006c0000006500000064000000220000002c000000220000004b000000690000006e00000064000000220000003a00000022000000220000002c00000022000000430000006800000061000000720000006700000065000000220000003a000000300000002c000000220000004f0000007500000074000000630000006f0000006d00000065000000220000003a000000220000007200000065000000610000007000000065000000640000005f000000730000006e000000610000007000000073000000680000006f00000074000000220000002c00000022000000430000006f0000007300000074000000220000003a000000300000002c00000022000000430000006f00000073000000740000004b0000006e0000006f000000770000006e000000220000003a000000740000007200000075000000650000002c00000022000000530000006e000000610000007000000073000000680000006f00000074000000530000006500000071000000220000003a000000300000007d000000",
+      "accept": false,
+      "reason": "UTF-32 little-endian without BOM is rejected."
+    },
+    {
+      "name": "terminal_encoding_utf32_be_no_bom",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "0000007b00000022000000530000007400000061000000740000007500000073000000220000003a00000022000000730000006500000074000000740000006c0000006500000064000000220000002c000000220000004b000000690000006e00000064000000220000003a00000022000000220000002c00000022000000430000006800000061000000720000006700000065000000220000003a000000300000002c000000220000004f0000007500000074000000630000006f0000006d00000065000000220000003a000000220000007200000065000000610000007000000065000000640000005f000000730000006e000000610000007000000073000000680000006f00000074000000220000002c00000022000000430000006f0000007300000074000000220000003a000000300000002c00000022000000430000006f00000073000000740000004b0000006e0000006f000000770000006e000000220000003a000000740000007200000075000000650000002c00000022000000530000006e000000610000007000000073000000680000006f00000074000000530000006500000071000000220000003a000000300000007d",
+      "accept": false,
+      "reason": "UTF-32 big-endian without BOM is rejected."
+    },
+    {
+      "name": "terminal_encoding_empty_body",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "",
+      "accept": false,
+      "reason": "Empty body is not a JSON object."
+    },
+    {
+      "name": "terminal_encoding_json_null",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "6e756c6c",
+      "accept": false,
+      "reason": "Top-level JSON null is not an object."
+    },
+    {
+      "name": "terminal_encoding_json_array",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "5b5d",
+      "accept": false,
+      "reason": "Top-level JSON array is not an object."
+    },
+    {
+      "name": "terminal_encoding_trailing_token",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22736574746c6564222c224b696e64223a22222c22436861726765223a302c224f7574636f6d65223a227265617065645f736e617073686f74222c22436f7374223a302c22436f73744b6e6f776e223a747275652c22536e617073686f74536571223a307d207b7d",
+      "accept": false,
+      "reason": "Trailing JSON token after object is rejected."
+    },
+    {
+      "name": "terminal_encoding_invalid_utf8_status",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22776f6eff227d",
+      "accept": false,
+      "reason": "Malformed UTF-8 byte in Status is rejected."
+    },
+    {
+      "name": "terminal_encoding_invalid_utf8_key",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "7b22ff223a22776f6e227d",
+      "accept": false,
+      "reason": "Malformed UTF-8 byte in object key is rejected."
+    },
+    {
+      "name": "disposition_encoding_utf8_bom",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "efbbbf7b22537461747573223a22736574746c6564222c224f7574636f6d65223a227265617065645f736e617073686f74222c22436f73744b6e6f776e223a747275652c22536e617073686f74536571223a307d",
+      "accept": false,
+      "reason": "UTF-8 byte order mark is rejected."
+    },
+    {
+      "name": "disposition_encoding_utf16_le_bom",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "fffe7b00220053007400610074007500730022003a00220073006500740074006c006500640022002c0022004f007500740063006f006d00650022003a0022007200650061007000650064005f0073006e0061007000730068006f00740022002c00220043006f00730074004b006e006f0077006e0022003a0074007200750065002c00220053006e0061007000730068006f00740053006500710022003a0030007d00",
+      "accept": false,
+      "reason": "UTF-16 little-endian with BOM is rejected."
+    },
+    {
+      "name": "disposition_encoding_utf16_be_bom",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "feff007b00220053007400610074007500730022003a00220073006500740074006c006500640022002c0022004f007500740063006f006d00650022003a0022007200650061007000650064005f0073006e0061007000730068006f00740022002c00220043006f00730074004b006e006f0077006e0022003a0074007200750065002c00220053006e0061007000730068006f00740053006500710022003a0030007d",
+      "accept": false,
+      "reason": "UTF-16 big-endian with BOM is rejected."
+    },
+    {
+      "name": "disposition_encoding_utf16_le_no_bom",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "7b00220053007400610074007500730022003a00220073006500740074006c006500640022002c0022004f007500740063006f006d00650022003a0022007200650061007000650064005f0073006e0061007000730068006f00740022002c00220043006f00730074004b006e006f0077006e0022003a0074007200750065002c00220053006e0061007000730068006f00740053006500710022003a0030007d00",
+      "accept": false,
+      "reason": "UTF-16 little-endian without BOM is rejected."
+    },
+    {
+      "name": "disposition_encoding_utf16_be_no_bom",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "007b00220053007400610074007500730022003a00220073006500740074006c006500640022002c0022004f007500740063006f006d00650022003a0022007200650061007000650064005f0073006e0061007000730068006f00740022002c00220043006f00730074004b006e006f0077006e0022003a0074007200750065002c00220053006e0061007000730068006f00740053006500710022003a0030007d",
+      "accept": false,
+      "reason": "UTF-16 big-endian without BOM is rejected."
+    },
+    {
+      "name": "disposition_encoding_utf32_le_bom",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "fffe00007b00000022000000530000007400000061000000740000007500000073000000220000003a00000022000000730000006500000074000000740000006c0000006500000064000000220000002c000000220000004f0000007500000074000000630000006f0000006d00000065000000220000003a000000220000007200000065000000610000007000000065000000640000005f000000730000006e000000610000007000000073000000680000006f00000074000000220000002c00000022000000430000006f00000073000000740000004b0000006e0000006f000000770000006e000000220000003a000000740000007200000075000000650000002c00000022000000530000006e000000610000007000000073000000680000006f00000074000000530000006500000071000000220000003a000000300000007d000000",
+      "accept": false,
+      "reason": "UTF-32 little-endian with BOM is rejected."
+    },
+    {
+      "name": "disposition_encoding_utf32_be_bom",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "0000feff0000007b00000022000000530000007400000061000000740000007500000073000000220000003a00000022000000730000006500000074000000740000006c0000006500000064000000220000002c000000220000004f0000007500000074000000630000006f0000006d00000065000000220000003a000000220000007200000065000000610000007000000065000000640000005f000000730000006e000000610000007000000073000000680000006f00000074000000220000002c00000022000000430000006f00000073000000740000004b0000006e0000006f000000770000006e000000220000003a000000740000007200000075000000650000002c00000022000000530000006e000000610000007000000073000000680000006f00000074000000530000006500000071000000220000003a000000300000007d",
+      "accept": false,
+      "reason": "UTF-32 big-endian with BOM is rejected."
+    },
+    {
+      "name": "disposition_encoding_utf32_le_no_bom",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "7b00000022000000530000007400000061000000740000007500000073000000220000003a00000022000000730000006500000074000000740000006c0000006500000064000000220000002c000000220000004f0000007500000074000000630000006f0000006d00000065000000220000003a000000220000007200000065000000610000007000000065000000640000005f000000730000006e000000610000007000000073000000680000006f00000074000000220000002c00000022000000430000006f00000073000000740000004b0000006e0000006f000000770000006e000000220000003a000000740000007200000075000000650000002c00000022000000530000006e000000610000007000000073000000680000006f00000074000000530000006500000071000000220000003a000000300000007d000000",
+      "accept": false,
+      "reason": "UTF-32 little-endian without BOM is rejected."
+    },
+    {
+      "name": "disposition_encoding_utf32_be_no_bom",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "0000007b00000022000000530000007400000061000000740000007500000073000000220000003a00000022000000730000006500000074000000740000006c0000006500000064000000220000002c000000220000004f0000007500000074000000630000006f0000006d00000065000000220000003a000000220000007200000065000000610000007000000065000000640000005f000000730000006e000000610000007000000073000000680000006f00000074000000220000002c00000022000000430000006f00000073000000740000004b0000006e0000006f000000770000006e000000220000003a000000740000007200000075000000650000002c00000022000000530000006e000000610000007000000073000000680000006f00000074000000530000006500000071000000220000003a000000300000007d",
+      "accept": false,
+      "reason": "UTF-32 big-endian without BOM is rejected."
+    },
+    {
+      "name": "disposition_encoding_empty_body",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "",
+      "accept": false,
+      "reason": "Empty body is not a JSON object."
+    },
+    {
+      "name": "disposition_encoding_json_null",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "6e756c6c",
+      "accept": false,
+      "reason": "Top-level JSON null is not an object."
+    },
+    {
+      "name": "disposition_encoding_json_array",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "5b5d",
+      "accept": false,
+      "reason": "Top-level JSON array is not an object."
+    },
+    {
+      "name": "disposition_encoding_trailing_token",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22736574746c6564222c224f7574636f6d65223a227265617065645f736e617073686f74222c22436f73744b6e6f776e223a747275652c22536e617073686f74536571223a307d207b7d",
+      "accept": false,
+      "reason": "Trailing JSON token after object is rejected."
+    },
+    {
+      "name": "disposition_encoding_invalid_utf8_status",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22776f6eff227d",
+      "accept": false,
+      "reason": "Malformed UTF-8 byte in Status is rejected."
+    },
+    {
+      "name": "disposition_encoding_invalid_utf8_key",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "7b22ff223a22776f6e227d",
+      "accept": false,
+      "reason": "Malformed UTF-8 byte in object key is rejected."
+    }
+  ]
+}

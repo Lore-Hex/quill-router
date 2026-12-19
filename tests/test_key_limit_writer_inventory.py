@@ -211,7 +211,7 @@ REVIEWED_FINGERPRINTS = {
     ('src/trusted_router/storage_gcp_strict_budget.py', 'reserve_strict_key'): "3d24b509fb73e3daaf39a79af9cb47abe527eb4b6e005bda7c4c7452aecba872",
     ('src/trusted_router/storage_postgres.py', 'PostgresStore.reserve_key_limit.reserve'): "eb608a54c788aa5cc60c0a28b35671d8ad0566707bfe8c813c616053e296f584",
     ('src/trusted_router/storage_gcp_key_shard_admin.py', 'reshard_key_usage.txn'): "0ab5dd1203ecd1e7426f00f4216147cef7efb96d45889431f83a5fc687e7c9a7",
-    ('src/trusted_router/storage_gcp_speculation_shadow.py', 'SpannerSpeculationShadow.resolve'): "28252a418604bdebd80aa1bcb42844f9373430126268aea2458d620a7fb0e3a3",
+    ('src/trusted_router/storage_gcp_speculation_shadow.py', 'SpannerSpeculationShadow.resolve'): "cc4882b4a82c2263e9004d90006842b0e0614b2ea30319c7dedefc43502ccda4",
     ('scripts/backfill_leased_key_usage.py', 'read_key_counters'): "1442b6c8270aa5edb722f0eb6c045c1d403d9aadb0bed1b74301cdffc99919b5",
     ('src/trusted_router/storage_gcp_key_escrow.py', 'rebalance_key_limit_headroom.read_counters'): "81f77a1f338a4affda0c3e180de41e555d5a596b5cfb8c95630616ce0f74f55a",
     ('scripts/expand_billing_shards.py', 'Reader.plan'): "ec1bca6cb2f5a7765c27eef7755a48f0158758c955780c9c43fa117259d67574",
@@ -226,7 +226,7 @@ REVIEWED_FINGERPRINTS = {
     ('scripts/fastpath/key_cap_vectors.py', '_scratch_table'): "4ba4859868f1230fe662e28d5efe2d487bcd3fa8d7139d06143c9cd008b2d5dc",
     ('scripts/fastpath/key_window_vectors.py', '_Snapshot.execute_sql'): "2147f0aeee09c61d52aa69bd1663ba11eabed6f548320f961aa40fd0b0f127bb",
     ('scripts/stress_credit_shards.py', 'run_stress'): "7bd0e15ab3a45a4e9601fac8b804d76cb52fc1ed50ef01187dac8f76a3c50017",
-    ('fastpath/schema/fastpath.sql', '<file>'): "ea907766c7fcad450405fa2499164b874ab95a31f9c3b0dbf738ee6cadb7b5ff",
+    ('fastpath/schema/fastpath.sql', '<file>'): "b7796695f041287e9897e0a5ad84f9842395f787d64d2cd70654b2591376e3ab",
     ('scripts/deploy/migrate_typed_counters.sh', '<file>'): "68e7c24363d16b529e3392d154b277b8eb2b4385dd317b38214bb29de40c9809",
 }
 
@@ -474,8 +474,10 @@ def test_the_scan_covers_python_shell_sql_and_go() -> None:
     assert not any("tests" in p.relative_to(ROOT).parts for p in python + text)
     assert any(p.suffix == ".sh" for p in text) and any(p.suffix == ".sql" for p in text)
     assert any(p.suffix == ".go" for p in text) and not any(p.name.endswith("_test.go") for p in text)
-    # Round 20: the JSON statement fixtures production executes, and no other JSON.
-    assert sorted(p.relative_to(ROOT).as_posix() for p in text if p.suffix == ".json") == list(_SWITCH_FIXTURES)
+    # Round 20: the JSON statement fixtures production executes, the statements
+    # Python gave for a leased settle (a Go test runs them), and no other JSON.
+    assert sorted(p.relative_to(ROOT).as_posix() for p in text if p.suffix == ".json") == sorted(
+        (*_SWITCH_FIXTURES, "fastpath/testdata/leased_rows_v1.json"))
 
 
 #: The fast path's switch statements: Go embeds the first (switchsql runs it),

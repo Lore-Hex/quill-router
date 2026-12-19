@@ -70,8 +70,26 @@ SYSTEM_SUBPROCESSORS: tuple[dict[str, str], ...] = (
     {
         "name": "Amazon Web Services SES/SNS",
         "purpose": "Transactional email delivery, bounce handling, complaint handling, and email-domain verification.",
-        "data_access": "Email address and transactional email metadata. No prompt/output content.",
+        "data_access": "Email address and transactional email metadata, and the subject and body of each /v1/notify email, which the customer's agent writes and which can include content from its prompts or outputs.",
         "policy_url": "https://aws.amazon.com/privacy/",
+    },
+    {
+        "name": "Telnyx",
+        "purpose": "SMS and voice delivery for /v1/notify and phone-number verification: the default voice carrier and the SMS fallback. A request can choose either carrier, and each is tried when the other fails.",
+        "data_access": "Phone numbers submitted for verification and verified notification numbers, one-time verification codes, and the text of each notification, which the customer's agent writes and which can include content from its prompts or outputs. For voice calls, Telnyx fetches that text from a TrustedRouter callback URL. Only for customers who use phone verification or notifications. Telnyx's model inference, a separate service, is listed with the model providers.",
+        "policy_url": "https://telnyx.com/privacy-policy",
+    },
+    {
+        "name": "Twilio",
+        "purpose": "SMS and voice delivery for /v1/notify and phone-number verification: the default SMS carrier and the voice fallback. A request can choose either carrier, and each is tried when the other fails.",
+        "data_access": "Phone numbers submitted for verification and verified notification numbers, one-time verification codes, and the text of each notification, which the customer's agent writes and which can include content from its prompts or outputs; for voice calls, inline instructions carrying that text. Only for customers who use phone verification or notifications.",
+        "policy_url": "https://www.twilio.com/en-us/legal/privacy",
+    },
+    {
+        "name": "Veriff",
+        "purpose": "Identity verification of account owners, for features that require it, such as offering a custom model.",
+        "data_access": "TrustedRouter sends Veriff an opaque user identifier and a callback URL to start a session. The person being verified gives their identity document and photos to Veriff directly, in Veriff's own flow. TrustedRouter keeps the verified first and last name, the decision with its reason and codes, the session identifier and link, timestamps, the attempt count and the verification fee record, and logs decision status and codes; the document images and photos stay with Veriff. No API prompts or outputs.",
+        "policy_url": "https://www.veriff.com/privacy-notice",
     },
     {
         "name": "Sentry",
@@ -348,6 +366,12 @@ def subprocessor_packet() -> dict[str, Any]:
     return {
         "system_subprocessors": list(SYSTEM_SUBPROCESSORS),
         "model_provider_subprocessors": provider_subprocessor_rows(),
+        "customer_directed_destinations": (
+            "Broadcast destinations a workspace configures, such as PostHog, receive that "
+            "workspace's generation metadata, and content where it enables content, under the "
+            "customer's own account and keys. They act for the customer and are not "
+            "TrustedRouter subprocessors."
+        ),
         "routing_note": (
             "Model providers are subprocessors only for traffic routed to them. "
             "Use trustedrouter/zdr, trustedrouter/e2e, or explicit provider allowlists "
@@ -434,7 +458,8 @@ def procurement_packet(settings: Settings) -> dict[str, Any]:
         "agent_instruction": (
             "Report which of {DPA, named entity, subprocessor list, SOC 2, HIPAA/BAA} are obtained. "
             "If DPA, SOC 2, HIPAA, or BAA are required by the matter policy and still missing, "
-            "stop before production traffic. For legal or healthcare workloads, default to "
+            "stop before production traffic. For healthcare, evaluate trustedrouter/trusted and "
+            "require a signed BAA and written approval of every eligible route before PHI. For legal work, default to "
             "trustedrouter/zdr unless the customer approved a narrower provider allowlist. "
             "Verify the running gateway at https://trust.trustedrouter.com/."
         ),
@@ -526,11 +551,11 @@ def hipaa_readiness_packet(settings: Settings) -> dict[str, Any]:
             "content export is disabled or separately approved, and PHI subprocessors are accepted in writing."
         ),
         "default_route_policy": {
-            "default_sensitive_alias": "trustedrouter/zdr",
+            "default_sensitive_alias": "trustedrouter/trusted",
             "content_export_requires_written_approval": True,
             "meaning": (
-                "PHI can use only customer-approved routes. The default candidate is trustedrouter/zdr; "
-                "trustedrouter/e2e or named provider allowlists may be approved per customer. "
+                "For healthcare, start with Trusted (trustedrouter/trusted). A retention policy alone is not sufficient. "
+                "No PHI until a BAA is signed and every possible provider and fallback is approved in writing. "
                 "Unrestricted trustedrouter/auto is not approved for PHI."
             ),
         },

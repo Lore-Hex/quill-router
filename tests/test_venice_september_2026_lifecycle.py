@@ -86,8 +86,13 @@ def test_venice_discovery_respects_retirement_and_preserves_replacement(
     assert _OLD not in refresh._index_provider_prices({"venice": result})
 
 
-def test_venice_qwen4_keeps_legacy_spelling_and_prices(monkeypatch) -> None:
-    native = "qwen-4-35b-a3b"
+@pytest.mark.parametrize(("native", "public_ids"), [
+    ("qwen-4-35b-a3b", ("qwen/qwen4-35b-a3b", "qwen/qwen-4-35b-a3b")),
+    ("venice-uncensored-role-play", ("dphnai/24b-3.2-rp-k2-final",)),
+    ("obliteratus-kimi-k3-1-pro", ("obliteratus/kimi-k3.1-pro-obliterated",)),
+    ("olafangensan-glm-4.7-flash-heretic", ("olafangensan/glm-4.7-flash-heretic",)),
+])
+def test_venice_refresh_preserves_public_ids_and_prices(monkeypatch, native, public_ids) -> None:
     monkeypatch.setenv("VENICE_API_KEY", "test-only")
     monkeypatch.setattr(venice, "UPSTREAM_ID_MAP", dict(venice.UPSTREAM_ID_MAP))
     monkeypatch.setattr(venice, "_DISCOVERED_MANIFEST_ROWS", {})
@@ -95,7 +100,7 @@ def test_venice_qwen4_keeps_legacy_spelling_and_prices(monkeypatch) -> None:
         "id": native, "model_spec": {"pricing": {"input": {"usd": "0.04"}, "output": {"usd": "0.30"}}}
     }]})
     result = venice.fetch()
-    for public_id in ("qwen/qwen4-35b-a3b", "qwen/qwen-4-35b-a3b"):
+    for public_id in public_ids:
         assert venice._DISCOVERED_MANIFEST_ROWS[public_id]["upstream_id"] == native
         assert (result.prices[public_id].prompt_micro_per_m, result.prices[public_id].completion_micro_per_m) == (
             40_000, 300_000)

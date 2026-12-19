@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for Phala routes live ahead of the shared snapshot. phala/* upstream IDs select the Confidential AI tier. Upstream-author pass-through routes are separately classified and must not inherit the confidential or ZDR posture of phala/* routes.",
   "provider": "phala",
   "source": "https://inference.phala.com/v1/models",
-  "generated_at": "2026-12-12T12:02:16Z",
-  "model_count": 7,
+  "generated_at": "2026-12-19T03:16:29Z",
+  "model_count": 11,
   "models": [
     {
       "id": "z-ai/glm-5.2",
@@ -53,7 +53,7 @@
       "provider_route_class": "standard_pass_through",
       "routable": true,
       "unserved_hold_count": 1,
-      "unserved_lifted_at": "2026-12-11T04:59:49Z"
+      "unserved_lifted_at": "2026-12-17T10:57:19Z"
     },
     {
       "id": "moonshotai/kimi-k3",
@@ -318,6 +318,157 @@
       "output_token_price_per_m": 4400000,
       "cached_input_token_price_per_m": 260000,
       "routable": true
+    },
+    {
+      "display_name": "Qwen3 Embedding 8B (Phala)",
+      "title": "qwen/qwen3-embedding-8b",
+      "model_type": "embedding",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "embeddings"
+      ],
+      "endpoints": [
+        "embeddings"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-embedding-8b-phala",
+      "upstream_id": "qwen/qwen3-embedding-8b",
+      "provider_route_class": "aci_embedding",
+      "source": "https://inference.phala.com/v1/embeddings/models",
+      "context_length": 32768,
+      "features": [],
+      "input_token_price_per_m": 10000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Z.ai: GLM Flash Latest",
+      "title": "z-ai/glm-flash-latest",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-flash-latest",
+      "upstream_id": "z-ai/glm-flash-latest",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_features": [
+        "json_mode",
+        "reasoning",
+        "structured_outputs",
+        "tools"
+      ],
+      "supported_sampling_parameters": [
+        "frequency_penalty",
+        "max_tokens",
+        "min_p",
+        "presence_penalty",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "temperature",
+        "top_k",
+        "top_p"
+      ],
+      "provider_route_class": "standard_pass_through",
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 500000,
+      "cached_input_token_price_per_m": 30000
+    },
+    {
+      "display_name": "Phala: GLM Uncensored Latest",
+      "title": "phala/glm-uncensored-latest",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-uncensored-latest",
+      "upstream_id": "phala/glm-uncensored-latest",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_features": [
+        "json_mode",
+        "logprobs",
+        "reasoning",
+        "structured_outputs",
+        "tools"
+      ],
+      "supported_sampling_parameters": [
+        "frequency_penalty",
+        "max_tokens",
+        "presence_penalty",
+        "stop",
+        "temperature",
+        "top_k",
+        "top_p"
+      ],
+      "provider_route_class": "confidential_ai",
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000
+    },
+    {
+      "display_name": "Phala: Qwen4 35B A3B Uncensored",
+      "title": "phala/qwen4-35b-a3b-uncensored",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "phala/qwen4-35b-a3b-uncensored",
+      "upstream_id": "phala/qwen4-35b-a3b-uncensored",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_features": [
+        "json_mode",
+        "logprobs",
+        "reasoning",
+        "structured_outputs",
+        "tools"
+      ],
+      "supported_sampling_parameters": [
+        "frequency_penalty",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
+        "presence_penalty",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "temperature",
+        "top_k",
+        "top_p"
+      ],
+      "provider_route_class": "confidential_ai",
+      "routable": true,
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 360000,
+      "cached_input_token_price_per_m": 3000
     }
   ],
   "price_scale": "microdollars_per_million"

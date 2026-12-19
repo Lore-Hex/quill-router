@@ -9,7 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/deploy/_lib.sh
 source "${SCRIPT_DIR}/_lib.sh"
 
-ALERT_EMAIL="${TR_GATEWAY_ALERT_EMAIL:-security@trustedrouter.com}"
+ALERT_EMAIL="${TR_GATEWAY_ALERT_EMAIL:-ops-alerts@nytex.com}"
 # Reuse the verified production channel unless an operator explicitly selects
 # another one. Creating a second email channel would require another manual
 # verification and could silently leave the new policies unable to notify.
@@ -33,11 +33,22 @@ HEADROOM_RACED_METRIC_NAME="trustedrouter_gateway_headroom_raced_503"
 # (gateway-alerts/billing-settle-503.yaml) compares, as the authorize pair
 # above: every settle and refund 503 against the snapshot settle's
 # async_settle.unavailable line, which marks its designed, retryable 503s
-# (finish_unconfirmed, transient_store_error, ...) for settle and refund
-# alike. The second is also the rate
+# (finish_unconfirmed, lease_recorded, transient_store_error, ...) for settle
+# and refund alike. The second counts every reason, including lease_recorded
+# (the fast path acknowledged the terminal durably for the lease to decide,
+# through the drain log, the owner's own record acknowledged after its cutoff,
+# or a peer path that appended, and the lease's auditor books the winning
+# outcome in lease order; the submitted terminal's charge is not guaranteed to
+# win, as an earlier refund or reap can, and the outcome is decided by the
+# lease rather than lost; any router outbox row resolves once the lease
+# reports the outcome, and a fresh synchronous attempt has no row yet until a
+# retry or later enqueue), so the not-marked
+# comparison still counts it against every settle and refund 503. The third is
+# the same filter minus exact reason=lease_recorded, and is the rate
 # gateway-alerts/billing-settle-unavailable.yaml bounds.
 SETTLE_503_METRIC_NAME="trustedrouter_gateway_settle_503"
 SETTLE_UNAVAILABLE_METRIC_NAME="trustedrouter_gateway_settle_unavailable_503"
+SETTLE_UNAVAILABLE_SURGE_METRIC_NAME="trustedrouter_gateway_settle_unavailable_surge_503"
 # Pool round counters read by gateway-alerts/pool-no-round.yaml and
 # gateway-alerts/pool-ledger-failed.yaml. Both read the always-on rounds worker
 # service alone, because a PromQL selector names one resource type.
@@ -53,9 +64,10 @@ HEADROOM_RACED_POLICY="billing-headroom-raced.yaml"
 # Applied before every remaining policy: billing-5xx.yaml sets authorize 503s
 # aside for it, so it must page before that filter narrows.
 AUTHORIZE_503_POLICY="billing-authorize-503.yaml"
-# Likewise for settle 503s: the rate policy that bounds the marked ones, then
-# the policy that pages on every unmarked one, both before billing-5xx.yaml
-# sets settle 503s aside.
+# Likewise for settle 503s: the rate policy that bounds marked ones except
+# reason=lease_recorded (refund 503s still page at once on billing-5xx.yaml),
+# then the policy that pages on every unmarked one, both before
+# billing-5xx.yaml sets settle 503s aside.
 SETTLE_UNAVAILABLE_POLICY="billing-settle-unavailable.yaml"
 SETTLE_503_POLICY="billing-settle-503.yaml"
 # The counters this run created. Cloud Monitoring can refuse a policy whose
@@ -157,8 +169,10 @@ ensure_authorize_503_metrics() {
     'resource.type = "cloud_run_revision" AND resource.labels.service_name = "trusted-router" AND textPayload:"INFO trusted_router.routes.internal.gateway billing.credit_headroom_raced "'
 }
 
-# Required, as the authorize counters are: without them billing-5xx.yaml,
-# which sets settle 503s aside, would leave every settle 503 paging nowhere.
+# Required, as the authorize counters are: without the first two
+# billing-5xx.yaml, which sets settle 503s aside, would leave every settle 503
+# paging nowhere, and without the third billing-settle-unavailable.yaml reads
+# nothing. A failure here stops the script before any policy.
 ensure_settle_503_metrics() {
   ensure_log_metric "$SETTLE_503_METRIC_NAME" \
     "Every TrustedRouter internal gateway settle and refund 503 in Cloud Run's request log, marked by the app or not." \
@@ -167,10 +181,28 @@ ensure_settle_503_metrics() {
   # (services/async_settle_handler.py, unavailable), as Cloud Run keeps it:
   # textPayload "WARNING <logger> async_settle.unavailable reason=...". The
   # INFO "metric=async_settle_unavailable" line written beside it does not
-  # contain this text.
+  # contain this text. Keeps every reason, including lease_recorded, so the
+  # not-marked comparison in billing-settle-503.yaml still counts it.
   ensure_log_metric "$SETTLE_UNAVAILABLE_METRIC_NAME" \
     "Settle and refund 503s the snapshot settle answers by design with Retry-After: the app's async_settle.unavailable line." \
     'resource.type = "cloud_run_revision" AND resource.labels.service_name = "trusted-router" AND textPayload:"WARNING trusted_router.services.async_settle_handler async_settle.unavailable reason="'
+  # The same line minus exact reason=lease_recorded (the fast path acknowledged
+  # the terminal durably for the lease to decide, through the drain log, the
+  # owner's own record acknowledged after its cutoff, or a peer path that
+  # appended, and the lease's auditor books the winning outcome in lease order;
+  # the submitted terminal's charge is not guaranteed to win, as an earlier
+  # refund or reap can, and the outcome is decided by the lease rather than
+  # lost; any router outbox row resolves once the lease reports the outcome,
+  # and a fresh synchronous attempt has no row yet until a retry or later
+  # enqueue). Anchored on the event prefix on the left so a later field such as
+  # prior_reason=lease_recorded stays counted, and on space or end of line on
+  # the right so a longer reason sharing the prefix (e.g.
+  # reason=lease_recorded_failed) stays counted; (?m) makes RE2's $ match
+  # before a trailing newline as well as end of text, matching Python re. The
+  # not-marked comparison above still counts lease_recorded.
+  ensure_log_metric "$SETTLE_UNAVAILABLE_SURGE_METRIC_NAME" \
+    "Settle and refund 503s the snapshot settle answers by design with Retry-After, excluding exact reason=lease_recorded: the app's async_settle.unavailable line." \
+    'resource.type = "cloud_run_revision" AND resource.labels.service_name = "trusted-router" AND textPayload:"WARNING trusted_router.services.async_settle_handler async_settle.unavailable reason=" AND NOT textPayload =~ "(?m)async_settle[.]unavailable reason=lease_recorded( |$)"'
 }
 
 # A Pool counter must not hold up the gateway's policies. The Pool policies that

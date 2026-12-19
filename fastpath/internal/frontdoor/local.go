@@ -69,7 +69,8 @@ func (l *Local) Heartbeat(ctx context.Context, req OwnerHeartbeat) HeartbeatAnsw
 		return HeartbeatAnswer{Status: Retry}
 	}
 	deadline, err := lease.Heartbeat(ctx, req.Auth, owner.HeartbeatOf{GatewaySeq: req.GatewaySeq, Hash: req.Hash,
-		Usage: req.Usage, Running: req.Running, Echoed: req.Echoed, EchoGranted: req.EchoGranted, Basis: req.Basis})
+		Usage: req.Usage, Running: req.Running, Echoed: req.Echoed, EchoGranted: req.EchoGranted, Basis: req.Basis,
+		Counts: req.Counts, Endpoint: req.Endpoint})
 	switch {
 	case err == nil:
 		return HeartbeatAnswer{Status: Accepted, Deadline: deadline}
@@ -90,18 +91,21 @@ func (l *Local) Heartbeat(ctx context.Context, req OwnerHeartbeat) HeartbeatAnsw
 // acknowledged after, and PastCutoff when the owner may never publish it. A
 // hold the lease never had, or a settle the record cannot carry, a negative
 // charge or a digest not SHA-256's, is Invalid; anything else the gateway
-// retries.
+// retries. In process, Won carries out.Digest for a settle or a reap so the
+// node's own FrontDoor receives it; Handler clears Digest on /owner/terminal
+// unless the node's Config.AnswerDigest is on.
 func (l *Local) Terminal(ctx context.Context, req OwnerTerminal) OwnerTerminalAnswer {
 	lease, ok := l.owner.Lease(req.Lease)
 	if !ok {
 		return OwnerTerminalAnswer{Status: PastCutoff}
 	}
+	origin := record.SettleOrigin{Origin: req.Origin, PublishBegan: req.PublishBegan, PublishAcked: req.PublishAcked}
 	var out owner.Outcome
 	var err error
 	switch {
-	case req.Kind == record.Settle && req.Charge >= 0 && len(req.Digest) == record.DigestSize:
-		out, err = lease.Settle(ctx, req.Auth, req.Charge, req.Digest)
-	case req.Kind == record.Refund:
+	case req.Kind == record.Settle && req.Charge >= 0 && len(req.Digest) == record.DigestSize && origin.Validate() == nil:
+		out, err = lease.SettleWith(ctx, req.Auth, req.Charge, req.Digest, origin)
+	case req.Kind == record.Refund && origin.Zero():
 		out, err = lease.Refund(ctx, req.Auth)
 	default:
 		return OwnerTerminalAnswer{Status: Invalid}
@@ -110,7 +114,8 @@ func (l *Local) Terminal(ctx context.Context, req OwnerTerminal) OwnerTerminalAn
 	case err == nil && out.Recorded:
 		return OwnerTerminalAnswer{Status: Recorded}
 	case err == nil:
-		return OwnerTerminalAnswer{Status: Won, Kind: out.Kind, Charge: out.Charge}
+		return OwnerTerminalAnswer{Status: Won, Kind: out.Kind, Charge: out.Charge,
+			SnapshotSeq: out.SnapshotSeq, Snapshot: out.Snapshot, Digest: out.Digest}
 	case errors.Is(err, owner.ErrPastCutoff):
 		return OwnerTerminalAnswer{Status: PastCutoff}
 	case errors.Is(err, owner.ErrUnknownHold):

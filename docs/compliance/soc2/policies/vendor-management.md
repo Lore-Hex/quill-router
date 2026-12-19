@@ -32,7 +32,7 @@ Platform vendors, payment processors, email providers, observability tools, code
 
 ## Model Provider Rule
 
-Downstream model providers are subprocessors only for traffic routed to them. For legal, healthcare, or regulated workloads, customers should use `trustedrouter/zdr`, `trustedrouter/e2e`, or explicit allowlists approved in writing.
+Downstream model providers are subprocessors only for traffic routed to them. For healthcare, start with `trustedrouter/trusted`. PHI requires an executed BAA and written approval for every eligible provider and fallback. For legal or other regulated workloads, use `trustedrouter/zdr`, `trustedrouter/e2e`, or explicit allowlists approved in writing.
 
 ## Evidence
 

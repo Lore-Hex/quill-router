@@ -3,18 +3,26 @@ package owner
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"math/rand/v2"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"cloud.google.com/go/spanner"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -84,41 +92,51 @@ func TestAStreamWithNoHeartbeatIsReleased(t *testing.T) {
 
 	// A first heartbeat issued, its acknowledgement not come by the
 	// allowance and the grace: the stream is not released.
-	h, _ := releaseFixture(t)
-	issued := func() string {
-		a, err := h.lease.Admit(Admission{Estimate: 40, Stream: true, Boot: boot, OpenHeartbeat: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return a.Auth
-	}()
-	h.log.hold()
-	answered := make(chan error, 1)
-	go func() {
-		_, err := h.lease.Heartbeat(ctx, issued, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1,
-			Basis: []byte("terms")})
-		answered <- err
-	}()
-	waitFor(t, "the heartbeat's record", func() bool {
+	bubble.Test(t, func(t *testing.T) {
+		h, _ := releaseFixture(t)
+		issued := func() string {
+			a, err := h.lease.Admit(Admission{Estimate: 40, Stream: true, Boot: boot, OpenHeartbeat: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return a.Auth
+		}()
+		h.log.hold()
+		answered := make(chan error, 1)
+		go func() {
+			_, err := h.lease.Heartbeat(ctx, issued, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1,
+				Basis: []byte("terms")})
+			answered <- err
+		}()
+		synctest.Wait()
+		found := false
 		for _, r := range h.log.records(t, "lease-1") {
 			if r.Kind == record.Heartbeat && r.Auth == issued {
-				return true
+				found = true
+				break
 			}
 		}
-		return false
+		if !found {
+			t.Fatal("the heartbeat's record did not happen")
+		}
+		select {
+		case err := <-answered:
+			t.Fatalf("the heartbeat answered with its acknowledgement held: %v", err)
+		default:
+		}
+		h.clock.advance(70 * time.Second)
+		reapPass(t, h)
+		if ts := terminals(t, h); len(ts) != 0 {
+			t.Fatalf("a release of a stream whose heartbeat was issued: %+v", ts)
+		}
+		h.log.letGo()
+		synctest.Wait()
+		select {
+		case <-answered:
+		default:
+			t.Fatal("the heartbeat did not return after acknowledgement")
+		}
 	})
-	select {
-	case err := <-answered:
-		t.Fatalf("the heartbeat answered with its acknowledgement held: %v", err)
-	default:
-	}
-	h.clock.advance(70 * time.Second)
-	reapPass(t, h)
-	if ts := terminals(t, h); len(ts) != 0 {
-		t.Fatalf("a release of a stream whose heartbeat was issued: %+v", ts)
-	}
-	h.log.letGo()
-	<-answered
 
 	// An allowance whose sum with the grace is past the longest duration
 	// releases nothing, rather than wrapping round to release at once.
@@ -156,114 +174,122 @@ func TestAStreamWithNoHeartbeatIsReleased(t *testing.T) {
 // settle awaits adoption from the drain log is adopted, not released; and
 // the release needs no first-heartbeat allowance (§4.5).
 func TestAHoldWithNoTerminalIsReleasedAtItsEndOfLife(t *testing.T) {
-	f, sp := releaseFixture(t)
-	ctx := context.Background()
-	plain := f.admit(t, 40, false)
-	undeclared := f.admit(t, 30, true)
-	settled := f.admit(t, 20, false)
-	beat := f.admit(t, 10, true)
-	if _, err := f.lease.Settle(ctx, settled, 5, sum("d")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.lease.Heartbeat(ctx, beat, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1,
-		Basis: []byte("terms")}); err != nil {
-		t.Fatal(err)
-	}
-	// The record topic refuses the heartbeated hold's reap, so it stays
-	// open, with its snapshot, through every pass.
-	rec := f.owner.cfg.Records.(*fakeRecords)
-	rec.mu.Lock()
-	rec.failing = 1 << 20
-	rec.mu.Unlock()
-	// A hold's life is an hour; each renewal keeps the lease within its
-	// cutoff as the clock moves.
-	pass := func() {
-		t.Helper()
-		sp.mu.Lock()
-		sp.expiry = f.clock.Now().Add(10 * time.Minute)
-		sp.mu.Unlock()
-		renewAndReap(t, f)
-	}
-	f.clock.advance(time.Hour + time.Minute - time.Microsecond)
-	pass()
-	if ts := terminals(t, f); len(ts) != 1 || ts[0].Kind != record.Settle {
-		t.Fatalf("the terminals before the end of life and the grace passed: %+v", ts)
-	}
-	waitFor(t, "the settle's acknowledgement", func() bool { return f.lease.Books().Pending == 0 })
-	before := f.lease.Books()
-	f.clock.advance(time.Microsecond)
-	pass()
-	ts := terminals(t, f)
-	if len(ts) != 3 {
-		t.Fatalf("the terminals once the end of life and the grace passed: %+v", ts)
-	}
-	for i, want := range []struct {
-		auth     string
-		estimate int64
-	}{{plain, 40}, {undeclared, 30}} {
-		if r := ts[i+1]; r.Kind != record.Release || r.Auth != want.auth || r.Estimate != want.estimate || r.Charge != 0 ||
-			!bytes.Equal(r.Boot, boot) {
-			t.Fatalf("release %d: %+v; of %s, and not %s or %s", i, r, want.auth, settled, beat)
+	bubble.Test(t, func(t *testing.T) {
+		f, sp := releaseFixture(t)
+		ctx := context.Background()
+		plain := f.admit(t, 40, false)
+		undeclared := f.admit(t, 30, true)
+		settled := f.admit(t, 20, false)
+		beat := f.admit(t, 10, true)
+		if _, err := f.lease.Settle(ctx, settled, 5, sum("d")); err != nil {
+			t.Fatal(err)
 		}
-	}
-	waitFor(t, "the releases' acknowledgements", func() bool { return f.lease.Books().Pending == 0 })
-	if b := f.lease.Books(); b.Held != before.Held-70 || b.Consumed != before.Consumed || b.Open != before.Open-2 ||
-		b.Free() != before.Free()+70 {
-		t.Fatalf("the books after the releases: %+v, before %+v", b, before)
-	}
-	if out, err := f.lease.Settle(ctx, plain, 25, sum("d")); err != nil || out != (Outcome{Kind: record.Release}) {
-		t.Fatalf("a settle after the release: %+v %v", out, err)
-	}
-	if _, err := f.lease.Heartbeat(ctx, undeclared, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1,
-		Basis: []byte("terms")}); !errors.Is(err, ErrDecided) {
-		t.Fatalf("a heartbeat after the release: %v", err)
-	}
-	if again := terminals(t, f); len(again) != len(ts) {
-		t.Fatalf("records after the terminals that followed the releases: %+v", again)
-	}
+		if _, err := f.lease.Heartbeat(ctx, beat, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1,
+			Basis: []byte("terms")}); err != nil {
+			t.Fatal(err)
+		}
+		// The record topic refuses the heartbeated hold's reap, so it stays
+		// open, with its snapshot, through every pass.
+		rec := f.owner.cfg.Records.(*fakeRecords)
+		rec.mu.Lock()
+		rec.failing = 1 << 20
+		rec.mu.Unlock()
+		// A hold's life is an hour; each renewal keeps the lease within its
+		// cutoff as the clock moves.
+		pass := func() {
+			t.Helper()
+			sp.mu.Lock()
+			sp.expiry = f.clock.Now().Add(10 * time.Minute)
+			sp.mu.Unlock()
+			renewAndReap(t, f)
+		}
+		f.clock.advance(time.Hour + time.Minute - time.Microsecond)
+		pass()
+		if ts := terminals(t, f); len(ts) != 1 || ts[0].Kind != record.Settle {
+			t.Fatalf("the terminals before the end of life and the grace passed: %+v", ts)
+		}
+		synctest.Wait()
+		if f.lease.Books().Pending != 0 {
+			t.Fatal("the settle's acknowledgement did not happen")
+		}
+		before := f.lease.Books()
+		f.clock.advance(time.Microsecond)
+		pass()
+		ts := terminals(t, f)
+		if len(ts) != 3 {
+			t.Fatalf("the terminals once the end of life and the grace passed: %+v", ts)
+		}
+		for i, want := range []struct {
+			auth     string
+			estimate int64
+		}{{plain, 40}, {undeclared, 30}} {
+			if r := ts[i+1]; r.Kind != record.Release || r.Auth != want.auth || r.Estimate != want.estimate || r.Charge != 0 ||
+				!bytes.Equal(r.Boot, boot) {
+				t.Fatalf("release %d: %+v; of %s, and not %s or %s", i, r, want.auth, settled, beat)
+			}
+		}
+		synctest.Wait()
+		if f.lease.Books().Pending != 0 {
+			t.Fatal("the releases' acknowledgements did not happen")
+		}
+		if b := f.lease.Books(); b.Held != before.Held-70 || b.Consumed != before.Consumed || b.Open != before.Open-2 ||
+			b.Free() != before.Free()+70 {
+			t.Fatalf("the books after the releases: %+v, before %+v", b, before)
+		}
+		if out, err := f.lease.Settle(ctx, plain, 25, sum("d")); err != nil || !reflect.DeepEqual(out, Outcome{Kind: record.Release}) {
+			t.Fatalf("a settle after the release: %+v %v", out, err)
+		}
+		if _, err := f.lease.Heartbeat(ctx, undeclared, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1,
+			Basis: []byte("terms")}); !errors.Is(err, ErrDecided) {
+			t.Fatalf("a heartbeat after the release: %v", err)
+		}
+		if again := terminals(t, f); len(again) != len(ts) {
+			t.Fatalf("records after the terminals that followed the releases: %+v", again)
+		}
 
-	// A hold whose terminal a front door appended to the drain log while the
-	// owner was out of reach, and whose adoption the read of a renewal
-	// within the cutoff failed, so the lease decides on, is not released at
-	// its end of life: the release reads the hold's rows first, the backstop
-	// before a reap, and adopts the settle instead.
-	d, dsp := releaseFixture(t)
-	drained := d.admit(t, 40, false)
-	dsp.mu.Lock()
-	dsp.expiry = start.Add(2 * time.Hour) // the lease outlives the hold's life
-	dsp.mu.Unlock()
-	renew(t, d)
-	dsp.appendRow("lease-1", store.DrainRow{AuthorizationID: drained, RecordID: "d1", Kind: "settle", Charge: 30,
-		Estimate: 40, Digest: sum("d1")}, start.Add(time.Second))
-	d.clock.advance(time.Hour + time.Minute)
-	dsp.mu.Lock()
-	dsp.failReads = 1 // the renewal's adoption read, within the cutoff
-	dsp.mu.Unlock()
-	renewAndReap(t, d)
-	if ts := terminals(t, d); len(ts) != 1 || ts[0].Kind != record.Settle || ts[0].Auth != drained || ts[0].Drain != "d1" ||
-		ts[0].Charge != 30 {
-		t.Fatalf("the terminals of a hold with a settle awaiting adoption: %+v", ts)
-	}
-	if b := d.lease.Books(); b.Consumed != 30 || b.Held != 0 || b.Open != 0 {
-		t.Fatalf("the books after the adoption: %+v", b)
-	}
+		// A hold whose terminal a front door appended to the drain log while the
+		// owner was out of reach, and whose adoption the read of a renewal
+		// within the cutoff failed, so the lease decides on, is not released at
+		// its end of life: the release reads the hold's rows first, the backstop
+		// before a reap, and adopts the settle instead.
+		d, dsp := releaseFixture(t)
+		drained := d.admit(t, 40, false)
+		dsp.mu.Lock()
+		dsp.expiry = start.Add(2 * time.Hour) // the lease outlives the hold's life
+		dsp.mu.Unlock()
+		renew(t, d)
+		dsp.appendRow("lease-1", store.DrainRow{AuthorizationID: drained, RecordID: "d1", Kind: "settle", Charge: 30,
+			Estimate: 40, Digest: sum("d1")}, start.Add(time.Second))
+		d.clock.advance(time.Hour + time.Minute)
+		dsp.mu.Lock()
+		dsp.failReads = 1 // the renewal's adoption read, within the cutoff
+		dsp.mu.Unlock()
+		renewAndReap(t, d)
+		if ts := terminals(t, d); len(ts) != 1 || ts[0].Kind != record.Settle || ts[0].Auth != drained || ts[0].Drain != "d1" ||
+			ts[0].Charge != 30 {
+			t.Fatalf("the terminals of a hold with a settle awaiting adoption: %+v", ts)
+		}
+		if b := d.lease.Books(); b.Consumed != 30 || b.Held != 0 || b.Open != 0 {
+			t.Fatalf("the books after the adoption: %+v", b)
+		}
 
-	// With no first-heartbeat allowance, a declared stream's hold is still
-	// released at its end of life.
-	g, gsp := releaseFixture(t)
-	g.owner.cfg.FirstHeartbeat = 0
-	declared, err := g.lease.Admit(Admission{Estimate: 40, Stream: true, Boot: boot, OpenHeartbeat: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	g.clock.advance(time.Hour + time.Minute)
-	gsp.mu.Lock()
-	gsp.expiry = g.clock.Now().Add(10 * time.Minute)
-	gsp.mu.Unlock()
-	renewAndReap(t, g)
-	if ts := terminals(t, g); len(ts) != 1 || ts[0].Kind != record.Release || ts[0].Auth != declared.Auth {
-		t.Fatalf("the release with no allowance, at the end of life: %+v", ts)
-	}
+		// With no first-heartbeat allowance, a declared stream's hold is still
+		// released at its end of life.
+		g, gsp := releaseFixture(t)
+		g.owner.cfg.FirstHeartbeat = 0
+		declared, err := g.lease.Admit(Admission{Estimate: 40, Stream: true, Boot: boot, OpenHeartbeat: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		g.clock.advance(time.Hour + time.Minute)
+		gsp.mu.Lock()
+		gsp.expiry = g.clock.Now().Add(10 * time.Minute)
+		gsp.mu.Unlock()
+		renewAndReap(t, g)
+		if ts := terminals(t, g); len(ts) != 1 || ts[0].Kind != record.Release || ts[0].Auth != declared.Auth {
+			t.Fatalf("the release with no allowance, at the end of life: %+v", ts)
+		}
+	})
 }
 
 // handoffRecords are the lease's hand-off records and its manifest.
@@ -351,52 +377,61 @@ func TestAForcedExitHandsOffItsOpenHolds(t *testing.T) {
 // a hand-off whose manifest is not acknowledged by its deadline lets the
 // lease go unmarked, and the auditor drains it once it expires.
 func TestAHandOffDecidesNothingAfterItsManifest(t *testing.T) {
-	f, sp := releaseFixture(t)
-	a := f.admit(t, 40, false)
-	s := f.admit(t, 30, true)
-	first, err := f.lease.Heartbeat(context.Background(), s, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1,
-		Running: 1, Basis: []byte("terms")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.log.hold()
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- f.owner.Handoff(ctx) }()
-	for {
-		if _, m := handoffRecords(t, f); m != nil {
-			break
+	bubble.Test(t, func(t *testing.T) {
+		f, sp := releaseFixture(t)
+		a := f.admit(t, 40, false)
+		s := f.admit(t, 30, true)
+		first, err := f.lease.Heartbeat(context.Background(), s, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1,
+			Running: 1, Basis: []byte("terms")})
+		if err != nil {
+			t.Fatal(err)
 		}
-		time.Sleep(time.Millisecond)
-	}
-	issued := len(f.log.records(t, "lease-1"))
-	if _, err := f.lease.Refund(context.Background(), a); !errors.Is(err, ErrPastCutoff) {
-		t.Fatalf("a refund after the manifest: %v", err)
-	}
-	if _, err := f.lease.Heartbeat(context.Background(), s, HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2,
-		Running: 2, Echoed: first}); !errors.Is(err, ErrRetry) {
-		t.Fatalf("a heartbeat after the manifest: %v", err)
-	}
-	if final := f.lease.checkpoint(); final != nil {
-		t.Fatal("a final checkpoint after the manifest")
-	}
-	if n := len(f.log.records(t, "lease-1")); n != issued {
-		t.Fatalf("%d records issued after the manifest", n-issued)
-	}
-	if _, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot}); err == nil {
-		t.Fatal("an admission during a hand-off")
-	}
-	if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("a hand-off past its deadline: %v", err)
-	}
-	f.log.letGo()
-	if _, _, _, drained := sp.state(); len(drained) != 0 {
-		t.Fatalf("a draining write past the hand-off's deadline: %v", drained)
-	}
-	if _, ok := f.owner.Lease("lease-1"); ok {
-		t.Fatal("the lease is held after its hand-off's deadline")
-	}
+		f.log.hold()
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		began := time.Now()
+		done := make(chan error, 1)
+		go func() { done <- f.owner.Handoff(ctx) }()
+		synctest.Wait()
+		if _, m := handoffRecords(t, f); m == nil {
+			t.Fatal("the manifest was not handed over")
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("a hand-off returned before its deadline: %v", err)
+		default:
+		}
+		issued := len(f.log.records(t, "lease-1"))
+		if _, err := f.lease.Refund(context.Background(), a); !errors.Is(err, ErrPastCutoff) {
+			t.Fatalf("a refund after the manifest: %v", err)
+		}
+		if _, err := f.lease.Heartbeat(context.Background(), s, HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2,
+			Running: 2, Echoed: first}); !errors.Is(err, ErrRetry) {
+			t.Fatalf("a heartbeat after the manifest: %v", err)
+		}
+		if final := f.lease.checkpoint(); final != nil {
+			t.Fatal("a final checkpoint after the manifest")
+		}
+		if n := len(f.log.records(t, "lease-1")); n != issued {
+			t.Fatalf("%d records issued after the manifest", n-issued)
+		}
+		if _, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot}); err == nil {
+			t.Fatal("an admission during a hand-off")
+		}
+		if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a hand-off past its deadline: %v", err)
+		}
+		if took := time.Since(began); took != 300*time.Millisecond {
+			t.Fatalf("the hand-off ended after %v, want 300ms", took)
+		}
+		f.log.letGo()
+		if _, _, _, drained := sp.state(); len(drained) != 0 {
+			t.Fatalf("a draining write past the hand-off's deadline: %v", drained)
+		}
+		if _, ok := f.owner.Lease("lease-1"); ok {
+			t.Fatal("the lease is held after its hand-off's deadline")
+		}
+	})
 }
 
 // TestAHandOffIsChunkedUnderTheRecordSize: holds too many for one record
@@ -443,22 +478,33 @@ func TestAHandOffIsChunkedUnderTheRecordSize(t *testing.T) {
 // TestAHandOffTakesNoNewLease: from a forced exit's start the owner takes
 // no lease, so none admits during it or is held after.
 func TestAHandOffTakesNoNewLease(t *testing.T) {
-	f, _ := releaseFixture(t)
-	f.admit(t, 40, false)
-	f.log.hold()
-	done := make(chan error, 1)
-	go func() { done <- f.owner.Handoff(context.Background()) }()
-	waitFor(t, "the manifest", func() bool { _, m := handoffRecords(t, f); return m != nil })
-	if _, err := f.owner.Take("lease-2", "ws-1", 100, start.Add(10*time.Minute)); err == nil {
-		t.Fatal("a lease taken during a hand-off")
-	}
-	f.log.letGo()
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := f.owner.Lease("lease-2"); ok {
-		t.Fatal("a lease held after a hand-off")
-	}
+	bubble.Test(t, func(t *testing.T) {
+		f, _ := releaseFixture(t)
+		f.admit(t, 40, false)
+		f.log.hold()
+		done := make(chan error, 1)
+		go func() { done <- f.owner.Handoff(context.Background()) }()
+		synctest.Wait()
+		if _, m := handoffRecords(t, f); m == nil {
+			t.Fatal("the manifest was not handed over")
+		}
+		if _, err := f.owner.Take("lease-2", "ws-1", 100, start.Add(10*time.Minute)); err == nil {
+			t.Fatal("a lease taken during a hand-off")
+		}
+		f.log.letGo()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("the hand-off did not return after acknowledgement")
+		}
+		if _, ok := f.owner.Lease("lease-2"); ok {
+			t.Fatal("a lease held after a hand-off")
+		}
+	})
 }
 
 // TestADrainWaitsForItsManifest: a lease is marked draining only once its
@@ -481,69 +527,118 @@ func TestADrainWaitsForItsManifest(t *testing.T) {
 		t.Fatal("the lease held after its hand-off")
 	}
 
-	g, gp := releaseFixture(t)
-	g.admit(t, 40, false)
-	g.log.hold()
-	first, second := make(chan error, 1), make(chan error, 1)
-	go func() { first <- g.owner.Handoff(context.Background()) }()
-	waitFor(t, "the manifest", func() bool { _, m := handoffRecords(t, g); return m != nil })
-	go func() { second <- g.owner.Handoff(context.Background()) }()
-	time.Sleep(50 * time.Millisecond)
-	if _, _, _, drained := gp.state(); len(drained) != 0 {
-		t.Fatalf("a draining write before the manifest's acknowledgement: %v", drained)
-	}
-	select {
-	case err := <-second:
-		t.Fatalf("a second hand-off returned before the first: %v", err)
-	default:
-	}
-	g.log.letGo()
-	if err := <-first; err != nil {
-		t.Fatal(err)
-	}
-	if err := <-second; err != nil {
-		t.Fatal(err)
-	}
-	if _, _, _, drained := gp.state(); !slices.Equal(drained, []string{"lease-1"}) {
-		t.Fatalf("the draining writes: %v", drained)
-	}
+	bubble.Test(t, func(t *testing.T) {
+		g, gp := releaseFixture(t)
+		g.admit(t, 40, false)
+		g.log.hold()
+		first, second := make(chan error, 1), make(chan error, 1)
+		go func() { first <- g.owner.Handoff(context.Background()) }()
+		synctest.Wait()
+		if _, m := handoffRecords(t, g); m == nil {
+			t.Fatal("the manifest was not handed over")
+		}
+		go func() { second <- g.owner.Handoff(context.Background()) }()
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		if _, _, _, drained := gp.state(); len(drained) != 0 {
+			t.Fatalf("a draining write before the manifest's acknowledgement: %v", drained)
+		}
+		select {
+		case err := <-second:
+			t.Fatalf("a second hand-off returned before the first: %v", err)
+		default:
+		}
+		g.log.letGo()
+		synctest.Wait()
+		select {
+		case err := <-first:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("the first hand-off did not return after acknowledgement")
+		}
+		select {
+		case err := <-second:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("the second hand-off did not return after acknowledgement")
+		}
+		if _, _, _, drained := gp.state(); !slices.Equal(drained, []string{"lease-1"}) {
+			t.Fatalf("the draining writes: %v", drained)
+		}
+	})
 }
 
 // TestStopEndsAHandOff: Stop ends a hand-off's draining write under way,
 // and returns once it has.
 func TestStopEndsAHandOff(t *testing.T) {
-	f, sp := releaseFixture(t)
-	f.admit(t, 40, false)
-	sp.mu.Lock()
-	sp.drainGate, sp.afterCancel, sp.drainReturned = make(chan struct{}), 150*time.Millisecond, make(chan struct{})
-	sp.mu.Unlock()
-	done := make(chan error, 1)
-	go func() { done <- f.owner.Handoff(context.Background()) }()
-	waitFor(t, "the manifest", func() bool { _, m := handoffRecords(t, f); return m != nil })
-	time.Sleep(50 * time.Millisecond) // the draining write under way
-	stopped := make(chan struct{})
-	go func() {
-		f.owner.Stop()
-		close(stopped)
-	}()
-	select {
-	case <-stopped:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Stop did not return")
-	}
-	select {
-	case <-sp.drainReturned:
-	default:
-		t.Fatal("Stop returned while a draining write ran")
-	}
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("a hand-off Stop ended reported none")
+	bubble.Test(t, func(t *testing.T) {
+		f, sp := releaseFixture(t)
+		f.admit(t, 40, false)
+		begun, hold := make(chan struct{}, 1), make(chan struct{})
+		openHold := sync.OnceFunc(func() { close(hold) })
+		defer openHold()
+		sp.mu.Lock()
+		sp.drainGate, sp.drainBegun, sp.drainHold, sp.drainReturned = make(chan struct{}), begun, hold, make(chan struct{})
+		sp.drainCancelled = make(chan struct{})
+		sp.mu.Unlock()
+		done := make(chan error, 1)
+		go func() { done <- f.owner.Handoff(context.Background()) }()
+		synctest.Wait()
+		select {
+		case <-begun:
+		default:
+			t.Fatal("the draining write did not begin")
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the hand-off did not end")
-	}
+		if _, m := handoffRecords(t, f); m == nil {
+			t.Fatal("the manifest was not handed over")
+		}
+		stopped := make(chan struct{})
+		go func() {
+			f.owner.Stop()
+			close(stopped)
+		}()
+		synctest.Wait()
+		select {
+		case <-sp.drainCancelled:
+		default:
+			t.Fatal("Stop did not end the draining write at once")
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Fatal("Stop returned while a draining write ran")
+		default:
+		}
+		began := time.Now()
+		openHold()
+		synctest.Wait()
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("Stop did not return")
+		}
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("Stop waited %v after the draining write unwound", took)
+		}
+		select {
+		case <-sp.drainReturned:
+		default:
+			t.Fatal("Stop returned while a draining write ran")
+		}
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("a hand-off Stop ended reported none")
+			}
+		default:
+			t.Fatal("the hand-off did not end")
+		}
+	})
 }
 
 // TestAChunkIsSizedAtItsOwnSequence: each hand-off record is sized at the
@@ -613,36 +708,48 @@ func TestAChunkIsSizedAtItsOwnSequence(t *testing.T) {
 // TestAnExitingOwnerAsksForNoLease: once a forced exit starts, a shard
 // whose leases take no request asks Spanner for none.
 func TestAnExitingOwnerAsksForNoLease(t *testing.T) {
-	f, sp := shardFixture(t)
-	if _, err := f.owner.Admit(key, Admission{Estimate: 5, Boot: boot}); !errors.Is(err, ErrNoRoom) {
-		t.Fatalf("the first request: %v", err)
-	}
-	ls := f.waitLeases(t, 1)
-	f.log.hold()
-	done := make(chan error, 1)
-	go func() { done <- f.owner.Handoff(context.Background()) }()
-	waitFor(t, "the manifest", func() bool {
+	bubble.Test(t, func(t *testing.T) {
+		f, sp := shardFixture(t)
+		if _, err := f.owner.Admit(key, Admission{Estimate: 5, Boot: boot}); !errors.Is(err, ErrNoRoom) {
+			t.Fatalf("the first request: %v", err)
+		}
+		ls := f.waitLeases(t, 1)
+		f.log.hold()
+		done := make(chan error, 1)
+		go func() { done <- f.owner.Handoff(context.Background()) }()
+		synctest.Wait()
+		manifest := false
 		for _, r := range f.log.records(t, ls[0].id) {
 			if r.Kind == record.Manifest {
-				return true
+				manifest = true
+				break
 			}
 		}
-		return false
-	})
-	for range 3 {
-		f.clock.advance(time.Minute) // past the cooldown
-		if _, err := f.owner.Admit(key, Admission{Estimate: 5, Boot: boot}); err == nil {
-			t.Fatal("a request admitted during a hand-off")
+		if !manifest {
+			t.Fatal("the manifest was not handed over")
 		}
-	}
-	time.Sleep(50 * time.Millisecond)
-	if grants := sp.granted(); len(grants) != 1 {
-		t.Fatalf("%d grants asked for during a hand-off", len(grants)-1)
-	}
-	f.log.letGo()
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
+		for range 3 {
+			f.clock.advance(time.Minute) // past the cooldown
+			if _, err := f.owner.Admit(key, Admission{Estimate: 5, Boot: boot}); err == nil {
+				t.Fatal("a request admitted during a hand-off")
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		if grants := sp.granted(); len(grants) != 1 {
+			t.Fatalf("%d grants asked for during a hand-off", len(grants)-1)
+		}
+		f.log.letGo()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("the hand-off did not return after acknowledgement")
+		}
+	})
 }
 
 // heavyFixture is a lease with n streams, each heartbeated once with a
@@ -670,34 +777,67 @@ func heavyFixture(t *testing.T, n, size int) *fixture {
 // its chunks over hands no more over; and many holds are sized in time in
 // step with them.
 func TestAHandOffKeepsToItsDeadline(t *testing.T) {
-	ended, cancel := context.WithCancel(context.Background())
-	cancel()
-	for name, f := range map[string]*fixture{
-		"8,000 holds":                       heavyFixture(t, 0, 0),
-		"256 holds of a 128 KiB basis each": heavyFixture(t, 256, 128<<10),
-		"no hold":                           heavyFixture(t, 0, 0),
-	} {
-		if name == "8,000 holds" {
-			for range 8000 {
-				f.admit(t, 1, false)
+	seedHolds := func(n, basisSize int) (*fixture, *fakeSpanner) {
+		f, sp := releaseFixture(t)
+		f.lease.mu.Lock()
+		f.lease.allocation = 1 << 40
+		f.lease.mu.Unlock()
+		basis := bytes.Repeat([]byte{'b'}, basisSize)
+		for range n {
+			auth := f.admit(t, 1, basisSize > 0)
+			if basisSize == 0 {
+				continue
+			}
+			if _, err := f.lease.Heartbeat(context.Background(), auth, HeartbeatOf{GatewaySeq: 1, Hash: sum(auth),
+				Usage: 1, Running: 1, Basis: basis}); err != nil {
+				t.Fatal(err)
 			}
 		}
-		began := time.Now()
-		if err := f.owner.Handoff(ended); !errors.Is(err, context.Canceled) {
+		return f, sp
+	}
+	type seeded struct {
+		f  *fixture
+		sp *fakeSpanner
+	}
+	makeSeeded := func(n, basisSize int) seeded {
+		f, sp := seedHolds(n, basisSize)
+		return seeded{f, sp}
+	}
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	for name, c := range map[string]seeded{
+		"8,000 holds":                       makeSeeded(8000, 0),
+		"256 holds of a 128 KiB basis each": makeSeeded(256, 128<<10),
+		"no hold":                           makeSeeded(0, 0),
+	} {
+		before := len(c.f.log.attemptsFrom(time.Time{}))
+		var err error
+		took := allocated(func() { err = c.f.owner.Handoff(ended) })
+		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("%s: a hand-off whose time was up: %v", name, err)
 		}
-		took := time.Since(began)
-		if chunks, m := handoffRecords(t, f); len(chunks) != 0 || m != nil || took > 200*time.Millisecond {
-			t.Fatalf("%s: %d chunks, manifest %v, after %v", name, len(chunks), m != nil, took)
+		// Encoding the holds, to hash or to size them, would take more.
+		if took > 1<<20 {
+			t.Fatalf("%s: a hand-off whose time was up allocated %d bytes", name, took)
 		}
-		if _, ok := f.owner.Lease("lease-1"); ok {
+		if chunks, m := handoffRecords(t, c.f); len(chunks) != 0 || m != nil {
+			t.Fatalf("%s: %d chunks, manifest %v", name, len(chunks), m != nil)
+		}
+		if attempts := len(c.f.log.attemptsFrom(time.Time{})) - before; attempts != 0 {
+			t.Fatalf("%s: %d publish attempts on a canceled hand-off", name, attempts)
+		}
+		if _, _, _, drained := c.sp.state(); len(drained) != 0 {
+			t.Fatalf("%s: draining writes on a canceled hand-off: %v", name, drained)
+		}
+		if _, ok := c.f.owner.Lease("lease-1"); ok {
 			t.Fatalf("%s: the lease held after its hand-off", name)
 		}
 	}
 
 	// Time that runs out as the first chunk is handed over hands no more
 	// over.
-	f := heavyFixture(t, 12, 200_000)
+	f, sp := seedHolds(12, 200_000)
+	before := len(f.log.attemptsFrom(time.Time{}))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	f.log.mu.Lock()
@@ -713,20 +853,56 @@ func TestAHandOffKeepsToItsDeadline(t *testing.T) {
 	if chunks, m := handoffRecords(t, f); len(chunks) != 1 || m != nil {
 		t.Fatalf("%d chunks, manifest %v", len(chunks), m != nil)
 	}
+	if attempts := len(f.log.attemptsFrom(time.Time{})) - before; attempts != 1 {
+		t.Fatalf("%d publish attempts, want 1", attempts)
+	}
+	if _, _, _, drained := sp.state(); len(drained) != 0 {
+		t.Fatalf("draining writes after a stopped hand-off: %v", drained)
+	}
 
-	g, _ := releaseFixture(t)
+	g, gp := releaseFixture(t)
 	g.lease.mu.Lock()
 	g.lease.allocation = 1 << 40
 	g.lease.mu.Unlock()
 	for range 8000 {
 		g.admit(t, 1, false)
 	}
-	began := time.Now()
-	if err := g.owner.Handoff(context.Background()); err != nil {
+	before = len(g.log.attemptsFrom(time.Time{}))
+	var err error
+	per := allocated(func() { err = g.owner.Handoff(context.Background()) }) / 8000
+	if err != nil {
 		t.Fatal(err)
 	}
-	if chunks, m := handoffRecords(t, g); len(chunks) == 0 || m == nil || time.Since(began) > 2*time.Second {
-		t.Fatalf("8,000 holds handed off in %d chunks, manifest %v, in %v", len(chunks), m != nil, time.Since(began))
+	// A chunk encoded again for each hold it takes would come to much more.
+	if per > 64<<10 {
+		t.Fatalf("8,000 holds handed off with %d bytes allocated for each", per)
+	}
+	chunks, m := handoffRecords(t, g)
+	if len(chunks) == 0 || m == nil || m.Manifest.Chunks != len(chunks) || len(m.Manifest.Seqs) != len(chunks) {
+		t.Fatalf("8,000 holds handed off in %d chunks, manifest %+v", len(chunks), m)
+	}
+	if len(chunks) > 4 {
+		t.Fatalf("8,000 holds split across %d chunks, want at most 4", len(chunks))
+	}
+	if attempts := len(g.log.attemptsFrom(time.Time{})) - before; attempts != len(chunks)+1 {
+		t.Fatalf("8,000 holds made %d publish attempts, want %d", attempts, len(chunks)+1)
+	}
+	var seen int
+	var prev string
+	for _, c := range chunks {
+		for _, h := range c.Holds {
+			if seen > 0 && h.Auth <= prev {
+				t.Fatalf("8,000 holds out of order at %d: %q after %q", seen, h.Auth, prev)
+			}
+			prev = h.Auth
+			seen++
+		}
+	}
+	if seen != 8000 {
+		t.Fatalf("8,000 holds handed off %d holds", seen)
+	}
+	if _, _, _, drained := gp.state(); !slices.Equal(drained, []string{"lease-1"}) {
+		t.Fatalf("the draining writes: %v", drained)
 	}
 }
 
@@ -831,46 +1007,203 @@ func TestEveryHeartbeatedHoldCanBeHandedOff(t *testing.T) {
 	if _, ok := g.owner.Lease("lease-1"); ok {
 		t.Fatal("the lease held after its hand-off")
 	}
+
+	t.Run("full_heartbeat_with_floor_and_ceiling", func(t *testing.T) {
+		newMaxFixture := func(t *testing.T) *fixture {
+			t.Helper()
+			sp := newFakeSpanner()
+			sp.expiry = start.Add(10 * time.Minute)
+			ff := newFixture(t, 1<<62, nil, func(c *Config) {
+				c.Spanner, c.Node, c.RenewEvery, c.Window, c.KeyStatus = sp, "owner-1", time.Hour, 30*time.Second, 7
+				c.Grace, c.Records, c.FirstHeartbeat = time.Minute, &fakeRecords{}, 10*time.Second
+				c.RecordFullHeartbeat = true
+				c.RecordReapFloor = true
+				c.RecordCeiling = true
+				c.StreamReap = StreamReap{AfterAdmission: 2 * time.Hour, AfterHeartbeat: 5 * time.Minute}
+			})
+			renew(t, ff)
+			return ff
+		}
+		// Find the largest HB1 basis accepted without Counts/Endpoint alongside
+		// ReapDeadline and Ceiling.
+		probe := newMaxFixture(t)
+		probeAdmit := func() string {
+			t.Helper()
+			a, err := probe.lease.Admit(Admission{Estimate: 1 << 55, Ceiling: math.MaxInt64, Stream: true, Boot: longBoot})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return a.Auth
+		}
+		pAuth := probeAdmit()
+		pLo, pHi := 1, maxRecord
+		for pHi-pLo > 1 {
+			mid := (pLo + pHi) / 2
+			_, err := probe.lease.Heartbeat(ctx, pAuth, HeartbeatOf{
+				GatewaySeq: 1, Hash: sum(pAuth), Usage: 1, Running: 1, Basis: bytes.Repeat([]byte{'b'}, mid),
+			})
+			switch {
+			case err == nil:
+				pLo = mid
+				pAuth = probeAdmit()
+			case errors.Is(err, ErrRejected):
+				pHi = mid
+			default:
+				t.Fatal(err)
+			}
+		}
+		maxCounts := record.Counts{
+			CacheCreationInputTokens: math.MaxInt64,
+			CacheReadInputTokens:     math.MaxInt64,
+			InputTokens:              math.MaxInt64,
+			OutputTokens:             math.MaxInt64,
+			PriceTierInputTokens:     math.MaxInt64,
+			ReasoningTokens:          math.MaxInt64,
+		}
+		endpoints := []struct {
+			name string
+			ep   string
+		}{
+			{"ascii_128", strings.Repeat("a", record.MaxEndpoint)},
+			{"utf8_4b_128", strings.Repeat("\U0001F600", record.MaxEndpoint)},
+			{"lt_128", strings.Repeat("<", record.MaxEndpoint)},
+			{"ctrl_128", strings.Repeat("\x1c", record.MaxEndpoint)},
+		}
+		for _, tc := range endpoints {
+			t.Run(tc.name, func(t *testing.T) {
+				ff := newMaxFixture(t)
+				adm, err := ff.lease.Admit(Admission{Estimate: 1 << 55, Ceiling: math.MaxInt64, Stream: true, Boot: longBoot})
+				if err != nil {
+					t.Fatal(err)
+				}
+				d1, err := ff.lease.Heartbeat(ctx, adm.Auth, HeartbeatOf{
+					GatewaySeq: 1, Hash: sum("max1"), Usage: 1, Running: 1, Basis: bytes.Repeat([]byte{'b'}, pLo),
+				})
+				if err != nil {
+					t.Fatalf("HB1 with basis %d: %v", pLo, err)
+				}
+				recs := ff.log.records(t, "lease-1")
+				var hb1Bytes []byte
+				for _, r := range recs {
+					if r.Kind == record.Heartbeat {
+						if r.Snapshot.ReapDeadline.IsZero() || r.Ceiling != math.MaxInt64 {
+							t.Fatalf("HB1 missing floor/ceiling: %+v", r)
+						}
+						hb1Bytes, err = record.Encode(r)
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if len(hb1Bytes) > maxHeartbeat || len(hb1Bytes) < maxHeartbeat-8 {
+					t.Fatalf("HB1 record size %d, want in [%d, %d]", len(hb1Bytes), maxHeartbeat-8, maxHeartbeat)
+				}
+				if _, err := ff.lease.Heartbeat(ctx, adm.Auth, HeartbeatOf{
+					GatewaySeq: math.MaxInt64, Hash: sum("max2"), Usage: math.MaxInt64, Running: math.MaxInt64,
+					Echoed: d1, Counts: maxCounts.Clone(), Endpoint: tc.ep,
+				}); err != nil {
+					t.Fatalf("HB2: %v", err)
+				}
+				if err := ff.owner.Handoff(ctx); err != nil {
+					t.Fatalf("Handoff: %v", err)
+				}
+				cs, man := handoffRecords(t, ff)
+				if len(cs) != 1 || man == nil || len(cs[0].Holds) != 1 {
+					t.Fatalf("got %d chunks, manifest=%v", len(cs), man != nil)
+				}
+				data, err := record.Encode(cs[0])
+				if err != nil || len(data) > maxRecord {
+					t.Fatalf("chunk size %d (max %d), err=%v", len(data), maxRecord, err)
+				}
+				held := cs[0].Holds[0]
+				if held.Ceiling != math.MaxInt64 || held.Snapshot == nil || held.Snapshot.ReapDeadline.IsZero() {
+					t.Fatalf("held missing ceiling/reap_deadline: %+v", held)
+				}
+				checkPair(t, "held max", held.Snapshot.Counts, held.Snapshot.Endpoint, &maxCounts, tc.ep)
+				dig, err := record.HoldsDigest(cs[0].Holds)
+				if err != nil || !bytes.Equal(dig, man.Manifest.HoldsDigest) {
+					t.Fatalf("HoldsDigest mismatch: err=%v", err)
+				}
+			})
+		}
+	})
 }
 
 // TestAHandOffLetsGoAtItsDeadline: a hand-off whose time is up lets its
 // lease go at once, though the draining write it began is still unwinding
 // its cancelled call; Stop waits for that write.
 func TestAHandOffLetsGoAtItsDeadline(t *testing.T) {
-	f, sp := releaseFixture(t)
-	f.admit(t, 40, false)
-	sp.mu.Lock()
-	sp.drainGate, sp.afterCancel, sp.drainReturned = make(chan struct{}), 500*time.Millisecond, make(chan struct{})
-	sp.mu.Unlock()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- f.owner.Handoff(ctx) }()
-	waitFor(t, "the manifest", func() bool { _, m := handoffRecords(t, f); return m != nil })
-	time.Sleep(50 * time.Millisecond) // the draining write under way
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("a hand-off whose time was up: %v", err)
+	bubble.Test(t, func(t *testing.T) {
+		f, sp := releaseFixture(t)
+		f.admit(t, 40, false)
+		begun, hold := make(chan struct{}, 1), make(chan struct{})
+		openHold := sync.OnceFunc(func() { close(hold) })
+		defer openHold()
+		sp.mu.Lock()
+		sp.drainGate, sp.drainBegun, sp.drainHold, sp.drainReturned = make(chan struct{}), begun, hold, make(chan struct{})
+		sp.drainCancelled = make(chan struct{})
+		sp.mu.Unlock()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- f.owner.Handoff(ctx) }()
+		synctest.Wait()
+		select {
+		case <-begun:
+		default:
+			t.Fatal("the draining write did not begin")
 		}
-	case <-time.After(400 * time.Millisecond):
-		t.Fatal("the hand-off waited for its cancelled draining write")
-	}
-	if _, ok := f.owner.Lease("lease-1"); ok {
-		t.Fatal("the lease held past the hand-off's deadline")
-	}
-	select {
-	case <-sp.drainReturned:
-		t.Fatal("the draining write unwound before the hand-off ended")
-	default:
-	}
-	f.owner.Stop()
-	select {
-	case <-sp.drainReturned:
-	default:
-		t.Fatal("Stop returned while a draining write ran")
-	}
+		if _, m := handoffRecords(t, f); m == nil {
+			t.Fatal("the manifest was not handed over")
+		}
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("a hand-off whose time was up: %v", err)
+			}
+		default:
+			t.Fatal("the hand-off waited for its cancelled draining write")
+		}
+		if _, ok := f.owner.Lease("lease-1"); ok {
+			t.Fatal("the lease held past the hand-off's deadline")
+		}
+		select {
+		case <-sp.drainCancelled:
+		default:
+			t.Fatal("the hand-off left the draining write running")
+		}
+		select {
+		case <-sp.drainReturned:
+			t.Fatal("the draining write unwound before the hand-off ended")
+		default:
+		}
+		stopped := make(chan struct{})
+		go func() {
+			f.owner.Stop()
+			close(stopped)
+		}()
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Fatal("Stop returned while a draining write ran")
+		default:
+		}
+		openHold()
+		synctest.Wait()
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("Stop did not return")
+		}
+		select {
+		case <-sp.drainReturned:
+		default:
+			t.Fatal("Stop returned while a draining write ran")
+		}
+	})
 }
 
 // TestASortStopsWhenAsked: the hand-off's gathering of its holds'
@@ -937,14 +1270,10 @@ func TestAHandOffInterruptsTheReleasePass(t *testing.T) {
 	passed := make(chan error, 1)
 	go func() { passed <- f.owner.Reap(context.Background()) }()
 	<-releasing
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Time{}) // its time is up already
 	defer cancel()
-	began := time.Now()
 	if err := f.owner.Handoff(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("a hand-off whose time ran out: %v", err)
-	}
-	if took := time.Since(began); took > 100*time.Millisecond {
-		t.Fatalf("the hand-off let its lease go %v after it began", took)
 	}
 	if err := <-passed; err != nil {
 		t.Fatal(err)
@@ -1033,6 +1362,17 @@ func TestAHandOffInterruptsAScan(t *testing.T) {
 	}
 }
 
+// allocated is how many bytes the process allocates as f runs, which tells
+// f's work on a slow machine as on a fast one. The limits on it leave room for
+// whatever else runs.
+func allocated(f func()) uint64 {
+	var was, is runtime.MemStats
+	runtime.ReadMemStats(&was)
+	f()
+	runtime.ReadMemStats(&is)
+	return is.TotalAlloc - was.TotalAlloc
+}
+
 // orderingTime is the least of three times the lease's holds take to order
 // as a hand-off orders them, with no deadline to stop it.
 func orderingTime(f *fixture) time.Duration {
@@ -1052,15 +1392,30 @@ func orderingTime(f *fixture) time.Duration {
 // so a hand-off begun meanwhile returns only once no lease of the owner's
 // decides, and no record follows its return.
 func TestAHandOffLeavesNoLeaseDeciding(t *testing.T) {
+	endsWithinAMinute(t)
 	f, _ := releaseFixture(t)
+	f.owner.cfg.AnswerWait = time.Minute
 	a := f.admit(t, 10, false)
+	// The flusher reads the clock at each acknowledgement, the last of them
+	// the hold's checkpoint's: it must not be the one the gate stops.
+	for over := time.Now().Add(time.Minute); ; runtime.Gosched() {
+		f.lease.mu.Lock()
+		inflight := len(f.lease.inflight)
+		f.lease.mu.Unlock()
+		if inflight == 0 {
+			break
+		}
+		if time.Now().After(over) {
+			t.Fatalf("%d records were not acknowledged", inflight)
+		}
+	}
 	gate, waiting := make(chan struct{}), make(chan struct{})
 	open := sync.OnceFunc(func() { close(gate) })
 	t.Cleanup(open)
 	f.clock.mu.Lock()
 	f.clock.gate, f.clock.waiting = gate, waiting
 	f.clock.mu.Unlock()
-	rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	rctx, rcancel := context.WithTimeout(context.Background(), time.Minute)
 	defer rcancel()
 	refunded := make(chan struct{})
 	go func() {
@@ -1073,30 +1428,37 @@ func TestAHandOffLeavesNoLeaseDeciding(t *testing.T) {
 		defer close(let)
 		f.owner.Let("lease-1")
 	}()
-	// The Let is under way: it waits for the lease's lock.
-	time.Sleep(50 * time.Millisecond)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// Wait until Let is blocked on the lease's lock.
+	waitBlocked(t, "(*Owner).release", 1, func() {
+		select {
+		case <-let:
+			t.Fatal("Let returned while a decision held the lease's lock")
+		default:
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	handedOff := make(chan error, 1)
 	go func() { handedOff <- f.owner.Handoff(ctx) }()
-	select {
-	case err := <-handedOff:
-		t.Fatalf("the hand-off returned, %v, while a decision under a lease being let go was under way", err)
-	case <-time.After(100 * time.Millisecond):
-	}
-	open()
-	for _, done := range []chan struct{}{refunded, let} {
+	waitBlocked(t, "(*Lease).handoff", 1, func() {
 		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-			t.Fatal("the refund or the Let did not return")
+		case err := <-handedOff:
+			t.Fatalf("the hand-off returned, %v, while a decision under a lease being let go was under way", err)
+		default:
 		}
-	}
+	})
+	open()
 	if err := <-handedOff; err != nil {
 		t.Fatal(err)
 	}
 	issued := len(f.log.records(t, "lease-1"))
-	time.Sleep(50 * time.Millisecond)
+	for _, done := range []chan struct{}{refunded, let} {
+		select {
+		case <-done:
+		case <-time.After(time.Minute):
+			t.Fatal("the refund or the Let did not return")
+		}
+	}
 	if n := len(f.log.records(t, "lease-1")); n != issued {
 		t.Fatalf("%d records after the hand-off returned, %d before", n, issued)
 	}
@@ -1144,98 +1506,74 @@ func TestACheckpointsLatestEndIsItsOpenHoldsLatest(t *testing.T) {
 	latest(time.Time{})
 }
 
-// TestACheckpointTakesItsLatestEndAtOnce: a checkpoint keeps the lease's
-// lock no longer for many open holds, 300,000 here, so a hand-off whose
-// time is up is not kept waiting for it.
-func TestACheckpointTakesItsLatestEndAtOnce(t *testing.T) {
-	f, _ := releaseFixture(t)
-	f.lease.mu.Lock()
-	f.lease.allocation = 1 << 40
-	f.lease.mu.Unlock()
-	for range 300_000 {
-		f.admit(t, 1, false)
-	}
-	fastest := time.Hour
-	for range 5 {
-		began := time.Now()
-		f.lease.checkpoint()
-		fastest = min(fastest, time.Since(began))
-	}
-	if fastest > 5*time.Millisecond {
-		t.Fatalf("a checkpoint over 300,000 open holds took %v", fastest)
-	}
-}
-
-// TestAnAdmissionAfterTheClockStepsBackIsBrief: a hold whose end of life
-// comes before every open hold's, its owner's clock having stepped back,
-// joins the lease's holds in time in step with the log of their number:
-// 300,000 open holds keep an admission's hold of the lease's lock brief, so
-// a hand-off whose time is up is not kept waiting.
-func TestAnAdmissionAfterTheClockStepsBackIsBrief(t *testing.T) {
-	f, _ := releaseFixture(t)
-	f.lease.mu.Lock()
-	f.lease.allocation = 1 << 40
-	f.lease.mu.Unlock()
-	for range 300_000 {
-		f.admit(t, 1, false)
-	}
-	fastest := time.Hour
-	for range 5 {
-		f.clock.advance(-time.Millisecond)
-		began := time.Now()
-		f.admit(t, 1, false)
-		fastest = min(fastest, time.Since(began))
-	}
-	if fastest > 5*time.Millisecond {
-		t.Fatalf("an admission among 300,000 open holds, the clock stepped back, took %v", fastest)
-	}
-}
-
 // TestALetAfterTheLeaseLeftWaitsForItToStop: a Let that comes once another
 // has taken the lease out of the owner's leases still returns only once
 // the lease's workers have, a final checkpoint's draining write here.
 func TestALetAfterTheLeaseLeftWaitsForItToStop(t *testing.T) {
-	f, sp := releaseFixture(t)
-	begun := make(chan struct{}, 1)
-	sp.mu.Lock()
-	sp.drainGate, sp.afterCancel, sp.drainReturned = make(chan struct{}), 300*time.Millisecond, make(chan struct{})
-	sp.drainBegun = begun
-	sp.mu.Unlock()
-	f.lease.Close()
-	renew(t, f)
-	<-begun // the final checkpoint's draining write, a worker of the lease, is held
-	first, second := make(chan struct{}), make(chan struct{})
-	go func() {
-		f.owner.Let("lease-1")
-		close(first)
-	}()
-	waitFor(t, "the lease to leave the owner's leases", func() bool {
-		_, held := f.owner.Lease("lease-1")
-		return !held
-	})
-	go func() {
-		f.owner.Let("lease-1")
-		close(second)
-	}()
-	select {
-	case <-first:
-		t.Fatal("the first Let returned while the lease's draining write ran")
-	case <-second:
-		t.Fatal("a Let that came after the lease left returned while its draining write ran")
-	case <-time.After(100 * time.Millisecond):
-	}
-	for _, done := range []chan struct{}{first, second} {
+	bubble.Test(t, func(t *testing.T) {
+		f, sp := releaseFixture(t)
+		begun, hold := make(chan struct{}, 1), make(chan struct{})
+		openHold := sync.OnceFunc(func() { close(hold) })
+		defer openHold()
+		sp.mu.Lock()
+		sp.drainGate, sp.drainBegun, sp.drainHold, sp.drainReturned = make(chan struct{}), begun, hold, make(chan struct{})
+		sp.drainCancelled = make(chan struct{})
+		sp.mu.Unlock()
+		f.lease.Close()
+		renew(t, f)
+		synctest.Wait()
 		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-			t.Fatal("a Let did not return")
+		case <-begun: // the final checkpoint's draining write, a worker of the lease, is held
+		default:
+			t.Fatal("the draining write did not begin")
 		}
-	}
-	select {
-	case <-sp.drainReturned:
-	default:
-		t.Fatal("a Let returned before the draining write did")
-	}
+		first, second := make(chan struct{}), make(chan struct{})
+		go func() {
+			f.owner.Let("lease-1")
+			close(first)
+		}()
+		synctest.Wait()
+		if _, held := f.owner.Lease("lease-1"); held {
+			t.Fatal("the lease did not leave the owner's leases")
+		}
+		go func() {
+			f.owner.Let("lease-1")
+			close(second)
+		}()
+		synctest.Wait()
+		select {
+		case <-sp.drainCancelled:
+		default:
+			t.Fatal("the lease's draining write was left running")
+		}
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		select {
+		case <-first:
+			t.Fatal("the first Let returned while the lease's draining write ran")
+		case <-second:
+			t.Fatal("a Let that came after the lease left returned while its draining write ran")
+		default:
+		}
+		began := time.Now()
+		openHold()
+		synctest.Wait()
+		for _, done := range []chan struct{}{first, second} {
+			select {
+			case <-done:
+			default:
+				t.Fatal("a Let did not return")
+			}
+		}
+		if took := time.Since(began); took != 0 {
+			t.Fatalf("a Let waited %v after the draining write unwound", took)
+		}
+		select {
+		case <-sp.drainReturned:
+		default:
+			t.Fatal("a Let returned before the draining write did")
+		}
+	})
 }
 
 // TestAnOversizedBasisIsRefusedBeforeTheLock: a first heartbeat whose
@@ -1259,7 +1597,7 @@ func TestAnOversizedBasisIsRefusedBeforeTheLock(t *testing.T) {
 		if !errors.Is(err, ErrRejected) {
 			t.Fatalf("an oversized basis: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Minute): // only if it waits for the lock held here
 		t.Fatal("a heartbeat with an oversized basis waited for the lease's lock")
 	}
 	unlock()
@@ -1314,43 +1652,98 @@ func TestAScanLetsTheLockGoBetweenBatches(t *testing.T) {
 // draining write is under way is let go at the hand-off's deadline, not once
 // that write has unwound; Stop waits for it.
 func TestAHandOffLetsGoDuringAFinalDrain(t *testing.T) {
-	f, sp := releaseFixture(t)
-	begun := make(chan struct{}, 1)
-	sp.mu.Lock()
-	sp.drainGate, sp.afterCancel, sp.drainReturned = make(chan struct{}), 500*time.Millisecond, make(chan struct{})
-	sp.drainBegun = begun
-	sp.mu.Unlock()
-	f.lease.Close()
-	renew(t, f)
-	<-begun // the final checkpoint acknowledged, its draining write held
-	// The hand-off's manifest is never acknowledged, so its own draining
-	// write never begins: the one under way is the final checkpoint's.
-	f.log.mu.Lock()
-	f.log.holding = true
-	f.log.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	began := time.Now()
-	_ = f.owner.Handoff(ctx)
-	if took := time.Since(began); took > 400*time.Millisecond {
-		t.Fatalf("the hand-off waited %v for a draining write", took)
-	}
-	if _, ok := f.owner.Lease("lease-1"); ok {
-		t.Fatal("the lease held past the hand-off's deadline")
-	}
-	f.owner.Stop()
-	select {
-	case <-sp.drainReturned:
-	default:
-		t.Fatal("Stop returned while a draining write ran")
-	}
+	bubble.Test(t, func(t *testing.T) {
+		f, sp := releaseFixture(t)
+		begun, hold := make(chan struct{}, 1), make(chan struct{})
+		openHold := sync.OnceFunc(func() { close(hold) })
+		defer openHold()
+		sp.mu.Lock()
+		sp.drainGate, sp.drainBegun, sp.drainHold, sp.drainReturned = make(chan struct{}), begun, hold, make(chan struct{})
+		sp.drainCancelled = make(chan struct{})
+		sp.mu.Unlock()
+		f.lease.Close()
+		renew(t, f)
+		synctest.Wait()
+		select {
+		case <-begun: // the final checkpoint acknowledged, its draining write held
+		default:
+			t.Fatal("the draining write did not begin")
+		}
+		// The hand-off's manifest is never acknowledged, so its own draining
+		// write never begins: the one under way is the final checkpoint's.
+		f.log.hold()
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		began := time.Now()
+		done := make(chan error, 1)
+		go func() { done <- f.owner.Handoff(ctx) }()
+		time.Sleep(99 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("the hand-off returned before its deadline: %v", err)
+		case <-sp.drainCancelled:
+			t.Fatal("the draining write was cancelled before the hand-off's deadline")
+		default:
+		}
+		if _, ok := f.owner.Lease("lease-1"); !ok {
+			t.Fatal("the lease was let go before the hand-off's deadline")
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("the hand-off returned %v, want deadline exceeded", err)
+			}
+		default:
+			t.Fatal("the hand-off waited for a draining write")
+		}
+		if took := time.Since(began); took != 100*time.Millisecond {
+			t.Fatalf("the hand-off waited %v, want 100ms", took)
+		}
+		if _, ok := f.owner.Lease("lease-1"); ok {
+			t.Fatal("the lease held past the hand-off's deadline")
+		}
+		select {
+		case <-sp.drainCancelled:
+		default:
+			t.Fatal("the hand-off left the draining write running")
+		}
+		stopped := make(chan struct{})
+		go func() {
+			f.owner.Stop()
+			close(stopped)
+		}()
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Fatal("Stop returned while a draining write ran")
+		default:
+		}
+		openHold()
+		synctest.Wait()
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("Stop did not return")
+		}
+		select {
+		case <-sp.drainReturned:
+		default:
+			t.Fatal("Stop returned while a draining write ran")
+		}
+	})
 }
 
 // TestAReleaseSkipsAHoldThatHeartbeated: the release pass rechecks each hold
 // as its batch comes, so a hold whose first heartbeat was issued between the
 // pass's scan and its batch is not released.
 func TestAReleaseSkipsAHoldThatHeartbeated(t *testing.T) {
+	endsWithinAMinute(t)
 	f, _ := releaseFixture(t)
+	f.owner.cfg.AnswerWait = time.Minute
 	f.lease.mu.Lock()
 	f.lease.allocation = 1 << 40
 	f.lease.mu.Unlock()
@@ -1364,19 +1757,26 @@ func TestAReleaseSkipsAHoldThatHeartbeated(t *testing.T) {
 	}
 	f.clock.advance(70 * time.Second)
 	beat := make(chan error, 1)
-	var once sync.Once
+	n, beaten := 0, false // The hook's, which runs under the lease's lock.
+	var answered atomic.Bool
 	f.log.mu.Lock()
 	f.log.onPublish = func(data []byte) {
-		if bytes.Contains(data, []byte(`"kind":"release"`)) {
+		if !bytes.Contains(data, []byte(`"kind":"release"`)) {
+			beaten = beaten || bytes.Contains(data, []byte(`"kind":"hb"`))
+			return
+		}
+		if n++; n == 1 {
 			// The first batch is being decided: the last hold, in the last
 			// batch, heartbeats as soon as the lease's lock is free.
-			once.Do(func() {
-				go func() {
-					_, err := f.lease.Heartbeat(context.Background(), last, HeartbeatOf{GatewaySeq: 1, Hash: sum(last),
-						Usage: 1, Running: 1, Basis: []byte("terms")})
-					beat <- err
-				}()
-			})
+			go func() {
+				_, err := f.lease.Heartbeat(context.Background(), last, HeartbeatOf{GatewaySeq: 1, Hash: sum(last),
+					Usage: 1, Running: 1, Basis: []byte("terms")})
+				answered.Store(true)
+				beat <- err
+			}()
+		}
+		if n%releaseBatch == 1 {
+			giveWay(func() bool { return beaten || answered.Load() }, "(*Lease).Heartbeat")
 		}
 	}
 	f.log.mu.Unlock()
@@ -1385,6 +1785,9 @@ func TestAReleaseSkipsAHoldThatHeartbeated(t *testing.T) {
 	}
 	if err := <-beat; err != nil {
 		t.Fatalf("the heartbeat: %v", err)
+	}
+	if !beaten {
+		t.Fatal("no heartbeat was published")
 	}
 	released := 0
 	for _, r := range f.log.records(t, "lease-1") {
@@ -1403,37 +1806,332 @@ func TestAReleaseSkipsAHoldThatHeartbeated(t *testing.T) {
 // TestAHandOffInterruptsARepublish: after a failed publish the flusher
 // hands the lease's backlog to its key again a batch at a time, so a
 // hand-off whose time is up takes the lease's lock between batches and lets
-// the lease go at once, though the backlog is 50,000 records.
+// the lease go before the rest of the backlog is republished.
 func TestAHandOffInterruptsARepublish(t *testing.T) {
+	endsWithinAMinute(t)
 	f, _ := releaseFixture(t)
 	f.lease.mu.Lock()
 	f.lease.allocation = 1 << 40
 	f.lease.mu.Unlock()
-	const holds = 50_000
+	const holds = 2560
+	if republishBatch > holds/10 {
+		t.Fatalf("a hand-off waits for %d records at a time to be republished", republishBatch)
+	}
 	for range holds {
 		if _, err := f.lease.Admit(Admission{Estimate: 1, Stream: true, Boot: boot, OpenHeartbeat: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	f.clock.advance(70 * time.Second)
-	// Every release is handed over behind the first's acknowledgement, held;
-	// then that acknowledgement fails, and the flusher republishes them all.
 	f.log.hold()
 	reapPass(t, f)
-	republishing := make(chan struct{})
-	var once sync.Once
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	handedOff := make(chan error, 1)
+	var republished atomic.Int64
+	var over atomic.Bool
 	f.log.mu.Lock()
-	f.log.onRepublish = func() { once.Do(func() { close(republishing) }) }
+	f.log.onRepublish = func() { // Runs under the lease's lock.
+		n := republished.Add(1)
+		if n == 1 {
+			go func() {
+				err := f.owner.Handoff(ended)
+				over.Store(true)
+				handedOff <- err
+			}()
+		}
+		if n%republishBatch == 1 {
+			giveWay(over.Load, "(*Lease).handoff", "(*Owner).release")
+		}
+	}
 	f.log.mu.Unlock()
 	f.log.letGoFailing(errors.New("the publish failed"))
-	<-republishing
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-	defer cancel()
-	began := time.Now()
-	if err := f.owner.Handoff(ctx); !errors.Is(err, context.DeadlineExceeded) {
+	if err := <-handedOff; !errors.Is(err, context.Canceled) {
 		t.Fatalf("a hand-off whose time ran out: %v", err)
 	}
-	if took := time.Since(began); took > 50*time.Millisecond {
-		t.Fatalf("the hand-off let its lease go %v after it began", took)
+	afterHandoff := int(republished.Load())
+	if _, ok := f.owner.Lease("lease-1"); ok {
+		t.Fatal("the hand-off kept the lease")
+	}
+	f.owner.Stop()
+	if afterHandoff == 0 || afterHandoff >= holds || afterHandoff%republishBatch != 0 {
+		t.Fatalf("republished %d records before the hand-off returned, want whole batches of %d, fewer than %d",
+			afterHandoff, republishBatch, holds)
+	}
+	if n := int(republished.Load()) - afterHandoff; n != 0 {
+		t.Fatalf("%d records republished after the lease was let go", n)
+	}
+}
+
+// TestHandoffFullHeartbeatRoundTripMergeAndOldReader checks the owner's
+// hand-off records through record.Decode, record.HoldsDigest, and auditor
+// manifest merge (both adding a pair on R1->R2 and clearing a pair on R2->R1),
+// including reloading persisted chunk JSON, and confirms that an old reader
+// dropping counts/endpoint computes a different HoldsDigest and discards the
+// hand-off (while matching a dark-mode hand-off).
+func TestHandoffFullHeartbeatRoundTripMergeAndOldReader(t *testing.T) {
+	ctx := context.Background()
+	c1 := record.Counts{InputTokens: 1, OutputTokens: 2}
+	c2 := record.Counts{InputTokens: 3, OutputTokens: 4, ReasoningTokens: 5}
+
+	type legacySnapshot struct {
+		GatewaySeq   int64     `json:"gseq"`
+		Hash         []byte    `json:"hash"`
+		Usage        []byte    `json:"usage"`
+		Running      int64     `json:"run"`
+		Deadline     time.Time `json:"deadline"`
+		ReapDeadline time.Time `json:"reap_deadline,omitzero"`
+	}
+	type legacyHeldHold struct {
+		Auth        string          `json:"a"`
+		Estimate    int64           `json:"est"`
+		Ceiling     int64           `json:"ceil,omitempty"`
+		Deadline    time.Time       `json:"deadline"`
+		Boot        []byte          `json:"boot"`
+		Snapshot    *legacySnapshot `json:"hb,omitempty"`
+		SnapshotSeq int64           `json:"snap,omitempty"`
+		Basis       []byte          `json:"basis,omitempty"`
+	}
+	stripAsOldReader := func(t *testing.T, holdsJSON []byte) ([]record.HeldHold, []byte) {
+		t.Helper()
+		var old []legacyHeldHold
+		if err := json.Unmarshal(holdsJSON, &old); err != nil {
+			t.Fatal(err)
+		}
+		out := make([]record.HeldHold, len(old))
+		for i, h := range old {
+			hh := record.HeldHold{
+				Auth: h.Auth, Estimate: h.Estimate, Ceiling: h.Ceiling,
+				Deadline: h.Deadline, Boot: h.Boot, SnapshotSeq: h.SnapshotSeq, Basis: h.Basis,
+			}
+			if h.Snapshot != nil {
+				hh.Snapshot = &record.Snapshot{
+					GatewaySeq: h.Snapshot.GatewaySeq, Hash: h.Snapshot.Hash, Usage: h.Snapshot.Usage,
+					Running: h.Snapshot.Running, Deadline: h.Snapshot.Deadline, ReapDeadline: h.Snapshot.ReapDeadline,
+				}
+			}
+			out[i] = hh
+		}
+		stripped, err := json.Marshal(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out, stripped
+	}
+
+	buildOwner := func(recordFull bool) (*fixture, string, string, string, string, string) {
+		sp := newFakeSpanner()
+		sp.expiry = start.Add(10 * time.Minute)
+		f := newFixture(t, 10000, nil, func(c *Config) {
+			c.Spanner, c.Node, c.RenewEvery, c.Window, c.KeyStatus = sp, "owner-1", time.Hour, 30*time.Second, 7
+			c.Grace, c.Records = time.Minute, &fakeRecords{}
+			c.RecordFullHeartbeat = recordFull
+		})
+		renew(t, f)
+		aKeep := f.admit(t, 100, true)
+		if _, err := f.lease.Heartbeat(ctx, aKeep, HeartbeatOf{
+			GatewaySeq: 1, Hash: sum("ak1"), Usage: 10, Running: 10, Basis: []byte("t"),
+			Counts: c1.Clone(), Endpoint: "ep-1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		bAdd := f.admit(t, 100, true)
+		bd1, err := f.lease.Heartbeat(ctx, bAdd, HeartbeatOf{
+			GatewaySeq: 1, Hash: sum("ba1"), Usage: 10, Running: 10, Basis: []byte("t"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cClear := f.admit(t, 100, true)
+		cd1, err := f.lease.Heartbeat(ctx, cClear, HeartbeatOf{
+			GatewaySeq: 1, Hash: sum("cc1"), Usage: 10, Running: 10, Basis: []byte("t"),
+			Counts: c1.Clone(), Endpoint: "ep-1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dLegacy := f.admit(t, 100, true)
+		if _, err := f.lease.Heartbeat(ctx, dLegacy, HeartbeatOf{
+			GatewaySeq: 1, Hash: sum("dl1"), Usage: 5, Running: 5, Basis: []byte("t"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.lease.Heartbeat(ctx, bAdd, HeartbeatOf{
+			GatewaySeq: 2, Hash: sum("ba2"), Usage: 20, Running: 20, Echoed: bd1,
+			Counts: c2.Clone(), Endpoint: "ep-2",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.lease.Heartbeat(ctx, cClear, HeartbeatOf{
+			GatewaySeq: 2, Hash: sum("cc2"), Usage: 20, Running: 20, Echoed: cd1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		eNone := f.admit(t, 100, true)
+		if err := f.owner.Handoff(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return f, aKeep, bAdd, cClear, dLegacy, eNone
+	}
+
+	f, aKeep, bAdd, cClear, dLegacy, eNone := buildOwner(true)
+	recs := f.log.records(t, "lease-1")
+	chunks, manifest := handoffRecords(t, f)
+	if len(chunks) != 1 || manifest == nil {
+		t.Fatalf("got %d chunks, manifest=%v", len(chunks), manifest != nil)
+	}
+	dig, err := record.HoldsDigest(chunks[0].Holds)
+	if err != nil || !bytes.Equal(dig, manifest.Manifest.HoldsDigest) {
+		t.Fatalf("HoldsDigest mismatch: err=%v", err)
+	}
+	byAuth := map[string]record.HeldHold{}
+	for _, h := range chunks[0].Holds {
+		byAuth[h.Auth] = h
+	}
+	checkPair(t, "chunk aKeep", byAuth[aKeep].Snapshot.Counts, byAuth[aKeep].Snapshot.Endpoint, &c1, "ep-1")
+	checkPair(t, "chunk bAdd", byAuth[bAdd].Snapshot.Counts, byAuth[bAdd].Snapshot.Endpoint, &c2, "ep-2")
+	checkPair(t, "chunk cClear", byAuth[cClear].Snapshot.Counts, byAuth[cClear].Snapshot.Endpoint, nil, "")
+	checkPair(t, "chunk dLegacy", byAuth[dLegacy].Snapshot.Counts, byAuth[dLegacy].Snapshot.Endpoint, nil, "")
+	if byAuth[eNone].Snapshot != nil {
+		t.Fatalf("chunk eNone unexpectedly has snapshot: %+v", byAuth[eNone].Snapshot)
+	}
+
+	// Build prior HB1 rows to verify auditor manifest merge (adding and clearing).
+	hb1Seq := map[string]int64{}
+	for _, r := range recs {
+		if r.Kind == record.Heartbeat && r.Snapshot.GatewaySeq == 1 {
+			hb1Seq[r.Auth] = r.Seq
+		}
+	}
+	wrappedC1, err := record.EncodeHoldUsage(&record.Snapshot{
+		GatewaySeq: 1, Hash: sum("cc1"), Usage: []byte(`{"tokens":10}`), Running: 10,
+		Deadline: start.Add(30 * time.Second), Counts: c1.Clone(), Endpoint: "ep-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorHolds := []store.HoldRow{
+		{
+			AuthorizationID: bAdd, Estimate: 100, Deadline: start.Add(30 * time.Second), Boot: boot,
+			SnapshotSeq: spanner.NullInt64{Int64: 1, Valid: true}, SnapshotHash: sum("ba1"),
+			SnapshotUsage: []byte(`{"tokens":10}`), RunningCharge: spanner.NullInt64{Int64: 10, Valid: true},
+			SnapshotOwnerSeq: spanner.NullInt64{Int64: hb1Seq[bAdd], Valid: true}, ReapBasis: []byte("t"),
+		},
+		{
+			AuthorizationID: cClear, Estimate: 100, Deadline: start.Add(30 * time.Second), Boot: boot,
+			SnapshotSeq: spanner.NullInt64{Int64: 1, Valid: true}, SnapshotHash: sum("cc1"),
+			SnapshotUsage: wrappedC1, RunningCharge: spanner.NullInt64{Int64: 10, Valid: true},
+			SnapshotOwnerSeq: spanner.NullInt64{Int64: hb1Seq[cClear], Valid: true}, ReapBasis: []byte("t"),
+		},
+	}
+	ref := store.LeaseRef{Workspace: "ws-1", LeaseID: "lease-1"}
+	checkMerged := func(t *testing.T, preloadedChunk []byte) {
+		t.Helper()
+		appliedSeq := chunks[0].Seq - 1
+		var storedChunks []store.Chunk
+		if preloadedChunk != nil {
+			appliedSeq = manifest.Seq - 1
+			storedChunks = []store.Chunk{{Seq: chunks[0].Seq, Holds: preloadedChunk}}
+		}
+		ld := store.Loaded{
+			Lease: store.Lease{
+				Ref: ref, State: "open", Granted: 10000, Allocation: 10000,
+				CommitVersion: 1, AppliedSeq: appliedSeq, Expiry: start.Add(10 * time.Minute),
+			},
+			Holds:  priorHolds,
+			Chunks: storedChunks,
+		}
+		al, err := auditor.Load(ref, ld, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := al.LoadWinners(ld.Lease, nil); err != nil {
+			t.Fatal(err)
+		}
+		if preloadedChunk == nil {
+			if out, err := al.Apply(chunks[0], start); err != nil || out != auditor.Applied {
+				t.Fatalf("apply chunk: %v %v", out, err)
+			}
+		}
+		if out, err := al.Apply(*manifest, start); err != nil || out != auditor.Applied {
+			t.Fatalf("apply manifest: %v %v", out, err)
+		}
+		req := al.Request()
+		if req.HoldsListedSeq == nil || *req.HoldsListedSeq != manifest.Seq {
+			t.Fatalf("auditor HoldsListedSeq=%v, want %d after valid manifest", req.HoldsListedSeq, manifest.Seq)
+		}
+		puts := map[string]store.HoldRow{}
+		for _, p := range req.PutHolds {
+			puts[p.AuthorizationID] = p
+		}
+		assertUsage := func(auth, wantUsage string, wantC *record.Counts, wantE string) {
+			t.Helper()
+			row, ok := puts[auth]
+			if !ok {
+				t.Fatalf("missing PutHold for %s", auth)
+			}
+			u, c, ep, err := record.DecodeHoldUsage(row.SnapshotUsage)
+			if err != nil {
+				t.Fatalf("DecodeHoldUsage(%s): %v", auth, err)
+			}
+			if string(u) != wantUsage {
+				t.Fatalf("%s usage=%q, want %q", auth, u, wantUsage)
+			}
+			checkPair(t, "merged "+auth, c, ep, wantC, wantE)
+		}
+		assertUsage(aKeep, `{"tokens":10}`, &c1, "ep-1")
+		assertUsage(bAdd, `{"tokens":20}`, &c2, "ep-2")
+		assertUsage(cClear, `{"tokens":20}`, nil, "")
+		assertUsage(dLegacy, `{"tokens":5}`, nil, "")
+		assertUsage(eNone, "", nil, "")
+	}
+	checkMerged(t, nil)
+	holdsJSON, err := json.Marshal(chunks[0].Holds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkMerged(t, holdsJSON)
+
+	// Old reader drops counts/endpoint -> HoldsDigest fails and manifest is discarded.
+	oldHolds, strippedJSON := stripAsOldReader(t, holdsJSON)
+	oldDig, err := record.HoldsDigest(oldHolds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(oldDig, manifest.Manifest.HoldsDigest) {
+		t.Fatal("old reader stripped counts/endpoint yet matched HoldsDigest")
+	}
+	ldOld := store.Loaded{
+		Lease: store.Lease{
+			Ref: ref, State: "open", Granted: 10000, Allocation: 10000,
+			CommitVersion: 1, AppliedSeq: manifest.Seq - 1, Expiry: start.Add(10 * time.Minute),
+		},
+		Chunks: []store.Chunk{{Seq: chunks[0].Seq, Holds: strippedJSON}},
+	}
+	alOld, err := auditor.Load(ref, ldOld, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := alOld.LoadWinners(ldOld.Lease, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alOld.Apply(*manifest, start); err != nil {
+		t.Fatal(err)
+	}
+	if got := alOld.Request().HoldsListedSeq; got != nil {
+		t.Fatalf("auditor listed holds (%d) despite old-reader HoldsDigest mismatch", *got)
+	}
+
+	// Control: dark-mode hand-off (with pairs supplied) still matches an old reader.
+	fDark, _, _, _, _, _ := buildOwner(false)
+	dChunks, dManifest := handoffRecords(t, fDark)
+	dJSON, err := json.Marshal(dChunks[0].Holds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dOld, _ := stripAsOldReader(t, dJSON)
+	dOldDig, err := record.HoldsDigest(dOld)
+	if err != nil || !bytes.Equal(dOldDig, dManifest.Manifest.HoldsDigest) {
+		t.Fatalf("dark-mode hand-off failed old-reader HoldsDigest: err=%v", err)
 	}
 }

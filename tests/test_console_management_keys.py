@@ -59,7 +59,8 @@ def test_create_management_key_and_one_time_safe_reveal(client: TestClient, owne
     assert "Management key created for" in response.text
     assert "Existing keys are still active" in response.text
     assert "created-agent-message" not in response.text
-    assert "Paste this short message" not in response.text
+    assert "Paste this message into your coding agent" not in response.text
+    assert "make a new secret key" not in response.text
     assert 'aria-label="Copy API key"' in response.text
     assert "sk-tr-" not in response.headers.get("location", "")
     assert {k.hash: k.disabled for k in STORE.list_keys(workspace.id) if k.hash in existing} == existing

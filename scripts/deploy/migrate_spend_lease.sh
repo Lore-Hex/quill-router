@@ -149,6 +149,75 @@ else
 fi
 wait_index_read_write tr_gateway_authorization_by_trace_id
 
+# docs/design/fast-admission-terminals.md, step 4 (sections 4.1 and 4.4).
+# Every leased row keeps its lease's id, written once at admission and never
+# cleared. zero_reap_at marks a refund that was a zero reap's with that
+# refund's commit time, so it takes Spanner's commit timestamp (a writer
+# that stores one reads the table no more in that transaction), and
+# finalized_generation_id is the payload's field as a typed column, which the
+# settle after such a reap is conditional on. All three are nullable columns
+# with no default, as every column above is: the table has a row for every request the
+# gateway authorizes, and a stored generated column would rewrite every one
+# (migrate_entity_ttl.sh says what that cost another table). Rows from before
+# read NULL in each, and nothing reads or writes them until a later release.
+ensure_column tr_gateway_authorization lease_id \
+  "STRING(32)"
+ensure_column tr_gateway_authorization zero_reap_at \
+  "TIMESTAMP OPTIONS (allow_commit_timestamp=true)"
+ensure_column tr_gateway_authorization finalized_generation_id \
+  "STRING(128)"
+
+# Step 6 (sections 4.1 and 4.3). lease_mark is written once at admission and
+# never changed: a row with a mark is one whose settle's records are the
+# auditor's to write, and its value names every mark the row has. A row with
+# none is Python's, as every row is today. settle_origins says where a marked
+# row's winning settle came from (its route and wire, the drain or the edge),
+# then every other origin its record had by the time the auditor wrote the
+# row. Nullable, no default, for the reason above.
+ensure_column tr_gateway_authorization lease_mark \
+  "STRING(16)"
+ensure_column tr_gateway_authorization settle_origins \
+  "ARRAY<STRING(32)>"
+
+# "Does an open row still name this lease" is a seek on (lease, settled =
+# false). The entry moves when its row settles, in whatever transaction sets
+# settled, so no writer can forget to clear it, and no column is derived.
+# A row with no lease has no entry, so building this over the rows that
+# exist writes none. Within a lease the entries are in the order of the
+# rows' ids, not of time, so a busy lease's inserts do not land at one edge;
+# created_at is stored for the rotation runbook's question, "was an open row
+# of this lease admitted before T", which reads a lease's open entries only.
+if index_exists tr_gateway_authorization_by_lease; then
+  log "tr_gateway_authorization_by_lease: already present"
+else
+  apply_ddl "CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_lease
+    ON tr_gateway_authorization (lease_id, settled) STORING (created_at)"
+  log "tr_gateway_authorization_by_lease: created"
+fi
+wait_index_read_write tr_gateway_authorization_by_lease
+
+# Zero reaps only: the gate's query asks for one entry.
+if index_exists tr_gateway_authorization_by_zero_reap; then
+  log "tr_gateway_authorization_by_zero_reap: already present"
+else
+  apply_ddl "CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_zero_reap
+    ON tr_gateway_authorization (zero_reap_at)"
+  log "tr_gateway_authorization_by_zero_reap: created"
+fi
+wait_index_read_write tr_gateway_authorization_by_zero_reap
+
+# The open marked rows: a seek on (a mark's value, settled = false), one for
+# each value a mark may have, before any release that cannot finish one. The
+# entry moves when its row settles, in whatever transaction sets settled.
+if index_exists tr_gateway_authorization_by_mark; then
+  log "tr_gateway_authorization_by_mark: already present"
+else
+  apply_ddl "CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_mark
+    ON tr_gateway_authorization (lease_mark, settled)"
+  log "tr_gateway_authorization_by_mark: created"
+fi
+wait_index_read_write tr_gateway_authorization_by_mark
+
 if table_exists spend_lease_scope_arbitration; then
   log "spend_lease_scope_arbitration: already present"
 else

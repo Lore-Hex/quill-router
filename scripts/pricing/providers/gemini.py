@@ -26,7 +26,6 @@ from typing import Any
 from urllib.parse import urlencode
 
 import httpx
-from bs4 import BeautifulSoup
 
 from scripts.pricing.base import (
     PROVIDER_FETCH_TIMEOUT,
@@ -41,7 +40,7 @@ from scripts.pricing.base import (
     reconcile_manifest_tombstones,
     validate,
 )
-from scripts.pricing.gemini_prices import current_price_source
+from scripts.pricing.gemini_prices import current_price_source, pricing_document
 from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
 from trusted_router.provider_contracts import GEMINI_1K_IMAGES, GEMINI_PREVIEW_SPEECH
 from trusted_router.speech import SPEECH_MODELS
@@ -337,13 +336,7 @@ def _standard_table(source: str) -> str:
 
 
 def _square_image_price(source: str, model_id: str) -> ModelPrice:
-    # Google serves either raw Markdoc or a document with an escaped copy
-    # inside noscript. Never scan scripts or combine multiple price sources.
-    if re.search(r"<(?:!doctype\s+html|html|noscript)\b", source, re.I):
-        blocks = BeautifulSoup(source, "html.parser").select("noscript > pre")
-        if len(blocks) != 1:
-            raise ValueError("gemini: missing or ambiguous pricing document")
-        source = blocks[0].get_text()
+    source = pricing_document(source)
     native = model_id.removeprefix("google/")
     anchor = re.compile(r'\{%\s*id="' + re.escape(native) + r'"\s*%\}\s*$')
     sections = [s for s in re.split(r"(?m)^## ", source)[1:] if anchor.search(s.partition("\n")[0])]
@@ -369,6 +362,7 @@ def _square_image_price(source: str, model_id: str) -> ModelPrice:
 def _nano_price(source: str) -> ModelPrice:
     # The first output rate is for thoughts, not images. Check both sizes
     # against the enclave meter before publishing any change to the tariff.
+    source = pricing_document(source)
     table = _standard_table(source)
     if (not re.search(r"(?m)^# Gemini Nano Banana 3\s*$", source)
             or "Paid Tier, per 1M tokens in USD" not in table):
@@ -388,6 +382,7 @@ def _nano_price(source: str) -> ModelPrice:
 
 
 def _decision_price(source: str) -> ModelPrice:
+    source = pricing_document(source)
     cells = [[line.strip()[2:] for line in block.splitlines() if line.strip().startswith("* ")]
              for block in re.split(r"(?m)^\s*---\s*$", _standard_table(source))]
     if cells[0] != ["Feature", "Free Tier", "Paid Tier, per 1M tokens in USD"]:

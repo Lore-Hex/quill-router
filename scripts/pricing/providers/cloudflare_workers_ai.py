@@ -27,6 +27,7 @@ from scripts.pricing.manifest import apply_canary_results, write_discovered_chat
 from scripts.pricing.model_ids import remember_upstream_id
 from scripts.pricing.openai_catalog import probe_openai_chat
 from trusted_router.provider_contracts import (
+    CLOUDFLARE_CLAIRIC_MODELS,
     THIRD_PARTY_PASSTHROUGH_HOLD_REASON,
     provider_model_operator_held,
 )
@@ -70,9 +71,10 @@ CLAIRIC_PROBE = {
 }
 
 
-def _clairic_row() -> dict[str, Any]:
+def _clairic_row(model_id: str) -> dict[str, Any]:
+    name = model_id.removeprefix("cloudflare/")
     return {
-        "display_name": "Cloudflare Clairic",
+        "display_name": "Cloudflare Clairic" if model_id == CLAIRIC_MODEL else "Cloudflare Clairic Flash",
         "model_type": "chat",
         "endpoints": ["chat/completions"],
         # The adapter accepts images inside native task JSON, not OpenAI image
@@ -83,7 +85,7 @@ def _clairic_row() -> dict[str, Any]:
         "supported_sampling_parameters": [],
         "documentation": {
             "description": "Preview typed extraction model: extract, compute, estimate or forecast values. Input-only billing, with confidence scores and distributions. Not a conversational model. Weights are not yet public.",
-            "input_format": "POST /v1/chat/completions with cloudflare/clairic. Put native task JSON in exactly one user message: state, fields, and optionally reference_date, options and embedded images (PNG/JPEG/WebP, up to 4). Field types: text, number, date, time, datetime, duration, list, estimate, forecast. No tools, response_format or chat history. Native schema: https://developers.cloudflare.com/workers-ai/models/clairic/",
+            "input_format": f"POST /v1/chat/completions with {model_id}. Put native task JSON in exactly one user message: state, fields, and optionally reference_date, options and embedded images (PNG/JPEG/WebP, up to 4). Field types: text, number, date, time, datetime, duration, list, estimate, forecast. No tools, response_format or chat history. Native schema: https://developers.cloudflare.com/workers-ai/models/{name}/",
             "output_format": "JSON in choices[0].message.content: answers, confidence/probability metadata, truncated and native usage. Streaming delivers the completed extraction as one result. prompt_tokens is the provider's billable input_tokens across all passes; completion_tokens is zero. A null value means insufficient evidence. Check truncated before relying on the result.",
             "example_input": json.dumps({key: value for key, value in CLAIRIC_PROBE.items() if key != "model"}),
             "example_output": json.dumps({"answers": {"invoice_number": {"type": "text", "value": "INV-2291", "confidence": 0.99}, "total": {"type": "number", "value": 1080, "confidence": 0.99}}, "truncated": False}),
@@ -91,12 +93,16 @@ def _clairic_row() -> dict[str, Any]:
     }
 
 
-def _clairic_canary(client: httpx.Client, base_url: str) -> bool:
+def _clairic_canary(client: httpx.Client, base_url: str, model_id: str) -> bool:
+    if model_id not in CLOUDFLARE_CLAIRIC_MODELS:
+        return False
+    native = model_id.removeprefix("cloudflare/")
+    upstream = "@cf/" + model_id
     try:
         response = client.post(
-            base_url + "/ai/run/" + CLAIRIC_UPSTREAM,
+            base_url + "/ai/run/" + upstream,
             headers=_NATIVE_HEADERS,
-            json=CLAIRIC_PROBE,
+            json={**CLAIRIC_PROBE, "model": native},
         )
         response.raise_for_status()
         payload = response.json()
@@ -105,13 +111,14 @@ def _clairic_canary(client: httpx.Client, base_url: str) -> bool:
         return (
             payload.get("success") is True
             and result.get("truncated") is False
-            and result.get("model") in {"clairic", CLAIRIC_UPSTREAM}
+            and result.get("model") in {native, upstream}
             and result["answers"]["invoice_number"]["value"] == "INV-2291"
             and result["answers"]["total"]["value"] == 1080
             and type(usage.get("input_tokens")) is int
             and 0 < usage["input_tokens"] <= 1 << 31
             and type(usage.get("output_tokens")) is int
-            and usage["output_tokens"] == 0
+            and 0 <= usage["output_tokens"] <= 1 << 31
+            and (model_id == "cloudflare/clairic-flash" or usage["output_tokens"] == 0)
         )
     except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
         return False
@@ -260,7 +267,9 @@ def _price_amount(item: dict[str, Any]) -> int | None:
     return None
 
 
-def _model_price(properties: dict[str, Any], *, input_only: bool = False) -> ModelPrice | None:
+def _model_price(properties: dict[str, Any], *, input_only: bool = False, table_chat: bool = False) -> ModelPrice | None:
+    if table_chat and "price" in properties and "pricing" in properties:
+        return None
     raw = properties.get("price") or properties.get("pricing")
     if isinstance(raw, dict):
         raw = raw.get("items") or raw.get("prices") or raw.get("value")
@@ -269,16 +278,25 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False) -> Mod
     prompt: int | None = None
     cached: int | None = None
     completion: int | None = None
+    units: set[str] = set()
     for item in raw:
         if not isinstance(item, dict):
+            if table_chat:
+                return None
             continue
         unit = str(item.get("unit") or item.get("name") or "").lower()
+        if table_chat:
+            if unit in units or unit not in {"per m input tokens", "per m cached input tokens", "per m output tokens"}:
+                return None
+            units.add(unit)
         if input_only and unit not in {"per m input tokens", "per m output tokens"}:
             return None
         if item.get("currency", "USD") != "USD":
             return None
         amount = _price_amount(item)
         if amount is None:
+            if table_chat:
+                return None
             continue
         if "cached" in unit and "input" in unit:
             cached = amount
@@ -297,6 +315,8 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False) -> Mod
             return None
         completion = 0
     if prompt is None or completion is None:
+        return None
+    if table_chat and (not prompt or not completion or (cached is not None and cached > prompt)):
         return None
     return ModelPrice(
         prompt_micro_per_m=prompt,
@@ -374,15 +394,11 @@ def fetch() -> ProviderPricingResult:
         # A native extraction canary, never a chat PONG request. Price refresh
         # also catches loss of entitlement or a changed usage contract.
         rows = payload.get("result", []) if isinstance(payload, dict) else []
-        clairic_present = isinstance(rows, list) and any(
-            isinstance(row, dict) and row.get("name") == CLAIRIC_UPSTREAM for row in rows
-        )
-        clairic_healthy = (
-            os.environ.get("TR_CLOUDFLARE_WORKERS_AI_ROUTABLE") == "1"
-            and clairic_present and _clairic_canary(client, base_url)
-        )
-        native_health = {CLAIRIC_MODEL: clairic_healthy}
+        native_health: dict[str, bool] = {}
         if os.environ.get("TR_CLOUDFLARE_WORKERS_AI_ROUTABLE") == "1" and isinstance(rows, list):
+            for mid in sorted(CLOUDFLARE_CLAIRIC_MODELS):
+                if any(isinstance(r, dict) and r.get("name") == "@cf/" + mid for r in rows):
+                    native_health[mid] = _clairic_canary(client, base_url, mid)
             for mid in CLEF_MODELS:
                 if any(isinstance(r, dict) and r.get("name") == "@cf/" + mid for r in rows):
                     native_health[mid] = _clef_canary(client, base_url, mid)
@@ -421,23 +437,27 @@ def fetch() -> ProviderPricingResult:
         )
         if context is not None:
             row["context_length"] = context
-        if model_id == CLAIRIC_MODEL:
-            row.update(_clairic_row())
+        if model_id in CLOUDFLARE_CLAIRIC_MODELS:
+            if native_id != "@cf/" + model_id:
+                continue
+            row.update(_clairic_row(model_id))
         if model_id in CLEF_MODELS:
             if native_id != "@cf/" + model_id:
                 continue
             row.update(_clef_row(model_id))
         discovered[model_id] = row
-        price = _model_price(properties, input_only=model_id == CLAIRIC_MODEL or model_id in CLEF_MODELS)
+        price = _model_price(properties, input_only=model_id in CLOUDFLARE_CLAIRIC_MODELS or model_id in CLEF_MODELS,
+                             table_chat=native_id in _TABLE_CHAT)
         if native_id in _TABLE_CHAT:
-            if table is None:
-                # No account headers on the public pricing origin.
-                table = _table_chat_prices(fetch_html(PRICE_TABLE))
-            published = table.get(native_id)
             if "price" not in properties and "pricing" not in properties:
-                price = published
-            elif price is None or price != published:
-                price = None
+                if table is None:
+                    # No account headers on the public pricing origin.
+                    table = _table_chat_prices(fetch_html(PRICE_TABLE))
+                price = table.get(native_id)
+                row["pricing_source"] = PRICE_TABLE
+            else:
+                # Never mask malformed account pricing with scraped prices.
+                row["pricing_source"] = "Workers AI account API"
             native_health[model_id] = bool(
                 account_enabled and price and context and probe_openai_chat(
                     base_url=base_url + "/ai/v1", api_key=token, model=native_id,

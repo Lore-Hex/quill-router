@@ -55,6 +55,7 @@ from trusted_router.synthetic.route_health import (
     report_route_holds,
     report_video_generation_failures,
     split_held_flags,
+    trial_hold_flags,
     unreported_account_refusals,
 )
 from trusted_router.types import ErrorType
@@ -679,6 +680,7 @@ def register(router: APIRouter) -> None:
                     }
                 }
             held, applied, hold_counts = await run_in_threadpool(_route_holds)
+            flags = [*flags, *trial_hold_flags(flags, held)]
             paging, holding = split_held_flags(flags, held, applied)
             await run_in_threadpool(_report_once, report_route_health, paging)
             if holding:
@@ -801,6 +803,10 @@ def _route_holds() -> tuple[
         }
         counts = pending_unserved_route_hold_counts(
             set(evidence), served=probed_routes(), last_failures=last_failures,
+            trials={
+                key: dt.datetime.fromisoformat(route.trial_lifted_at.replace("Z", "+00:00"))
+                for key, route in evidence.items() if route.trial_only
+            },
         )
         held = {route: evidence[route] for route in counts}
     except Exception:  # noqa: BLE001 - no evidence means page as before, never "held"
@@ -826,8 +832,24 @@ def _record_benchmark_samples(samples: list[ProviderBenchmarkSample]) -> None:
         STORE.record_provider_benchmark(sample)
 
 
+# How long a monitor tick waits for the abuse sweep. The monitor gives up on the
+# whole request at 30 s, and one stuck store read can last 20.
+ABUSE_SWEEP_WAIT_SECONDS = 10.0
+_ABUSE_SWEEPS: set[asyncio.Task[None]] = set()
+
+
 async def _abuse_tripwire_pass(settings: Settings) -> None:
-    """One hourly abuse sweep riding the monitor tick; never fails the tick."""
+    """One hourly abuse sweep riding the monitor tick; never fails or holds the
+    tick. A slow sweep keeps running in its thread after the tick moves on."""
+    task = asyncio.create_task(_abuse_sweep(settings))
+    _ABUSE_SWEEPS.add(task)
+    task.add_done_callback(_ABUSE_SWEEPS.discard)
+    _, running = await asyncio.wait({task}, timeout=ABUSE_SWEEP_WAIT_SECONDS)
+    if running:
+        log.warning("abuse_tripwire.pass_still_running")
+
+
+async def _abuse_sweep(settings: Settings) -> None:
     try:
         await run_in_threadpool(run_hourly_tripwire_sweep, settings, STORE)
     except Exception:

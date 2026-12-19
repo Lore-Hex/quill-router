@@ -82,6 +82,9 @@ from trusted_router.storage_gcp_io import (
     spanner_rpc_budget,
 )
 from trusted_router.storage_gcp_request_records import (
+    LEASE_ADMIT_FLOOR,
+    LEASE_ADMIT_MISSING,
+    LEASE_ADMIT_RETIRED,
     complete_gateway_authorization_retention,
     gateway_authorization_insert_statement,
     gateway_authorization_settled_statement,
@@ -154,6 +157,15 @@ class AuthorizeOutcome:
     # path nodes' floor (lease_headroom_floor): under it the answer is
     # insufficient_credits, as with lease_headroom_503 off.
     LEASE_HEADROOM = "lease_headroom"
+    # Refusals from the keyed tr_lease check in the admitting transaction
+    # (docs/design/fast-admission-terminals.md, section 4.1): returned only
+    # before any callback run has finished its statements (before the commit
+    # mark is set), so nothing was written and the caller gives the hold back
+    # and answers as a failed leased insert.
+    LEASE_MISSING = LEASE_ADMIT_MISSING
+    LEASE_RETIRED = LEASE_ADMIT_RETIRED
+    LEASE_ADMIT_FLOOR = LEASE_ADMIT_FLOOR
+    LEASE_REFUSAL_OUTCOMES = frozenset({LEASE_MISSING, LEASE_RETIRED, LEASE_ADMIT_FLOOR})
 
 
 class AuthorizeVerdict(str):
@@ -210,6 +222,22 @@ class _Reject(Exception):
     """Roll the authorize transaction back with a terminal outcome (not retried)."""
 
     def __init__(self, outcome: str) -> None:
+        self.outcome = outcome
+
+
+class _LeaseRefused(GoogleAPICallError):
+    """Roll the authorize transaction back when the keyed tr_lease check refuses.
+
+    Use the API-error lifecycle deliberately: storage_gcp_io rolls back with an
+    independent deadline floor and suppresses rollback errors, and the SDK then
+    discards the transaction without sending another rollback. A generic
+    exception would let a failed SDK rollback replace the refusal, turning a
+    refusal before the commit mark into an unexpected rollback error instead
+    of a refusal outcome, or masking the refusal after the commit mark.
+    """
+
+    def __init__(self, outcome: str) -> None:
+        super().__init__(outcome)
         self.outcome = outcome
 
 
@@ -996,7 +1024,7 @@ class SettleOutcome:
     NOT_ELIGIBLE = "not_eligible"  # reaper strong read found renewed/already-terminal state
     GUARD_LOST = "guard_lost"  # reaper candidate changed after its decisive read
     AUTHORIZATION_NOT_TYPED = "authorization_not_typed"
-    LEASED_STREAM = "leased_stream"  # reaper: a heartbeated leased row, the lease's to reap; nothing written
+    LEASED = "leased"  # reaper: a leased row, the lease's to end; nothing written
     ORPHAN_CLOSED = "orphan_closed"  # reaper: a zero-hold row its settled authorization never claimed
 
 
@@ -1039,9 +1067,9 @@ class ReapPassResult:
     # Of refunded, those tagged as our own synthetic monitor's.
     synthetic_refunded: int = 0
     orphans_closed: int = 0
-    # The heartbeated leased rows the pass left to their leases: the
-    # reconcile reads each one's disposition.
-    leased: tuple[str, ...] = ()
+    # Leased rows reached despite the scan filter (written without lease_id);
+    # nothing is written for them.
+    leased: int = 0
 
     @property
     def outcome_counts(self) -> dict[str, int]:
@@ -1050,7 +1078,7 @@ class ReapPassResult:
             SettleOutcome.OUTBOX_GUARDED: self.guarded,
             SettleOutcome.GUARD_LOST: self.guard_lost,
             SettleOutcome.ERROR: self.errors,
-            SettleOutcome.LEASED_STREAM: len(self.leased),
+            SettleOutcome.LEASED: self.leased,
             SettleOutcome.ORPHAN_CLOSED: self.orphans_closed,
             "refunded": self.refunded,
             "snapshot_booked": self.snapshot_bookings,
@@ -1256,8 +1284,8 @@ def settle_atomic(
                 "missing_key_releases": [],
             }
 
-        if res["credit_reserved_micro"] > 0:
-            credit_actual = book_actual if settled_usage_type == "Credits" else 0
+        credit_actual = book_actual if settled_usage_type == "Credits" else 0
+        if res["credit_reserved_micro"] > 0 or credit_actual > 0:
             credit_count = release_credit(
                 transaction,
                 pt,
@@ -1422,26 +1450,82 @@ def _outbox_table_available(database: Any, param_types: Any) -> bool:
         return available
 
 
-# Reaper scan, two forms. The guarded form excludes holds with an outbox row
-# whose status is in GUARD_STATUSES IN THE SCAN so frozen holds never consume @limit and cannot
-# starve unguarded expired holds behind them (PR #116 review P2). The NOT
-# EXISTS runs on a snapshot, so it is ADVISORY ONLY — the strong re-read
-# inside settle_atomic(guard_outbox=True) remains the MF2 interlock.
+# Reaper scan, two forms. Both exclude rows whose authorization has lease_id
+# set (a lookup by tr_gateway_authorization's primary key), since leased rows
+# are reconciled in their own pass, and both take the earliest expiry first from
+# tr_reservation_by_expiry (settled, expires_at, then the key). That index does
+# not store the columns read, so the scan names it: left to itself the planner
+# reads all of tr_reservation on each pass. The guarded form excludes holds with
+# an outbox row whose status is in GUARD_STATUSES IN THE SCAN so frozen holds
+# never consume @limit and cannot starve unguarded expired holds behind them
+# (PR #116 review P2). The NOT EXISTS runs on a snapshot, so it is ADVISORY
+# ONLY; the strong re-read inside settle_atomic(guard_outbox=True) remains the
+# MF2 interlock.
 _REAP_SCAN_SQL = (
     "SELECT reservation_id, authorization_id, credit_reserved_micro, key_reserved_micro "
-    "FROM tr_reservation "
-    "WHERE settled=false AND expires_at < @now LIMIT @limit"
+    "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} "
+    "WHERE settled=false AND expires_at < @now "
+    "AND NOT EXISTS (SELECT 1 FROM tr_gateway_authorization a "
+    "WHERE a.authorization_id = tr_reservation.authorization_id "
+    "AND a.lease_id IS NOT NULL) "
+    "ORDER BY expires_at, reservation_id LIMIT @limit"
 )
 _REAP_SCAN_GUARDED_SQL = (
     "SELECT reservation_id, authorization_id, credit_reserved_micro, "  # noqa: S608
     "key_reserved_micro "
-    "FROM tr_reservation "
+    "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} "
     "WHERE settled=false AND expires_at < @now "
     "AND NOT EXISTS (SELECT 1 FROM tr_settle_outbox o "
     "WHERE o.authorization_id = tr_reservation.authorization_id "
     f"AND o.status IN ({_GUARD_STATUS_SQL})) "
-    "LIMIT @limit"
+    "AND NOT EXISTS (SELECT 1 FROM tr_gateway_authorization a "
+    "WHERE a.authorization_id = tr_reservation.authorization_id "
+    "AND a.lease_id IS NOT NULL) "
+    "ORDER BY expires_at, reservation_id LIMIT @limit"
 )
+
+# The leased rows' scan, in the same order and by the same index. Rows with an
+# outbox row whose status is in GUARD_STATUSES are excluded in the scan, as in
+# the reaper's guarded form.
+_EXPIRED_LEASED_SCAN_SQL = (
+    "SELECT authorization_id, credit_reserved_micro, key_reserved_micro "  # noqa: S608
+    "FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_expiry} "
+    "WHERE settled=false AND expires_at < @now "
+    "AND EXISTS (SELECT 1 FROM tr_gateway_authorization a "
+    "WHERE a.authorization_id = tr_reservation.authorization_id "
+    "AND a.lease_id IS NOT NULL) "
+    "AND NOT EXISTS (SELECT 1 FROM tr_settle_outbox o "
+    "WHERE o.authorization_id = tr_reservation.authorization_id "
+    f"AND o.status IN ({_GUARD_STATUS_SQL})) "
+    "ORDER BY expires_at, reservation_id LIMIT @limit"
+)
+
+
+def expired_leased_authorizations(
+    database: Any,
+    param_types: Any,
+    *,
+    now: Any,
+    limit: int,
+) -> list[tuple[str, int]]:
+    """Return expired open leased authorizations and their hold in micro-dollars,
+    earliest expiry first, skipping rows with an outbox intent in GUARD_STATUSES."""
+    with database.snapshot() as snapshot:
+        rows = list(
+            snapshot.execute_sql(
+                _EXPIRED_LEASED_SCAN_SQL,
+                params={"now": now, "limit": int(limit)},
+                param_types={"now": param_types.TIMESTAMP, "limit": param_types.INT64},
+            )
+        )
+    return [
+        (
+            str(authorization_id),
+            max(int(credit_reserved_micro or 0), int(key_reserved_micro or 0)),
+        )
+        for authorization_id, credit_reserved_micro, key_reserved_micro in rows
+        if authorization_id is not None
+    ]
 
 
 def reap_expired_reservations_result(
@@ -1513,7 +1597,7 @@ def reap_expired_reservations_result(
     refunded = 0
     synthetic_refunded = 0
     orphans_closed = 0
-    leased: list[str] = []
+    leased = 0
     for (
         reservation_id,
         _authorization_id,
@@ -1573,8 +1657,12 @@ def reap_expired_reservations_result(
         if result.outcome == SettleOutcome.NOT_ELIGIBLE:
             not_eligible += 1
             continue
-        if result.outcome == SettleOutcome.LEASED_STREAM:
-            leased.append(result.authorization_id)
+        if result.outcome == SettleOutcome.LEASED:
+            log.warning(
+                "gateway reap skipped leased reservation without lease_id reservation_id=%s",
+                reservation_id,
+            )
+            leased += 1
             continue
         if result.outcome == SettleOutcome.OUTBOX_GUARDED:
             guarded += 1
@@ -1611,22 +1699,20 @@ def reap_expired_reservations_result(
         refunded=refunded,
         synthetic_refunded=synthetic_refunded,
         orphans_closed=orphans_closed,
-        leased=tuple(leased),
+        leased=leased,
     )
 
 
-def snapshot_generation(authorization: Any, *, actual_micro: int) -> Generation | None:
-    """The generation a reap of a stream's last snapshot records, as the
-    reaper builds it below (streamed, usage estimated, finish reason
-    reaped_snapshot, settled from the heartbeat), at a charge given: a leased
-    stream's lease booked the reap, so its cost is the lease's
-    (docs/design/fast-admission-streams.md section 6.4). None when the row
-    has no snapshot to record."""
-    if authorization.selected_endpoint_id is None or authorization.delivered_usage is None:
-        return None
-    usage = delivered_usage_counts(authorization.delivered_usage)
+def snapshot_generation(authorization: Any, *, snapshot: Any) -> Generation:
+    """Build a leased stream reap's generation from the answer's snapshot.
+
+    Uses the snapshot's counts, endpoint and charge so the row's heartbeat
+    fields are never read, since they may hold a later unforwarded heartbeat.
+    """
+    usage = {name: int(snapshot.counts[name]) for name in delivered_usage_counts(None)}
+    actual_micro = int(snapshot.charge)
     selected_provider, selected_model_id = selected_endpoint_identity(
-        authorization, authorization.selected_endpoint_id
+        authorization, snapshot.endpoint
     )
     _uncached_input, total_input = normalized_delivered_prompt(
         selected_provider, usage, model_id=selected_model_id
@@ -1764,21 +1850,14 @@ def _finalize_reaped_reservation_atomic(
 
         started_marker = authorization.started_at is not None
         out_of_cohort = authorization.pricing_snapshot is None
-        # A leased authorization's hold is a lease's, which books its own
-        # reap at the snapshot the owner holds: the reaper never books one,
-        # or a leased stream would be charged twice
-        # (docs/design/fast-admission-streams.md section 6.4).
-        leased = authorization.fastpath_envelope is not None
-        if leased and started_marker:
-            # A leased stream with a heartbeat: the lease reaps it at the
-            # owner's snapshot, so nothing is decided or written here; the
-            # pass hands it to the reconcile, which reads the lease's
-            # disposition (docs/design/fast-admission-streams.md section
-            # 6.4). Never a refund.
-            return _ReapOneResult(SettleOutcome.LEASED_STREAM, authorization_id=authorization_id)
-        snapshot_booked = bool(
-            snapshot_booking_enabled and started_marker and not out_of_cohort and not leased
-        )
+        if authorization.fastpath_envelope is not None:
+            # A leased authorization's hold belongs to its lease, never to the
+            # reaper (docs/design/fast-admission-streams.md section 6.4). The
+            # scan skips rows with lease_id set, so only a row written without
+            # its lease_id reaches here (the backfill leaves none). Write
+            # nothing and let the pass log and count it.
+            return _ReapOneResult(SettleOutcome.LEASED, authorization_id=authorization_id)
+        snapshot_booked = bool(snapshot_booking_enabled and started_marker and not out_of_cohort)
         generation: Generation | None = None
         app_markup_payout: AppMarkupPayout | None = None
         actual_micro = 0
@@ -1918,7 +1997,7 @@ def _finalize_reaped_reservation_atomic(
         # nothing on the counters is released for it.
         missing_key_releases = []
         if res.get("hold_usage_type") != "RegionalCredits":
-            if res["credit_reserved_micro"] > 0:
+            if res["credit_reserved_micro"] > 0 or actual_micro > 0:
                 credit_count = release_credit(
                     transaction,
                     pt,
@@ -2434,8 +2513,8 @@ def typed_finalize_atomic(
         # commit. Credit goes first so its contention cannot extend the key lock.
         # The `!= 1` raises still abort the whole transaction.
         missing_key_releases = []
-        if not fold_tail and res["credit_reserved_micro"] > 0:
-            credit_actual = book_actual if settled_usage_type == "Credits" or external is not None else 0
+        credit_actual = book_actual if wallet_usage_type == "Credits" else 0
+        if not fold_tail and (res["credit_reserved_micro"] > 0 or credit_actual > 0):
             credit_count = release_credit(
                 transaction,
                 pt,

@@ -263,8 +263,8 @@
         "seed",
         "max_tokens"
       ],
-      "input_token_price_per_m": 1100000,
-      "output_token_price_per_m": 3300000,
+      "input_token_price_per_m": 1050000,
+      "output_token_price_per_m": 3200000,
       "cached_input_token_price_per_m": 43000
     },
     {
@@ -273,7 +273,8 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "output_modalities": [
         "text"
@@ -325,8 +326,8 @@
       "status": 1,
       "id": "z-ai/glm-5.3",
       "upstream_id": "zai-org/GLM-5.3",
-      "context_length": 1000000,
-      "max_output_tokens": 1000000,
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
       "supported_features": [
         "chat",
         "completion",
@@ -357,7 +358,8 @@
       "model_type": "chat",
       "input_modalities": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "output_modalities": [
         "text"
@@ -562,11 +564,99 @@
         "max_tokens"
       ],
       "routable": true,
+      "input_token_price_per_m": 40000,
+      "output_token_price_per_m": 160000,
+      "cached_input_token_price_per_m": 2400
+    },
+    {
+      "display_name": "DeepSeek: DeepSeek V4.1 Flash 1214",
+      "title": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "supported_features": [
+        "chat",
+        "completion",
+        "tools",
+        "json_mode",
+        "reasoning",
+        "structured_outputs",
+        "prompt_caching"
+      ],
+      "supported_sampling_parameters": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "frequency_penalty",
+        "presence_penalty",
+        "stop",
+        "seed",
+        "max_tokens"
+      ],
+      "routable": true,
       "input_token_price_per_m": 50000,
-      "output_token_price_per_m": 200000,
+      "output_token_price_per_m": 300000,
+      "cached_input_token_price_per_m": 3000
+    },
+    {
+      "display_name": "Qwen: Qwen4-35B-A3B",
+      "title": "Qwen/Qwen4-35B-A3B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen4-35b-a3b",
+      "upstream_id": "Qwen/Qwen4-35B-A3B",
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "supported_features": [
+        "chat",
+        "completion",
+        "tools",
+        "json_mode",
+        "reasoning",
+        "structured_outputs",
+        "prompt_caching"
+      ],
+      "supported_sampling_parameters": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+        "stop",
+        "seed",
+        "max_tokens"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 40000,
+      "output_token_price_per_m": 300000,
       "cached_input_token_price_per_m": 3000
     }
   ],
-  "generated_at": "2026-12-12T12:02:16Z",
-  "model_count": 13
+  "generated_at": "2026-12-19T03:16:29Z",
+  "model_count": 15
 }

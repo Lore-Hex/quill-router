@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
-	"google.golang.org/grpc/codes"
 )
 
 // LeaseRef names a lease: its workspace and its ID.
@@ -87,7 +86,7 @@ func (s *Store) ReadLease(ctx context.Context, ref LeaseRef) (Lease, time.Time, 
 	ro := s.client.Single()
 	defer ro.Close()
 	row, err := ro.ReadRowWithOptions(ctx, "tr_lease", ref.key(), leaseColumns, &spanner.ReadOptions{RequestTag: tag("read-lease")})
-	if spanner.ErrCode(err) == codes.NotFound {
+	if errors.Is(err, spanner.ErrRowNotFound) {
 		return Lease{}, time.Time{}, ErrNoLease
 	}
 	if err != nil {
@@ -438,7 +437,7 @@ func (s *Store) ShortfallWrite(ctx context.Context, owner Owner, ref LeaseRef, t
 		out = ShortfallResult{}
 		row, err := txn.ReadRowWithOptions(ctx, "tr_lease", ref.key(), []string{"state", "owner_node", "owner_epoch", "shortfall_total"},
 			&spanner.ReadOptions{RequestTag: tag("shortfall-write")})
-		if spanner.ErrCode(err) == codes.NotFound {
+		if errors.Is(err, spanner.ErrRowNotFound) {
 			out.Refused = RefusedClosed
 			return nil
 		}

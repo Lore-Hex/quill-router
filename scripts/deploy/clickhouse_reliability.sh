@@ -22,7 +22,7 @@ SNAPSHOT_POLICY="${TR_CLICKHOUSE_SNAPSHOT_POLICY:-tr-clickhouse-daily-snapshots}
 # just the runbook.
 NODE_SERVICE_ACCOUNT="${TR_CLICKHOUSE_SERVICE_ACCOUNT:-tr-clickhouse@${PROJECT_ID}.iam.gserviceaccount.com}"
 ALERT_CHANNEL_DISPLAY_NAME="${TR_CLICKHOUSE_ALERT_CHANNEL_DISPLAY_NAME:-TrustedRouter Spanner on-call}"
-ALERT_EMAIL="${TR_CLICKHOUSE_ALERT_EMAIL:-security@trustedrouter.com}"
+ALERT_EMAIL="${TR_CLICKHOUSE_ALERT_EMAIL:-ops-alerts@nytex.com}"
 APPLY=0
 
 if [ "${1:-}" = "--apply" ]; then

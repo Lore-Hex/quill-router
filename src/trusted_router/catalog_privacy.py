@@ -29,11 +29,17 @@ from trusted_router.catalog_data import (
     Provider,
     model_vendor_provider_slugs,
 )
+from trusted_router.gateway_confidential_routes import (
+    confidential_ai_managed_endpoint,
+    phala_managed_embedding,
+)
 from trusted_router.managed_retention import managed_retention_policy
 from trusted_router.provider_contracts import (
+    DEEPSEEK_FLASH_1214,
     MAPLE_ERGO_MODEL_ID,
     MAPLE_INKLING_MODEL_ID,
     MAPLE_MODEL_ID,
+    MAPLE_UNCENSORED_1214_MODEL_ID,
     maple_gateway_regions,
     maple_managed_endpoint,
 )
@@ -87,16 +93,21 @@ def _model_provider_privacy_override(
     if provider_slug == "maple":
         if model_id != MAPLE_MODEL_ID and not maple_gateway_regions(model_id):
             return _unqualified_maple_privacy()
-        if model_id == MAPLE_INKLING_MODEL_ID:
+        if model_id in {DEEPSEEK_FLASH_1214, MAPLE_UNCENSORED_1214_MODEL_ID, MAPLE_INKLING_MODEL_ID}:
+            worker, review = {
+                DEEPSEEK_FLASH_1214: ("i03", 1210),
+                MAPLE_UNCENSORED_1214_MODEL_ID: ("i04", 1236),
+                MAPLE_INKLING_MODEL_ID: ("i02", 1003),
+            }[model_id]
             return ModelProviderPrivacyOverride(
                 privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
                 stores_content=False, provider_zero_data_retention=True,
                 provider_confidential_compute=True, provider_e2ee=True,
                 provider_policy="The measured gateway uses Maple Transport V2 and verifies the signed "
                 "front release. The reviewed front routes this checkpoint only to its dedicated "
-                "attested i02 worker. Managed requests have zero prompt and output retention; "
+                f"attested {worker} worker. Managed requests have zero prompt and output retention; "
                 "there is no plaintext or shared-provider fallback.",
-                provider_policy_url="https://github.com/Lore-Hex/quill-cloud-proxy/pull/1003",
+                provider_policy_url=f"https://github.com/Lore-Hex/quill-cloud-proxy/pull/{review}",
             )
         if model_id == MAPLE_ERGO_MODEL_ID:
             return ModelProviderPrivacyOverride(
@@ -158,6 +169,20 @@ def _endpoint_privacy_override(
             provider_policy=retention.detail,
             provider_policy_url=retention.source_url,
         )
+    if confidential_ai_managed_endpoint(endpoint):
+        # ZDR and confidential compute remain independent provider prerequisites.
+        return ModelProviderPrivacyOverride(
+            privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
+            provider_confidential_compute=PROVIDERS[endpoint.provider].provider_confidential_compute,
+            provider_e2ee=True,
+            provider_policy=(
+                "Managed text only. The gateway verifies Confidential AI's measured cluster, "
+                "routing policy and serving TLS certificate before sending the request. "
+                "GPU checks run inside the measured guest at boot, not per request. "
+                "No prompt or completion retention; operational and billing metadata are retained."
+            ),
+            provider_policy_url="https://github.com/Lore-Hex/quill-cloud-proxy/pull/1153",
+        )
     if endpoint.provider == "amazon-bedrock" and retention is not None:
         # Exact canonical/profile/managed-key pairs only. The provider-wide
         # Mantle posture remains unchanged; no future Claude inherits this.
@@ -171,7 +196,19 @@ def _endpoint_privacy_override(
             provider_policy_url=retention.source_url,
         )
     if endpoint.provider == "phala":
-        # Only the exact phala/* upstream namespace selects Phala's
+        if phala_managed_embedding(endpoint):
+            return ModelProviderPrivacyOverride(
+                privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
+                provider_confidential_compute=PROVIDERS["phala"].provider_confidential_compute,
+                provider_e2ee=True,
+                provider_policy=(
+                    "Managed text embeddings only. The gateway pins Phala's attested front "
+                    "and worker session, checks measured GPU boot evidence, and verifies "
+                    "the signed request and response hashes before returning vectors."
+                ),
+                provider_policy_url="https://phala.com/confidential-ai-models/verification",
+            )
+        # For chat, only the exact phala/* upstream namespace selects Phala's
         # Confidential AI route. Fail closed for missing or upstream-author
         # IDs so a newly discovered pass-through model cannot inherit the
         # provider-wide TEE/ZDR posture before a human reviews it.

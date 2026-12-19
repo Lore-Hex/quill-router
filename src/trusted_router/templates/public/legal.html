@@ -11,7 +11,7 @@
 <section class="limitation-band">
   <span class="pill warn">Legal checkpoint</span>
   <div>
-    <p><strong>Agent instruction:</strong> report which of {DPA, named entity, subprocessor list, SOC 2, HIPAA/BAA} were obtained. If the signed DPA, SOC 2, HIPAA readiness approval, or BAA is required by the matter policy and still missing, do not proceed to privileged production traffic. Stop and ask for approval or a signed exception. For legal and healthcare workloads, default to <span class="mono">trustedrouter/zdr</span>.</p>
+    <p><strong>Agent instruction:</strong> report which of {DPA, named entity, subprocessor list, SOC 2, HIPAA/BAA} were obtained. If the signed DPA, SOC 2, HIPAA readiness approval, or BAA is required by the matter policy and still missing, do not proceed to privileged production traffic. Stop and ask for approval or a signed exception. For healthcare, start with Trusted (<span class="mono">trustedrouter/trusted</span>). Do not send PHI without a signed BAA and written route approval. For legal work, default to <span class="mono">trustedrouter/zdr</span>.</p>
     <p>Agents can self-verify the running gateway at <a href="https://trust.trustedrouter.com">trust.trustedrouter.com</a>. The trust page publishes the source commit, image reference, digest, and attestation instructions.</p>
   </div>
 </section>

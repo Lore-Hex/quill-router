@@ -361,7 +361,7 @@ def test_the_speculation_shadow_resolve_only_reads_tr_key_limit() -> None:
         get_key_by_lookup_hash=lambda lookup: key,
         _read_entity_from=lambda snap, kind, pk, cls: {
             "api_key_lookup": {"key_id": "k"}, "api_key": key, "credit": SimpleNamespace(shard_count=1),
-            "workspace": SimpleNamespace()}[kind])
+            "workspace": SimpleNamespace(id="w")}[kind])
     store = SpannerSpeculationShadow(backend, Settings(environment="test"))
     anchor = dict(coverage_version="audited-v1", source_ledger_digest=hashlib.sha256(shadow.canonical(events)).hexdigest(),
                   source_credits_micro=20_000_000, source_as_of=1990, source_expires_at=2100)

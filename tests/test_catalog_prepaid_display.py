@@ -399,6 +399,27 @@ def test_novita_july_2026_retirements_and_replacements_are_routable() -> None:
             assert endpoint_id in built or _delisted(endpoint_id), endpoint_id
 
 
+def test_friendli_replacement_key_restores_listed_managed_routes() -> None:
+    from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
+    from trusted_router.synthetic.probes import rotation_candidates
+
+    assert "friendli" not in PREPAID_PROVIDER_HOLD_REASONS
+    built = catalog_vehicles.registry_endpoints()
+    for model, native in {
+        "z-ai/glm-5.2": "zai-org/GLM-5.2",
+        "z-ai/glm-5.3": "zai-org/GLM-5.3",
+        "z-ai/glm-5.3-flash": "zai-org/GLM-5.3-Flash",
+        "z-ai/glm-5.4": "zai-org/GLM-5.4",
+        "google/gemma-4-31b-it": "google/gemma-4-31B-it",
+    }.items():
+        if _delisted(f"{model}@friendli/prepaid"):
+            continue
+        assert built[f"{model}@friendli/byok"].usage_type == "BYOK"
+        prepaid = built[f"{model}@friendli/prepaid"]
+        assert prepaid.usage_type == "Credits" and prepaid.upstream_id == native
+        assert "friendli" in rotation_candidates()
+
+
 def test_friendli_july_2026_glm_5_deprecation_does_not_remove_glm_53() -> None:
     deprecated = _PROVIDER_DEPRECATED_UPSTREAM_MODELS["friendli"]
     built = catalog_vehicles.registry_endpoints()
@@ -412,8 +433,6 @@ def test_friendli_july_2026_glm_5_deprecation_does_not_remove_glm_53() -> None:
 
     assert "z-ai/glm-5@friendli/prepaid" not in built
     assert "z-ai/glm-5@friendli/byok" not in built
-    # Provider-scoped deprecation: GLM 5.3 on Friendli and other GLM-5 routes
-    # remain available if their providers still serve them.
     for endpoint_id in (
         "z-ai/glm-5.3@friendli/prepaid",
         "z-ai/glm-5.3@friendli/byok",
@@ -613,14 +632,14 @@ def test_novita_supplemental_prices_apply_manifest_scale(
         "z-ai/glm-5.3@tinfoil/prepaid",
         "google/gemma-4-31b-it@tinfoil/prepaid",
         "z-ai/glm-5.1@zai/prepaid",
-        "qwen/qwen3-vl-30b-a3b-instruct@novita/prepaid",
+        "qwen/qwen3-vl-plus@novita/prepaid",
         "deepseek/deepseek-v4-flash-0731@novita/prepaid",
         "deepseek/deepseek-v4-flash-0731@novita/byok",
-        "qwen/qwen3.6-27b@novita/prepaid",
-        "qwen/qwen3.6-27b@novita/byok",
-        "qwen/qwen3.6-35b-a3b@novita/prepaid",
-        "qwen/qwen3.6-35b-a3b@novita/byok",
-        "qwen/qwen3.5-397b-a17b@novita/prepaid",
+        "qwen/qwen3.8-27b@novita/prepaid",
+        "qwen/qwen3.8-27b@novita/byok",
+        "qwen/qwen4-35b-a3b@novita/prepaid",
+        "qwen/qwen4-35b-a3b@novita/byok",
+        "qwen/qwen3.8-2.4t-a95b@novita/prepaid",
     ],
 )
 def test_the_routes_these_rules_were_written_against_are_still_served(endpoint_id: str) -> None:

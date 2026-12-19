@@ -2,10 +2,10 @@ package storetest
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"cloud.google.com/go/spanner"
-	"google.golang.org/grpc/codes"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/switchsql"
 )
@@ -131,7 +131,7 @@ func RunEnabler(ctx context.Context, client *spanner.Client, workspaces ...strin
 			var on bool
 			row, err := txn.ReadRow(ctx, "tr_fastpath_workspace", spanner.Key{w}, []string{"enabled"})
 			switch {
-			case spanner.ErrCode(err) == codes.NotFound:
+			case errors.Is(err, spanner.ErrRowNotFound):
 			case err != nil:
 				return err
 			default:

@@ -6,6 +6,7 @@ import copy
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 
 from scripts.check_price_spike import _load_provider_manifests
@@ -160,6 +161,86 @@ def test_an_unreviewed_override_shape_holds_the_provider(change, message):
         atlas_cloud.atlas_model_price(_mutate(change))
 
 
+def _account_row():
+    return {
+        "schema_version": "2.4", "id": "deepseek-ai/deepseek-v4.1-flash-1214", "is_ready": False,
+        "input_modalities": [{
+            "type": "text", "supported_inputs": {"max_context_length": {"unit": "token", "value": 1048576}},
+            "pricing": [
+                {"type": "prompt", "unit": "token", "cost_usd": "0.0000003"},
+                {"type": "cached_prompt", "unit": "token", "cost_usd": "0.000000006"},
+            ],
+        }],
+        "output_modalities": [{
+            "type": "text", "max_length": {"unit": "token", "value": 393216},
+            "pricing": [{"type": "completion", "unit": "token", "cost_usd": "0.0000012"}],
+        }],
+    }
+
+
+def test_account_api_tiers_begin_at_inclusive_lower_bound():
+    row = _account_row()
+    for side in ("input_modalities", "output_modalities"):
+        for charge in row[side][0]["pricing"]:
+            charge["overrides"] = [{"cost_usd": charge["cost_usd"], "when": {"prompt_tokens": {"gte": 272000}}}]
+    row["output_modalities"][0]["pricing"][0]["overrides"][0]["cost_usd"] = "0.000002"
+    normalized = atlas_cloud._account_chat(row)
+    assert normalized["context_length"] == 1048576 and normalized["max_output_tokens"] == 393216
+    assert atlas_cloud.atlas_model_price(normalized).tiers == [
+        PriceTier(271999, 300000, 1200000, 6000),
+        PriceTier(None, 300000, 2000000, 6000),
+    ]
+    row["input_modalities"][0]["pricing"][0]["overrides"][0]["when"]["prompt_tokens"]["gte"] += 1
+    with pytest.raises(ValueError, match="boundaries"):
+        atlas_cloud._account_chat(row)
+
+
+def test_account_api_rejects_ambiguous_or_non_token_rates():
+    row = _account_row()
+    pricing = row["input_modalities"][0]["pricing"]
+    pricing.append(pricing[0])
+    with pytest.raises(ValueError, match="unexpected token charge"):
+        atlas_cloud._account_chat(row)
+    pricing.pop()
+    pricing[0]["unit"] = "million tokens"
+    with pytest.raises(ValueError, match="unexpected token charge"):
+        atlas_cloud._account_chat(row)
+
+
+@pytest.fixture
+def public_tariff(monkeypatch):
+    quote = {
+        "type": "Text", "model": "zai-org/glm-5.2", "supported_protocols": ["openai.chat.completions"],
+        "price": {
+            "discount": "67",
+            "origin": {"type": "flat", "input_price": "1.4", "output_price": "4.4", "cache_price": "0.26"},
+            "actual": {"type": "flat", "input_price": "0.938", "output_price": "2.948", "cache_price": "0.174"},
+        },
+    }
+
+    def fetch(url, *, follow_redirects):
+        assert url == atlas_cloud.TARIFF_URL and not follow_redirects
+        return {"code": "200", "data": [quote]}
+
+    monkeypatch.setattr(atlas_cloud, "fetch_catalog_json", fetch)
+    return quote
+
+
+def test_discount_uses_exact_catalog_api_quote_including_rounded_cache(public_tariff):
+    account = _account_row()
+    account["id"] = public_tariff["model"]
+    account["discount_to_user"] = 0.33
+    account["input_modalities"][0]["pricing"][0]["cost_usd"] = "0.0000014"
+    account["input_modalities"][0]["pricing"][1]["cost_usd"] = "0.00000026"
+    account["output_modalities"][0]["pricing"][0]["cost_usd"] = "0.0000044"
+    row = atlas_cloud._account_chat(account)
+    atlas_cloud._discounted_quotes([row])
+    assert atlas_cloud.atlas_model_price(row).tiers == [PriceTier(None, 938000, 2948000, 174000)]
+    public_tariff["price"]["actual"]["cache_price"] = "0.260"
+    with pytest.raises(ValueError, match="disagree"):
+        atlas_cloud._discounted_quotes([atlas_cloud._account_chat(account)])
+
+
 class _Response:
     def raise_for_status(self) -> None:
         return None
@@ -182,8 +263,55 @@ class _Client:
         assert url == atlas_cloud.URL and headers["Authorization"] == "Bearer test-key"
         return _Response()
 
+    def post(self, url, headers, json, follow_redirects):
+        assert url == atlas_cloud.QUOTE_URL and not follow_redirects
+        assert headers["Authorization"] == "Bearer test-key"
+        assert json["model"] in atlas_cloud.ATLAS_IMAGES.values()
+        assert json["aspect_ratio"] == "1:1" and json["enable_base64_output"] is True
+        return httpx.Response(200, json={"code": 200, "data": {"price": "0.085714"}},
+                              request=httpx.Request("POST", url))
 
-def test_fetch_writes_price_tiers_and_keeps_the_headline(monkeypatch, tmp_path):
+
+@pytest.mark.parametrize("value", ["0.0857145", "0.085715", "NaN", None, True])
+def test_changed_atlas_job_price_blocks_refresh(value):
+    def quote(request):
+        return httpx.Response(200, json={"code": 200, "data": {"price": value}})
+
+    with httpx.Client(transport=httpx.MockTransport(quote)) as client, pytest.raises(RuntimeError):
+        atlas_cloud._image_rows(client, "test-key")
+
+
+def test_priced_1214_must_be_ready_and_pass_canary_before_launch(monkeypatch, tmp_path, public_tariff):
+    row = _account_row()
+    canonical = "deepseek/deepseek-v4.1-flash-1214"
+    manifest = tmp_path / "atlas-cloud.json"
+    monkeypatch.setenv("ATLAS_CLOUD_API_KEY", "test-key")
+    monkeypatch.setattr(atlas_cloud.httpx, "Client", _Client)
+    monkeypatch.setattr(_Response, "json", lambda self: {"data": [*_rows(), row]})
+    monkeypatch.setattr(atlas_cloud, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(atlas_cloud, "UPSTREAM_ID_MAP", {})
+    monkeypatch.setattr(atlas_cloud, "_DISCOVERED_MANIFEST_ROWS", {})
+    checked = []
+
+    def probe(**kwargs):
+        assert kwargs["require_model_match"] and kwargs["require_usage"] and kwargs["require_visible_content"]
+        checked.append(kwargs["model"])
+        return len(checked) > 1
+
+    monkeypatch.setattr(atlas_cloud, "probe_openai_chat", probe)
+    for ready, reason in [(False, "awaiting-canary"), (True, "provider-canary-failed"), (True, None), (True, None)]:
+        row["is_ready"] = ready
+        result = atlas_cloud.fetch()
+        assert result.price_holds.get(canonical) == reason
+        assert (canonical in result.price_index_model_ids) == (reason is None)
+        atlas_cloud.write_provider_manifest(result)
+        model = next(m for m in json.loads(manifest.read_text())["models"] if m["id"] == canonical)
+        assert model.get("routable", True) == (reason is None)
+        assert model["cached_input_token_price_per_m"] == 6000
+    assert checked == [row["id"], row["id"]]
+
+
+def test_fetch_writes_price_tiers_and_keeps_the_headline(monkeypatch, tmp_path, public_tariff):
     monkeypatch.setenv("ATLAS_CLOUD_API_KEY", "test-key")
     monkeypatch.setattr(atlas_cloud.httpx, "Client", _Client)
     committed = json.loads(COMMITTED.read_text(encoding="utf-8"))
@@ -198,6 +326,11 @@ def test_fetch_writes_price_tiers_and_keeps_the_headline(monkeypatch, tmp_path):
 
     rows = {row["id"]: row for row in json.loads(manifest.read_text(encoding="utf-8"))["models"]}
     codex = rows["openai/gpt-6-sol-codex"]
+    for mid, native in atlas_cloud.ATLAS_IMAGES.items():
+        assert rows[mid]["upstream_id"] == native
+        assert rows[mid]["endpoints"] == ["images"]
+        assert rows[mid]["fixed_output_price_microdollars"] == {"1k": 85_714}
+        assert rows[mid].get("routable") is not False
     # The headline (what the spike gate and /v1/models compare) is the base tier.
     assert (codex["input_token_price_per_m"], codex["output_token_price_per_m"],
             codex["cached_input_token_price_per_m"]) == (2_000_000, 10_000_000, 200_000)

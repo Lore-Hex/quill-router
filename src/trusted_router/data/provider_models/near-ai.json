@@ -48,7 +48,7 @@
       "confidential_compute": true,
       "context_length": 262144,
       "routable": false,
-      "routable_reason": "direct-endpoint-mismatch"
+      "routable_reason": "direct-endpoint-retired"
     },
     {
       "display_name": "openai/gpt-oss-120b",
@@ -69,7 +69,7 @@
       "confidential_compute": true,
       "context_length": 131072,
       "routable": false,
-      "routable_reason": "direct-endpoint-mismatch"
+      "routable_reason": "direct-endpoint-retired"
     },
     {
       "display_name": "Qwen/Qwen3-VL-30B-A3B-Instruct",
@@ -116,7 +116,7 @@
       "confidential_compute": true,
       "context_length": 262144,
       "routable": false,
-      "routable_reason": "direct-endpoint-mismatch"
+      "routable_reason": "direct-endpoint-retired"
     },
     {
       "display_name": "Qwen/Qwen3.6-27B-FP8",
@@ -138,7 +138,7 @@
       "confidential_compute": true,
       "context_length": 262144,
       "routable": false,
-      "routable_reason": "direct-endpoint-mismatch"
+      "routable_reason": "direct-endpoint-retired"
     },
     {
       "display_name": "Qwen/Qwen3.6-35B-A3B-FP8",
@@ -263,9 +263,9 @@
       "cached_input_token_price_per_m": 12000
     }
   ],
-  "source": "https://completions.near.ai/endpoints",
+  "source": "https://cloud-api.near.ai/v1/models",
   "pricing_source": "https://cloud-api.near.ai/v1/models",
-  "generated_at": "2026-12-12T12:02:16Z",
+  "generated_at": "2026-12-19T03:16:29Z",
   "price_scale": "microdollars_per_million",
   "model_count": 11
 }

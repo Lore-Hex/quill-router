@@ -314,7 +314,7 @@ func (l *Lease) adopt(row store.DrainRow) error {
 	}
 	t := terminalOf{kind: kind, drain: row.RecordID}
 	if kind == record.Settle {
-		t.charge, t.digest = row.Charge, row.Digest
+		t.charge, t.digest, t.origin = row.Charge, row.Digest, row.SettleOrigin()
 	}
 	raised, ok := add(l.allocation, row.DoorRaise)
 	if !ok {
@@ -352,18 +352,20 @@ func gather[T any](l *Lease, visit func(h *hold) (T, bool)) []T {
 // charge, when its records carry one (Config.RecordCeiling), as the
 // auditor's reap record states it.
 type dueReap struct {
-	Lease      string    `json:"lease"`
-	Auth       string    `json:"a"`
-	Estimate   int64     `json:"est"`
-	Ceiling    int64     `json:"ceil,omitempty"`
-	Charge     int64     `json:"charge"`
-	Deadline   time.Time `json:"deadline"`
-	GatewaySeq int64     `json:"gseq"`
-	Hash       []byte    `json:"hash"`
-	Usage      int64     `json:"usage"`
-	OwnerSeq   int64     `json:"snap"`
-	Basis      []byte    `json:"basis"`
-	Boot       []byte    `json:"boot"`
+	Lease      string         `json:"lease"`
+	Auth       string         `json:"a"`
+	Estimate   int64          `json:"est"`
+	Ceiling    int64          `json:"ceil,omitempty"`
+	Charge     int64          `json:"charge"`
+	Deadline   time.Time      `json:"deadline"`
+	GatewaySeq int64          `json:"gseq"`
+	Hash       []byte         `json:"hash"`
+	Usage      int64          `json:"usage"`
+	OwnerSeq   int64          `json:"snap"`
+	Basis      []byte         `json:"basis"`
+	Boot       []byte         `json:"boot"`
+	Counts     *record.Counts `json:"counts,omitempty"`
+	Endpoint   string         `json:"endpoint,omitempty"`
 }
 
 // due are the lease's open holds whose last heartbeat's deadline plus the
@@ -378,7 +380,7 @@ func (l *Lease) due(now time.Time, grace time.Duration) []dueReap {
 		}
 		return dueReap{Lease: l.id, Auth: h.auth, Estimate: h.estimate, Ceiling: l.recordCeiling(h),
 			Charge: h.running, Deadline: h.deadline.UTC(), GatewaySeq: h.gatewaySeq, Hash: h.hash, Usage: h.usage,
-			OwnerSeq: h.snapSeq, Basis: h.basis, Boot: h.boot}, true
+			OwnerSeq: h.snapSeq, Basis: h.basis, Boot: h.boot, Counts: h.counts, Endpoint: h.endpoint}, true
 	})
 	slices.SortFunc(out, func(a, b dueReap) int { return strings.Compare(a.Auth, b.Auth) })
 	return out

@@ -50,6 +50,7 @@ from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-c
     FUSION_CODE_MODEL_ID,
     FUSION_MODEL_ID,
     GATEWAY_PREPAID_PROVIDER_SLUGS,
+    GRADE_MEMBERS,
     IRIS_1_0_MODEL_ID,
     IRIS_2_0_MODEL_ID,
     IRIS_3_0_MODEL_ID,
@@ -181,7 +182,9 @@ from trusted_router.catalog_ingest import (  # noqa: F401 - used by import-time 
     _rerank_models,
     _supplemental_provider_models_and_endpoints,
 )
+from trusted_router.catalog_privacy import endpoint_meets_privacy_requirement
 from trusted_router.closed_weight_routes import closed_weight_route_disallowed
+from trusted_router.gateway_confidential_routes import gateway_supports_floor
 from trusted_router.partner_billing import (
     PARASAIL_LIBERTY_2_0_INPUT_MICRODOLLARS_PER_MILLION,
     PARASAIL_LIBERTY_2_0_MINIMUM_CHARGE_MICRODOLLARS,
@@ -996,8 +999,16 @@ _DECISION_MODELS = _decision_models()
 _INGESTED_MODELS, _INGESTED_ENDPOINTS = _ingested_models_and_endpoints(
     at=CATALOG_RESOLVED_AT,
 )
+# Old holds can outlive a provider's listing. Keep their exact model and
+# endpoint outside MODELS and MODEL_ENDPOINTS, even for the last host.
+DELISTED_CHAT_SETTLEMENT_ROUTES: dict[str, tuple[Model, ModelEndpoint]] = {}
+# The same for rows held for another reason. Their tariff can change while
+# held, so it never prices a settlement: a refund charges nothing, and a
+# settlement needs the prices its authorization froze.
+HELD_CHAT_SETTLEMENT_ROUTES: dict[str, tuple[Model, ModelEndpoint]] = {}
 _SUPPLEMENTAL_MODELS, _SUPPLEMENTAL_ENDPOINTS = _supplemental_provider_models_and_endpoints(
-    at=CATALOG_RESOLVED_AT,
+    at=CATALOG_RESOLVED_AT, delisted=DELISTED_CHAT_SETTLEMENT_ROUTES,
+    held=HELD_CHAT_SETTLEMENT_ROUTES,
 )
 _HELD_DECISION_MODELS, _HELD_DECISION_ENDPOINTS = _supplemental_provider_models_and_endpoints(
     at=CATALOG_RESOLVED_AT, held_decisions_only=True,
@@ -1183,6 +1194,18 @@ _VIDEO_MODELS: dict[str, Model] = {
         name="MiniMax Hailuo 3 (H3)",
         provider="minimax",
         context_length=7_000,
+        supports_chat=False,
+        supports_video=True,
+        input_modalities=("text", "image", "audio", "video"),
+        output_modalities=("video",),
+        prepaid_available=True,
+        byok_available=False,
+    ),
+    "sand-ai/magi-2": Model(
+        id="sand-ai/magi-2",
+        name="Sand AI MAGI-2",
+        provider="fal",
+        context_length=15_000,
         supports_chat=False,
         supports_video=True,
         input_modalities=("text", "image", "audio", "video"),
@@ -1742,6 +1765,7 @@ _NATIVE_VIDEO_UPSTREAM_IDS = {
         ("atlas-cloud", "minimax/h3/text-to-video"),
     ),
     "minimax/h3-max": (("fal", "minimax/h3-max/text-to-video"),),
+    "sand-ai/magi-2": (("fal", "sand-ai/magi-2/text-to-video"),),
     # Vertex serves the GA Veo 3.1 models directly. AI Studio's preview ids
     # retire on 2026-10-22 (provider_lifecycle) and drop out then.
     "google/veo-3.1": (
@@ -1924,6 +1948,37 @@ for _proxy_id, _backing_id in PRIVATE_PROXY_MODEL_TARGETS.items():
 # Copy listing aliases' routes after normalization: reviewed contracts are keyed
 # by the alias's own id, so a copy made earlier lost what they grant (tools).
 consolidate_model_routes(MODELS, MODEL_ENDPOINTS)
+
+
+def _has_confidential_route(model_id: str) -> bool:
+    """A current Credits route at the confidential floor the gateway admits:
+    what a plain Pool grade needs (token_auction.offerable applies the same rule).
+    Retirement is judged at the build instant (the registry reads the lifecycle
+    clock once); freshness on the catalog's own clock, as offerable does."""
+    return any(
+        ep.model_id == model_id
+        and ep.usage_type == "Credits"
+        and ep.catalog_is_current()
+        and not provider_model_retired(ep.provider, ep.model_id, ep.upstream_id, at=CATALOG_RESOLVED_AT)
+        and endpoint_meets_privacy_requirement(ep, PRIVACY_TIER_CONFIDENTIAL)
+        and gateway_supports_floor(ep, (PRIVACY_TIER_CONFIDENTIAL,))
+        for ep in MODEL_ENDPOINTS.values()
+    )
+
+
+# A Pool order in a plain grade that misses its deadline buys at the normal
+# price through trustedrouter/<grade> with a confidential floor. When none of
+# the grade's most-traded members has a confidential route, the pool also gets
+# the grade's most-traded member that does, so that fallback still has a model.
+for _tier_model_id, _grade_members in GRADE_MEMBERS.items():
+    _tier_pool = TIER_MODEL_ORDERS[_tier_model_id]
+    if not any(_has_confidential_route(member) for member in _tier_pool):
+        _confidential = next(
+            (m for m in _grade_members if m not in _tier_pool and _has_confidential_route(m)),
+            None,
+        )
+        if _confidential is not None:
+            TIER_MODEL_ORDERS[_tier_model_id] = (*_tier_pool, _confidential)
 
 
 # Build tier aliases after ingestion and normalization so their context window

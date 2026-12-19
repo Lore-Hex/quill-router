@@ -41,7 +41,7 @@
   <div class="panel-head pool-wrap">
     <div>
       <h2>Offers</h2>
-      <p>Everyone with access to {{ selected_provider }} on this site can see and change these offers.</p>
+      <p>Everyone with access to {{ selected_provider }} on this site can see these offers. Only its admins can change them{% if not can_change_offers %}; you can view them{% endif %}.</p>
     </div>
     <span class="pill">{{ offers|length }} offer{{ '' if offers|length == 1 else 's' }}</span>
   </div>
@@ -57,7 +57,9 @@
             <h3>{{ offer.display_name }} <code class="mono">{{ offer.model }}</code></h3>
             <span class="pill">{{ offer.grade_label }} grade</span>
           </div>
-          {% if offer.status == 'live' %}
+          {% if offer.not_selling %}
+          <span class="pill warn">On, not selling{{ ': model left this grade' if offer.left_grade else '' }}</span>
+          {% elif offer.status == 'live' %}
           <span class="pill good">On</span>
           {% elif offer.paused_for_errors %}
           <span class="pill warn">Off: stopped after errors</span>
@@ -68,10 +70,14 @@
           {% endif %}
         </div>
         <div class="panel-body">
-          {% if offer.paused_for_errors %}
+          {% if offer.left_grade %}
+          <p class="warning-note">This model is no longer in the {{ offer.grade_label }} grade of today's index, so this offer gets no work. It stays on: it sells again if the model returns to this grade. Withdraw it to stop for good.</p>
+          {% elif offer.not_selling %}
+          <p class="warning-note">This model is still in the {{ offer.grade_label }} grade, but this provider's route for it no longer qualifies for Pool (for example it was retired, or is not confidential enough for this grade), so this offer gets no work. It stays on and sells again once the route qualifies. Withdraw it to stop for good.</p>
+          {% elif offer.paused_for_errors %}
           <p class="warning-note">Pool recorded an upstream error. New automatic cooldowns stop Pool work across this provider for 15 minutes; the alert email gives the end time. Older indefinite holds still need a manual restart.</p>
           {% elif offer.status == 'suspended' %}
-          <p class="warning-note">Suspended by the exchange: it cannot be turned on or paused until the suspension is lifted. Contact support. You can still withdraw it.</p>
+          <p class="warning-note">Suspended by the exchange: it cannot be turned on or paused until the suspension is lifted. Contact support.{% if can_change_offers %} You can still withdraw it.{% endif %}</p>
           {% endif %}
           <div class="metrics">
             <div class="metric">
@@ -100,6 +106,7 @@
             </div>
           </div>
 
+          {% if can_change_offers %}
           <div class="key-actions statusline">
             {% if offer.status == 'live' %}
             <form method="post" action="/provider/{{ selected_provider_url }}/offers/{{ offer.offer_id_url }}/pause">
@@ -163,6 +170,7 @@
               <button class="btn" type="submit">Change capacity</button>
             </form>
           </details>
+          {% endif %}
         </div>
       </article>
       {% endfor %}
@@ -191,6 +199,8 @@
     {% else %}
     <p>No model qualifies today.</p>
     {% endif %}
+    {% elif create_state == 'viewer' %}
+    <p class="warning-note">Only an admin of {{ selected_provider }} can offer a model. You can view this provider's offers.</p>
     {% elif create_state == 'not_allowed' %}
     <p class="warning-note">Pool is not open to this account yet.</p>
     {% elif create_state == 'no_managed_account' %}
