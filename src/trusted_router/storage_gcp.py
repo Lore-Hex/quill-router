@@ -5881,6 +5881,7 @@ class SpannerStore(OperationalAnalyticsReads):
         fastpath_envelope: str,
         fastpath_end_of_life: str | None,
         fastpath_lease_id: str | None = None,
+        fastpath_mark: Callable[[GatewayAuthorization], str | None] | None = None,
         created_at: dt.datetime | None,
         window_decision: Any,
     ) -> tuple[Any, GatewayAuthorization | None]:
@@ -5971,6 +5972,8 @@ class SpannerStore(OperationalAnalyticsReads):
         authorization.fastpath_envelope = fastpath_envelope
         authorization.fastpath_end_of_life = fastpath_end_of_life
         authorization.created_at = when.isoformat().replace("+00:00", "Z")
+        if fastpath_mark is not None and fastpath_lease_id is not None:
+            authorization.lease_mark = fastpath_mark(authorization)
         # Whether a run of the callback has finished its statements. The
         # client sends a commit only after a run returns, so until one has,
         # nothing of ours can have applied and a failure is the request's
@@ -6879,6 +6882,7 @@ class SpannerStore(OperationalAnalyticsReads):
         fastpath_envelope: str | None = None,
         fastpath_end_of_life: str | None = None,
         fastpath_lease_id: str | None = None,
+        fastpath_mark: Callable[[GatewayAuthorization], str | None] | None = None,
         lease_headroom_503: bool = False,
         lease_headroom_floor: int = 0,
     ) -> tuple[str, GatewayAuthorization | None]:
@@ -7083,6 +7087,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 fastpath_envelope=fastpath_envelope,
                 fastpath_end_of_life=fastpath_end_of_life,
                 fastpath_lease_id=fastpath_lease_id,
+                fastpath_mark=fastpath_mark,
                 created_at=created_at,
                 window_decision=window_decision,
             )

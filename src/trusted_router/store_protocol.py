@@ -1598,6 +1598,7 @@ class TypedBillingStore(Protocol):
         fastpath_envelope: str | None = ...,
         fastpath_end_of_life: str | None = ...,
         fastpath_lease_id: str | None = ...,
+        fastpath_mark: Callable[[GatewayAuthorization], str | None] | None = ...,
         lease_headroom_503: bool = ...,
         lease_headroom_floor: int = ...,
     ) -> tuple[str, GatewayAuthorization | None]: ...

@@ -63,6 +63,7 @@ import dataclasses
 import datetime as real_dt
 import hashlib
 import importlib.util
+import itertools
 import json
 import os
 import random
@@ -73,7 +74,7 @@ import tempfile
 import time
 import types
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -100,7 +101,14 @@ from pydantic import ValidationError  # noqa: E402
 from scripts.fastpath import affinity_rule  # noqa: E402
 from tests.fakes.spanner import _FakeTransaction, _SpannerModule, make_fake_store  # noqa: E402
 from tests.test_fastpath_frontdoor import _Door, _transport  # noqa: E402
-from trusted_router import gateway_timing, storage_gcp, storage_gcp_keys  # noqa: E402
+from trusted_router import (  # noqa: E402
+    gateway_timing,
+    request_body_limit,
+    routing_state,
+    storage_gcp,
+    storage_gcp_io,
+    storage_gcp_keys,
+)
 from trusted_router.auth import is_api_key_expired  # noqa: E402
 from trusted_router.authorize_candidates import HOLD_OUTPUT_TOKENS  # noqa: E402
 from trusted_router.catalog_data import MONITOR_MODEL_ID, PROVIDERS, Model, ModelEndpoint  # noqa: E402
@@ -140,9 +148,11 @@ from trusted_router.services.edge_policy_publisher import (  # noqa: E402
     admission_workspaces,
     edge_leased,
     edge_streams_on,
+    settle_marks,
     ticket_authority,
     typed_records,
 )
+from trusted_router.services.fastpath_marks import STEP_SETTLES, held_back, share  # noqa: E402
 from trusted_router.spend_windows import enforced_window_limits, key_window_limits  # noqa: E402
 from trusted_router.stage_d import ESTIMATED_USAGE_SNAPSHOT_MODELS  # noqa: E402
 from trusted_router.storage import configure_store, typed_billing_store  # noqa: E402
@@ -198,6 +208,11 @@ BOOT_JWK = normalize_receipt_jwk(
 BOOT_KID = receipt_kid(BOOT_JWK)
 ENVELOPE, END_OF_LIFE = "sealed-e2-p1-test-envelope", "2026-10-19T05:00:00Z"
 ADMIT = {"Status": "admitted", "Envelope": ENVELOPE, "EndOfLife": END_OF_LIFE}
+# The same from an owner that names its lease, which the row keeps: the only
+# kind whose authorization may have a mark (_run_case opens the lease).
+ADMIT_LEASE = {**ADMIT, "Lease": "lease-e2-marks-0000000"}
+# The edge policy's members that say whose settles are marked.
+SETTLE_MARK_MEMBERS = ("fastpath_settle_mark_workspaces", "fastpath_settle_mark_percent")
 REFUND_WON = {"Status": "won", "Kind": "refund", "Charge": 0}
 SALT = hashlib.sha256(b"e2 p1 synthetic salt").hexdigest()
 FRONT_DOOR = "10.0.0.1:8080"
@@ -249,14 +264,20 @@ def patched(target: Any, name: str, value: Any) -> Iterator[None]:
         setattr(target, name, original)
 
 
+MONOTONIC = 1_000_000.0
+
+
 @contextlib.contextmanager
 def pinned(at: real_dt.datetime, seed: str) -> Iterator[None]:
     """Pin the route's clock readings to ``at`` and every uuid4 to ``seed``.
 
     The route reads the clock through its module's ``dt`` and through a
     function-local ``import datetime``; both see a datetime module whose
-    ``datetime.now`` answers ``at``. uuid4 answers a sequence derived from
-    the seed, so a case's ids do not depend on the cases before it.
+    ``datetime.now`` answers ``at``. The store's budget for its calls and the
+    routing state's session ages read ``time.monotonic``, which stands still,
+    and the time a request's body may take is never up, so a slow machine spends
+    none of them. uuid4 answers a sequence derived from the seed, so a case's ids
+    do not depend on the cases before it.
     """
 
     class _Pinned(real_dt.datetime, metaclass=_InstantMeta):
@@ -271,8 +292,16 @@ def pinned(at: real_dt.datetime, seed: str) -> Iterator[None]:
     saved = sys.modules["datetime"], gateway.dt, uuid.uuid4
     sys.modules["datetime"], gateway.dt = pinned_module, pinned_module  # type: ignore[assignment]
     uuid.uuid4 = lambda: _seeded_uuid(f"{seed}#{next(counter)}")  # type: ignore[assignment]
+    still = types.SimpleNamespace(**{**vars(time), "monotonic": lambda: MONOTONIC})
+
+    async def in_time(received: Awaitable[Any], *, timeout: float) -> Any:
+        return await received
+
+    uploads = types.SimpleNamespace(wait_for=in_time,
+                                    get_running_loop=lambda: types.SimpleNamespace(time=lambda: MONOTONIC))
     try:
-        with ROUTING.fixture_catalog(at):
+        with ROUTING.fixture_catalog(at), patched(storage_gcp_io, "time", still), \
+                patched(routing_state, "time", still), patched(request_body_limit, "asyncio", uploads):
             yield
     finally:
         sys.modules["datetime"], gateway.dt, uuid.uuid4 = saved  # type: ignore[assignment]
@@ -516,6 +545,12 @@ def settings_for(policy: dict[str, Any], key: dict[str, Any]) -> Settings:
         # A stream's ceiling beside its hold (docs/design/fast-admission-streams.md
         # section 12.4, PR 4), off unless the case's policy names it.
         fastpath_stream_ceiling=policy.get("fastpath_stream_ceiling", False),
+        # Whose settles are marked (docs/design/fast-admission-terminals.md
+        # section 4.1), nobody's unless the case's policy names a workspace or
+        # a percent.
+        fastpath_settle_mark_workspaces=",".join(policy.get("fastpath_settle_mark_workspaces", ())),
+        fastpath_settle_mark_percent=policy.get("fastpath_settle_mark_percent", 0),
+        fastpath_full_record=any(name in policy for name in SETTLE_MARK_MEMBERS),
     )
 
 
@@ -573,6 +608,7 @@ def edge_policy_body(policy: dict[str, Any], key: dict[str, Any], at: real_dt.da
         **({"fastpath_edge_streams": True} if edge_streams_on(settings) else {}),
         **({"fastpath_edge_hosted_decide": True} if settings.fastpath_edge_hosted_decide == "on" else {}),
         **({"fastpath_stream_ceiling": True} if settings.fastpath_stream_ceiling else {}),
+        **settle_marks(settings),
     }
 
 
@@ -842,7 +878,8 @@ def front_door(answers: dict[str, Any] | None) -> Iterator[_Door]:
     door = _Door({"/v1/authorize": dict(answers or {}), "/v1/refund": dict(REFUND_WON)})
     transport = _transport({FRONT_DOOR: door}, down=frozenset() if answers is not None else {FRONT_DOOR})
     with patched(gateway, "_fastpath_client", fd.FrontDoorClient(
-        lambda _budget: (FRONT_DOOR,), timeout_seconds=1.5, clock=lambda: 0.0, transport=transport,
+        # The budget is real time, whatever the clock says, so it is a hang's alone.
+        lambda _budget: (FRONT_DOOR,), timeout_seconds=120.0, clock=lambda: 0.0, transport=transport,
     )):
         yield door
 
@@ -908,6 +945,14 @@ def _eol(answer: dict[str, Any]) -> str:
     return re.sub(r"(\.\d{6})\d+", r"\1", text)
 
 
+def _authorization_row(row: dict[str, Any]) -> dict[str, Any]:
+    """The authorization's columns as the insert wrote them, its mark only when
+    it has one. Its lease's id is left out: the edge has it from the admission,
+    and the store's own tests hold it."""
+    written = {k: v for k, v in row.items() if k != "lease_id" and (k != "lease_mark" or v is not None)}
+    return _row_timestamps(written, ("created_at", "terminal_at", "started_at", "heartbeat_at"))
+
+
 def _row_timestamps(row: dict[str, Any], names: tuple[str, ...]) -> dict[str, Any]:
     return {f"{name}_us" if name in names else name: _us(value) if name in names else value
             for name, value in row.items()}
@@ -933,14 +978,14 @@ def _seeded_routing_state(case: dict[str, Any], sessions: tuple[tuple[str, float
                           region: str | None) -> RoutingState:
     """A fresh process-local routing state (the route's is per process and
     seeded only by settle), remembering each (endpoint, age in seconds) under
-    the case's session. ``rank`` reads the monotonic clock, so an age past
+    the case's session. ``rank`` reads the pinned monotonic clock, so an age past
     600 s is an expired session."""
     state = RoutingState()
     if sessions:
         body = json.loads(case["request"]["body"])
         assert region is not None
         for endpoint_id, age in sessions:
-            state.remember(_session_key(case["_world"], body, region), endpoint_id, now=time.monotonic() - age)
+            state.remember(_session_key(case["_world"], body, region), endpoint_id, now=MONOTONIC - age)
     return state
 
 
@@ -1071,6 +1116,9 @@ def _run_case(case: dict[str, Any], sessions: tuple[tuple[str, float], ...], *,
             if response.status_code != 200:
                 raise AssertionError(f"{case['name']}: a prior request failed: {response.text}")
         world_rows = stored(database, world)
+        if "Lease" in (case["_front_door"] or {}):
+            database.fastpath_leases[case["_front_door"]["Lease"]] = {
+                "workspace_id": world["workspace"]["id"], "state": "open", "retire_at": None, "admit_floor": None}
         door = stack.enter_context(front_door(case["_front_door"]))
         recorder = _Recorder()
         stack.enter_context(patched(gateway, "_gateway_authorize_fingerprint", recorder))
@@ -1133,8 +1181,7 @@ def _run_case(case: dict[str, Any], sessions: tuple[tuple[str, float], ...], *,
             "fingerprint_material": material,
             "idempotency_scope": reservation["idempotency_scope"],
             "timing": data["timing"],
-            "authorization_row": _row_timestamps(authorization, ("created_at", "terminal_at", "started_at",
-                                                                 "heartbeat_at")),
+            "authorization_row": _authorization_row(authorization),
             "reservation_row": _reservation_row(reservation),
         }
 
@@ -1421,6 +1468,30 @@ def streams_cases(add: Any) -> None:
         body={"api_key_hash": DEFAULT_KEY["hash"], "api_key_lookup_hash": None, "stream": True}, policy=streams)
 
 
+def settle_mark_cases(add: Any) -> None:
+    """Whose settles the auditor records (docs/design/fast-admission-terminals.md
+    section 4.1): a leased stream of a workspace that the policy names, or of
+    its percent, has its row marked, but for one in a hundred by the
+    authorization's id. The ids come of the cases' names."""
+    named = {**STREAMS_POLICY, "fastpath_settle_mark_workspaces": [COHORT_WS]}
+    stream = {"model": GEMINI, "stream": True}
+
+    def mark(name: str, *, policy: dict[str, Any], body: dict[str, Any], held: bool = False, **more: Any) -> None:
+        tries = (f"answer:mark:{name}:{n}" for n in itertools.count())
+        case = next(c for c in tries if held_back(case_ids(c)["authorization_id"], STEP_SETTLES) is held)
+        add(case, body=body, policy=policy, door=ADMIT_LEASE, **more)
+
+    mark("named", policy=named, body=stream)
+    mark("named:held_back", policy=named, body=stream, held=True)
+    mark("named:route_responses", policy=named, body={**stream, "route_type": "responses"})
+    mark("named:not_streamed", policy=named, body={"model": GEMINI})
+    mark("named:read_back", policy=named, body=stream, insert="unknown_landed")
+    edge = share(COHORT_WS, STEP_SETTLES)
+    for percent in (edge, edge + 1, 100):
+        mark(f"percent:{percent}", policy={**STREAMS_POLICY, "fastpath_settle_mark_percent": percent}, body=stream)
+    mark("named:and_percent", policy={**named, "fastpath_settle_mark_percent": 1}, body=stream)
+
+
 def cases() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
 
@@ -1639,6 +1710,7 @@ def cases() -> list[dict[str, Any]]:
     add("pass:body.stream", "body.stream", body={"stream": True})
     add("pass:body.stream:stage_d_ok", "body.stream", body={"stream": True, "model": GEMINI})
     streams_cases(add)
+    settle_mark_cases(add)
     for tier in ("auto", "priority", "flex", "default"):
         add(f"pass:body.service_tier:{tier}", "body.service_tier", body={"model": GEMINI, "service_tier": tier})
     # A cache affinity key (G13, §1 item 5): Python's order comes from a

@@ -800,6 +800,7 @@ func Decide(in DecideInputs) Decided {
 		Estimate:               res.ModelEstimate,
 		StageDReason:           stageD,
 		BootKid:                in.Request.Boot.Kid,
+		MarksSettles:           policy.MarksSettles(key.WorkspaceID),
 	}
 	if r.Async.V1 {
 		// The additions Python splices in (shape A or B). Edge tickets
