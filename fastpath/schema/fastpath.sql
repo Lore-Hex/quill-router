@@ -544,8 +544,8 @@ CREATE INDEX tr_lease_staged_by_lease ON tr_lease_staged (workspace_id, lease_id
 -- but for the usage of a key with no counters. authorization_id is the lease's id for it,
 -- which the pack has, and not its row's. winner is the pack's entry, with its
 -- digest, origin and publish interval; record is the staged record, if there
--- was one. searched_to is the last archive file the repair worker has read,
--- so it resumes after it. Not a child of the lease, so it does not expire
+-- was one. searched_to is for whoever looks for a record in the archive, to keep
+-- how far they read. Not a child of the lease, so it does not expire
 -- with it, and no policy deletes a row: the transaction that settles the
 -- authorization from here does, or a person. Empty while all is well, and
 -- as large as what went wrong otherwise, so it is read a page at a time, by

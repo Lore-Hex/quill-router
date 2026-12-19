@@ -410,7 +410,7 @@ fi
 wait_index_read_write tr_lease_staged_by_lease
 
 # Section 4.4: the winners the auditor could not write to their rows, for the
-# repair worker or a person. Not a child of the lease, so it does not expire
+# repair pass or a person. Not a child of the lease, so it does not expire
 # with it, and no policy deletes a row: what settles the authorization does.
 if table_exists tr_lease_quarantine; then
   log "tr_lease_quarantine: already present"

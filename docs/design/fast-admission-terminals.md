@@ -732,11 +732,11 @@ from the reaper's scan, which is no census.
 A record whose lease, authorization, workspace or key is not that row's,
 whose charge is not the winner's, or that cannot be read, is never written: it
 moves to §4.4's table and pages, and does not hold up its batch. So does a
-winner whose record is not staged ten minutes after its pack was committed, a
-time step 8 adds to the pack, which has none today, and only in a transaction
-that reads that it is still not staged; until then it waits, and the pack's
-other winners are written. That move comes with the repair worker, which is its
-way back: before it, such a winner waits, and `pending_work_overdue` pages. The record topic, the stager's
+winner whose record is still not staged ten minutes after the sweep first came
+to its pack, and only in a transaction that reads that it is not and that the
+pack's work is not done; until then it waits, and the pack's other winners are
+written. The pack then goes on without it. A node that starts anew counts
+anew, so the wait is only ever longer. The record topic, the stager's
 subscription and the archive's subscription keep messages 31 days, Pub/Sub's
 most (`infra/fastpath.tf`), and the archive keeps every record it has
 written. Two pages watch the two subscriptions that keep a
@@ -749,13 +749,22 @@ the lease's books, and the daily check (§9) finds a charge with no record.
 
 A winner moved to that table for want of its record is not lost. Its row is
 open, so its lease is not retired (§4.1), and the stager still stages a late
-record. A repair worker, not the pack, then writes each such winner from the
-staged record once it arrives, with the auditor's writes and guards (§4.4), in
-a transaction that also clears it from the table, and pages until then.
+record. Each minute a repair pass on every auditor node, not the pack, reads the
+table and finishes each such winner whose record is staged by now, as its pack
+would have: it publishes its outcome and writes its records, and then its rows,
+with the auditor's writes and guards (§4.4), in a transaction that also clears
+it from the table. Until then it pages, at each pass. A pack that went on
+without a winner leaves its staged records where they are, for the pass, and
+they go once the lease retires. An entry whose lease has retired is cleared with
+nothing written: no open row names that lease, so the settle was Python's to
+write, and is written.
 
-Once the stager's subscription has dropped the message, after its 31 days,
-the worker searches the archive, whose files are named by the minute they were
-written. The archive's own subscription keeps a message it has not yet
+Once the stager's subscription has dropped the message, after its 31 days, the
+archive has it, in files named by the minute they were written. By then the
+entry has paged for a month, so this is a person's to do, not a program's:
+they find the message and publish it to the record topic again as it was
+(`docs/runbooks/fastpath-alerts.md`), and the stager and the pass do the rest,
+under the same guards. The archive's own subscription keeps a message it has not yet
 written for 31 days and then drops it, so a record published at a time T is
 in a file written between T and 31 days after T, or nowhere; the lag alert
 bounds nothing. When the terminal was logged bounds nothing either: an owner
@@ -763,19 +772,14 @@ holds a terminal back behind records it failed to publish, and logs it later.
 So the front door carries the full record's publish interval, from when it
 began publishing to when the publish was acknowledged, beside its digest: on
 the owner's terminal, on the drain-log row, in the pack and in the quarantine
-entry. The message's own publish time lies inside it. The worker reads the
+entry. The message's own publish time lies inside it. The search reads the
 files in name order from a minute before the interval begins, for clock skew,
-matching each message's authorization attribute and the digest of its bytes,
-and stores how far it has read, so it resumes. It stops at the record, or at
-31 days and a minute after the interval ends, when a record found nowhere
-pages for a person. The owner's terminal record gains the interval as it
+and matches each message's authorization attribute and the digest of its bytes.
+It ends at the record, or at 31 days and a minute after the interval ends. The
+owner's terminal record gains the interval as it
 gains heartbeat fields (§5.2): every reader takes the new fields in one
-release, and the owner writes them in the next. Step 8 gives
-the nodes read access to the record archive, which they lack today, and tests
-the repair with neither the staged record nor the topic's copy left, the
-archive's writer delayed past its alert, and the owner's terminal held back
-behind failed publishes. A record that does not match its row stays for a
-person.
+release, and the owner writes them in the next. A record that does not match
+its row stays for a person.
 
 ### 4.4 One writer
 
@@ -1019,7 +1023,7 @@ arrive. The design's other such writes have one:
   nothing.
 - A pack's done mark is on the pack, and goes with it.
 - A quarantine is skipped by what the authorization row says, not by the table,
-  and the repair worker clears an entry in the transaction that settles its
+  and the repair pass clears an entry in the transaction that settles its
   row.
 - A key's follow-up row is fenced by its claim id, and a workspace's row, which
   keys the refill, is never deleted (§4.5).
@@ -1161,7 +1165,7 @@ request on a wire that refused the settle ending in the error before it asks
 the lease, a 404 for rows retention deleted ending only a terminal whose
 request was recorded. `WinnerRepair` models how a won settle comes to be
 written: a winner quarantined for want of its record, its lease kept by its
-open row, written by the repair worker, two auditor nodes working one pack at
+open row, written by the repair pass, two auditor nodes working one pack at
 once, and the lease retired only by the sweep, once no open row names it, a
 backfilled row included, and a row the edge inserts late fenced by the lease's
 retirement; and a winner whose rows retention deleted before a pack worked
@@ -1511,7 +1515,7 @@ it (step 5).
 | 7 | The auditor compares that record with Python's rows, writing none | Go | a flag |
 | 7a | The prerequisites in §3: leased and `async-v1` settles check the refill once booked, lease-aware in the check and the claim; `async-v1` settles send budget emails and record milestones | router | revert |
 | | **Gate: match** | | |
-| 8 | **Stage A:** the auditor can write, on every node, with the envelope keys passed to it, its writes made per batch (§4.4), the pack's commit time, the repair worker and its archive search (§4.3), the record archive's read access, and the follow-up rows (§4.5), whose DDL is run by hand before the change merges; the control plane drains the follow-ups, for the refill, the budget email and the milestone; the settlement status and recovery reads ask the owner, then the stored winner, then the row (§4.6); the older wire's marked settle is priced from the row's frozen facts (§4.2); the edge policy's mark list reaches every node before the router publishes it; Python verifies tickets with a key set that keeps a retired key 55 hours (§5.1); a test holds every workspace the enabler leaves out, the probes' and the rollout's among them, off every edge policy workspace list (§5.2). Then mark one workspace, then 10%, then all | DDL, then Go, then router | unmark (§4.1); the status reads stay |
+| 8 | **Stage A:** the auditor can write, on every node, with the envelope keys passed to it, its writes made per batch (§4.4), the repair pass (§4.3), and the follow-up rows (§4.5), whose DDL is run by hand before the change merges; the control plane drains the follow-ups, for the refill, the budget email and the milestone; the settlement status and recovery reads ask the owner, then the stored winner, then the row (§4.6); the older wire's marked settle is priced from the row's frozen facts (§4.2); the edge policy's mark list reaches every node before the router publishes it; Python verifies tickets with a key set that keeps a retired key 55 hours (§5.1); a test holds every workspace the enabler leaves out, the probes' and the rollout's among them, off every edge policy workspace list (§5.2). Then mark one workspace, then 10%, then all | DDL, then Go, then router | unmark (§4.1); the status reads stay |
 | 9 | The owner enforces what the row's heartbeat transaction does (§5.2, item 2), answers a check of a heartbeat without logging or keeping it, and says in each answer the sequence it held before, as the row's transaction now returns the row's (§8, step 12's gate) | Go, then router | revert |
 | 10 | Settles reach the edge, on replaced nodes, which prices beside Python; the policy publisher stops tying the route's decision to hosted decide; the billing 5xx alert reads the edge's answers, and the 5xx gate counts the edge's own 5xx, not every balancer log; the per-source request ceiling is checked for room | Go on every node, then router (the policy's fields), then infra: new nodes, then the old ones marked retiring and removed by a second hand apply (the automated one refuses a delete), then the watchdog and URL map script, then the route (§5.1) | the route, and the policy's settle workspaces emptied |
 | | **Gate: match** | | |
