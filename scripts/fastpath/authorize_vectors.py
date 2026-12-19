@@ -74,7 +74,7 @@ import tempfile
 import time
 import types
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +103,7 @@ from tests.fakes.spanner import _FakeTransaction, _SpannerModule, make_fake_stor
 from tests.test_fastpath_frontdoor import _Door, _transport  # noqa: E402
 from trusted_router import (  # noqa: E402
     gateway_timing,
+    request_body_limit,
     routing_state,
     storage_gcp,
     storage_gcp_io,
@@ -274,8 +275,9 @@ def pinned(at: real_dt.datetime, seed: str) -> Iterator[None]:
     function-local ``import datetime``; both see a datetime module whose
     ``datetime.now`` answers ``at``. The store's budget for its calls and the
     routing state's session ages read ``time.monotonic``, which stands still,
-    so a slow machine spends neither. uuid4 answers a sequence derived from
-    the seed, so a case's ids do not depend on the cases before it.
+    and the time a request's body may take is never up, so a slow machine spends
+    none of them. uuid4 answers a sequence derived from the seed, so a case's ids
+    do not depend on the cases before it.
     """
 
     class _Pinned(real_dt.datetime, metaclass=_InstantMeta):
@@ -291,8 +293,15 @@ def pinned(at: real_dt.datetime, seed: str) -> Iterator[None]:
     sys.modules["datetime"], gateway.dt = pinned_module, pinned_module  # type: ignore[assignment]
     uuid.uuid4 = lambda: _seeded_uuid(f"{seed}#{next(counter)}")  # type: ignore[assignment]
     still = types.SimpleNamespace(**{**vars(time), "monotonic": lambda: MONOTONIC})
+
+    async def in_time(received: Awaitable[Any], *, timeout: float) -> Any:
+        return await received
+
+    uploads = types.SimpleNamespace(wait_for=in_time,
+                                    get_running_loop=lambda: types.SimpleNamespace(time=lambda: MONOTONIC))
     try:
-        with ROUTING.fixture_catalog(at), patched(storage_gcp_io, "time", still), patched(routing_state, "time", still):
+        with ROUTING.fixture_catalog(at), patched(storage_gcp_io, "time", still), \
+                patched(routing_state, "time", still), patched(request_body_limit, "asyncio", uploads):
             yield
     finally:
         sys.modules["datetime"], gateway.dt, uuid.uuid4 = saved  # type: ignore[assignment]

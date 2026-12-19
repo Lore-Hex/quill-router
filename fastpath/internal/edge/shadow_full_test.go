@@ -1344,6 +1344,19 @@ func TestEveryRowColumnIsCompared(t *testing.T) {
 			t.Errorf("%s: %s %v, want %s %v", v.name, outcome, fields, v.outcome, v.want)
 		}
 	}
+	// One that no lease admitted has no mark while it is open either.
+	for _, v := range []struct {
+		mark    spanner.NullString
+		outcome string
+		want    []string
+	}{{none, "python_not_leased", nil}, {set("settle"), "differ", []string{"row.lease_mark"}}} {
+		rows := storedRows(t, c)
+		rows.Authorization.LeaseID, rows.Authorization.LeaseMark = none, v.mark
+		rows.Authorization.Payload = set(strings.Replace(rows.Authorization.Payload.StringVal, `"fastpath_envelope"`, `"x"`, 1))
+		if outcome, fields := compareRows(d.ForShadow(), rows, nil, time.Second); outcome != v.outcome || !slices.Equal(fields, v.want) {
+			t.Errorf("open, admitted by no lease, mark %v: %s %v, want %s %v", v.mark, outcome, fields, v.outcome, v.want)
+		}
+	}
 	// A presented key is the request's: Python's own would be a difference.
 	presented := authorizeCaseNamed(t, "answer:idempotency:body")
 	pin, _ := caseInputs(t, f, presented)

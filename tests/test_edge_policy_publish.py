@@ -145,6 +145,8 @@ def _settings(key: tuple[Path, str, str], **overrides: Any) -> Settings:
         "routing_snapshot_private_key_file": str(path),
         "routing_snapshot_kid": KID,
         "routing_snapshot_public_key": public,
+        "fastpath_settle_mark_workspaces": "",
+        "fastpath_settle_mark_percent": 0,
         **overrides,
     }
     return Settings(**values)

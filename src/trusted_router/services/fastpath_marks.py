@@ -52,9 +52,10 @@ def lease_mark(settings: Settings, authorization: GatewayAuthorization) -> str |
     """The mark of an authorization that a lease admitted, or None.
 
     Only a request that froze its prices on its row is marked, a stream that
-    Stage D let in. Its settle on the older wire is priced from the row alone,
-    so that a retry, after a deploy that retired its endpoint too, costs what
-    the first try did (section 4.2). billing_pricing_snapshot leaves out every
+    Stage D let in. Its settle on the older wire is priced from the row, so that
+    a retry can be, after a deploy that retired its endpoint too. One price is
+    the code's: a stream that OpenAI's own endpoint served at its priority tier
+    unasked (section 4.2). billing_pricing_snapshot leaves out every
     request whose records have what the full record has not: one with a receipt
     fee, a markup, a video or another price that is not of its tokens. The
     reason leaves out speech, transcription and fetch, which freeze prices for
