@@ -186,7 +186,7 @@ def evaluate_route_health(
         limit=min(_BATCH_SAMPLE_LIMIT, len(route_set) * _SAMPLES_PER_ROUTE_LIMIT),
     )
     lifted = recently_lifted_routes(now=now)
-    serving = _serving_providers(samples, now)
+    served = _successes_by_provider(samples)
     for sample in samples:
         route = (sample.provider, sample.model)
         if route in samples_by_route:
@@ -251,10 +251,11 @@ def evaluate_route_health(
             availability = _availability_flag(
                 provider, model, recent, now, min_samples, since=_probing_since(probed),
             )
-            # A just-lifted route is on trial (evaluate_unserved_routes), and a
-            # provider serving nothing has a wider problem than this route.
-            if availability is None and (provider, model) not in lifted and provider in serving:
-                availability = _dead_route_flag(provider, model, route_samples, now, min_samples)
+            # A just-lifted route is on trial instead (evaluate_unserved_routes).
+            if availability is None and (provider, model) not in lifted:
+                availability = _dead_route_flag(
+                    provider, model, route_samples, served.get(provider, []), now, min_samples,
+                )
             if availability is not None:
                 flags.append(availability)
             continue
@@ -990,20 +991,24 @@ def _availability_flag(
     )
 
 
-def _serving_providers(samples: Iterable[ProviderBenchmarkSample], now: dt.datetime) -> set[str]:
-    """Providers that just served one of our probes, as the automatic hold requires."""
-    return {
-        sample.provider for sample in samples
-        if sample.source == "synthetic" and sample.status == "success"
-        and (created := _parse_created_at(sample.created_at)) is not None
-        and now - UNSERVED_SIBLING_SUCCESS_WINDOW <= created <= now
-    }
+def _successes_by_provider(
+    samples: Iterable[ProviderBenchmarkSample],
+) -> dict[str, list[dt.datetime]]:
+    """When each provider served one of our probes, whatever the model."""
+    served: dict[str, list[dt.datetime]] = {}
+    for sample in samples:
+        if sample.source == "synthetic" and sample.status == "success":
+            created = _parse_created_at(sample.created_at)
+            if created is not None:
+                served.setdefault(sample.provider, []).append(created)
+    return served
 
 
 def _dead_route_flag(
     provider: str,
     model: str,
     samples: list[ProviderBenchmarkSample],
+    provider_served: list[dt.datetime],
     now: dt.datetime,
     min_samples: int,
 ) -> RouteHealthFlag | None:
@@ -1030,7 +1035,13 @@ def _dead_route_flag(
         or refusals[0][0] - refusals[-1][0] < DEAD_ROUTE_MIN_SPAN
     ):
         return None
-    newest = refusals[0][1]
+    newest_at, newest = refusals[0]
+    # The provider must have been serving when it last refused this model.
+    # Otherwise the refusals may all belong to an outage of the whole provider.
+    if not any(
+        newest_at - UNSERVED_SIBLING_SUCCESS_WINDOW <= at <= newest_at for at in provider_served
+    ):
+        return None
     return RouteHealthFlag(
         provider=provider, model=model, samples=len(refusals), failures=len(refusals),
         failure_rate=1.0, newest_error_type=newest.error_type,
@@ -1044,8 +1055,9 @@ def _report_dead_route(flag: RouteHealthFlag, now: dt.datetime) -> None:
     summary = (
         f"route-dead: {flag.provider}/{flag.model} refused {flag.failures} probes over at least "
         f"{DEAD_ROUTE_MIN_SPAN.days} days, with no success, while {flag.provider} serves other "
-        f"models{_availability_cause(flag)}; hold it (provider_contracts."
-        "OPERATOR_HELD_PROVIDER_MODELS) unless one request to it succeeds"
+        f"models{_availability_cause(flag)}. Send it one plain request: if that is refused too, "
+        "hold it (provider_contracts.OPERATOR_HELD_PROVIDER_MODELS); if not, our probe sends a "
+        "setting it does not accept"
     )
     if now.astimezone(dt.UTC).hour != DEGRADATION_DIGEST_HOUR_UTC:
         logger.warning("%s; reported daily", summary)

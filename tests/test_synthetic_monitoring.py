@@ -5505,7 +5505,9 @@ def _dead_route(
     """A route that refuses every probe, about once a day, at a host that serves."""
     refusal = {"status": "unsupported", "error_type": "probe_config_error", "error_status": 400}
     return [
-        _route_health_sample("sibling", provider=_DEAD[0], model="works", status="success", age_hours=2),
+        _route_health_sample(
+            "sibling", provider=_DEAD[0], model="works", status="success", age_hours=newest + 1,
+        ),
         *(
             _route_health_sample(
                 f"dead-{i}", provider=_DEAD[0], model=_DEAD[1],
@@ -5555,13 +5557,14 @@ def test_the_dead_route_report_needs_proof_that_only_this_route_is_dead(
     )
     assert _route_flags(_dead_route(5)) == []
     assert _route_flags([*dead, served]) == []
-    # The host serves nothing at all, or nothing lately: a wider problem, with
-    # its own alerts.
+    # The host was serving nothing at the time, as far as we know: none at all,
+    # not since long before, or only once it had recovered. A wider problem.
     assert _route_flags(dead[1:]) == []
-    stale = _route_health_sample(
-        "stale", provider=_DEAD[0], model="works", status="success", age_hours=7,
-    )
-    assert _route_flags([stale, *dead[1:]]) == []
+    for age_hours in (8, 0):
+        sibling = _route_health_sample(
+            "sibling", provider=_DEAD[0], model="works", status="success", age_hours=age_hours,
+        )
+        assert _route_flags([sibling, *dead[1:]]) == []
     # Capacity, our own failures and an unfunded account are not refusals.
     # Nor is a probe that ran out of its own token budget (no status), or a
     # refused key, which the account-refusal rule reports within minutes.
@@ -5580,22 +5583,23 @@ def test_the_dead_route_report_needs_proof_that_only_this_route_is_dead(
     assert _route_flags(dead) == []
 
 
-@pytest.mark.parametrize("recent", [
+@pytest.mark.parametrize("recent, raised", [
     # Recovered: a week-old outage must not keep the failure rate high.
-    [("success", None, None, hour) for hour in range(3)],
+    ([("success", None, None, hour) for hour in range(3)], []),
     # A burst of funding errors that only the structural rule reports.
-    [("error", "provider_funding", 402, 0)] * 6,
-    [("unsupported", "probe_config_error", 400, hour) for hour in range(6)],
-    [("unsupported", "provider_auth_config", 401, hour) for hour in range(4)],
-    [("error", "provider_error", 503, hour) for hour in range(6)],
-    [("unsupported", "provider_funding", 402, 0)],
+    ([("error", "provider_funding", 402, 0)] * 6, ["structural"]),
+    ([("unsupported", "probe_config_error", 400, hour) for hour in range(6)], ["configuration"]),
+    ([("unsupported", "provider_auth_config", 401, 0)] * 6, ["configuration"]),
+    ([("error", "provider_error", 503, hour) for hour in range(6)], ["availability"]),
+    ([("unsupported", "provider_funding", 402, 0)], []),
 ], ids=["recovered", "funding-burst", "configuration", "refused-key", "outage", "one-402"])
 @pytest.mark.parametrize("old", [
     ("unsupported", "provider_funding", 402), ("unsupported", "probe_config_error", 400),
     ("error", "provider_error", 400), ("error", "provider_error", 503), ("success", None, None),
 ], ids=lambda old: f"old-{old[1]}-{old[2]}")
 def test_samples_older_than_two_days_change_no_other_rule(
-    recent: list[tuple[str, str | None, int | None, int]], old: tuple[str, str | None, int | None],
+    recent: list[tuple[str, str | None, int | None, int]], raised: list[str],
+    old: tuple[str, str | None, int | None],
 ) -> None:
     newer = [
         _route_health_sample(
@@ -5609,7 +5613,9 @@ def test_samples_older_than_two_days_change_no_other_rule(
             age_hours=72 + i, error_type=old[1], error_status=old[2],
         ) for i in range(40)
     ]
-    assert _route_flags([*newer, *older]) == _route_flags(newer)
+    flags = _route_flags(newer)
+    assert [flag.kind for flag in flags] == raised
+    assert _route_flags([*newer, *older]) == flags
 
 
 def test_configuration_flag_carries_newest_sanitized_error_message() -> None:

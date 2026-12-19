@@ -871,8 +871,6 @@ def reconcile_manifest_tombstones(
         "delisted-upstream",
         "price-unavailable",
         "provider-canary-failed",
-        # Featherless asks each such model again on every fetch.
-        "provider-not-deployed",
         # A later successful Vertex admission probe may recover missing limits.
         "vertex-metadata-unavailable",
         "vertex-price-context-incomplete",

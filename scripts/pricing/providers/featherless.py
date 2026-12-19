@@ -15,8 +15,6 @@ import httpx
 from bs4 import BeautifulSoup
 
 from scripts.pricing.base import (
-    PROVIDER_FETCH_TIMEOUT,
-    PROVIDER_FETCH_UA,
     ModelPrice,
     ProviderPricingResult,
     emit_workflow_warning,
@@ -24,9 +22,7 @@ from scripts.pricing.base import (
     fetch_json,
     read_stale_provider_manifest,
 )
-from scripts.pricing.manifest import hourly_canary_window
 from scripts.pricing.openai_catalog import (
-    ProviderCanaryRateLimited,
     dollars_per_token_to_micro_per_m,
     openai_model_price,
     positive_int,
@@ -90,16 +86,6 @@ DISCOVERY_EXACT_IDS = frozenset({
 })
 _MAX_DISCOVERY_PAGES = 128
 _PRESERVED_NATIVE_IDS: set[str] = set()
-# The plan flag says what we may call, not what is running, and neither status
-# field settles it: on December 19, 2026 Qwen3 235B Thinking was "active" and
-# "offline" and refused every request, while DeepSeek V3.1, with the same two
-# values, answered. So a refresh asks a model either field puts in doubt. A
-# refused route is held, not delisted: it keeps its price, is asked again on
-# every refresh, and returns on its first answer.
-_DOUBTFUL_NATIVE_IDS: set[str] = set()
-_UNDEPLOYED_REASON = "provider-not-deployed"
-_UNDEPLOYED_CODE = "model_not_deployed"
-_DEPLOYMENT_CHECK_LIMIT = 12
 
 # Text instruction families, not every upload or re-quantization by a publisher.
 # Use full matches on native IDs; a similarly named community fork is not eligible.
@@ -266,22 +252,18 @@ def _is_discovery_candidate(row: dict[str, Any]) -> bool:
     )
 
 
-def _manifest_rows() -> list[dict[str, Any]]:
+def _committed_native_models() -> list[str]:
     if not CATALOG.manifest_path.exists():
         return []
     raw = json.loads(CATALOG.manifest_path.read_text(encoding="utf-8"))
     rows = raw.get("models") if isinstance(raw, dict) else None
     if not isinstance(rows, list):
         raise RuntimeError("featherless: committed manifest has no models list")
-    if not all(isinstance(row, dict) for row in rows):
-        raise RuntimeError("featherless: invalid committed model row")
-    return rows
-
-
-def _committed_native_models() -> list[str]:
     native_ids = []
-    for row in _manifest_rows():
-        if row.get("routable") is False and row.get("routable_reason") != _UNDEPLOYED_REASON:
+    for row in rows:
+        if not isinstance(row, dict):
+            raise RuntimeError("featherless: invalid committed model row")
+        if row.get("routable") is False:
             continue
         native_id = row.get("upstream_id")
         if not isinstance(native_id, str) or not native_id.strip():
@@ -351,8 +333,6 @@ def _listed_candidates(api_key: str) -> dict[str, dict[str, Any]]:
 
 def _load_rows(api_key: str) -> list[dict[str, Any]]:
     _PRESERVED_NATIVE_IDS.clear()
-    _DOUBTFUL_NATIVE_IDS.clear()
-    held = {row.get("upstream_id") for row in _held_rows()}
     # Hourly pricing only needs qualified routes. The weekly community
     # directory runs separately and cannot promote routes into this catalog.
     rows_by_id = _listed_candidates(api_key) if os.getenv("TR_FEATHERLESS_DISCOVER") == "1" else {}
@@ -371,11 +351,7 @@ def _load_rows(api_key: str) -> list[dict[str, Any]]:
         if not isinstance(payload, dict):
             raise RuntimeError(f"featherless: invalid model detail for {native_id}")
         available = payload.get("available_on_current_plan")
-        if _deployment_is_doubtful(payload):
-            _DOUBTFUL_NATIVE_IDS.add(native_id)
-        # A held route is off sale already, so its plan flag decides nothing:
-        # the model is asked below, and stays held until it answers.
-        if available is not True and native_id not in held:
+        if available is not True:
             if native_id in CURATED_NATIVE_MODELS:
                 raise RuntimeError(f"featherless: {native_id} is not available on current plan")
             if available is not False:
@@ -600,60 +576,4 @@ def fetch() -> ProviderPricingResult:
                 result.prices[model_id] = committed.prices[model_id]
                 CATALOG.discovered_rows[model_id] = dict(row)
                 CATALOG.upstream_id_map[model_id] = row["upstream_id"]
-    _apply_deployment_holds(CATALOG.discovered_rows)
     return result
-
-
-def _held_rows() -> list[dict[str, Any]]:
-    return [row for row in _manifest_rows() if row.get("routable_reason") == _UNDEPLOYED_REASON]
-
-
-def _deployment_is_doubtful(detail: dict[str, Any]) -> bool:
-    availability = detail.get("availability")
-    tier = availability.get("tier") if isinstance(availability, dict) else None
-    return detail.get("status") not in (None, "active") or tier not in (None, "warm")
-
-
-def _is_deployed(api_key: str, native_id: str) -> bool | None:
-    """Ask for one token. None: the answer, such as a timeout, settles nothing."""
-    try:
-        response = httpx.post(
-            f"{BASE_URL}/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}", "User-Agent": PROVIDER_FETCH_UA},
-            json={"model": native_id, "messages": [{"role": "user", "content": "Reply PONG"}],
-                  "max_tokens": 1, "stream": False},
-            timeout=PROVIDER_FETCH_TIMEOUT,
-        )
-        if response.status_code == 200:
-            return True
-        payload = response.json()
-    except (httpx.HTTPError, ValueError):
-        return None
-    error = payload.get("error") if isinstance(payload, dict) else None
-    code = error.get("code") if isinstance(error, dict) else None
-    if response.status_code == 429 and code != CATALOG.spec.canary_model_busy_code:
-        raise ProviderCanaryRateLimited(code if isinstance(code, str) else None)
-    return False if code == _UNDEPLOYED_CODE else None
-
-
-def _apply_deployment_holds(discovered: dict[str, dict[str, Any]]) -> None:
-    held = {row["id"] for row in _held_rows()} & discovered.keys()
-    on_sale = {row["id"] for row in _manifest_rows() if row.get("routable") is not False}
-    doubtful = {
-        model_id for model_id in on_sale & discovered.keys()
-        if discovered[model_id].get("upstream_id") in _DOUBTFUL_NATIVE_IDS
-    }
-    asked = hourly_canary_window(held | doubtful, limit=_DEPLOYMENT_CHECK_LIMIT)
-    api_key = CATALOG._api_key() or ""
-    for model_id in asked:
-        row = discovered[model_id]
-        try:
-            deployed = _is_deployed(api_key, row["upstream_id"])
-        except ProviderCanaryRateLimited:
-            break  # the account is throttled, not this model
-        if deployed is False:
-            row.update(routable=False, routable_reason=_UNDEPLOYED_REASON)
-        elif deployed and model_id in held:
-            # The writer keeps a committed hold unless told the route is healthy.
-            row.pop("routable_reason", None)
-            row["routable"] = True

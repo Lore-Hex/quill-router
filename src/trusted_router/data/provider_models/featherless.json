@@ -1182,10 +1182,9 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
+      "routable": true,
       "input_token_price_per_m": 450000,
-      "output_token_price_per_m": 3500000,
-      "routable_reason": "provider-not-deployed"
+      "output_token_price_per_m": 3500000
     },
     {
       "display_name": "Qwen/Qwen3-30B-A3B-Instruct-2507",
@@ -4825,10 +4824,9 @@
       "context_length": 4096,
       "max_output_tokens": 4096,
       "supported_features": [],
-      "routable": false,
+      "routable": true,
       "input_token_price_per_m": 400000,
-      "output_token_price_per_m": 800000,
-      "routable_reason": "provider-not-deployed"
+      "output_token_price_per_m": 800000
     },
     {
       "display_name": "microsoft/Phi-4-mini-instruct",

@@ -38,6 +38,17 @@ def test_atlas_listed_but_rejected_glm_5v_turbo_stays_out_of_the_catalog() -> No
     assert any(key.startswith(f"{GLM_5V_TURBO}@") for key in MODEL_ENDPOINTS)
 
 
+@pytest.mark.parametrize("model", [
+    "qwen/qwen3-235b-a22b-thinking-2507", "microsoft/phi-3.5-mini-instruct",
+])
+def test_featherless_models_it_does_not_run_stay_out_of_the_catalog(model: str) -> None:
+    assert not [key for key in MODEL_ENDPOINTS if key.startswith(f"{model}@featherless/")]
+    assert provider_route_reviewed_hold("featherless", model)
+    # Only these two: the provider's neighbouring models stay on sale.
+    assert not provider_route_reviewed_hold("featherless", "qwen/qwen3-235b-a22b-2507")
+    assert not provider_route_reviewed_hold("featherless", "microsoft/phi-4")
+
+
 def test_nebius_listed_but_missing_minimax_stays_out_of_the_catalog() -> None:
     for usage in ("prepaid", "byok"):
         assert f"{MINIMAX_M31_FLASH}@nebius/{usage}" not in MODEL_ENDPOINTS

@@ -95,19 +95,15 @@ def row_delisted_by_refresh(row: dict[str, Any]) -> bool:
 
 def row_taken_down_by_refresh(row: dict[str, Any]) -> bool:
     """Every state the hourly refresh can put a routable row in on its own,
-    with no review: delisted, held as unserved, held because the provider says
-    it is not running the model, or quarantined after a failed canary (the
-    reasons provider_manifest_policy accepts for a quarantine).
+    with no review: delisted, held as unserved, or quarantined after a failed
+    canary (the reasons provider_manifest_policy accepts for a quarantine).
     A release test that expects a committed row to route accepts these; a row
     unroutable for any other reason (an operator hold, a missing price) still
     fails it."""
     return (
         row_on_unserved_route_hold(row)
         or row_delisted_by_refresh(row)
-        or (
-            row.get("routable") is False
-            and row.get("routable_reason") in _CANARY_QUARANTINE_REASONS | {"provider-not-deployed"}
-        )
+        or (row.get("routable") is False and row.get("routable_reason") in _CANARY_QUARANTINE_REASONS)
     )
 
 
