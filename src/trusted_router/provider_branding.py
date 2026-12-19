@@ -251,11 +251,12 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
     "near-ai": ProviderBrand(
         "https://near.ai/",
         resources=(
-            ("Confidential inference and zero-retention declaration", "https://near.ai/"),
+            ("GLM 5.3 Flash Private TEE route", "https://near.ai/models/z-ai/glm-5.3-flash"),
+            ("Private inference and retention", "https://near.ai/sovereign-compute"),
             ("Cloud Terms: route-specific privacy (section 7.2)", "https://near.ai/terms-of-service"),
             ("Privacy policy: Cloud website and account data", "https://near.ai/privacy-policy"),
             ("Customer Data Processing Agreement", "https://near.ai/near-ai-data-processing-agreement-for-customers"),
-            ("Direct completions and TLS attestation verification", "https://docs.near.ai/cloud/experimental/direct-completions"),
+            ("Gateway and worker verification", "https://docs.near.ai/cloud/verification"),
         ),
     ),
     "openai": ProviderBrand("https://openai.com/"),

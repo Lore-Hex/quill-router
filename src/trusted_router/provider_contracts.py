@@ -246,21 +246,6 @@ OPERATOR_HELD_PROVIDER_MODELS = frozenset(
         # November 14 and the route failed again. Discovery alone cannot
         # restore it; require a reviewed live recovery before re-enabling.
         ("makora", MAKORA_MUSE_SPARK_OPEN_816B_MODEL_ID),
-        # NEAR AI GLM 5.3 Flash was held October 15 to November 9, and again
-        # November 12, while the gateway sidecar refused its drifted
-        # attestation. Released November 12, 2026: quill-cloud-proxy #755
-        # (4a17b292) re-pinned NEAR's gpu03 member (instance 19aea169,
-        # compose c900dc73, 271-action history e196ae72). Only the GCP fleet
-        # runs that release, so the route is gated to it in
-        # EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL below.
-        # Held again November 20, 2026: every configured-route probe has
-        # failed (Sentry QUILL-ROUTER-6S, 15 consecutive at 00:01 UTC), and
-        # two direct requests pinned to near-ai hung past 120 s. NEAR keeps
-        # sending connections to its unpinned shared member (gpu13), which
-        # the sidecar refuses by design; quill-cloud-proxy #846's paced
-        # retries did not get through. Release after a reviewed re-pin or a
-        # live recovery, as on November 12.
-        ("near-ai", "z-ai/glm-5.3-flash"),
         # November 20, 2026: every configured-route probe of Sail Research's
         # Gemma 4 12B has timed out since November 10 (Sentry
         # QUILL-ROUTER-G0), and two direct requests pinned to sail-research
@@ -498,11 +483,9 @@ QCP_1044_GCP_ROUTES = frozenset({
     ("baseten", "decision-models/baseten-groundhog-latest"),
     ("baseten", "decision-models/baseten-joey-2b-latest"),
 })
-# NEAR AI's November 12 attestation re-pin (quill-cloud-proxy #755, 4a17b292)
-# is live only on the GCP fleet. AWS (45ff2be8) and Azure (629438f2) gateways
-# still embed the pre-re-pin near_ai_policy.json, refuse NEAR's current
-# attestation and would return 502. Remove when AWS/Azure gateways run
-# quill-cloud-proxy >= 4a17b292 (QCP #755).
+# NEAR Direct is retired. Only the GCP image includes the verified v4 GLM
+# transport and gateway pin (quill-cloud-proxy #1274, #1279).
+NEAR_AI_GATEWAY_MODEL = "z-ai/glm-5.3-flash"
 NEAR_AI_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
 MISTRAL_TYPED_MODELS = frozenset({
     "mistralai/codestral-embed", "mistralai/mistral-embed", "mistralai/voxtral-mini-tts-3",
@@ -598,9 +581,7 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     ("regolo", "cloudflare/clef-flash"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("google-ai-studio", "google/gemini-decision-1"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("baseten", model_id): BASETEN_SYSTEMONE_GATEWAY_REGIONS for model_id in BASETEN_SYSTEMONE_MODEL_IDS},
-    # Remove when AWS/Azure gateways run quill-cloud-proxy >= 4a17b292 (NEAR
-    # policy re-pin, QCP #755).
-    ("near-ai", "z-ai/glm-5.3-flash"): NEAR_AI_GATEWAY_REGIONS,
+    ("near-ai", NEAR_AI_GATEWAY_MODEL): NEAR_AI_GATEWAY_REGIONS,
     **{route: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}) for route in USAGE_TRAILER_ROUTES},
 }
 
@@ -628,6 +609,10 @@ def provider_model_operator_held(
         return True
     native_prefix = _NATIVE_HOSTED_MODEL_PREFIXES.get(provider_slug)
     native_id = upstream_id or model_id
+    if provider_slug == "near-ai" and (
+        model_id != NEAR_AI_GATEWAY_MODEL or native_id != NEAR_AI_GATEWAY_MODEL
+    ):
+        return True
     if provider_slug == "general-reasoning":
         return model_id != RELIC_MODEL or native_id != RELIC_NATIVE
     if provider_slug == "stealth":
