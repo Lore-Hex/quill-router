@@ -126,6 +126,7 @@ SHORT_LINES: dict[str, str] = {
     "docs/term-llm": "One provider block, then pick a model or privacy pool.",
     "docs/freefall": "Choose who sees your screen, with one config file.",
     "docs/open-multi-agent": "One endpoint for the team, a model per agent.",
+    "docs/capy": "One custom endpoint, then add any model by ID.",
     "docs/cut-llm-api-costs": "Change the model, measure the saving.",
     "abliterated-deepseek": "Compare DeepSeek V4.1 Flash versions and choose a provider.",
     "about": "The company, its legal identity, and checkable trust evidence.",

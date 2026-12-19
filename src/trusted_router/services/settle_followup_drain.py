@@ -18,20 +18,21 @@ that owns the payments and the email. It reads the settings as they are now.
   in it as the row has it, so a crossing just before midnight is told of after.
   Just before its email goes the worker looks that the row is still its own. The
   email is sent before the row says so, and so is sent twice rather than not at
-  all. One email tells of all the windows that one claim took.
+  all. One email tells of all the windows that were due together.
 
-No check holds up another, and the half of a workspace's that was made is not made
-again with the half that was not. A check that cannot be made is put off for as
-long as the refill outbox's drain puts it off, and is never given up: one that
-waits for half an hour is told of, every hour.
+A worker claims the rows of one check at a time, so no check holds up another,
+however long it takes or often it fails, and the half of a workspace's that was made
+is not made again with the half that was not. A check that cannot be made is put
+off for as long as the refill outbox's drain puts it off, and is never given up: one
+that waits for half an hour is told of, every hour.
 """
 
 from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from trusted_router.acquisition import record_successful_api_call
@@ -53,6 +54,7 @@ from trusted_router.storage_gcp_settle_followups import (
     CLAIM_SECONDS,
     Checked,
     Claim,
+    Due,
     Ended,
     Followup,
     Key,
@@ -64,9 +66,9 @@ from trusted_router.synthetic.alerts import alerts_once, ops_alert
 logger = logging.getLogger(__name__)
 
 PASS_INTERVAL_SECONDS = 5.0
-ROWS_PER_CLAIM = 50
-CLAIMS_PER_PASS = 20
-# The pass ends at the next claim's end, so that a busy drain's heartbeat is not late.
+ROWS_PER_LOOK = 50
+LOOKS_PER_PASS = 20
+# The pass ends at the next check's end, so that a busy drain's heartbeat is not late.
 PASS_SECONDS = 60
 PUT_OFF = timedelta(seconds=RETRY_AFTER_SECONDS)
 # A row whose worker stopped waits for its claim to run out, and is not late yet.
@@ -75,14 +77,16 @@ LATE_AFTER_SECONDS = STALE_AFTER_SECONDS + CLAIM_SECONDS
 
 @dataclass
 class SettleFollowupDrainPass:
-    """A pass, whose store's passing failures are told of once they last."""
+    """A process's passes, whose store's passing failures are told of once they last."""
 
     failures: int = 0
+    queue: SpannerSettleFollowups | None = None
 
     def run(self, settings: Settings) -> dict[str, int] | None:
         """What the pass ended, or None if it could not reach its store."""
         try:
-            counts = drain_settle_followups(settings)
+            self.queue = self.queue or settle_followups()
+            counts = drain_settle_followups(settings, queue=self.queue)
         except Exception as exc:
             if not is_transient_store_error(exc):
                 raise
@@ -100,88 +104,83 @@ class SettleFollowupDrainPass:
         return counts
 
 
-def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups | None = None) -> dict[str, int]:
-    """Make the checks that are due. Returns how many of each end there were."""
+def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups) -> dict[str, int]:
+    """Make the checks that are due, the one that has waited longest first. Returns how
+    many rows had each end. What is due again meanwhile, as a busy workspace's is, goes
+    behind the rest. One whose claim or end the store did not take is in no other's
+    way, and its failure is the pass's once the others it looked at are made: the next
+    pass begins with others."""
     if settings.service_surface not in {"control", "combined"}:
         raise RuntimeError("the settle follow-ups are the control plane's")
-    queue = queue if queue is not None else settle_followups()
     counts: Counter[str] = Counter()
-    began, once = queue.clock(), _once_an_hour(queue.clock)
-    for _ in range(CLAIMS_PER_PASS):
-        claim = queue.claim(limit=ROWS_PER_CLAIM)
-        if claim is None:
-            break
-        with alerts_once(once):
-            _alert_late(claim)
-            for part, checked in _check(claim, settings, queue):
-                at = queue.clock()
-                ended = queue.finish(part, checked)
-                # Told of once it is written: a batch that landed meanwhile has asked
-                # for another check, and another worker's row is its own to tell of. And
-                # as of before: this worker may have stopped since, as in _alert_late.
-                _alert_ended(part, checked, ended, at)
-                counts.update(ended)
-        # What is due again by now, as a busy workspace's is, waits for the
-        # next pass.
-        if len(claim.rows) < ROWS_PER_CLAIM or (queue.clock() - began).total_seconds() >= PASS_SECONDS:
+    failure: Exception | None = None
+    ends, asked = queue.clock() + timedelta(seconds=PASS_SECONDS), set[str]()
+    for _ in range(LOOKS_PER_PASS):
+        at = queue.clock()
+        due = queue.due(limit=ROWS_PER_LOOK)
+        with alerts_once(_once_an_hour(asked, at)):
+            _alert_late(due, at)
+        for keys in _together(row.key for row in due):
+            try:
+                counts.update(_make(keys, settings, queue, asked))
+            except Exception as exc:  # noqa: BLE001 - raised below
+                failure = failure or exc
+            if queue.clock() >= ends:
+                break
+        if failure is not None or len(due) < ROWS_PER_LOOK or queue.clock() >= ends:
             break
     if counts:
         safe_log(
             logger, logging.INFO, "settle_followups.pass ended=%s",
             ",".join(f"{end}:{count}" for end, count in sorted(counts.items())),
         )
+    if failure is not None:
+        raise failure
     return dict(counts)
 
 
-def _check(
-    claim: Claim, settings: Settings, queue: SpannerSettleFollowups,
-) -> Iterator[tuple[Claim, list[Checked]]]:
-    """Begin the checks of a claim for half of its time, so that the last has the
-    other half to end in, and give the parts of it to finish. The rows that an email
-    told of are one at once: the others' checks can take until another worker may
-    claim them, and send it again. All the rest is the last, where finish lets go of
-    what was not come to, which keeps its place in line."""
-    made: list[Checked] = []
-    told: set[Key] = set()
-    for rows in _together(claim.rows):
-        if queue.clock() >= claim.until - timedelta(seconds=CLAIM_SECONDS / 2):
-            break
-        checked = _check_budgets(rows, claim, settings, queue) if rows[0].key_hash else [
-            _check_workspace(rows[0], settings)]
-        if any(check.told for check in checked):
-            told.update(row.key for row in rows)
-            yield replace(claim, rows=tuple(rows)), checked
-        else:
-            made += checked
-    yield replace(claim, rows=tuple(row for row in claim.rows if row.key not in told)), made
-
-
-def _together(rows: Iterable[Followup]) -> list[list[Followup]]:
-    """The rows that one check takes: a workspace's by itself, and a key's, so
-    that one email tells of all its windows. One check has one instance of each
-    window. The one that has waited longest is first."""
-    groups: dict[tuple[str, str, int], list[Followup]] = {}
+def _together(due: Iterable[Key]) -> list[list[Key]]:
+    """The rows that one check takes: a workspace's by itself, and a key's, so that
+    one email tells of all its windows. One check has one instance of each window.
+    The one that has waited longest is first, as it is among those that are due."""
+    groups: dict[tuple[str, str, int], list[Key]] = {}
     seen: Counter[tuple[str, str, str]] = Counter()
-    for row in rows:
-        of = row.workspace_id, row.key_hash, row.window
-        seen[of] += 1
-        groups.setdefault((row.workspace_id, row.key_hash, seen[of]), []).append(row)
-    return sorted(groups.values(), key=lambda group: min(row.due_at for row in group))
+    for key in due:
+        workspace_id, key_hash, window, _start = key
+        seen[workspace_id, key_hash, window] += 1
+        groups.setdefault((workspace_id, key_hash, seen[workspace_id, key_hash, window]), []).append(key)
+    return list(groups.values())
 
 
-def _check_budgets(
-    rows: list[Followup], claim: Claim, settings: Settings, queue: SpannerSettleFollowups,
-) -> list[Checked]:
+def _make(keys: list[Key], settings: Settings, queue: SpannerSettleFollowups, asked: set[str]) -> list[Ended]:
+    """Claim the rows of one check, make it and end it, unless another worker has them."""
+    claim = queue.claim(keys)
+    if claim is None:
+        return []
+    checked = _check_budgets(claim, settings, queue) if claim.rows[0].key_hash else [
+        _check_workspace(claim.rows[0], settings)]
+    at = queue.clock()
+    ended = queue.finish(claim, checked)
+    with alerts_once(_once_an_hour(asked, at)):
+        _alert_ended(checked, ended, at)
+    return ended
+
+
+def _check_budgets(claim: Claim, settings: Settings, queue: SpannerSettleFollowups) -> list[Checked]:
+    """One end for each row. A window in which the key is not over a budget has nothing
+    to be told of, whatever became of the email for the others."""
+    rows = claim.rows
     try:
-        told = tell_of_window_totals(
+        over, failure = tell_of_window_totals(
             api_key_hash=rows[0].key_hash, workspace_id=rows[0].workspace_id,
             totals=[(row.window, row.window_start, row.total) for row in rows], settings=settings,
-            before_dispatch=lambda: queue.holds(claim, rows),
+            before_dispatch=lambda: queue.holds(claim),
         )
     except Exception as exc:  # noqa: BLE001 - the others' checks go on, and this one is made again
-        why = _failed(rows[0], exc)
-        return [Checked(row, why, PUT_OFF) for row in rows]
-    return [Checked(row, told=each) for row, each in zip(rows, told, strict=True)]
+        over, failure = [True] * len(rows), exc
+    why = _failed(rows[0], failure) if failure is not None else ""
+    return [Checked(row, why, PUT_OFF, told=not why) if each else Checked(row)
+            for row, each in zip(rows, over, strict=True)]
 
 
 def _check_workspace(row: Followup, settings: Settings) -> Checked:
@@ -221,14 +220,14 @@ def _failed(row: Followup, exc: Exception) -> str:
     return type(exc).__name__
 
 
-def _once_an_hour(clock: Callable[[], datetime]) -> Callable[[list[str]], bool]:
+def _once_an_hour(asked: set[str], at: datetime) -> Callable[[list[str]], bool]:
     """Every control process in every region runs this drain over the same rows:
     the first to raise an alert in an hour raises it for all. A pass asks for each
-    once an hour, however many of its rows call for it."""
-    asked: set[str] = set()
+    once an hour, however many of its rows call for it. The hour is that of what is
+    told of: a worker that stopped in between does not take a later one's alert."""
 
     def first(fingerprint: list[str]) -> bool:
-        alert = f"{'|'.join(fingerprint)}@{clock():%Y-%m-%dT%H}"
+        alert = f"{'|'.join(fingerprint)}@{at:%Y-%m-%dT%H}"
         if alert in asked:
             return False
         asked.add(alert)
@@ -237,10 +236,11 @@ def _once_an_hour(clock: Callable[[], datetime]) -> Callable[[list[str]], bool]:
     return first
 
 
-def _alert_late(claim: Claim) -> None:
-    """As of the claim: this worker may have stopped since, and another made the checks."""
-    claimed_at = claim.until - timedelta(seconds=CLAIM_SECONDS)
-    late = max(((claimed_at - row.due_at).total_seconds() for row in claim.rows), default=0)
+def _alert_late(due: Iterable[Due], at: datetime) -> None:
+    """As of the look, at, and before any claim: a claim whose answer is lost each time
+    would hide that its rows wait, and this worker may have stopped since the look, and
+    another made the check."""
+    late = max(((at - row.due_at).total_seconds() for row in due), default=0)
     if late >= LATE_AFTER_SECONDS:
         ops_alert(
             f"ALERT settle follow-ups late overdue_seconds={int(late)}; the refill checks, budget "
@@ -249,14 +249,13 @@ def _alert_late(claim: Claim) -> None:
         )
 
 
-def _alert_ended(claim: Claim, checked: Iterable[Checked], ended: Iterable[Ended], now: datetime) -> None:
-    checks = {check.row.key: check for check in checked}
-    for row, end in zip(claim.rows, ended, strict=True):
-        check = checks.get(row.key)
-        if check is None or not check.failed:
-            continue
-        waited = (now - row.pending_since).total_seconds()
-        if end in {"put_off", "asked_again"} and waited >= HELD_AFTER_SECONDS:
+def _alert_ended(checked: Iterable[Checked], ended: Iterable[Ended], at: datetime) -> None:
+    """Told of once it is written: a batch that landed meanwhile has asked for another
+    check, and another worker's row is its own to tell of. And as of before, at: this
+    worker may have stopped since, as in _alert_late."""
+    for check, end in zip(checked, ended, strict=True):
+        row, waited = check.row, (at - check.row.pending_since).total_seconds()
+        if check.failed and end in {"put_off", "asked_again"} and waited >= HELD_AFTER_SECONDS:
             ops_alert(
                 f"ALERT settle follow-up held row_pending_seconds={int(waited)} workspace_id={row.workspace_id} "
                 f"window={row.window or 'none'} reason={check.failed}; its check is put off again, and will be "

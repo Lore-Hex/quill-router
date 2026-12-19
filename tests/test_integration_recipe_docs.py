@@ -1,5 +1,5 @@
 """Setup guides for apps that reach TrustedRouter through their generic
-OpenAI-compatible provider (term-llm, Freefall, open-multi-agent)."""
+OpenAI-compatible provider (term-llm, Freefall, open-multi-agent, Capy)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,13 @@ from fastapi.testclient import TestClient
 
 from tests.test_catalog_count_claims import invalid_rendered_claims
 
-PATHS = ("/docs/term-llm", "/docs/freefall", "/docs/open-multi-agent")
+CHECKED_ON = {
+    "/docs/term-llm": "2026-12-16",
+    "/docs/freefall": "2026-12-16",
+    "/docs/open-multi-agent": "2026-12-16",
+    "/docs/capy": "2026-12-19",
+}
+PATHS = tuple(CHECKED_ON)
 
 
 @pytest.mark.parametrize("path", PATHS)
@@ -22,7 +28,7 @@ def test_recipe_guide_renders_and_is_discoverable(client: TestClient, path: str)
     soup = BeautifulSoup(response.text, "html.parser")
     assert soup.find("link", rel="canonical")["href"] == f"https://trustedrouter.com{path}"
     assert len(soup.find_all("h1")) == 1
-    assert soup.find("time", datetime="2026-12-16")
+    assert soup.find("time", datetime=CHECKED_ON[path])
     assert not invalid_rendered_claims(response.text)
     assert f"<loc>https://trustedrouter.com{path}</loc>" in client.get("/sitemap-core.xml").text
     for index in ("/llms.txt", "/llms-full.txt", "/docs/llms.txt", "/docs/llms-full.txt"):

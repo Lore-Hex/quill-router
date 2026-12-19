@@ -260,8 +260,7 @@ more often while the store cannot keep that it was:
   the workspace's account was being changed, or at once where a settle has asked
   for another, until it is made, and the alert comes again every hour. The reason
   says what failed this time, which can be another thing than at first, or the
-  other of a workspace's two checks: `no_time` is a refill check that its milestones
-  left no time for, and is due again at once; for a refill, read the workspace's refill
+  other of a workspace's two checks: for a refill, read the workspace's refill
   status, as for `auto-refill-outbox/held`; `milestone` is a write of the
   workspace's milestones; with a window it is an email that was not sent, and
   `EmailAddressRejected` one that SES could not read an address of, the

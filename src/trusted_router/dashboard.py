@@ -368,6 +368,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/docs/term-llm",
     "/docs/freefall",
     "/docs/open-multi-agent",
+    "/docs/capy",
     "/docs/cut-llm-api-costs",
     "/llm-gateway-pricing",
     "/terms",
@@ -1861,6 +1862,23 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Can each open-multi-agent agent use a different TrustedRouter model?",
              "Yes. Set model on each agent, such as deepseek/deepseek-v4.1-flash for a writer and "
              "openai/gpt-6.1-terra for a reviewer. They share the TrustedRouter endpoint and key."),
+        ),
+    ),
+    "docs/capy": PublicPage(
+        template="public/capy_docs.html",
+        title="Capy with TrustedRouter: setup and models",
+        description="Connect TrustedRouter to Capy as a custom OpenAI-compatible endpoint, add any catalog model by ID, and choose which providers see your code.",
+        faq_items=(
+            ("How do I use TrustedRouter in Capy?",
+             "In Capy, open Settings, Models, Add connection, and choose Use a custom endpoint. "
+             "Set the base URL to https://api.trustedrouter.com/v1, paste a TrustedRouter key, "
+             "choose Test, keep Chat completions and choose Connect."),
+            ("Why does Capy show only some TrustedRouter models?",
+             "Capy turns on the models that match its own catalog. Add any other TrustedRouter "
+             "model, such as trustedrouter/zdr, with Add model and its full ID."),
+            ("Does Capy charge for tokens served through TrustedRouter?",
+             "No. Capy doesn't charge for tokens served by your own connection; TrustedRouter "
+             "bills them. Cloud threads still need a Capy plan or credits for machine time."),
         ),
     ),
     "llm-gateway-pricing": PublicPage(
@@ -7084,6 +7102,8 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         "OpenAI-compatible provider setup for the voice and screen agent, CLI and macOS app.",
         f"- [open-multi-agent with TrustedRouter](https://{domain}/docs/open-multi-agent): "
         "provider openai with a baseURL, per-agent models and an egress allowlist.",
+        f"- [Capy with TrustedRouter](https://{domain}/docs/capy): "
+        "custom endpoint setup for the hosted agent platform, adding models by ID, and privacy pools.",
         f"- [Cut LLM API costs](https://{domain}/docs/cut-llm-api-costs): "
         "cheaper models, fallback, quality escalation, prompt caching, and Batch examples.",
         "",
