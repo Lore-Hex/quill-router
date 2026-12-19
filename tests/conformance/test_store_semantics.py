@@ -2219,7 +2219,10 @@ def test_record_webhook_event_once_is_idempotent_and_source_scoped(
     store: Store, unique: str
 ) -> None:
     event_id = f"event-{unique}"
-    assert store.record_webhook_event_once("veriff", event_id) is True
+    assert store.webhook_event_recorded("veriff", event_id) is False
+    assert store.record_webhook_event_once("veriff", event_id) is True  # the check claimed nothing
+    assert store.webhook_event_recorded("veriff", event_id) is True
+    assert store.webhook_event_recorded("another-source", event_id) is False
     assert store.record_webhook_event_once("veriff", event_id) is False
     assert store.record_webhook_event_once("another-source", event_id) is True
 

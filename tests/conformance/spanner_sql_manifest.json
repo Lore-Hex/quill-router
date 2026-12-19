@@ -5667,7 +5667,7 @@
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
     "operational_analytics:shared_client_sessions:1": {
-      "fingerprint": "8e91bbc69c32d225385c205ec0842a7c5c9f02daf9c34680fd10dcc749696996",
+      "fingerprint": "6f97ebcc2f128bb860b9c25dbdcc187583a7b45aa5c3b6de5993b854da14f0fb",
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     },
     "token_auction.cooldown:has_timed_pause:1": {
