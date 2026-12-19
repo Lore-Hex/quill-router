@@ -659,8 +659,10 @@ def test_setting_defaults_false_and_rollout_turns_it_on(monkeypatch: pytest.Monk
     monkeypatch.setenv("TR_FASTPATH_FULL_RECORD", "true")
     assert Settings(_env_file=None, environment="test").fastpath_full_record is True
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text(encoding="utf-8")
-    # A line of its own in ENV_VARS, and no comment.
-    assert re.findall(r'^ *"(TR_FASTPATH_FULL_RECORD=.*)"$', rollout, re.M) == ["TR_FASTPATH_FULL_RECORD=true"]
+    # A line of its own, no comment, of the variables that every region has.
+    [every_region] = re.findall(r"^ENV_VARS=\(\n(.*?)^\)$", rollout, re.M | re.S)
+    assert re.findall(r'^ *"(TR_FASTPATH_FULL_RECORD=.*)"$', every_region, re.M) == ["TR_FASTPATH_FULL_RECORD=true"]
+    assert rollout.count('"TR_FASTPATH_FULL_RECORD=') == 1
 
 
 def test_frontdoor_settle_sends_origin_only_when_given() -> None:
@@ -775,11 +777,12 @@ def test_a_record_that_cannot_be_made_holds_no_settle_up(
             json.dumps(ticketed).encode(), kind="settle", runtime=runtime, settings=async_cfg,
             started=VEC.async_settle_handler.time.monotonic(), synchronous=True)
         assert answer.status_code == 200
+        assert json.loads(answer.body)["data"]["trusted_router_settlement"]["cost_microdollars"] == 200
     assert data["settled"] is True
     for call in (*sent, *drained, *synced):
         assert "Origin" not in call["body"] and "generation" not in json.loads(base64.b64decode(call["body"]["Full"]))
     assert [call["body"]["Charge"] for call in (*sent, *drained)] == [whole[0]["body"]["Charge"]] * 2
-    assert len(synced) == 1 and "Origin" in whole[0]["body"]
+    assert [call["body"]["Charge"] for call in synced] == [200] and "Origin" in whole[0]["body"]
     assert [each.getMessage() for each in caplog.records if "not made" in each.getMessage()] == [
         f"fastpath full record not made, sent short authorization_id={auth.id} error=ValueError"] * 3
 
@@ -1424,6 +1427,49 @@ def test_async_v1_intent_freezes_the_provider_name_only_when_asked(monkeypatch: 
     unfrozen, kept = (json.loads(json.loads(r)["generation"]["payload"])["provider_name"] for r in records)
     assert (unfrozen, kept) == ("Renamed Provider", VEC.PROVIDER.name)
     assert hashlib.sha256(records[1].encode("utf-8")).hexdigest() == EXPECTED_VECTOR_SHAS["async_v1_wire"]
+
+
+@pytest.mark.parametrize("why", ["it cannot be had", "there is none", "there is no room"])
+def test_an_intent_without_its_providers_name_is_the_one_made_with_the_record_off(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, why: str,
+) -> None:
+    """On the older wire, and on the wires that carry a ticket. Nothing that only
+    the record needs holds a settle up."""
+    auth = VEC._authorization("gwa-vec-nameless", app_id="app-vec-1")
+    older = GatewaySettleRequest.model_validate({"authorization_id": auth.id, **_older_basic_body()})
+    ticketed, runtime, _cfg = VEC._async_payload(auth)
+    parsed = async_settle_handler.parse(json.dumps(ticketed).encode("utf-8"))
+    claims = async_settle_handler.verify(parsed, runtime, "settle", VEC.NOW)
+
+    def bodies(full_record: bool) -> list[str | None]:
+        cfg = VEC._settings(fastpath_full_record=full_record)
+        with VEC._patched_env(auth, cfg) as (sent, outbox):
+            if why == "there is none":
+                monkeypatch.setitem(catalog.PROVIDERS, VEC.PROVIDER_SLUG, dataclasses.replace(VEC.PROVIDER, name=""))
+            data = gateway._settle_gateway_authorization(older, success=True, settings=cfg)["data"]
+            assert data["settled"] is True and len(sent) == 1
+            row = outbox.rows[(auth.id, "settle")]
+            assert settle_outbox_apply.frozen_generation_for_row(auth, row) is not None
+            ticket = async_settle_handler.intent(parsed, claims, 200, freeze_provider_name=full_record)
+        return [row.settle_body, ticket.settle_body]
+
+    plain = bodies(False)
+    if why == "it cannot be had":
+        find = settle_outbox_apply._frozen_provider
+        calls = iter([True, False, False, True])
+
+        def failing(*named: Any) -> tuple[str, str]:
+            if next(calls, False):
+                raise ValueError("a request's own words")
+            return find(*named)
+
+        monkeypatch.setattr(settle_outbox_apply, "_frozen_provider", failing)
+    if why == "there is no room":
+        monkeypatch.setattr(settle_outbox_apply, "SETTLE_BODY_MAX_CHARACTERS", min(len(body or "") for body in plain))
+    assert bodies(True) == plain
+    told = [each.getMessage() for each in caplog.records if "name not frozen" in each.getMessage()]
+    assert told == ([f"settle outbox provider name not frozen authorization_id={auth.id} error=ValueError"] * 2
+                    if why == "it cannot be had" else [])
 
 
 def test_a_provider_name_from_the_caller_is_never_frozen() -> None:

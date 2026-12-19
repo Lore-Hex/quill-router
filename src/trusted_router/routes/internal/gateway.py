@@ -5237,15 +5237,6 @@ def _settle_gateway_authorization(
     if settings.settle_outbox_enabled:
         try:
             frozen_settle_body = _settle_repair_metadata(settle_body)
-            if settings.fastpath_full_record and success:
-                from trusted_router.services.settle_outbox_apply import (
-                    PROVIDER_NAME_SETTLE_FIELD,
-                    provider_name_to_freeze,
-                )
-
-                frozen_settle_body[PROVIDER_NAME_SETTLE_FIELD] = provider_name_to_freeze(
-                    generation_model_id, selected_endpoint.id
-                )
             if rampart_byok_reference is not None:
                 frozen_settle_body["rampart_byok_reference_microdollars"] = rampart_byok_reference
             if operator_cost is not None:
@@ -5275,6 +5266,17 @@ def _settle_gateway_authorization(
                 frozen_settle_body[CUSTOM_MODEL_MARKUP_ID_SETTLE_FIELD] = (
                     custom_model_markup_payout.model_id
                 )
+            if settings.fastpath_full_record and success:
+                from trusted_router.services.settle_outbox_apply import (
+                    settle_body_with_provider_name,
+                )
+
+                intent_body = settle_body_with_provider_name(
+                    frozen_settle_body, authorization_id=authorization.id,
+                    model_id=generation_model_id, selected_endpoint_id=selected_endpoint.id,
+                )
+            else:
+                intent_body = json.dumps(frozen_settle_body, separators=(",", ":"))
             # §5.4 honest scope: durability starts only when this intent commits;
             # crashes before it still rely on enclave redelivery. MF4/MF5 freeze
             # the finalize path and exact resolved cost used by the inline attempt.
@@ -5287,7 +5289,7 @@ def _settle_gateway_authorization(
                 selected_endpoint_id=selected_endpoint.id,
                 model_id=generation_model_id,
                 selected_usage_type=str(selected_usage_type),
-                settle_body=json.dumps(frozen_settle_body, separators=(",", ":")),
+                settle_body=intent_body,
                 auto_refill_workspace_id=(
                     authorization.workspace_id if refill_required else None
                 ),

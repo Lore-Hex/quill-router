@@ -205,17 +205,18 @@ def intent(
                   reasoning_tokens=usage.reasoning_tokens, route_type=claims.route_type,
                   streamed=claims.streamed)
     if freeze_provider_name and terminal.terminal_kind == "settle":
-        from trusted_router.services.settle_outbox_apply import (
-            PROVIDER_NAME_SETTLE_FIELD,
-            provider_name_to_freeze,
-        )
+        from trusted_router.services.settle_outbox_apply import settle_body_with_provider_name
 
-        repair[PROVIDER_NAME_SETTLE_FIELD] = provider_name_to_freeze(candidate.model_id, candidate.endpoint_id)
+        settle_body = settle_body_with_provider_name(
+            repair, authorization_id=claims.authorization_id,
+            model_id=candidate.model_id, selected_endpoint_id=candidate.endpoint_id)
+    else:
+        settle_body = json.dumps(repair, separators=(",", ":"))
     return SettleOutboxRow(
         authorization_id=claims.authorization_id, intent_kind=terminal.terminal_kind,
         settle_origin="typed", actual_cost_micro=amount, reservation_id=claims.reservation_id,
         selected_endpoint_id=candidate.endpoint_id, model_id=candidate.model_id,
-        selected_usage_type="Credits", settle_body=json.dumps(repair, separators=(",", ":")),
+        selected_usage_type="Credits", settle_body=settle_body,
         async_version=1, workspace_id=claims.workspace_id, snapshot_hash=claims.snapshot_hash,
         payload_hash=billing.canonical_hash(terminal),
         auto_refill_workspace_id=(

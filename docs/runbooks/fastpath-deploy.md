@@ -318,8 +318,8 @@ The control plane has a switch of its own, `TR_FASTPATH_FULL_RECORD`. With it
 on, both the routers of every region and the settle drain
 (`trusted-router-settle-drain`, which copies the setting when it is deployed)
 state an `Origin` on each settle they send (but for one whose full record is
-over 2 MiB, which goes in the short form with none), and a front door of the
-release before answers 400.
+over 2 MiB, or could not be made, which goes in the short form with none), and a
+front door of the release before answers 400.
 
 Two paths carry them without a switch: the record-topic message carries the
 `origin` attribute (`settlelog.OriginAttr`) whenever `SettleOf.Origin` is set,
@@ -781,8 +781,8 @@ settles has it on. In order:
      `compared=0` is a window of nothing but short records if `settles` is the
      same as `short`, and Python's are read as below. If it is not, records or
      rows are missing (`record_missing`, `row_missing`), which has its own alert.
-   - A short record that no service says was too large was sent by a revision
-     that had the setting off. It was sent no later than `terminal_at` of its
+   - A short record that no service names, as too large or as not made, was sent
+     by a revision that had the setting off. It was sent no later than `terminal_at` of its
      row in `tr_gateway_authorization`, read by its key, `authorization_id`. If
      that is before the last such revision stopped, its work was done late, and
      nothing is to be done but to wait for the next two. If it is after, go back

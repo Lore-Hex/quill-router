@@ -495,10 +495,31 @@ def _frozen_provider(model_id: str | None, selected_endpoint_id: str | None) -> 
     return provider_slug, PROVIDERS[provider_slug].name if provider_slug in PROVIDERS else provider_slug
 
 
-def provider_name_to_freeze(model_id: str | None, selected_endpoint_id: str | None) -> str:
-    """The display name a drain of this intent would give its generation now:
-    what an intent freezes in PROVIDER_NAME_SETTLE_FIELD."""
-    return _frozen_provider(model_id, selected_endpoint_id)[1]
+# What a Spanner string holds, in characters, and so an intent's settle_body.
+SETTLE_BODY_MAX_CHARACTERS = 2_621_440
+
+
+def settle_body_with_provider_name(
+    frozen: dict[str, Any], *, authorization_id: str, model_id: str | None, selected_endpoint_id: str | None
+) -> str:
+    """An intent's settle body, with the display name that a drain of it would
+    give its generation now in PROVIDER_NAME_SETTLE_FIELD. The name is for the
+    record's sake alone, so where there is none to be had, or no room for it,
+    the body goes without, as it does with the full record off."""
+    try:
+        name = _frozen_provider(model_id, selected_endpoint_id)[1]
+    except Exception as failed:  # noqa: BLE001 - whatever it is, the settle goes on
+        logger.error(
+            "settle outbox provider name not frozen authorization_id=%s error=%s",
+            authorization_id,
+            type(failed).__name__,
+        )
+        name = ""
+    if name:
+        named = json.dumps({**frozen, PROVIDER_NAME_SETTLE_FIELD: name}, separators=(",", ":"))
+        if len(named) <= SETTLE_BODY_MAX_CHARACTERS:
+            return named
+    return json.dumps(frozen, separators=(",", ":"))
 
 
 def _frozen_generation(
