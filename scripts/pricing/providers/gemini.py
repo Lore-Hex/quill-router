@@ -91,7 +91,7 @@ PRICE_ALIASES: dict[str, str] = {
 }
 _DISCOVERED_MANIFEST_ROWS: dict[str, dict[str, Any]] = {}
 _STANDARD_TEXT_MODEL_RE = re.compile(
-    r"^google/gemini-\d+(?:\.\d+)?-(?:pro|flash|flash-lite|argon|carbon)$"
+    r"^google/gemini-(?:helium|\d+(?:\.\d+)?-(?:pro|flash|flash-lite|argon|carbon|hydrogen|neon))$"
 )
 
 
@@ -197,7 +197,10 @@ def _known_manifest_model_ids() -> set[str]:
     return {
         model_id
         for row in rows
-        if isinstance(row, dict) and isinstance((model_id := row.get("id")), str) and model_id
+        if isinstance(row, dict)
+        and row.get("routable_reason") != "awaiting-price"
+        and isinstance((model_id := row.get("id")), str)
+        and model_id
     }
 
 
@@ -206,9 +209,9 @@ def _new_required_price_ids(live_rows: dict[str, dict[str, Any]]) -> frozenset[s
 
     Google's model feed also contains aliases, TTS, image-output, robotics,
     and experimental rows that do not correspond one-to-one with a token
-    pricing section.  Stable Pro, Flash, and Flash Lite release IDs do.  A new
-    stable release therefore triggers parser self-heal immediately, even when
-    OpenRouter has not listed it yet.
+    pricing section. Require a price for stable text releases, including
+    unversioned Helium, until priced or explicitly held. Simply recording an
+    awaiting-price row must not suppress parser repair on the next refresh.
     """
 
     known = _known_manifest_model_ids()

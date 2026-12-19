@@ -33,7 +33,9 @@ MANIFEST_PATH = (
     Path(__file__).resolve().parents[3]
     / "src/trusted_router/data/provider_models/google-vertex.json"
 )
-_CHAT_ID = re.compile(r"^gemini-\d+(?:\.\d+)?-(?:pro|flash(?:-lite)?|argon|carbon)(?:-preview)?$")
+_CHAT_ID = re.compile(
+    r"^gemini-(?:helium|\d+(?:\.\d+)?-(?:pro|flash(?:-lite)?|argon|carbon)(?:-preview)?)$"
+)
 _RECOVERABLE_HOLDS = frozenset(
     {
         "provider-canary-failed",
@@ -240,6 +242,8 @@ def fetch() -> ProviderPricingResult:
                     row[key] = source[key]
             if not row.get("context_length") or not row.get("max_output_tokens"):
                 row.update(routable=False, routable_reason="vertex-metadata-unavailable")
+            elif model_id in tariff_held:
+                row.update(routable=False, routable_reason="price-unavailable")
             tariff = claude_tariffs.get(model_id)
             if tariff and tariff.context_limit and row.get("context_length"):
                 if row["context_length"] > tariff.context_limit:

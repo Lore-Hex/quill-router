@@ -16,6 +16,7 @@ from bs4 import BeautifulSoup, Tag
 # video, live-audio) models are intentionally skipped by returning None from
 # the fallback regex below.
 _NAME_TO_OR_ID = {
+    "Gemini Helium": "google/gemini-helium",
     "Gemini 4 Hydrogen": "google/gemini-4-hydrogen",
     "Gemini 4 Carbon": "google/gemini-4-carbon",
     "Gemini 4 Argon": "google/gemini-4-argon",
