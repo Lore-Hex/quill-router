@@ -464,9 +464,13 @@ def _unrecordable(authorization: GatewayAuthorization, generation: Generation | 
 
 
 def let_in(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> bool:
-    """Whether a marked row let in the endpoint that an intent says served its
-    request, with the model and the payment beside it. What an intent becomes is
-    made of all three, and the row is all that the auditor has to hold it to."""
+    """Whether an intent is a marked row's own, and the row let in the endpoint that
+    it says served its request, with the model and the payment beside it. What an
+    intent becomes is made of all three, and the row is all that the auditor has to
+    hold it to. Only an async-v1 intent names its workspace."""
+    if (intent.workspace_id or authorization.workspace_id, intent.reservation_id) != (
+            authorization.workspace_id, authorization.credit_reservation_id):
+        return False
     return intent.selected_usage_type == UsageType.CREDITS.value and any(
         pair == (intent.selected_endpoint_id, intent.model_id)
         for pair in zip(authorization.candidate_endpoint_ids, authorization.candidate_model_ids, strict=True))

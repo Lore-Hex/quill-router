@@ -1560,9 +1560,11 @@ def test_no_records_at_no_cost_are_made_of_counts_that_no_row_can_hold(
     marked.before, asked = marked.held(), len(lease.seen)
     assert _refused(marked).status_code == 503 and not marked.written()
     for _ in range(2):
-        assert _drain(marked) == "pending" and not marked.database.generation_records
-    (intent,) = marked.database.settle_outbox.values()
-    assert intent["attempts"] == 7 and json.loads(intent["settle_body"]).items() >= counts.items()
+        with claim_time_at(dt.datetime(2030, 1, 1, 23, 30, tzinfo=dt.UTC)):
+            assert _drain(marked) == "pending" and not marked.database.generation_records
+        (intent,) = marked.database.settle_outbox.values()
+        assert intent["attempts"] == 7 and _instant(intent["next_attempt_at"]) == _instant("2030-01-01T23:31:00Z")
+    assert json.loads(intent["settle_body"]).items() >= counts.items()
     assert marked.row().finalized_generation_id is None and len(lease.seen) == asked
     of_settle, *of_drain = [each.getMessage() for each in caplog.records if each.levelno == logging.ERROR]
     assert of_settle == f"zero-reap settle makes no generation that can be kept authorization_id={marked.id}"
@@ -1580,6 +1582,7 @@ def test_an_accepted_settles_records_at_no_cost_are_its_drains(lease: Lease, mon
 
 @pytest.mark.parametrize("changed", [
     {"selected_endpoint_id": "b/y@q/prepaid", "model_id": "b/y"}, {"model_id": "b/y"}, {"selected_usage_type": "BYOK"},
+    {"workspace_id": "another"}, {"reservation_id": "another"},
 ])
 def test_the_drain_asks_no_lease_of_a_refund_that_its_row_did_not_let_in(
     lease: Lease, caplog: pytest.LogCaptureFixture, changed: dict[str, str],
