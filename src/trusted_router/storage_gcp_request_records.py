@@ -422,6 +422,9 @@ def _not_as_written(
         wrong.append("payload")
     if not row.fastpath_envelope:
         wrong.append("fastpath_envelope")
+    if typed["lease_id"] is None:
+        # Its lease is asked of it by this column.
+        wrong.append("lease_id")
     if row.settlement != "local":
         wrong.append("settlement")
     if not _let_in_as_written(row):

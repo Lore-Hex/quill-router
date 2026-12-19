@@ -31,6 +31,10 @@ func TestSettleWriterWritesWhatPythonTakes(t *testing.T) {
 	reservation := *admitted.seed(t, "lease-1", cases[0].Record).ReservationID
 	for _, c := range cases {
 		t.Run(c.Name, func(t *testing.T) {
+			// seed would mark what Python did not.
+			if marked(c.Payload) != c.Payload || marked(c.Record) != c.Record {
+				t.Fatal("Python wrote it with no mark")
+			}
 			b := newSettleBench(t)
 			lease := store.LeaseRef{Workspace: parseVector(t, c.Record).WorkspaceID, LeaseID: "l-1"}
 			sealed := sealFor("lease-1", lease) + "|" + c.Admission
