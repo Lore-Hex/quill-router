@@ -399,16 +399,41 @@ def test_a_refused_curated_model_is_held_without_freezing_the_others(catalog, an
     assert rows[AGED_OUT_MODEL]["input_token_price_per_m"] == 900_000
 
 
-def test_a_held_model_with_an_unreadable_plan_flag_does_not_stop_the_refresh(catalog, answers):
+@pytest.mark.parametrize("flag", [None, "true", 1, False])
+@pytest.mark.parametrize("native, model", [
+    (AGED_OUT_NATIVE, AGED_OUT_MODEL),
+    ("deepseek-ai/DeepSeek-V4.1-Flash", "deepseek/deepseek-v4.1-flash"),
+])
+def test_a_held_model_stays_held_whatever_its_plan_flag_says(catalog, answers, native, model, flag):
     details, _, _, manifest = catalog
     replies, _ = answers
-    details[AGED_OUT_NATIVE].update(OFFLINE)
-    replies[AGED_OUT_NATIVE] = NOT_DEPLOYED
-    assert _state(_refresh(manifest)) == HELD
-    del details[AGED_OUT_NATIVE]["available_on_current_plan"]
-    assert _state(_refresh(manifest)) == HELD
-    replies[AGED_OUT_NATIVE] = ANSWERED
-    assert _state(_refresh(manifest)) == ON_SALE
+    details[native].update(OFFLINE)
+    replies[native] = NOT_DEPLOYED
+    assert _refresh(manifest)[model]["routable_reason"] == "provider-not-deployed"
+    details[native]["available_on_current_plan"] = flag
+    for _ in range(3):
+        row = _refresh(manifest)[model]
+        assert row["routable_reason"] == "provider-not-deployed"
+        assert "missing_since" not in row
+    details[native]["available_on_current_plan"] = True
+    replies[native] = ANSWERED
+    assert _refresh(manifest)[model]["routable"] is True
+
+
+def test_an_account_throttle_stops_the_questions_but_a_busy_model_does_not(catalog, answers):
+    details, _, _, manifest = catalog
+    replies, asked = answers
+    for native, detail in details.items():
+        detail.update(OFFLINE)
+        replies[native] = (429, {"error": {"code": "capacity_exhausted"}})
+    before = {mid for mid, row in _refresh(manifest).items() if row.get("routable", True)}
+    assert len(asked) == 12
+    asked.clear()
+    for code in ("rate_limit_exceeded", None):
+        replies.update(dict.fromkeys(replies, (429, {"error": {"code": code}})))
+        asked.clear()
+        assert {mid for mid, row in _refresh(manifest).items() if row.get("routable", True)} == before
+        assert len(asked) == 1
 
 
 def test_an_answer_never_lifts_a_hold_made_for_another_reason(catalog, answers):

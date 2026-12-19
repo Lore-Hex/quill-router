@@ -5555,12 +5555,21 @@ def test_the_dead_route_report_needs_proof_that_only_this_route_is_dead(
     )
     assert _route_flags(_dead_route(5)) == []
     assert _route_flags([*dead, served]) == []
-    # The host serves nothing at all: a wider problem, with its own alerts.
+    # The host serves nothing at all, or nothing lately: a wider problem, with
+    # its own alerts.
     assert _route_flags(dead[1:]) == []
+    stale = _route_health_sample(
+        "stale", provider=_DEAD[0], model="works", status="success", age_hours=7,
+    )
+    assert _route_flags([stale, *dead[1:]]) == []
     # Capacity, our own failures and an unfunded account are not refusals.
+    # Nor is a probe that ran out of its own token budget (no status), or a
+    # refused key, which the account-refusal rule reports within minutes.
     for error_type, status in (
         ("provider_error", 503), ("provider_error", 429), ("router_timeout", None),
-        ("monitor_workspace_paused", None), ("provider_funding", 402),
+        ("router_bad_request", 400), ("monitor_workspace_paused", None),
+        ("provider_funding", 402), ("provider_funding", 400),
+        ("probe_config_error", None), ("provider_auth_config", 403),
     ):
         assert _route_flags(_dead_route(error_type=error_type, error_status=status)) == []
     # No refusal within two days.
@@ -5581,8 +5590,12 @@ def test_the_dead_route_report_needs_proof_that_only_this_route_is_dead(
     [("error", "provider_error", 503, hour) for hour in range(6)],
     [("unsupported", "provider_funding", 402, 0)],
 ], ids=["recovered", "funding-burst", "configuration", "refused-key", "outage", "one-402"])
+@pytest.mark.parametrize("old", [
+    ("unsupported", "provider_funding", 402), ("unsupported", "probe_config_error", 400),
+    ("error", "provider_error", 400), ("error", "provider_error", 503), ("success", None, None),
+], ids=lambda old: f"old-{old[1]}-{old[2]}")
 def test_samples_older_than_two_days_change_no_other_rule(
-    recent: list[tuple[str, str | None, int | None, int]],
+    recent: list[tuple[str, str | None, int | None, int]], old: tuple[str, str | None, int | None],
 ) -> None:
     newer = [
         _route_health_sample(
@@ -5592,8 +5605,8 @@ def test_samples_older_than_two_days_change_no_other_rule(
     ]
     older = [
         _route_health_sample(
-            f"old-{i}", provider=_DEAD[0], model=_DEAD[1], status="unsupported",
-            age_hours=72 + i, error_type="provider_funding", error_status=402,
+            f"old-{i}", provider=_DEAD[0], model=_DEAD[1], status=old[0],
+            age_hours=72 + i, error_type=old[1], error_status=old[2],
         ) for i in range(40)
     ]
     assert _route_flags([*newer, *older]) == _route_flags(newer)

@@ -46,6 +46,10 @@ DEAD_ROUTE_WINDOW = dt.timedelta(days=7)
 DEAD_ROUTE_MIN_SPAN = dt.timedelta(days=2)
 DEAD_ROUTE_MAX_AGE = dt.timedelta(days=2)
 _DEAD_ROUTE_KIND = "dead"
+# The provider read the request and will not serve it. A refused key (401, 403),
+# no funds (402), capacity (429, 5xx) and our own probe's limits (no status)
+# say nothing about whether the model works.
+_DEAD_ROUTE_STATUSES = frozenset({400, 404, 410, 422})
 _CONFIGURATION_ERROR_TYPES = frozenset({
     "provider_auth_config", "unsupported_route", "probe_config_error",
     # The route's upstream account is out of funds or quota
@@ -987,12 +991,12 @@ def _availability_flag(
 
 
 def _serving_providers(samples: Iterable[ProviderBenchmarkSample], now: dt.datetime) -> set[str]:
-    """Providers that served any of our probes within DEAD_ROUTE_MAX_AGE."""
+    """Providers that just served one of our probes, as the automatic hold requires."""
     return {
         sample.provider for sample in samples
         if sample.source == "synthetic" and sample.status == "success"
         and (created := _parse_created_at(sample.created_at)) is not None
-        and now - DEAD_ROUTE_MAX_AGE <= created <= now
+        and now - UNSERVED_SIBLING_SUCCESS_WINDOW <= created <= now
     }
 
 
@@ -1013,11 +1017,8 @@ def _dead_route_flag(
             continue
         if sample.status == "success":
             return None
-        # Capacity, our own failures and an unfunded account say nothing
-        # about whether the provider serves this model.
         if (
-            sample.status in {"unsupported", "error"}
-            and not _is_transient_failure(sample)
+            sample.error_status in _DEAD_ROUTE_STATUSES
             and not is_router_origin_error(sample.error_type)
             and sample.error_type != PROVIDER_FUNDING_ERROR_TYPE
         ):
@@ -1042,7 +1043,7 @@ def _report_dead_route(flag: RouteHealthFlag, now: dt.datetime) -> None:
     latest = _alert_error_message(flag.newest_error_message)
     summary = (
         f"route-dead: {flag.provider}/{flag.model} refused {flag.failures} probes over at least "
-        f"{DEAD_ROUTE_MIN_SPAN.days} days and served none, while {flag.provider} serves other "
+        f"{DEAD_ROUTE_MIN_SPAN.days} days, with no success, while {flag.provider} serves other "
         f"models{_availability_cause(flag)}; hold it (provider_contracts."
         "OPERATOR_HELD_PROVIDER_MODELS) unless one request to it succeeds"
     )
@@ -1250,7 +1251,7 @@ def report_route_health(
 # A trial hold that no alert rule flagged (trial_hold_flags) is announced, but
 # has no overdue clock: no alert rule dated it.
 _TRIAL_HOLD_KIND = "trial-hold"
-_HOLD_SUPERSEDES_KINDS = frozenset({"availability", "structural", _TRIAL_HOLD_KIND})
+_HOLD_SUPERSEDES_KINDS = frozenset({"availability", "structural", _TRIAL_HOLD_KIND, _DEAD_ROUTE_KIND})
 
 # How long a route may stay routable in production after it qualified for the
 # unserved-route hold before the route-hold alert says the hold has not

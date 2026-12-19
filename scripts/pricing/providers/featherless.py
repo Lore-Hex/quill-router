@@ -26,6 +26,7 @@ from scripts.pricing.base import (
 )
 from scripts.pricing.manifest import hourly_canary_window
 from scripts.pricing.openai_catalog import (
+    ProviderCanaryRateLimited,
     dollars_per_token_to_micro_per_m,
     openai_model_price,
     positive_int,
@@ -372,8 +373,9 @@ def _load_rows(api_key: str) -> list[dict[str, Any]]:
         available = payload.get("available_on_current_plan")
         if _deployment_is_doubtful(payload):
             _DOUBTFUL_NATIVE_IDS.add(native_id)
-        # A held route has no committed sale to preserve; asking it settles more.
-        if available is not True and not (available is None and native_id in held):
+        # A held route is off sale already, so its plan flag decides nothing:
+        # the model is asked below, and stays held until it answers.
+        if available is not True and native_id not in held:
             if native_id in CURATED_NATIVE_MODELS:
                 raise RuntimeError(f"featherless: {native_id} is not available on current plan")
             if available is not False:
@@ -613,7 +615,7 @@ def _deployment_is_doubtful(detail: dict[str, Any]) -> bool:
 
 
 def _is_deployed(api_key: str, native_id: str) -> bool | None:
-    """Ask for one token. None: the answer, such as a throttle, settles nothing."""
+    """Ask for one token. None: the answer, such as a timeout, settles nothing."""
     try:
         response = httpx.post(
             f"{BASE_URL}/chat/completions",
@@ -628,7 +630,10 @@ def _is_deployed(api_key: str, native_id: str) -> bool | None:
     except (httpx.HTTPError, ValueError):
         return None
     error = payload.get("error") if isinstance(payload, dict) else None
-    return False if isinstance(error, dict) and error.get("code") == _UNDEPLOYED_CODE else None
+    code = error.get("code") if isinstance(error, dict) else None
+    if response.status_code == 429 and code != CATALOG.spec.canary_model_busy_code:
+        raise ProviderCanaryRateLimited(code if isinstance(code, str) else None)
+    return False if code == _UNDEPLOYED_CODE else None
 
 
 def _apply_deployment_holds(discovered: dict[str, dict[str, Any]]) -> None:
@@ -642,7 +647,10 @@ def _apply_deployment_holds(discovered: dict[str, dict[str, Any]]) -> None:
     api_key = CATALOG._api_key() or ""
     for model_id in asked:
         row = discovered[model_id]
-        deployed = _is_deployed(api_key, row["upstream_id"])
+        try:
+            deployed = _is_deployed(api_key, row["upstream_id"])
+        except ProviderCanaryRateLimited:
+            break  # the account is throttled, not this model
         if deployed is False:
             row.update(routable=False, routable_reason=_UNDEPLOYED_REASON)
         elif deployed and model_id in held:

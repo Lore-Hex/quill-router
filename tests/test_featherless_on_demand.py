@@ -7,6 +7,7 @@ import httpx
 import pytest
 from fastapi import HTTPException
 
+from tests.provider_holds import manifest_rows, row_taken_down_by_refresh
 from tests.test_gateway_fallback_billing import _client_and_key
 from trusted_router import featherless_on_demand as demand
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, request_model
@@ -101,10 +102,11 @@ def test_inventory_is_exact_and_not_enumerated(inventory):
     for include in (True, False):
         pool = rotation_candidates(include_task_input=include)
         assert set() < set(pool.get("featherless", [])) <= FEATHERLESS_MONITORED
+    # The hourly refresh may have one of them down on its own.
     assert FEATHERLESS_MONITORED <= {
         ep.model_id for ep in MODEL_ENDPOINTS.values()
         if ep.provider == "featherless" and ep.usage_type == "Credits"
-    }
+    } | {row["id"] for row in manifest_rows("featherless") if row_taken_down_by_refresh(row)}
     client, _ = _client_and_key()
     result = client.get("/v1/models", params={"featherless": NAME, "include": "endpoints"})
     assert result.status_code == 200, result.text[:300]
