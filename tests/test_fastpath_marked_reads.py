@@ -397,6 +397,11 @@ def test_another_workspaces_settlement_is_missing_by_its_intent(
     assert caught.value.status_code == 404 and len(seen) == int(kind == "settle")
     # Its own is read, as is a settle that no intent tells of.
     assert _status(held, kind)["settlement_status"] == "pending" and seen
+    (intent,) = held.database.settle_outbox.values()
+    intent["workspace_id"] = "another"
+    with pytest.raises(HTTPException) as caught:
+        _status(held, kind)
+    assert caught.value.status_code == 404
     held.database.settle_outbox.clear()
     seen.clear()
     with pytest.raises(HTTPException) as caught:
