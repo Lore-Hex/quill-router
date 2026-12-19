@@ -5,7 +5,6 @@ and at the gateway's recovery read."""
 from __future__ import annotations
 
 import base64
-import contextlib
 import json
 import logging
 from collections.abc import Iterator
@@ -17,9 +16,11 @@ import pytest
 from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+from tests.fakes.spanner import FakeSpannerDatabase
 from tests.test_async_settle_handler import _env_context
 from tests.test_fastpath_marked_async_settle import COUNTS, ENDPOINT, Held
 from tests.test_fastpath_marked_settle import DOOR, LEASE_ID, Lease, write_refund, write_winner
+from trusted_router import gateway_timing, storage_gcp_io
 from trusted_router.auth import require_inference_key, settings_from_request
 from trusted_router.routes import settlements
 from trusted_router.routes.internal import gateway
@@ -77,6 +78,20 @@ def door(monkeypatch: pytest.MonkeyPatch) -> Door:
     monkeypatch.setattr(gateway, "_fastpath_client", fd.FrontDoorClient(
         lambda _budget: (DOOR,), timeout_seconds=60.0, clock=lambda: 0.0, transport=httpx.MockTransport(door.handle)))
     return door
+
+
+def _count_statements(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Have the fake's snapshots count, as the database's wrapper does."""
+    snapshot = type(FakeSpannerDatabase().snapshot())
+    statement = snapshot.execute_sql
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        counter = storage_gcp_io._SPANNER_RPC_COUNTER.get()
+        if counter is not None:
+            counter.increment()
+        return statement(*args, **kwargs)
+
+    monkeypatch.setattr(snapshot, "execute_sql", counted)
 
 
 def _principal(workspace: str, key: str) -> Any:
@@ -195,9 +210,9 @@ def test_a_row_that_cannot_be_read_is_told_of_to_its_owner_alone(
 
 
 @pytest.mark.parametrize("mark", [None, "settle"])
-@pytest.mark.parametrize("payload", ["{}", "null", "[]", "{", '{"id":"auth-v1"}'])
+@pytest.mark.parametrize("payload", [None, "", "{}", "null", "[]", "{", '{"id":"auth-v1"}'])
 def test_a_row_whose_payload_cannot_be_read_is_told_of_to_its_owner_alone(
-    env: Any, door: Door, payload: str, mark: str | None,
+    env: Any, door: Door, payload: str | None, mark: str | None,
 ) -> None:
     held = Held(env)
     held.database.gateway_authorizations["auth-v1"].update(payload=payload, lease_mark=mark)
@@ -211,17 +226,11 @@ def test_a_row_whose_payload_cannot_be_read_is_told_of_to_its_owner_alone(
 def test_another_customers_settlement_is_told_of_as_one_that_is_not_there(
     env: Any, door: Door, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The answer tells how many reads it took, so they are as many: one of the
+    """The answer tells how many statements it took, so they are as many: one of the
     intent and, for a settle, one of the row."""
-    held, outbox = Held(env), settlements.spanner_settle_outbox()
-    rows, intents = held.reads(monkeypatch), []
-
-    def counted(aid: str, kind: str) -> Any:
-        intents.append(aid)
-        return outbox.get(aid, kind)
-
-    monkeypatch.setattr(settlements, "spanner_settle_outbox", lambda: SimpleNamespace(get=counted))
-    monkeypatch.setattr(settlements, "_scope", contextlib.nullcontext)
+    held = Held(env)
+    _count_statements(monkeypatch)
+    monkeypatch.setattr(gateway_timing, "perf_counter", lambda: 0.0)
     router, asks = APIRouter(), {"by": _principal("ws-other", held.key)}
     settlements.register_settlement_routes(router)
     app = FastAPI()
@@ -230,16 +239,15 @@ def test_another_customers_settlement_is_told_of_as_one_that_is_not_there(
     app.dependency_overrides[settings_from_request] = lambda: held.settings
     client = TestClient(app)
 
-    def told(settlement: str) -> tuple[int, bytes, int, int]:
-        rows.clear()
-        intents.clear()
+    def told(settlement: str) -> tuple[int, bytes]:
         answer = client.get(f"/settlements/{settlement}")
-        return answer.status_code, answer.content, len(intents), len(rows)
+        return answer.status_code, answer.content
 
-    nobodys = told("auth-none.settle")
-    assert nobodys[0] == 404 and nobodys[2:] == (1, 1)
-    refund = told("auth-none.refund")
-    assert refund == (*nobodys[:2], 1, 0)
+    def statements(answer: tuple[int, bytes]) -> int:
+        return json.loads(answer[1])["detail"]["data"]["timing"]["spanner_rpcs"]
+
+    nobodys, refund = told("auth-none.settle"), told("auth-none.refund")
+    assert nobodys[0] == refund[0] == 404 and (statements(nobodys), statements(refund)) == (2, 1)
     assert told("auth-v1.settle") == nobodys and told("auth-v1.refund") == refund
     held.settings.fastpath_marked_settles = False
     assert held.ask("async_v1")[0] == 202

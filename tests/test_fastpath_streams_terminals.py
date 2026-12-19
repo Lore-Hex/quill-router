@@ -170,6 +170,8 @@ def _assert_reaped(store: Any, database: Any, key: Any, authorization_id: str, c
 class _Terminal:
     """A client answering every terminal with one TerminalAnswer."""
 
+    names_every_row = False
+
     def __init__(self, answer: dict[str, Any]) -> None:
         self.answer = answer
 
@@ -488,6 +490,8 @@ class _ReconcileStore:
 
 
 class _Disposing:
+    names_every_row = False
+
     def __init__(self, answer: fd.Disposition) -> None:
         self.answer, self.asked = answer, 0
 
@@ -540,6 +544,8 @@ def test_a_settled_disposition_with_its_intent_pending_pages_no_one(
 class _SettledWhileAsked(_Disposing):
     """A front door during whose answer the row's own settle commits."""
 
+    names_every_row = False
+
     def __init__(self, answer: fd.Disposition, store: _ReconcileStore) -> None:
         super().__init__(answer)
         self.store = store
@@ -580,6 +586,8 @@ def test_an_overdue_row_settled_while_its_lease_was_asked_pages_no_one(
     store = _ReconcileStore(authorization)
 
     class _Answering(_SettledWhileAsked):
+        names_every_row = False
+
         def disposition(self, **kwargs: Any) -> fd.Disposition:
             found = super().disposition(**kwargs)
             if answer == "unanswered":
@@ -1452,7 +1460,7 @@ def test_leased_pass_never_raises_on_failure(
     elif failure == "frontdoor":
         monkeypatch.setattr(gateway, "_fastpath_front_door", boom)
     elif failure == "disposition":
-        monkeypatch.setattr(gateway, "_fastpath_front_door", lambda _s: SimpleNamespace(disposition=boom))
+        monkeypatch.setattr(gateway, "_fastpath_front_door", lambda _s: SimpleNamespace(disposition=boom, names_every_row=False))
     elif failure == "outbox":
         monkeypatch.setattr(settle_outbox_drain, "spanner_settle_outbox", boom)
     else:

@@ -429,7 +429,11 @@ error and the hold would end uncharged (§3). So a marked settle on the older
 wire is priced and composed from the row's frozen facts, as today's intent
 drain composes one: the pricing snapshot the row stores, the endpoint and
 model ids it froze, and a retired endpoint's provider read from its id. Which
-of the row's endpoints it is never depends on what today's catalog lists. A row
+of the row's endpoints it is never depends on what today's catalog lists. A
+retired one is refused, as a retry, only against a heartbeat that named another.
+None has to have named it: a gateway heartbeats a stream from before its head, at
+the one route it selected, and its settle names the same, so a heartbeat still on
+its way could name no other, and one that was lost would be waited for for good. A row
 with no pricing snapshot is not marked. An `async-v1` settle carries its frozen
 prices already. So a retry proposes the charge that the first try did, but for
 one price that is not the row's, as today: a stream that OpenAI's own endpoint
@@ -450,7 +454,10 @@ column that says something else than the payload, a member that is missing, of
 another kind, or one that no row has, or an end in none of the ways there are,
 such as with another request's generation or in another region.
 The one reader of a row refuses it, so no wire charges by it or tells of it, each
-answers 503, and an error names the row. What an intent of an older process says
+answers 503, and an error names the row. It refuses any row, marked or not, that
+its column says is a lease's and that has no envelope to ask that lease by:
+settled as an ordinary one, it would charge the workspace beside the lease. An
+intent for one stays until the row is mended. What an intent of an older process says
 served the request is held to what the row let in, before a lease is asked of it
 and before a hold reaped at nothing gets its records from it. So is the endpoint that a
 reap says it charged at: one that the row did not let in is an error and a retry,
@@ -479,11 +486,20 @@ today when a front door cannot open its envelope (`heartbeat_divergence`), which
 stops the stream: no settle of that row would be taken. The auditor holds each row to the
 admission in its envelope too, and a marked row always.
 
+The envelope of a marked row can be on a row with no mark too, whose settle would
+then charge the marked one's hold. So a router that answers marked settles
+(`fastpath_marked_settles`) sends the admission, made from the row, with the calls
+of every other leased row as well, and says that the row has no mark. The front
+door answers `invalid` when the envelope has another admission, and takes it when
+it has none, as that of a request admitted before its workspace was marked, or in
+one that is not.
+
 A front door of a release before this one refuses a call that has it, 400, and
 the call is a retry too. One refuses an authorize that sends an admission, and
 such a release opens no envelope that has one. So every node, and the load
-generator, runs this release before the first workspace is marked, and none goes
-back to an older one until the last hold with an admission has ended.
+generator, runs this release before any router answers marked settles, which is
+before the first workspace is marked, and none goes back to an older one until the
+last hold with an admission has ended and no router names its rows.
 
 On a wire that carries a ticket a settle has two seconds for its own work, as
 today. The time that its call is with the front door is not part of them, since

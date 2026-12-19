@@ -97,6 +97,7 @@ class AuthorizationDataError(ValueError):
     # The workspace and the key hash by the row's columns, when a read of it
     # raised this: nobody else is to be told that there is such a row.
     owner: tuple[str, str] | None = None
+    authorization_id: str | None = None
 
 
 def authorization_typed_columns(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -385,7 +386,7 @@ def _hold_marked_row(payload: Any, columns: Mapping[str, Any], typed: Mapping[st
     except (ValueError, TypeError, RecursionError):
         wrong = []
     raise AuthorizationDataError(
-        f"marked authorization {columns['id']} is not as it was written: {', '.join(wrong) or 'payload'}")
+        f"marked authorization is not as it was written: {', '.join(wrong) or 'payload'}")
 
 
 def _each_once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -491,7 +492,7 @@ def read_gateway_authorization(
     try:
         return _authorization_of(rows[0], require_reservation_match=require_reservation_match)
     except AuthorizationDataError as broken:
-        broken.owner = (str(rows[0][1]), str(rows[0][2]))
+        broken.owner, broken.authorization_id = (str(rows[0][1]), str(rows[0][2])), authorization_id
         raise
 
 
@@ -541,6 +542,13 @@ def _authorization_of(row: Any, *, require_reservation_match: bool) -> GatewayAu
             "created_at": None if getattr(created_at, "nanosecond", 0) % 1000 else _timestamp_string(created_at),
             **{name: typed[name] for name in _PAYLOAD_COLUMNS},
         }, typed)
+    if typed["lease_id"] is not None:
+        # Its hold and its charge are the lease's, which its envelope alone asks:
+        # without one it would be settled as a row whose hold is the workspace's, and
+        # the workspace charged beside the lease.
+        envelope = _payload_members(payload).get("fastpath_envelope")
+        if not isinstance(envelope, str) or not envelope:
+            raise AuthorizationDataError("a leased authorization has no envelope")
     if payload:
         decoded = _payload_members(payload)
         if require_reservation_match:

@@ -416,12 +416,24 @@ func validateDigest(digest []byte, allowed bool) error {
 	return nil
 }
 
+// validateUncharged refuses an end that charges nothing and tells an amount.
+func validateUncharged(kind record.Kind, outcome string, amount int64) error {
+	if amount != 0 && (kind == record.Refund || kind == record.Release || outcome == dispositions[record.Refund] ||
+		outcome == dispositions[record.Release]) {
+		return errors.New("frontdoor: an end that is not charged tells an amount")
+	}
+	return nil
+}
+
 func validateOwnerTerminalContext(a OwnerTerminalAnswer, chargePresent bool) error {
 	if a.Status == "" {
 		return errors.New("frontdoor: missing answer status")
 	}
 	if a.Status == Won && !chargePresent {
 		return errors.New("frontdoor: won answer requires charge")
+	}
+	if err := validateUncharged(a.Kind, "", a.Charge); err != nil {
+		return err
 	}
 	if err := validateDigest(a.Digest, a.Status == Won && (a.Kind == record.Settle || a.Kind == record.Reap)); err != nil {
 		return err
@@ -445,6 +457,10 @@ func validateTerminalContext(a TerminalAnswer, chargePresent, costPresent bool) 
 	if ((a.Kind != "" || a.Charge != 0) && a.Status != Won) ||
 		((a.Outcome != "" || a.CostKnown || a.Cost != 0) && a.Status != Settled) {
 		return errors.New("frontdoor: an answer's status has no such fields")
+	}
+	// One of the two is nothing, by the status.
+	if err := validateUncharged(a.Kind, a.Outcome, a.Charge+a.Cost); err != nil {
+		return err
 	}
 	if err := validateDigest(a.Digest, (a.Status == Won && (a.Kind == record.Settle || a.Kind == record.Reap)) ||
 		(a.Status == Settled && (a.Outcome == outcomeSettled || a.Outcome == outcomeReapedSnapshot))); err != nil {
@@ -477,6 +493,9 @@ func validateDispositionContext(a DispositionAnswer) error {
 			return errors.New("frontdoor: non-settled disposition cannot carry outcome, cost or snapshot fields")
 		}
 		return nil
+	}
+	if err := validateUncharged("", a.Outcome, a.Cost); err != nil {
+		return err
 	}
 	if a.Outcome == outcomeReapedSnapshot {
 		return validateSettledReap(a.Cost, a.CostKnown, a.SnapshotSeq, a.Snapshot)

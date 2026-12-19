@@ -371,6 +371,9 @@ class FrontDoorClient:
 
     `front_doors` yields the serving addresses; `timeout_seconds` is the
     whole budget of one call, spent inline on a customer request.
+    `names_every_row` is whether a call says what its row says of its hold also
+    for a row with no mark (fastpath_settle.row_of), which a front door from
+    before marks refuses.
     """
 
     def __init__(
@@ -381,7 +384,9 @@ class FrontDoorClient:
         clock: Callable[[], float] = time.monotonic,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        names_every_row: bool = False,
     ) -> None:
+        self.names_every_row = names_every_row
         self._front_doors = front_doors
         self._budget = float(timeout_seconds)
         self._clock = clock
@@ -482,7 +487,7 @@ class FrontDoorClient:
         full: bytes,
         money: dict[str, Any],
         origin: SettleOrigin | None = None,
-        row: Mapping[str, str] | None = None,
+        row: Mapping[str, Any] | None = None,
         budget: CallersBudget | None = None,
     ) -> Terminal:
         """The authorization's settle, with the charge Python priced and the
@@ -501,12 +506,12 @@ class FrontDoorClient:
             body["Origin"] = origin
         return self._terminal("/v1/settle", body, row, budget)
 
-    def refund(self, *, envelope: str, money: dict[str, Any], row: Mapping[str, str] | None = None) -> Terminal:
+    def refund(self, *, envelope: str, money: dict[str, Any], row: Mapping[str, Any] | None = None) -> Terminal:
         body = {"Envelope": envelope, "Money": _money(money)}
         return self._terminal("/v1/refund", body, row)
 
     def _terminal(
-        self, path: str, body: dict[str, Any], row: Mapping[str, str] | None, budget: CallersBudget | None = None,
+        self, path: str, body: dict[str, Any], row: Mapping[str, Any] | None, budget: CallersBudget | None = None,
     ) -> Terminal:
         if row is not None:
             body["Row"] = dict(row)
@@ -538,7 +543,7 @@ class FrontDoorClient:
         the heartbeat's hash; `basis` is sent only on a hold's first
         heartbeat. `counts` and `endpoint` are the request's token counts so
         far (counts_fit) and the endpoint serving it, both or neither: a front
-        door refuses one alone. `row` is a marked row's (fastpath_settle.row_of).
+        door refuses one alone. `row` is the stream's (fastpath_settle.row_of).
         No echoed deadline is sent: Python keeps none,
         so every
         heartbeat after a hold's first carries EchoGranted, which has the owner
@@ -597,7 +602,7 @@ class FrontDoorClient:
     # -- disposition ------------------------------------------------------
 
     def disposition(
-        self, *, envelope: str, row: Mapping[str, str] | None = None, decided: bool = False,
+        self, *, envelope: str, row: Mapping[str, Any] | None = None, decided: bool = False,
     ) -> Disposition:
         """An authorization's disposition by its envelope
         (docs/design/fast-admission-streams.md section 6.4), the front

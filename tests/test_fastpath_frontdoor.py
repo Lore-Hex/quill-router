@@ -53,7 +53,8 @@ def _client(doors: dict[str, _Door], *, down: AbstractSet[str] = frozenset(), cl
     ticks = clock if clock is not None else [0.0]
     return fd.FrontDoorClient(
         lambda _budget: tuple(doors),
-        timeout_seconds=1.5,
+        # A worker's budget is real time, and no answer here takes any.
+        timeout_seconds=HANG_GUARD_SECONDS,
         clock=lambda: ticks[0],
         transport=_transport(doors, down=down),
     )

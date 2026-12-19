@@ -551,7 +551,7 @@ def build_world(
 @contextlib.contextmanager
 def _front_door(door: _Door) -> Iterator[None]:
     client = fd.FrontDoorClient(lambda _budget: (FRONT_DOOR,), timeout_seconds=60.0, clock=lambda: 0.0,
-                                transport=_transport({FRONT_DOOR: door}))
+                                transport=_transport({FRONT_DOOR: door}), names_every_row=True)
     with _patched(gateway, "_fastpath_client", client):
         yield
 
@@ -899,6 +899,7 @@ def _mismatch(observed: dict[str, Any]) -> None:
 def _terminal(case: dict[str, Any], observed: dict[str, Any], *, path: str, outcome: str) -> None:
     ((asked, sent),) = observed["door"]
     assert asked == path and sent["Envelope"] == case["admitted"]["envelope"], observed
+    _names_its_row(case, sent)
     changed = observed["authorization"]["changed"]
     assert changed["settled"] is True and changed["finalization_outcome"] == outcome, observed
     if outcome == "settled":
@@ -928,14 +929,22 @@ def _expect_refund(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> No
     _mismatch(steps["replay_other_body_after_refund"])
 
 
-def _asked_of_its_hold(case: dict[str, Any]) -> list[Any]:
-    """The reaper's question to the front door. A marked row says beside its
-    envelope what it has of the hold."""
-    asked, row = {"Envelope": case["admitted"]["envelope"]}, case["expect"]["authorization_row"]
-    if row.get("lease_mark") is not None:
-        asked["Row"] = {"Admission": case["expect"]["admission"], "Lease": POPULATED_LEASE_ID,
-                        "EndOfLife": case["admitted"]["end_of_life"]}
-    return [["/v1/disposition", asked]]
+def _names_its_row(case: dict[str, Any], sent: dict[str, Any]) -> None:
+    """A row says beside its envelope what it has of the hold: what the lease was
+    asked with, where that was asked with an admission."""
+    row = sent["Row"]
+    assert len(row["Admission"]) == 64 and row["Admission"] == case["expect"].get("admission", row["Admission"]), sent
+    assert row == {"Admission": row["Admission"], **(
+        {"Unmarked": True} if case["expect"]["authorization_row"].get("lease_mark") is None else
+        {"Lease": POPULATED_LEASE_ID, "EndOfLife": case["admitted"]["end_of_life"]})}, sent
+
+
+def _asked_of_its_hold(case: dict[str, Any], asked: list[Any]) -> None:
+    """The reaper's question to the front door."""
+    ((path, sent),) = asked
+    assert path == "/v1/disposition" and sent.keys() == {"Envelope", "Row"}, asked
+    assert sent["Envelope"] == case["admitted"]["envelope"], asked
+    _names_its_row(case, sent)
 
 
 def _expect_reap(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> None:
@@ -944,7 +953,7 @@ def _expect_reap(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> None
     assert before["authorization"]["changed"] == {} and before["reservation"] == {}, before
     assert after["status"] == 200 and after["body"]["reaped"] == 0, after
     # The background leased pass asks the lease, which released the hold, and records that.
-    assert after["door"] == _asked_of_its_hold(case), after
+    _asked_of_its_hold(case, after["door"])
     assert after["authorization"]["changed"]["finalization_outcome"] == "refunded", after
     assert after["reservation"]["settled"] is True, after
     _disposed(steps["disposition_reaped"], "already_finalized")
@@ -1012,7 +1021,7 @@ def _expect_marked_drain(case: dict[str, Any], steps: dict[str, dict[str, Any]])
     # keeps the reaper off the row: past its end it asks the lease, as of any
     # leased row, which here released the hold.
     after = steps["drain_still_undecided"]
-    assert after["door"] == _asked_of_its_hold(case), after
+    _asked_of_its_hold(case, after["door"])
     assert after["authorization"]["changed"]["finalization_outcome"] == "refunded", after
     assert steps["drain_decided"]["status"] == 200 and steps["drain_decided"]["door"] == [], steps["drain_decided"]
 

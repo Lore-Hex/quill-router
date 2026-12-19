@@ -498,17 +498,22 @@ def let_in(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> bool
         for pair in zip(authorization.candidate_endpoint_ids, authorization.candidate_model_ids, strict=True))
 
 
-def row_of(authorization: GatewayAuthorization) -> dict[str, str] | None:
-    """What a marked row says of its hold beside the envelope on it, which only a
-    front door can open: it acts on none that was not sealed for this row as it was
-    admitted."""
-    if authorization.lease_mark is None:
+def row_of(authorization: GatewayAuthorization, *, every: bool) -> dict[str, Any] | None:
+    """What a row says of its hold beside the envelope on it, which only a front
+    door can open: it acts on none that was sealed for another row, or for this one
+    as it was not admitted. A marked row always says it, and `every` other says its
+    admission while settles can be marked (FrontDoorClient.names_every_row), since
+    the envelope on it can be a marked one's."""
+    unmarked = authorization.lease_mark is None
+    if unmarked and not every:
         return None
     admitted = fastpath_marks.admission(
         authorization_id=authorization.id, reservation_id=authorization.credit_reservation_id or "",
         workspace_id=authorization.workspace_id, key_hash=authorization.key_hash,
         idempotency_key=authorization.idempotency_key or "", fingerprint=authorization.idempotency_fingerprint or "",
         estimate=authorization.estimated_microdollars)
+    if unmarked:
+        return {"Admission": admitted, "Unmarked": True}
     return {"Admission": admitted, "Lease": str(authorization.lease_id), "EndOfLife": str(authorization.fastpath_end_of_life)}
 
 
@@ -539,7 +544,7 @@ def forward_terminal(
     Raises Undecided when the fast path has not decided it."""
     if client is None:
         raise Undecided("no front door")
-    envelope, row = str(authorization.fastpath_envelope), row_of(authorization)
+    envelope, row = str(authorization.fastpath_envelope), row_of(authorization, every=client.names_every_row)
     kind = "settle" if success else "refund"
     sent: bytes | None = None
     money = {"charge": charge, "estimate": int(authorization.estimated_microdollars)}
@@ -745,7 +750,8 @@ def reconcile_reaped(
     answer: frontdoor.Disposition | None = None
     if client is not None:
         try:
-            answer = client.disposition(envelope=str(authorization.fastpath_envelope), row=row_of(authorization))
+            answer = client.disposition(
+                envelope=str(authorization.fastpath_envelope), row=row_of(authorization, every=client.names_every_row))
         except frontdoor.FrontDoorUnavailable as exc:
             logger.warning("fastpath leased reap disposition unanswered authorization_id=%s why=%s", authorization.id, exc)
     if answer is not None and answer.status == frontdoor.SETTLED:

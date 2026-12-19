@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -75,7 +76,8 @@ class Lease:
         # What its first winner's charge is over the one it was sent.
         self.over = 0
         self.down = False
-        # What the last marked row's envelope was sealed with.
+        # What the last row's envelope was sealed with: nothing, if with no
+        # admission, and None where it was not admitted here.
         self.sealed: dict[str, Any] | None = None
         self.seen: list[tuple[str, dict[str, Any]]] = []
 
@@ -83,15 +85,19 @@ class Lease:
         path, sent = request.url.path, json.loads(request.content)
         self.seen.append((path, sent))
         if path == "/v1/authorize":
-            if "Admission" in sent:
-                self.sealed = {"Admission": sent["Admission"], "Lease": LEASE_ID, "EndOfLife": "2026-10-14T20:00:00Z"}
+            self.sealed = {
+                "Admission": sent["Admission"], "Lease": LEASE_ID, "EndOfLife": "2026-10-14T20:00:00Z",
+            } if "Admission" in sent else {}
             return httpx.Response(200, json={
                 "Status": "admitted", "Envelope": "sealed-pilot", "EndOfLife": "2026-10-14T20:00:00Z",
                 "Lease": LEASE_ID})
         if self.down:
             raise httpx.ConnectError("down", request=request)
-        if self.sealed is not None and sent.get("Row", self.sealed) != self.sealed:
-            return httpx.Response(200, json={"Status": "invalid"})
+        # As FrontDoor.open has it (fastpath/internal/frontdoor/frontdoor.go).
+        if (row := sent.get("Row")) is not None and self.sealed is not None:
+            own = {"Admission": self.sealed.get("Admission", row["Admission"]), "Unmarked": True}
+            if row != (own if "Unmarked" in row else self.sealed):
+                return httpx.Response(200, json={"Status": "invalid"})
         if path == "/v1/heartbeat":
             return httpx.Response(200, json={"Status": "accepted", "Deadline": "2026-10-14T18:00:00Z"})
         instead = self.instead if path == "/v1/settle" else self.instead_refund
@@ -114,7 +120,7 @@ def lease(monkeypatch: pytest.MonkeyPatch) -> Lease:
     lease = Lease()
     monkeypatch.setattr(gateway, "_fastpath_client", fd.FrontDoorClient(
         lambda _budget: (DOOR,), timeout_seconds=60.0, clock=lambda: 0.0,
-        transport=httpx.MockTransport(lease.handle)))
+        transport=httpx.MockTransport(lease.handle), names_every_row=True))
     return lease
 
 
@@ -126,14 +132,15 @@ def settings(**changes: Any) -> Settings:
 class Marked:
     """A marked stream, and what its store holds of it."""
 
-    def __init__(self, mark: str | None = "settle") -> None:
+    def __init__(self, mark: str | None = "settle", *, marks: bool | None = None, **body: Any) -> None:
+        """`marks` is whether its workspace has marks: by `mark`, unless it is told."""
         self.store, self.database, self.key = _seed()
         _declared_boot(self.store, declares=True)
         self.database.fastpath_leases[LEASE_ID] = {
             "workspace_id": WORKSPACE, "state": "open", "retire_at": None, "admit_floor": None}
         self.authorized = gateway._authorize_gateway_sync(
-            _request(), _body(self.key.hash, stream=True),
-            settings(**({} if mark else {"fastpath_settle_mark_workspaces": ""})))["data"]
+            _request(), _body(self.key.hash, **{"stream": True, **body}),
+            settings(**({} if (mark if marks is None else marks) else {"fastpath_settle_mark_workspaces": ""})))["data"]
         self.id = self.authorized["authorization_id"]
         self.before = self.held()
         assert self.row().lease_mark == mark and not self.row().settled
@@ -552,23 +559,67 @@ def test_a_zero_reap_that_another_settle_records_first_is_told_by_its_row(
 
 
 def test_the_front_door_is_told_the_row_that_an_envelope_is_on(lease: Lease) -> None:
-    """It alone can open one, and acts on none that is another request's. A front
-    door from before a marked row takes nothing that it does not know."""
-    for mark in ("settle", None):
+    """It alone can open one, and acts on none that is another request's. One from
+    before marks takes nothing that it does not know, so where no settle can be
+    marked it is told nothing of a row with no mark."""
+    client = gateway._fastpath_client
+    assert client is not None
+    for mark, named in (("settle", True), (None, True), (None, False), ("settle", False)):
+        client.names_every_row = named
         for terminal in (Marked.settle, _refund):
-            lease.winner, lease.seen, lease.sealed = None, [], None
+            lease.winner, lease.seen = None, []
             marked = Marked(mark=mark)
             terminal(marked)
             (admitted, asked) = [sent for _path, sent in lease.seen]
-            assert ("Admission" in admitted, "Row" in asked) == (mark is not None,) * 2
+            assert ("Admission" in admitted, "Row" in asked) == (mark is not None, mark is not None or named)
+            row = marked.row()
+            admission = fastpath_marks.admission(
+                authorization_id=marked.id, reservation_id=str(row.credit_reservation_id), workspace_id=WORKSPACE,
+                key_hash=marked.key.hash, idempotency_key=str(row.idempotency_key),
+                fingerprint=str(row.idempotency_fingerprint), estimate=row.estimated_microdollars)
             if mark:
-                row = marked.row()
-                assert asked["Row"] == lease.sealed and admitted["Admission"] == fastpath_marks.admission(
-                    authorization_id=marked.id, reservation_id=str(row.credit_reservation_id), workspace_id=WORKSPACE,
-                    key_hash=marked.key.hash, idempotency_key=str(row.idempotency_key),
-                    fingerprint=str(row.idempotency_fingerprint), estimate=row.estimated_microdollars)
-                (reservation,) = marked.database.reservations.values()
-                assert reservation["reservation_id"] == row.credit_reservation_id
+                assert asked["Row"] == lease.sealed and admitted["Admission"] == admission
+            elif named:
+                assert asked["Row"] == {"Admission": admission, "Unmarked": True}
+            (reservation,) = marked.database.reservations.values()
+            assert reservation["reservation_id"] == row.credit_reservation_id
+
+
+@pytest.mark.parametrize("body", [
+    {"stream": False}, {"stream": False, "route_type": "responses"}, {"stream": True},
+    {"stream": True, "route_type": "responses"},
+], ids=["chat", "responses", "a chat stream held back", "a responses stream held back"])
+def test_an_unmarked_row_of_a_workspace_with_marks_is_its_envelopes_own(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, body: dict[str, Any],
+) -> None:
+    """Its envelope has its admission as a marked one's does, so it is held to it:
+    by what the row reads back as, to the digest its lease was asked with."""
+    monkeypatch.setattr(fastpath_marks, "held_back", lambda *_args: True)
+    marked = Marked(mark=None, marks=True, **body)
+    assert lease.sealed
+    assert marked.settle(streamed=body["stream"])["settled"] is True
+    (_path, sent) = lease.seen[-1]
+    assert sent["Row"] == {"Admission": lease.sealed["Admission"], "Unmarked": True} and lease.winner is not None
+
+
+def test_an_unmarked_row_with_a_marked_ones_envelope_is_never_settled_or_refunded(
+    lease: Lease, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Its settle would charge the other's hold, and the other be answered by it."""
+    Marked()
+    another = lease.sealed
+    for marks in (False, True):
+        for terminal in (Marked.settle, _refund):
+            with pytest.MonkeyPatch.context() as held_back:
+                held_back.setattr(fastpath_marks, "held_back", lambda *_args: True)
+                unmarked = Marked(mark=None, marks=marks)
+            lease.sealed = another
+            caplog.clear()
+            data = terminal(unmarked)
+            assert data["disposition"] == "intent_durable" and not unmarked.row().settled
+            assert _drain(unmarked) == "pending" and lease.winner is None
+            assert not _beat(unmarked).accepted
+            assert not unmarked.database.generation_records
 
 
 def _beat(marked: Marked) -> fastpath_heartbeat.Forwarded:
@@ -580,7 +631,7 @@ def _beat(marked: Marked) -> fastpath_heartbeat.Forwarded:
 def test_a_heartbeat_says_what_row_its_envelope_is_on(lease: Lease, caplog: pytest.LogCaptureFixture) -> None:
     """It charges the hold that the envelope names, as a terminal does."""
     unmarked = Marked(mark=None)
-    assert _beat(unmarked).accepted and "Row" not in lease.seen[-1][1]
+    assert _beat(unmarked).accepted and lease.seen[-1][1]["Row"]["Unmarked"] is True
     Marked()
     another = lease.sealed
     marked = Marked()
@@ -667,11 +718,11 @@ def test_the_endpoint_is_the_first_of_the_row_that_serves_the_model() -> None:
     assert chosen(selected_model="b/y") == "b/y@q/prepaid"
     assert chosen(selected_model="b/y", selected_endpoint="b/y@p/prepaid") == "b/y@p/prepaid"
     assert chosen(selected_model="c/z") is None and chosen(selected_endpoint="c/z@p/prepaid") is None
-    # No catalog has any of them: what is made of one is its id, once nothing else
-    # can have served (a heartbeat names it, or the row let in no other).
+    # No catalog has any of them: what is made of one is its id, unless a heartbeat
+    # names another.
     for alone, recorded, made in (
             (True, None, True), (True, "a/x@p/prepaid", True), (True, "b/y@q/prepaid", False),
-            (False, None, False), (False, "a/x@p/prepaid", True), (False, "b/y@q/prepaid", False)):
+            (False, None, True), (False, "a/x@p/prepaid", True), (False, "b/y@q/prepaid", False)):
         row.candidate_endpoint_ids = ["a/x@p/prepaid", *([] if alone else ["b/y@q/prepaid"])]
         row.candidate_model_ids = ["a/x", *([] if alone else ["b/y"])]
         row.selected_endpoint_id = recorded
@@ -807,7 +858,8 @@ def test_a_row_that_the_auditor_would_not_write_by_is_never_asked_of_its_lease(
 
 @pytest.mark.parametrize("counts", [
     {"reasoning_tokens": 2**63}, {"reasoning_tokens": 2**64 + 1}, {"elapsed_seconds": 1e300},
-], ids=["past an INT64", "past what JSON keeps", "a time of 300 digits"])
+    {"elapsed_seconds": 1e308}, {"first_token_seconds": 1e308},
+], ids=["past an INT64", "past what JSON keeps", "a time of 300 digits", "the longest time", "the longest first token"])
 def test_a_settle_whose_counts_no_row_can_hold_is_never_asked_of_its_lease(
     lease: Lease, caplog: pytest.LogCaptureFixture, counts: dict[str, Any],
 ) -> None:
@@ -1033,8 +1085,8 @@ def test_a_marked_row_that_is_not_as_it_is_written_is_a_retry(
             asyncio.run(terminal(_request(), marked.body(), settings()))
         assert caught.value.status_code == 503 and _reason(caplog) == "authorization_unreadable"
         (told,) = [each.getMessage() for each in caplog.records if each.levelno == logging.ERROR]
-        assert told == (f"gateway authorization cannot be read: marked authorization {marked.id} "
-                        f"is not as it was written: {members}")
+        assert told == (f"gateway authorization {marked.id} cannot be read: "
+                        f"marked authorization is not as it was written: {members}")
     assert not lease.seen[1:] and not marked.written() and not marked.database.settle_outbox
 
 
@@ -1065,13 +1117,45 @@ def test_a_marked_row_tells_the_lease_that_admitted_it(lease: Lease) -> None:
         assert "lease_id" not in json.loads(row.database.gateway_authorizations[row.id]["payload"])
 
 
+# What leaves no envelope on a row.
+UNSEALED = [name for name in NOT_AS_WRITTEN if name.startswith("a payload of") or name in {"no envelope", "an empty envelope"}]
+
+
 def test_an_unmarked_row_reads_as_it_did(lease: Lease) -> None:
+    assert len(UNSEALED) == 10
     for name, (damage, _told) in NOT_AS_WRITTEN.items():
-        if name.startswith("a payload of"):
+        if name in UNSEALED:
             continue
         marked = Marked(mark=None)
         damage(marked.database.gateway_authorizations[marked.id])
         assert marked.store.get_gateway_authorization(marked.id) is not None
+
+
+@pytest.mark.parametrize("name", UNSEALED)
+def test_a_leased_row_with_no_envelope_is_never_settled_as_an_ordinary_one(
+    lease: Lease, caplog: pytest.LogCaptureFixture, name: str,
+) -> None:
+    """Its column says that a lease holds its money, and the workspace would be
+    charged for it beside the lease. Its intent waits for the row to be mended."""
+    damage, _told = NOT_AS_WRITTEN[name]
+    unmarked = Marked(mark=None)
+    damage(unmarked.database.gateway_authorizations[unmarked.id])
+    unmarked.before = unmarked.held()
+    for terminal in (gateway.settle_gateway, gateway.refund_gateway):
+        caplog.clear()
+        with pytest.raises(HTTPException) as caught:
+            asyncio.run(terminal(_request(), unmarked.body(), settings()))
+        assert caught.value.status_code == 503 and _reason(caplog) == "authorization_unreadable"
+        assert f"gateway authorization {unmarked.id} cannot be read: " in caplog.text
+    assert not unmarked.written()
+    left, lease.down = Marked(mark=None), True
+    assert left.settle()["disposition"] == "intent_durable"
+    damage(left.database.gateway_authorizations[left.id])
+    lease.down, lease.seen = False, []
+    rows, credit = copy.deepcopy(left.database.gateway_authorizations), _credit(left.database)
+    assert _drain(left) == "pending"
+    assert left.database.gateway_authorizations == rows and _credit(left.database) == credit
+    assert not left.database.generation_records and not lease.seen
 
 
 def test_a_settle_at_a_route_that_is_gone_lifts_no_hold_on_its_provider(
@@ -1095,12 +1179,13 @@ def test_a_settle_at_a_route_that_is_gone_lifts_no_hold_on_its_provider(
 @pytest.mark.parametrize("kept", [False, True], ids=["gone", "kept for its settles"])
 @pytest.mark.parametrize("others", [False, True], ids=["alone", "one of two"])
 @pytest.mark.parametrize("recorded", ["nothing", "it", "another"])
-def test_a_settle_at_a_route_that_is_gone_waits_where_its_heartbeats_do_not_say_so(
+def test_a_settle_at_a_route_that_is_gone_is_taken_where_no_heartbeat_names_another(
     lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, recorded: str, others: bool,
     kept: bool,
 ) -> None:
-    """A gateway that does not know which endpoint served names the first, which a
-    heartbeat that is still on its way may contradict. So does an unmarked row's."""
+    """A stream's heartbeats name the endpoint that its settle does, from before its
+    head, so one that is still on its way says nothing else. A settle that waited
+    for one that was lost would wait until its ticket ended."""
     marked = Marked()
     endpoint = marked.authorized["endpoint_id"]
     row = marked.database.gateway_authorizations[marked.id]
@@ -1113,7 +1198,7 @@ def test_a_settle_at_a_route_that_is_gone_waits_where_its_heartbeats_do_not_say_
     if kept:
         monkeypatch.setitem(
             catalog_registry.DELISTED_CHAT_SETTLEMENT_ROUTES, endpoint, (catalog.MODELS[gone.model_id], gone))
-    if recorded == "another" or recorded == "nothing" and others and not kept:
+    if recorded == "another":
         # The gateway's outbox gives up on a 400, and tries a 503 again.
         assert _refused(marked).status_code == 503 and _reason(caplog) == "endpoint_not_in_this_catalog"
         assert not lease.settles() and not marked.written()

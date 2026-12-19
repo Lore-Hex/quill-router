@@ -2494,6 +2494,86 @@
       "reason": "Won reap carrying nonzero Cost is rejected."
     },
     {
+      "name": "terminal_reject_uncharged_refunded_cost_known_true",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"refunded\",\"Cost\":7,\"CostKnown\":true}",
+      "accept": false,
+      "reason": "Settled as refunded with a Cost is rejected, CostKnown true."
+    },
+    {
+      "name": "disposition_reject_uncharged_refunded_cost_known_true",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"refunded\",\"Cost\":7,\"CostKnown\":true}",
+      "accept": false,
+      "reason": "Settled as refunded with a Cost is rejected, CostKnown true."
+    },
+    {
+      "name": "terminal_reject_uncharged_refunded_cost_known_false",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"refunded\",\"Cost\":7,\"CostKnown\":false}",
+      "accept": false,
+      "reason": "Settled as refunded with a Cost is rejected, CostKnown false."
+    },
+    {
+      "name": "disposition_reject_uncharged_refunded_cost_known_false",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"refunded\",\"Cost\":7,\"CostKnown\":false}",
+      "accept": false,
+      "reason": "Settled as refunded with a Cost is rejected, CostKnown false."
+    },
+    {
+      "name": "terminal_reject_uncharged_won_refund",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"refund\",\"Charge\":7}",
+      "accept": false,
+      "reason": "Won refund with a Charge is rejected."
+    },
+    {
+      "name": "terminal_reject_uncharged_released_cost_known_true",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"released\",\"Cost\":7,\"CostKnown\":true}",
+      "accept": false,
+      "reason": "Settled as released with a Cost is rejected, CostKnown true."
+    },
+    {
+      "name": "disposition_reject_uncharged_released_cost_known_true",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"released\",\"Cost\":7,\"CostKnown\":true}",
+      "accept": false,
+      "reason": "Settled as released with a Cost is rejected, CostKnown true."
+    },
+    {
+      "name": "terminal_reject_uncharged_released_cost_known_false",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"released\",\"Cost\":7,\"CostKnown\":false}",
+      "accept": false,
+      "reason": "Settled as released with a Cost is rejected, CostKnown false."
+    },
+    {
+      "name": "disposition_reject_uncharged_released_cost_known_false",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"released\",\"Cost\":7,\"CostKnown\":false}",
+      "accept": false,
+      "reason": "Settled as released with a Cost is rejected, CostKnown false."
+    },
+    {
+      "name": "terminal_reject_uncharged_won_release",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"release\",\"Charge\":7}",
+      "accept": false,
+      "reason": "Won release with a Charge is rejected."
+    },
+    {
       "name": "terminal_reject_non_reap_with_seq",
       "type": "TerminalAnswer",
       "source": "raw",
