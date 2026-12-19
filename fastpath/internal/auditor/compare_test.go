@@ -4044,7 +4044,7 @@ func newVectorDB(t *testing.T) *vectorDB {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sealed := sealFor(leaseAuth, v.ref)
+		sealed := sealFor(leaseAuth, v.ref) + "|" + rec.admission()
 		body := []byte(strings.ReplaceAll(vc.Record, "ENVELOPE", sealed))
 		v.bodies = append(v.bodies, body)
 		v.winners = append(v.winners, store.Winner{
