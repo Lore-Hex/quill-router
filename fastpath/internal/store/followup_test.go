@@ -240,15 +240,19 @@ func TestWriteSettlesAsksForEachWindowItBooksIn(t *testing.T) {
 }
 
 // One settle of a batch that charged asks for the refill check of them all,
-// whichever comes last.
+// whichever comes last. The row keeps as much of a name as its column takes.
 func TestWriteSettlesAsksForARefillIfOneSettleCharged(t *testing.T) {
 	for free := range 2 {
 		settles := pythonSettles(t)[:2]
 		s, db := settleDB(t, settles)
 		won := []WonSettle{settles[0].won(t), settles[1].won(t)}
 		won[free].Winner.Charge = 0
+		for i := range won {
+			won[i].Rows.Model, won[i].Rows.Provider = strings.Repeat("é", 300), strings.Repeat("é", 300)
+		}
 		writeSettles(t, s, won...)
-		if got := checks(t, db, true)[followUpOf(won[0].Ref.Workspace)]; got.generation != 1 || got.refill != whole64(1) {
+		if got := checks(t, db, true)[followUpOf(won[0].Ref.Workspace)]; got.generation != 1 || got.refill != whole64(1) ||
+			got.model != text(strings.Repeat("é", 200)) || got.provider != text(strings.Repeat("é", 100)) {
 			t.Errorf("settle %d at no cost: %+v", free, got)
 		}
 	}
