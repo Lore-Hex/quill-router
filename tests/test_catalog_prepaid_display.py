@@ -144,6 +144,11 @@ def test_fireworks_glm53_flash_published_price_is_prepaid() -> None:
 
 
 def test_wandb_glm53_flash_with_verified_price_is_prepaid() -> None:
+    from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
+
+    if "wandb" in PREPAID_PROVIDER_HOLD_REASONS:
+        assert "z-ai/glm-5.3-flash@wandb/prepaid" not in MODEL_ENDPOINTS
+        return
     _assert_a_listed_route_is_prepaid_at_its_price("wandb", "z-ai/glm-5.3-flash")
 
 
@@ -643,6 +648,12 @@ def test_novita_supplemental_prices_apply_manifest_scale(
     ],
 )
 def test_the_routes_these_rules_were_written_against_are_still_served(endpoint_id: str) -> None:
+    from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
+
+    provider, _, kind = endpoint_id.rpartition("@")[2].partition("/")
+    if kind == "prepaid" and provider in PREPAID_PROVIDER_HOLD_REASONS:
+        assert endpoint_id not in MODEL_ENDPOINTS
+        return
     assert endpoint_id in MODEL_ENDPOINTS, f"{endpoint_id} is no longer served"
 
 

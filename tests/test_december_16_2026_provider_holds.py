@@ -85,6 +85,12 @@ def test_inceptron_managed_routes_stay_dark_until_its_key_is_replaced() -> None:
         assert any(key.startswith(f"{model}@") and key.endswith("/prepaid") for key in MODEL_ENDPOINTS)
 
 
+def test_wandb_managed_routes_stay_dark_until_its_key_is_replaced() -> None:
+    assert PREPAID_PROVIDER_HOLD_REASONS.get("wandb") == "operator-credential-rejected"
+    assert not [key for key in MODEL_ENDPOINTS if key.endswith("@wandb/prepaid")]
+    assert not rotation_candidates().get("wandb")
+
+
 def _served(monkeypatch: pytest.MonkeyPatch) -> set[str]:
     monkeypatch.setattr(catalog_ingest, "_provider_manifest_dark_model_ids", lambda: {})
     monkeypatch.setattr(catalog_ingest, "_PROVIDER_SERVED_MODEL_ALLOWLIST", {})
