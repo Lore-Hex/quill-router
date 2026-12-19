@@ -39,58 +39,66 @@ func (s *Store) QuarantineUnstaged(ctx context.Context, ref LeaseRef, version in
 	if len(winners) == 0 {
 		return nil, nil
 	}
-	var kept []string
+	var ids []string
 	_, err := s.client.ReadWriteTransactionWithOptions(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
-		kept = nil
-		options := &spanner.ReadOptions{RequestTag: tag("quarantine-unstaged")}
-		row, err := txn.ReadRowWithOptions(ctx, "tr_lease_winners", spanner.Key{ref.Workspace, ref.LeaseID, version},
-			[]string{"work_done_at"}, options)
-		if err != nil {
-			return err
-		}
-		var done spanner.NullTime
-		if err := row.Column(0, &done); err != nil || done.Valid {
-			return err
-		}
-		ids, keys := make([]string, len(winners)), make([]spanner.KeySet, len(winners))
-		for i, w := range winners {
-			ids[i], keys[i] = w.AuthorizationID, spanner.Key{w.AuthorizationID, w.Digest}
-		}
-		staged := map[string]bool{}
-		if err := txn.ReadWithOptions(ctx, "tr_lease_staged", spanner.KeySets(keys...), []string{"authorization_id"}, options).
-			Do(func(row *spanner.Row) error {
-				var id string
-				err := row.Column(0, &id)
-				staged[id] = true
-				return err
-			}); err != nil {
-			return err
-		}
-		entries, err := readQuarantined(ctx, txn, ids)
-		if err != nil {
-			return err
-		}
-		var mutations []*spanner.Mutation
-		for _, w := range winners {
-			if staged[w.AuthorizationID] {
-				continue
-			}
-			kept = append(kept, w.AuthorizationID)
-			if _, has := entries[w.AuthorizationID]; has {
-				continue
-			}
-			m, err := quarantineEntry(ref, w.Winner, QuarantineMissing, nil)
-			if err != nil {
-				return err
-			}
-			mutations = append(mutations, m)
-		}
-		return txn.BufferWrite(mutations)
+		var err error
+		// Each run of it says what it found alone.
+		ids, err = quarantineUnstaged(ctx, txn, ref, version, winners)
+		return err
 	}, spanner.TransactionOptions{TransactionTag: tag("quarantine-unstaged")})
 	if err != nil {
 		return nil, err
 	}
-	return kept, nil
+	return ids, nil
+}
+
+func quarantineUnstaged(
+	ctx context.Context, txn *spanner.ReadWriteTransaction, ref LeaseRef, version int64, winners []UnstagedWinner,
+) (kept []string, err error) {
+	options := &spanner.ReadOptions{RequestTag: tag("quarantine-unstaged")}
+	row, err := txn.ReadRowWithOptions(ctx, "tr_lease_winners", spanner.Key{ref.Workspace, ref.LeaseID, version},
+		[]string{"work_done_at"}, options)
+	if err != nil {
+		return nil, err
+	}
+	var done spanner.NullTime
+	if err := row.Column(0, &done); err != nil || done.Valid {
+		return nil, err
+	}
+	ids, keys := make([]string, len(winners)), make([]spanner.KeySet, len(winners))
+	for i, w := range winners {
+		ids[i], keys[i] = w.AuthorizationID, spanner.Key{w.AuthorizationID, w.Digest}
+	}
+	staged := map[string]bool{}
+	if err := txn.ReadWithOptions(ctx, "tr_lease_staged", spanner.KeySets(keys...), []string{"authorization_id"}, options).
+		Do(func(row *spanner.Row) error {
+			var id string
+			err := row.Column(0, &id)
+			staged[id] = true
+			return err
+		}); err != nil {
+		return nil, err
+	}
+	entries, err := readQuarantined(ctx, txn, ids)
+	if err != nil {
+		return nil, err
+	}
+	var mutations []*spanner.Mutation
+	for _, w := range winners {
+		if staged[w.AuthorizationID] {
+			continue
+		}
+		kept = append(kept, w.AuthorizationID)
+		if _, has := entries[w.AuthorizationID]; has {
+			continue
+		}
+		m, err := quarantineEntry(ref, w.Winner, QuarantineMissing, nil)
+		if err != nil {
+			return nil, err
+		}
+		mutations = append(mutations, m)
+	}
+	return kept, txn.BufferWrite(mutations)
 }
 
 // quarantineEntry inserts a row of tr_lease_quarantine.

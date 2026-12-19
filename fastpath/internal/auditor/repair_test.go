@@ -281,6 +281,41 @@ func TestRepairKeepsASettleWhoseRowsAreRefused(t *testing.T) {
 	}
 }
 
+// A pack whose last record does not come is still not done while the rows of any
+// of its settles are refused, wherever in it that one is: nothing would come back
+// to write them.
+func TestAPackIsNotDoneWhileAnyOfItsSettlesIsRefused(t *testing.T) {
+	for _, refused := range []string{"lease-000", "lease-001", "lease-002"} {
+		for _, late := range []string{"", "lease-003"} {
+			b := newRepairBench(t, 4)
+			// None is staged till then, so that one sweep does the work of all.
+			var stage []func()
+			for _, w := range b.pack.Winners {
+				if come := b.late(w.AuthorizationID); w.AuthorizationID != late {
+					stage = append(stage, come)
+				}
+			}
+			b.sweep(0)
+			for _, come := range stage {
+				come()
+			}
+			b.refuse(status.Error(codes.OutOfRange, ""), refused)
+			b.sweep(RecordWait)
+			want := map[string]string{}
+			if late != "" {
+				want[late] = store.QuarantineMissing
+			}
+			if len(b.pending.marked) != 0 || !maps.Equal(b.store.kept, want) {
+				t.Fatalf("%s refused, %q late: marked %v, kept %v", refused, late, b.pending.marked, b.store.kept)
+			}
+			b.refuse(nil)
+			if b.sweep(time.Nanosecond); !slices.Equal(b.pending.marked, []int64{9}) || b.pending.wroteOf()[refused] != 2 {
+				t.Fatalf("%s refused, %q late: marked %v, wrote %v", refused, late, b.pending.marked, b.pending.wroteOf())
+			}
+		}
+	}
+}
+
 // One whose lease has retired was Python's to write, and leaves the table with
 // nothing written; one whose lease has not waits. One with its record is finished,
 // whatever its lease, and is not counted twice.
