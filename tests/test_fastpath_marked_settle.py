@@ -893,6 +893,7 @@ NOT_AS_WRITTEN: dict[str, tuple[Any, str]] = {
     "open with a cost": (_both("finalized_cost_microdollars", 0), "finalization_outcome"),
     "open with a generation": (_payload(finalized_generation_id="gen-1"), "finalization_outcome"),
     "open and served": (_payload(finalized_model_id="a/x"), "finalization_outcome"),
+    "open and served in a region": (_payload(finalized_region="us-central1"), "finalization_outcome"),
     "open and reaped": (_column("zero_reap_at", REAPED_AT), "finalization_outcome"),
     "ended with a member not told": (lambda row: (_ended()(row), _payload(settlement=_GONE)(row)), "settlement"),
     "ended in no way there is": (_ended(finalization_outcome="released"), "finalization_outcome"),
