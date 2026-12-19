@@ -247,7 +247,8 @@ asked began to expect it. So whoever turns the switch on looks that it has a
 `last_beat_at`: until its first beat ever, a monitor that keeps being replaced would
 not tell. Its last beat counts however old it is: where the switch went off for a
 while, it is stale from the moment that it is on again until the first pass,
-seconds later. Each of its alerts is raised once an hour over all processes:
+seconds later. Each of its alerts is raised once an hour over all processes, or
+more often while the store cannot keep that it was:
 
 - `settle-followups/late`: a row had been due for ten minutes when it was claimed,
   five more than a stopped worker's claim holds it. Every process that should
@@ -259,8 +260,7 @@ seconds later. Each of its alerts is raised once an hour over all processes:
   the workspace's account was being changed, or at once where a settle has asked
   for another, until it is made, and the alert comes again every hour. The reason
   says what failed this time, which can be another thing than at first, or the
-  other of a workspace's two checks: `no_time` is a refill check that its milestones
-  left no time for, and is due again at once; for a refill, read the workspace's refill
+  other of a workspace's two checks: for a refill, read the workspace's refill
   status, as for `auto-refill-outbox/held`; `milestone` is a write of the
   workspace's milestones; with a window it is an email that was not sent, and
   `EmailAddressRejected` one that SES could not read an address of, the

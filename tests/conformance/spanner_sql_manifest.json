@@ -2069,7 +2069,7 @@
       ]
     },
     "storage_gcp_key_shard_admin:txn:1": {
-      "fingerprint": "0fcda9c6c1cd8f7678a6c714722909f540f04205129ec1ec7803c04eb3bf0f2f",
+      "fingerprint": "4d48a8d120242596ba31ad33f971b9af4d1f11c068b0727bc7d70ccf71c87789",
       "scenarios": [
         {
           "bindings": {},
@@ -2081,7 +2081,7 @@
       ]
     },
     "storage_gcp_key_shard_admin:txn:2": {
-      "fingerprint": "0fcda9c6c1cd8f7678a6c714722909f540f04205129ec1ec7803c04eb3bf0f2f",
+      "fingerprint": "4d48a8d120242596ba31ad33f971b9af4d1f11c068b0727bc7d70ccf71c87789",
       "scenarios": [
         {
           "bindings": {},
@@ -5230,7 +5230,7 @@
       ]
     },
     "storage_gcp_settle_followups:constants:1": {
-      "fingerprint": "d1f23433920a0ebbbf95779f87cbf9df01d203c7cd56d5cef95d3c882657bd74",
+      "fingerprint": "94724d788c30b7c7c431fccd1e81a99ea9cee7c62aadedde782604232038dfe1",
       "scenarios": [
         {
           "bindings": {},
@@ -5362,7 +5362,7 @@
     "storage_gcp_google_ads:SpannerGoogleAdsDeliveryStore._list_entities": "fd1dd78c71ba2d47ad201bf583a268188f245afb11f791d9a6cc314e63d7e7ef",
     "storage_gcp_key_escrow:rebalance_key_limit_headroom.read_counters": "97c18154956915443e297e62ef40c5767eac208107bedd2a0fcf0127a39cd49c",
     "storage_gcp_key_shard_admin:_typed_key_state": "73a4a569ff114b9a2347b324dccc1c4756c9e380b1cd87971af930e2677001f5",
-    "storage_gcp_key_shard_admin:reshard_key_usage.txn": "0fcda9c6c1cd8f7678a6c714722909f540f04205129ec1ec7803c04eb3bf0f2f",
+    "storage_gcp_key_shard_admin:reshard_key_usage.txn": "4d48a8d120242596ba31ad33f971b9af4d1f11c068b0727bc7d70ccf71c87789",
     "storage_gcp_keys:SpannerApiKeys.list_with_usage_for_workspace": "0d1807404835e427a88c46085cefbbbfc33365a4bc42bf07d4710cb0768fd5ce",
     "storage_gcp_keys:SpannerApiKeys._delete_batch.delete_batch_txn": "f186ed3fbbe47f2878dee911eebadd6eb29a70a908f63e8a8c35ebc8d068b8c2",
     "storage_gcp_keys:SpannerApiKeys.update.txn": "85564205c41a1883f732d5de1e9b9f9d6a94d31aac441242eab97e9339223fc5",
@@ -5445,7 +5445,7 @@
     "storage_gcp_counter_dml:key_limit_any_shard_exists": "ababcecd96f7c70c001098060fffbe290f8ea89ded6b5968121f027e310d133c",
     "storage_gcp_key_limit_mirror:_limits_may_not_appear": "d2bbe61232c3ed11c05d35ae33f513b4efdb56484b590a831f7e380872bf4952",
     "storage_gcp_authorize:expired_leased_authorizations": "3f366ed664dc43b29fdb9a058dc48b2c4f45cd180de0923406d01ac217ee0075",
-    "storage_gcp_settle_followups:SpannerSettleFollowups.claim": "7a1c7d07ee2c8b82efee5fb55fa56546c6689b4e6f8bb62206b35e601165a921"
+    "storage_gcp_settle_followups:SpannerSettleFollowups.due": "06c2964731477a030439ef8f4f9d469e01a85a03226585eb0273367887c454f1"
   },
   "non_google_sql": {
     "analytics_sink:_post_rows:1": {

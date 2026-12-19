@@ -299,7 +299,9 @@ def reshard_key_usage(
         # others the usage of the window that is now.
         if any(
             start is not None
-            and (start >= utcnow() + _CLOCKS_APART or window_floors(start)[window] != start)
+            and (start >= utcnow() + _CLOCKS_APART or window_floors(start)[window] != start
+                 # Which no datetime's comparison has.
+                 or getattr(start, "nanosecond", 0) % 1000)
             for row in rows
             for window, start in (("daily", row[10]), ("weekly", row[12]), ("monthly", row[14]))
         ):

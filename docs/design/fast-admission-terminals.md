@@ -839,7 +839,9 @@ was acknowledged, beside its digest: on the owner's terminal, on the drain-log
 row and in the pack. The message's own publish time lies inside it. The search
 goes through the files in name order from a minute before the interval begins,
 for clock skew, to 31 days and a minute after it ends, and matches each
-message's authorization attribute and the digest of its bytes. The owner's
+message's authorization attribute and the digest of its bytes. The interval is the
+winning terminal's, and an earlier try of the same settle can have published the
+same bytes: only a search of the whole archive says that there is none. The owner's
 terminal record gains the interval as it gains heartbeat fields (§5.2): every
 reader takes the new fields in one release, and the owner writes them in the
 next. A reap's record carries no interval, and its row is Python's to end.
@@ -881,11 +883,13 @@ reaper, starts it in its own transaction (step 4 for the reaper).
   the transaction that finishes its batch, so neither blocks the other nor
   expires with the lease.
 - One whose rows Spanner refuses is not moved: nothing says whether it is the
-  settle or the tables. Its batch is sent in halves until it is alone, so it holds
-  up no other, and it waits in its pack and is tried each sweep, as one does whose
-  record is late. The same page names the pack, and a line of the auditor's names
-  the settle. A sweep has only so many batches of a pack refused, shared by all of
-  the pack's settles, each of which has its turn within a few sweeps.
+  settle or the tables. Every settle of a batch that failed, for whatever reason, is
+  from then on written by itself, after all the others, the one that has waited
+  longest for its turn first. So it holds up no other, and it waits in its pack and
+  is tried again, as one does whose record is late. The same page names the pack, and
+  a line of the auditor's names the settle. A sweep has only so many batches of a
+  pack refused, and ends at a failure that is no refusal, which the next batch would
+  most likely have too.
 - Only the envelope sealed on a row says whose winner it is. A record names its
   row by an id that its writer chose, and the row's workspace, lease, outcome and
   cost can all be another request's with the same. So nothing is settled, found
@@ -897,7 +901,12 @@ reaper, starts it in its own transaction (step 4 for the reaper).
   repeats it harmlessly. A quarantine is skipped only when its transaction
   finds the winner already recorded, its row settled with that outcome and
   cost, so a worker that finds missing a record another worker already wrote
-  and dropped does nothing. A missing row, or one settled otherwise, is
+  and dropped does nothing. A marked row is so recorded only if its payload is, to
+  the letter, the one that the settle writes of its record and the row's heartbeat:
+  Python reads no row that is damaged, so none is to pass for done. What its
+  admission wrote in other columns is not compared again, nor what it was admitted
+  with: that payload has the envelope, which was opened as this winner's, and no
+  lease takes a terminal of a marked row that does not name it. A missing row, or one settled otherwise, is
   quarantined whatever its state, marked or not, and the entry of an open row
   with no mark in either of its places goes, since Python writes it: however else
   that row is damaged, such as by a member its payload lost, is Python's to find,
@@ -910,8 +919,12 @@ reaper, starts it in its own transaction (step 4 for the reaper).
 - A batch's size is set from the worst case per winner (every table, its
   indexes, the open rows' index entries that settling moves, and the follow-up
   rows) under Spanner's mutation limit, not today's thousand rows. A
-  quarantine write is idempotent, so a batch retried in parts writes each
-  once. A batch takes workspace and key rows in one order, so the pending
+  quarantine write is idempotent, so a batch sent again, or each of its settles by
+  itself, writes each once. A member tells of an entry once its commit is answered.
+  One that stops in between leaves that to the pack's next sweep, by any member, which
+  finds the entry and tells of it. Only if another had finished the pack by then is it
+  told of by nobody, and for that the pack must have waited past its rows' thirty
+  days, and its page with it. A batch takes workspace and key rows in one order, so the pending
   workers do not deadlock. A key's shard that has no row fails the commit,
   which is made again with that usage on shard 0, as a read between the two
   finds. A key with no row of counters at all, which deleting a key does not
@@ -1282,20 +1295,29 @@ follow-ups are per workspace and per key:
   time a window turns, and a drain that falls behind pages. A batch's size
   counts the workspace's row and one row per key and window instance it booked,
   as it counts the records' tables (§4.4).
-- The control plane's follow-up drain claims rows by writing a claim id on them,
-  16 random bytes, new on every claim and never reused, and when the claim runs
-  out, five minutes later, after which the next claim takes them with a new id.
-  A claimed row keeps its due time, and so its place in line and its lateness.
+- The control plane's follow-up drain claims the rows of one check at a time, the
+  one that could have been claimed for longest first, just before it makes it, and
+  ends it at once. A check takes a workspace's row, or a key's rows that are due, one
+  of each window. So a check that takes long, or fails, or whose worker stops, is in
+  no other's way: every process that runs the drain goes on with the others, and one
+  whose claim ran out goes behind those that have been due since before that, as
+  does one whose claim the store refuses a process, in that process's own order. A
+  claim is an id
+  written on the rows, 16 random bytes, new on every claim and never reused, and
+  when the claim runs out, five minutes later, after which the next claim takes them
+  with a new id. A claimed row keeps its due time, and so its lateness. An email is
+  sent only under a claim that nobody has taken since, so if the store were so slow
+  that everything before it took longer than a claim each time, none would go: that
+  is told of as late, every hour, and the email goes once the store is itself again.
   The drain reads the current settings and decides: the refill check and the
   milestone for a workspace's row, the budget check for a key's. It reads a
   balance with every charge of those settles booked, which their lease's books
   have before their records are written. It ends a row's check only if the row
   still carries its claim id; one whose generation moved while claimed is due at
   once, so a batch that lands during a check is checked again. A stalled worker
-  finds another claim id or none, and writes nothing of the row's. A worker begins
-  checks for the first half of its claim, a workspace's refill check after its
-  milestone among them, and leaves the rest due. The drain never runs after
-  a refund or a reap, which ask for nothing.
+  finds another claim id or none, and writes nothing of the row's. A workspace's
+  refill check is made before its milestone, so that no milestone is in its way.
+  The drain never runs after a refund or a reap, which ask for nothing.
 - Today's refill check, its milestones and its budget check are never made for a
   marked row, whatever the settings say by then: after a rollback (§4.1) a
   gateway's late copy of a settle finds its row settled and is answered as today,
@@ -1338,11 +1360,11 @@ follow-ups are per workspace and per key:
   as told, so a crash in between sends it twice and never not at all, and a row
   once told asks for no more checks. Just before it is sent the worker looks
   that the row is still its own and that nobody was told of it, and once it is
-  the row is marked at once, before the rest of the claim is checked. An email
-  that the sender refuses is sent again, unless the owner's address is one that
-  no mail can have, or one that we send nothing to since mail to it bounced or was
-  complained of. That ends the check, as it does today, and it stays ended if the
-  address is let in again.
+  the row is marked at once. An email that was not sent is sent again five minutes
+  later, or with the key's next batch if that is sooner, unless the owner's address is one that no mail can have, or one that we
+  send nothing to since mail to it bounced or was complained of, which the worker
+  looks at before it sends. That ends the check, as it does today, and it stays
+  ended if the address is let in again.
 - A key can have settles of both kinds in one window, and today's path tells of
   it too. The row is where both write that the owner was told: today's path does
   once its email is sent, and only then, as the marker that it writes on the key
@@ -1354,8 +1376,9 @@ follow-ups are per workspace and per key:
   window moved back to an older one. A lost email is what this must not have. A
   second one is possible, and allowed: when the two paths send or mark in the
   same moment, when a process stops between an email and its mark or the mark
-  cannot be written, when a worker stops between that last look at its row and the
-  send until another has made the check, when one claim takes a key's daily row and
+  cannot be written, when the sender takes an email and its answer is lost, when a
+  worker stops between that last look at its row and the
+  send until another has made the check, when one check takes a key's daily row and
   another its monthly one, once for each window that today's path told of before
   `TR_FASTPATH_SETTLE_FOLLOWUPS` was on, and at midnight, as today, when a
   process whose clock is a moment behind tells of the day that has ended, and marks

@@ -16,7 +16,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import stripe
-from google.api_core.exceptions import ServiceUnavailable
+from google.api_core.exceptions import DeadlineExceeded, ServiceUnavailable
 
 from tests import settle_followup_cases as cases
 from tests.settle_followup_cases import NOW, TODAY, TOMORROW, Rows, Table
@@ -124,7 +124,10 @@ class Payments:
     def __init__(self, drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:
         self.drain = drain
         self.charges: list[str] = []
+        self.asked_for: dict[str, Any] = {}
         self.answers: list[Any] = []
+        # The keys that Stripe was asked for another payment under, which it refuses.
+        self.unlike: list[str] = []
         table = drain.table
         for module in (refill_claim, auto_refill, storage_module):
             monkeypatch.setattr(module, "refill_now", lambda: table.now)
@@ -157,8 +160,10 @@ class Payments:
         self.books(dollars)
         self.drain.table.batch(charged=dollars > 0)
 
-    def _create(self, *, idempotency_key: str, **_params: Any) -> Any:
+    def _create(self, *, idempotency_key: str, **params: Any) -> Any:
         self.charges.append(idempotency_key)
+        if self.asked_for.setdefault(idempotency_key, params) != params:
+            self.unlike.append(idempotency_key)
         if self.answers:
             raise self.answers.pop(0)
         return MagicMock(id=f"pi_{len(self.charges)}")
@@ -170,8 +175,10 @@ class Payments:
 
 
 @pytest.fixture
-def payments(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> Payments:
-    return Payments(drain, monkeypatch)
+def payments(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> Iterator[Payments]:
+    made = Payments(drain, monkeypatch)
+    yield made
+    assert not made.unlike
 
 
 def _alerts(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -229,20 +236,20 @@ def test_only_the_half_of_a_check_that_failed_is_made_again(
     assert (len(drain.milestones), len(drain.refills)) == (1 + (milestone is not None), 1 + (refill is not CHARGED))
 
 
-@pytest.mark.parametrize(("taken", "ended"), [(149, "finished"), (150, "put_off")])
-def test_a_refill_check_that_its_milestone_left_no_time_for_is_made_next(
-    drain: Drain, taken: int, ended: str,
-) -> None:
-    """With the claim's other half still to end what was made in: the refill's check
-    could take more than that."""
-    def slow() -> None:
-        drain.table.now += dt.timedelta(seconds=taken)
+def test_a_milestone_holds_up_no_refill(drain: Drain) -> None:
+    """However long it takes, and though the next is asked for meanwhile."""
+    made = []
 
-    drain.recorded = [slow]
+    def slow() -> None:
+        made.append(len(drain.refills))
+        drain.table.now += cases.LEASE
+        drain.table.batch()
+
+    drain.recorded = [slow] * 3
     drain.table.batch()
-    assert drain.run() == {ended: 1} and len(drain.refills) == (ended == "finished")
-    assert drain.run() == ({"finished": 1} if ended == "put_off" else {})
-    assert (drain.refills, len(drain.milestones)) == ([drain.refill(1)], 1)
+    for _ in range(3):
+        assert drain.run() == {"asked_again": 1}
+    assert made == [1, 2, 3] and drain.refills == [drain.refill(generation) for generation in (1, 2, 3)]
 
 
 def test_a_milestone_that_failed_with_no_refill_to_check_is_made_again(drain: Drain) -> None:
@@ -417,15 +424,14 @@ def test_a_worker_whose_claim_ran_out_pays_once_at_most_and_by_the_rule(
     drain = payments.drain
     payments.opens_with(10, level=9, refill=10)
     payments.settles(2 if paid else 1)
-    charge, stalls = settle_followup_drain.maybe_charge_after_settle, [True]
+    charge, stalls, others = settle_followup_drain.maybe_charge_after_settle, [True], []
 
     def stall(*args: Any, **kwargs: Any) -> AutoRefillOutcome:
         if not stalls:
             return charge(*args, **kwargs)
         stalls.clear()
         drain.table.now += cases.LEASE
-        assert drain.run(drain.table.worker()) == {"finished": 1}
-        assert payments.charges == [drain.refill(1)] * paid
+        others.append((drain.run(drain.table.worker()), list(payments.charges)))
         if paid:
             payments.webhook(drain.refill(1), 10)
         if below:
@@ -434,6 +440,29 @@ def test_a_worker_whose_claim_ran_out_pays_once_at_most_and_by_the_rule(
 
     monkeypatch.setattr(settle_followup_drain, "maybe_charge_after_settle", stall)
     assert drain.run() == {"lost": 1} and payments.charges == [drain.refill(1)] * (paid or below)
+    assert others == [({"finished": 1}, [drain.refill(1)] * paid)]
+
+
+@pytest.mark.parametrize("later", [False, True])
+def test_a_payment_whose_answer_was_lost_is_not_sent_again_for_another_amount(
+    payments: Payments, later: bool,
+) -> None:
+    """Nobody knows whether the first went through: a person finds out."""
+    drain = payments.drain
+    payments.opens_with(10, level=9, refill=10)
+    payments.settles(2)
+    payments.answers = [ConnectionError("its answer was lost")]
+    assert drain.run() == {"put_off": 1}
+    STORE.update_auto_refill_settings(
+        drain.workspace, enabled=True, threshold_microdollars=9_000_000, amount_microdollars=20_000_000)
+    if later:
+        drain.table.batch()
+    drain.table.now += dt.timedelta(minutes=5)
+    assert drain.run() == {"put_off": 1} and payments.charges == [drain.refill(1)]
+    outcome = auto_refill.maybe_charge_after_settle(
+        drain.workspace, settings=SETTINGS, idempotency_key=drain.refill(1 + later))
+    assert (outcome.reason, outcome.retryable) == ("reconcile_required", True)
+    assert payments.charges == [drain.refill(1)]
 
 
 def test_a_payment_whose_answer_is_lost_twice_is_still_the_earlier_checks(payments: Payments) -> None:
@@ -623,17 +652,17 @@ def test_a_total_is_told_of_as_the_window_that_it_was_summed_for(
 def test_a_worker_whose_row_was_taken_sends_nothing(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:
     """It stalls before the mail goes, and another checks the row meanwhile."""
     drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
-    get_workspace, stalls = STORE.target.get_workspace, [True]
+    get_workspace, stalls, others = STORE.target.get_workspace, [True], []
 
     def stall(workspace: str) -> Any:
         if stalls:
             stalls.clear()
             drain.table.now += cases.LEASE
-            assert drain.run(drain.table.worker()) == {"finished": 1}
+            others.append(drain.run(drain.table.worker()))
         return get_workspace(workspace)
 
     monkeypatch.setattr(STORE.target, "get_workspace", stall)
-    assert drain.run() == {"lost": 1} and len(drain.mail) == 1
+    assert drain.run() == {"lost": 1} and len(drain.mail) == 1 and others == [{"finished": 1}]
 
 
 def test_a_mail_is_not_sent_again_because_the_key_could_not_be_marked(
@@ -700,35 +729,172 @@ def test_a_mark_of_one_window_leaves_the_others(drain: Drain) -> None:
     assert drain.marker() == {"daily": TODAY.isoformat(), "monthly": cases.MONTH.isoformat()}
 
 
-def test_a_mail_is_written_down_before_the_rest_of_its_claim_is_checked(drain: Drain) -> None:
-    """That can take until another worker may claim the rows, and send it again."""
+def test_a_check_is_in_no_others_way_however_long_it_takes(drain: Drain) -> None:
+    """While one is under way another worker makes all the others, and what was made is
+    written down at once. One that takes longer than its claim is made again, by whoever
+    is next, and is still in nobody's way."""
     drain.table.batch(windows={("daily", TODAY): 1_200, ("monthly", cases.MONTH): 1_200}, workspace=False)
     drain.table.now += dt.timedelta(seconds=1)
     drain.table.batch()
+    others = []
 
     def slow() -> AutoRefillOutcome:
+        drain.table.key = drain.new_key()
+        drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
+        others.append(drain.run(drain.table.worker()))
         drain.table.now += cases.LEASE
-        assert drain.run(drain.table.worker()) == {"finished": 1}
         return CHARGED
 
-    drain.outcomes = [slow]
-    assert drain.run() == {"finished": 2, "lost": 1} and len(drain.mail) == 1
+    def slower() -> AutoRefillOutcome:
+        assert slow() is CHARGED
+        others.append(drain.run(drain.table.worker()))
+        return CHARGED
+
+    drain.outcomes = [slower, slow]
+    assert drain.run() == {"finished": 2, "lost": 1}
+    # The second worker's own check was as slow, and its row was nobody's by then.
+    assert others == [{"finished": 1}, {"finished": 1}, {"finished": 1}] and len(drain.mail) == 3
+    assert drain.refills == [drain.refill(1)] * 2
 
 
-def test_all_that_no_mail_told_of_is_written_down_at_once(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A claim of keys that are under their budgets is one transaction, and not one a key."""
-    for used in (1, 2, 3):
+@pytest.mark.parametrize("step", ["claim", "finish"])
+def test_a_check_that_the_store_does_not_take_is_in_no_others_way(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch, step: str,
+) -> None:
+    """The pass still says that it could not."""
+    take = getattr(drain.table.queue, step)
+
+    def refused(of: Any, *rest: Any) -> Any:
+        keys = of if step == "claim" else [row.key for row in of.rows]
+        if keys[0][1] == "":
+            raise DeadlineExceeded("no")
+        return take(of, *rest)
+
+    monkeypatch.setattr(drain.table.queue, step, refused)
+    drain.table.batch()
+    drain.table.now += dt.timedelta(seconds=1)
+    drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
+    with pytest.raises(DeadlineExceeded):
+        drain.run()
+    assert len(drain.mail) == 1 and len(drain.refills) == (step == "finish")
+
+
+class Refusing:
+    """The rows that the store lets no worker of the drain's claim, and which it was
+    asked for."""
+
+    def __init__(self, drain: Drain, monkeypatch: pytest.MonkeyPatch, *, seconds: int = 0) -> None:
+        self.keys: set[str] = set()
+        self.asked: list[str] = []
+        claim = drain.table.queue._run
+
+        def run(txn: Callable[[Any], Any]) -> Any:
+            def refused(transaction: Any) -> Any:
+                read = transaction.read
+
+                def reads(table: str, columns: Any, keyset: Any) -> Any:
+                    key = list(keyset.keys)[0][1]
+                    self.asked.append(key)
+                    if key in self.keys:
+                        drain.table.now += dt.timedelta(seconds=seconds)
+                        raise DeadlineExceeded("no")
+                    return read(table, columns, keyset)
+
+                with monkeypatch.context() as reading:
+                    reading.setattr(transaction, "read", reads)
+                    return txn(transaction)
+
+            return claim(refused)
+
+        monkeypatch.setattr(drain.table.queue, "_run", run)
+
+
+def test_claims_that_the_store_refuses_slowly_are_in_no_others_way(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """However long each takes: the next pass begins with one that was not tried."""
+    refusing = Refusing(drain, monkeypatch, seconds=20)
+    for _ in range(3):
         drain.table.key = drain.new_key()
-        drain.table.batch(windows={("daily", TODAY): used}, workspace=False)
-    parts: list[int] = []
-    finish = drain.table.queue.finish
+        drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
+        refusing.keys.add(drain.table.key)
+        drain.table.now += dt.timedelta(seconds=1)
+    drain.table.batch()
+    for passes in range(3):
+        refusing.asked.clear()
+        with pytest.raises(DeadlineExceeded):
+            drain.run()
+        assert len(drain.refills) == (passes > 0)
+        # Each has its turn, also once the workspace's is made.
+        assert set(refusing.asked) - {""} == refusing.keys
 
-    def counted(claim: Any, checked: Any) -> Any:
-        parts.append(len(claim.rows))
-        return finish(claim, checked)
 
-    monkeypatch.setattr(drain.table.queue, "finish", counted)
-    assert drain.run() == {"finished": 3} and parts == [3] and not drain.mail
+def test_claims_that_the_store_refuses_quickly_are_in_no_others_way(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """However many there are: a pass tries no more than it looks at once, and the next
+    begins with others."""
+    monkeypatch.setattr(settle_followup_drain, "ROWS_PER_LOOK", 2)
+    refusing = Refusing(drain, monkeypatch, seconds=1)
+    keys = [drain.new_key() for _ in range(5)]
+    for key in keys:
+        drain.table.key = key
+        drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
+        drain.table.now += dt.timedelta(seconds=1)
+    refusing.keys.update(keys)
+    asked = []
+    for _ in range(5):
+        with pytest.raises(DeadlineExceeded):
+            drain.run()
+        drain.table.now += dt.timedelta(seconds=5)
+        asked.append(refusing.asked.copy())
+        refusing.asked.clear()
+    in_turn = keys * 2
+    assert asked == [in_turn[i:i + 2] for i in range(0, 10, 2)]
+    # One that it takes again is made in its turn.
+    refusing.keys.discard(keys[2])
+    for made in (0, 1):
+        with pytest.raises(DeadlineExceeded):
+            drain.run()
+        assert len(drain.mail) == made
+    assert refusing.asked[2:4] == [keys[2], keys[2]]
+
+
+def test_a_claim_whose_answer_is_lost_each_time_is_told_of(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """No worker has the claim, and for as long as it lasts none sees the row."""
+    claim = drain.table.queue.claim
+
+    def lost(keys: Any) -> Any:
+        claim(keys)
+        raise DeadlineExceeded("its answer was lost")
+
+    drain.table.now = TODAY
+    drain.table.batch()
+    with monkeypatch.context() as loses:
+        loses.setattr(drain.table.queue, "claim", lost)
+        for _ in range(24):
+            with pytest.raises(DeadlineExceeded):
+                drain.run()
+            assert drain.run() == {}
+            drain.table.now += cases.LEASE
+    assert len(_alerts(caplog)) == 2 and all("settle follow-ups late" in told for told in _alerts(caplog))
+    assert drain.run() == {"finished": 1}
+
+
+def test_a_mail_that_was_not_sent_puts_off_no_window_that_was_not_crossed(
+    drain: Drain, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Nor is it told of as one that waits."""
+    drain.sending = [False] * 7
+    drain.table.batch(windows={("daily", TODAY): 1_200, ("monthly", cases.MONTH): 1_200}, workspace=False)
+    assert drain.run() == {"finished": 1, "put_off": 1}
+    for _ in range(6):
+        drain.table.now += dt.timedelta(minutes=5)
+        assert drain.run() == {"put_off": 1}
+    (told,) = _alerts(caplog)
+    assert "settle follow-up held" in told and "window=daily" in told
 
 
 # SES says the last of an address of ours too.
@@ -740,6 +906,21 @@ def test_a_mail_that_was_not_sent_is_sent_later(drain: Drain, sent: Any) -> None
     assert drain.run() == {}
     drain.table.now += dt.timedelta(minutes=5)
     assert drain.run() == {"finished": 2} and len(drain.mail) == 1 and len(drain.marker()) == 2
+
+
+def test_an_address_that_is_blocked_as_its_mail_is_sent_is_not_tried_for_ever(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The email's service looks again, and sends nothing."""
+    def blocked() -> bool:
+        monkeypatch.setattr(STORE.target, "is_email_blocked", lambda _to: True)
+        return False
+
+    drain.sending = [blocked]
+    drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
+    assert drain.run() == {"put_off": 1}
+    drain.table.now += dt.timedelta(minutes=5)
+    assert drain.run() == {"finished": 1} and not drain.mail and drain.marker()
 
 
 @pytest.mark.parametrize("why", ["rejected", "blocked", "no owner's address", "no workspace"])
@@ -787,64 +968,55 @@ def test_one_check_that_fails_holds_up_no_other(
     assert "settle follow-up failed" in caplog.text
 
 
-def test_a_pass_takes_claim_after_claim_while_they_are_full(
+def test_a_pass_looks_again_while_there_may_be_more(
     drain: Drain, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(settle_followup_drain, "ROWS_PER_CLAIM", 2)
-    monkeypatch.setattr(settle_followup_drain, "CLAIMS_PER_PASS", 3)
+    monkeypatch.setattr(settle_followup_drain, "ROWS_PER_LOOK", 2)
+    monkeypatch.setattr(settle_followup_drain, "LOOKS_PER_PASS", 3)
     drain.table.batch(windows={("daily", TODAY + dt.timedelta(days=n)): 1 for n in range(7)}, workspace=False)
     assert drain.run() == {"finished": 6}
     assert drain.run() == {"finished": 1}
 
 
 def test_a_pass_ends_in_time_for_its_heartbeat(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:
-    """However many claims are waiting."""
-    monkeypatch.setattr(settle_followup_drain, "ROWS_PER_CLAIM", 1)
+    """However many checks are waiting, found by one look or by many."""
+    for rows in (1, 50):
+        monkeypatch.setattr(settle_followup_drain, "ROWS_PER_LOOK", rows)
+        began = drain.table.now
+        read = STORE.target.get_key_by_hash
 
-    def slow() -> AutoRefillOutcome:
-        drain.table.now += dt.timedelta(seconds=30)
+        def slow(key_hash: str, read: Any = read) -> Any:
+            drain.table.now += dt.timedelta(seconds=30)
+            return read(key_hash)
+
+        for _ in range(3):
+            drain.table.key = drain.new_key()
+            drain.table.batch(windows={("daily", TODAY): 1}, workspace=False)
+        with monkeypatch.context() as slowly:
+            slowly.setattr(STORE.target, "get_key_by_hash", slow)
+            assert drain.run() == {"finished": 2} and drain.table.now == began + dt.timedelta(minutes=1)
+        # The one that was not come to is nobody's, and as old as it was.
+        (left,) = [row for row in drain.table.rows().values() if row["due_at"] is not None]
+        assert (left["claim_id"], left["due_at"]) == (None, began)
+        assert drain.run() == {"finished": 1}
+
+
+def test_a_workspace_that_settles_all_the_while_goes_behind_the_rest(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settle_followup_drain, "ROWS_PER_LOOK", 1)
+
+    def settles_on() -> AutoRefillOutcome:
+        drain.table.now += dt.timedelta(seconds=20)
         drain.table.batch()
         return CHARGED
 
-    drain.outcomes = [slow] * 5
-    drain.table.batch()
-    assert drain.run() == {"asked_again": 2} and drain.table.now == NOW + dt.timedelta(minutes=1)
-
-
-def test_what_a_claim_had_no_time_for_is_first_in_the_next(drain: Drain, caplog: pytest.LogCaptureFixture) -> None:
-    """Workspaces that settle all the while, with checks that each take half of a
-    claim's time, hold up no key's: what has waited longest goes first."""
-    def slow() -> AutoRefillOutcome:
-        drain.table.now += cases.LEASE / 2
-        drain.table.batch()
-        return CHARGED
-
-    drain.outcomes = [slow] * 2
+    drain.outcomes = [settles_on] * 5
     drain.table.batch()
     drain.table.now += dt.timedelta(seconds=1)
     drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
-    assert drain.run() == {"asked_again": 1, "unmade": 1} and not drain.mail
-    row = drain.table.row("daily", TODAY)
-    assert row is not None and (row["claim_id"], row["due_at"]) == (None, NOW + dt.timedelta(seconds=1))
-    assert drain.run() == {"asked_again": 1, "finished": 1} and len(drain.mail) == 1
-
-
-def test_checks_that_are_slow_together_are_all_made(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A claim ends what it made while its rows are its own, however many it took,
-    so the next one, whoever makes it, goes on from there."""
-    for number in range(9):
-        drain.table.key = drain.new_key()
-        drain.table.batch(windows={("daily", TODAY): 1 if number < 8 else 1_200}, workspace=False)
-    read = STORE.target.get_key_by_hash
-
-    def slow(key_hash: str) -> Any:
-        drain.table.now += cases.LEASE / 6
-        return read(key_hash)
-
-    monkeypatch.setattr(STORE.target, "get_key_by_hash", slow)
-    ended = [drain.run(drain.table.worker()) for _ in range(3)]
-    assert ended == [{"finished": 3, "unmade": 6}, {"finished": 3, "unmade": 3}, {"finished": 3}]
-    assert len(drain.mail) == 1
+    assert drain.run() == {"asked_again": 3, "finished": 1} and len(drain.mail) == 1
+    assert len(drain.refills) == 3
 
 
 @pytest.mark.parametrize("surface", ["internal", "public", "settle-drain"])
@@ -855,7 +1027,18 @@ def test_a_process_without_the_payments_makes_none(drain: Drain, surface: str) -
 
 def test_a_store_that_holds_none_is_a_fault() -> None:
     with pytest.raises(RuntimeError, match="Spanner"):
-        drain_settle_followups(SETTINGS)
+        settle_followup_drain.SettleFollowupDrainPass().run(SETTINGS)
+
+
+def test_a_processs_passes_have_one_queue(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Which knows what it was refused."""
+    made: list[Any] = []
+    monkeypatch.setattr(settle_followup_drain, "settle_followups", lambda: made.append(1) or drain.table.queue)
+    drain_pass = settle_followup_drain.SettleFollowupDrainPass()
+    for _ in range(2):
+        drain.table.batch()
+        assert drain_pass.run(SETTINGS) == {"finished": 1}
+    assert len(made) == 1
 
 
 # -- what is told of -----------------------------------------------------------
@@ -878,6 +1061,39 @@ def test_a_drain_that_is_behind_is_told_of_once_an_hour(
     assert len(_alerts(caplog)) == told + 1 and "settle follow-ups late" in _alerts(caplog)[-1]
 
 
+def test_a_check_is_as_late_as_the_latest_of_its_rows(drain: Drain, caplog: pytest.LogCaptureFixture) -> None:
+    drain.table.batch(windows={("monthly", cases.MONTH): 1}, workspace=False)
+    drain.table.now += dt.timedelta(minutes=9)
+    drain.table.batch(windows={("daily", TODAY): 1}, workspace=False)
+    drain.table.now += dt.timedelta(minutes=1)
+    assert drain.run() == {"finished": 2}
+    (told,) = _alerts(caplog)
+    assert "settle follow-ups late overdue_seconds=600" in told
+
+
+def test_a_row_that_was_late_is_told_of_in_the_hour_that_it_was(
+    drain: Drain, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker that stopped once it had claimed it does not take a later hour's alert."""
+    drain.table.now = TODAY
+    claim = drain.table.queue.claim
+
+    def stops(keys: Any) -> Any:
+        claimed = claim(keys)
+        drain.table.now += dt.timedelta(hours=1)
+        return claimed
+
+    drain.table.batch()
+    drain.table.now += dt.timedelta(minutes=10)
+    with monkeypatch.context() as stalls:
+        stalls.setattr(drain.table.queue, "claim", stops)
+        assert drain.run() == {"finished": 1}
+    drain.table.batch()
+    drain.table.now += dt.timedelta(minutes=10)
+    assert drain.run() == {"finished": 1}
+    assert ["late" in told for told in _alerts(caplog)] == [True, True]
+
+
 def test_workers_that_keep_stopping_are_told_of(drain: Drain, caplog: pytest.LogCaptureFixture) -> None:
     """A claim does not make a row any less late."""
     drain.table.batch()
@@ -898,8 +1114,8 @@ def test_a_worker_that_stopped_tells_of_no_row_that_another_has_finished(
     drain.table.batch()
     claim = drain.table.queue.claim
 
-    def stall(*, limit: int) -> Any:
-        claimed = claim(limit=limit)
+    def stall(keys: Any) -> Any:
+        claimed = claim(keys)
         monkeypatch.undo()
         drain.table.now += cases.LEASE
         assert drain.run(drain.table.worker()) == {"finished": 1}
@@ -913,13 +1129,58 @@ def test_a_worker_that_stopped_tells_of_no_row_that_another_has_finished(
     assert not _alerts(caplog)
 
 
+def test_a_worker_that_stopped_once_it_put_a_check_off_tells_of_no_long_wait(
+    drain: Drain, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another can have made the check since."""
+    finish = drain.table.queue.finish
+
+    def stops(claim: Any, checked: Any) -> Any:
+        ended = finish(claim, checked)
+        drain.table.now += dt.timedelta(hours=1)
+        return ended
+
+    monkeypatch.setattr(drain.table.queue, "finish", stops)
+    drain.outcomes = [PENDING]
+    drain.table.batch()
+    assert drain.run() == {"put_off": 1} and not _alerts(caplog)
+
+
+def test_a_worker_that_stopped_tells_of_a_long_wait_in_the_hour_that_it_was_found(
+    drain: Drain, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another can have made the check since, and a later hour's alert is for what
+    waits then."""
+    drain.table.now = TODAY
+    drain.outcomes = [PENDING] * 8
+    drain.table.batch()
+    for _ in range(7):
+        assert drain.run() == {"put_off": 1}
+        drain.table.now += dt.timedelta(minutes=5)
+    assert len(_alerts(caplog)) == 1
+    finish = drain.table.queue.finish
+
+    def stops(claim: Any, checked: Any) -> Any:
+        ended = finish(claim, checked)
+        drain.table.now += dt.timedelta(minutes=30)
+        return ended
+
+    with monkeypatch.context() as stalls:
+        stalls.setattr(drain.table.queue, "finish", stops)
+        assert drain.run() == {"put_off": 1} and drain.table.now.hour == 1
+    assert len(_alerts(caplog)) == 1
+    drain.outcomes = [PENDING]
+    assert drain.run() == {"put_off": 1}
+    assert ["held" in told for told in _alerts(caplog)] == [True, False, True]
+
+
 def test_a_pass_asks_once_whether_an_hours_alert_was_raised(
     drain: Drain, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """However many of its rows call for it: each time is a write."""
     asked: list[str] = []
     monkeypatch.setattr(STORE.target, "record_webhook_event_once", lambda _kind, key: bool(asked.append(key)))
-    monkeypatch.setattr(settle_followup_drain, "ROWS_PER_CLAIM", 2)
+    monkeypatch.setattr(settle_followup_drain, "ROWS_PER_LOOK", 2)
     for _ in range(5):
         drain.table.key = drain.new_key()
         drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
@@ -971,7 +1232,8 @@ def test_an_hours_alert_is_the_hours_it_is_raised_in(drain: Drain, monkeypatch: 
 def test_a_check_that_stays_put_off_is_told_of_after_half_an_hour(
     drain: Drain, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    drain.outcomes = [PENDING] * 7
+    """By why its refill check was, if its milestone was too."""
+    drain.outcomes, drain.recorded = [PENDING] * 7, [RuntimeError("store")] * 7
     drain.table.batch()
     for _ in range(6):
         assert drain.run() == {"put_off": 1} and not _alerts(caplog)
@@ -1012,11 +1274,13 @@ def test_a_store_that_cannot_be_reached_is_told_of_once_it_lasts(
 ) -> None:
     down = True
 
-    def drained(_settings: Settings) -> dict[str, int]:
+    def drained(_settings: Settings, *, queue: Any) -> dict[str, int]:
+        assert queue is not None
         if down:
             raise ServiceUnavailable("down")
         return {"finished": 1}
 
+    monkeypatch.setattr(settle_followup_drain, "settle_followups", lambda: Table(Rows()).queue)
     monkeypatch.setattr(settle_followup_drain, "drain_settle_followups", drained)
     drain_pass = settle_followup_drain.SettleFollowupDrainPass()
     levels = []

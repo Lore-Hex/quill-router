@@ -112,19 +112,20 @@ func TestStagedRecordsAreReadManyAtOnce(t *testing.T) {
 		}
 		delete(want, r.AuthorizationID)
 	}
-	// As many as come to a size, and whether it read all there was to read.
+	// As many as a size has room for, one at the least, and whether it read all there
+	// was to read.
 	one := len("full ") + len(keys[0].AuthorizationID)
 	for _, c := range []struct {
 		size, n int
 		more    bool
-	}{{1, 1, true}, {one, 1, true}, {one + 1, 2, true}, {3*one - 1, 3, true}, {3*one + 1, 3, false}} {
+	}{{1, 1, true}, {one, 1, true}, {2*one - 1, 1, true}, {2 * one, 2, true}, {3*one - 1, 2, true}, {3 * one, 3, false}} {
 		got, more, err := s.ReadStagedUpTo(ctx, c.size, asked...)
 		if err != nil || len(got) != c.n || more != c.more {
 			t.Errorf("%d bytes: read %d records, more %v, %v, want %d and %v", c.size, len(got), more, err, c.n, c.more)
 		}
 	}
-	if got, more, err := s.ReadStagedUpTo(ctx, 3*one, keys...); err != nil || len(got) != 3 || more {
-		t.Errorf("the last of every record: read %d, more %v, %v", len(got), more, err)
+	if got, more, err := s.ReadStagedUpTo(ctx, 1, keys[0]); err != nil || len(got) != 1 || more {
+		t.Errorf("one long record: read %d, more %v, %v", len(got), more, err)
 	}
 	// An array's member can be null in Spanner.
 	if _, err := s.client.Apply(ctx, []*spanner.Mutation{spanner.UpdateMap("tr_lease_staged", map[string]any{

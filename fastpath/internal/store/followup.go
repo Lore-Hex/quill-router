@@ -194,7 +194,10 @@ type windowUsage struct {
 
 // usageIn is what the keys' rows have more after a batch than before it, in each
 // window instance that it added to, and what they all have there. A row can have
-// moved to the instance with the batch, and then has only what that added.
+// moved to the instance with the batch, and then has only what that added. One whose
+// start is not where the instance begins is in it all the same, as it is where the
+// key's usage is summed for a limit (typed_key_usage in
+// src/trusted_router/storage_gcp.py).
 func usageIn(before, after map[keyShard]keyCounter) []windowUsage {
 	type instance struct {
 		keyHash string
@@ -205,7 +208,7 @@ func usageIn(before, after map[keyShard]keyCounter) []windowUsage {
 	for of, c := range after {
 		had := before[of]
 		for i, window := range keywindow.Windows {
-			at := instance{of.keyHash, i, c.start[i].Time.UTC()}
+			at := instance{of.keyHash, i, keywindow.Floor(window, c.start[i].Time)}
 			added := c.usage[i].Int64
 			if had.start[i].Valid == c.start[i].Valid && had.start[i].Time.Equal(c.start[i].Time) {
 				added -= had.usage[i].Int64

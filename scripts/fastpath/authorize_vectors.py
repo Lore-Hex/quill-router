@@ -153,7 +153,7 @@ from trusted_router.services.edge_policy_publisher import (  # noqa: E402
     ticket_authority,
     typed_records,
 )
-from trusted_router.services.fastpath_marks import STEP_SETTLES, held_back, share  # noqa: E402
+from trusted_router.services.fastpath_shares import STEP_SETTLES, held_back, share  # noqa: E402
 from trusted_router.spend_windows import enforced_window_limits, key_window_limits  # noqa: E402
 from trusted_router.stage_d import ESTIMATED_USAGE_SNAPSHOT_MODELS  # noqa: E402
 from trusted_router.storage import configure_store, typed_billing_store  # noqa: E402

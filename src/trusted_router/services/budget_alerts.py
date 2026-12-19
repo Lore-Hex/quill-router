@@ -90,36 +90,39 @@ def maybe_send_budget_alerts(*, api_key_hash: str, workspace_id: str, settings: 
 def tell_of_window_totals(
     *, api_key_hash: str, workspace_id: str, totals: list[tuple[str, datetime, int]], settings: Settings,
     before_dispatch: Callable[[], bool],
-) -> list[bool]:
+) -> tuple[list[bool], Exception | None]:
     """As maybe_send_budget_alerts, of totals already read: the key's usage in
     each window instance, by its window and start, with no window twice. An
     instance may have ended since, so the email says when each began
     (settle_followup_drain).
 
-    Returns of which instances the key's owner is now told. An email that was not
-    sent raises, as does one that before_dispatch, asked just before, says not to
-    send: the caller tries again. It also knows what was told before: the key's
-    marker does not say that."""
+    Returns in which instances the key is over a budget, and what kept its owner from
+    being told of them, if something did, as before_dispatch does if it says, asked
+    just before, not to send: the caller tries again. It also knows what was told
+    before: the key's marker does not say that."""
     from trusted_router.storage import STORE
 
     key = STORE.get_key_by_hash(api_key_hash)
     if key is None or not key.budget_alert_only:
-        return [False] * len(totals)
+        return [False] * len(totals), None
     limits = key_window_limits(key)
     crossings: list[tuple[str, int, int]] = []
     told_of: dict[str, str] = {}
-    told = []
+    over = []
     for window, start, used in totals:
         crossed = window in limits and used >= limits[window]
         if crossed:
             began = start.astimezone(UTC)
             crossings.append((f"{window} (from {began:%Y-%m-%d} UTC)", used, limits[window]))
             told_of[window] = began.isoformat()
-        told.append(crossed)
+        over.append(crossed)
     if crossings:
-        message = _message(api_key_hash, key.name, workspace_id, crossings)
-        if message is not None:
-            _send(message, settings, before_dispatch)
+        try:
+            message = _message(api_key_hash, key.name, workspace_id, crossings)
+            if message is not None:
+                _send(message, settings, before_dispatch)
+        except Exception as exc:  # noqa: BLE001 - the caller's to tell of
+            return over, exc
         try:
             # As it is by now, and each window's on to this start and never back to
             # an older one, or that path tells again of the window that is open.
@@ -129,12 +132,13 @@ def tell_of_window_totals(
                 **marker, **{window: max(start, marker.get(window, "")) for window, start in told_of.items()}}})
         except Exception:  # the email is sent: at worst that path sends its own
             log.exception("budget_alert.mark_failed key=%s ws=%s", api_key_hash, workspace_id)
-    return told
+    return over, None
 
 
 def _send(message: EmailMessage, settings: Settings, before_dispatch: Callable[[], bool]) -> None:
     """Send it, or raise. An address that can get no mail gets none, which is no
-    reason to try again."""
+    reason to try again; one that has come to be such a one since this looked is
+    found to be at the next try."""
     service = get_email_service(settings)
     if not service.can_receive_product_email(message.to):
         return
