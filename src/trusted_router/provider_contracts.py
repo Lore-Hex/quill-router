@@ -160,6 +160,12 @@ PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
     # confirm the account's limits with Muna, pass a paid-path recovery
     # canary, and delete this line.
     "muna": "provider-access-unavailable",
+    # December 18, 2026: Inceptron has refused our key on every model since
+    # 21:58 UTC with "Invalid or inactive API key" (Sentry QUILL-ROUTER-PQ).
+    # The old key stopped working when our account there changed. Delete this
+    # line after a replacement key is on the gateways and passes a paid-path
+    # canary.
+    "inceptron": "operator-credential-rejected",
 }
 # Lightning revoked platform access during its October 16 security incident.
 # This applies to both managed and customer keys. Require reviewed recovery,
