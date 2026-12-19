@@ -9615,7 +9615,7 @@ func TestAuditorSnapshotAndLegacyTransitionEmulator(t *testing.T) {
 	if drainVer == 0 {
 		t.Fatalf("drain pack not found in %+v (vers=%v)", packs, vers)
 	}
-	p.work(ctx, leaseWork{ref: f.ref, versions: []int64{drainVer}})
+	p.work(ctx, leaseWork{ref: f.ref, packs: []packToWork{{version: drainVer}}})
 
 	checkDisp := func(phase, auth string, wantSeq int64, wantSnap *record.ReapSnapshot) {
 		t.Helper()

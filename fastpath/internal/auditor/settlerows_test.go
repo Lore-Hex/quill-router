@@ -74,7 +74,7 @@ func (s *fakeSettles) ReadQuarantined(_ context.Context, ids []string) (map[stri
 }
 
 // WriteSettles answers as the store does of rows that are as the writer read
-// them, unless the test says otherwise.
+// them, unless the test says otherwise, and keeps kept as the store would.
 func (s *fakeSettles) WriteSettles(_ context.Context, won []store.WonSettle) (store.SettleWrites, error) {
 	s.sent = append(s.sent, slices.Clone(won))
 	if s.fail != nil {
@@ -90,6 +90,12 @@ func (s *fakeSettles) WriteSettles(_ context.Context, won []store.WonSettle) (st
 		}
 		if s.answer != nil {
 			result = s.answer(w)
+		}
+		if delete(s.kept, w.Winner.AuthorizationID); result.Done == store.SettleQuarantined {
+			if s.kept == nil {
+				s.kept = map[string]string{}
+			}
+			s.kept[w.Winner.AuthorizationID] = result.Reason
 		}
 		out.Winners = append(out.Winners, result)
 	}
@@ -1013,7 +1019,8 @@ func TestSettleWriterCountsTheUsageThatMissedItsShard(t *testing.T) {
 	b.store.missed = []store.MissedUsage{{Micro: 30, Booked: true}, {Micro: 12}}
 	b.only(t)
 	tally := b.writer.take()
-	const want = "auditor: settle rows: written=1 already=0 unmarked=0 quarantined=0 untold=0 refused=0 usage_off_its_shard=42 usage_unbooked=12"
+	const want = "auditor: settle rows: written=1 already=0 unmarked=0 quarantined=0 untold=0 refused=0 usage_off_its_shard=42 usage_unbooked=12 " +
+		"record_missing=0 repaired=0 retired=0 waiting=0"
 	if tally.line() != want || b.writer.take() != (settleTally{}) {
 		t.Errorf("line %q, want %q", tally.line(), want)
 	}
@@ -1041,6 +1048,96 @@ type stagedSome struct {
 	wrote     []store.LeaseRecord
 	failWrite error
 	dropped   []string
+	// packs are the lease's. settles has who is in quarantine, and entries what each
+	// entry that this store made says; retired are the leases that have retired.
+	packs   []store.Pack
+	settles *fakeSettles
+	entries map[string]store.QuarantineEntry
+	gone    map[store.LeaseRef]bool
+	// staging, unless nil, happens just before the store looks for what is
+	// unstaged, and failing fails a call by its name.
+	staging func()
+	failing map[string]bool
+	calls   []string
+}
+
+func (s *stagedSome) call(name string) error {
+	if s.calls = append(s.calls, name); s.failing[name] {
+		return errors.New(name + ": not now")
+	}
+	return nil
+}
+
+func (s *stagedSome) LoadWinners(context.Context, store.LeaseRef) ([]store.Pack, time.Time, error) {
+	return s.packs, time.Time{}, nil
+}
+
+func (s *stagedSome) QuarantineUnstaged(_ context.Context, ref store.LeaseRef, _ int64, winners []store.UnstagedWinner) ([]string, error) {
+	if err := s.call("QuarantineUnstaged"); err != nil {
+		return nil, err
+	}
+	if s.staging != nil {
+		s.staging()
+	}
+	var kept []string
+	for _, w := range winners {
+		if r, has := s.staged[w.AuthorizationID]; has && string(r.Digest) == string(w.Digest) {
+			continue
+		}
+		kept = append(kept, w.AuthorizationID)
+		if _, has := s.settles.kept[w.AuthorizationID]; !has {
+			s.quarantine(ref, w.Winner)
+		}
+	}
+	return kept, nil
+}
+
+// quarantine makes an entry of a winner whose record never came.
+func (s *stagedSome) quarantine(ref store.LeaseRef, w store.Winner) {
+	if s.entries == nil {
+		s.entries = map[string]store.QuarantineEntry{}
+	}
+	if s.settles.kept == nil {
+		s.settles.kept = map[string]string{}
+	}
+	s.settles.kept[w.AuthorizationID] = store.QuarantineMissing
+	s.entries[w.AuthorizationID] = store.QuarantineEntry{ID: w.AuthorizationID, Ref: ref, Winner: w}
+}
+
+func (s *stagedSome) ReadQuarantine(_ context.Context, after string, limit int) (out []store.QuarantineEntry, err error) {
+	if err := s.call("ReadQuarantine"); err != nil {
+		return nil, err
+	}
+	for _, id := range slices.Sorted(maps.Keys(s.settles.kept)) {
+		if id > after && len(out) < limit {
+			e := s.entries[id]
+			e.ID, e.Reason = id, s.settles.kept[id]
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+func (s *stagedSome) ClearMissing(_ context.Context, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if err := s.call("ClearMissing"); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if s.settles.kept[id] == store.QuarantineMissing {
+			delete(s.settles.kept, id)
+		}
+	}
+	return nil
+}
+
+func (s *stagedSome) Retired(_ context.Context, refs []store.LeaseRef) (map[store.LeaseRef]bool, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	return s.gone, s.call("Retired")
 }
 
 func (s *stagedSome) ReadStagedUpTo(_ context.Context, size int, keys ...store.StagedKey) ([]store.StagedRecord, bool, error) {
@@ -1071,6 +1168,7 @@ func (s *stagedSome) WriteRecords(_ context.Context, records []store.LeaseRecord
 
 func (s *stagedSome) MarkPackDone(_ context.Context, _ store.LeaseRef, version int64) (bool, error) {
 	s.marked = append(s.marked, version)
+	s.found = slices.DeleteFunc(s.found, func(p store.PendingPack) bool { return p.CommitVersion == version })
 	return true, nil
 }
 
@@ -1106,10 +1204,11 @@ func newPackBench(t *testing.T, n int) *packBench {
 	b := &packBench{settleBench: newSettleBench(t), pending: &stagedSome{staged: map[string]store.StagedRecord{}}, topic: &fakeTopic{},
 		pack: store.Pack{CommitVersion: 9}}
 	b.seedMany(t, n)
-	b.ref = b.store.packs[0].Ref
+	b.ref, b.pending.settles = b.store.packs[0].Ref, b.store
 	for _, p := range b.store.packs {
 		w := p.Winners[0]
 		b.pack.Winners = append(b.pack.Winners, w)
+		b.pending.packs = []store.Pack{b.pack}
 		body := b.store.records[w.AuthorizationID].Body
 		digest := sha256.Sum256(body)
 		b.pending.staged[w.AuthorizationID] = store.StagedRecord{AuthorizationID: w.AuthorizationID, Digest: digest[:], Ref: b.ref,
@@ -1262,8 +1361,15 @@ func TestAPacksOtherWinnersAreWorkedBesideItsSettles(t *testing.T) {
 // The whole work of a pack on Spanner: the settles whose rows are marked are
 // written from their staged records, the one that is not is left to Python, and
 // the record comparer, which then reads every row, finds them as it finds
-// Python's own.
+// Python's own. So it is with a settle whose record is staged long after the rest,
+// which the pack went on without.
 func TestPendingWritesTheRowsOfAPackOnEmulator(t *testing.T) {
+	for name, late := range map[string]int{"each in time": 0, "one late": 1} {
+		t.Run(name, func(t *testing.T) { pendingWritesTheRowsOfAPack(t, late) })
+	}
+}
+
+func pendingWritesTheRowsOfAPack(t *testing.T, late int) {
 	v := newVectorDB(t)
 	ctx := context.Background()
 	python := parseVector(t, string(v.bodies[2]))
@@ -1286,29 +1392,50 @@ func TestPendingWritesTheRowsOfAPackOnEmulator(t *testing.T) {
 		usage += w.Charge
 		v.apply(t, spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": id, "lease_mark": "settle"}))
 	}
-	if errs, err := v.s.StageRecords(ctx, staged); err != nil || slices.ContainsFunc(errs, func(err error) bool { return err != nil }) {
-		t.Fatal(errs, err)
+	stage := func(records []store.StagedRecord) {
+		t.Helper()
+		if errs, err := v.s.StageRecords(ctx, records); err != nil || slices.ContainsFunc(errs, func(err error) bool { return err != nil }) {
+			t.Fatal(errs, err)
+		}
 	}
+	stage(staged[late:])
 	var alerts []string
-	topic := &fakeTopic{}
+	topic, now := &fakeTopic{}, start
 	p, err := NewPending(PendingConfig{Store: v.s, Records: topic, Every: time.Hour, Limit: 1, Wait: time.Minute,
 		Alert:   func(subject, what string) { alerts = append(alerts, what+": "+subject) },
-		Settles: &SettleRowsConfig{Store: v.s, Open: openTest}})
+		Settles: &SettleRowsConfig{Store: v.s, Open: openTest}, Clock: func() time.Time { return now }})
 	if err != nil {
 		t.Fatal(err)
 	}
-	packs, _, err := v.s.LoadWinners(ctx, v.ref)
-	if err != nil || len(packs) != 1 {
-		t.Fatal(packs, err)
-	}
-	if done, err := p.Do(ctx, v.ref, packs[0]); !done || err != nil || len(alerts) != 0 {
-		t.Fatalf("done %v, %v, told %v", done, err, alerts)
+	var lines []string
+	p.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	sweep := func(wants ...settleTally) {
+		t.Helper()
+		lines, alerts = nil, nil
+		p.sweep(ctx)
+		var said []string
+		for _, want := range wants {
+			said = append(said, want.line())
+		}
+		if !slices.Equal(lines, said) || len(alerts) != 0 {
+			t.Fatalf("said %q, told %q, want %q", lines, alerts, said)
+		}
 	}
 	// All but Python's own. Of those the monitor's has no benchmark, and one came
 	// over async-v1, not the older wire.
 	written := len(v.winners) - 1
-	if got := p.settles.take(); got != (settleTally{written: written, unmarked: 1}) {
-		t.Errorf("%+v", got)
+	sweep(settleTally{written: written - late, unmarked: 1})
+	if late > 0 {
+		now = now.Add(RecordWait)
+		if p.sweepPacks(ctx); p.settles.take() != (settleTally{missing: late}) {
+			t.Fatal("the pack did not go on without its late record")
+		}
+		stage(staged[:late])
+		sweep(settleTally{written: late, repaired: late})
+	}
+	packs, _, err := v.s.LoadWinners(ctx, v.ref)
+	if err != nil || len(packs) != 1 || !packs[0].WorkDoneAt.Valid {
+		t.Fatal(packs, err)
 	}
 	// Python writes its own, which nobody else did.
 	v.run(t, v.settle[2])
@@ -1328,7 +1455,7 @@ func TestPendingWritesTheRowsOfAPackOnEmulator(t *testing.T) {
 		"SELECT COUNT(*) FROM tr_operational_analytics_outbox":                                                     int64(written),
 		"SELECT COUNT(*) FROM tr_analytics_outbox":                                                                 int64(written - 1),
 		"SELECT COUNT(*) FROM tr_lease_quarantine":                                                                 0,
-		"SELECT COUNT(*) FROM tr_lease_staged":                                                                     0,
+		"SELECT COUNT(*) FROM tr_lease_staged":                                                                     int64(late * len(v.winners)),
 		"SELECT COUNT(*) FROM tr_lease_record WHERE outcome='settled'":                                             int64(2 * len(v.winners)),
 		`SELECT COUNT(*) FROM tr_gateway_authorization WHERE ARRAY_TO_STRING(settle_origins, ',') = 'older,drain'`: int64(written - 1),
 	} {

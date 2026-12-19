@@ -209,6 +209,18 @@ func (b *blocking) DropStaged(ctx context.Context, _ ...store.StagedKey) error {
 func (b *blocking) RetiredStaged(ctx context.Context, _ int) ([]store.StagedKey, error) {
 	return nil, b.block(ctx, "RetiredStaged")
 }
+func (b *blocking) QuarantineUnstaged(ctx context.Context, _ store.LeaseRef, _ int64, _ []store.UnstagedWinner) ([]string, error) {
+	return nil, b.block(ctx, "QuarantineUnstaged")
+}
+func (b *blocking) ReadQuarantine(ctx context.Context, _ string, _ int) ([]store.QuarantineEntry, error) {
+	return nil, b.block(ctx, "ReadQuarantine")
+}
+func (b *blocking) ClearMissing(ctx context.Context, _ []string) error {
+	return b.block(ctx, "ClearMissing")
+}
+func (b *blocking) Retired(ctx context.Context, _ []store.LeaseRef) (map[store.LeaseRef]bool, error) {
+	return nil, b.block(ctx, "Retired")
+}
 func (b *blocking) StageRecords(ctx context.Context, _ []store.StagedRecord) ([]error, error) {
 	return nil, b.block(ctx, "StageRecords")
 }
@@ -256,6 +268,10 @@ func TestEveryStoreCallHasADeadline(t *testing.T) {
 			"pending MarkPackDone":       func() error { _, err := ps.MarkPackDone(ctx, ref, 1); return err },
 			"pending DropStaged":         func() error { return ps.DropStaged(ctx) },
 			"pending RetiredStaged":      func() error { _, err := ps.RetiredStaged(ctx, 1); return err },
+			"pending QuarantineUnstaged": func() error { _, err := ps.QuarantineUnstaged(ctx, ref, 1, nil); return err },
+			"pending ReadQuarantine":     func() error { _, err := ps.ReadQuarantine(ctx, "", 1); return err },
+			"pending ClearMissing":       func() error { return ps.ClearMissing(ctx, nil) },
+			"pending Retired":            func() error { _, err := ps.Retired(ctx, nil); return err },
 			"settle authorizations":      func() error { _, err := ws.ReadSettleAuthorizations(ctx, nil); return err },
 			"settle reservations":        func() error { _, err := ws.ReadSettleReservations(ctx, nil); return err },
 			"settle generations":         func() error { _, err := ws.ReadSettleGenerations(ctx, nil); return err },
@@ -269,7 +285,7 @@ func TestEveryStoreCallHasADeadline(t *testing.T) {
 			},
 		}
 		// Every method of every store interface is called.
-		if n := 11 + 3 + 8 + 6 + 2; len(calls) != n {
+		if n := 11 + 3 + 12 + 6 + 2; len(calls) != n {
 			t.Fatalf("%d calls, of %d", len(calls), n)
 		}
 		for name, call := range calls {

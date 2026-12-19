@@ -1792,7 +1792,7 @@ func TestPendingWorkIsolationOffline(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p.work(ctx, leaseWork{ref: pRef, versions: []int64{1, 2}})
+		p.work(ctx, leaseWork{ref: pRef, packs: []packToWork{{version: 1}, {version: 2}}})
 
 		mu.Lock()
 		v1Done, v2Done := packs[0].done, packs[1].done
@@ -1935,7 +1935,7 @@ func TestPendingWorkIsolationEmulator(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p.work(ctx, leaseWork{ref: f.ref, versions: []int64{1, 2}})
+		p.work(ctx, leaseWork{ref: f.ref, packs: []packToWork{{version: 1}, {version: 2}}})
 
 		packs, _, err := f.s.LoadWinners(ctx, f.ref)
 		if err != nil || len(packs) != 2 {

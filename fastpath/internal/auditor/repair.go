@@ -3,6 +3,7 @@ package auditor
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"slices"
 	"time"
 
@@ -32,7 +33,6 @@ func (p *Pending) missing(ctx context.Context, ref store.LeaseRef, version int64
 		every = every && len(kept) == len(some)
 		for _, id := range kept {
 			work.rows[id], work.done[id] = true, true
-			p.settles.tellOf(id + " reason=" + store.QuarantineMissing)
 		}
 		p.settles.add(settleTally{missing: len(kept)})
 	}
@@ -45,8 +45,8 @@ func (p *Pending) missing(ctx context.Context, ref store.LeaseRef, version int64
 // rows are, in the commit that takes it out of the table. One whose record does
 // not match its row stays there for that, for a person. One whose lease has
 // retired is taken out with nothing written: no open row names that lease, so
-// the winner's was Python's to write, and is written. Any other waits, and is told of
-// again each time.
+// the winner's was Python's to write, and is written. Any other waits, and a
+// person is told of it each time.
 func (p *Pending) repair(ctx context.Context) {
 	waiting, after := map[string]bool{}, ""
 	for ctx.Err() == nil {
@@ -87,23 +87,17 @@ func (p *Pending) repair(ctx context.Context) {
 			break
 		}
 	}
-	for id := range waiting {
-		p.settles.tellOf(id + " reason=" + store.QuarantineMissing)
-	}
-	p.settles.add(settleTally{waiting: len(waiting)})
-	// What is known of one that is finished, or that a person took out.
-	for _, known := range []map[string]bool{p.repairs.rows, p.repairs.done} {
-		for id := range known {
-			if !waiting[id] {
-				delete(known, id)
-			}
+	t := settleTally{waiting: len(waiting)}
+	for _, id := range slices.Sorted(maps.Keys(waiting)) {
+		if !p.settles.tellOf(id + " reason=" + store.QuarantineMissing) {
+			t.untold++
 		}
 	}
-	for id := range p.repairs.refused {
-		if !waiting[id] {
-			delete(p.repairs.refused, id)
-		}
-	}
+	p.settles.add(t)
+	// What is known of one that is finished, or that a person took out, goes.
+	maps.DeleteFunc(p.repairs.rows, func(id string, _ bool) bool { return !waiting[id] })
+	maps.DeleteFunc(p.repairs.done, func(id string, _ bool) bool { return !waiting[id] })
+	maps.DeleteFunc(p.repairs.refused, func(id string, _ int64) bool { return !waiting[id] })
 }
 
 // repairLease finishes those of a lease's quarantined winners whose record is
