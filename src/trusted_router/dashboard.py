@@ -6723,7 +6723,9 @@ def _llms_make_one_call(domain: str) -> list[str]:
             # Sandboxed agents (cloud coding agents, Daytona, CI) reach nothing
             # until the operator allowlists these hosts.
             "- Network allowlist for sandboxed agents: allow api.trustedrouter.com:443 "
-            "(inference) and trustedrouter.com:443 (docs, llms.txt, key management). "
+            "for inference, or the regional, cloud-specific or Verified-only hostname "
+            "you use as the base URL. trustedrouter.com:443 is needed only to read "
+            "docs and llms.txt or to manage keys. "
             "A blocked host fails as a connection or proxy error, not a TrustedRouter JSON error."
         ),
         (
