@@ -6928,6 +6928,7 @@ def llms_txt(settings: Settings) -> str:
             "explicit zero retention on the same route, where available."
         ),
         f"- [Who can see your data](https://{domain}/who-can-see-your-data)",
+        LLMS_STRICT_POST_QUANTUM.format(domain=domain),
         "",
     ]
     return "\n".join(lines)
@@ -7123,6 +7124,19 @@ def _llms_launch_offer_lines(domain: str) -> list[str]:
     ]
 
 
+# Wording follows quill-cloud-proxy docs/strict-pq-transport.md: a transport
+# policy with stated limits, never a new privacy tier.
+LLMS_STRICT_POST_QUANTUM = (
+    "- Post-quantum transport: strict mode requires TLS 1.3 with hybrid X25519MLKEM768 "
+    "key exchange from client to gateway and from gateway to provider, and fails "
+    "instead of falling back. Clients also negotiate ALPN tr-pq-http11-v1 with the "
+    "gateway. It is a transport policy, not a "
+    "privacy level; the gateway and provider still read the request. "
+    "[Summary](https://{domain}/docs#post-quantum), "
+    "[full guide](https://trust.trustedrouter.com/strict-pq.html)."
+)
+
+
 def docs_llms_txt(settings: Settings) -> str:
     domain = settings.trusted_domain
     return "\n".join(
@@ -7194,6 +7208,7 @@ def docs_llms_txt(settings: Settings) -> str:
             f"- TrustedOS for AI clouds: https://{domain}/trustedos",
             "- Public status: https://status.trustedrouter.com/",
             "- Trust evidence: https://trust.trustedrouter.com/",
+            LLMS_STRICT_POST_QUANTUM.format(domain=domain),
             "",
             "Use https://api.trustedrouter.com/v1 as the OpenAI compatible API base URL.",
             (
@@ -7281,6 +7296,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         f"- AI gateway comparison directory: https://{domain}/compare",
         "- EU regional API base: https://api-europe-west4.quillrouter.com/v1",
         "- Trust: https://trust.trustedrouter.com/",
+        LLMS_STRICT_POST_QUANTUM.format(domain=domain),
         f"- Legal/procurement packet: https://{domain}/legal",
         f"- SOC 2 readiness: https://{domain}/legal/soc2-readiness",
         f"- HIPAA readiness: https://{domain}/legal/hipaa-readiness",
