@@ -120,7 +120,7 @@ def status(settlement_id: str, principal: Principal, settings: Settings) -> dict
         elif row is None:
             raise missing
         if row is not None:
-            view = settlement(row)
+            view = settlement(row, _auth=auth)
             view.update(created_at=row.created_at, updated_at=row.updated_at, terminal_at=row.terminal_at)
         else:
             view = _marked_settlement(auth, settings)

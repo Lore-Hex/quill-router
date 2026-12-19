@@ -4,6 +4,7 @@ and at the gateway's recovery read."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -22,7 +23,7 @@ from tests.test_fastpath_marked_async_settle import COUNTS, ENDPOINT, Held
 from tests.test_fastpath_marked_settle import DOOR, LEASE_ID, Lease, write_refund, write_winner
 from trusted_router import gateway_timing, storage_gcp_io
 from trusted_router.auth import require_inference_key, settings_from_request
-from trusted_router.routes import settlements
+from trusted_router.routes import activity, settlements
 from trusted_router.routes.internal import gateway
 from trusted_router.services import (
     async_settle_handler,
@@ -222,6 +223,56 @@ def test_a_row_whose_payload_cannot_be_read_is_told_of_to_its_owner_alone(
             settlements.status("auth-v1.settle", _principal(workspace, by), held.settings)
         assert caught.value.status_code == expected
     assert not door.seen
+
+
+def test_a_settlement_is_told_by_one_read_of_its_row(env: Any, door: Door, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whose it is and how it ended are of the same moment, and the answer tells how
+    many statements it took."""
+    held = Held(env, fastpath_mark=None)
+    held.settings.fastpath_marked_settles = False
+    assert held.ask("async_v1")[0] == 202
+    reads = held.reads(monkeypatch)
+    assert _status(held)["settlement_status"] == "pending" and reads == ["auth-v1"]
+    write_refund(held.database, "auth-v1")
+    reads.clear()
+    assert _status(held)["settlement_status"] == "refunded" and reads == ["auth-v1"]
+
+
+TRACE = "rlog_" + "0a" * 16
+
+
+def test_a_row_that_cannot_be_read_is_a_retry_at_each_route_that_reads_one(env: Any, door: Door) -> None:
+    """A defect of the code stays what it is, 500."""
+    held = Held(env, gateway_request_id=TRACE)
+    request: Any = SimpleNamespace()
+
+    def beat() -> Any:
+        raw: Any = SimpleNamespace(body=lambda: asyncio.sleep(0, b""))
+        body: Any = SimpleNamespace(authorization_id="auth-v1")
+        return asyncio.run(gateway.heartbeat_gateway(raw, body, held.settings))
+
+    def evidence() -> Any:
+        return asyncio.run(gateway.gateway_authorization_by_gateway_request_id(request, TRACE, held.settings))
+
+    router = APIRouter()
+    activity.register_activity_routes(router)
+    [billing] = [route.endpoint for route in router.routes if getattr(route, "name", "") == "request_billing"]
+
+    def bill(workspace: str = "ws-v1", key: str = held.key) -> Any:
+        by: Any = SimpleNamespace(workspace=SimpleNamespace(id=workspace), api_key=SimpleNamespace(hash=key), scopes=["x"])
+        return billing(TRACE, by)
+
+    assert evidence().status_code == bill().status_code == 200
+    held.database.gateway_authorizations["auth-v1"]["lease_mark"] = None
+    for ask, told in ((beat, 503), (evidence, 503), (bill, 503), (lambda: bill("ws-other"), 404),
+                      (lambda: bill(key="another"), 404)):
+        with pytest.raises(HTTPException) as caught:
+            ask()
+        assert caught.value.status_code == told
+    held.store.get_gateway_authorization = held.store.get_gateway_authorization_by_gateway_request_id = None
+    for ask in (beat, evidence, bill):
+        with pytest.raises(TypeError):
+            ask()
 
 
 def test_another_customers_settlement_is_told_of_as_one_that_is_not_there(

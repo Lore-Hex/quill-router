@@ -62,9 +62,9 @@ type CompareAuthRow struct {
 	FinalizedGenerationID     spanner.NullString
 	ZeroReapAt                spanner.NullTime
 	Payload                   spanner.NullString
-	// Marked is whether the auditor, and not Python, writes the rows of its
-	// settle (section 4.4). The comparer holds both to the same.
-	Marked bool
+	// LeaseMark is null unless the auditor, and not Python, writes the rows of
+	// its settle (section 4.4). The comparer holds both to the same.
+	LeaseMark spanner.NullString
 }
 
 // CompareReservationRow is the subset of tr_reservation columns the record
@@ -281,14 +281,13 @@ func (s *Store) readAuthorizations(ctx context.Context, ids []string, opts *span
 			"stage_d_boot_kid", "invocation_nonce", "finalized_generation_id", "zero_reap_at", "payload", "lease_mark"},
 		opts).Do(func(row *spanner.Row) error {
 		var r CompareAuthRow
-		var mark spanner.NullString
 		if err := row.Columns(&r.AuthorizationID, &r.WorkspaceID, &r.KeyHash, &r.ReservationID, &r.LeaseID, &r.ModelID,
 			&r.Provider, &r.UsageType, &r.EstimatedMicrodollars, &r.CreatedAt, &r.Settled, &r.IdempotencyFingerprint,
 			&r.PricingSnapshot, &r.FinalizationOutcome, &r.FinalizedCostMicrodollars, &r.GatewayRequestID,
-			&r.StageDBootKid, &r.InvocationNonce, &r.FinalizedGenerationID, &r.ZeroReapAt, &r.Payload, &mark); err != nil {
+			&r.StageDBootKid, &r.InvocationNonce, &r.FinalizedGenerationID, &r.ZeroReapAt, &r.Payload, &r.LeaseMark); err != nil {
 			return err
 		}
-		r.CreatedAt, r.Marked = r.CreatedAt.UTC(), mark.Valid
+		r.CreatedAt = r.CreatedAt.UTC()
 		out[r.AuthorizationID] = r
 		return nil
 	})

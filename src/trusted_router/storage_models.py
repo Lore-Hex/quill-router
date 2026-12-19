@@ -1422,10 +1422,10 @@ class GatewayAuthorization:
     # records an auditor zero reap's refund (docs/design/fast-admission-terminals.md
     # section 4.4). Always read from the typed column, never stored in payload.
     zero_reap_at: str | None = None
-    # The marks the row was admitted with (the typed lease_mark column,
-    # services/fastpath_marks): whose its terminals' records are. Written with
-    # the row and never after, read from the typed column, never in payload. A
-    # marked row has its lease's id too, from its own column in the same way.
+    # The marks the row was admitted with (services/fastpath_marks): whose its
+    # terminals' records are. Written with the row and never after, in the typed
+    # lease_mark column and in the payload, and a row where the two differ is not
+    # read. A marked row has its lease's id too, from its typed column alone.
     lease_mark: str | None = None
     lease_id: str | None = None
 

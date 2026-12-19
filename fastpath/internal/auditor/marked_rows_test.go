@@ -40,11 +40,12 @@ func TestSettleWriterWritesWhatPythonTakes(t *testing.T) {
 				r.Payload.StringVal = strings.ReplaceAll(c.Payload, "ENVELOPE", sealed)
 				var admitted struct {
 					Request *string `json:"gateway_request_id"`
+					Mark    *string `json:"lease_mark"`
 				}
 				if err := json.Unmarshal([]byte(c.Payload), &admitted); err != nil {
 					t.Fatal(err)
 				}
-				r.GatewayRequestID = nullable(admitted.Request)
+				r.GatewayRequestID, r.LeaseMark = nullable(admitted.Request), nullable(admitted.Mark)
 			})
 			if got := b.only(t); got.Unwritable != "" || got.Rows == nil {
 				t.Errorf("refused, %s, told %q", got.Unwritable, b.alerts)

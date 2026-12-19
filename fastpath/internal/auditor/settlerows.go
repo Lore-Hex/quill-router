@@ -101,11 +101,13 @@ type wonSettle struct {
 	s    packSettle
 	read readRecord
 	// id is a row's that its record names, and row that one, if there is any;
-	// own is whether the envelope on it was sealed for this winner.
-	id  string
-	row store.CompareAuthRow
-	own bool
-	c   *settleCompare
+	// own is whether the envelope on it was sealed for this winner, and marked
+	// whether its payload says that it is marked.
+	id     string
+	row    store.CompareAuthRow
+	own    bool
+	marked bool
+	c      *settleCompare
 	// reason is why it cannot be written, with the names of what was wrong.
 	reason string
 	names  []string
@@ -122,7 +124,7 @@ func (w *settleWriter) find(s *wonSettle, auths map[string]store.CompareAuthRow)
 		}
 		payload, _ := decodePayload(row.Payload.StringVal)
 		if _, s.own = (&settleCompare{s: s.s, open: w.open}).hold(payload); s.own || s.id == "" {
-			s.id, s.row = id, row
+			s.id, s.row, s.marked = id, row, payload["lease_mark"] != nil
 		}
 		if s.own {
 			return
@@ -131,8 +133,8 @@ func (w *settleWriter) find(s *wonSettle, auths map[string]store.CompareAuthRow)
 }
 
 // as is whether the settle's row is as its lease has it with no more to write:
-// settled with the winner's outcome and cost, or open with no mark, so that
-// Python writes it.
+// settled with the winner's outcome and cost, or open with no mark in its column or
+// its payload, so that Python writes it.
 func (s *wonSettle) as() bool {
 	row := s.row
 	if row.WorkspaceID != s.s.lease.Workspace || row.LeaseID.StringVal != s.s.lease.LeaseID {
@@ -141,7 +143,7 @@ func (s *wonSettle) as() bool {
 	if row.Settled {
 		return row.FinalizationOutcome.StringVal == "settled" && row.FinalizedCostMicrodollars == spanner.NullInt64{Int64: s.Charge, Valid: true}
 	}
-	return !row.Marked
+	return !row.LeaseMark.Valid && !s.marked
 }
 
 // write writes the rows of the settles among some winners of a pack whose
@@ -226,7 +228,7 @@ func (w *settleWriter) write(ctx context.Context, ref store.LeaseRef, winners []
 			continue
 		}
 		work.rows[s.AuthorizationID] = true
-		if s.row.Marked {
+		if s.row.LeaseMark.Valid {
 			t.already++
 		} else {
 			t.unmarked++
@@ -327,7 +329,7 @@ func (w *settleWriter) othersWritten(s *wonSettle, work *packWork) bool {
 func (w *settleWriter) batch(ctx context.Context, ref store.LeaseRef, batch []*wonSettle, work *packWork) error {
 	won := make([]store.WonSettle, len(batch))
 	for i, s := range batch {
-		won[i] = store.WonSettle{Ref: ref, Winner: s.Winner, Record: s.body, Rows: s.rows, Unwritable: s.reason}
+		won[i] = store.WonSettle{Ref: ref, Winner: s.Winner, Record: s.body, Rows: s.rows, Unwritable: s.reason, Marked: s.marked}
 		if s.own {
 			won[i].Row = s.id
 		}

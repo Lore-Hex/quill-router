@@ -2996,9 +2996,15 @@ func TestCompareHoldsWhatARowWasAdmittedWithToTheEnvelope(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			sealed := sealFor("lease-1", store.LeaseRef{Workspace: rec.WorkspaceID, LeaseID: "l-1"}) + tc.sealed
-			f := onlySettle(t, strings.ReplaceAll(older, "ENVELOPE", sealed), func(f *compareFixture, _ vectorRecord) {
+			raw := strings.ReplaceAll(older, "ENVELOPE", sealed)
+			if tc.marked {
+				raw = marked(raw)
+			}
+			f := onlySettle(t, raw, func(f *compareFixture, _ vectorRecord) {
 				row := f.store.auths[id]
-				row.Marked = tc.marked
+				if tc.marked {
+					row.LeaseMark = text("settle")
+				}
 				f.store.auths[id] = row
 			})
 			if tc.ok {
@@ -4001,7 +4007,9 @@ type vectorDB struct {
 // vectorDone is when the pack's work is done, where a test says so.
 var vectorDone = time.Date(2026, 10, 14, 12, 2, 0, 0, time.UTC)
 
-func newVectorDB(t *testing.T) *vectorDB {
+// newVectorDB has the vectors' rows as Python admits them, each marked in its
+// payload and its record if mark says so of its place among the winners.
+func newVectorDB(t *testing.T, mark func(i int) bool) *vectorDB {
 	t.Helper()
 	if emulator == nil {
 		t.Skip(skipped)
@@ -4045,14 +4053,22 @@ func newVectorDB(t *testing.T) *vectorDB {
 			t.Fatal(err)
 		}
 		sealed := sealFor(leaseAuth, v.ref) + "|" + rec.admission()
-		body := []byte(strings.ReplaceAll(vc.Record, "ENVELOPE", sealed))
+		markedToo := func(text string) string { return text }
+		if mark(len(v.winners)) {
+			markedToo = marked
+		}
+		body := []byte(markedToo(strings.ReplaceAll(vc.Record, "ENVELOPE", sealed)))
 		v.bodies = append(v.bodies, body)
 		v.winners = append(v.winners, store.Winner{
 			AuthorizationID: leaseAuth, Kind: "settle", Charge: rec.Charge,
 			RecordID: fmt.Sprintf("o%d", i+1), Work: wonWork(body, vectorDone.Add(-5*time.Second), vc.Origin),
 		})
 		for _, stmt := range rows.Authorize {
-			admit = append(admit, stmt.statement(t, sealed, lease))
+			of := stmt.statement(t, sealed, lease)
+			if payload, has := of.Params["payload"].(spanner.NullString); has {
+				of.Params["payload"] = text(markedToo(payload.StringVal))
+			}
+			admit = append(admit, of)
 		}
 		var settle []spanner.Statement
 		for _, stmt := range rows.Settle {
@@ -4139,7 +4155,7 @@ func vectorsAlike() string {
 // Python's own statements write the rows here, so a rule of the comparer's
 // that Python does not keep shows as a difference.
 func TestCompareFindsPythonsOwnRowsEqualOnEmulator(t *testing.T) {
-	v := newVectorDB(t)
+	v := newVectorDB(t, func(int) bool { return false })
 	var records []store.LeaseRecord
 	for i, w := range v.winners {
 		digest := sha256.Sum256(v.bodies[i])

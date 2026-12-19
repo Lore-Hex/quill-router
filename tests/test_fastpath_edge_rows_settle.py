@@ -725,8 +725,10 @@ class Observer:
             )
         reservation = database.reservations.get(world.reservation_id)
         workspace_id, key_hash = world.case["facts"]["key"]["workspace_id"], world.case["facts"]["key"]["hash"]
-        # The mark and the lease's id are columns alone, whoever writes the row.
-        assert authorization is None or not {"lease_mark", "lease_id"} & set(json.loads(authorization["payload"])), name
+        # The lease's id is a column alone, and a mark is in the payload too, whoever writes the row.
+        payload = {} if authorization is None else json.loads(authorization["payload"])
+        assert "lease_id" not in payload, name
+        assert authorization is None or payload.get("lease_mark", "none") == (authorization.get("lease_mark") or "none"), name
         self.steps.append((name, {
             **_response(response),
             "door": json.loads(json.dumps(doors)),

@@ -28,6 +28,7 @@ from trusted_router.services.fastpath_frontdoor import (
     FrontDoorUnavailable,
 )
 from trusted_router.services.fastpath_settle import Undecided
+from trusted_router.storage_codec import numbers_fit
 from trusted_router.storage_errors import (
     LeasedAuthorizationSettled,
     StoreError,
@@ -237,7 +238,7 @@ def _frozen_generation(authorization: GatewayAuthorization, intent: SettleOutbox
         generation = frozen_generation_for_row(authorization, intent)
     except OverflowError:  # a time that has no whole number of milliseconds
         generation = None
-    if generation is None or not fastpath_settle.numbers_fit(vars(generation)):
+    if generation is None or not numbers_fit(vars(generation)):
         logger.error("fastpath marked settle makes no generation that can be kept authorization_id=%s", authorization.id)
         raise Undecided("settle: its frozen inputs make no generation that can be kept")
     return generation

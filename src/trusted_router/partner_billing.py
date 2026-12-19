@@ -10,6 +10,8 @@ from trusted_router.money import token_cost_microdollars
 PARASAIL_LIBERTY_2_0_TOP_LEVEL_ROUTE = "partner.parasail.liberty-2.0.top_level"
 PARASAIL_LIBERTY_2_0_INTERNAL_ROUTE_PREFIX = "partner.parasail.liberty-2.0.internal."
 PARASAIL_LIBERTY_2_0_IDEMPOTENCY_PREFIX = "partner:parasail-liberty-2.0:"
+# The enclave makes the key of a native batch's own request, and no caller may.
+NATIVE_BATCH_IDEMPOTENCY_PREFIX = "tr-native-batch:"
 PARTNER_OPERATOR_COST_SETTLE_FIELD = "_trustedrouter_operator_cost_microdollars"
 
 PARASAIL_LIBERTY_2_0_INPUT_MICRODOLLARS_PER_MILLION = 2_000_000
