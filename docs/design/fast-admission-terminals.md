@@ -563,7 +563,7 @@ written, and its intent is marked done with nothing written by the drain, since
 the auditor writes the winner; today that refund is left undecided (§3).
 
 All of it is behind `fastpath_marked_settles`, which the settings require before
-they mark anyone: with it on, each settle that carries a ticket reads its row
+they mark anyone, and which requires `fastpath_full_record`: with it on, each settle that carries a ticket reads its row
 for the mark before the handler keeps it, and gets a retry when that read fails.
 It is on in every router before the first mark, and goes off only once no marked
 row is open. A settle on the older wire, the drain and the reaper read the row
@@ -598,7 +598,9 @@ field. Step 7 compares each record with today's rows from the same wire.
 A record over 2 MiB, a conservative cutoff below what the front door's 4 MiB
 body bound refuses once base64 makes it a third larger, which a settle's
 unbounded text fields can reach, goes as today's short record with no origin,
-and is logged without its content; an elapsed time past what a
+and is logged without its content. A marked row's does not go at all, since the
+auditor would have nothing to write the rows from: the settle gets a retry each
+time, and its hold ends as one that never settled. An elapsed time past what a
 timestamp holds leaves the row's own time. Both are the same from every path.
 
 The generation names its provider by the display name the catalog gave when
@@ -1201,12 +1203,15 @@ writes none. From step 8 it reads a marked request too: while its row is
 open, it asks the lease read-only, the owner first and then the stored
 winner, since today's read-only disposition asks no owner (§3); once the row
 is settled, the row. A settle that won is finished, with the lease's cost,
-created at the row's time and finished at the settle's, which the owner's
-terminal carries from the record and the row keeps (the row's reader selects
-no terminal time today). An owner that cannot answer, after a crash, leaves
-the stored winner, which the auditor fills from the owner's log within its
-commit interval. A marked request whose row is open and whose lease has not
-decided, or cannot be read, is pending, not not found. So a settle answered
+created at the row's time. When it finished is the settle's own time, which its
+generation has, so it is null until the row is written. The read asks the owner
+what it decided (`/owner/decided`), which decides nothing, and an owner not
+reached by it is no evidence against the owner or its lease, as a terminal's is.
+An owner that cannot answer, after a crash, or one of a release that has no such
+read, leaves the stored winner, which the auditor fills from the owner's log
+within its commit interval. A marked request whose row is open and whose lease
+has not decided, or cannot be read, is pending with no cost, not not found, even
+if no settle came for it, which nothing here could tell. So a settle answered
 finished reads at worst as pending, for the auditor's lag after an owner
 crash, which pages past two minutes, and never as not found or another
 outcome; a test reads it before the auditor's first commit. A refund's status

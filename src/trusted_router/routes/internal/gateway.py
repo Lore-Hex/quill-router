@@ -1005,16 +1005,19 @@ def _gateway_authorization_disposition_sync(
     settings: Settings,
     raw_body: bytes,
 ) -> dict[str, Any]:
+    from trusted_router.services import fastpath_marked
+
     require_internal_gateway(request, settings)
     authorization = STORE.get_gateway_authorization(authorization_id)
     if authorization is None:
         raise api_error(404, "Gateway authorization not found", ErrorType.NOT_FOUND)
     if not _gateway_boot_auth_accepted(request, authorization, raw_body):
         raise api_error(401, "Gateway boot was not accepted", ErrorType.UNAUTHORIZED)
+    told = fastpath_marked.as_decided(_fastpath_front_door(settings), authorization)
     return {
         "data": {
             "authorization_id": authorization.id,
-            "disposition": _current_disposition(authorization),
+            "disposition": _current_disposition(told),
         }
     }
 
@@ -5262,7 +5265,7 @@ def _settle_gateway_authorization(
     if settings.settle_outbox_enabled:
         try:
             frozen_settle_body = _settle_repair_metadata(settle_body)
-            if marked_row or (settings.fastpath_full_record and success):
+            if settings.fastpath_full_record and success:
                 from trusted_router.services.settle_outbox_apply import (
                     PROVIDER_NAME_SETTLE_FIELD,
                     provider_name_to_freeze,

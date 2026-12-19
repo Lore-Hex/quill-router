@@ -65,6 +65,7 @@ type fakeOwners struct {
 	admitted   map[int64]OwnerAdmitted
 	heartbeat  HeartbeatAnswer
 	terminal   OwnerTerminalAnswer
+	decided    OwnerTerminalAnswer
 	heartbeats []OwnerHeartbeat
 	terminals  []OwnerTerminal
 	authorizes []OwnerAuthorize
@@ -100,6 +101,14 @@ func (f *fakeOwners) Heartbeat(ctx context.Context, address string, req OwnerHea
 		return HeartbeatAnswer{}, err
 	}
 	return f.heartbeat, nil
+}
+
+func (f *fakeOwners) Decided(ctx context.Context, address string, req OwnerDecided) (OwnerTerminalAnswer, error) {
+	f.ev.add("owner %s decided %s %s", address, req.Lease, req.Auth)
+	if err := f.reach(ctx, address); err != nil {
+		return OwnerTerminalAnswer{}, err
+	}
+	return f.decided, nil
 }
 
 func (f *fakeOwners) Ping(ctx context.Context, address string) error {

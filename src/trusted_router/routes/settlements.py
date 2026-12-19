@@ -16,7 +16,8 @@ from fastapi.routing import APIRoute
 from starlette.concurrency import run_in_threadpool
 
 from trusted_router.async_settle_timing import route_scope, stamp
-from trusted_router.auth import InferencePrincipal, Principal
+from trusted_router.auth import InferencePrincipal, Principal, SettingsDep
+from trusted_router.config import Settings
 from trusted_router.errors import api_error
 from trusted_router.gateway_timing import _scope
 from trusted_router.routes.internal._shared import (
@@ -33,6 +34,7 @@ from trusted_router.services.async_settle_handler import (
 from trusted_router.services.settle_outbox_drain import spanner_settle_outbox
 from trusted_router.storage import STORE
 from trusted_router.storage_gcp_io import spanner_rpc_deadline
+from trusted_router.storage_models import GatewayAuthorization, SettleOutboxRow
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +84,7 @@ class AsyncSettlementRoute(APIRoute):
         return dispatch
 
 
-def status(settlement_id: str, principal: Principal) -> dict[str, Any]:
+def status(settlement_id: str, principal: Principal, settings: Settings) -> dict[str, Any]:
     missing = api_error(404, "Settlement not found", "not_found")
     aid, sep, kind = settlement_id.rpartition(".")
     if not sep or not 1 <= len(aid) <= 64 or kind not in {"settle", "refund"}:
@@ -91,19 +93,49 @@ def status(settlement_id: str, principal: Principal) -> dict[str, Any]:
         raise missing
     with spanner_rpc_deadline(time.monotonic() + 2):
         row = spanner_settle_outbox().get(aid, kind)
-        if row is None or row.async_version != 1 or row.workspace_id != principal.workspace.id:
+        # A marked row's settle writes no intent.
+        if (row is not None and (row.async_version != 1 or row.workspace_id != principal.workspace.id)
+                or row is None and kind != "settle"):
             raise missing
         auth = STORE.get_gateway_authorization(aid)
         if (auth is None or auth.workspace_id != principal.workspace.id
-                or principal.api_key is None or auth.key_hash != principal.api_key.hash):
+                or principal.api_key is None or auth.key_hash != principal.api_key.hash
+                or row is None and auth.lease_mark is None):
             raise missing
-        view = settlement(row)
-        view.update(created_at=row.created_at, updated_at=row.updated_at, terminal_at=row.terminal_at)
+        if row is not None:
+            view = settlement(row)
+            view.update(created_at=row.created_at, updated_at=row.updated_at, terminal_at=row.terminal_at)
+        else:
+            view = _marked_settlement(auth, settings)
         return {"data": {"trusted_router_settlement": view}}
+
+
+def _marked_settlement(auth: GatewayAuthorization, settings: Settings) -> dict[str, Any]:
+    """A marked row's settle, by the row once the lease's auditor has written it,
+    and by the lease until then (docs/design/fast-admission-terminals.md section
+    4.6). Its cost while it is pending, and its end until it is written, are not
+    known here."""
+    from trusted_router.routes.internal.gateway import _fastpath_front_door
+    from trusted_router.services import fastpath_marked
+
+    ended = None
+    if auth.finalized_generation_id is not None:
+        generation = STORE.get_generation(auth.finalized_generation_id)
+        ended = generation.created_at if generation is not None else None
+    if not auth.settled:
+        auth = fastpath_marked.as_decided(_fastpath_front_door(settings), auth)
+    view = settlement(SettleOutboxRow(
+        authorization_id=auth.id, intent_kind="settle", settle_origin="typed", actual_cost_micro=0), _auth=auth)
+    if not auth.settled:
+        view["cost_microdollars"] = None
+    view.update(created_at=auth.created_at, updated_at=ended, terminal_at=ended)
+    return view
 
 
 def register_settlement_routes(router: APIRouter) -> None:
     @router.get("/settlements/{settlement_id}")
-    async def get_settlement(settlement_id: str, principal: InferencePrincipal) -> dict[str, Any]:
+    async def get_settlement(
+        settlement_id: str, principal: InferencePrincipal, settings: SettingsDep,
+    ) -> dict[str, Any]:
         with _scope():
-            return await run_in_threadpool(status, settlement_id, principal)
+            return await run_in_threadpool(status, settlement_id, principal, settings)

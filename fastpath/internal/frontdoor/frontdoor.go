@@ -472,6 +472,9 @@ func (f *FrontDoor) Heartbeat(ctx context.Context, hb HeartbeatOf) HeartbeatAnsw
 // gateway echoes.
 type DispositionOf struct {
 	Envelope string
+	// Decided has the owner that the envelope names asked first. Only the owner
+	// knows a winner that the auditor has not stored yet.
+	Decided bool `json:",omitempty"`
 }
 
 // DispositionAnswer is a disposition's answer: Settled with the stored
@@ -495,16 +498,22 @@ type DispositionAnswer struct {
 // Disposition reads an authorization's disposition, the read a refused
 // append answers from (store.Disposition), for the control plane's reaper
 // of a leased stream (docs/design/fast-admission-streams.md section 6.4). It
-// writes nothing and asks no owner: a winner the owner decided and the
-// auditor has not stored yet reads as pending, which the caller never takes
-// for a refund.
+// writes nothing, and asks no owner unless the caller has it ask: a winner the
+// owner decided and the auditor has not stored yet then reads as pending, which
+// the caller never takes for a refund. An owner that does not answer, or has
+// nothing to tell, leaves the store's answer, and is no evidence against it.
 func (f *FrontDoor) Disposition(ctx context.Context, d DispositionOf) DispositionAnswer {
 	env, err := OpenWith(f.keys(), d.Envelope)
 	if err != nil {
 		return DispositionAnswer{Status: Invalid}
 	}
-	answer, _, cancel := f.budget(ctx, 0)
+	answer, hops, cancel := f.budget(ctx, f.cfg.AppendWithin)
 	defer cancel()
+	if d.Decided {
+		if ans, ok := f.decidedAt(hops, env); ok {
+			return ans
+		}
+	}
 	got, err := f.cfg.Store.Disposition(answer, env.Auth)
 	switch {
 	case err != nil:
@@ -519,6 +528,29 @@ func (f *FrontDoor) Disposition(ctx context.Context, d DispositionOf) Dispositio
 		return DispositionAnswer{Status: Failed}
 	}
 	return ans
+}
+
+// dispositions are the outcomes a disposition tells of a winner's kinds.
+var dispositions = map[record.Kind]string{record.Settle: outcomeSettled, record.Refund: "refunded",
+	record.Reap: outcomeReapedSnapshot, record.Release: "released"}
+
+// decidedAt is the disposition of an authorization whose owner says that it
+// decided it, within the owner's wait and hops.
+func (f *FrontDoor) decidedAt(hops context.Context, env Envelope) (DispositionAnswer, bool) {
+	octx, cancel, _ := hop(hops, f.cfg.OwnerWait)
+	defer cancel()
+	got, err := f.cfg.Owners.Decided(octx, env.Owner, OwnerDecided{Lease: env.Lease, Auth: env.Auth})
+	if err != nil || got.Status != Won || dispositions[got.Kind] == "" {
+		return DispositionAnswer{}, false
+	}
+	ans := DispositionAnswer{Status: Settled, Outcome: dispositions[got.Kind], Cost: got.Charge, CostKnown: true}
+	if f.cfg.AnswerReapSnapshot && got.Kind == record.Reap {
+		ans.SnapshotSeq, ans.Snapshot = got.SnapshotSeq, got.Snapshot
+	}
+	if f.cfg.AnswerDigest {
+		ans.Digest = got.Digest
+	}
+	return ans, ans.Validate() == nil
 }
 
 // SettleOf is a gateway's settle: the envelope it echoes, its charge, its

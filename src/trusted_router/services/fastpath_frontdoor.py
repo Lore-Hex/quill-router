@@ -567,14 +567,16 @@ class FrontDoorClient:
 
     # -- disposition ------------------------------------------------------
 
-    def disposition(self, *, envelope: str) -> Disposition:
+    def disposition(self, *, envelope: str, decided: bool = False) -> Disposition:
         """An authorization's disposition by its envelope
         (docs/design/fast-admission-streams.md section 6.4), the front
-        door's read-only POST /v1/disposition. Raises FrontDoorUnavailable
+        door's read-only POST /v1/disposition. With `decided` its owner is asked
+        first, which alone knows a winner that the auditor has not stored yet. Raises FrontDoorUnavailable
         when no front door answered, the answer does not parse, or the front
         doors do not serve the path (a release from before it): every one of
         them is pending to the caller, never a refund."""
-        answer = self._call("/v1/disposition", {"Envelope": envelope}, unserved_ok=True, strict_json=True)
+        asked = {"Envelope": envelope, "Decided": True} if decided else {"Envelope": envelope}
+        answer = self._call("/v1/disposition", asked, unserved_ok=True, strict_json=True)
         if answer is None:
             raise FrontDoorUnavailable("/v1/disposition")
         if answer.get("Status") == UNSERVED:

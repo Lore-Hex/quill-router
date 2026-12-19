@@ -114,12 +114,31 @@ func (l *Local) Terminal(ctx context.Context, req OwnerTerminal) OwnerTerminalAn
 	case err == nil && out.Recorded:
 		return OwnerTerminalAnswer{Status: Recorded}
 	case err == nil:
-		return OwnerTerminalAnswer{Status: Won, Kind: out.Kind, Charge: out.Charge,
-			SnapshotSeq: out.SnapshotSeq, Snapshot: out.Snapshot, Digest: out.Digest}
+		return wonAnswer(out)
 	case errors.Is(err, owner.ErrPastCutoff):
 		return OwnerTerminalAnswer{Status: PastCutoff}
 	case errors.Is(err, owner.ErrUnknownHold):
 		return OwnerTerminalAnswer{Status: Invalid}
 	}
 	return OwnerTerminalAnswer{Status: Failed}
+}
+
+// Decided is what the owner decided for an authorization, in the words of a
+// terminal's answer, or Pending: it holds no such lease, or has nothing to tell
+// yet.
+func (l *Local) Decided(ctx context.Context, req OwnerDecided) OwnerTerminalAnswer {
+	lease, ok := l.owner.Lease(req.Lease)
+	if !ok {
+		return OwnerTerminalAnswer{Status: Pending}
+	}
+	out, decided := lease.Decided(ctx, req.Auth)
+	if !decided {
+		return OwnerTerminalAnswer{Status: Pending}
+	}
+	return wonAnswer(out)
+}
+
+func wonAnswer(out owner.Outcome) OwnerTerminalAnswer {
+	return OwnerTerminalAnswer{Status: Won, Kind: out.Kind, Charge: out.Charge,
+		SnapshotSeq: out.SnapshotSeq, Snapshot: out.Snapshot, Digest: out.Digest}
 }

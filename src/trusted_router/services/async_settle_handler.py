@@ -621,8 +621,6 @@ def _ask_the_lease(
         if not synchronous:
             return sync_required("admission_stale")
         raise marked_settle_undecided(undecided, asked.authorization.id, deadline=budget.deadline) from None
-    if budget.spent():
-        raise unavailable("deadline_exceeded")
     if not synchronous:
         if answer.ours:
             return response(asked.row, duplicate=True, _auth=answer.authorization)
@@ -719,7 +717,7 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
             marked = _marked_row(claims) if settings.fastpath_marked_settles else None
             row = intent(
                 value, claims, amount, refill=settings.service_surface == "internal",
-                freeze_provider_name=settings.fastpath_full_record or marked is not None,
+                freeze_provider_name=settings.fastpath_full_record,
             )
             # Expired/disabled/admission-flipped retries still resolve accepted work.
             if synchronous or now >= claims.exp or not settings.async_settle_admission_enabled:
@@ -758,7 +756,7 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                     # none. Nor may its refund be one that only this process's
                     # memory holds: `sync` mode asks the lease for it.
                     if kind == "refund":
-                        return find_duplicate(row) or sync_required("unsupported_cohort")
+                        return sync_required("unsupported_cohort")
                     if not settings.async_settle_pilot_allows(claims.workspace_id):
                         return sync_required("not_eligible")
                     timing.stop_validation()

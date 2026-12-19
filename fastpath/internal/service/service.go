@@ -1478,6 +1478,11 @@ func (o owners) Terminal(ctx context.Context, address string, req frontdoor.Owne
 	return o.at(address).Terminal(ctx, address, req)
 }
 
+func (o owners) Decided(ctx context.Context, address string, req frontdoor.OwnerDecided) (
+	frontdoor.OwnerTerminalAnswer, error) {
+	return o.at(address).Decided(ctx, address, req)
+}
+
 func (o owners) Ping(ctx context.Context, address string) error {
 	return o.at(address).Ping(ctx, address)
 }
@@ -1575,6 +1580,11 @@ func (lo *localOwner) Terminal(ctx context.Context, _ string, req frontdoor.Owne
 	frontdoor.OwnerTerminalAnswer, error) {
 	req.Digest = slices.Clone(req.Digest)
 	return callLocal(ctx, lo, func(l *frontdoor.Local) frontdoor.OwnerTerminalAnswer { return l.Terminal(ctx, req) })
+}
+
+func (lo *localOwner) Decided(ctx context.Context, _ string, req frontdoor.OwnerDecided) (
+	frontdoor.OwnerTerminalAnswer, error) {
+	return callLocal(ctx, lo, func(l *frontdoor.Local) frontdoor.OwnerTerminalAnswer { return l.Decided(ctx, req) })
 }
 
 func (lo *localOwner) Ping(ctx context.Context, _ string) error {

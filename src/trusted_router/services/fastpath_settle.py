@@ -163,6 +163,20 @@ def _read_reap(
     )
 
 
+def disposed(authorization_id: str, answer: frontdoor.Disposition) -> Decision | None:
+    """The decision that a disposition tells of, with no generation; None for one
+    still pending, or told without what its records need."""
+    if answer.status != frontdoor.SETTLED:
+        return None
+    if answer.outcome == REAPED_SNAPSHOT:
+        return _read_reap(authorization_id, answer)
+    if answer.outcome in REFUNDED_OUTCOMES:
+        return Decision(success=False, charge=0, generation=None)
+    if answer.outcome == "settled" and answer.cost_known:
+        return Decision(success=True, charge=answer.cost, generation=None)
+    return None
+
+
 def charge_for(*, success: bool, actual_cost: int, selected_usage_type: UsageType | str) -> int:
     """What the lease is told: the credit charge, or nothing for a BYOK
     terminal, which books no credit usage on today's path either."""
@@ -394,6 +408,9 @@ def forward_terminal(
     try:
         if success:
             if full is not None and len(full) > FULL_RECORD_MAX_BYTES:
+                if authorization.lease_mark is not None:
+                    # The auditor has nothing else to write its rows from.
+                    raise Undecided(f"settle: its record is too large ({len(full)} bytes)")
                 # The same bytes from every path, so every path does the same.
                 logger.warning(
                     "fastpath full record too large, sent short authorization_id=%s bytes=%d",

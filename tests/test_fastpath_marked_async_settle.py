@@ -4,7 +4,9 @@ lease's decision in the shape the gateway takes from each mode, or a retry."""
 
 from __future__ import annotations
 
+import base64
 import copy
+import hashlib
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -23,7 +25,7 @@ from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewaySettleRequest
 from trusted_router.services import async_settle_handler as handler
 from trusted_router.services import fastpath_frontdoor as fd
-from trusted_router.services import fastpath_marked, refill_followups, settle_followups
+from trusted_router.services import fastpath_marked, leased_wire, refill_followups, settle_followups
 from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
 from trusted_router.storage_models import GatewayAuthorization
@@ -264,6 +266,25 @@ def test_a_settle_that_is_not_fresh_is_refused_as_today_and_never_asked_of_the_l
     assert held.ask("sync") == _golden("sync", "settled")
 
 
+@pytest.mark.parametrize(("answer", "counted"), [
+    (None, "settle wire=async-v1"),
+    ({"Status": "settled", "Outcome": "settled", "Cost": 2, "CostKnown": True}, "settle_already_decided wire=async-v1"),
+], ids=["open", "closed"])
+def test_a_settle_that_won_is_counted_by_its_wire(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, answer: dict[str, Any] | None, counted: str,
+) -> None:
+    held, counts = Held(env), []
+    monkeypatch.setattr(leased_wire.shape_counts.LEASED, "add", counts.append)
+    if answer is not None:
+        held.ask("async_v1")
+        (sent,) = lease.settles()
+        answer["Digest"] = base64.b64encode(hashlib.sha256(base64.b64decode(sent["Full"])).digest()).decode()
+        counts.clear()
+    lease.instead = answer
+    assert held.ask("async_v1")[0] == 200
+    assert [each.partition(" age=")[0] for each in counts] == [counted]
+
+
 def test_what_protects_an_intent_does_not_hold_a_marked_settle_back(
     env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -276,12 +297,16 @@ def test_what_protects_an_intent_does_not_hold_a_marked_settle_back(
 
 
 @pytest.mark.parametrize("handoff", ["outbox", "memory"])
-def test_a_marked_rows_refund_is_kept_by_no_process(env: Any, lease: Lease, handoff: str) -> None:
+def test_a_marked_rows_refund_is_kept_by_no_process(
+    env: Any, lease: Lease, caplog: pytest.LogCaptureFixture, handoff: str,
+) -> None:
     held = Held(env, kind="refund")
     held.settings.async_settle_handoff_mode = handoff
     status, body = held.ask("async_v1")
     assert status == 200 and body["data"]["acceptance"]["status"] == "sync_required"
     assert not lease.seen and not held.written()
+    # It is not taken for a settle that the lease left undecided.
+    assert "marked settle undecided" not in caplog.text
     status, body = held.ask("sync")
     assert status == 200 and body["data"]["trusted_router_settlement"]["settlement_status"] == "refunded"
     assert [path for path, _sent in lease.seen] == ["/v1/refund"]
@@ -342,17 +367,6 @@ def test_a_row_that_cannot_be_read_is_a_retry(env: Any, lease: Lease, monkeypatc
     for mode in MODES:
         assert held.ask(mode) == _golden("sync", "unavailable")
     assert not lease.seen
-
-
-def test_the_record_names_the_provider_though_full_records_are_off(env: Any, lease: Lease) -> None:
-    """They may be turned off while marked rows are open, and a retry must send
-    the bytes the first try did."""
-    held = Held(env)
-    held.ask("async_v1")
-    held.settings.fastpath_full_record = False
-    held.ask("sync")
-    one, two = lease.settles()
-    assert one["Full"] == two["Full"]
 
 
 def _refused_then_replayed(held: Held, lease: Lease, body: dict[str, Any]) -> None:

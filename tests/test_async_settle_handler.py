@@ -35,7 +35,7 @@ from tests.test_settle_outbox_drain import (
 from trusted_router import billing_snapshot as billing
 from trusted_router.async_settle_ticket import verify_lookup_ticket, verify_ticket
 from trusted_router.errors import ExpectedHTTPException
-from trusted_router.routes.settlements import status
+from trusted_router.routes import settlements
 from trusted_router.services import async_settle_handler as handler
 from trusted_router.services import async_settle_memory as memory
 from trusted_router.services import settle_outbox_worker
@@ -63,6 +63,10 @@ def _drain_async(*, limit=10, start_shard=0, concurrency=4, budget=2):
     # may a stall spend the claim's 30 s lease.
     with injected_pass_time(pytest.MonkeyPatch()), injected_claim_time():
         return drain_pass(limit, start_shard=start_shard, settings=cfg)
+
+
+def status(settlement_id, principal):
+    return settlements.status(settlement_id, principal, settings())
 
 
 def _outbox(store):

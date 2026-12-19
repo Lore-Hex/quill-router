@@ -1679,7 +1679,8 @@ class Settings(BaseSettings):
     # lease (services/fastpath_marked.py). The older wire reads it already. On in
     # every router before the first mark, and off only once no marked row is
     # open: a router that does not read the mark answers such a settle from its
-    # own intent, in memory, which a crash loses.
+    # own intent, in memory, which a crash loses. It needs fastpath_full_record,
+    # whose record the auditor writes the settle from.
     fastpath_marked_settles: bool = False
     # Whose settles the lease's auditor records, in place of this service
     # (docs/design/fast-admission-terminals.md section 4.1,
@@ -1687,11 +1688,9 @@ class Settings(BaseSettings):
     # workspaces, by a hash of the id. Read at admission only, by this
     # process and, through the edge policy, by the Go edge: a row keeps the
     # mark it was admitted with. Each workspace named is one the pilot covers,
-    # and neither moves without fastpath_full_record, which is what the auditor
-    # writes from. They move only once every node runs the release that reads
+    # and neither moves without fastpath_marked_settles. They move only once every node runs the release that reads
     # the policy's members, since an older one refuses the whole policy, and
     # every auditor the one that writes settles, with its switch on.
-    # Nor without fastpath_marked_settles.
     fastpath_settle_mark_workspaces: str = ""
     fastpath_settle_mark_percent: int = Field(default=0, ge=0, le=100)
     # The front door answers an admitted authorize in a few milliseconds, and
@@ -2251,10 +2250,11 @@ class Settings(BaseSettings):
             raise ValueError("a fast path settle mark workspace is one the pilot covers")
         if marked.intersection(self._async_settle_shadow_workspace_ids):
             raise ValueError("a fast path settle mark workspace is not one async settle shadows")
+        if self.fastpath_marked_settles and not self.fastpath_full_record:
+            raise ValueError("fast path marked settles require fastpath_full_record")
         if marked or self.fastpath_settle_mark_percent:
-            for needed in ("fastpath_full_record", "fastpath_marked_settles"):
-                if not getattr(self, needed):
-                    raise ValueError(f"fast path settle marks require {needed}")
+            if not self.fastpath_marked_settles:
+                raise ValueError("fast path settle marks require fastpath_marked_settles")
             # A percent marks the settles of whoever the pilot leases. The probes
             # wait for a row that this service settles (section 5.2), so the pilot
             # leases none of theirs, and, where it names its workspaces, none on

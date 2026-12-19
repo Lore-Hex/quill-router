@@ -27,8 +27,8 @@ const maxBody = 4 << 20
 
 // Handler serves a node: its front door's requests and relays, if it has a
 // front door, and its owner's part, if it has an owner. POST /owner/terminal
-// clears Digest unless fd is non-nil with Config.AnswerDigest on, so one
-// switch covers both node-to-node and front-door-to-client answers.
+// and /owner/decided clear Digest unless fd is non-nil with Config.AnswerDigest
+// on, so one switch covers both node-to-node and front-door-to-client answers.
 func Handler(fd *FrontDoor, local *Local) http.Handler {
 	mux := http.NewServeMux()
 	if fd != nil {
@@ -61,12 +61,17 @@ func Handler(fd *FrontDoor, local *Local) http.Handler {
 		mux.HandleFunc("POST /owner/heartbeat", serve(func(ctx context.Context, req OwnerHeartbeat) (HeartbeatAnswer, error) {
 			return local.Heartbeat(ctx, req), nil
 		}))
-		mux.HandleFunc("POST /owner/terminal", serve(func(ctx context.Context, req OwnerTerminal) (OwnerTerminalAnswer, error) {
-			ans := local.Terminal(ctx, req)
+		told := func(ans OwnerTerminalAnswer) (OwnerTerminalAnswer, error) {
 			if fd == nil || !fd.cfg.AnswerDigest {
 				ans.Digest = nil
 			}
 			return ans, nil
+		}
+		mux.HandleFunc("POST /owner/terminal", serve(func(ctx context.Context, req OwnerTerminal) (OwnerTerminalAnswer, error) {
+			return told(local.Terminal(ctx, req))
+		}))
+		mux.HandleFunc("POST /owner/decided", serve(func(ctx context.Context, req OwnerDecided) (OwnerTerminalAnswer, error) {
+			return told(local.Decided(ctx, req))
 		}))
 		mux.HandleFunc("GET /owner/ping", func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
@@ -621,6 +626,12 @@ func (h HTTPOwners) Heartbeat(ctx context.Context, address string, req OwnerHear
 func (h HTTPOwners) Terminal(ctx context.Context, address string, req OwnerTerminal) (OwnerTerminalAnswer, error) {
 	var a OwnerTerminalAnswer
 	return a, post(ctx, h.Client, h.Scheme, address, "/owner/terminal", req, &a)
+}
+
+// Decided asks the owner at address.
+func (h HTTPOwners) Decided(ctx context.Context, address string, req OwnerDecided) (OwnerTerminalAnswer, error) {
+	var a OwnerTerminalAnswer
+	return a, post(ctx, h.Client, h.Scheme, address, "/owner/decided", req, &a)
 }
 
 // Ping reaches the owner at address.

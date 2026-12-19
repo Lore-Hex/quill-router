@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import HTTPException
+from google.api_core.exceptions import ServiceUnavailable
 
 from tests.test_fastpath_pilot_route import WORKSPACE, _body, _credit, _request, _seed
 from tests.test_fastpath_streams_cohort import _declared_boot, _stream_settings
@@ -24,6 +25,7 @@ from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewaySettleRequest
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services import fastpath_marks, fastpath_settle, settle_outbox_drain
+from trusted_router.storage_errors import LeasedAuthorizationSettled, StoreError
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
 from trusted_router.storage_models import GatewayAuthorization
 from trusted_router.types import UsageType
@@ -291,6 +293,110 @@ def test_a_retry_after_its_endpoint_left_the_catalog_costs_and_says_the_same(
     assert marked.settle(selected_endpoint=None, selected_model=model_id) == first
 
 
+def test_a_settle_by_a_provider_this_process_does_not_list_is_named_by_its_id(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marked = Marked()
+    provider = marked.authorized["provider"]
+    monkeypatch.setattr(gateway, "PROVIDERS", {name: each for name, each in gateway.PROVIDERS.items() if name != provider})
+    assert marked.settle()["provider"] == provider and len(lease.settles()) == 1
+
+
+def test_a_settle_whose_inputs_cannot_be_frozen_is_a_retry(lease: Lease, monkeypatch: pytest.MonkeyPatch) -> None:
+    marked = Marked()
+
+    def broken(_body: Any) -> Any:
+        raise ValueError("no inputs")
+
+    monkeypatch.setattr(gateway, "_settle_repair_metadata", broken)
+    assert _refused(marked).status_code == 503 and not lease.settles() and not marked.written()
+
+
+def test_a_settle_whose_record_is_too_large_is_not_sent_short(lease: Lease) -> None:
+    """The short one that an unmarked settle sends would win with nothing for the
+    auditor to write the rows from."""
+    marked = Marked()
+    refused = _refused(marked, finish_reason="x" * fastpath_settle.FULL_RECORD_MAX_BYTES)
+    assert refused.status_code == 503 and not lease.settles() and not marked.written()
+
+
+# -- the records of a hold that ended otherwise, when the store does not take them --
+
+REFUNDED = {"Status": "won", "Kind": "refund", "Charge": 0}
+REAPED_AT_NOTHING = {
+    "Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True, "SnapshotSeq": 0}
+
+
+def _raises(exc: Exception) -> Any:
+    def raising(*_args: Any, **_kwargs: Any) -> Any:
+        raise exc
+
+    return raising
+
+
+@pytest.mark.parametrize(("answer", "method", "exc"), [
+    (REFUNDED, "typed_finalize_leased_result", ServiceUnavailable("down")),
+    (REAPED_AT_NOTHING, "typed_record_zero_reap_settle", ServiceUnavailable("down")),
+    (REAPED_AT_NOTHING, "typed_record_zero_reap_settle", StoreError("an intent has them to write")),
+], ids=["the_decision", "the_zero_cost_records", "an_intent_in_the_way"])
+def test_records_that_the_store_does_not_take_are_a_retry(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, answer: dict[str, Any], method: str, exc: Exception,
+) -> None:
+    marked = Marked()
+    lease.instead = answer
+    with monkeypatch.context() as down:
+        down.setattr(type(marked.store), method, _raises(exc))
+        assert _refused(marked).status_code == 503
+    assert marked.settle()["finalization_outcome"] == "refunded"
+
+
+def test_a_row_that_cannot_be_read_back_is_a_retry(lease: Lease, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lease tells of another body's win, and the row does not answer."""
+    marked = Marked()
+    lease.instead = {"Status": "won", "Kind": "settle", "Charge": 300}
+    read, reads = type(marked.store).get_gateway_authorization, 0
+
+    def once(store: Any, authorization_id: str) -> Any:
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            raise ServiceUnavailable("down")
+        return read(store, authorization_id)
+
+    monkeypatch.setattr(type(marked.store), "get_gateway_authorization", once)
+    assert _refused(marked).status_code == 503 and reads == 2
+
+
+def test_a_hold_that_another_process_records_first_is_told_by_its_row(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marked = Marked()
+    lease.instead = REFUNDED
+    finalize = type(marked.store).typed_finalize_leased_result
+
+    def second(store: Any, *args: Any, **kwargs: Any) -> Any:
+        finalize(store, *args, **kwargs)
+        raise LeasedAuthorizationSettled(marked.row())
+
+    monkeypatch.setattr(type(marked.store), "typed_finalize_leased_result", second)
+    data = marked.settle()
+    assert (data["already_settled"], data["finalization_outcome"]) == (True, "refunded")
+
+
+def test_a_zero_reaps_records_are_asked_for_once(lease: Lease, monkeypatch: pytest.MonkeyPatch) -> None:
+    marked = Marked()
+    lease.instead = REAPED_AT_NOTHING
+    record, calls = type(marked.store).typed_record_zero_reap_settle, 0
+
+    def counted(store: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return record(store, *args, **kwargs)
+
+    monkeypatch.setattr(type(marked.store), "typed_record_zero_reap_settle", counted)
+    assert marked.settle() == marked.settle() and calls == 1
+
+
 def test_a_marked_settle_names_only_what_its_row_authorized(lease: Lease) -> None:
     marked = Marked()
     for changes in ({"selected_endpoint": "openai/gpt-5@openai/prepaid"},
@@ -303,8 +409,8 @@ def test_the_endpoint_is_the_first_of_the_row_that_serves_the_model() -> None:
     row = GatewayAuthorization(
         id="gwa-1", workspace_id=WORKSPACE, key_hash="k", model_id="a/x", provider="p", usage_type=UsageType.CREDITS,
         estimated_microdollars=5, endpoint_id="a/x@p/prepaid",
-        candidate_endpoint_ids=["a/x@p/prepaid", "b/y@q/prepaid", "b/y@p/prepaid"],
-        candidate_model_ids=["a/x", "b/y", "b/y"])
+        candidate_endpoint_ids=["a/x@p/prepaid", "b/y-mini@q/prepaid", "b/y@q/prepaid", "b/y@p/prepaid"],
+        candidate_model_ids=["a/x", "b/y-mini", "b/y", "b/y"])
 
     def chosen(**named: Any) -> tuple[str, str, str, str] | None:
         body = GatewaySettleRequest(authorization_id="gwa-1", **named)
@@ -316,7 +422,8 @@ def test_the_endpoint_is_the_first_of_the_row_that_serves_the_model() -> None:
     assert chosen(selected_model="b/y", selected_endpoint="b/y@p/prepaid") == ("b/y@p/prepaid", "b/y", "p", "Credits")
     assert chosen(selected_model="c/z") is None and chosen(selected_endpoint="c/z@p/prepaid") is None
     row.candidate_endpoint_ids, row.candidate_model_ids = [], []
-    assert chosen() == ("a/x@p/prepaid", "a/x", "p", "Credits")
+    for named in ({}, {"selected_endpoint": "a/x@p/prepaid"}):
+        assert chosen(**named) == ("a/x@p/prepaid", "a/x", "p", "Credits")
 
 
 def test_a_refund_of_a_marked_row_is_as_it_was(lease: Lease) -> None:

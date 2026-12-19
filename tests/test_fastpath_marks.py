@@ -123,8 +123,9 @@ def test_the_percent_only_grows_who_is_marked() -> None:
 @pytest.mark.parametrize(("changes", "message"), [
     ({"fastpath_full_record": False}, "require fastpath_full_record"),
     ({"fastpath_marked_settles": False}, "require fastpath_marked_settles"),
-    ({"fastpath_full_record": False, "fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 1},
-     "require fastpath_full_record"),
+    ({"fastpath_full_record": False, "fastpath_settle_mark_workspaces": ""}, "require fastpath_full_record"),
+    ({"fastpath_marked_settles": False, "fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 1},
+     "require fastpath_marked_settles"),
     ({"fastpath_settle_mark_workspaces": "ws-elsewhere"}, "one the pilot covers"),
     ({"client_events_synthetic_workspace_ids": [WORKSPACE]}, "covers no probe's workspace"),
     ({"async_settle_shadow_workspaces": WORKSPACE}, "not one async settle shadows"),
