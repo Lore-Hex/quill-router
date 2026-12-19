@@ -443,6 +443,18 @@ and before a hold reaped at nothing gets its records from it. Both are the
 auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
 Python takes of some two thousand changed ones, and the auditor has to write each.
 
+Python cannot open the envelope on a row, so it sends what the row says of its
+hold with every call for a marked row: the workspace, the lease and the end of
+life. The front door opens the envelope and answers `invalid`, and asks no owner,
+when it is another request's. That is a retry, and an error that names the row. A
+front door of a release before this one refuses a call that has it, 400, and the
+call is a retry too, so every node runs this release before the first mark.
+
+On a wire that carries a ticket a settle has two seconds for its own work, as
+today. The time that its call is with the front door is not part of them, since
+that has a limit of its own: the checks before the call, its record, and what is
+read and written after it are.
+
 Python asks the lease only for a settle it would accept fresh today. On
 `async-v1` outside `sync` mode the checks run in today's order: the switch
 that turns the wire off and the ticket's expiry, then the ticket itself (a
@@ -1244,8 +1256,8 @@ winner, since today's read-only disposition asks no owner (§3); once the row
 is settled, the row. A settle that won is finished, with the lease's cost,
 created at the row's time. When it finished is the row's time and what its
 generation says elapsed, as the record has it, so it is null until the row is
-written. A front door from before the question, which refuses it, is asked for the
-stored winner alone, and neither answer counts against it. The read asks the owner
+written. A front door from before the question refuses it, which reads as pending
+and does not count against it. The read asks the owner
 what it decided (`/owner/decided`), which decides nothing, and an owner not
 reached by it is no evidence against the owner or its lease, as a terminal's is.
 An owner that cannot answer, after a crash, or one of a release that has no such
@@ -1255,8 +1267,9 @@ has not decided, or cannot be read, is pending with no cost, not not found, even
 if no settle came for it, which nothing here could tell. So a settle answered
 finished reads at worst as pending, for the auditor's lag after an owner
 crash, which pages past two minutes, and never as not found or another
-outcome; a test reads it before the auditor's first commit. A refund's status
-keeps today's answers. The gateway's recovery read
+outcome; a test reads it before the auditor's first commit. A settle with no
+`async-v1` intent has its row read for the mark each time, also while nothing is
+marked. A refund's status keeps today's answers. The gateway's recovery read
 (`/internal/gateway/authorizations/{id}/disposition`) asks the lease the same
 way, so it answers finished, not `intent_durable`, for a settle that won.
 
