@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"regexp"
 	"slices"
@@ -204,8 +205,12 @@ type fullRecordGeneration struct {
 // work is beside a missing record too.
 type readRecord struct {
 	missing, short bool
-	full           *fullRecordV1
-	diffs          names
+	// load is whether a short one is the load generator's, and of the
+	// authorization that one of Python's says it is of.
+	load  bool
+	of    string
+	full  *fullRecordV1
+	diffs names
 }
 
 // readFullRecord reads the record of a settle. With the winner's digest held,
@@ -247,6 +252,11 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readR
 	if _, versioned := top["v"]; !versioned {
 		readShortRecord(top, s, diffs)
 		read.short = len(diffs.list) == 0
+		read.load = read.short && top["kind"] == nil
+		// No row has been read that would show that it is an id and nothing else.
+		if of, _ := top["authorization_id"].(string); authorizationForm.MatchString(of) {
+			read.of = of
+		}
 		return read
 	}
 	if top["v"] != json.Number("1") {
@@ -266,8 +276,13 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readR
 	full.charge = r.whole("record", top, "charge")
 	full.estimate = r.whole("record", top, "estimate")
 	r.want(full.estimate >= 0, "record.estimate")
+	// A lease lets in only what every candidate of is paid for in credits
+	// (_authorize_gateway in gateway.py, snap.CreditsOnly in edge/decide.go). A
+	// settle by its model alone can still come to be of the customer's own provider
+	// key, where the catalog of the day has that model by no other
+	// (default_endpoint_for_model). It charges nothing (fastpath_settle.charge_for).
 	full.usageType = r.text("record", top, "usage_type")
-	r.want(full.usageType == "Credits" || full.usageType == "BYOK", "record.usage_type")
+	r.want(full.usageType == credits || full.usageType == ownKey && s.charge == 0, "record.usage_type")
 	full.finishedAt = r.text("record", top, "finished_at")
 	// A full record is sent with its origin, and its winner keeps that where it
 	// keeps when the record was published.
@@ -321,6 +336,10 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readR
 	return read
 }
 
+// authorizationForm is an authorization's id ("gwa-" and more), no longer than its
+// column.
+var authorizationForm = regexp.MustCompile(`^gwa-[0-9A-Za-z-]{1,60}$`)
+
 // readShortRecord names what is wrong with a record that has no version. It is
 // one of the two that are written on purpose only if each member is what its
 // writer writes there, and what the lease knows of the settle agrees.
@@ -333,11 +352,16 @@ func readShortRecord(top map[string]any, s packSettle, diffs *names) {
 		r.want(r.text("record", top, "workspace_id") == s.lease.Workspace, "record.workspace_id")
 		r.want(top["generation_id"] == generationIDForAuthorization(id), "record.generation_id")
 		r.text("record", top, "model")
-		r.want(r.whole("record", top, "estimate") >= 0, "record.estimate")
+		// What the lease held is no more than the request may use. Work that
+		// cannot be read, which is told of by itself, says nothing was.
+		r.want(r.whole("record", top, "estimate") >= max(s.estimate, 0), "record.estimate")
 		// Python sends this one without an origin (forward_terminal).
 		r.want(s.origin.Origin == "", "winner.origin")
 	case hasExactly(top, loadRecordFields):
 		r.text("record", top, "request")
+		// It settles as the control plane's synchronous route does
+		// (internal/loadgen), by a node that keeps origins or one from before.
+		r.want(s.origin.Origin == "" || s.origin.Origin == "sync", "winner.origin")
 	default:
 		diffs.add("record.v")
 		return
@@ -549,19 +573,30 @@ type settleCompare struct {
 	harmless bool
 }
 
+// outlive makes a difference of a record that what defers it cannot get through,
+// and stops nothing: a record can hold anything, and the process has leases of its
+// own.
+func (c *settleCompare) outlive() {
+	if recover() != nil {
+		c.diffs.add("comparison")
+	}
+}
+
 // authorizationOf is the authorization that a record is of. Where it states
 // more ids than one, that is the one whose row carries the envelope sealed for
 // the winner, so that a wrong copy hides neither the rows nor what is in them.
-func (c *settleCompare) authorizationOf() string {
+func (c *settleCompare) authorizationOf() (id string) {
+	defer c.outlive()
+	id = c.rec.ids[0]
 	if len(c.rec.ids) > 1 {
-		for _, id := range c.rec.ids {
-			payload, _ := decodePayload(c.rows.auths[id].Payload.StringVal)
+		for _, stated := range c.rec.ids {
+			payload, _ := decodePayload(c.rows.auths[stated].Payload.StringVal)
 			if _, sealed := c.hold(payload); sealed {
-				return id
+				return stated
 			}
 		}
 	}
-	return c.rec.ids[0]
+	return id
 }
 
 // hold is what the envelope of an authorization's payload was sealed with, and
@@ -577,6 +612,7 @@ func (c *settleCompare) hold(payload map[string]any) (SealedHold, bool) {
 // be read hides nothing of the row's: that one is held to the same facts in its
 // place.
 func (c *settleCompare) compare() {
+	defer c.outlive()
 	c.generationID = generationIDForAuthorization(c.id)
 	auth, found := c.rows.auths[c.id]
 	row, _ := decodePayload(auth.Payload.StringVal)
@@ -650,6 +686,16 @@ func reservationsNamed(row store.CompareAuthRow, payload map[string]any) []strin
 // (_gateway_authorize_fingerprint in gateway.py, gwauth.IdentityOf).
 var fingerprintForm = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
+// requestID is whether a gateway's request id is there as the gateway writes it,
+// or not at all: the recovery that looks a request up by it refuses any other
+// (_GATEWAY_REQUEST_ID_RE in client_context.py).
+func requestID(v any) bool {
+	id, _ := v.(string)
+	return v == nil || requestIDForm.MatchString(id)
+}
+
+var requestIDForm = regexp.MustCompile(`^rlog_[0-9a-f]{32}$`)
+
 // admittedKey is whether an idempotency key is as both that admit a request
 // with one write it: stripped, and no longer than they take
 // (_gateway_idempotency_key in gateway.py, gwauth.IdentityOf).
@@ -666,19 +712,19 @@ func admittedKey(v any) bool {
 // those by itself.
 func (c *settleCompare) record() {
 	s, rec, diffs := c.s, c.rec, &c.diffs
-	// A lease charges nothing for a settle on the customer's own provider key
-	// (fastpath_settle.charge_for).
-	diffs.when(rec.charge != s.charge || rec.usageType == "BYOK" && s.charge != 0, "record.charge")
+	diffs.when(rec.charge != s.charge, "record.charge")
 	diffs.when(rec.authorizationID != c.id, "record.authorization_id")
 	// Every leased authorization is admitted with a reservation, which keeps
 	// its idempotency key.
 	diffs.when(rec.reservationID == nil, "record.reservation_id")
 	diffs.when(rec.workspaceID != s.lease.Workspace, "record.workspace_id")
+	diffs.when(c.frozen() && rec.usageType != credits, "record.usage_type")
 	if auth := rec.authorization; auth != nil {
 		diffs.when(auth.authorizationID != c.id, "record.authorization.authorization_id")
 		diffs.when(auth.outcome != "settled", "record.authorization.finalization_outcome")
 		diffs.when(auth.cost != s.charge, "record.authorization.finalized_cost_microdollars")
 	}
+	diffs.when(!requestID(c.requestID), "record.authorization.gateway_request_id")
 	if kid, has := c.admission["stage_d_boot_kid"].(string); has {
 		diffs.when(rec.boot != base64.StdEncoding.EncodeToString([]byte(kid)), "record.boot")
 	}
@@ -714,7 +760,7 @@ func (c *settleCompare) events() {
 	diffs.when((rec.keyUsage == nil) != (s.charge == 0), "record.key_usage")
 	if rec.keyUsage != nil {
 		diffs.twice("record.key_usage.", rec.keyUsage, []twice{
-			{"key_hash", rec.keyHash}, {"amount", number(s.charge)}, {"book_to_byok", rec.usageType == "BYOK"},
+			{"key_hash", rec.keyHash}, {"amount", number(s.charge)}, {"book_to_byok", false},
 		})
 	}
 }
@@ -731,10 +777,22 @@ func (c *settleCompare) holdAdmission(prefix string, settled bool) {
 	if hold, sealed := c.hold(auth); sealed {
 		// Work that cannot be read is told of by itself.
 		diffs.when(!s.misread && s.estimate != hold.Estimate, "winner.est")
+		// The estimate is of all that the request may use, and the hold of as
+		// much of that as is held for.
+		diffs.when(rec.estimate < hold.Estimate, prefix+"estimated_microdollars")
+		// Stage D lets a lease's every stream in, and nothing else
+		// (pilot_stream_reason, _stage_d_eligibility_reason), with the tokens that
+		// its heartbeats are held to (_usage_exceeds_authorized_tokens).
+		diffs.when((auth["stage_d_reason"] == gwauth.StageDOK) != hold.Stream, prefix+"stage_d_reason")
+		for _, f := range []string{"stage_d_prompt_tokens", "stage_d_max_output_tokens"} {
+			diffs.when(hold.Stream && (!isWhole(auth[f]) || count(auth[f]) != auth[f]), prefix+f)
+		}
+		diffs.when(hold.Stream && auth["stage_d_max_output_tokens"] == number(0), prefix+"stage_d_max_output_tokens")
 		diffs.when(!endsAt(auth["fastpath_end_of_life"], hold.EndOfLife), prefix+"fastpath_end_of_life")
 	} else {
 		diffs.add(prefix + "fastpath_envelope")
 	}
+	c.holdCandidates(prefix)
 	diffs.when(!given(auth["stage_d_boot_kid"]), prefix+"stage_d_boot_kid")
 	// The authorize gives each request a key if its caller did not, and a retry
 	// is refused unless its fingerprint is the one admitted with the key. It
@@ -746,10 +804,20 @@ func (c *settleCompare) holdAdmission(prefix string, settled bool) {
 	diffs.twice(prefix, auth, []twice{
 		{"id", c.id}, {"workspace_id", s.lease.Workspace}, {"key_hash", rec.keyHash},
 		{"credit_reservation_id", orNull(rec.reservationID)}, {"estimated_microdollars", number(rec.estimate)},
-		// A lease admits for credits alone, though the settle can be on the
-		// customer's own key.
-		{"usage_type", "Credits"},
+		{"usage_type", credits},
 	})
+	holdNoOneElse(diffs, prefix, auth, admittedAtNone)
+	// A signed receipt costs one fee (_authorize_gateway), in the charge.
+	if fee := auth["receipt_fee_basis_points"]; fee != number(receiptFee) {
+		holdNoOneElse(diffs, prefix, auth, []string{"receipt_fee_basis_points"})
+	}
+	diffs.when(or(auth["settlement"], "local") != "local", prefix+"settlement")
+	diffs.when(auth["native_batch_eligible"] != nil && auth["native_batch_eligible"] != false, prefix+"native_batch_eligible")
+	for _, f := range []string{"custom_model_id", "user_provided_model_id"} {
+		// Python tells them by whether they are there: one that is empty too is
+		// another's model to it.
+		diffs.when(auth[f] != nil, prefix+f)
+	}
 	if !settled {
 		return
 	}
@@ -761,7 +829,7 @@ func (c *settleCompare) holdAdmission(prefix string, settled bool) {
 	}
 	diffs.twice(prefix, auth, []twice{
 		{"settled", true}, {"finalization_outcome", "settled"}, {"finalized_cost_microdollars", number(s.charge)},
-		{"finalized_usage_type", rec.usageType}, {"gateway_request_id", c.requestID},
+		{"finalized_usage_type", c.rec.usageType}, {"gateway_request_id", c.requestID},
 		{"finalized_generation_id", c.generationID},
 	})
 	if g := c.product; g != nil {
@@ -769,14 +837,113 @@ func (c *settleCompare) holdAdmission(prefix string, settled bool) {
 		diffs.when(g["gateway_request_id"] != nil && auth["gateway_request_id"] == nil, prefix+"gateway_request_id")
 		diffs.twice(prefix, auth, []twice{
 			{"finalized_model_id", g["model"]}, {"finalized_region", g["region"]},
-			{"finalized_provider", or(g["provider"], auth["provider"])},
+			{"finalized_provider", g["provider"]},
 			{"finalized_input_tokens", count(g["tokens_prompt"])},
 			{"finalized_output_tokens", count(g["tokens_completion"])},
 			{"finalized_reasoning_tokens", count(g["reasoning_tokens"])},
 			{"finalized_cached_input_tokens", count(g["cached_input_tokens"])},
 		})
+		// Served by one of its candidates' models, and one with frozen prices at
+		// one of its endpoints, since it has prices for no other. Anything else
+		// that is settled by its model alone can be served where the catalog of the
+		// day has that model, once the endpoint it was let in to is gone
+		// (_select_authorized_endpoint). A generation that does not say which model
+		// is told of by itself.
+		if given(g["model"]) {
+			models, _ := auth["candidate_model_ids"].([]any)
+			endpoints, _ := auth["candidate_endpoint_ids"].([]any)
+			diffs.when(!slices.Contains(models, g["model"]), prefix+"candidate_model_ids")
+			diffs.when(c.frozen() && !slices.Contains(endpoints, endpointOf(g["model"], g["provider"])), prefix+"candidate_endpoint_ids")
+		}
 	}
 }
+
+// A lease admits no request whose settle owes anyone but the customer: one with
+// an app's or a model's markup, one that another plane settles, or one priced by
+// more than its tokens (pilot_reason in fastpath_frontdoor.py, and
+// standard_endpoint_pricing in gateway.py). The finalize of a leased request
+// pays no one for that reason (typed_finalize_leased_result), and gives back no
+// hold on the key's limit. Every copy of what the authorize froze is made from
+// one, so each would agree that a markup was charged, and no row say that it was
+// not paid.
+var (
+	admittedAtNone = []string{"key_reserved_microdollars", "app_markup_basis_points", "custom_model_markup_basis_points",
+		"rampart_fee_basis_points", "additional_cost_reservation_microdollars"}
+	chargedAtNone = []string{"app_markup_microdollars", "custom_model_markup_microdollars"}
+)
+
+// holdNoOneElse holds each of some amounts to none: nought, or not there. Null is
+// neither to Python, which takes one that is not there for its default.
+func holdNoOneElse(diffs *names, prefix string, payload map[string]any, amounts []string) {
+	for _, f := range amounts {
+		amount, has := payload[f]
+		diffs.when(has && amount != number(0), prefix+f)
+	}
+}
+
+// credits is how every request that a lease lets in is paid for, and ownKey how
+// one on the customer's own provider key is.
+const (
+	credits = "Credits"
+	ownKey  = "BYOK"
+)
+
+// frozen is whether a settle is billed by the prices frozen when it was let in: a
+// stream's, unless it has a receipt's fee, which they do not price
+// (billing_pricing_snapshot in stage_d.py). At OpenAI's priority tier it is billed
+// by the catalog all the same, though only at an endpoint it was let in to.
+func (c *settleCompare) frozen() bool {
+	return c.admission["stage_d_reason"] == gwauth.StageDOK && c.admission["receipt_fee_basis_points"] != number(receiptFee)
+}
+
+// receiptFee is what a signed receipt costs, in basis points
+// (SIGNED_RECEIPT_TOTAL_FEE_BASIS_POINTS in pricing.py).
+const receiptFee = 1200
+
+// endpointOf is the endpoint of a model at a provider that is paid for in
+// credits. Every one in the catalog is so named (catalog.py).
+func endpointOf(model, provider any) any {
+	return fmt.Sprintf("%v@%v/prepaid", model, provider)
+}
+
+// holdCandidates holds an authorization's candidates to each other. Both that
+// admit a request write its model, provider and endpoint from the first of them,
+// and their models and their endpoints side by side (the authorize in gateway.py,
+// payloadMembers in gwauth), and a settle that names less than its endpoint is
+// served by the one that these say (_select_authorized_endpoint).
+//
+// A stream has its prices frozen for each of them, as both write them to the
+// byte, whether or not they come to bill it. Streams are all that Stage A is to
+// take over (fastpath_marks.lease_mark), so the prices of anything else are held
+// to Python's row alone: how Python prices its own routes is not compared here.
+func (c *settleCompare) holdCandidates(prefix string) {
+	diffs, auth := &c.diffs, c.admission
+	endpoints, _ := auth["candidate_endpoint_ids"].([]any)
+	models, _ := auth["candidate_model_ids"].([]any)
+	diffs.when(auth["endpoint_id"] != endpointOf(auth["model_id"], auth["provider"]) ||
+		len(endpoints) > 0 && endpoints[0] != auth["endpoint_id"], prefix+"endpoint_id")
+	model, _ := auth["model_id"].(string)
+	diffs.when(len(models) == 0 || models[0] != model, prefix+"candidate_model_ids")
+	ids := make([]string, len(endpoints))
+	named := len(endpoints) == len(models)
+	for i := range endpoints {
+		ids[i], _ = endpoints[i].(string)
+		at := strings.LastIndexByte(ids[i], '@')
+		named = named && at > 0 && ids[i][:at] == models[i] && endpointForm.MatchString(ids[i][at:])
+	}
+	diffs.when(!named, prefix+"candidate_endpoint_ids")
+
+	if auth["stage_d_reason"] == gwauth.StageDOK {
+		prices, _ := auth["pricing_snapshot"].(string)
+		diffs.when(!slices.Equal(gwauth.FrozenEndpoints(prices), ids), prefix+"pricing_snapshot")
+		// One that is empty too keeps Python from billing by the frozen prices.
+		diffs.when(auth["video_pricing_snapshot"] != nil, prefix+"video_pricing_snapshot")
+	}
+}
+
+// endpointForm is an endpoint's id from its model on: a provider, paid for in
+// credits.
+var endpointForm = regexp.MustCompile(`^@[^@/]+/prepaid$`)
 
 // holdProduct holds a generation's payload to what the lease, the rest of the
 // record and the authorization say of it.
@@ -798,9 +965,11 @@ func (c *settleCompare) holdProduct(prefix string) {
 		diffs.twice(prefix, g, []twice{
 			{"requested_model", or(auth["requested_model_id"], "")}, {"app_id", or(auth["app_id"], "")},
 			{"region", auth["region"]}, {"tags", or(auth["tags"], pyjson.Object{})},
-			{"custom_model_id", or(auth["custom_model_id"], auth["user_provided_model_id"])},
 		})
 	}
+	holdNoOneElse(diffs, prefix, g, chargedAtNone)
+	diffs.when(or(g["custom_model_id"], nil) != nil, prefix+"custom_model_id")
+	diffs.when(!requestID(g["gateway_request_id"]), prefix+"gateway_request_id")
 	// The authorization's are held to these, which an integer alone fits. The
 	// settle route takes none below nought, but for the older names of a cached
 	// count (GatewaySettleRequest).
@@ -810,6 +979,12 @@ func (c *settleCompare) holdProduct(prefix string) {
 	diffs.when(!isWhole(g["cached_input_tokens"]), prefix+"cached_input_tokens")
 	for _, m := range generationRequired {
 		diffs.when(g[m] == nil, prefix+m)
+	}
+	// Each that builds a settle's generation names who served it (_frozen_provider
+	// in settle_outbox_apply.py, and the routes), and Python takes one that does
+	// not to be the first candidate's (_record_generation_facts).
+	for _, m := range []string{"model", "provider"} {
+		diffs.when(!given(g[m]), prefix+m)
 	}
 }
 
@@ -828,6 +1003,8 @@ func (c *settleCompare) authorization(auth store.CompareAuthRow, payload map[str
 	s, rec, diffs := c.s, c.rec, &c.diffs
 	c.missing.when(!auth.Settled, "authorization_unsettled")
 	diffs.when(auth.WorkspaceID != s.lease.Workspace, "authorization.workspace_id")
+	// Both that write it write it to the microsecond, which is all Python reads.
+	diffs.when(auth.CreatedAt.Nanosecond()%1000 != 0, "authorization.created_at")
 	diffs.when(auth.KeyHash != rec.keyHash, "authorization.key_hash")
 	diffs.when(!nullStringEqual(auth.ReservationID, rec.reservationID), "authorization.reservation_id")
 	// The lease Python checked as it admitted the request, which it takes apart
@@ -913,7 +1090,7 @@ func (c *settleCompare) reservation(id string) {
 	c.missing.when(!res.Settled, "reservation_unsettled")
 	// One that is not settled has these two empty, or as the settle writes them.
 	diffs.when((res.Settled || res.ActualMicro.Valid) && res.ActualMicro != none, "reservation.actual_micro")
-	diffs.when((res.Settled || res.SettledUsageType.Valid) && !nullStringEqual(res.SettledUsageType, &rec.usageType),
+	diffs.when((res.Settled || res.SettledUsageType.Valid) && res.SettledUsageType != spanner.NullString{StringVal: rec.usageType, Valid: true},
 		"reservation.settled_usage_type")
 }
 
@@ -989,6 +1166,9 @@ func safeRatExponent(s string) bool {
 	return err == nil && exp >= -10000 && exp <= 10000
 }
 
+// isInteger is whether Python reads a number as an integer, as it does -0.
+func isInteger(n json.Number) bool { return !strings.ContainsAny(string(n), ".eE") }
+
 // jsonEqual compares two values pyjson.Decode read: numbers by what they are,
 // an integer only with another, since Python reads 7.0 as a float, and objects
 // whatever the order of their members.
@@ -999,7 +1179,7 @@ func jsonEqual(a, b any) bool {
 		if !ok {
 			return false
 		}
-		if isWhole(av) != isWhole(bv) {
+		if isInteger(av) != isInteger(bv) {
 			return false
 		}
 		if av == bv {

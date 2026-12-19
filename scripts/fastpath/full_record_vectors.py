@@ -36,6 +36,8 @@ from trusted_router import async_settle_timing as timing  # noqa: E402
 from trusted_router import billing_snapshot as billing  # noqa: E402
 from trusted_router import (  # noqa: E402
     catalog,
+    featherless_on_demand,
+    stage_d,
     storage_gcp_io,
 )
 from trusted_router import config as tr_config  # noqa: E402
@@ -57,6 +59,7 @@ from trusted_router.services.async_settle import (  # noqa: E402
     Runtime,
     snapshot_projection,
 )
+from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document  # noqa: E402
 from trusted_router.storage_gcp_settle_outbox import ENQ_INSERTED  # noqa: E402
 from trusted_router.storage_models import (  # noqa: E402
     GatewayAuthorization,
@@ -65,6 +68,7 @@ from trusted_router.storage_models import (  # noqa: E402
     generation_id_for_authorization,
 )
 from trusted_router.types import UsageType  # noqa: E402
+from trusted_router.web_fetch import FETCH_MODEL_ID, FETCH_ROUTE_TYPE  # noqa: E402
 
 OUTPUT = ROOT / "fastpath" / "testdata" / "full_records_v1.json"
 
@@ -121,6 +125,33 @@ ENDPOINT_BYOK = ModelEndpoint(
     published_prompt_price_microdollars_per_million_tokens=1_000_000,
     published_completion_price_microdollars_per_million_tokens=2_000_000,
 )
+
+
+def _priced_as_the_fixture(model_id: str, provider: str, **prices: Any) -> ModelEndpoint:
+    """An endpoint by a name of the catalog's, at prices of the fixture's."""
+    return dataclasses.replace(
+        ENDPOINT_CREDITS, id=f"{model_id}@{provider}/prepaid", model_id=model_id, provider=provider, **prices)
+
+
+FETCH = _priced_as_the_fixture(
+    FETCH_MODEL_ID, "deepseek", prompt_price_microdollars_per_million_tokens=0,
+    completion_price_microdollars_per_million_tokens=0, request_price_microdollars=792,
+    published_prompt_price_microdollars_per_million_tokens=0,
+    published_completion_price_microdollars_per_million_tokens=0)
+ESTIMATED = _priced_as_the_fixture("abliterate/abliterate-0.3-fast", "abliterate")
+SPEECH = _priced_as_the_fixture("google/gemini-3.8-flash-tts", "google-ai-studio")
+TRANSCRIPTION = _priced_as_the_fixture("google/gemini-3.5-transcribe", "google-ai-studio")
+QUOTE = featherless_on_demand._endpoint(
+    "featherless/fixture-lab/model-v1", 1_000_000, 2_000_000, None, context=128_000, limit=None, tools=False)
+FROZEN = (FETCH, ESTIMATED, SPEECH, TRANSCRIPTION, QUOTE)
+# A model that the catalog still has, though not where a request was let in to
+# it: at WITHDRAWN_ID.
+FALLBACK = _priced_as_the_fixture("fixture-lab/model-v2", PROVIDER_SLUG)
+WITHDRAWN_ID = f"{FALLBACK.model_id}@withdrawn-provider/prepaid"
+# One that the catalog has left only for a customer's own provider key.
+OWN_KEY_FALLBACK = dataclasses.replace(
+    ENDPOINT_BYOK, id=f"fixture-lab/model-v3@{PROVIDER_SLUG}/byok", model_id="fixture-lab/model-v3")
+FALLBACKS = (FALLBACK, OWN_KEY_FALLBACK)
 
 
 # What the settle path asked of the store for each case's records: the
@@ -305,10 +336,12 @@ def _patched_env(auth: GatewayAuthorization, cfg: Settings) -> Iterator[tuple[li
     fake_time = SimpleNamespace(time=lambda: float(NOW), monotonic=lambda: 0.0)
     with (
         mock.patch.dict(catalog.PROVIDERS, {PROVIDER_SLUG: PROVIDER}),
-        mock.patch.dict(catalog.MODELS, {MODEL_ID: MODEL}),
+        mock.patch.dict(catalog.MODELS, {
+            MODEL_ID: MODEL, **{e.model_id: dataclasses.replace(MODEL, id=e.model_id, provider=e.provider) for e in (*FROZEN, *FALLBACKS)},
+        }),
         mock.patch.dict(
             catalog.MODEL_ENDPOINTS,
-            {ENDPOINT_CREDITS_ID: ENDPOINT_CREDITS, ENDPOINT_BYOK_ID: ENDPOINT_BYOK},
+            {e.id: e for e in (ENDPOINT_CREDITS, ENDPOINT_BYOK, *FROZEN, *FALLBACKS)},
         ),
         mock.patch.object(tr_config, "get_settings", lambda: cfg),
         mock.patch.multiple(
@@ -376,6 +409,10 @@ def _auth_input(auth: GatewayAuthorization) -> dict[str, Any]:
         "fastpath_end_of_life": auth.fastpath_end_of_life,
         "idempotency_key": auth.idempotency_key,
         "idempotency_fingerprint": auth.idempotency_fingerprint,
+        "stage_d_reason": auth.stage_d_reason,
+        "stage_d_prompt_tokens": auth.stage_d_prompt_tokens,
+        "stage_d_max_output_tokens": auth.stage_d_max_output_tokens,
+        "pricing_snapshot": auth.pricing_snapshot,
     }
 
 
@@ -429,6 +466,23 @@ def _older_case(
             call=call,
         ),
         intent,
+    )
+
+
+def _drain_case(name: str, auth: GatewayAuthorization, intent: SettleOutboxRow) -> dict[str, Any]:
+    """The drain's settle of an intent that the older wire's froze."""
+    with _patched_env(auth, _settings()) as (sent, _outbox):
+        outcome = settle_outbox_apply.apply_frozen_settle(intent)
+        assert outcome == settle_outbox_apply.ApplyOutcome.SETTLED_NOW, outcome
+    return _pack_case(
+        name,
+        wire="drain",
+        inputs={
+            "authorization": _auth_input(auth),
+            "intent_settle_body": json.loads(str(intent.settle_body)),
+            "actual_cost_micro": intent.actual_cost_micro,
+        },
+        call=sent[0],
     )
 
 
@@ -539,22 +593,7 @@ def cases() -> list[dict[str, Any]]:
     }
     older_case, older_intent = _older_case("older_wire_basic", older_auth, older_body)
     result.append(older_case)
-
-    with _patched_env(older_auth, _settings()) as (sent, _outbox):
-        outcome = settle_outbox_apply.apply_frozen_settle(older_intent)
-        assert outcome == settle_outbox_apply.ApplyOutcome.SETTLED_NOW, outcome
-    result.append(
-        _pack_case(
-            "drain_from_older_wire",
-            wire="drain",
-            inputs={
-                "authorization": _auth_input(older_auth),
-                "intent_settle_body": json.loads(str(older_intent.settle_body)),
-                "actual_cost_micro": older_intent.actual_cost_micro,
-            },
-            call=sent[0],
-        )
-    )
+    result.append(_drain_case("drain_from_older_wire", older_auth, older_intent))
 
     sync_auth = _authorization("gwa-vec-sync", app_id="app-vec-sync")
     sync_body, sync_rt, sync_cfg = _async_payload(sync_auth)
@@ -623,6 +662,13 @@ def cases() -> list[dict[str, Any]]:
         heartbeat_hash="ab" * 32,
         selected_endpoint_id=ENDPOINT_CREDITS_ID,
         delivered_usage='{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":40,"output_tokens":20,"price_tier_input_tokens":0,"reasoning_tokens":0}',
+        # What Stage D lets a stream in with, and an envelope that says it is one,
+        # as the Go tests' stand for one does.
+        stage_d_reason="ok",
+        stage_d_prompt_tokens=40,
+        stage_d_max_output_tokens=30,
+        pricing_snapshot=canonical_pricing_snapshot(endpoint_pricing_document([ENDPOINT_CREDITS])),
+        fastpath_envelope="ENVELOPE|streams",
     )
     stream_case, _ = _older_case(
         "stream_with_heartbeats",
@@ -640,6 +686,8 @@ def cases() -> list[dict[str, Any]]:
     )
     result.append(stream_case)
 
+    # No lease lets one in (pilot_reason's credit_funded): it is here for how each
+    # part of the record is written, and the comparer calls it different.
     byok_auth = _authorization(
         "gwa-vec-byok",
         endpoint_id=ENDPOINT_BYOK_ID,
@@ -756,6 +804,8 @@ def cases() -> list[dict[str, Any]]:
         credit_reservation_id="res-gwa-vec-minimal",
         created_at=CREATED_AT,
         endpoint_id=ENDPOINT_CREDITS_ID,
+        candidate_model_ids=[MODEL_ID],
+        candidate_endpoint_ids=[ENDPOINT_CREDITS_ID],
         **_admission("idem-gwa-vec-minimal"),
     )
     minimal_case, _ = _older_case(
@@ -782,7 +832,62 @@ def cases() -> list[dict[str, Any]]:
     )
     result.append(negative_case)
 
+    result.extend(_frozen_cases())
+
+    # A settle that names its model and no endpoint, when the catalog no longer
+    # has the endpoint that the request was let in to for it, is served by the
+    # model's default one (_select_authorized_endpoint): one for the customer's
+    # own key, at no charge, if the catalog has no other.
+    for name, auth_id, let_in_to, fallback in (
+        ("a_fallback_model_alone", "gwa-vec-fallback", WITHDRAWN_ID, FALLBACK),
+        ("a_fallback_to_the_customers_key", "gwa-vec-own-key-fallback",
+         f"{OWN_KEY_FALLBACK.model_id}@{PROVIDER_SLUG}/prepaid", OWN_KEY_FALLBACK),
+    ):
+        auth = _authorization(
+            auth_id,
+            candidate_model_ids=[MODEL_ID, fallback.model_id],
+            candidate_endpoint_ids=[ENDPOINT_CREDITS_ID, let_in_to],
+        )
+        case, intent = _older_case(name, auth, {
+            "actual_input_tokens": 100,
+            "actual_output_tokens": 50,
+            "request_id": "req-vec-fallback",
+            "elapsed_seconds": 1.5,
+            "selected_model": fallback.model_id,
+        })
+        result.append(case)
+        result.append(_drain_case(f"drain_of_{name}", auth, intent))
     return result
+
+
+def _frozen_cases() -> list[dict[str, Any]]:
+    """A settle of each request that is no stream and has its prices frozen on its
+    row: each reason's document, at an endpoint that Python bills by it."""
+    terms = {"context": 128_000, "limit": None, "tools": False}
+    tokens = {"actual_input_tokens": 100, "actual_output_tokens": 50}
+    cases = []
+    for name, endpoint, reason, own, usage in (
+        ("a_fetch", FETCH, stage_d.FETCH_SNAPSHOT_REASON, {"fetch_upstream_cost_microdollars": 750},
+         {"route_type": FETCH_ROUTE_TYPE}),
+        ("estimated_usage", ESTIMATED, stage_d.ESTIMATED_USAGE_SNAPSHOT_REASON, {}, tokens),
+        ("speech", SPEECH, stage_d.SPEECH_SNAPSHOT_REASON, {}, {**tokens, "route_type": "audio.speech"}),
+        ("a_transcription", TRANSCRIPTION, stage_d.TRANSCRIPTION_SNAPSHOT_REASON, {},
+         {**tokens, "route_type": "audio.transcriptions"}),
+        ("a_quote", QUOTE, featherless_on_demand.SNAPSHOT_REASON, {"featherless": terms}, tokens),
+    ):
+        prices = canonical_pricing_snapshot({**endpoint_pricing_document([endpoint]), **own})
+        case, _ = _older_case(name, _authorization(
+            f"gwa-vec-{name.replace('_', '-')}", model_id=endpoint.model_id, provider=endpoint.provider,
+            requested_model_id=endpoint.model_id, candidate_model_ids=[endpoint.model_id], endpoint_id=endpoint.id,
+            candidate_endpoint_ids=[endpoint.id], stage_d_reason=reason, pricing_snapshot=prices,
+            # A fetch is let in for what it costs, at the most too.
+            **({"estimated_microdollars": 792} if endpoint is FETCH else {}),
+        ), {
+            **usage, "request_id": f"req-vec-{name}", "elapsed_seconds": 1.0,
+            "selected_model": endpoint.model_id, "selected_endpoint": endpoint.id,
+        })
+        cases.append(case)
+    return cases
 
 
 def render() -> str:

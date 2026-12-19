@@ -108,15 +108,24 @@ EXPECTED_VECTOR_SHAS = {
     "sync_wire": "36fa915ce09695857c92206f7004d3f94140219003ac3dfd8f50359f9cd6df27",
     "async_v1_wire": "76bc1dd03b960f6734ed7b02db41ba02487621ab695a706d23a205559bbd90a9",
     "drain_from_async_v1": "76bc1dd03b960f6734ed7b02db41ba02487621ab695a706d23a205559bbd90a9",
-    "stream_with_heartbeats": "6d28131b2c2a250bea7fafd7bb351b09d7585e64231161c2493425beb3319d73",
+    "stream_with_heartbeats": "0213fbd763ce56c7c91eabfb36cd7a9a57fda389cf093aa4a2d356f46b5c346b",
     "byok_zero_lease_charge": "eeb7d11822a59363d55e7ab81e1891ff50acb64ac2aff4dd7c0b0f4fd01f318c",
     "zero_charge_credits": "34d55f0cf0f9d40824d42aa73e9b92645820edcb06ac777092d8b17e7c9ce601",
     "synthetic_request": "6e1f07eab251b4899e7163fbfb247af51cac51f2e3548b75005b6deb377a2ca9",
     "non_ascii_header_and_tag": "0562e7a5f2d98f8b51683c6472e3515c3b8f31a67662225a4d2a09eaf6879a69",
     "tags_and_app_categories": "f5d0916362622ebf236bacecde1972bf0b14391350c496318a9ee7200ffa7d39",
     "cached_and_reasoning_tokens": "0aba37b2efd1b6ca63cd4d13b900261085e563404d5b35961874cbc675061d24",  # gitleaks:allow (a test vector's sha256)
-    "all_optional_fields_absent": "4b17ceda477f601672c2e73e9ab5b618073ca4ec1d3681aa1b17665447ec7c03",
+    "all_optional_fields_absent": "39ec62063455484dc72187b0d3313a082ba35085334eac05118e98831061cfc2",
     "cached_count_below_nought": "564f8b6a763a3e4a5d9f211d9a9366457ce5e71f3a5f39cd1be84db110b75042",
+    "a_fetch": "0e76162b8d9e52cfe2f4287df7e4805bdb1315375242c5cb2f16efd516c2e361",
+    "estimated_usage": "304e8ad654704f688331e1ba727de0f8b2c7272b471df784e9f74e6fa74b0d1a",
+    "speech": "1998882ef6f19b06a26646e89bfd574d3a1b334b38ccf8aabb8c3a81bad5c6fb",
+    "a_transcription": "fb99b1c5be951764feb5788c15f5edaeabf06af22036f4c13dd9f362bb55453e",
+    "a_quote": "0604ae6120fb4be0ff0bf83fc82b19733d15054d9950229a88f4cbda83dfe66d",
+    "a_fallback_model_alone": "68d01c23d70ac36cc2a53b8804c3f8fb323af563e9bc52d8a71b184ab6d38c18",
+    "drain_of_a_fallback_model_alone": "68d01c23d70ac36cc2a53b8804c3f8fb323af563e9bc52d8a71b184ab6d38c18",
+    "a_fallback_to_the_customers_key": "9487518bef422ff193476a6187756464b4903a793d6fa40991d0035aac671a68",  # gitleaks:allow (a test vector's digest)
+    "drain_of_a_fallback_to_the_customers_key": "9487518bef422ff193476a6187756464b4903a793d6fa40991d0035aac671a68",  # gitleaks:allow (a test vector's digest)
 }
 
 EXPECTED_OLDER_RECORD = {
@@ -1584,6 +1593,36 @@ def test_golden_vectors_match_script_and_literal_digests() -> None:
     assert dt.datetime.fromisoformat(minimal["finished_at"].replace("Z", "+00:00")) == dt.datetime(
         2026, 10, 14, 12, 0, 0, tzinfo=dt.UTC,
     )
+
+
+def test_each_golden_settle_is_made_again_from_the_inputs_beside_it() -> None:
+    cases = [case for case in json.loads(VEC.OUTPUT.read_text(encoding="utf-8")) if case["wire"] == "older"]
+    assert len(cases) == 17
+    for case in cases:
+        body = dict(case["inputs"]["settle_body"])
+        auth = GatewayAuthorization(**case["inputs"]["authorization"])
+        assert body.pop("authorization_id") == auth.id
+        again, _intent = VEC._older_case(case["name"], auth, body)
+        assert again["sha256"] == case["sha256"], case["name"]
+
+
+def test_a_settle_by_its_model_alone_is_served_where_the_catalog_has_the_model() -> None:
+    cases = {case["name"]: case for case in json.loads(VEC.OUTPUT.read_text(encoding="utf-8"))}
+    for name, fallback, usage, charge in (
+        ("a_fallback_model_alone", VEC.FALLBACK, "Credits", 200),
+        ("drain_of_a_fallback_model_alone", VEC.FALLBACK, "Credits", 200),
+        # By no other than the customer's own key, which costs nothing here.
+        ("a_fallback_to_the_customers_key", VEC.OWN_KEY_FALLBACK, "BYOK", 0),
+        ("drain_of_a_fallback_to_the_customers_key", VEC.OWN_KEY_FALLBACK, "BYOK", 0),
+    ):
+        record = json.loads(cases[name]["record"])
+        admission, generation = (json.loads(record[part]["payload"]) for part in ("authorization", "generation"))
+        assert (generation["model"], generation["provider"]) == (fallback.model_id, fallback.provider)
+        assert generation["model"] in admission["candidate_model_ids"]
+        assert fallback.id not in admission["candidate_endpoint_ids"]
+        assert admission["usage_type"] == "Credits"
+        assert {record["usage_type"], admission["finalized_usage_type"], generation["usage_type"]} == {usage}
+        assert record["charge"] == charge
 
 
 def test_the_comparer_requires_what_python_cannot_read_a_generation_without() -> None:

@@ -145,12 +145,17 @@ At admission a leased row is **marked**: its settle's records are the
 auditor's to write. The edge and Python's own lease admission mark by the same
 workspace list. A mark never changes, and a row without one is Python's, so
 moving the list affects new requests only. A retried authorize finds the row
-and its mark. Only a chat or messages completion priced from its tokens is
-marked. A video job never is: its reads and its 409 read the row's settle at
-once, and the mark checks its pricing snapshot, since a token-billed video
-reserves no extra cost. Nor is speech, transcription, fetch, Polyphemus, or a
-request with a receipt fee, whose records carry fields the full record does
-not. The mark is a plain nullable column, `lease_mark`, with a null-filtered
+and its mark. Only a stream that froze its prices on its row is marked: a chat
+or responses stream that Stage D let in, priced from its tokens. Stage D lets in
+no messages stream yet (step 15). A request that does not stream freezes none
+for this, so it is not marked, and Python writes its records as before. Those
+follow once they freeze their prices too, which is a change of its own. A few
+other requests freeze prices for reasons of their own, speech, transcription and
+fetch among them, and are not marked either: each has a way of its own to price
+its settle, which that change is to take in. A stream with a receipt's fee is not
+marked, since its frozen prices do not have the fee in them, and Python bills it
+by the catalog. A video job never is marked: its reads and its 409 read the row's
+settle at once. The mark is a plain nullable column, `lease_mark`, with a null-filtered
 index, `tr_gateway_authorization_by_mark`, on `(lease_mark, settled)`, so open
 marked rows are counted by a seek on a mark's value and `settled = false`, one
 seek for each value a mark may have, and no writer can forget to clear
@@ -1407,7 +1412,8 @@ difference:
   by key. The activity and benchmark events are gone in seconds and a key's
   usage is a running total, so golden vectors from Python's own statements
   hold those. The lease's own record is stored twice, as the generation's and
-  as the activity's, in one commit: the comparer reads the first, which is the
+  as the activity's, in one commit or two, and the pack's work is done only
+  once both are: the comparer reads the first, which is the
   one an answer is taken from, and the tests of the node that writes both
   (`fastpath/internal/auditor/pending_test.go`) hold the second to it.
 - Step 7 compares every settle the lease says won. The lease's pack says which
@@ -1415,7 +1421,15 @@ difference:
   if it carries the envelope sealed for that winner; and the row names its
   reservation and makes its generation's id. A record chooses none of them.
   Each member a record has is held to the lease, to Python's row or to another
-  of its own, but for the shard and the payload of its two events. The
+  of its own, but for the shard and the payload of its two events. Python writes
+  the record and the rows from one settle, and the comparer prices nothing
+  again. So what Python itself priced wrongly, or a settle intent that was
+  changed before the drain read it, is the same in both, as it would be in the
+  rows without any record, and is not the comparer's to find. A stream's frozen
+  prices are the one exception, because streams are all that step 8 marks
+  (§4.1), and a retry of a marked settle is priced by them, as is the edge's
+  settle that step 10 compares with Python's: a stream that lacks them for any
+  of its candidates is a difference. The
   day's coverage is the `window_start` of the `complete=true` lines. A window
   holds the packs whose work was done in it, so a settle the auditor has not
   committed yet, or whose pack still waits, is in none. Each window counts
@@ -1428,6 +1442,11 @@ difference:
   then, but for a lease that a gap in its records stopped, whose records it
   acknowledges without (`gap` pages): no day counts with one until that lease is
   recovered ([section 4.8 of the lease's design](fast-admission-and-batched-settlement.md)).
+  Nor does it count with a record that the auditor acknowledged and did not
+  apply (the alerts `a record the auditor cannot read`, `a record the auditor
+  cannot apply` and `a record of a lease the store does not have`) until that
+  record is read by hand and what it said is known: if it was its lease's last,
+  no gap shows that it is missing.
   At some time T, a sample of `oldest_unacked_message_age` for the
   `auditor` subscription is less than the time from the day's end to T. The
   drain log has no such sample, and no length of time stands in for one: a
@@ -1452,7 +1471,25 @@ difference:
   it (26 hours). The age of a record is taken from
   when a front door began to publish its settle, which the winner keeps, and a
   settle that kept none is counted apart, as untimed: the 99% is of those timed,
-  and needs none untimed. Every settle has a generation, whatever it charges, so
+  and needs none untimed. It is of full records alone: a short one
+  (§4.3), which has nothing in it to compare or to wait for, is in `short`, and
+  in `short_timed` and `short_over_30s`, which are taken off. The load
+  generator's are in `short_load` too. Any other is Python's, and its settle was
+  not compared: one service that has not `TR_FASTPATH_FULL_RECORD` on would keep
+  a whole path out of the day, and the day look whole. So the day needs none
+  (`short` the same as `short_load` in every window that counts), but for one
+  whose record was too large, which the service that sent it names (`fastpath
+  full record too large, sent short`), and begins only once every revision that
+  serves has the setting on (`docs/runbooks/fastpath-deploy.md`, "Turning the
+  full record on", whose last gate is two such windows in a row). A window past the
+  day's end holds the next day's settles among this day's, and no line tells the
+  two apart. So what there is of a thing, the settles compared and those timed, is
+  counted in the windows of the twenty-four hours alone, and what is wrong, a
+  settle that differs, misses a row, is untimed or is late, in every window that
+  counts: one of the next day's that is late counts against this day, and none that
+  is quick counts for it. The share ready in time is then 1 less
+  `over_30s - short_over_30s` of them all over `timed - short_timed` of the
+  twenty-four hours. Every settle has a generation, whatever it charges, so
   one that every copy has lost is a difference too. Python's rows differ from
   the record in three ways that its statements explain
   (`fastpath/testdata/leased_rows_v1.json` holds them, run by Python):
@@ -1782,8 +1819,12 @@ reached the lease; and §4.6's pages.
 Before the day starts, the corpus, the calendar and the faults have passed
 on the releases being gated: the fast path's, the gateway's, and the
 router's code on the path compared, which is the list of paths that starts
-the corpus's job. A release that changes any of those starts the match and
-the day again. One that changes none does not, and a node replaced within
+the corpus's job. Step 7's day alone needs only the corpus: the comparer
+answers nothing and writes no row, so what the calendar or a fault would find in
+it reaches no customer, and its day is begun again if one finds anything on the
+path compared. The calendar, the faults and the replayed traces have all
+passed before step 8 marks its first request. A release that changes any of
+those starts the match and the day again. One that changes none does not, and a node replaced within
 the day reports for the time it served. The day is twenty-four hours in a
 row, and it counts when:
 

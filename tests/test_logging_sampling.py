@@ -450,11 +450,13 @@ EDGE_REPORT_LINES = [
 EDGE_PASS_LINE = journal(
     "2001/02/03 04:05:06 fastpath edge pass: seconds=60 passes=12 aborted=0 connection={} conn_wait={} slow=0")
 FLEET_AUDIT_LINE = journal("2001/02/03 04:05:06 fastpath fleet audit: due=3 audited=3 faults=0")
+RECORD_COMPARE_LINE = journal("2001/02/03 04:05:06 fastpath record compare: window_start=2001-02-03T03:40:00Z settles=3")
 JOURNAL_READ = [
     fastpath_alert("gap", "lease l"),
     fastpath_alert("edge_decide_unavailable", "authorization a"),
     *COMMIT_BUDGET_ALERTS,
     FLEET_AUDIT_LINE,
+    RECORD_COMPARE_LINE,
     *EDGE_REPORT_LINES,
     EDGE_PASS_LINE,
     journal("2001/02/03 04:05:06 fastpath edge pass slow: status=200 aborted=false total_ms=1234"),
@@ -1168,6 +1170,7 @@ def test_no_exclusion_matches_a_line_a_fast_path_alert_or_log_metric_reads() -> 
         (_fastpath_alerts_filter('resource "google_monitoring_alert_policy" "fastpath_alert"', "edge_decide_unavailable"),
          fastpath_alert("edge_decide_unavailable", "authorization a")),
         (_fastpath_alerts_filter("fastpath_fleet_audit_summary_filter = "), FLEET_AUDIT_LINE),
+        (_fastpath_alerts_filter("fastpath_record_compare_filter = "), RECORD_COMPARE_LINE),
         *[
             (
                 _fastpath_alerts_filter(
@@ -1185,7 +1188,9 @@ def test_no_exclusion_matches_a_line_a_fast_path_alert_or_log_metric_reads() -> 
             assert not matches_either_way(_filter(exclusion), entry), (read_filter, exclusion)
     # The fixture of each kind matches only its own policy.
     assert not matches(reads[0][0], reads[1][1])
-    assert not matches(reads[3][0], reads[5][1])
+    by_kind = dict(zip([entry["labels"]["fastpath_alert"] for entry in COMMIT_BUDGET_ALERTS],
+                       reads[-len(COMMIT_BUDGET_ALERTS) :], strict=True))
+    assert not matches(by_kind["commit_too_large"][0], by_kind["lease_quarantined"][1])
 
 
 SYNTHETIC_CANARY_NODE = "node-canary"

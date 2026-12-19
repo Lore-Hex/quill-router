@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -41,11 +42,27 @@ const CompareKey = "record-compare"
 // that cannot be timed: the owner kept no time (owner.Config.RecordOrigin is
 // off), or one after the work was done, or the winner's work cannot be read.
 //
+// short_timed and short_over_30s are the part of timed and of over_30s that the
+// settles in short are. A short record has nothing in it to wait for, so the 30
+// seconds that a full record is ready within is measured without them.
+//
+// short_load is the part of short that the load generator wrote, whose settles
+// have no rows of Python's. The rest are Python's: from a service that does not
+// send full records (TR_FASTPATH_FULL_RECORD), or of a record that was too large
+// to send (fastpath_settle.FULL_RECORD_MAX_BYTES).
+//
 // untold counts the alerts that maxAlerts held back. What they were of is in
 // the other counts all the same.
 const CompareSummaryLine = "fastpath record compare: window_start=%s window_end=%s settles=%d compared=%d equal=%d " +
 	"differing=%d diff_fields=%s harmless=%d harmless_names=%s record_missing=%d row_missing=%d short=%d " +
-	"reaps=%d refunds=%d releases=%d timed=%d untimed=%d over_30s=%d over_2m=%d p99_ms=%d max_ms=%d untold=%d complete=%t"
+	"reaps=%d refunds=%d releases=%d timed=%d untimed=%d over_30s=%d over_2m=%d p99_ms=%d max_ms=%d " +
+	"short_timed=%d short_over_30s=%d short_load=%d untold=%d complete=%t"
+
+// CompareShortLine names a settle that the comparer had a short record of
+// Python's for, by its lease's id and its row's, up to maxShorts in a window. The
+// log of the service that sent one that was too large has the second. It does not
+// begin as CompareLine does, which is counted.
+const CompareShortLine = "fastpath record compare short: window_start=%s lease_auth=%s authorization_id=%s"
 
 const (
 	maxAlertFields = 16
@@ -54,8 +71,10 @@ const (
 	// seconds) until the 30 seconds are over, every other alert's and the
 	// period lines' among them (edge.ProviderChoiceRate), and a fault that all
 	// settles have makes an alert or two of each. Two spans can fall in one of
-	// journald's, so at most 1,000 of its lines are these.
-	maxAlerts      = 500
+	// journald's, so at most 1,002 of its lines are these.
+	maxAlerts = 500
+	// maxShorts is how many of a window's short records of Python's are named.
+	maxShorts      = 20
 	alertSpan      = 30 * time.Second
 	maxCompareRate = 1_000_000_000
 	lateWarn       = 30 * time.Second
@@ -92,7 +111,8 @@ type CompareConfig struct {
 	// row, with AlertRecordCompareDiff, and once for one whose work was done
 	// more than two minutes after its settle, with AlertRecordCompareLate: that
 	// is known once its pack is read, so a window that is read again tells it
-	// again. It is not called for those past maxAlerts.
+	// again. Past maxAlerts in an alertSpan it is called only for the first of
+	// a kind that has had none.
 	Alert func(subject, what string)
 	// Window is the width of each aligned UTC work_done_at window (10 minutes).
 	Window time.Duration
@@ -130,11 +150,13 @@ type CompareConfig struct {
 // SealedHold is what a front door sealed an envelope for: the lease's
 // authorization and its lease, which tie a record and a row to the winner they
 // are compared with, what the lease holds, which can be less than the request's
-// own estimate, and when the hold ends.
+// own estimate and is never more, whether the request streams, and when the hold
+// ends.
 type SealedHold struct {
 	Auth      string
 	Lease     store.LeaseRef
 	Estimate  int64
+	Stream    bool
 	EndOfLife time.Time
 }
 
@@ -174,8 +196,9 @@ type Comparer struct {
 	until time.Time
 	// nextAllowed is when Rate lets the next read begin.
 	nextAllowed time.Time
-	// told is how many alerts were given since spanStart.
+	// told is how many alerts were given since spanStart, and toldOf of what.
 	told      int
+	toldOf    map[string]bool
 	spanStart time.Time
 }
 
@@ -253,6 +276,9 @@ func (c *Comparer) round(ctx context.Context) {
 				return
 			}
 		case windowStopped:
+			// What another node read since is read again, though the key is back by
+			// the next round.
+			c.nextStart, c.tries = time.Time{}, 0
 			return
 		}
 		c.nextStart, c.tries = w.end, 0
@@ -285,6 +311,7 @@ type compareWindow struct {
 	compared, equal, differing        int
 	harmless                          int
 	recordMissing, rowMissing, short  int
+	shortTimed, shortLate, shortLoad  int
 	untimed, untold                   int
 	diffFields                        map[string]int
 	timing                            timingHist
@@ -307,6 +334,9 @@ type packSettle struct {
 	origin record.SettleOrigin
 	// misread is whether the work is not as the auditor writes it.
 	misread bool
+	// timed is whether how long its work took, lag, can be told.
+	timed bool
+	lag   time.Duration
 }
 
 func (w *compareWindow) run(ctx context.Context) windowEnd {
@@ -319,7 +349,7 @@ func (w *compareWindow) run(ctx context.Context) windowEnd {
 		w.settles, w.compared, w.equal, w.differing, formatCounts(w.diffFields), w.harmless, harmlessNames,
 		w.recordMissing, w.rowMissing, w.short, w.reaps, w.refunds, w.releases,
 		w.timing.count, w.untimed, w.timing.over30s, w.timing.over2m, w.timing.p99Ms(), w.timing.maxMs(),
-		w.untold, how == windowRead)
+		w.shortTimed, w.shortLate, w.shortLoad, w.untold, how == windowRead)
 	return how
 }
 
@@ -384,40 +414,46 @@ func (w *compareWindow) settlesOf(page []store.DonePack) []packSettle {
 				w.settles++
 				// Work that is not as the auditor writes it has no time.
 				digest, estimate, origin, err := store.SettleWork(winner.Work)
-				w.time(winner.AuthorizationID, origin.PublishBegan, pack.WorkDoneAt)
-				settles = append(settles, packSettle{lease: pack.Ref, leaseAuth: winner.AuthorizationID,
-					charge: winner.Charge, digest: digest, estimate: estimate, origin: origin, misread: err != nil})
+				s := packSettle{lease: pack.Ref, leaseAuth: clipped(winner.AuthorizationID),
+					charge: winner.Charge, digest: digest, estimate: estimate, origin: origin, misread: err != nil}
+				s.lag, s.timed = w.time(winner.AuthorizationID, origin.PublishBegan, pack.WorkDoneAt)
+				settles = append(settles, s)
 			}
 		}
 	}
 	return settles
 }
 
-// alert tells of a settle, unless maxAlerts were told in this alertSpan.
+// alert tells of a settle, unless maxAlerts were told in this alertSpan and one of
+// them of the same thing: a fault that differs everywhere hides no settle that was
+// late.
 func (w *compareWindow) alert(subject, what string) {
 	c := w.c
 	if now := c.cfg.Clock(); now.Sub(c.spanStart) >= alertSpan {
-		c.spanStart, c.told = now, 0
+		c.spanStart, c.told, c.toldOf = now, 0, map[string]bool{}
 	}
-	if c.told == maxAlerts {
+	if c.told >= maxAlerts && c.toldOf[what] {
 		w.untold++
 		return
 	}
 	c.told++
+	c.toldOf[what] = true
 	c.cfg.Alert(subject, what)
 }
 
-// time counts how long after its settle began a winner's work was done.
-func (w *compareWindow) time(leaseAuth string, began, done time.Time) {
+// time counts how long after its settle began a winner's work was done, and
+// returns it, false if that cannot be told.
+func (w *compareWindow) time(leaseAuth string, began, done time.Time) (time.Duration, bool) {
 	if began.IsZero() || began.After(done) {
 		w.untimed++
-		return
+		return 0, false
 	}
 	lag := done.Sub(began)
 	w.timing.add(lag)
 	if lag > latePage {
 		w.alert(fmt.Sprintf("%s lag_ms=%d", leaseAuth, roundedUpMs(lag)), AlertRecordCompareLate)
 	}
+	return lag, true
 }
 
 // await waits for Rate to let the next read begin, and reports whether it may.
@@ -471,7 +507,7 @@ func compareRead[T any](ctx context.Context, w *compareWindow, op string, f func
 	if err == nil {
 		return v, windowRead
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || !w.c.owns() {
 		return none, windowStopped
 	}
 	w.c.j.printf("compare "+op, "auditor: record compare: %s failed: %s", op, errorClass(err))
@@ -493,12 +529,12 @@ func (w *compareWindow) compare(ctx context.Context, batch []packSettle) windowE
 	}
 	w.spend(len(batch))
 	st := w.c.cfg.Store
-	leaseIDs := make([]string, len(batch))
-	for i, s := range batch {
-		leaseIDs[i] = s.leaseAuth
+	var leases keys
+	for _, s := range batch {
+		leases.add(s.leaseAuth)
 	}
 	records, how := compareRead(ctx, w, "reading lease records", func(rctx context.Context) (map[string]store.LeaseRecord, error) {
-		return st.ReadLeaseRecords(rctx, leaseIDs)
+		return st.ReadLeaseRecords(rctx, leases.ids)
 	})
 	if how != windowRead {
 		return how
@@ -564,12 +600,27 @@ type keys struct {
 	seen map[string]bool
 }
 
+// clipped is a winner's id, or the beginning of one that is too long for any row.
+func clipped(id string) string {
+	if utf8.RuneCountInString(id) <= maxKeyLength {
+		return id
+	}
+	return string([]rune(id)[:maxKeyLength]) + "..."
+}
+
+// maxKeyLength is the longest id that a lease record's row, an authorization's or
+// a reservation's has (STRING(64) in fastpath.sql). A generation's id is made
+// here, and shorter.
+const maxKeyLength = 64
+
+// add adds ids to look up, but for one that is too long to be any row's: its row
+// is missing, with nothing read.
 func (k *keys) add(ids ...string) {
 	if k.seen == nil {
 		k.seen = map[string]bool{}
 	}
 	for _, id := range ids {
-		if !k.seen[id] {
+		if !k.seen[id] && utf8.RuneCountInString(id) <= maxKeyLength {
 			k.seen[id] = true
 			k.ids = append(k.ids, id)
 		}
@@ -589,6 +640,17 @@ func (w *compareWindow) count(s packSettle, read readRecord, c *settleCompare) {
 		subject += " record_missing"
 	case read.short:
 		w.short++
+		if read.load {
+			w.shortLoad++
+		} else if w.short-w.shortLoad <= maxShorts {
+			w.c.logf(CompareShortLine, w.start.Format(time.RFC3339), s.leaseAuth, read.of)
+		}
+		if s.timed {
+			w.shortTimed++
+			if s.lag >= lateWarn {
+				w.shortLate++
+			}
+		}
 		return
 	case c == nil:
 		w.compared++
