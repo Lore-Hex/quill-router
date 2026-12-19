@@ -17,7 +17,6 @@ from typing import Any, Protocol, runtime_checkable
 from trusted_router.design_jobs import DesignJobs
 from trusted_router.gateway_boot import GatewayBoot
 from trusted_router.operational_analytics_freshness import OutboxFreshness
-from trusted_router.refill_claim import RefillClaim
 from trusted_router.spend_windows import KeyLimitReserveResult
 from trusted_router.storage_models import (
     AcquisitionAttribution,
@@ -513,7 +512,10 @@ class Store(Protocol):
         key_hash: str,
         *,
         allow_stale: bool = ...,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """The key's usage in all and in each of its windows, with the starts of
+        the windows that it was summed for: no clock read later tells those."""
+        ...
     def get_key_by_lookup_hash(self, lookup_hash: str) -> ApiKey | None: ...
 
     def upsert_federated_api_key(self, record: dict[str, Any]) -> ApiKey:
@@ -1107,11 +1109,8 @@ class Store(Protocol):
     ) -> CreditAccount | None: ...
     def clear_stripe_payment_method(self, workspace_id: str) -> CreditAccount | None: ...
     def claim_auto_refill(
-        self, expected: CreditAccount, *, candidate: str | Callable[[Any], str | None], payload_hash: str,
-    ) -> tuple[str, RefillClaim | None]:
-        """Claim a payment under the candidate key, or what a call of it with the
-        claim's own transaction returns: none claims nothing, and is "lost"."""
-        ...
+        self, expected: CreditAccount, *, candidate: str, payload_hash: str,
+    ) -> tuple[str, str | None]: ...
     def record_auto_refill_outcome(
         self, workspace_id: str, *, status: str, attempt_key: str | None = ...
     ) -> CreditAccount | None: ...

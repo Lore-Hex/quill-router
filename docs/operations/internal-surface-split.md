@@ -242,7 +242,9 @@ While `TR_FASTPATH_SETTLE_FOLLOWUPS` is on, the same processes make the checks
 that follow the settles a lease's auditor wrote
 (`services/settle_followup_drain.py`), every five seconds, from the rows of
 `tr_settle_followup`. Its heartbeat is `scheduler:settle-followups`, which is also
-stale if no process has ever beaten it since the switch went on. Each of its
+stale if no process has ever beaten it since the switch went on. Its last beat
+counts however old it is: where the switch went off for a while, it is stale from
+the moment that it is on again until the first pass, seconds later. Each of its
 alerts is raised once an hour over all processes:
 
 - `settle-followups/late`: a row was due ten minutes ago, five more than a stopped
@@ -253,8 +255,9 @@ alerts is raised once an hour over all processes:
   again every five minutes until it is made, and the alert comes again every
   hour. The reason says what failed: for a refill, read the workspace's refill
   status, as for `auto-refill-outbox/held`; `milestone` is a write of the
-  workspace's milestones; a `RuntimeError` with a window is an email that was
-  not sent.
+  workspace's milestones; with a window it is an email that was not sent, and
+  `EmailAddressRejected` one that SES could not read an address of, the
+  owner's or that of our sender.
 
 On a token/authentication anomaly, roll back immediately with one command:
 

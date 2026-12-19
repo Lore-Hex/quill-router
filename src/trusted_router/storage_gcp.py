@@ -5184,19 +5184,16 @@ class SpannerStore(OperationalAnalyticsReads):
         return self._run_in_transaction(txn)
 
     def claim_auto_refill(
-        self, expected: CreditAccount, *, candidate: str | Callable[[Any], str | None], payload_hash: str,
-    ) -> tuple[str, RefillClaim | None]:
+        self, expected: CreditAccount, *, candidate: str, payload_hash: str,
+    ) -> tuple[str, str | None]:
         ws = expected.workspace_id
 
-        def txn(transaction: Any) -> tuple[str, RefillClaim | None]:
+        def txn(transaction: Any) -> tuple[str, str | None]:
             account = self._read_entity_tx(transaction, "credit", ws, CreditAccount)
             if not account:
                 return "no_account", None
             current = self._read_entity_tx(transaction, "refill_claim", ws, RefillClaim)
-            key = candidate(transaction) if callable(candidate) else candidate
-            if key is None:
-                return "lost", None
-            used = self._read_entity_tx(transaction, "refill_trigger", key, dict)
+            used = self._read_entity_tx(transaction, "refill_trigger", candidate, dict)
             # The balance the check compared (typed_refill_balance): what
             # open fast-path leases hold unspent is not counted as spent.
             # The leases are read first, in the order the fast-path auditor's
@@ -5206,7 +5203,7 @@ class SpannerStore(OperationalAnalyticsReads):
             reserved -= held
             reason, claim = decide_claim(
                 account, expected, (credits, usage, reserved), current,
-                candidate=key, used=used is not None, payload_hash=payload_hash,
+                candidate=candidate, used=used is not None, payload_hash=payload_hash,
                 now=refill_now(),
             )
             if claim:
@@ -5216,7 +5213,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 account.last_auto_refill_at = claim.dispatched_at
                 account.last_auto_refill_status = "pending"
                 self._write_entity_tx(transaction, "credit", ws, account)
-            return reason, claim
+            return reason, claim.key if claim else None
 
         return self._run_in_transaction(txn)
 
@@ -7718,6 +7715,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 "weekly": current_window_usage(6, 7, "weekly"),
                 "monthly": current_window_usage(8, 9, "monthly"),
             },
+            "window_starts": floors,
         }
 
     def typed_credit_snapshot(self, workspace_id: str) -> tuple[int, int, int] | None:

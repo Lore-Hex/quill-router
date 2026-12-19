@@ -97,8 +97,6 @@ _POST_SIGNUP_MILESTONES = frozenset(
     }
 )
 _usage_check_after: OrderedDict[str, float] = OrderedDict()
-# Those whose gate closed because their milestones could not be written.
-_usage_check_unwritten: set[str] = set()
 _usage_check_lock = threading.Lock()
 
 
@@ -450,6 +448,8 @@ def record_successful_api_call(
     milestones = ["first_successful_api_call"]
     if _age_seconds(record.signup_at, made_at) >= RETENTION_MILESTONE_SECONDS:
         milestones.append("retained_api_usage_7d")
+    if record.milestones.keys() >= set(milestones):
+        return record
     record, claimed = STORE.claim_acquisition_milestones(
         workspace_id,
         milestones,
@@ -477,11 +477,9 @@ def record_successful_api_call_safely(
     model: str,
     provider: str,
     occurred_at: str | None = None,
-) -> bool:
-    """Returns False if they could not be written, now or when the gate closed."""
+) -> None:
     if not _usage_check_due(workspace_id):
-        with _usage_check_lock:
-            return workspace_id not in _usage_check_unwritten
+        return
     try:
         record = record_successful_api_call(
             workspace_id,
@@ -497,14 +495,14 @@ def record_successful_api_call_safely(
                 "error": type(exc).__name__,
             },
         )
-        _defer_usage_check(workspace_id, 60, unwritten=True)
-        return False
+        _defer_usage_check(workspace_id, 60)
+        return
     if record is None:
         _defer_usage_check(workspace_id, 60 * 60)
-        return True
+        return
     if "retained_api_usage_7d" in record.milestones:
         _defer_usage_check(workspace_id, 60 * 60 * 24 * 7)
-        return True
+        return
     # The gate's clock is read before the wall's, so whatever passes between
     # this and the gate's closing opens it that much early, never late.
     anchor = time.monotonic()
@@ -513,11 +511,10 @@ def record_successful_api_call_safely(
         # The seventh day has come and this call did not claim it: it was
         # made before that day and recorded after (occurred_at). The gate
         # stays open, so the workspace's next call claims it.
-        return True
+        return
     # To the seventh day and no further: a call made a moment past it finds
     # the gate open.
     _defer_usage_check(workspace_id, remaining, anchor=anchor)
-    return True
 
 
 def _safe_warn(event: str, *, extra: dict[str, object] | None = None) -> None:
@@ -1283,18 +1280,15 @@ def _usage_check_due(workspace_id: str) -> bool:
         return True
 
 
-def _defer_usage_check(
-    workspace_id: str, seconds: float, *, anchor: float | None = None, unwritten: bool = False,
-) -> None:
+def _defer_usage_check(workspace_id: str, seconds: float, *, anchor: float | None = None) -> None:
     """Close the gate for `seconds` from `anchor`, a time.monotonic() reading
     taken when they were measured, or from now."""
     with _usage_check_lock:
-        (_usage_check_unwritten.add if unwritten else _usage_check_unwritten.discard)(workspace_id)
         start = time.monotonic() if anchor is None else anchor
         _usage_check_after[workspace_id] = start + (seconds if seconds > 0 else 1)
         _usage_check_after.move_to_end(workspace_id)
         while len(_usage_check_after) > _USAGE_CHECK_CACHE_MAX:
-            _usage_check_unwritten.discard(_usage_check_after.popitem(last=False)[0])
+            _usage_check_after.popitem(last=False)
 
 
 def _clear_usage_check(workspace_id: str) -> None:

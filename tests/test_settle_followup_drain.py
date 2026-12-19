@@ -8,8 +8,8 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
-from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -19,7 +19,7 @@ from google.api_core.exceptions import ServiceUnavailable
 
 from tests import settle_followup_cases as cases
 from tests.settle_followup_cases import NOW, TODAY, TOMORROW, Rows, Table
-from trusted_router import acquisition, refill_claim, storage_gcp_settle_followups
+from trusted_router import acquisition, refill_claim, spend_windows, storage_gcp_settle_followups
 from trusted_router import storage as storage_module
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -27,7 +27,9 @@ from trusted_router.services import auto_refill, budget_alerts, settle_followup_
 from trusted_router.services.auto_refill import AutoRefillOutcome
 from trusted_router.services.email import EmailAddressRejected
 from trusted_router.services.settle_followup_drain import drain_settle_followups
+from trusted_router.spend_windows import window_floors
 from trusted_router.storage import STORE
+from trusted_router.storage_models import AcquisitionAttribution
 from trusted_router.synthetic import fleet, remediator
 
 SETTINGS = Settings(environment="test", stripe_secret_key="sk_test_dummy")  # noqa: S106 - fixture key.
@@ -53,14 +55,14 @@ class Drain:
         self.refills: list[str] = []
         self.outcomes: list[Any] = []
         self.milestones: list[tuple[Any, ...]] = []
-        # What the next milestones and mails come to; once there is none left,
+        # What comes of the next milestones and mails; once there is none left,
         # each is written and sent.
         self.recorded: list[Any] = []
         self.sending: list[Any] = []
         monkeypatch.setattr(budget_alerts, "get_email_service", lambda _settings: MagicMock(
             send=self._send, can_receive_product_email=lambda to: not STORE.is_email_blocked(to)))
         monkeypatch.setattr(settle_followup_drain, "maybe_charge_after_settle", self._refill)
-        monkeypatch.setattr(settle_followup_drain, "record_successful_api_call_safely", self._record)
+        monkeypatch.setattr(settle_followup_drain, "record_successful_api_call", self._record)
 
     def new_key(self, **limits: Any) -> str:
         limits = limits or {"limit_daily_microdollars": 1_000, "limit_monthly_microdollars": 20_000}
@@ -80,18 +82,17 @@ class Drain:
             self.mail.append(message)
         return sent
 
-    def _record(self, workspace: str, *, model: str, provider: str, occurred_at: str) -> bool:
+    def _record(self, workspace: str, *, model: str, provider: str, occurred_at: str) -> None:
         self.milestones.append((workspace, model, provider, occurred_at))
-        recorded = self.recorded.pop(0) if self.recorded else True
-        return recorded() if callable(recorded) else recorded
+        recorded = self.recorded.pop(0) if self.recorded else None
+        if isinstance(recorded, Exception):
+            raise recorded
+        if recorded is not None:
+            recorded()
 
-    def _refill(
-        self, workspace: str, *, settings: Settings, key_in: Callable[[Any], str | None],
-    ) -> AutoRefillOutcome:
+    def _refill(self, workspace: str, *, settings: Settings, idempotency_key: str) -> AutoRefillOutcome:
         assert workspace == self.workspace and settings is SETTINGS
-        key = key_in(self.table.database)
-        assert key is not None
-        self.refills.append(key)
+        self.refills.append(idempotency_key)
         outcome = self.outcomes.pop(0) if self.outcomes else CHARGED
         if isinstance(outcome, Exception):
             raise outcome
@@ -120,7 +121,7 @@ class Payments:
     balance, the level it is refilled at, and the Stripe calls made of it."""
 
     def __init__(self, drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.drain, self.monkeypatch, self.later = drain, monkeypatch, False
+        self.drain = drain
         self.charges: list[str] = []
         self.answers: list[Any] = []
         table = drain.table
@@ -129,10 +130,6 @@ class Payments:
         monkeypatch.setattr(storage_module, "iso_now", lambda: table.now.isoformat())
         monkeypatch.setattr(settle_followup_drain, "maybe_charge_after_settle", auto_refill.maybe_charge_after_settle)
         monkeypatch.setattr("stripe.PaymentIntent.create", self._create)
-        # The memory store has no transaction to ask in.
-        asked = table.queue.refill_asked
-        monkeypatch.setattr(type(table.queue), "refill_asked", lambda _queue, transaction, claim, row: asked(
-            transaction or table.database, claim, row))
 
     def opens_with(self, balance: int, *, level: int, refill: int) -> None:
         """In dollars, as is all here."""
@@ -146,8 +143,17 @@ class Payments:
         assert isinstance(STORE.target, storage_module.InMemoryStore)
         return STORE.target.credit_money[self.drain.workspace]
 
-    def settles(self, dollars: int) -> None:
+    def own_key(self, settle: int) -> str:
+        """The key of the settle path's own check."""
+        return auto_refill.settlement_auto_refill_idempotency_key(f"{self.drain.workspace}-{settle}")
+
+    def books(self, dollars: int) -> None:
+        """A settle's charge, which its lease's books have before its records are
+        written, and with them its checks asked for."""
         self._money().total_usage_microdollars += dollars * 1_000_000
+
+    def settles(self, dollars: int) -> None:
+        self.books(dollars)
         self.drain.table.batch(charged=dollars > 0)
 
     def _create(self, *, idempotency_key: str, **_params: Any) -> Any:
@@ -201,40 +207,52 @@ def test_a_check_to_be_made_again_keeps_its_key(drain: Drain, outcome: Any, wait
     assert drain.refills == [drain.refill(1)] * 2
 
 
-def test_a_check_whose_halves_both_failed_is_made_again_as_soon_as_its_refill_can_be(drain: Drain) -> None:
-    drain.outcomes, drain.recorded = [CHANGED], [False]
+@pytest.mark.parametrize(("milestone", "refill", "wait"), [
+    (RuntimeError("store"), CHANGED, 60), (RuntimeError("store"), CHARGED, 300), (None, PENDING, 300),
+    (None, RuntimeError("store"), 300),
+])
+def test_only_the_half_of_a_check_that_failed_is_made_again(
+    drain: Drain, milestone: Any, refill: Any, wait: int,
+) -> None:
+    """As soon as its refill can be."""
+    drain.recorded, drain.outcomes = [milestone], [refill]
     drain.table.batch()
     assert drain.run() == {"put_off": 1}
-    drain.table.now += dt.timedelta(seconds=60)
-    assert drain.run() == {"finished": 1} and len(drain.refills) == len(drain.milestones) == 2
+    drain.table.now += dt.timedelta(seconds=wait - 1)
+    assert drain.run() == {}
+    drain.table.now += dt.timedelta(seconds=1)
+    # What was made would fail now, and the row be put off again.
+    drain.recorded = [None if milestone else RuntimeError("made again")]
+    drain.outcomes = [PENDING if refill is CHARGED else CHARGED]
+    assert drain.run() == {"finished": 1}
+    assert (len(drain.milestones), len(drain.refills)) == (1 + (milestone is not None), 1 + (refill is not CHARGED))
 
 
-def test_a_milestone_that_could_not_be_written_is_tried_again(drain: Drain) -> None:
-    drain.recorded = [False]
+def test_a_milestone_that_failed_with_no_refill_to_check_is_made_again(drain: Drain) -> None:
+    drain.recorded = [RuntimeError("store")]
     drain.table.batch(charged=False)
     assert drain.run() == {"put_off": 1}
     drain.table.now += dt.timedelta(minutes=5)
     assert drain.run() == {"finished": 1} and len(drain.milestones) == 2 and not drain.refills
 
 
-def test_a_gate_that_is_forgotten_leaves_nothing_behind(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(acquisition, "_USAGE_CHECK_CACHE_MAX", 1)
-    for workspace in ("ws-first", "ws-second"):
-        acquisition._defer_usage_check(workspace, 60, unwritten=True)
-    assert list(acquisition._usage_check_after) == ["ws-second"] == list(acquisition._usage_check_unwritten)
-
-
-def test_a_milestone_is_told_of_as_unwritten_only_if_it_was(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The settle path reads no answer; the drain does."""
-    STORE.reset()
-    monkeypatch.setattr(acquisition, "_usage_check_after", OrderedDict())
-    record = acquisition.record_successful_api_call_safely
-    assert record("ws-none", model="a/x", provider="a") and record("ws-none", model="a/x", provider="a")
-    monkeypatch.setattr(acquisition, "record_successful_api_call", MagicMock(side_effect=RuntimeError("store")))
-    # Nor is it while that keeps the next call from trying.
-    assert not record("ws-other", model="a/x", provider="a") and not record("ws-other", model="a/x", provider="a")
-    acquisition._defer_usage_check("ws-other", 60)
-    assert record("ws-other", model="a/x", provider="a")
+@pytest.mark.parametrize("past", [False, True])
+def test_a_call_made_past_its_seventh_day_is_claimed_whatever_the_settle_path_last_saw(
+    drain: Drain, monkeypatch: pytest.MonkeyPatch, past: bool,
+) -> None:
+    """Its own check looks again only when this process's clock has come to that
+    day, and the call may be the last."""
+    monkeypatch.setattr(settle_followup_drain, "record_successful_api_call", acquisition.record_successful_api_call)
+    day = NOW + dt.timedelta(seconds=3)
+    assert STORE.create_acquisition_attribution(AcquisitionAttribution(
+        workspace_id=drain.workspace, anonymous_id="a", first_touch={}, last_touch={}, signup_provider="email",
+        signup_at=(day - dt.timedelta(days=7)).isoformat()))
+    acquisition._defer_usage_check(drain.workspace, 60)
+    drain.table.batch(called_at=day if past else day - dt.timedelta(microseconds=1))
+    assert drain.run() == {"finished": 1}
+    record = STORE.get_acquisition_attribution(drain.workspace)
+    assert record is not None and list(record.milestones) == [
+        "first_successful_api_call", *["retained_api_usage_7d"] * past]
 
 
 def test_a_settle_written_while_a_payment_is_pending_is_checked_under_a_new_key(drain: Drain) -> None:
@@ -287,40 +305,57 @@ def test_a_refill_is_charged_once_for_each_time_the_balance_falls(payments: Paym
     assert drain.run() == {"finished": 1} and payments.charges == [drain.refill(1), drain.refill(3)]
 
 
-def test_a_payment_answers_for_every_charge_in_the_balance_it_was_decided_on(payments: Payments) -> None:
-    """A settle lands while a worker has the check of one before it. The balance
-    fell below the level once, and what is paid leaves it there."""
+@pytest.mark.parametrize("marked", [(False, False), (False, True), (True, False), (True, True)])
+def test_each_check_pays_while_the_balance_is_low_whoever_makes_it(payments: Payments, marked: tuple[bool, ...]) -> None:
+    """Two settles are booked before either's check. The first payment leaves $8,
+    which is below the level still, so the second check pays as well: as it does
+    when both are the settle path's own, which no switch is needed for. A third
+    finds enough."""
     drain = payments.drain
     payments.opens_with(11, level=9, refill=10)
+    payments.books(1)
+    payments.books(12)
+    keys = []
+    for settle, by_drain in enumerate((*marked, True)):
+        if by_drain:
+            drain.table.batch()
+            row = drain.table.row()
+            assert row is not None and drain.run() == {"finished": 1}
+            keys.append(drain.refill(row["generation"]))
+        else:
+            keys.append(payments.own_key(settle))
+            auto_refill.maybe_charge_after_settle(drain.workspace, settings=SETTINGS, idempotency_key=keys[-1])
+        assert payments.charges == keys[:2]
+        if settle < 2:
+            payments.webhook(keys[-1], 10)
+
+
+def test_one_check_of_many_settles_pays_once(payments: Payments) -> None:
+    """Where the settle path's, one a settle, would pay twice."""
+    payments.opens_with(11, level=9, refill=10)
     payments.settles(1)
-
-    def meanwhile() -> bool:
-        payments.settles(12)
-        return True
-
-    drain.recorded = [meanwhile]
-    assert drain.run() == {"asked_again": 1} and payments.charges == [drain.refill(2)]
-    row = drain.table.row()
-    assert row is not None and row["due_at"] is not None and row["refill_generation"] is None
-    payments.webhook(drain.refill(2), 10)
-    assert drain.run() == {"finished": 1} and payments.charges == [drain.refill(2)]
+    payments.settles(12)
+    assert payments.drain.run() == {"finished": 1} and payments.charges == [payments.drain.refill(2)]
+    payments.webhook(payments.drain.refill(2), 10)
+    assert payments.drain.run() == {} and len(payments.charges) == 1
 
 
-def test_a_check_that_finds_enough_answers_for_its_own_settles_alone(payments: Payments) -> None:
+def test_a_check_that_finds_enough_answers_for_its_own_settles_alone(
+    payments: Payments, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Its balance was read before the next one's charge came."""
-    drain = payments.drain
+    drain, later = payments.drain, [5]
     payments.opens_with(11, level=9, refill=10)
     payments.settles(1)
     balance = auto_refill.refill_balance
 
     def meanwhile(*args: Any, **kwargs: Any) -> Any:
         read = balance(*args, **kwargs)
-        if not payments.later:
-            payments.later = True
-            payments.settles(5)
+        while later:
+            payments.settles(later.pop())
         return read
 
-    payments.monkeypatch.setattr(auto_refill, "refill_balance", meanwhile)
+    monkeypatch.setattr(auto_refill, "refill_balance", meanwhile)
     assert drain.run() == {"asked_again": 1} and not payments.charges
     assert drain.run() == {"finished": 1} and payments.charges == [drain.refill(2)]
 
@@ -330,7 +365,7 @@ def test_a_refill_check_that_was_made_is_not_made_again_for_a_milestone(payments
     drain = payments.drain
     payments.opens_with(11, level=9, refill=10)
     payments.settles(1)
-    drain.recorded = [False]
+    drain.recorded = [RuntimeError("store")]
     assert drain.run() == {"put_off": 1}
     payments.opens_with(7, level=9, refill=10)
     drain.table.now += dt.timedelta(minutes=5)
@@ -353,42 +388,57 @@ def test_a_worker_that_stopped_once_it_had_charged_charges_no_second_time(paymen
     assert drain.run() == {"finished": 1} and len(payments.charges) == 2
 
 
-def test_a_worker_whose_claim_ran_out_charges_nothing(payments: Payments) -> None:
-    """It stalls before the payment claim. Meanwhile another makes the check of a
-    later settle, and is paid: the balance it would read is lower again, under a
-    key that Stripe has never seen."""
+def test_a_worker_whose_claim_ran_out_does_not_pay_for_its_check_again(payments: Payments) -> None:
+    """It stalls before the payment claim. Meanwhile another makes the same check,
+    and is paid, and the balance is below the level once more."""
     drain = payments.drain
     payments.opens_with(10, level=9, refill=10)
     payments.settles(2)
 
-    def stall() -> bool:
-        payments.settles(10)
+    def stall() -> None:
         drain.table.now += cases.LEASE
         assert drain.run(drain.table.worker()) == {"finished": 1}
-        payments.webhook(drain.refill(2), 10)
-        return True
+        payments.webhook(drain.refill(1), 10)
+        payments.books(10)
 
     drain.recorded = [stall]
-    assert drain.run() == {"lost": 1} and payments.charges == [drain.refill(2)]
+    assert drain.run() == {"lost": 1} and payments.charges == [drain.refill(1)]
 
 
 @pytest.mark.parametrize("declined", [False, True])
-def test_an_earlier_payment_sent_again_leaves_the_later_check_to_make(payments: Payments, declined: bool) -> None:
-    drain = payments.drain
+@pytest.mark.parametrize("by_drain", [False, True])
+def test_an_earlier_payment_sent_again_leaves_the_later_check_to_make(
+    payments: Payments, by_drain: bool, declined: bool,
+) -> None:
+    """Whoever makes that one."""
+    drain, own = payments.drain, payments.own_key(2)
     payments.opens_with(10, level=9, refill=10)
     payments.settles(2)
     payments.answers = [ConnectionError("its answer was lost")]
     assert drain.run() == {"put_off": 1}
-    payments.settles(10)
+    payments.books(10)
+
+    def check(*, again: bool) -> None:
+        if by_drain:
+            assert drain.run() == ({"put_off": 1} if again else {"finished": 1})
+        else:
+            assert auto_refill.maybe_charge_after_settle(
+                drain.workspace, settings=SETTINGS, idempotency_key=own).retryable is again
+
+    if by_drain:
+        drain.table.batch()
+        own = drain.refill(2)
     drain.table.now += dt.timedelta(minutes=5)
     if declined:
         payments.answers = [stripe.CardError("declined", None, "card_declined")]
-    # The later check finds the first's claim, and sends that payment again.
-    assert drain.run() == {"put_off": 1} and payments.charges == [drain.refill(1)] * 2
+    # It finds the first's claim, and sends that payment again.
+    check(again=True)
+    assert payments.charges == [drain.refill(1)] * 2
     if not declined:
         payments.webhook(drain.refill(1), 10)
     drain.table.now += dt.timedelta(minutes=5)
-    assert drain.run() == {"finished": 1} and payments.charges == [drain.refill(1)] * 2 + [drain.refill(2)]
+    check(again=False)
+    assert payments.charges == [drain.refill(1)] * 2 + [own]
 
 
 def test_a_payment_that_was_declined_is_made_again_by_the_next_settle(payments: Payments) -> None:
@@ -402,35 +452,6 @@ def test_a_payment_that_was_declined_is_made_again_by_the_next_settle(payments: 
     payments.settles(1)
     assert drain.run() == {"finished": 1} and payments.charges == [drain.refill(1), drain.refill(2)]
 
-
-@pytest.mark.parametrize(("stalled", "claimed", "sent"), [
-    (dt.timedelta(hours=1), False, True), (dt.timedelta(minutes=59), True, True), (dt.timedelta(hours=1), True, False),
-])
-def test_a_payment_is_not_sent_long_after_it_was_claimed(
-    payments: Payments, monkeypatch: pytest.MonkeyPatch, stalled: dt.timedelta, claimed: bool, sent: bool,
-) -> None:
-    """Stripe forgets a key in time. The claim stays, for one that knows its age.
-    How long the worker had been at it before that says nothing."""
-    drain = payments.drain
-    payments.opens_with(10, level=5, refill=20)
-    payments.settles(6)
-    claim = STORE.target.claim_auto_refill
-
-    def stall(*args: Any, **kwargs: Any) -> Any:
-        if not claimed:
-            drain.table.now += stalled
-        taken = claim(*args, **kwargs)
-        if claimed:
-            drain.table.now += stalled
-        return taken
-
-    monkeypatch.setattr(STORE.target, "claim_auto_refill", stall)
-    drain.run()
-    assert payments.charges == [drain.refill(1)] * sent
-    if not sent:
-        monkeypatch.setattr(STORE.target, "claim_auto_refill", claim)
-        drain.table.now += dt.timedelta(minutes=5)
-        assert drain.run() == {"finished": 1} and payments.charges == [drain.refill(1)]
 
 
 # -- a key's check -------------------------------------------------------------
@@ -461,8 +482,8 @@ class Live:
 
     def __init__(self, drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:
         self.drain, self.now, self.used = drain, NOW, {"daily": 1_200, "monthly": 1_200}
-        monkeypatch.setattr(budget_alerts, "utcnow", lambda: self.now)
-        monkeypatch.setattr(STORE.target, "typed_key_usage", lambda _key: {"windows": self.used})
+        monkeypatch.setattr(STORE.target, "typed_key_usage", lambda _key: {
+            "windows": self.used, "window_starts": window_floors(self.now)})
         monkeypatch.setattr(storage_gcp_settle_followups, "settle_followups", lambda: drain.table.queue)
 
     def settles(self, *, on: bool = True) -> None:
@@ -528,13 +549,28 @@ def test_the_settle_path_writes_to_the_drain_only_while_it_is_on(drain: Drain, l
     assert len(drain.mail) == 1 and not drain.table.rows()
 
 
-def test_a_day_is_told_of_by_a_process_whose_midnight_comes_late(drain: Drain, live: Live) -> None:
-    """Another has told of the next one already, and the marker stays there."""
+def test_a_day_is_told_of_once_by_a_process_whose_midnight_comes_late(drain: Drain, live: Live) -> None:
+    """Though another has told of the next one already."""
     live.now = TOMORROW
     live.settles()
     live.now = TOMORROW - dt.timedelta(milliseconds=5)
+    for _ in range(3):
+        live.settles()
+    assert len(drain.mail) == 2 and drain.marker() == {"daily": TODAY.isoformat()}
+
+
+def test_a_total_is_told_of_as_the_window_that_it_was_summed_for(
+    drain: Drain, live: Live, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Midnight comes between the settle path's sum and its mail: the day that has
+    begun is still to be told of."""
+    for module in (spend_windows, budget_alerts):
+        monkeypatch.setattr(module, "utcnow", lambda: TOMORROW, raising=False)
     live.settles()
-    assert len(drain.mail) == 2 and drain.marker() == {"daily": TOMORROW.isoformat()}
+    assert drain.marker() == {"daily": TODAY.isoformat()}
+    drain.table.batch(windows={("daily", TOMORROW): 1_200}, workspace=False)
+    assert drain.run() == {"finished": 1} and len(drain.mail) == 2
+    assert drain.marker() == {"daily": TOMORROW.isoformat()}
 
 
 def test_a_worker_whose_row_was_taken_sends_nothing(drain: Drain, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -592,35 +628,45 @@ def test_both_days_over_the_budget_are_two_mails(
     assert drain.marker() == {"daily": TOMORROW.isoformat()}
 
 
-def test_two_workers_at_once_move_a_keys_markers_only_forward(drain: Drain) -> None:
-    """One tells of a day while the other, who read the key before, tells of the
-    next and of the month: neither's mark takes the other's away."""
-    drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
-
-    def meanwhile() -> bool:
-        drain.table.batch(
-            windows={("daily", TOMORROW): 1_200, ("monthly", TODAY.replace(day=1)): 21_000}, workspace=False)
-        assert drain.run(drain.table.worker()) == {"finished": 2}
-        return True
-
-    drain.sending = [meanwhile]
-    assert drain.run() == {"finished": 1} and len(drain.mail) == 2
-    assert drain.marker() == {"daily": TOMORROW.isoformat(), "monthly": TODAY.replace(day=1).isoformat()}
+def test_a_mark_of_one_window_leaves_the_others(drain: Drain) -> None:
+    for windows in ({("monthly", cases.MONTH): 21_000}, {("daily", TODAY): 1_200}):
+        drain.table.batch(windows=windows, workspace=False)
+        assert drain.run() == {"finished": 1}
+    assert drain.marker() == {"daily": TODAY.isoformat(), "monthly": cases.MONTH.isoformat()}
 
 
-@pytest.mark.parametrize("sent", [False, RuntimeError("SES")])
+def test_a_mail_is_written_down_before_the_rest_of_its_claim_is_checked(drain: Drain) -> None:
+    """That can take until another worker may claim the rows, and send it again."""
+    drain.table.batch(windows={("daily", TODAY): 1_200, ("monthly", cases.MONTH): 1_200}, workspace=False)
+    drain.table.now += dt.timedelta(seconds=1)
+    drain.table.batch()
+
+    def slow() -> AutoRefillOutcome:
+        drain.table.now += cases.LEASE
+        assert drain.run(drain.table.worker()) == {"finished": 1}
+        return CHARGED
+
+    drain.outcomes = [slow]
+    assert drain.run() == {"finished": 2, "lost": 1} and len(drain.mail) == 1
+
+
+# SES says the last of an address of ours too.
+@pytest.mark.parametrize("sent", [False, RuntimeError("SES"), EmailAddressRejected()])
 def test_a_mail_that_was_not_sent_is_sent_later(drain: Drain, sent: Any) -> None:
     drain.sending = [sent]
-    drain.table.batch(windows={("daily", TODAY): 1_200}, workspace=False)
-    assert drain.run() == {"put_off": 1} and not drain.mail and not drain.marker()
+    drain.table.batch(windows={("daily", TODAY): 1_200, ("monthly", cases.MONTH): 21_000}, workspace=False)
+    assert drain.run() == {"put_off": 2} and not drain.mail and not drain.marker()
+    assert drain.run() == {}
     drain.table.now += dt.timedelta(minutes=5)
-    assert drain.run() == {"finished": 1} and len(drain.mail) == 1 and drain.marker()
+    assert drain.run() == {"finished": 2} and len(drain.mail) == 1 and len(drain.marker()) == 2
 
 
 @pytest.mark.parametrize("why", ["rejected", "blocked", "no owner's address", "no workspace"])
 def test_a_mail_that_no_one_can_get_is_not_tried_again(drain: Drain, monkeypatch: pytest.MonkeyPatch, why: str) -> None:
     if why == "rejected":
         drain.sending = [EmailAddressRejected()]
+        owner = STORE.get_user(drain.user.id)
+        monkeypatch.setattr(STORE.target, "get_user", lambda _id: replace(owner, email="no address"))
     elif why == "blocked":
         drain.sending = [False]
         monkeypatch.setattr(STORE.target, "is_email_blocked", lambda _to: True)

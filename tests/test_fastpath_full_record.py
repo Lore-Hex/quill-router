@@ -1139,7 +1139,9 @@ def test_record_matches_real_typed_finalize_leased_result_statements(
     rel, rel_amount, rel_byok = captured_releases[-1]
     assert rel["key_reserved_micro"] == 0
     # What the key's counters hold, not only what the release was asked.
-    assert store.typed_key_usage(auth_no_elapsed.key_hash) == {
+    counted = store.typed_key_usage(auth_no_elapsed.key_hash)
+    assert counted is not None and counted.pop("window_starts")
+    assert counted == {
         "usage": 200, "byok_usage": 0, "reserved": 0, "windows": {"daily": 200, "weekly": 200, "monthly": 200},
     }
     assert record_none["key_usage"] == {

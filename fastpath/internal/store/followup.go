@@ -34,8 +34,9 @@ type followUp struct {
 	dueAt, pendingSince spanner.NullTime
 	claimID             spanner.NullString
 	claimedUntil        spanner.NullTime
-	// A workspace's: the generation of the latest batch that charged, whose refill
-	// check is still to be made, and the latest settle's facts.
+	// A workspace's: the generation of the latest batch that charged, until its
+	// refill check is made, and the latest settle's facts, whose time goes once its
+	// milestones are recorded.
 	refill          spanner.NullInt64
 	model, provider spanner.NullString
 	calledAt        spanner.NullTime

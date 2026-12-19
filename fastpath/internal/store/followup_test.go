@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
 	"strings"
 	"testing"
@@ -36,7 +37,7 @@ func TestFollowUpWithWhatABatchAsks(t *testing.T) {
 			model: text("m2"), provider: text("p2"), calledAt: at(now)}},
 		{"none, at no cost", followUp{}, free, followUp{generation: 1, dueAt: at(now), pendingSince: at(now),
 			model: text("m2"), provider: text("p2"), calledAt: at(now)}},
-		{"finished", followUp{generation: 7, model: text("m1"), provider: text("p1"), calledAt: at(before)}, charged,
+		{"finished", followUp{generation: 7, model: text("m1"), provider: text("p1")}, charged,
 			followUp{generation: 8, dueAt: at(now), pendingSince: at(now), refill: whole64(8), model: text("m2"),
 				provider: text("p2"), calledAt: at(now)}},
 		{"a refill still to check, and one at no cost", followUp{generation: 7, dueAt: at(before), pendingSince: at(before),
@@ -245,18 +246,25 @@ func TestUsageIsBookedInNoWindowThatARowHasLeft(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		rows map[keyShard]keyCounter
-		want time.Time
+		want map[string]time.Time
 	}{
-		{"none", nil, now},
-		{"not turned", map[keyShard]keyCounter{{"key", 0}: old, {"key", 1}: {}}, now},
-		{"one turned", map[keyShard]keyCounter{{"key", 0}: old, {"key", 1}: row(midnight, week, midnight)}, midnight},
-		{"only its month turned", map[keyShard]keyCounter{{"key", 0}: row(day, week, midnight), {"key", 1}: old}, midnight},
-		{"another key's", map[keyShard]keyCounter{{"key", 0}: old, {"other", 0}: row(midnight, week, midnight)}, now},
-		{"far ahead", map[keyShard]keyCounter{{"key", 0}: row(now.Add(clocksApart), week, month)}, now},
+		{"none", nil, nil},
+		{"not turned", map[keyShard]keyCounter{{"key", 0}: old, {"key", 1}: {}}, nil},
+		{"at the turn", map[keyShard]keyCounter{{"key", 0}: row(now, week, month)}, nil},
+		{"one turned", map[keyShard]keyCounter{{"key", 0}: old, {"key", 1}: row(midnight, week, midnight)},
+			map[string]time.Time{"key": midnight}},
+		{"only its month turned", map[keyShard]keyCounter{{"key", 0}: row(day, week, midnight), {"key", 1}: old},
+			map[string]time.Time{"key": midnight}},
+		{"another key's", map[keyShard]keyCounter{{"key", 0}: old, {"other", 0}: row(midnight, week, midnight)},
+			map[string]time.Time{"other": midnight}},
+		{"far ahead", map[keyShard]keyCounter{{"key", 0}: row(now.Add(clocksApart), week, month)}, nil},
 		{"just short of that", map[keyShard]keyCounter{{"key", 0}: row(now.Add(clocksApart-1), week, month),
-			{"key", 1}: row(midnight, week, midnight), {"key", 2}: row(now.Add(clocksApart), week, month)}, now.Add(clocksApart - 1)},
+			{"key", 1}: row(midnight, week, midnight), {"key", 2}: row(now.Add(clocksApart), week, month)},
+			map[string]time.Time{"key": now.Add(clocksApart - 1)}},
+		{"the latest, though it is not the last", map[keyShard]keyCounter{{"key", 0}: row(now.Add(clocksApart-1), week, midnight)},
+			map[string]time.Time{"key": now.Add(clocksApart - 1)}},
 	} {
-		if got := bookedAt(now, "key", tc.rows); !got.Equal(tc.want) {
+		if got := turned(now, tc.rows); !maps.Equal(got, tc.want) {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
 	}

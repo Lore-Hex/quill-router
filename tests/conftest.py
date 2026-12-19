@@ -186,7 +186,6 @@ def reset_process_memory() -> None:
 
     with acquisition._usage_check_lock:
         acquisition._usage_check_after.clear()
-        acquisition._usage_check_unwritten.clear()
     # The minute's counts of settle and heartbeat kinds.
     from trusted_router.services import shape_counts
 
