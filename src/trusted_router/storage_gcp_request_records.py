@@ -412,6 +412,10 @@ def _not_as_written(
     reaped_at_nothing = typed["zero_reap_at"] is not None
     if typed["finalized_generation_id"] != (row.finalized_generation_id if reaped_at_nothing else None):
         return ["finalized_generation_id"]
+    # The first heartbeat writes all of its columns, and none before it any.
+    if any((typed[name] is not None) != bool(typed["heartbeat_seq"])
+           for name in _AUTHORIZATION_HEARTBEAT_FIELDS if name != "heartbeat_seq"):
+        return ["heartbeat_seq"]
     wrong = [name for name, value in {**columns, **beats}.items() if decoded.get(name) != value]
     written = _authorization_payload_json(row)
     again = json.loads(written)

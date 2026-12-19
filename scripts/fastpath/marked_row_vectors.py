@@ -98,6 +98,13 @@ def _row(payload: str, columns: dict[str, Any]) -> dict[str, Any]:
         **columns.get("_row", {}), "lease_id": "lease-1", "payload": payload}
 
 
+def _columns(row: dict[str, Any]) -> dict[str, Any]:
+    """What the row's columns say, but for its lease, which the auditor's tests name."""
+    at = row["created_at"]
+    return {**{name: value for name, value in row.items() if name not in ("payload", "lease_id")},
+            "created_at": at.isoformat(timespec="microseconds")}
+
+
 def _changes(good: dict[str, Any]) -> Iterator[tuple[str, str, dict[str, Any]]]:
     """Each changed row: what it is called, its payload as an authorize writes it
     out, and what its columns say."""
@@ -207,7 +214,8 @@ def cases() -> list[dict[str, Any]]:
         for name, payload, columns in rows:
             record = _record(_row(payload, columns), intent)
             if record is not None:
-                taken.append({"name": name, "payload": payload, "record": record.decode(), "admission": SEALED["Admission"]})
+                taken.append({"name": name, "payload": payload, "columns": _columns(_row(payload, columns)),
+                              "record": record.decode(), "admission": SEALED["Admission"]})
     return taken
 
 
