@@ -758,6 +758,11 @@ func rowsAreGoldens(t *testing.T, c authorizeCase, composed gwauth.Composed) boo
 	if a.GatewayRequestID != nil {
 		gotA["gateway_request_id"] = *a.GatewayRequestID
 	}
+	// The mark, which a case names only when Python's row has one.
+	columns := 25
+	if _, marked := c.Expect.AuthorizationRow["lease_mark"]; marked || a.LeaseMark != "" {
+		columns, gotA["lease_mark"] = 26, a.LeaseMark
+	}
 	gotR := map[string]any{
 		"reservation_id": r.ReservationID, "workspace_id": r.WorkspaceID, "key_hash": r.KeyHash,
 		"ws_shard": num(0), "credit_shard": num(0), "key_shard": num(0), "credit_reserved_micro": num(0),
@@ -768,10 +773,10 @@ func rowsAreGoldens(t *testing.T, c authorizeCase, composed gwauth.Composed) boo
 		"created_at": "commit_timestamp",
 	}
 	ok := true
-	// Every column of the table (store.StoredAuthorization's 25, the
+	// Every column of the table (store.StoredAuthorization's, the
 	// timestamps as _us): a typed column is caught only by row parity.
-	if len(c.Expect.AuthorizationRow) != 25 {
-		t.Errorf("%s: the authorization row has %d columns, the table 25", c.Name, len(c.Expect.AuthorizationRow))
+	if len(c.Expect.AuthorizationRow) != columns {
+		t.Errorf("%s: the authorization row has %d columns, want %d", c.Name, len(c.Expect.AuthorizationRow), columns)
 		ok = false
 	}
 	for column := range gotA {

@@ -54,6 +54,7 @@ from trusted_router.services.edge_policy_publisher import (
     PolicyUnavailable,
     build_publisher,
 )
+from trusted_router.services.fastpath_marks import marks_settles_of
 from trusted_router.services.routing_snapshot_publisher import AUDIENCE, ISSUER, plane_of
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2699,6 +2700,40 @@ def test_every_stream_ceiling_member_vector_is_what_python_reads() -> None:
         assert (parsed.fastpath_stream_ceiling is True) is case["stream_ceiling"], case["name"]
         assert ("fastpath_stream_ceiling" in case["body"]) is case["stream_ceiling"], case["name"]
         assert canonical_edge_policy_bytes(parsed).decode("ascii") == case["body"], case["name"]
+
+
+# ------------------------------------------------- the settle marks' two members --
+
+
+def test_the_settle_mark_vectors_are_what_the_python_publisher_writes_now() -> None:
+    # fastpath/testdata/settle_marks_v1.json holds the two members
+    # (docs/design/fast-admission-terminals.md section 4.1) and the shares they
+    # are read by. The Go reader holds every case too (routingsnapshot's
+    # TestTheSettleMarkMemberVectors, package marks's TestSharesArePythons).
+    assert VECTORS.OUTPUT_SETTLE_MARKS.read_text() == VECTORS.render_settle_marks(), (
+        "fastpath/testdata/settle_marks_v1.json is stale: run "
+        "`uv run python scripts/fastpath/edge_policy_vectors.py` and check the Go reader"
+    )
+
+
+def test_every_settle_mark_vector_is_what_python_reads() -> None:
+    cases = json.loads(VECTORS.OUTPUT_SETTLE_MARKS.read_text())["cases"]
+    accepted = [c for c in cases if c["accept"]]
+    assert len(accepted) == len(VECTORS.MARK_SETTINGS)
+    assert len(cases) - len(accepted) == len(VECTORS.MARKS_REFUSED)
+    # None marked, the body is the golden body from before the members.
+    assert accepted[0]["body"].encode("ascii") == VECTORS.OUTPUT_BODY.read_bytes() and not accepted[0]["marked"]
+    for case in cases:
+        if not case["accept"]:
+            with pytest.raises(ValidationError):
+                parse_edge_policy(case["body"])
+            continue
+        parsed = parse_edge_policy(case["body"])
+        assert canonical_edge_policy_bytes(parsed).decode("ascii") == case["body"], case["name"]
+        marked = [w for w in VECTORS.MARKS_ASKED if marks_settles_of(
+            w, workspaces=frozenset(parsed.fastpath_settle_mark_workspaces or ()),
+            percent=parsed.fastpath_settle_mark_percent or 0)]
+        assert marked == case["marked"], case["name"]
 
 
 # --------------------------------- fastpath_pilot_all and fastpath_pilot_exclude --

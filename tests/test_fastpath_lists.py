@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -136,3 +137,17 @@ def test_rollout_renders_all_mode_as_a_literal_true() -> None:
     exclude = set(values["TR_FASTPATH_PILOT_EXCLUDE"].split(","))
     assert not any(settings.fastpath_covers(ws) for ws in exclude)
     assert all(settings.fastpath_covers(ws) for ws in values["TR_FASTPATH_ENABLER_INCLUDE"].split(","))
+
+
+@pytest.mark.parametrize("workspace", _assignments()["TR_FASTPATH_PILOT_EXCLUDE"].split(","))
+def test_no_workspace_that_is_left_out_can_have_its_settles_marked(workspace: str) -> None:
+    """The probes' workspaces and any other that the fast path leaves out: the
+    settings refuse a list that names one, so no edge policy carries it
+    (docs/design/fast-admission-terminals.md section 5.2)."""
+    deployed: dict[str, Any] = {
+        "environment": "test", "storage_backend": "spanner-clickhouse", "fastpath_pilot_all": True,
+        "fastpath_pilot_exclude": _assignments()["TR_FASTPATH_PILOT_EXCLUDE"], "fastpath_full_record": True}
+    covered = _assignments()["TR_FASTPATH_ENABLER_INCLUDE"].split(",")[0]
+    assert Settings(_env_file=None, **deployed, fastpath_settle_mark_workspaces=covered)
+    with pytest.raises(ValueError, match="one the pilot covers"):
+        Settings(_env_file=None, **deployed, fastpath_settle_mark_workspaces=f"{covered},{workspace}")

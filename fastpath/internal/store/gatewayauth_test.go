@@ -243,14 +243,14 @@ const (
 		"terminal_at, payload, idempotency_fingerprint, finalization_outcome, " +
 		"finalized_cost_microdollars, started_at, heartbeat_seq, heartbeat_at, " +
 		"heartbeat_hash, selected_endpoint_id, delivered_usage, pricing_snapshot, " +
-		"stage_d_boot_kid, invocation_nonce, gateway_request_id, lease_id" +
+		"stage_d_boot_kid, invocation_nonce, gateway_request_id, lease_id, lease_mark" +
 		") VALUES (" +
 		"@authorization_id, @workspace_id, @key_hash, @reservation_id, @model_id, " +
 		"@provider, @usage_type, @estimated_microdollars, false, @created_at, " +
 		"NULL, @payload, @idempotency_fingerprint, @finalization_outcome, " +
 		"@finalized_cost_microdollars, @started_at, @heartbeat_seq, @heartbeat_at, " +
 		"@heartbeat_hash, @selected_endpoint_id, @delivered_usage, @pricing_snapshot, " +
-		"@stage_d_boot_kid, @invocation_nonce, @gateway_request_id, @lease_id" +
+		"@stage_d_boot_kid, @invocation_nonce, @gateway_request_id, @lease_id, @lease_mark" +
 		")"
 )
 
@@ -291,6 +291,7 @@ func pythonInsert(ctx context.Context, c *spanner.Client, a gwauth.Authorization
 				"invocation_nonce":            nonce,
 				"gateway_request_id":          nullString(a.GatewayRequestID),
 				"lease_id":                    spanner.NullString{StringVal: a.LeaseID, Valid: a.LeaseID != ""},
+				"lease_mark":                  spanner.NullString{StringVal: a.LeaseMark, Valid: a.LeaseMark != ""},
 			}},
 		})
 		return err
@@ -339,6 +340,7 @@ type goldenAuthorization struct {
 	StageDBootKid             string  `json:"stage_d_boot_kid"`
 	InvocationNonce           *string `json:"invocation_nonce"`
 	GatewayRequestID          *string `json:"gateway_request_id"`
+	LeaseMark                 string  `json:"lease_mark"`
 }
 
 type goldenReservationRow struct {
@@ -398,7 +400,7 @@ func (g goldenCase) rows() (gwauth.AuthorizationRow, gwauth.ReservationRow) {
 			EstimatedMicrodollars: a.EstimatedMicrodollars, CreatedAt: fromUS(a.CreatedAtUS), Payload: a.Payload,
 			IdempotencyFingerprint: a.IdempotencyFingerprint, StageDBootKid: a.StageDBootKid,
 			InvocationNonce: a.InvocationNonce, GatewayRequestID: a.GatewayRequestID,
-			PricingSnapshot: a.PricingSnapshot, HeartbeatSeq: a.HeartbeatSeq},
+			PricingSnapshot: a.PricingSnapshot, HeartbeatSeq: a.HeartbeatSeq, LeaseMark: a.LeaseMark},
 		gwauth.ReservationRow{ReservationID: r.ReservationID, WorkspaceID: r.WorkspaceID, KeyHash: r.KeyHash,
 			HoldUsageType: r.HoldUsageType, AuthorizationID: r.AuthorizationID, IdempotencyScope: r.IdempotencyScope,
 			IdempotencyFingerprint: r.IdempotencyFingerprint, ExpiresAt: fromUS(r.ExpiresAtUS)}
@@ -446,6 +448,7 @@ func (g goldenCase) want() AuthorizationForCompare {
 			DeliveredUsage: nullString(a.DeliveredUsage), PricingSnapshot: nullString(a.PricingSnapshot),
 			StageDBootKid: someString(a.StageDBootKid), InvocationNonce: nullString(a.InvocationNonce),
 			GatewayRequestID: nullString(a.GatewayRequestID),
+			LeaseMark:        spanner.NullString{StringVal: a.LeaseMark, Valid: a.LeaseMark != ""},
 		},
 		Reservation: &StoredReservation{
 			ReservationID: r.ReservationID, WorkspaceID: someString(r.WorkspaceID), KeyHash: someString(r.KeyHash),
@@ -558,7 +561,7 @@ func TestLeasedInsertWritesP1sRowsByteForByte(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nonces, streams, requestIDs := 0, 0, 0
+	nonces, streams, requestIDs, marked := 0, 0, 0, 0
 	leases := map[string]string{}
 	for _, g := range goldenAnswered(t) {
 		if g.Expect.ReservationRow.CreatedAt != "commit_timestamp" {
@@ -577,6 +580,9 @@ func TestLeasedInsertWritesP1sRowsByteForByte(t *testing.T) {
 		}
 		if a.GatewayRequestID != nil {
 			requestIDs++
+		}
+		if a.LeaseMark != "" {
+			marked++
 		}
 		if a.PricingSnapshot != nil && a.HeartbeatSeq != nil && *a.HeartbeatSeq == 0 {
 			streams++
@@ -607,6 +613,9 @@ func TestLeasedInsertWritesP1sRowsByteForByte(t *testing.T) {
 	}
 	if nonces == 0 {
 		t.Error("no golden case sends an invocation nonce: the typed column's non-NULL value went untested")
+	}
+	if marked == 0 {
+		t.Error("no golden case is marked: lease_mark went untested")
 	}
 	if streams == 0 {
 		t.Error("no golden case is a stream's: pricing_snapshot and heartbeat_seq went untested")
@@ -2696,6 +2705,17 @@ func TestIsOursChecksLeaseID(t *testing.T) {
 	nullLease.LeaseID = spanner.NullString{Valid: false}
 	if isOurs(a, nullLease) {
 		t.Fatal("row with NULL lease_id read as ours")
+	}
+	// Nor is one that is marked otherwise: it would have another write its records.
+	marked := match
+	marked.LeaseMark = someString("settle")
+	if isOurs(a, marked) {
+		t.Fatal("a marked row read as our unmarked one")
+	}
+	ourMark := a
+	ourMark.LeaseMark = "settle"
+	if !isOurs(ourMark, marked) || isOurs(ourMark, match) {
+		t.Fatal("our marked row is not the one that has the mark")
 	}
 
 	if emulator == nil {

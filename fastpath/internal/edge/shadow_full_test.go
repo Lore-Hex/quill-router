@@ -171,6 +171,7 @@ func storedRows(t *testing.T, c authorizeCase) store.AuthorizationForCompare {
 		DeliveredUsage: nstr(a, "delivered_usage"), PricingSnapshot: nstr(a, "pricing_snapshot"),
 		StageDBootKid: nstr(a, "stage_d_boot_kid"), InvocationNonce: nstr(a, "invocation_nonce"),
 		GatewayRequestID: nstr(a, "gateway_request_id"),
+		LeaseMark:        nstr(a, "lease_mark"),
 	}}
 	if len(r) > 0 {
 		rs, _ := r["settled"].(bool)
@@ -572,8 +573,9 @@ func TestEveryGoldenCaseThroughTheDecideShadow(t *testing.T) {
 	// fastpath_edge_streams, one composed for the shadow alone, and one
 	// unavailable; the two past the hold bound pass as stream.hold. With the
 	// policy's fastpath_stream_ceiling (section 12.4, PR 4) three more
-	// streams and one request that does not stream are answered.
-	if classes[ClassAgreeFull] != 203+31+1+5+2+notLeasedRows || rowsAgree != 203+31+1 || notLeasedRows != 1 ||
+	// streams and one request that does not stream are answered, and so are the
+	// settle marks' nine.
+	if classes[ClassAgreeFull] != 203+31+1+5+2+9+notLeasedRows || rowsAgree != 203+31+1+9 || notLeasedRows != 1 ||
 		affinityAgree != 18 || readBack != 1 ||
 		classes[ClassPythonUnavailable] != 2+1 || classes[ClassPythonAnsweredGoPassed+"."+PassEvaluate] != 1 ||
 		classes[ClassPythonAnsweredGoPassed+"."+PassStreamHold] != 2 {

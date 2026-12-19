@@ -203,8 +203,8 @@ from trusted_router.scopes import BATCH_SCOPE, SCOPE_INFERENCE, batch_marked, ba
 # Stable injected ports also consumed by the byte-pinned gateway regression oracle.
 from trusted_router.security import lookup_hash_api_key as lookup_hash_api_key
 from trusted_router.services import fastpath_frontdoor as _fastpath
-from trusted_router.services import fastpath_marks
 from trusted_router.services import (
+    fastpath_marks,
     federation,
     leased_wire,
     managed_key_cutovers,

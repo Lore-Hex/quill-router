@@ -281,6 +281,7 @@ func inputOf(t *testing.T, f goldenFile, snap snapshotFacts, c goldenCase) Compo
 		Estimate:               c.Expect.Estimate,
 		StageDReason:           stageDReason(t, f, c),
 		BootKid:                c.Boot.Kid,
+		MarksSettles:           policyMarks(t, c),
 	}
 	for _, h := range c.Request.Headers {
 		if h[0] == "idempotency-key" && strings.TrimSpace(h[1]) != "" {
@@ -325,6 +326,21 @@ func inputOf(t *testing.T, f goldenFile, snap snapshotFacts, c goldenCase) Compo
 	}
 	in.Candidates = candidatesOf(t, snap, c.Name, payload.Endpoints)
 	return in
+}
+
+// policyMarks is whether the case's policy has its workspace's settles marked.
+func policyMarks(t *testing.T, c goldenCase) bool {
+	t.Helper()
+	var policy routingsnapshot.EdgePolicy
+	for member, into := range map[string]any{"fastpath_settle_mark_workspaces": &policy.FastpathSettleMarkWorkspaces,
+		"fastpath_settle_mark_percent": &policy.FastpathSettleMarkPercent} {
+		if raw, ok := c.PolicyPatch[member]; ok {
+			if err := json.Unmarshal(raw, into); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return policy.MarksSettles(c.Facts.Key.WorkspaceID)
 }
 
 // candidatesOf is each endpoint's facts, the snapshot's, in the order given.
@@ -454,7 +470,7 @@ func TestEveryAnsweredCaseIsPythonsBytes(t *testing.T) {
 func TestEveryPayloadAndRowIsPythons(t *testing.T) {
 	f, snap := loadGoldens(t), loadSnapshot(t)
 	cases := answered(f)
-	payloads, rows := 0, 0
+	payloads, rows, marked := 0, 0, 0
 	for _, c := range cases {
 		_, composed := compose(t, f, snap, c)
 		a, r := composed.Authorization, composed.Reservation
@@ -491,6 +507,10 @@ func TestEveryPayloadAndRowIsPythons(t *testing.T) {
 				t.Errorf("%s: prices are frozen for %q, %v, want each of %q", c.Name, FrozenEndpoints(*a.PricingSnapshot), err, of.Endpoints)
 			}
 		}
+		if a.LeaseMark != "" {
+			gotA["lease_mark"] = a.LeaseMark
+			marked++
+		}
 		if a.HeartbeatSeq != nil {
 			gotA["heartbeat_seq"] = json.Number(strconv.FormatInt(*a.HeartbeatSeq, 10))
 		}
@@ -505,6 +525,10 @@ func TestEveryPayloadAndRowIsPythons(t *testing.T) {
 			"created_at": "commit_timestamp",
 		}
 		ok := true
+		if _, has := wantA["lease_mark"]; a.LeaseMark != "" && !has {
+			t.Errorf("%s: Go marks a row that Python does not", c.Name)
+			ok = false
+		}
 		for column, want := range wantA {
 			got, written := gotA[column]
 			if !written {
@@ -541,6 +565,9 @@ func TestEveryPayloadAndRowIsPythons(t *testing.T) {
 		if ok {
 			rows++
 		}
+	}
+	if marked == 0 {
+		t.Error("no case has a marked row")
 	}
 	t.Logf("%d of %d payloads byte-equal; %d of %d row pairs field-equal", payloads, len(cases), rows, len(cases))
 }

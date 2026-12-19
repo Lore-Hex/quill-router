@@ -280,12 +280,14 @@ MARKS_REFUSED: tuple[tuple[str, str], ...] = (
 )
 
 
+# The two workspaces that the list may name, and a hundred others.
+MARKS_ASKED = ("ws-synthetic-pilot-1", "ws-synthetic-pilot-2", *(f"ws-synthetic-{n:03d}" for n in range(100)))
+
+
 def settle_marks_cases() -> list[dict[str, object]]:
-    """Each settings' body, with who is marked of a hundred workspaces and the
-    two that the list may name, then one body with a member spelled every other
-    way."""
+    """Each settings' body, with who is marked of MARKS_ASKED, then one body with a
+    member spelled every other way."""
     cases: list[dict[str, object]] = []
-    asked = ["ws-synthetic-pilot-1", "ws-synthetic-pilot-2", *(f"ws-synthetic-{n:03d}" for n in range(100))]
     for named, percent in MARK_SETTINGS:
         settings = fixture_settings(
             fastpath_settle_mark_workspaces=named, fastpath_settle_mark_percent=percent, fastpath_full_record=True)
@@ -293,7 +295,7 @@ def settle_marks_cases() -> list[dict[str, object]]:
         if not named and not percent and body != render_body().decode("ascii"):
             raise AssertionError("the body that marks none is not the golden body")
         cases.append({"name": f"publisher:{named or 'none'}:{percent}", "body": body, "accept": True,
-                      "workspaces": asked, "marked": [w for w in asked if settings.fastpath_marks_settles_of(w)]})
+                      "marked": [w for w in MARKS_ASKED if settings.fastpath_marks_settles_of(w)]})
     full = next(c["body"] for c in cases if c["name"] == "publisher:ws-synthetic-pilot-1:10")
     assert isinstance(full, str)
     written = {"workspaces": '["ws-synthetic-pilot-1"]', "percent": "10"}
@@ -310,7 +312,7 @@ def render_settle_marks() -> str:
     """The cases, with the shares that a step's hundredth is taken from."""
     shares = [{"id": f"gwa-{n:032x}", "step": step, "share": share(f"gwa-{n:032x}", step)}
               for step in (STEP_SETTLES, STEP_SETTLES + 3) for n in range(250)]
-    return json.dumps({"generator": GENERATOR, "cases": settle_marks_cases(), "shares": shares},
+    return json.dumps({"generator": GENERATOR, "asked": MARKS_ASKED, "cases": settle_marks_cases(), "shares": shares},
                       indent=1, sort_keys=True) + "\n"
 
 
