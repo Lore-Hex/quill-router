@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import inspect
 import itertools
 import queue
 import threading
@@ -28,9 +29,9 @@ from tests.real_time_free import (
     record_waits,
     take_late_answers,
 )
-from trusted_router import storage_gcp_io
+from trusted_router import request_body_limit, storage_gcp_io
 from trusted_router import storage_gcp_leased_key_usage as usage
-from trusted_router.services import fastpath_frontdoor
+from trusted_router.services import fastpath_frontdoor, safe_egress
 
 SHORT = 1e-6
 
@@ -558,3 +559,17 @@ def test_the_fixtures_are_on_for_every_test() -> None:
     assert 0 < (usage.time.monotonic() + usage.WAIT_SECONDS) - usage.time.monotonic() <= usage.WAIT_SECONDS
     for of in (fastpath_frontdoor.FrontDoorClient, usage.LeasedKeyUsageShardCache):
         assert of.__init__.__kwdefaults__["clock"] is StillTime.monotonic
+
+
+@pytest.mark.parametrize("module", [request_body_limit, safe_egress])
+def test_what_is_here_already_comes_in_any_limit_that_is_not_spent(module) -> None:
+    async def here() -> str:
+        await asyncio.sleep(0)
+        return "here"
+
+    assert asyncio.run(module.asyncio.wait_for(here(), timeout=1e-9)) == "here"
+    assert asyncio.run(module.asyncio.wait_for(here(), timeout=None)) == "here"
+    late = here()
+    with pytest.raises(TimeoutError):
+        asyncio.run(module.asyncio.wait_for(late, timeout=0))
+    assert inspect.getcoroutinestate(late) == inspect.CORO_CLOSED
