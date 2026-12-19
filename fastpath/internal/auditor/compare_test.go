@@ -2020,6 +2020,7 @@ func TestCompareTakesNoChargeOfALeaseForTheCustomersOwnKey(t *testing.T) {
 }
 
 // Python finalizes a count below nought as nought, and its generation keeps it.
+// Only a cached count can be, by one of its older names.
 func TestCompareTakesACountBelowNoughtAsPythonDoes(t *testing.T) {
 	older := loadFullRecordVectors(t)[0].Record
 	for finalized, member := range map[string]string{"finalized_input_tokens": "tokens_prompt",
@@ -2027,11 +2028,11 @@ func TestCompareTakesACountBelowNoughtAsPythonDoes(t *testing.T) {
 		"finalized_cached_input_tokens": "cached_input_tokens"} {
 		for _, tc := range []struct {
 			count, as any
-			equal     bool
-		}{{-2, 0, true}, {-2, -2, false}, {-2, 2, false}, {7, 7, true}, {7, 0, false}, {nil, nil, false},
+			agree     bool
+		}{{-2, 0, true}, {-2, -2, false}, {-2, 2, false}, {7, 7, true}, {7, 0, false},
 			// Python writes a count as a whole number, though two fractions agree.
-			{json.Number("7.0"), json.Number("7.0"), false}, {json.Number("7.5"), json.Number("7.5"), false},
-			{"7", "7", false}} {
+			{nil, nil, true}, {json.Number("7.0"), json.Number("7.0"), true}, {json.Number("7.5"), json.Number("7.5"), true},
+			{"7", "7", true}} {
 			t.Run(fmt.Sprintf("%s/%v_as_%v", member, tc.count, tc.as), func(t *testing.T) {
 				counts := func(p map[string]any) { p[member] = tc.count }
 				finalizes := func(p map[string]any) { p[finalized] = tc.as }
@@ -2045,14 +2046,18 @@ func TestCompareTakesACountBelowNoughtAsPythonDoes(t *testing.T) {
 					f.store.auths[rec.AuthorizationID], f.store.gens[rec.Generation.GenerationID] = row, gen
 				})
 				const subject = "gwa-vec-older lease_auth=lease-1"
-				switch _, whole := tc.count.(int); {
-				case tc.equal:
-					f.want(t, one(counted{compared: 1, equal: 1}))
-				case whole:
-					f.wantDiffs(t, subject, "record.authorization.payload."+finalized)
-				default:
-					f.wantDiffs(t, subject, "record.generation.payload."+member)
+				var fields []string
+				if _, whole := tc.count.(int); !whole || tc.count == -2 && member != "cached_input_tokens" {
+					fields = append(fields, "record.generation.payload."+member)
 				}
+				if !tc.agree {
+					fields = append(fields, "record.authorization.payload."+finalized)
+				}
+				if fields != nil {
+					f.wantDiffs(t, subject, fields...)
+					return
+				}
+				f.want(t, one(counted{compared: 1, equal: 1}))
 			})
 		}
 	}
