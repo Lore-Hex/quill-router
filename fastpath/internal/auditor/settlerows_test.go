@@ -1251,6 +1251,36 @@ func TestNoMoreIsRefusedInASweepThanMayBe(t *testing.T) {
 	}
 }
 
+// A sweep comes to every settle that none has tried before it tries one again that
+// was refused, also where a read ends before it has all that it was asked for.
+func TestASweepTriesAgainOnlyOnceItHasTriedAll(t *testing.T) {
+	defer func(was int) { recordBatch.bytes = was }(recordBatch.bytes)
+	const n = store.MaxSettleWinners + 8
+	b := newPackBench(t, n)
+	recordBatch.bytes = 1 // A record each.
+	bad := func(id string) bool { return id < fmt.Sprintf("lease-%03d", maxRefused) }
+	b.store.fail = func(won []store.WonSettle) error {
+		if bad(won[0].Winner.AuthorizationID) {
+			return status.Error(codes.InvalidArgument, "")
+		}
+		return nil
+	}
+	b.do(t, false)
+	if len(b.store.sent) != maxRefused {
+		t.Fatalf("the first sweep sent %d", len(b.store.sent))
+	}
+	b.store.sent = nil
+	b.do(t, false)
+	if len(b.store.sent) != n {
+		t.Fatalf("the second sweep sent %d", len(b.store.sent))
+	}
+	for i, won := range b.store.sent {
+		if id := won[0].Winner.AuthorizationID; bad(id) != (i >= n-maxRefused) {
+			t.Errorf("%s was sent as number %d", id, i)
+		}
+	}
+}
+
 // However many of a batch are refused, and whichever, each of the others is written
 // after a few sweeps, and none that is refused is taken for done.
 func TestSettleWriterComesToEverySettleThatCanBeWritten(t *testing.T) {
