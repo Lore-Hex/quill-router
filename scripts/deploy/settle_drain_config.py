@@ -40,7 +40,7 @@ COPIED = ("TR_GCP_PROJECT_ID", "TR_SPANNER_INSTANCE_ID", "TR_SPANNER_DATABASE_ID
 # Only "true" and "false" are copied, stricter than Settings (which also reads
 # "True", "1" and the like, and refuses an empty value): anything else stops
 # the deploy rather than reach the worker in a spelling it might read otherwise.
-OPTIONAL_COPIED_BOOLS = ("TR_FASTPATH_FULL_RECORD",)
+OPTIONAL_COPIED_BOOLS = ("TR_FASTPATH_FULL_RECORD", "TR_FASTPATH_MARKED_SETTLES", "TR_FASTPATH_SETTLE_FOLLOWUPS")
 
 
 def worker_plan(revision: dict[str, Any]) -> dict[str, Any]:

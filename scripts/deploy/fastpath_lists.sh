@@ -42,3 +42,14 @@ TR_FASTPATH_PILOT_EXCLUDE="91d7810e-93b2-4c37-b1bd-ba9227585416,d385c399-b245-41
 # holds the two in step, so a workspace added here goes there too (or on the
 # overlap list, to take async settle instead).
 TR_FASTPATH_ENABLER_INCLUDE="45819281-0ce9-4811-a0cd-c660ab3a116d,84cbb802-e054-486a-9226-e3cda4a799fb,8b682b96-d8ef-4631-b0ee-bbf41816f1f8"
+
+# TR_FASTPATH_SETTLE_MARK_WORKSPACES and TR_FASTPATH_SETTLE_MARK_PERCENT: whose
+# settles the lease's auditor records in place of Python (step 8 of
+# docs/design/fast-admission-terminals.md; services/fastpath_marks.py): the
+# workspaces named, comma-separated, each one that the pilot covers, and a
+# percent of all workspaces, by a hash of the id. Rendered by rollout.sh, for
+# Python's own admissions and, through the edge policy, for the edge's. Nobody
+# yet. docs/runbooks/fastpath-deploy.md, "Marking settles", has the steps, and
+# how to stop: empty and 0 here stop new marks, and what is marked stays so.
+TR_FASTPATH_SETTLE_MARK_WORKSPACES=""
+TR_FASTPATH_SETTLE_MARK_PERCENT="0"

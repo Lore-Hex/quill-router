@@ -20,7 +20,8 @@ from trusted_router.config import Settings
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = "scripts/deploy/settle_drain_worker.sh"
-worker_plan = runpy.run_path(str(ROOT / "scripts/deploy/settle_drain_config.py"))["worker_plan"]
+CONFIG = runpy.run_path(str(ROOT / "scripts/deploy/settle_drain_config.py"))
+worker_plan = CONFIG["worker_plan"]
 
 
 def router_revision():
@@ -72,50 +73,60 @@ def test_worker_plan_rejects_ambiguous_or_unreleased_router(mutation):
         worker_plan(revision)
 
 
+# Each switch that the worker takes from the router's revision.
+COPIED_SWITCHES = ("TR_FASTPATH_FULL_RECORD", "TR_FASTPATH_MARKED_SETTLES", "TR_FASTPATH_SETTLE_FOLLOWUPS")
+
+
+def test_the_worker_copies_these_switches_alone():
+    assert CONFIG["OPTIONAL_COPIED_BOOLS"] == COPIED_SWITCHES
+
+
+@pytest.mark.parametrize("name", COPIED_SWITCHES)
 @pytest.mark.parametrize(
-    ("raw_value", "expected_env", "expected_bool"),
-    [
-        (None, "false", False),
-        ("", "false", False),
-        ("false", "false", False),
-        ("true", "true", True),
-    ],
+    ("raw_value", "expected"),
+    [(None, "false"), ("", "false"), ("false", "false"), ("true", "true")],
 )
-def test_worker_plan_copies_optional_fastpath_full_record(raw_value, expected_env, expected_bool):
+def test_worker_plan_copies_each_optional_switch(name, raw_value, expected):
     revision = router_revision()
     env_list = revision["spec"]["containers"][0]["env"]
+    # A marked settle needs the full record, in the worker as in the router.
+    others = {"TR_FASTPATH_FULL_RECORD": "true"} if name == "TR_FASTPATH_MARKED_SETTLES" else {}
+    env_list += [{"name": other, "value": value} for other, value in others.items()]
     if raw_value is not None:
-        env_list.append({"name": "TR_FASTPATH_FULL_RECORD", "value": raw_value})
+        env_list.append({"name": name, "value": raw_value})
     plan = worker_plan(revision)
-    assert plan["env"]["TR_FASTPATH_FULL_RECORD"] == expected_env
+    assert {switch: plan["env"][switch] for switch in COPIED_SWITCHES} == {
+        **dict.fromkeys(COPIED_SWITCHES, "false"), **others, name: expected}
     cfg = Settings(
         sentry_dsn="https://public@example.com/1",
-        **{name.removeprefix("TR_").lower(): value for name, value in plan["env"].items()},
+        **{env.removeprefix("TR_").lower(): value for env, value in plan["env"].items()},
     )
-    assert cfg.fastpath_full_record is expected_bool
+    assert getattr(cfg, name.removeprefix("TR_").lower()) is (expected == "true")
 
 
-def test_worker_plan_copies_the_setting_named_in_any_case():
+@pytest.mark.parametrize("name", COPIED_SWITCHES)
+def test_worker_plan_copies_the_setting_named_in_any_case(name):
     revision = router_revision()
-    revision["spec"]["containers"][0]["env"].append({"name": "tr_fastpath_full_record", "value": "true"})
-    assert worker_plan(revision)["env"]["TR_FASTPATH_FULL_RECORD"] == "true"
-    revision["spec"]["containers"][0]["env"].append({"name": "TR_FASTPATH_FULL_RECORD", "value": "false"})
-    with pytest.raises(ValueError, match="ambiguous plain setting: TR_FASTPATH_FULL_RECORD"):
+    revision["spec"]["containers"][0]["env"].append({"name": name.lower(), "value": "true"})
+    assert worker_plan(revision)["env"][name] == "true"
+    revision["spec"]["containers"][0]["env"].append({"name": name, "value": "false"})
+    with pytest.raises(ValueError, match=f"ambiguous plain setting: {name}"):
         worker_plan(revision)
 
 
+@pytest.mark.parametrize("name", COPIED_SWITCHES)
 @pytest.mark.parametrize(
     "entry",
     [
-        {"name": "TR_FASTPATH_FULL_RECORD", "value": "1"},
-        {"name": "TR_FASTPATH_FULL_RECORD", "value": "true|TR_ENVIRONMENT=dev"},
-        {"name": "TR_FASTPATH_FULL_RECORD", "valueFrom": {"secretKeyRef": {"name": "s", "key": "1"}}},
+        {"value": "1"},
+        {"value": "true|TR_ENVIRONMENT=dev"},
+        {"valueFrom": {"secretKeyRef": {"name": "s", "key": "1"}}},
     ],
 )
-def test_worker_plan_rejects_invalid_fastpath_full_record(entry):
+def test_worker_plan_rejects_a_switch_it_cannot_read(name, entry):
     revision = router_revision()
-    revision["spec"]["containers"][0]["env"].append(entry)
-    with pytest.raises(ValueError, match="TR_FASTPATH_FULL_RECORD"):
+    revision["spec"]["containers"][0]["env"].append({"name": name, **entry})
+    with pytest.raises(ValueError, match=name):
         worker_plan(revision)
 
 

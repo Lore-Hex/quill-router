@@ -796,6 +796,105 @@ settles has it on. In order:
 A later deploy of any of these is read again by 4. The setting goes off in the
 order that a rollback has (above).
 
+## Marking settles
+
+A settle whose authorization was marked when it was admitted is recorded by its
+lease's auditor, in place of Python (`docs/design/fast-admission-terminals.md`
+section 4.1, and section 8, step 8). A row keeps the mark that it was admitted
+with, so no setting changes one that is open. Whom new marks go to is
+`TR_FASTPATH_SETTLE_MARK_WORKSPACES` and `TR_FASTPATH_SETTLE_MARK_PERCENT`, in
+`scripts/deploy/fastpath_lists.sh`.
+
+**Everything that reads a mark is live before the first one.** In order:
+
+1. The table `tr_settle_followup` and its index are there
+   (`scripts/deploy/migrate_fastpath.sh`, which says `already present`).
+2. The pin of a release that writes settles, whose unit passes `-write-settles`,
+   is taken by every node and the load generator ("Taking a pinned release").
+   Until this is so on every one, no router has `TR_FASTPATH_MARKED_SETTLES` on: with it
+   a router's calls name their row, which an older front door refuses.
+   **Gate:** on every node `/opt/fastpath/release` is the pin, the binary that
+   runs is the installed one (step 3 of "Taking a pinned release"), and this
+   prints `-write-settles`:
+
+   ```bash
+   sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\0' '\n' | grep -x -e '-write-settles'
+   ```
+
+3. The routers of every region roll out with `TR_FASTPATH_MARKED_SETTLES` and
+   `TR_FASTPATH_SETTLE_FOLLOWUPS` true and nobody marked, and then the settle
+   drain is deployed, which copies both.
+   **Gate:** the loop of "Turning the full record on", step 4, with each of the
+   two names in place of `TR_FASTPATH_FULL_RECORD`, prints `['true']` for every
+   service, and the revisions before have drained away. The fleet page's
+   `scheduler:settle-followups` is fresh.
+4. Before the first mark, the rest of the gate of step 8 in the design: step 7's
+   day has counted, and the calendar's cases, the faults and the models' traces
+   have passed on the releases that run (section 8.1).
+
+**Then mark**, each size by a change of `scripts/deploy/fastpath_lists.sh` and
+its deploy to every region: one workspace by name; from the time that its day
+has the numbers that section 8.1 asks for, a tenth (`10`); and the next day all
+(`100`). A hundredth of all authorizations stays with Python at every size, as
+the reference. A node takes the new list with its next edge policy, within two
+minutes of the last region's deploy.
+
+**While any row is marked**, all of these hold, and a day with one that does not
+is not a day that counts:
+
+- `settle_quarantined`, `pending_work_overdue`, `record_compare_diff` and the
+  follow-ups' page have not fired (`fastpath-alerts.md`).
+- 99% of records are written in 30 seconds, and none after two minutes, by the
+  comparer's `over_30s` and `over_2m`.
+- The number of open marked rows goes down as well as up. It is read by its
+  index, and is small (those in flight, and the few that the auditor has not
+  reached):
+
+  ```bash
+  gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \
+    --project=quill-cloud-proxy --priority=low --timeout=10s \
+    --sql="SELECT COUNT(*) AS open_marked FROM tr_gateway_authorization@{FORCE_INDEX=tr_gateway_authorization_by_mark} WHERE lease_mark = 'settle' AND settled = FALSE"
+  ```
+
+### Stopping, and going back
+
+To stop, set the list to `""` and the percent to `"0"` in
+`scripts/deploy/fastpath_lists.sh` and deploy every region. New requests are
+Python's again two minutes after the last of them. Nothing else moves: what is
+marked stays marked, and its auditor writes it. This is enough for a fault in the
+new path, and it is all that is done in a hurry.
+
+**No release or setting below goes back while a marked row is open or could still
+be inserted.** A front door or a router from before reads a marked row's envelope
+or the row itself as broken, or answers its settle from an intent that a crash
+loses. So, only if one has to go back, and in this order:
+
+1. Stop, as above, and let T be two minutes after the last region's deploy.
+2. An hour after T, run the census with that T until it exits 0 with `-yes`
+   ("Running the lease census"). Its floors refuse an insert that a paused
+   process could still make. No ticket of a marked row is left by then either.
+3. Wait until no marked row is open (the count above is 0). A row in
+   `tr_lease_quarantine` stays open until it is written: mend it first
+   (`fastpath-alerts.md`, `settle_quarantined`).
+4. Wait until no follow-up waits:
+
+   ```bash
+   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \
+     --project=quill-cloud-proxy --priority=low --timeout=10s \
+     --sql="SELECT COUNT(*) AS waiting FROM tr_settle_followup@{FORCE_INDEX=tr_settle_followup_by_due} WHERE due_shard BETWEEN 0 AND 15 AND due_at IS NOT NULL"
+   ```
+
+5. Set `TR_FASTPATH_MARKED_SETTLES` to false in `scripts/deploy/rollout.sh` (and
+   in `tests/test_fastpath_lists.py`, which holds it there), deploy every region
+   and then the settle drain, and check by the loop of step 3 above that no
+   revision with it on serves. `TR_FASTPATH_SETTLE_FOLLOWUPS` may go off with it.
+   The settlement status reads stay as they are: a settled marked row has no
+   intent, and a router from before them would call it not found.
+6. Only then take a node back to a release that does not write settles, every
+   one of them and the load generator, with the unit's `-write-settles` gone from
+   the same pin. A router never goes back past the first release that reads the
+   mark.
+
 ## Turning the fleet audit on
 
 The fleet audit (`docs/design/fast-admission-widening.md` §7,
