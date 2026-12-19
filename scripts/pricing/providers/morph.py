@@ -1,7 +1,8 @@
-"""Morph's authenticated inventory, with JSON rates before published page rates."""
+"""Morph's authenticated inventory, priced only from its public JSON feed."""
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,6 @@ from scripts.pricing.base import (
     ModelPrice,
     ProviderPricingResult,
     fetch_json,
-    fetch_provider,
     validate,
 )
 from scripts.pricing.catalog_pages import catalog_get
@@ -30,7 +30,6 @@ from trusted_router.provider_contracts import DEEPSEEK_FLASH_1214
 
 SLUG = "morph"
 MODELS_URL = "https://api.morphllm.com/v1/models"
-URL = "https://www.morphllm.com/pricing"
 RATES_URL = "https://www.morphllm.com/api/models/json"
 _FLASH_NATIVE = "morph-dsv41flash-1214"
 MANIFEST_PATH = (
@@ -100,34 +99,53 @@ def _interactive_price(row: dict[str, Any]) -> ModelPrice:
     return price
 
 
-def _live_prices(natives: set[str]) -> tuple[dict[str, ModelPrice], set[str], set[str]]:
-    # The batch rows reuse the interactive IDs. Only absent rates may
-    # fall back to the page, never bad data or a negative readiness flag.
-    direct: dict[str, ModelPrice] = {}
+def _has_id(row: object) -> bool:
+    return isinstance(row, dict) and isinstance(row.get("id"), str) and bool(row["id"].strip())
+
+
+def _offered_models() -> set[str]:
+    """Models on sale, or delisted by an earlier miss. Forgetting the delisted ones
+    would let a feed that shrinks a little each hour delist everything."""
+    if not MANIFEST_PATH.exists():
+        return set()
+    rows = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))["models"]
+    return {row["id"] for row in rows
+            if row.get("routable") is not False or row.get("routable_reason") == "delisted-upstream"}
+
+
+def _live_prices(natives: set[str]) -> tuple[dict[str, ModelPrice], set[str]]:
+    """Rates and not-ready models. A listed model with no rate gets neither, so
+    the manifest writer counts it as missing and delists it on the second miss."""
+    prices: dict[str, ModelPrice] = {}
     unavailable: set[str] = set()
-    rows = fetch_json(RATES_URL)["data"]
+    feed = fetch_json(RATES_URL, single_page=True)
+    # Morph sends one complete list. Anything else, such as page markers, may
+    # be part of it, and a missing model would be delisted.
+    if not isinstance(feed, dict) or feed.keys() - {"object"} != {"data"}:
+        raise ValueError("morph: JSON price feed is not one plain list")
+    rows = feed["data"]
     if not isinstance(rows, list) or not rows:
         raise ValueError("morph: empty JSON price feed")
+    if not all(_has_id(row) for row in rows):
+        raise ValueError("morph: JSON price feed has a row without a model ID")
     for row in rows:
         native = row["id"]
+        # The batch rows reuse the interactive IDs.
         if native not in natives or row.get("variant"):
             continue
         mid = _NATIVE_TO_MODEL_ID[native]
-        if mid in direct:
+        if mid in prices:
             raise ValueError(f"morph: duplicate interactive price for {native}")
-        direct[mid] = _interactive_price(row)
+        prices[mid] = _interactive_price(row)
         if row.get("is_ready", native in {"morph-v3-fast", "morph-v3-large"}) is not True:
             unavailable.add(mid)
-    missing = {_NATIVE_TO_MODEL_ID[native] for native in natives} - direct.keys()
-    if DEEPSEEK_FLASH_1214 in missing:
-        raise ValueError("morph: no interactive 1214 rate")
-    if not missing:
-        return direct, set(), unavailable
-    page = fetch_provider(
-        slug=SLUG, url=URL, expected_models=sorted(missing), accepted_status_codes=frozenset({429}),
-    )
-    fallback = {mid: page.prices[mid] for mid in missing & page.prices.keys()}
-    return direct | fallback, set(fallback), unavailable
+    # Morph still lists these, so half our offers without a rate is a broken
+    # feed, not a retirement. Fail and keep published prices.
+    offered = {_NATIVE_TO_MODEL_ID[native] for native in natives} & _offered_models()
+    unpriced = offered - prices.keys()
+    if len(unpriced) > 1 and len(unpriced) * 2 >= len(offered):
+        raise ValueError(f"morph: JSON price feed lacks {len(unpriced)} of {len(offered)} offered models")
+    return prices, unavailable
 
 
 def fetch() -> ProviderPricingResult:
@@ -154,13 +172,11 @@ def fetch() -> ProviderPricingResult:
         payload = response.json()
 
     rows = payload.get("data") if isinstance(payload, dict) else payload
-    live_rows = {
-        row["id"]: row
-        for row in rows
-        if isinstance(row, dict) and isinstance(row.get("id"), str)
-    } if isinstance(rows, list) else {}
+    if not isinstance(rows, list) or not all(_has_id(row) for row in rows):
+        raise ValueError("morph: model list has a row without a model ID")
+    live_rows = {row["id"]: row for row in rows}
     discovered: dict[str, dict[str, Any]] = {}
-    prices, fallback, unavailable = _live_prices(live_rows.keys() & _NATIVE_TO_MODEL_ID.keys())
+    prices, unavailable = _live_prices(live_rows.keys() & _NATIVE_TO_MODEL_ID.keys())
     for native_id, model_id in _NATIVE_TO_MODEL_ID.items():
         if model_id not in prices:
             continue
@@ -170,7 +186,7 @@ def fetch() -> ProviderPricingResult:
             "upstream_id": native_id,
             "display_name": native_id,
             "context_length": _CONTEXT_LENGTHS[native_id],
-            "pricing_source": URL if model_id in fallback else RATES_URL,
+            "pricing_source": RATES_URL,
             "endpoints": ["chat/completions"],
         }
         if native_id == "morph-ergo":
@@ -202,7 +218,7 @@ def fetch() -> ProviderPricingResult:
         source="api",
         price_holds={mid: discovered[mid]["routable_reason"] for mid in (checked - healthy) | unavailable},
         fetched_url=RATES_URL,
-        notes=[f"{len(prices) - len(fallback)} JSON rates; {len(fallback)} page rates; {len(unavailable)} not ready"],
+        notes=[f"{len(prices)} JSON rates; {len(unavailable)} not ready"],
     )
 
 

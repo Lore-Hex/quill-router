@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -322,7 +323,7 @@ func TestASettleMovesTheBooks(t *testing.T) {
 		synctest.Wait()
 		select {
 		case out := <-done:
-			if out != (Outcome{Kind: record.Settle, Charge: 250}) {
+			if !reflect.DeepEqual(out, Outcome{Kind: record.Settle, Charge: 250, Digest: sum("d1")}) {
 				t.Fatalf("the settle: %+v", out)
 			}
 		default:
@@ -381,10 +382,10 @@ func TestTheFirstTerminalWins(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, err := f.lease.Refund(ctx, a)
-	if err != nil || out != (Outcome{Kind: record.Settle, Charge: 300}) {
+	if err != nil || !reflect.DeepEqual(out, Outcome{Kind: record.Settle, Charge: 300, Digest: sum("d")}) {
 		t.Fatalf("a refund after the settle: %+v %v", out, err)
 	}
-	if again, err := f.lease.Settle(ctx, a, 900, sum("other")); err != nil || again != out {
+	if again, err := f.lease.Settle(ctx, a, 900, sum("other")); err != nil || !reflect.DeepEqual(again, out) {
 		t.Fatalf("a second settle: %+v %v", again, err)
 	}
 	if n := len(f.log.records(t, "lease-1")); n != 1 {
@@ -670,7 +671,7 @@ func TestAnAnswerAfterTheCutoffIsRecorded(t *testing.T) {
 		synctest.Wait()
 		select {
 		case out := <-got:
-			if out != (Outcome{Kind: record.Settle, Charge: 80, Recorded: true}) {
+			if !reflect.DeepEqual(out, Outcome{Kind: record.Settle, Charge: 80, Digest: sum("d"), Recorded: true}) {
 				t.Fatalf("a settle acknowledged past the cutoff: %+v", out)
 			}
 		default:
@@ -961,7 +962,7 @@ func TestARecordPastTheCutoffWaitsForARenewal(t *testing.T) {
 		if len(recs) != 2 || recs[0].Seq != 1 || recs[0].Auth != a || recs[1].Seq != 2 || recs[1].Auth != b {
 			t.Fatalf("the log after the renewal: %+v", recs)
 		}
-		if out, err := f.lease.Settle(ctx, a, 50, sum("a")); err != nil || out != (Outcome{Kind: record.Settle, Charge: 50}) {
+		if out, err := f.lease.Settle(ctx, a, 50, sum("a")); err != nil || !reflect.DeepEqual(out, Outcome{Kind: record.Settle, Charge: 50, Digest: sum("a")}) {
 			t.Fatalf("a retry of the first settle: %+v %v", out, err)
 		}
 	})
@@ -1004,7 +1005,7 @@ func TestEachRepublishIsBeforeTheCutoff(t *testing.T) {
 		for i := range auths {
 			err := <-answers[i]
 			switch {
-			case i == 0 && (err != nil || outcomes[0] != (Outcome{Kind: record.Settle, Charge: 10, Recorded: true})):
+			case i == 0 && (err != nil || !reflect.DeepEqual(outcomes[0], Outcome{Kind: record.Settle, Charge: 10, Digest: sum(auths[0]), Recorded: true})):
 				t.Errorf("the settle republished at 57.5 s and acknowledged at 58.5 s: %+v %v", outcomes[0], err)
 			case i > 0 && !errors.Is(err, ErrPastCutoff):
 				t.Errorf("settle %d, not republished by the cutoff: %v", i, err)
@@ -1065,7 +1066,7 @@ func TestALetLeaseAnswersAsPastItsCutoff(t *testing.T) {
 	if _, err := f.lease.Admit(Admission{Estimate: 1, Boot: boot}); !errors.Is(err, ErrPastCutoff) {
 		t.Fatalf("an admission after a renewal: %v", err)
 	}
-	if out, err := f.lease.Settle(ctx, settled, 10, sum("s")); err != nil || out != (Outcome{Kind: record.Settle, Charge: 10}) {
+	if out, err := f.lease.Settle(ctx, settled, 10, sum("s")); err != nil || !reflect.DeepEqual(out, Outcome{Kind: record.Settle, Charge: 10, Digest: sum("s")}) {
 		t.Fatalf("the settle decided before: %+v %v", out, err)
 	}
 	if n := len(f.log.records(t, "lease-1")); n != 1 {

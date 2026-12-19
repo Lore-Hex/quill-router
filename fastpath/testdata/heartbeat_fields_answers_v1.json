@@ -28,7 +28,8 @@
           },
           "endpoint": "ep-1",
           "charge": 31
-        }
+        },
+        "digest": null
       },
       "reason": "Won snapshot reap with matching charge and positive sequence."
     },
@@ -57,7 +58,8 @@
           },
           "endpoint": "ep-zero",
           "charge": 0
-        }
+        },
+        "digest": null
       },
       "reason": "Won snapshot reap with all-zero counts and explicit zero charge."
     },
@@ -86,7 +88,8 @@
           },
           "endpoint": "ep-big",
           "charge": 9007199254740993
-        }
+        },
+        "digest": null
       },
       "reason": "Won snapshot reap with integers above 2^53 and input plus output equal to MaxInt64."
     },
@@ -115,7 +118,8 @@
           },
           "endpoint": "ep-max",
           "charge": 9223372036854775807
-        }
+        },
+        "digest": null
       },
       "reason": "Won snapshot reap with MaxInt64 counts, charge and sequence."
     },
@@ -144,7 +148,8 @@
           },
           "endpoint": "ep-1",
           "charge": 31
-        }
+        },
+        "digest": null
       },
       "reason": "Settled snapshot reap with known matching cost."
     },
@@ -162,7 +167,8 @@
         "cost": 0,
         "cost_known": true,
         "snapshot_seq": 0,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Settled zero reap emits literal SnapshotSeq 0 with explicit zero Cost."
     },
@@ -180,7 +186,8 @@
         "cost": 0,
         "cost_known": false,
         "snapshot_seq": null,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Legacy won reap omits snapshot fields and stays undecided even when charge is 0."
     },
@@ -198,7 +205,8 @@
         "cost": 0,
         "cost_known": false,
         "snapshot_seq": 2,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Won reap with positive sequence and no snapshot stays undecided."
     },
@@ -216,7 +224,8 @@
         "cost": 0,
         "cost_known": true,
         "snapshot_seq": null,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Legacy settled reap with known zero cost and absent sequence stays undecided."
     },
@@ -234,7 +243,8 @@
         "cost": 31,
         "cost_known": true,
         "snapshot_seq": 2,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Settled reap with positive sequence and no snapshot stays undecided."
     },
@@ -252,7 +262,8 @@
         "cost": 0,
         "cost_known": false,
         "snapshot_seq": null,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Legacy settled reap with unknown cost and zero Cost."
     },
@@ -270,7 +281,8 @@
         "cost": 0,
         "cost_known": false,
         "snapshot_seq": null,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Non-reap won settle without snapshot fields."
     },
@@ -288,7 +300,8 @@
         "cost": 0,
         "cost_known": false,
         "snapshot_seq": null,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Non-reap won answer carrying outcome settle and neither reap marker stays accepted."
     },
@@ -306,7 +319,8 @@
         "cost": 0,
         "cost_known": false,
         "snapshot_seq": null,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Recorded terminal answer."
     },
@@ -324,7 +338,8 @@
         "cost": 0,
         "cost_known": false,
         "snapshot_seq": null,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Failed terminal answer."
     },
@@ -342,7 +357,8 @@
         "cost": 0,
         "cost_known": false,
         "snapshot_seq": null,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Invalid terminal answer."
     },
@@ -360,7 +376,8 @@
         "cost": 0,
         "cost_known": false,
         "snapshot_seq": null,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Settled terminal answer with pending outcome."
     },
@@ -387,7 +404,8 @@
           },
           "endpoint": "ep-1",
           "charge": 31
-        }
+        },
+        "digest": null
       },
       "reason": "Settled disposition snapshot reap with known matching cost."
     },
@@ -414,7 +432,8 @@
           },
           "endpoint": "ep-zero",
           "charge": 0
-        }
+        },
+        "digest": null
       },
       "reason": "Disposition snapshot reap with zero charge omits Cost on the wire and stays accepted."
     },
@@ -441,7 +460,8 @@
           },
           "endpoint": "ep-big",
           "charge": 9007199254740993
-        }
+        },
+        "digest": null
       },
       "reason": "Disposition snapshot reap with integers above 2^53."
     },
@@ -457,7 +477,8 @@
         "cost": 0,
         "cost_known": true,
         "snapshot_seq": 0,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Disposition zero reap omits zero Cost and emits literal SnapshotSeq 0."
     },
@@ -473,7 +494,8 @@
         "cost": 0,
         "cost_known": true,
         "snapshot_seq": null,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Legacy disposition reap with CostKnown true and omitted zero Cost."
     },
@@ -489,7 +511,8 @@
         "cost": 31,
         "cost_known": true,
         "snapshot_seq": 3,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Disposition reap with positive sequence and no snapshot stays undecided."
     },
@@ -505,7 +528,8 @@
         "cost": 0,
         "cost_known": false,
         "snapshot_seq": null,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Legacy disposition reap with unknown cost."
     },
@@ -521,7 +545,8 @@
         "cost": 0,
         "cost_known": true,
         "snapshot_seq": null,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Released disposition with omitted zero Cost."
     },
@@ -537,7 +562,8 @@
         "cost": 0,
         "cost_known": false,
         "snapshot_seq": null,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Pending disposition without outcome, cost or snapshot fields."
     },
@@ -553,7 +579,8 @@
         "cost": 0,
         "cost_known": false,
         "snapshot_seq": null,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Failed disposition is returned rather than treated as a decode error."
     },
@@ -569,7 +596,8 @@
         "cost": 0,
         "cost_known": false,
         "snapshot_seq": null,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Invalid disposition."
     },
@@ -598,7 +626,8 @@
           },
           "endpoint": "😀",
           "charge": 31
-        }
+        },
+        "digest": null
       },
       "reason": "4-byte non-BMP Unicode scalar value in endpoint."
     },
@@ -627,7 +656,8 @@
           },
           "endpoint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "charge": 31
-        }
+        },
+        "digest": null
       },
       "reason": "Maximum length 128 ASCII endpoint."
     },
@@ -656,7 +686,8 @@
           },
           "endpoint": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
           "charge": 31
-        }
+        },
+        "digest": null
       },
       "reason": "Maximum length 128 four-byte non-BMP endpoint (512 UTF-8 bytes)."
     },
@@ -685,7 +716,8 @@
           },
           "endpoint": "\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c\u003c",
           "charge": 31
-        }
+        },
+        "digest": null
       },
       "reason": "128 less-than characters, HTML-escaped as \\u003c by Go encoding/json."
     },
@@ -714,7 +746,8 @@
           },
           "endpoint": "�",
           "charge": 31
-        }
+        },
+        "digest": null
       },
       "reason": "Genuine U+FFFD replacement character is accepted."
     },
@@ -743,7 +776,8 @@
           },
           "endpoint": "\\uD800",
           "charge": 31
-        }
+        },
+        "digest": null
       },
       "reason": "Escaped backslash before uD800 is literal text, not a surrogate."
     },
@@ -772,7 +806,8 @@
           },
           "endpoint": "a\u0000b\u0007cd",
           "charge": 31
-        }
+        },
+        "digest": null
       },
       "reason": "Interior C0/DEL control characters remain permitted."
     },
@@ -801,7 +836,8 @@
           },
           "endpoint": "ep\u001c",
           "charge": 31
-        }
+        },
+        "digest": null
       },
       "reason": "Trailing U+001C is not in the 25 Unicode White_Space code points."
     },
@@ -830,7 +866,8 @@
           },
           "endpoint": "a\u2028b\u2029c",
           "charge": 31
-        }
+        },
+        "digest": null
       },
       "reason": "Interior U+2028 and U+2029 remain permitted."
     },
@@ -859,7 +896,8 @@
           },
           "endpoint": "😀",
           "charge": 31
-        }
+        },
+        "digest": null
       },
       "reason": "Valid escaped UTF-16 surrogate pair decodes to U+1F600 over HTTP."
     },
@@ -888,7 +926,8 @@
           },
           "endpoint": "�",
           "charge": 31
-        }
+        },
+        "digest": null
       },
       "reason": "Raw UTF-8 U+FFFD bytes are accepted."
     },
@@ -917,7 +956,8 @@
           },
           "endpoint": "�",
           "charge": 31
-        }
+        },
+        "digest": null
       },
       "reason": "Escaped \\uFFFD is accepted."
     },
@@ -933,7 +973,8 @@
         "cost": 0,
         "cost_known": true,
         "snapshot_seq": 0,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Disposition zero reap with explicit Cost 0 is accepted."
     },
@@ -951,7 +992,8 @@
         "cost": 0,
         "cost_known": false,
         "snapshot_seq": null,
-        "snapshot": null
+        "snapshot": null,
+        "digest": null
       },
       "reason": "Settled reap with CostKnown false may omit Cost."
     },
@@ -2506,6 +2548,896 @@
       "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":false}",
       "accept": false,
       "reason": "Disposition settled reap with CostKnown false and nonzero Cost is rejected."
+    },
+    {
+      "name": "terminal_digest_won_settle",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "settle",
+        "charge": 55,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Won settle with 32-byte digest whose standard base64 contains + and /."
+    },
+    {
+      "name": "terminal_digest_won_settle_zero",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":0,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"Digest\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "settle",
+        "charge": 0,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "reason": "Won settle with all-zero 32-byte digest."
+    },
+    {
+      "name": "terminal_digest_won_reap_snapshot",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"SnapshotSeq\":2,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31},\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": 2,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "ep-1",
+          "charge": 31
+        },
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Won reap with snapshot and 32-byte digest."
+    },
+    {
+      "name": "terminal_digest_won_reap_no_snapshot",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"reap\",\"Charge\":31,\"Outcome\":\"\",\"Cost\":0,\"CostKnown\":false,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "won",
+        "kind": "reap",
+        "charge": 31,
+        "outcome": "",
+        "cost": 0,
+        "cost_known": false,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Won reap without snapshot and with 32-byte digest."
+    },
+    {
+      "name": "terminal_digest_settled_settled",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "kind": "",
+        "charge": 0,
+        "outcome": "settled",
+        "cost": 55,
+        "cost_known": true,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Settled terminal answer with outcome settled and 32-byte digest."
+    },
+    {
+      "name": "terminal_digest_settled_reaped_snapshot",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":4,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31},\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "kind": "",
+        "charge": 0,
+        "outcome": "reaped_snapshot",
+        "cost": 31,
+        "cost_known": true,
+        "snapshot_seq": 4,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "ep-1",
+          "charge": 31
+        },
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Settled terminal answer with outcome reaped_snapshot, snapshot and 32-byte digest."
+    },
+    {
+      "name": "terminal_digest_settled_reaped_zero",
+      "type": "TerminalAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"reaped_snapshot\",\"Cost\":0,\"CostKnown\":true,\"SnapshotSeq\":0,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "kind": "",
+        "charge": 0,
+        "outcome": "reaped_snapshot",
+        "cost": 0,
+        "cost_known": true,
+        "snapshot_seq": 0,
+        "snapshot": null,
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Settled terminal answer with zero reap and 32-byte digest."
+    },
+    {
+      "name": "disposition_digest_settled",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "outcome": "settled",
+        "cost": 55,
+        "cost_known": true,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Settled disposition with outcome settled and 32-byte digest containing + and /."
+    },
+    {
+      "name": "disposition_digest_settled_zero",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"CostKnown\":true,\"Digest\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "outcome": "settled",
+        "cost": 0,
+        "cost_known": true,
+        "snapshot_seq": null,
+        "snapshot": null,
+        "digest": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+      },
+      "reason": "Settled disposition with all-zero 32-byte digest."
+    },
+    {
+      "name": "disposition_digest_reaped_snapshot",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"Cost\":31,\"CostKnown\":true,\"SnapshotSeq\":4,\"Snapshot\":{\"counts\":{\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":2,\"input_tokens\":3,\"output_tokens\":4,\"price_tier_input_tokens\":5,\"reasoning_tokens\":6},\"endpoint\":\"ep-1\",\"charge\":31},\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "outcome": "reaped_snapshot",
+        "cost": 31,
+        "cost_known": true,
+        "snapshot_seq": 4,
+        "snapshot": {
+          "counts": {
+            "cache_creation_input_tokens": 1,
+            "cache_read_input_tokens": 2,
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "price_tier_input_tokens": 5,
+            "reasoning_tokens": 6
+          },
+          "endpoint": "ep-1",
+          "charge": 31
+        },
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Settled disposition with outcome reaped_snapshot, snapshot and 32-byte digest."
+    },
+    {
+      "name": "disposition_digest_reaped_zero",
+      "type": "DispositionAnswer",
+      "source": "marshal",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"reaped_snapshot\",\"CostKnown\":true,\"SnapshotSeq\":0,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": true,
+      "expected": {
+        "status": "settled",
+        "outcome": "reaped_snapshot",
+        "cost": 0,
+        "cost_known": true,
+        "snapshot_seq": 0,
+        "snapshot": null,
+        "digest": "+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw="
+      },
+      "reason": "Settled disposition with zero reap and 32-byte digest."
+    },
+    {
+      "name": "terminal_reject_digest_null",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":null}",
+      "accept": false,
+      "reason": "JSON null Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_null",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":null}",
+      "accept": false,
+      "reason": "JSON null Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_int",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":123}",
+      "accept": false,
+      "reason": "Integer Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_int",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":123}",
+      "accept": false,
+      "reason": "Integer Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_bool",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":true}",
+      "accept": false,
+      "reason": "Boolean Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_bool",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":true}",
+      "accept": false,
+      "reason": "Boolean Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_array",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":[]}",
+      "accept": false,
+      "reason": "Array Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_array",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":[]}",
+      "accept": false,
+      "reason": "Array Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_object",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":{}}",
+      "accept": false,
+      "reason": "Object Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_object",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":{}}",
+      "accept": false,
+      "reason": "Object Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_empty_string",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"\"}",
+      "accept": false,
+      "reason": "Empty string Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_empty_string",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"\"}",
+      "accept": false,
+      "reason": "Empty string Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_len_30",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBka\"}",
+      "accept": false,
+      "reason": "30-byte Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_len_30",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBka\"}",
+      "accept": false,
+      "reason": "30-byte Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_len_31",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGw==\"}",
+      "accept": false,
+      "reason": "31-byte Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_len_31",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGw==\"}",
+      "accept": false,
+      "reason": "31-byte Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_len_33",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd\"}",
+      "accept": false,
+      "reason": "33-byte Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_len_33",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd\"}",
+      "accept": false,
+      "reason": "33-byte Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_unpadded",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw\"}",
+      "accept": false,
+      "reason": "Unpadded 32-byte base64 Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_unpadded",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw\"}",
+      "accept": false,
+      "reason": "Unpadded 32-byte base64 Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_extra_pad",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw==\"}",
+      "accept": false,
+      "reason": "Digest with extra padding is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_extra_pad",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw==\"}",
+      "accept": false,
+      "reason": "Digest with extra padding is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_urlsafe_both",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"-__-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "URL-safe base64 Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_urlsafe_both",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"-__-AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "URL-safe base64 Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_urlsafe_dash",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"-//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "URL-safe dash in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_urlsafe_dash",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"-//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "URL-safe dash in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_urlsafe_underscore",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+_/+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "URL-safe underscore in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_urlsafe_underscore",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+_/+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "URL-safe underscore in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_nonzero_pad_bits",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxx=\"}",
+      "accept": false,
+      "reason": "Non-zero trailing padding bits in Digest are rejected."
+    },
+    {
+      "name": "disposition_reject_digest_nonzero_pad_bits",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxx=\"}",
+      "accept": false,
+      "reason": "Non-zero trailing padding bits in Digest are rejected."
+    },
+    {
+      "name": "terminal_reject_digest_embedded_lf",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoL\\nDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Embedded newline in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_embedded_lf",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoL\\nDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Embedded newline in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_embedded_crlf",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoL\\r\\nDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Embedded CRLF in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_embedded_crlf",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoL\\r\\nDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Embedded CRLF in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_leading_space",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\" +//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Leading space in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_leading_space",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\" +//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Leading space in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_trailing_space",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw= \"}",
+      "accept": false,
+      "reason": "Trailing space in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_trailing_space",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw= \"}",
+      "accept": false,
+      "reason": "Trailing space in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_bad_char",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"!//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Non-base64 character in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_bad_char",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"!//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Non-base64 character in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_non_ascii_escaped",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"\\u00e9//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Escaped non-ASCII character in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_non_ascii_escaped",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"\\u00e9//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Escaped non-ASCII character in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_non_ascii_raw",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22776f6e222c224b696e64223a22736574746c65222c22436861726765223a35352c22446967657374223a22c3a92f2f2b41414543417751464267634943516f4c4441304f4478415245684d554652595847426b614778773d227d",
+      "accept": false,
+      "reason": "Raw non-ASCII character in Digest is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_non_ascii_raw",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22736574746c6564222c224f7574636f6d65223a22736574746c6564222c22436f7374223a35352c22436f73744b6e6f776e223a747275652c22446967657374223a22c3a92f2f2b41414543417751464267634943516f4c4441304f4478415245684d554652595847426b614778773d227d",
+      "accept": false,
+      "reason": "Raw non-ASCII character in Digest is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_key_lower",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Lowercase digest key is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_key_long_s_escaped",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Dige\\u017ft\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Escaped Unicode-folded Digest key is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_key_long_s_raw",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22776f6e222c224b696e64223a22736574746c65222c22436861726765223a35352c2244696765c5bf74223a222b2f2f2b41414543417751464267634943516f4c4441304f4478415245684d554652595847426b614778773d227d",
+      "accept": false,
+      "reason": "Raw Unicode-folded Digest key is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_key_dup_exact",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Duplicate exact Digest key is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_key_dup_escaped",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"settle\",\"Charge\":55,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\",\"\\u0044igest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Duplicate escaped Digest key is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_key_lower",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Lowercase digest key is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_key_long_s_escaped",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Dige\\u017ft\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Escaped Unicode-folded Digest key is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_key_long_s_raw",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "raw_hex": "7b22537461747573223a22736574746c6564222c224f7574636f6d65223a22736574746c6564222c22436f7374223a35352c22436f73744b6e6f776e223a747275652c2244696765c5bf74223a222b2f2f2b41414543417751464267634943516f4c4441304f4478415245684d554652595847426b614778773d227d",
+      "accept": false,
+      "reason": "Raw Unicode-folded Digest key is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_key_dup_exact",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Duplicate exact Digest key is rejected."
+    },
+    {
+      "name": "disposition_reject_digest_key_dup_escaped",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settled\",\"Cost\":55,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\",\"\\u0044igest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Duplicate escaped Digest key is rejected."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_won_refund",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"refund\",\"Charge\":0,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal won_refund."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_won_release",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"release\",\"Charge\":0,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal won_release."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_won_empty_kind",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"\",\"Charge\":0,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal won_empty_kind."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_won_empty_kind_outcome_settled",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"\",\"Charge\":0,\"Outcome\":\"settled\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal won_empty_kind_outcome_settled."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_won_refund_outcome_settled",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"refund\",\"Charge\":0,\"Outcome\":\"settled\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal won_refund_outcome_settled."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_won_other_kind",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Kind\":\"other\",\"Charge\":0,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal won_other_kind."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_settled_refunded",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"refunded\",\"Cost\":0,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal settled_refunded."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_settled_released",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"released\",\"Cost\":0,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal settled_released."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_settled_pending",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"pending\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal settled_pending."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_settled_empty_outcome",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal settled_empty_outcome."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_settled_empty_outcome_kind_settle",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Kind\":\"settle\",\"Outcome\":\"\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal settled_empty_outcome_kind_settle."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_settled_outcome_settle",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settle\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal settled_outcome_settle."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_recorded",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"recorded\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal recorded."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_recorded_kind_settle",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"recorded\",\"Kind\":\"settle\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal recorded_kind_settle."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_failed",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"failed\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal failed."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_invalid",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"invalid\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal invalid."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_pending",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"pending\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal pending."
+    },
+    {
+      "name": "terminal_reject_digest_ctx_past_cutoff",
+      "type": "TerminalAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"past_cutoff\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on terminal past_cutoff."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_settled_refunded",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"refunded\",\"Cost\":0,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition settled_refunded."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_settled_released",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"released\",\"Cost\":0,\"CostKnown\":true,\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition settled_released."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_settled_pending",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"pending\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition settled_pending."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_settled_empty_outcome",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition settled_empty_outcome."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_settled_outcome_settle",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"settled\",\"Outcome\":\"settle\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition settled_outcome_settle."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_pending",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"pending\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition pending."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_failed",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"failed\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition failed."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_invalid",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"invalid\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition invalid."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_won",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"won\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition won."
+    },
+    {
+      "name": "disposition_reject_digest_ctx_recorded",
+      "type": "DispositionAnswer",
+      "source": "raw",
+      "wire": "{\"Status\":\"recorded\",\"Digest\":\"+//+AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxw=\"}",
+      "accept": false,
+      "reason": "Digest is rejected on disposition recorded."
     },
     {
       "name": "terminal_encoding_utf8_bom",

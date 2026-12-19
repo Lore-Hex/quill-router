@@ -1,4 +1,5 @@
 {% extends "public/_base.html" %}
+{% from "public/_epoch.html" import epoch_note %}
 {% block body %}
 {% if page == 1 %}
 <section class="content-section" id="choose-a-model"><h2>AI model comparison: which is best for your task?</h2>
@@ -44,9 +45,9 @@
         {% for comparison in comparisons %}
         <tr>
           <td><a href="{{ comparison.href }}"><strong>{{ comparison.label }}</strong></a></td>
-          <td><a href="/models/{{ comparison.left_id }}"><code>{{ comparison.left_id }}</code></a></td>
+          <td><a href="/models/{{ comparison.left_id }}"><code>{{ comparison.left_id }}</code></a>{{ epoch_note(comparison.left_id) }}</td>
           <td>{{ comparison.left_routes }}</td>
-          <td><a href="/models/{{ comparison.right_id }}"><code>{{ comparison.right_id }}</code></a></td>
+          <td><a href="/models/{{ comparison.right_id }}"><code>{{ comparison.right_id }}</code></a>{{ epoch_note(comparison.right_id) }}</td>
           <td>{{ comparison.right_routes }}</td>
         </tr>
         {% endfor %}

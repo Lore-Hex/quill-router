@@ -518,8 +518,8 @@ type rowUnderOurID int
 
 const (
 	rowAbsent rowUnderOurID = iota
-	// rowOurs: every column of the row (but the retired spend-lease ones,
-	// NULL on every row and read by neither path) is what we wrote.
+	// rowOurs: the row has not ended, and every column StoredAuthorization
+	// has is what we wrote.
 	rowOurs
 	// rowTheirs: the row names another reservation.
 	rowTheirs
@@ -570,15 +570,18 @@ func isOurs(a gwauth.AuthorizationRow, got StoredAuthorization) bool {
 		got.IdempotencyFingerprint == some(a.IdempotencyFingerprint) && got.StageDBootKid == some(a.StageDBootKid) &&
 		got.InvocationNonce == nonce && got.PricingSnapshot == pricing && got.HeartbeatSeq == seq &&
 		got.GatewayRequestID == requestID && got.LeaseID == some(a.LeaseID) &&
-		// The typed columns the edge's insert leaves NULL.
+		// The typed columns the edge's insert leaves NULL. A mark is one of
+		// them until the edge marks rows (docs/design/fast-admission-terminals.md,
+		// section 4.1, step 8).
 		!got.FinalizationOutcome.Valid && !got.FinalizedCostMicrodollars.Valid && !got.StartedAt.Valid &&
 		!got.HeartbeatAt.Valid && !got.HeartbeatHash.Valid &&
-		!got.SelectedEndpointID.Valid && !got.DeliveredUsage.Valid
+		!got.SelectedEndpointID.Valid && !got.DeliveredUsage.Valid && !got.LeaseMark.Valid
 }
 
 // StoredAuthorization is every column of an authorization's row but the
 // retired spend-lease ones (NULL on every row written since the pilot's
-// removal, and read by neither path), as stored.
+// removal, and read by neither path) and those written only with the row's
+// end (zero_reap_at, finalized_generation_id, settle_origins), as stored.
 type StoredAuthorization struct {
 	AuthorizationID       string
 	WorkspaceID           string
@@ -607,6 +610,7 @@ type StoredAuthorization struct {
 	InvocationNonce           spanner.NullString
 	GatewayRequestID          spanner.NullString
 	LeaseID                   spanner.NullString
+	LeaseMark                 spanner.NullString
 }
 
 var storedAuthorizationColumns = []string{
@@ -615,7 +619,7 @@ var storedAuthorizationColumns = []string{
 	"terminal_at", "payload", "idempotency_fingerprint", "finalization_outcome",
 	"finalized_cost_microdollars", "started_at", "heartbeat_seq", "heartbeat_at",
 	"heartbeat_hash", "selected_endpoint_id", "delivered_usage", "pricing_snapshot",
-	"stage_d_boot_kid", "invocation_nonce", "gateway_request_id", "lease_id",
+	"stage_d_boot_kid", "invocation_nonce", "gateway_request_id", "lease_id", "lease_mark",
 }
 
 func (a *StoredAuthorization) fields() []any {
@@ -625,7 +629,7 @@ func (a *StoredAuthorization) fields() []any {
 		&a.TerminalAt, &a.Payload, &a.IdempotencyFingerprint, &a.FinalizationOutcome,
 		&a.FinalizedCostMicrodollars, &a.StartedAt, &a.HeartbeatSeq, &a.HeartbeatAt,
 		&a.HeartbeatHash, &a.SelectedEndpointID, &a.DeliveredUsage, &a.PricingSnapshot,
-		&a.StageDBootKid, &a.InvocationNonce, &a.GatewayRequestID, &a.LeaseID,
+		&a.StageDBootKid, &a.InvocationNonce, &a.GatewayRequestID, &a.LeaseID, &a.LeaseMark,
 	}
 }
 

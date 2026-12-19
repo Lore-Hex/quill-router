@@ -2,6 +2,7 @@ package frontdoor
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -46,7 +47,7 @@ func TestASettleWhosePublishIsSlowIsStillDecided(t *testing.T) {
 			f.owners.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
 			f.records.slow, f.records.acks = slow, true
 			began := time.Now()
-			if got := f.door.Settle(ctx, settle(sealedAt(t, "node-b", "lease-1", "gwa-1"))); got != won {
+			if got := f.door.Settle(ctx, settle(sealedAt(t, "node-b", "lease-1", "gwa-1"))); !reflect.DeepEqual(got, won) {
 				t.Fatalf("a settle whose publish took %v: %+v", slow, got)
 			}
 			withinBudget(t, "a settle whose publish is slow", began, f)
@@ -129,7 +130,7 @@ func TestAnOwnerCallASlowPublishCutsIsNoEvidence(t *testing.T) {
 		f.peers.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
 		f.records.slow = 310 * time.Millisecond
 		began := time.Now()
-		if got := f.door.Settle(ctx, settle(sealed)); got != (TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
+		if got := f.door.Settle(ctx, settle(sealed)); !reflect.DeepEqual(got, TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
 			t.Fatalf("a settle whose owner had its full wait, through a peer: %+v", got)
 		}
 		withinBudget(t, "a settle through a peer after a slow publish", began, f)

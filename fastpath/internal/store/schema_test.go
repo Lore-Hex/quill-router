@@ -38,6 +38,7 @@ func TestSchemaIsAsWritten(t *testing.T) {
 		"tr_key_limit":               " |  | ",
 		"tr_reservation":             " |  | ",
 		"tr_gateway_authorization":   " |  | ",
+		"tr_generation":              " |  | ",
 		"tr_entities":                " |  | ",
 		"tr_lease":                   " |  | OLDER_THAN(retire_at, INTERVAL 7 DAY)",
 		"tr_lease_donor":             "tr_lease | CASCADE | ",
@@ -47,6 +48,7 @@ func TestSchemaIsAsWritten(t *testing.T) {
 		"tr_lease_handoff":           "tr_lease | CASCADE | ",
 		"tr_lease_record":            " |  | ",
 		"tr_lease_staged":            " |  | ",
+		"tr_lease_quarantine":        " |  | ",
 		"tr_fastpath_member":         " |  | ",
 		"tr_fastpath_workspace":      " |  | ",
 		"tr_fastpath_edge_decide":    " |  | ",
@@ -79,6 +81,7 @@ func TestSchemaIsAsWritten(t *testing.T) {
 	}
 	sort.Strings(indexes)
 	wantIndexes := "tr_gateway_authorization_by_lease ON tr_gateway_authorization IN  NULL_FILTERED, " +
+		"tr_gateway_authorization_by_mark ON tr_gateway_authorization IN  NULL_FILTERED, " +
 		"tr_gateway_authorization_by_zero_reap ON tr_gateway_authorization IN  NULL_FILTERED, " +
 		"tr_lease_by_id ON tr_lease IN  UNIQUE, tr_lease_by_owner ON tr_lease IN , " +
 		"tr_lease_by_retirement ON tr_lease IN , tr_lease_by_state ON tr_lease IN , " +

@@ -21,7 +21,7 @@ application bugs, quota exhaustion, or hot-row retries.
 - Backups: daily full plus incremental every 4 hours, retained for 7 days
 - Isolated copy: latest daily full backup copied every day to
   `trustedrouter-dr/trusted-router-backups`, retained for 30 days
-- Alert destination: `security@trustedrouter.com`
+- Alert destination: `ops-alerts@nytex.com`
 - Alert conditions reduce replica and method time series before evaluation, so
   one condition opens one incident instead of one incident per series.
 
@@ -156,7 +156,9 @@ policy:
   capped at three per region per rollout
   (`TR_BILLING_5XX_SETTLE_UNAVAILABLE_ALLOWANCE`). An unmarked settle 503 gets
   the mark-ingestion retries before failing; refund 503s and other settle 5xx
-  still fail at once.
+  still fail at once. The gate judges 503s that started by its cutoff:
+  once one read returns such a 503, it counts for the rest of that gate call.
+  A mark that a 503 started after the cutoff may have written excuses nothing.
 - A run of `503`s from one instance id, each with tens of seconds of latency
   and "connection to the instance had an error", while that instance's own
   output stops and its CPU stays flat, is a process whose event loop stopped

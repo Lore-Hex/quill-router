@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -342,6 +343,10 @@ func TestAStreamsCeilingReachesItsOwner(t *testing.T) {
 // TestALeaseTheOwnerDoesNotHoldIsPastItsCutoff: a request naming a lease
 // the owner does not hold is answered as one past its cutoff (§4.3).
 func TestALeaseTheOwnerDoesNotHoldIsPastItsCutoff(t *testing.T) {
+	bubble.Test(t, testALeaseTheOwnerDoesNotHoldIsPastItsCutoff)
+}
+
+func testALeaseTheOwnerDoesNotHoldIsPastItsCutoff(t *testing.T) {
 	f := newLocal(t)
 	ctx := context.Background()
 	if got := f.local.Terminal(ctx, OwnerTerminal{Lease: "another", Auth: "a", Kind: record.Refund}); got.Status != PastCutoff {
@@ -364,11 +369,11 @@ func TestTheOwnersAnswersToATerminal(t *testing.T) {
 		ctx := context.Background()
 		_, e := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Boot: []byte("boot")})
 		settled := OwnerTerminal{Lease: e.Lease, Auth: e.Auth, Kind: record.Settle, Charge: 30, Digest: hash("full")}
-		if got := f.local.Terminal(ctx, settled); got != (OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 30}) {
+		if got := f.local.Terminal(ctx, settled); !reflect.DeepEqual(got, OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 30, Digest: hash("full")}) {
 			t.Fatalf("a settle: %+v", got)
 		}
 		refund := OwnerTerminal{Lease: e.Lease, Auth: e.Auth, Kind: record.Refund}
-		if got := f.local.Terminal(ctx, refund); got != (OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 30}) {
+		if got := f.local.Terminal(ctx, refund); !reflect.DeepEqual(got, OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 30, Digest: hash("full")}) {
 			t.Fatalf("a refund after the settle: %+v", got)
 		}
 		never, err := store.NewAuthorizationID(e.Lease)

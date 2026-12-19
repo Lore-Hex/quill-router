@@ -9,7 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/deploy/_lib.sh
 source "${SCRIPT_DIR}/_lib.sh"
 
-ALERT_EMAIL="${TR_GATEWAY_ALERT_EMAIL:-security@trustedrouter.com}"
+ALERT_EMAIL="${TR_GATEWAY_ALERT_EMAIL:-ops-alerts@nytex.com}"
 # Reuse the verified production channel unless an operator explicitly selects
 # another one. Creating a second email channel would require another manual
 # verification and could silently leave the new policies unable to notify.

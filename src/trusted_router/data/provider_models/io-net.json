@@ -23,9 +23,9 @@
         "reasoning"
       ],
       "routable": true,
-      "input_token_price_per_m": 594200,
-      "output_token_price_per_m": 2192200,
-      "cached_input_token_price_per_m": 297100
+      "input_token_price_per_m": 642750,
+      "output_token_price_per_m": 2310250,
+      "cached_input_token_price_per_m": 321375
     },
     {
       "display_name": "DeepSeek: DeepSeek V3.2",
@@ -50,9 +50,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 357250,
-      "output_token_price_per_m": 680000,
-      "cached_input_token_price_per_m": 178625
+      "input_token_price_per_m": 383000,
+      "output_token_price_per_m": 766667,
+      "cached_input_token_price_per_m": 191500
     },
     {
       "display_name": "DeepSeek: DeepSeek V4 Flash",
@@ -78,9 +78,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 129000,
-      "output_token_price_per_m": 286000,
-      "cached_input_token_price_per_m": 64500
+      "input_token_price_per_m": 118200,
+      "output_token_price_per_m": 264400,
+      "cached_input_token_price_per_m": 59100
     },
     {
       "display_name": "DeepSeek: DeepSeek V4 Flash 0731",
@@ -106,9 +106,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 105600,
-      "output_token_price_per_m": 208800,
-      "cached_input_token_price_per_m": 52800
+      "input_token_price_per_m": 101600,
+      "output_token_price_per_m": 224800,
+      "cached_input_token_price_per_m": 50800
     },
     {
       "display_name": "DeepSeek: DeepSeek V4 Pro",
@@ -134,9 +134,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 1512694,
-      "output_token_price_per_m": 2997620,
-      "cached_input_token_price_per_m": 756347
+      "input_token_price_per_m": 1318246,
+      "output_token_price_per_m": 2565640,
+      "cached_input_token_price_per_m": 659123
     },
     {
       "display_name": "Google: Gemma 4 26B A4B",
@@ -162,9 +162,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 91300,
-      "output_token_price_per_m": 277900,
-      "cached_input_token_price_per_m": 45650
+      "input_token_price_per_m": 87250,
+      "output_token_price_per_m": 265750,
+      "cached_input_token_price_per_m": 43625
     },
     {
       "display_name": "Intel: Qwen3 Coder 480B A35B Instruct INT4 Mixed AR",
@@ -430,9 +430,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 798900,
-      "output_token_price_per_m": 3832000,
-      "cached_input_token_price_per_m": 399450
+      "input_token_price_per_m": 792500,
+      "output_token_price_per_m": 3664000,
+      "cached_input_token_price_per_m": 396250
     },
     {
       "display_name": "MoonshotAI: Kimi K2.7 Code",
@@ -486,9 +486,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 3374000,
-      "output_token_price_per_m": 18600000,
-      "cached_input_token_price_per_m": 1687000,
+      "input_token_price_per_m": 3098400,
+      "output_token_price_per_m": 18480000,
+      "cached_input_token_price_per_m": 1549200,
       "max_output_tokens": 131072
     },
     {
@@ -514,9 +514,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 214000,
-      "output_token_price_per_m": 604000,
-      "cached_input_token_price_per_m": 107000
+      "input_token_price_per_m": 216000,
+      "output_token_price_per_m": 632000,
+      "cached_input_token_price_per_m": 108000
     },
     {
       "display_name": "OpenAI: gpt-oss-20b",
@@ -540,9 +540,9 @@
         "reasoning"
       ],
       "routable": true,
-      "input_token_price_per_m": 108600,
-      "output_token_price_per_m": 286000,
-      "cached_input_token_price_per_m": 54300
+      "input_token_price_per_m": 110000,
+      "output_token_price_per_m": 292000,
+      "cached_input_token_price_per_m": 55000
     },
     {
       "display_name": "Qwen: Qwen3 Next 80B A3B Instruct",
@@ -623,9 +623,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 160000,
-      "output_token_price_per_m": 1258000,
-      "cached_input_token_price_per_m": 80000
+      "input_token_price_per_m": 141400,
+      "output_token_price_per_m": 1188600,
+      "cached_input_token_price_per_m": 70700
     },
     {
       "display_name": "Qwen: Qwen3.8 27B",
@@ -736,9 +736,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 500000,
-      "output_token_price_per_m": 1933333,
-      "cached_input_token_price_per_m": 250000
+      "input_token_price_per_m": 550000,
+      "output_token_price_per_m": 2100000,
+      "cached_input_token_price_per_m": 275000
     },
     {
       "display_name": "Z.ai: GLM 4.7",
@@ -845,9 +845,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 1252000,
-      "output_token_price_per_m": 3934000,
-      "cached_input_token_price_per_m": 626000
+      "input_token_price_per_m": 1165200,
+      "output_token_price_per_m": 3661200,
+      "cached_input_token_price_per_m": 582600
     },
     {
       "display_name": "Z.ai: GLM 5.2",
@@ -873,9 +873,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 1438000,
-      "output_token_price_per_m": 5920000,
-      "cached_input_token_price_per_m": 719000
+      "input_token_price_per_m": 1401400,
+      "output_token_price_per_m": 5560000,
+      "cached_input_token_price_per_m": 700700
     },
     {
       "display_name": "Z.ai: GLM 5.3",
@@ -959,9 +959,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 315000,
-      "output_token_price_per_m": 1260000,
-      "cached_input_token_price_per_m": 157500
+      "input_token_price_per_m": 337000,
+      "output_token_price_per_m": 1378000,
+      "cached_input_token_price_per_m": 168500
     },
     {
       "display_name": "Google: Gemma 4 31B Instruct",
@@ -988,9 +988,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 201000,
-      "output_token_price_per_m": 444000,
-      "cached_input_token_price_per_m": 100500
+      "input_token_price_per_m": 249000,
+      "output_token_price_per_m": 538000,
+      "cached_input_token_price_per_m": 124500
     },
     {
       "display_name": "NVIDIA: Nemotron 3.5 Lightning",
@@ -1016,9 +1016,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 43000,
-      "output_token_price_per_m": 154000,
-      "cached_input_token_price_per_m": 21500
+      "input_token_price_per_m": 41000,
+      "output_token_price_per_m": 143200,
+      "cached_input_token_price_per_m": 20500
     },
     {
       "display_name": "DeepSeek: DeepSeek V4 Pro 0813",
@@ -1044,9 +1044,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 1136000,
-      "output_token_price_per_m": 4096000,
-      "cached_input_token_price_per_m": 568000
+      "input_token_price_per_m": 1388000,
+      "output_token_price_per_m": 4204000,
+      "cached_input_token_price_per_m": 694000
     },
     {
       "display_name": "Xiaomi: MiMo-V2.6-Flash",
@@ -1131,9 +1131,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 342000,
-      "output_token_price_per_m": 1120000,
-      "cached_input_token_price_per_m": 171000
+      "input_token_price_per_m": 287000,
+      "output_token_price_per_m": 960000,
+      "cached_input_token_price_per_m": 143500
     },
     {
       "display_name": "Tencent: Hy4 Preview",
@@ -1190,9 +1190,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 102000,
-      "output_token_price_per_m": 388000,
-      "cached_input_token_price_per_m": 51000
+      "input_token_price_per_m": 94500,
+      "output_token_price_per_m": 358000,
+      "cached_input_token_price_per_m": 47250
     },
     {
       "display_name": "MoonshotAI: Kimi K3.1 Pro",
@@ -1305,13 +1305,13 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 545000,
-      "output_token_price_per_m": 2180000,
-      "cached_input_token_price_per_m": 272500
+      "input_token_price_per_m": 455000,
+      "output_token_price_per_m": 1820000,
+      "cached_input_token_price_per_m": 227500
     }
   ],
   "source": "https://api.intelligence.io.solutions/api/v1/models",
-  "generated_at": "2026-12-18T15:45:58Z",
+  "generated_at": "2026-12-19T03:16:29Z",
   "price_scale": "microdollars_per_million",
   "model_count": 47
 }

@@ -521,19 +521,31 @@ func openRecords(publish publishFunc, topic string, s Settings, clock func() tim
 }
 
 // The record topic's attributes: the authorization a message is keyed by,
-// and its kind, which the staging consumer and the export's reader both
-// read (§4.9).
+// its kind, which the staging consumer and the export's reader both read
+// (§4.9), and OriginAttr, set on a settle's full record when the settle
+// states an origin (ignored by stagers of the release before).
 const (
 	AuthorizationAttr = "authorization"
 	KindAttr          = "kind"
+	OriginAttr        = "origin"
 	FullRecord        = "record"
 	Outcome           = "outcome"
 )
 
-// Publish hands a full record or an outcome to the record topic.
+// Publish hands a full record or an outcome to the record topic with no origin
+// attribute.
 func (r *Records) Publish(authorization, kind string, data []byte) *Pending {
-	p := newPending(&pubsubpb.PubsubMessage{Data: data,
-		Attributes: map[string]string{AuthorizationAttr: authorization, KindAttr: kind}}, r.clock().Add(r.deadline))
+	return r.PublishWithOrigin(authorization, kind, "", data)
+}
+
+// PublishWithOrigin hands a full record or an outcome to the record topic,
+// attaching OriginAttr when origin is non-empty.
+func (r *Records) PublishWithOrigin(authorization, kind, origin string, data []byte) *Pending {
+	attrs := map[string]string{AuthorizationAttr: authorization, KindAttr: kind}
+	if origin != "" {
+		attrs[OriginAttr] = origin
+	}
+	p := newPending(&pubsubpb.PubsubMessage{Data: data, Attributes: attrs}, r.clock().Add(r.deadline))
 	if authorization == "" || (kind != FullRecord && kind != Outcome) {
 		p.finish("", fmt.Errorf("settlelog: a record topic message keyed %q, of kind %q", authorization, kind))
 		return p
@@ -767,10 +779,11 @@ func SubscribeRecords(client *pubsub.Client, subscription string, maxOutstanding
 }
 
 // RecordDelivery is one message of the record topic as it was delivered:
-// its authorization and kind, from its attributes.
+// its authorization, kind and optional origin, from its attributes.
 type RecordDelivery struct {
 	Authorization string
 	Kind          string
+	Origin        string
 	Data          []byte
 	ID            string
 	PublishTime   time.Time
@@ -841,7 +854,7 @@ func (s *RecordSubscription) Receive(ctx context.Context, handle func(context.Co
 		s.outstanding[m] = true
 		s.mu.Unlock()
 		handle(cctx, &RecordDelivery{Authorization: m.Attributes[AuthorizationAttr], Kind: m.Attributes[KindAttr],
-			Data: m.Data, ID: m.ID, PublishTime: m.PublishTime, msg: m, sub: s})
+			Origin: m.Attributes[OriginAttr], Data: m.Data, ID: m.ID, PublishTime: m.PublishTime, msg: m, sub: s})
 	})
 	release()
 	return err

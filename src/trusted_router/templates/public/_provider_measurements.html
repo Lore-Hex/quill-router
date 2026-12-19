@@ -1,4 +1,5 @@
 {% from "public/_speed_percentile.html" import speed_percentile, speed_method %}
+{% from "public/_epoch.html" import epoch_note %}
 <div class="leaderboard-table-wrap" data-lb-comparison>
   <table class="leaderboard-table">
     <thead><tr>
@@ -18,7 +19,7 @@
           data-percentile="{{ score[0] if score else '' }}"
           data-uptime="{{ m.uptime if m.sample_count and m.uptime is number else '' }}"
           data-config="{{ m.excluded_count or 0 }}" data-samples="{{ m.sample_count }}">
-        <td>{{ optional_link(performance_hrefs.get(m.model), m.model) }}</td>
+        <td>{{ optional_link(performance_hrefs.get(m.model), m.model) }}{{ epoch_note(m.model) }}</td>
         <td>{% if m.p50_ttft_ms is number %}{{ m.p50_ttft_ms }} ms{% else %}—{% endif %}</td>
         <td>{% if m.p50_tokens_per_second is number %}{{ '%.0f'|format(m.p50_tokens_per_second) }} tok/s <span class="lb-sample-count">n={{ m.throughput_sample_count }}</span>{% else %}—{% endif %}</td>
         <td>{{ speed_percentile(score) }}</td>

@@ -232,6 +232,10 @@ print(response.choices[0].message.content)
   <dl class="md-facts">
     <div><dt>Model ID</dt><dd><code class="md-model-id">{{ model.id }}</code></dd></div>
     <div><dt>Publisher</dt><dd>{{ publisher_identity(model) }}</dd></div>
+    {% set eci = epoch_eci(model.id) %}
+    {% if eci %}
+    <div data-epoch-eci><dt>Intelligence</dt><dd><a href="/models/{{ model.id }}/benchmarks#epoch-eci">Epoch AI ECI {{ eci.score }}</a></dd></div>
+    {% endif %}
     {% if model.transcription %}
     <div><dt>Input limit</dt><dd>7 MiB, up to 10 minutes</dd></div>
     <div><dt>Input formats</dt><dd>{{ model.transcription.input_formats|join(', ') }}</dd></div>

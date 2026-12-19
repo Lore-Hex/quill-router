@@ -145,10 +145,10 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 16,
+    "model_count": 14,
     "name": "Chutes",
     "privacy": "Verified",
-    "route_count": 32,
+    "route_count": 28,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
@@ -208,10 +208,10 @@
   },
   "databricks": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 8,
     "name": "Databricks",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "databricks"
   },
@@ -361,10 +361,10 @@
   },
   "gmi": {
     "card_version": 2,
-    "model_count": 44,
+    "model_count": 45,
     "name": "GMI Cloud",
     "privacy": "Policy documented",
-    "route_count": 51,
+    "route_count": 52,
     "route_mode": "Prepaid + BYOK",
     "slug": "gmi"
   },
@@ -658,10 +658,10 @@
   },
   "nebius": {
     "card_version": 2,
-    "model_count": 24,
+    "model_count": 25,
     "name": "Nebius Token Factory",
     "privacy": "Zero retention",
-    "route_count": 46,
+    "route_count": 48,
     "route_mode": "Prepaid + BYOK",
     "slug": "nebius"
   },
@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 13,
+    "model_count": 8,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 13,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -1109,10 +1109,10 @@
   },
   "zai": {
     "card_version": 2,
-    "model_count": 13,
+    "model_count": 12,
     "name": "Z.AI",
     "privacy": "Policy documented",
-    "route_count": 24,
+    "route_count": 23,
     "route_mode": "Prepaid + BYOK",
     "slug": "zai"
   },

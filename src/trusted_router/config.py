@@ -871,7 +871,7 @@ class Settings(BaseSettings):
     abuse_tripwires_enabled: bool = True
     # When a funded shared-session ring includes an abuse-latched workspace,
     # also latch its unpaused siblings. Off: the sweep only names them in the
-    # alert as would_latch, so an operator can review the first findings.
+    # linked_to_latched alert, for an operator to review.
     abuse_tripwire_auto_latch_linked: bool = False
 
     # PayPal top-up guard (services/paypal_topup_guard.py). PayPal buyers can
@@ -1670,6 +1670,11 @@ class Settings(BaseSettings):
     # (docs/runbooks/fastpath-deploy.md). The one before it takes them and
     # drops them, and any older one refuses the heartbeat.
     fastpath_heartbeat_fields: bool = False
+    # A leased settle sends its versioned full record (the rows it would have
+    # written) and the origin beside it to the front door. Off until every node
+    # runs the release that takes the origin, since an older front door refuses
+    # a field it does not know.
+    fastpath_full_record: bool = False
     # The front door answers an admitted authorize in a few milliseconds, and
     # any call within 1.2 s however slow its owner and peer are (its
     # AnswerWithin), which this budget, the connection's 0.25 s included,

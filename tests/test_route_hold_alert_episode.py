@@ -163,7 +163,9 @@ class _Sweeps:
 
 
 def _kinds(alerts: list[tuple[list[str], str]]) -> list[str]:
-    return [fingerprint[0] for fingerprint, _ in alerts]
+    """Each alert's kind, the prefix of its message. A hold shares the Sentry
+    issue (fingerprint) of the route-availability page it follows."""
+    return [message.partition(":")[0] for _, message in alerts]
 
 
 def test_qualified_but_not_yet_held_alerts_once(
@@ -173,7 +175,7 @@ def test_qualified_but_not_yet_held_alerts_once(
     sweeps = _Sweeps(monkeypatch, tmp_path)
     sweeps.evidence = [_evidence(qualified_ago=dt.timedelta(minutes=40))]
     sweeps.run()
-    assert alerts == [(["route-hold", *ROUTE], alerts[0][1])]
+    assert alerts == [(["route-availability", *ROUTE], alerts[0][1])]
     assert alerts[0][1].startswith("route-hold: nextbit-eu/google/gemma-3-27b-it has failed every probe")
     assert "(latest: rate_limit_error, HTTP 429)" in alerts[0][1]
 

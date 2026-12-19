@@ -124,6 +124,12 @@ type Config struct {
 	// Outcome say which heartbeat it charged at. Off until every reader
 	// accepts the new fields, as RecordCeiling was.
 	RecordFullHeartbeat bool
+	// RecordOrigin has a settle record carry its origin and its full
+	// record's publish interval (record.Record Origin, PublishBegan,
+	// PublishAcked), from either a direct settle or an adopted drain-log
+	// row. Off until every auditor runs a release that reads those fields,
+	// as RecordCeiling was; while it is off, no record's bytes change.
+	RecordOrigin bool
 	// StarvedLeases is what the owner does with a starved shard's leases
 	// (starved.go): off (the zero value), log, or close. Logf is where it
 	// logs them; nil, log.Printf.
@@ -444,6 +450,10 @@ type decision struct {
 	// unless Config.RecordFullHeartbeat.
 	snapSeq int64
 	snap    *record.ReapSnapshot
+	// digest is the winner's full record SHA-256, kept inline so a decision
+	// adds only the 32 bytes and no heap allocation; only settle and reap have
+	// one, which record.Encode enforces before decide stores it.
+	digest [record.DigestSize]byte
 }
 
 // sent is a record handed over: its bytes, so a failure can republish the

@@ -37,7 +37,7 @@ from trusted_router.benchmark_reports import (
     monthly_benchmark_report_view,
     monthly_benchmark_reports,
 )
-from trusted_router.benchmark_scores import scores_for_model
+from trusted_router.benchmark_scores import epoch_eci, scores_for_model
 from trusted_router.catalog import (
     DECIDE_PATH,
     DECIDE_PATH_ALIASES,
@@ -3502,6 +3502,7 @@ def _env() -> Environment:
     env.filters["provider_link_rel"] = provider_link_rel
     env.filters["seo_meta_description"] = lambda value: seo_meta_description(fill_catalog_claim(value))
     env.globals["provider_logo_url"] = provider_logo_url
+    env.globals["epoch_eci"] = epoch_eci
     env.globals["provider_page_slug"] = provider_page_slug
     env.globals["page_header_icon"] = page_header_icon
     env.globals["page_header_short_line"] = page_header_short_line
@@ -3876,7 +3877,6 @@ def _organization_node(settings: Settings) -> dict[str, object]:
             {
                 "@type": "ContactPoint",
                 "contactType": "customer support",
-                "email": settings.support_email,
                 "telephone": settings.legal_entity_phone,
                 "url": f"https://{domain}/support",
                 "availableLanguage": ["en"],
@@ -3891,7 +3891,6 @@ def _organization_node(settings: Settings) -> dict[str, object]:
             {
                 "@type": "ContactPoint",
                 "contactType": "sales",
-                "email": settings.support_email,
                 "telephone": settings.legal_entity_phone,
                 "url": f"https://{domain}/contact",
                 "availableLanguage": ["en"],
@@ -4699,7 +4698,6 @@ def public_contact_html(settings: Settings) -> str:
                 "privacy, legal, procurement, billing, and account questions."
             ),
             entity=legal_entity(settings),
-            support_email=settings.support_email,
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
             wallet_signin_href=settings.wallet_signin_href,
@@ -4811,7 +4809,6 @@ def public_support_html(settings: Settings) -> str:
                 "privacy, plugin, security, incident, and responsible disclosure support."
             ),
             entity=legal_entity(settings),
-            support_email=settings.support_email,
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
             wallet_signin_href=settings.wallet_signin_href,
@@ -9623,6 +9620,7 @@ def _model_json_ld(
 
 
 def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict[str, object]:
+    eci = epoch_eci(model.id)
     endpoints = _credits_endpoints(endpoints_for_model(model.id))
     prompt_prices = [
         ep.prompt_price_microdollars_per_million_tokens
@@ -9650,7 +9648,7 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
             f"{model.name} via TrustedRouter. Pay-per-token API; pricing "
             f"shown is USD per million prompt tokens (cheapest provider). "
             f"Output tokens billed separately at the endpoint's published rate."
-        ),
+        ) + (f" Epoch AI's Epoch Capabilities Index: {eci.score} ({eci.retrieved})." if eci else ""),
         "url": site_url,
         "serviceType": "AI model routing API",
         "provider": {

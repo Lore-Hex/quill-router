@@ -27,6 +27,7 @@ from __future__ import annotations
 import ast
 import json
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -34,14 +35,17 @@ import pytest
 from fastapi import HTTPException
 
 from tests.test_async_settle_admission import request
+from tests.test_async_settle_handler import _drain_async, call, prepare, row_for
+from tests.test_async_settle_handler import env as env
 from tests.test_async_settle_ticket import authorization, endpoint, runtime, settings
 from trusted_router import billing_snapshot as billing
-from trusted_router import routing
+from trusted_router import catalog_registry, routing
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, ModelEndpoint
 from trusted_router.catalog_data import (
     META_MODEL_IDS,
     PARASAIL_LIBERTY_2_0_MODEL_ID,
     PRIVATE_PROXY_MODEL_TARGETS,
+    Model,
 )
 from trusted_router.model_aliases import ROUTER_MODEL_NAMESPACE, names_router_model
 from trusted_router.partner_billing import (
@@ -53,7 +57,7 @@ from trusted_router.polyphemus import MODEL_ID as POLYPHEMUS_MODEL_ID
 from trusted_router.pricing import PriceTier
 from trusted_router.provider_contracts import PRIVATE_PRICE_TIER_BASIS_PROVIDER_MODELS
 from trusted_router.routes.internal import gateway
-from trusted_router.schemas import GatewayAuthorizeRequest
+from trusted_router.schemas import GatewayAuthorizeRequest, GatewaySettleRequest
 from trusted_router.services.async_settle import (
     PROGRAM_MODEL_PREFIXES,
     authorize_additions,
@@ -61,6 +65,11 @@ from trusted_router.services.async_settle import (
     requested_facts,
 )
 from trusted_router.speech import SPEECH_MODELS
+from trusted_router.stage_d import (
+    billing_pricing_snapshot,
+    canonical_pricing_snapshot,
+    endpoint_pricing_document,
+)
 from trusted_router.storage_models import GatewayAuthorization
 from trusted_router.transcription import TRANSCRIPTION_MODELS
 from trusted_router.types import UsageType
@@ -179,6 +188,13 @@ def settle_pricing_statements() -> list[Statement]:
 COVERED: list[tuple[Statement, str]] = [
     (Statement(("user_model_pair",), (), "_authorized_user_model_pair(authorization)"), "user_model"),
     (Statement(("selected_endpoint",), (), "_select_authorized_endpoint(authorization, body)"), PLAIN),
+    # A route held after authorize. The statement picks which endpoint is booked,
+    # never a new price: a settlement on it is charged only from the prices
+    # frozen at authorize, and an async one is charged from its signed snapshot
+    # of them without reading the catalog. No requested fact can name it, since
+    # the hold comes after authorize. See test_a_held_route_is_charged_alike.
+    (Statement(("selected_endpoint",), ("selected_endpoint is None",),
+               "_held_settlement_endpoint(authorization, body, missing_here, success=success)"), PLAIN),
     (Statement(("selected_endpoint",),
                ("selected_endpoint.model_id == POLYPHEMUS_MODEL_ID and body.input_count == 0 and "
                 "(body.output_count == 0)",), "replace(selected_endpoint, "), "polyphemus"),
@@ -362,6 +378,128 @@ def test_the_one_hour_count_cannot_ride_an_async_settlement() -> None:
     assert mixed["expected_microdollars"] > plain
 
 
+def _route(model_id: str, provider: str, **changes: Any) -> ModelEndpoint:
+    return endpoint(id=f"{model_id}@{provider}/prepaid", model_id=model_id, provider=provider, **changes)
+
+
+# Two authorized routes of different prices; the first has a priority tariff.
+SERVED = _route("openai/gpt-5.6-terra", "openai", prompt_price_microdollars_per_million_tokens=2_000_000,
+                completion_price_microdollars_per_million_tokens=12_000_000)
+FALLBACK = _route("deepseek/billing-v1", "venice", prompt_price_microdollars_per_million_tokens=700_000,
+                  completion_price_microdollars_per_million_tokens=900_000)
+
+
+def _hold_after_authorize(
+    env: Any, monkeypatch: pytest.MonkeyPatch, kind: str, *, heartbeat: ModelEndpoint = SERVED,
+) -> tuple[dict[str, Any], str]:
+    """An async-v1 request served by SERVED, whose two routes are then held and
+    repriced a thousandfold. Both wires have the same prices, frozen at authorize."""
+    routes = (SERVED, FALLBACK)
+    streamed = billing.Eligibility(streamed=True)
+    snapshot = billing.build_snapshot(routes, streamed)
+    raw = billing.RawUsage(input_tokens=1000, output_tokens=100)
+    charges = {route.id: billing.evaluate(snapshot, route.id, raw, streamed) for route in routes}
+    assert charges[SERVED.id].charge_micro != charges[FALLBACK.id].charge_micro
+    body, auth, _key = prepare(env, kind=kind, case={
+        "snapshot": snapshot.model_dump(mode="json"), "context": {"streamed": True},
+        "raw_usage": raw.model_dump(),
+        "selected_endpoint": SERVED.id, "expected_charge_micro": charges[SERVED.id].charge_micro,
+        "expected_normalized_usage": charges[SERVED.id].usage.model_dump(), "reservation_estimate_micro": 100_000,
+    }, authorize={
+        "pricing_snapshot": canonical_pricing_snapshot(endpoint_pricing_document(routes)), "stage_d_reason": "ok",
+        "stage_d_prompt_tokens": 1000, "stage_d_max_output_tokens": 200,
+    })
+    now = datetime.now(UTC)
+    accepted = env[0].heartbeat_gateway_typed(
+        authorization_id=auth.id, seq=1, started_at=now, selected_endpoint_id=heartbeat.id,
+        usage={"input_tokens": 1000, "output_tokens": 50, "cache_read_input_tokens": 0,
+               "cache_creation_input_tokens": 0, "price_tier_input_tokens": 0, "reasoning_tokens": 0},
+        heartbeat_hash="held-route", stream=True, grace_seconds=60, now=now,
+    )
+    assert accepted.accepted, accepted
+    stored = env[0].get_gateway_authorization(auth.id)
+    assert (stored.heartbeat_seq, stored.selected_endpoint_id) == (1, heartbeat.id)
+    assert billing_pricing_snapshot(stored) is not None
+    held = {}
+    for route in routes:
+        monkeypatch.delitem(MODEL_ENDPOINTS, route.id, raising=False)
+        monkeypatch.delitem(MODELS, route.model_id, raising=False)
+        held[route.id] = (
+            Model(id=route.model_id, name="held", provider=route.provider, context_length=1_000_000),
+            replace(
+                route, price_tiers=(),
+                prompt_price_microdollars_per_million_tokens=route.prompt_price_microdollars_per_million_tokens * 1000,
+                completion_price_microdollars_per_million_tokens=(
+                    route.completion_price_microdollars_per_million_tokens * 1000),
+            ),
+        )
+    # A real delisting of either model must not answer for the held table.
+    monkeypatch.setattr(catalog_registry, "DELISTED_CHAT_SETTLEMENT_ROUTES", {})
+    monkeypatch.setattr(catalog_registry, "HELD_CHAT_SETTLEMENT_ROUTES", held)
+    return body, auth.id
+
+
+def _settle_older_wire(env: Any, body: dict[str, Any], kind: str, **changes: Any) -> dict[str, Any]:
+    copy = GatewaySettleRequest(**{**json.loads(row_for(env, body).settle_body), **changes})
+    result: dict[str, Any] = gateway._settle_gateway_authorization(copy, success=kind == "settle", settings=env[3])
+    return result["data"]
+
+
+@pytest.mark.parametrize("kind", ["settle", "refund"])
+@pytest.mark.parametrize("wire", ["async", "older"])
+def test_a_held_route_is_charged_alike(
+    env: Any, monkeypatch: pytest.MonkeyPatch, wire: str, kind: str,
+) -> None:
+    """What PLAIN rests on for _held_settlement_endpoint: whichever wire the
+    terminal takes, the charge is the frozen one, not the held row's."""
+    body, aid = _hold_after_authorize(env, monkeypatch, kind)
+    expected = body["terminal"]["charge_micro"]
+    assert (expected > 0) is (kind == "settle")
+    if wire == "async":
+        assert call(env, body).status_code == 202
+        _drain_async()
+    else:
+        assert _settle_older_wire(env, body, kind)["cost_microdollars"] == expected
+    booked = env[0].get_gateway_authorization(aid)
+    assert booked.settled and booked.finalized_cost_microdollars == expected
+
+
+def test_neither_wire_settles_a_held_route_at_the_priority_tier(
+    env: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Priority is priced from the catalog. The async wire hands it back to the
+    older one, which leaves it to a revision that still lists the route."""
+    body, aid = _hold_after_authorize(env, monkeypatch, "settle")
+    assert gateway.openai_priority_applies(
+        SERVED, "priority", at=env[0].get_gateway_authorization(aid).created_at)
+    with pytest.raises(HTTPException) as refused:
+        _settle_older_wire(env, body, "settle", service_tier="priority")
+    assert refused.value.status_code == 503
+    body["observed"]["service_tier"] = "priority"
+    answer = json.loads(call(env, body).body)["data"]
+    assert answer["acceptance"]["status"] == "sync_required"
+    assert not env[1].settle_outbox and not env[0].get_gateway_authorization(aid).settled
+    # The tier is the only obstacle.
+    body["observed"]["service_tier"] = None
+    assert _settle_older_wire(env, body, "settle")["cost_microdollars"] == body["terminal"]["charge_micro"]
+
+
+def test_a_held_route_the_heartbeat_disagrees_with_is_charged_only_its_own_frozen_price(
+    env: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The one difference: the older wire waits (503) when a heartbeat recorded
+    the other authorized route. The async one has never compared them, on a
+    listed route either; it charges the frozen price of the route its terminal
+    names."""
+    body, aid = _hold_after_authorize(env, monkeypatch, "settle", heartbeat=FALLBACK)
+    with pytest.raises(HTTPException) as refused:
+        _settle_older_wire(env, body, "settle")
+    assert refused.value.status_code == 503 and not env[0].get_gateway_authorization(aid).settled
+    assert call(env, body).status_code == 202
+    _drain_async()
+    assert env[0].get_gateway_authorization(aid).finalized_cost_microdollars == body["terminal"]["charge_micro"]
+
+
 def test_every_input_of_the_settle_path_is_assigned_a_fact() -> None:
     """A new authorization or endpoint attribute read by the settle function
     is a possible new price input: classify it here."""
@@ -381,10 +519,6 @@ def _covering_facts() -> set[str]:
 
 SETTINGS = settings(async_settle_decide_route=True)
 RUNTIME = runtime()
-
-
-def _route(model_id: str, provider: str, **changes: Any) -> ModelEndpoint:
-    return endpoint(id=f"{model_id}@{provider}/prepaid", model_id=model_id, provider=provider, **changes)
 
 
 ORDINARY = _route("deepseek/billing-v1", "venice")

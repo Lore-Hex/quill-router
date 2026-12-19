@@ -6272,6 +6272,7 @@ class SpannerStore(OperationalAnalyticsReads):
         The reaper's scan passes over such a row, but an intent can be written
         after the scan; without this its apply would find the row settled and
         park."""
+        from trusted_router.services.fastpath_settle import compose_leased_finalization
         from trusted_router.storage_gcp_authorize import (
             _log_missing_key_releases,
             _release_key_or_skip_deleted,
@@ -6304,7 +6305,7 @@ class SpannerStore(OperationalAnalyticsReads):
             raise ValueError("reap_snapshot is only valid for a reaped_snapshot finalize")
 
         authorization = (
-            copy.deepcopy(authorization_snapshot)
+            authorization_snapshot
             if authorization_snapshot is not None
             else self.get_gateway_authorization(authorization_id)
         )
@@ -6326,21 +6327,19 @@ class SpannerStore(OperationalAnalyticsReads):
 
             generation = snapshot_generation(authorization, snapshot=reap_snapshot)
         now = dt.datetime.now(dt.UTC)
-        authorization.record_finalization(
+        composed = compose_leased_finalization(
+            authorization,
             success=success,
             actual_microdollars=actual_microdollars,
-            selected_usage_type=actual_usage_type,
+            selected_usage_type=selected_usage_type,
             generation=generation,
             outcome=outcome,
+            refund_benchmark=refund_benchmark,
         )
-        benchmark = (
-            # A reaped snapshot is no measured request.
-            None
-            if outcome == "reaped_snapshot"
-            else self.generation_store.benchmark_sample(generation)
-            if success and generation is not None
-            else refund_benchmark if not success else None
-        )
+        authorization = composed.authorization
+        actual_usage_type = composed.usage_type
+        generation = composed.generation
+        benchmark = composed.benchmark
         benchmark_outbox = self.generation_store.analytics_outbox
         pt = self._param_types
         persist_generation = bool(getattr(self, "_generation_records_enabled", False))
@@ -6348,7 +6347,7 @@ class SpannerStore(OperationalAnalyticsReads):
         # it; a refund books nothing. The scope row holds nothing on the key
         # and records shard zero. Pick the usage shard before the transaction;
         # retries reuse it, and a removed shard uses the existing zero fallback.
-        key_usage = int(actual_microdollars) if success else 0
+        key_usage = composed.key_usage
         key_shard = (
             leased_key_usage_shard(
                 authorization_id, self._leased_key_usage_shard_count(authorization.key_hash),
@@ -6414,7 +6413,7 @@ class SpannerStore(OperationalAnalyticsReads):
             if key_usage > 0:
                 _count, warning = _release_key_or_skip_deleted(
                     transaction, pt, key_release, key_usage,
-                    book_to_byok=actual_usage_type == UsageType.BYOK,
+                    book_to_byok=composed.book_to_byok,
                 )
                 if warning is not None:
                     missing_key_releases.append(warning)
@@ -8547,6 +8546,9 @@ class SpannerStore(OperationalAnalyticsReads):
             return True
 
         return self._run_in_transaction(txn)
+
+    def webhook_event_recorded(self, source: str, event_id: str) -> bool:
+        return self._read_entity("webhook_event", f"{source}#{event_id}", dict) is not None
 
     def _resolve_user_identifier(self, identifier: str) -> str | None:
         user = self._read_entity("user", identifier, User)

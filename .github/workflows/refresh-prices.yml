@@ -657,6 +657,28 @@ jobs:
           }
           trap cleanup_branch EXIT
 
+          # A short GitHub connection failure after the local commit lost
+          # run 50373751570's snapshot. Retry only the read. All attempts and
+          # backoff share one short-call budget, even after an ambiguous push.
+          fetch_main() {
+            timeout -k 5 25 bash -c '
+              for attempt in 1 2 3; do
+                if error=$(LC_ALL=C git fetch -q origin main 2>&1); then
+                  exit 0
+                else
+                  rc=$?
+                fi
+                if [ "$rc" -ne 128 ] || [ "$attempt" -eq 3 ] ||
+                   ! grep -Eq "Failed to connect to github[.]com port 443|Could not resolve host: github[.]com|Connection reset by peer|The requested URL returned error: 50[234]" <<< "$error"; then
+                  printf "%s\n" "$error" >&2
+                  exit "$rc"
+                fi
+                echo "::warning title=Snapshot fetch retry::Transient error reading main; retry $attempt/2" >&2
+                sleep "$((attempt * 2))" || exit 1
+              done
+            '
+          }
+
           queue_recompute() {
             echo "::warning::$1; queueing a fresh recomputation"
             timeout -k 10 120 gh workflow run refresh-prices.yml \
@@ -1103,7 +1125,7 @@ jobs:
                 break
               fi
               cat "${push_log}" >&2
-              timeout -k 5 25 git fetch -q origin main
+              fetch_main
               if git merge-base --is-ancestor "${SNAPSHOT_SHA}" origin/main; then
                 push_outcome=pushed
                 break
@@ -1129,7 +1151,7 @@ jobs:
           }
 
           for round in $(seq 1 "${MAX_ROUNDS}"); do
-            timeout -k 5 25 git fetch -q origin main
+            fetch_main
             main_sha=$(git rev-parse origin/main)
             if [ "${main_sha}" != "${PUBLISH_BASE}" ]; then
               if [ "${round}" -gt 1 ] && [ "$(elapsed)" -ge "${ROUND_START_DEADLINE}" ]; then
@@ -1282,7 +1304,7 @@ jobs:
                 # A failed fetch only skips this check: publication re-reads
                 # main after the run ends.
                 if [ "${status}" != "completed" ] && [ $(( poll % 4 )) -eq 0 ] && \
-                   timeout -k 5 25 git fetch -q origin main; then
+                   fetch_main; then
                   main_now=$(git rev-parse origin/main)
                   if [ "${main_now}" != "${PUBLISH_BASE}" ] && [ "${main_now}" != "${ci_kept_for}" ]; then
                     if accept_check "${main_now}"; then
@@ -1385,7 +1407,7 @@ jobs:
               queue_recompute "no time remains to publish the checked snapshot"
               exit 0
             fi
-            timeout -k 5 25 git fetch -q origin main
+            fetch_main
             main_sha=$(git rev-parse origin/main)
             if [ "${main_sha}" = "${PUBLISH_BASE}" ]; then
               publish_snapshot "Exact snapshot CI passed"
@@ -1408,7 +1430,7 @@ jobs:
                 queue_recompute "no time remains to accept the checked snapshot onto main"
                 exit 0
               fi
-              timeout -k 5 25 git fetch -q origin main
+              fetch_main
               main_sha=$(git rev-parse origin/main)
               if ! accept_check "${main_sha}"; then
                 echo "  not accepting ci run ${ci_run_id} of ${TESTED_SHA} for main ${main_sha}"

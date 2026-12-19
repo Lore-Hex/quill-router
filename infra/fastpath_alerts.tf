@@ -72,6 +72,8 @@ locals {
     "commit_mutation_underestimate",
     "lease_quarantined",
     "commit_failures_repeated",
+    "record_compare_diff",
+    "record_compare_late",
     "fleet_audit_fault",
     "fleet_audit_stale",
     "edge_would_admit_python_refused",

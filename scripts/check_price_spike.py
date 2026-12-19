@@ -105,6 +105,15 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
          "prompt", Decimal("2.41e-9"), Decimal("1.1399e-8")),
         ("qwen/qwen3.6-27b [chutes:chutes:Qwen/Qwen3.6-27B-TEE] cached-input",
          "prompt", Decimal("2.49e-8"), Decimal("9.462e-8")),
+        # Verified 2026-12-18: https://llm.chutes.ai/v1/models and the model's page,
+        # https://chutes.ai/app/chute/05541a55-e5aa-5b4e-baaa-afe391d06f0a, agree on
+        # $0.06 input and $0.24 output; the feed gives $0.02838 cached input.
+        ("thinkingmachines/inkling-2-mini [chutes:chutes:thinkingmachines/Inkling-2-Mini-TEE]",
+         "prompt", Decimal("2.41e-8"), Decimal("6e-8")),
+        ("thinkingmachines/inkling-2-mini [chutes:chutes:thinkingmachines/Inkling-2-Mini-TEE]",
+         "completion", Decimal("9.65e-8"), Decimal("2.4e-7")),
+        ("thinkingmachines/inkling-2-mini [chutes:chutes:thinkingmachines/Inkling-2-Mini-TEE] cached-input",
+         "prompt", Decimal("1.1399e-8"), Decimal("2.838e-8")),
         ("orcarouter/qwen3.8-27b-uncensored [chutes:chutes:orcarouter/Qwen3.8-27B-Uncensored-TEE] cached-input",
          "prompt", Decimal("3.9e-9"), Decimal("3e-8")),
         # 2026-12-12: console.sakana.ai/pricing lists sakana-namazu-v1.0 at

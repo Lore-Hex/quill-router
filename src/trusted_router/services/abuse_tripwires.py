@@ -5,8 +5,8 @@ names the workspace ids and the signals that fired, so an operator can review
 it and latch with ``POST /internal/admin/workspaces/{id}/abuse`` when it is
 real. The one exception is opt-in: with ``abuse_tripwire_auto_latch_linked``
 on, a funded shared session that already holds an abuse-latched workspace
-latches its unpaused siblings (``latch_linked_workspaces``). Off, the alert
-names them as ``linked_to_latched``.
+latches its unpaused siblings (``latch_linked_workspaces``). Off, the
+``linked_to_latched`` alert only names them.
 
 Primary signals (each one alone raises an alert):
 
@@ -20,6 +20,12 @@ Primary signals (each one alone raises an alert):
   another, spending each signup credit and moving on. A different abuse with
   a different remedy (the signup gate), so it is its own Sentry issue and
   never dilutes the payment-ring one.
+* ``linked_to_latched``: a funded shared session, over the longer
+  ``LINKED_LOOKBACK_WINDOW``, where one workspace is abuse-latched and another
+  is still unpaused. A dispute often arrives weeks after the accounts last
+  overlapped, so the pause is what makes the earlier link worth reading. It
+  alerts once per (session, unpaused workspace), however often the session was
+  reported before the pause.
 
 Corroborated signal (alerts only alongside a risk signal):
 
@@ -43,8 +49,9 @@ Context signals (reported with a finding, never alerting on their own):
 * ``abuse_latched``: the workspace is already abuse-latched.
 
 One sweep runs per hour across every replica, piggybacking on the synthetic
-monitor tick. Each finding alerts once: per shared session (re-alerting when
-another workspace joins it) and per concentrated workspace. A concentrated
+monitor tick. Each finding alerts once: per workspace in a shared session (so a
+workspace that joins, or replaces another, is news and one that leaves is not),
+per unpaused workspace linked to a latched one, and per concentrated workspace. A concentrated
 workspace without a risk signal is not claimed, so it alerts on the first
 sweep that sees it corroborated.
 
@@ -59,6 +66,8 @@ import dataclasses
 import datetime as dt
 import hashlib
 import logging
+import math
+import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Protocol
 
@@ -69,6 +78,18 @@ log = logging.getLogger(__name__)
 
 SHARED_SESSION_WINDOW = dt.timedelta(days=7)
 SHARED_SESSION_MIN_WORKSPACES = 2
+# How far back a pause looks for workspaces that shared a session with it.
+LINKED_LOOKBACK_WINDOW = dt.timedelta(days=30)
+# Sessions the lookback takes, newest first. Far past real volume (tens a
+# month): one left out here is never looked at, whatever the rotation below.
+LINKED_LOOKBACK_QUERY_LIMIT = 5_000
+# Workspaces the lookback may read from the store in one sweep. Primary-key
+# reads, but the sweep must stay bounded whatever arrives.
+LINKED_LOOKBACK_MAX_WORKSPACES = 500
+# The sweep rides the synthetic monitor's request, so a slow store must not let
+# the lookback hold it. Sessions not reached are read on a later sweep.
+LINKED_LOOKBACK_MAX_SECONDS = 8.0
+_clock = time.monotonic
 # A workspace that spent more than this in the window paid for it: the
 # ordinary starter grant and the social campaign maximum are both below it.
 FUNDED_MIN_WORKSPACE_SPEND_MICRODOLLARS = 1_000_000  # 1 USD
@@ -82,7 +103,19 @@ NEW_GITHUB_ACCOUNT_AGE = dt.timedelta(hours=24)
 RISK_CONTEXT_SIGNALS = frozenset({"new_github_account", "paypal_payer_mismatch"})
 FIRST_WEEK = dt.timedelta(days=7)
 QUERY_LIMIT = 500
-MAX_ALERTS_PER_SWEEP = 25
+# Findings of one signal share a Sentry fingerprint, and the process floodgate
+# ships three events per fingerprint in a rolling hour (Settings.
+# sentry_floodgate_max_events_per_fingerprint). Two sweeps can fall inside one
+# such hour, so one each is what always fits. The rest stay unclaimed and go
+# out on later sweeps, instead of being claimed and then dropped.
+MAX_ALERTS_PER_SIGNAL = 1
+# How many waiting findings the deferred alert names; the log has them all.
+MAX_DEFERRED_NAMED = 20
+# Findings that may fail on the store before the sweep gives up for the hour.
+MAX_FAILED_FINDINGS = 5
+# How many departed members a session may have lost since a count claim and
+# still be recognised as reported. Each is one read per session, once.
+COUNT_CLAIM_LOOKAHEAD = 4
 
 SWEEP_CLAIM_SOURCE = "abuse-tripwire-sweep"
 ALERT_CLAIM_SOURCE = "abuse-tripwire-alert"
@@ -93,6 +126,7 @@ ALERT_FINGERPRINTS: dict[str, list[str]] = {
     for signal in (
         "shared_session",
         "starter_credit_farm",
+        "linked_to_latched",
         "single_model_concentration",
         "new_github_account",
         "linked_latch",
@@ -151,6 +185,11 @@ class Finding:
     # Unpaused workspaces in a funded ring that already holds an abuse-latched
     # workspace: the ones ``auto_latch_linked`` latches (or names as would_latch).
     latch_candidates: tuple[str, ...] = ()
+    # The finding is news when any of these is unclaimed. Empty: claim_key alone.
+    # With them, claim_key names this exact set, so an unchanged one costs one read.
+    claims: tuple[str, ...] = ()
+    # Claimed along with it without being news of their own.
+    covers: tuple[str, ...] = ()
 
 
 def parse_time(value: Any) -> dt.datetime | None:
@@ -255,8 +294,7 @@ def evaluate_shared_sessions(
         )
         findings.append(
             Finding(
-                # A workspace joining the session later is new, latchable news.
-                claim_key=f"session:{digest}:{len(workspace_ids)}",
+                claim_key=_set_claim(digest, "members", workspace_ids),
                 message=(
                     f"abuse.tripwire {signal} "
                     f"session={digest} workspaces={len(workspace_ids)} app={app} "
@@ -273,9 +311,54 @@ def evaluate_shared_sessions(
                 },
                 workspace_ids=tuple(workspace_ids),
                 latch_candidates=latch_candidates,
+                # Per member, not per size: a workspace that replaces another
+                # leaves the size alone and is still new, latchable news.
+                claims=tuple(f"session:{digest}:ws:{workspace_id}" for workspace_id in workspace_ids),
             )
         )
     return findings
+
+
+def _set_claim(digest: str, kind: str, workspace_ids: Iterable[str]) -> str:
+    members = hashlib.sha256(",".join(workspace_ids).encode("utf-8")).hexdigest()[:16]
+    return f"session:{digest}:{kind}:{members}"
+
+
+def _count_claim(digest: str, workspaces: int) -> str:
+    """What a session was claimed by before claims were per workspace."""
+    return f"session:{digest}:{workspaces}"
+
+
+def _migrated_claim(digest: str) -> str:
+    """Set once a session's count claims have been looked up."""
+    return f"session:{digest}:per-workspace"
+
+
+def linked_findings(sessions: Iterable[Finding]) -> list[Finding]:
+    """The funded shared sessions that tie an unpaused workspace to a latched one.
+
+    Claimed apart from the session's members: the members are usually alerted
+    long before the dispute that pauses one of them.
+    """
+    return [
+        dataclasses.replace(
+            finding,
+            message=finding.message.replace(
+                "abuse.tripwire shared_session", "abuse.tripwire linked_to_latched", 1,
+            ),
+            fingerprint=ALERT_FINGERPRINTS["linked_to_latched"],
+            tags={**finding.tags, "abuse_signal": "linked_to_latched"},
+            claim_key=_set_claim(finding.tags["abuse_session"], "links", finding.latch_candidates),
+            claims=tuple(
+                f"session:{finding.tags['abuse_session']}:linked:{item}" for item in finding.latch_candidates
+            ),
+            # This event names every member, so the same session does not also
+            # alert as a plain shared one.
+            covers=(finding.claim_key, *finding.claims),
+        )
+        for finding in sessions
+        if finding.latch_candidates
+    ]
 
 
 LINKED_LATCH_OPERATOR = "system:abuse-tripwire"
@@ -428,37 +511,211 @@ def run_tripwire_sweep(
     sessions = evaluate_shared_sessions(session_rows, context=context, concentrated=concentrated, now=current)
     rings = [finding for finding in sessions if finding.tags["abuse_signal"] == "shared_session"]
     farms = [finding for finding in sessions if finding.tags["abuse_signal"] != "shared_session"]
+    # Only the short window latches automatically; the lookback is for a person.
     latch_linked_workspaces(store, rings, enabled=auto_latch_linked)
-    # Payment-ring findings first, so farms never take the per-sweep cap from them.
-    findings = [*rings, *concentration, *farms]
+    # The long window first: its event names at least as much of the session. The
+    # short window's own links follow, so nothing in the lookback can hide them.
+    linked = [
+        *linked_findings(_lookback_sessions(reader, cache, context, concentrated, current)),
+        *linked_findings(rings),
+    ]
+    findings = [*linked, *rings, *concentration, *farms]
     send = emit or _emit
     emitted: list[Finding] = []
-    deferred = 0
+    sent: dict[str, int] = {}
+    deferred: list[Finding] = []
+    handled: set[str] = set()  # sessions with a finding sent or deferred this sweep
+    failed = 0
     for finding in findings:
-        if len(emitted) >= MAX_ALERTS_PER_SWEEP:
-            # Unclaimed, so the next hourly sweep picks these up.
-            deferred += 1
+        session = finding.tags.get("abuse_session")
+        if session in handled:
+            continue  # its link goes out first and names the members too
+        signal = finding.tags["abuse_signal"]
+        try:
+            if not _is_news(store, finding):
+                continue
+            if sent.get(signal, 0) >= MAX_ALERTS_PER_SIGNAL:
+                # Unclaimed, so a later hourly sweep picks these up.
+                deferred.append(finding)
+                if session:
+                    handled.add(session)
+                continue
+            if not _claim(store, finding):
+                continue  # another sweep claimed it first
+        except Exception:  # noqa: BLE001 - one finding must not cost the others this hour
+            log.warning("abuse_tripwire.finding_failed", exc_info=True)
+            failed += 1
+            if failed >= MAX_FAILED_FINDINGS:
+                break
             continue
-        if not store.record_webhook_event_once(ALERT_CLAIM_SOURCE, finding.claim_key):
-            continue
+        if session:
+            handled.add(session)
+        # Sent before the rest is claimed: an instance stopped in between leaves
+        # a possible repeat, not an alert that was claimed and never sent.
         if send(finding):
+            sent[signal] = sent.get(signal, 0) + 1
             emitted.append(finding)
+        _claim_parts(store, finding)
+        _claim_by_count(store, finding)
     if deferred:
-        ops_alert(
-            f"abuse.tripwire deferred={deferred} findings past the per-sweep cap; next sweep continues",
-            fingerprint=ALERT_FINGERPRINTS["deferred"],
-            tags={"tr_component": "abuse_tripwire"},
-        )
+        _alert_deferred(deferred)
     log.info(
         "abuse_tripwire.sweep",
         extra={
             "shared_sessions": len(session_rows),
+            "linked_sessions": len(linked),
             "concentration_candidates": len(concentration_rows),
             "emitted": len(emitted),
-            "deferred": deferred,
+            "deferred": len(deferred),
+            "failed": failed,
         },
     )
     return emitted
+
+
+def _alert_deferred(findings: list[Finding]) -> None:
+    """Names what is waiting: a window can close before its turn comes."""
+    for finding in findings:
+        log.warning("abuse_tripwire.deferred %s", finding.message)
+    named = " ".join(
+        f"{finding.tags['abuse_signal']}:{','.join(finding.latch_candidates or finding.workspace_ids)}"
+        for finding in findings[:MAX_DEFERRED_NAMED]
+    )
+    ops_alert(
+        f"abuse.tripwire deferred={len(findings)} findings past the per-signal cap; "
+        f"next sweep continues waiting={named}",
+        fingerprint=ALERT_FINGERPRINTS["deferred"],
+        tags={"tr_component": "abuse_tripwire"},
+    )
+
+
+def _lookback_sessions(
+    reader: TripwireReader,
+    cache: Mapping[str, WorkspaceContext],
+    context: Callable[[str], WorkspaceContext],
+    concentrated: set[str],
+    now: dt.datetime,
+) -> list[Finding]:
+    """Shared sessions over the long window, oldest first: those leave it soonest.
+
+    Best effort: this hour is already claimed, so no failure here may cost the
+    short-window checks. The next sweep reads the same window again.
+    """
+    findings: list[tuple[int, Finding]] = []
+    budget = LINKED_LOOKBACK_MAX_WORKSPACES
+    skipped = failed = 0
+    try:
+        rows = reader.shared_client_sessions(
+            start_at=(now - LINKED_LOOKBACK_WINDOW).isoformat(),
+            min_workspaces=SHARED_SESSION_MIN_WORKSPACES,
+            limit=LINKED_LOOKBACK_QUERY_LIMIT,
+        )
+    except Exception:  # noqa: BLE001 - see above
+        log.warning("abuse_tripwire.lookback_read_failed", exc_info=True)
+        return []
+    if len(rows) >= LINKED_LOOKBACK_QUERY_LIMIT:
+        log.warning("abuse_tripwire.lookback_query_limit_reached", extra={"sessions": len(rows)})
+    deadline = _clock() + LINKED_LOOKBACK_MAX_SECONDS  # for the store reads, however long the query took
+    ordered = list(enumerate(rows[::-1]))  # the reader returns the newest first
+    if ordered:
+        # Start further along each hour, so a sweep that cannot read them all
+        # still gives every session its turn.
+        members = sum(len(row.get("workspace_ids") or []) for row in rows)
+        step = max(1, len(rows) * budget // max(1, members))  # about what one sweep can read
+        while math.gcd(step, len(ordered)) != 1:
+            step += 1  # a shared factor would only ever visit some of the starts
+        start = int(now.timestamp() // 3600) * step % len(ordered)
+        ordered = [*ordered[start:], *ordered[:start]]
+    for done, (age_rank, row) in enumerate(ordered):
+        if _clock() > deadline:
+            skipped += len(ordered) - done
+            break
+        reads = len({str(w) for w in row.get("workspace_ids") or [] if w} - cache.keys())
+        if reads > budget:
+            skipped += 1
+            continue
+        budget -= reads
+        try:
+            found = evaluate_shared_sessions([row], context=context, concentrated=concentrated, now=now)
+            findings += [(age_rank, finding) for finding in found]
+        except Exception:  # noqa: BLE001 - see above
+            failed += 1
+            log.warning("abuse_tripwire.lookback_session_failed", exc_info=True)
+            if failed >= MAX_FAILED_FINDINGS:
+                break
+    if skipped or failed:
+        log.warning("abuse_tripwire.lookback_incomplete", extra={"skipped": skipped, "failed": failed})
+    return [finding for _, finding in sorted(findings, key=lambda item: item[0])]
+
+
+def _is_news(store: Any, finding: Finding) -> bool:
+    """Whether any part of the finding is unclaimed. Reads only, except for a
+    session already reported under the count claims, which it settles."""
+
+    def seen(key: str) -> bool:
+        return bool(store.webhook_event_recorded(ALERT_CLAIM_SOURCE, key))
+
+    if seen(finding.claim_key):
+        return False
+    if not finding.claims:
+        return True
+    if all(seen(key) for key in finding.claims):
+        _record(store, finding.claim_key)
+        return False
+    if finding.tags["abuse_signal"] == "linked_to_latched":
+        return True  # the count claims never said whether a link was named
+    digest = finding.tags["abuse_session"]
+    if seen(_migrated_claim(digest)):
+        return True
+    # First look at this session since claims became per workspace. An alert for
+    # this many workspaces, or a few more, was about it, possibly before some left. A count does not say which workspaces it named, so one that had just
+    # replaced another is taken as reported; if a member is latched, the link
+    # still alerts.
+    size = len(finding.workspace_ids)
+    reported = any(
+        seen(_count_claim(digest, count)) for count in range(size, size + COUNT_CLAIM_LOOKAHEAD + 1)
+    )
+    if reported:
+        _claim_parts(store, finding)
+        _record(store, finding.claim_key)
+    _record(store, _migrated_claim(digest))
+    return not reported
+
+
+def _claim(store: Any, finding: Finding) -> bool:
+    """Win the right to send the finding; False when another sweep already has.
+
+    A claim that raises may still have been written, so treating it as lost
+    could silence the alert for good: the finding goes out, and the worst that
+    follows is a repeat.
+    """
+    return _record(store, finding.claim_key) is not False
+
+
+def _claim_parts(store: Any, finding: Finding) -> None:
+    """Claim what the finding named, so none of it is news again."""
+    for key in (*finding.claims, *finding.covers):
+        _record(store, key)
+
+
+def _claim_by_count(store: Any, finding: Finding) -> None:
+    """Keep a replica that still claims by count quiet about what is being sent.
+
+    Only once the session is marked as looked up: an unmarked one would later
+    read this count as an alert from before per-workspace claims.
+    """
+    digest = finding.tags.get("abuse_session")
+    if digest and _record(store, _migrated_claim(digest)) is not None:
+        _record(store, _count_claim(digest, len(finding.workspace_ids)))
+
+
+def _record(store: Any, key: str) -> bool | None:
+    """Claim one key: whether it was new, or None when the store failed."""
+    try:
+        return bool(store.record_webhook_event_once(ALERT_CLAIM_SOURCE, key))
+    except Exception:  # noqa: BLE001 - see _claim
+        log.warning("abuse_tripwire.claim_failed", exc_info=True)
+        return None
 
 
 def _emit(finding: Finding) -> bool:

@@ -12,10 +12,11 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+from trusted_router import provider_contracts
 from trusted_router.catalog_capabilities import (
     manifest_supported_parameters,
     union_supported_parameters,
@@ -1172,8 +1173,106 @@ def _ingested_models_and_endpoints(
     return models, endpoints
 
 
+def _retained_chat_tariff(row: dict[str, Any]) -> bool:
+    """Only an upstream delisting with its last complete chat tariff, not a discovery or hold row."""
+    since = row.get("missing_since")
+    if row.get("routable_reason") != "delisted-upstream" or not isinstance(since, str):
+        return False
+    try:
+        if date.fromisoformat(since).isoformat() != since:
+            return False
+    except ValueError:
+        return False
+    return (
+        row.get("model_type") == "chat"
+        and row.get("endpoints") == ["chat/completions"]
+        and isinstance(row.get("upstream_id"), str)
+        and bool(row["upstream_id"].strip())
+        and provider_manifest_price_profile_is_valid(row)
+    )
+
+
+# Holds placed on a row that was serving, each of which leaves its tariff in
+# place. Rows waiting for a price, operator holds and unknown reasons are absent.
+_HELD_CHAT_REASONS = frozenset({
+    "provider-canary-failed", "provider-route-unserved", "provider-route-unavailable",
+    "provider-access-unavailable", "awaiting-canary", "delisted-upstream",
+})
+
+
+# What refreshes write on rows OPERATOR_HELD_PROVIDER_MODELS names, beyond those.
+_LISTED_HOLD_REASONS = _HELD_CHAT_REASONS | {
+    "provider-model-not-found", "provider-alias-unavailable", "provider-geographic-restriction",
+}
+
+
+def _numbers_are_readable(row: dict[str, Any]) -> bool:
+    """No number in row, however it is written, that is infinite (how JSON
+    1e309 reads), NaN or past 64 bits. The catalog's parsers raise on the first
+    two, which stops startup. A loop, so deep nesting cannot raise either."""
+    pending: list[object] = [row]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, int | float | str):
+            number: int | float
+            try:
+                # An integer stays one: a float cannot tell 2**63 - 1 from 2**63.
+                number = value if isinstance(value, int | float) else int(value)
+            except ValueError:
+                try:
+                    number = float(value)
+                except ValueError:  # a string that is not a number
+                    continue
+            if not abs(number) < 2**63:  # false for NaN too
+                return False
+    return True
+
+
+def _held_chat_tariff(row: dict[str, Any], *, operator_listed: bool = False) -> bool:
+    """A held chat row that can finish requests authorized before the hold.
+
+    operator_listed is a row OPERATOR_HELD_PROVIDER_MODELS names. That hold is
+    ours and starts with a deploy, so the provider's row may still be routable.
+    Such a row has no hold reason; one that gives a reason must give a known one.
+
+    The refresh can reprice a held row, and most carry no missing_since, so
+    nothing here says which price an earlier request was authorized at. The
+    caller must not bill from this tariff (see HELD_CHAT_SETTLEMENT_ROUTES). A
+    delisting always records its date, so one without a valid date is refused;
+    the other holds record none, and none is assumed.
+    """
+    reason, endpoints, since = row.get("routable_reason"), row.get("endpoints"), row.get("missing_since")
+    if not isinstance(endpoints, list):
+        return False
+    live = operator_listed and row.get("routable", True) is True and reason is None
+    known = _LISTED_HOLD_REASONS if operator_listed else _HELD_CHAT_REASONS
+    held = row.get("routable") is False and isinstance(reason, str) and reason in known
+    if not (live or held) or not _numbers_are_readable(row):
+        return False
+    if since is not None or reason == "delisted-upstream":
+        try:
+            if not isinstance(since, str) or date.fromisoformat(since).isoformat() != since:
+                return False
+        except ValueError:
+            return False
+    return (
+        row.get("model_type") == "chat"
+        and all(isinstance(item, str) and item.strip() for item in endpoints)
+        and "chat/completions" in endpoints
+        and isinstance(row.get("upstream_id"), str)
+        and bool(row["upstream_id"].strip())
+        and provider_manifest_price_profile_is_valid(row)
+    )
+
+
 def _supplemental_provider_models_and_endpoints(
     *, at: datetime | None = None, held_decisions_only: bool = False,
+    delisted: dict[str, tuple[Model, ModelEndpoint]] | None = None,
+    held: dict[str, tuple[Model, ModelEndpoint]] | None = None,
 ) -> tuple[
     dict[str, Model], dict[str, ModelEndpoint]
 ]:
@@ -1333,8 +1432,22 @@ def _supplemental_provider_models_and_endpoints(
                     **raw_model, **old_prices, "routable": True,
                     "decision_contract_hold": None, "decision_image_input_price_per_m": None,
                 }
-            # Discovery-only metadata rows must never produce catalog routes.
-            if raw_model.get("routable") is False:
+            # Use the same tariff parser on both sides of a rolling delisting.
+            # Archived routes never contribute to the public models or endpoints.
+            # An operator's listed hold archives the row too. The listing itself
+            # is the test: provider_model_operator_held also matches routes that
+            # were never served.
+            operator_listed = isinstance(raw_model.get("id"), str) and (
+                (provider_slug, raw_model["id"]) in provider_contracts.OPERATOR_HELD_PROVIDER_MODELS
+            )
+            archive = operator_listed or raw_model.get("routable") is False
+            archived_routes = None
+            if archive and provider_slug in GATEWAY_PREPAID_PROVIDER_SLUGS:
+                if not operator_listed and _retained_chat_tariff(raw_model):
+                    archived_routes = delisted
+                elif _held_chat_tariff(raw_model, operator_listed=operator_listed):
+                    archived_routes = held
+            if archive and archived_routes is None:
                 continue
             model_id = raw_model.get("id")
             if not isinstance(model_id, str) or not model_id:
@@ -1380,7 +1493,7 @@ def _supplemental_provider_models_and_endpoints(
                                      or raw_model.get("endpoints") != ["chat/completions"]
                                      or raw_model.get("model_type") != "chat"):
                 continue
-            if provider_model_operator_held(provider_slug, model_id, upstream_id):
+            if not operator_listed and provider_model_operator_held(provider_slug, model_id, upstream_id):
                 continue
             if _is_provider_deprecated_model(provider_slug, model_id, upstream_id, at=at):
                 continue
@@ -1623,27 +1736,9 @@ def _supplemental_provider_models_and_endpoints(
                 published_price_tiers=tiers,
                 documentation=_model_documentation(raw_model.get("documentation")),
             )
-            existing = models.get(model_id)
-            if existing is None:
-                models[model_id] = model
-            else:
-                models[model_id] = replace(
-                    existing,
-                    # The row that created the model may state no window while
-                    # a later route's does; 0 would publish an unusable window.
-                    context_length=existing.context_length or model.context_length,
-                    input_modalities=tuple(
-                        dict.fromkeys((*existing.input_modalities, *model.input_modalities))
-                    ),
-                    output_modalities=tuple(
-                        dict.fromkeys((*existing.output_modalities, *model.output_modalities))
-                    ),
-                    documentation=existing.documentation or model.documentation,
-                )
-
             if provider_slug in GATEWAY_PREPAID_PROVIDER_SLUGS:
                 credits_id = f"{model_id}@{provider_slug}/prepaid"
-                endpoints[credits_id] = ModelEndpoint(
+                credits = ModelEndpoint(
                     id=credits_id,
                     model_id=model_id,
                     provider=provider_slug,
@@ -1669,8 +1764,30 @@ def _supplemental_provider_models_and_endpoints(
                     stream_idle_timeout_seconds=_positive_float(
                         reliability.get("stream_idle_timeout_seconds")
                     ),
-                    catalog_valid_until=catalog_valid_until,
+                    catalog_valid_until=_EXPIRED_PROVIDER_MANIFEST if archive else catalog_valid_until,
                     output_token_price_per_m_by_resolution=resolution_prices,
+                )
+                if archived_routes is not None:
+                    archived_routes[credits_id] = (model, credits)
+                    continue
+                endpoints[credits_id] = credits
+
+            existing = models.get(model_id)
+            if existing is None:
+                models[model_id] = model
+            else:
+                models[model_id] = replace(
+                    existing,
+                    # The row that created the model may state no window while
+                    # a later route's does; 0 would publish an unusable window.
+                    context_length=existing.context_length or model.context_length,
+                    input_modalities=tuple(
+                        dict.fromkeys((*existing.input_modalities, *model.input_modalities))
+                    ),
+                    output_modalities=tuple(
+                        dict.fromkeys((*existing.output_modalities, *model.output_modalities))
+                    ),
+                    documentation=existing.documentation or model.documentation,
                 )
             if (provider.supports_byok and model_id not in {"google/gemini-decision-1", *GOOGLE_SQUARE_IMAGES}
                     and model_id != PHALA_QWEN_EMBED

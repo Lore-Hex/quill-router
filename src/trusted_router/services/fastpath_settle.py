@@ -10,6 +10,7 @@ what the fast path decided, never what the route asked.
 from __future__ import annotations
 
 import base64
+import copy
 import dataclasses
 import datetime as dt
 import json
@@ -17,20 +18,35 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 from trusted_router.services import fastpath_frontdoor as frontdoor
 from trusted_router.storage_models import (
     GatewayAuthorization,
     Generation,
+    ProviderBenchmarkSample,
     authorization_is_synthetic,
 )
-from trusted_router.types import UsageType
+from trusted_router.types import SettleOrigin, UsageType
 
 logger = logging.getLogger("trusted_router.fastpath")
 
 SETTLED_OUTCOMES = frozenset({"settled", "reaped_snapshot"})
 REFUNDED_OUTCOMES = frozenset({"refunded", "released"})
+_PARAM_TYPES = SimpleNamespace(STRING="STRING", INT64="INT64", TIMESTAMP="TIMESTAMP")
+
+
+@dataclass(frozen=True)
+class LeasedFinalization:
+    """Pure output of finalizing a leased authorization before building DML."""
+
+    authorization: GatewayAuthorization
+    usage_type: UsageType
+    generation: Generation | None
+    benchmark: ProviderBenchmarkSample | None
+    key_usage: int
+    book_to_byok: bool
 
 
 @dataclass(frozen=True)
@@ -45,9 +61,11 @@ class Decision:
     # come from `reap_snapshot`, never the row's heartbeat fields; None for the
     # terminal's own outcome or a refund.
     outcome: str | None = None
-    # The lease had closed before this terminal, and the decision is what
-    # its books already said (a reap, or this terminal's earlier try), not
-    # this terminal winning. Read by the counts only (services/leased_wire).
+    # The hold was closed by another terminal: the decision is what the
+    # lease's books already said (a reap, a refund, a release, or this
+    # terminal's earlier try), not this terminal winning. The lease itself may
+    # be open, draining or closed.
+    # Read by the counts only (services/leased_wire).
     closed: bool = False
     # True when the lease recorded an uncharged zero reap (snapshot_seq 0):
     # writers record a credit refund with zero_reap_at and no generation; a
@@ -66,9 +84,9 @@ class Undecided(Exception):
     durably for the lease to decide, through the drain log, the owner's own
     record acknowledged after its cutoff, or a peer path that appended),
     `failed`, `invalid`, a settle that won over a refund (the settle's own
-    intent records it), a closed lease's settle answered to a refund (which
-    has no settle body to record), or no front door. The caller keeps the
-    intent pending and asks again later."""
+    intent records it), a settle already in the lease's books answered to a
+    refund (which has no settle body to record), or no front door. The caller
+    keeps the intent pending and asks again later."""
 
     def __init__(
         self,
@@ -150,6 +168,56 @@ def boot_binding(boot_kid: str | None, *, authorization_id: str) -> str:
     return base64.b64encode((boot_kid or "").encode("utf-8")).decode("ascii")
 
 
+def compose_leased_finalization(
+    authorization: GatewayAuthorization,
+    *,
+    success: bool,
+    actual_microdollars: int,
+    selected_usage_type: UsageType | str,
+    generation: Generation | None = None,
+    outcome: str | None = None,
+    refund_benchmark: ProviderBenchmarkSample | None = None,
+) -> LeasedFinalization:
+    """Turn a leased terminal decision into the finalized authorization,
+    generation, benchmark sample, and key usage without mutating inputs."""
+    from trusted_router.storage_gcp_generations import SpannerGenerations
+
+    finalized = copy.deepcopy(authorization)
+    actual_usage_type = UsageType.coerce(selected_usage_type)
+    finalized.record_finalization(
+        success=success,
+        actual_microdollars=actual_microdollars,
+        selected_usage_type=actual_usage_type,
+        generation=generation,
+        outcome=outcome,
+    )
+    benchmark = (
+        # A reaped snapshot is no measured request: no benchmark, as the
+        # reaper writes none.
+        None
+        if outcome == REAPED_SNAPSHOT
+        else SpannerGenerations.benchmark_sample(generation)
+        if success and generation is not None
+        else refund_benchmark if not success else None
+    )
+    key_usage = int(actual_microdollars) if success else 0
+    return LeasedFinalization(
+        authorization=finalized,
+        usage_type=actual_usage_type,
+        generation=generation,
+        benchmark=benchmark,
+        key_usage=key_usage,
+        book_to_byok=actual_usage_type == UsageType.BYOK,
+    )
+
+
+def _recorded_generation(generation: Generation | None, *, booked_success: bool, booked: int) -> Generation | None:
+    recorded = generation if booked_success else None
+    if recorded is not None and recorded.total_cost_microdollars != booked:
+        recorded = dataclasses.replace(recorded, total_cost_microdollars=booked)
+    return recorded
+
+
 def full_record(authorization: GatewayAuthorization, *, generation: Generation | None, charge: int) -> bytes:
     """The full record the front door publishes for the auditor's pending
     work: the boot binding under "boot", as the pending worker reads it."""
@@ -168,6 +236,131 @@ def full_record(authorization: GatewayAuthorization, *, generation: Generation |
     ).encode("utf-8")
 
 
+def full_record_v1(
+    authorization: GatewayAuthorization,
+    *,
+    generation: Generation | None,
+    charge: int,
+    usage_type: UsageType | str,
+) -> bytes:
+    """Version 1 full record for a leased settle: the exact values Python's
+    statements would bind if the lease books ``charge``, with fixed fields in a
+    fixed order and times derived from the row and settle rather than the clock."""
+    from trusted_router.storage_gcp_analytics_outbox import SpannerAnalyticsOutbox
+    from trusted_router.storage_gcp_generation_records import (
+        _timestamp,
+        generation_insert_statement,
+    )
+    from trusted_router.storage_gcp_operational_analytics_outbox import (
+        SpannerOperationalAnalyticsOutbox,
+    )
+    from trusted_router.storage_gcp_request_records import (
+        _payload_timestamp,
+        gateway_authorization_settled_statement,
+    )
+
+    booked = int(charge)
+    created = _timestamp(authorization.created_at)
+    if (
+        generation is not None
+        and generation.elapsed_milliseconds is not None
+        and generation.elapsed_milliseconds > 0
+    ):
+        try:
+            created = created + dt.timedelta(milliseconds=int(generation.elapsed_milliseconds))
+        except OverflowError:
+            # An elapsed time past what a timestamp holds, which the settle's
+            # schema allows: the row's own time, the same on every path.
+            pass
+    finished_at = str(_payload_timestamp(created))
+    recorded = _recorded_generation(generation, booked_success=True, booked=booked)
+    if recorded is not None:
+        recorded = dataclasses.replace(recorded, created_at=finished_at)
+    composed = compose_leased_finalization(
+        authorization,
+        success=True,
+        actual_microdollars=booked,
+        selected_usage_type=usage_type,
+        generation=recorded,
+    )
+    _, auth_params, _ = gateway_authorization_settled_statement(_PARAM_TYPES, composed.authorization)
+    authorization_record = {
+        "authorization_id": auth_params["authorization_id"],
+        "payload": auth_params["payload"],
+        "finalization_outcome": auth_params["finalization_outcome"],
+        "finalized_cost_microdollars": auth_params["finalized_cost_microdollars"],
+        "gateway_request_id": auth_params["gateway_request_id"],
+    }
+    generation_record: dict[str, Any] | None = None
+    activity_record: dict[str, Any] | None = None
+    if composed.generation is not None:
+        _, gen_params, _ = generation_insert_statement(
+            _PARAM_TYPES, composed.generation, terminal_at=None,
+        )
+        generation_record = {
+            "generation_id": gen_params["generation_id"],
+            "workspace_id": gen_params["workspace_id"],
+            "key_hash": gen_params["key_hash"],
+            "created_at": str(_payload_timestamp(gen_params["created_at"])),
+            "payload": gen_params["payload"],
+        }
+        _, activity_params, _ = SpannerOperationalAnalyticsOutbox(
+            None, _PARAM_TYPES,
+        ).activity_insert_statement(composed.generation)
+        activity_record = {
+            "shard": activity_params["shard"],
+            "event_id": activity_params["event_id"],
+            "event_kind": activity_params["event_kind"],
+            "payload": activity_params["payload"],
+        }
+    benchmark_record: dict[str, Any] | None = None
+    if composed.benchmark is not None:
+        _, benchmark_params, _ = SpannerAnalyticsOutbox(None, _PARAM_TYPES).enqueue_statement(
+            composed.benchmark,
+        )
+        benchmark_record = {
+            "shard": benchmark_params["shard"],
+            "event_id": benchmark_params["event_id"],
+            "payload": benchmark_params["payload"],
+        }
+    key_usage_record: dict[str, Any] | None = None
+    if composed.key_usage > 0:
+        key_usage_record = {
+            "key_hash": composed.authorization.key_hash,
+            "amount": composed.key_usage,
+            "book_to_byok": composed.book_to_byok,
+        }
+    return json.dumps(
+        {
+            "v": 1,
+            "boot": boot_binding(authorization.stage_d_boot_kid, authorization_id=authorization.id),
+            "kind": "settle",
+            "authorization_id": authorization.id,
+            "workspace_id": authorization.workspace_id,
+            "key_hash": authorization.key_hash,
+            "reservation_id": authorization.credit_reservation_id,
+            "charge": booked,
+            "estimate": int(authorization.estimated_microdollars),
+            "usage_type": str(composed.usage_type),
+            "finished_at": finished_at,
+            "authorization": authorization_record,
+            "generation": generation_record,
+            "activity": activity_record,
+            "benchmark": benchmark_record,
+            "key_usage": key_usage_record,
+        },
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+# A full record above this goes as today's short record, since the front door
+# refuses a body past 4 MiB (fastpath/internal/frontdoor/http.go, maxBody) and
+# base64 makes 2 MiB some 2.7 MiB, which leaves room for the rest of the body.
+# A settle's fields have no limit of their own that keeps it under.
+FULL_RECORD_MAX_BYTES = 2 << 20
+
+
 def forward_terminal(
     client: frontdoor.FrontDoorClient | None,
     authorization: GatewayAuthorization,
@@ -175,9 +368,13 @@ def forward_terminal(
     success: bool,
     charge: int,
     generation: Generation | None,
+    full: bytes | None = None,
+    origin: SettleOrigin | None = None,
 ) -> Decision:
     """The terminal sent to the front door and its answer read as a decision.
-    Raises Undecided when the fast path has not decided it."""
+    A settle goes with `full` and its `origin`, or with today's short record
+    and no origin: when `full` is None, or past FULL_RECORD_MAX_BYTES. Raises
+    Undecided when the fast path has not decided it."""
     if client is None:
         raise Undecided("no front door")
     envelope = str(authorization.fastpath_envelope)
@@ -185,10 +382,17 @@ def forward_terminal(
     money = {"charge": charge, "estimate": int(authorization.estimated_microdollars)}
     try:
         if success:
-            terminal = client.settle(
-                envelope=envelope, charge=charge, full=full_record(authorization, generation=generation, charge=charge),
-                money=money,
-            )
+            if full is not None and len(full) > FULL_RECORD_MAX_BYTES:
+                # The same bytes from every path, so every path does the same.
+                logger.warning(
+                    "fastpath full record too large, sent short authorization_id=%s bytes=%d",
+                    authorization.id,
+                    len(full),
+                )
+                full = None
+            if full is None:
+                full, origin = full_record(authorization, generation=generation, charge=charge), None
+            terminal = client.settle(envelope=envelope, charge=charge, full=full, money=money, origin=origin)
         else:
             # The drain log may have nothing else to read the boot from.
             boot = boot_binding(authorization.stage_d_boot_kid, authorization_id=authorization.id)
@@ -253,7 +457,7 @@ def forward_terminal(
                 raise Undecided(f"{kind}: closed lease reap undecided")
             if decision.zero_reap:
                 logger.warning(
-                    "fastpath pilot terminal after the lease closed authorization_id=%s outcome=%s cost=%d priced=%d",
+                    "fastpath pilot terminal already decided authorization_id=%s outcome=%s cost=%d priced=%d",
                     authorization.id,
                     terminal.outcome,
                     0,
@@ -270,7 +474,7 @@ def forward_terminal(
             raise Undecided(f"{kind}: closed lease with no outcome")
         closed = True
         logger.warning(
-            "fastpath pilot terminal after the lease closed authorization_id=%s outcome=%s cost=%d priced=%d",
+            "fastpath pilot terminal already decided authorization_id=%s outcome=%s cost=%d priced=%d",
             authorization.id,
             terminal.outcome,
             booked,
@@ -282,9 +486,7 @@ def forward_terminal(
             frontdoor_failed=terminal.status == frontdoor.FAILED,
             frontdoor_recorded=terminal.status == frontdoor.RECORDED,
         )
-    recorded = generation if booked_success else None
-    if recorded is not None and recorded.total_cost_microdollars != booked:
-        recorded = dataclasses.replace(recorded, total_cost_microdollars=booked)
+    recorded = _recorded_generation(generation, booked_success=booked_success, booked=booked)
     return Decision(success=booked_success, charge=booked, generation=recorded, closed=closed)
 
 
