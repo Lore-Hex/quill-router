@@ -443,10 +443,13 @@ def _unrecordable(authorization: GatewayAuthorization) -> str | None:
         or (endpoints[:1], models[:1]) != ([authorization.endpoint_id], [authorization.model_id])
     ):
         return "candidates"
-    for name in ("idempotency_key", "idempotency_fingerprint", "stage_d_boot_kid", "fastpath_end_of_life"):
-        if not getattr(authorization, name):
-            return name
-    return None
+    admitted = {
+        "idempotency_key": authorization.idempotency_key,
+        "idempotency_fingerprint": authorization.idempotency_fingerprint,
+        "stage_d_boot_kid": authorization.stage_d_boot_kid,
+        "fastpath_end_of_life": authorization.fastpath_end_of_life,
+    }
+    return next((name for name, value in admitted.items() if not value), None)
 
 
 def forward_terminal(
