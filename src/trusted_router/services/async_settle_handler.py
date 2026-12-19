@@ -6,7 +6,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote
 
 from fastapi import HTTPException
@@ -29,8 +29,12 @@ from trusted_router.storage_errors import (
 from trusted_router.storage_gcp_async_settle import ReservationNotOpen, enqueue
 from trusted_router.storage_gcp_io import spanner_rpc_deadline
 from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox, _is_already_exists
-from trusted_router.storage_models import SettleOutboxRow
+from trusted_router.storage_models import GatewayAuthorization, SettleOutboxRow
 from trusted_router.types import SettleOrigin
+
+if TYPE_CHECKING:
+    from trusted_router.services.fastpath_marked import Budget
+    from trusted_router.services.fastpath_settle import Undecided
 
 logger = logging.getLogger(__name__)
 
@@ -81,12 +85,17 @@ def admission_reason(runtime: Runtime, workspace_id: str, pilot_cap: int, *,
 
 class SettleFrontDoorFailed(ExpectedHTTPException):
     """503 for a leased snapshot settle whose fast-path front door answered
-    `failed`. Caught at the route boundary so one gate mark is written only
-    when this 503 actually leaves the route."""
+    `failed`, and for a marked row's on either wire. Caught at the route
+    boundary so one gate mark is written only when this 503 actually leaves the
+    route within its time: by `deadline` where the settle moved it (a marked
+    one's, by its call to the lease), else the route's own."""
 
-    def __init__(self, exc: ExpectedHTTPException, *, authorization_id: str) -> None:
+    def __init__(
+        self, exc: ExpectedHTTPException, *, authorization_id: str, deadline: float | None = None,
+    ) -> None:
         super().__init__(status_code=exc.status_code, detail=exc.detail, headers=exc.headers)
         self.authorization_id = authorization_id
+        self.deadline = deadline
 
 
 UnavailableReason = Literal[
@@ -116,6 +125,31 @@ def unavailable(reason: UnavailableReason) -> ExpectedHTTPException:
     logger.warning("async_settle.unavailable reason=%s", reason)
     return expected_api_error(503, "Persistent storage is temporarily unavailable; retry.",
                               "service_unavailable", headers={"Retry-After": "1"})
+
+
+class MarkedSettleFrontDoorFailed(SettleFrontDoorFailed):
+    """A marked row's, the one kind that the older wire marks too: an unmarked
+    row's settle is queued there, and answers pending."""
+
+
+def marked_settle_undecided(
+    undecided: Undecided, authorization_id: str, *, deadline: float | None = None,
+) -> ExpectedHTTPException:
+    """The retry that the older wire and `sync` mode answer until the lease of a
+    marked row has decided (services/fastpath_marked.py)."""
+    retry = unavailable("lease_recorded")
+    if undecided.frontdoor_failed:
+        return MarkedSettleFrontDoorFailed(retry, authorization_id=authorization_id, deadline=deadline)
+    return retry
+
+
+@dataclass(frozen=True)
+class MarkedSettle:
+    """A marked row's settle that passed today's checks of a fresh one, for the
+    lease to decide. `row` holds its frozen inputs, and is written nowhere."""
+
+    authorization: GatewayAuthorization
+    row: SettleOutboxRow
 
 
 @dataclass(frozen=True)
@@ -554,10 +588,61 @@ def _finish(row: SettleOutboxRow, outbox: SpannerSettleOutbox | None, *, surface
     return result
 
 
+def _marked_row(claims: TicketClaims) -> GatewayAuthorization | None:
+    """The ticket's authorization, when the lease's auditor records its settle."""
+    authorization = STORE.get_gateway_authorization(claims.authorization_id)
+    if authorization is None or authorization.lease_mark is None:
+        return None
+    if authorization.workspace_id != claims.workspace_id or authorization.key_hash != claims.key_id:
+        raise api_error(401, "Invalid settlement ticket", "unauthorized")
+    return authorization
+
+
+def _ask_the_lease(
+    asked: MarkedSettle, budget: Budget, *, settings: Settings, synchronous: bool,
+) -> JSONResponse:
+    """A marked settle's answer (docs/design/fast-admission-terminals.md section
+    4.2): the lease's decision, in the shape the gateway takes from each mode, or
+    a retry. It is never pending, which the gateway would take as final."""
+    from trusted_router.routes.internal.gateway import (
+        _already_settled_gateway_data,
+        _fastpath_front_door,
+    )
+    from trusted_router.services import fastpath_marked
+
+    if budget.spent():
+        raise unavailable("deadline_exceeded")
+    try:
+        answer = fastpath_marked.settle(
+            _fastpath_front_door(settings), STORE, typed_billing_store(), asked.authorization, asked.row,
+            origin="sync" if synchronous else "async_v1", settings=settings, budget=budget,
+        )
+    except fastpath_marked.Undecided as undecided:
+        if not synchronous:
+            return sync_required("admission_stale")
+        raise marked_settle_undecided(undecided, asked.authorization.id, deadline=budget.deadline) from None
+    if budget.spent():
+        raise unavailable("deadline_exceeded")
+    if not synchronous:
+        if answer.ours:
+            return response(asked.row, duplicate=True, _auth=answer.authorization)
+        # The gateway asks again at once in `sync` mode, which tells it the
+        # winner's facts.
+        metric("rejected")
+        raise api_error(409, "Settlement intent already exists with a different payload", "conflict")
+    with spanner_rpc_deadline(budget.deadline):
+        data = (fastpath_marked.finished(answer.authorization, asked.row) if answer.ours
+                else _already_settled_gateway_data(answer.authorization))
+    return JSONResponse({"data": data})
+
+
 def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Settings,
-           started: float, synchronous: bool = False, seen: dict[str, Any] | None = None) -> JSONResponse:
+           started: float, synchronous: bool = False, seen: dict[str, Any] | None = None,
+           ) -> JSONResponse | MarkedSettle:
     """The absolute deadlines start before body IO/queueing, not in this worker.
-    `seen` gets the verified claims and parsed body, for note_followups."""
+    `seen` gets the verified claims and parsed body, for note_followups. A
+    marked row's settle that passes the checks comes back for the lease to
+    decide, outside these deadlines."""
     try:
         with spanner_rpc_deadline(started + 2):
             value = parse(raw)
@@ -631,9 +716,10 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                         return finish_here(existing)
                     return _resolve_duplicate(existing, resolve=not memory_mode, reconcile=reconcile_here)
                 raise
+            marked = _marked_row(claims) if settings.fastpath_marked_settles else None
             row = intent(
                 value, claims, amount, refill=settings.service_surface == "internal",
-                freeze_provider_name=settings.fastpath_full_record,
+                freeze_provider_name=settings.fastpath_full_record or marked is not None,
             )
             # Expired/disabled/admission-flipped retries still resolve accepted work.
             if synchronous or now >= claims.exp or not settings.async_settle_admission_enabled:
@@ -650,6 +736,9 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 if not synchronous:
                     return sync_required("ticket_expired" if now >= claims.exp else "disabled")
             if synchronous:
+                if marked is not None and kind == "settle":
+                    timing.stop_validation()
+                    return MarkedSettle(marked, row)
                 if row.auto_refill_workspace_id is not None:
                     # The internal surface owns no payments: a settle's
                     # refill rides its intent row, and a fresh synchronous
@@ -664,6 +753,16 @@ def _handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Setting
                 expected.update(journal_region=runtime.effective_journal_region, epoch=runtime.epoch,
                                 iss=runtime.signer.trusted.iss, aud="router-settlement")
                 verify_ticket(value.ticket, [runtime.signer.trusted], expected, now)
+                if marked is not None:
+                    # What follows protects an intent, and a marked settle writes
+                    # none. Nor may its refund be one that only this process's
+                    # memory holds: `sync` mode asks the lease for it.
+                    if kind == "refund":
+                        return find_duplicate(row) or sync_required("unsupported_cohort")
+                    if not settings.async_settle_pilot_allows(claims.workspace_id):
+                        return sync_required("not_eligible")
+                    timing.stop_validation()
+                    return MarkedSettle(marked, row)
                 if not settings.async_settle_accept_region_allowed():
                     # The enqueue's batch DML and commit are serial round trips
                     # to the leader; outside the measured regions they cannot
@@ -770,6 +869,12 @@ def handle(raw: bytes, *, kind: str, runtime: Runtime | None, settings: Settings
             seen: dict[str, Any] = {}
             result = _handle(raw, kind=kind, runtime=runtime, settings=settings,
                              started=started, synchronous=synchronous, seen=seen)
+            if isinstance(result, MarkedSettle):
+                from trusted_router.services.fastpath_marked import Budget
+
+                # What follows it is the auditor's to note, with its records.
+                return _ask_the_lease(result, Budget(started + 2, time.monotonic), settings=settings,
+                                      synchronous=synchronous)
             note_refill(result)
             note_followups(result, seen)
             # After the notes, so their time counts against the answer's.

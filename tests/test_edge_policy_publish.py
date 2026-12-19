@@ -2721,7 +2721,8 @@ def test_the_marked_workspaces_are_published_in_order() -> None:
     named = [f"ws-{n:02}" for n in range(20)]
     settings = Settings(
         _env_file=None, environment="test", fastpath_pilot_enabled=True, fastpath_pilot_workspaces=",".join(named),
-        fastpath_full_record=True, fastpath_settle_mark_workspaces=",".join(reversed(named)))
+        fastpath_full_record=True, fastpath_marked_settles=True,
+        fastpath_settle_mark_workspaces=",".join(reversed(named)))
     assert publisher_module.settle_marks(settings) == {"fastpath_settle_mark_workspaces": named}
 
 

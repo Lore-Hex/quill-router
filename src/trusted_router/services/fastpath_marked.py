@@ -10,11 +10,16 @@ which each wire answers with a retry and never with an acceptance.
 
 from __future__ import annotations
 
+import contextlib
+import datetime as dt
+import logging
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from trusted_router.config import Settings
 from trusted_router.money import money_pair
-from trusted_router.services import fastpath_settle
+from trusted_router.services import fastpath_settle, leased_wire
 from trusted_router.services.fastpath_frontdoor import FrontDoorClient
 from trusted_router.services.fastpath_settle import Undecided
 from trusted_router.storage_errors import (
@@ -22,10 +27,13 @@ from trusted_router.storage_errors import (
     StoreError,
     uncertain_store_error_types,
 )
+from trusted_router.storage_gcp_io import spanner_rpc_deadline
 from trusted_router.storage_models import GatewayAuthorization, Generation, SettleOutboxRow
 from trusted_router.types import SettleOrigin, UsageType
 
-__all__ = ["Answer", "Undecided", "finished", "settle"]
+__all__ = ["Answer", "Budget", "Undecided", "finished", "settle"]
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -36,8 +44,26 @@ class Answer:
     # This body is the one that won. The row may not say so yet, and
     # `authorization` is what the auditor makes of it. Otherwise it is the row's.
     ours: bool
-    # The lease had decided it before this try (fastpath_settle.Decision).
-    closed: bool = False
+
+
+@dataclass
+class Budget:
+    """When a settle's own work has to be done by, on its caller's clock. The call
+    to the lease has a time limit of its own, and moves this by what it takes."""
+
+    deadline: float
+    clock: Callable[[], float]
+
+    def spent(self) -> bool:
+        return self.clock() >= self.deadline
+
+    @contextlib.contextmanager
+    def at_the_lease(self) -> Iterator[None]:
+        asked = self.clock()
+        try:
+            yield
+        finally:
+            self.deadline += self.clock() - asked
 
 
 def settle(
@@ -48,29 +74,71 @@ def settle(
     intent: SettleOutboxRow,
     *,
     origin: SettleOrigin,
+    settings: Settings,
+    budget: Budget | None = None,
 ) -> Answer:
     """Ask the lease of a settle that has the frozen inputs of `intent`, which is
     written nowhere. Raises Undecided when the hold's outcome is not known, or is
-    another body's win whose record is not written yet."""
+    another body's win whose record is not written yet. With a budget, what is read
+    and written after the lease's answer is held to what is left of it."""
+    try:
+        return _settle(client, store, typed_store, authorization, intent, origin=origin, settings=settings,
+                       budget=budget)
+    except Undecided as undecided:
+        logger.warning(
+            "fastpath marked settle undecided, to be retried authorization_id=%s why=%s", authorization.id, undecided)
+        raise
+
+
+def _settle(
+    client: FrontDoorClient | None,
+    store: Any,
+    typed_store: Any,
+    authorization: GatewayAuthorization,
+    intent: SettleOutboxRow,
+    *,
+    origin: SettleOrigin,
+    settings: Settings,
+    budget: Budget | None,
+) -> Answer:
+    if typed_store is None:
+        raise Undecided("settle: no store to write its records")
     generation = _frozen_generation(authorization, intent)
     if authorization.settled:
         return Answer(_with_zero_reap_records(store, typed_store, authorization, generation), ours=False)
     charge = fastpath_settle.charge_for(
         success=True, actual_cost=intent.actual_cost_micro, selected_usage_type=UsageType.CREDITS)
-    decision = fastpath_settle.forward_terminal(
-        client, authorization, success=True, charge=charge, generation=generation, origin=origin,
-        full=fastpath_settle.full_record_v1(
-            authorization, generation=generation, charge=charge, usage_type=UsageType.CREDITS),
-    )
-    if decision.success and decision.outcome is None:
-        if decision.ours:
-            won = fastpath_settle.compose_leased_finalization(
-                authorization, success=True, actual_microdollars=decision.charge,
-                selected_usage_type=UsageType.CREDITS, generation=decision.generation)
-            return Answer(won.authorization, ours=True, closed=decision.closed)
-        # Another body's win, or one whose record is not told: the row has its
-        # facts once the auditor has written it.
-        return Answer(_settled_row(store, authorization), ours=False, closed=decision.closed)
+    full = fastpath_settle.full_record_v1(
+        authorization, generation=generation, charge=charge, usage_type=UsageType.CREDITS)
+    # Its count's, read before the lease is asked, which can take the time a ticket has left.
+    arrived = dt.datetime.now(dt.UTC)
+    with budget.at_the_lease() if budget is not None else contextlib.nullcontext():
+        decision = fastpath_settle.forward_terminal(
+            client, authorization, success=True, charge=charge, generation=generation, origin=origin, full=full)
+    if decision.success and decision.outcome is None and decision.ours:
+        won = fastpath_settle.compose_leased_finalization(
+            authorization, success=True, actual_microdollars=decision.charge,
+            selected_usage_type=UsageType.CREDITS, generation=decision.generation)
+        leased_wire.settled(
+            authorization, wire=leased_wire.WIRE_OLDER if origin == "older" else leased_wire.WIRE_ASYNC,
+            settings=settings, arrived_at=arrived, closed=decision.closed)
+        return Answer(won.authorization, ours=True)
+    with spanner_rpc_deadline(budget.deadline) if budget is not None else contextlib.nullcontext():
+        if decision.success and decision.outcome is None:
+            # Another body's win, or one whose record is not told: the row has its
+            # facts once the auditor has written it.
+            return Answer(_settled_row(store, authorization), ours=False)
+        return Answer(_recorded(store, typed_store, authorization, decision, generation), ours=False)
+
+
+def _recorded(
+    store: Any,
+    typed_store: Any,
+    authorization: GatewayAuthorization,
+    decision: fastpath_settle.Decision,
+    generation: Generation,
+) -> GatewayAuthorization:
+    """The row with the records of a hold that ended by a refund or a reap."""
     try:
         written = typed_store.typed_finalize_leased_result(
             authorization.id, success=decision.success, actual_microdollars=decision.charge,
@@ -86,8 +154,7 @@ def settle(
     else:
         # A zero reap is read back, since its commit stamps the time of it.
         settled = written[1] if written is not None and not decision.zero_reap else _settled_row(store, authorization)
-    return Answer(
-        _with_zero_reap_records(store, typed_store, settled, generation), ours=False, closed=decision.closed)
+    return _with_zero_reap_records(store, typed_store, settled, generation)
 
 
 def finished(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> dict[str, Any]:

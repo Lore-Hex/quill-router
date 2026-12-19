@@ -1675,6 +1675,12 @@ class Settings(BaseSettings):
     # runs the release that takes the origin, since an older front door refuses
     # a field it does not know.
     fastpath_full_record: bool = False
+    # An async settle reads its authorization, and a marked one's is asked of its
+    # lease (services/fastpath_marked.py). The older wire reads it already. On in
+    # every router before the first mark, and off only once no marked row is
+    # open: a router that does not read the mark answers such a settle from its
+    # own intent, in memory, which a crash loses.
+    fastpath_marked_settles: bool = False
     # Whose settles the lease's auditor records, in place of this service
     # (docs/design/fast-admission-terminals.md section 4.1,
     # services/fastpath_marks): the workspaces named, and a percent of all
@@ -1685,6 +1691,7 @@ class Settings(BaseSettings):
     # writes from. They move only once every node runs the release that reads
     # the policy's members, since an older one refuses the whole policy, and
     # every auditor the one that writes settles, with its switch on.
+    # Nor without fastpath_marked_settles.
     fastpath_settle_mark_workspaces: str = ""
     fastpath_settle_mark_percent: int = Field(default=0, ge=0, le=100)
     # The front door answers an admitted authorize in a few milliseconds, and
@@ -2246,8 +2253,9 @@ class Settings(BaseSettings):
         # probes wait for a row that this service settles (section 5.2).
         if marked.intersection(self.client_events_synthetic_workspace_ids):
             raise ValueError("a fast path settle mark workspace is not a probe's")
-        if (marked or self.fastpath_settle_mark_percent) and not self.fastpath_full_record:
-            raise ValueError("fast path settle marks require fastpath_full_record")
+        for needed in ("fastpath_full_record", "fastpath_marked_settles"):
+            if (marked or self.fastpath_settle_mark_percent) and not getattr(self, needed):
+                raise ValueError(f"fast path settle marks require {needed}")
         self._fastpath_settle_mark_workspace_ids = marked
         return self
 

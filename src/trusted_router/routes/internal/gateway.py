@@ -665,7 +665,7 @@ async def settle_gateway(
     """Run one settlement off-loop behind the process-local per-key gate."""
     require_internal_gateway(request, settings)
     boot_auth = await _terminal_boot_auth_input(request)
-    from trusted_router.services.async_settle_handler import SettleFrontDoorFailed
+    from trusted_router.services.async_settle_handler import MarkedSettleFrontDoorFailed
 
     try:
         if settings.async_settle_shadow_workspace_ids:
@@ -681,7 +681,7 @@ async def settle_gateway(
             background_tasks=background_tasks,
             _boot_auth=boot_auth,
         )
-    except SettleFrontDoorFailed as exc:
+    except MarkedSettleFrontDoorFailed as exc:
         from trusted_router.routes.settlements import log_settle_frontdoor_failed
 
         log_settle_frontdoor_failed(exc.authorization_id, trace_id=_cloud_trace_id(request))
@@ -6222,31 +6222,19 @@ def _settle_marked_authorization(
     gateway's copy. `settle_intent` holds the settle's frozen inputs, and is not
     written."""
     from trusted_router.services import fastpath_marked
-    from trusted_router.services.async_settle_handler import SettleFrontDoorFailed, unavailable
+    from trusted_router.services.async_settle_handler import marked_settle_undecided, unavailable
 
-    if settle_intent is None or typed_store is None:
+    if settle_intent is None:
         raise unavailable("lease_recorded")
-    # Before the lease is asked, as _settle_leased_authorization's.
-    arrived = dt.datetime.now(dt.UTC)
     try:
         answer = fastpath_marked.settle(
             _fastpath_front_door(settings), STORE, typed_store, authorization, settle_intent, origin="older",
+            settings=settings,
         )
     except fastpath_marked.Undecided as undecided:
-        logger.warning(
-            "fastpath marked settle undecided, to be retried authorization_id=%s why=%s",
-            authorization.id,
-            undecided,
-        )
-        retry = unavailable("lease_recorded")
-        if undecided.frontdoor_failed:
-            raise SettleFrontDoorFailed(retry, authorization_id=authorization.id) from None
-        raise retry from None
+        raise marked_settle_undecided(undecided, authorization.id) from None
     if not answer.ours:
         return {"data": _already_settled_gateway_data(answer.authorization)}
-    leased_wire.settled(
-        authorization, wire=leased_wire.WIRE_OLDER, settings=settings, arrived_at=arrived, closed=answer.closed,
-    )
     return {"data": fastpath_marked.finished(answer.authorization, settle_intent)}
 
 

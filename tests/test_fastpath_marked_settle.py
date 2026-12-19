@@ -39,8 +39,9 @@ class Lease:
 
     def __init__(self) -> None:
         self.winner: dict[str, Any] | None = None
-        # What a settle is answered, in place of the lease's decision.
+        # What a settle, or a refund, is answered in place of the lease's decision.
         self.instead: dict[str, Any] | None = None
+        self.instead_refund: dict[str, Any] | None = None
         self.down = False
         self.seen: list[tuple[str, dict[str, Any]]] = []
 
@@ -53,8 +54,9 @@ class Lease:
                 "Lease": LEASE_ID})
         if self.down:
             raise httpx.ConnectError("down", request=request)
-        if path == "/v1/settle" and self.instead is not None:
-            return httpx.Response(200, json=self.instead)
+        instead = self.instead if path == "/v1/settle" else self.instead_refund
+        if instead is not None:
+            return httpx.Response(200, json=instead)
         if self.winner is None:
             self.winner = {"Status": "won", "Kind": "refund", "Charge": 0} if path == "/v1/refund" else {
                 "Status": "won", "Kind": "settle", "Charge": sent["Charge"], "Digest": base64.b64encode(
@@ -78,7 +80,7 @@ def lease(monkeypatch: pytest.MonkeyPatch) -> Lease:
 
 def settings(**changes: Any) -> Settings:
     return _stream_settings(**{
-        "fastpath_full_record": True, "fastpath_settle_mark_workspaces": WORKSPACE, **changes})
+        "fastpath_full_record": True, "fastpath_marked_settles": True, "fastpath_settle_mark_workspaces": WORKSPACE, **changes})
 
 
 class Marked:
@@ -122,12 +124,16 @@ class Marked:
         return self.held() != self.before
 
     def write_winner(self, sent: dict[str, Any]) -> None:
-        """What the auditor does with the winner's record, as far as a retry sees:
-        the row gets the record's facts."""
-        record = json.loads(base64.b64decode(sent["Full"]))
-        self.database.gateway_authorizations[self.id].update(
-            {name: value for name, value in record["authorization"].items() if name != "authorization_id"},
-            settled=True, finalized_generation_id=record["generation"]["generation_id"])
+        write_winner(self.database, self.id, sent)
+
+
+def write_winner(database: Any, authorization_id: str, sent: dict[str, Any]) -> None:
+    """What the auditor does with the winner's record, as far as a retry sees: the
+    row gets the record's facts."""
+    record = json.loads(base64.b64decode(sent["Full"]))
+    database.gateway_authorizations[authorization_id].update(
+        {name: value for name, value in record["authorization"].items() if name != "authorization_id"},
+        settled=True, finalized_generation_id=record["generation"]["generation_id"])
 
 
 def _refused(marked: Marked, **changes: Any) -> HTTPException:

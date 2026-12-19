@@ -75,7 +75,7 @@ class AsyncSettlementRoute(APIRoute):
             except TimeoutError as exc:
                 raise unavailable("route_deadline") from exc
             except SettleFrontDoorFailed as exc:
-                if time.monotonic() < started + 2:
+                if time.monotonic() < (started + 2 if exc.deadline is None else exc.deadline):
                     log_settle_frontdoor_failed(exc.authorization_id, trace_id=cloud_trace_id(request))
                 raise
 

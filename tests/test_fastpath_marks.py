@@ -40,7 +40,7 @@ PRICES = canonical_pricing_snapshot(endpoint_pricing_document([SimpleNamespace(
 
 def _settings(**changes: Any) -> Settings:
     options: dict[str, Any] = {
-        "environment": "test", "fastpath_full_record": True, "fastpath_pilot_enabled": True,
+        "environment": "test", "fastpath_full_record": True, "fastpath_marked_settles": True, "fastpath_pilot_enabled": True,
         "fastpath_pilot_workspaces": f"{WORKSPACE},{OTHER}", "fastpath_settle_mark_workspaces": WORKSPACE,
     }
     return Settings(_env_file=None, **{**options, **changes})
@@ -121,6 +121,7 @@ def test_the_percent_only_grows_who_is_marked() -> None:
 
 @pytest.mark.parametrize(("changes", "message"), [
     ({"fastpath_full_record": False}, "require fastpath_full_record"),
+    ({"fastpath_marked_settles": False}, "require fastpath_marked_settles"),
     ({"fastpath_full_record": False, "fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 1},
      "require fastpath_full_record"),
     ({"fastpath_settle_mark_workspaces": "ws-elsewhere"}, "one the pilot covers"),

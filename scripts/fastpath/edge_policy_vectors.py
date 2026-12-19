@@ -290,7 +290,8 @@ def settle_marks_cases() -> list[dict[str, object]]:
     cases: list[dict[str, object]] = []
     for named, percent in MARK_SETTINGS:
         settings = fixture_settings(
-            fastpath_settle_mark_workspaces=named, fastpath_settle_mark_percent=percent, fastpath_full_record=True)
+            fastpath_settle_mark_workspaces=named, fastpath_settle_mark_percent=percent, fastpath_full_record=True,
+            fastpath_marked_settles=True)
         body = canonical_edge_policy_bytes(policy(settings)).decode("ascii")
         if not named and not percent and body != render_body().decode("ascii"):
             raise AssertionError("the body that marks none is not the golden body")

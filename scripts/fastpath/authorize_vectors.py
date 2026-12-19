@@ -530,6 +530,7 @@ def settings_for(policy: dict[str, Any], key: dict[str, Any]) -> Settings:
         fastpath_settle_mark_workspaces=",".join(policy.get("fastpath_settle_mark_workspaces", ())),
         fastpath_settle_mark_percent=policy.get("fastpath_settle_mark_percent", 0),
         fastpath_full_record=any(name in policy for name in SETTLE_MARK_MEMBERS),
+        fastpath_marked_settles=any(name in policy for name in SETTLE_MARK_MEMBERS),
     )
 
 
