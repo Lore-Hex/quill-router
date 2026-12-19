@@ -8,6 +8,7 @@ authorized requests can settle normally after new shards are added.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any
 
 from trusted_router.spend_windows import utcnow, window_floors
@@ -28,6 +29,10 @@ from trusted_router.storage_models import (
     iso_now,
     workspace_billing_paused,
 )
+
+# How far ahead of this clock another process's can be that turned a window, as the
+# settle writer has it (clocksApart in fastpath/internal/store/keyusage.go).
+_CLOCKS_APART = timedelta(minutes=1)
 
 _KEY_RESHARD_COLUMNS = (
     "key_hash",
@@ -230,8 +235,12 @@ def reshard_key_usage(
         return status
     target_count = status.target_shard_count
     pt = store._param_types
+    unchanged = "atomic key reshard preconditions changed; workspace remains paused"
+    refused = unchanged
 
     def txn(transaction: Any) -> dict[str, int] | None:
+        nonlocal refused
+        refused = unchanged
         # Derive floors per transaction attempt so a calendar-boundary crossing
         # (including one during an abort retry) cannot rewrite a current window
         # to a stale floor.
@@ -285,6 +294,13 @@ def reshard_key_usage(
             )
             if open_typed != 0 or reserved != 0:
                 return None
+
+        # A start further ahead than clocks are apart is no clock's: the other rows
+        # would follow it, and lose the usage of the window that is now.
+        ahead = utcnow() + _CLOCKS_APART
+        if any(row[start] is not None and row[start] > ahead for row in rows for start in (10, 12, 14)):
+            refused = "a usage window of the key starts in the future; mend its row first"
+            return None
 
         # A settle that this waited for, or whose clock is ahead, can have turned
         # a window past its floor. The latest start is the window's, so that what
@@ -408,9 +424,7 @@ def reshard_key_usage(
 
     changed = store._run_in_transaction(txn)
     if changed is None:
-        status.reasons.append(
-            "atomic key reshard preconditions changed; workspace remains paused"
-        )
+        status.reasons.append(refused)
         return status
     verified = inspect_key_usage_reshard(
         store,

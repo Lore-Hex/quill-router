@@ -205,6 +205,9 @@ LIMIT_COLUMN_EXCEPTIONS = {
     ('fastpath/testdata/leased_rows_v1.json', '<file>'): (
         "the statements of whole leased settles, which Go tests run on the emulator (backstop) (tests/test_key_limit_writer_exceptions.py::test_the_leased_settle_vectors_book_usage_only)"
     ),
+    ('fastpath/testdata/marked_settle_v1.json', '<file>'): (
+        "the statements of one marked settle, which Go tests run on the emulator (backstop) (tests/test_key_limit_writer_exceptions.py::test_the_leased_settle_vectors_book_usage_only)"
+    ),
 }
 
 #: The source each exception was reviewed at (tests/key_limit_writers.py,
@@ -219,7 +222,7 @@ REVIEWED_FINGERPRINTS = {
     ('src/trusted_router/storage_gcp_counter_dml.py', 'reserve_key'): "9d548d5a2d1fe323bd268a853b5b6b4782bdf13bfa3c604c6a090e840fccab42",
     ('src/trusted_router/storage_gcp_strict_budget.py', 'reserve_strict_key'): "3d24b509fb73e3daaf39a79af9cb47abe527eb4b6e005bda7c4c7452aecba872",
     ('src/trusted_router/storage_postgres.py', 'PostgresStore.reserve_key_limit.reserve'): "eb608a54c788aa5cc60c0a28b35671d8ad0566707bfe8c813c616053e296f584",
-    ('src/trusted_router/storage_gcp_key_shard_admin.py', 'reshard_key_usage.txn'): "d48881964f8d4bc01afb44148f51fdd0f91980c86b13d5fb3c0652f8bb920ed7",
+    ('src/trusted_router/storage_gcp_key_shard_admin.py', 'reshard_key_usage.txn'): "72d6f901127ea922a56d1d882cf0712a42e411668ee83c590b5fac9461cdbd78",
     ('src/trusted_router/storage_gcp_speculation_shadow.py', 'SpannerSpeculationShadow.resolve'): "cc4882b4a82c2263e9004d90006842b0e0614b2ea30319c7dedefc43502ccda4",
     ('scripts/backfill_leased_key_usage.py', 'read_key_counters'): "1442b6c8270aa5edb722f0eb6c045c1d403d9aadb0bed1b74301cdffc99919b5",
     ('src/trusted_router/storage_gcp_key_escrow.py', 'rebalance_key_limit_headroom.read_counters'): "81f77a1f338a4affda0c3e180de41e555d5a596b5cfb8c95630616ce0f74f55a",
@@ -236,9 +239,10 @@ REVIEWED_FINGERPRINTS = {
     ('scripts/fastpath/key_window_vectors.py', '_Snapshot.execute_sql'): "2147f0aeee09c61d52aa69bd1663ba11eabed6f548320f961aa40fd0b0f127bb",
     ('scripts/stress_credit_shards.py', 'run_stress'): "7bd0e15ab3a45a4e9601fac8b804d76cb52fc1ed50ef01187dac8f76a3c50017",
     ('fastpath/schema/fastpath.sql', '<file>'): "4acf23dc407e9ff2c297523f40333194756327489a0933d434a06293020f2a5c",
-    ('fastpath/internal/store/keyusage.go', '<file>'): "a4990068d0c7436e3278591cb9ec71332d711698d2d2b2112f678b9cc02b1d7f",
+    ('fastpath/internal/store/keyusage.go', '<file>'): "dafb47abe34d51610307c45634c4f64757db521e1464df171a8989711fd69174",
     ('fastpath/testdata/key_usage_v1.json', '<file>'): "d6fa73287df29f99730039e2c17a57ddec64febada31ae7d4a0c053abb519c15",
     ('fastpath/testdata/leased_rows_v1.json', '<file>'): "5c9f6658fb6e5c1c87cc8db1e077b734416381c0177240f3d7e4f7bd974433f1",
+    ('fastpath/testdata/marked_settle_v1.json', '<file>'): "d71d4b566a2cf7a642a976c87494424557aa9eadf998ec3e6afdcfe0cf9f5ce9",
     ('scripts/deploy/migrate_typed_counters.sh', '<file>'): "68e7c24363d16b529e3392d154b277b8eb2b4385dd317b38214bb29de40c9809",
 }
 
@@ -404,6 +408,9 @@ KEY_LIMIT_WRITERS: dict[tuple[str, str, str], str] = {
     ("key_limit.text", "fastpath/testdata/leased_rows_v1.json", "<file>"): (
         "a limit-column exception: " + LIMIT_COLUMN_EXCEPTIONS[('fastpath/testdata/leased_rows_v1.json', '<file>')]
     ),
+    ("key_limit.text", "fastpath/testdata/marked_settle_v1.json", "<file>"): (
+        "a limit-column exception: " + LIMIT_COLUMN_EXCEPTIONS[('fastpath/testdata/marked_settle_v1.json', '<file>')]
+    ),
     ("key_limit.text", "src/trusted_router/storage_postgres_schema.sql", "<file>"): _DDL,
     ("key_limit.text", "scripts/deploy/migrate_typed_counters.sh", "<file>"): (
         "a limit-column exception: " + LIMIT_COLUMN_EXCEPTIONS[('scripts/deploy/migrate_typed_counters.sh', '<file>')]
@@ -501,7 +508,7 @@ def test_the_scan_covers_python_shell_sql_and_go() -> None:
     # Round 20: the JSON statement fixtures production executes, the statements
     # Python gave for a leased settle (Go tests run them), and no other JSON.
     assert sorted(p.relative_to(ROOT).as_posix() for p in text if p.suffix == ".json") == sorted(
-        (*_SWITCH_FIXTURES, "fastpath/testdata/key_usage_v1.json", "fastpath/testdata/leased_rows_v1.json"))
+        (*_SWITCH_FIXTURES, *(f"fastpath/testdata/{name}_v1.json" for name in ("key_usage", "leased_rows", "marked_settle"))))
 
 
 #: The fast path's switch statements: Go embeds the first (switchsql runs it),

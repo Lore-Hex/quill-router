@@ -889,7 +889,12 @@ func (c *settleCompare) holdAdmission(prefix string, settled bool) {
 			models, _ := auth["candidate_model_ids"].([]any)
 			endpoints, _ := auth["candidate_endpoint_ids"].([]any)
 			diffs.when(!slices.Contains(models, g["model"]), prefix+"candidate_model_ids")
-			diffs.when(c.frozen() && !slices.Contains(endpoints, endpointOf(g["model"], g["provider"])), prefix+"candidate_endpoint_ids")
+			// By the two as they were let in together: a model's name can have an @.
+			at, served := endpointOf(g["model"], g["provider"]), false
+			for i := range min(len(endpoints), len(models)) {
+				served = served || endpoints[i] == at && models[i] == g["model"]
+			}
+			diffs.when(c.frozen() && !served, prefix+"candidate_endpoint_ids")
 		}
 	}
 }
@@ -1072,14 +1077,17 @@ func (c *settleCompare) authorization(auth store.CompareAuthRow, payload map[str
 		diffs.when(columnValue(auth.GatewayRequestID) != c.requestID, "authorization.gateway_request_id")
 	} else {
 		// What its settle is to write is not there yet, or is what the record
-		// has: a request id that the authorize was given stays.
-		diffs.when(auth.FinalizationOutcome.Valid && auth.FinalizationOutcome.StringVal != "settled",
+		// has: a request id that the authorize was given stays. Of a marked row only
+		// that is there: the writer alone ends one, all of it at once.
+		marked := auth.LeaseMark.Valid
+		diffs.when(auth.FinalizationOutcome.Valid && (marked || auth.FinalizationOutcome.StringVal != "settled"),
 			"authorization.finalization_outcome")
-		diffs.when(auth.FinalizedCostMicrodollars.Valid && auth.FinalizedCostMicrodollars.Int64 != s.charge,
+		diffs.when(auth.FinalizedCostMicrodollars.Valid && (marked || auth.FinalizedCostMicrodollars.Int64 != s.charge),
 			"authorization.finalized_cost_microdollars")
 		diffs.when(auth.GatewayRequestID.Valid && columnValue(auth.GatewayRequestID) != c.requestID, "authorization.gateway_request_id")
 		for _, f := range settledFields {
-			diffs.when(payload[f] != nil && !jsonEqual(payload[f], admitted[f]), "authorization.payload."+f)
+			diffs.when(payload[f] != nil && (marked && f != "gateway_request_id" || !jsonEqual(payload[f], admitted[f])),
+				"authorization.payload."+f)
 		}
 		passed = append(append(passed, "settled"), settledFields...)
 	}

@@ -700,6 +700,11 @@ func TestWriteSettlesHoldsAHeartbeatsColumnsToOneAnother(t *testing.T) {
 	add(whole("heartbeat_seq", int64(1)), SettleResult{Done: SettleWritten})
 	add(map[string]any{"heartbeat_seq": int64(0)}, SettleResult{Done: SettleWritten})
 	add(whole("heartbeat_seq", int64(0)), half)
+	// Python reads no row with fewer than none, whoever's it is.
+	add(whole("heartbeat_seq", int64(-1)), half)
+	fewer := whole("heartbeat_seq", int64(-1))
+	fewer["lease_mark"] = spanner.NullString{}
+	add(fewer, half)
 	for column, value := range whole("heartbeat_seq", int64(1)) {
 		// None of it, and nothing but it.
 		add(whole(column, nil), half)

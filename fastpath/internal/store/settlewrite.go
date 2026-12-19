@@ -194,6 +194,7 @@ var asWrittenSQL = `(COALESCE(JSON_VALUE(a.payload, '$.id') = a.authorization_id
    AND JSON_VALUE(a.payload, '$.workspace_id') = a.workspace_id AND JSON_VALUE(a.payload, '$.key_hash') = a.key_hash
    AND JSON_VALUE(a.payload, '$.credit_reservation_id') = a.reservation_id, false)
    AND ` + memberJSON("lease_mark") + ` = ` + textJSON("a.lease_mark") + `
+   AND COALESCE(a.heartbeat_seq, 0) >= 0
    AND (a.lease_mark IS NULL OR
         ` + memberJSON("settled") + ` = IF(a.settled, 'true', 'false')
     AND ` + memberJSON("finalization_outcome") + ` = ` + textJSON("a.finalization_outcome") + `

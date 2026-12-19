@@ -39,11 +39,11 @@ type PendingConfig struct {
 	Every time.Duration
 	Limit int
 	Wait  time.Duration
-	// Alert tells a person of a winner whose work cannot be done as it is,
-	// of one recorded with no boot binding, and of a pack whose work has been pending longer than Overdue
-	// (AlertPendingWorkOverdue), once per pack, counted from when the sweep
-	// first saw it, since a pack carries no time of its own; 0 tells no
-	// one. Clock is the sweep's; nil is the wall clock.
+	// Alert tells a person of a winner whose work cannot be done as it is, of one
+	// recorded with no boot binding, and of a pack whose work has been pending
+	// longer than Overdue (AlertPendingWorkOverdue), and again each hour that it
+	// is, counted from when the sweep first saw it, since a pack carries no time of
+	// its own; 0 tells no one. Clock is the sweep's; nil is the wall clock.
 	Alert   func(authorization, what string)
 	Overdue time.Duration
 	Clock   func() time.Time
@@ -107,7 +107,7 @@ const DefaultDropEvery = time.Minute
 // at a time, in commit order, as one sweep did all of them.
 //
 // Only the sweep's goroutine reads and writes firstSaw, told and dropped;
-// its workers write unbound.
+// its workers write under, each the packs of the leases that it works.
 type Pending struct {
 	cfg PendingConfig
 	// firstSaw is when each pack whose work is not done was first seen,
@@ -115,17 +115,14 @@ type Pending struct {
 	// forgotten at the next sweep.
 	firstSaw map[string]time.Time
 	told     map[string]time.Time
-	// unbound is each pack whose winners with no boot binding were told;
-	// packs done are forgotten with told's.
-	unbound sync.Map
 	// dropped is when a sweep last began dropping retired leases' staged
 	// records; zero before the first.
 	dropped time.Time
-	// settles writes the marked settles' rows; nil if they are Python's. under
-	// is then, of each pack whose work is not done, the packWork that is; one
+	// under is, of each pack whose work is not done, the packWork that is; one
 	// done by another member is forgotten with told's.
+	under sync.Map
+	// settles writes the marked settles' rows; nil if they are Python's.
 	settles *settleWriter
-	under   sync.Map
 	logf    func(format string, args ...any)
 }
 
@@ -158,7 +155,7 @@ func NewPending(cfg PendingConfig) (*Pending, error) {
 		p.logf = log.Printf
 	}
 	if cfg.Settles != nil {
-		w, err := newSettleWriter(*cfg.Settles, b, cfg.Alert, cfg.Clock)
+		w, err := newSettleWriter(*cfg.Settles, b, cfg.Alert, p.logf, cfg.Clock)
 		if err != nil {
 			return nil, err
 		}
@@ -230,14 +227,12 @@ func (p *Pending) sweepPacks(ctx context.Context) {
 				delete(p.told, k)
 			}
 		}
-		for _, m := range []*sync.Map{&p.unbound, &p.under} {
-			m.Range(func(k, _ any) bool {
-				if _, ok := seen[k.(string)]; !ok {
-					m.Delete(k)
-				}
-				return true
-			})
-		}
+		p.under.Range(func(k, _ any) bool {
+			if _, ok := seen[k.(string)]; !ok {
+				p.under.Delete(k)
+			}
+			return true
+		})
 	}()
 	defer w.wg.Wait()
 	for ctx.Err() == nil {
@@ -532,7 +527,7 @@ func (p *Pending) Do(ctx context.Context, ref store.LeaseRef, pack store.Pack) (
 	for _, w := range pack.Winners {
 		ww := winnerWork{Winner: w, outcome: outcomes[w.Kind]}
 		if err := json.Unmarshal(w.Work, &ww.work); err != nil || ww.work.V != 1 || ww.outcome == "" ||
-			(ww.staged() && len(ww.work.Digest) == 0) {
+			(ww.staged() && (len(ww.work.Digest) == 0 || p.settles != nil && !named(w))) {
 			p.cfg.Alert(w.AuthorizationID, AlertUnreadableWork)
 			unreadable = errors.New("auditor: a winner's pending work cannot be read")
 			if p.settles == nil {
@@ -542,10 +537,10 @@ func (p *Pending) Do(ctx context.Context, ref store.LeaseRef, pack store.Pack) (
 		}
 		winners = append(winners, ww)
 	}
-	key, work := packKey(ref, pack.CommitVersion), newPackWork()
+	key := packKey(ref, pack.CommitVersion)
+	kept, _ := p.under.LoadOrStore(key, newPackWork())
+	work := kept.(*packWork)
 	if p.settles != nil {
-		kept, _ := p.under.LoadOrStore(key, work)
-		work = kept.(*packWork)
 		every, err := p.workEach(ctx, ref, winners, work)
 		if err = cmp.Or(err, unreadable); err != nil || !every {
 			return false, err
@@ -557,15 +552,6 @@ func (p *Pending) Do(ctx context.Context, ref store.LeaseRef, pack store.Pack) (
 		}
 		if err := p.record(ctx, ref, winners, work); err != nil {
 			return false, err
-		}
-	}
-	// Told before the pack is done, since no sweep comes back to it after,
-	// and once, since one does if it cannot be marked.
-	if len(work.unbound) > 0 {
-		if _, told := p.unbound.LoadOrStore(key, true); !told {
-			for _, id := range work.unbound {
-				p.cfg.Alert(id, AlertNoBootBinding)
-			}
 		}
 	}
 	if _, err := p.cfg.Store.MarkPackDone(ctx, ref, pack.CommitVersion); err != nil {
@@ -583,28 +569,32 @@ func (p *Pending) Do(ctx context.Context, ref store.LeaseRef, pack store.Pack) (
 	return true, nil
 }
 
-// packWork is what is done of a pack whose work is not. All but unbound is by
-// the winner's authorization, the lease's id.
+// named is whether a winner's work names one staged record: with an id that a row can
+// have, and one digest of the one size there is. No read can ask for another, and
+// one that did would hold up the whole group's.
+func named(w store.Winner) bool {
+	digest, _, _, _ := store.SettleWork(w.Work)
+	return digest != nil && clipped(w.AuthorizationID) == w.AuthorizationID
+}
+
+// packWork is what is done of a pack whose work is not, by the winner's
+// authorization, the lease's id.
 type packWork struct {
 	// rows are the settles whose rows the settle writer has finished with, and
 	// done the winners whose every record is written.
 	rows, done map[string]bool
-	// refused are the settles of the batches that Spanner has refused, and sent
-	// how many it has.
-	refused map[string]refusal
-	sent    int
-	// unbound are the winners done that have no boot binding.
-	unbound []string
+	// refused are the settles of the batches that Spanner has refused, sent how many
+	// batches it was given, and refusals how many more it may refuse this sweep.
+	refused        map[string]refusal
+	sent, refusals int
 }
 
 // refusal is what a settle's refusals say of it. The last batch it was refused
 // in was the turn-th of its pack's, and it goes in none over most settles again.
-// others is how many batches of rows this process had written when it was first
-// refused, and alone whether it has been by itself.
+// named is when a line last named it, once it was refused alone.
 type refusal struct {
 	turn, most int
-	others     int64
-	alone      bool
+	named      time.Time
 }
 
 func newPackWork() *packWork {
@@ -619,8 +609,11 @@ func newPackWork() *packWork {
 func (p *Pending) workEach(ctx context.Context, ref store.LeaseRef, winners []winnerWork, work *packWork) (bool, error) {
 	left := slices.DeleteFunc(slices.Clone(winners), func(w winnerWork) bool { return work.done[w.AuthorizationID] })
 	every := true
+	work.refusals = maxRefused
 	for len(left) > 0 {
 		n := min(len(left), store.MaxSettleWinners)
+		// What may be refused is shared by the groups left, and each has one at least.
+		share := max(work.refusals*n/len(left), 1)
 		group := slices.Clone(left[:n])
 		left = left[n:]
 		keys, take := stagedKeys(group)
@@ -639,7 +632,7 @@ func (p *Pending) workEach(ctx context.Context, ref store.LeaseRef, winners []wi
 				return false
 			})
 		}
-		if err := p.settles.write(ctx, ref, group, work); err != nil {
+		if err := p.settles.write(ctx, ref, group, work, share); err != nil {
 			return false, err
 		}
 		ready := slices.DeleteFunc(group, func(w winnerWork) bool {
@@ -693,10 +686,13 @@ func (p *Pending) record(ctx context.Context, ref store.LeaseRef, winners []winn
 		}
 		records = records[n:]
 	}
+	// Told once its records are written, and once: a sweep comes back to a pack that
+	// cannot be marked done.
 	for _, w := range winners {
-		if work.done[w.AuthorizationID] = true; len(w.boot) == 0 {
-			work.unbound = append(work.unbound, w.AuthorizationID)
+		if len(w.boot) == 0 && !work.done[w.AuthorizationID] {
+			p.cfg.Alert(w.AuthorizationID, AlertNoBootBinding)
 		}
+		work.done[w.AuthorizationID] = true
 	}
 	return nil
 }

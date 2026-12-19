@@ -2327,6 +2327,7 @@ func TestCompareHoldsAStreamToStageD(t *testing.T) {
 	})].Record).Authorization.Payload)
 	prices := *streamed.Pricing
 	const first, second = "fixture-lab/model-v1@fixture-provider/prepaid", "fixture-lab/model-v1@other/prepaid"
+	const atModel = "fixture-lab/model-v1@x@other/prepaid"
 	candidate := strings.TrimSuffix(strings.TrimPrefix(prices, `{"candidates":[`), `],"kind":"endpoint","v":1}`)
 	if !strings.Contains(candidate, first) {
 		t.Fatalf("the vector's prices are %s", prices)
@@ -2376,6 +2377,11 @@ func TestCompareHoldsAStreamToStageD(t *testing.T) {
 		{"a_stream_with_empty_prices_of_a_video", true, with(ok(prices), "video_pricing_snapshot", ""), []string{"video_pricing_snapshot"}},
 		{"a_stream_served_by_its_second", true, with(twoCandidates(two(candidate, other)), "finalized_provider", "other"), nil},
 		{"a_stream_served_elsewhere", true, with(ok(prices), "finalized_provider", "other"), []string{"candidate_endpoint_ids"}},
+		// The endpoint is the second's and the model the first's, and no candidate is
+		// of both.
+		{"a_stream_served_by_one_of_another_model", true, with(with(with(ok(two(candidate, strings.Replace(candidate, first, atModel, 1))),
+			"candidate_endpoint_ids", []any{first, atModel}), "candidate_model_ids", []any{"fixture-lab/model-v1", "fixture-lab/model-v1@x"}),
+			"finalized_provider", "x@other"), []string{"candidate_endpoint_ids"}},
 		{"a_stream_with_a_receipt_served_elsewhere", true,
 			with(with(ok(prices), "finalized_provider", "other"), "receipt_fee_basis_points", receiptFee), nil},
 		{"no_stream", false, members{"stage_d_reason": "not_streaming"}, nil},

@@ -1141,15 +1141,19 @@ func TestARefundsBootBinding(t *testing.T) {
 	if !do() || !slices.Equal(alerts, told) {
 		t.Fatalf("told %v, want %v once", alerts, told)
 	}
-	// A pack whose winners all state a boot is not kept.
+	// A pack that is done is not kept.
 	bound := store.Pack{CommitVersion: 5, Winners: []store.Winner{pack.Winners[0], pack.Winners[1]}}
 	if done, _ := p.Do(context.Background(), store.LeaseRef{Workspace: "ws", LeaseID: "l"}, bound); !done {
 		t.Fatal("a bound pack not done")
 	}
-	if _, kept := p.unbound.Load(packKey(store.LeaseRef{Workspace: "ws", LeaseID: "l"}, 5)); kept {
-		t.Fatal("a pack with no unbound winner is kept")
+	if _, kept := p.under.Load(packKey(store.LeaseRef{Workspace: "ws", LeaseID: "l"}, 5)); kept {
+		t.Fatal("a pack that is done is kept")
 	}
 	// A sweep forgets the packs it no longer finds, and only those.
+	if s.failMark = true; do() {
+		t.Fatal("done with a mark that failed")
+	}
+	alerts = slices.Clone(told)
 	for _, found := range []bool{true, false} {
 		s.found = nil
 		if found {
@@ -1160,9 +1164,12 @@ func TestARefundsBootBinding(t *testing.T) {
 		if !found {
 			want = slices.Concat(told, told)
 		}
-		if !do() || !slices.Equal(alerts, want) {
+		if do() || !slices.Equal(alerts, want) {
 			t.Fatalf("a sweep that found the pack %v: told %v, want %v", found, alerts, want)
 		}
+	}
+	if s.failMark = false; !do() {
+		t.Fatal("not done")
 	}
 	if len(topic.data) != len(pack.Winners) || len(s.written) != 1 || len(s.written[0]) != len(pack.Winners) {
 		t.Fatalf("published %d, wrote %d batches", len(topic.data), len(s.written))

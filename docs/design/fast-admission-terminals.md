@@ -792,7 +792,10 @@ replays it with no age limit
 replayed objects (`qcp:infra/gcp/settle-outbox/main.tf`). An envelope names no
 key (§3), so the second rule goes by admission time, and is counted a lease
 at a time by `tr_gateway_authorization_by_lease` (§4.1's census), not read
-from the reaper's scan, which is no census.
+from the reaper's scan, which is no census. Step 8 adds a third rule: every pack
+that had work pending as the census passed is done. The auditor opens the
+envelope of every settle that it writes, finds written or leaves to Python, so a
+settled row, which the census passes, needs the key too until its pack is done.
 
 A record whose lease, authorization, workspace or key is not that row's,
 whose charge is not the winner's, or that cannot be read, is never written: it
@@ -871,15 +874,20 @@ reaper, starts it in its own transaction (step 4 for the reaper).
 - A missing row, or one settled with another outcome or another cost, pages.
   It moves, with its record, to a table of its own, `tr_lease_quarantine`, in
   the transaction that finishes its batch, so neither blocks the other nor
-  expires with the lease. So does one whose rows Spanner refuses: its batch is
-  sent in halves until it is alone, and it is kept once it was refused again with
-  others' rows written since, which says that it is the settle and not the
-  tables.
+  expires with the lease.
+- One whose rows Spanner refuses is not moved: nothing says whether it is the
+  settle or the tables. Its batch is sent in halves until it is alone, so it holds
+  up no other, and it waits in its pack and is tried each sweep, as one does whose
+  record is late. The same page names the pack, and a line of the auditor's names
+  the settle. A sweep has only so many batches of a pack refused, shared by all of
+  the pack's settles, each of which has its turn within a few sweeps.
 - Only the envelope sealed on a row says whose winner it is. A record names its
   row by an id that its writer chose, and the row's workspace, lease, outcome and
   cost can all be another request's with the same. So nothing is settled, found
   written or left to Python before the row's envelope has been opened and found
-  to be this winner's.
+  to be this winner's. Nor is an open row left to Python that says it was admitted
+  with something else than its envelope was sealed with: the front door acts on
+  the envelope of no such row, so no settle of Python's could end it.
 - The auditor marks its work done only after that transaction, so a crash
   repeats it harmlessly. A quarantine is skipped only when its transaction
   finds the winner already recorded, its row settled with that outcome and
@@ -888,10 +896,8 @@ reaper, starts it in its own transaction (step 4 for the reaper).
   quarantined whatever its state, marked or not, and the entry of an open row
   with no mark in either of its places goes, since Python writes it. One that has
   lost one of the two stays, since neither may. A winner whose record is not
-  staged cannot be given to the writer, which needs it to tell the row.
-  Whatever quarantines it reads in the same transaction that its record is
-  still not staged and its pack not done, so it cannot put back a winner that
-  another worker wrote in between. An entry is kept by the lease's id for the
+  staged is never given to the writer, which needs the record to tell the row: it
+  waits (§4.3). An entry is kept by the lease's id for the
   authorization, which the pack has: the row has an id of its own (§3), which
   only the record or the row's envelope ties to it.
 - A batch's size is set from the worst case per winner (every table, its

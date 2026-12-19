@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 from typing import Any
@@ -919,6 +920,30 @@ def test_key_reshard_keeps_a_window_that_turned_after_its_clock_was_read(
     for window in ("day", "week", "month"):
         assert {row[f"{window}_start"] for row in rows} == {after}
         assert sum(row[f"{window}_usage"] for row in rows) == 110
+
+
+@pytest.mark.parametrize("window", ["day", "week", "month"])
+@pytest.mark.parametrize(("ahead", "refused"), [(60, False), (61, True)])
+def test_key_reshard_follows_no_window_of_the_future(
+    monkeypatch: pytest.MonkeyPatch, window: str, ahead: int, refused: bool
+) -> None:
+    store, database, key = _seed(key_shards=2)
+    now = dt.datetime(2026, 6, 10, 12, tzinfo=dt.UTC)
+    floors = dict(zip(("day", "week", "month"), window_floors(now).values(), strict=True))
+    for shard in range(2):
+        database.typed[KEY_LIMIT_TABLE][(key.hash, shard)].update(
+            {f"{name}_{what}": value for name, floor in floors.items()
+             for what, value in (("usage", 50), ("start", floor))})
+    database.typed[KEY_LIMIT_TABLE][(key.hash, 1)][f"{window}_start"] = now + dt.timedelta(seconds=ahead)
+    before = copy.deepcopy(database.typed[KEY_LIMIT_TABLE])
+    monkeypatch.setattr("trusted_router.storage_gcp_key_shard_admin.utcnow", lambda: now)
+
+    split = reshard_key_usage(store, key.hash, 4, apply=True, preserve_open_holds=True)
+
+    assert split.applied is not refused
+    if refused:
+        assert split.reasons == ["a usage window of the key starts in the future; mend its row first"]
+        assert database.typed[KEY_LIMIT_TABLE] == before
 
 
 def test_key_reshard_derives_window_floors_inside_transaction(
