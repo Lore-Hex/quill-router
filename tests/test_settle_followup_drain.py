@@ -995,7 +995,8 @@ def test_an_hours_alert_is_the_hours_it_is_raised_in(drain: Drain, monkeypatch: 
 def test_a_check_that_stays_put_off_is_told_of_after_half_an_hour(
     drain: Drain, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    drain.outcomes = [PENDING] * 7
+    """By why its refill check was, if its milestone was too."""
+    drain.outcomes, drain.recorded = [PENDING] * 7, [RuntimeError("store")] * 7
     drain.table.batch()
     for _ in range(6):
         assert drain.run() == {"put_off": 1} and not _alerts(caplog)
