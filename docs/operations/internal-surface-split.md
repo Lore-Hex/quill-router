@@ -247,7 +247,8 @@ asked began to expect it. So whoever turns the switch on looks that it has a
 `last_beat_at`: until its first beat ever, a monitor that keeps being replaced would
 not tell. Its last beat counts however old it is: where the switch went off for a
 while, it is stale from the moment that it is on again until the first pass,
-seconds later. Each of its alerts is raised once an hour over all processes:
+seconds later. Each of its alerts is raised once an hour over all processes, or
+more often while the store cannot keep that it was:
 
 - `settle-followups/late`: a row had been due for ten minutes when it was claimed,
   five more than a stopped worker's claim holds it. Every process that should

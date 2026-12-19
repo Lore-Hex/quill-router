@@ -145,7 +145,8 @@ def _send(message: EmailMessage, settings: Settings, before_dispatch: Callable[[
         if sendable_address(message.to) is None:
             return
         raise
-    if not sent:
+    # It can have come to be such an address since, and then the service sends nothing.
+    if not sent and service.can_receive_product_email(message.to):
         raise RuntimeError("a budget alert was not sent")
 
 

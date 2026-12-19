@@ -1351,7 +1351,8 @@ follow-ups are per workspace and per key:
   window moved back to an older one. A lost email is what this must not have. A
   second one is possible, and allowed: when the two paths send or mark in the
   same moment, when a process stops between an email and its mark or the mark
-  cannot be written, when a worker stops between that last look at its row and the
+  cannot be written, when the sender takes an email and its answer is lost, when a
+  worker stops between that last look at its row and the
   send until another has made the check, when one claim takes a key's daily row and
   another its monthly one, once for each window that today's path told of before
   `TR_FASTPATH_SETTLE_FOLLOWUPS` was on, and at midnight, as today, when a
