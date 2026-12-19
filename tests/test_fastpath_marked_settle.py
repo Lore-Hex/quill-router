@@ -1391,14 +1391,14 @@ def test_a_refund_that_is_answered_with_a_winner_of_no_kind_is_asked_again(lease
     assert _drain(marked) == "done" and marked.row().finalization_outcome == "refunded"
 
 
-def _left_by_a_process_that_reads_no_mark(lease: Lease, monkeypatch: pytest.MonkeyPatch) -> Marked:
+def _left_by_a_process_that_reads_no_mark(lease: Lease, monkeypatch: pytest.MonkeyPatch, **counts: Any) -> Marked:
     """Such a process accepted the settle before it asked the lease."""
     marked = Marked()
     lease.instead = {"Status": "recorded"}
     with monkeypatch.context() as older:
         older.setattr(GatewayAuthorization, "lease_mark", property(lambda _self: None, lambda _self, _value: None),
                       raising=False)
-        assert marked.settle()["disposition"] == "intent_durable"
+        assert marked.settle(**counts)["disposition"] == "intent_durable"
     lease.instead = None
     return marked
 
@@ -1420,6 +1420,16 @@ def test_the_drain_sends_no_marked_settle_that_has_no_record_to_write_by(
     (told,) = [each.getMessage() for each in caplog.records if "no record to write by" in each.getMessage()]
     assert marked.id in told and "own words" not in caplog.text
     assert _drain(marked) == "done"
+
+
+@pytest.mark.parametrize("counts", [{"reasoning_tokens": 2**63}, {"elapsed_seconds": 1e16}], ids=str)
+def test_the_drain_sends_no_marked_settle_whose_counts_no_row_can_hold(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, counts: dict[str, Any],
+) -> None:
+    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch, **counts)
+    asked = len(lease.seen)
+    assert _drain(marked) == "pending" and len(lease.seen) == asked
+    assert f"no record to write by authorization_id={marked.id} why=numbers" in caplog.text
 
 
 def test_a_settles_intent_left_by_a_process_that_reads_no_mark_is_the_auditors_too(

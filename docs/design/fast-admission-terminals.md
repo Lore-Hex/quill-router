@@ -643,8 +643,11 @@ decoder against a test server, asserting each cell's outcome, the pending 202's
 finality included, as the check that the test can fail.
 
 A marked row's refund never goes through the memory handoff (above): on
-`async-v1` it gets `sync_required`, unless its own intent is already there, from
-an older process, whose pending or finished state is then its answer as today.
+`async-v1` it gets `sync_required`. An older process may have left an intent of
+its own. Where today looks for one first, when the ticket has run out, the wire
+is off or the request is of a kind that the wire does not take, that intent's
+pending or finished state is the answer, as today; a refund with a live ticket
+comes to it in `sync` mode.
 Otherwise it is as today, and meets a settle
 at the lease as it does today: on the older wire its intent is committed before
 it answers, and a fresh one in `sync` mode writes none, so that one the lease has

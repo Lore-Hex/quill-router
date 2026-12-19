@@ -471,8 +471,7 @@ def _unrecordable(authorization: GatewayAuthorization, generation: Generation | 
         "amounts": not authorization.key_reserved_microdollars and not authorization.rampart_fee_basis_points,
         "generation": generation is not None and generation.usage_type == UsageType.CREDITS
         and f"{generation.model}@{generation.provider}/prepaid" in authorization.candidate_endpoint_ids,
-        # The generation's are held where it is made (fastpath_marked).
-        "numbers": numbers_fit(vars(authorization)),
+        "numbers": numbers_fit([vars(each) for each in (authorization, generation) if each is not None]),
     }
     return next((name for name, holds in held.items() if not holds), None)
 
