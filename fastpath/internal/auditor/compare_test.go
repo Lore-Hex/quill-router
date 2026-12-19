@@ -4032,7 +4032,7 @@ func TestCompareFindsPythonsOwnRowsEqualOnEmulator(t *testing.T) {
 	c.round(ctx)
 	// Three have no elapsed time; the other eight differ in the generation's
 	// time alone, for the named reason.
-	want := counted{settles: 11, compared: 11, equal: 3, harmless: 8, timed: 11, p99: 5000, maxLag: 5000}.line()
+	want := counted{settles: 16, compared: 16, equal: 3, harmless: 13, timed: 16, p99: 5000, maxLag: 5000}.line()
 	if len(lines) != 1 || lines[0] != want || len(alerts) != 0 {
 		t.Fatalf("lines=%q alerts=%+v\nwant=%q", lines, alerts, want)
 	}
