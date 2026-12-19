@@ -1445,7 +1445,15 @@ difference:
   if it carries the envelope sealed for that winner; and the row names its
   reservation and makes its generation's id. A record chooses none of them.
   Each member a record has is held to the lease, to Python's row or to another
-  of its own, but for the shard and the payload of its two events. The
+  of its own, but for the shard and the payload of its two events. Python writes
+  the record and the rows from one settle, and the comparer prices nothing
+  again. So what Python itself priced wrongly, or a settle intent that was
+  changed before the drain read it, is the same in both, as it would be in the
+  rows without any record, and is not the comparer's to find. A stream's frozen
+  prices are the one exception, because streams are all that step 8 marks
+  (§4.1), and a retry of a marked settle is priced by them, as is the edge's
+  settle that step 10 compares with Python's: a stream that lacks them for any
+  of its candidates is a difference. The
   day's coverage is the `window_start` of the `complete=true` lines. A window
   holds the packs whose work was done in it, so a settle the auditor has not
   committed yet, or whose pack still waits, is in none. Each window counts

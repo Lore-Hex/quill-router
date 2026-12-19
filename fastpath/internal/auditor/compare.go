@@ -110,7 +110,8 @@ type CompareConfig struct {
 	// row, with AlertRecordCompareDiff, and once for one whose work was done
 	// more than two minutes after its settle, with AlertRecordCompareLate: that
 	// is known once its pack is read, so a window that is read again tells it
-	// again. It is not called for those past maxAlerts.
+	// again. Past maxAlerts in an alertSpan it is called only for the first of
+	// a kind that has had none.
 	Alert func(subject, what string)
 	// Window is the width of each aligned UTC work_done_at window (10 minutes).
 	Window time.Duration

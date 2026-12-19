@@ -3,9 +3,7 @@
 Each case runs the real FrontDoorClient and router settle path (older wire,
 sync mode, async-v1 finish, or outbox drain) with the store, outbox, catalog
 and HTTP transport stood in for. tests/test_fastpath_full_record.py holds
-fastpath/testdata/full_records_v1.json to this script, and
-fastpath/internal/auditor/frozen_routes.json, the endpoints at which a request
-that is no stream is billed by the prices frozen on its row.
+fastpath/testdata/full_records_v1.json to this script.
 
     PYTHONPATH=src .venv/bin/python scripts/fastpath/full_record_vectors.py
 """
@@ -73,8 +71,6 @@ from trusted_router.types import UsageType  # noqa: E402
 from trusted_router.web_fetch import FETCH_MODEL_ID, FETCH_ROUTE_TYPE  # noqa: E402
 
 OUTPUT = ROOT / "fastpath" / "testdata" / "full_records_v1.json"
-# In the package that embeds it.
-OUTPUT_ROUTES = ROOT / "fastpath" / "internal" / "auditor" / "frozen_routes.json"
 
 PROVIDER_SLUG = "fixture-provider"
 PROVIDER_NAME = "Fixture Provider"
@@ -856,25 +852,6 @@ def _frozen_cases() -> list[dict[str, Any]]:
     return cases
 
 
-def frozen_routes() -> dict[str, list[str]]:
-    """Where billing_pricing_snapshot goes by the prices frozen, by the reason they
-    were frozen for, but for a stream's, which are at any endpoint. The quotes of
-    featherless_on_demand.frozen are at any of their provider's."""
-    return {
-        stage_d.ESTIMATED_USAGE_SNAPSHOT_REASON: [
-            f"{model}@abliterate/prepaid" for model in sorted(stage_d.ESTIMATED_USAGE_SNAPSHOT_MODELS)],
-        stage_d.FETCH_SNAPSHOT_REASON: [f"{FETCH_MODEL_ID}@deepseek/prepaid"],
-        stage_d.SPEECH_SNAPSHOT_REASON: [
-            f"{model}@google-ai-studio/prepaid" for model in sorted(stage_d.SPEECH_SNAPSHOT_MODELS)],
-        stage_d.TRANSCRIPTION_SNAPSHOT_REASON: [
-            f"{model}@{provider}/prepaid" for provider, model in sorted(stage_d.TRANSCRIPTION_SNAPSHOT_ROUTES)],
-    }
-
-
-def render_routes() -> str:
-    return json.dumps(frozen_routes(), indent=1, sort_keys=True) + "\n"
-
-
 def render() -> str:
     """One JSON case per line so a diff shows only the cases that changed."""
     lines = [json.dumps(case, sort_keys=True, separators=(",", ":")) for case in cases()]
@@ -883,5 +860,4 @@ def render() -> str:
 
 if __name__ == "__main__":
     OUTPUT.write_text(render(), encoding="utf-8")
-    OUTPUT_ROUTES.write_text(render_routes(), encoding="utf-8")
-    print(f"wrote {OUTPUT.relative_to(ROOT)} and {OUTPUT_ROUTES.relative_to(ROOT)}")
+    print(f"wrote {OUTPUT.relative_to(ROOT)}")
