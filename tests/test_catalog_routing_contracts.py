@@ -3171,8 +3171,14 @@ def test_venice_still_serves_its_private_and_anonymized_lineup() -> None:
 
     # Keep the privacy contract for the historical rows above. The separate
     # delisting check covers their absence and any later re-admission.
-    delisted = {"qwen/qwen3-235b-a22b-thinking-2507", "z-ai/glm-5", "z-ai/glm-5.1"}
-    required = (_VENICE_PRIVATE_MODELS - delisted) | _VENICE_ANONYMIZED_MODELS
+    delisted = {
+        "qwen/qwen3-235b-a22b-thinking-2507",
+        "z-ai/glm-5",
+        "z-ai/glm-5.1",
+        # Gone from Venice's own /models list on December 19, 2026.
+        "z-ai/glm-5-turbo",
+    }
+    required = (_VENICE_PRIVATE_MODELS | _VENICE_ANONYMIZED_MODELS) - delisted
     assert required <= venice_models, required - venice_models
 
 
