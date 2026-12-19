@@ -22,6 +22,8 @@ const (
 	AlertCommitMutationUnderestimate = "an auditor commit used more mutations than estimated"
 	AlertLeaseQuarantined            = "a lease was quarantined after a request-local commit failure or oversized winner"
 	AlertCommitFailuresRepeated      = "auditor commits failed repeatedly without a request-local cause"
+	AlertRecordCompareDiff           = "a settle's full record differs from or is missing against its rows"
+	AlertRecordCompareLate           = "a settle's full record was ready past two minutes after terminal time"
 )
 
 var alertKinds = map[string]string{
@@ -43,6 +45,8 @@ var alertKinds = map[string]string{
 	AlertCommitMutationUnderestimate: "commit_mutation_underestimate",
 	AlertLeaseQuarantined:            "lease_quarantined",
 	AlertCommitFailuresRepeated:      "commit_failures_repeated",
+	AlertRecordCompareDiff:           "record_compare_diff",
+	AlertRecordCompareLate:           "record_compare_late",
 }
 
 // AlertKind is an alert's kind, by its message; "" for a message that is

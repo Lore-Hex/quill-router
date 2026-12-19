@@ -61,7 +61,7 @@ func TestStatementsAreTheFastPathsTablesAndIndexes(t *testing.T) {
 	}
 	want := "tr_credit_balance tr_key_limit tr_reservation tr_reservation_by_expiry tr_reservation_by_idemp " +
 		"tr_reservation_by_authorization tr_gateway_authorization tr_gateway_authorization_by_lease " +
-		"tr_gateway_authorization_by_zero_reap tr_gateway_authorization_by_mark " +
+		"tr_gateway_authorization_by_zero_reap tr_gateway_authorization_by_mark tr_generation " +
 		"tr_entities tr_lease tr_lease_by_state tr_lease_by_owner tr_lease_by_id tr_lease_by_retirement " +
 		"tr_lease.admit_floor " +
 		"tr_lease_donor tr_lease_hold " +
@@ -306,6 +306,32 @@ func TestGatewayAuthorizationIsProductions(t *testing.T) {
 		}
 		if len(found) > 0 {
 			t.Errorf("%s adds a column to tr_gateway_authorization the test does not read: %q", path, found)
+		}
+	}
+}
+
+// TestGenerationIsProductions holds fastpath.sql's tr_generation to the table
+// scripts/deploy/migrate_generation_records.sh makes (without its row deletion
+// policy), up to whitespace, and checks no deploy script adds a column to it.
+func TestGenerationIsProductions(t *testing.T) {
+	made := regexp.MustCompile(`(?s)"(CREATE TABLE tr_generation \(.*?\) PRIMARY KEY \(generation_id\)),\s*ROW DELETION POLICY`).
+		FindAllSubmatch(deployScript(t, "migrate_generation_records.sh"), -1)
+	if len(made) != 1 {
+		t.Fatalf("the script makes tr_generation %d times", len(made))
+	}
+	want := words(string(made[0][1]))
+	if got := ourStatement(t, "CREATE TABLE tr_generation "); got != want {
+		t.Fatalf("fastpath.sql's tr_generation:\n%s\nproduction's:\n%s", got, want)
+	}
+	scripts, err := filepath.Glob(filepath.Join("..", "..", "scripts", "deploy", "*.sh"))
+	if err != nil || len(scripts) == 0 {
+		t.Fatalf("the scripts: %v %v", scripts, err)
+	}
+	adds := regexp.MustCompile(`(?im)^.*(ensure_column|add\s+column).*\btr_generation\b.*$|` +
+		`^.*\btr_generation\b.*(ensure_column|add\s+column).*$`)
+	for _, path := range scripts {
+		if found := adds.FindAll(deployScript(t, filepath.Base(path)), -1); len(found) > 0 {
+			t.Errorf("%s adds a column to tr_generation the test does not read: %q", path, found)
 		}
 	}
 }

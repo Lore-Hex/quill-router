@@ -1,6 +1,7 @@
 package gwauth
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -454,12 +455,16 @@ func without(keys ...string) func(pyjson.Object) pyjson.Object {
 // TestOnlyTheEdgeUsesTheRequestSide: the request side is the edge's decide
 // pipeline's (G10, behind -edge-decide-shadow). A file outside the package
 // and the edge may use only the row types of rows.go, which the store (G9)
-// inserts.
+// inserts. The record comparer, which is to hold a row to what wrote it, may
+// also use the two that say how a reservation's scope and an end of life are
+// written, and no more: it makes no row.
 func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 	const self = "github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	rows := map[string]bool{"AuthorizationRow": true, "ReservationRow": true}
+	written := map[string]bool{"ScopeOf": true, "EndOfLifeText": true}
 	root := filepath.Join("..", "..")
 	edgeDir := filepath.Join(root, "internal", "edge")
+	comparer := filepath.Join(root, "internal", "auditor", "compare_")
 	files, edgeUses := 0, 0
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") {
@@ -475,7 +480,7 @@ func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 			return nil
 		}
 		for _, name := range uses {
-			if !rows[name] {
+			if !rows[name] && !(written[name] && strings.HasPrefix(path, comparer)) {
 				t.Errorf("%s uses gwauth.%s", path, name)
 			}
 		}
@@ -493,9 +498,15 @@ func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 	if err != nil || len(uses) != 2 || uses[0] != "ParseRequest" {
 		t.Fatalf("%v %v", uses, err)
 	}
+	// One that uses it without a name is refused, since nothing says which of
+	// its names are gwauth's.
+	if uses, err := gwauthUses("x.go", []byte("package x\nimport . \""+self+"\"\nvar _ = ParseRequest\n")); err == nil {
+		t.Fatalf("a dot import is read as %v", uses)
+	}
 }
 
-// gwauthUses is every gwauth.X a Go file names (src nil: read path).
+// gwauthUses is every gwauth.X a Go file names (src nil: read path). It refuses a
+// file that names them without gwauth.
 func gwauthUses(path string, src []byte) ([]string, error) {
 	const self = "github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	var source any
@@ -514,6 +525,9 @@ func gwauthUses(path string, src []byte) ([]string, error) {
 		name := "gwauth"
 		if spec.Name != nil {
 			name = spec.Name.Name
+		}
+		if name == "." {
+			return nil, fmt.Errorf("%s uses gwauth by a dot import", path)
 		}
 		ast.Inspect(parsed, func(n ast.Node) bool {
 			if sel, ok := n.(*ast.SelectorExpr); ok {
