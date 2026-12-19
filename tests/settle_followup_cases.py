@@ -132,7 +132,8 @@ class Table:
                 if charged and not key[1]:
                     row["refill_generation"] = row["generation"]
                 values.append([row[name] for name in _COLUMNS])
-            transaction.insert_or_update("tr_settle_followup", _COLUMNS, values)
+            if values:
+                transaction.insert_or_update("tr_settle_followup", _COLUMNS, values)
 
         self.database.run_in_transaction(txn)
 
