@@ -957,7 +957,7 @@ def test_read_reap_table(
     """Every parser-valid shape of _read_reap, including its missing-snapshot ERROR log."""
     caplog.set_level(logging.INFO, logger="trusted_router.fastpath")
     actual = fastpath_settle._read_reap(
-        "gwa-table-1",
+        SimpleNamespace(id="gwa-table-1", lease_mark=None),  # type: ignore[arg-type]
         answer,
         kind=kind,
         priced=priced,

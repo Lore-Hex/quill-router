@@ -30,6 +30,7 @@ from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewaySettleRequest
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services import (
+    fastpath_heartbeat,
     fastpath_marked,
     fastpath_marks,
     fastpath_settle,
@@ -91,6 +92,8 @@ class Lease:
             raise httpx.ConnectError("down", request=request)
         if self.sealed is not None and sent.get("Row", self.sealed) != self.sealed:
             return httpx.Response(200, json={"Status": "invalid"})
+        if path == "/v1/heartbeat":
+            return httpx.Response(200, json={"Status": "accepted", "Deadline": "2026-10-14T18:00:00Z"})
         instead = self.instead if path == "/v1/settle" else self.instead_refund
         if instead is not None:
             return httpx.Response(200, json=instead)
@@ -350,6 +353,36 @@ def test_a_hold_reaped_at_a_heartbeat_has_the_reaps_records(lease: Lease) -> Non
     assert len(marked.database.generation_records) == 1 and not marked.database.settle_outbox
 
 
+def test_a_reap_at_an_endpoint_that_its_row_did_not_let_in_writes_nothing(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """No read would take the row that it left. Every one that can end a row so."""
+    def reaped(endpoint: str, **answer: Any) -> dict[str, Any]:
+        return {**answer, "SnapshotSeq": 3, "Snapshot": {"counts": USAGE, "endpoint": endpoint, "charge": 77}}
+
+    won = {"Status": "won", "Kind": "reap", "Charge": 77}
+    disposed = {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 77, "CostKnown": True}
+    now = dt.datetime(2100, 1, 1, tzinfo=dt.UTC)
+    for answer in (won, disposed):
+        marked = Marked()
+        lease.instead = lease.instead_refund = reaped("b/y@openai/prepaid", **answer)
+        assert _refused(marked).status_code == 503 and not marked.written()
+        assert _refund(marked)["disposition"] == "intent_durable" and _drain(marked) == "pending"
+        assert not marked.row().settled
+        caplog.clear()
+        lease.winner, lease.instead, lease.instead_refund = reaped("b/y@openai/prepaid", **disposed), None, None
+        assert fastpath_settle.reconcile_reaped(
+            gateway._fastpath_client, marked.store, marked.id, now=now, grace_seconds=1) == fastpath_settle.RECONCILED_PENDING
+        assert fastpath_marked.as_decided(gateway._fastpath_client, marked.row()).settled is False
+        told = [each.getMessage() for each in caplog.records if "did not let in" in each.getMessage()]
+        assert told == [f"fastpath leased reap at an endpoint its row did not let in authorization_id={marked.id} snapshot_seq=3"] * 2
+        assert not marked.row().settled and not marked.database.generation_records
+        # An unmarked row's is as it was.
+        unmarked = Marked(mark=None)
+        lease.instead = reaped("b/y@openai/prepaid", **answer)
+        assert unmarked.settle()["disposition"] == "reaped_snapshot" and unmarked.row().settled
+
+
 def test_a_zero_reap_has_its_records_and_the_settles_at_no_cost(lease: Lease) -> None:
     marked = Marked()
     lease.instead = {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True, "SnapshotSeq": 0}
@@ -539,6 +572,27 @@ def test_the_front_door_is_told_the_row_that_an_envelope_is_on(lease: Lease) -> 
                 assert reservation["reservation_id"] == row.credit_reservation_id
 
 
+def _beat(marked: Marked) -> fastpath_heartbeat.Forwarded:
+    return fastpath_heartbeat.forward(
+        gateway._fastpath_client, marked.row(), seq=1, digest=b"h" * 32, counts=USAGE, running=100,
+        selected_endpoint_id=marked.authorized["endpoint_id"])
+
+
+def test_a_heartbeat_says_what_row_its_envelope_is_on(lease: Lease, caplog: pytest.LogCaptureFixture) -> None:
+    """It charges the hold that the envelope names, as a terminal does."""
+    unmarked = Marked(mark=None)
+    assert _beat(unmarked).accepted and "Row" not in lease.seen[-1][1]
+    Marked()
+    another = lease.sealed
+    marked = Marked()
+    assert _beat(marked).accepted and lease.seen[-1] == ("/v1/heartbeat", {**lease.seen[-1][1], "Row": lease.sealed})
+    assert not [each for each in caplog.records if each.levelno == logging.ERROR]
+    lease.sealed = another
+    assert _beat(marked) == fastpath_heartbeat.Forwarded(reason="out_of_cohort")
+    (told,) = [each.getMessage() for each in caplog.records if each.levelno == logging.ERROR]
+    assert told == f"fastpath.heartbeat_divergence authorization_id={marked.id} seq=1 status=invalid"
+
+
 @pytest.mark.parametrize("damage", [
     lambda row: _both("estimated_microdollars", 1)(row), lambda row: _payload(idempotency_key="another")(row),
     lambda row: _both("idempotency_fingerprint", "0f" * 32)(row),
@@ -725,6 +779,8 @@ def _with(name: str, value: Any) -> Any:
             "\u0662026-10-14T20:00:00Z")),
         ("native_batch_eligible", True, "pricing_snapshot"),
         ("key_reserved_microdollars", 5, "amounts"), ("rampart_fee_basis_points", 5, "amounts"),
+        ("stage_d_prompt_tokens", 2**63, "numbers"), ("stage_d_max_output_tokens", 2**64 + 1, "numbers"),
+        ("heartbeat_seq", -2**63 - 1, "numbers"),
     )),
 ])
 def test_a_row_that_the_auditor_would_not_write_by_is_never_asked_of_its_lease(
@@ -748,6 +804,26 @@ def test_a_row_that_the_auditor_would_not_write_by_is_never_asked_of_its_lease(
     # What its row says once it has ended needs none of that.
     write_refund(marked.database, marked.id)
     assert marked.settle()["finalization_outcome"] == "refunded" and not lease.settles()
+
+
+@pytest.mark.parametrize("counts", [
+    {"reasoning_tokens": 2**63}, {"reasoning_tokens": 2**64 + 1}, {"elapsed_seconds": 1e300},
+], ids=["past an INT64", "past what JSON keeps", "a time of 300 digits"])
+def test_a_settle_whose_counts_no_row_can_hold_is_never_asked_of_its_lease(
+    lease: Lease, caplog: pytest.LogCaptureFixture, counts: dict[str, Any],
+) -> None:
+    marked = Marked()
+    assert _refused(marked, **counts).status_code == 503 and not lease.settles() and not marked.written()
+    (told,) = [each.getMessage() for each in caplog.records if each.levelno == logging.ERROR]
+    assert told.endswith("why=numbers")
+
+
+def test_the_numbers_that_the_auditor_can_write() -> None:
+    fits = fastpath_settle._numbers_fit
+    assert fits({"a": [1, {"b": (2**63 - 1, -2**63, True, None, "9" * 40, 1e300, b"x")}]})
+    for number in (2**63, -2**63 - 1, float("inf"), float("nan")):
+        for held in (number, [number], {"a": {"b": [0, number]}}, (0, number)):
+            assert not fits(held)
 
 
 def test_a_request_that_froze_its_prices_for_another_reason_is_no_marked_one(lease: Lease) -> None:

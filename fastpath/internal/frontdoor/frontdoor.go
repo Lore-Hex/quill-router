@@ -449,9 +449,10 @@ func pick(request string, k int64) int64 {
 // sends it (docs/design/fast-admission-streams.md section 4.6). Counts and
 // Endpoint, the request's token counts so far and the endpoint serving it,
 // are sent both or neither. A node from before them refuses them as well, so
-// they are taken, and then sent, in the same order.
+// they are taken, and then sent, in the same order. So is Row.
 type HeartbeatOf struct {
 	Envelope    string
+	Row         *RowOf `json:",omitempty"`
 	GatewaySeq  int64
 	Hash        []byte
 	Usage       int64
@@ -467,7 +468,7 @@ type HeartbeatOf struct {
 // peer if this front door cannot reach it. One that no owner answers gets
 // Retry, which stops the stream (§4.3).
 func (f *FrontDoor) Heartbeat(ctx context.Context, hb HeartbeatOf) HeartbeatAnswer {
-	env, err := OpenWith(f.keys(), hb.Envelope)
+	env, err := f.open(hb.Envelope, hb.Row)
 	if err != nil {
 		return HeartbeatAnswer{Status: Invalid}
 	}

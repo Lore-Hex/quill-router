@@ -240,6 +240,7 @@ func TestTheStrictDecodersRefuse(t *testing.T) {
 			name: "HeartbeatOf",
 			base: jsonObj{
 				{"Envelope", `"env"`},
+				{"Row", `{"Admission":"a","Lease":"lease-1","EndOfLife":` + timeJSON + `}`},
 				{"GatewaySeq", "1"},
 				{"Hash", hashJSON},
 				{"Usage", "7"},

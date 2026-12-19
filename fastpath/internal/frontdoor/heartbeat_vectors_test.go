@@ -264,9 +264,9 @@ func buildPublicAnswerVectors() answerVectorFile {
 	addMarshalTerm("terminal_non_reap_won_settle",
 		TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55},
 		"Non-reap won settle without snapshot fields.")
-	addMarshalTerm("terminal_non_reap_won_with_outcome_settle",
-		TerminalAnswer{Status: Won, Outcome: "settle"},
-		"Non-reap won answer carrying outcome settle and neither reap marker stays accepted.")
+	addMarshalTerm("terminal_non_reap_won_of_no_kind",
+		TerminalAnswer{Status: Won},
+		"Won answer that names no winner is accepted, and proves none.")
 	addMarshalTerm("terminal_non_reap_recorded",
 		TerminalAnswer{Status: Recorded},
 		"Recorded terminal answer.")
@@ -363,6 +363,29 @@ func buildPublicAnswerVectors() answerVectorFile {
 	addRawTerm("terminal_settled_undecided_unknown_cost_omitted",
 		jsonObj{{"Status", `"settled"`}, {"Outcome", `"reaped_snapshot"`}, {"CostKnown", "false"}}.bytes(),
 		false, true, &wantTermUnknownOmitted, "Settled reap with CostKnown false may omit Cost.")
+
+	// A winner's fields in an answer that is not won, and a disposition's in one that is not settled.
+	wonBase := jsonObj{{"Status", `"won"`}, {"Kind", `"settle"`}, {"Charge", "2"}, {"Outcome", `""`}, {"Cost", "0"}, {"CostKnown", "false"}}
+	settledBase := jsonObj{{"Status", `"settled"`}, {"Kind", `""`}, {"Charge", "0"}, {"Outcome", `"settled"`}, {"Cost", "2"}, {"CostKnown", "true"}}
+	for _, c := range []struct {
+		name string
+		raw  jsonObj
+	}{
+		{"won_with_outcome", wonBase.set("Outcome", `"settled"`)},
+		{"won_with_cost", wonBase.set("Cost", "11")},
+		{"won_with_cost_known", wonBase.set("CostKnown", "true")},
+		{"won_with_its_own_cost", wonBase.set("Outcome", `"settled"`).set("Cost", "2").set("CostKnown", "true")},
+		{"won_refund_with_outcome", wonBase.set("Kind", `"refund"`).set("Charge", "0").set("Outcome", `"settled"`)},
+		{"settled_with_kind", settledBase.set("Kind", `"settle"`)},
+		{"settled_with_kind_refund", settledBase.set("Kind", `"refund"`)},
+		{"settled_with_charge", settledBase.set("Charge", "2")},
+		{"recorded_with_kind", wonBase.set("Status", `"recorded"`).set("Charge", "0")},
+		{"recorded_with_charge", wonBase.set("Status", `"recorded"`).set("Kind", `""`)},
+		{"recorded_with_outcome", settledBase.set("Status", `"recorded"`).set("Cost", "0").set("CostKnown", "false")},
+		{"failed_with_cost", settledBase.set("Status", `"failed"`).set("Outcome", `""`)},
+	} {
+		addRawTerm("terminal_reject_"+c.name, c.raw.bytes(), false, false, nil, "One answer is a winner's or a disposition's, never both.")
+	}
 
 	// Invalid Unicode endpoints and raw UTF-8 inside Snapshot.endpoint.
 	for _, ep := range []struct {
