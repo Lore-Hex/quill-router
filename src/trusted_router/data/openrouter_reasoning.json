@@ -3160,19 +3160,7 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "z-ai/glm-4.5": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "z-ai/glm-4.5-air": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "z-ai/glm-4.5v": {
       "mandatory": false,
       "default_enabled": false,
       "supported_efforts": [],
@@ -3203,12 +3191,6 @@
       "default_effort": null
     },
     "z-ai/glm-5": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "z-ai/glm-5-turbo": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [],
