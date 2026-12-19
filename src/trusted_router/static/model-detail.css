@@ -599,35 +599,21 @@
   color: var(--md-label);
 }
 
-.md-cost {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.md-bar {
-  flex: 1;
-  height: 8px;
-  overflow: hidden;
-  border-radius: var(--tr-square, 4px);
-  background: var(--md-line);
-}
-
-.md-bar > span {
-  display: block;
-  height: 8px;
-  border-radius: var(--tr-square, 4px);
-  background: var(--md-bar);
+.md-provider > td.md-cost-cell,
+.md-provider-table thead th.md-col-cost {
+  text-align: right;
 }
 
 .md-total {
-  flex: none;
-  min-width: 7ch;
   white-space: nowrap;
   color: var(--md-secondary);
   font-size: 15px;
-  text-align: right;
   font-variant-numeric: tabular-nums;
+}
+
+/* The table has this figure as a column; stacked rows show it on expand. */
+.md-detail-total {
+  display: none;
 }
 
 .md-inout {
@@ -1077,8 +1063,7 @@
     grid-template-columns: auto minmax(0, 1fr) auto;
     grid-template-areas:
       "name name chev"
-      "badges inout inout"
-      "cost cost cost";
+      "badges inout inout";
     align-items: center;
     gap: 10px 16px;
     padding: 16px var(--md-gutter, 20px);
@@ -1125,19 +1110,16 @@
     border-radius: var(--tr-square, 7px);
   }
 
-  /* Name, privacy and price, then the 1M in + 1M out bar and total. */
+  /* Name, privacy and price only. The rest is in the opened row. */
   .md-provider-table .md-provider > .md-col-input,
   .md-provider-table .md-provider > .md-col-cached,
-  .md-provider-table .md-provider > .md-col-output {
+  .md-provider-table .md-provider > .md-col-output,
+  .md-provider-table .md-provider > .md-cost-cell {
     display: none;
   }
 
-  .md-provider-table .md-provider > .md-cost-cell {
+  .md-detail-total {
     display: block;
-    grid-area: cost;
-    padding: 0;
-    border: 0;
-    background: transparent;
   }
 
   .md-badges {
@@ -1189,7 +1171,7 @@
   }
 
   .md-provider:has(.md-tier-prices) {
-    grid-template-areas: "name name chev" "badges inout inout" "cost cost cost" "tiers tiers tiers";
+    grid-template-areas: "name name chev" "badges inout inout" "tiers tiers tiers";
   }
   .md-tier-prices {
     grid-area: tiers;

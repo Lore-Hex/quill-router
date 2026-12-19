@@ -3081,8 +3081,9 @@ def _model_page(
                 ),
                 "cached_range": len(set(cached)) > 1,
                 "total": _short_dollars(total, digits=2),
-                "bar_pct": max(6, round(total * 100 / max_total)) if max_total > 0 else 0,
                 "sort_price": total,
+                "sort_input": prompt,
+                "sort_output": completion,
                 "timing": timing,
             }
         )
