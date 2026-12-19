@@ -38,6 +38,7 @@ func TestSchemaIsAsWritten(t *testing.T) {
 		"tr_key_limit":               " |  | ",
 		"tr_reservation":             " |  | ",
 		"tr_gateway_authorization":   " |  | ",
+		"tr_generation":              " |  | ",
 		"tr_entities":                " |  | ",
 		"tr_lease":                   " |  | OLDER_THAN(retire_at, INTERVAL 7 DAY)",
 		"tr_lease_donor":             "tr_lease | CASCADE | ",

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -548,9 +549,79 @@ func workDigest(work []byte) []byte {
 	return digest
 }
 
+// SettleWork reads what the record comparer holds a settle to from its winner's
+// work: the digest of the full record that won, what the lease held for the
+// request, and the settle's origin, with when a front door published that
+// record, all zero if the owner kept none. Work
+// that is not one version 1 object with each member once, or whose origin and
+// publish times no settle's record could have (record.SettleOrigin), is an
+// error, and gives no origin. It gives its digest all the same where it has
+// one, since the auditor did the work by that (auditor.Pending).
+func SettleWork(work []byte) (digest []byte, estimate int64, origin record.SettleOrigin, err error) {
+	f := readStrict(work, workKeys)
+	f.noNulls(workKeys)
+	f.require(f.num("v") == 1, "unsupported version")
+	digest = f.bytes("digest")
+	f.require(len(digest) == record.DigestSize, "digest is not %d bytes", record.DigestSize)
+	estimate = f.num("est")
+	var o record.SettleOrigin
+	if f.has("origin") {
+		o.Origin = f.text("origin")
+		f.require(record.ValidOrigin(o.Origin), "origin %q", o.Origin)
+	}
+	if f.has("began") {
+		o.PublishBegan = f.time("began")
+	}
+	if f.has("acked") {
+		o.PublishAcked = f.time("acked")
+	}
+	if f.err == nil {
+		f.err = o.Validate()
+	}
+	if f.err != nil {
+		return onlyDigest(work), 0, record.SettleOrigin{}, f.err
+	}
+	return digest, estimate, o, nil
+}
+
+// onlyDigest is the digest that version 1 work states, whatever else is wrong
+// with the work, or nil if it states none or more than one. A name is matched
+// in any case, as encoding/json matches it for Pending.
+func onlyDigest(work []byte) []byte {
+	var stated struct {
+		V      int    `json:"v"`
+		Digest []byte `json:"digest"`
+	}
+	if json.Unmarshal(work, &stated) != nil || stated.V != 1 || len(stated.Digest) != record.DigestSize {
+		return nil
+	}
+	versions, digests := 0, 0
+	dec := json.NewDecoder(bytes.NewReader(work))
+	if _, err := dec.Token(); err != nil {
+		return nil
+	}
+	for dec.More() {
+		name, err := dec.Token()
+		var value json.RawMessage
+		if err != nil || dec.Decode(&value) != nil {
+			return nil
+		}
+		switch {
+		case strings.EqualFold(name.(string), "v"):
+			versions++
+		case strings.EqualFold(name.(string), "digest"):
+			digests++
+		}
+	}
+	if versions != 1 || digests != 1 {
+		return nil
+	}
+	return stated.Digest
+}
+
 var (
 	workKeys = []string{"v", "est", "digest", "boot", "snap", "money", "cause",
-		"counts", "endpoint", "gseq", "usage", "hash", "basis"}
+		"counts", "endpoint", "gseq", "usage", "hash", "basis", "origin", "began", "acked"}
 	reapRecordKeys = []string{"v", "lease", "a", "est", "ceil", "charge", "deadline", "at",
 		"gseq", "hash", "usage", "snap", "basis", "boot", "counts", "endpoint"}
 	// heartbeatKeys are what a reap at a heartbeat's snapshot may carry and a
