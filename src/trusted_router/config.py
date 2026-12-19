@@ -2555,7 +2555,9 @@ class Settings(BaseSettings):
         fastpath_edge_async_ticket_allows. The settle's acceptance has only
         the ticket's claims and checks the workspace, and a ticketed leased
         authorization (the overlap list's, or one the edge got a ticket for)
-        finishes through its lease in the drain."""
+        finishes through its lease in the drain. A marked one does not wait for
+        it: with fastpath_marked_settles the acceptance reads the authorization
+        and asks the lease itself, and a settle that won leaves no intent."""
         if leased and workspace_id not in self._async_settle_fastpath_overlap_workspace_ids:
             return False
         return self.async_settle_pilot_allows(workspace_id)

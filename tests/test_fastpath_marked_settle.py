@@ -23,9 +23,10 @@ from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 from google.api_core.exceptions import ServiceUnavailable
 from google.cloud.spanner_v1 import param_types
 
+from tests.drain_pass_clock import claim_time_at
 from tests.test_fastpath_pilot_route import WORKSPACE, _body, _credit, _request, _seed
 from tests.test_fastpath_streams_cohort import _declared_boot, _stream_settings
-from trusted_router import catalog, catalog_registry, storage_gcp_settle_outbox
+from trusted_router import catalog, catalog_registry
 from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewaySettleRequest
@@ -44,18 +45,21 @@ from trusted_router.stage_d import (
     billing_pricing_snapshot,
     canonical_pricing_snapshot,
 )
-from trusted_router.storage_codec import json_body, numbers_fit
+from trusted_router.storage_codec import fits_a_row, json_body
 from trusted_router.storage_errors import LeasedAuthorizationSettled, StoreError
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
 from trusted_router.storage_gcp_request_records import (
+    AuthorizationDataError,
     _authorization_from_payload,
     _authorization_payload_json,
-    _not_admitted_so,
     _payload_timestamp,
     gateway_authorization_settled_statement,
+    not_admitted_so,
 )
+from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
 from trusted_router.storage_models import (
     GatewayAuthorization,
+    Generation,
     generation_id_for_authorization,
 )
 from trusted_router.types import UsageType
@@ -134,15 +138,19 @@ def settings(**changes: Any) -> Settings:
 class Marked:
     """A marked stream, and what its store holds of it."""
 
-    def __init__(self, mark: str | None = "settle", *, marks: bool | None = None, **body: Any) -> None:
-        """`marks` is whether its workspace has marks: by `mark`, unless it is told."""
+    def __init__(
+        self, mark: str | None = "settle", *, marks: bool | None = None, ceiling: bool = False, **body: Any,
+    ) -> None:
+        """`marks` is whether its workspace has marks: by `mark`, unless it is told.
+        `ceiling` is whether its lease can hold less than its estimate."""
         self.store, self.database, self.key = _seed()
         _declared_boot(self.store, declares=True)
         self.database.fastpath_leases[LEASE_ID] = {
             "workspace_id": WORKSPACE, "state": "open", "retire_at": None, "admit_floor": None}
         self.authorized = gateway._authorize_gateway_sync(
             _request(), _body(self.key.hash, **{"stream": True, **body}),
-            settings(**({} if (mark if marks is None else marks) else {"fastpath_settle_mark_workspaces": ""})))["data"]
+            settings(fastpath_stream_ceiling=ceiling, **(
+                {} if (mark if marks is None else marks) else {"fastpath_settle_mark_workspaces": ""})))["data"]
         self.id = self.authorized["authorization_id"]
         self.before = self.held()
         assert self.row().lease_mark == mark and not self.row().settled
@@ -168,6 +176,7 @@ class Marked:
             self.database.gateway_authorizations, self.database.reservations, list(self.database.settle_outbox.values()),
             self.database.generation_records, _credit(self.database),
             {str(key): row for key, row in self.database.typed[KEY_LIMIT_TABLE].items()},
+            self.database.operational_analytics_outbox, self.database.analytics_outbox,
         ], default=str, sort_keys=True)
 
     def written(self) -> bool:
@@ -187,6 +196,12 @@ def write_winner(database: Any, authorization_id: str, sent: dict[str, Any]) -> 
     database.generation_records[generation["generation_id"]] = {
         **generation, "payload": json.dumps({
             **json.loads(generation["payload"]), "created_at": _payload_timestamp(row["created_at"])})}
+
+
+def beaten(row: dict[str, Any], endpoint: str, counts: dict[str, int] = USAGE) -> None:
+    """What a stream's third heartbeat leaves in its row, which is nothing but columns."""
+    row.update(heartbeat_seq=3, heartbeat_at=row["created_at"], heartbeat_hash="h", started_at=row["created_at"],
+               selected_endpoint_id=endpoint, delivered_usage=json.dumps(counts, sort_keys=True, separators=(",", ":")))
 
 
 def write_refund(database: Any, authorization_id: str) -> None:
@@ -227,6 +242,14 @@ def test_a_settle_that_won_is_finished_and_leaves_its_records_to_the_auditor(lea
     record = json.loads(base64.b64decode(sent["Full"]))
     assert record["v"] == 1 and record["generation"]["generation_id"] == data["generation_id"]
     assert not marked.written()
+
+
+def test_an_authorize_that_asks_for_more_than_a_column_holds_is_not_marked(lease: Lease) -> None:
+    """No read would take its row with the mark, and as any other it is settled."""
+    unmarked = Marked(mark=None, marks=True, ceiling=True, max_output_tokens=2**63)
+    assert unmarked.row().stage_d_max_output_tokens == 2**63 and lease.sealed
+    assert unmarked.settle()["settled"] is True and unmarked.row().settled
+    assert Marked(ceiling=True, max_output_tokens=2**20).row().stage_d_max_output_tokens == 2**20
 
 
 def test_a_retry_after_a_lost_reply_sends_the_same_bytes_and_is_finished(lease: Lease) -> None:
@@ -349,9 +372,7 @@ def test_a_hold_that_ended_uncharged_has_a_refunds_records(lease: Lease, answer:
 
 def test_a_hold_reaped_at_a_heartbeat_has_the_reaps_records(lease: Lease) -> None:
     marked = Marked()
-    row = marked.database.gateway_authorizations[marked.id]
-    row["heartbeat_seq"], row["selected_endpoint_id"] = 3, marked.authorized["endpoint_id"]
-    row["started_at"], row["delivered_usage"] = row["created_at"], json.dumps(USAGE, sort_keys=True)
+    beaten(marked.database.gateway_authorizations[marked.id], marked.authorized["endpoint_id"])
     lease.instead = {
         "Status": "won", "Kind": "reap", "Charge": 77, "SnapshotSeq": 3,
         "Snapshot": {"counts": USAGE, "endpoint": marked.authorized["endpoint_id"], "charge": 77}}
@@ -391,6 +412,38 @@ def test_a_reap_at_an_endpoint_that_its_row_did_not_let_in_writes_nothing(
         assert unmarked.settle()["disposition"] == "reaped_snapshot" and unmarked.row().settled
 
 
+def test_a_reap_of_counts_that_no_row_holds_writes_nothing(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Each count fits and the prompt that they make does not, which no read would
+    take the row with. No heartbeat of such is sent to an owner."""
+    endpoint = "anthropic/claude-opus-4.8@anthropic/prepaid"
+    snapshot = {"counts": {**USAGE, "input_tokens": 1, "output_tokens": 0, "cache_read_input_tokens": 2**63 - 1},
+                "endpoint": endpoint, "charge": 77}
+    won = {"Status": "won", "Kind": "reap", "Charge": 77, "SnapshotSeq": 3, "Snapshot": snapshot}
+    disposed = {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 77, "CostKnown": True, "SnapshotSeq": 3,
+                "Snapshot": snapshot}
+    for answer in (won, disposed):
+        marked = Marked(model="anthropic/claude-opus-4.8")
+        assert marked.authorized["endpoint_id"] == endpoint
+        lease.instead = lease.instead_refund = answer
+        assert _refused(marked).status_code == 503 and not marked.written()
+        assert _refund(marked)["disposition"] == "intent_durable" and _drain(marked) == "pending"
+        caplog.clear()
+        lease.winner, lease.instead, lease.instead_refund = disposed, None, None
+        assert fastpath_settle.reconcile_reaped(
+            gateway._fastpath_client, marked.store, marked.id, now=dt.datetime(2100, 1, 1, tzinfo=dt.UTC), grace_seconds=1,
+        ) == fastpath_settle.RECONCILED_PENDING
+        told = [each.getMessage() for each in caplog.records if "no row holds" in each.getMessage()]
+        assert told == [f"fastpath leased reap of counts that no row holds authorization_id={marked.id} snapshot_seq=3"]
+        assert not marked.row().settled and not marked.database.generation_records
+    # One that fits is the row's end.
+    snapshot["counts"]["cache_read_input_tokens"] -= 1
+    data = marked.settle()
+    assert data["finalization_outcome"] == "reaped_snapshot" and data["input_tokens"] == 2**63 - 1
+    assert marked.row().settled
+
+
 def test_a_zero_reap_has_its_records_and_the_settles_at_no_cost(lease: Lease) -> None:
     marked = Marked()
     lease.instead = {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True, "SnapshotSeq": 0}
@@ -426,8 +479,12 @@ def test_a_settle_by_a_provider_this_process_does_not_list_is_named_by_its_id(
 ) -> None:
     marked = Marked()
     provider = marked.authorized["provider"]
-    monkeypatch.setattr(gateway, "PROVIDERS", {name: each for name, each in gateway.PROVIDERS.items() if name != provider})
-    assert marked.settle()["provider"] == provider and len(lease.settles()) == 1
+    for each in (gateway, settle_outbox_apply):
+        monkeypatch.setattr(each, "PROVIDERS", {name: one for name, one in each.PROVIDERS.items() if name != provider})
+    assert marked.settle()["provider"] == provider
+    (sent,) = lease.settles()
+    generation = json.loads(json.loads(base64.b64decode(sent["Full"]))["generation"]["payload"])
+    assert (generation["provider"], generation["provider_name"]) == (provider, provider)
 
 
 def test_a_settle_whose_inputs_cannot_be_frozen_is_a_retry(lease: Lease, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -810,6 +867,16 @@ def _a_member_more(*path: Any) -> Any:
     return broken
 
 
+def _named_with_an_at(row: GatewayAuthorization) -> None:
+    """The row's one endpoint is of the model b@y at q, and says as much of b at y@q."""
+    _one_more("b@y@q/prepaid", "b@y")(row)
+    prices = json.loads(row.pricing_snapshot or "")
+    prices["candidates"] = prices["candidates"][1:]
+    row.pricing_snapshot, row.endpoint_id = canonical_pricing_snapshot(prices), "b@y@q/prepaid"
+    row.candidate_endpoint_ids, row.candidate_model_ids = row.candidate_endpoint_ids[1:], row.candidate_model_ids[1:]
+    row.model_id, row.provider = "b", "y@q"
+
+
 def _with(name: str, value: Any) -> Any:
     return lambda row: setattr(row, name, value)
 
@@ -841,8 +908,8 @@ NOT_ADMITTED_SO: dict[str, tuple[Any, str]] = {
             "2026-10-14 20:00:00Z", "2026-13-14T20:00:00Z", "2026-10-14T20:00:00", "2026-10-14T20:00:00Z\n",
             "\u0662026-10-14T20:00:00Z")),
         ("key_reserved_microdollars", 5, None), ("rampart_fee_basis_points", 5, None),
-        ("stage_d_prompt_tokens", 2**63, "a number"), ("stage_d_max_output_tokens", 2**64 + 1, "a number"),
-        ("user_provided_model_revision", 2**63, "a number"),
+        ("stage_d_prompt_tokens", 2**63, "a value"), ("stage_d_max_output_tokens", 2**64 + 1, "a value"),
+        ("user_provided_model_revision", 2**63, "a value"),
         # A settle goes by these to a way of its own to be billed, and refuses what the
         # way does not take for good.
         ("idempotency_key", "tr-native-batch:x", None), ("idempotency_key", "partner:parasail-liberty-2.0:x", None),
@@ -871,20 +938,36 @@ def test_a_settle_whose_counts_no_row_can_hold_is_never_asked_of_its_lease(
         assert marked.row().finalized_generation_id is not None and len(marked.database.generation_records) == 1
 
 
-def test_the_numbers_that_the_auditor_can_write() -> None:
-    fits = numbers_fit
-    assert fits({"a": [1, {"b": (2**63 - 1, -2**63, True, None, "9" * 40, 1e300, b"x")}]})
-    for number in (2**63, -2**63 - 1, float("inf"), float("nan")):
-        for held in (number, [number], {"a": {"b": [0, number]}}, (0, number)):
+def test_the_values_that_the_auditor_can_write() -> None:
+    fits = fits_a_row
+    assert fits({"a": [1, {"b": (2**63 - 1, -2**63, True, None, "9" * 40, "\x00\U0001f600", 1e300, b"x")}]})
+    for value in (2**63, -2**63 - 1, float("inf"), float("nan"), "a\ud800"):
+        for held in (value, [value], {"a": {"b": [0, value]}}, (0, value)):
             assert not fits(held)
+    assert not fits({"\ud800": 1})
+
+
+def test_a_record_names_what_served_it_as_a_pair_that_its_row_let_in(lease: Lease) -> None:
+    """A model's name can have an @, so one text can name two pairs."""
+    row = Marked().row()
+    _one_more("b@y@q/prepaid", "b@y")(row)
+    for model, provider, why in (("b@y", "q", None), ("b", "y@q", "generation")):
+        served = Generation(
+            id="gen-1", request_id="req-1", workspace_id=WORKSPACE, key_hash="key", app="app", provider_name="Q",
+            provider=provider, model=model, usage_type=UsageType.CREDITS, tokens_prompt=1, tokens_completion=1,
+            total_cost_microdollars=2, finish_reason="stop", status="success", speed_tokens_per_second=0.0,
+            streamed=True, created_at=row.created_at)
+        assert fastpath_settle._unrecordable(row, served, 2) == why
+        # Nor is its charge another than its generation's.
+        assert fastpath_settle._unrecordable(row, served, 3) == (why or "charge")
 
 
 def test_a_request_that_froze_its_prices_for_another_reason_is_no_marked_one(lease: Lease) -> None:
     """Its reason alone tells."""
     fetch = Marked().row()
     _fetched(fetch)
-    assert billing_pricing_snapshot(fetch) is not None and _not_admitted_so(fetch) == ["pricing_snapshot"]
-    assert _not_admitted_so(replace(fetch, stage_d_reason="ok")) == []
+    assert billing_pricing_snapshot(fetch) is not None and not_admitted_so(fetch) == ["pricing_snapshot"]
+    assert not_admitted_so(replace(fetch, stage_d_reason="ok")) == []
 
 
 def _payload(**changes: Any) -> Any:
@@ -921,6 +1004,11 @@ def _admitted(broken: Any) -> Any:
 
 _GONE = object()
 REAPED_AT, REAPED_TEXT = dt.datetime(2026, 10, 1, tzinfo=dt.UTC), "2026-10-01T00:00:00Z"
+# What the third heartbeat leaves in a row's columns, and what its end makes of them.
+A_HEARTBEAT = {
+    "heartbeat_seq": 3, "heartbeat_at": REAPED_AT, "heartbeat_hash": "h", "started_at": REAPED_AT, "delivered_usage": "{}",
+    "selected_endpoint_id": "b/y@q/prepaid"}
+ITS_TEXT = {**A_HEARTBEAT, "heartbeat_at": REAPED_TEXT, "started_at": REAPED_TEXT}
 
 
 ITS_OWN = "the row's own generation"
@@ -969,6 +1057,7 @@ NOT_AS_WRITTEN: dict[str, tuple[Any, str]] = {
         ("lease_id", LEASE_ID), ("zero_reap_at", "2026-10-01T00:00:00Z"))},
     "a member spelled out at its default": (_payload(custom_model_id=None), "custom_model_id"),
     "an empty list spelled out": (_payload(tags={}), "tags"),
+    "no lease": (_column("lease_id", None), "lease_id"),
     "no envelope": (_payload(fastpath_envelope=_GONE), "fastpath_envelope"),
     "an empty envelope": (_payload(fastpath_envelope=""), "fastpath_envelope"),
     "no text for an envelope": (_payload(fastpath_envelope=["sealed"]), "fastpath_envelope"),
@@ -988,8 +1077,13 @@ NOT_AS_WRITTEN: dict[str, tuple[Any, str]] = {
         lambda row: _payload(estimated_microdollars=float(row["estimated_microdollars"]))(row), "estimated_microdollars"),
     # A heartbeat writes its columns alone, and the row's end what they have.
     "a heartbeat that its open payload tells": (_both("heartbeat_seq", 3), "heartbeat_seq"),
+    **{f"a heartbeat of no {name}": (lambda row, name=name: row.update({**A_HEARTBEAT, name: None}), "heartbeat_seq")
+       for name in ("heartbeat_seq", "heartbeat_at", "heartbeat_hash", "started_at", "selected_endpoint_id",
+                    "delivered_usage")},
+    **{f"no heartbeat but its {name}": (_column(name, value), "heartbeat_seq")
+       for name, value in A_HEARTBEAT.items()},
     "a heartbeat that its end does not tell": (
-        lambda row: (_ended()(row), row.update(heartbeat_seq=3)), "heartbeat_seq"),
+        lambda row: (_ended(**{**ITS_TEXT, "heartbeat_seq": 2})(row), row.update(A_HEARTBEAT)), "heartbeat_seq"),
     # The endpoints that a row lets in are those it froze prices for, each with its model.
     **{f"let in: {name}": (_admitted(broken), "candidate_endpoint_ids") for name, broken in {
         "none": _no_candidates, "no models": _no_models, "a model too few": _a_model_too_few,
@@ -998,7 +1092,8 @@ NOT_AS_WRITTEN: dict[str, tuple[Any, str]] = {
         "another provider": _with("provider", "another"), "no prices": _with("pricing_snapshot", None),
         "prices for nothing": _with("pricing_snapshot", "{}"), "prices of no form": _with("pricing_snapshot", "x"),
         "its workspace's own key": _one_more("b/y@q/byok", "b/y"), "no model": _one_more("@q/prepaid", ""),
-        "a provider of no name": _one_more("b/y@/prepaid", "b/y"), "its own endpoint second": _another_first}.items()},
+        "a provider of no name": _one_more("b/y@/prepaid", "b/y"), "its own endpoint second": _another_first,
+        "a model by the half of its name": _named_with_an_at}.items()},
     **{f"admitted with {name}": (_admitted(broken), why) for name, (broken, why) in NOT_ADMITTED_SO.items()},
     # An open row has its authorize's own text, and any that has ended Spanner's.
     "open in another order": (_text(lambda text: json.dumps(
@@ -1029,6 +1124,9 @@ NOT_AS_WRITTEN: dict[str, tuple[Any, str]] = {
     "settled with no tokens told": (_ended(finalized_output_tokens=None), "finalization_outcome"),
     "settled with less than no tokens": (_ended(finalized_cached_input_tokens=-1), "finalization_outcome"),
     "settled by a model not let in": (_ended(finalized_model_id="b/y"), "finalization_outcome"),
+    "settled by a model by the half of its name": (
+        lambda row: (_admitted(_one_more("b@y@q/prepaid", "b@y"))(row),
+                     _ended(finalized_model_id="b", finalized_provider="y@q")(row)), "finalization_outcome"),
     "settled by a provider not let in": (_ended(finalized_provider="another"), "finalization_outcome"),
     # Its generation is another customer's to read.
     "settled with another's generation": (_ended(finalized_generation_id="gen-1"), "finalization_outcome"),
@@ -1085,17 +1183,64 @@ def test_a_marked_row_that_is_not_as_it_is_written_is_a_retry(
     assert not lease.seen[1:] and not marked.written() and not marked.database.settle_outbox
 
 
+@pytest.mark.parametrize("beats", [{}, A_HEARTBEAT], ids=["no heartbeat", "a heartbeat"])
+def test_a_marked_row_of_a_heartbeat_before_the_first_is_a_retry(
+    lease: Lease, caplog: pytest.LogCaptureFixture, beats: dict[str, Any],
+) -> None:
+    marked = Marked()
+    marked.database.gateway_authorizations[marked.id].update({**beats, "heartbeat_seq": -1})
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(gateway.settle_gateway(_request(), marked.body(), settings()))
+    assert caught.value.status_code == 503 and _reason(caplog) == "authorization_unreadable"
+    # As half a heartbeat, or by itself.
+    told = "heartbeat_seq is nothing that its column holds" if beats else "not as it was written: heartbeat_seq"
+    assert told in caplog.text and not lease.seen[1:]
+
+
+@pytest.mark.parametrize(("column", "in_payload", "read"), [
+    (-1, {"heartbeat_seq": 1}, False), (1, {"heartbeat_seq": -1}, True), (None, {"heartbeat_seq": 1}, True),
+    *((None, {"heartbeat_seq": seq}, False) for seq in (-1, "-1", "x", [1], 2**63)),
+    *((None, {name: "x"}, False) for name in ("heartbeat_at", "started_at")),
+    *((None, {name: value}, False) for name in ("heartbeat_hash", "delivered_usage") for value in (5, {}, "\ud800"))], ids=ascii)
+def test_a_row_with_no_mark_is_held_to_what_a_row_can_be_written_with(
+    lease: Lease, caplog: pytest.LogCaptureFixture, column: int | None, in_payload: dict[str, Any], read: bool,
+) -> None:
+    """A row of an older release has its heartbeat in its payload alone. Were it read,
+    the lease would be asked, and nothing could be written of its answer."""
+    marked = Marked(None)
+    row = marked.database.gateway_authorizations[marked.id]
+    in_column = {**A_HEARTBEAT, "heartbeat_seq": column} if column is not None else dict.fromkeys([*A_HEARTBEAT, "heartbeat_seq"])
+    row.update({**in_column, "payload": json.dumps({**json.loads(row["payload"]), **in_payload})})
+    if read:
+        assert marked.settle()["settled"] and marked.row().settled
+        return
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(gateway.settle_gateway(_request(), marked.body(), settings()))
+    assert caught.value.status_code == 503 and _reason(caplog) == "authorization_unreadable"
+    assert not lease.seen[1:]
+
+
+@pytest.mark.parametrize(("seq", "read"), [(-1, False), (0, True), (None, True)])
+def test_a_row_with_no_payload_is_held_to_that_too(lease: Lease, seq: int | None, read: bool) -> None:
+    marked = Marked(None)
+    row = marked.database.gateway_authorizations[marked.id]
+    row.update(payload=None, lease_id=None, heartbeat_seq=seq)
+    if read:
+        assert marked.row().heartbeat_seq == seq
+        return
+    with pytest.raises(AuthorizationDataError, match="heartbeat_seq is nothing that its column holds"):
+        marked.row()
+
+
 @pytest.mark.parametrize("ended", [
     _ended(), _ended(finalization_outcome="reaped_snapshot"), _ended(finalized_cost_microdollars=0),
     _ended(refunded=True), _ended(REAPED_AT, refunded=True), _ended(REAPED_AT, ITS_OWN, refunded=True),
+    lambda row: (_admitted(_one_more("b@y@q/prepaid", "b@y"))(row),
+                 _ended(finalized_model_id="b@y", finalized_provider="q")(row)),
     lambda row: (_ended()(row), _text(lambda text: json.dumps(json.loads(text), separators=(", ", ":")))(row)),
-    lambda row: (row.update(
-        heartbeat_seq=3, heartbeat_at=REAPED_AT, heartbeat_hash="h", started_at=REAPED_AT, delivered_usage="{}",
-        selected_endpoint_id="b/y@q/prepaid"),
-        _ended(heartbeat_seq=3, heartbeat_at=REAPED_TEXT, heartbeat_hash="h", started_at=REAPED_TEXT,
-               delivered_usage="{}", selected_endpoint_id="b/y@q/prepaid")(row)),
+    lambda row: (row.update(A_HEARTBEAT), _ended(**ITS_TEXT)(row)),
 ], ids=["settled", "reaped at a heartbeat", "settled at nothing", "refunded", "reaped at nothing",
-        "reaped at nothing and then settled", "spelled as Spanner may", "after its heartbeats"])
+        "reaped at nothing and then settled", "by a model whose name has an @", "spelled as Spanner may", "after its heartbeats"])
 def test_a_marked_row_reads_in_each_way_that_it_can_end(lease: Lease, ended: Any) -> None:
     marked = Marked()
     ended(marked.database.gateway_authorizations[marked.id])
@@ -1167,11 +1312,11 @@ def test_a_leased_row_with_no_envelope_or_another_ones_name_is_never_settled(
     lease.down, lease.seen = False, []
     (intent,) = left.database.settle_outbox.values()
     intent["attempts"] = 7
-    monkeypatch.setattr(storage_gcp_settle_outbox, "_iso_now", lambda: "2026-12-19T23:30:00Z")
     for _ in range(2):
-        assert _drain(left) == "pending"
+        with claim_time_at(dt.datetime(2030, 1, 1, 23, 30, tzinfo=dt.UTC)):
+            assert _drain(left) == "pending"
         (intent,) = left.database.settle_outbox.values()
-        assert intent["attempts"] == 7 and _instant(intent["next_attempt_at"]) == _instant("2026-12-20T00:30:00Z")
+        assert intent["attempts"] == 7 and _instant(intent["next_attempt_at"]) == _instant("2030-01-02T00:30:00Z")
     assert left.database.gateway_authorizations == damaged and _credit(left.database) == credit
     assert not left.database.generation_records and not lease.seen
     left.database.gateway_authorizations.update(rows)
@@ -1211,7 +1356,8 @@ def test_a_settle_at_a_route_that_is_gone_is_taken_where_no_heartbeat_names_anot
     row = marked.database.gateway_authorizations[marked.id]
     if others:
         _admitted(_one_more("b/y@q/prepaid", "b/y"))(row)
-    row["selected_endpoint_id"] = {"nothing": None, "it": endpoint, "another": "b/y@q/prepaid"}[recorded]
+    if recorded != "nothing":
+        beaten(row, {"it": endpoint, "another": "b/y@q/prepaid"}[recorded])
     marked.before = marked.held()
     gone = catalog.MODEL_ENDPOINTS[endpoint]
     monkeypatch.delitem(catalog.MODEL_ENDPOINTS, endpoint)
@@ -1236,8 +1382,8 @@ def test_a_settle_names_a_second_route_that_is_gone(
     marked = Marked()
     row = marked.database.gateway_authorizations[marked.id]
     _admitted(_one_more("b/y@q/prepaid", "b/y"))(row)
-    row["selected_endpoint_id"] = {
-        "nothing": None, "it": "b/y@q/prepaid", "another": marked.authorized["endpoint_id"]}[recorded]
+    if recorded != "nothing":
+        beaten(row, {"it": "b/y@q/prepaid", "another": marked.authorized["endpoint_id"]}[recorded])
     marked.before = marked.held()
     if recorded == "another":
         assert _refused(marked, selected_endpoint="b/y@q/prepaid").status_code == 503
@@ -1258,7 +1404,7 @@ def test_a_settle_after_a_reap_at_nothing_names_a_route_that_is_gone(
     endpoint, row = marked.authorized["endpoint_id"], marked.database.gateway_authorizations[marked.id]
     _admitted(_one_more("b/y@q/prepaid", "b/y"))(row)
     if recorded == "another":
-        row["selected_endpoint_id"] = "b/y@q/prepaid"
+        beaten(row, "b/y@q/prepaid")
     _reaped(marked)
     monkeypatch.delitem(catalog.MODEL_ENDPOINTS, endpoint)
     told, ended = marked.settle(), marked.row()
@@ -1415,14 +1561,98 @@ def test_the_drain_sends_no_marked_settle_that_has_no_record_to_write_by(
     assert _drain(marked) == "done"
 
 
-@pytest.mark.parametrize("counts", [{"reasoning_tokens": 2**63}, {"elapsed_seconds": 1e16}], ids=str)
-def test_the_drain_sends_no_marked_settle_whose_counts_no_row_can_hold(
-    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, counts: dict[str, Any],
+@pytest.mark.parametrize(("kept", "cost", "why"), [
+    ({"reasoning_tokens": 2**63}, None, "values"), ({"elapsed_seconds": 1e16}, None, "values"),
+    ({"_trustedrouter_provider_name": "a\ud800"}, None, "values"), ({}, -1, "charge"), ({}, 2**63, "values"),
+], ids=ascii)
+def test_the_drain_sends_no_marked_settle_whose_values_no_row_can_hold(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kept: dict[str, Any],
+    cost: int | None, why: str,
 ) -> None:
-    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch, **counts)
+    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
     asked = len(lease.seen)
+    (intent,) = marked.database.settle_outbox.values()
+    intent["settle_body"] = json.dumps({**json.loads(intent["settle_body"]), **kept})
+    if cost is not None:
+        intent["actual_cost_micro"] = cost
+    # However old it is, and however often it was tried: it waits for a person.
+    intent.update(attempts=7, created_at="2020-01-01T00:00:00Z")
     assert _drain(marked) == "pending" and len(lease.seen) == asked
-    assert f"no record to write by authorization_id={marked.id} why=numbers" in caplog.text
+    (intent,) = marked.database.settle_outbox.values()
+    assert intent["attempts"] == 7
+    assert f"no record to write by authorization_id={marked.id} why={why}" in caplog.text
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["open", "reaped at nothing"])
+@pytest.mark.parametrize(("body", "changed"), [
+    (None, {"workspace_id": "ws-other"}), (None, {"async_version": 1}), (None, {"model_id": "b/y"}),
+    ("{", {"async_version": 1}), ('{"a":%s}' % ("9" * 5000), {"async_version": 1}),
+    ("[" * 100_000, {"async_version": 1})],
+    ids=["another's", "another wire's", "another model's", "cut short", "a number too long", "nested too deep"])
+def test_a_marked_settles_intent_is_held_to_its_row_as_it_is_once_claimed(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, body: str | None, changed: dict[str, Any], ended: bool,
+) -> None:
+    """What a claim returns was read before it."""
+    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
+    if ended:
+        _reaped(marked)
+    (intent,) = marked.database.settle_outbox.values()
+    # Its last attempt, were it spent.
+    intent.update(settle_body=body or intent["settle_body"], attempts=7)
+    claim = SpannerSettleOutbox._claim_one
+
+    def changed_before_it(outbox: Any, row: Any, **kwargs: Any) -> bool:
+        intent.update(changed)
+        return claim(outbox, row, **kwargs)
+
+    asked = len(lease.seen)
+    with monkeypatch.context() as late:
+        late.setattr(SpannerSettleOutbox, "_claim_one", changed_before_it)
+        intent["next_attempt_at"] = "2020-01-01T00:00:00Z"
+        assert settle_outbox_drain.drain_settle_outbox(10)["outcomes"] == {"candidate_superseded": 1}
+    (intent,) = marked.database.settle_outbox.values()
+    assert len(lease.seen) == asked and not marked.database.generation_records
+    assert (intent["status"], intent["attempts"]) == ("pending", 7)
+    # The next worker can have it at once.
+    assert (intent["lease_owner"], intent["leased_until"], intent["next_attempt_at"]) == (None, None, "2020-01-01T00:00:00Z")
+
+
+@pytest.mark.parametrize("since", [{"status": "dead"}, {"status": "done"}, {"lease_owner": "soworker_other"}], ids=str)
+def test_a_worker_that_lost_its_claim_asks_no_lease(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, since: dict[str, str],
+) -> None:
+    """It stalled between the two, and another has the intent, or is done with it."""
+    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
+    claim, asked = SpannerSettleOutbox._claim_one, len(lease.seen)
+
+    def stalled_after_it(outbox: Any, row: Any, **kwargs: Any) -> bool:
+        claimed = claim(outbox, row, **kwargs)
+        (intent,) = marked.database.settle_outbox.values()
+        intent.update(since)
+        return claimed
+
+    with monkeypatch.context() as late:
+        late.setattr(SpannerSettleOutbox, "_claim_one", stalled_after_it)
+        assert _drain(marked) == since.get("status", "pending")
+    (intent,) = marked.database.settle_outbox.values()
+    assert len(lease.seen) == asked and {name: intent[name] for name in since} == since
+
+
+def test_a_worker_whose_intent_is_gone_asks_no_lease(lease: Lease, monkeypatch: pytest.MonkeyPatch) -> None:
+    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
+    claim, asked = SpannerSettleOutbox._claim_one, len(lease.seen)
+
+    def stalled_after_it(outbox: Any, row: Any, **kwargs: Any) -> bool:
+        claimed = claim(outbox, row, **kwargs)
+        marked.database.settle_outbox.clear()
+        return claimed
+
+    with monkeypatch.context() as late:
+        late.setattr(SpannerSettleOutbox, "_claim_one", stalled_after_it)
+        (intent,) = marked.database.settle_outbox.values()
+        intent["next_attempt_at"] = "2020-01-01T00:00:00Z"
+        settle_outbox_drain.drain_settle_outbox(10)
+    assert len(lease.seen) == asked and not marked.written()
 
 
 def test_a_settles_intent_left_by_a_process_that_reads_no_mark_is_the_auditors_too(
@@ -1431,9 +1661,12 @@ def test_a_settles_intent_left_by_a_process_that_reads_no_mark_is_the_auditors_t
     """The drain asks with the full record, whatever its own setting, or the auditor
     would have nothing to write."""
     marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
+    asked = len(lease.settles())
     assert _drain(marked) == "done"
-    record = json.loads(base64.b64decode(lease.settles()[-1]["Full"]))
-    assert record["v"] == 1 and record["charge"] == lease.settles()[-1]["Charge"]
+    (sent,) = lease.settles()[asked:]
+    record = json.loads(base64.b64decode(sent["Full"]))
+    assert record["v"] == 1 and record["charge"] == sent["Charge"] and sent["Origin"] == "drain"
+    assert json.loads(record["authorization"]["payload"])["lease_mark"] == "settle"
     assert not marked.row().settled and not marked.database.generation_records
 
 
@@ -1504,30 +1737,29 @@ def test_no_records_at_no_cost_are_made_of_counts_that_no_row_can_hold(
     lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, counts: dict[str, Any],
 ) -> None:
     """Neither by the drain of the intent that has them, nor by a settle that has none,
-    whose hold's records are that intent's."""
+    whose hold's records are that intent's, which waits with the attempts that it has."""
     marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
     _reaped(marked)
     (intent,) = marked.database.settle_outbox.values()
-    intent["settle_body"] = json.dumps({**json.loads(intent["settle_body"]), **counts})
+    intent["settle_body"], intent["attempts"] = json.dumps({**json.loads(intent["settle_body"]), **counts}), 7
     marked.before, asked = marked.held(), len(lease.seen)
     assert _refused(marked).status_code == 503 and not marked.written()
-    assert _drain(marked) == "pending" and not marked.database.generation_records
+    for _ in range(2):
+        with claim_time_at(dt.datetime(2030, 1, 1, 23, 30, tzinfo=dt.UTC)):
+            assert _drain(marked) == "pending" and not marked.database.generation_records
+        (intent,) = marked.database.settle_outbox.values()
+        assert intent["attempts"] == 7 and _instant(intent["next_attempt_at"]) == _instant("2030-01-01T23:31:00Z")
+    assert json.loads(intent["settle_body"]).items() >= counts.items()
     assert marked.row().finalized_generation_id is None and len(lease.seen) == asked
-    of_settle, of_drain = [each.getMessage() for each in caplog.records if each.levelno == logging.ERROR]
+    of_settle, *of_drain = [each.getMessage() for each in caplog.records if each.levelno == logging.ERROR]
     assert of_settle == f"zero-reap settle makes no generation that can be kept authorization_id={marked.id}"
-    assert of_drain == of_settle or of_drain.startswith(f"settle outbox apply failed authorization_id={marked.id} ")
-
-
-def test_an_accepted_settles_records_at_no_cost_are_its_drains(lease: Lease, monkeypatch: pytest.MonkeyPatch) -> None:
-    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
-    _reaped(marked)
-    (intent,) = marked.database.settle_outbox.values()
-    intent["async_version"] = 1
-    assert _refused(marked).status_code == 503 and not marked.database.generation_records
+    assert len(of_drain) == 2 and all(
+        each.endswith(f"makes no generation that can be kept authorization_id={marked.id}") for each in of_drain)
 
 
 @pytest.mark.parametrize("changed", [
     {"selected_endpoint_id": "b/y@q/prepaid", "model_id": "b/y"}, {"model_id": "b/y"}, {"selected_usage_type": "BYOK"},
+    {"workspace_id": "another"}, {"reservation_id": "another"},
 ])
 def test_the_drain_asks_no_lease_of_a_refund_that_its_row_did_not_let_in(
     lease: Lease, caplog: pytest.LogCaptureFixture, changed: dict[str, str],
@@ -1557,8 +1789,9 @@ def test_an_unmarked_rows_accepted_settle_still_stops_another_after_a_zero_reap(
     assert refused.value.status_code == 503 and not row.database.generation_records
 
 
+@pytest.mark.parametrize("changed", [{"selected_endpoint_id": "b/y@openai/prepaid"}, {"workspace_id": "another"}], ids=str)
 def test_an_intent_that_changes_as_its_reaped_holds_records_are_written_is_held_to_the_row_again(
-    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, changed: dict[str, str],
 ) -> None:
     marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
     _reaped(marked)
@@ -1568,7 +1801,7 @@ def test_an_intent_that_changes_as_its_reaped_holds_records_are_written_is_held_
     def meanwhile(*args: Any, **kwargs: Any) -> Any:
         tries.append(kwargs)
         (intent,) = marked.database.settle_outbox.values()
-        intent.update(selected_endpoint_id="b/y@openai/prepaid")
+        intent.update(changed)
         return record(*args, **kwargs)
 
     monkeypatch.setattr(marked.store, "typed_record_zero_reap_settle", meanwhile)

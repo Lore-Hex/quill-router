@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Google AI Studio chat and image models that are available from the Gemini API before the OpenRouter snapshot catches up. Verified against Google Gemini /v1beta/models and direct countTokens/generateContent smoke.",
   "provider": "google-ai-studio",
   "source": "https://generativelanguage.googleapis.com/v1beta/models",
-  "generated_at": "2026-12-19T09:30:48Z",
+  "generated_at": "2026-12-19T15:45:26Z",
   "model_count": 55,
   "models": [
     {
@@ -1362,7 +1362,17 @@
       "display_name": "Gemini Helium",
       "title": "google/gemini-helium",
       "model_type": "chat",
-      "features": [],
+      "features": [
+        "function-calling",
+        "tool-choice",
+        "reasoning-effort"
+      ],
+      "supported_parameters": [
+        "tools",
+        "tool_choice",
+        "max_tokens",
+        "reasoning_effort"
+      ],
       "input_modalities": [
         "text"
       ],
@@ -1377,9 +1387,10 @@
       "upstream_id": "gemini-helium",
       "context_length": 1048576,
       "max_output_tokens": 65536,
-      "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-18"
+      "routable": true,
+      "input_token_price_per_m": 1500000,
+      "output_token_price_per_m": 7500000,
+      "cached_input_token_price_per_m": 75000
     }
   ],
   "pricing_source": "https://ai.google.dev/gemini-api/docs/pricing"

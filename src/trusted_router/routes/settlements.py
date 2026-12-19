@@ -99,19 +99,19 @@ def status(settlement_id: str, principal: Principal, settings: Settings) -> dict
         row = outbox.get(aid, kind)
         if row is not None and row.async_version != 1:
             row = None
-        another = row is not None and row.workspace_id != principal.workspace.id
-        if kind == "refund" and (row is None or another):
-            raise missing
+        if row is not None and row.workspace_id != principal.workspace.id:
+            row = None
         # A marked row's settle has no intent, also once its settles are asked no
-        # more of the lease: only the row tells of one that is not there, so a
-        # settle's status always reads it. Also where the intent is another's: the
-        # answer tells how many reads it took, and it is the one for a settlement
-        # that nobody has.
+        # more of the lease: only the row tells of one that is not there. It is read
+        # for every status, whoever asks, as the answer tells how many reads it took,
+        # and for one that is not the asker's it is the one for a settlement that
+        # nobody has.
         try:
             auth = outbox.authorization(aid)
         except AuthorizationDataError as broken:
-            raise (unreadable(broken) if broken.owner == asker else missing) from broken
-        if another or auth is None or (auth.workspace_id, auth.key_hash) != asker:
+            theirs = broken.owner == asker and (kind == "settle" or row is not None)
+            raise (unreadable(broken) if theirs else missing) from broken
+        if auth is None or (auth.workspace_id, auth.key_hash) != asker:
             raise missing
         if kind == "settle" and auth.lease_mark is not None:
             # A marked row's settle writes no intent, and one that an older
@@ -133,12 +133,9 @@ def _marked_settlement(auth: GatewayAuthorization, settings: Settings) -> dict[s
     4.6). Its cost while it is pending, and its end until it is written, are not
     known here."""
     from trusted_router.routes.internal.gateway import _fastpath_front_door
-    from trusted_router.services import fastpath_marked, fastpath_settle
+    from trusted_router.services import fastpath_marked
 
-    ended = None
-    if auth.finalized_generation_id is not None:
-        generation = STORE.get_generation(auth.finalized_generation_id)
-        ended = fastpath_settle.finished_at(auth, generation) if generation is not None else None
+    ended = _ended(auth)
     auth = fastpath_marked.as_decided(_fastpath_front_door(settings), auth)
     view = settlement(SettleOutboxRow(
         authorization_id=auth.id, intent_kind="settle", settle_origin="typed", actual_cost_micro=0), _auth=auth)
@@ -146,6 +143,27 @@ def _marked_settlement(auth: GatewayAuthorization, settings: Settings) -> dict[s
         view["cost_microdollars"] = None
     view.update(created_at=auth.created_at, updated_at=ended, terminal_at=ended)
     return view
+
+
+def _ended(auth: GatewayAuthorization) -> str | None:
+    """When a marked row's settle ended, by its generation, which says it of a settle
+    that won alone: a reap's has no time, and a refund's is of a settle that came
+    after. The row says how it ended, so whatever keeps its generation from being
+    read, or one that is not the row's, leaves only this unknown."""
+    from trusted_router.services import fastpath_settle
+
+    if auth.finalization_outcome != "settled" or auth.finalized_generation_id is None:
+        return None
+    try:
+        generation = STORE.get_generation(auth.finalized_generation_id)
+    except Exception as broken:  # noqa: BLE001 - as above; what its payload says is not logged
+        logger.error("generation %s cannot be read: %s", auth.finalized_generation_id, type(broken).__name__)
+        return None
+    if generation is None or type(generation.elapsed_milliseconds) not in (int, type(None)) or (
+        generation.id, generation.workspace_id, generation.key_hash
+    ) != (auth.finalized_generation_id, auth.workspace_id, auth.key_hash):
+        return None
+    return fastpath_settle.finished_at(auth, generation)
 
 
 def register_settlement_routes(router: APIRouter) -> None:

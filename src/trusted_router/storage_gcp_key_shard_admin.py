@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from trusted_router.spend_windows import utcnow, window_floors
+from trusted_router.spend_windows import CLOCKS_APART, utcnow, window_floors
 from trusted_router.storage_gcp_codec import json_body
 from trusted_router.storage_gcp_counters import (
     KEY_LIMIT_TABLE,
@@ -230,8 +230,11 @@ def reshard_key_usage(
         return status
     target_count = status.target_shard_count
     pt = store._param_types
+    refused = changed_meanwhile = "atomic key reshard preconditions changed; workspace remains paused"
 
     def txn(transaction: Any) -> dict[str, int] | None:
+        nonlocal refused
+        refused = changed_meanwhile
         # Derive floors per transaction attempt so a calendar-boundary crossing
         # (including one during an abort retry) cannot rewrite a current window
         # to a stale floor.
@@ -286,11 +289,29 @@ def reshard_key_usage(
             if open_typed != 0 or reserved != 0:
                 return None
 
+        # A start further ahead than clocks are apart is no clock's: the other rows
+        # would follow it, and lose the usage of the window that is now.
+        ahead = utcnow() + CLOCKS_APART
+        if any(row[start] is not None and row[start] >= ahead for row in rows for start in (10, 12, 14)):
+            refused = "a usage window of the key starts in the future; mend its row first"
+            return None
+
+        # A settle that this waited for, or whose clock is ahead, can have turned
+        # a window past its floor. The latest start is the window's, so that what
+        # the settle booked stays, and nothing of the window before it is added.
+        starts = {
+            window: max(
+                [floors[window]]
+                + [row[start_index] for row in rows if row[start_index] is not None]
+            )
+            for window, start_index in (("daily", 10), ("weekly", 12), ("monthly", 14))
+        }
+
         def window_total(usage_index: int, start_index: int, window: str) -> int:
             return sum(
                 int(row[usage_index] or 0)
                 for row in rows
-                if row[start_index] is not None and row[start_index] >= floors[window]
+                if row[start_index] is not None and row[start_index] >= starts[window]
             )
 
         day_usage = window_total(9, 10, "daily")
@@ -313,7 +334,7 @@ def reshard_key_usage(
                 return [
                     int(row[usage_index] or 0)
                     if row[start_index] is not None
-                    and row[start_index] >= floors[window]
+                    and row[start_index] >= starts[window]
                     else 0
                     for row in rows
                 ] + [0] * (target_count - current_count)
@@ -355,11 +376,11 @@ def reshard_key_usage(
                     key.limit_weekly_microdollars,
                     key.limit_monthly_microdollars,
                     day_parts[shard],
-                    floors["daily"],
+                    starts["daily"],
                     week_parts[shard],
-                    floors["weekly"],
+                    starts["weekly"],
                     month_parts[shard],
-                    floors["monthly"],
+                    starts["monthly"],
                     commit_timestamp,
                     commit_timestamp,
                 )
@@ -397,9 +418,7 @@ def reshard_key_usage(
 
     changed = store._run_in_transaction(txn)
     if changed is None:
-        status.reasons.append(
-            "atomic key reshard preconditions changed; workspace remains paused"
-        )
+        status.reasons.append(refused)
         return status
     verified = inspect_key_usage_reshard(
         store,

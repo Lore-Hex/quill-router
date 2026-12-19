@@ -115,7 +115,7 @@ from trusted_router.storage import (
     normalize_provider_access_slug,
 )
 from trusted_router.storage_auth_context import build_session_auth_context
-from trusted_router.storage_codec import numbers_fit
+from trusted_router.storage_codec import fits_a_row
 from trusted_router.storage_design_jobs import spanner_design_jobs
 from trusted_router.storage_errors import (
     CreditHeadroomRaced,
@@ -6589,7 +6589,7 @@ class SpannerStore(OperationalAnalyticsReads):
                     if (
                         expected_intent_inputs is not None
                         and frozen_intent_inputs(existing_intent) != expected_intent_inputs
-                    ):
+                    ) or (live.lease_mark is not None and not let_in(live, existing_intent)):
                         raise ZeroReapIntentSuperseded(existing_intent)
                 elif intent_payload_hash is not None:
                     if (
@@ -6630,7 +6630,7 @@ class SpannerStore(OperationalAnalyticsReads):
                             "Pending settlement intent body is invalid"
                         )
                     effective_recorded = self._zero_reap_generation(authorization_id, rebuilt)
-            if live.lease_mark is not None and not numbers_fit(vars(effective_recorded)):
+            if live.lease_mark is not None and not fits_a_row(vars(effective_recorded)):
                 # Whichever settle it is made of: this one, or the one before it.
                 raise _unkept_generation(authorization_id)
             statements = self._zero_reap_settle_record_statements(
@@ -7680,7 +7680,7 @@ class SpannerStore(OperationalAnalyticsReads):
         (post-flip the JSON api_key copies are frozen/stale) + the lazy window
         usage (stale windows read as zero). None when the row is missing —
         callers fall back to the JSON values."""
-        from trusted_router.spend_windows import utcnow, window_floors
+        from trusted_router.spend_windows import CLOCKS_APART, utcnow, window_floors
 
         pt = self._param_types
         # Display callers opt into five-second staleness. The default remains
@@ -7708,12 +7708,18 @@ class SpannerStore(OperationalAnalyticsReads):
             return None
         if [int(row[0]) for row in rows] != list(range(shard_count)):
             raise RuntimeError("configured tr_key_limit usage shard set is incomplete")
-        floors = window_floors(utcnow())
+        now = utcnow()
+        floors = window_floors(now)
         usage = sum(int(row[1]) for row in rows)
         byok = sum(int(row[2]) for row in rows)
         reserved = sum(int(row[3]) for row in rows)
 
         def current_window_usage(usage_index: int, start_index: int, window: str) -> int:
+            # A shard that a process with a clock a moment ahead has turned is in
+            # the next window already, and the rest are still in this one: the
+            # usage is the later one's, and no sum of two.
+            starts = [row[start_index] for row in rows if row[start_index] is not None]
+            floors[window] = max([floors[window], *(start for start in starts if start - now < CLOCKS_APART)])
             return sum(
                 int(row[usage_index] or 0)
                 for row in rows

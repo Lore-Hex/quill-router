@@ -69,16 +69,21 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from google.api_core.exceptions import DeadlineExceeded
 
+from tests.drain_pass_clock import claim_time_at
 from tests.fakes.spanner import _Row, _SpannerModule, make_fake_store
 from tests.test_fastpath_frontdoor import _Door, _transport
-from trusted_router import gateway_timing, spend_windows, storage_gcp, storage_gcp_settle_outbox
+from trusted_router import gateway_timing, spend_windows, storage_gcp
 from trusted_router.config import Settings
 from trusted_router.gateway_boot import GATEWAY_BOOT_KIND, boot_auth_digest
 from trusted_router.main import create_app
 from trusted_router.receipt_keys import b64url_encode, normalize_receipt_jwk
 from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_frontdoor as fd
-from trusted_router.services import fastpath_marks, settle_outbox_drain
+from trusted_router.services import (
+    fastpath_marks,
+    settle_outbox_apply,
+    settle_outbox_drain,
+)
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp_codec import workspace_key_id
 from trusted_router.storage_gcp_counters import (
@@ -254,7 +259,7 @@ def _pinned(at: real_dt.datetime, seed: str) -> Iterator[None]:
     sys.modules["datetime"], gateway.dt = clock, clock
     uuid.uuid4 = lambda: _seeded_uuid(f"{seed}#{next(counter)}")
     try:
-        with _patched(spend_windows, "dt", clock), _routing_cases_vectors().fixture_catalog(at):
+        with _patched(spend_windows, "dt", clock), _outbox_at(at), _routing_cases_vectors().fixture_catalog(at):
             yield
     finally:
         sys.modules["datetime"], gateway.dt, uuid.uuid4 = saved
@@ -370,19 +375,22 @@ class _Answers(dict):
     """The front door's answers. A won settle answers the charge it was sent
     and the digest of its record, so the records carry the charge Python priced
     (the owner books what it is told), and the two worlds' charges are compared,
-    not a constant."""
+    not a constant. Asked what the lease decided, it tells of the settle that
+    won, if one has."""
 
-    def __init__(self, door: _Door, answers: dict[str, Any]) -> None:
+    def __init__(self, door: _Door, answers: dict[str, Any], decided: dict[str, Any] | None = None) -> None:
         super().__init__(answers)
-        self.door = door
+        self.door, self.decided = door, decided or {"Status": "pending"}
 
     def __getitem__(self, path: str) -> Any:
         answer = dict(super().__getitem__(path))
+        sent = self.door.seen[-1][1]
         if path == "/v1/settle" and answer.get("Status") == "won":
-            sent = self.door.seen[-1][1]
             answer["Charge"] = sent["Charge"]
             answer["Digest"] = base64.b64encode(hashlib.sha256(base64.b64decode(sent["Full"])).digest()).decode()
-        return answer
+            self.decided = {"Status": "settled", "Outcome": "settled", "Cost": sent["Charge"], "CostKnown": True,
+                            "Digest": answer["Digest"]}
+        return dict(self.decided) if path == "/v1/disposition" and sent.get("Decided") else answer
 
 
 @dataclasses.dataclass
@@ -403,7 +411,7 @@ class World:
         return self.case["ids"]["reservation_id"]
 
     def answer(self, path: str, answer: dict[str, Any]) -> None:
-        self.door.answers = _Answers(self.door, {**dict(self.door.answers), path: answer})
+        self.door.answers = _Answers(self.door, {**dict(self.door.answers), path: answer}, self.door.answers.decided)
 
 
 def _seed(case: dict[str, Any]) -> tuple[Any, Any]:
@@ -627,11 +635,16 @@ def _disposition(world: World) -> Any:
     return world.client.get(path, headers=[_token(), ("x-tr-boot-auth", auth)])
 
 
+@contextlib.contextmanager
+def _outbox_at(at: real_dt.datetime) -> Iterator[None]:
+    """The settle outbox's clocks, and the one that an intent's age is read by."""
+    with claim_time_at(at), _patched(settle_outbox_apply, "dt", _clock_module(at)):
+        yield
+
+
 def _drain(world: World, *, at: real_dt.datetime) -> Any:
-    """The settle-outbox drain route, which runs the reaper, its ``now`` at
-    ``at``, as the outbox's, whose claims end by it."""
-    with _patched(settle_outbox_drain, "dt", _clock_module(at)), \
-            _patched(storage_gcp_settle_outbox, "_iso_now", lambda: at.isoformat().replace("+00:00", "Z")):
+    """The settle-outbox drain route, which runs the reaper, its ``now`` at ``at``."""
+    with _patched(settle_outbox_drain, "dt", _clock_module(at)), _outbox_at(at):
         return world.client.post("/internal/gateway/settle-outbox/drain?limit=10", headers=[_token()])
 
 
@@ -1000,7 +1013,7 @@ EXPECT: dict[str, Callable[[dict[str, Any], dict[str, dict[str, Any]]], None]] =
 def _writes_nothing(observed: dict[str, Any]) -> None:
     """A marked row's settle is the lease's, and its records are the auditor's."""
     assert observed["authorization"]["changed"] == {} and observed["reservation"] == {}, observed
-    assert observed["settle_outbox"] == [], observed
+    assert [observed[kept] for kept in ("settle_outbox", "activity", "analytics", "generations")] == [[]] * 4, observed
 
 
 def _expect_marked_settle(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> None:
@@ -1009,11 +1022,14 @@ def _expect_marked_settle(case: dict[str, Any], steps: dict[str, dict[str, Any]]
         data = _data(observed)
         ((asked, sent),) = observed["door"]
         assert asked == "/v1/settle" and sent["Envelope"] == case["admitted"]["envelope"], observed
+        _names_its_row(case, sent)
         assert (data["disposition"], data["cost_microdollars"]) == ("finalized", sent["Charge"]), observed
         _writes_nothing(observed)
     assert steps["settle_again"]["body"] == steps["settle"]["body"]
     assert steps["settle_again"]["door"] == steps["settle"]["door"]
     _replayed(case, steps["replay_after_settle"])
+    _disposed(steps["disposition_open"], "intent_durable")
+    _disposed(steps["disposition_settled"], "already_finalized")
 
 
 def _expect_marked_drain(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> None:
@@ -1282,6 +1298,7 @@ def test_async_route_settles_hosted_decide_edge_rows(monkeypatch):
         response = client.post("/internal/gateway/settle", json=body,
                                headers=[_token(), ("X-TR-Settlement-Mode", "async-v1")])
         assert response.status_code == 202
+        _make_intents_due(world)  # its accept reads another clock
         with _front_door(world.door):
             assert _drain_async()["outcomes"] == {"settled_now": 1}
         settled = world.store.get_gateway_authorization(auth.id)

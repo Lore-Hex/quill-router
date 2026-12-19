@@ -10,6 +10,11 @@ each to the real check, beside the reservation that the good row has, and it mus
 write them (TestSettleWriterWritesWhatPythonTakes). tests/test_fastpath_marked_rows.py
 holds fastpath/testdata/marked_rows_v1.json to this script.
 
+fastpath/testdata/marked_settle_v1.json is the good row's own settle as Python
+would commit it, in leased_row_vectors.py's form: the settle writer's tests hold
+its rows to those beside the golden settles', none of which is of a row that could
+be marked.
+
     PYTHONPATH=src:scripts/fastpath .venv/bin/python scripts/fastpath/marked_row_vectors.py
 """
 
@@ -24,6 +29,7 @@ from typing import Any
 from unittest import mock
 
 import full_record_vectors as full
+import leased_row_vectors as leased
 from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 from google.cloud.spanner_v1 import param_types
 
@@ -38,6 +44,7 @@ from trusted_router.storage_gcp_request_records import (
 from trusted_router.storage_models import GatewayAuthorization, SettleOutboxRow
 
 OUTPUT = full.ROOT / "fastpath" / "testdata" / "marked_rows_v1.json"
+SETTLE = OUTPUT.with_name("marked_settle_v1.json")
 
 GONE = object()
 VALUES: dict[str, Any] = {
@@ -50,6 +57,8 @@ COLUMNS = {name: name for name in (
     "idempotency_fingerprint", "finalization_outcome", "finalized_cost_microdollars", "pricing_snapshot",
     "stage_d_boot_kid", "invocation_nonce", "gateway_request_id", "finalized_generation_id", "lease_mark",
 )} | {"id": "authorization_id", "credit_reservation_id": "reservation_id"}
+# The columns that hold no text.
+KINDS = {"settled": bool, "estimated_microdollars": int, "finalized_cost_microdollars": int, "created_at": dt.datetime}
 
 
 def _prices() -> dict[str, Any]:
@@ -98,6 +107,14 @@ def _row(payload: str, columns: dict[str, Any]) -> dict[str, Any]:
         **columns.get("_row", {}), "lease_id": "lease-1", "payload": payload}
 
 
+def _columns(row: dict[str, Any]) -> dict[str, Any]:
+    """What the row's columns say, but for its lease, which the auditor's tests name."""
+    at = row["created_at"]
+    said, finer = at.isoformat(timespec="microseconds"), getattr(at, "nanosecond", 0) % 1000
+    return {**{name: value for name, value in row.items() if name not in ("payload", "lease_id")},
+            "created_at": said.replace("+", f"{finer:03d}+") if finer else said}
+
+
 def _changes(good: dict[str, Any]) -> Iterator[tuple[str, str, dict[str, Any]]]:
     """Each changed row: what it is called, its payload as an authorize writes it
     out, and what its columns say."""
@@ -131,6 +148,10 @@ def _changed_members(good: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]
             # Only the front door can read an envelope.
             if field != "fastpath_envelope" or not isinstance(value, str):
                 yield f"{field} {called}", payload, good
+                # No row is without the time it was made.
+                fits = type(value) is KINDS.get(field, str) or value is None and field != "created_at"
+                if field in COLUMNS and fits and value != good.get(field):
+                    yield f"{field} {called}, in its column alone", good, {**good, field: value}
                 if field in COLUMNS:
                     yield f"{field} {called}, its column too", payload, payload
     yield from (both(name, **changes) for name, changes in _named(good))
@@ -161,6 +182,11 @@ def _named(good: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
         prices["candidates"] = [{**prices["candidates"][0], "endpoint_id": endpoint} for endpoint in endpoints]
         yield f"let in to {called}", {"candidate_endpoint_ids": endpoints, "candidate_model_ids": models,
                                       "pricing_snapshot": canonical_pricing_snapshot(prices)}
+        if len(endpoints) > 1:
+            prices["candidates"].reverse()
+            yield f"let in to {called}, priced in another order", {
+                "candidate_endpoint_ids": endpoints, "candidate_model_ids": models,
+                "pricing_snapshot": canonical_pricing_snapshot(prices)}
     for called, text in _price_texts(good["pricing_snapshot"]):
         yield f"prices {called}", {"pricing_snapshot": text}
 
@@ -207,7 +233,8 @@ def cases() -> list[dict[str, Any]]:
         for name, payload, columns in rows:
             record = _record(_row(payload, columns), intent)
             if record is not None:
-                taken.append({"name": name, "payload": payload, "record": record.decode(), "admission": SEALED["Admission"]})
+                taken.append({"name": name, "payload": payload, "columns": _columns(_row(payload, columns)),
+                              "record": record.decode(), "admission": SEALED["Admission"]})
     return taken
 
 
@@ -233,6 +260,20 @@ def _record(row: dict[str, Any], intent: SettleOutboxRow) -> bytes | None:
         return None
 
 
+def settle() -> dict[str, Any]:
+    """What Python commits for the good row, if it were to settle it itself."""
+    _intent()
+    row_id, _unmarked, call = full.finalize_by_case["marked"]
+    call = {**call, "authorization_snapshot": BASE}
+    committed = leased._settle_statements(row_id, BASE, call)
+    return {"name": "marked", "authorize": leased._authorize_statements(BASE), "settle": committed,
+            "rest": leased._rest_of_the_settle(row_id, BASE, call, committed)}
+
+
+def render_settle() -> str:
+    return json.dumps([settle()], sort_keys=True, indent=1) + "\n"
+
+
 def render() -> str:
     """One JSON case per line so a diff shows only the cases that changed."""
     lines = [json.dumps(case, sort_keys=True, separators=(",", ":")) for case in cases()]
@@ -241,4 +282,5 @@ def render() -> str:
 
 if __name__ == "__main__":
     OUTPUT.write_text(render(), encoding="utf-8")
-    print(f"wrote {OUTPUT.relative_to(full.ROOT)}")
+    SETTLE.write_text(render_settle(), encoding="utf-8")
+    print(f"wrote {OUTPUT.relative_to(full.ROOT)} and {SETTLE.relative_to(full.ROOT)}")

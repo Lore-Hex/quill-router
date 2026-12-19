@@ -1855,7 +1855,7 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("gateway._settled_replay_response", gateway._settled_replay_response, _GW, "_settled_replay_response", "0edb404ae71a64c1"),
     ("gateway._settle_body_with_safe_attribution", gateway._settle_body_with_safe_attribution, _GW, "_settle_body_with_safe_attribution", "d59e9e08900de0f0"),
     ("gateway._settle_body_with_safe_client_context", gateway._settle_body_with_safe_client_context, _GW, "_settle_body_with_safe_client_context", "cdd361d5497a7184"),
-    ("gateway._settle_repair_metadata", gateway._settle_repair_metadata, _GW, "_settle_repair_metadata", "0079ef3accbed81c"),
+    ("gateway._settle_repair_metadata", gateway._settle_repair_metadata, _GW, "_settle_repair_metadata", "8aa4ac1a16a1d47d"),
     ("gateway._refund_benchmark_sample_safely", gateway._refund_benchmark_sample_safely, _GW, "_refund_benchmark_sample_safely", "3c6f31e91d81990d"),
     ("catalog.effective_endpoint", catalog.effective_endpoint, "src/trusted_router/catalog.py", "effective_endpoint", "ff873214d154645c"),
     ("authorize_candidates.endpoint_cost_microdollars", authorize_candidates.endpoint_cost_microdollars, _AC, "endpoint_cost_microdollars", "0c4a78e55a92144c"),

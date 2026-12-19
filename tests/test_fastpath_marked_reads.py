@@ -6,16 +6,20 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import datetime as dt
 import json
 import logging
 from collections.abc import Iterator
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
 from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from google.api_core.exceptions import DeadlineExceeded
 
 from tests.fakes.spanner import FakeSpannerDatabase
 from tests.test_async_settle_handler import _env_context
@@ -163,8 +167,11 @@ def test_a_front_door_from_before_the_question_leaves_the_hold_pending(env: Any,
     assert held.ask("async_v1")[0] == 200 and len(door.settles()) == 1
 
 
-@pytest.mark.parametrize(("status", "asked"), [(404, fd.BREAKER_THRESHOLD + 1), (400, fd.BREAKER_THRESHOLD)])
-def test_the_plain_question_is_asked_once_and_its_400_is_a_failure(status: int, asked: int) -> None:
+@pytest.mark.parametrize(("status", "more", "asked"), [
+    (404, {}, fd.BREAKER_THRESHOLD + 1), (400, {}, fd.BREAKER_THRESHOLD),
+    (400, {"decided": True}, fd.BREAKER_THRESHOLD + 1), (400, {"row": {}}, fd.BREAKER_THRESHOLD + 1)], ids=str)
+def test_the_plain_question_is_asked_once_and_its_400_is_a_failure(status: int, more: dict[str, Any], asked: int) -> None:
+    """One that a front door from before either can have no answer to is none."""
     seen: list[httpx.Request] = []
 
     def refuse(request: httpx.Request) -> httpx.Response:
@@ -175,7 +182,7 @@ def test_the_plain_question_is_asked_once_and_its_400_is_a_failure(status: int, 
         lambda _budget: (DOOR,), timeout_seconds=60.0, clock=lambda: 0.0, transport=httpx.MockTransport(refuse))
     for _ in range(fd.BREAKER_THRESHOLD + 1):
         with pytest.raises(fd.FrontDoorUnavailable):
-            client.disposition(envelope="sealed")
+            client.disposition(envelope="sealed", **more)
     assert len(seen) == asked
 
 
@@ -258,14 +265,21 @@ def test_a_row_that_cannot_be_read_is_a_retry_at_each_route_that_reads_one(env: 
     activity.register_activity_routes(router)
     [billing] = [route.endpoint for route in router.routes if getattr(route, "name", "") == "request_billing"]
 
-    def bill(workspace: str = "ws-v1", key: str = held.key) -> Any:
-        by: Any = SimpleNamespace(workspace=SimpleNamespace(id=workspace), api_key=SimpleNamespace(hash=key), scopes=["x"])
+    def bill(workspace: str = "ws-v1", key: str | None = held.key, scopes: Any = ("x",)) -> Any:
+        by: Any = SimpleNamespace(workspace=SimpleNamespace(id=workspace), scopes=scopes,
+                                  api_key=SimpleNamespace(hash=key) if key is not None else None)
         return billing(TRACE, by)
 
     assert evidence().status_code == bill().status_code == 200
+    # A key with no scopes, and a person who signed in, reads what each of the
+    # workspace's keys was billed, but is told of no row that cannot be read unless
+    # it is the key's own.
+    assert bill(key="another", scopes=()).status_code == bill(key=None, scopes=()).status_code == 200
     held.database.gateway_authorizations["auth-v1"]["lease_mark"] = None
     for ask, told in ((beat, 503), (evidence, 503), (bill, 503), (lambda: bill("ws-other"), 404),
-                      (lambda: bill(key="another"), 404)):
+                      (lambda: bill(key="another"), 404), (lambda: bill(key="another", scopes=()), 404),
+                      (lambda: bill(key=None, scopes=()), 404),
+                      (lambda: bill(scopes=()), 503)):
         with pytest.raises(HTTPException) as caught:
             ask()
         assert caught.value.status_code == told
@@ -301,7 +315,7 @@ def test_another_customers_settlement_is_told_of_as_one_that_is_not_there(
         return json.loads(answer[1])["detail"]["data"]["timing"]["spanner_rpcs"]
 
     nobodys, refund = told("auth-none.settle"), told("auth-none.refund")
-    assert nobodys[0] == refund[0] == 404 and (statements(nobodys), statements(refund)) == (2, 1)
+    assert nobodys[0] == 404 and statements(nobodys) == 2 and refund == nobodys
     assert told("auth-v1.settle") == nobodys and told("auth-v1.refund") == refund
     held.settings.fastpath_marked_settles = False
     assert held.ask("async_v1")[0] == 202
@@ -310,17 +324,20 @@ def test_another_customers_settlement_is_told_of_as_one_that_is_not_there(
     held.database.settle_outbox[("auth-v1", "refund")] = {**intent, "intent_kind": "refund"}
     assert told("auth-v1.refund") == refund
     held.database.gateway_authorizations["auth-v1"]["payload"] = "{}"
-    assert told("auth-v1.settle") == nobodys
+    assert told("auth-v1.settle") == told("auth-v1.refund") == nobodys
     asks["by"] = _principal("ws-v1", held.key)
-    assert told("auth-v1.settle")[0] == 503
+    assert told("auth-v1.settle")[0] == told("auth-v1.refund")[0] == 503
+    kept = held.database.settle_outbox.pop(("auth-v1", "refund"))
+    assert told("auth-v1.refund") == refund  # There is none, whatever the row would say.
+    held.database.settle_outbox[("auth-v1", "refund")] = kept
     # An intent with no row is told of as none, to its own workspace too, and so is
     # each to another key of it.
     for rows in (held.database.gateway_authorizations, {}):
         asks["by"] = _principal("ws-v1", "another")
         held.database.gateway_authorizations = rows
-        assert told("auth-v1.settle") == nobodys
+        assert told("auth-v1.settle") == told("auth-v1.refund") == nobodys
     asks["by"] = _principal("ws-v1", held.key)
-    assert told("auth-v1.settle") == nobodys
+    assert told("auth-v1.settle") == told("auth-v1.refund") == nobodys
 
 
 def test_an_envelope_that_is_not_its_rows_is_told_of_and_leaves_it_pending(
@@ -390,8 +407,41 @@ def test_a_settle_that_won_reads_as_finished_until_and_after_it_is_written(env: 
     assert (_instant(ended) - _instant(began)).total_seconds() == (45.0 if took == 45.0 else 0.0)
     assert _status(held) == _view(held, "settled", sent["Charge"], ended)
     assert _recovered(held) == "already_finalized"
+    # A generation that is another's, or damaged, says nothing of when it ended.
+    (kept,) = held.database.generation_records.values()
+    for changed in ({"workspace_id": "ws-other"}, {"key_hash": "other"}, {"id": "gen-other"},
+                    {"elapsed_milliseconds": "92000"}, {"elapsed_milliseconds": 92000.5}, {"elapsed_milliseconds": True},
+                    None, "{", "{}", "[]"):
+        was, kept["payload"] = kept["payload"], changed if isinstance(changed, str) else json.dumps(
+            changed and {**json.loads(kept["payload"]), **changed})
+        assert _status(held) == _view(held, "settled", sent["Charge"])
+        kept["payload"] = was
+    with pytest.MonkeyPatch.context() as unread:
+        for why in (DeadlineExceeded("slow"), RecursionError()):
+            unread.setattr(held.store, "get_generation", MagicMock(side_effect=why))
+            assert _status(held) == _view(held, "settled", sent["Charge"])
     # The row answers, and the lease is asked no more.
     assert len(door.seen) == asked
+
+
+@pytest.mark.parametrize(("outcome", "status", "cost"), [
+    ("reaped_snapshot", "settled", 7), ("refunded", "refunded", 0)])
+def test_only_the_generation_of_a_settle_that_won_says_when_it_ended(
+    env: Any, door: Door, outcome: str, status: str, cost: int,
+) -> None:
+    """A reap's has no time, and a zero reap's is of the settle that came after it."""
+    held = Held(env)
+    assert held.older(elapsed_seconds=45.0)["disposition"] == "finalized"
+    write_winner(held.database, "auth-v1", door.settles()[0])
+    row = held.database.gateway_authorizations["auth-v1"]
+    payload = {**json.loads(row["payload"]), "finalization_outcome": outcome, "finalized_cost_microdollars": cost}
+    row.update(payload=json.dumps(payload, sort_keys=True, separators=(",", ":")), finalization_outcome=outcome,
+               finalized_cost_microdollars=cost)
+    if outcome == "refunded":
+        row.update(finalized_generation_id=payload["finalized_generation_id"],
+                   zero_reap_at=dt.datetime(2026, 10, 1, tzinfo=dt.UTC))
+    assert held.store.get_generation(payload["finalized_generation_id"]).elapsed_milliseconds == 45_000
+    assert _status(held) == _view(held, status, cost)
 
 
 @pytest.mark.parametrize("version", [None, 1])
@@ -441,11 +491,10 @@ def test_only_the_holds_own_key_reads_it_and_only_its_settle(env: Any, door: Doo
     assert not door.seen
 
 
-def test_a_refund_that_was_never_kept_reads_no_row(
-    env: Any, door: Door, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_refund_that_was_never_kept_is_none(env: Any, door: Door, monkeypatch: pytest.MonkeyPatch) -> None:
     """Its intent alone says that there is one, as before any row was marked: an
-    intent that the older wire kept is none either."""
+    intent that the older wire kept is none either. The row is read all the same, as
+    the answer tells how many reads it took."""
     held = Held(env, kind="refund")
     seen = held.reads(monkeypatch)
 
@@ -457,14 +506,14 @@ def test_a_refund_that_was_never_kept_reads_no_row(
             return refused.status_code, len(seen)
         return 200, len(seen)
 
-    assert asked() == (404, 0)
+    assert asked() == (404, 1)
     held.settings.fastpath_marked_settles = False
     for note in ("note_refill", "note_followups"):
         monkeypatch.setattr(async_settle_handler, note, lambda *_args: None)
-    assert held.ask("async_v1")[0] == 202 and asked()[0] == 200
+    assert held.ask("async_v1")[0] == 202 and asked() == (200, 1)
     (intent,) = held.database.settle_outbox.values()
     intent["async_version"] = None
-    assert asked() == (404, 0)
+    assert asked() == (404, 1)
 
 
 @pytest.mark.parametrize("kind", ["settle", "refund"])
@@ -478,8 +527,8 @@ def test_another_workspaces_settlement_is_missing_by_its_intent(
     seen = held.reads(monkeypatch)
     with pytest.raises(HTTPException) as caught:
         _status(held, kind, workspace="another")
-    assert caught.value.status_code == 404 and len(seen) == int(kind == "settle")
-    # Its own is read, as is a settle that no intent tells of.
+    assert caught.value.status_code == 404 and len(seen) == 1
+    # Its own is read, as is one that no intent tells of.
     assert _status(held, kind)["settlement_status"] == "pending" and seen
     (intent,) = held.database.settle_outbox.values()
     intent["workspace_id"] = "another"
@@ -490,7 +539,25 @@ def test_another_workspaces_settlement_is_missing_by_its_intent(
     seen.clear()
     with pytest.raises(HTTPException) as caught:
         _status(held, kind)
-    assert caught.value.status_code == 404 and len(seen) == int(kind == "settle")
+    assert caught.value.status_code == 404 and len(seen) == 1
+
+
+def test_a_marked_settlement_is_its_owners_whatever_an_intent_says(env: Any, door: Door) -> None:
+    """An older process left it, and it says nothing of the lease's decision, nor
+    whose the row is."""
+    held = Held(env)
+    held.settings.fastpath_marked_settles = False
+    with pytest.MonkeyPatch.context() as older:
+        read = held.store.get_gateway_authorization
+        older.setattr(held.store, "get_gateway_authorization", lambda aid: replace(read(aid), lease_mark=None))
+        assert held.ask("async_v1")[0] == 202
+    (intent,) = held.database.settle_outbox.values()
+    intent["workspace_id"] = "another"
+    door.decided = {"Status": "settled", "Outcome": "settled", "Cost": 2, "CostKnown": True}
+    assert _status(held) == _view(held, "settled", 2)
+    with pytest.raises(HTTPException) as caught:
+        _status(held, workspace="another")
+    assert caught.value.status_code == 404
 
 
 def test_an_unmarked_row_is_not_asked_of_its_lease(env: Any, door: Door) -> None:

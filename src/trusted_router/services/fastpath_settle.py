@@ -26,7 +26,7 @@ from typing import Any
 
 from trusted_router.services import fastpath_frontdoor as frontdoor
 from trusted_router.services import fastpath_marks
-from trusted_router.storage_codec import numbers_fit
+from trusted_router.storage_codec import fits_a_row
 from trusted_router.storage_models import (
     GatewayAuthorization,
     Generation,
@@ -109,6 +109,11 @@ class Undecided(Exception):
         self.frontdoor_recorded = frontdoor_recorded
 
 
+class Unrecordable(Undecided):
+    """A marked row's settle that makes no record its auditor would write by: the
+    lease was not asked, and is not until what made it so is mended."""
+
+
 class SettleWon(Undecided):
     """A settle won over this refund, or had before it, at `charge`. To a row whose
     settle Python writes that is undecided: the settle's own intent records it. A
@@ -130,9 +135,9 @@ def _read_reap(
     """Read a reap answer from its snapshot sequence and snapshot alone.
 
     Returns None when the reap is undecided (no sequence, or a positive
-    sequence without a snapshot, or at an endpoint that a marked row did not let
-    in, whose records no read of the row would take; each of the two is logged as
-    an error once per attempt).
+    sequence without a snapshot, or one of a marked row that no read of the row
+    would take the records of: at an endpoint that it did not let in, or of counts
+    that no row holds; each is logged as an error once per attempt).
     Contradictory sequences, costs and snapshot charges are refused earlier by
     fastpath_frontdoor._read_answer. Never reads the row's heartbeat fields,
     which may hold an unforwarded heartbeat.
@@ -159,6 +164,13 @@ def _read_reap(
     if authorization.lease_mark is not None and snapshot.endpoint not in authorization.candidate_endpoint_ids:
         logger.error(
             "fastpath leased reap at an endpoint its row did not let in authorization_id=%s snapshot_seq=%d",
+            authorization.id,
+            seq,
+        )
+        return None
+    if authorization.lease_mark is not None and not frontdoor.counts_fit(snapshot.counts):
+        logger.error(
+            "fastpath leased reap of counts that no row holds authorization_id=%s snapshot_seq=%d",
             authorization.id,
             seq,
         )
@@ -427,9 +439,9 @@ def marked_record(authorization: GatewayAuthorization, *, generation: Generation
     """The full record of a marked row's settle. The lease's auditor writes the
     rows from it and has nothing else to, so one it would not write by is never
     sent, short or whole: the lease would have charged it by then. Raises
-    Undecided, and no body is at fault."""
+    Unrecordable, and no body is at fault."""
     try:
-        wrong = _unrecordable(authorization, generation)
+        wrong = _unrecordable(authorization, generation, charge)
         if wrong is None:
             full = full_record_v1(authorization, generation=generation, charge=charge, usage_type=UsageType.CREDITS)
             if len(full) <= FULL_RECORD_MAX_BYTES:
@@ -439,10 +451,10 @@ def marked_record(authorization: GatewayAuthorization, *, generation: Generation
         # Its class alone: what it says can quote the request.
         wrong = type(failed).__name__
     logger.error("fastpath marked settle has no record to write by authorization_id=%s why=%s", authorization.id, wrong)
-    raise Undecided(f"settle: no record for the auditor to write by ({wrong})")
+    raise Unrecordable(f"settle: no record for the auditor to write by ({wrong})")
 
 
-def _unrecordable(authorization: GatewayAuthorization, generation: Generation | None) -> str | None:
+def _unrecordable(authorization: GatewayAuthorization, generation: Generation | None, charge: int) -> str | None:
     """What the auditor would refuse a settle's record for, of the generation: what
     it holds what served a marked request to, by the record alone (holdCandidates and
     record in fastpath/internal/auditor/compare_record.go). An intent that is not the
@@ -450,16 +462,24 @@ def _unrecordable(authorization: GatewayAuthorization, generation: Generation | 
     (storage_gcp_request_records._not_as_written) is left out, and what the front door
     holds to the envelope (row_of). scripts/fastpath/marked_row_vectors.py holds the
     two to each other."""
-    if generation is None or generation.usage_type != UsageType.CREDITS or (
-            f"{generation.model}@{generation.provider}/prepaid" not in authorization.candidate_endpoint_ids):
+    from trusted_router.storage_gcp_request_records import let_in_at
+
+    if generation is None or generation.usage_type != UsageType.CREDITS or not let_in_at(
+            authorization, generation.model, generation.provider):
         return "generation"
-    return None if numbers_fit(vars(generation)) else "numbers"
+    if charge != generation.total_cost_microdollars or charge < 0:
+        return "charge"
+    return None if fits_a_row(vars(generation)) else "values"
 
 
 def let_in(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> bool:
-    """Whether a marked row let in the endpoint that an intent says served its
-    request, with the model and the payment beside it. What an intent becomes is
-    made of all three, and the row is all that the auditor has to hold it to."""
+    """Whether an intent is a marked row's own, and the row let in the endpoint that
+    it says served its request, with the model and the payment beside it. What an
+    intent becomes is made of all three, and the row is all that the auditor has to
+    hold it to. Only an async-v1 intent names its workspace, and each of those does."""
+    named = intent.workspace_id if intent.async_version == 1 else intent.workspace_id or authorization.workspace_id
+    if (named, intent.reservation_id) != (authorization.workspace_id, authorization.credit_reservation_id):
+        return False
     return intent.selected_usage_type == UsageType.CREDITS.value and any(
         pair == (intent.selected_endpoint_id, intent.model_id)
         for pair in zip(authorization.candidate_endpoint_ids, authorization.candidate_model_ids, strict=True))
@@ -565,7 +585,7 @@ def forward_terminal(
             if terminal.kind != "settle":
                 # It names no winner, so it is no proof that there is one.
                 raise Undecided(f"{kind}: won by {terminal.kind or 'a terminal of no kind'}")
-            # A settle won over this refund: its own intent writes the records.
+            # A settle won over this refund: its own intent, or a marked row's auditor, writes the records.
             raise SettleWon(f"{kind}: lost to {terminal.kind}", charge=int(terminal.charge))
         booked_success, booked = success, int(terminal.charge)
         if booked != charge:

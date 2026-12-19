@@ -414,7 +414,9 @@ every winner of its pack, refunds too (§4.3). A retry is told `recorded` until
 the record is written or the lease closes, and each one publishes its body
 again and reads the lease and the log again. The read of the record is of one
 authorization's own rows: the stored winner is in its lease's packs, which can
-be thousands, and only an append a closed lease refuses reads those. A bad
+be thousands, and of the settles only an append a closed lease refuses reads
+those. A status or recovery read (§4.6) of a row that is still open does too, by
+the lease's own key, each time it is asked and the owner has no winner to tell. A bad
 minute is then the gateway's retry, not an error, and a lease whose owner is
 gone decides once it drains.
 
@@ -463,24 +465,38 @@ generation or in another region. The one reader of a row refuses it, so no wire
 charges by it or tells of it, and an error names the row. Each answers 503, which
 is a retry: a settle and a refund on either wire, a heartbeat, a settlement's
 status, the gateway's reads of what became of a request, by the authorization's id
-and by the request's, and the customer's own read of a request's billing. A row whose payload and columns differ in its mark, its id or whose it is
+and by the request's, and the customer's own read of a request's billing. So no
+request that this reader would refuse is marked: its authorize goes by the same rule,
+and one that asks for more tokens than a column holds is settled as today. A row whose payload and columns differ in its mark, its id or whose it is
 is refused so too, marked or not, and so is any that
 its column says is a lease's and that has no envelope to ask that lease by:
 settled as an ordinary one, it would charge the workspace beside the lease. Only
 the workspace and key in the columns are told that such a row is there. An
 intent for one stays until the row is mended. What an intent of an older process says
 served the request is held to what the row let in, before a lease is asked of it
-and before a hold reaped at nothing gets its records from it. So is the endpoint that a
-reap says it charged at: one that the row did not let in is an error and a retry,
-with nothing written, for a settle, a refund, the drain and the reaper. And a whole
+and before a hold reaped at nothing gets its records from it. The endpoint that a
+reap says it charged at is held so too: one that the row did not let in is an error and a retry,
+with nothing written, for a settle, a refund, the drain and the reaper, and so is one
+whose counts add up to more than a column holds. Any lease's heartbeat of such counts
+is refused, 400. A heartbeat sent again is held to what the row kept of it, its usage
+and its endpoint, and where they differ the row cannot be read. And a whole
 number past an INT64, the row's or the settle's, is in no record that is sent: no
 column holds one, and Spanner refuses the JSON of most, so the rows could never be
 written. Nor is such a number in the records of a hold reaped at nothing, also when
-they are made of an intent from before. These are the auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
+they are made of an intent from before, which waits for a person with the attempts
+that it has. A heartbeat's facts are in its
+columns alone until the row ends, so the reader holds only that they are all there
+or none is, and, as of any row, that each is something that its column can hold, since
+the row could not be ended otherwise: what they say is held by what goes by them, the
+next heartbeat, and a settle of an open row on the older wire at a retired endpoint, which is refused against
+another that they name (above). Every other settle goes by none of them, and a leased
+row is reaped at its owner's snapshot. Beyond these an intent's columns are the settle, as they are for the
+drain today: its charge is not made again from its body's counts, nor its endpoint
+held to the body's. The rules above are the auditor's own: `fastpath/testdata/marked_rows_v1.json` has every row that
 Python takes of some two thousand changed ones, and the auditor has to write each.
 
 What a row was admitted with cannot all be told by the row: its estimate, its
-idempotency key and its reservation's id read as well changed as not, and the
+idempotency key, of any form, its fingerprint and its reservation's id read as well changed as not, and the
 auditor, which has the reservation too, would not write by them. So the authorize
 of a workspace whose settles are marked sends the lease a digest of them, the
 *admission*: the SHA-256 of the authorization's id, the reservation's, the
@@ -512,8 +528,11 @@ such a release opens no envelope that has one. So every node, and the load
 generator, runs this release before any router answers marked settles, which is
 before the first workspace is marked, and none goes back to an older one until the
 last hold with an admission has ended and no router names its rows. A router of an
-older release would write the payload of a row that ends without its mark, so none
-of those goes back either while a marked row is open (§4.1).
+older release writes the payload of a row without its mark, also of one that ended
+at nothing long ago and whose settle comes late (§4.4), and then nobody can read
+that row. So once a row was marked no router goes back to one while any marked row
+is left, open or settled, which is 30 days after the last (§4.4): the way back is
+the setting and the lists (§4.1), in this release or a later one.
 
 On a wire that carries a ticket a settle has two seconds for its own work, as
 today. The time that its call is with the front door is not part of them, since
@@ -535,7 +554,8 @@ the epoch or journal region. Both modes therefore need the key that signed the
 ticket for as long as the gateway can replay it (§5.1).
 
 Once the lease has decided, a retry is answered with its decision, whichever
-wire it uses, and even if its body differs. Each mode answers in the shape
+wire it uses, and even if its body differs, though one whose body differs from
+the winner's waits for the winner's record to be on the row (below). Each mode answers in the shape
 the gateway takes
 (`qcp:enclave-go/internal/trustedrouter/async_settlement.go`):
 
@@ -577,9 +597,9 @@ unless another file is named:
 
 | Python's answer | On `async-v1` | In `sync` mode | On the older wire |
 |---|---|---|---|
-| finished: this body won | 200, a duplicate acceptance with this body's hash and the final settlement, settled, with the winner's cost, built from the lease's answer in the shape `response` gives a finished intent it resolves (`src/trusted_router/services/async_settle_handler.py:179` and `:197`); today only the outbox mode resolves one, and the memory handoff's duplicate is a pending 202 (line 304): final (lines 415 and 416) | 200, the plain settle shape with its cost: final (lines 324 to 327) | 200, the same: final (`qcp:enclave-go/internal/trustedrouter/client.go:1387`) |
-| decided otherwise, or another body won | 409: `sync` at once (lines 406, 259 and 268), if the budget has time left (below) | 200, the plain shape, already settled with the lease's outcome and cost: final (line 327) | the same: final |
-| no durable decision yet | 200, `sync_required`: `sync` at once (line 422), if the budget has time left (below) | 503: tried up to three times while the budget lasts (lines 317, 285 and 292), then the older wire in the same call (line 271) if time is left; a budget spent first ends the call with no older-wire post, soft (lines 285, 293 and 311) or, after a third try whose body read failed, hard, with the switch to the older wire stopped by the spent budget (lines 320 to 322 and 271), and the copy recovers it (below) | 503: retried within 28 seconds (`qcp:enclave-go/internal/trustedrouter/settlement_retry.go:56`), then queued and parked (§4.3); never final |
+| this body won, and its record is not on the row yet | 200, a duplicate acceptance with this body's hash and the final settlement, settled, with the winner's cost, built from the lease's answer in the shape `response` gives a finished intent it resolves (`src/trusted_router/services/async_settle_handler.py:179` and `:197`); today only the outbox mode resolves one, and the memory handoff's duplicate is a pending 202 (line 304): final (lines 415 and 416) | 200, the plain settle shape with its cost: final (lines 324 to 327) | 200, the same: final (`qcp:enclave-go/internal/trustedrouter/client.go:1387`) |
+| decided otherwise, or a winner's record is on the row, also this body's own | 409: `sync` at once (lines 406, 259 and 268), if the budget has time left (below) | 200, the plain shape, already settled with the lease's outcome and cost: final (line 327) | the same: final |
+| no durable decision yet, or another body won and its record is not on the row yet | 200, `sync_required`: `sync` at once (line 422), if the budget has time left (below) | 503: tried up to three times while the budget lasts (lines 317, 285 and 292), then the older wire in the same call (line 271) if time is left; a budget spent first ends the call with no older-wire post, soft (lines 285, 293 and 311) or, after a third try whose body read failed, hard, with the switch to the older wire stopped by the spent budget (lines 320 to 322 and 271), and the copy recovers it (below) | 503: retried within 28 seconds (`qcp:enclave-go/internal/trustedrouter/settlement_retry.go:56`), then queued and parked (§4.3); never final |
 | a ticket refused for its authority epoch or journal region, 401, as today | unknown: up to three tries, then `sync` (lines 434 and 259), each while the budget lasts (below) | not checked: `sync` mode allows expiry and checks neither, so it answers as a row above | carries no ticket |
 | a ticket refused for its signature or its binding to the terminal, 401, as today (`src/trusted_router/services/async_settle_handler.py:117` to `:126`) | unknown: up to three tries, then `sync` (lines 434 and 259), each while the budget lasts (below), which refuses it again | a rejection, not final, and soft (lines 324 and 278), so no fall back to the older wire in that call, which only a 5xx, a network failure while the budget lasts, or a body that fails to read earns (lines 311 to 322 and 271): the settle fails (`qcp:enclave-go/internal/trustedrouter/client.go:1367`) and only its older-wire copy recovers it (below) | carries no ticket, so is never refused so |
 | pending, a 202, never given | final at once (line 426) | a rejection, not final (line 324) | final, as any answer below 400 (`qcp:enclave-go/internal/trustedrouter/client.go:1825`) |
@@ -636,10 +656,10 @@ gateway's queue first (§4.3), and no workspace is marked then. The tests:
 which the `sync` answer is a 401, with nothing written and no lease asked, and
 the same settle's older-wire body then asks the lease and is answered finished;
 and `test_marked_settle_lost_reply_other_body_waits_for_winner_record`, in
-which body A wins at the lease and its reply is lost, a ticket refusal sends
-body B, which differs, through the bucket while A's record is not yet written,
-and B's replays get a 503 until it is on the row, then are answered
-finished with A's facts, never B's. The golden cells cover the gateway's side.
+which body A wins at the lease and its reply is lost, body B, which differs,
+comes on the older wire, as a refusal of its ticket would send it, while A's
+record is not yet written, and gets a 503 until it is on the row, then is
+answered finished with A's facts, never B's. The golden cells cover the gateway's side.
 
 So no answer is final before the lease decides, and every answer before then
 moves the gateway toward `sync` mode or the older wire, both of which ask the
@@ -647,8 +667,9 @@ lease again, or, for a signature or binding refusal or a spent budget, toward
 the older-wire copy alone. The gateway tries `async-v1` only on a settle's
 first call, and only with the ticket's margin left (line 251), so an expired
 ticket mostly arrives in `sync` mode already. The tests:
-`test_marked_async_v1_settle_without_decision_answers_sync_required`, for an
-expired ticket, a drain-log row, a closed lease with no outcome and no answer,
+`test_marked_async_v1_settle_without_decision_answers_sync_required`, for a
+drain-log row, a closed lease with no outcome and no answer, and
+`test_an_expired_tickets_marked_settle_is_answered_sync_required_and_then_finished`,
 each a 200 with `sync_required` and never a 202; and golden answers, one per
 cell of the table above, which a router test writes and a gateway test,
 `TestMarkedSettleGoldenAnswersClassify`, shipped in step 5's release, runs
@@ -668,7 +689,8 @@ it answers, and a fresh one in `sync` mode writes none, so that one the lease ha
 not decided gets a retry. When the settle won, the refund's own answer is today's,
 a retry in `sync` mode and pending on the older wire, until the winner's row is
 written, and its intent is marked done with nothing written by the drain, since
-the auditor writes the winner; today that refund is left undecided (§3).
+the auditor writes the winner; today that refund is left undecided (§3). A refund
+in `sync` mode that meets an intent of the older wire gets today's 409.
 
 All of it is behind `fastpath_marked_settles`, which the settings require before
 they mark anyone, and which requires `fastpath_full_record`: with it on, each settle that carries a ticket reads its row
@@ -677,8 +699,8 @@ It is on in every router before the first mark, and goes off only after the last
 one, by §4.1's order: no marked row may be open, nor may the ticket of one be
 live. With the switch off, a late second body on `async-v1` is accepted as any
 other is, into memory or an intent, where a marked row's gets the winner's
-answer or a 409. A ticket lives five minutes from its authorize
-(`async_settle_ticket_ttl_seconds`), and §4.1's census passes an hour after its
+answer or a 409. A ticket ends four minutes after its authorize (it lives
+`async_settle_ticket_ttl_seconds`, five, from a minute before), and §4.1's census passes an hour after its
 T at the earliest, so a switch that goes off after it has no such ticket left.
 A settle on the older wire, the drain and the reaper read the row in any case,
 and need no switch.
@@ -776,59 +798,52 @@ replays it with no age limit
 replayed objects (`qcp:infra/gcp/settle-outbox/main.tf`). An envelope names no
 key (§3), so the second rule goes by admission time, and is counted a lease
 at a time by `tr_gateway_authorization_by_lease` (§4.1's census), not read
-from the reaper's scan, which is no census.
+from the reaper's scan, which is no census. Step 8 adds a third rule: every pack
+that had work pending as the census passed is done. The auditor opens the
+envelope of every settle that it writes, finds written or leaves to Python, so a
+settled row, which the census passes, needs the key too until its pack is done.
 
 A record whose lease, authorization, workspace or key is not that row's,
 whose charge is not the winner's, or that cannot be read, is never written: it
-moves to §4.4's table and pages, and does not hold up its batch. So does a
-winner whose record is still not staged ten minutes after the sweep first came
-to its pack, and only in a transaction that reads that it is not and that the
-pack's work is not done; until then it waits, and the pack's other winners are
-written. The pack then goes on without it. A node that starts anew counts
-anew, so the wait is only ever longer. The record topic, the stager's
-subscription and the archive's subscription keep messages 31 days, Pub/Sub's
-most (`infra/fastpath.tf`), and the archive keeps every record it has
-written. Two pages watch the two subscriptions that keep a
-record until it is safe: when the oldest unacknowledged message on the
+moves to §4.4's table and pages, and does not hold up its batch.
+
+A winner whose record is not staged waits, as today, and the pack's other
+winners are written meanwhile. Its pack stays pending, so every sweep comes
+back to it, and `pending_work_overdue` names the pack after ten minutes and
+each hour from then on. Nothing more is needed for a record that comes late,
+by hours or by weeks: the winner's pack is not done and its row is open, so its
+lease is not retired (§4.1), and the stager still stages the record.
+
+The record topic, the stager's subscription and the archive's subscription
+keep messages 31 days, Pub/Sub's most (`infra/fastpath.tf`), and the archive
+keeps every record it has written. Two pages watch the two subscriptions that
+keep a record until it is safe: when the oldest unacknowledged message on the
 stager's or the archive's subscription is older than one hour, and a louder
 one at seven days. Each names its runbook step. A confirmed settle's
 generation record and key usage are then lost only if both the stager and the
 archive stay down for 31 days, through both pages. The charge itself stays in
 the lease's books, and the daily check (§9) finds a charge with no record.
 
-A winner moved to that table for want of its record is not lost. Its row is
-open, so its lease is not retired (§4.1), and the stager still stages a late
-record. Each minute a repair pass on every auditor node, not the pack, reads the
-table and finishes each such winner whose record is staged by now, as its pack
-would have: it publishes its outcome and writes its records, and then its rows,
-with the auditor's writes and guards (§4.4), in a transaction that also clears
-it from the table. Until then it pages, at each pass. A pack that went on
-without a winner leaves its staged records where they are, for the pass, and
-they go once the lease retires. An entry whose lease has retired is cleared with
-nothing written: no open row names that lease, so the settle was Python's to
-write, and is written.
-
-Once the stager's subscription has dropped the message, after its 31 days, the
-archive has it, in files named by the minute they were written. By then the
-entry has paged for a month, so this is a person's to do, not a program's:
-they find the message and publish it to the record topic again as it was
-(`docs/runbooks/fastpath-alerts.md`), and the stager and the pass do the rest,
-under the same guards. The archive's own subscription keeps a message it has not yet
-written for 31 days and then drops it, so a record published at a time T is
-in a file written between T and 31 days after T, or nowhere; the lag alert
-bounds nothing. When the terminal was logged bounds nothing either: an owner
-holds a terminal back behind records it failed to publish, and logs it later.
-So the front door carries the full record's publish interval, from when it
-began publishing to when the publish was acknowledged, beside its digest: on
-the owner's terminal, on the drain-log row, in the pack and in the quarantine
-entry. The message's own publish time lies inside it. The search reads the
-files in name order from a minute before the interval begins, for clock skew,
-and matches each message's authorization attribute and the digest of its bytes.
-It ends at the record, or at 31 days and a minute after the interval ends. The
-owner's terminal record gains the interval as it
-gains heartbeat fields (§5.2): every reader takes the new fields in one
-release, and the owner writes them in the next. A record that does not match
-its row stays for a person.
+Once the stager's subscription has dropped a message, after its 31 days, the
+way back is a person's: they find it in the archive and publish the same bytes
+to the record topic again, and the stager and the pack's next sweep do the
+rest. No code searches the archive. It would be needed only after 31 days of a
+page that nobody answered, and it would be the least tried code of all. The
+archive's files are named by the minute they were written. Its own
+subscription keeps a message it has not yet written for 31 days and then drops
+it, so a record published at a time T is in a file written between T and 31
+days after T, or nowhere; the lag alert bounds nothing. When the terminal was
+logged bounds nothing either: an owner holds a terminal back behind records it
+failed to publish, and logs it later. So the front door carries the full
+record's publish interval, from when it began publishing to when the publish
+was acknowledged, beside its digest: on the owner's terminal, on the drain-log
+row and in the pack. The message's own publish time lies inside it. The search
+goes through the files in name order from a minute before the interval begins,
+for clock skew, to 31 days and a minute after it ends, and matches each
+message's authorization attribute and the digest of its bytes. The owner's
+terminal record gains the interval as it gains heartbeat fields (§5.2): every
+reader takes the new fields in one release, and the owner writes them in the
+next. A reap's record carries no interval, and its row is Python's to end.
 
 ### 4.4 One writer
 
@@ -865,15 +880,20 @@ reaper, starts it in its own transaction (step 4 for the reaper).
 - A missing row, or one settled with another outcome or another cost, pages.
   It moves, with its record, to a table of its own, `tr_lease_quarantine`, in
   the transaction that finishes its batch, so neither blocks the other nor
-  expires with the lease. So does one whose rows Spanner refuses: its batch is
-  sent in halves until it is alone, and it is kept once it was refused again with
-  others' rows written since, which says that it is the settle and not the
-  tables.
+  expires with the lease.
+- One whose rows Spanner refuses is not moved: nothing says whether it is the
+  settle or the tables. Its batch is sent in halves until it is alone, so it holds
+  up no other, and it waits in its pack and is tried each sweep, as one does whose
+  record is late. The same page names the pack, and a line of the auditor's names
+  the settle. A sweep has only so many batches of a pack refused, shared by all of
+  the pack's settles, each of which has its turn within a few sweeps.
 - Only the envelope sealed on a row says whose winner it is. A record names its
   row by an id that its writer chose, and the row's workspace, lease, outcome and
   cost can all be another request's with the same. So nothing is settled, found
   written or left to Python before the row's envelope has been opened and found
-  to be this winner's.
+  to be this winner's. Nor is an open row left to Python that says it was admitted
+  with something else than its envelope was sealed with: the front door acts on
+  the envelope of no such row, so no settle of Python's could end it.
 - The auditor marks its work done only after that transaction, so a crash
   repeats it harmlessly. A quarantine is skipped only when its transaction
   finds the winner already recorded, its row settled with that outcome and
@@ -882,10 +902,8 @@ reaper, starts it in its own transaction (step 4 for the reaper).
   quarantined whatever its state, marked or not, and the entry of an open row
   with no mark in either of its places goes, since Python writes it. One that has
   lost one of the two stays, since neither may. A winner whose record is not
-  staged cannot be given to the writer, which needs it to tell the row.
-  Whatever quarantines it reads in the same transaction that its record is
-  still not staged and its pack not done, so it cannot put back a winner that
-  another worker wrote in between. An entry is kept by the lease's id for the
+  staged is never given to the writer, which needs the record to tell the row: it
+  waits (§4.3). An entry is kept by the lease's id for the
   authorization, which the pack has: the row has an id of its own (§3), which
   only the record or the row's envelope ties to it.
 - A batch's size is set from the worst case per winner (every table, its
@@ -1056,7 +1074,9 @@ the superseded outbox row even though it temporarily remained pending. A
 malformed `async-v1` settle intent cannot be reconstructed automatically; once
 the drain marks it dead, matching retries fail closed and the memory handoff
 drops a queued duplicate with a warning log naming the intent id, so operator
-repair is required before records can be written.
+repair is required before records can be written. A marked row is the exception:
+an intent of one was left by an older process, and a settle writes its own
+records past one that is dead, done or not the row's.
 
 A write made once needs a guard that lasts as long as what it guards can still
 arrive. The design's other such writes have one:
@@ -1073,8 +1093,8 @@ arrive. The design's other such writes have one:
   nothing.
 - A pack's done mark is on the pack, and goes with it.
 - A quarantine is skipped by what the authorization row says, not by the table,
-  and the repair pass clears an entry in the transaction that settles its
-  row.
+  and a pack that is worked again clears an entry in the transaction that
+  settles its row, or that finds it settled as the lease says.
 - A key's follow-up row is fenced by its claim id, and a workspace's row, which
   keys the refill, is never deleted (§4.5).
 
@@ -1088,7 +1108,9 @@ how they were recorded:
   generation, from whichever writer comes first; a settle after it finds the
   row settled and answers the refund.
 - A settle the auditor writes: a refund of a marked row whose settle won
-  writes nothing and answers the settle's outcome (§4.2).
+  writes nothing. Once the auditor has written the row it answers the settle's
+  outcome, and until then a retry in `sync` mode and pending on the older wire
+  (§4.2).
 
 A hold whose owner crashed before logging it has no winner, and reads as
 released only from its closed lease's row (§3). From step 4 that row outlives
@@ -1214,8 +1236,9 @@ until it has a final answer, which it has at last, a retry or a passed-through
 request on a wire that refused the settle ending in the error before it asks
 the lease, a 404 for rows retention deleted ending only a terminal whose
 request was recorded. `WinnerRepair` models how a won settle comes to be
-written: a winner quarantined for want of its record, its lease kept by its
-open row, written by the repair pass, two auditor nodes working one pack at
+written: a winner that waits for its record, its pack not done and its lease
+kept by its open row, until the stager has it, also after a person published it
+again from the archive, two auditor nodes working one pack at
 once, and the lease retired only by the sweep, once no open row names it, a
 backfilled row included, and a row the edge inserts late fenced by the lease's
 retirement; and a winner whose rows retention deleted before a pack worked
@@ -1284,11 +1307,12 @@ follow-ups are per workspace and per key:
   charged, which is never reused. A retry of the check, or a later claim of it
   after a crash, has the same key, and so does a worker that stalled and lost
   the row, so that one check pays once at the most; a later batch's check has
-  another. A failed attempt still waits out today's five minutes. A check that
-  finds an earlier one's payment unanswered sends that one again, under its key,
-  and is then made again itself, whether that one went through or was declined.
-  Today's checks, which took such an answer for their own, do the same from here
-  on.
+  another. Just before the check the worker looks that the row is still its own,
+  so that one which stalled does not pay after another made the check and found
+  nothing to pay. A failed attempt still waits out today's five minutes. A check
+  that finds an earlier one's payment unanswered sends that one again, under its
+  key, and the drain then makes its own check again, whether that one went through
+  or was declined. Today's checks take such an answer for their own, and still do.
 - A process that stops for a day between its claim of a payment and the send,
   and then goes on, could send one whose key Stripe has forgotten, as today's
   checks can. This design leaves it at that.
@@ -1306,14 +1330,18 @@ follow-ups are per workspace and per key:
   that the row is still its own and that nobody was told of it, and once it is
   the row is marked at once, before the rest of the claim is checked. An email
   that the sender refuses is sent again, unless the owner's address is one that
-  no mail can have.
+  no mail can have, or one that we send nothing to since mail to it bounced or was
+  complained of. That ends the check, as it does today, and it stays ended if the
+  address is let in again.
 - A key can have settles of both kinds in one window, and today's path tells of
   it too. The row is where both write that the owner was told: today's path does
   once its email is sent, and only then, as the marker that it writes on the key
   beforehand says that it went to send and not that it did. It names the window
-  that the usage it read was summed for. The drain marks the key as well, so
-  that today's path does not tell again, and does not move that marker back to
-  an older window. A lost email is what this must not have. A second one is
+  that the usage it read was summed for, which is one day's and never two: when a
+  process with a clock a moment ahead has turned a shard to the next day, the
+  total is that day's. The drain marks the key as well, so that today's path does
+  not tell again, and the write itself never moves that marker back to an older
+  window. A lost email is what this must not have. A second one is
   possible, and allowed: when the two paths send or mark in the same moment,
   when a process stops between an email and its mark or the mark cannot be
   written, when one claim takes a key's daily row and another its monthly one,
@@ -1603,7 +1631,7 @@ it (step 5).
 | 7 | The auditor compares that record with Python's rows, writing none | Go | a flag |
 | 7a | The prerequisites in §3: leased and `async-v1` settles check the refill once booked, lease-aware in the check and the claim; `async-v1` settles send budget emails and record milestones | router | revert |
 | | **Gate: match** | | |
-| 8 | **Stage A:** the auditor can write, on every node, with the envelope keys passed to it, its writes made per batch (§4.4), the repair pass (§4.3), and the follow-up rows (§4.5), whose DDL is run by hand before the change merges; the control plane drains the follow-ups, for the refill, the budget email and the milestone; the settlement status and recovery reads ask the owner, then the stored winner, then the row (§4.6); the older wire's marked settle is priced from the row's frozen facts (§4.2); the edge policy's mark list reaches every node before the router publishes it; Python verifies tickets with a key set that keeps a retired key 55 hours (§5.1); a test holds every workspace the enabler leaves out, the probes' and the rollout's among them, off every edge policy workspace list (§5.2). Then mark one workspace, then 10%, then all | DDL, then Go, then router | unmark (§4.1); the status reads stay |
+| 8 | **Stage A:** the auditor can write, on every node, with the envelope keys passed to it, its writes made per batch (§4.4), a winner's record waited for with its pack's other winners written (§4.3), and the follow-up rows (§4.5), whose DDL is run by hand before the change merges; the control plane drains the follow-ups, for the refill, the budget email and the milestone; the settlement status and recovery reads ask the owner, then the stored winner, then the row (§4.6); the older wire's marked settle is priced from the row's frozen facts (§4.2); the edge policy's mark list reaches every node before the router publishes it; Python verifies tickets with a key set that keeps a retired key 55 hours (§5.1); a test holds every workspace the enabler leaves out, the probes' and the rollout's among them, off every edge policy workspace list (§5.2). Then mark one workspace, then 10%, then all | DDL, then Go, then router | unmark (§4.1); the status reads stay |
 | 9 | The owner enforces what the row's heartbeat transaction does (§5.2, item 2), answers a check of a heartbeat without logging or keeping it, and says in each answer the sequence it held before, as the row's transaction now returns the row's (§8, step 12's gate) | Go, then router | revert |
 | 10 | Settles reach the edge, on replaced nodes, which prices beside Python; the policy publisher stops tying the route's decision to hosted decide; the billing 5xx alert reads the edge's answers, and the 5xx gate counts the edge's own 5xx, not every balancer log; the per-source request ceiling is checked for room | Go on every node, then router (the policy's fields), then infra: new nodes, then the old ones marked retiring and removed by a second hand apply (the automated one refuses a delete), then the watchdog and URL map script, then the route (§5.1) | the route, and the policy's settle workspaces emptied |
 | | **Gate: match** | | |
@@ -1737,10 +1765,6 @@ difference:
   does too: in the generation's column and payload, and in the payloads of the
   activity event and the benchmark. Which one Stage C writes is decided with it
   (step 16).
-  One more is known, and counts as a difference: an older-wire settle whose
-  metadata marks it synthetic with spaces around the `true` is synthetic in its
-  record, and not in the generation that the route writes (`synthetic` and
-  `app`). A day with one does not count until the two read the mark alike.
 - Step 10 compares the answer, the charge and the full record for every marked
   `async-v1` settle with a live ticket. Every other marked settle the lease
   says won is accounted for by its winning origin, kept on its row (§4.3), and
@@ -1854,7 +1878,7 @@ from three places.
    a second endpoint before its first heartbeat, one whose usage arrives
    in steps, and one retried at each heartbeat.
 3. **The models.** The specs list every guard of every action
-   (`proofs/*.guards.toml`: 371 across `RecordHandover`, `SettleAnswers`,
+   (`proofs/*.guards.toml`: 370 across `RecordHandover`, `SettleAnswers`,
    `WinnerRepair`, `TerminalOrder` and `AuditorCommit`). Each guard is a
    case where it lets its action through, and, where the model reaches a
    state in which it alone stops the action, a case there too, each by

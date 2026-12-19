@@ -1661,14 +1661,15 @@ class InMemoryStore:
         key = self.api_keys.get_by_hash(key_hash)
         if key is None:
             return None
-        now = utcnow()
-        return {
-            "usage": key.usage_microdollars,
-            "byok_usage": key.byok_usage_microdollars,
-            "reserved": key.reserved_microdollars,
-            "windows": self.api_keys.window_usage_snapshot(key_hash, now=now),
-            "window_starts": window_floors(now),
-        }
+        with self.api_keys._lock:  # no usage is booked after this reading of the clock
+            now = utcnow()
+            return {
+                "usage": key.usage_microdollars,
+                "byok_usage": key.byok_usage_microdollars,
+                "reserved": key.reserved_microdollars,
+                "windows": self.api_keys.window_usage_snapshot(key_hash, now=now),
+                "window_starts": window_floors(now),
+            }
 
     def upsert_federated_api_key(self, record: dict[str, Any]) -> ApiKey:
         """Persist a key record resolved from the home plane.

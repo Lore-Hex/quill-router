@@ -2619,29 +2619,26 @@ new = '''
     /\ carried' = FALSE
 '''
 
-# Assumption B2: a repair worker that never finds the record leaves the
-# winner quarantined and its row open.
+# Assumption B2: with a stager that never stages the record, the pack waits for
+# it and the row stays open.
 [[WinnerRepair.mutants]]
-name = "the-record-is-never-found"
+name = "the-record-is-never-staged"
 violates_property = "Recorded"
 old = '''
-    /\ WF_vars(Repair)
+    /\ WF_vars(Stage)
 '''
 new = '''
 '''
 
-# Assumption B2, half of it: a repair worker that reads only the stager
-# never repairs a winner whose record its subscription dropped.
+# Assumption B2, half of it: a record that the stager's subscription dropped, and
+# that nobody publishes again, is waited for for ever.
 [[WinnerRepair.mutants]]
-name = "the-repair-waits-for-the-stager"
+name = "nobody-publishes-it-again"
 violates_property = "AuditorFinishes"
 old = '''
-    /\ ~bad
-    /\ staged \/ dropped
+    /\ WF_vars(Republish)
 '''
 new = '''
-    /\ ~bad
-    /\ staged
 '''
 
 # Assumption B3: with no writer that asks the lease, a release or a reap
@@ -2686,8 +2683,8 @@ new = '''
 name = "the-auditor-writes-before-its-record"
 violates = "RecordsTheWinner"
 old = '''
-    /\ \/ /\ staged
-          /\ ~gone
+    /\ staged
+    /\ \/ /\ ~gone
           /\ ~bad
 '''
 new = '''
@@ -2720,20 +2717,6 @@ new = '''
           /\ gone' = gone
 '''
 
-# The same, for the repair worker, after a node wrote the winner while it
-# sat in the quarantine table.
-[[WinnerRepair.mutants]]
-name = "the-repair-counts-again"
-violates = "CountedOnce"
-old = '''
-    /\ rowcopy' = IF row = "open" THEN (IF (staged \/ dropped) /\ ~bad THEN wincopy ELSE "none") ELSE rowcopy
-    /\ usage' = IF row = "open" THEN usage + 1 ELSE usage
-'''
-new = '''
-    /\ rowcopy' = IF row = "open" THEN (IF (staged \/ dropped) /\ ~bad THEN wincopy ELSE "none") ELSE rowcopy
-    /\ usage' = usage + 1
-'''
-
 # A node marks the pack done before its transaction lands.
 [[WinnerRepair.mutants]]
 name = "done-before-writing"
@@ -2747,9 +2730,23 @@ new = '''
     /\ done' = TRUE
 '''
 
-# A node takes a pack whose lease decided no settle and, with no record
-# staged, quarantines it: the repair worker would write a winner the lease
-# never chose.
+# A node marks a pack done whose winner still waits for its record: no sweep
+# comes back to it, and the settle is never written.
+[[WinnerRepair.mutants]]
+name = "a-waiting-pack-is-marked"
+violates = "DoneIsWritten"
+old = '''
+    /\ ~staged
+    /\ node' = [node EXCEPT ![n] = "idle"]
+'''
+new = '''
+    /\ ~staged
+    /\ node' = [node EXCEPT ![n] = "wrote"]
+'''
+
+# A node takes a pack whose lease decided no settle, with the record of a settle
+# that lost staged, and quarantines it once its rows are gone: a person would be
+# told of a winner the lease never chose.
 [[WinnerRepair.mutants]]
 name = "the-auditor-quarantines-without-a-win"
 violates = "QuarantinedIsWon"
@@ -2802,44 +2799,16 @@ AuditorWrite(n) ==
     /\ row = "open"
 '''
 
-# The repair worker writes a quarantined winner before the stager or the
-# archive gives it the record: it knows which body won, not its facts.
-[[WinnerRepair.mutants]]
-name = "the-repair-writes-without-its-record"
-violates = "RecordsTheWinner"
-old = '''
-    /\ ~bad
-    /\ staged \/ dropped
-'''
-new = '''
-    /\ ~bad
-'''
-
 # A node writes the winner from a record that does not match its row.
 [[WinnerRepair.mutants]]
 name = "the-auditor-writes-a-bad-record"
 violates = "RecordsTheWinner"
 old = '''
-          /\ ~gone
+    /\ \/ /\ ~gone
           /\ ~bad
 '''
 new = '''
-          /\ ~gone
-'''
-
-# The repair worker writes the winner from a record that does not match its
-# row.
-[[WinnerRepair.mutants]]
-name = "the-repair-writes-a-bad-record"
-violates = "RecordsTheWinner"
-old = '''
-    /\ ~gone
-    /\ ~bad
-    /\ staged \/ dropped
-'''
-new = '''
-    /\ ~gone
-    /\ staged \/ dropped
+    /\ \/ /\ ~gone
 '''
 
 # Assumption B6: nobody resolves a winner whose record does not match its
@@ -2862,21 +2831,6 @@ old = '''
     /\ WF_vars(Decides)
 '''
 new = ""
-
-# The repair worker writes the winner and leaves its entry in the table.
-[[WinnerRepair.mutants]]
-name = "the-repair-leaves-it-listed"
-violates_property = "AuditorFinishes"
-old = '''
-    /\ rowcopy' = IF row = "open" THEN (IF (staged \/ dropped) /\ ~bad THEN wincopy ELSE "none") ELSE rowcopy
-    /\ usage' = IF row = "open" THEN usage + 1 ELSE usage
-    /\ quar' = FALSE
-'''
-new = '''
-    /\ rowcopy' = IF row = "open" THEN (IF (staged \/ dropped) /\ ~bad THEN wincopy ELSE "none") ELSE rowcopy
-    /\ usage' = IF row = "open" THEN usage + 1 ELSE usage
-    /\ quar' = quar
-'''
 
 # The sweep retires a lease whose row is still open: whoever must record
 # the request asks a lease that is gone.

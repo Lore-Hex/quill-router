@@ -107,23 +107,21 @@ def tell_of_window_totals(
         return [False] * len(totals)
     limits = key_window_limits(key)
     crossings: list[tuple[str, int, int]] = []
-    alerted = dict(key.budget_alerted or {})
+    told_of: dict[str, str] = {}
     told = []
     for window, start, used in totals:
         crossed = window in limits and used >= limits[window]
         if crossed:
             began = start.astimezone(UTC)
             crossings.append((f"{window} (from {began:%Y-%m-%d} UTC)", used, limits[window]))
-            # Never back to an older one: the settle path would tell of the window
-            # that is open again. All are UTC midnights in one form.
-            alerted[window] = max(began.isoformat(), alerted.get(window, ""))
+            told_of[window] = began.isoformat()
         told.append(crossed)
     if crossings:
         message = _message(api_key_hash, key.name, workspace_id, crossings)
         if message is not None:
             _send(message, settings, before_dispatch)
         try:
-            STORE.update_key(api_key_hash, {"budget_alerted": alerted})
+            STORE.update_key(api_key_hash, {"budget_alerted_at_least": told_of})
         except Exception:  # the email is sent: at worst that path sends its own
             log.exception("budget_alert.mark_failed key=%s ws=%s", api_key_hash, workspace_id)
     return told
