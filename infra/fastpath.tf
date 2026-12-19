@@ -626,7 +626,33 @@ locals {
   #   8e2c7e611, in the order that section and "Taking a pinned release" give:
   #   the router's reaper and mark writers and every sender of an origin
   #   before any node.
-  fastpath_release        = "471976a3cab9f3516ca69dbf3c887110c6c679f6"
+  # f09be9f6d (#3677, #3690): step 7 of docs/design/fast-admission-terminals.md.
+  #   The main changes on a node:
+  #   - the three defaults that #3661 left off are on: an answer names the
+  #     winning record's digest (AnswerDigest), and a settle's origin and its
+  #     record's publish interval go to its owner (SendOrigin) and are kept
+  #     (RecordOrigin). Every node, the load generator, the routers of every
+  #     region and the settle drain run 471976a3c or later, which reads them;
+  #   - the record comparer runs on the node that owns the ring key
+  #     record-compare. It reads each settled lease winner after ten minutes,
+  #     by primary key and one index, at most 200 packs and settles a second
+  #     together at low priority, starting an hour back each time the key has a
+  #     new owner. It compares a full record with the rows Python wrote, writes
+  #     nothing to the database, and pages for a difference, and for a settle
+  #     that took more than two minutes. Until the routers send full records
+  #     (TR_FASTPATH_FULL_RECORD) it has none to compare and counts the settles
+  #     as short. fastpath_record_compare, below, is true with this pin.
+  #   One new flag, -compare-records, has a default and the unit passes none. No
+  #   column, policy member, startup attribute or permission changes. The
+  #   nodes, then the load generator, and then the gate in
+  #   docs/runbooks/fastpath-deploy.md, "Turning the record comparer on".
+  #   TR_FASTPATH_FULL_RECORD waits for that gate. The way back is to
+  #   471976a3c with fastpath_record_compare false, in the order that "A record
+  #   field the auditors must read first" and "Taking a pinned release" give:
+  #   the load generator and every other sender of an origin, with
+  #   TR_FASTPATH_FULL_RECORD off on the routers and then in the settle drain
+  #   if it was on, and the router's reaper and mark writers, before any node.
+  fastpath_release        = "f09be9f6d1650d1e917443682ade436f32ce85f6"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -644,6 +670,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "f09be9f6d1650d1e917443682ade436f32ce85f6" = {
+      fastpath   = "de23e122a0e53fecaee1c014bbe6fc634f5f3bfde9db639d9c02719b0dd5e1b2"
+      sha256sums = "e74c9845b947a02e49411f4d1d5fbe04b075ba210dd8f8a8b5b08c1eb8788af9"
+    }
     "471976a3cab9f3516ca69dbf3c887110c6c679f6" = {
       fastpath   = "b615de24e83cc42d894b0c1889acb8093925267960281c30ba735740dded5515"
       sha256sums = "8829451e0607736f1d4c3150e1e27241f4ab2878960a075fdcb9115c69157ac7"
@@ -825,7 +855,7 @@ locals {
   # makes it false again. The policy sees nothing until a line is counted after
   # it is turned on (docs/runbooks/fastpath-deploy.md, "Turning the record
   # comparer on").
-  fastpath_record_compare = false
+  fastpath_record_compare = true
   # The money settings (docs/design/fast-admission-widening.md (b), WS0 of
   # section 8.2): a lease needs effective trust tier 3 (1 since 2026-11-13,
   # with the lower tiers' allowances below), a tier-3 workspace's
