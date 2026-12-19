@@ -1655,7 +1655,7 @@ func holdOf(keys [][]byte) func(sealed string) (auditor.SealedHold, bool) {
 	return func(sealed string) (auditor.SealedHold, bool) {
 		e, err := frontdoor.OpenWith(keys, sealed)
 		return auditor.SealedHold{Auth: e.Auth, Lease: store.LeaseRef{Workspace: e.Workspace, LeaseID: e.Lease},
-			EndOfLife: e.EndOfLife}, err == nil
+			Estimate: e.Estimate, EndOfLife: e.EndOfLife}, err == nil
 	}
 }
 

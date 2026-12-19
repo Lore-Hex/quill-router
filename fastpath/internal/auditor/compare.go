@@ -129,11 +129,12 @@ type CompareConfig struct {
 
 // SealedHold is what a front door sealed an envelope for: the lease's
 // authorization and its lease, which tie a record and a row to the winner they
-// are compared with, and when the hold ends. The estimate it has besides is what
-// the lease holds, which can be less than the request's own.
+// are compared with, what the lease holds, which can be less than the request's
+// own estimate, and when the hold ends.
 type SealedHold struct {
 	Auth      string
 	Lease     store.LeaseRef
+	Estimate  int64
 	EndOfLife time.Time
 }
 
@@ -299,6 +300,8 @@ type packSettle struct {
 	// digest is the SHA-256 of the full record that won, nil if the winner's
 	// work does not say which did.
 	digest []byte
+	// estimate is what the winner says the lease held.
+	estimate int64
 	// origin is the settle's, with when its full record was published, zero if
 	// the owner kept none.
 	origin record.SettleOrigin
@@ -330,7 +333,11 @@ func (w *compareWindow) read(ctx context.Context) windowEnd {
 		var more bool
 		page, how := compareRead(ctx, w, "reading done packs", func(rctx context.Context) ([]store.DonePack, error) {
 			packs, rest, err := w.c.cfg.Store.DonePacks(rctx, w.start, w.end, after, w.c.cfg.PageSize)
-			more = rest
+			if more = rest; err != nil {
+				// What was read before it failed is timed all the same: every
+				// read of the window can fail there, and be its last.
+				w.settlesOf(packs)
+			}
 			return packs, err
 		})
 		if how != windowRead {
@@ -376,10 +383,10 @@ func (w *compareWindow) settlesOf(page []store.DonePack) []packSettle {
 			case "settle":
 				w.settles++
 				// Work that is not as the auditor writes it has no time.
-				digest, origin, err := store.SettleWork(winner.Work)
+				digest, estimate, origin, err := store.SettleWork(winner.Work)
 				w.time(winner.AuthorizationID, origin.PublishBegan, pack.WorkDoneAt)
 				settles = append(settles, packSettle{lease: pack.Ref, leaseAuth: winner.AuthorizationID,
-					charge: winner.Charge, digest: digest, origin: origin, misread: err != nil})
+					charge: winner.Charge, digest: digest, estimate: estimate, origin: origin, misread: err != nil})
 			}
 		}
 	}

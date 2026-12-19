@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"cloud.google.com/go/spanner"
 
@@ -82,6 +84,10 @@ var (
 	shortRecordFields = []string{"boot", "kind", "authorization_id", "workspace_id", "generation_id", "model", "charge", "estimate"}
 	loadRecordFields  = []string{"boot", "charge", "request"}
 )
+
+// syntheticApp is the name Python gives the app of the monitor's requests
+// (SYNTHETIC_APP_NAME in src/trusted_router/storage_models.py).
+const syntheticApp = "TrustedRouter Synthetic"
 
 // generationRequired are the members that Python cannot read a generation's
 // payload without: the fields of Generation that have no default. The
@@ -259,6 +265,7 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readR
 	full.reservationID = r.textOrNull("record", top, "reservation_id")
 	full.charge = r.whole("record", top, "charge")
 	full.estimate = r.whole("record", top, "estimate")
+	r.want(full.estimate >= 0, "record.estimate")
 	full.usageType = r.text("record", top, "usage_type")
 	r.want(full.usageType == "Credits" || full.usageType == "BYOK", "record.usage_type")
 	full.finishedAt = r.text("record", top, "finished_at")
@@ -643,6 +650,16 @@ func reservationsNamed(row store.CompareAuthRow, payload map[string]any) []strin
 // (_gateway_authorize_fingerprint in gateway.py, gwauth.IdentityOf).
 var fingerprintForm = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
+// admittedKey is whether an idempotency key is as both that admit a request
+// with one write it: stripped, and no longer than they take
+// (_gateway_idempotency_key in gateway.py, gwauth.IdentityOf).
+func admittedKey(v any) bool {
+	key, _ := v.(string)
+	// What Python strips: \x1c to \x1f are space to it, and not to Go.
+	space := func(r rune) bool { return unicode.IsSpace(r) || '\x1c' <= r && r <= '\x1f' }
+	return key != "" && strings.TrimFunc(key, space) == key && utf8.RuneCountInString(key) <= 256
+}
+
 // record holds the record, but for its payloads and events, to the lease and to
 // itself. One writer makes every copy of a fact, so two that agree prove
 // nothing that the lease or the authorization's id can: each copy is held to
@@ -685,7 +702,7 @@ func (c *settleCompare) events() {
 	// Each generation is measured but one whose app is the monitor's name
 	// (SpannerGenerations.benchmark_sample), which from_settle_body gives any
 	// settle that says it is synthetic.
-	diffs.when(c.product != nil && (rec.benchmark == nil) != (c.product["app"] == "TrustedRouter Synthetic"), "record.benchmark")
+	diffs.when(c.product != nil && (rec.benchmark == nil) != (c.product["app"] == syntheticApp), "record.benchmark")
 	// A generation has one activity event, named for it.
 	if rec.activity != nil {
 		diffs.twice("record.activity.", rec.activity, []twice{{"event_id", c.generationID}, {"event_kind", "activity"}})
@@ -712,6 +729,8 @@ func (c *settleCompare) holdAdmission(prefix string, settled bool) {
 	// that to tell of a hold that should have ended
 	// (fastpath_settle._end_of_life).
 	if hold, sealed := c.hold(auth); sealed {
+		// Work that cannot be read is told of by itself.
+		diffs.when(!s.misread && s.estimate != hold.Estimate, "winner.est")
 		diffs.when(!endsAt(auth["fastpath_end_of_life"], hold.EndOfLife), prefix+"fastpath_end_of_life")
 	} else {
 		diffs.add(prefix + "fastpath_envelope")
@@ -721,12 +740,15 @@ func (c *settleCompare) holdAdmission(prefix string, settled bool) {
 	// is refused unless its fingerprint is the one admitted with the key. It
 	// makes every copy of the two, so the rows would agree on one left out, or
 	// on something else in its place.
-	diffs.when(!given(auth["idempotency_key"]), prefix+"idempotency_key")
+	diffs.when(!admittedKey(auth["idempotency_key"]), prefix+"idempotency_key")
 	fingerprint, _ := auth["idempotency_fingerprint"].(string)
 	diffs.when(!fingerprintForm.MatchString(fingerprint), prefix+"idempotency_fingerprint")
 	diffs.twice(prefix, auth, []twice{
 		{"id", c.id}, {"workspace_id", s.lease.Workspace}, {"key_hash", rec.keyHash},
 		{"credit_reservation_id", orNull(rec.reservationID)}, {"estimated_microdollars", number(rec.estimate)},
+		// A lease admits for credits alone, though the settle can be on the
+		// customer's own key.
+		{"usage_type", "Credits"},
 	})
 	if !settled {
 		return
@@ -763,6 +785,9 @@ func (c *settleCompare) holdProduct(prefix string) {
 	diffs.twice(prefix, g, []twice{
 		{"id", c.generationID}, {"workspace_id", s.lease.Workspace}, {"key_hash", rec.keyHash},
 		{"total_cost_microdollars", number(s.charge)}, {"usage_type", rec.usageType},
+		// Python says a request is the monitor's by this app's name or by its
+		// metadata, and gives it the name (resolve_synthetic).
+		{"synthetic", g["app"] == syntheticApp},
 	})
 	if rec.product != nil {
 		// A row's can be the authorization's (HarmlessGenerationTime).
@@ -809,8 +834,8 @@ func (c *settleCompare) authorization(auth store.CompareAuthRow, payload map[str
 	// from the envelope.
 	diffs.when(!nullStringEqual(auth.LeaseID, &s.lease.LeaseID), "authorization.lease_id")
 	diffs.when(auth.EstimatedMicrodollars != rec.estimate, "authorization.estimated_microdollars")
-	// Python reads these columns before its payload, but for a null one
-	// (merge_authorization_typed_columns). A settle that won was not reaped.
+	// Both that write the row write these columns from its payload, and no settle
+	// changes them. A settle that won was not reaped.
 	admitted := c.admission
 	always := func(s string) spanner.NullString { return spanner.NullString{StringVal: s, Valid: true} }
 	for _, column := range []struct {
@@ -821,7 +846,7 @@ func (c *settleCompare) authorization(auth store.CompareAuthRow, payload map[str
 		{"idempotency_fingerprint", auth.IdempotencyFingerprint}, {"pricing_snapshot", auth.PricingSnapshot},
 		{"stage_d_boot_kid", auth.StageDBootKid}, {"invocation_nonce", auth.InvocationNonce},
 	} {
-		diffs.when(admitted != nil && column.value.Valid && column.value.StringVal != admitted[column.name], "authorization."+column.name)
+		diffs.when(admitted != nil && columnValue(column.value) != admitted[column.name], "authorization."+column.name)
 	}
 	diffs.when(auth.ZeroReapAt.Valid, "authorization.zero_reap_at")
 	diffs.when(auth.FinalizedGenerationID.Valid && auth.FinalizedGenerationID.StringVal != c.generationID,
@@ -915,12 +940,11 @@ func (c *settleCompare) generation(gen store.CompareGenerationRow, payload map[s
 }
 
 // comparePayloads names each member that differs between a row's payload and
-// the record's, but for those in apart, which the caller compares. One that the
-// record has as an integer is one in the row too: Python reads 7.0 as a float.
+// the record's, but for those in apart, which the caller compares.
 func comparePayloads(diffs *names, prefix string, listed map[string]bool, row, rec map[string]any, apart []string) {
 	var differ []string
 	for k, v := range row {
-		if want, has := rec[k]; !has || !jsonEqual(v, want) || isWhole(want) && !isWhole(v) {
+		if want, has := rec[k]; !has || !jsonEqual(v, want) {
 			differ = append(differ, k)
 		}
 	}
@@ -966,12 +990,16 @@ func safeRatExponent(s string) bool {
 }
 
 // jsonEqual compares two values pyjson.Decode read: numbers by what they are,
-// objects whatever the order of their members.
+// an integer only with another, since Python reads 7.0 as a float, and objects
+// whatever the order of their members.
 func jsonEqual(a, b any) bool {
 	switch av := a.(type) {
 	case json.Number:
 		bv, ok := b.(json.Number)
 		if !ok {
+			return false
+		}
+		if isWhole(av) != isWhole(bv) {
 			return false
 		}
 		if av == bv {

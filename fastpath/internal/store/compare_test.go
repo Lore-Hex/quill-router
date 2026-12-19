@@ -186,13 +186,19 @@ func TestDonePacksRejectsCorruptAndDuplicatePacks(t *testing.T) {
 				spanner.InsertMap("tr_lease", leaseRow("ws-1", "l-1", start.Add(time.Hour))),
 				spanner.InsertMap("tr_lease_winners", map[string]any{
 					"workspace_id": "ws-1", "lease_id": "l-1", "commit_version": int64(1),
+					"pack":         encodeTestPack(t, []Winner{{AuthorizationID: "a0", Kind: "settle", Charge: 1, RecordID: "o0"}}),
+					"winner_count": int64(1), "work_done_at": start,
+				}),
+				spanner.InsertMap("tr_lease_winners", map[string]any{
+					"workspace_id": "ws-1", "lease_id": "l-1", "commit_version": int64(2),
 					"pack": tc.pack, "winner_count": tc.count, "work_done_at": start,
 				}),
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := s.DonePacks(ctx, start, start.Add(time.Minute), nil, 10); err == nil {
-				t.Fatalf("%s: expected error from DonePacks", tc.name)
+			packs, more, err := s.DonePacks(ctx, start, start.Add(time.Minute), nil, 10)
+			if err == nil || more || len(packs) != 1 || packs[0].CommitVersion != 1 {
+				t.Fatalf("%s: %+v, %t, %v, want the pack before it and an error", tc.name, packs, more, err)
 			}
 		})
 	}
@@ -395,9 +401,9 @@ func TestSettleWork(t *testing.T) {
 		whole: origin,
 		`{"v":1,"est":100,"digest":"` + stated + `"}`: {},
 	} {
-		got, from, err := SettleWork([]byte(work))
-		if err != nil || !bytes.Equal(got, digest) || from != want {
-			t.Errorf("SettleWork(%s) = %x, %+v, %v", work, got, from, err)
+		got, held, from, err := SettleWork([]byte(work))
+		if err != nil || !bytes.Equal(got, digest) || held != 100 || from != want {
+			t.Errorf("SettleWork(%s) = %x, %d, %+v, %v", work, got, held, from, err)
 		}
 	}
 	// Whatever is wrong is an error. The digest is known all the same, if it is
@@ -427,9 +433,9 @@ func TestSettleWork(t *testing.T) {
 				t.Fatalf("%s is not once in %s", change[0], whole)
 			}
 			work := strings.Replace(whole, change[0], change[1], 1)
-			got, from, err := SettleWork([]byte(work))
-			if err == nil || !from.Zero() || bytes.Equal(got, digest) != known || got != nil != known {
-				t.Errorf("SettleWork(%s) = %x, %+v, %v, want an error and the digest: %t", work, got, from, err, known)
+			got, held, from, err := SettleWork([]byte(work))
+			if err == nil || held != 0 || !from.Zero() || bytes.Equal(got, digest) != known || got != nil != known {
+				t.Errorf("SettleWork(%s) = %x, %d, %+v, %v, want an error and the digest: %t", work, got, held, from, err, known)
 			}
 		}
 	}
