@@ -2528,6 +2528,26 @@
       "supported_efforts": [],
       "default_effort": null
     },
+    "prime-intellect/intellect-4": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
+    "prime-intellect/intellect-4:free": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
     "prism-ml/ternary-bonsai-2-27b": {
       "mandatory": false,
       "default_enabled": true,
