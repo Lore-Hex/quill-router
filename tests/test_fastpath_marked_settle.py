@@ -1232,6 +1232,21 @@ def test_the_drain_asks_no_lease_of_a_refund_that_its_row_did_not_let_in(
     assert "names what its row did not let in" in caplog.text
 
 
+@pytest.mark.parametrize("status", ["done", "dead"])
+def test_an_unmarked_rows_accepted_settle_still_stops_another_after_a_zero_reap(
+    lease: Lease, status: str,
+) -> None:
+    row = Marked(mark=None)
+    lease.instead = {"Status": "recorded"}
+    assert row.settle()["disposition"] == "intent_durable"
+    (intent,) = row.database.settle_outbox.values()
+    intent.update(status=status, async_version=1)
+    _reaped(row)
+    with pytest.raises(HTTPException) as refused:
+        row.settle()
+    assert refused.value.status_code == 503 and not row.database.generation_records
+
+
 def test_an_intent_that_changes_as_its_reaped_holds_records_are_written_is_held_to_the_row_again(
     lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
