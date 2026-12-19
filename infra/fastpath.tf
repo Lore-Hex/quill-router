@@ -635,18 +635,23 @@ locals {
   #     region and the settle drain run 471976a3c or later, which reads them;
   #   - the record comparer runs on the node that owns the ring key
   #     record-compare. It reads each settled lease winner after ten minutes,
-  #     by primary key and one index, at most 200 packs and settles a second,
-  #     compares a full record with the rows Python wrote, writes nothing to
-  #     the database, and pages for a difference. Until the routers send full
-  #     records (TR_FASTPATH_FULL_RECORD) it has none to compare and counts the
-  #     settles as short. fastpath_record_compare, below, is true with this pin.
+  #     by primary key and one index, at most 200 packs and settles a second
+  #     together at low priority, starting an hour back each time the key has a
+  #     new owner. It compares a full record with the rows Python wrote, writes
+  #     nothing to the database, and pages for a difference, and for a settle
+  #     that took more than two minutes. Until the routers send full records
+  #     (TR_FASTPATH_FULL_RECORD) it has none to compare and counts the settles
+  #     as short. fastpath_record_compare, below, is true with this pin.
   #   One new flag, -compare-records, has a default and the unit passes none. No
   #   column, policy member, startup attribute or permission changes. The
   #   nodes, then the load generator, and then the gate in
   #   docs/runbooks/fastpath-deploy.md, "Turning the record comparer on".
   #   TR_FASTPATH_FULL_RECORD waits for that gate. The way back is to
-  #   471976a3c with fastpath_record_compare false, and TR_FASTPATH_FULL_RECORD
-  #   off first once it is on.
+  #   471976a3c with fastpath_record_compare false, in the order that "A record
+  #   field the auditors must read first" and "Taking a pinned release" give:
+  #   the load generator and every other sender of an origin, with
+  #   TR_FASTPATH_FULL_RECORD off on the routers and then in the settle drain
+  #   if it was on, and the router's reaper and mark writers, before any node.
   fastpath_release        = "f09be9f6d1650d1e917443682ade436f32ce85f6"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
