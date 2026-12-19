@@ -141,7 +141,8 @@ func TestReadKeyUsageShards(t *testing.T) {
 		`{}`: 1, `{"usage_shard_count":null}`: 1, `{"usage_shard_count":1}`: 1, `{"usage_shard_count":16}`: 16, `{"usage_shard_count":64}`: 64,
 		`{"usage_shard_count":65}`: 1, `{"usage_shard_count":0}`: 1, `{"usage_shard_count":-2}`: 1, `{"usage_shard_count":true}`: 1,
 		`{"usage_shard_count":4,"budget_strict":true}`: 1, `{"usage_shard_count":4,"budget_strict":false}`: 4, `no JSON`: 1,
-		`{"usage_shard_count":"16"}`: 16, `{"usage_shard_count":" 16 "}`: 16, `{"usage_shard_count":"16.0"}`: 1, `{"usage_shard_count":""}`: 1,
+		`{"usage_shard_count":4,"budget_strict":"yes"}`: 1,
+		`{"usage_shard_count":"16"}`:                    16, `{"usage_shard_count":" 16 "}`: 16, `{"usage_shard_count":"16.0"}`: 1, `{"usage_shard_count":""}`: 1,
 		`{"usage_shard_count":16.0}`: 16, `{"usage_shard_count":3.9}`: 3, `{"usage_shard_count":64.5}`: 64, `{"usage_shard_count":0.9}`: 1,
 		`{"usage_shard_count":1e300}`: 1, `{"usage_shard_count":[4]}`: 1,
 	} {
