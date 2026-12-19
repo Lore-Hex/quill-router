@@ -134,7 +134,8 @@ def tell_of_window_totals(
 
 def _send(message: EmailMessage, settings: Settings, before_dispatch: Callable[[], bool]) -> None:
     """Send it, or raise. An address that can get no mail gets none, which is no
-    reason to try again."""
+    reason to try again; one that has come to be such a one since this looked is
+    found to be at the next try."""
     service = get_email_service(settings)
     if not service.can_receive_product_email(message.to):
         return
@@ -145,8 +146,7 @@ def _send(message: EmailMessage, settings: Settings, before_dispatch: Callable[[
         if sendable_address(message.to) is None:
             return
         raise
-    # It can have come to be such an address since, and then the service sends nothing.
-    if not sent and service.can_receive_product_email(message.to):
+    if not sent:
         raise RuntimeError("a budget alert was not sent")
 
 

@@ -4,14 +4,16 @@
 The auditor asks for them in the commit that writes a batch of settles
 (fastpath/internal/store/followup.go): one row a workspace, for its refill
 check and its milestone, and one a key and window instance, for its budget
-check. services/settle_followup_drain.py makes them. Here a worker claims rows,
-and ends each one's check.
+check. services/settle_followup_drain.py makes them. Here a worker finds the rows
+that are due, claims those of one check, and ends it.
 
 A claim writes an id on its rows that is never used again, and when it runs out,
 after which another worker may claim them. Only the id lets a worker touch a row
 again, or send its email (holds). A row keeps its place among the due ones while
 it is claimed. The batch that finds a claimed row leaves the claim and adds to the
 generation, so its worker sees that there is more to check and leaves the row due.
+No worker has a claim on a row but while it makes that row's check, so a check that
+takes long is in no other's way.
 
 A key's row is also where both paths that tell its owner of a budget write that
 they did (told): the settle path's email is then not sent again for the auditor.
@@ -81,7 +83,10 @@ class Followup:
 
 @dataclass(frozen=True)
 class Claim:
+    """The rows of one check, of which there is one at least."""
+
     id: str
+    at: datetime
     until: datetime
     rows: tuple[Followup, ...]
 
@@ -104,10 +109,9 @@ class Checked:
 
 
 # What finish did with a row: "asked_again" when a batch landed meanwhile, which
-# left it due; "unmade" when its check was not come to, which left it as it was;
-# and "lost" when the claim had run out and another worker has the row, or has
-# finished it.
-Ended = Literal["finished", "put_off", "asked_again", "unmade", "lost"]
+# left it due, and "lost" when the claim had run out and another worker has the row,
+# or has finished it.
+Ended = Literal["finished", "put_off", "asked_again", "lost"]
 
 
 def settle_followups() -> SpannerSettleFollowups:
@@ -129,23 +133,23 @@ class SpannerSettleFollowups:
         self._pt = param_types
         self.clock = clock
 
-    def claim(self, *, limit: int) -> Claim | None:
-        """Claim the rows that have been due longest. None if none is due. It has fewer
-        than limit if fewer are, or if another worker claimed some of them in the same
-        moment, and then more can be due."""
-        now = self.clock()
+    def due(self, *, limit: int) -> list[Key]:
+        """The rows that may be claimed, those that have been due longest first."""
         with self._database.snapshot() as snapshot:
-            due = [tuple(row) for row in snapshot.execute_sql(
-                _DUE_SQL, params={"now": now, "limit": limit},
+            return [tuple(row) for row in snapshot.execute_sql(
+                _DUE_SQL, params={"now": self.clock(), "limit": limit},
                 param_types={"now": self._pt.TIMESTAMP, "limit": self._pt.INT64},
             )]
-        if not due:
-            return None
+
+    def claim(self, keys: list[Key]) -> Claim | None:
+        """Claim those of the rows that may still be. None if none may: another worker
+        has them, or has ended their check."""
+        now = self.clock()
         claim_id = secrets.token_hex(16)
         until = now + timedelta(seconds=CLAIM_SECONDS)
 
         def txn(transaction: Any) -> tuple[Followup, ...]:
-            rows = [row for row in self._read(transaction, due)
+            rows = [row for row in self._read(transaction, keys)
                     if row["due_at"] is not None and row["due_at"] <= now
                     and (row["claimed_until"] is None or row["claimed_until"] <= now)]
             self._write(transaction, [{**row, "claim_id": claim_id, "claimed_until": until} for row in rows])
@@ -160,12 +164,13 @@ class SpannerSettleFollowups:
                 for row in rows
             )
 
-        return Claim(claim_id, until, self._run(txn))
+        rows = self._run(txn)
+        return Claim(claim_id, now, until, rows) if rows else None
 
-    def holds(self, claim: Claim, rows: Iterable[Followup]) -> bool:
-        """Whether the rows are all still the claim's, and nobody was told of any of
-        them since."""
-        keys = [row.key for row in rows]
+    def holds(self, claim: Claim) -> bool:
+        """Whether its rows are all still its own, and nobody was told of any of them
+        since."""
+        keys = [row.key for row in claim.rows]
         with self._database.snapshot() as snapshot:
             found = [tuple(row) for row in snapshot.read(_TABLE, ("claim_id", "alerted"), self._keys(keys))]
         return found == [(claim.id, False)] * len(keys)
@@ -184,9 +189,8 @@ class SpannerSettleFollowups:
         self._run(txn)
 
     def finish(self, claim: Claim, checked: Iterable[Checked]) -> list[Ended]:
-        """End the checks of the claim's rows, in one transaction, each only under
-        its claim. Returns what it did with each, in the claim's order. A row
-        with no end is let go, and is first in line again."""
+        """End the check of each of the claim's rows, in one transaction, and only under
+        the claim. Returns what it did with each, in the claim's order."""
         ends = {end.row.key: end for end in checked}
         now = self.clock()
 
@@ -201,7 +205,7 @@ class SpannerSettleFollowups:
                     ended.append("lost")
                     continue
                 row.update(claim_id=None, claimed_until=None)
-                ended.append(_end(row, claimed, ends.get(claimed.key), now))
+                ended.append(_end(row, claimed, ends[claimed.key], now))
                 changed.append(row)
             self._write(transaction, changed)
             return ended
@@ -227,10 +231,8 @@ class SpannerSettleFollowups:
             transaction.update(_TABLE, _WRITTEN, [[row[name] for name in _WRITTEN] for row in rows])
 
 
-def _end(row: dict[str, Any], claimed: Followup, end: Checked | None, now: datetime) -> Ended:
+def _end(row: dict[str, Any], claimed: Followup, end: Checked, now: datetime) -> Ended:
     """Write the end of a claimed row's check in what the row says now."""
-    if end is None:
-        return "unmade"
     # A batch can have asked for either again since, of a later settle.
     if end.refilled and row["refill_generation"] == claimed.refill_generation:
         row["refill_generation"] = None

@@ -8,6 +8,7 @@ from __future__ import annotations
 import datetime as dt
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import Any
 
 from google.cloud.spanner_v1 import KeySet, param_types
@@ -69,23 +70,6 @@ class Rows:
         self.insert_or_update(table, columns, values)
 
 
-class Meanwhile:
-    """A database on which act happens between the next look for what is due and
-    the transaction that claims it."""
-
-    def __init__(self, database: Any, act: Callable[[], Any]) -> None:
-        self._database, self._act = database, act
-
-    @contextmanager
-    def snapshot(self) -> Iterator[Any]:
-        with self._database.snapshot() as snapshot:
-            yield snapshot
-        self._act()
-
-    def run_in_transaction(self, *args: Any, **options: Any) -> Any:
-        return self._database.run_in_transaction(*args, **options)
-
-
 class Table:
     """The table of a database, a clock, and the workers that claim from it."""
 
@@ -93,8 +77,8 @@ class Table:
         self.database, self.now, self.workspace, self.key = database, NOW, workspace, key
         self.queue = self.worker()
 
-    def worker(self, database: Any = None) -> SpannerSettleFollowups:
-        return SpannerSettleFollowups(database or self.database, param_types, clock=lambda: self.now)
+    def worker(self) -> SpannerSettleFollowups:
+        return SpannerSettleFollowups(self.database, param_types, clock=lambda: self.now)
 
     def rows(self) -> dict[tuple[Any, ...], dict[str, Any]]:
         with self.database.snapshot() as snapshot:
@@ -145,12 +129,16 @@ class Table:
 
     def holds(self, claim: Claim) -> list[bool]:
         """Whether each of its rows is still the claim's."""
-        held = [self.queue.holds(claim, [row]) for row in claim.rows]
-        assert self.queue.holds(claim, claim.rows) is all(held)
+        held = [self.queue.holds(replace(claim, rows=(row,))) for row in claim.rows]
+        assert self.queue.holds(claim) is all(held)
         return held
 
+    def claim(self, limit: int = 50) -> Claim | None:
+        """All that is due, as one check's."""
+        return self.queue.claim(self.queue.due(limit=limit))
+
     def claimed(self, limit: int = 50) -> Claim:
-        claim = self.queue.claim(limit=limit)
+        claim = self.claim(limit)
         assert claim is not None
         return claim
 
@@ -172,7 +160,7 @@ def a_claim_takes_what_has_waited_longest(table: Table) -> None:
     table.now += dt.timedelta(seconds=1)
     table.batch(windows={("weekly", TODAY): 9}, workspace=False)
     claim = table.claimed(limit=2)
-    assert claim.until == table.now + LEASE
+    assert (claim.at, claim.until) == (table.now, table.now + LEASE)
     by_window = {row.window: row for row in claim.rows}
     later = NOW + dt.timedelta(seconds=1)
     assert by_window == {
@@ -182,14 +170,14 @@ def a_claim_takes_what_has_waited_longest(table: Table) -> None:
     }
     other = table.claimed(limit=2)
     assert _only(other).window == "weekly" and other.id != claim.id
-    assert table.queue.claim(limit=2) is None
+    assert table.claim(limit=2) is None
 
 
 def a_claim_holds_its_rows_until_it_runs_out(table: Table) -> None:
     table.batch(windows={("daily", TODAY): 7})
     first = table.claimed()
     table.now = first.until - dt.timedelta(microseconds=1)
-    assert table.queue.claim(limit=50) is None and table.holds(first) == [True, True]
+    assert table.claim() is None and table.holds(first) == [True, True]
     table.now = first.until
     # Nobody else has them yet, so they are its own still.
     assert table.holds(first) == [True, True]
@@ -198,11 +186,13 @@ def a_claim_holds_its_rows_until_it_runs_out(table: Table) -> None:
     # The first worker's are another's now, whatever it found.
     before = table.rows()
     late = [Checked(row, "late", LATER) if row.window else Checked(row, refilled=True, recorded=True) for row in first.rows]
-    for _ in range(2):
+    for again in (False, True):
         assert table.holds(first) == [False, False]
         assert table.queue.finish(first, late) == ["lost", "lost"] and table.rows() == before
-        if table.holds(second) == [True, True]:
-            assert table.queue.finish(second, _all(second)) == ["finished", "finished"]
+        if again:
+            break
+        assert table.holds(second) == [True, True]
+        assert table.queue.finish(second, _all(second)) == ["finished", "finished"]
         # Nor once those are finished.
         before = table.rows()
     assert table.holds(second) == [False, False]
@@ -218,7 +208,7 @@ def a_finished_row_keeps_what_it_knows(table: Table) -> None:
         for row in table.rows().values():
             assert row["generation"] == generation and not row["alerted"]
             assert [row[name] for name in _WORK] == _NONE
-        assert table.queue.claim(limit=50) is None
+        assert table.claim() is None
 
 
 def a_window_that_was_told_of_is_checked_no_more(table: Table) -> None:
@@ -233,7 +223,7 @@ def a_window_that_was_told_of_is_checked_no_more(table: Table) -> None:
         row = table.row("daily", day)
         assert row is not None and row["alerted"] and [row[name] for name in _WORK] == _NONE
         table.batch(windows={("daily", day): 11}, workspace=False)
-        assert table.queue.claim(limit=50) is None
+        assert table.claim() is None
 
 
 def what_the_settle_path_told_of_is_checked_no_more(table: Table) -> None:
@@ -255,7 +245,7 @@ def what_the_settle_path_told_of_is_checked_no_more(table: Table) -> None:
     assert table.holds(claim) == [False]
     assert table.queue.finish(claim, [Checked(_only(claim), "not sent", LATER)]) == ["finished"]
     table.batch(windows={("daily", TODAY): 10, ("weekly", TODAY): 10, ("monthly", MONTH): 10}, workspace=False)
-    assert table.queue.claim(limit=50) is None and all(row["alerted"] for row in table.rows().values())
+    assert table.claim() is None and all(row["alerted"] for row in table.rows().values())
     assert {row["total"] for row in table.rows().values()} == {9}
     # Another instance's is. One email would tell of all that a claim has of a key,
     # so it waits if one of them was told of, whichever that is.
@@ -276,7 +266,7 @@ def a_check_put_off_is_due_again_later(table: Table) -> None:
         row = table.row()
         assert row is not None and [row[name] for name in _WORK] == [table.now + LATER, NOW, None, None, 1, NOW]
         table.now += LATER - dt.timedelta(microseconds=1)
-        assert table.queue.claim(limit=50) is None
+        assert table.claim() is None
         table.now += dt.timedelta(microseconds=1)
     # What the next batch asks for does not wait for it.
     claim = table.claimed()
@@ -340,7 +330,7 @@ def a_batch_during_a_check_is_checked_after_it(table: Table) -> None:
         table.now += dt.timedelta(seconds=2)
         table.batch(windows={("daily", TODAY): 9})
         # Nobody else takes it meanwhile.
-        assert table.queue.claim(limit=50) is None
+        assert table.claim() is None
         table.now += dt.timedelta(seconds=2)
         ends = _all(claim) if made else [Checked(row, "x", LATER) for row in claim.rows]
         assert table.queue.finish(claim, ends) == ["asked_again", "asked_again"]
@@ -372,19 +362,6 @@ def a_batch_at_no_cost_asks_for_no_refill(table: Table) -> None:
     assert (_only(again).generation, _only(again).refill_generation) == (5, 4)
 
 
-def what_a_claim_did_not_come_to_is_first_in_line(table: Table) -> None:
-    table.batch(windows={("daily", TODAY): 7}, workspace=False)
-    table.now += dt.timedelta(seconds=1)
-    table.batch()
-    claim = table.claimed()
-    (made, left) = sorted(claim.rows, key=lambda row: row.window)
-    table.now += dt.timedelta(seconds=1)
-    assert sorted(table.queue.finish(claim, [Checked(made, refilled=True, recorded=True)])) == ["finished", "unmade"]
-    table.batch()
-    (again,) = table.claimed(limit=1).rows
-    assert again == left and again.due_at == NOW
-
-
 def batches_on_both_sides_of_midnight_are_two_rows(table: Table) -> None:
     table.batch(windows={("daily", TODAY): 1_200, ("monthly", TODAY.replace(day=1)): 1_200})
     table.now = TOMORROW + dt.timedelta(seconds=1)
@@ -406,39 +383,28 @@ def a_check_of_a_window_that_is_no_clocks_ends_too(table: Table) -> None:
 
 
 def two_that_look_at_once_do_not_both_claim(table: Table) -> None:
-    table.batch(windows={("daily", TODAY): 7})
-    won: list[Claim] = []
-    late = table.worker(Meanwhile(table.database, lambda: won.append(table.claimed())))
-    claim = late.claim(limit=50)
-    assert claim is not None and claim.rows == () and len(won[0].rows) == 2
-    assert late.finish(claim, []) == []
-    # One that was finished in between asks for nothing.
-    table.queue.finish(won[0], _all(won[0]))
-    table.batch(windows={("daily", TODAY): 7})
-
-    def whole() -> None:
-        taken = table.claimed()
-        assert set(table.queue.finish(taken, _all(taken))) == {"finished"}
-
-    claim = table.worker(Meanwhile(table.database, whole)).claim(limit=50)
-    assert claim is not None and claim.rows == ()
-    # One that was put off in between waits as long as that says.
-    table.batch(windows={("daily", TODAY): 7})
-
-    def put_off() -> None:
-        taken = table.claimed()
-        ends = [Checked(row, "pending", LATER) for row in taken.rows]
-        assert set(table.queue.finish(taken, ends)) == {"put_off"}
-
-    claim = table.worker(Meanwhile(table.database, put_off)).claim(limit=50)
-    assert claim is not None and claim.rows == ()
+    table.batch(windows={("daily", TODAY): 7, ("weekly", TODAY): 7})
+    late = table.worker()
+    due = late.due(limit=50)
+    won = table.claimed()
+    before = table.rows()
+    assert late.claim(due) is None and table.rows() == before and table.holds(won) == [True] * 3
+    # One that was finished in between asks for nothing, and one that was put off waits
+    # as long as that says.
+    ends = [_all(won)[0], Checked(won.rows[1], "pending", LATER), Checked(won.rows[2], told=True)]
+    assert table.queue.finish(won, ends) == ["finished", "put_off", "finished"]
+    before = table.rows()
+    assert late.claim(due) is None and table.rows() == before
+    # What is still to be had of them is.
+    table.batch()
+    claim = late.claim(due)
+    assert claim is not None and _only(claim).key == won.rows[0].key
 
 
 def a_stalled_claim_ends_nothing_that_was_asked_for_since(table: Table) -> None:
     table.batch(windows={("daily", TODAY): 7}, workspace=False)
     stalled = table.claimed()
-    late = ([Checked(_only(stalled))], [Checked(_only(stalled), "late", LATER)],
-            [Checked(_only(stalled), told=True)], [])
+    late = ([Checked(_only(stalled))], [Checked(_only(stalled), "late", LATER)], [Checked(_only(stalled), told=True)])
     table.now = stalled.until
     other = table.claimed()
     table.queue.finish(other, _all(other))
@@ -458,7 +424,6 @@ CASES = (
     what_the_settle_path_told_of_is_checked_no_more, a_check_put_off_is_due_again_later,
     the_half_of_a_check_that_was_made_is_not_put_off_with_the_other, a_check_answers_for_no_settle_after_its_claim,
     a_batch_before_the_claim_is_checked_with_it, a_batch_during_a_check_is_checked_after_it,
-    a_batch_at_no_cost_asks_for_no_refill, what_a_claim_did_not_come_to_is_first_in_line,
-    batches_on_both_sides_of_midnight_are_two_rows, a_check_of_a_window_that_is_no_clocks_ends_too, two_that_look_at_once_do_not_both_claim,
+    a_batch_at_no_cost_asks_for_no_refill, batches_on_both_sides_of_midnight_are_two_rows, a_check_of_a_window_that_is_no_clocks_ends_too, two_that_look_at_once_do_not_both_claim,
     a_stalled_claim_ends_nothing_that_was_asked_for_since,
 )

@@ -1279,20 +1279,24 @@ follow-ups are per workspace and per key:
   time a window turns, and a drain that falls behind pages. A batch's size
   counts the workspace's row and one row per key and window instance it booked,
   as it counts the records' tables (§4.4).
-- The control plane's follow-up drain claims rows by writing a claim id on them,
-  16 random bytes, new on every claim and never reused, and when the claim runs
-  out, five minutes later, after which the next claim takes them with a new id.
-  A claimed row keeps its due time, and so its place in line and its lateness.
+- The control plane's follow-up drain claims the rows of one check at a time, the
+  one that has waited longest first, just before it makes it, and ends it at once.
+  A check takes a workspace's row, or a key's rows that are due, one of each window.
+  So a check that takes long, or fails, or whose worker stops, is in no other's way:
+  every process that runs the drain goes on with the others. A claim is an id
+  written on the rows, 16 random bytes, new on every claim and never reused, and
+  when the claim runs out, five minutes later, after which the next claim takes them
+  with a new id. A claimed row keeps its due time, and so its place in line and its
+  lateness.
   The drain reads the current settings and decides: the refill check and the
   milestone for a workspace's row, the budget check for a key's. It reads a
   balance with every charge of those settles booked, which their lease's books
   have before their records are written. It ends a row's check only if the row
   still carries its claim id; one whose generation moved while claimed is due at
   once, so a batch that lands during a check is checked again. A stalled worker
-  finds another claim id or none, and writes nothing of the row's. A worker begins
-  checks for the first half of its claim, a workspace's refill check after its
-  milestone among them, and leaves the rest due. The drain never runs after
-  a refund or a reap, which ask for nothing.
+  finds another claim id or none, and writes nothing of the row's. A workspace's
+  refill check is made before its milestone, so that no milestone is in its way.
+  The drain never runs after a refund or a reap, which ask for nothing.
 - Today's refill check, its milestones and its budget check are never made for a
   marked row, whatever the settings say by then: after a rollback (§4.1) a
   gateway's late copy of a settle finds its row settled and is answered as today,
@@ -1335,11 +1339,11 @@ follow-ups are per workspace and per key:
   as told, so a crash in between sends it twice and never not at all, and a row
   once told asks for no more checks. Just before it is sent the worker looks
   that the row is still its own and that nobody was told of it, and once it is
-  the row is marked at once, before the rest of the claim is checked. An email
-  that the sender refuses is sent again, unless the owner's address is one that
-  no mail can have, or one that we send nothing to since mail to it bounced or was
-  complained of. That ends the check, as it does today, and it stays ended if the
-  address is let in again.
+  the row is marked at once. An email that was not sent is sent again five minutes
+  later, unless the owner's address is one that no mail can have, or one that we
+  send nothing to since mail to it bounced or was complained of, which the worker
+  looks at before it sends. That ends the check, as it does today, and it stays
+  ended if the address is let in again.
 - A key can have settles of both kinds in one window, and today's path tells of
   it too. The row is where both write that the owner was told: today's path does
   once its email is sent, and only then, as the marker that it writes on the key
@@ -1353,7 +1357,7 @@ follow-ups are per workspace and per key:
   same moment, when a process stops between an email and its mark or the mark
   cannot be written, when the sender takes an email and its answer is lost, when a
   worker stops between that last look at its row and the
-  send until another has made the check, when one claim takes a key's daily row and
+  send until another has made the check, when one check takes a key's daily row and
   another its monthly one, once for each window that today's path told of before
   `TR_FASTPATH_SETTLE_FOLLOWUPS` was on, and at midnight, as today, when a
   process whose clock is a moment behind tells of the day that has ended, and marks

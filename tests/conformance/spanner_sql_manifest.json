@@ -5445,7 +5445,7 @@
     "storage_gcp_counter_dml:key_limit_any_shard_exists": "ababcecd96f7c70c001098060fffbe290f8ea89ded6b5968121f027e310d133c",
     "storage_gcp_key_limit_mirror:_limits_may_not_appear": "d2bbe61232c3ed11c05d35ae33f513b4efdb56484b590a831f7e380872bf4952",
     "storage_gcp_authorize:expired_leased_authorizations": "3f366ed664dc43b29fdb9a058dc48b2c4f45cd180de0923406d01ac217ee0075",
-    "storage_gcp_settle_followups:SpannerSettleFollowups.claim": "05d83f9707861184b12fccc1bad3ebfbcbc9af077162b7730bbf998b144ad3d9"
+    "storage_gcp_settle_followups:SpannerSettleFollowups.due": "1b8bf2d477be833b0bc6d5da1c14428eb14bdeaf571478ad3f10514dc9dbca04"
   },
   "non_google_sql": {
     "analytics_sink:_post_rows:1": {
