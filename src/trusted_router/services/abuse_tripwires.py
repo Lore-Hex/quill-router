@@ -429,7 +429,9 @@ def _only_free_credit(store: Any, workspace_ids: Iterable[str]) -> bool:
     ``_session_funded`` infers payment from acquisition records and spend, which
     can miss one. Unknown is False. So is a paused workspace: its credit may have
     been taken back, and a link to it is worth a look. The pause is read again,
-    because this sweep may have just set it.
+    because this sweep may have just set it. The balances are read one after the
+    other: credit moved between the two in those milliseconds can hide a pair,
+    which is not worth a read across both.
     """
     for workspace_id in workspace_ids:
         try:

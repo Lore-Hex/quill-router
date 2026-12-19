@@ -510,6 +510,18 @@ def test_a_funded_pair_alerts_at_two(
     assert [tags["abuse_signal"] for _, _, tags in alerts] == ([signal] if signal else [])
 
 
+@pytest.mark.parametrize(("extra", "alerted"), [(0, 0), (1, 1)])
+def test_the_ledger_limit_for_a_pair_is_the_free_credit(
+    monkeypatch: pytest.MonkeyPatch, extra: int, alerted: int,
+) -> None:
+    alerts = _capture(monkeypatch)
+    pair = [_workspace("e1@example.com"), _workspace("e2@example.com")]
+    for workspace_id in pair:
+        STORE.target.credit_money[workspace_id].total_credits_microdollars = 300_000 + extra
+    _pair_sweep(pair, 0)
+    assert len(alerts) == alerted
+
+
 @pytest.mark.parametrize("why", ["paid", "paid and spent", "paused", "deleted", "ledger unreadable", "no ledger"])
 def test_a_pair_that_may_have_paid_still_alerts(monkeypatch: pytest.MonkeyPatch, why: str) -> None:
     # No purchase on the acquisition record and little spend, as for a customer
