@@ -22,6 +22,7 @@ from trusted_router.catalog import endpoints_for_model
     ("venice", "z-ai/glm-5", "2026-12-01"),
     ("venice", "z-ai/glm-5.1", "2026-12-01"),
     ("venice", "qwen/qwen3-235b-a22b-thinking-2507", "2026-12-03"),
+    ("venice", "z-ai/glm-5-turbo", "2026-12-19"),
     ("telnyx", "z-ai/glm-5.2", "2026-12-08"),
     ("atlas-cloud", "xiaomi/mimo-v2.5-pro", "2026-12-15"),
     ("relace", "moonshotai/kimi-k3", "2026-12-17"),
