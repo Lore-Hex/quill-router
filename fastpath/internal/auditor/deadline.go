@@ -373,6 +373,43 @@ func (s boundPendingStore) RetiredStaged(ctx context.Context, limit int) ([]stor
 	})
 }
 
+// boundSettleRowStore is the settle writer's SettleRowStore, each call under
+// the deadline.
+type boundSettleRowStore struct {
+	s SettleRowStore
+	bound
+}
+
+func (s boundSettleRowStore) ReadSettleAuthorizations(ctx context.Context, ids []string) (map[string]store.CompareAuthRow, error) {
+	return call(s.bound, ctx, "settle authorizations", "", func(ctx context.Context) (map[string]store.CompareAuthRow, error) {
+		return s.s.ReadSettleAuthorizations(ctx, ids)
+	})
+}
+
+func (s boundSettleRowStore) ReadSettleReservations(ctx context.Context, ids []string) (map[string]store.CompareReservationRow, error) {
+	return call(s.bound, ctx, "settle reservations", "", func(ctx context.Context) (map[string]store.CompareReservationRow, error) {
+		return s.s.ReadSettleReservations(ctx, ids)
+	})
+}
+
+func (s boundSettleRowStore) ReadSettleGenerations(ctx context.Context, ids []string) (map[string]store.CompareGenerationRow, error) {
+	return call(s.bound, ctx, "settle generations", "", func(ctx context.Context) (map[string]store.CompareGenerationRow, error) {
+		return s.s.ReadSettleGenerations(ctx, ids)
+	})
+}
+
+func (s boundSettleRowStore) ReadKeyUsageShards(ctx context.Context, keyHashes []string) (map[string]int64, error) {
+	return call(s.bound, ctx, "settle keys", "", func(ctx context.Context) (map[string]int64, error) {
+		return s.s.ReadKeyUsageShards(ctx, keyHashes)
+	})
+}
+
+func (s boundSettleRowStore) WriteSettles(ctx context.Context, won []store.WonSettle) (store.SettleWrites, error) {
+	return call(s.bound, ctx, "write settles", "", func(ctx context.Context) (store.SettleWrites, error) {
+		return s.s.WriteSettles(ctx, won)
+	})
+}
+
 // boundStagingStore is the stager's StagingStore, each call under the
 // deadline.
 type boundStagingStore struct {

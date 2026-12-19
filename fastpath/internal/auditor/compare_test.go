@@ -3255,6 +3255,7 @@ type pythonRows struct {
 	Name      string            `json:"name"`
 	Authorize []pythonStatement `json:"authorize"`
 	Settle    []pythonStatement `json:"settle"`
+	Rest      []pythonStatement `json:"rest"`
 }
 
 type pythonStatement struct {

@@ -35,6 +35,8 @@ type StagedRecord struct {
 	// StageRecords adds each distinct one to tr_lease_staged.origins, in the
 	// order they are staged; an empty one leaves those there as they are.
 	Origin string
+	// Origins are those StageRecords has added, which ReadStagedBatch gives.
+	Origins []string
 }
 
 // ErrRetired means the lease has retired: it closed with every pack's work
@@ -261,11 +263,11 @@ func (s *Store) ReadStagedBatch(ctx context.Context, keys ...StagedKey) ([]Stage
 	}
 	var out []StagedRecord
 	err := s.client.Single().ReadWithOptions(ctx, "tr_lease_staged", spanner.KeySets(set...),
-		[]string{"authorization_id", "record_digest", "workspace_id", "lease_id", "body", "message_id", "publish_time"},
+		[]string{"authorization_id", "record_digest", "workspace_id", "lease_id", "body", "message_id", "publish_time", "origins"},
 		&spanner.ReadOptions{RequestTag: stagingTag}).Do(func(row *spanner.Row) error {
 		var r StagedRecord
 		if err := row.Columns(&r.AuthorizationID, &r.Digest, &r.Ref.Workspace, &r.Ref.LeaseID, &r.Body, &r.MessageID,
-			&r.PublishTime); err != nil {
+			&r.PublishTime, &r.Origins); err != nil {
 			return err
 		}
 		out = append(out, r)

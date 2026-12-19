@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"time"
@@ -33,6 +34,47 @@ func KeyUsageShard(authorizationID string, shards int64) (int64, error) {
 	}
 	sum := sha256.Sum256([]byte(authorizationID))
 	return int64(binary.BigEndian.Uint64(sum[:8]) % uint64(shards)), nil // #nosec G115 -- under 64
+}
+
+// ReadKeyUsageShards reads how many shards of usage counters each key has, from
+// the key itself by primary key, as key_usage_shard_count in
+// src/trusted_router/storage_gcp_counters.py has it. A deleted key, and one
+// whose count Python would refuse, has one, as Python's leased settle takes it
+// for (LeasedKeyUsageShardCache): shard 0 takes the usage, or no row does.
+func (s *Store) ReadKeyUsageShards(ctx context.Context, keyHashes []string) (map[string]int64, error) {
+	out := make(map[string]int64, len(keyHashes))
+	set := make([]spanner.KeySet, 0, len(keyHashes))
+	for _, hash := range keyHashes {
+		if _, seen := out[hash]; !seen {
+			out[hash] = 1
+			set = append(set, spanner.Key{"api_key", hash})
+		}
+	}
+	if len(set) == 0 {
+		return out, nil
+	}
+	ro := s.client.Single()
+	defer ro.Close()
+	err := ro.ReadWithOptions(ctx, "tr_entities", spanner.KeySets(set...), []string{"id", "body"},
+		&spanner.ReadOptions{RequestTag: tag("settle-keys")}).Do(func(row *spanner.Row) error {
+		var hash, body string
+		if err := row.Columns(&hash, &body); err != nil {
+			return err
+		}
+		var key struct {
+			Shards *int64 `json:"usage_shard_count"`
+			Strict bool   `json:"budget_strict"`
+		}
+		if json.Unmarshal([]byte(body), &key) == nil && key.Shards != nil && *key.Shards >= 1 &&
+			*key.Shards <= keywindow.MaxShards && !key.Strict {
+			out[hash] = *key.Shards
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // usageRow is one usage counter of a key's row.

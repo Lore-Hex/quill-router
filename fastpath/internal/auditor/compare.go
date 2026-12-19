@@ -620,14 +620,20 @@ func (w *compareWindow) count(s packSettle, read readRecord, c *settleCompare) {
 	for _, name := range diffs.list {
 		w.diffFields[name]++
 	}
-	if shown := diffs.list; len(shown) > 0 {
-		suffix := ""
-		if len(shown) > maxAlertFields {
-			shown, suffix = shown[:maxAlertFields], fmt.Sprintf(",+%d", len(shown)-maxAlertFields)
-		}
-		subject += " diff=" + strings.Join(shown, ",") + suffix
+	w.alert(subject+shownDiffs(diffs.list), AlertRecordCompareDiff)
+}
+
+// shownDiffs are the names that an alert's subject gives of what differs, at
+// most maxAlertFields of them and how many more there are.
+func shownDiffs(names []string) string {
+	if len(names) == 0 {
+		return ""
 	}
-	w.alert(subject, AlertRecordCompareDiff)
+	suffix := ""
+	if len(names) > maxAlertFields {
+		names, suffix = names[:maxAlertFields], fmt.Sprintf(",+%d", len(names)-maxAlertFields)
+	}
+	return " diff=" + strings.Join(names, ",") + suffix
 }
 
 func formatCounts(m map[string]int) string {
