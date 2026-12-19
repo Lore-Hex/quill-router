@@ -539,16 +539,16 @@ ALTER TABLE tr_lease_staged ADD COLUMN origins ARRAY<STRING(32)>;
 CREATE INDEX tr_lease_staged_by_lease ON tr_lease_staged (workspace_id, lease_id);
 
 -- The winners the auditor could not write to their rows (section 4.4): a
--- record that cannot be read or is not its row's, a row that is
--- missing or settled otherwise, or rows that Spanner refuses; and those it wrote
--- but for the usage of a key with no counters. authorization_id is the lease's id for it,
--- which the pack has, and not its row's. winner is the pack's entry, with its
--- digest, origin and publish interval; record is the staged record, if there
--- was one. searched_to is not used. Not a child of the lease, so it does not
--- expire with it, and no policy deletes a row: the transaction that settles the
--- authorization does, or a person. Empty while all is well, and
--- as large as what went wrong otherwise, so it is read a page at a time, by
--- key.
+-- record that cannot be read or is not its row's, or a row that is missing, not
+-- as it was written, or settled otherwise; and those it wrote but for the usage
+-- of a key with no counters. One whose rows Spanner refuses is not here: it waits
+-- in its pack. authorization_id is the lease's id for it, which the pack has, and
+-- not its row's. winner is the pack's entry, with its digest, origin and publish
+-- interval, and record the staged record, which every entry has. searched_to is
+-- not used. Not a child of the lease, so it does not expire with it, and no policy
+-- deletes a row: the transaction that settles the authorization does, or a
+-- person. Empty while all is well, and as large as what went wrong otherwise, so
+-- it is read a page at a time, by key.
 CREATE TABLE tr_lease_quarantine (
   authorization_id STRING(64) NOT NULL,
   workspace_id STRING(64) NOT NULL,
@@ -572,8 +572,9 @@ CREATE TABLE tr_lease_quarantine (
 -- charged. It is never deleted, so no generation comes again.
 --
 -- A key has a row for each window instance its usage was booked in, for its
--- budget check: total is what it has used there, and alerted says that its owner
--- was told, by the check or by the settle path. It outlives the instance, so that
+-- budget check: total is the most it was found to have used there until alerted,
+-- which says that its owner was told, by the check or by the settle path, with
+-- what the one that told last had read. It outlives the instance, so that
 -- no one is told twice, and goes forty days after the instance began, though not
 -- while its check is still to be made.
 --
@@ -598,7 +599,8 @@ CREATE TABLE tr_settle_followup (
   total INT64,
   alerted BOOL NOT NULL DEFAULT (FALSE),
   expires_at TIMESTAMP AS (
-    IF(key_hash = '' OR due_at IS NOT NULL, NULL, TIMESTAMP_ADD(window_start, INTERVAL 40 DAY))
+    IF(key_hash = '' OR due_at IS NOT NULL OR window_start >= TIMESTAMP '9999-01-01 00:00:00+00', NULL,
+      TIMESTAMP_ADD(window_start, INTERVAL 40 DAY))
   ) STORED,
   due_shard INT64 NOT NULL AS (
     MOD(MOD(FARM_FINGERPRINT(CONCAT(workspace_id, '#', key_hash)), 16) + 16, 16)

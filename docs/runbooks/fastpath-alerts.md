@@ -106,7 +106,7 @@ page names does not change.
 | `unknown_record_kind` | The stager dropped a record topic message of no kind it knows. | A node on another release is one cause: check that every node runs the pinned release (`fastpath-deploy.md`). |
 | `full_record_of_no_authorization` | The stager dropped a full record that was empty or whose authorization names no lease. | Read the subject's records. A winner that needed the record leaves its pack's work waiting, and `pending_work_overdue` follows. |
 | `full_record_of_no_lease` | The stager dropped a full record of a lease the store does not have: never granted, or gone seven days after its close with its work done. | The second is the normal end of a redelivery. Otherwise as `full_record_of_no_authorization`. |
-| `unreadable_pending_work` | A winner's pending work cannot be read. | Its pack's work stays pending and its lease does not retire. Money is unaffected. Fix the cause, then the pack completes. |
+| `unreadable_pending_work` | A winner's pending work cannot be read. The subject is its authorization's id in the lease; with `-write-settles` then `pack=`, and `winners=` with how many of the pack's are so, told again each hour. | Its pack's work stays pending and its lease does not retire; with `-write-settles` the pack's other winners are written meanwhile. Money is unaffected. Fix the cause, then the pack completes. |
 | `no_boot_binding` | A winner's boot binding is stated by no record. | Its records are written without one, which no boot matches, and its pack completes. Money is unaffected. Find which record or refund left it out. |
 | `drain_overdue` | A lease is still draining past its holds' longest life and the grace. | Find why with `status`. A fleet must not stop while it drains (`fastpath-turn-off.md`). |
 | `pending_work_overdue` | A pack's pending work was not done in ten minutes; told again each hour until it is. The subject is the pack, `WORKSPACE/LEASE@VERSION`. | The pending worker logs a failed Spanner call by its class alone (`auditor: spanner write records failed: Unavailable`, see [The auditor's own lines](#the-auditors-own-lines)), not the error's text; a pack waiting on a record not yet staged logs nothing. The alerts above, on the same subject or lease, name the causes it knows. `status` shows the workspace's pending packs and staged records; a winner whose full record is not staged waits for it, however late it is, and the pack's other winners are written meanwhile (with `-write-settles`): see [A winner whose record is not staged](#a-winner-whose-record-is-not-staged). |
@@ -848,9 +848,11 @@ refuses: it is tried again each sweep, and is written once the cause is mended.
    ```
 
    If all of them have, no record is missing: what holds up the pack is a write
-   or a publish that fails, or rows that Spanner refuses (`refused` in the
-   `settle rows:` line, and an `auditor: settle rows refused:` line with the
-   settle and the class of Spanner's error), and the auditor's own lines say which.
+   that fails (`auditor: spanner write settles failed:` or `write records failed:`
+   with its class), a publish that does (`auditor: publishing a pack's outcomes
+   failed:`), rows that Spanner refuses (`refused` in the `settle rows:` line, and an
+   `auditor: settle rows refused:` line with the settle and the class of Spanner's
+   error), or a winner whose work cannot be read (`unreadable_pending_work`).
 3. If the `stager` subscription still has messages older than `acked`, it is
    behind, and the record is most likely among them: see
    [Subscription lag](#subscription-lag). It is staged and written by itself.
@@ -862,7 +864,9 @@ refuses: it is tried again each sweep, and is written once the cause is mended.
    and whose `data` has that SHA-256. A reap's has no `began`, nor has a settle's
    that came by a front door of an older release: begin when the first request
    of the lease was admitted (the earliest `created_at` among its rows, step 6),
-   and go on to the newest file.
+   and go on to the newest file. Its rows go 30 days after they are settled, so if
+   any may have gone, begin with the archive's first file instead: it keeps every
+   file there was.
 5. Publish the message's `data` to the `records` topic again, byte for byte, with
    the same attributes. The stager stages it and the next sweep writes the winner.
    A wrong one does no harm, since a pack takes only the bytes that its digest
@@ -1019,10 +1023,14 @@ sudo journalctl -u fastpath --since '-1h' --no-pager | grep -E 'auditor:|stopped
   `usage_unbooked`, with their rows written).
 - `auditor: settle rows refused: AUTHORIZATION lease_auth=ID error=CLASS`, a
   settle whose rows Spanner refuses when they are sent alone, told again each
-  hour: `FailedPrecondition` or `NotFound` points at a table that is not as the
-  release needs it, `OutOfRange` or `InvalidArgument` at a value of that settle's,
+  hour: `FailedPrecondition` points at a table that is not as the release needs
+  it, `OutOfRange` or `InvalidArgument` at a value of that settle's,
   `AlreadyExists` at a row of its that is there already. It waits in its pack
-  and is tried each sweep; `pending_work_overdue` pages for as long.
+  and is tried each sweep; `pending_work_overdue` pages for as long. Any other
+  failure, such as `NotFound` for a table or a column that is not there, says
+  nothing of one settle and has the line of a failed Spanner call alone.
+- `auditor: publishing a pack's outcomes failed: CLASS`, an outcome that the
+  `records` topic did not acknowledge: the pack's records wait for the next sweep.
 - the watchdog's lines above.
 
 ### The auditor's minute summary line

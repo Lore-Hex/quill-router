@@ -12,13 +12,13 @@ that owns the payments and the email. It reads the settings as they are now.
   of its own: it pays if the balance is below the level it is refilled at, and no
   payment is under way. Its Stripe key is the workspace and the generation of the
   last batch that charged, which never comes again, so that check pays once,
-  however often it is made, and one that a later batch asks for has another key. Just
-  before it the worker looks that the row is still its own: another may have made
-  the check, and found nothing to pay.
+  however often it is made and by whom, and one that a later batch asks for has
+  another key.
 - A key's rows: a budget check of each window instance, against the key's total
   in it as the row has it, so a crossing just before midnight is told of after.
-  Its email is sent before the row says so, and so is sent twice rather than not
-  at all. One email tells of all the windows that one claim took.
+  Just before its email goes the worker looks that the row is still its own. The
+  email is sent before the row says so, and so is sent twice rather than not at
+  all. One email tells of all the windows that one claim took.
 
 No check holds up another, and the half of a workspace's that was made is not made
 again with the half that was not. A check that cannot be made is put off for as
@@ -106,13 +106,13 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups 
         raise RuntimeError("the settle follow-ups are the control plane's")
     queue = queue if queue is not None else settle_followups()
     counts: Counter[str] = Counter()
-    began = queue.clock()
+    began, once = queue.clock(), _once_an_hour(queue.clock)
     for _ in range(CLAIMS_PER_PASS):
         claim = queue.claim(limit=ROWS_PER_CLAIM)
         if claim is None:
             break
-        with alerts_once(_once_an_hour(queue.clock)):
-            _alert_late(claim, queue.clock())
+        with alerts_once(once):
+            _alert_late(claim)
             for part, checked in _check(claim, settings, queue):
                 ended = queue.finish(part, checked)
                 # Told of once it is written: a batch that landed meanwhile has asked
@@ -134,18 +134,21 @@ def drain_settle_followups(settings: Settings, *, queue: SpannerSettleFollowups 
 def _check(
     claim: Claim, settings: Settings, queue: SpannerSettleFollowups,
 ) -> Iterator[tuple[Claim, list[Checked]]]:
-    """Make the checks of a claim, until the claim runs out, and give the parts of
-    it to finish. The rows that an email told of are one at once: the others' checks
-    can take until another worker may claim them, and send it again. All the rest is
-    the last, where finish lets go of what was not come to, which keeps its place in
-    line."""
+    """Begin the checks of a claim for half of its time, so that the last has the
+    other half to end in, and give the parts of it to finish. The rows that an email
+    told of are one at once: the others' checks can take until another worker may
+    claim them, and send it again. All the rest is the last, where finish lets go of
+    what was not come to, which keeps its place in line."""
+    def in_time() -> bool:
+        return queue.clock() < claim.until - timedelta(seconds=CLAIM_SECONDS / 2)
+
     made: list[Checked] = []
     told: set[Key] = set()
     for rows in _together(claim.rows):
-        if queue.clock() >= claim.until:
+        if not in_time():
             break
         checked = _check_budgets(rows, claim, settings, queue) if rows[0].key_hash else [
-            _check_workspace(rows[0], claim, settings, queue)]
+            _check_workspace(rows[0], settings, in_time)]
         if any(check.told for check in checked):
             told.update(row.key for row in rows)
             yield replace(claim, rows=tuple(rows)), checked
@@ -182,11 +185,12 @@ def _check_budgets(
     return [Checked(row, told=each) for row, each in zip(rows, told, strict=True)]
 
 
-def _check_workspace(
-    row: Followup, claim: Claim, settings: Settings, queue: SpannerSettleFollowups,
-) -> Checked:
+def _check_workspace(row: Followup, settings: Settings, in_time: Callable[[], bool]) -> Checked:
     """Record the milestones and make the refill check, each if it is still to be,
-    and neither for the other."""
+    and neither for the other: where the first took what time there was, the second
+    is due again at once. The refill check needs no look whether the row is
+    still the claim's: whenever it is made, and by whom, it pays only if the balance
+    is below its level as the payment is claimed, and once under its key."""
     failed, wait = "", PUT_OFF
     if row.called_at is not None:
         try:
@@ -197,9 +201,9 @@ def _check_workspace(
     recorded = not failed
     if row.refill_generation is None:
         return Checked(row, failed, wait, recorded=recorded)
+    if not in_time():
+        return Checked(row, failed or "no_time", timedelta(0), recorded=recorded)
     try:
-        if not queue.holds(claim, [row]):
-            return Checked(row, "claim_lost", wait, recorded=recorded)
         outcome = maybe_charge_after_settle(
             row.workspace_id, settings=settings,
             idempotency_key=f"auto-refill-followup:{row.workspace_id}:{row.refill_generation}",
@@ -220,14 +224,24 @@ def _failed(row: Followup, exc: Exception) -> str:
 
 def _once_an_hour(clock: Callable[[], datetime]) -> Callable[[list[str]], bool]:
     """Every control process in every region runs this drain over the same rows:
-    the first to raise an alert in an hour raises it for all."""
-    return lambda fingerprint: STORE.record_webhook_event_once(
-        "settle-followups-alert", f"{'|'.join(fingerprint)}@{clock():%Y-%m-%dT%H}"
-    )
+    the first to raise an alert in an hour raises it for all. A pass asks for each
+    once an hour, however many of its rows call for it."""
+    asked: set[str] = set()
+
+    def first(fingerprint: list[str]) -> bool:
+        alert = f"{'|'.join(fingerprint)}@{clock():%Y-%m-%dT%H}"
+        if alert in asked:
+            return False
+        asked.add(alert)
+        return STORE.record_webhook_event_once("settle-followups-alert", alert)
+
+    return first
 
 
-def _alert_late(claim: Claim, now: datetime) -> None:
-    late = max(((now - row.due_at).total_seconds() for row in claim.rows), default=0)
+def _alert_late(claim: Claim) -> None:
+    """As of the claim: this worker may have stopped since, and another made the checks."""
+    claimed_at = claim.until - timedelta(seconds=CLAIM_SECONDS)
+    late = max(((claimed_at - row.due_at).total_seconds() for row in claim.rows), default=0)
     if late >= LATE_AFTER_SECONDS:
         ops_alert(
             f"ALERT settle follow-ups late overdue_seconds={int(late)}; the refill checks, budget "

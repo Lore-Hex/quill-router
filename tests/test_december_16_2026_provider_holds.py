@@ -1,7 +1,7 @@
 """Stale discovery must not re-enable an operator hold after a timed hold expires."""
 import pytest
 
-from tests.provider_holds import committed_route_taken_down
+from tests.provider_holds import committed_route_taken_down, manifest_rows
 from trusted_router import catalog_ingest
 from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.catalog_data import ModelEndpoint
@@ -76,13 +76,20 @@ def test_a_rejected_operator_key_holds_managed_routes_only(monkeypatch: pytest.M
     }
 
 
-def test_inceptron_managed_routes_stay_dark_until_its_key_is_replaced() -> None:
-    assert PREPAID_PROVIDER_HOLD_REASONS.get("inceptron") == "operator-credential-rejected"
-    assert not [key for key in MODEL_ENDPOINTS if key.endswith("@inceptron/prepaid")]
-    assert not rotation_candidates().get("inceptron")
-    # The models stay on sale at their other hosts.
-    for model in ("z-ai/glm-5.3", "moonshotai/kimi-k2.6", FLASH + "-1017"):
-        assert any(key.startswith(f"{model}@") and key.endswith("/prepaid") for key in MODEL_ENDPOINTS)
+def test_inceptron_managed_routes_return_with_the_replacement_key() -> None:
+    assert "inceptron" not in PREPAID_PROVIDER_HOLD_REASONS
+    # The hold covered every route at once. The refresh may later turn off any
+    # one of them, for any reason, so ask only that some listed model is sold.
+    listed = [row["id"] for row in manifest_rows("inceptron") if row.get("routable") is not False]
+    on_sale = [model for model in listed if f"{model}@inceptron/prepaid" in MODEL_ENDPOINTS]
+    assert on_sale or not listed
+    assert rotation_candidates().get("inceptron") or not listed
+
+
+def test_wandb_managed_routes_stay_dark_until_its_key_is_replaced() -> None:
+    assert PREPAID_PROVIDER_HOLD_REASONS.get("wandb") == "operator-credential-rejected"
+    assert not [key for key in MODEL_ENDPOINTS if key.endswith("@wandb/prepaid")]
+    assert not rotation_candidates().get("wandb")
 
 
 def _served(monkeypatch: pytest.MonkeyPatch) -> set[str]:

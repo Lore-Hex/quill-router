@@ -89,16 +89,20 @@ func (s *fakeSettles) WriteSettles(_ context.Context, won []store.WonSettle) (st
 	out := store.SettleWrites{Missed: s.missed}
 	for _, w := range won {
 		result := store.SettleResult{Done: store.SettleWritten}
-		if w.Rows == nil {
-			result = store.SettleResult{Done: store.SettleQuarantined, Reason: w.Unwritable}
-		} else if s.auths[w.Row].Settled {
+		if row := s.auths[w.Row]; row.Settled && row.FinalizationOutcome == text("settled") &&
+			row.FinalizedCostMicrodollars.Int64 == w.Winner.Charge && w.Unwritable != store.QuarantineNotItsRow {
 			result = store.SettleResult{Done: store.SettleAlready}
+		} else if w.Rows == nil {
+			result = store.SettleResult{Done: store.SettleQuarantined, Reason: w.Unwritable}
 		}
 		if s.answer != nil {
 			result = s.answer(w)
 		}
 		if result.Done == store.SettleWritten {
 			s.settle(w)
+		}
+		if s.kept[w.Winner.AuthorizationID] == store.QuarantineUnbooked {
+			result.Reason = store.QuarantineUnbooked
 		}
 		if delete(s.kept, w.Winner.AuthorizationID); result.Reason != "" {
 			if s.kept == nil {
@@ -413,11 +417,6 @@ func TestSettleWriterLeavesAloneWhatIsNotItsToWrite(t *testing.T) {
 	b.unmark(t, rec.AuthorizationID)
 	b.none(t, settleTally{unmarked: 1})
 
-	// One of its own, which a node wrote and then died.
-	b = newSettleBench(t)
-	b.asWon(t, b.seed(t, "lease-1", older))
-	b.none(t, settleTally{already: 1})
-
 	// With the short record, too, which Python writes while it sends no full one.
 	b = newSettleBench(t)
 	rec = b.seed(t, "lease-1", older)
@@ -445,6 +444,20 @@ func TestSettleWriterLeavesAloneWhatIsNotItsToWrite(t *testing.T) {
 			b.writer.take() != (settleTally{}) {
 			t.Errorf("a %s: %v, sent %+v, told %v, finished with %v", kind, err, b.store.sent, b.alerts, b.work.rows)
 		}
+	}
+}
+
+// A row that a node wrote, which then died, is the store's to find written: what a
+// marked one is held to is there alone.
+func TestSettleWriterAsksTheStoreWhetherItsOwnAreWritten(t *testing.T) {
+	b := newSettleBench(t)
+	rec := b.seed(t, "lease-1", loadFullRecordVectors(t)[0].Record)
+	b.asWon(t, rec)
+	if got := b.only(t); got.Rows != nil || got.Unwritable != store.QuarantineSettledOtherwise || got.Row != rec.AuthorizationID {
+		t.Errorf("given %+v", got)
+	}
+	if tally := b.writer.take(); tally != (settleTally{already: 1}) || len(b.alerts) != 0 || len(b.store.kept) != 0 || !b.work.rows["lease-1"] {
+		t.Errorf("%+v, told %v, kept %v", tally, b.alerts, b.store.kept)
 	}
 }
 
@@ -1201,6 +1214,43 @@ func TestThePacksGroupsShareWhatMayBeRefused(t *testing.T) {
 	}
 }
 
+// A pack of more groups than may be refused in a sweep has no more refused, and each
+// group has its turn: those that one sweep did not come to are the next one's first.
+func TestNoMoreIsRefusedInASweepThanMayBe(t *testing.T) {
+	defer func(was int) { recordBatch.bytes = was }(recordBatch.bytes)
+	const groups = maxRefused + maxRefused/2
+	b := newPackBench(t, groups)
+	recordBatch.bytes = 1 // A record each.
+	b.store.fail = func(won []store.WonSettle) error {
+		if won[0].Winner.AuthorizationID == fmt.Sprintf("lease-%03d", groups-1) {
+			return nil
+		}
+		return status.Error(codes.InvalidArgument, "")
+	}
+	asked := map[string]int{}
+	for sweep := range 3 {
+		b.store.sent = nil
+		b.do(t, false)
+		taken := 0
+		for _, won := range b.store.sent {
+			if asked[won[0].Winner.AuthorizationID]++; b.under().rows[won[0].Winner.AuthorizationID] {
+				taken++
+			}
+		}
+		if len(b.store.sent)-taken != maxRefused {
+			t.Errorf("sweep %d: %d refused, %d taken", sweep, len(b.store.sent)-taken, taken)
+		}
+	}
+	for i := range groups - 1 {
+		if n := asked[fmt.Sprintf("lease-%03d", i)]; n < 2 || n > 3 {
+			t.Errorf("settle %d was sent %d times in three sweeps", i, n)
+		}
+	}
+	if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{fmt.Sprintf("lease-%03d", groups-1): 2}) {
+		t.Errorf("wrote %v", got)
+	}
+}
+
 // However many of a batch are refused, and whichever, each of the others is written
 // after a few sweeps, and none that is refused is taken for done.
 func TestSettleWriterComesToEverySettleThatCanBeWritten(t *testing.T) {
@@ -1253,6 +1303,23 @@ func TestSettleWriterDoesNotSplitWhatIsNotRefused(t *testing.T) {
 		b.store.fail = func([]store.WonSettle) error { return err }
 		if got := b.write(b.winners()); !errors.Is(got, err) || len(b.store.sent) != 1 || len(b.work.rows) != 0 {
 			t.Errorf("%v: %v, sent %d batches, finished with %v", err, got, len(b.store.sent), b.work.rows)
+		}
+	}
+	// One that comes after a refusal ends it too, and those refused before it wait.
+	{
+		b := newSettleBench(t)
+		b.seedMany(t, 4)
+		b.store.fail = func(won []store.WonSettle) error {
+			if len(won) == 4 {
+				return status.Error(codes.InvalidArgument, "")
+			}
+			return errStopped
+		}
+		if got := b.write(b.winners()); !errors.Is(got, errStopped) || len(b.store.sent) != 2 {
+			t.Errorf("%v, sent %d batches", got, len(b.store.sent))
+		}
+		if tally := b.writer.take(); tally != (settleTally{refused: 4}) {
+			t.Errorf("%+v", tally)
 		}
 	}
 	// Nor is one that came as the process stops.
@@ -1392,11 +1459,13 @@ func TestSettleWriterNeedsItsStoreAndKeys(t *testing.T) {
 // winners that each read asked of.
 type stagedSome struct {
 	fakePending
-	staged    map[string]store.StagedRecord
-	read      [][]string
-	marked    []int64
-	wrote     []store.LeaseRecord
+	staged map[string]store.StagedRecord
+	read   [][]string
+	marked []int64
+	wrote  []store.LeaseRecord
+	// failWrite is what the writes of records after the first few fail with.
 	failWrite error
+	writes    int
 	dropped   []string
 }
 
@@ -1419,7 +1488,7 @@ func (s *stagedSome) ReadStagedUpTo(_ context.Context, size int, keys ...store.S
 }
 
 func (s *stagedSome) WriteRecords(_ context.Context, records []store.LeaseRecord) error {
-	if s.failWrite != nil {
+	if s.writes--; s.failWrite != nil && s.writes < 0 {
 		return s.failWrite
 	}
 	s.wrote = append(s.wrote, records...)
@@ -1475,12 +1544,24 @@ func newPackBench(t *testing.T, n int) *packBench {
 	}
 	p, err := NewPending(PendingConfig{Store: b.pending, Records: b.topic, Every: time.Hour, Limit: 1, Wait: time.Second,
 		Alert:   func(subject, what string) { b.alerts = append(b.alerts, what+": "+subject) },
+		Clock:   func() time.Time { return b.now },
 		Settles: &SettleRowsConfig{Store: b.store, Open: openTest}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	b.p = p
 	return b
+}
+
+// digest is the i-th winner's record's.
+func (b *packBench) digest(i int) []byte {
+	return b.pending.staged[b.pack.Winners[i].AuthorizationID].Digest
+}
+
+// under is what is done of its pack, while it is not done.
+func (b *packBench) under() *packWork {
+	work, _ := b.p.under.Load(packKey(b.ref, b.pack.CommitVersion))
+	return work.(*packWork)
 }
 
 func (b *packBench) do(t *testing.T, want bool) {
@@ -1559,25 +1640,31 @@ func TestAPackWaitsForEachSettlesRows(t *testing.T) {
 	}
 }
 
-// A winner whose work cannot be read is told of, and keeps its pack from being done
-// and no other winner from its work.
+// Winners whose work cannot be read keep their pack from being done, and no other
+// winner from its work. They are told of together, and again each hour.
 func TestAWinnerThatCannotBeReadHoldsUpNoOther(t *testing.T) {
-	b := newPackBench(t, 3)
-	b.pack.Winners[1].Work = json.RawMessage(`{"v":1}`)
-	for range 2 {
+	b := newPackBench(t, 4)
+	b.pack.Winners[1].Work, b.pack.Winners[3].Work = json.RawMessage(`{"v":1}`), json.RawMessage(`{"v":1}`)
+	told := []string{AlertUnreadableWork + ": lease-001 pack=" + packKey(b.ref, 9) + " winners=2"}
+	for _, later := range []time.Duration{0, overdueAgain - 1, 1} {
+		if b.now = b.now.Add(later); later == 1 {
+			told = append(told, told[0])
+		}
 		if done, err := b.p.Do(context.Background(), b.ref, b.pack); done || err == nil {
 			t.Fatalf("done %v, %v", done, err)
 		}
+		if !slices.Equal(b.alerts, told) {
+			t.Errorf("%v later: told %q, want %q", later, b.alerts, told)
+		}
 	}
-	told := AlertUnreadableWork + ": lease-001"
 	if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 2, "lease-002": 2}) ||
-		!slices.Equal(b.alerts, []string{told, told}) || len(b.store.sent) != 1 || len(b.pending.marked) != 0 {
-		t.Errorf("wrote %v, told %q, sent %v, marked %v", got, b.alerts, b.sizes(), b.pending.marked)
+		len(b.store.sent) != 1 || len(b.pending.marked) != 0 {
+		t.Errorf("wrote %v, sent %v, marked %v", got, b.sizes(), b.pending.marked)
 	}
 }
 
-// A winner whose work names no one staged record is asked of no store, where it
-// would fail the read of every other in its group.
+// A winner whose work names no one staged record, or whose id is no row's, is asked of
+// no store, where it would fail the read or the write of every other in its group.
 func TestAWinnerWhoseWorkNamesNoOneRecordHoldsUpNoOther(t *testing.T) {
 	digest := func(n int) string { return base64.StdEncoding.EncodeToString(make([]byte, n)) }
 	for name, change := range map[string]func(*store.Winner){
@@ -1587,8 +1674,13 @@ func TestAWinnerWhoseWorkNamesNoOneRecordHoldsUpNoOther(t *testing.T) {
 			w.Work = json.RawMessage(`{"v":1,"digest":"` + digest(32) + `","digest":"` + digest(32) + `"}`)
 		},
 		"a long id": func(w *store.Winner) { w.AuthorizationID = strings.Repeat("a", maxKeyLength+1) },
+		// As a line has one that is too long.
+		"a clipped id": func(w *store.Winner) { w.AuthorizationID = clipped(strings.Repeat("a", maxKeyLength+1)) },
 	} {
-		for _, kind := range []string{"settle", "reap"} {
+		for _, kind := range []string{"settle", "reap", "refund", "release"} {
+			if unstaged := kind == "refund" || kind == "release"; unstaged && !strings.HasSuffix(name, " id") {
+				continue
+			}
 			b := newPackBench(t, 3)
 			b.pack.Winners[1].Kind = kind
 			change(&b.pack.Winners[1])
@@ -1597,7 +1689,8 @@ func TestAWinnerWhoseWorkNamesNoOneRecordHoldsUpNoOther(t *testing.T) {
 				t.Errorf("%s of a %s: done %v, %v", name, kind, done, err)
 			}
 			if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 2, "lease-002": 2}) ||
-				!slices.Equal(b.alerts, []string{AlertUnreadableWork + ": " + bad}) || slices.Contains(slices.Concat(b.pending.read...), bad) {
+				!slices.Equal(b.alerts, []string{AlertUnreadableWork + ": " + clipped(bad) + " pack=" + packKey(b.ref, 9) + " winners=1"}) ||
+				slices.Contains(slices.Concat(b.pending.read...), bad) {
 				t.Errorf("%s of a %s: wrote %v, told %q, read %v", name, kind, got, b.alerts, b.pending.read)
 			}
 		}
@@ -1690,10 +1783,22 @@ func (b *packBench) ended(t *testing.T) {
 	if !maps.Equal(b.store.kept, map[string]string{"lease-002": store.QuarantineRowMissing}) {
 		t.Errorf("in quarantine: %v", b.store.kept)
 	}
-	wrote := b.pending.wroteOf()
+	wrote := map[string]bool{}
+	for _, r := range b.pending.wrote {
+		wrote[r.AuthorizationID+"/"+r.Kind] = true
+	}
 	for _, w := range b.pack.Winners {
-		if wrote[w.AuthorizationID] == 0 || !slices.Contains(b.topic.sent, w.AuthorizationID+"/outcome") {
-			t.Errorf("no records of %s, or no outcome: wrote %v, published %v", w.AuthorizationID, wrote, b.topic.sent)
+		kinds := []string{"generation", "activity"}
+		if w.Kind == "refund" {
+			kinds = []string{"disposition"}
+		}
+		for _, kind := range kinds {
+			if !wrote[w.AuthorizationID+"/"+kind] {
+				t.Errorf("no %s record of %s: wrote %v", kind, w.AuthorizationID, wrote)
+			}
+		}
+		if !slices.Contains(b.topic.sent, w.AuthorizationID+"/outcome") {
+			t.Errorf("no outcome of %s: published %v", w.AuthorizationID, b.topic.sent)
 		}
 	}
 	for _, told := range []string{AlertNoBootBinding + ": lease-refund", AlertSettleQuarantined + ": lease-002 reason=row_missing"} {
@@ -1808,6 +1913,41 @@ func TestAPackOfManyWinnersIsReadABatchAtATime(t *testing.T) {
 	if sizes := b.sizes(); !slices.Equal(sizes, []int{store.MaxSettleWinners, 1}) || len(b.pending.read) != 2 ||
 		len(b.pending.wroteOf()) != store.MaxSettleWinners+1 {
 		t.Errorf("sent batches of %v after %d reads", sizes, len(b.pending.read))
+	}
+}
+
+// Each winner is done once its own records are written, whatever becomes of a later
+// batch of the group's: none is written or told of again.
+func TestAWinnerIsDoneOnceItsOwnRecordsAre(t *testing.T) {
+	defer func(was int) { recordBatch.rows = was }(recordBatch.rows)
+	recordBatch.rows = 3
+	b := newPackBench(t, 4)
+	for i := range b.pack.Winners {
+		b.pack.Winners[i].Kind, b.pack.Winners[i].Work = "reap", encoded(Work{V: 1, Digest: b.digest(i)})
+		staged := b.pending.staged[b.pack.Winners[i].AuthorizationID]
+		staged.Body = []byte("{}")
+		b.pending.staged[b.pack.Winners[i].AuthorizationID] = staged
+	}
+	told := func(ids ...int) (out []string) {
+		for _, i := range ids {
+			out = append(out, fmt.Sprintf("%s: lease-%03d", AlertNoBootBinding, i))
+		}
+		return out
+	}
+	// Of 8 records the first 3 are a winner's two and one of the next's.
+	for _, c := range []struct {
+		fail error
+		read int
+		told []string
+	}{{errStopped, 4, told(0)}, {nil, 3, told(0, 1, 2, 3)}} {
+		b.pending.read, b.pending.failWrite, b.pending.writes = nil, c.fail, 1
+		done, err := b.p.Do(context.Background(), b.ref, b.pack)
+		if done != (c.fail == nil) || !errors.Is(err, c.fail) || len(b.pending.read[0]) != c.read || !slices.Equal(b.alerts, c.told) {
+			t.Errorf("done %v, %v, read %v, told %q", done, err, b.pending.read, b.alerts)
+		}
+	}
+	if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 2, "lease-001": 3, "lease-002": 2, "lease-003": 2}) {
+		t.Errorf("wrote %v", got)
 	}
 }
 

@@ -40,8 +40,9 @@ type followUp struct {
 	refill          spanner.NullInt64
 	model, provider spanner.NullString
 	calledAt        spanner.NullTime
-	// A key's: its usage in the window instance, and whether its owner has been
-	// told that it is over a budget there, by the drain or by Python's own settle.
+	// A key's: the most it was found to have used in the window instance, until its
+	// owner has been told that it is over a budget there, by the drain or by
+	// Python's own settle, and whether it has.
 	total   spanner.NullInt64
 	alerted bool
 }
@@ -77,7 +78,10 @@ func (f followUp) with(a asked, now time.Time) followUp {
 	if !f.calledAt.Time.After(a.calledAt.Time) {
 		f.model, f.provider, f.calledAt = a.model, a.provider, a.calledAt
 	}
-	f.total = a.total
+	if !f.total.Valid || a.total.Int64 > f.total.Int64 {
+		// What the instance has used only grows, but a counter can be turned back.
+		f.total = a.total
+	}
 	return f
 }
 

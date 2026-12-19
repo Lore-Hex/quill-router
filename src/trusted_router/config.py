@@ -3211,9 +3211,10 @@ class Settings(BaseSettings):
             if surface in email_surfaces and not self.ses_from_email:
                 missing.append("TR_SES_FROM_EMAIL")
         if self.fastpath_settle_followups and surface in account_surfaces and not (
-            self.storage_backend == "spanner-clickhouse" and self.ses_enabled and all(
+            self.storage_backend == "spanner-clickhouse" and all(
                 (value or "").strip() for value in (
-                    self.stripe_secret_key, self.ses_alert_from_email, self.ses_alert_configuration_set))
+                    self.stripe_secret_key, self.aws_access_key_id, self.aws_secret_access_key,
+                    self.ses_from_email, self.ses_alert_from_email, self.ses_alert_configuration_set))
         ):
             # A process that takes a check must be able to read it, to charge, and
             # to mail as the sender of the budget alerts.

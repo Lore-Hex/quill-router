@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"cloud.google.com/go/spanner"
 
@@ -124,6 +125,7 @@ type Pending struct {
 	// settles writes the marked settles' rows; nil if they are Python's.
 	settles *settleWriter
 	logf    func(format string, args ...any)
+	j       *journal
 }
 
 // NewPending is the pending work with its configuration.
@@ -150,7 +152,7 @@ func NewPending(cfg PendingConfig) (*Pending, error) {
 	}
 	b := bound{d: cmp.Or(cfg.deadline, StoreDeadline), j: newJournal(cfg.logf), calls: cmp.Or(cfg.calls, processCalls)}
 	cfg.Store = boundPendingStore{s: cfg.Store, bound: b}
-	p := &Pending{cfg: cfg, firstSaw: map[string]time.Time{}, told: map[string]time.Time{}, logf: cfg.logf}
+	p := &Pending{cfg: cfg, firstSaw: map[string]time.Time{}, told: map[string]time.Time{}, logf: cfg.logf, j: b.j}
 	if p.logf == nil {
 		p.logf = log.Printf
 	}
@@ -523,16 +525,18 @@ func (p *Pending) Do(ctx context.Context, ref store.LeaseRef, pack store.Pack) (
 		return true, nil
 	}
 	winners := make([]winnerWork, 0, len(pack.Winners))
+	var unread []string
 	var unreadable error
 	for _, w := range pack.Winners {
 		ww := winnerWork{Winner: w, outcome: outcomes[w.Kind]}
 		if err := json.Unmarshal(w.Work, &ww.work); err != nil || ww.work.V != 1 || ww.outcome == "" ||
-			(ww.staged() && (len(ww.work.Digest) == 0 || p.settles != nil && !named(w))) {
-			p.cfg.Alert(w.AuthorizationID, AlertUnreadableWork)
+			(ww.staged() && len(ww.work.Digest) == 0) || p.settles != nil && !named(ww) {
 			unreadable = errors.New("auditor: a winner's pending work cannot be read")
 			if p.settles == nil {
+				p.cfg.Alert(w.AuthorizationID, AlertUnreadableWork)
 				return false, unreadable
 			}
+			unread = append(unread, w.AuthorizationID)
 			continue
 		}
 		winners = append(winners, ww)
@@ -541,6 +545,11 @@ func (p *Pending) Do(ctx context.Context, ref store.LeaseRef, pack store.Pack) (
 	kept, _ := p.under.LoadOrStore(key, newPackWork())
 	work := kept.(*packWork)
 	if p.settles != nil {
+		if now := p.cfg.Clock(); len(unread) > 0 && (work.unread.IsZero() || now.Sub(work.unread) >= overdueAgain) {
+			// One a pack, since a sweep comes back to it every few seconds.
+			work.unread = now
+			p.cfg.Alert(fmt.Sprintf("%s pack=%s winners=%d", clipped(unread[0]), key, len(unread)), AlertUnreadableWork)
+		}
 		every, err := p.workEach(ctx, ref, winners, work)
 		if err = cmp.Or(err, unreadable); err != nil || !every {
 			return false, err
@@ -569,12 +578,12 @@ func (p *Pending) Do(ctx context.Context, ref store.LeaseRef, pack store.Pack) (
 	return true, nil
 }
 
-// named is whether a winner's work names one staged record: with an id that a row can
-// have, and one digest of the one size there is. No read can ask for another, and
-// one that did would hold up the whole group's.
-func named(w store.Winner) bool {
+// named is whether a winner has an id that a row can have, and the work of one with
+// a staged record one digest, of the one size there is. Nothing can be read or
+// written by another, and one that was asked for would hold up the whole group's.
+func named(w winnerWork) bool {
 	digest, _, _, _ := store.SettleWork(w.Work)
-	return digest != nil && clipped(w.AuthorizationID) == w.AuthorizationID
+	return utf8.RuneCountInString(w.AuthorizationID) <= maxKeyLength && (digest != nil || !w.staged())
 }
 
 // packWork is what is done of a pack whose work is not, by the winner's
@@ -587,6 +596,8 @@ type packWork struct {
 	// batches it was given, and refusals how many more it may refuse this sweep.
 	refused        map[string]refusal
 	sent, refusals int
+	// unread is when its winners whose work cannot be read were last told of.
+	unread time.Time
 }
 
 // refusal is what a settle's refusals say of it. The last batch it was refused
@@ -605,15 +616,18 @@ func newPackWork() *packWork {
 // whether every one's is done. It reads and works them in groups, a group at most
 // what one batch of settles' rows takes and its records no more than one write's,
 // so a pack of long records is never held whole; and it reads no record again of a
-// winner that is done, so one that is late costs only its own read each sweep.
+// winner that is done, so one that is late costs only its own read each sweep. The
+// settles that were refused come last, by when they were, so that the groups which
+// a sweep has no refusal left for are the next one's first.
 func (p *Pending) workEach(ctx context.Context, ref store.LeaseRef, winners []winnerWork, work *packWork) (bool, error) {
 	left := slices.DeleteFunc(slices.Clone(winners), func(w winnerWork) bool { return work.done[w.AuthorizationID] })
+	slices.SortStableFunc(left, func(a, b winnerWork) int {
+		return cmp.Compare(work.refused[a.AuthorizationID].turn, work.refused[b.AuthorizationID].turn)
+	})
 	every := true
 	work.refusals = maxRefused
 	for len(left) > 0 {
 		n := min(len(left), store.MaxSettleWinners)
-		// What may be refused is shared by the groups left, and each has one at least.
-		share := max(work.refusals*n/len(left), 1)
 		group := slices.Clone(left[:n])
 		left = left[n:]
 		keys, take := stagedKeys(group)
@@ -623,15 +637,20 @@ func (p *Pending) workEach(ctx context.Context, ref store.LeaseRef, winners []wi
 		}
 		take(records)
 		if more {
-			// The read ended before these: they are the next groups'.
+			// The read ended before these: they are the next group's.
+			var next []winnerWork
 			group = slices.DeleteFunc(group, func(w winnerWork) bool {
 				if w.staged() && !w.found {
-					left = append(left, w)
+					next = append(next, w)
 					return true
 				}
 				return false
 			})
+			left = append(next, left...)
 		}
+		// What may be refused is shared by the groups left, each of which has one while
+		// there is any.
+		share := min(max(work.refusals*len(group)/(len(group)+len(left)), 1), work.refusals)
 		if err := p.settles.write(ctx, ref, group, work, share); err != nil {
 			return false, err
 		}
@@ -660,39 +679,40 @@ func (p *Pending) record(ctx context.Context, ref store.LeaseRef, winners []winn
 		_, err := wait.Wait(wctx)
 		cancel()
 		if err != nil {
+			p.j.printf("publish outcomes", "auditor: publishing a pack's outcomes failed: %s", errorClass(err))
 			return err
 		}
 	}
 	var records []store.LeaseRecord
-	for _, w := range winners {
-		if !w.staged() {
+	ends := make([]int, len(winners))
+	for i, w := range winners {
+		if w.staged() {
+			records = append(records, leaseRecordOf(ref, w, "generation"), leaseRecordOf(ref, w, "activity"))
+		} else {
 			records = append(records, store.LeaseRecord{AuthorizationID: w.AuthorizationID, Kind: "disposition",
 				Ref: ref, Outcome: w.outcome, Cost: spanner.NullInt64{Int64: w.Charge, Valid: true}, BootBinding: w.boot,
 				Body: encoded(DispositionRecord{V: 1, Auth: w.AuthorizationID, Outcome: w.outcome, Boot: w.boot})})
-			continue
 		}
-		for _, kind := range []string{"generation", "activity"} {
-			records = append(records, leaseRecordOf(ref, w, kind))
-		}
+		ends[i] = len(records)
 	}
-	for len(records) > 0 {
-		n, size := 0, 0
-		for n < len(records) && n < recordBatch.rows && (n == 0 || size+len(records[n].Body) <= recordBatch.bytes) {
+	for wrote, next := 0, 0; wrote < len(records); {
+		n, size := wrote, 0
+		for n < len(records) && n-wrote < recordBatch.rows && (n == wrote || size+len(records[n].Body) <= recordBatch.bytes) {
 			size += len(records[n].Body)
 			n++
 		}
-		if err := p.cfg.Store.WriteRecords(ctx, records[:n]); err != nil {
+		if err := p.cfg.Store.WriteRecords(ctx, records[wrote:n]); err != nil {
 			return err
 		}
-		records = records[n:]
-	}
-	// Told once its records are written, and once: a sweep comes back to a pack that
-	// cannot be marked done.
-	for _, w := range winners {
-		if len(w.boot) == 0 && !work.done[w.AuthorizationID] {
-			p.cfg.Alert(w.AuthorizationID, AlertNoBootBinding)
+		// Each is done, and told of, once its own records are written, and once: a
+		// sweep comes back to a pack that is not done.
+		for wrote = n; next < len(winners) && ends[next] <= wrote; next++ {
+			w := winners[next]
+			if len(w.boot) == 0 && !work.done[w.AuthorizationID] {
+				p.cfg.Alert(w.AuthorizationID, AlertNoBootBinding)
+			}
+			work.done[w.AuthorizationID] = true
 		}
-		work.done[w.AuthorizationID] = true
 	}
 	return nil
 }

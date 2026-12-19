@@ -172,18 +172,15 @@ func (s *wonSettle) unlike() []string {
 	return differ.list
 }
 
-// as is whether the settle's row is as its lease has it with no more to write:
-// settled with the winner's outcome and cost, or open with no mark, so that Python
-// writes it.
-func (s *wonSettle) as() bool {
+// python is whether the settle's row is one that Python writes, as its lease has
+// it: with no mark, and open or settled with the winner's outcome and cost. How it is
+// damaged otherwise is Python's to find, as it is with no writer here. One that is
+// marked is the store's to find written, since it holds one to more (asWrittenSQL).
+func (s *wonSettle) python() bool {
 	row := s.row
-	if row.WorkspaceID != s.s.lease.Workspace || row.LeaseID.StringVal != s.s.lease.LeaseID {
-		return false
-	}
-	if row.Settled {
-		return row.FinalizationOutcome.StringVal == "settled" && row.FinalizedCostMicrodollars == spanner.NullInt64{Int64: s.Charge, Valid: true}
-	}
-	return !row.LeaseMark.Valid
+	return !row.LeaseMark.Valid && row.WorkspaceID == s.s.lease.Workspace && row.LeaseID.StringVal == s.s.lease.LeaseID &&
+		(!row.Settled || row.FinalizationOutcome.StringVal == "settled" &&
+			row.FinalizedCostMicrodollars == spanner.NullInt64{Int64: s.Charge, Valid: true})
 }
 
 // write writes the rows of the settles among some winners of a pack whose
@@ -227,7 +224,7 @@ func (w *settleWriter) write(ctx context.Context, ref store.LeaseRef, winners []
 	if rows.auths, err = readKeys(ctx, auths, w.store.ReadSettleAuthorizations); err != nil {
 		return err
 	}
-	var asIs []*wonSettle
+	var pythons []*wonSettle
 	var entries, reservations, generations, hashes keys
 	var open []*wonSettle
 	for _, s := range read {
@@ -239,8 +236,8 @@ func (w *settleWriter) write(ctx context.Context, ref store.LeaseRef, winners []
 			quarantine(s, store.QuarantineNotItsRow, "authorization.payload.fastpath_envelope")
 		case len(s.unlike()) > 0:
 			quarantine(s, store.QuarantineNotItsRow, s.unlike()...)
-		case s.as():
-			asIs = append(asIs, s)
+		case s.python():
+			pythons = append(pythons, s)
 			entries.add(s.AuthorizationID)
 		case s.row.Settled:
 			quarantine(s, store.QuarantineSettledOtherwise)
@@ -265,17 +262,13 @@ func (w *settleWriter) write(ctx context.Context, ref store.LeaseRef, winners []
 		return err
 	}
 	var t settleTally
-	for _, s := range asIs {
+	for _, s := range pythons {
 		if _, has := kept[s.AuthorizationID]; has {
 			quarantine(s, store.QuarantineSettledOtherwise)
 			continue
 		}
 		work.rows[s.AuthorizationID] = true
-		if s.row.LeaseMark.Valid {
-			t.already++
-		} else {
-			t.unmarked++
-		}
+		t.unmarked++
 	}
 	w.add(t)
 	if rows.reservations, err = readKeys(ctx, reservations, w.store.ReadSettleReservations); err != nil {
@@ -341,8 +334,16 @@ const maxRefused = 48
 // (Pending.overdue), and a line names the settle. Any other failure ends the write,
 // and the rest waits for the next.
 func (w *settleWriter) send(ctx context.Context, ref store.LeaseRef, all []*wonSettle, work *packWork, share int) error {
-	parts, left, named := settleParts(all, work), 0, false
-	defer func() { w.add(settleTally{refused: left}) }()
+	parts, named := settleParts(all, work), false
+	defer func() {
+		t := settleTally{}
+		for _, s := range all {
+			if work.refused[s.AuthorizationID].turn > 0 && !work.rows[s.AuthorizationID] {
+				t.refused++
+			}
+		}
+		w.add(t)
+	}()
 	for ; len(parts) > 0 && share > 0; parts = parts[1:] {
 		part := parts[0]
 		work.sent++
@@ -365,7 +366,6 @@ func (w *settleWriter) send(ctx context.Context, ref store.LeaseRef, all []*wonS
 			parts = append(parts, part[:half], part[half:])
 			continue
 		}
-		left++
 		// A line names each, once an overdueAgain and one a write, with the kind of the
 		// error alone: its text can be a row's.
 		r, now := work.refused[part[0].AuthorizationID], w.clock()
@@ -374,9 +374,6 @@ func (w *settleWriter) send(ctx context.Context, ref store.LeaseRef, all []*wonS
 			work.refused[part[0].AuthorizationID] = r
 			w.logf("auditor: settle rows refused: %s error=%s", part[0].subject(), errorClass(err))
 		}
-	}
-	for _, part := range parts {
-		left += len(part)
 	}
 	return nil
 }

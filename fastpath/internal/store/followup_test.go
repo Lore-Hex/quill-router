@@ -59,6 +59,9 @@ func TestFollowUpWithWhatABatchAsks(t *testing.T) {
 			followUp{generation: 1, dueAt: at(now), pendingSince: at(now), total: whole64(9)}},
 		{"a key's", followUp{generation: 7, total: whole64(5)}, asked{total: whole64(11)},
 			followUp{generation: 8, dueAt: at(now), pendingSince: at(now), total: whole64(11)}},
+		{"a key's whose counter was turned back", followUp{generation: 7, dueAt: at(before), pendingSince: at(before), total: whole64(11)},
+			asked{total: whole64(1)},
+			followUp{generation: 8, dueAt: at(before), pendingSince: at(before), total: whole64(11)}},
 	} {
 		if got := tc.f.with(tc.a, now); got != tc.want {
 			t.Errorf("%s: %+v, want %+v", tc.name, got, tc.want)
@@ -299,7 +302,9 @@ func TestWriteSettlesAsksForNoCheckItsSettlesDoNotCallFor(t *testing.T) {
 	free.Winner.Charge = 0
 	of := followUpOf(free.Ref.Workspace)
 	writeSettles(t, s, free)
-	if got := checks(t, db, true); len(got) != 1 || got[of].generation != 1 || got[of].refill.Valid {
+	if got := checks(t, db, true); len(got) != 1 || got[of].generation != 1 || got[of].refill.Valid ||
+		got[of].calledAt.Time.IsZero() || !got[of].calledAt.Time.Equal(free.Rows.Generation.CreatedAt) ||
+		got[of].model != text(free.Rows.Model) || got[of].provider != text(free.Rows.Provider) {
 		t.Errorf("at no cost: %+v", got)
 	}
 	if got := writeSettles(t, s, unbooked); got.Winners[0].Reason != QuarantineUnbooked {

@@ -227,7 +227,9 @@ def _store(*, leased: bool) -> tuple[FakeSpannerDatabase, Any, Any]:
             idempotency_fingerprint=None,
             expires_at=NOW + timedelta(seconds=30),
         )
-        insert_gateway_authorization(transaction, _ParamTypes, authorization, created_at=NOW)
+        insert_gateway_authorization(
+            transaction, _ParamTypes, authorization, created_at=NOW, lease_id="lease-a" if leased else None,
+        )
 
     db.run_in_transaction(seed)
     store.observe_gateway_boot(boot)
@@ -425,6 +427,27 @@ def test_a_replay_that_its_row_does_not_bear_out_is_a_retry(
             _beat(private, boot, _raw(2, output_tokens=20))
     stored.update(kept)
     assert _beat(private, boot, _raw())["accepted"] is True
+
+
+@pytest.mark.parametrize("leased", [True, False])
+@pytest.mark.parametrize(("seq", "after"), [(-1, 0), ("0", 0), ("1", 1)], ids=str)
+def test_the_count_of_an_unmarked_row_is_read_as_before(
+    monkeypatch: pytest.MonkeyPatch, seq: Any, after: int, leased: bool,
+) -> None:
+    """One that nothing writes, in its column or as a text in its payload alone,
+    ends no stream."""
+    db, private, boot = _store(leased=leased)
+    _use(monkeypatch, _client(_Door(ACCEPT)))
+    if after:
+        _beat(private, boot, _raw())
+    stored = db.gateway_authorizations[AUTH_ID]
+    if isinstance(seq, int):
+        stored["heartbeat_seq"] = seq
+    else:
+        stored["heartbeat_seq"] = None
+        stored["payload"] = json.dumps({**json.loads(stored["payload"]), "heartbeat_seq": seq})
+    assert _beat(private, boot, _raw(after + 1, output_tokens=20))["accepted"] is True
+    assert db.gateway_authorizations[AUTH_ID]["heartbeat_seq"] == after + 1
 
 
 def test_a_retry_then_an_accepted_resend_answers_the_heartbeat(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1117,12 +1140,16 @@ def test_a_held_heartbeat_permit_comes_back_when_its_call_ends(
 # -- the reaper --------------------------------------------------------------
 
 
-def test_the_reaper_never_books_a_leased_stream() -> None:
+@pytest.mark.parametrize("named", [True, False])
+def test_the_reaper_never_books_a_leased_stream(named: bool) -> None:
     """A leased stream whose row has heartbeated is the lease's to reap at
     its snapshot: the reaper books nothing for it, even with snapshot
     booking on, and decides nothing, leaving it to the reconcile that reads
-    the lease's disposition (design section 6.4; increment 3)."""
+    the lease's disposition (design section 6.4; increment 3). Its scan leaves
+    out a row that names its lease; one written without is come to, and left."""
     db, private, boot = _store(leased=True)
+    if not named:
+        db.gateway_authorizations[AUTH_ID]["lease_id"] = None
     client = _client(_Door(ACCEPT), timeout=60.0)
     original = gateway._fastpath_front_door
     gateway._fastpath_front_door = lambda _settings: client  # type: ignore[assignment]
@@ -1136,7 +1163,7 @@ def test_the_reaper_never_books_a_leased_stream() -> None:
         db, _ParamTypes, now=datetime.now(UTC) + timedelta(seconds=301), snapshot_booking_enabled=True,
     )
 
-    assert result.count == 0 and result.leased == 1
+    assert result.count == 0 and result.leased == (not named)
     assert result.snapshot_bookings == 0
     assert not db.reservations["reservation"]["settled"]
     assert not db.reservations["reservation"].get("actual_micro")

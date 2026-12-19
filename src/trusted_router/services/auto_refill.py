@@ -254,6 +254,7 @@ def maybe_charge_after_settle(
             fired=False,
             reason=f"stripe_error:{type(exc).__name__}",
             retryable=True,
+            resent=key != candidate,
         )
 
     STORE.record_auto_refill_outcome(workspace_id, status="pending", attempt_key=key)

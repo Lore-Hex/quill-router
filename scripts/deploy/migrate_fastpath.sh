@@ -452,7 +452,8 @@ else
     total INT64,
     alerted BOOL NOT NULL DEFAULT (FALSE),
     expires_at TIMESTAMP AS (
-      IF(key_hash = '' OR due_at IS NOT NULL, NULL, TIMESTAMP_ADD(window_start, INTERVAL 40 DAY))
+      IF(key_hash = '' OR due_at IS NOT NULL OR window_start >= TIMESTAMP '9999-01-01 00:00:00+00', NULL,
+        TIMESTAMP_ADD(window_start, INTERVAL 40 DAY))
     ) STORED,
     due_shard INT64 NOT NULL AS (
       MOD(MOD(FARM_FINGERPRINT(CONCAT(workspace_id, '#', key_hash)), 16) + 16, 16)
