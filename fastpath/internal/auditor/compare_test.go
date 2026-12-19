@@ -322,8 +322,8 @@ func loadFullRecordVectors(t *testing.T) []vectorCase {
 	if err := json.Unmarshal(b, &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(out) != 19 {
-		t.Fatalf("loaded %d full record vectors, want 19", len(out))
+	if len(out) != 21 {
+		t.Fatalf("loaded %d full record vectors, want 21", len(out))
 	}
 	return out
 }
@@ -682,8 +682,12 @@ func TestCompareJSONValues(t *testing.T) {
 		want bool
 	}{
 		{"0", "0.0", false},
+		{"-0", "0", true},
+		{"-0", "0.0", false},
+		{"-0.0", "0.0", true},
 		{"0.5", "5e-1", true},
 		{"2e2", "200.0", true},
+		{"2E2", "200", false},
 		{"9007199254740992", "9007199254740993", false},
 		{"0", `"0"`, false},
 		{"null", "null", true},
@@ -760,6 +764,8 @@ func TestCompareReportsEachFieldOfARow(t *testing.T) {
 		{"auth_estimate", "authorization.estimated_microdollars", auth(func(r *store.CompareAuthRow) { r.EstimatedMicrodollars++ })},
 		{"auth_fingerprint", "authorization.idempotency_fingerprint", auth(func(r *store.CompareAuthRow) { r.IdempotencyFingerprint = secretText })},
 		{"auth_fingerprint_empty", "authorization.idempotency_fingerprint", auth(func(r *store.CompareAuthRow) { r.IdempotencyFingerprint = text("") })},
+		{"auth_created_past_the_microsecond", "authorization.created_at",
+			auth(func(r *store.CompareAuthRow) { r.CreatedAt = r.CreatedAt.Add(time.Nanosecond) })},
 		{"auth_pricing", "authorization.pricing_snapshot", auth(func(r *store.CompareAuthRow) { r.PricingSnapshot = secretText })},
 		{"auth_pricing_empty", "authorization.pricing_snapshot", auth(func(r *store.CompareAuthRow) { r.PricingSnapshot = text("") })},
 		{"auth_outcome", "authorization.finalization_outcome", auth(func(r *store.CompareAuthRow) { r.FinalizationOutcome = secretText })},
@@ -1068,25 +1074,28 @@ func TestCompareReportsEachFieldOfARow(t *testing.T) {
 		served(lab, "fixture-provider", []any{first}, both, candidates)
 		// None is the customer's own, for then the lease would charge nothing.
 		served(model, provider, []any{first, "lab/m@v:2@other/byok"}, both, candidates)
-		for _, other := range []any{"lab/m@v:2@others/prepaid", "lab/m@v:2@other/prepaid/", "a-lab/m@v:2@other/prepaid", 1} {
+		for _, other := range []any{"lab/m@v:2@other/prepaid/", "a-lab/m@v:2@other/prepaid", 1} {
 			served(model, provider, []any{first, other}, both, candidates)
 		}
 		for _, named := range []any{"lab/m@v:2", "@other/prepaid", "other/prepaid", nil} {
 			served(lab, "fixture-provider", []any{first, named}, both, candidates)
 		}
-		served(model, "fixture-provider", []any{first, second}, both, candidates)
-		served(lab, provider, []any{first, second}, both, candidates)
+		// One settled by its model alone can be served where the catalog of the day
+		// has that model, but by no other model.
+		served(model, "fixture-provider", []any{first, second}, both)
+		served(lab, provider, []any{first, second}, both)
+		served("lab/m", provider, []any{first, second}, both, modelIDs)
 		// Both that admit a request name its first candidate three ways.
 		for member, fields := range map[string][]string{"endpoint_id": {firstIs}, "model_id": {firstIs, modelIDs, "authorization.model_id"},
 			"provider": {firstIs, "authorization.provider"}} {
 			onlySettle(t, older, inBoth("authorization", func(p map[string]any) { p[member] = second })).wantDiffs(t, subject, fields...)
 		}
-		for member, finalized := range map[string]string{"model": "finalized_model_id", "provider": "finalized_provider"} {
+		for member, fields := range map[string][]string{"model": {"record.authorization.payload.finalized_model_id", modelIDs},
+			"provider": {"record.authorization.payload.finalized_provider"}} {
 			onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
-				inBoth("authorization", func(p map[string]any) { p[finalized] = "another" })(f, rec)
-			}).wantDiffs(t, subject, "record.authorization.payload."+finalized)
-			onlySettle(t, older, inBoth("generation", func(p map[string]any) { p[member] = "another" })).
-				wantDiffs(t, subject, "record.authorization.payload."+finalized, candidates)
+				inBoth("authorization", func(p map[string]any) { p["finalized_"+member+map[string]string{"model": "_id"}[member]] = "another" })(f, rec)
+			}).wantDiffs(t, subject, fields[0])
+			onlySettle(t, older, inBoth("generation", func(p map[string]any) { p[member] = "another" })).wantDiffs(t, subject, fields...)
 		}
 	})
 
@@ -2289,7 +2298,12 @@ func TestCompareHoldsAStreamToStageD(t *testing.T) {
 		{"a_stream_that_may_say_nothing", true, with(ok(prices), "stage_d_max_output_tokens", 0), []string{"stage_d_max_output_tokens"}},
 		{"a_stream_with_a_videos_prices_too", true, with(ok(prices), "video_pricing_snapshot", `{"v":1}`), []string{"video_pricing_snapshot"}},
 		{"a_stream_with_empty_prices_of_a_video", true, with(ok(prices), "video_pricing_snapshot", ""), []string{"video_pricing_snapshot"}},
+		{"a_stream_served_by_its_second", true, with(twoCandidates(two(candidate, other)), "finalized_provider", "other"), nil},
+		{"a_stream_served_elsewhere", true, with(ok(prices), "finalized_provider", "other"), []string{"candidate_endpoint_ids"}},
+		{"a_stream_with_a_receipt_served_elsewhere", true,
+			with(with(ok(prices), "finalized_provider", "other"), "receipt_fee_basis_points", receiptFee), nil},
 		{"no_stream", false, members{"stage_d_reason": "not_streaming"}, nil},
+		{"no_stream_served_elsewhere", false, members{"stage_d_reason": "not_streaming", "finalized_provider": "other"}, nil},
 		{"a_video", false, members{"stage_d_reason": "not_streaming", "video_pricing_snapshot": `{"v":1}`}, nil},
 		{"no_stream_with_prices", false, members{"stage_d_reason": "abliterate_estimated_usage", "pricing_snapshot": prices}, nil},
 		{"no_stream_with_prices_of_its_own", false, members{"stage_d_reason": "featherless_quote", "pricing_snapshot": `{"v":1}`}, nil},
@@ -2311,6 +2325,14 @@ func TestCompareHoldsAStreamToStageD(t *testing.T) {
 					row.PricingSnapshot = text(prices)
 				}
 				f.store.auths[rec.AuthorizationID] = row
+				if provider, ok := tc.members["finalized_provider"]; ok {
+					by := func(p map[string]any) { p["provider"] = provider }
+					f.store.write("lease-1", edited(t, f.store.body("lease-1"),
+						func(r map[string]any) { inPayload(t, r, "generation", by) }))
+					made := f.store.gens[rec.Generation.GenerationID]
+					made.Payload = edited(t, made.Payload, by)
+					f.store.gens[rec.Generation.GenerationID] = made
+				}
 			})
 			if tc.fields == nil {
 				f.want(t, one(counted{compared: 1, equal: 1}))
@@ -2322,6 +2344,29 @@ func TestCompareHoldsAStreamToStageD(t *testing.T) {
 			}
 			f.wantDiffs(t, "gwa-vec-older lease_auth=lease-1", named...)
 		})
+	}
+}
+
+// An id that is too long to be any row's is not looked up, and is told of beside
+// what the others find.
+func TestCompareLooksUpNoIDTooLongForARow(t *testing.T) {
+	older := loadFullRecordVectors(t)[0].Record
+	for _, length := range []int{maxKeyLength, maxKeyLength + 1} {
+		long := strings.Repeat("é", length)
+		f := onlySettle(t, older, func(f *compareFixture, rec vectorRecord) {
+			f.store.write("lease-1", edited(t, f.store.body("lease-1"), func(r map[string]any) { r["authorization_id"] = long }))
+			row := f.store.auths[rec.AuthorizationID]
+			row.Payload.StringVal = edited(t, row.Payload.StringVal, func(p map[string]any) { p["credit_reservation_id"] = long })
+			f.store.auths[rec.AuthorizationID] = row
+		})
+		f.want(t, one(counted{rowMissing: 1, fields: "authorization.payload.credit_reservation_id=1,record.authorization_id=1"}),
+			compareAlert{"gwa-vec-older lease_auth=lease-1 row_missing=reservation " +
+				"diff=record.authorization_id,authorization.payload.credit_reservation_id", AlertRecordCompareDiff})
+		for _, read := range [][][]string{f.store.readAuthIDs, f.store.readResIDs} {
+			if got := slices.Contains(slices.Concat(read...), long); got != (length == maxKeyLength) {
+				t.Errorf("an id of %d characters was looked up: %t", length, got)
+			}
+		}
 	}
 }
 
@@ -2900,7 +2945,7 @@ func TestCompareHoldsARowsPayloadWhereTheRecordsCannotBeRead(t *testing.T) {
 			"app_id": nil, "tags": nil, "custom_model_id": nil, "created_at": nil,
 			"region": {"generation.payload.region", "record.authorization.payload.finalized_region"},
 			"model": {"record.authorization.payload.finalized_model_id",
-				"record.authorization.payload.candidate_endpoint_ids"},
+				"record.authorization.payload.candidate_model_ids"},
 			"app_markup_microdollars": nil, "gateway_request_id": nil,
 			"tokens_prompt":     {"generation.payload.tokens_prompt", "record.authorization.payload.finalized_input_tokens"},
 			"tokens_completion": {"generation.payload.tokens_completion", "record.authorization.payload.finalized_output_tokens"},
@@ -3750,8 +3795,8 @@ func loadPythonRows(t *testing.T) map[string]pythonRows {
 	for _, rows := range all {
 		out[rows.Name] = rows
 	}
-	if len(out) != 19 {
-		t.Fatalf("loaded the rows of %d cases, want 19", len(out))
+	if len(out) != 21 {
+		t.Fatalf("loaded the rows of %d cases, want 21", len(out))
 	}
 	return out
 }
@@ -3945,7 +3990,7 @@ func (v *vectorDB) compare(t *testing.T) (lines []string, alerts []compareAlert)
 // writes them: three have no elapsed time, and the others differ in the
 // generation's time alone, for the named reason.
 func vectorsAlike() string {
-	return counted{settles: 16, compared: 16, equal: 3, harmless: 13, timed: 16, p99: 5000, maxLag: 5000}.line()
+	return counted{settles: 17, compared: 17, equal: 3, harmless: 14, timed: 17, p99: 5000, maxLag: 5000}.line()
 }
 
 // Python's own statements write the rows here, so a rule of the comparer's

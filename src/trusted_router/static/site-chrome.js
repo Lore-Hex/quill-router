@@ -67,7 +67,7 @@
       nav.classList.toggle("open", open);
       menu.setAttribute("aria-expanded", String(open));
     });
-    nav.addEventListener("click", (event) => { if (event.target.closest("a")) closeMenu(); });
+    nav.addEventListener("click", (event) => { if (event.target.closest("a, button")) closeMenu(); });
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && menu.getAttribute("aria-expanded") === "true") { closeMenu(); menu.focus(); }
     });

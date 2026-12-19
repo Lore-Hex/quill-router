@@ -657,8 +657,11 @@ async def test_github_callback_creates_session(github_client: TestClient) -> Non
 ])
 async def test_github_signup_records_account_age_and_gates_starter_credit(
     github_client: TestClient, email: str, account_age_days: int | None, expected_credit: int,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from datetime import UTC, datetime, timedelta
+
+    caplog.set_level("INFO", logger="trusted_router.services.abuse_tripwires")
 
     created_at = (
         None if account_age_days is None
@@ -700,6 +703,9 @@ async def test_github_signup_records_account_age_and_gates_starter_credit(
     assert user is not None
     assert user.github_login == "alice-gh"
     assert user.github_account_created_at == created_at
+    new_account = account_age_days is not None and account_age_days < 1
+    assert (f"new_github_account workspace={workspace.id}" in caplog.text) is new_account
+
 
 # ── Wallet / SIWE ───────────────────────────────────────────────────────────
 

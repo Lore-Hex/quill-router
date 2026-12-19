@@ -771,9 +771,10 @@ settles has it on. In order:
    too large, sent short` (the same section has both commands). When a window
    fails, the two are looked for again from the one after it:
    - `settles` the same as `short_load` is a window without traffic of the fast
-     path's. It shows nothing, and is no fault. `compared=0` with more settles
-     than that is a window of nothing but short records of Python's, and is read
-     as they are, below.
+     path's. It shows nothing, and is no fault. With more settles than that,
+     `compared=0` is a window of nothing but short records if `settles` is the
+     same as `short`, and Python's are read as below. If it is not, records or
+     rows are missing (`record_missing`, `row_missing`), which has its own alert.
    - A short record that no service says was too large was sent by a revision
      that had the setting off. It was sent no later than `terminal_at` of its
      row in `tr_gateway_authorization`, read by its key, `authorization_id`. If

@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import logging
 import threading
 from typing import Any
 
 import pytest
 
+from tests.test_payment_logging_never_interrupts import broken_log
 from trusted_router.config import Settings
 from trusted_router.services import abuse_tripwires as tw
 from trusted_router.storage import STORE
@@ -341,17 +343,28 @@ def test_github_account_was_new(github_created: str | None, signed_up: str, new:
     assert tw.github_account_was_new(github_created, signed_up) is new
 
 
-def test_new_github_signup_alert(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_new_github_signup_is_logged_and_never_alerts(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
     alerts = _capture(monkeypatch)
 
-    assert tw.alert_new_github_signup(workspace_id="ws-1", github_created_at=_iso(NOW - dt.timedelta(seconds=20)), now=NOW)
-    assert not tw.alert_new_github_signup(workspace_id="ws-2", github_created_at=_iso(NOW - dt.timedelta(days=3)), now=NOW)
-    assert not tw.alert_new_github_signup(workspace_id="ws-3", github_created_at=None, now=NOW)
+    with caplog.at_level("INFO", logger=tw.__name__):
+        assert tw.log_new_github_signup(workspace_id="ws-1", github_created_at=_iso(NOW - dt.timedelta(seconds=20)), now=NOW)
+        assert not tw.log_new_github_signup(workspace_id="ws-2", github_created_at=_iso(NOW - dt.timedelta(days=3)), now=NOW)
+        assert not tw.log_new_github_signup(workspace_id="ws-3", github_created_at=None, now=NOW)
 
-    assert len(alerts) == 1
-    assert "workspace=ws-1" in alerts[0][0] and "signals=new_github_account" in alerts[0][0]
-    assert alerts[0][1] == ["abuse-tripwire", "new_github_account"]
-    assert alerts[0][2]["workspace_id"] == "ws-1"
+    # It runs inside the signup, which a failing log handler must not stop.
+    with broken_log(tw.__name__) as raised:
+        assert tw.log_new_github_signup(workspace_id="ws-4", github_created_at=_iso(NOW), now=NOW)
+    assert len(raised) == 1
+
+    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+        ("INFO", "abuse.signal new_github_account workspace=ws-1 github_age_minutes=0"),
+    ]
+    assert alerts == []
+    # It is context for other findings, so it has no Sentry issue of its own.
+    assert "new_github_account" in tw.RISK_CONTEXT_SIGNALS
+    assert "new_github_account" not in tw.ALERT_FINGERPRINTS
 
 
 def test_parse_time_accepts_clickhouse_and_iso_forms() -> None:
@@ -439,11 +452,139 @@ def test_funded_classification(
 ) -> None:
     alerts = _capture(monkeypatch)
     a = _workspace("a@example.com", first_topup=NOW - dt.timedelta(days=1) if topup else None)
-    b = _workspace("b@example.com")
+    others = [_workspace("b@example.com"), _workspace("c@example.com")]
 
-    tw.run_tripwire_sweep(FakeReader(sessions=[_session("s", [a, b], max_spend=max_spend)]), STORE, now=NOW)
+    tw.run_tripwire_sweep(FakeReader(sessions=[_session("s", [a, *others], max_spend=max_spend)]), STORE, now=NOW)
 
     assert [tags["abuse_signal"] for _, _, tags in alerts] == [signal]
+
+
+def _pair_sweep(members: list[str], hour: int, spend: int = 280_000) -> list[tw.Finding]:
+    reader = FakeReader(sessions=[_session("ses_pair", members, max_spend=spend)])
+    return tw.run_tripwire_sweep(reader, STORE, now=NOW + dt.timedelta(hours=hour))
+
+
+def test_two_unfunded_accounts_wait_for_a_third(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    alerts = _capture(monkeypatch)
+    pair = sorted([_workspace("p1@example.com"), _workspace("p2@example.com")])
+    third = _workspace("p3@example.com")
+    digest = tw._session_digest("ses_pair")
+
+    with caplog.at_level("INFO", logger=tw.__name__):
+        assert _pair_sweep(pair, 0) == [] and alerts == []
+    assert f"unfunded_pair session={digest} ws={' '.join(pair)}" in caplog.text
+    claims = [tw._set_claim(digest, "members", pair), *(f"session:{digest}:ws:{w}" for w in pair)]
+    assert not any(STORE.webhook_event_recorded(tw.ALERT_CLAIM_SOURCE, claim) for claim in claims)
+    # So the third account's alert names all three.
+    assert len(_pair_sweep([*pair, third], 1)) == 1
+    assert all(workspace in alerts[0][0] for workspace in (*pair, third))
+    assert all(STORE.webhook_event_recorded(tw.ALERT_CLAIM_SOURCE, claim) for claim in claims[1:])
+
+
+def test_a_skipped_pair_still_settles_an_old_count_claim(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Three accounts were reported by count and one has left the window. The
+    # count must not also cover whoever joins the remaining two later.
+    alerts = _capture(monkeypatch)
+    pair = [_workspace("m1@example.com"), _workspace("m2@example.com")]
+    joined = _workspace("m3@example.com")
+    assert STORE.record_webhook_event_once(
+        tw.ALERT_CLAIM_SOURCE, f"session:{tw._session_digest('ses_pair')}:3",
+    )
+    assert _pair_sweep(pair, 0) == [] and alerts == []
+    assert len(_pair_sweep([*pair, joined], 1)) == 1
+
+
+@pytest.mark.parametrize(("spend", "on_record", "signal"), [
+    (1_000_000, False, None),
+    (1_000_001, False, "shared_session"),
+    (0, True, "shared_session"),  # a purchase on record alone makes the pair a ring
+])
+def test_a_funded_pair_alerts_at_two(
+    monkeypatch: pytest.MonkeyPatch, spend: int, on_record: bool, signal: str | None,
+) -> None:
+    alerts = _capture(monkeypatch)
+    paid = NOW - dt.timedelta(days=1) if on_record else None
+    _pair_sweep([_workspace("u1@example.com", first_topup=paid), _workspace("u2@example.com")], 0, spend)
+    assert [tags["abuse_signal"] for _, _, tags in alerts] == ([signal] if signal else [])
+
+
+@pytest.mark.parametrize(("extra", "alerted"), [(0, 0), (1, 1)])
+def test_the_ledger_limit_for_a_pair_is_the_free_credit(
+    monkeypatch: pytest.MonkeyPatch, extra: int, alerted: int,
+) -> None:
+    alerts = _capture(monkeypatch)
+    pair = [_workspace("e1@example.com"), _workspace("e2@example.com")]
+    for workspace_id in pair:
+        STORE.target.credit_money[workspace_id].total_credits_microdollars = 300_000 + extra
+    _pair_sweep(pair, 0)
+    assert len(alerts) == alerted
+
+
+@pytest.mark.parametrize("why", ["paid", "paid and spent", "paused", "deleted", "ledger unreadable", "no ledger"])
+def test_a_pair_that_may_have_paid_still_alerts(monkeypatch: pytest.MonkeyPatch, why: str) -> None:
+    # No purchase on the acquisition record and little spend, as for a customer
+    # who opted out of acquisition records or whose record could not be read.
+    alerts = _capture(monkeypatch)
+    pair = [_workspace("q1@example.com"), _workspace("q2@example.com", paused=why == "paused")]
+    if why.startswith("paid"):
+        assert STORE.credit_workspace_once(pair[1], USD, "payment-1")
+        if why == "paid and spent":
+            STORE.target.credit_money[pair[1]].total_usage_microdollars += USD
+    elif why == "deleted":
+        workspace = STORE.get_workspace(pair[1])
+        assert workspace is not None
+        workspace.deleted = True  # its ledger stays
+    elif why == "ledger unreadable":
+        def unreadable(*_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError("store unavailable")
+
+        monkeypatch.setattr(tw, "live_credit_summary", unreadable)
+    elif why == "no ledger":
+        monkeypatch.setattr(tw, "live_credit_summary", lambda *_a, **_k: None)
+
+    assert len(_pair_sweep(pair, 0)) == 1
+    assert [tags["abuse_signal"] for _, _, tags in alerts] == ["starter_credit_farm"]
+
+
+def test_a_pair_with_an_account_this_sweep_just_paused_still_alerts(monkeypatch: pytest.MonkeyPatch) -> None:
+    alerts = _capture(monkeypatch)
+    latched, linked = _workspace("r1@example.com"), _workspace("r2@example.com")
+    free = _workspace("r3@example.com")
+    _latch(latched)
+    reader = FakeReader(sessions=[
+        _session("ses_ring", [latched, linked], max_spend=40 * USD),
+        _session("ses_pair", [linked, free], max_spend=280_000),
+    ])
+
+    tw.run_tripwire_sweep(reader, STORE, now=NOW, auto_latch_linked=True)
+
+    paused = STORE.get_workspace(linked)
+    assert paused is not None and paused.billing_paused
+    assert tw._session_digest("ses_pair") in [tags.get("abuse_session") for _, _, tags in alerts]
+
+
+def test_a_broken_log_does_not_cost_the_sweep_its_other_findings(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    alerts = _capture(monkeypatch)
+    pair = [_workspace("l1@example.com"), _workspace("l2@example.com")]
+    farm = [_workspace(f"f{i}@example.com") for i in range(3)]
+    reader = FakeReader(sessions=[
+        _session("ses_pair", pair, max_spend=280_000), _session("ses_farm", farm, max_spend=280_000),
+    ])
+
+    def breaks_on_the_pair(record: logging.LogRecord) -> bool:
+        if "unfunded_pair" in str(record.msg):
+            raise RuntimeError("handler failed")
+        return True
+
+    monkeypatch.setattr(tw.log, "filters", [*tw.log.filters, breaks_on_the_pair])
+    monkeypatch.setattr(tw, "MAX_FAILED_FINDINGS", 1)
+    with caplog.at_level("INFO", logger=tw.__name__):
+        tw.run_tripwire_sweep(reader, STORE, now=NOW)
+    assert [tags["abuse_session"] for _, _, tags in alerts] == [tw._session_digest("ses_farm")]
 
 
 def test_each_signal_type_is_one_sentry_issue(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -407,15 +407,9 @@ func (w *settleWriter) add(t settleTally) {
 	w.tally.unbooked += t.unbooked
 }
 
-// maxID is more than the id of any row has. What a record names past it is no
-// row's, and is not asked for: some hundred of them are more than Spanner takes in
-// a request.
-const maxID = 512
-
 // readKeys reads the rows of some primary keys, a batch at a time.
 func readKeys[T any](ctx context.Context, of keys, read func(context.Context, []string) (map[string]T, error)) (map[string]T, error) {
 	rows := map[string]T{}
-	of.ids = slices.DeleteFunc(of.ids, func(id string) bool { return len(id) > maxID })
 	for ids := range slices.Chunk(of.ids, store.MaxCompareBatch) {
 		some, err := read(ctx, ids)
 		if err != nil {

@@ -66,7 +66,8 @@ agent; the user agent itself is never kept).
 `acquisition.page.clicked` comes from one shared click tracker in
 `frontend/src/dashboard.ts` on every page that loads it. It records only fixed
 labels: `click_section` (site_menu, header, body, footer), `click_kind`
-(sign_in, link, outside_link, same_page, copy, expand, button), and for links
+(sign_in, sign_in_returning, link, outside_link, same_page, copy, expand,
+button), and for links
 `destination_path` (exported as a page name) or `destination_host`. Never link
 text, queries or fragments. Clicks inside dialogs are skipped, and one page view
 sends at most 30 clicks.
