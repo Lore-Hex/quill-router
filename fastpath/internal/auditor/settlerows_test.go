@@ -1401,6 +1401,40 @@ func TestASettleWhoseReadAlwaysFailsIsFoundInItsGroup(t *testing.T) {
 	}
 }
 
+// What is refused of a group is that of the settles in it whose rows are to be written:
+// a refund has its records written once, and a settle whose record is not staged only
+// waits for that.
+func TestWhatIsRefusedOfAGroupIsNotItsOthers(t *testing.T) {
+	bad := status.Error(codes.InvalidArgument, "")
+	for name, refuse := range map[string]func(*packBench){
+		"the write": func(b *packBench) { b.refuse(bad, "lease-001") },
+		"the read": func(b *packBench) {
+			b.store.unread = func(ids []string) error {
+				if slices.Contains(ids, "gwa-001") {
+					return bad
+				}
+				return nil
+			}
+		},
+	} {
+		b, alone := newPackBench(t, 4), 1
+		if refuse(b); name == "the read" {
+			alone = 2 // the one that only waits was in it too
+		}
+		delete(b.pending.staged, "lease-003")
+		b.pack.Winners = append(b.pack.Winners, store.Winner{AuthorizationID: "lease-refund", Kind: "refund", Work: json.RawMessage(`{"v":1}`)})
+		for range 2 {
+			b.do(t, false)
+			if tally := b.p.settles.take(); tally.refused != alone {
+				t.Errorf("%s: %+v", name, tally)
+			}
+		}
+		if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 2, "lease-002": 2, "lease-refund": 1}) {
+			t.Errorf("%s: wrote %v", name, got)
+		}
+	}
+}
+
 // One whose record or row can never be read, alone or with others, has no more turns
 // than any other that waits.
 func TestASettleThatCannotBeReadHoldsUpNoOther(t *testing.T) {

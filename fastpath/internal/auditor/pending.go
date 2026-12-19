@@ -716,6 +716,7 @@ func (p *Pending) workEach(ctx context.Context, ref store.LeaseRef, winners []wi
 			}
 			if refusals++; len(failed) > 1 {
 				for _, w := range failed {
+					// It is read again, so its record is not kept until then.
 					w.body, w.origins, w.found = nil, nil, false
 					queue = append(queue, w)
 				}
