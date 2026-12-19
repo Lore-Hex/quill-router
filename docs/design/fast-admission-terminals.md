@@ -486,7 +486,7 @@ written. Nor is such a number in the records of a hold reaped at nothing, also w
 they are made of an intent from before, which waits for a person with the attempts
 that it has. Beyond these an intent's columns are the settle, as they are for the
 drain today: its charge is not made again from its body's counts, nor its endpoint
-held to the body's. These are the auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
+held to the body's. The rules above are the auditor's own: `fastpath/testdata/marked_rows_v1.json` has every row that
 Python takes of some two thousand changed ones, and the auditor has to write each.
 
 What a row was admitted with cannot all be told by the row: its estimate, its
