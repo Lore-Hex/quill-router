@@ -54,7 +54,7 @@ from trusted_router.services.edge_policy_publisher import (
     PolicyUnavailable,
     build_publisher,
 )
-from trusted_router.services.fastpath_marks import marks_settles_of
+from trusted_router.services.fastpath_shares import marks_settles_of
 from trusted_router.services.routing_snapshot_publisher import AUDIENCE, ISSUER, plane_of
 
 ROOT = Path(__file__).resolve().parents[1]

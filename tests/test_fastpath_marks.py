@@ -20,7 +20,7 @@ from tests.fakes.spanner import make_fake_store
 from tests.test_settle_outbox_drain import _seed_credit
 from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
-from trusted_router.services import fastpath_marks
+from trusted_router.services import fastpath_marks, fastpath_shares
 from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document
 from trusted_router.storage_gcp_request_records import (
     gateway_authorization_insert_statement,
@@ -64,7 +64,7 @@ def _authorization(number: int = 0, **changes: Any) -> GatewayAuthorization:
 
 
 def _first_of_share(zero: bool) -> int:
-    return next(n for n in range(1000) if fastpath_marks.held_back(f"gwa-{n:032x}", 8) is zero)
+    return next(n for n in range(1000) if fastpath_shares.held_back(f"gwa-{n:032x}", 8) is zero)
 
 
 def test_a_stream_that_froze_its_prices_is_marked() -> None:
@@ -103,11 +103,11 @@ def test_one_whose_row_no_read_would_take_is_not_marked(changes: dict[str, Any])
 
 def test_a_share_is_a_hundredth_and_each_step_has_its_own() -> None:
     ids = [f"gwa-{n:032x}" for n in range(10_000)]
-    settles = {i for i in ids if fastpath_marks.held_back(i, 8)}
-    later = {i for i in ids if fastpath_marks.held_back(i, 11)}
+    settles = {i for i in ids if fastpath_shares.held_back(i, 8)}
+    later = {i for i in ids if fastpath_shares.held_back(i, 11)}
     assert 60 < len(settles) < 140 and 60 < len(later) < 140
     assert len(settles & later) < 10
-    assert {fastpath_marks.share(i, 8) for i in ids} == set(range(100))
+    assert {fastpath_shares.share(i, 8) for i in ids} == set(range(100))
 
 
 def test_the_percent_only_grows_who_is_marked() -> None:
@@ -115,7 +115,7 @@ def test_the_percent_only_grows_who_is_marked() -> None:
     up takes none back."""
     ids = [f"ws-{n}" for n in range(500)]
     marked = [
-        {w for w in ids if fastpath_marks.marks_settles_of(w, workspaces=frozenset(), percent=percent)}
+        {w for w in ids if fastpath_shares.marks_settles_of(w, workspaces=frozenset(), percent=percent)}
         for percent in (0, 1, 10, 50, 100)]
     assert all(a < b for a, b in zip(marked, marked[1:], strict=False))
     assert not marked[0] and marked[-1] == set(ids)

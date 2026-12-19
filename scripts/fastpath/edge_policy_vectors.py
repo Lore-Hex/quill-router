@@ -83,7 +83,7 @@ from trusted_router.services.edge_policy_publisher import (  # noqa: E402
     edge_streams_on,
     settings_facts,
 )
-from trusted_router.services.fastpath_marks import STEP_SETTLES, share  # noqa: E402
+from trusted_router.services.fastpath_shares import STEP_SETTLES, share  # noqa: E402
 from trusted_router.services.routing_snapshot_publisher import plane_of  # noqa: E402
 
 OUTPUT_BODY = ROOT / "fastpath" / "testdata" / "edge_policy_v1.body.json"
