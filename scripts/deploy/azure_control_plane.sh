@@ -479,7 +479,9 @@ exists azure_retry az containerapp env show -g "$RG" -n "$APP_ENV" \
 PG_HOST="$(azure_retry az postgres flexible-server show -g "$RG" -n "$PG_NAME" --query fullyQualifiedDomainName -o tsv)"
 ACR_SERVER="$(azure_retry az acr show -g "$RG" -n "$ACR" --query loginServer -o tsv)"
 
+APP_SEEN=false
 if exists azure_retry az containerapp show -g "$RG" -n "$APP"; then
+  APP_SEEN=true
   PG_PASSWORD="$(azure_retry az containerapp secret show -g "$RG" -n "$APP" --secret-name pg-password --query value -o tsv)"
   mask_in_ci "$PG_PASSWORD"
 else
@@ -515,7 +517,7 @@ preflight() {
     # when something is already serving the public hostname, because then this
     # run would build a second app beside the real one and report success.
     echo "container app ${APP} not found in ${RG}. Available:" >&2
-    az containerapp list -g "$RG" --query "[].name" -o tsv 2>/dev/null | sed 's/^/  /' >&2
+    az containerapp list -g "$RG" --query "[].name" -o tsv 2>/dev/null | sed 's/^/  /' >&2 || true
     # Distinguish a genuine first run from drift WITHOUT a network call. The
     # first version curled the public hostname, which is wrong twice over: a
     # deploy preflight that needs the public internet fails for its own reasons
@@ -524,13 +526,18 @@ preflight() {
     # Non-empty means something here is already the deployment, and creating
     # would stand up a second app beside it.
     local existing
-    existing="$(az containerapp list -g "$RG" --query "[].name" -o tsv 2>/dev/null | tr "\n" " ")"
+    if ! existing="$(azure_retry az containerapp list -g "$RG" --query "[].name" -o tsv 2>/dev/null | tr "\n" " ")"; then
+      echo "could not list the container apps in ${RG}, so ${APP} is not known to be absent" >&2
+      problems=1
+    fi
     if [ -n "${existing// /}" ]; then
       echo "refusing: ${RG} already contains container app(s): ${existing}" >&2
       echo "Creating ${APP} would stand up a second app beside one of those." >&2
       echo "Set APP= and APP_ENV= to the deployment that is actually serving." >&2
       problems=1
     fi
+  else
+    APP_SEEN=true
   fi
   [ "$problems" -eq 0 ] || die "preflight failed; nothing was built or changed"
   log "preflight ok: ${APP} in ${APP_ENV} (${RG})"
@@ -546,8 +553,8 @@ azure_retry az acr build --registry "$ACR" --platform linux/amd64 \
 # revision can come up RUNNING with new env and OLD CODE. The AWS script
 # carries the same rule for the same reason — it cost a full verification
 # cycle chasing a "deployed" fix that was never running.
-IMAGE_DIGEST="$(az acr repository show-manifests --name "$ACR" --repository trusted-router \
-  --query "[?tags[?@=='${IMAGE_TAG}']].digest | [0]" -o tsv 2>/dev/null || true)"
+IMAGE_DIGEST="$(azure_retry az acr repository show-manifests --name "$ACR" --repository trusted-router \
+  --query "[?tags[?@=='${IMAGE_TAG}']].digest | [0]" -o tsv || true)"
 [ -n "$IMAGE_DIGEST" ] && [ "$IMAGE_DIGEST" != "None" ] \
   || die "could not resolve trusted-router:${IMAGE_TAG} to a digest"
 IMAGE_REF="${ACR_SERVER}/trusted-router@${IMAGE_DIGEST}"
@@ -663,6 +670,8 @@ if exists azure_retry az containerapp show -g "$RG" -n "$APP"; then
     --scale-rule-name observer-http \
     --scale-rule-type http \
     --scale-rule-http-concurrency "${OBSERVER_HTTP_CONCURRENCY:-10}" -o none
+elif [ "$APP_SEEN" = "true" ]; then
+  die "${APP} answered earlier in this run but cannot be read now; refusing to create it. Nothing was changed"
 else
   log "creating $APP"
   ACR_USER="$(az acr credential show -n "$ACR" --query username -o tsv)"
