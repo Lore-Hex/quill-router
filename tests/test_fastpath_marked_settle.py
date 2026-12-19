@@ -6,6 +6,7 @@ later one with it, as the owner does."""
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import hashlib
 import json
 import logging
@@ -22,7 +23,7 @@ from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewaySettleRequest
 from trusted_router.services import fastpath_frontdoor as fd
-from trusted_router.services import fastpath_marks
+from trusted_router.services import fastpath_marks, fastpath_settle, settle_outbox_drain
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
 from trusted_router.storage_models import GatewayAuthorization
 from trusted_router.types import UsageType
@@ -337,3 +338,65 @@ def test_the_gate_is_told_of_a_marked_settle_that_the_front_door_failed(
     assert caught.value.status_code == 503
     assert [r.name for r in caplog.records if r.getMessage().startswith("billing.settle_frontdoor_failed ")] == [
         "trusted_router.routes.settlements"]
+
+
+# -- the intents that a marked row can have ------------------------------------
+
+
+def _drain(marked: Marked) -> str:
+    """The status of the row's one intent after a pass of the drain."""
+    (intent,) = marked.database.settle_outbox.values()
+    intent["next_attempt_at"] = "2020-01-01T00:00:00Z"
+    settle_outbox_drain.drain_settle_outbox(10)
+    (intent,) = marked.database.settle_outbox.values()
+    return str(intent["status"])
+
+
+def _refund(marked: Marked) -> dict[str, Any]:
+    body = marked.body(status="error", error_status=502, error_type="provider_error")
+    return gateway._settle_gateway_authorization(body, success=False, settings=settings())["data"]
+
+
+def test_a_refund_whose_settle_won_is_done_with_nothing_written(lease: Lease) -> None:
+    marked = Marked()
+    won = marked.settle()
+    data = _refund(marked)
+    assert data["disposition"] == "intent_durable" and data.get("settled") is not True
+    assert _drain(marked) == "done"
+    assert not marked.row().settled and not marked.database.generation_records
+    marked.write_winner(lease.settles()[0])
+    assert _refund(marked)["cost_microdollars"] == won["cost_microdollars"]
+
+
+def test_a_settles_intent_left_by_a_process_that_reads_no_mark_is_the_auditors_too(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Such a process accepted the settle before it asked the lease. The drain
+    asks with the full record, whatever its own setting, or the auditor would have
+    nothing to write."""
+    marked = Marked()
+    lease.instead = {"Status": "recorded"}
+    with monkeypatch.context() as older:
+        older.setattr(GatewayAuthorization, "lease_mark", property(lambda _self: None, lambda _self, _value: None),
+                      raising=False)
+        assert marked.settle()["disposition"] == "intent_durable"
+    lease.instead = None
+    assert _drain(marked) == "done"
+    record = json.loads(base64.b64decode(lease.settles()[-1]["Full"]))
+    assert record["v"] == 1 and record["charge"] == lease.settles()[-1]["Charge"]
+    assert not marked.row().settled and not marked.database.generation_records
+
+
+def test_the_reaper_leaves_a_marked_rows_settle_to_the_auditor(
+    lease: Lease, caplog: pytest.LogCaptureFixture,
+) -> None:
+    marked = Marked()
+    marked.settle()
+    lease.winner = {"Status": "settled", "Outcome": "settled", "Cost": 306, "CostKnown": True}
+    caplog.clear()
+    told = fastpath_settle.reconcile_reaped(
+        gateway._fastpath_client, marked.store, marked.id, now=dt.datetime(2100, 1, 1, tzinfo=dt.UTC), grace_seconds=1)
+    # It asks again later, and writes no record.
+    assert told == fastpath_settle.RECONCILED_PENDING
+    assert not marked.row().settled and not marked.database.generation_records
+    assert "settled_without_intent" not in caplog.text

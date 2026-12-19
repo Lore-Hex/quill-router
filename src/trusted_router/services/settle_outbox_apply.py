@@ -704,7 +704,10 @@ def _apply_leased(
     the route could not get decided is asked of the front door again, with
     the frozen charge; decided, its records are written and the row is the
     drain's to mark done; undecided, the row stays pending for a later
-    pass."""
+    pass. A marked row's settle that won has its records written by the
+    lease's auditor (services/fastpath_marked.py), so the row of its refund, or
+    a settle's that a process which reads no mark left, is done with nothing
+    written here."""
     from trusted_router.config import get_settings
     from trusted_router.routes.internal.gateway import _fastpath_front_door
     from trusted_router.services import fastpath_settle, leased_wire
@@ -713,6 +716,7 @@ def _apply_leased(
         return _leased_ended_already(auth, success=success)
     charge = fastpath_settle.charge_for(success=success, actual_cost=row.actual_cost_micro, selected_usage_type=usage_type)
     settings = get_settings()
+    marked = auth.lease_mark is not None
     try:
         decision = fastpath_settle.forward_terminal(
             _fastpath_front_door(settings),
@@ -722,12 +726,16 @@ def _apply_leased(
             generation=generation,
             full=(
                 fastpath_settle.full_record_v1(auth, generation=generation, charge=charge, usage_type=usage_type)
-                if settings.fastpath_full_record and success
+                if success and (settings.fastpath_full_record or marked)
                 else None
             ),
             origin=SETTLE_ORIGIN.get(),
         )
+        if marked and decision.success and decision.outcome is None:
+            return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
     except fastpath_settle.Undecided as undecided:
+        if marked and isinstance(undecided, fastpath_settle.SettleWon):
+            return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
         age = _row_age_seconds(row)
         logger.warning(
             "settle outbox leased intent undecided authorization_id=%s intent_kind=%s why=%s age_seconds=%s",
