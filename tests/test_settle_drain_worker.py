@@ -781,7 +781,15 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
     assert not settle_follow_ups.orelse
     node.body.remove(settle_follow_ups)
     # And the drain of the checks an auditor asked for (services/settle_followup_drain),
-    # started only where they are made and only while it is switched on.
+    # started only where they are made and only while it is switched on, and whose
+    # heartbeat every process with the switch reads.
+    heartbeat, = [s for s in node.body if isinstance(s, ast.If)
+                  and ast.unparse(s.test) == "settings.fastpath_settle_followups"]
+    assert [ast.unparse(s) for s in heartbeat.body] == [
+        "from trusted_router.synthetic.fleet import SETTLE_FOLLOWUPS_HEARTBEAT, register_heartbeat_target",
+        "register_heartbeat_target(SETTLE_FOLLOWUPS_HEARTBEAT)"]
+    assert not heartbeat.orelse
+    node.body.remove(heartbeat)
     drain, = [s for s in node.body if isinstance(s, ast.If) and ast.unparse(s.test)
               == "surface in {'combined', 'control'} and settings.fastpath_settle_followups"]
     drain_started, = drain.body

@@ -519,7 +519,7 @@ func (s *Store) writeClaimed(ctx context.Context, txn *spanner.ReadWriteTransact
 	if n != int64(len(claimed)) {
 		return fmt.Errorf("store: %d reservations of %d settles", n, len(claimed))
 	}
-	var booked []keyShard
+	var booked []windowUsage
 	if out.Missed, booked, err = s.bookKeyUsage(ctx, txn, usage, moved); err != nil {
 		return err
 	}

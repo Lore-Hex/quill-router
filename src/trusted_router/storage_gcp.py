@@ -5185,6 +5185,7 @@ class SpannerStore(OperationalAnalyticsReads):
 
     def claim_auto_refill(
         self, expected: CreditAccount, *, candidate: str, payload_hash: str,
+        still_ours: Callable[[Any], bool] | None = None,
     ) -> tuple[str, str | None]:
         ws = expected.workspace_id
 
@@ -5206,6 +5207,8 @@ class SpannerStore(OperationalAnalyticsReads):
                 candidate=candidate, used=used is not None, payload_hash=payload_hash,
                 now=refill_now(),
             )
+            if claim and still_ours is not None and not still_ours(transaction):
+                return "lost", None
             if claim:
                 self._write_entity_tx(transaction, "refill_claim", ws, claim)
                 if current is None or claim.key != current.key:

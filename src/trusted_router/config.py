@@ -1693,7 +1693,8 @@ class Settings(BaseSettings):
     # The control plane makes the checks that follow the settles a lease's
     # auditor wrote: refills, budget emails and milestones
     # (services/settle_followup_drain.py). On before the first mark, and off only
-    # once no marked row is open and tr_settle_followup has nothing due.
+    # once no marked row is open and tr_settle_followup has no row with a
+    # pending_since: due, claimed or put off.
     fastpath_settle_followups: bool = False
     # Whose settles the lease's auditor records, in place of this service
     # (docs/design/fast-admission-terminals.md section 4.1,
@@ -3207,9 +3208,11 @@ class Settings(BaseSettings):
                 missing.append("TR_SES_FROM_EMAIL")
         if self.fastpath_settle_followups and surface in account_surfaces and not (
             self.stripe_secret_key and self.ses_enabled
+            and self.ses_alert_from_email and self.ses_alert_configuration_set
         ):
-            # A process that takes a check must be able to charge and to mail.
-            missing.append("the Stripe key and SES, for TR_FASTPATH_SETTLE_FOLLOWUPS")
+            # A process that takes a check must be able to charge, and to mail as
+            # the sender of the budget alerts.
+            missing.append("the Stripe key and SES with its alert sender, for TR_FASTPATH_SETTLE_FOLLOWUPS")
 
         for field_name, owners in SERVICE_SURFACE_SECRET_OWNERS.items():
             configured_value = getattr(self, field_name)

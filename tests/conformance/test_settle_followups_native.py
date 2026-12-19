@@ -33,10 +33,3 @@ def table(request: pytest.FixtureRequest, native_emulator_resources: tuple[Any, 
 def test_the_claims_hold_on_spanner(table: Table, case: Callable[[Table], None]) -> None:
     case(table)
 
-
-def test_followup_stalled_claim_cannot_finish_a_rewritten_key_row(table: Table) -> None:
-    cases.a_stalled_claim_cannot_finish_a_rewritten_key_row(table)
-
-
-def test_followup_stalled_claim_cannot_requeue_a_rewritten_key_row(table: Table) -> None:
-    cases.a_stalled_claim_cannot_requeue_a_rewritten_key_row(table)

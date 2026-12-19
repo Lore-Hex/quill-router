@@ -443,24 +443,29 @@ else
     due_at TIMESTAMP,
     pending_since TIMESTAMP,
     claim_id STRING(32),
+    claimed_until TIMESTAMP,
     attempts INT64 NOT NULL DEFAULT (0),
+    refill_generation INT64,
     model STRING(200),
     provider STRING(100),
     called_at TIMESTAMP,
     total INT64,
+    alerted BOOL NOT NULL DEFAULT (FALSE),
+    expires_at TIMESTAMP AS (IF(key_hash = '', NULL, TIMESTAMP_ADD(window_start, INTERVAL 40 DAY))) STORED,
     due_shard INT64 NOT NULL AS (
       MOD(MOD(FARM_FINGERPRINT(CONCAT(workspace_id, '#', key_hash)), 16) + 16, 16)
     ) STORED,
     CONSTRAINT tr_settle_followup_kind CHECK ((key_hash = '') = (spend_window = '')
       AND spend_window IN ('', 'daily', 'weekly', 'monthly') AND (key_hash = '') = (total IS NULL)),
-    ) PRIMARY KEY (workspace_id, key_hash, spend_window, window_start)"
+    ) PRIMARY KEY (workspace_id, key_hash, spend_window, window_start),
+    ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))"
   log "tr_settle_followup: created"
 fi
 
 if index_exists tr_settle_followup_by_due; then
   log "tr_settle_followup_by_due: already present"
 else
-  apply_ddl "CREATE NULL_FILTERED INDEX tr_settle_followup_by_due ON tr_settle_followup (due_shard, due_at)"
+  apply_ddl "CREATE NULL_FILTERED INDEX tr_settle_followup_by_due ON tr_settle_followup (due_shard, due_at) STORING (claimed_until)"
   log "tr_settle_followup_by_due: created"
 fi
 wait_index_read_write tr_settle_followup_by_due

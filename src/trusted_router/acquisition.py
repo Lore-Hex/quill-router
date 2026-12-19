@@ -475,9 +475,10 @@ def record_successful_api_call_safely(
     model: str,
     provider: str,
     occurred_at: str | None = None,
-) -> None:
+) -> bool:
+    """Returns False if they could not be written."""
     if not _usage_check_due(workspace_id):
-        return
+        return True
     try:
         record = record_successful_api_call(
             workspace_id,
@@ -494,13 +495,13 @@ def record_successful_api_call_safely(
             },
         )
         _defer_usage_check(workspace_id, 60)
-        return
+        return False
     if record is None:
         _defer_usage_check(workspace_id, 60 * 60)
-        return
+        return True
     if "retained_api_usage_7d" in record.milestones:
         _defer_usage_check(workspace_id, 60 * 60 * 24 * 7)
-        return
+        return True
     # The gate's clock is read before the wall's, so whatever passes between
     # this and the gate's closing opens it that much early, never late.
     anchor = time.monotonic()
@@ -509,10 +510,11 @@ def record_successful_api_call_safely(
         # The seventh day has come and this call did not claim it: it was
         # made before that day and recorded after (occurred_at). The gate
         # stays open, so the workspace's next call claims it.
-        return
+        return True
     # To the seventh day and no further: a call made a moment past it finds
     # the gate open.
     _defer_usage_check(workspace_id, remaining, anchor=anchor)
+    return True
 
 
 def _safe_warn(event: str, *, extra: dict[str, object] | None = None) -> None:

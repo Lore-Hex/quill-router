@@ -71,10 +71,15 @@ BUILTIN_HEARTBEAT_TARGETS = frozenset(
         "scheduler:auto-refill-outbox",
         "scheduler:home-settlement",
         "scheduler:remediator",
-        "scheduler:settle-followups",
         "scheduler:synthetic",
     }
 )
+
+
+# Of the settle follow-ups' drain, which runs on the control plane alone and only
+# where fastpath_settle_followups is on: every process with that setting
+# registers it (main.py).
+SETTLE_FOLLOWUPS_HEARTBEAT = "scheduler:settle-followups"
 
 
 def parse_fleet_peers(raw: str | None) -> list[tuple[str, str]]:

@@ -152,6 +152,14 @@ def _apply(key: ApiKey, patch: dict[str, Any]) -> None:
         key.budget_alert_only = bool(patch["budget_alert_only"])
     if "budget_alerted" in patch:
         key.budget_alerted = dict(patch["budget_alerted"] or {})
+    if patch.get("budget_alerted_at_least") is not None:
+        # Move each window's marker forward, never back: as with the limit
+        # above, two writers at once both hold. The values are UTC midnights in
+        # one form, which sorts by time.
+        key.budget_alerted = {**(key.budget_alerted or {}), **{
+            window: max(start, (key.budget_alerted or {}).get(window, ""))
+            for window, start in patch["budget_alerted_at_least"].items()
+        }}
     if "tags" in patch:
         key.tags = dict(patch["tags"] or {})
     if "scopes" in patch:

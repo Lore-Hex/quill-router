@@ -3232,6 +3232,7 @@ class InMemoryStore:
 
     def claim_auto_refill(
         self, expected: CreditAccount, *, candidate: str, payload_hash: str,
+        still_ours: Callable[[Any], bool] | None = None,
     ) -> tuple[str, str | None]:
         ws = expected.workspace_id
         with self._lock:
@@ -3244,6 +3245,8 @@ class InMemoryStore:
                 used=candidate in self.refill_trigger_keys, payload_hash=payload_hash,
                 now=refill_now(),
             )
+            if claim and still_ours is not None and not still_ours(None):
+                return "lost", None
             if claim:
                 self.refill_claims[ws] = claim
                 self.refill_trigger_keys.add(claim.key)
