@@ -355,6 +355,16 @@ def two_that_look_at_once_do_not_both_claim(table: Table) -> None:
 
     claim = table.worker(Meanwhile(table.database, whole)).claim(limit=50)
     assert claim is not None and claim.rows == ()
+    # One that was put off in between waits as long as that says.
+    table.batch(windows={("daily", TODAY): 7})
+
+    def put_off() -> None:
+        taken = table.claimed()
+        ends = [Checked(row, "pending", dt.timedelta(minutes=5)) for row in taken.rows]
+        assert set(table.queue.finish(taken, ends)) == {"put_off"}
+
+    claim = table.worker(Meanwhile(table.database, put_off)).claim(limit=50)
+    assert claim is not None and claim.rows == ()
 
 
 def a_stalled_claim_ends_nothing_that_was_asked_for_since(table: Table) -> None:

@@ -204,12 +204,12 @@ def _end(row: dict[str, Any], claimed: Followup, end: Checked | None, now: datet
             # Else a batch has asked for another since.
             row["refill_generation"] = None
         row["pending_since"] = now if again else None
-    row["alerted"] = row["alerted"] or end.told
+    row["alerted"] = end.told
     if again and not end.told:
         row["due_at"] = now
         return "asked_again"
     if end.retry_after is not None:
         row.update(due_at=now + end.retry_after, attempts=row["attempts"] + int(end.counted))
         return "put_off"
-    row.update(due_at=None, pending_since=None, attempts=0, refill_generation=None)
+    row.update(due_at=None, pending_since=None, refill_generation=None)
     return "given_up" if end.failed else "finished"
