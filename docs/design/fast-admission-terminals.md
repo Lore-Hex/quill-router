@@ -405,7 +405,7 @@ write it, the ticket's `async_eligible`), and the memory handoff's own caps
 (`src/trusted_router/services/async_settle_memory.py:86`), do not apply: a
 marked settle writes no intent.
 
-With no intent, a retry must price as the first try did, even after a deploy
+With no intent, a retry must be priced, even after a deploy
 removed its endpoint from the catalog, or the gateway's replay would get an
 error and the hold would end uncharged (§3). So a marked settle on the older
 wire is priced and composed from the row's frozen facts, as today's intent
@@ -413,10 +413,12 @@ drain composes one: the pricing snapshot the row stores, the endpoint and
 model ids it froze, and a retired endpoint's provider read from its id. Which
 of the row's endpoints it is never depends on what today's catalog lists. A row
 with no pricing snapshot is not marked. An `async-v1` settle carries its frozen
-prices already. One price is not the row's, as today: a stream that the
-provider says it served at its priority tier, though the request asked for
-none, is priced by the priority prices in the code, for an endpoint that the
-row authorized. Those change only with a deploy.
+prices already. So a retry proposes the charge that the first try did, but for
+one price that is not the row's, as today: a stream that OpenAI's own endpoint
+says it served at its priority tier, though the request asked for none, is
+priced by the priority prices in the code. Those change only with a deploy. A
+retry across one can propose another charge, and the lease answers it with the
+charge that won.
 
 Python asks the lease only for a settle it would accept fresh today. On
 `async-v1` outside `sync` mode the checks run in today's order: the switch
@@ -1377,8 +1379,10 @@ names no workspace, so while any settle is marked the settings refuse a pilot
 that covers a probe's workspace or an excluded one, and no lease admits one. The
 exclude list is what holds a probe out, so a probe's key moves to another
 workspace only once the list names that one too, on every serving revision of
-every router, and a minute after the last of them, since an edge keeps the policy
-it has until it expires, 60 seconds after it was issued. The enabler, which finds
+every router, and two minutes after the last of them, since an edge keeps the
+policy it has until it expires by the edge's own clock, 60 seconds after it was
+issued by the router's: the second minute is far more than the two can differ by
+for the edge to take a policy at all. The enabler, which finds
 the workspace by the key, turns it off at a later run and may hold that back.
 
 ## 6. Stage C: no row

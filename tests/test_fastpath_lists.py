@@ -98,8 +98,10 @@ def test_all_mode_empties_the_pilot_set_and_the_include_list_keeps_its_own() -> 
 
 
 def test_each_list_is_one_the_settings_accept() -> None:
+    # No mark of the environment's, whose workspace the list would leave out.
+    marks = {"fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 0}
     for name, value in _assignments().items():
-        Settings(_env_file=None, environment="test", **{FIELDS[name]: value})  # type: ignore[call-arg, arg-type]
+        Settings(_env_file=None, environment="test", **{**marks, FIELDS[name]: value})  # type: ignore[call-arg, arg-type]
 
 
 @pytest.mark.parametrize("script", sorted(SOURCING), ids=lambda path: path.name)

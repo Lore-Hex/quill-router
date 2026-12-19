@@ -366,9 +366,10 @@ class EdgePolicyV1(Frozen):
         if self.fastpath_stream_ceiling is not True and "fastpath_stream_ceiling" in self.model_fields_set:
             raise ValueError("fastpath_stream_ceiling is absent when off, never null or false")
         self._pilot_all_consistent()
-        for name in ("fastpath_settle_mark_workspaces", "fastpath_settle_mark_percent"):
-            if getattr(self, name) is None and name in self.model_fields_set:
-                raise ValueError(f"{name} is absent when it names none, never null")
+        if self.fastpath_settle_mark_workspaces is None and "fastpath_settle_mark_workspaces" in self.model_fields_set:
+            raise ValueError("fastpath_settle_mark_workspaces is absent when it names none, never null")
+        if self.fastpath_settle_mark_percent is None and "fastpath_settle_mark_percent" in self.model_fields_set:
+            raise ValueError("fastpath_settle_mark_percent is absent when it names none, never null")
         _sorted_unique(self.fastpath_settle_mark_workspaces or (), "fastpath_settle_mark_workspaces")
         if (self.refresh_at != self.issued_at + REFRESH_SECONDS
                 or self.not_after != self.issued_at + LIFETIME_SECONDS):

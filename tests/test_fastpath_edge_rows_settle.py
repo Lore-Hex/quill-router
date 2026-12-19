@@ -71,7 +71,7 @@ from google.api_core.exceptions import DeadlineExceeded
 
 from tests.fakes.spanner import _Row, _SpannerModule, make_fake_store
 from tests.test_fastpath_frontdoor import _Door, _transport
-from trusted_router import gateway_timing, spend_windows, storage_gcp
+from trusted_router import gateway_timing, spend_windows, storage_gcp, storage_gcp_settle_outbox
 from trusted_router.config import Settings
 from trusted_router.gateway_boot import GATEWAY_BOOT_KIND, boot_auth_digest
 from trusted_router.main import create_app
@@ -626,8 +626,10 @@ def _disposition(world: World) -> Any:
 
 
 def _drain(world: World, *, at: real_dt.datetime) -> Any:
-    """The settle-outbox drain route, which runs the reaper, its ``now`` at ``at``."""
-    with _patched(settle_outbox_drain, "dt", _clock_module(at)):
+    """The settle-outbox drain route, which runs the reaper, its ``now`` at
+    ``at``, as the outbox's, whose claims end by it."""
+    with _patched(settle_outbox_drain, "dt", _clock_module(at)), \
+            _patched(storage_gcp_settle_outbox, "_iso_now", lambda: at.isoformat().replace("+00:00", "Z")):
         return world.client.post("/internal/gateway/settle-outbox/drain?limit=10", headers=[_token()])
 
 

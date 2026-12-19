@@ -285,7 +285,7 @@ def _authorization_payload_json(
     exclude: tuple[str, ...] = (),
 ) -> str:
     """Serialize an authorization's JSON payload without its typed-only fields."""
-    if not exclude and all(getattr(authorization, field) is None for field in _TYPED_ONLY_FIELDS):
+    if authorization.zero_reap_at is None and authorization.lease_mark is None and not exclude:
         return json_body(authorization)
     payload = json.loads(json_body(authorization))
     for key in (*_TYPED_ONLY_FIELDS, *exclude):

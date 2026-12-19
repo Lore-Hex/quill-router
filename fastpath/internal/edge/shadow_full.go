@@ -1573,7 +1573,10 @@ func compareRows(d *Decision, stored store.AuthorizationForCompare, fields []str
 	envelope, leased := memberOf(payload, "fastpath_envelope").(string)
 	if !leased && !moved {
 		// Python took today's path, not the pilot's lease (its owner was
-		// busy, say): its rows are not the cohort's.
+		// busy, say): its rows are not the cohort's. Only a lease marks one.
+		if a.LeaseMark.Valid {
+			return "differ", append(fields, "row.lease_mark")
+		}
 		return "python_not_leased", fields
 	}
 	before := len(fields)
