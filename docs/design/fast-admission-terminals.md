@@ -622,9 +622,11 @@ field. Step 7 compares each record with today's rows from the same wire.
 A record over 2 MiB, a conservative cutoff below what the front door's 4 MiB
 body bound refuses once base64 makes it a third larger, which a settle's
 unbounded text fields can reach, goes as today's short record with no origin,
-and is logged without its content. A marked row's does not go at all, since the
-auditor would have nothing to write the rows from: the settle gets a retry each
-time, and its hold ends as one that never settled. An elapsed time past what a
+and is logged without its content. So does one that cannot be made. A marked
+row's does not go at all in either case, nor does one whose row the auditor would
+refuse its record for, since the auditor would have nothing to write the rows
+from (`fastpath_settle.marked_record`): the settle gets a retry each time, and
+its hold ends as one that never settled. An elapsed time past what a
 timestamp holds leaves the row's own time. Both are the same from every path.
 
 The generation names its provider by the display name the catalog gave when
@@ -1561,7 +1563,8 @@ difference:
   a whole path out of the day, and the day look whole. So the day needs none
   (`short` the same as `short_load` in every window that counts), but for one
   whose record was too large, which the service that sent it names (`fastpath
-  full record too large, sent short`), and begins only once every revision that
+  full record too large, sent short`; one `not made, sent short` is a fault in the
+  service, and the day needs none), and begins only once every revision that
   serves has the setting on (`docs/runbooks/fastpath-deploy.md`, "Turning the
   full record on", whose last gate is two such windows in a row). A window past the
   day's end holds the next day's settles among this day's, and no line tells the

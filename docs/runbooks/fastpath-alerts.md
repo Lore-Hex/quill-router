@@ -434,11 +434,13 @@ have a line with `complete=true`.
 those of them that are the load generator's. The rest are Python's, and none is
 expected once every service has `TR_FASTPATH_FULL_RECORD` on: one is either from
 a revision that has it off ([fastpath-deploy.md](fastpath-deploy.md), "Turning
-the full record on", lists them), or of a record over 2 MiB, which the service
-that sent it names, by the id of its authorization:
+the full record on", lists them), or of a record over 2 MiB, or of one that could
+not be made, which is a fault in the service. The service that sent either names
+it, by the id of its authorization (`too large, sent short`, `not made, sent
+short`). The customer is charged the same:
 
 ```bash
-gcloud logging read 'resource.type="cloud_run_revision" AND "fastpath full record too large, sent short"' \
+gcloud logging read 'resource.type="cloud_run_revision" AND "fastpath full record" AND "sent short"' \
   --project=quill-cloud-proxy --freshness=1d --limit=20 \
   --format='value(timestamp,resource.labels.service_name,resource.labels.location,textPayload,jsonPayload.message)'
 ```
@@ -637,7 +639,9 @@ today from Stage A (`docs/design/fast-admission-terminals.md` section 4.3):
   the settle record published to `records` (`full_record` in
   `src/trusted_router/services/fastpath_settle.py`) carries only `boot`,
   `kind`, `authorization_id`, `workspace_id`, `generation_id`, `model`,
-  `charge` and `estimate`, not the full generation or key-usage payload.
+  `charge` and `estimate`, not the full generation or key-usage payload. With
+  `TR_FASTPATH_FULL_RECORD` on it carries those too (`full_record_v1`), for the
+  record comparer alone: the router writes the rows all the same.
   What depends on each subscription differs by message kind:
   - `stager` (`fastpath/internal/auditor/staging.go`) acknowledges `outcome`
     messages without staging them, and acknowledges full records (`record`)
@@ -774,7 +778,8 @@ their own; see the one-hour section above and `pending_work_overdue` in
       usage itself in `typed_finalize_leased_result`
       (`src/trusted_router/storage_gcp.py`), and `full_record`
       (`src/trusted_router/services/fastpath_settle.py`) does not carry the
-      full generation or key-usage payload. Losing that winning full record
+      full generation or key-usage payload, or carries it (`full_record_v1`,
+      `TR_FASTPATH_FULL_RECORD`) for the record comparer alone. Losing that winning full record
       from `stager` with no surviving matching copy does not lose production
       generation records or key usage, but leaves that winner's pending pack
       stuck (no outcome records published for the pack, no `tr_lease_record`

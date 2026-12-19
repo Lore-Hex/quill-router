@@ -464,6 +464,21 @@ def test_a_row_that_cannot_be_read_is_a_retry(
     assert not lease.seen and not kept
 
 
+@pytest.mark.parametrize("mode", MODES)
+def test_a_record_that_cannot_be_made_is_not_the_tickets_fault(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    held = Held(env)
+    kept = held.hand_off("memory")
+
+    def broken(*_args: Any, **_kwargs: Any) -> bytes:
+        raise ValueError("no record")
+
+    monkeypatch.setattr(fastpath_settle, "full_record_v1", broken)
+    assert held.ask(mode) == _golden(mode, "sync_required" if mode == "async_v1" else "unavailable")
+    assert not lease.seen and not kept and not held.written()
+
+
 def _refused_then_replayed(held: Held, lease: Lease, body: dict[str, Any]) -> None:
     """Its older-wire copy carries no ticket, and finishes it."""
     for mode in MODES:

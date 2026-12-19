@@ -358,6 +358,12 @@ def test_a_settle_whose_inputs_cannot_be_frozen_is_a_retry(lease: Lease, monkeyp
     assert _refused(marked).status_code == 503 and not lease.settles() and not marked.written()
 
 
+def test_a_settle_whose_record_cannot_be_made_is_a_retry(lease: Lease, monkeypatch: pytest.MonkeyPatch) -> None:
+    marked = Marked()
+    monkeypatch.setattr(fastpath_settle, "full_record_v1", _raises(ValueError("no record")))
+    assert _refused(marked).status_code == 503 and not lease.settles() and not marked.written()
+
+
 def test_a_settle_whose_record_is_too_large_is_not_sent_short(lease: Lease) -> None:
     """The short one that an unmarked settle sends would win with nothing for the
     auditor to write the rows from."""
@@ -521,7 +527,7 @@ def test_a_row_that_the_auditor_would_not_write_by_is_never_asked_of_its_lease(
     assert _refused(marked).status_code == 503
     assert not lease.seen[1:] and not marked.written() and _reason(caplog) == "lease_undecided"
     (told,) = [each for each in caplog.records if each.levelno == logging.ERROR]
-    assert "does not hold together" in told.getMessage()
+    assert "no record to write by" in told.getMessage()
     # What its row says once it has ended needs none of that.
     marked.database.gateway_authorizations[marked.id].update(settled=True, finalization_outcome="refunded")
     assert marked.settle()["finalization_outcome"] == "refunded" and not lease.settles()
@@ -674,12 +680,8 @@ def test_a_refund_that_is_answered_with_a_winner_of_no_kind_is_asked_again(lease
     assert _drain(marked) == "done" and marked.row().finalization_outcome == "refunded"
 
 
-def test_a_settles_intent_left_by_a_process_that_reads_no_mark_is_the_auditors_too(
-    lease: Lease, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Such a process accepted the settle before it asked the lease. The drain
-    asks with the full record, whatever its own setting, or the auditor would have
-    nothing to write."""
+def _left_by_a_process_that_reads_no_mark(lease: Lease, monkeypatch: pytest.MonkeyPatch) -> Marked:
+    """Such a process accepted the settle before it asked the lease."""
     marked = Marked()
     lease.instead = {"Status": "recorded"}
     with monkeypatch.context() as older:
@@ -687,6 +689,34 @@ def test_a_settles_intent_left_by_a_process_that_reads_no_mark_is_the_auditors_t
                       raising=False)
         assert marked.settle()["disposition"] == "intent_durable"
     lease.instead = None
+    return marked
+
+
+@pytest.mark.parametrize("why", ["its row", "its making", "its size"])
+def test_the_drain_sends_no_marked_settle_that_has_no_record_to_write_by(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, why: str,
+) -> None:
+    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
+    asked = len(lease.seen)
+    with monkeypatch.context() as broken:
+        if why == "its row":
+            broken.setattr(fastpath_settle, "_unrecordable", lambda _row: "candidates")
+        elif why == "its making":
+            broken.setattr(fastpath_settle, "full_record_v1", _raises(ValueError("a request's own words")))
+        else:
+            broken.setattr(fastpath_settle, "FULL_RECORD_MAX_BYTES", 1)
+        assert _drain(marked) == "pending" and len(lease.seen) == asked
+    (told,) = [each.getMessage() for each in caplog.records if "no record to write by" in each.getMessage()]
+    assert marked.id in told and "own words" not in caplog.text
+    assert _drain(marked) == "done"
+
+
+def test_a_settles_intent_left_by_a_process_that_reads_no_mark_is_the_auditors_too(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The drain asks with the full record, whatever its own setting, or the auditor
+    would have nothing to write."""
+    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
     assert _drain(marked) == "done"
     record = json.loads(base64.b64decode(lease.settles()[-1]["Full"]))
     assert record["v"] == 1 and record["charge"] == lease.settles()[-1]["Charge"]

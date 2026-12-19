@@ -115,13 +115,9 @@ def _settle(
         with within_budget():
             _record_at_no_cost(typed_store, authorization, generation)
         return Answer(authorization, ours=False)
-    if wrong := _unrecordable(authorization):
-        logger.error("fastpath marked row does not hold together authorization_id=%s %s", authorization.id, wrong)
-        raise Undecided(f"settle: the auditor would not write it by its row's {wrong}")
     charge = fastpath_settle.charge_for(
         success=True, actual_cost=intent.actual_cost_micro, selected_usage_type=UsageType.CREDITS)
-    full = fastpath_settle.full_record_v1(
-        authorization, generation=generation, charge=charge, usage_type=UsageType.CREDITS)
+    full = fastpath_settle.marked_record(authorization, generation=generation, charge=charge)
     # Its count's, read before the lease is asked, which can take the time a ticket has left.
     arrived = dt.datetime.now(dt.UTC)
     decision = fastpath_settle.forward_terminal(
@@ -143,25 +139,6 @@ def _settle(
         row = _recorded(store, typed_store, authorization, decision)
         _record_at_no_cost(typed_store, row, generation)
         return Answer(row, ours=False)
-
-
-def _unrecordable(authorization: GatewayAuthorization) -> str | None:
-    """What of the row would keep the auditor from writing a settle by its record,
-    which it holds to what an admission writes (holdCandidates and admitted in
-    fastpath/internal/auditor/compare_record.go): the lease would have charged it by
-    then. Every marked admission writes all of it, so this is a row gone wrong. The
-    settle's own endpoint is one of these by now, on either wire."""
-    endpoints = authorization.candidate_endpoint_ids
-    models = [endpoint.rpartition("@")[0] for endpoint in endpoints]
-    if (
-        models != authorization.candidate_model_ids
-        or (endpoints[:1], models[:1]) != ([authorization.endpoint_id], [authorization.model_id])
-    ):
-        return "candidates"
-    for name in ("idempotency_key", "idempotency_fingerprint", "stage_d_boot_kid", "fastpath_end_of_life"):
-        if not getattr(authorization, name):
-            return name
-    return None
 
 
 def _recorded(

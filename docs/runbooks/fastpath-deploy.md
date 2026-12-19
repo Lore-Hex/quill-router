@@ -318,8 +318,8 @@ The control plane has a switch of its own, `TR_FASTPATH_FULL_RECORD`. With it
 on, both the routers of every region and the settle drain
 (`trusted-router-settle-drain`, which copies the setting when it is deployed)
 state an `Origin` on each settle they send (but for one whose full record is
-over 2 MiB, which goes in the short form with none), and a front door of the
-release before answers 400.
+over 2 MiB, or could not be made, which goes in the short form with none), and a
+front door of the release before answers 400.
 
 Two paths carry them without a switch: the record-topic message carries the
 `origin` attribute (`settlelog.OriginAttr`) whenever `SettleOf.Origin` is set,
@@ -341,8 +341,10 @@ back:
    states none, but refuses an answer that has a `digest` and sends its settle
    again, so that one starts only once `AnswerDigest` is off on every node too
    (above);
-2. set `TR_FASTPATH_FULL_RECORD` to false on the routers of every region, then
-   deploy the settle drain, which keeps its copied value until then;
+2. set `TR_FASTPATH_FULL_RECORD` to false on the routers of every region
+   (`scripts/deploy/rollout.sh`, and with it the test that holds the line there,
+   `test_setting_defaults_false_and_rollout_turns_it_on`), then deploy the settle
+   drain, which keeps its copied value until then;
 3. check that no revision with the setting on still serves, of the routers in
    any region or of `trusted-router-settle-drain` in `us-central1`, and that the
    revisions before have drained away. A drain still sending origins to a front
@@ -741,10 +743,10 @@ settles has it on. In order:
 1. Every node and the load generator run a release whose defaults send origins
    (above, what refuses one), and the gate of "Turning the
    record comparer on" has passed.
-2. Roll the routers of every region out with the setting on. The change that does
-   puts `TR_FASTPATH_FULL_RECORD` into `scripts/deploy/rollout.sh`, which
-   `test_setting_defaults_false_and_rollout_leaves_it_off` in
-   `tests/test_fastpath_full_record.py` refuses until it is changed with it.
+2. Roll the routers of every region out with the setting on:
+   `TR_FASTPATH_FULL_RECORD=true` in `scripts/deploy/rollout.sh`, which
+   `test_setting_defaults_false_and_rollout_turns_it_on` in
+   `tests/test_fastpath_full_record.py` holds there.
 3. Deploy the settle drain, which copies the setting as it is deployed.
 4. **Gate: every revision that serves has it on.** Each line ends `['true']`:
 
@@ -770,15 +772,17 @@ settles has it on. In order:
    short record of Python's: `short` is the same as `short_load`, or each of the
    others is one that was too large. Each has a `fastpath record compare short:`
    line, whose `authorization_id` is then in a service's `fastpath full record
-   too large, sent short` (the same section has both commands). When a window
-   fails, the two are looked for again from the one after it:
+   too large, sent short` (the same section has both commands). One that a
+   service names as `fastpath full record not made, sent short` is a fault in
+   that service, which is mended first. When a window fails, the two are looked
+   for again from the one after it:
    - `settles` the same as `short_load` is a window without traffic of the fast
      path's. It shows nothing, and is no fault. With more settles than that,
      `compared=0` is a window of nothing but short records if `settles` is the
      same as `short`, and Python's are read as below. If it is not, records or
      rows are missing (`record_missing`, `row_missing`), which has its own alert.
-   - A short record that no service says was too large was sent by a revision
-     that had the setting off. It was sent no later than `terminal_at` of its
+   - A short record that no service names, as too large or as not made, was sent
+     by a revision that had the setting off. It was sent no later than `terminal_at` of its
      row in `tr_gateway_authorization`, read by its key, `authorization_id`. If
      that is before the last such revision stopped, its work was done late, and
      nothing is to be done but to wait for the next two. If it is after, go back

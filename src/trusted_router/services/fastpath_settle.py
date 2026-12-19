@@ -394,6 +394,61 @@ def full_record_v1(
 FULL_RECORD_MAX_BYTES = 2 << 20
 
 
+def record_or_short(authorization_id: str, make: Callable[[], bytes]) -> bytes | None:
+    """The full record that `make` makes, or None when it cannot be made: the
+    settle then goes as today's short one (forward_terminal). Only the record
+    comparer reads the full one, so no charge waits for it."""
+    try:
+        return make()
+    except Exception as failed:  # noqa: BLE001 - whatever it is, the settle goes on
+        # Its class alone: what it says can quote the request.
+        logger.error(
+            "fastpath full record not made, sent short authorization_id=%s error=%s",
+            authorization_id,
+            type(failed).__name__,
+        )
+        return None
+
+
+def marked_record(authorization: GatewayAuthorization, *, generation: Generation | None, charge: int) -> bytes:
+    """The full record of a marked row's settle. The lease's auditor writes the
+    rows from it and has nothing else to, so one it would not write by is never
+    sent, short or whole: the lease would have charged it by then. Raises
+    Undecided, and no body is at fault."""
+    wrong = _unrecordable(authorization)
+    if wrong is None:
+        try:
+            full = full_record_v1(authorization, generation=generation, charge=charge, usage_type=UsageType.CREDITS)
+        except Exception as failed:  # noqa: BLE001 - whatever it is, the lease is not asked
+            # Its class alone: what it says can quote the request.
+            wrong = type(failed).__name__
+        else:
+            if len(full) <= FULL_RECORD_MAX_BYTES:
+                return full
+            wrong = f"{len(full)} bytes"
+    logger.error("fastpath marked settle has no record to write by authorization_id=%s why=%s", authorization.id, wrong)
+    raise Undecided(f"settle: no record for the auditor to write by ({wrong})")
+
+
+def _unrecordable(authorization: GatewayAuthorization) -> str | None:
+    """What of the row the auditor would refuse a settle's record for, which it
+    holds to what an admission writes (holdCandidates and admitted in
+    fastpath/internal/auditor/compare_record.go). Every marked admission writes
+    all of it, so this is a row gone wrong. The settle's own endpoint is one of
+    these by now, on either wire."""
+    endpoints = authorization.candidate_endpoint_ids
+    models = [endpoint.rpartition("@")[0] for endpoint in endpoints]
+    if (
+        models != authorization.candidate_model_ids
+        or (endpoints[:1], models[:1]) != ([authorization.endpoint_id], [authorization.model_id])
+    ):
+        return "candidates"
+    for name in ("idempotency_key", "idempotency_fingerprint", "stage_d_boot_kid", "fastpath_end_of_life"):
+        if not getattr(authorization, name):
+            return name
+    return None
+
+
 def forward_terminal(
     client: frontdoor.FrontDoorClient | None,
     authorization: GatewayAuthorization,
@@ -419,9 +474,6 @@ def forward_terminal(
     try:
         if success:
             if full is not None and len(full) > FULL_RECORD_MAX_BYTES:
-                if authorization.lease_mark is not None:
-                    # The auditor has nothing else to write its rows from.
-                    raise Undecided(f"settle: its record is too large ({len(full)} bytes)")
                 # The same bytes from every path, so every path does the same.
                 logger.warning(
                     "fastpath full record too large, sent short authorization_id=%s bytes=%d",
