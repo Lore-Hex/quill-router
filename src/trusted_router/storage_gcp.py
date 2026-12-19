@@ -8547,6 +8547,9 @@ class SpannerStore(OperationalAnalyticsReads):
 
         return self._run_in_transaction(txn)
 
+    def webhook_event_recorded(self, source: str, event_id: str) -> bool:
+        return self._read_entity("webhook_event", f"{source}#{event_id}", dict) is not None
+
     def _resolve_user_identifier(self, identifier: str) -> str | None:
         user = self._read_entity("user", identifier, User)
         if user is not None:

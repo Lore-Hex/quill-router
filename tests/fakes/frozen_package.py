@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import _abc
+import _asyncio
 import _thread
 import builtins
 import functools
@@ -285,6 +286,29 @@ _PREBOUND_STARTER_REASON = (
     'profiling cannot be guaranteed for threads it creates')
 
 
+# The most dead iterators _asyncio keeps for reuse (FI_FREELIST_MAXLEN).
+_ASYNCIO_FREE_ITERATORS = 255
+_ITERATED_FUTURE = _asyncio.Future(loop=SimpleNamespace(get_debug=lambda: False))
+
+
+def _referents(value):
+    """gc.get_referents, safe for the one module whose traversal shows dead objects.
+
+    _asyncio keeps dead future iterators on a free list and, before CPython
+    3.12.6, its tp_traverse visits them. Returning one from gc.get_referents
+    brings it back to life and frees it a second time, which links the free
+    list into a circle. The next full collection then never ends, and it holds
+    the GIL, so pytest-timeout cannot end the test either. Live iterators take
+    their memory from that list, so hold enough of them to empty it meanwhile.
+    """
+    if value is not _asyncio:
+        return gc.get_referents(value)
+    held = [iter(_ITERATED_FUTURE) for _ in range(_ASYNCIO_FREE_ITERATORS)]
+    edges = gc.get_referents(value)
+    del held
+    return edges
+
+
 def _references(roots, *, namespaces=(), max_objects=MAX_REFERENCE_OBJECTS):
     """Walk every GC edge, with explicit process-registry boundaries for a leg.
 
@@ -336,7 +360,7 @@ def _references(roots, *, namespaces=(), max_objects=MAX_REFERENCE_OBJECTS):
         visited[identity] = value  # Strong references prevent visited-id reuse.
         yield value
         value_type = type(value)
-        edges = gc.get_referents(value)
+        edges = _referents(value)
         if value_type is FrameType:
             # Before 3.13, f_locals synchronizes into a user-populated dict and
             # can invoke a colliding key's __eq__. Never materialize it. An

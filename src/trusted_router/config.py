@@ -871,7 +871,7 @@ class Settings(BaseSettings):
     abuse_tripwires_enabled: bool = True
     # When a funded shared-session ring includes an abuse-latched workspace,
     # also latch its unpaused siblings. Off: the sweep only names them in the
-    # alert as would_latch, so an operator can review the first findings.
+    # linked_to_latched alert, for an operator to review.
     abuse_tripwire_auto_latch_linked: bool = False
 
     # PayPal top-up guard (services/paypal_topup_guard.py). PayPal buyers can
