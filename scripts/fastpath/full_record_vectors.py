@@ -3,7 +3,9 @@
 Each case runs the real FrontDoorClient and router settle path (older wire,
 sync mode, async-v1 finish, or outbox drain) with the store, outbox, catalog
 and HTTP transport stood in for. tests/test_fastpath_full_record.py holds
-fastpath/testdata/full_records_v1.json to this script.
+fastpath/testdata/full_records_v1.json to this script, and
+fastpath/internal/auditor/frozen_routes.json, the endpoints at which a request
+that is no stream is billed by the prices frozen on its row.
 
     PYTHONPATH=src .venv/bin/python scripts/fastpath/full_record_vectors.py
 """
@@ -36,6 +38,8 @@ from trusted_router import async_settle_timing as timing  # noqa: E402
 from trusted_router import billing_snapshot as billing  # noqa: E402
 from trusted_router import (  # noqa: E402
     catalog,
+    featherless_on_demand,
+    stage_d,
     storage_gcp_io,
 )
 from trusted_router import config as tr_config  # noqa: E402
@@ -66,8 +70,11 @@ from trusted_router.storage_models import (  # noqa: E402
     generation_id_for_authorization,
 )
 from trusted_router.types import UsageType  # noqa: E402
+from trusted_router.web_fetch import FETCH_MODEL_ID, FETCH_ROUTE_TYPE  # noqa: E402
 
 OUTPUT = ROOT / "fastpath" / "testdata" / "full_records_v1.json"
+# In the package that embeds it.
+OUTPUT_ROUTES = ROOT / "fastpath" / "internal" / "auditor" / "frozen_routes.json"
 
 PROVIDER_SLUG = "fixture-provider"
 PROVIDER_NAME = "Fixture Provider"
@@ -122,6 +129,25 @@ ENDPOINT_BYOK = ModelEndpoint(
     published_prompt_price_microdollars_per_million_tokens=1_000_000,
     published_completion_price_microdollars_per_million_tokens=2_000_000,
 )
+
+
+def _priced_as_the_fixture(model_id: str, provider: str, **prices: Any) -> ModelEndpoint:
+    """An endpoint by a name of the catalog's, at prices of the fixture's."""
+    return dataclasses.replace(
+        ENDPOINT_CREDITS, id=f"{model_id}@{provider}/prepaid", model_id=model_id, provider=provider, **prices)
+
+
+FETCH = _priced_as_the_fixture(
+    FETCH_MODEL_ID, "deepseek", prompt_price_microdollars_per_million_tokens=0,
+    completion_price_microdollars_per_million_tokens=0, request_price_microdollars=792,
+    published_prompt_price_microdollars_per_million_tokens=0,
+    published_completion_price_microdollars_per_million_tokens=0)
+ESTIMATED = _priced_as_the_fixture("abliterate/abliterate-0.3-fast", "abliterate")
+SPEECH = _priced_as_the_fixture("google/gemini-3.8-flash-tts", "google-ai-studio")
+TRANSCRIPTION = _priced_as_the_fixture("google/gemini-3.5-transcribe", "google-ai-studio")
+QUOTE = featherless_on_demand._endpoint(
+    "featherless/fixture-lab/model-v1", 1_000_000, 2_000_000, None, context=128_000, limit=None, tools=False)
+FROZEN = (FETCH, ESTIMATED, SPEECH, TRANSCRIPTION, QUOTE)
 
 
 # What the settle path asked of the store for each case's records: the
@@ -306,10 +332,12 @@ def _patched_env(auth: GatewayAuthorization, cfg: Settings) -> Iterator[tuple[li
     fake_time = SimpleNamespace(time=lambda: float(NOW), monotonic=lambda: 0.0)
     with (
         mock.patch.dict(catalog.PROVIDERS, {PROVIDER_SLUG: PROVIDER}),
-        mock.patch.dict(catalog.MODELS, {MODEL_ID: MODEL}),
+        mock.patch.dict(catalog.MODELS, {
+            MODEL_ID: MODEL, **{e.model_id: dataclasses.replace(MODEL, id=e.model_id, provider=e.provider) for e in FROZEN},
+        }),
         mock.patch.dict(
             catalog.MODEL_ENDPOINTS,
-            {ENDPOINT_CREDITS_ID: ENDPOINT_CREDITS, ENDPOINT_BYOK_ID: ENDPOINT_BYOK},
+            {e.id: e for e in (ENDPOINT_CREDITS, ENDPOINT_BYOK, *FROZEN)},
         ),
         mock.patch.object(tr_config, "get_settings", lambda: cfg),
         mock.patch.multiple(
@@ -627,8 +655,8 @@ def cases() -> list[dict[str, Any]]:
         # What Stage D lets a stream in with, and an envelope that says it is one,
         # as the Go tests' stand for one does.
         stage_d_reason="ok",
-        stage_d_prompt_tokens=30,
-        stage_d_max_output_tokens=10,
+        stage_d_prompt_tokens=40,
+        stage_d_max_output_tokens=30,
         pricing_snapshot=canonical_pricing_snapshot(endpoint_pricing_document([ENDPOINT_CREDITS])),
         fastpath_envelope="ENVELOPE|streams",
     )
@@ -794,7 +822,57 @@ def cases() -> list[dict[str, Any]]:
     )
     result.append(negative_case)
 
+    result.extend(_frozen_cases())
     return result
+
+
+def _frozen_cases() -> list[dict[str, Any]]:
+    """A settle of each request that is no stream and has its prices frozen on its
+    row: each reason's document, at an endpoint that Python bills by it."""
+    terms = {"context": 128_000, "limit": None, "tools": False}
+    tokens = {"actual_input_tokens": 100, "actual_output_tokens": 50}
+    cases = []
+    for name, endpoint, reason, own, usage in (
+        ("a_fetch", FETCH, stage_d.FETCH_SNAPSHOT_REASON, {"fetch_upstream_cost_microdollars": 750},
+         {"route_type": FETCH_ROUTE_TYPE}),
+        ("estimated_usage", ESTIMATED, stage_d.ESTIMATED_USAGE_SNAPSHOT_REASON, {}, tokens),
+        ("speech", SPEECH, stage_d.SPEECH_SNAPSHOT_REASON, {}, {**tokens, "route_type": "audio.speech"}),
+        ("a_transcription", TRANSCRIPTION, stage_d.TRANSCRIPTION_SNAPSHOT_REASON, {},
+         {**tokens, "route_type": "audio.transcriptions"}),
+        ("a_quote", QUOTE, featherless_on_demand.SNAPSHOT_REASON, {"featherless": terms}, tokens),
+    ):
+        prices = canonical_pricing_snapshot({**endpoint_pricing_document([endpoint]), **own})
+        case, _ = _older_case(name, _authorization(
+            f"gwa-vec-{name.replace('_', '-')}", model_id=endpoint.model_id, provider=endpoint.provider,
+            requested_model_id=endpoint.model_id, candidate_model_ids=[endpoint.model_id], endpoint_id=endpoint.id,
+            candidate_endpoint_ids=[endpoint.id], stage_d_reason=reason, pricing_snapshot=prices,
+            # A fetch is let in for what it costs, at the most too.
+            **({"estimated_microdollars": 792} if endpoint is FETCH else {}),
+        ), {
+            **usage, "request_id": f"req-vec-{name}", "elapsed_seconds": 1.0,
+            "selected_model": endpoint.model_id, "selected_endpoint": endpoint.id,
+        })
+        cases.append(case)
+    return cases
+
+
+def frozen_routes() -> dict[str, list[str]]:
+    """Where billing_pricing_snapshot goes by the prices frozen, by the reason they
+    were frozen for, but for a stream's, which are at any endpoint. The quotes of
+    featherless_on_demand.frozen are at any of their provider's."""
+    return {
+        stage_d.ESTIMATED_USAGE_SNAPSHOT_REASON: [
+            f"{model}@abliterate/prepaid" for model in sorted(stage_d.ESTIMATED_USAGE_SNAPSHOT_MODELS)],
+        stage_d.FETCH_SNAPSHOT_REASON: [f"{FETCH_MODEL_ID}@deepseek/prepaid"],
+        stage_d.SPEECH_SNAPSHOT_REASON: [
+            f"{model}@google-ai-studio/prepaid" for model in sorted(stage_d.SPEECH_SNAPSHOT_MODELS)],
+        stage_d.TRANSCRIPTION_SNAPSHOT_REASON: [
+            f"{model}@{provider}/prepaid" for provider, model in sorted(stage_d.TRANSCRIPTION_SNAPSHOT_ROUTES)],
+    }
+
+
+def render_routes() -> str:
+    return json.dumps(frozen_routes(), indent=1, sort_keys=True) + "\n"
 
 
 def render() -> str:
@@ -805,4 +883,5 @@ def render() -> str:
 
 if __name__ == "__main__":
     OUTPUT.write_text(render(), encoding="utf-8")
-    print(f"wrote {OUTPUT.relative_to(ROOT)}")
+    OUTPUT_ROUTES.write_text(render_routes(), encoding="utf-8")
+    print(f"wrote {OUTPUT.relative_to(ROOT)} and {OUTPUT_ROUTES.relative_to(ROOT)}")
