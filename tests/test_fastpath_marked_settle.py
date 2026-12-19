@@ -978,6 +978,7 @@ NOT_AS_WRITTEN: dict[str, tuple[Any, str]] = {
     "an empty list spelled out": (_payload(tags={}), "tags"),
     "no envelope": (_payload(fastpath_envelope=_GONE), "fastpath_envelope"),
     "an empty envelope": (_payload(fastpath_envelope=""), "fastpath_envelope"),
+    "no text for an envelope": (_payload(fastpath_envelope=["sealed"]), "fastpath_envelope"),
     "a settlement of another kind": (_payload(settlement="spend_lease"), "settlement"),
     "not a number": (_payload(stage_d_prompt_tokens=float("nan")), "stage_d_prompt_tokens"),
     # A member of another kind, also where its column would not tell, or has none.
@@ -1118,11 +1119,12 @@ def test_a_marked_row_tells_the_lease_that_admitted_it(lease: Lease) -> None:
 
 
 # What leaves no envelope on a row.
-UNSEALED = [name for name in NOT_AS_WRITTEN if name.startswith("a payload of") or name in {"no envelope", "an empty envelope"}]
+UNSEALED = [name for name in NOT_AS_WRITTEN if name.startswith("a payload of") or name in {
+    "no envelope", "an empty envelope", "no text for an envelope"}]
 
 
 def test_an_unmarked_row_reads_as_it_did(lease: Lease) -> None:
-    assert len(UNSEALED) == 10
+    assert len(UNSEALED) == 11
     for name, (damage, _told) in NOT_AS_WRITTEN.items():
         if name in UNSEALED:
             continue

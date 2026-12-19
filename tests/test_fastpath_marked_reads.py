@@ -32,6 +32,7 @@ from trusted_router.services import (
 )
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services.leased_wire import _instant
+from trusted_router.types import UsageType
 
 PENDING = {"Status": "pending"}
 REAPED = {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 7, "CostKnown": True, "SnapshotSeq": 3,
@@ -259,6 +260,25 @@ def test_another_customers_settlement_is_told_of_as_one_that_is_not_there(
     assert told("auth-v1.settle") == nobodys
     asks["by"] = _principal("ws-v1", held.key)
     assert told("auth-v1.settle")[0] == 503
+    # An intent of a row from before rows had columns of their own: its owner's
+    # status reads that too, and nobody else's does.
+    held.database.gateway_authorizations.clear()
+    asks["by"] = _principal("ws-other", held.key)
+    assert told("auth-v1.settle") == nobodys
+
+
+def test_a_settlement_of_a_row_from_before_its_columns_is_read_by_its_intent(env: Any, door: Door) -> None:
+    held = Held(env, fastpath_mark=None)
+    assert held.ask("async_v1")[0] == 202
+    told = _status(held)
+    assert told["settlement_status"] == "pending"
+    held.store.api_keys._io.write_entity("gateway_authorization", "auth-v1", held.row())
+    held.database.gateway_authorizations.clear()
+    assert _status(held) == told
+    held.database.settle_outbox.clear()
+    with pytest.raises(HTTPException) as caught:
+        _status(held)
+    assert caught.value.status_code == 404
 
 
 def test_an_envelope_that_is_not_its_rows_is_told_of_and_leaves_it_pending(
@@ -280,6 +300,20 @@ def test_a_refills_read_of_the_charge_says_what_row_its_envelope_is_on(env: Any,
     path, asked = _asked(held)
     del asked["Decided"]
     assert door.seen == [(path, asked)]
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_a_refills_read_names_an_unmarked_row_once_settles_can_be_marked(env: Any, door: Door, named: bool) -> None:
+    """Its envelope may be one that a marked row's was sealed for."""
+    held = Held(env, fastpath_mark=None)
+    gateway._fastpath_client.names_every_row = named
+    row = held.row()
+    row.record_finalization(
+        success=True, actual_microdollars=7, selected_usage_type=UsageType.CREDITS, generation=None, outcome="settled")
+    door.decided = {"Status": "settled", "Outcome": "settled", "Cost": 7, "CostKnown": True}
+    assert refill_followups.booking_evidence(row, held.settings) == refill_followups.BOOKED
+    admitted = {"Row": {"Admission": _asked(held)[1]["Row"]["Admission"], "Unmarked": True}}
+    assert door.seen == [("/v1/disposition", {"Envelope": "sealed-marked", **(admitted if named else {})})]
 
 
 def test_a_front_door_that_does_not_answer_leaves_the_hold_pending(env: Any, door: Door) -> None:
