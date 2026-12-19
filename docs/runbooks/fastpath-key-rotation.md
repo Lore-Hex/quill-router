@@ -40,19 +40,26 @@ A key may be retired only when **all** of the following hold
    leased row, marked or not, may have been admitted before the key last
    sealed. A dry run without `-yes` or a run exiting `3` does not satisfy this
    condition.
-3. **Every pack that had work pending as the census passed is done**, once the
+3. **The work of every settle decided before the census passed is done**, once the
    auditors run with `-write-settles`. The auditor opens the envelope on the row of
    every settle it works, also of one that is settled already, which the census
-   passes. After the census has passed, and with no "auditor lag" page open, list
-   the packs that are not done, by their index, and list them again five minutes
-   later: no pack may be in both. One that is pages as `pending_work_overdue`
-   (`fastpath-alerts.md`), and the key stays until it is done.
+   passes. Take the time the census passed as the day's end in the two steps of
+   `docs/design/fast-admission-terminals.md`, section 8, step 7, that close a day
+   off: the `auditor` subscription's `oldest_unacked_message_age` was once less than
+   the time since, and then no open or draining lease has a row in `tr_lease_drain`
+   from before it whose authorization is in none of the lease's packs. Every such
+   settle is then in a pack. List the packs that are not done, by their index:
 
    ```bash
    gcloud spanner databases execute-sql $DATABASE \
      --instance=$INSTANCE --project=$PROJECT --priority=low --timeout=10s \
      --sql="SELECT workspace_id, lease_id, commit_version FROM tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work} WHERE work_done_at IS NULL LIMIT 1000"
    ```
+
+   A list of 1,000 is cut short: the pending work is behind, so make it again until
+   it has fewer. List them again five minutes later, as whole. The condition holds
+   once no pack of the first whole list is in a later whole one. A pack that stays
+   pages as `pending_work_overdue` (`fastpath-alerts.md`).
 
 Keep, for each key, the UTC RFC 3339 time `T` (ending in uppercase `Z`) when the
 last node sealing with it stopped. Every deploy below, a rollback included, accepts every key that has

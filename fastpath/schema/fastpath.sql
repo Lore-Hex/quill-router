@@ -539,16 +539,16 @@ ALTER TABLE tr_lease_staged ADD COLUMN origins ARRAY<STRING(32)>;
 CREATE INDEX tr_lease_staged_by_lease ON tr_lease_staged (workspace_id, lease_id);
 
 -- The winners the auditor could not write to their rows (section 4.4): a
--- record that cannot be read or is not its row's, a row that is
--- missing or settled otherwise, or rows that Spanner refuses; and those it wrote
--- but for the usage of a key with no counters. authorization_id is the lease's id for it,
--- which the pack has, and not its row's. winner is the pack's entry, with its
--- digest, origin and publish interval; record is the staged record, if there
--- was one. searched_to is not used. Not a child of the lease, so it does not
--- expire with it, and no policy deletes a row: the transaction that settles the
--- authorization does, or a person. Empty while all is well, and
--- as large as what went wrong otherwise, so it is read a page at a time, by
--- key.
+-- record that cannot be read or is not its row's, or a row that is missing, not
+-- as it was written, or settled otherwise; and those it wrote but for the usage
+-- of a key with no counters. One whose rows Spanner refuses is not here: it waits
+-- in its pack. authorization_id is the lease's id for it, which the pack has, and
+-- not its row's. winner is the pack's entry, with its digest, origin and publish
+-- interval, and record the staged record, which every entry has. searched_to is
+-- not used. Not a child of the lease, so it does not expire with it, and no policy
+-- deletes a row: the transaction that settles the authorization does, or a
+-- person. Empty while all is well, and as large as what went wrong otherwise, so
+-- it is read a page at a time, by key.
 CREATE TABLE tr_lease_quarantine (
   authorization_id STRING(64) NOT NULL,
   workspace_id STRING(64) NOT NULL,

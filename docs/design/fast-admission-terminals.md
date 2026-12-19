@@ -899,7 +899,9 @@ reaper, starts it in its own transaction (step 4 for the reaper).
   cost, so a worker that finds missing a record another worker already wrote
   and dropped does nothing. A missing row, or one settled otherwise, is
   quarantined whatever its state, marked or not, and the entry of an open row
-  with no mark in either of its places goes, since Python writes it. One that has
+  with no mark in either of its places goes, since Python writes it: however else
+  that row is damaged, such as by a member its payload lost, is Python's to find,
+  as it is with no writer here. One that has
   lost one of the two stays, since neither may. A winner whose record is not
   staged is never given to the writer, which needs the record to tell the row: it
   waits (§4.3). An entry is kept by the lease's id for the

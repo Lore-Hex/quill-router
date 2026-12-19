@@ -156,12 +156,14 @@ type SettleWrites struct {
 // src/trusted_router/storage_gcp_request_records.py), each with the column that
 // it wrote it in, as the payload says it. A settle keeps the row's. The 0 of a row
 // that had none is its authorize's, which writes it in the payload too.
-var heartbeatMembers = []struct{ name, value string }{
+var heartbeatMembers = []heartbeatMember{
 	{"heartbeat_seq", "COALESCE(a.heartbeat_seq, IF(JSON_VALUE(a.payload, '$.heartbeat_seq') = '0', 0, NULL))"},
 	{"heartbeat_at", timeText("a.heartbeat_at")},
 	{"heartbeat_hash", "a.heartbeat_hash"}, {"started_at", timeText("a.started_at")},
 	{"selected_endpoint_id", "a.selected_endpoint_id"}, {"delivered_usage", "a.delivered_usage"},
 }
+
+type heartbeatMember struct{ name, value string }
 
 // timeText is a time as Python writes one.
 func timeText(column string) string {
@@ -176,32 +178,37 @@ func timeText(column string) string {
 // Python reads no settled one that tells another. A heartbeat that commits first
 // is in it, and one that commits beside it aborts one of them.
 func settledPayloadSQL() string {
-	members := ""
-	for _, m := range heartbeatMembers {
-		members += ", IF(" + m.value + " IS NULL, '', CONCAT(',\"" + m.name + "\":', TO_JSON_STRING(TO_JSON(" + m.value + "))))"
-	}
-	return "TO_JSON_STRING(PARSE_JSON(CONCAT(SUBSTR(r.payload, 1, LENGTH(r.payload) - 1)" + members + ", '}')))"
+	members := eachBeat(", ", func(name, value string) string {
+		return "IF(" + value + " IS NULL, '', CONCAT(',\"" + name + "\":', " + textJSON(value) + "))"
+	}, heartbeatMembers)
+	return "TO_JSON_STRING(PARSE_JSON(CONCAT(SUBSTR(r.payload, 1, LENGTH(r.payload) - 1), " + members + ", '}')))"
 }
 
 // asWrittenSQL is whether an authorization's payload names what its columns do: the
 // request, its workspace, key and reservation, and whether the row is marked. Of a
 // marked row it is too whether the payload says the same of its end, none of the
 // columns of an end is filled while it is open, and all of a heartbeat's are or none
-// is, since the first writes every one. Python reads no marked row that is otherwise
-// (_authorization_of in src/trusted_router/storage_gcp_request_records.py), so none
-// is left to it, or taken for written.
+// is, since the first writes every one; and of one that a settle ended, whether its
+// payload has the heartbeat that its columns have, and no column is filled that only a
+// zero reap fills. Python reads no marked row that is otherwise (_authorization_of in
+// src/trusted_router/storage_gcp_request_records.py), so none is taken for written.
 var asWrittenSQL = `(COALESCE(JSON_VALUE(a.payload, '$.id') = a.authorization_id
    AND JSON_VALUE(a.payload, '$.workspace_id') = a.workspace_id AND JSON_VALUE(a.payload, '$.key_hash') = a.key_hash
    AND JSON_VALUE(a.payload, '$.credit_reservation_id') = a.reservation_id, false)
    AND ` + memberJSON("lease_mark") + ` = ` + textJSON("a.lease_mark") + `
-   AND COALESCE(a.heartbeat_seq, 0) >= 0
    AND (a.lease_mark IS NULL OR
         ` + memberJSON("settled") + ` = IF(a.settled, 'true', 'false')
     AND ` + memberJSON("finalization_outcome") + ` = ` + textJSON("a.finalization_outcome") + `
     AND ` + memberJSON("finalized_cost_microdollars") + ` = COALESCE(CAST(a.finalized_cost_microdollars AS STRING), 'null')
     AND (a.settled OR a.finalization_outcome IS NULL AND a.finalized_cost_microdollars IS NULL AND a.zero_reap_at IS NULL
                       AND a.finalized_generation_id IS NULL AND a.terminal_at IS NULL AND a.settle_origins IS NULL)
-    AND ` + wholeHeartbeatSQL() + `))`
+    AND COALESCE(a.heartbeat_seq, 0) >= 0 AND ` + eachBeat(" AND ", func(name, value string) string {
+	return "(" + value + " IS NULL) = (COALESCE(a.heartbeat_seq, 0) = 0)"
+}, heartbeatMembers[1:]) + `
+    AND (NOT a.settled OR COALESCE(a.finalization_outcome, '') != 'settled'
+         OR a.zero_reap_at IS NULL AND a.finalized_generation_id IS NULL AND ` + eachBeat(" AND ", func(name, value string) string {
+	return memberJSON(name) + " = " + textJSON(value)
+}, heartbeatMembers) + `)))`
 
 // memberJSON is a member of an authorization's payload as JSON, null if it has none:
 // not its value, since one that is empty is not one that is not there.
@@ -209,19 +216,18 @@ func memberJSON(name string) string {
 	return "COALESCE(JSON_QUERY(a.payload, '$." + name + "'), 'null')"
 }
 
-// textJSON is a text column as JSON, null if it is NULL.
-func textJSON(column string) string {
-	return "TO_JSON_STRING(TO_JSON(" + column + "))"
+// textJSON is a column's value as JSON, null if it is NULL.
+func textJSON(value string) string {
+	return "TO_JSON_STRING(TO_JSON(" + value + "))"
 }
 
-// wholeHeartbeatSQL is whether each column that a heartbeat writes is filled just
-// when the row has a heartbeat's number.
-func wholeHeartbeatSQL() string {
-	var each []string
-	for _, m := range heartbeatMembers[1:] {
-		each = append(each, "(a."+m.name+" IS NULL) = (COALESCE(a.heartbeat_seq, 0) = 0)")
+// eachBeat is what it says of each of some members of a heartbeat, joined.
+func eachBeat(by string, says func(name, value string) string, of []heartbeatMember) string {
+	each := make([]string, len(of))
+	for i, m := range of {
+		each[i] = says(m.name, m.value)
 	}
-	return strings.Join(each, " AND ")
+	return strings.Join(each, by)
 }
 
 // claimSettlesSQL settles the batch's rows: each only if it is open and
@@ -355,11 +361,11 @@ func (s *Store) writeSettles(ctx context.Context, won []WonSettle, moved map[key
 		for i, w := range won {
 			id, got := w.Winner.AuthorizationID, &out.Winners[i]
 			reason, has := kept[id]
-			if reason == QuarantineUnbooked {
-				// Its rows are written, and stay so; the usage is for a hand.
-				got.Reason = reason
-			}
 			switch {
+			case reason == QuarantineUnbooked:
+				// Its rows are written, and stay so; the usage, and the entry, are for
+				// a hand.
+				got.Reason = reason
 			case has && got.Reason == "":
 				mutations = append(mutations, spanner.Delete("tr_lease_quarantine", spanner.Key{id}))
 			case got.Reason != "":

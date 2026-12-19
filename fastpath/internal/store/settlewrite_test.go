@@ -468,6 +468,23 @@ func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 		t.Errorf("%d rows have their origin, %v", origins, err)
 	}
 
+	// And when it was committed, which each event takes from Spanner.
+	for _, table := range []string{"tr_operational_analytics_outbox", "tr_analytics_outbox"} {
+		events, of := 0, 0
+		if err := ours.Single().Read(context.Background(), table, spanner.AllKeys(), []string{"commit_ts"}).Do(func(r *spanner.Row) error {
+			var at time.Time
+			if err := r.Columns(&at); err != nil {
+				return err
+			}
+			if events++; at.Equal(got.CommitTS) {
+				of++
+			}
+			return nil
+		}); err != nil || events == 0 || of != events {
+			t.Errorf("%d of %d events of %s are of the commit, %v", of, events, table, err)
+		}
+	}
+
 	// The same batch again, as after a crash, finds every row written.
 	before := whole(t, ours)
 	if again := writeSettles(t, s, won...); !reflect.DeepEqual(again.Winners,
@@ -696,15 +713,13 @@ func TestWriteSettlesHoldsAHeartbeatsColumnsToOneAnother(t *testing.T) {
 	}
 	half := SettleResult{Done: SettleQuarantined, Reason: QuarantineNotItsRow}
 	// Python's own are its to hold.
-	add(map[string]any{"heartbeat_seq": int64(1), "lease_mark": spanner.NullString{}}, SettleResult{Done: SettleUnmarked})
+	for _, seq := range []int64{1, -1} {
+		add(map[string]any{"heartbeat_seq": seq, "lease_mark": spanner.NullString{}}, SettleResult{Done: SettleUnmarked})
+	}
 	add(whole("heartbeat_seq", int64(1)), SettleResult{Done: SettleWritten})
 	add(map[string]any{"heartbeat_seq": int64(0)}, SettleResult{Done: SettleWritten})
 	add(whole("heartbeat_seq", int64(0)), half)
-	// Python reads no row with fewer than none, whoever's it is.
 	add(whole("heartbeat_seq", int64(-1)), half)
-	fewer := whole("heartbeat_seq", int64(-1))
-	fewer["lease_mark"] = spanner.NullString{}
-	add(fewer, half)
 	for column, value := range whole("heartbeat_seq", int64(1)) {
 		// None of it, and nothing but it.
 		add(whole(column, nil), half)
@@ -719,7 +734,7 @@ func TestWriteSettlesHoldsAHeartbeatsColumnsToOneAnother(t *testing.T) {
 		apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{}, nil))
 		for i, columns := range rows {
 			if settled {
-				// The count that the payload has is not looked at.
+				inPayload(t, db, won[i].Row, func(p map[string]any) { maps.Copy(p, saidOf(columns)) })
 				maps.Copy(columns, map[string]any{"settled": true, "finalization_outcome": "settled",
 					"finalized_cost_microdollars": won[i].Winner.Charge})
 				if want[i].Done != SettleQuarantined {
@@ -732,6 +747,75 @@ func TestWriteSettlesHoldsAHeartbeatsColumnsToOneAnother(t *testing.T) {
 			if got != want[i] {
 				t.Errorf("settled is %v: %v: %+v, want %+v", settled, rows[i], got, want[i])
 			}
+		}
+	}
+}
+
+// saidOf is what the payload of a row that ended says of some columns of a
+// heartbeat.
+func saidOf(columns map[string]any) map[string]any {
+	out := map[string]any{}
+	for _, m := range heartbeatMembers {
+		value, has := columns[m.name]
+		if at, is := value.(time.Time); is {
+			value = at.Format("2006-01-02T15:04:05.000000Z")
+			if at.Nanosecond() == 0 {
+				value = at.Format(time.RFC3339)
+			}
+		}
+		if has {
+			out[m.name] = value
+		}
+	}
+	return out
+}
+
+// A marked row that says it was settled is found written only if all of it is: its
+// payload has the heartbeat that its columns have, and it has nothing that only a
+// zero reap writes. How one with no mark is damaged is Python's to find.
+func TestWriteSettlesFindsOnlyAWholeRowWritten(t *testing.T) {
+	first := pythonSettles(t)[0]
+	at := time.Date(2026, 10, 14, 12, 0, 3, 250_000_000, time.UTC)
+	type change struct {
+		name             string
+		columns, payload map[string]any
+	}
+	changes := []change{{name: "whole"}, {name: "a zero reap's time", columns: map[string]any{"zero_reap_at": at}},
+		{name: "a zero reap's generation", columns: map[string]any{"finalized_generation_id": "gen-1"}}}
+	for member := range saidOf(aHeartbeat(at)) {
+		changes = append(changes, change{name: "no " + member, payload: map[string]any{member: nil}},
+			change{name: "another " + member, payload: map[string]any{member: "another"}})
+	}
+	if len(changes) != 3+2*len(heartbeatMembers) {
+		t.Fatalf("%d changes", len(changes))
+	}
+	var settles []pythonSettle
+	for i := range 2 * len(changes) {
+		settles = append(settles, first.as(t, fmt.Sprintf("ended-%d", i)))
+	}
+	s, db := settleDB(t, settles)
+	won, want := make([]WonSettle, len(settles)), make([]SettleResult, len(settles))
+	for i, p := range settles {
+		won[i] = p.won(t)
+		won[i].Rows, won[i].Unwritable = nil, QuarantineSettledOtherwise
+		columns := aHeartbeat(at)
+		maps.Copy(columns, map[string]any{"settled": true, "finalization_outcome": "settled", "finalized_cost_microdollars": won[i].Winner.Charge})
+		c, python := changes[i/2], i%2 == 1
+		maps.Copy(columns, c.columns)
+		if want[i].Done = SettleAlready; python {
+			columns["lease_mark"] = spanner.NullString{}
+		} else if i > 0 {
+			want[i] = SettleResult{Done: SettleQuarantined, Reason: QuarantineNotItsRow}
+		}
+		rewrite(t, db, won[i].Row, columns)
+		inPayload(t, db, won[i].Row, func(p map[string]any) {
+			maps.Copy(p, saidOf(columns))
+			maps.Copy(p, c.payload)
+		})
+	}
+	for i, got := range writeSettles(t, s, won...).Winners {
+		if got != want[i] {
+			t.Errorf("%s, python's %v: %+v, want %+v", changes[i/2].name, i%2 == 1, got, want[i])
 		}
 	}
 }
@@ -925,6 +1009,7 @@ func TestWriteSettlesBooksEachShardOnce(t *testing.T) {
 		}
 	}
 	before := whole(t, db)
+	won[5].Record = append(slices.Clone(won[5].Record), ' ')
 	for i := range want {
 		want[i].Done = SettleAlready
 	}
