@@ -280,8 +280,12 @@ def test_a_pools_thread_goes_on_from_its_submitter_and_who_takes_the_result_is_a
             [began] = exc.args
         assert began == SHORT
         assert clock.monotonic() == pytest.approx(1.0 + 4 * SHORT, abs=SHORT / 1e3)
-        # Work that waited for the work before it is as late.
-        pool.submit(time.sleep, SHORT)
+        # Work that comes after other work is as late as that made its thread,
+        # also if the thread had waited before this was submitted.
+        waited = threading.Event()
+        pool.submit(lambda: (time.sleep(SHORT), waited.set()))
+        assert waited.wait(GUARD)
+        assert clock.monotonic() == pytest.approx(1.0 + 4 * SHORT, abs=SHORT / 1e3)
         pool.submit(int).result()
         assert clock.monotonic() == pytest.approx(1.0 + 5 * SHORT, abs=SHORT / 1e3)
         # Nothing is counted again by asking again, or by the next work.
