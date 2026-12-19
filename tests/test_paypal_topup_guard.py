@@ -38,6 +38,7 @@ from trusted_router.services.paypal_topup_guard import (
     owner_is_established,
 )
 from trusted_router.storage import STORE, InMemoryStore
+from trusted_router.typed_balance import live_credit_summary
 
 NOW = dt.datetime(2026, 11, 25, 12, 0, tzinfo=dt.UTC)
 
@@ -690,16 +691,30 @@ def test_a_further_dispute_on_a_paused_workspace_does_not_alert_again(
     assert len(refs - {"ops-earlier"}) == (1 if auto_latch and not established else 0)
 
 
-def test_a_first_dispute_alerts_when_the_credit_was_already_spent(alerts: list[str]) -> None:
+def test_a_first_dispute_alerts_when_the_credit_was_already_spent(
+    alerts: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # The reversal itself pauses the workspace to recover the money. That is
     # not a review for abuse, so the dispute still latches and still alerts.
     with TestClient(create_app(_settings(), init_observability=False)) as client:
         workspace_id, user_id = _account()
         _webhook(client, _capture_event(workspace_id, user_id))
-        workspace = STORE.get_workspace(workspace_id)
-        assert workspace is not None
-        workspace.billing_pause_causes = ["principal_recovery"]
+        balance = live_credit_summary(workspace_id, store=STORE)
+        assert balance is not None
+        spent = int(balance["total_credits"]) - 1
+        assert STORE.debit_workspace_guarded(workspace_id, spent, "spend:all", kind="transfer_out")
+        causes_seen: list[list[str]] = []
+        record = InMemoryStore.record_workspace_abuse_and_demote
+
+        def watched(self: InMemoryStore, workspace_id: str, **kwargs: Any) -> bool:
+            workspace = self.get_workspace(workspace_id)
+            assert workspace is not None
+            causes_seen.append(list(workspace.billing_pause_causes))
+            return record(self, workspace_id, **kwargs)
+
+        monkeypatch.setattr(InMemoryStore, "record_workspace_abuse_and_demote", watched)
         data = _webhook(client, _reversal_event())
+    assert causes_seen == [["principal_recovery"]]
     assert data["latches"] == [{"workspace_id": workspace_id, "action": "latched"}]
     assert len(alerts) == 1 and "latched" in alerts[0]
 
