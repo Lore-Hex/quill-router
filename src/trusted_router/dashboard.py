@@ -6720,6 +6720,15 @@ def _llms_make_one_call(domain: str) -> list[str]:
         """  -d '{"model":"trustedrouter/auto","messages":[{"role":"user","content":"Reply with PONG"}]}'""",
         "```",
         (
+            # Sandboxed agents (cloud coding agents, Daytona, CI) reach nothing
+            # until the operator allowlists these hosts.
+            "- Network allowlist for sandboxed agents: allow api.trustedrouter.com:443 "
+            "for inference, or the regional, cloud-specific or Verified-only hostname "
+            "you use as the base URL. trustedrouter.com:443 is needed only to read "
+            "docs and llms.txt or to manage keys. "
+            "A blocked host fails as a connection or proxy error, not a TrustedRouter JSON error."
+        ),
+        (
             "- From OpenRouter: change base_url from https://openrouter.ai/api/v1 to "
             "https://api.trustedrouter.com/v1 and swap OPENROUTER_API_KEY for "
             "TRUSTEDROUTER_API_KEY. HTTP-Referer and X-Title work the same way (app "
@@ -6843,6 +6852,7 @@ def llms_txt(settings: Settings) -> str:
         "- Responses: POST /v1/responses",
         "- Video generation: POST /v1/videos, GET /v1/videos/{job_id}, GET /v1/videos/{job_id}/content",
         "- Models: GET /v1/models",
+        LLMS_CHECK_A_KEY,
         "- Providers: GET /v1/providers",
         "- Advisor primitive: use model trustedrouter/advisor only with explicit worker_models and advisor_models.",
         "- Socrates: use model trustedrouter/socrates for the rolling advisor preset, or trustedrouter/socrates-1.1 for the current pinned version. trustedrouter/socrates-1.0 remains available for old pinned integrations.",
@@ -6928,6 +6938,7 @@ def llms_txt(settings: Settings) -> str:
             "explicit zero retention on the same route, where available."
         ),
         f"- [Who can see your data](https://{domain}/who-can-see-your-data)",
+        LLMS_STRICT_POST_QUANTUM.format(domain=domain),
         "",
     ]
     return "\n".join(lines)
@@ -6937,6 +6948,16 @@ def llms_txt(settings: Settings) -> str:
 # is published separately.
 QUILL_ROUTER_SOURCE_URL = "https://github.com/Lore-Hex/quill-router"
 QUILL_CLOUD_PROXY_SOURCE_URL = "https://github.com/Lore-Hex/quill-cloud-proxy"
+
+# Integrations that validated a key by listing models accepted bad keys,
+# because the catalog is public.
+LLMS_CHECK_A_KEY = (
+    "- Check a key: GET /v1/key returns 200 with the key's details, or 401 when the "
+    "key is missing or invalid. Do not validate a key with GET /v1/models: the catalog "
+    "is public and returns 200 whatever key is sent. On api.trustedrouter.com, GET /v1/models/{id}, "
+    "/v1/models/count, /v1/endpoints and /v1/providers need a key and answer 401 "
+    '"Invalid API key" when none is sent.'
+)
 
 # Same boundary as /who-can-see-your-data: the gateway sees plaintext inside the
 # enclave, and the upstream provider still processes the prompt.
@@ -7123,6 +7144,19 @@ def _llms_launch_offer_lines(domain: str) -> list[str]:
     ]
 
 
+# Wording follows quill-cloud-proxy docs/strict-pq-transport.md: a transport
+# policy with stated limits, never a new privacy tier.
+LLMS_STRICT_POST_QUANTUM = (
+    "- Post-quantum transport: strict mode requires TLS 1.3 with hybrid X25519MLKEM768 "
+    "key exchange from client to gateway and from gateway to provider, and fails "
+    "instead of falling back. Clients also negotiate ALPN tr-pq-http11-v1 with the "
+    "gateway. It is a transport policy, not a "
+    "privacy level; the gateway and provider still read the request. "
+    "[Summary](https://{domain}/docs#post-quantum), "
+    "[full guide](https://trust.trustedrouter.com/strict-pq.html)."
+)
+
+
 def docs_llms_txt(settings: Settings) -> str:
     domain = settings.trusted_domain
     return "\n".join(
@@ -7194,12 +7228,14 @@ def docs_llms_txt(settings: Settings) -> str:
             f"- TrustedOS for AI clouds: https://{domain}/trustedos",
             "- Public status: https://status.trustedrouter.com/",
             "- Trust evidence: https://trust.trustedrouter.com/",
+            LLMS_STRICT_POST_QUANTUM.format(domain=domain),
             "",
             "Use https://api.trustedrouter.com/v1 as the OpenAI compatible API base URL.",
             (
                 f"Fetch {PUBLIC_MODELS_URL} before recommending a current model. "
                 "This compact document is not an exhaustive model list."
             ),
+            LLMS_CHECK_A_KEY.removeprefix("- "),
             (
                 "Fixed ordered routing pools: trustedrouter/frontier, trustedrouter/advanced, "
                 "trustedrouter/professional, and trustedrouter/efficient. The first member is "
@@ -7278,9 +7314,11 @@ def docs_llms_full_txt(settings: Settings) -> str:
         f"- Homepage: https://{domain}/",
         "- API base: https://api.trustedrouter.com/v1",
         f"- Live model catalog (public, no API key): {PUBLIC_MODELS_URL}",
+        LLMS_CHECK_A_KEY,
         f"- AI gateway comparison directory: https://{domain}/compare",
         "- EU regional API base: https://api-europe-west4.quillrouter.com/v1",
         "- Trust: https://trust.trustedrouter.com/",
+        LLMS_STRICT_POST_QUANTUM.format(domain=domain),
         f"- Legal/procurement packet: https://{domain}/legal",
         f"- SOC 2 readiness: https://{domain}/legal/soc2-readiness",
         f"- HIPAA readiness: https://{domain}/legal/hipaa-readiness",

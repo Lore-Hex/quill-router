@@ -106,6 +106,18 @@ response = client.chat.completions.create(
   <p>The ordinary API hostname is unchanged. A hostname and HTTPS alone are not independent proof of confidential execution: clients that verify hardware attestation should still follow the <a href="/security">attestation verification guide</a>.</p>
 </section>
 
+<section style="margin-top:48px" id="post-quantum">
+  <h2 id="strict-post-quantum-transport">{{ topic("post-quantum", "Strict post-quantum transport") }}</h2>
+  <p>Strict mode requires hybrid post-quantum key exchange on both TLS connections that carry inference data: your client to the gateway, and the gateway to the provider it selects. Use it when you want a request to fail instead of travelling over a classical-only key exchange. The full protocol is in the <a href="https://trust.trustedrouter.com/strict-pq.html">strict post-quantum transport guide</a>.</p>
+  <ul class="check-list">
+    <li>Connect with TLS 1.3, only the key-exchange group <code>X25519MLKEM768</code>, and only the ALPN identifier <code>tr-pq-http11-v1</code>. Confirm both before sending any headers or body. A path or header alone does not protect the first connection.</li>
+    <li>Use HTTP/1.1 on the usual routes or their <code>/v1/pq/</code> aliases, and send one <code>Idempotency-Key</code> per request. There is no fallback to an ordinary connection.</li>
+    <li>Supported: text chat on Chat Completions, Messages and Responses (JSON and streaming, with functions your application runs), embeddings and rerank. Bring-your-own-key, remote media, hosted tools, web search, batch and video are refused.</li>
+    <li>Providers without a verified strict path are refused, not downgraded. Set <code>provider.only</code> to choose the provider yourself.</li>
+  </ul>
+  <p>Strict mode is a transport policy, not another privacy level. The gateway and the chosen provider still read the request, TLS authentication still uses ordinary web certificates, and hardware attestation still depends on each cloud's existing roots. Client support is the other limit: the published example is in <a href="https://github.com/Lore-Hex/quill-cloud-proxy/tree/main/enclave-go/examples/strict-pq">Go</a>, and Python's <code>ssl</code> module can offer this group only when built against OpenSSL 3.5 or later.</p>
+</section>
+
 <section style="margin-top:48px">
   <h2 class="section-center" id="guides">{{ topic("guides", "Guides") }}</h2>
   <div class="marketing-grid three">
@@ -268,7 +280,9 @@ GET /v1/models/changes?upcoming=true</code></pre>
             <li><code>POST {{ decide_path }}</code> — decision models: shared <code>state</code> plus typed <code>questions</code> (boolean, choice, score) in, verified answers with probabilities out. Like chat completions, <code>trustedrouter.routing</code> identifies the model and provider that served the decision, omitting fields the gateway cannot establish. It also answers to the paths Vercel AI Gateway (<code>/v1/evaluate</code>) and OpenRouter (<code>/api/alpha/decisions</code>) use for the same request. Use <code>trustedrouter/trev-1.0</code>, <code>typesafe-ai/jev</code>, or any chat model. See <a href="/docs/decide">/docs/decide</a>.</li>
         <li><code>POST /v1/videos</code></li>
         <li><a href="https://api.trustedrouter.com/v1/models"><code>GET /v1/models</code></a> <span class="muted">public, no API key</span></li>
+        <li><code>GET /v1/key</code> — check a key: <code>200</code> with the key's details, <code>401</code> when the key is missing or invalid</li>
       </ul>
+      <p id="check-a-key">To check that a key works, call <code>GET /v1/key</code>. Don't use <code>GET /v1/models</code> for this: the catalog is public and returns <code>200</code> whatever key you send. On the inference host, other read endpoints, including <code>GET /v1/models/{id}</code>, <code>/v1/models/count</code>, <code>/v1/endpoints</code> and <code>/v1/providers</code>, need a key. Without one they return <code>401</code> with the message <code>Invalid API key</code>, even though no key was sent.</p>
       <p style="margin-top:14px"><a class="card-link" href="/api/reference">Interactive API reference →</a></p>
     </div>
     <div class="marketing-card">
