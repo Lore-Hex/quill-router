@@ -55,6 +55,7 @@ from trusted_router.storage_gcp_request_records import (
     gateway_authorization_settled_statement,
     not_admitted_so,
 )
+from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
 from trusted_router.storage_models import (
     GatewayAuthorization,
     generation_id_for_authorization,
@@ -172,6 +173,7 @@ class Marked:
             self.database.gateway_authorizations, self.database.reservations, list(self.database.settle_outbox.values()),
             self.database.generation_records, _credit(self.database),
             {str(key): row for key, row in self.database.typed[KEY_LIMIT_TABLE].items()},
+            self.database.operational_analytics_outbox, self.database.analytics_outbox,
         ], default=str, sort_keys=True)
 
     def written(self) -> bool:
@@ -1469,8 +1471,35 @@ def test_the_drain_sends_no_marked_settle_whose_counts_no_row_can_hold(
 ) -> None:
     marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch, **counts)
     asked = len(lease.seen)
+    (intent,) = marked.database.settle_outbox.values()
+    # However old it is, and however often it was tried: it waits for a person.
+    intent.update(attempts=7, created_at="2020-01-01T00:00:00Z")
     assert _drain(marked) == "pending" and len(lease.seen) == asked
+    assert intent["attempts"] == 7
     assert f"no record to write by authorization_id={marked.id} why=numbers" in caplog.text
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["open", "reaped at nothing"])
+@pytest.mark.parametrize("changed", [{"workspace_id": "ws-other", "async_version": 1}, {"model_id": "b/y"}], ids=str)
+def test_a_marked_settles_intent_is_held_to_its_row_as_it_is_once_claimed(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any], ended: bool,
+) -> None:
+    """What a claim returns was read before it."""
+    marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
+    if ended:
+        _reaped(marked)
+    (intent,) = marked.database.settle_outbox.values()
+    claim = SpannerSettleOutbox._claim_one
+
+    def changed_before_it(outbox: Any, row: Any, **kwargs: Any) -> bool:
+        intent.update(changed)
+        return claim(outbox, row, **kwargs)
+
+    asked = len(lease.seen)
+    with monkeypatch.context() as late:
+        late.setattr(SpannerSettleOutbox, "_claim_one", changed_before_it)
+        assert _drain(marked) == "pending"
+    assert len(lease.seen) == asked and not marked.database.generation_records and intent["attempts"] == 0
 
 
 def test_a_settles_intent_left_by_a_process_that_reads_no_mark_is_the_auditors_too(
@@ -1479,9 +1508,12 @@ def test_a_settles_intent_left_by_a_process_that_reads_no_mark_is_the_auditors_t
     """The drain asks with the full record, whatever its own setting, or the auditor
     would have nothing to write."""
     marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
+    asked = len(lease.settles())
     assert _drain(marked) == "done"
-    record = json.loads(base64.b64decode(lease.settles()[-1]["Full"]))
-    assert record["v"] == 1 and record["charge"] == lease.settles()[-1]["Charge"]
+    (sent,) = lease.settles()[asked:]
+    record = json.loads(base64.b64decode(sent["Full"]))
+    assert record["v"] == 1 and record["charge"] == sent["Charge"] and sent["Origin"] == "drain"
+    assert json.loads(record["authorization"]["payload"])["lease_mark"] == "settle"
     assert not marked.row().settled and not marked.database.generation_records
 
 
@@ -1576,7 +1608,7 @@ def test_an_accepted_settles_records_at_no_cost_are_its_drains(lease: Lease, mon
     marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
     _reaped(marked)
     (intent,) = marked.database.settle_outbox.values()
-    intent["async_version"] = 1
+    intent.update(async_version=1, workspace_id=WORKSPACE)
     assert _refused(marked).status_code == 503 and not marked.database.generation_records
 
 
@@ -1612,8 +1644,9 @@ def test_an_unmarked_rows_accepted_settle_still_stops_another_after_a_zero_reap(
     assert refused.value.status_code == 503 and not row.database.generation_records
 
 
+@pytest.mark.parametrize("changed", [{"selected_endpoint_id": "b/y@openai/prepaid"}, {"workspace_id": "another"}], ids=str)
 def test_an_intent_that_changes_as_its_reaped_holds_records_are_written_is_held_to_the_row_again(
-    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, changed: dict[str, str],
 ) -> None:
     marked = _left_by_a_process_that_reads_no_mark(lease, monkeypatch)
     _reaped(marked)
@@ -1623,7 +1656,7 @@ def test_an_intent_that_changes_as_its_reaped_holds_records_are_written_is_held_
     def meanwhile(*args: Any, **kwargs: Any) -> Any:
         tries.append(kwargs)
         (intent,) = marked.database.settle_outbox.values()
-        intent.update(selected_endpoint_id="b/y@openai/prepaid")
+        intent.update(changed)
         return record(*args, **kwargs)
 
     monkeypatch.setattr(marked.store, "typed_record_zero_reap_settle", meanwhile)

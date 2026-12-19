@@ -689,8 +689,8 @@ It is on in every router before the first mark, and goes off only after the last
 one, by §4.1's order: no marked row may be open, nor may the ticket of one be
 live. With the switch off, a late second body on `async-v1` is accepted as any
 other is, into memory or an intent, where a marked row's gets the winner's
-answer or a 409. A ticket lives five minutes from its authorize
-(`async_settle_ticket_ttl_seconds`), and §4.1's census passes an hour after its
+answer or a 409. A ticket ends four minutes after its authorize (it lives
+`async_settle_ticket_ttl_seconds`, five, from a minute before), and §4.1's census passes an hour after its
 T at the earliest, so a switch that goes off after it has no such ticket left.
 A settle on the older wire, the drain and the reaper read the row in any case,
 and need no switch.
@@ -1064,7 +1064,9 @@ the superseded outbox row even though it temporarily remained pending. A
 malformed `async-v1` settle intent cannot be reconstructed automatically; once
 the drain marks it dead, matching retries fail closed and the memory handoff
 drops a queued duplicate with a warning log naming the intent id, so operator
-repair is required before records can be written.
+repair is required before records can be written. A marked row is the exception:
+an intent of one was left by an older process, and a settle writes its own
+records past one that is dead, done or not the row's.
 
 A write made once needs a guard that lasts as long as what it guards can still
 arrive. The design's other such writes have one:

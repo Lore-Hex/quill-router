@@ -109,6 +109,11 @@ class Undecided(Exception):
         self.frontdoor_recorded = frontdoor_recorded
 
 
+class Unrecordable(Undecided):
+    """A marked row's settle that makes no record its auditor would write by: the
+    lease was not asked, and is not until what made it so is mended."""
+
+
 class SettleWon(Undecided):
     """A settle won over this refund, or had before it, at `charge`. To a row whose
     settle Python writes that is undecided: the settle's own intent records it. A
@@ -434,7 +439,7 @@ def marked_record(authorization: GatewayAuthorization, *, generation: Generation
     """The full record of a marked row's settle. The lease's auditor writes the
     rows from it and has nothing else to, so one it would not write by is never
     sent, short or whole: the lease would have charged it by then. Raises
-    Undecided, and no body is at fault."""
+    Unrecordable, and no body is at fault."""
     try:
         wrong = _unrecordable(authorization, generation)
         if wrong is None:
@@ -446,7 +451,7 @@ def marked_record(authorization: GatewayAuthorization, *, generation: Generation
         # Its class alone: what it says can quote the request.
         wrong = type(failed).__name__
     logger.error("fastpath marked settle has no record to write by authorization_id=%s why=%s", authorization.id, wrong)
-    raise Undecided(f"settle: no record for the auditor to write by ({wrong})")
+    raise Unrecordable(f"settle: no record for the auditor to write by ({wrong})")
 
 
 def _unrecordable(authorization: GatewayAuthorization, generation: Generation | None) -> str | None:
@@ -467,9 +472,9 @@ def let_in(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> bool
     """Whether an intent is a marked row's own, and the row let in the endpoint that
     it says served its request, with the model and the payment beside it. What an
     intent becomes is made of all three, and the row is all that the auditor has to
-    hold it to. Only an async-v1 intent names its workspace."""
-    if (intent.workspace_id or authorization.workspace_id, intent.reservation_id) != (
-            authorization.workspace_id, authorization.credit_reservation_id):
+    hold it to. Only an async-v1 intent names its workspace, and each of those does."""
+    named = intent.workspace_id if intent.async_version == 1 else intent.workspace_id or authorization.workspace_id
+    if (named, intent.reservation_id) != (authorization.workspace_id, authorization.credit_reservation_id):
         return False
     return intent.selected_usage_type == UsageType.CREDITS.value and any(
         pair == (intent.selected_endpoint_id, intent.model_id)

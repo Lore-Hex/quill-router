@@ -401,8 +401,10 @@ def test_a_settle_that_won_reads_as_finished_until_and_after_it_is_written(env: 
     # A generation that is another's, or damaged, says nothing of when it ended.
     (kept,) = held.database.generation_records.values()
     for changed in ({"workspace_id": "ws-other"}, {"key_hash": "other"}, {"id": "gen-other"},
-                    {"elapsed_milliseconds": "92000"}, {"elapsed_milliseconds": 92000.5}):
-        was, kept["payload"] = kept["payload"], json.dumps({**json.loads(kept["payload"]), **changed})
+                    {"elapsed_milliseconds": "92000"}, {"elapsed_milliseconds": 92000.5}, {"elapsed_milliseconds": True},
+                    None, "{", "{}", "[]"):
+        was, kept["payload"] = kept["payload"], changed if isinstance(changed, str) else json.dumps(
+            changed and {**json.loads(kept["payload"]), **changed})
         assert _status(held) == _view(held, "settled", sent["Charge"])
         kept["payload"] = was
     # The row answers, and the lease is asked no more.

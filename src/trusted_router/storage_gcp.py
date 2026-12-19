@@ -6589,7 +6589,7 @@ class SpannerStore(OperationalAnalyticsReads):
                     if (
                         expected_intent_inputs is not None
                         and frozen_intent_inputs(existing_intent) != expected_intent_inputs
-                    ):
+                    ) or (live.lease_mark is not None and not let_in(live, existing_intent)):
                         raise ZeroReapIntentSuperseded(existing_intent)
                 elif intent_payload_hash is not None:
                     if (

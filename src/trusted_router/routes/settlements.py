@@ -134,16 +134,9 @@ def _marked_settlement(auth: GatewayAuthorization, settings: Settings) -> dict[s
     4.6). Its cost while it is pending, and its end until it is written, are not
     known here."""
     from trusted_router.routes.internal.gateway import _fastpath_front_door
-    from trusted_router.services import fastpath_marked, fastpath_settle
+    from trusted_router.services import fastpath_marked
 
-    ended = None
-    if auth.finalized_generation_id is not None:
-        generation = STORE.get_generation(auth.finalized_generation_id)
-        # The row says how it ended. One that is not its generation says nothing of when.
-        if generation is not None and isinstance(generation.elapsed_milliseconds, int | None) and (
-            generation.id, generation.workspace_id, generation.key_hash
-        ) == (auth.finalized_generation_id, auth.workspace_id, auth.key_hash):
-            ended = fastpath_settle.finished_at(auth, generation)
+    ended = _ended(auth)
     auth = fastpath_marked.as_decided(_fastpath_front_door(settings), auth)
     view = settlement(SettleOutboxRow(
         authorization_id=auth.id, intent_kind="settle", settle_origin="typed", actual_cost_micro=0), _auth=auth)
@@ -151,6 +144,25 @@ def _marked_settlement(auth: GatewayAuthorization, settings: Settings) -> dict[s
         view["cost_microdollars"] = None
     view.update(created_at=auth.created_at, updated_at=ended, terminal_at=ended)
     return view
+
+
+def _ended(auth: GatewayAuthorization) -> str | None:
+    """When a marked row's settle ended, by its generation. The row says how it did,
+    so one that cannot be read, or is not the row's, leaves only this unknown."""
+    from trusted_router.services import fastpath_settle
+
+    if auth.finalized_generation_id is None:
+        return None
+    try:
+        generation = STORE.get_generation(auth.finalized_generation_id)
+    except (TypeError, ValueError) as broken:  # what its payload says
+        logger.error("generation %s cannot be read: %s", auth.finalized_generation_id, type(broken).__name__)
+        return None
+    if generation is None or type(generation.elapsed_milliseconds) not in (int, type(None)) or (
+        generation.id, generation.workspace_id, generation.key_hash
+    ) != (auth.finalized_generation_id, auth.workspace_id, auth.key_hash):
+        return None
+    return fastpath_settle.finished_at(auth, generation)
 
 
 def register_settlement_routes(router: APIRouter) -> None:
