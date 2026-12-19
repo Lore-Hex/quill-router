@@ -441,15 +441,14 @@ def _unrecordable(authorization: GatewayAuthorization, generation: Generation | 
     generation: what it holds a marked admission and what served it to, by the
     record alone (holdAdmission, holdCandidates and record in
     fastpath/internal/auditor/compare_record.go). Every marked admission writes
-    all of it, so this is a row gone wrong, or an intent that is not the row's.
+    all of it, so this is a row gone wrong, or an intent that is not the row's. What
+    its read holds already (storage_gcp_request_records._not_as_written) is left out.
     scripts/fastpath/marked_row_vectors.py holds the two to each other."""
-    endpoints = authorization.candidate_endpoint_ids
     prices = billing_pricing_snapshot(authorization)
     prompt, output = authorization.stage_d_prompt_tokens, authorization.stage_d_max_output_tokens
     key = authorization.idempotency_key or ""
     held = {
         "pricing_snapshot": authorization.stage_d_reason == "ok" and prices is not None
-        and [price["endpoint_id"] for price in prices["candidates"]] == endpoints
         and frozen_pricing_text(prices) == authorization.pricing_snapshot,
         "stage_d_tokens": prompt is not None and prompt >= 0 and output is not None and output > 0,
         "idempotency_key": 0 < len(key) <= 256 and key.strip() == key,
@@ -462,7 +461,7 @@ def _unrecordable(authorization: GatewayAuthorization, generation: Generation | 
         # Beside what billing_pricing_snapshot takes no row with (admittedAtNone).
         "amounts": not authorization.key_reserved_microdollars and not authorization.rampart_fee_basis_points,
         "generation": generation is not None and generation.usage_type == UsageType.CREDITS
-        and f"{generation.model}@{generation.provider}/prepaid" in endpoints,
+        and f"{generation.model}@{generation.provider}/prepaid" in authorization.candidate_endpoint_ids,
     }
     return next((name for name, holds in held.items() if not holds), None)
 
