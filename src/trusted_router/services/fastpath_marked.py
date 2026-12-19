@@ -14,7 +14,8 @@ import contextlib
 import copy
 import datetime as dt
 import logging
-from collections.abc import Callable, Iterator
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,6 +27,7 @@ from trusted_router.services.fastpath_settle import Undecided
 from trusted_router.storage_errors import (
     LeasedAuthorizationSettled,
     StoreError,
+    ZeroReapIntentConflict,
     uncertain_store_error_types,
 )
 from trusted_router.storage_gcp_io import spanner_rpc_deadline
@@ -47,28 +49,35 @@ class Answer:
     ours: bool
 
 
-@dataclass
 class Budget:
-    """When a settle's own work has to be done by, on its caller's clock. The call
-    to the lease has a time limit of its own, and moves this by what it takes."""
+    """When a settle's own work has to be done by, on its caller's clock. The lease
+    has a time limit of its own to answer in, and the time that it takes moves
+    this (fastpath_frontdoor.CallersBudget): what makes and sends the settle
+    before, and what reads the answer after, are the settle's own work."""
 
-    deadline: float
-    clock: Callable[[], float]
+    def __init__(self, deadline: float, clock: Callable[[], float]) -> None:
+        self.deadline = deadline
+        self._clock = clock
+        self._since: float | None = None
+        # The worker that sends the settle, and the caller that waits for it.
+        self._lock = threading.Lock()
 
     def spent(self) -> bool:
-        return self.clock() >= self.deadline
+        return self._clock() >= self.deadline
 
-    @contextlib.contextmanager
-    def at_the_lease(self) -> Iterator[None]:
-        """Around the call alone: what makes the record and spells it out before it,
-        and what reads the answer after it, are the settle's own work."""
-        asked = self.clock()
-        if asked >= self.deadline:
-            raise Undecided("settle: no time is left to ask the lease")
-        try:
-            yield
-        finally:
-            self.deadline += self.clock() - asked
+    def ask(self) -> bool:
+        with self._lock:
+            now = self._clock()
+            if now >= self.deadline:
+                return False
+            self._since = now
+            return True
+
+    def asked(self) -> None:
+        with self._lock:
+            if self._since is not None:
+                self.deadline += self._clock() - self._since
+                self._since = None
 
 
 def settle(
@@ -115,8 +124,7 @@ def _settle(
     generation = _frozen_generation(authorization, intent)
     if authorization.settled:
         with within_budget():
-            _record_at_no_cost(typed_store, authorization, generation)
-        return Answer(authorization, ours=False)
+            return Answer(_recorded_at_no_cost(store, typed_store, authorization, generation), ours=False)
     charge = fastpath_settle.charge_for(
         success=True, actual_cost=intent.actual_cost_micro, selected_usage_type=UsageType.CREDITS)
     full = fastpath_settle.marked_record(authorization, generation=generation, charge=charge)
@@ -124,7 +132,7 @@ def _settle(
     arrived = dt.datetime.now(dt.UTC)
     decision = fastpath_settle.forward_terminal(
         client, authorization, success=True, charge=charge, generation=generation, origin=origin, full=full,
-        around=budget.at_the_lease if budget is not None else contextlib.nullcontext)
+        budget=budget)
     if decision.success and decision.outcome is None and decision.ours:
         won = fastpath_settle.compose_leased_finalization(
             authorization, success=True, actual_microdollars=decision.charge,
@@ -139,8 +147,7 @@ def _settle(
             # facts once the auditor has written it.
             return Answer(_settled_row(store, authorization), ours=False)
         row = _recorded(store, typed_store, authorization, decision)
-        _record_at_no_cost(typed_store, row, generation)
-        return Answer(row, ours=False)
+        return Answer(_recorded_at_no_cost(store, typed_store, row, generation), ours=False)
 
 
 def _recorded(
@@ -197,7 +204,8 @@ def as_decided(client: FrontDoorClient | None, authorization: GatewayAuthorizati
     if authorization.lease_mark is None or authorization.settled or client is None:
         return authorization
     try:
-        answer = client.disposition(envelope=str(authorization.fastpath_envelope), decided=True)
+        answer = client.disposition(
+            envelope=str(authorization.fastpath_envelope), row=fastpath_settle.row_of(authorization), decided=True)
     except FrontDoorUnavailable as exc:
         logger.warning("fastpath marked row's lease unanswered authorization_id=%s why=%s", authorization.id, exc)
         return authorization
@@ -231,15 +239,29 @@ def _settled_row(store: Any, authorization: GatewayAuthorization) -> GatewayAuth
     return row
 
 
-def _record_at_no_cost(typed_store: Any, row: GatewayAuthorization, generation: Generation) -> None:
+def _recorded_at_no_cost(
+    store: Any, typed_store: Any, row: GatewayAuthorization, generation: Generation,
+) -> GatewayAuthorization:
     """A hold that the lease reaped with nothing delivered ends uncharged, and the
     first settle that comes after it writes its records at no cost."""
     if row.zero_reap_at is None or row.finalized_generation_id is not None:
-        return
+        return row
     try:
-        typed_store.typed_record_zero_reap_settle(row.id, generation=generation)
+        # With the intent that an older process may have left, as its own retry has it.
+        written = typed_store.typed_record_zero_reap_settle(row.id, generation=generation, mark_intent="settle")
     except uncertain_store_error_types() as exc:
         raise Undecided("settle: its zero-cost records are not written") from exc
+    except ZeroReapIntentConflict:
+        # An operator gave up that process's settle, and the row stays as it ended.
+        logger.warning("fastpath marked zero reap's settle was given up authorization_id=%s", row.id)
+        return row
     except StoreError as exc:
-        # An intent, which no marked settle writes, has them to write.
+        # That intent is a worker's, which writes them.
         raise Undecided(f"settle: {exc}") from exc
+    if written is not None:
+        return written[1]
+    # Another settle's came first, or the row is not as it was read.
+    now = _settled_row(store, row)
+    if now.finalized_generation_id is None:
+        raise Undecided("settle: its zero-cost records are not written")
+    return now

@@ -24,7 +24,6 @@ membership row is the only registry the fleet has.
 from __future__ import annotations
 
 import base64
-import contextlib
 import json
 import logging
 import re
@@ -33,7 +32,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 
@@ -356,6 +355,17 @@ def spanner_enabled_workspaces(database: Any) -> Callable[[], frozenset[str]]:
     return read
 
 
+class CallersBudget(Protocol):
+    """The time that the caller of a settle has for its own work, which that of the
+    settle's lease is no part of."""
+
+    def ask(self) -> bool:
+        """Stop it while the settle is sent and answered, or False when none is left."""
+
+    def asked(self) -> None:
+        """Start it again, if it is stopped."""
+
+
 class FrontDoorClient:
     """Calls the front doors in turn, with one breaker per address.
 
@@ -466,13 +476,15 @@ class FrontDoorClient:
         full: bytes,
         money: dict[str, Any],
         origin: SettleOrigin | None = None,
-        around: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
+        row: Mapping[str, str] | None = None,
+        budget: CallersBudget | None = None,
     ) -> Terminal:
         """The authorization's settle, with the charge Python priced and the
         full record the pending work needs. ``origin`` is sent as ``Origin``
-        only when given, since an older front door refuses unknown fields.
-        ``around`` is held while the settle, spelled out, is sent and answered,
-        and no longer. Raises FrontDoorUnavailable when no front door answered."""
+        only when given, since an older front door refuses unknown fields, and
+        so is ``row``, which the envelope was read off (fastpath_settle.row_of).
+        The settle is not sent once ``budget`` is spent. Raises
+        FrontDoorUnavailable when no front door answered."""
         body: dict[str, Any] = {
             "Envelope": envelope,
             "Charge": int(charge),
@@ -481,19 +493,18 @@ class FrontDoorClient:
         }
         if origin is not None:
             body["Origin"] = origin
-        return self._terminal("/v1/settle", body, around)
+        return self._terminal("/v1/settle", body, row, budget)
 
-    def refund(self, *, envelope: str, money: dict[str, Any]) -> Terminal:
+    def refund(self, *, envelope: str, money: dict[str, Any], row: Mapping[str, str] | None = None) -> Terminal:
         body = {"Envelope": envelope, "Money": _money(money)}
-        return self._terminal("/v1/refund", body)
+        return self._terminal("/v1/refund", body, row)
 
     def _terminal(
-        self, path: str, body: dict[str, Any],
-        around: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
+        self, path: str, body: dict[str, Any], row: Mapping[str, str] | None, budget: CallersBudget | None = None,
     ) -> Terminal:
-        payload = _spelled(body)
-        with around():
-            answer = self._call(path, body, strict_json=True, payload=payload)
+        if row is not None:
+            body["Row"] = dict(row)
+        answer = self._call(path, body, strict_json=True, budget=budget)
         if answer is None:
             raise FrontDoorUnavailable(path)
         try:
@@ -575,25 +586,24 @@ class FrontDoorClient:
 
     # -- disposition ------------------------------------------------------
 
-    def disposition(self, *, envelope: str, decided: bool = False) -> Disposition:
+    def disposition(
+        self, *, envelope: str, row: Mapping[str, str] | None = None, decided: bool = False,
+    ) -> Disposition:
         """An authorization's disposition by its envelope
         (docs/design/fast-admission-streams.md section 6.4), the front
-        door's read-only POST /v1/disposition. With `decided` its owner is asked
-        first, which alone knows a winner that the auditor has not stored yet; a
-        front door from before that question is asked the plain one. Raises
-        FrontDoorUnavailable when no front door answered, the answer does not
-        parse, or the front doors do not serve the path (a release from before
-        it): every one of them is pending to the caller, never a refund."""
-        deadline = self._clock() + self._budget
-
-        def ask(**more: bool) -> dict[str, Any] | None:
-            return self._call(
-                "/v1/disposition", {"Envelope": envelope, **more}, unserved_ok=True, deadline=deadline,
-                strict_json=True)
-
-        answer = ask(Decided=True) if decided else ask()
-        if decided and answer is not None and answer.get("Status") == UNSERVED:
-            answer = ask()
+        door's read-only POST /v1/disposition. `row` is the one that the envelope
+        was read off (fastpath_settle.row_of). With `decided` its owner is asked
+        first, which alone knows a winner that the auditor has not stored yet.
+        Raises FrontDoorUnavailable when no front door answered, the answer does
+        not parse, or the front doors do not serve the path or the question (a
+        release from before it): every one of them is pending to the caller,
+        never a refund."""
+        body: dict[str, Any] = {"Envelope": envelope}
+        if row is not None:
+            body["Row"] = dict(row)
+        if decided:
+            body["Decided"] = True
+        answer = self._call("/v1/disposition", body, unserved_ok=True, strict_json=True)
         if answer is None:
             raise FrontDoorUnavailable("/v1/disposition")
         if answer.get("Status") == UNSERVED:
@@ -623,7 +633,7 @@ class FrontDoorClient:
         unserved_ok: bool = False,
         deadline: float | None = None,
         strict_json: bool = False,
-        payload: bytes | None = None,
+        budget: CallersBudget | None = None,
     ) -> dict[str, Any] | None:
         """One JSON call within one budget for the whole call, the membership
         read included: the caller waits at most the budget, or until
@@ -631,7 +641,8 @@ class FrontDoorClient:
         caller has begun to spend. None when no front door answered 200 with
         a JSON object in time. `permits` is the pool the call's worker takes
         from: the authorize and terminal one unless named. `strict_json` reads
-        the answer with _strict_json. `payload` is the body already spelled out."""
+        the answer with _strict_json. `budget` is asked before each send, and
+        stopped from then until the send is answered, or is waited for no more."""
         pool = permits if permits is not None else self._permits
         if not pool.acquire(blocking=False):
             logger.warning("fastpath %s: every worker busy", path)
@@ -648,7 +659,7 @@ class FrontDoorClient:
 
         def run() -> None:
             try:
-                answer[0] = self._call_within(path, body, deadline, unserved_ok, strict_json, payload)
+                answer[0] = self._call_within(path, body, deadline, unserved_ok, strict_json, budget)
             except Exception:  # noqa: BLE001 - a front door call must not fail the request
                 logger.exception("fastpath %s failed", path)
             finally:
@@ -667,6 +678,8 @@ class FrontDoorClient:
             logger.warning("fastpath %s: no thread", path)
             return None
         if not done.wait(wait):
+            if budget is not None:
+                budget.asked()
             logger.warning("fastpath %s: budget spent", path)
             return None
         return answer[0]
@@ -678,16 +691,16 @@ class FrontDoorClient:
         deadline: float,
         unserved_ok: bool = False,
         strict_json: bool = False,
-        payload: bytes | None = None,
+        budget: CallersBudget | None = None,
     ) -> dict[str, Any] | None:
         """The call itself, tried on at most DOORS_PER_CALL front doors the
         breakers allow, in turn from a rotating start, each request given what
         remains of the budget. Past the deadline nothing is sent, and an
         answer that comes late changes no breaker: the caller has gone. With
         `unserved_ok`, a 404 is answered {"Status": "unserved"} and moves no
-        breaker: a front door from before a read-only path. So is a 400 to the
-        question of what was decided: one from before that question refuses a
-        body with a field that it does not know."""
+        breaker: a front door from before a read-only path. So is a 400 to a
+        question that names its row: one from before those refuses a body with a
+        field that it does not know."""
         if self._clock() >= deadline:
             return None
         addresses = tuple(self._front_doors(self._budget))
@@ -697,7 +710,7 @@ class FrontDoorClient:
         with self._lock:
             start = self._turn % len(addresses)
             self._turn += 1
-        payload = payload if payload is not None else _spelled(body)
+        payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
         for i in range(min(len(addresses), DOORS_PER_CALL)):
             address = addresses[(start + i) % len(addresses)]
             breaker = self._breakers.setdefault(address, _Breaker())
@@ -707,6 +720,9 @@ class FrontDoorClient:
             remaining = deadline - now
             if remaining <= 0:
                 logger.warning("fastpath %s: budget spent before %s", path, address)
+                break
+            if budget is not None and not budget.ask():
+                logger.warning("fastpath %s: its caller's budget spent before %s", path, address)
                 break
             try:
                 response = self._client.post(
@@ -719,7 +735,10 @@ class FrontDoorClient:
                 self._failed(breaker, deadline)
                 logger.warning("fastpath %s via %s failed: %s", path, address, type(exc).__name__)
                 continue
-            if unserved_ok and (response.status_code == 404 or response.status_code == 400 and "Decided" in body):
+            finally:
+                if budget is not None:
+                    budget.asked()
+            if unserved_ok and (response.status_code == 404 or response.status_code == 400 and "Row" in body):
                 # A front door from before the path: it is up, and does not
                 # serve this. Neither its health nor a failure; the caller
                 # reads it as no answer of the path's own.
@@ -754,10 +773,6 @@ class FrontDoorClient:
         now = self._clock()
         if now < deadline:
             breaker.record_failure(now)
-
-
-def _spelled(body: dict[str, Any]) -> bytes:
-    return json.dumps(body, separators=(",", ":")).encode("utf-8")
 
 
 def _bytes(value: bytes) -> str:

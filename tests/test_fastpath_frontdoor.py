@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import base64
-import contextlib
 import json
 import re
-from collections.abc import Iterator
+import threading
 from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
+from tests.loop_clock import HANG_GUARD_SECONDS
 from trusted_router.config import Settings
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.storage_models import ApiKey
@@ -480,27 +481,96 @@ def test_corpus_sync_client_matches_front_door_client_for_immediate_budget_and_p
     assert permit_results[0] == permit_results[1] == (None, True, True, [], 0)
 
 
-def test_a_settles_body_is_spelled_out_before_the_callers_time_is_extended(monkeypatch: pytest.MonkeyPatch) -> None:
-    """What `around` covers is the call alone: spelling a long record out takes
-    none of it, and is not done over within."""
-    done: list[str] = []
-    spelled = fd._spelled
-    monkeypatch.setattr(fd, "_spelled", lambda body: (done.append("spelled"), spelled(body))[1])
+class _CallersBudget:
+    """Notes when it is stopped and started, and has time left as often as `left` says."""
 
-    @contextlib.contextmanager
-    def around() -> Iterator[None]:
-        done.append("extended")
-        yield
-        done.append("over")
+    def __init__(self, done: list[str], left: int = 9) -> None:
+        self.done, self.left = done, left
+
+    def ask(self) -> bool:
+        self.left -= 1
+        if self.left >= 0:
+            self.done.append("stopped")
+        return self.left >= 0
+
+    def asked(self) -> None:
+        self.done.append("started")
+
+
+@pytest.mark.parametrize(("left", "sent"), [(9, 2), (1, 1), (0, 0)])
+def test_a_settles_caller_has_its_own_time_until_each_send_and_from_its_answer(
+    monkeypatch: pytest.MonkeyPatch, left: int, sent: int,
+) -> None:
+    """Finding the front doors, spelling the settle out and reading the answer are
+    its caller's work, and nothing is sent once its time is spent."""
+    done: list[str] = []
+
+    class Spelling:
+        JSONDecodeError = json.JSONDecodeError
+
+        def dumps(self, *args: Any, **kwargs: Any) -> str:
+            done.append("spelled")
+            return json.dumps(*args, **kwargs)
+
+        def loads(self, *args: Any, **kwargs: Any) -> Any:
+            done.append("read")
+            return json.loads(*args, **kwargs)
 
     def answers(request: httpx.Request) -> httpx.Response:
         done.append("sent")
-        return httpx.Response(503)
+        if done.count("sent") == 1:
+            raise httpx.ConnectError("down", request=request)
+        return httpx.Response(200, json={"Status": "recorded"})
 
-    client = fd.FrontDoorClient(lambda _b: ("10.0.0.1:8080",), timeout_seconds=30.0, transport=httpx.MockTransport(answers))
-    with pytest.raises(fd.FrontDoorUnavailable):
-        client.settle(envelope="sealed", charge=1, full=b"{}", money={}, around=around)
-    assert done == ["spelled", "extended", "sent", "over"]
+    def front_doors(_budget: float) -> tuple[str, ...]:
+        done.append("found")
+        return ("10.0.0.1:8080", "10.0.0.2:8080")
+
+    client = fd.FrontDoorClient(front_doors, timeout_seconds=60.0, clock=lambda: 0.0, transport=httpx.MockTransport(answers))
+    budget = _CallersBudget(done, left)
+    monkeypatch.setattr(fd, "json", Spelling())
+    if sent == 2:
+        assert client.settle(envelope="sealed", charge=1, full=b"{}", money={}, budget=budget).status == "recorded"
+    else:
+        with pytest.raises(fd.FrontDoorUnavailable):
+            client.settle(envelope="sealed", charge=1, full=b"{}", money={}, budget=budget)
+    before = done[:len(done) - 3 * sent - (sent == 2)]
+    assert set(before) == {"spelled", "found"}
+    assert done[len(before):] == ["stopped", "sent", "started"] * sent + ["read"] * (sent == 2)
+
+
+def test_a_settle_that_its_caller_waits_for_no_more_is_its_callers_time_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The worker is still at the front door, and what it does there moves nothing."""
+    from trusted_router.services.fastpath_marked import Budget
+
+    entered, gate, now = threading.Event(), threading.Event(), [10.0]
+
+    def held(_request: httpx.Request) -> httpx.Response:
+        now[0] += 5.0
+        entered.set()
+        assert gate.wait(HANG_GUARD_SECONDS)
+        return httpx.Response(200, json={"Status": "recorded"})
+
+    class GivesUpOnceItIsSent(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            assert entered.wait(HANG_GUARD_SECONDS)
+            return False
+
+    client = fd.FrontDoorClient(
+        lambda _b: ("10.0.0.1:8080",), timeout_seconds=60.0, clock=lambda: 0.0, transport=httpx.MockTransport(held))
+    budget = Budget(12.0, lambda: now[0])
+    monkeypatch.setattr(fd, "threading", SimpleNamespace(**{**vars(threading), "Event": GivesUpOnceItIsSent}))
+    try:
+        with pytest.raises(fd.FrontDoorUnavailable):
+            client.settle(envelope="sealed", charge=1, full=b"{}", money={}, budget=budget)
+        assert budget.deadline == 17.0 and not budget.spent()
+        now[0] = 17.0
+        assert budget.spent()
+    finally:
+        gate.set()
+    for _ in range(fd.WORKERS):
+        assert client._permits.acquire(timeout=HANG_GUARD_SECONDS)
+    assert budget.deadline == 17.0
 
 
 def test_a_body_that_is_not_json_counts_as_a_failure() -> None:

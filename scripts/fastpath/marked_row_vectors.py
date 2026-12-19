@@ -26,10 +26,12 @@ from typing import Any
 from unittest import mock
 
 import full_record_vectors as full
+from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 from google.cloud.spanner_v1 import param_types
 
 from trusted_router.services import fastpath_marked, fastpath_settle
 from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document
+from trusted_router.storage_codec import json_body
 from trusted_router.storage_gcp_request_records import (
     AuthorizationDataError,
     _authorization_payload_json,
@@ -63,7 +65,7 @@ def _prices() -> dict[str, Any]:
 
 BASE = full._authorization(
     "gwa-vec-marked", stage_d_reason="ok", stage_d_prompt_tokens=40, stage_d_max_output_tokens=30,
-    pricing_snapshot=canonical_pricing_snapshot(_prices()), fastpath_envelope="ENVELOPE|streams",
+    pricing_snapshot=canonical_pricing_snapshot(_prices()), fastpath_envelope="ENVELOPE|streams", heartbeat_seq=0,
 )
 
 
@@ -88,14 +90,34 @@ class _OneRow:
         return [tuple(self.row.get(name) for name in names)]
 
 
-def _row(payload: dict[str, Any], columns: dict[str, Any]) -> dict[str, Any]:
+def _row(payload: str, columns: dict[str, Any]) -> dict[str, Any]:
     row = {column: columns.get(member) for member, column in COLUMNS.items()}
-    row["created_at"] = dt.datetime.fromisoformat(full.CREATED_AT)
-    return {**row, "lease_mark": "settle", "payload": json.dumps(payload)}
+    return {"created_at": dt.datetime.fromisoformat(full.CREATED_AT), **{
+        name: value for name, value in row.items() if name != "created_at"},
+        **columns.get("_row", {}), "lease_mark": "settle", "lease_id": "lease-1", "payload": payload}
 
 
-def _changes(good: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any], dict[str, Any]]]:
-    """Each changed row: what it is called, its payload, and what its columns say."""
+def _changes(good: dict[str, Any]) -> Iterator[tuple[str, str, dict[str, Any]]]:
+    """Each changed row: what it is called, its payload as an authorize writes it
+    out, and what its columns say."""
+    for name, payload, columns in _changed_members(good):
+        yield name, json_body(payload), columns
+    text = json_body(good)
+    yield "written in another order", json.dumps(dict(reversed(good.items())), separators=(",", ":")), good
+    yield "written with spaces", json.dumps(good, sort_keys=True), good
+    yield "written after a space", " " + text, good
+    yield "written before a line", text + "\n", good
+    yield "written in escapes", text.replace("fixture", "\\u0066ixture", 1), good
+    for member in good:
+        yield f"{member} written twice", f'{{"{member}":"x",{text[1:]}', good
+        yield f"{member} written twice, the last another", f'{text[:-1]},"{member}":"x"}}', good
+    made = full.CREATED_AT.removesuffix("Z").partition(".")
+    for digits in ("000000001", "000000999", "000001", "999999999"):
+        time = DatetimeWithNanoseconds.from_rfc3339(f"{made[0]}.{digits}Z")
+        yield f"a column's time at .{digits}", text, {**good, "_row": {"created_at": time}}
+
+
+def _changed_members(good: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any], dict[str, Any]]]:
 
     def both(name: str, **changes: Any) -> tuple[str, dict[str, Any], dict[str, Any]]:
         payload = {**good, **changes}
@@ -181,14 +203,15 @@ def _price_texts(good: str) -> Iterator[tuple[str, str]]:
 def cases() -> list[dict[str, Any]]:
     """The rows that Python takes, each as its payload and the record sent for it."""
     good = json.loads(_authorization_payload_json(BASE))
-    rows = [("as it is written", good, good), *(
-        each for each in _changes(good) if json.dumps(each[1:]) != json.dumps((good, good)))]
+    written = json_body(good)
+    rows = [("as it is written", written, good), *(
+        each for each in _changes(good) if (each[1], repr(each[2])) != (written, repr(good)))]
     intent, taken = _intent(), []
     with full._patched_env(BASE, full._settings()), mock.patch.object(fastpath_settle.logger, "error"):
         for name, payload, columns in rows:
             record = _record(_row(payload, columns), intent)
             if record is not None:
-                taken.append({"name": name, "payload": json.dumps(payload), "record": record.decode()})
+                taken.append({"name": name, "payload": payload, "record": record.decode()})
     return taken
 
 
