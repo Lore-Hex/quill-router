@@ -662,7 +662,7 @@ def test_setting_defaults_false_and_rollout_turns_it_on(monkeypatch: pytest.Monk
     # A line of its own, no comment, of the variables that every region has.
     [every_region] = re.findall(r"^ENV_VARS=\(\n(.*?)^\)$", rollout, re.M | re.S)
     assert re.findall(r'^ *"(TR_FASTPATH_FULL_RECORD=.*)"$', every_region, re.M) == ["TR_FASTPATH_FULL_RECORD=true"]
-    assert rollout.count('"TR_FASTPATH_FULL_RECORD=') == 1
+    assert rollout.count("TR_FASTPATH_FULL_RECORD=") == 1
 
 
 def test_frontdoor_settle_sends_origin_only_when_given() -> None:
@@ -1429,7 +1429,7 @@ def test_async_v1_intent_freezes_the_provider_name_only_when_asked(monkeypatch: 
     assert hashlib.sha256(records[1].encode("utf-8")).hexdigest() == EXPECTED_VECTOR_SHAS["async_v1_wire"]
 
 
-@pytest.mark.parametrize("why", ["it cannot be had", "there is none", "there is no room"])
+@pytest.mark.parametrize("why", ["it cannot be had", "there is none", "it is no text", "there is no room"])
 def test_an_intent_without_its_providers_name_is_the_one_made_with_the_record_off(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, why: str,
 ) -> None:
@@ -1440,12 +1440,13 @@ def test_an_intent_without_its_providers_name_is_the_one_made_with_the_record_of
     ticketed, runtime, _cfg = VEC._async_payload(auth)
     parsed = async_settle_handler.parse(json.dumps(ticketed).encode("utf-8"))
     claims = async_settle_handler.verify(parsed, runtime, "settle", VEC.NOW)
+    names: dict[str, Any] = {"there is none": "", "it is no text": 7}
 
     def bodies(full_record: bool) -> list[str | None]:
         cfg = VEC._settings(fastpath_full_record=full_record)
-        with VEC._patched_env(auth, cfg) as (sent, outbox):
-            if why == "there is none":
-                monkeypatch.setitem(catalog.PROVIDERS, VEC.PROVIDER_SLUG, dataclasses.replace(VEC.PROVIDER, name=""))
+        with VEC._patched_env(auth, cfg) as (sent, outbox), pytest.MonkeyPatch.context() as mp:
+            if why in names:
+                mp.setitem(catalog.PROVIDERS, VEC.PROVIDER_SLUG, dataclasses.replace(VEC.PROVIDER, name=names[why]))
             data = gateway._settle_gateway_authorization(older, success=True, settings=cfg)["data"]
             assert data["settled"] is True and len(sent) == 1
             row = outbox.rows[(auth.id, "settle")]
@@ -1470,6 +1471,21 @@ def test_an_intent_without_its_providers_name_is_the_one_made_with_the_record_of
     told = [each.getMessage() for each in caplog.records if "name not frozen" in each.getMessage()]
     assert told == ([f"settle outbox provider name not frozen authorization_id={auth.id} error=ValueError"] * 2
                     if why == "it cannot be had" else [])
+
+
+def test_a_providers_name_is_frozen_while_the_intent_holds_it() -> None:
+    assert settle_outbox_apply.SETTLE_BODY_MAX_CHARACTERS == 2_621_440  # A Spanner STRING(MAX).
+    with VEC._patched_env(VEC._authorization("gwa-vec-room"), VEC._settings()):
+        def body(filler: int) -> str:
+            return settle_outbox_apply.settle_body_with_provider_name(
+                {"note": "n" * filler}, authorization_id="gwa-vec-room", model_id=VEC.MODEL_ID,
+                selected_endpoint_id=VEC.ENDPOINT_CREDITS_ID,
+            )
+        room = settle_outbox_apply.SETTLE_BODY_MAX_CHARACTERS - len(body(0))
+        full, over = body(room), body(room + 1)
+    assert len(full) == settle_outbox_apply.SETTLE_BODY_MAX_CHARACTERS
+    assert json.loads(full)[settle_outbox_apply.PROVIDER_NAME_SETTLE_FIELD] == VEC.PROVIDER.name
+    assert json.loads(over) == {"note": "n" * (room + 1)}
 
 
 def test_a_provider_name_from_the_caller_is_never_frozen() -> None:

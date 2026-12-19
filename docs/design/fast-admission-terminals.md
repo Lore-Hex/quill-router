@@ -601,7 +601,10 @@ timestamp holds leaves the row's own time. Both are the same from every path.
 
 The generation names its provider by the display name the catalog gave when
 the settle's intent was made, kept in the intent, so a retry or a drain of a
-stored intent sends the same bytes after a rename. A synchronous settle that
+stored intent sends the same bytes after a rename. An intent that could not
+keep it, for want of a name to be had or of room in its row, goes without, as
+one made before the record was on: a drain of it names the provider as the
+catalog then does. A synchronous settle that
 finds no stored intent makes its own each time: retried after a deploy that
 renames its provider, its record names the new one, and the front door takes
 it for another terminal (§4.5). The lease's first row wins and a later row
