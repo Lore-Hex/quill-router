@@ -286,11 +286,22 @@ def reshard_key_usage(
             if open_typed != 0 or reserved != 0:
                 return None
 
+        # A settle that this waited for, or whose clock is ahead, can have turned
+        # a window past its floor. The latest start is the window's, so that what
+        # the settle booked stays, and nothing of the window before it is added.
+        starts = {
+            window: max(
+                [floors[window]]
+                + [row[start_index] for row in rows if row[start_index] is not None]
+            )
+            for window, start_index in (("daily", 10), ("weekly", 12), ("monthly", 14))
+        }
+
         def window_total(usage_index: int, start_index: int, window: str) -> int:
             return sum(
                 int(row[usage_index] or 0)
                 for row in rows
-                if row[start_index] is not None and row[start_index] >= floors[window]
+                if row[start_index] is not None and row[start_index] >= starts[window]
             )
 
         day_usage = window_total(9, 10, "daily")
@@ -313,7 +324,7 @@ def reshard_key_usage(
                 return [
                     int(row[usage_index] or 0)
                     if row[start_index] is not None
-                    and row[start_index] >= floors[window]
+                    and row[start_index] >= starts[window]
                     else 0
                     for row in rows
                 ] + [0] * (target_count - current_count)
@@ -355,11 +366,11 @@ def reshard_key_usage(
                     key.limit_weekly_microdollars,
                     key.limit_monthly_microdollars,
                     day_parts[shard],
-                    floors["daily"],
+                    starts["daily"],
                     week_parts[shard],
-                    floors["weekly"],
+                    starts["weekly"],
                     month_parts[shard],
-                    floors["monthly"],
+                    starts["monthly"],
                     commit_timestamp,
                     commit_timestamp,
                 )

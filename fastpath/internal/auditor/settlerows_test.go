@@ -74,7 +74,7 @@ func (s *fakeSettles) ReadQuarantined(_ context.Context, ids []string) (map[stri
 }
 
 // WriteSettles answers as the store does of rows that are as the writer read
-// them, unless the test says otherwise, and keeps kept as the store would.
+// them, unless the test says otherwise, and keeps in quarantine whom the store does.
 func (s *fakeSettles) WriteSettles(_ context.Context, won []store.WonSettle) (store.SettleWrites, error) {
 	s.sent = append(s.sent, slices.Clone(won))
 	if s.fail != nil {
@@ -91,7 +91,7 @@ func (s *fakeSettles) WriteSettles(_ context.Context, won []store.WonSettle) (st
 		if s.answer != nil {
 			result = s.answer(w)
 		}
-		if delete(s.kept, w.Winner.AuthorizationID); result.Done == store.SettleQuarantined {
+		if delete(s.kept, w.Winner.AuthorizationID); result.Reason != "" {
 			if s.kept == nil {
 				s.kept = map[string]string{}
 			}
@@ -417,6 +417,11 @@ func TestSettleWriterAsksTheStoreOfARowThatNeedsAWord(t *testing.T) {
 	short := func(b *settleBench, rec vectorRecord) {
 		b.store.won("lease-1", shortRecord(rec.AuthorizationID, rec.WorkspaceID, rec.Charge), time.Time{})
 	}
+	// elsewhere has the row in another workspace, and its payload say so.
+	elsewhere := func(r *store.CompareAuthRow) {
+		r.WorkspaceID = secret
+		r.Payload.StringVal = edited(t, r.Payload.StringVal, func(p map[string]any) { p["workspace_id"] = secret })
+	}
 	row := func(change func(*store.CompareAuthRow)) func(*settleBench, vectorRecord) {
 		return func(b *settleBench, rec vectorRecord) {
 			b.asWon(rec)
@@ -432,10 +437,10 @@ func TestSettleWriterAsksTheStoreOfARowThatNeedsAWord(t *testing.T) {
 		"of no outcome":       {row(func(r *store.CompareAuthRow) { r.FinalizationOutcome = spanner.NullString{} }), store.QuarantineSettledOtherwise, ""},
 		"for another cost":    {row(func(r *store.CompareAuthRow) { r.FinalizedCostMicrodollars.Int64++ }), store.QuarantineSettledOtherwise, ""},
 		"for no cost":         {row(func(r *store.CompareAuthRow) { r.FinalizedCostMicrodollars.Valid = false }), store.QuarantineSettledOtherwise, ""},
-		"in another place":    {row(func(r *store.CompareAuthRow) { r.WorkspaceID = secret }), store.QuarantineSettledOtherwise, ""},
+		"in another place":    {row(elsewhere), store.QuarantineSettledOtherwise, ""},
 		"under another lease": {row(func(r *store.CompareAuthRow) { r.LeaseID = text(secret) }), store.QuarantineSettledOtherwise, ""},
 		"open in another place": {func(b *settleBench, rec vectorRecord) {
-			b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) { r.WorkspaceID = secret })
+			b.row(rec.AuthorizationID, elsewhere)
 			short(b, rec)
 		}, store.QuarantineUnreadable, " diff=record.v"},
 		"open under another lease": {func(b *settleBench, rec vectorRecord) {
@@ -483,21 +488,21 @@ func TestSettleWriterAsksTheStoreOfARowThatNeedsAWord(t *testing.T) {
 // person has it.
 func TestSettleWriterLeavesNoRowThatLostItsMarkToPython(t *testing.T) {
 	lose := func(p map[string]any) { delete(p, "lease_mark") }
-	const inRecord = "record.authorization.payload.lease_mark"
+	const inRecord, inRow = "record.authorization.payload.lease_mark", "authorization.payload.lease_mark"
 	for name, c := range map[string]struct {
 		column  spanner.NullString
 		payload func(map[string]any)
 		record  func(map[string]any)
 		diffs   []string
 	}{
-		"its column":               {spanner.NullString{}, nil, nil, []string{inRecord}},
-		"its payload":              {text("settle"), lose, nil, []string{"authorization.payload.lease_mark"}},
-		"its record":               {text("settle"), nil, lose, []string{inRecord, "authorization.payload.lease_mark"}},
-		"its column and record":    {spanner.NullString{}, nil, lose, []string{"authorization.payload.lease_mark"}},
-		"its payload and record":   {text("settle"), lose, lose, []string{inRecord}},
-		"its column, for another":  {text("x"), nil, nil, []string{inRecord}},
-		"its payload, for another": {text("settle"), func(p map[string]any) { p["lease_mark"] = "x" }, nil, []string{"authorization.payload.lease_mark"}},
-		"its payload, for no text": {spanner.NullString{}, func(p map[string]any) { p["lease_mark"] = 0 }, lose, []string{"authorization.payload.lease_mark"}},
+		"its column":               {spanner.NullString{}, nil, nil, []string{inRow}},
+		"its payload":              {text("settle"), lose, nil, []string{inRow}},
+		"its record":               {text("settle"), nil, lose, []string{inRecord, inRow}},
+		"its column and record":    {spanner.NullString{}, nil, lose, []string{inRow}},
+		"its payload and record":   {text("settle"), lose, lose, []string{inRow}},
+		"its column, for another":  {text("x"), nil, nil, []string{inRow}},
+		"its payload, for another": {text("settle"), func(p map[string]any) { p["lease_mark"] = "x" }, nil, []string{inRow}},
+		"its payload, for no text": {spanner.NullString{}, func(p map[string]any) { p["lease_mark"] = 0 }, lose, []string{inRow}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := newSettleBench(t)
@@ -512,8 +517,7 @@ func TestSettleWriterLeavesNoRowThatLostItsMarkToPython(t *testing.T) {
 				b.store.write("lease-1", edited(t, b.store.body("lease-1"), func(r map[string]any) { inPayload(t, r, "authorization", c.record) }))
 			}
 			got := b.only(t)
-			if got.Rows != nil || got.Unwritable != store.QuarantineNotItsRow || got.Row != rec.AuthorizationID ||
-				got.Marked != (name != "its payload" && name != "its payload and record") {
+			if got.Rows != nil || got.Unwritable != store.QuarantineNotItsRow || got.Row != rec.AuthorizationID {
 				t.Errorf("given %+v", got)
 			}
 			want := AlertSettleQuarantined + ": gwa-vec-older lease_auth=lease-1 reason=record_not_its_rows diff=" + strings.Join(c.diffs, ",")
@@ -521,6 +525,35 @@ func TestSettleWriterLeavesNoRowThatLostItsMarkToPython(t *testing.T) {
 				t.Errorf("told %q, want %q", b.alerts, want)
 			}
 		})
+	}
+}
+
+// A row whose payload names another request, customer, key or reservation than its
+// columns do is read by no settle of Python's, so it is neither left to it nor
+// taken for written, marked or not: a person has it.
+func TestSettleWriterLeavesNoRowThatPythonCannotReadToIt(t *testing.T) {
+	for _, member := range []string{"id", "workspace_id", "key_hash", "credit_reservation_id"} {
+		for _, settled := range []bool{true, false} {
+			for _, marked := range []bool{true, false} {
+				b := newSettleBench(t)
+				rec := b.seed(t, "lease-1", loadFullRecordVectors(t)[0].Record)
+				if settled {
+					b.asWon(rec)
+				}
+				if !marked {
+					b.unmark(t, rec.AuthorizationID)
+				}
+				b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) {
+					r.Payload.StringVal = edited(t, r.Payload.StringVal, func(p map[string]any) { p[member] = secret })
+				})
+				got := b.only(t)
+				want := AlertSettleQuarantined + ": gwa-vec-older lease_auth=lease-1 reason=record_not_its_rows diff=authorization.payload." + member
+				if got.Rows != nil || got.Unwritable != store.QuarantineNotItsRow || got.Row != rec.AuthorizationID ||
+					got.Envelope != sealedRow("lease-1", rec) || !slices.Equal(b.alerts, []string{want}) {
+					t.Errorf("%s, settled %v, marked %v: given %+v, told %q", member, settled, marked, got, b.alerts)
+				}
+			}
+		}
 	}
 }
 
@@ -539,7 +572,7 @@ func TestSettleWriterTakesNoOtherRequestsRowForItsOwn(t *testing.T) {
 				p["fastpath_envelope"] = sealFor("lease-2", b.store.packs[0].Ref)
 			})
 		})
-		if got := b.only(t); got.Row != "" || got.Rows != nil || got.Unwritable != store.QuarantineNotItsRow {
+		if got := b.only(t); got.Row != "" || got.Envelope != "" || got.Rows != nil || got.Unwritable != store.QuarantineNotItsRow {
 			t.Errorf("settled %v: given %+v", settled, got)
 		}
 		want := AlertSettleQuarantined + ": lease-1 reason=record_not_its_rows diff=authorization.payload.fastpath_envelope"
@@ -579,7 +612,7 @@ func TestSettleWriterQuarantinesWhatItCannotWrite(t *testing.T) {
 			"lease-1 reason=row_missing", store.QuarantineRowMissing},
 		"another's row": {func(_ *testing.T, b *settleBench, rec vectorRecord) {
 			b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) { r.KeyHash = secret })
-		}, row + " reason=record_not_its_rows diff=authorization.key_hash", store.QuarantineNotItsRow},
+		}, row + " reason=record_not_its_rows diff=authorization.payload.key_hash", store.QuarantineNotItsRow},
 		"another charge": {func(t *testing.T, b *settleBench, _ vectorRecord) {
 			b.store.write("lease-1", edited(t, b.store.body("lease-1"), func(r map[string]any) { r["charge"] = 7 }))
 		}, row + " reason=record_not_its_rows diff=record.charge", store.QuarantineNotItsRow},
@@ -702,18 +735,29 @@ func TestSettleWriterKeepsTheRowsOwnRequestID(t *testing.T) {
 	}
 }
 
-// A settle that is refused is its own fault only if others' rows were written since
-// it was last refused.
+// That a settle is refused is its own fault only once it was refused by itself
+// twice, and others' rows were written since it first was.
 func TestASettleIsRefusedForGoodOnceOthersAreWritten(t *testing.T) {
-	w, work := newSettleBench(t).writer, newPackWork()
-	s := &wonSettle{winnerWork: &winnerWork{Winner: store.Winner{AuthorizationID: "lease-1"}}}
-	for i, c := range []struct {
+	type refused struct {
 		written int64
+		of      int
 		want    bool
-	}{{0, false}, {0, false}, {1, true}, {0, false}, {2, true}} {
-		w.batches += c.written
-		if got := w.othersWritten(s, work); got != c.want {
-			t.Errorf("refusal %d: %v", i+1, got)
+	}
+	for _, refusals := range [][]refused{
+		{{0, 1, false}, {0, 1, false}, {1, 1, true}},
+		{{3, 1, false}, {0, 1, false}, {0, 1, false}},
+		// In a batch first: the others' rows were written before it was alone.
+		{{0, 2, false}, {1, 1, false}, {0, 1, true}},
+		{{0, 2, false}, {0, 1, false}, {1, 2, false}, {0, 1, false}, {0, 1, true}},
+	} {
+		w, work := newSettleBench(t).writer, newPackWork()
+		both := []*wonSettle{{winnerWork: &winnerWork{Winner: store.Winner{AuthorizationID: "lease-1"}}},
+			{winnerWork: &winnerWork{Winner: store.Winner{AuthorizationID: "lease-2"}}}}
+		for i, r := range refusals {
+			w.batches += r.written
+			if got := w.refusedAgain(both[:r.of], work); got != r.want {
+				t.Errorf("%v: refusal %d: %v", refusals, i+1, got)
+			}
 		}
 	}
 }
@@ -890,7 +934,7 @@ func TestSettleWriterFindsTheSettleThatIsRefused(t *testing.T) {
 		if err := b.write(b.winners()); err != nil {
 			t.Fatalf("%v: %v", bad, err)
 		}
-		if sizes := b.sizes(); !slices.Equal(sizes, []int{8, 4, 4, 2, 1, 1, 2}) || len(b.work.rows) != 7 || b.work.rows["lease-005"] {
+		if sizes := b.sizes(); !slices.Equal(sizes, []int{8, 4, 4, 2, 2, 1, 1}) || len(b.work.rows) != 7 || b.work.rows["lease-005"] {
 			t.Fatalf("%v: sent %v, finished with %v", bad, sizes, b.work.rows)
 		}
 		if tally := b.writer.take(); tally != (settleTally{written: 7, refused: 1}) || len(b.alerts) != 0 {
@@ -981,8 +1025,46 @@ func TestSettleWriterSplitsOnlySoMuch(t *testing.T) {
 	b := newSettleBench(t)
 	b.seedMany(t, store.MaxSettleWinners)
 	b.store.fail = func([]store.WonSettle) error { return status.Error(codes.InvalidArgument, "") }
-	if err := b.write(b.winners()); err != nil || len(b.store.sent) != 1+maxSplits || len(b.work.rows) != 0 {
+	if err := b.write(b.winners()); err != nil || len(b.store.sent) != maxBatches || len(b.work.rows) != 0 {
 		t.Errorf("%v, sent %d batches, finished with %v", err, len(b.store.sent), b.work.rows)
+	}
+}
+
+// However many of a batch are refused, and whichever, each of the others is written
+// after a few sweeps, and then each that is refused is quarantined.
+func TestSettleWriterComesToEverySettleThatCanBeWritten(t *testing.T) {
+	for name, bad := range map[string]func(i int) bool{
+		"the first fifteen": func(i int) bool { return i < 15 },
+		"every other":       func(i int) bool { return i%2 == 0 },
+		"all but the last":  func(i int) bool { return i < store.MaxSettleWinners-1 },
+	} {
+		b := newSettleBench(t)
+		b.seedMany(t, store.MaxSettleWinners)
+		var refused []string
+		for i := range store.MaxSettleWinners {
+			if bad(i) {
+				refused = append(refused, fmt.Sprintf("lease-%03d", i))
+			}
+		}
+		b.refuse(status.Error(codes.OutOfRange, ""), refused...)
+		written, all := 0, 0
+		for sweep := 1; sweep <= 24 && all == 0; sweep++ {
+			b.store.sent = nil
+			if err := b.write(b.winners()); err != nil || len(b.store.sent) > maxBatches {
+				t.Fatalf("%s: %v, %d batches in a sweep", name, err, len(b.store.sent))
+			}
+			tally := b.writer.take()
+			b.alerts = nil
+			if written += tally.written; written > store.MaxSettleWinners-len(refused) {
+				t.Fatalf("%s: %d written", name, written)
+			}
+			if len(b.work.rows) == store.MaxSettleWinners {
+				all = sweep
+			}
+		}
+		if all == 0 || written != store.MaxSettleWinners-len(refused) {
+			t.Errorf("%s: %d written, %d finished with", name, written, len(b.work.rows))
+		}
 	}
 }
 
@@ -1082,7 +1164,7 @@ func TestSettleWriterKeepsToTheStoresBounds(t *testing.T) {
 		{[]int{1, store.MaxSettleBytes + 1, 1}, []int{1, 1, 1}},
 	} {
 		var got []int
-		for _, part := range settleParts(sized(c.sizes...)) {
+		for _, part := range settleParts(sized(c.sizes...), newPackWork()) {
 			got = append(got, len(part))
 		}
 		if !slices.Equal(got, c.want) {
@@ -1117,8 +1199,7 @@ func TestSettleWriterCountsTheUsageThatMissedItsShard(t *testing.T) {
 	b.store.missed = []store.MissedUsage{{Micro: 30, Booked: true}, {Micro: 12}}
 	b.only(t)
 	tally := b.writer.take()
-	const want = "auditor: settle rows: written=1 already=0 unmarked=0 quarantined=0 untold=0 refused=0 usage_off_its_shard=42 usage_unbooked=12 " +
-		"record_missing=0 repaired=0 retired=0 waiting=0"
+	const want = "auditor: settle rows: written=1 already=0 unmarked=0 quarantined=0 untold=0 refused=0 usage_off_its_shard=42 usage_unbooked=12"
 	if tally.line() != want || b.writer.take() != (settleTally{}) {
 		t.Errorf("line %q, want %q", tally.line(), want)
 	}
@@ -1146,96 +1227,6 @@ type stagedSome struct {
 	wrote     []store.LeaseRecord
 	failWrite error
 	dropped   []string
-	// packs are the lease's. settles has who is in quarantine, and entries what each
-	// entry that this store made says; retired are the leases that have retired.
-	packs   []store.Pack
-	settles *fakeSettles
-	entries map[string]store.QuarantineEntry
-	gone    map[store.LeaseRef]bool
-	// staging, unless nil, happens just before the store looks for what is
-	// unstaged, and failing fails a call by its name.
-	staging func()
-	failing map[string]bool
-	calls   []string
-}
-
-func (s *stagedSome) call(name string) error {
-	if s.calls = append(s.calls, name); s.failing[name] {
-		return errors.New(name + ": not now")
-	}
-	return nil
-}
-
-func (s *stagedSome) LoadWinners(context.Context, store.LeaseRef) ([]store.Pack, time.Time, error) {
-	return s.packs, time.Time{}, nil
-}
-
-func (s *stagedSome) QuarantineUnstaged(_ context.Context, ref store.LeaseRef, _ int64, winners []store.UnstagedWinner) ([]string, error) {
-	if err := s.call("QuarantineUnstaged"); err != nil {
-		return nil, err
-	}
-	if s.staging != nil {
-		s.staging()
-	}
-	var kept []string
-	for _, w := range winners {
-		if r, has := s.staged[w.AuthorizationID]; has && string(r.Digest) == string(w.Digest) {
-			continue
-		}
-		kept = append(kept, w.AuthorizationID)
-		if _, has := s.settles.kept[w.AuthorizationID]; !has {
-			s.quarantine(ref, w.Winner)
-		}
-	}
-	return kept, nil
-}
-
-// quarantine makes an entry of a winner whose record never came.
-func (s *stagedSome) quarantine(ref store.LeaseRef, w store.Winner) {
-	if s.entries == nil {
-		s.entries = map[string]store.QuarantineEntry{}
-	}
-	if s.settles.kept == nil {
-		s.settles.kept = map[string]string{}
-	}
-	s.settles.kept[w.AuthorizationID] = store.QuarantineMissing
-	s.entries[w.AuthorizationID] = store.QuarantineEntry{ID: w.AuthorizationID, Ref: ref, Winner: w}
-}
-
-func (s *stagedSome) ReadQuarantine(_ context.Context, after string, limit int) (out []store.QuarantineEntry, err error) {
-	if err := s.call("ReadQuarantine"); err != nil {
-		return nil, err
-	}
-	for _, id := range slices.Sorted(maps.Keys(s.settles.kept)) {
-		if id > after && len(out) < limit {
-			e := s.entries[id]
-			e.ID, e.Reason = id, s.settles.kept[id]
-			out = append(out, e)
-		}
-	}
-	return out, nil
-}
-
-func (s *stagedSome) ClearMissing(_ context.Context, ids []string) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	if err := s.call("ClearMissing"); err != nil {
-		return err
-	}
-	for _, id := range ids {
-		if s.settles.kept[id] == store.QuarantineMissing {
-			delete(s.settles.kept, id)
-		}
-	}
-	return nil
-}
-
-func (s *stagedSome) Retired(_ context.Context, refs []store.LeaseRef) (map[store.LeaseRef]bool, error) {
-	if len(refs) == 0 {
-		return nil, nil
-	}
-	return s.gone, s.call("Retired")
 }
 
 func (s *stagedSome) ReadStagedUpTo(_ context.Context, size int, keys ...store.StagedKey) ([]store.StagedRecord, bool, error) {
@@ -1266,7 +1257,6 @@ func (s *stagedSome) WriteRecords(_ context.Context, records []store.LeaseRecord
 
 func (s *stagedSome) MarkPackDone(_ context.Context, _ store.LeaseRef, version int64) (bool, error) {
 	s.marked = append(s.marked, version)
-	s.found = slices.DeleteFunc(s.found, func(p store.PendingPack) bool { return p.CommitVersion == version })
 	return true, nil
 }
 
@@ -1302,11 +1292,10 @@ func newPackBench(t *testing.T, n int) *packBench {
 	b := &packBench{settleBench: newSettleBench(t), pending: &stagedSome{staged: map[string]store.StagedRecord{}}, topic: &fakeTopic{},
 		pack: store.Pack{CommitVersion: 9}}
 	b.seedMany(t, n)
-	b.ref, b.pending.settles = b.store.packs[0].Ref, b.store
+	b.ref = b.store.packs[0].Ref
 	for _, p := range b.store.packs {
 		w := p.Winners[0]
 		b.pack.Winners = append(b.pack.Winners, w)
-		b.pending.packs = []store.Pack{b.pack}
 		body := b.store.records[w.AuthorizationID].Body
 		digest := sha256.Sum256(body)
 		b.pending.staged[w.AuthorizationID] = store.StagedRecord{AuthorizationID: w.AuthorizationID, Digest: digest[:], Ref: b.ref,
@@ -1370,7 +1359,15 @@ func TestAPackWaitsForEachSettlesRows(t *testing.T) {
 	}
 	sent := len(b.store.sent)
 	b.pending.failWrite = nil
+	// What it finished with is kept until the pack is done.
+	key := packKey(b.ref, 9)
+	if _, kept := b.p.under.Load(key); !kept {
+		t.Fatal("what is done of the pack is not kept")
+	}
 	b.do(t, true)
+	if _, kept := b.p.under.Load(key); kept {
+		t.Error("what was done of a pack that is done is kept")
+	}
 	if last := b.store.sent[len(b.store.sent)-1]; len(b.store.sent) != sent || !slices.Equal(leaseIDs(last), []string{"lease-001"}) {
 		t.Fatalf("sent %v last, %d batches of %d after", leaseIDs(last), len(b.store.sent), sent)
 	}
@@ -1382,14 +1379,28 @@ func TestAPackWaitsForEachSettlesRows(t *testing.T) {
 	if got := b.p.settles.take(); got != (settleTally{written: 3, refused: 1}) {
 		t.Errorf("%+v", got)
 	}
-	// What it finished with is kept only while the pack is found.
-	key := packKey(b.ref, 9)
-	if _, kept := b.p.under.Load(key); !kept {
-		t.Fatal("what is done of the pack is not kept")
-	}
+	// And only while it is found: another member can have done it.
+	b.p.under.Store(key, newPackWork())
 	b.p.sweepPacks(context.Background())
 	if _, kept := b.p.under.Load(key); kept {
-		t.Error("what was done of a pack that is done is kept")
+		t.Error("what was done of a pack that is gone is kept")
+	}
+}
+
+// A winner whose work cannot be read is told of, and keeps its pack from being done
+// and no other winner from its work.
+func TestAWinnerThatCannotBeReadHoldsUpNoOther(t *testing.T) {
+	b := newPackBench(t, 3)
+	b.pack.Winners[1].Work = json.RawMessage(`{"v":1}`)
+	for range 2 {
+		if done, err := b.p.Do(context.Background(), b.ref, b.pack); done || err == nil {
+			t.Fatalf("done %v, %v", done, err)
+		}
+	}
+	told := AlertUnreadableWork + ": lease-001"
+	if got := b.pending.wroteOf(); !maps.Equal(got, map[string]int{"lease-000": 2, "lease-002": 2}) ||
+		!slices.Equal(b.alerts, []string{told, told}) || len(b.store.sent) != 1 || len(b.pending.marked) != 0 {
+		t.Errorf("wrote %v, told %q, sent %v, marked %v", got, b.alerts, b.sizes(), b.pending.marked)
 	}
 }
 
@@ -1459,15 +1470,8 @@ func TestAPacksOtherWinnersAreWorkedBesideItsSettles(t *testing.T) {
 // The whole work of a pack on Spanner: the settles whose rows are marked are
 // written from their staged records, the one that is not is left to Python, and
 // the record comparer, which then reads every row, finds them as it finds
-// Python's own. So it is with a settle whose record is staged long after the rest,
-// which the pack went on without.
+// Python's own.
 func TestPendingWritesTheRowsOfAPackOnEmulator(t *testing.T) {
-	for name, late := range map[string]int{"each in time": 0, "one late": 1} {
-		t.Run(name, func(t *testing.T) { pendingWritesTheRowsOfAPack(t, late) })
-	}
-}
-
-func pendingWritesTheRowsOfAPack(t *testing.T, late int) {
 	v := newVectorDB(t, func(i int) bool { return i != 2 })
 	ctx := context.Background()
 	python := parseVector(t, string(v.bodies[2]))
@@ -1490,50 +1494,29 @@ func pendingWritesTheRowsOfAPack(t *testing.T, late int) {
 		usage += w.Charge
 		v.apply(t, spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": id, "lease_mark": "settle"}))
 	}
-	stage := func(records []store.StagedRecord) {
-		t.Helper()
-		if errs, err := v.s.StageRecords(ctx, records); err != nil || slices.ContainsFunc(errs, func(err error) bool { return err != nil }) {
-			t.Fatal(errs, err)
-		}
+	if errs, err := v.s.StageRecords(ctx, staged); err != nil || slices.ContainsFunc(errs, func(err error) bool { return err != nil }) {
+		t.Fatal(errs, err)
 	}
-	stage(staged[late:])
 	var alerts []string
-	topic, now := &fakeTopic{}, start
+	topic := &fakeTopic{}
 	p, err := NewPending(PendingConfig{Store: v.s, Records: topic, Every: time.Hour, Limit: 1, Wait: time.Minute,
 		Alert:   func(subject, what string) { alerts = append(alerts, what+": "+subject) },
-		Settles: &SettleRowsConfig{Store: v.s, Open: openTest}, Clock: func() time.Time { return now }})
+		Settles: &SettleRowsConfig{Store: v.s, Open: openTest}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var lines []string
-	p.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
-	sweep := func(wants ...settleTally) {
-		t.Helper()
-		lines, alerts = nil, nil
-		p.sweep(ctx)
-		var said []string
-		for _, want := range wants {
-			said = append(said, want.line())
-		}
-		if !slices.Equal(lines, said) || len(alerts) != 0 {
-			t.Fatalf("said %q, told %q, want %q", lines, alerts, said)
-		}
+	packs, _, err := v.s.LoadWinners(ctx, v.ref)
+	if err != nil || len(packs) != 1 {
+		t.Fatal(packs, err)
+	}
+	if done, err := p.Do(ctx, v.ref, packs[0]); !done || err != nil || len(alerts) != 0 {
+		t.Fatalf("done %v, %v, told %v", done, err, alerts)
 	}
 	// All but Python's own. Of those the monitor's has no benchmark, and one came
 	// over async-v1, not the older wire.
 	written := len(v.winners) - 1
-	sweep(settleTally{written: written - late, unmarked: 1})
-	if late > 0 {
-		now = now.Add(RecordWait)
-		if p.sweepPacks(ctx); p.settles.take() != (settleTally{missing: late}) {
-			t.Fatal("the pack did not go on without its late record")
-		}
-		stage(staged[:late])
-		sweep(settleTally{written: late, repaired: late})
-	}
-	packs, _, err := v.s.LoadWinners(ctx, v.ref)
-	if err != nil || len(packs) != 1 || !packs[0].WorkDoneAt.Valid {
-		t.Fatal(packs, err)
+	if got := p.settles.take(); got != (settleTally{written: written, unmarked: 1}) {
+		t.Errorf("%+v", got)
 	}
 	// Python writes its own, which nobody else did.
 	v.run(t, v.settle[2])
@@ -1553,7 +1536,7 @@ func pendingWritesTheRowsOfAPack(t *testing.T, late int) {
 		"SELECT COUNT(*) FROM tr_operational_analytics_outbox":                                                     int64(written),
 		"SELECT COUNT(*) FROM tr_analytics_outbox":                                                                 int64(written - 1),
 		"SELECT COUNT(*) FROM tr_lease_quarantine":                                                                 0,
-		"SELECT COUNT(*) FROM tr_lease_staged":                                                                     int64(late * len(v.winners)),
+		"SELECT COUNT(*) FROM tr_lease_staged":                                                                     0,
 		"SELECT COUNT(*) FROM tr_lease_record WHERE outcome='settled'":                                             int64(2 * len(v.winners)),
 		`SELECT COUNT(*) FROM tr_gateway_authorization WHERE ARRAY_TO_STRING(settle_origins, ',') = 'older,drain'`: int64(written - 1),
 	} {

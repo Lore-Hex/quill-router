@@ -160,8 +160,8 @@ func TestWriteSettlesTellsEachKeyItsOwnTotal(t *testing.T) {
 		won[i] = p.won(t)
 		key := fmt.Sprintf("key-%d", i/2)
 		won[i].Rows.KeyHash, won[i].Rows.Shard = key, int64(i%2)
-		apply(t, db, keyRow(key, int64(i%2), at(now), starts),
-			spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": won[i].Row, "key_hash": key}))
+		apply(t, db, keyRow(key, int64(i%2), at(now), starts))
+		rewrite(t, db, won[i].Row, map[string]any{"key_hash": key})
 	}
 	writeSettles(t, s, won...)
 	got, ws := checks(t, db, true), won[0].Ref.Workspace

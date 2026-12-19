@@ -912,7 +912,8 @@ func TestTheStagerStagesFullRecords(t *testing.T) {
 
 // TestAPackPendingTooLongIsTold: a pack whose work is still not done
 // longer than Overdue after the sweep first saw it is told of once, at the
-// first sweep past that; once its work is done, it is forgotten.
+// first sweep past that, and again an hour after; once its work is done, it is
+// forgotten.
 func TestAPackPendingTooLongIsTold(t *testing.T) {
 	if emulator == nil {
 		t.Skip(skipped)
@@ -955,6 +956,16 @@ func TestAPackPendingTooLongIsTold(t *testing.T) {
 	if want := []string{key + ": " + AlertPendingWorkOverdue}; !slices.Equal(alerts, want) {
 		t.Fatalf("told %v, want %v once", alerts, want)
 	}
+	for _, c := range []struct {
+		after time.Duration
+		told  int
+	}{{time.Hour - time.Second, 1}, {time.Hour, 2}, {2*time.Hour - time.Second, 2}, {2 * time.Hour, 3}} {
+		clock = start.Add(10*time.Minute + time.Second + c.after)
+		p.sweep(ctx)
+		if len(alerts) != c.told || alerts[c.told-1] != alerts[0] {
+			t.Fatalf("%v after it was told: told %v, want %d", c.after, alerts, c.told)
+		}
+	}
 	stager, err := NewStager(f.s, func(string, string) {})
 	if err != nil {
 		t.Fatal(err)
@@ -962,7 +973,7 @@ func TestAPackPendingTooLongIsTold(t *testing.T) {
 	stager.Handle(ctx, &fakeStaged{auth: a, kind: settlelog.FullRecord, data: body})
 	p.sweep(ctx) // the work done
 	p.sweep(ctx) // the pack gone from the pending ones: forgotten
-	if len(p.firstSaw) != 0 || len(p.told) != 0 || len(alerts) != 1 {
+	if len(p.firstSaw) != 0 || len(p.told) != 0 || len(alerts) != 3 {
 		t.Fatalf("after the work was done: first saw %v, told %v, alerts %v", p.firstSaw, p.told, alerts)
 	}
 }
@@ -1792,7 +1803,7 @@ func TestPendingWorkIsolationOffline(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p.work(ctx, leaseWork{ref: pRef, packs: []packToWork{{version: 1}, {version: 2}}})
+		p.work(ctx, leaseWork{ref: pRef, versions: []int64{1, 2}})
 
 		mu.Lock()
 		v1Done, v2Done := packs[0].done, packs[1].done
@@ -1935,7 +1946,7 @@ func TestPendingWorkIsolationEmulator(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		p.work(ctx, leaseWork{ref: f.ref, packs: []packToWork{{version: 1}, {version: 2}}})
+		p.work(ctx, leaseWork{ref: f.ref, versions: []int64{1, 2}})
 
 		packs, _, err := f.s.LoadWinners(ctx, f.ref)
 		if err != nil || len(packs) != 2 {
