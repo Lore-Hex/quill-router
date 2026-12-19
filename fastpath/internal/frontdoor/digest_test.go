@@ -426,6 +426,9 @@ func testOwnerAndFrontDoorDigestRefusals(t *testing.T) {
 		`{"Status":"won","Kind":"settle","Charge":55,"Digest":"` + testDigestStdB64 + `","\u0044igest":"` + testDigestStdB64 + `"}`,
 		`{"Status":"won","Kind":"refund","Charge":0,"Digest":"` + testDigestStdB64 + `"}`,
 		`{"Status":"won","Kind":"release","Charge":0,"Digest":"` + testDigestStdB64 + `"}`,
+		// An end that charges nothing and tells an amount.
+		`{"Status":"won","Kind":"refund","Charge":1}`,
+		`{"Status":"won","Kind":"release","Charge":1}`,
 		`{"Status":"won","Kind":"","Charge":0,"Digest":"` + testDigestStdB64 + `"}`,
 		`{"Status":"won","Kind":"other","Charge":0,"Digest":"` + testDigestStdB64 + `"}`,
 		`{"Status":"recorded","Digest":"` + testDigestStdB64 + `"}`,

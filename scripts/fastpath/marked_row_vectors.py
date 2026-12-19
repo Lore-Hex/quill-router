@@ -65,7 +65,7 @@ BASE = full._authorization(
 )
 
 
-SEALED = fastpath_settle.row_of(dataclasses.replace(BASE, lease_mark="settle", lease_id="lease-1"))
+SEALED = fastpath_settle.row_of(dataclasses.replace(BASE, lease_mark="settle", lease_id="lease-1"), every=False)
 
 
 def _intent() -> SettleOutboxRow:
@@ -211,7 +211,7 @@ def cases() -> list[dict[str, Any]]:
 
 def _its_own(authorization: GatewayAuthorization) -> bool:
     """What the front door holds the row to: its envelope was sealed for it."""
-    row = fastpath_settle.row_of(authorization)
+    row = fastpath_settle.row_of(authorization, every=False)
     assert row is not None and SEALED is not None
     ends = [dt.datetime.fromisoformat(each["EndOfLife"]) for each in (row, SEALED)]
     return {**row, "EndOfLife": ends[0]} == {**SEALED, "EndOfLife": ends[1]}

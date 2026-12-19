@@ -165,7 +165,7 @@ def forward(
             basis=first_basis,
             counts=counts if send_fields else None,
             endpoint=selected_endpoint_id if send_fields else None,
-            row=row_of(authorization),
+            row=row_of(authorization, every=client.names_every_row),
         )
     except frontdoor.FrontDoorUnavailable as exc:
         logger.warning(

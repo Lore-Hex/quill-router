@@ -2468,7 +2468,7 @@
       ]
     },
     "storage_gcp_request_records:read_gateway_authorization:1": {
-      "fingerprint": "00d9177a1730e70c54cfedae59b0ed2907e177a0cd74c41d9f91cedc5ed6a533",
+      "fingerprint": "ecd4167c91914e9e19d8dbf955ee977d64183513768299cd8f54fe9a62449f98",
       "scenarios": [
         {
           "bindings": {},
@@ -5374,7 +5374,7 @@
     "storage_gcp_request_records:mark_gateway_authorization_settled": "e889d9811b28a018f96d51a27c17d5adea64f85f03cdd65f262470e182414a7a",
     "storage_gcp_request_records:complete_gateway_authorization_retention": "e3b9c853d68ba2f1f5900a9d15e1cac6f8a526692414f5590be4c685c2b6328c",
     "storage_gcp_request_records:clear_gateway_authorization_retention": "314e768b1b786335aedac687a810f1047c91a543c951f84d1a2232d9efb0c648",
-    "storage_gcp_request_records:read_gateway_authorization": "00d9177a1730e70c54cfedae59b0ed2907e177a0cd74c41d9f91cedc5ed6a533",
+    "storage_gcp_request_records:read_gateway_authorization": "ecd4167c91914e9e19d8dbf955ee977d64183513768299cd8f54fe9a62449f98",
     "storage_gcp_request_records:read_gateway_authorization_by_gateway_request_id": "35327f025b4c16f9c73c53adc04fb1f9d78da8dcb1cceb1edc16ada6a77baf90",
     "storage_gcp_settle_outbox:_resolve_done_retention_tx": "5f60121b3a9a6040d4c5db3d01b32da0b28bb49a716a5a2fb3386a43d5416de7",
     "storage_gcp_settle_outbox:_mark_done_tx": "d18c2a9ba8bf5498d523f66de836eb28463f3f4fc86d62509d69d0da31c31d4f",

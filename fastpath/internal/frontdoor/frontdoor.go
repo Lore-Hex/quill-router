@@ -494,17 +494,24 @@ type RowOf struct {
 	Lease     string
 	// EndOfLife is the hold's, in the microseconds that a row keeps.
 	EndOfLife time.Time
+	// Unmarked is a row with no mark, which says its admission alone. Its envelope
+	// need have none, and is held to it if it has one, as each has that is admitted
+	// where settles are marked: so a marked row's envelope is found on it too.
+	Unmarked bool `json:",omitempty"`
 }
 
 // open opens an envelope whose seal holds, and which is its row's own when the
-// caller names one.
+// caller names one. A router with no marks names none.
 func (f *FrontDoor) open(sealed string, row *RowOf) (Envelope, error) {
 	env, err := OpenWith(f.keys(), sealed)
-	if err == nil && row != nil && (env.Admission == "" || row.Admission != env.Admission || row.Lease != env.Lease ||
+	if err != nil || row == nil || row.Unmarked && env.Admission == "" {
+		return env, err
+	}
+	if env.Admission == "" || row.Admission != env.Admission || !row.Unmarked && (row.Lease != env.Lease ||
 		!row.EndOfLife.Equal(env.EndOfLife.Truncate(time.Microsecond))) {
 		return Envelope{}, errors.New("frontdoor: an envelope on another request's row")
 	}
-	return env, err
+	return env, nil
 }
 
 // DispositionOf asks for an authorization's disposition by the envelope its

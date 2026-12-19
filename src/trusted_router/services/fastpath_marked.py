@@ -211,7 +211,8 @@ def as_decided(client: FrontDoorClient | None, authorization: GatewayAuthorizati
         return authorization
     try:
         answer = client.disposition(
-            envelope=str(authorization.fastpath_envelope), row=fastpath_settle.row_of(authorization), decided=True)
+            envelope=str(authorization.fastpath_envelope),
+            row=fastpath_settle.row_of(authorization, every=client.names_every_row), decided=True)
     except FrontDoorUnavailable as exc:
         logger.warning("fastpath marked row's lease unanswered authorization_id=%s why=%s", authorization.id, exc)
         return authorization

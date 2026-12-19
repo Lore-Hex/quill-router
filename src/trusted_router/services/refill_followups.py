@@ -190,7 +190,7 @@ def booked_outcome(
     try:
         if client is None:
             raise frontdoor.FrontDoorUnavailable("no front door")
-        answer = client.disposition(envelope=str(envelope), row=row_of(authorization))
+        answer = client.disposition(envelope=str(envelope), row=row_of(authorization, every=client.names_every_row))
     except frontdoor.FrontDoorUnavailable as exc:
         log.warning("auto_refill.disposition_unread authorization_id=%s why=%s", authorization.id, exc)
         return UNANSWERED, ""

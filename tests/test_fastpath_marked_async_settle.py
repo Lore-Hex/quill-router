@@ -41,6 +41,7 @@ from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document
 from trusted_router.storage_gcp_analytics_outbox import SpannerAnalyticsOutbox
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
+from trusted_router.storage_gcp_settle_outbox import SpannerSettleOutbox
 from trusted_router.storage_models import GatewayAuthorization
 
 # What the gateway's own tests hold it to take, as the design's table has it.
@@ -118,13 +119,18 @@ class Held:
 
     def reads(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
         """Every read of an authorization from here on."""
-        read, seen = self.store.get_gateway_authorization, []
+        read, typed, seen = self.store.get_gateway_authorization, SpannerSettleOutbox.authorization, []
 
         def noted(authorization_id: str) -> Any:
             seen.append(authorization_id)
             return read(authorization_id)
 
+        def typed_noted(outbox: SpannerSettleOutbox, authorization_id: str) -> Any:
+            seen.append(authorization_id)
+            return typed(outbox, authorization_id)
+
         monkeypatch.setattr(self.store, "get_gateway_authorization", noted)
+        monkeypatch.setattr(SpannerSettleOutbox, "authorization", typed_noted)
         return seen
 
     def ask(self, mode: str, body: dict[str, Any] | None = None) -> tuple[int, Any]:

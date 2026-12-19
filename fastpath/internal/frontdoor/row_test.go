@@ -2,6 +2,7 @@ package frontdoor
 
 import (
 	"encoding/json"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -23,21 +24,25 @@ func TestAnEnvelopeOnAnotherRequestsRowIsInvalid(t *testing.T) {
 		t.Fatalf("the row ends at %v, its hold at %v", at, ends)
 	}
 	but := func(member string, value any) map[string]any {
-		row := map[string]any{}
-		for k, v := range own {
-			row[k] = v
-		}
+		row := maps.Clone(own)
 		row[member] = value
 		return row
 	}
+	// What a row with no mark says.
+	unmarked := map[string]any{"Admission": own["Admission"], "Unmarked": true}
 	rows := []struct {
 		name   string
 		sealed string
 		row    any
 		own    bool
 	}{
-		{"no row named", admitted, nil, true},
+		{"no row named, as by a router with no marks", admitted, nil, true},
 		{"no row named, nor sealed for one", "", nil, true},
+		{"an unmarked one's own", admitted, unmarked, true},
+		{"another's on an unmarked one", another, unmarked, false},
+		{"an unmarked one, sealed for no row", "", unmarked, true},
+		{"an unmarked one that says nothing", admitted, map[string]any{"Unmarked": true}, false},
+		{"a marked one that says its admission alone", admitted, map[string]any{"Admission": own["Admission"]}, false},
 		{"its own", admitted, own, true},
 		{"its own, by another clock", admitted, but("EndOfLife", "2026-10-08T14:00:00.001234+01:00"), true},
 		{"another's that ends with it", another, own, false},

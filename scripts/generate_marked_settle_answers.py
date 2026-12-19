@@ -131,6 +131,8 @@ class _StubStore(InMemoryStore):
 
 
 class _StubFrontDoor:
+    names_every_row = False
+
     def __init__(self, terminal: frontdoor.Terminal) -> None:
         self._terminal = terminal
 

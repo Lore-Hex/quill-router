@@ -1688,7 +1688,9 @@ class Settings(BaseSettings):
     # (docs/design/fast-admission-terminals.md section 8): a router that does not
     # read the mark answers such a settle from its own intent, in memory, which a
     # crash loses. It needs fastpath_full_record, whose record the auditor writes
-    # the settle from.
+    # the settle from. With it on, the calls of every leased row say what the row
+    # was admitted with, so every node first runs the release that takes that: an
+    # older front door refuses a member it does not know, and no call is answered.
     fastpath_marked_settles: bool = False
     # The control plane makes the checks that follow the settles a lease's
     # auditor wrote: refills, budget emails and milestones

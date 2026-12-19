@@ -6065,6 +6065,7 @@ def _fastpath_front_door(settings: Settings) -> _fastpath.FrontDoorClient | None
             _fastpath_client = _fastpath.FrontDoorClient(
                 _fastpath.SpannerFrontDoors(database),
                 timeout_seconds=settings.fastpath_front_door_timeout_seconds,
+                names_every_row=settings.fastpath_marked_settles,
             )
     return _fastpath_client
 
@@ -7100,12 +7101,12 @@ def _marked_endpoint_id(authorization: GatewayAuthorization, body: GatewaySettle
 
 def _marked_settlement_endpoint(authorization: GatewayAuthorization, endpoint_id: str) -> ModelEndpoint | None:
     """The endpoint of a marked row's settle. One that the catalog no longer has at
-    all is made from its id, and has no price: the row has that. A gateway that
-    does not know which endpoint served names the first, so one that takes no new
-    requests is not taken against a heartbeat that names another, nor is the
-    first, where today's waits, before a heartbeat names one
-    (_held_settlement_endpoint). No heartbeat comes once the row has ended, and
-    what it ended with costs nothing at any endpoint."""
+    all is made from its id, and has no price: the row has that. One that takes no
+    new requests is not taken against a heartbeat that names another, while the row
+    is open. None has to have named it: a gateway's stream is heartbeated from
+    before its head, at the endpoint that its settle names, so a heartbeat still on
+    its way names no other, and a settle that waited for one could wait for good.
+    What a row ended with costs nothing at any endpoint."""
     listed = endpoint_for_id(endpoint_id)
     if listed is not None:
         return listed
@@ -7117,9 +7118,6 @@ def _marked_settlement_endpoint(authorization: GatewayAuthorization, endpoint_id
         return kept
     named = endpoint_provider_and_model(endpoint_id)
     if named is None:
-        return None
-    if not authorization.settled and recorded is None and authorization.candidate_endpoint_ids[1:] and (
-            endpoint_id == authorization.candidate_endpoint_ids[0]):
         return None
     return ModelEndpoint(
         id=endpoint_id, model_id=named[1], provider=named[0],
