@@ -18,9 +18,11 @@ def test_agent_prompt_links_the_website_reference(client: TestClient) -> None:
 
 
 def test_no_public_template_links_docs_on_the_api_host() -> None:
+    templates = sorted(TEMPLATES.rglob("*.html"))
+    assert templates
     offenders = [
         path.name
-        for path in sorted(TEMPLATES.glob("*.html"))
-        if "api.trustedrouter.com/docs" in path.read_text()
+        for path in templates
+        if "api.trustedrouter.com/docs" in path.read_text(encoding="utf-8")
     ]
     assert offenders == []
