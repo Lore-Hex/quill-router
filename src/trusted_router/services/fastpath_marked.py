@@ -124,7 +124,8 @@ def _settle(
     generation = _frozen_generation(authorization, intent)
     if authorization.settled:
         with within_budget():
-            return Answer(_recorded_at_no_cost(store, typed_store, authorization, generation), ours=False)
+            _record_at_no_cost(store, typed_store, authorization, generation)
+        return Answer(authorization, ours=False)
     charge = fastpath_settle.charge_for(
         success=True, actual_cost=intent.actual_cost_micro, selected_usage_type=UsageType.CREDITS)
     full = fastpath_settle.marked_record(authorization, generation=generation, charge=charge)
@@ -147,7 +148,8 @@ def _settle(
             # facts once the auditor has written it.
             return Answer(_settled_row(store, authorization), ours=False)
         row = _recorded(store, typed_store, authorization, decision)
-        return Answer(_recorded_at_no_cost(store, typed_store, row, generation), ours=False)
+        _record_at_no_cost(store, typed_store, row, generation)
+        return Answer(row, ours=False)
 
 
 def _recorded(
@@ -239,13 +241,12 @@ def _settled_row(store: Any, authorization: GatewayAuthorization) -> GatewayAuth
     return row
 
 
-def _recorded_at_no_cost(
-    store: Any, typed_store: Any, row: GatewayAuthorization, generation: Generation,
-) -> GatewayAuthorization:
+def _record_at_no_cost(store: Any, typed_store: Any, row: GatewayAuthorization, generation: Generation) -> None:
     """A hold that the lease reaped with nothing delivered ends uncharged, and the
-    first settle that comes after it writes its records at no cost."""
+    first settle that comes after it writes its records at no cost. What the row
+    answers is the same before and after."""
     if row.zero_reap_at is None or row.finalized_generation_id is not None:
-        return row
+        return
     try:
         # With the intent that an older process may have left, as its own retry has it.
         written = typed_store.typed_record_zero_reap_settle(row.id, generation=generation, mark_intent="settle")
@@ -254,14 +255,11 @@ def _recorded_at_no_cost(
     except ZeroReapIntentConflict:
         # An operator gave up that process's settle, and the row stays as it ended.
         logger.warning("fastpath marked zero reap's settle was given up authorization_id=%s", row.id)
-        return row
+        return
     except StoreError as exc:
         # That intent is a worker's, which writes them.
         raise Undecided(f"settle: {exc}") from exc
-    if written is not None:
-        return written[1]
-    # Another settle's came first, or the row is not as it was read.
-    now = _settled_row(store, row)
-    if now.finalized_generation_id is None:
+    # It writes none where another settle's came first, and where the row is not as
+    # it was read.
+    if written is None and _settled_row(store, row).finalized_generation_id is None:
         raise Undecided("settle: its zero-cost records are not written")
-    return now

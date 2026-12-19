@@ -30,6 +30,7 @@ from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewaySettleRequest
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services import (
+    fastpath_marked,
     fastpath_marks,
     fastpath_settle,
     settle_outbox_apply,
@@ -532,6 +533,22 @@ def test_an_envelope_that_is_not_its_rows_is_told_of_and_tried_again(
     assert _refund(marked)["disposition"] == "intent_durable"
     told = [each.getMessage() for each in caplog.records if each.levelno == logging.ERROR]
     assert told == [f"fastpath marked row's envelope is not its own authorization_id={marked.id}"] * 2
+
+
+def test_no_lease_is_asked_of_a_settle_at_what_its_row_did_not_let_in(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every wire names an endpoint of the row's, and this holds whoever asks."""
+    marked, ask = Marked(), fastpath_marked.settle
+
+    def another(*args: Any, **kwargs: Any) -> Any:
+        *given, intent = args
+        return ask(*given, replace(intent, selected_endpoint_id="b/y@openai/prepaid"), **kwargs)
+
+    monkeypatch.setattr(fastpath_marked, "settle", another)
+    assert _refused(marked).status_code == 503 and not lease.settles()
+    _reaped(marked)
+    assert _refused(marked).status_code == 503 and not marked.database.generation_records
 
 
 def test_a_marked_settle_names_only_what_its_row_authorized(lease: Lease) -> None:
