@@ -136,6 +136,8 @@ _NATIVE_HOSTED_MODEL_EXCEPTIONS = frozenset({
 # own BYOK credentials. Crusoe (held October 3) was cleared on October 5 after
 # its replacement key passed paid-path canaries. Phala (held December 16) was
 # cleared on December 17 after its replacement key passed chat and embeddings.
+# Inceptron (held December 18) was cleared on December 19 after its replacement
+# key passed streamed chat on every model it lists.
 PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
     # November 6: direct API HTTP 429 / code 1102, "Account balance not
     # enough". Joseph requested the managed route stay unavailable. Clear
@@ -160,12 +162,6 @@ PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
     # confirm the account's limits with Muna, pass a paid-path recovery
     # canary, and delete this line.
     "muna": "provider-access-unavailable",
-    # December 18, 2026: Inceptron has refused our key on every model since
-    # 21:58 UTC with "Invalid or inactive API key" (Sentry QUILL-ROUTER-PQ).
-    # The old key stopped working when our account there changed. Delete this
-    # line after a replacement key is on the gateways and passes a paid-path
-    # canary.
-    "inceptron": "operator-credential-rejected",
 }
 # Lightning revoked platform access during its October 16 security incident.
 # This applies to both managed and customer keys. Require reviewed recovery,
@@ -518,11 +514,11 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER["confidential-ai"] = frozenset()
 # The team-scoped Friendli credential is only provisioned on GCP. Customer
 # keys do not use the operator's team, so this is not a provider-wide rule.
 # Phala's replacement key (December 17) is also GCP-only: the sealed AWS and
-# Azure bundles still hold the rejected one. Drop its entry once they are
-# rebuilt and serving.
+# Azure bundles still hold the rejected one. The same goes for Inceptron's
+# (December 19). Drop each entry once those bundles are rebuilt and serving.
 CREDENTIAL_GATEWAY_REGIONS = {
     (slug, "Credits"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-    for slug in ("friendli", "phala")
+    for slug in ("friendli", "phala", "inceptron")
 }
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.

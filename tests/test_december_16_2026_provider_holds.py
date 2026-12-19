@@ -17,6 +17,10 @@ QWEN_122B = "qwen/qwen3.5-122b-a10b"
 MINIMAX_M31_FLASH = "minimax/minimax-m3.1-flash"
 GLM_5V_TURBO = "z-ai/glm-5v-turbo"
 PHALA_QWEN4 = "phala/qwen4-35b-a3b-uncensored"
+INCEPTRON_MANAGED = {f"{m}@inceptron/prepaid" for m in (
+    "z-ai/glm-5.3", "z-ai/glm-5.3-flash", "moonshotai/kimi-k2.6", "moonshotai/kimi-k2.7-code",
+    FLASH + "-1017", FLASH + "-1214",
+)}
 PHALA_MANAGED = {f"{m}@phala/prepaid" for m in ("moonshotai/kimi-k3", PHALA_QWEN4, PHALA_QWEN_EMBED)}
 
 
@@ -76,13 +80,12 @@ def test_a_rejected_operator_key_holds_managed_routes_only(monkeypatch: pytest.M
     }
 
 
-def test_inceptron_managed_routes_stay_dark_until_its_key_is_replaced() -> None:
-    assert PREPAID_PROVIDER_HOLD_REASONS.get("inceptron") == "operator-credential-rejected"
-    assert not [key for key in MODEL_ENDPOINTS if key.endswith("@inceptron/prepaid")]
-    assert not rotation_candidates().get("inceptron")
-    # The models stay on sale at their other hosts.
-    for model in ("z-ai/glm-5.3", "moonshotai/kimi-k2.6", FLASH + "-1017"):
-        assert any(key.startswith(f"{model}@") and key.endswith("/prepaid") for key in MODEL_ENDPOINTS)
+def test_inceptron_managed_routes_return_with_the_replacement_key() -> None:
+    assert "inceptron" not in PREPAID_PROVIDER_HOLD_REASONS
+    # A route the refresh later takes down by itself is not this hold's doing.
+    for key in INCEPTRON_MANAGED:
+        assert key in MODEL_ENDPOINTS or committed_route_taken_down(key)
+    assert rotation_candidates().get("inceptron") or all(map(committed_route_taken_down, INCEPTRON_MANAGED))
 
 
 def _served(monkeypatch: pytest.MonkeyPatch) -> set[str]:

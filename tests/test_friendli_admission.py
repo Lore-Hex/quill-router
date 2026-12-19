@@ -36,6 +36,7 @@ def test_friendli_serverless_is_policy_zdr(monkeypatch, client):
     ("friendli", MODEL, "zai-org/GLM-5.3"),
     ("phala", "moonshotai/kimi-k3", "moonshotai/kimi-k3"),
     ("phala", "phala/qwen4-35b-a3b-uncensored", "phala/qwen4-35b-a3b-uncensored"),
+    ("inceptron", MODEL, "zai-org/GLM-5.3"),
 ])
 @pytest.mark.parametrize("region", [*GCP, "southamerica-east1", "eu-west-1", "eu-west-3", "uaenorth", "australiaeast", ""])
 def test_only_the_managed_key_needs_the_upgraded_fleet(monkeypatch, region, provider, model, native):
