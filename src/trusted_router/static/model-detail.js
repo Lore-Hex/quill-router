@@ -50,6 +50,8 @@
     row, detail: detailOf(row), index,
     privacy: Number(row.dataset.sortPrivacy),
     price: Number(row.dataset.sortPrice),
+    input: Number(row.dataset.sortInput),
+    output: Number(row.dataset.sortOutput),
     ttft: Number(row.dataset.sortTtft) || null,
     ttlt: Number(row.dataset.sortTtlt) || null,
     throughput: Number(row.dataset.sortThroughput) || null,
