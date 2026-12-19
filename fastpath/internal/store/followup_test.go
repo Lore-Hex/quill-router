@@ -239,6 +239,21 @@ func TestWriteSettlesAsksForEachWindowItBooksIn(t *testing.T) {
 	}
 }
 
+// One settle of a batch that charged asks for the refill check of them all,
+// whichever comes last.
+func TestWriteSettlesAsksForARefillIfOneSettleCharged(t *testing.T) {
+	for free := range 2 {
+		settles := pythonSettles(t)[:2]
+		s, db := settleDB(t, settles)
+		won := []WonSettle{settles[0].won(t), settles[1].won(t)}
+		won[free].Winner.Charge = 0
+		writeSettles(t, s, won...)
+		if got := checks(t, db, true)[followUpOf(won[0].Ref.Workspace)]; got.generation != 1 || got.refill != whole64(1) {
+			t.Errorf("settle %d at no cost: %+v", free, got)
+		}
+	}
+}
+
 // A settle that charged nothing asks for its workspace's milestone alone. One
 // whose usage no counter took, or only one that no window has, asks for no
 // check of its key.
