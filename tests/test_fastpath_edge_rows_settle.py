@@ -928,13 +928,22 @@ def _expect_refund(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> No
     _mismatch(steps["replay_other_body_after_refund"])
 
 
+def _asked_of_its_hold(case: dict[str, Any]) -> list[Any]:
+    """The reaper's question to the front door. A marked row says beside its
+    envelope what it has of the hold."""
+    asked, row = {"Envelope": case["admitted"]["envelope"]}, case["expect"]["authorization_row"]
+    if row.get("lease_mark") is not None:
+        asked["Row"] = {"Workspace": row["workspace_id"], "Lease": POPULATED_LEASE_ID, "EndOfLife": case["admitted"]["end_of_life"]}
+    return [["/v1/disposition", asked]]
+
+
 def _expect_reap(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> None:
     before, after = steps["drain_before_expiry"], steps["drain_after_expiry"]
     assert before["status"] == 200 and before["body"]["reaped"] == 0, before
     assert before["authorization"]["changed"] == {} and before["reservation"] == {}, before
     assert after["status"] == 200 and after["body"]["reaped"] == 0, after
     # The background leased pass asks the lease, which released the hold, and records that.
-    assert after["door"] == [["/v1/disposition", {"Envelope": case["admitted"]["envelope"]}]], after
+    assert after["door"] == _asked_of_its_hold(case), after
     assert after["authorization"]["changed"]["finalization_outcome"] == "refunded", after
     assert after["reservation"]["settled"] is True, after
     _disposed(steps["disposition_reaped"], "already_finalized")
@@ -1002,7 +1011,7 @@ def _expect_marked_drain(case: dict[str, Any], steps: dict[str, dict[str, Any]])
     # keeps the reaper off the row: past its end it asks the lease, as of any
     # leased row, which here released the hold.
     after = steps["drain_still_undecided"]
-    assert after["door"] == [["/v1/disposition", {"Envelope": case["admitted"]["envelope"]}]], after
+    assert after["door"] == _asked_of_its_hold(case), after
     assert after["authorization"]["changed"]["finalization_outcome"] == "refunded", after
     assert steps["drain_decided"]["status"] == 200 and steps["drain_decided"]["door"] == [], steps["drain_decided"]
 

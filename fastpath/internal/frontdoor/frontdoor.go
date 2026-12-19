@@ -468,10 +468,33 @@ func (f *FrontDoor) Heartbeat(ctx context.Context, hb HeartbeatOf) HeartbeatAnsw
 	return got
 }
 
+// RowOf is the stored authorization that an envelope was read off, by what the
+// row says of its hold beside the envelope. Only a front door can open an
+// envelope, so only it can tell that one is on another request's row: it then
+// answers Invalid, and asks and sends nothing.
+type RowOf struct {
+	Workspace string
+	Lease     string
+	// EndOfLife is the hold's, in the microseconds that a row keeps.
+	EndOfLife time.Time
+}
+
+// open opens an envelope whose seal holds, and which is its row's own when the
+// caller names one.
+func (f *FrontDoor) open(sealed string, row *RowOf) (Envelope, error) {
+	env, err := OpenWith(f.keys(), sealed)
+	if err == nil && row != nil && (row.Workspace != env.Workspace || row.Lease != env.Lease ||
+		!row.EndOfLife.Equal(env.EndOfLife.Truncate(time.Microsecond))) {
+		return Envelope{}, errors.New("frontdoor: an envelope on another request's row")
+	}
+	return env, err
+}
+
 // DispositionOf asks for an authorization's disposition by the envelope its
 // gateway echoes.
 type DispositionOf struct {
 	Envelope string
+	Row      *RowOf `json:",omitempty"`
 	// Decided has the owner that the envelope names asked first. Only the owner
 	// knows a winner that the auditor has not stored yet.
 	Decided bool `json:",omitempty"`
@@ -503,7 +526,7 @@ type DispositionAnswer struct {
 // the caller never takes for a refund. An owner that does not answer, or has
 // nothing to tell, leaves the store's answer, and is no evidence against it.
 func (f *FrontDoor) Disposition(ctx context.Context, d DispositionOf) DispositionAnswer {
-	env, err := OpenWith(f.keys(), d.Envelope)
+	env, err := f.open(d.Envelope, d.Row)
 	if err != nil {
 		return DispositionAnswer{Status: Invalid}
 	}
@@ -557,6 +580,7 @@ func (f *FrontDoor) decidedAt(hops context.Context, env Envelope) (DispositionAn
 // full record, and its money fields, which a drain-log row carries (§4.13).
 type SettleOf struct {
 	Envelope string
+	Row      *RowOf `json:",omitempty"`
 	Charge   int64
 	Full     []byte
 	Money    []byte
@@ -569,6 +593,7 @@ type SettleOf struct {
 // fields.
 type RefundOf struct {
 	Envelope string
+	Row      *RowOf `json:",omitempty"`
 	Money    []byte
 }
 
@@ -600,7 +625,7 @@ type TerminalAnswer struct {
 // record topic first, and only once that is acknowledged is the settle sent
 // to its owner, or to the drain log, with the full record's digest.
 func (f *FrontDoor) Settle(ctx context.Context, s SettleOf) TerminalAnswer {
-	env, err := OpenWith(f.keys(), s.Envelope)
+	env, err := f.open(s.Envelope, s.Row)
 	if err != nil || s.Charge < 0 || len(s.Full) == 0 || len(s.Money) == 0 ||
 		(s.Origin != "" && !record.ValidOrigin(s.Origin)) {
 		return TerminalAnswer{Status: Invalid}
@@ -660,7 +685,7 @@ func rowID(req OwnerTerminal, money []byte) string {
 
 // Refund records a refund (§4.5).
 func (f *FrontDoor) Refund(ctx context.Context, r RefundOf) TerminalAnswer {
-	env, err := OpenWith(f.keys(), r.Envelope)
+	env, err := f.open(r.Envelope, r.Row)
 	if err != nil || len(r.Money) == 0 {
 		return TerminalAnswer{Status: Invalid}
 	}

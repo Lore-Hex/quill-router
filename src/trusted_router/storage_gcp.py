@@ -5974,6 +5974,7 @@ class SpannerStore(OperationalAnalyticsReads):
         authorization.created_at = when.isoformat().replace("+00:00", "Z")
         if fastpath_mark is not None and fastpath_lease_id is not None:
             authorization.lease_mark = fastpath_mark(authorization)
+            authorization.lease_id = fastpath_lease_id if authorization.lease_mark is not None else None
         # Whether a run of the callback has finished its statements. The
         # client sends a commit only after a run returns, so until one has,
         # nothing of ours can have applied and a failure is the request's
@@ -6488,6 +6489,7 @@ class SpannerStore(OperationalAnalyticsReads):
         scope row claim and key usage. Returns None and writes nothing when the
         guard does not match.
         """
+        from trusted_router.services.fastpath_settle import let_in
         from trusted_router.services.settle_outbox_apply import frozen_generation_for_row
         from trusted_router.storage_errors import (
             ZeroReapAsyncIntentPresent,
@@ -6536,6 +6538,16 @@ class SpannerStore(OperationalAnalyticsReads):
             existing_intent = read_settle_outbox_row(
                 transaction, pt, authorization_id=authorization_id, intent_kind="settle",
             )
+            if (
+                existing_intent is not None
+                and expected_lease_owner is None
+                and live.lease_mark is not None
+                and existing_intent.status != "release_approved"
+                and (not let_in(live, existing_intent) or existing_intent.status != "pending")
+            ):
+                # An older process's, at what its row never let in, or with nothing
+                # more to do for it: a marked row's settle writes its own records.
+                existing_intent = None
             if existing_intent is None:
                 if expected_lease_owner is not None:
                     raise ZeroReapIntentLeaseLost()

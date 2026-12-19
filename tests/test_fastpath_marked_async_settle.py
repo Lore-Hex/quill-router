@@ -676,21 +676,65 @@ def test_no_lease_is_asked_once_the_record_took_the_two_seconds(
     assert held.ask(mode) == _golden("sync", "unavailable") and not lease.seen
 
 
-@pytest.mark.parametrize("mode", MODES)
-def test_no_lease_is_asked_once_spelling_the_settle_out_took_the_two_seconds(
-    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str,
-) -> None:
-    """The record in base64, and the body around it, are the settle's own work."""
-    held, clock, took = Held(env), Clock(monkeypatch), 1.0
-    for name in ("_bytes", "_spelled"):
-        def slow(value: Any, _do: Any = getattr(fd, name)) -> Any:
-            clock.now += took
-            return _do(value)
+def _slower(module: Any, name: str, monkeypatch: pytest.MonkeyPatch, pause: Any) -> None:
+    """Have `module` take its time over each call of `name`."""
+    do = getattr(module, name)
 
-        monkeypatch.setattr(fd, name, slow)
+    def slow(*args: Any, **kwargs: Any) -> Any:
+        pause()
+        return do(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, slow)
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("work", ["the record in base64", "the body around it", "finding the front doors"])
+def test_no_lease_is_asked_once_sending_the_settle_took_the_two_seconds(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str, work: str,
+) -> None:
+    """All that is done before the settle leaves is its own work."""
+    held, clock, took = Held(env), Clock(monkeypatch), 2.0
+
+    def pause() -> None:
+        clock.now += took
+
+    def front_doors(_budget: float) -> tuple[str, ...]:
+        if work == "finding the front doors":
+            pause()
+        return (DOOR,)
+
+    monkeypatch.setattr(gateway, "_fastpath_client", fd.FrontDoorClient(
+        front_doors, timeout_seconds=60.0, clock=lambda: 0.0, transport=httpx.MockTransport(lease.handle)))
+    if work == "the record in base64":
+        _slower(fd, "_bytes", monkeypatch, pause)
+    elif work == "the body around it":
+        spelling = SimpleNamespace(dumps=json.dumps, loads=json.loads, JSONDecodeError=json.JSONDecodeError)
+        _slower(spelling, "dumps", monkeypatch, pause)
+        monkeypatch.setattr(fd, "json", spelling)
     assert held.ask(mode) == _golden("sync", "unavailable") and not lease.seen
     took = 0.5
     assert held.ask(mode)[0] == 200 and len(lease.settles()) == 1
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_reading_the_leases_answer_is_the_settles_own_work(
+    env: Any, lease: Lease, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    held, clock, handle, took = Held(env), Clock(monkeypatch), lease.handle, 2.0
+
+    def slow(request: httpx.Request) -> httpx.Response:
+        clock.now += 5.0
+        return handle(request)
+
+    def pause() -> None:
+        clock.now += took
+
+    monkeypatch.setattr(gateway, "_fastpath_client", fd.FrontDoorClient(
+        lambda _budget: (DOOR,), timeout_seconds=60.0, clock=lambda: 0.0, transport=httpx.MockTransport(slow)))
+    _slower(fd, "_strict_json", monkeypatch, pause)
+    assert held.ask(mode) == _golden("sync", "unavailable") and len(lease.settles()) == 1
+    took = 1.9
+    assert held.ask(mode)[0] == 200
 
 
 @pytest.mark.parametrize(("mode", "answer", "status"), [
@@ -810,17 +854,21 @@ def test_what_follows_the_leases_answer_has_what_is_left_of_the_two_seconds(
     assert deadlines == [started + 2 + 1.5]
 
 
-def test_a_budget_moves_by_what_the_lease_took_also_when_it_gave_no_answer() -> None:
+def test_a_budget_moves_by_what_the_lease_took() -> None:
     now = 10.0
     budget = fastpath_marked.Budget(12.0, lambda: now)
-    with pytest.raises(RuntimeError), budget.at_the_lease():
-        now = 11.5
-        raise RuntimeError
+    assert budget.ask()
+    now = 11.5
+    budget.asked()
     assert budget.deadline == 13.5 and not budget.spent()
+    # One that it was not stopped for moves nothing.
+    now = 13.4
+    budget.asked()
+    assert budget.deadline == 13.5
     now = 13.5
-    assert budget.spent()
-    with pytest.raises(fastpath_settle.Undecided), budget.at_the_lease():
-        raise AssertionError("no lease is asked once it is spent")
+    assert budget.spent() and not budget.ask()
+    now = 14.0
+    budget.asked()
     assert budget.deadline == 13.5
 
 

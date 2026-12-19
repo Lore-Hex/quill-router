@@ -1014,9 +1014,13 @@ def _gateway_authorization_disposition_sync(
     raw_body: bytes,
 ) -> dict[str, Any]:
     from trusted_router.services import fastpath_marked
+    from trusted_router.services.async_settle_handler import unreadable
 
     require_internal_gateway(request, settings)
-    authorization = STORE.get_gateway_authorization(authorization_id)
+    try:
+        authorization = STORE.get_gateway_authorization(authorization_id)
+    except AuthorizationDataError as broken:
+        raise unreadable(broken) from broken
     if authorization is None:
         raise api_error(404, "Gateway authorization not found", ErrorType.NOT_FOUND)
     if not _gateway_boot_auth_accepted(request, authorization, raw_body):
@@ -5185,7 +5189,7 @@ def _settle_gateway_authorization(
             rampart_byok_reference_microdollars=rampart_byok_reference,
         )
         generation_id = generation.id
-    if zero_reap_pending:
+    if zero_reap_pending and not marked_row:
         authorization = _record_zero_reap_settle_route(
             authorization,
             generation=generation,
@@ -7073,17 +7077,12 @@ def _marked_endpoint_id(authorization: GatewayAuthorization, body: GatewaySettle
     _select_authorized_endpoint chooses, but never by what today's catalog lists:
     a retry after a deploy must cost what the first try did. None when the row did
     not authorize the one that the body names."""
-    endpoint_ids = list(authorization.candidate_endpoint_ids or ())
-    if not endpoint_ids and authorization.endpoint_id:
-        endpoint_ids = [authorization.endpoint_id]
+    endpoint_ids = authorization.candidate_endpoint_ids
     model_id = body.selected_model_id or authorization.model_id
     if body.selected_endpoint_id is not None:
-        endpoint_ids = [each for each in endpoint_ids if each == body.selected_endpoint_id]
-    elif model_id == authorization.model_id and authorization.endpoint_id:
-        endpoint_ids = [authorization.endpoint_id]
-    else:
-        endpoint_ids = [each for each in endpoint_ids if each.rpartition("@")[0] == model_id]
-    return endpoint_ids[0] if endpoint_ids else None
+        return body.selected_endpoint_id if body.selected_endpoint_id in endpoint_ids else None
+    # The row's own is the first.
+    return next((each for each in endpoint_ids if each.rpartition("@")[0] == model_id), None)
 
 
 def _marked_settlement_endpoint(authorization: GatewayAuthorization, endpoint_id: str) -> ModelEndpoint | None:

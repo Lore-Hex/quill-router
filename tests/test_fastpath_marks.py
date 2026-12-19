@@ -215,7 +215,7 @@ def test_the_row_keeps_the_mark_it_was_admitted_with(mark: str | None) -> None:
             has_credit_candidate=True, reservation_usage_type="Credits", model_id=MODEL, provider="fixture-provider",
             requested_model_id=MODEL, candidate_model_ids=[MODEL], region="us-central1", endpoint_id=ENDPOINT,
             candidate_endpoint_ids=[ENDPOINT], idempotency_key=key_of, idempotency_fingerprint="f" * 64,
-            skip_key_limit=True, stage_d_boot_kid="boot-marks", fastpath_mark=ask, **leased,
+            skip_key_limit=True, stage_d_boot_kid="boot-marks", pricing_snapshot=PRICES, fastpath_mark=ask, **leased,
         )
 
     leased = {"fastpath_envelope": "ENVELOPE", "fastpath_end_of_life": "2026-12-19T06:00:00Z",
@@ -225,6 +225,8 @@ def test_the_row_keeps_the_mark_it_was_admitted_with(mark: str | None) -> None:
     assert database.gateway_authorizations[first.id]["lease_mark"] == mark
     _, again = authorize("settle" if mark is None else None, 2, **leased)
     assert again.id == first.id and again.lease_mark == mark
+    # The lease is told beside the mark that names it, and only there.
+    assert first.lease_id == again.lease_id == (LEASE_ID if mark else None)
     assert asked == [first.id]
     # A row with no payload is read by its columns, unless it is marked.
     for payload in (database.gateway_authorizations[first.id]["payload"], *(() if mark else (None,))):

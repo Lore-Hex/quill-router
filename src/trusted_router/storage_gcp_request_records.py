@@ -19,11 +19,12 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from trusted_router.storage_gcp_batch_dml import DmlStatement
 from trusted_router.storage_gcp_codec import json_body
@@ -56,11 +57,13 @@ AUTHORIZATION_TYPED_COLUMNS = (
 # Additional typed columns read beside AUTHORIZATION_TYPED_COLUMNS. The first two
 # are no part of the authorize INSERT: zero_reap_at is a commit-timestamp column
 # that only zero-reap refund writers stamp, and finalized_generation_id is NULL
-# at admission. lease_mark is written with a leased row, and never after.
+# at admission. lease_mark and lease_id are written with a leased row, and never
+# after.
 AUTHORIZATION_READ_ONLY_TYPED_COLUMNS = (
     "zero_reap_at",
     "finalized_generation_id",
     "lease_mark",
+    "lease_id",
 )
 # The typed columns that whatever writes them writes into the payload too: an
 # authorize, or the row's end. A heartbeat writes its columns alone.
@@ -69,7 +72,7 @@ _PAYLOAD_COLUMNS = (
     "finalization_outcome", "finalized_cost_microdollars",
 )
 # The columns that are never in the payload, nor read from it.
-_TYPED_ONLY_FIELDS = ("zero_reap_at", "lease_mark")
+_TYPED_ONLY_FIELDS = ("zero_reap_at", "lease_mark", "lease_id")
 AUTHORIZATION_READ_TYPED_COLUMNS = (
     *AUTHORIZATION_TYPED_COLUMNS,
     *AUTHORIZATION_READ_ONLY_TYPED_COLUMNS,
@@ -128,8 +131,8 @@ def merge_authorization_typed_columns(
 
     A non-NULL typed value wins; a typed NULL falls back to the JSON payload.
     This preserves rows written payload-only by an older rolling revision.
-    zero_reap_at and lease_mark are never read from the payload: each comes
-    only from its typed column.
+    zero_reap_at, lease_mark and lease_id are never read from the payload: each
+    comes only from its typed column, the last of a marked row alone.
     """
     merged = dict(payload or {})
     for column in _TYPED_ONLY_FIELDS:
@@ -143,7 +146,7 @@ def merge_authorization_typed_columns(
     if zero_reap_at is not None:
         merged["zero_reap_at"] = _payload_timestamp(zero_reap_at)
     if typed_columns.get("lease_mark") is not None:
-        merged["lease_mark"] = typed_columns["lease_mark"]
+        merged["lease_mark"], merged["lease_id"] = typed_columns["lease_mark"], typed_columns.get("lease_id")
     return merged
 
 
@@ -293,7 +296,8 @@ def _authorization_payload_json(
     exclude: tuple[str, ...] = (),
 ) -> str:
     """Serialize an authorization's JSON payload without its typed-only fields."""
-    if authorization.zero_reap_at is None and authorization.lease_mark is None and not exclude:
+    typed_only = (authorization.zero_reap_at, authorization.lease_mark, authorization.lease_id)
+    if typed_only == (None, None, None) and not exclude:
         return json_body(authorization)
     payload = json.loads(json_body(authorization))
     for key in (*_TYPED_ONLY_FIELDS, *exclude):
@@ -347,9 +351,12 @@ def gateway_authorization_insert_statement(
 
 # Built once: building one costs more than a read does.
 _MARKED_PAYLOAD = TypeAdapter(GatewayAuthorization)
+# An endpoint that a lease admits a request to, by its id: the model, the
+# provider, and that the workspace's credit pays.
+_PREPAID_ENDPOINT = re.compile(r"(.+)@[^@/]+/prepaid", re.DOTALL)
 
 
-def _hold_marked_row(payload: Any, columns: Mapping[str, Any], zero_reap_at: Any) -> None:
+def _hold_marked_row(payload: Any, columns: Mapping[str, Any], typed: Mapping[str, Any]) -> None:
     """Refuse a marked row that is not as its authorize, or its end, writes one.
     The lease's auditor holds a settle's record, which is made of what is read
     here, to the row, and the lease has charged the settle by then
@@ -359,37 +366,93 @@ def _hold_marked_row(payload: Any, columns: Mapping[str, Any], zero_reap_at: Any
     has, each of its kind, and no others; and the row is open, or ended in one of
     the ways that there are (GatewayAuthorization.record_finalization)."""
     try:
-        decoded = json.loads(payload)
+        decoded = json.loads(payload, object_pairs_hook=_each_once)
         row = _MARKED_PAYLOAD.validate_json(payload, strict=True)
-        wrong = [name for name, value in columns.items() if decoded.get(name) != value]
-        # Equal is the same here: strict lets no member be of another kind.
-        if decoded != json.loads(_authorization_payload_json(row)):
-            wrong.append("payload")
-        if not row.fastpath_envelope or row.settlement != "local":
-            wrong.append("fastpath_envelope")
-        if not _ended_as_written(row, zero_reap_at):
-            wrong.append("finalization_outcome")
-    except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
-        raise AuthorizationDataError(f"marked authorization {columns['id']} has an unreadable payload") from exc
-    if wrong:
-        raise AuthorizationDataError(
-            f"marked authorization {columns['id']} is not as it was written: {', '.join(wrong)}")
+        wrong = _not_as_written(payload, decoded, row, columns, typed)
+        if not wrong:
+            return
+    except ValidationError as exc:
+        # The members alone: what they hold can be a customer's.
+        wrong = sorted({str(each["loc"][0]) for each in exc.errors(include_url=False, include_input=False) if each["loc"]})
+    except (ValueError, TypeError, RecursionError):
+        wrong = []
+    raise AuthorizationDataError(
+        f"marked authorization {columns['id']} is not as it was written: {', '.join(wrong) or 'payload'}")
 
 
-def _ended_as_written(row: GatewayAuthorization, zero_reap_at: Any) -> bool:
+def _each_once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("a member twice")
+    return out
+
+
+def _not_as_written(
+    payload: str, decoded: dict[str, Any], row: GatewayAuthorization, columns: Mapping[str, Any], typed: Mapping[str, Any],
+) -> list[str]:
+    """The members of a marked row's payload that nothing which writes one writes so."""
+    # A heartbeat writes its columns alone, which the row's end then writes here.
+    beats = {name: _payload_timestamp(typed[name]) if row.settled else None for name in _AUTHORIZATION_HEARTBEAT_FIELDS}
+    beats["heartbeat_seq"] = beats["heartbeat_seq"] or 0
+    # Only the settle that comes after a zero reap writes its generation's column.
+    reaped_at_nothing = typed["zero_reap_at"] is not None
+    if typed["finalized_generation_id"] != (row.finalized_generation_id if reaped_at_nothing else None):
+        return ["finalized_generation_id"]
+    wrong = [name for name, value in {**columns, **beats}.items() if decoded.get(name) != value]
+    written = _authorization_payload_json(row)
+    again = json.loads(written)
+    wrong += [name for name in sorted(decoded.keys() | again.keys())
+              if name not in wrong and (name not in again or decoded.get(name) != again[name])]
+    # Its authorize writes an open row's text, and Spanner that of one that has ended.
+    if not wrong and not row.settled and payload != written:
+        wrong.append("payload")
+    if not row.fastpath_envelope:
+        wrong.append("fastpath_envelope")
+    if row.settlement != "local":
+        wrong.append("settlement")
+    if not _let_in_as_written(row):
+        wrong.append("candidate_endpoint_ids")
+    if not _ended_as_written(row, reaped_at_nothing):
+        wrong.append("finalization_outcome")
+    return wrong
+
+
+def _let_in_as_written(row: GatewayAuthorization) -> bool:
+    """Whether the endpoints that a row let in are those it froze prices for, each
+    with its model, and the first is its own. What a settle names is held to them
+    (fastpath_settle.let_in), and one that names another is refused for good."""
+    endpoints = row.candidate_endpoint_ids
+    served = [_PREPAID_ENDPOINT.fullmatch(endpoint) for endpoint in endpoints]
+    try:
+        priced = [each["endpoint_id"] for each in json.loads(row.pricing_snapshot or "")["candidates"]]
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return False
+    return (
+        endpoints[:1] == [row.endpoint_id] == [f"{row.model_id}@{row.provider}/prepaid"]
+        and priced == endpoints and [each and each[1] for each in served] == row.candidate_model_ids)
+
+
+def _ended_as_written(row: GatewayAuthorization, reaped_at_nothing: bool) -> bool:
     """Whether a marked row is open, or ended as one of the writes of its end
     leaves it: settled, or reaped at a heartbeat, with a generation, or refunded
     at no cost and with none, unless a zero reap's settle came after it."""
     outcome, cost, generation = row.finalization_outcome, row.finalized_cost_microdollars, row.finalized_generation_id
+    by = (row.finalized_model_id, row.finalized_provider, row.finalized_region)
+    tokens = (row.finalized_input_tokens, row.finalized_output_tokens, row.finalized_reasoning_tokens,
+              row.finalized_cached_input_tokens)
     if not row.settled:
-        return zero_reap_at is None and (
-            outcome, cost, generation, row.finalized_usage_type, row.finalized_model_id, row.finalized_provider,
-            row.finalized_region, row.finalized_input_tokens, row.finalized_output_tokens,
-            row.finalized_reasoning_tokens, row.finalized_cached_input_tokens) == (None,) * 11
-    if outcome == "refunded":
-        return cost == 0 and (generation is None or zero_reap_at is not None)
-    return outcome in {"settled", "reaped_snapshot"} and type(cost) is int and cost >= 0 and (
-        generation is not None and zero_reap_at is None)
+        return not reaped_at_nothing and (outcome, cost, generation, row.finalized_usage_type, *by, *tokens) == (None,) * 11
+    if cost is None or cost < 0 or row.finalized_usage_type != UsageType.CREDITS:
+        return False
+    if generation is None:
+        return outcome == "refunded" and cost == 0 and (*by, *tokens) == (
+            row.model_id, row.provider, row.region, 0, 0, 0, 0)
+    if not generation or f"{by[0]}@{by[1]}/prepaid" not in row.candidate_endpoint_ids or any(
+            count is None or count < 0 for count in tokens):
+        return False
+    if reaped_at_nothing:
+        return outcome == "refunded" and cost == 0
+    return outcome in {"settled", "reaped_snapshot"}
 
 
 def read_gateway_authorization(
@@ -407,7 +470,7 @@ def read_gateway_authorization(
             "finalized_cost_microdollars, started_at, heartbeat_seq, heartbeat_at, "
             "heartbeat_hash, selected_endpoint_id, delivered_usage, pricing_snapshot, "
             "stage_d_boot_kid, invocation_nonce, gateway_request_id, "
-            "zero_reap_at, finalized_generation_id, lease_mark "
+            "zero_reap_at, finalized_generation_id, lease_mark, lease_id "
             "FROM tr_gateway_authorization "
             "WHERE authorization_id=@authorization_id",
             params={"authorization_id": authorization_id},
@@ -441,12 +504,11 @@ def read_gateway_authorization(
             "id": row_id, "workspace_id": workspace_id, "key_hash": key_hash,
             "credit_reservation_id": reservation_id, "model_id": model_id, "provider": provider,
             "usage_type": usage_type, "estimated_microdollars": estimated_microdollars,
-            "settled": settled, "created_at": _timestamp_string(created_at),
+            "settled": settled,
+            # A column can hold a time finer than what is read of it.
+            "created_at": None if getattr(created_at, "nanosecond", 0) % 1000 else _timestamp_string(created_at),
             **{name: typed[name] for name in _PAYLOAD_COLUMNS},
-            # Only the settle that comes after a zero reap writes this one.
-            **({"finalized_generation_id": typed["finalized_generation_id"]}
-               if typed["finalized_generation_id"] is not None else {}),
-        }, zero_reap_at)
+        }, typed)
     if payload:
         if require_reservation_match:
             try:
@@ -526,6 +588,7 @@ def read_gateway_authorization(
         gateway_request_id=merged.get("gateway_request_id"),
         zero_reap_at=zero_reap_at_str,
         lease_mark=merged.get("lease_mark"),
+        lease_id=merged.get("lease_id"),
     )
 
 

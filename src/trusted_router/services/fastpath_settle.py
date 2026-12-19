@@ -10,7 +10,6 @@ what the fast path decided, never what the route asked.
 from __future__ import annotations
 
 import base64
-import contextlib
 import copy
 import dataclasses
 import datetime as dt
@@ -433,7 +432,6 @@ def marked_record(authorization: GatewayAuthorization, *, generation: Generation
     raise Undecided(f"settle: no record for the auditor to write by ({wrong})")
 
 
-_PREPAID = re.compile(r"(.+)@[^@/]+/prepaid", re.DOTALL)
 _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 _END_OF_LIFE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{6})?(Z|[+-]\d\d:\d\d)", re.ASCII)
 
@@ -443,19 +441,14 @@ def _unrecordable(authorization: GatewayAuthorization, generation: Generation | 
     generation: what it holds a marked admission and what served it to, by the
     record alone (holdAdmission, holdCandidates and record in
     fastpath/internal/auditor/compare_record.go). Every marked admission writes
-    all of it, so this is a row gone wrong, or an intent that is not the row's.
+    all of it, so this is a row gone wrong, or an intent that is not the row's. What
+    its read holds already (storage_gcp_request_records._not_as_written) is left out.
     scripts/fastpath/marked_row_vectors.py holds the two to each other."""
-    endpoints, models = authorization.candidate_endpoint_ids, authorization.candidate_model_ids
-    served = [_PREPAID.fullmatch(endpoint) for endpoint in endpoints]
     prices = billing_pricing_snapshot(authorization)
     prompt, output = authorization.stage_d_prompt_tokens, authorization.stage_d_max_output_tokens
     key = authorization.idempotency_key or ""
     held = {
-        "candidates": [each and each[1] for each in served] == models,
-        "endpoint_id": endpoints[:1] == [authorization.endpoint_id]
-        == [f"{authorization.model_id}@{authorization.provider}/prepaid"],
         "pricing_snapshot": authorization.stage_d_reason == "ok" and prices is not None
-        and [price["endpoint_id"] for price in prices["candidates"]] == endpoints
         and frozen_pricing_text(prices) == authorization.pricing_snapshot,
         "stage_d_tokens": prompt is not None and prompt >= 0 and output is not None and output > 0,
         "idempotency_key": 0 < len(key) <= 256 and key.strip() == key,
@@ -468,7 +461,7 @@ def _unrecordable(authorization: GatewayAuthorization, generation: Generation | 
         # Beside what billing_pricing_snapshot takes no row with (admittedAtNone).
         "amounts": not authorization.key_reserved_microdollars and not authorization.rampart_fee_basis_points,
         "generation": generation is not None and generation.usage_type == UsageType.CREDITS
-        and f"{generation.model}@{generation.provider}/prepaid" in endpoints,
+        and f"{generation.model}@{generation.provider}/prepaid" in authorization.candidate_endpoint_ids,
     }
     return next((name for name, holds in held.items() if not holds), None)
 
@@ -477,9 +470,18 @@ def let_in(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> bool
     """Whether a marked row let in the endpoint that an intent says served its
     request, with the model and the payment beside it. What an intent becomes is
     made of all three, and the row is all that the auditor has to hold it to."""
-    endpoints, models = authorization.candidate_endpoint_ids, authorization.candidate_model_ids
-    return intent.selected_usage_type == UsageType.CREDITS.value and len(endpoints) == len(models) and any(
-        pair == (intent.selected_endpoint_id, intent.model_id) for pair in zip(endpoints, models, strict=True))
+    return intent.selected_usage_type == UsageType.CREDITS.value and any(
+        pair == (intent.selected_endpoint_id, intent.model_id)
+        for pair in zip(authorization.candidate_endpoint_ids, authorization.candidate_model_ids, strict=True))
+
+
+def row_of(authorization: GatewayAuthorization) -> dict[str, str] | None:
+    """What a marked row says of its hold beside the envelope on it, which only a
+    front door can open: it acts on no envelope that is another request's."""
+    if authorization.lease_mark is None:
+        return None
+    return {"Workspace": authorization.workspace_id, "Lease": str(authorization.lease_id),
+            "EndOfLife": str(authorization.fastpath_end_of_life)}
 
 
 def _is_end_of_life(text: str) -> bool:
@@ -500,16 +502,16 @@ def forward_terminal(
     generation: Generation | None,
     full: bytes | None = None,
     origin: SettleOrigin | None = None,
-    around: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext,
+    budget: frontdoor.CallersBudget | None = None,
 ) -> Decision:
     """The terminal sent to the front door and its answer read as a decision.
     A settle goes with `full` and its `origin`, or with today's short record
-    and no origin: when `full` is None, or past FULL_RECORD_MAX_BYTES. `around`
-    is held while a settle is sent and answered, and no longer. Raises
-    Undecided when the fast path has not decided it."""
+    and no origin: when `full` is None, or past FULL_RECORD_MAX_BYTES. `budget`
+    is the caller's, which the time a settle is with its lease is no part of.
+    Raises Undecided when the fast path has not decided it."""
     if client is None:
         raise Undecided("no front door")
-    envelope = str(authorization.fastpath_envelope)
+    envelope, row = str(authorization.fastpath_envelope), row_of(authorization)
     kind = "settle" if success else "refund"
     sent: bytes | None = None
     money = {"charge": charge, "estimate": int(authorization.estimated_microdollars)}
@@ -527,11 +529,11 @@ def forward_terminal(
                 full, origin = full_record(authorization, generation=generation, charge=charge), None
             sent = hashlib.sha256(full).digest()
             terminal = client.settle(
-                envelope=envelope, charge=charge, full=full, money=money, origin=origin, around=around)
+                envelope=envelope, charge=charge, full=full, money=money, origin=origin, row=row, budget=budget)
         else:
             # The drain log may have nothing else to read the boot from.
             boot = boot_binding(authorization.stage_d_boot_kid, authorization_id=authorization.id)
-            terminal = client.refund(envelope=envelope, money={**money, "boot": boot})
+            terminal = client.refund(envelope=envelope, money={**money, "boot": boot}, row=row)
     except frontdoor.FrontDoorUnavailable as exc:
         raise Undecided(f"{kind}: no front door answered") from exc
     logger.info(
@@ -619,6 +621,8 @@ def forward_terminal(
             charge,
         )
     else:
+        if terminal.status == frontdoor.INVALID and row is not None:
+            logger.error("fastpath marked row's envelope is not its own authorization_id=%s", authorization.id)
         raise Undecided(
             f"{kind}: {terminal.status}",
             frontdoor_failed=terminal.status == frontdoor.FAILED,
@@ -713,7 +717,7 @@ def reconcile_reaped(
     answer: frontdoor.Disposition | None = None
     if client is not None:
         try:
-            answer = client.disposition(envelope=str(authorization.fastpath_envelope))
+            answer = client.disposition(envelope=str(authorization.fastpath_envelope), row=row_of(authorization))
         except frontdoor.FrontDoorUnavailable as exc:
             logger.warning("fastpath leased reap disposition unanswered authorization_id=%s why=%s", authorization.id, exc)
     if answer is not None and answer.status == frontdoor.SETTLED:

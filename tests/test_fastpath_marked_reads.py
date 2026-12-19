@@ -16,16 +16,15 @@ from fastapi import HTTPException
 
 from tests.test_async_settle_handler import _env_context
 from tests.test_fastpath_marked_async_settle import COUNTS, ENDPOINT, Held
-from tests.test_fastpath_marked_settle import DOOR, Lease, write_refund, write_winner
+from tests.test_fastpath_marked_settle import DOOR, LEASE_ID, Lease, write_refund, write_winner
 from trusted_router.routes import settlements
 from trusted_router.routes.internal import gateway
 from trusted_router.services import async_settle_handler, fastpath_marked
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services.leased_wire import _instant
-from trusted_router.storage_gcp_request_records import AuthorizationDataError
 
-ASKED = ("/v1/disposition", {"Envelope": "sealed-marked", "Decided": True})
-STORED = ("/v1/disposition", {"Envelope": "sealed-marked"})
+ROW = {"Workspace": "ws-v1", "Lease": LEASE_ID, "EndOfLife": "2099-01-01T00:00:00Z"}
+ASKED = ("/v1/disposition", {"Envelope": "sealed-marked", "Row": ROW, "Decided": True})
 PENDING = {"Status": "pending"}
 REAPED = {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 7, "CostKnown": True, "SnapshotSeq": 3,
           "Snapshot": {"counts": COUNTS, "endpoint": ENDPOINT, "charge": 7}}
@@ -33,21 +32,19 @@ REAPED = {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 7, "CostKno
 
 class Door(Lease):
     """The front door: its lease takes a settle, and it tells `decided` of the hold.
-    One from before that question refuses it, 400, and tells what is `stored`."""
+    One from `before` that question refuses it, 400."""
 
     def __init__(self) -> None:
         super().__init__()
         self.decided: dict[str, Any] = PENDING
-        self.stored: dict[str, Any] | None = None
+        self.before = False
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         if request.url.path != "/v1/disposition" or self.down:
             return super().handle(request)
         sent = json.loads(request.content)
         self.seen.append((request.url.path, sent))
-        if self.stored is None:
-            return httpx.Response(200, json=self.decided)
-        return httpx.Response(400) if "Decided" in sent else httpx.Response(200, json=self.stored)
+        return httpx.Response(400) if self.before else httpx.Response(200, json=self.decided)
 
 
 @pytest.fixture
@@ -121,19 +118,14 @@ def test_an_open_row_reads_as_its_lease_has_it(
     assert door.seen == [ASKED, ASKED] and not held.written()
 
 
-@pytest.mark.parametrize(("stored", "status", "cost"), [
-    (PENDING, "pending", None), ({"Status": "settled", "Outcome": "settled", "Cost": 2, "CostKnown": True}, "settled", 2),
-], ids=["nothing_stored", "a_stored_winner"])
-def test_a_front_door_from_before_the_question_tells_the_stored_winner(
-    env: Any, door: Door, stored: dict[str, Any], status: str, cost: int | None,
-) -> None:
+def test_a_front_door_from_before_the_question_leaves_the_hold_pending(env: Any, door: Door) -> None:
     """However often it is asked, nothing counts against it: settles and refunds
     go through the same breaker."""
     held = Held(env)
-    door.stored = stored
+    door.before = True
     for _ in range(fd.BREAKER_THRESHOLD + 1):
-        assert _status(held) == _view(held, status, cost)
-    assert door.seen == [ASKED, STORED] * (fd.BREAKER_THRESHOLD + 1)
+        assert _status(held) == _view(held, "pending", None)
+    assert door.seen == [ASKED] * (fd.BREAKER_THRESHOLD + 1)
     assert held.ask("async_v1")[0] == 200 and len(door.settles()) == 1
 
 
@@ -171,9 +163,9 @@ def test_a_row_whose_columns_say_otherwise_is_nobodys(env: Any, door: Door, colu
     with pytest.raises(HTTPException) as caught:
         settlements.status("auth-v1.settle", _principal("ws-v1", held.key), held.settings)
     assert caught.value.status_code == 503
-    with pytest.raises(AuthorizationDataError):
+    with pytest.raises(HTTPException) as caught:
         _recovered(held)
-    assert not door.seen
+    assert caught.value.status_code == 503 and not door.seen
 
 
 def test_a_front_door_that_does_not_answer_leaves_the_hold_pending(env: Any, door: Door) -> None:
@@ -283,6 +275,27 @@ def test_a_refund_that_was_never_kept_reads_no_row(
     (intent,) = held.database.settle_outbox.values()
     intent["async_version"] = None
     assert asked() == (404, 0)
+
+
+@pytest.mark.parametrize("kind", ["settle", "refund"])
+def test_another_workspaces_settlement_is_missing_by_its_intent_alone(
+    env: Any, door: Door, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    held = Held(env, kind=kind, fastpath_mark=None)
+    for note in ("note_refill", "note_followups"):
+        monkeypatch.setattr(async_settle_handler, note, lambda *_args: None)
+    assert held.ask("async_v1")[0] == 202
+    seen = held.reads(monkeypatch)
+    with pytest.raises(HTTPException) as caught:
+        _status(held, kind, workspace="another")
+    assert caught.value.status_code == 404 and not seen
+    # Its own is read, as is a settle that no intent tells of.
+    assert _status(held, kind)["settlement_status"] == "pending" and seen
+    held.database.settle_outbox.clear()
+    seen.clear()
+    with pytest.raises(HTTPException) as caught:
+        _status(held, kind)
+    assert caught.value.status_code == 404 and len(seen) == int(kind == "settle")
 
 
 def test_an_unmarked_row_is_not_asked_of_its_lease(env: Any, door: Door) -> None:
