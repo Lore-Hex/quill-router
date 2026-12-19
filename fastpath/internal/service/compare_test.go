@@ -131,21 +131,22 @@ func TestAnAdmissionNodeWithRecordCompareAlertsMissingRecord(t *testing.T) {
 
 // The comparer ties a row to its winner by the envelope the row carries, which
 // any key the node takes may have sealed.
-func TestWinnerOfOpensWhatTheNodesKeysSealed(t *testing.T) {
+func TestHoldOfOpensWhatTheNodesKeysSealed(t *testing.T) {
 	old, stranger := bytes.Repeat([]byte{7}, frontdoor.MinKeySize), bytes.Repeat([]byte{8}, frontdoor.MinKeySize)
-	open := winnerOf([][]byte{key, old})
+	open := holdOf([][]byte{key, old})
+	want := auditor.SealedHold{Auth: "lease-auth", Lease: store.LeaseRef{Workspace: "ws", LeaseID: "l-1"},
+		EndOfLife: time.Date(2026, 10, 14, 14, 0, 0, 123456789, time.UTC)}
 	for name, tc := range map[string]struct {
 		by   []byte
 		want bool
 	}{"its_own": {key, true}, "one_it_accepts": {old, true}, "another": {stranger, false}} {
 		sealed, err := frontdoor.Seal(tc.by, frontdoor.Envelope{Auth: "lease-auth", Workspace: "ws", Lease: "l-1", Owner: "node-a",
-			EndOfLife: time.Date(2026, 10, 14, 14, 0, 0, 0, time.UTC)})
+			EndOfLife: want.EndOfLife})
 		if err != nil {
 			t.Fatal(err)
 		}
-		auth, lease, ok := open(sealed)
-		if ok != tc.want || ok && (auth != "lease-auth" || lease != store.LeaseRef{Workspace: "ws", LeaseID: "l-1"}) {
-			t.Errorf("%s: %q, %+v, %t", name, auth, lease, ok)
+		if hold, ok := open(sealed); ok != tc.want || ok && hold != want {
+			t.Errorf("%s: %+v, %t", name, hold, ok)
 		}
 	}
 }

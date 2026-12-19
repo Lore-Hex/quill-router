@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math/big"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -149,10 +150,15 @@ func (n *names) when(differs bool, name string) {
 	}
 }
 
-// twice names each member of from that is not the fact it states.
+// twice names each member of from that is not the fact it states. A number is
+// an integer in both, which Python and Go each write in one way.
 func (n *names) twice(prefix string, from map[string]any, facts []twice) {
 	for _, f := range facts {
-		n.when(!jsonEqual(from[f.member], f.want), prefix+f.member)
+		same := jsonEqual(from[f.member], f.want)
+		if want, isNumber := f.want.(json.Number); isNumber {
+			same = from[f.member] == want
+		}
+		n.when(!same, prefix+f.member)
 	}
 }
 
@@ -169,15 +175,17 @@ type fullRecordV1 struct {
 		gatewayRequestID         *string
 		payload                  map[string]any
 	}
-	generation *fullRecordGeneration
-	// Nil when the record has none. What is in the two events' payloads is held
-	// by the golden vectors alone: their rows are gone in seconds.
+	// Nil when the record has none, which is a difference for the first two. The
+	// two events' shards and what is in their payloads are held by the golden
+	// vectors alone: their rows are gone in seconds.
+	generation                    *fullRecordGeneration
 	activity, benchmark, keyUsage map[string]any
 }
 
 type fullRecordGeneration struct {
 	generationID, workspaceID, keyHash, createdAt string
-	payload                                       map[string]any
+	// Nil when it cannot be read.
+	payload map[string]any
 }
 
 // readRecord is what tr_lease_record has for a settle: nothing, one written
@@ -192,18 +200,19 @@ type readRecord struct {
 
 // readFullRecord reads the record of a settle. With the winner's digest held,
 // the body is the one that won, byte for byte; what is still wrong with it is
-// what its writer wrote. The row's own columns are another writer's, the
+// what its writer wrote: every member that is missing or of the wrong kind is
+// named, whatever else is wrong. The row's own columns are another writer's, the
 // node's, and what a repeated terminal is answered from once the pack is gone
 // (store.WrittenDisposition), so they are held to the pack too. A wrong one
 // keeps nothing from being compared: whether what it misstates reached Python's
 // rows is the next question. Neither does a wrong member of a version 1 body,
-// but for one the comparison cannot do without: the authorization's id, which
-// says whose rows to read, and the two payloads, which they are held to.
+// but for the two the comparison cannot do without: the authorization's id,
+// which says whose rows to read, and its payload, which they are held to.
 func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readRecord) {
 	diffs := &read.diffs
+	diffs.when(s.misread, "winner.work")
 	if s.digest == nil {
 		read.missing = !found
-		diffs.add("winner.work")
 		return read
 	}
 	if !found {
@@ -249,20 +258,21 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readR
 	full.usageType = r.text("record", top, "usage_type")
 	r.want(full.usageType == "Credits" || full.usageType == "BYOK", "record.usage_type")
 	full.finishedAt = r.text("record", top, "finished_at")
+	// A full record is sent with its origin, and its winner keeps that where it
+	// keeps when the record was published.
+	r.want(s.origin.PublishBegan.IsZero() || s.origin.Origin != "", "winner.origin")
 
-	auth := r.objectOrNull("record.authorization", top["authorization"], recordAuthorizationFields)
-	if auth == nil {
-		diffs.add("record.authorization")
-		return read
+	if auth := r.needed("record.authorization", top["authorization"], recordAuthorizationFields); auth != nil {
+		full.authorization.authorizationID = r.text("record.authorization", auth, "authorization_id")
+		full.authorization.outcome = r.text("record.authorization", auth, "finalization_outcome")
+		full.authorization.cost = r.whole("record.authorization", auth, "finalized_cost_microdollars")
+		full.authorization.gatewayRequestID = r.textOrNull("record.authorization", auth, "gateway_request_id")
+		full.authorization.payload = r.payload("record.authorization", auth)
 	}
-	full.authorization.authorizationID = r.text("record.authorization", auth, "authorization_id")
-	full.authorization.outcome = r.text("record.authorization", auth, "finalization_outcome")
-	full.authorization.cost = r.whole("record.authorization", auth, "finalized_cost_microdollars")
-	full.authorization.gatewayRequestID = r.textOrNull("record.authorization", auth, "gateway_request_id")
-	full.authorization.payload = r.payload("record.authorization", auth)
-
-	gen := r.objectOrNull("record.generation", top["generation"], recordGenerationFields)
-	if gen != nil {
+	// Every settle has a generation and its activity event, one that charges
+	// nothing too: both that Python builds a settle from make one (gateway.py and
+	// settle_outbox_apply.py).
+	if gen := r.needed("record.generation", top["generation"], recordGenerationFields); gen != nil {
 		full.generation = &fullRecordGeneration{
 			generationID: r.text("record.generation", gen, "generation_id"),
 			workspaceID:  r.text("record.generation", gen, "workspace_id"),
@@ -271,14 +281,22 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readR
 			payload:      r.payload("record.generation", gen),
 		}
 	}
-	full.activity = r.event("record.activity", top["activity"], recordActivityFields)
-	full.benchmark = r.event("record.benchmark", top["benchmark"], recordBenchmarkFields)
-	full.keyUsage = r.objectOrNull("record.key_usage", top["key_usage"], recordKeyUsageFields)
-	if full.authorizationID == "" || full.authorization.payload == nil ||
-		top["generation"] != nil && (gen == nil || full.generation.payload == nil) {
-		return read
+	if full.activity = r.needed("record.activity", top["activity"], recordActivityFields); full.activity != nil {
+		r.event("record.activity", full.activity)
+		r.text("record.activity", full.activity, "event_kind")
 	}
-	read.full = &full
+	if full.benchmark = r.objectOrNull("record.benchmark", top["benchmark"], recordBenchmarkFields); full.benchmark != nil {
+		r.event("record.benchmark", full.benchmark)
+	}
+	if full.keyUsage = r.objectOrNull("record.key_usage", top["key_usage"], recordKeyUsageFields); full.keyUsage != nil {
+		r.text("record.key_usage", full.keyUsage, "key_hash")
+		r.whole("record.key_usage", full.keyUsage, "amount")
+		_, isBool := full.keyUsage["book_to_byok"].(bool)
+		r.want(isBool, "record.key_usage.book_to_byok")
+	}
+	if full.authorizationID != "" && full.authorization.payload != nil {
+		read.full = &full
+	}
 	return read
 }
 
@@ -295,6 +313,8 @@ func readShortRecord(top map[string]any, s packSettle, diffs *names) {
 		r.want(top["generation_id"] == nil || top["generation_id"] == generationIDForAuthorization(id), "record.generation_id")
 		r.text("record", top, "model")
 		r.want(r.whole("record", top, "estimate") >= 0, "record.estimate")
+		// Python sends this one without an origin (forward_terminal).
+		r.want(s.origin.Origin == "", "winner.origin")
 	case hasExactly(top, loadRecordFields):
 		r.text("record", top, "request")
 	default:
@@ -336,14 +356,16 @@ func (r recordReader) objectOrNull(name string, v any, fields []string) map[stri
 	return got
 }
 
-func (r recordReader) event(name string, v any, fields []string) map[string]any {
-	got := r.objectOrNull(name, v, fields)
-	if got != nil {
-		r.whole(name, got, "shard")
-		r.text(name, got, "event_id")
-		r.payload(name, got)
-	}
-	return got
+// needed is objectOrNull of an object that is always there.
+func (r recordReader) needed(name string, v any, fields []string) map[string]any {
+	r.want(v != nil, name)
+	return r.objectOrNull(name, v, fields)
+}
+
+func (r recordReader) event(name string, got map[string]any) {
+	r.whole(name, got, "shard")
+	r.text(name, got, "event_id")
+	r.payload(name, got)
 }
 
 func (r recordReader) text(name string, from map[string]any, field string) string {
@@ -418,11 +440,11 @@ func (f *fullRecordV1) created() (time.Time, bool) {
 // end is the settle's end, as full_record_v1 works it out: the authorization's
 // created_at and the generation's elapsed milliseconds, or created_at alone
 // where that is past what Python's datetime holds.
-func (f *fullRecordV1) end(created time.Time) (time.Time, bool) {
-	if f.generation == nil || f.generation.payload["elapsed_milliseconds"] == nil {
+func (g *fullRecordGeneration) end(created time.Time) (time.Time, bool) {
+	if g.payload["elapsed_milliseconds"] == nil {
 		return created, true
 	}
-	literal, _ := f.generation.payload["elapsed_milliseconds"].(json.Number)
+	literal, _ := g.payload["elapsed_milliseconds"].(json.Number)
 	elapsed, ok := new(big.Int).SetString(string(literal), 10)
 	if !ok {
 		return created, false
@@ -477,17 +499,15 @@ type settleCompare struct {
 	s    packSettle
 	rec  *fullRecordV1
 	rows *compareRows
-	open func(string) (string, store.LeaseRef, bool)
+	open func(string) (SealedHold, bool)
 
 	// created is the authorization's, by its column, which Python reads it
-	// from; finished the settle's end by that.
+	// from; finished the settle's end by that and the record's generation.
 	created, finished time.Time
 	generationID      string
-	// namesGeneration is whether Python's authorization names one.
-	namesGeneration bool
 
-	missing []string
-	// diffs begins with what was wrong with the record's own row.
+	missing names
+	// diffs begins with what was wrong with the record and its own row.
 	diffs    names
 	harmless bool
 }
@@ -506,13 +526,35 @@ func (c *settleCompare) compare() {
 	c.diffs.when(!stated, "record.authorization.payload.created_at")
 	c.record()
 	if found {
-		c.authorization(auth)
-		c.reservation(auth.ReservationID)
+		payload, _ := decodePayload(auth.Payload.StringVal)
+		c.authorization(auth, payload)
+		for _, id := range reservationsNamed(auth, payload) {
+			c.reservation(id)
+		}
 	} else {
-		c.missing = append(c.missing, "authorization")
+		c.missing.add("authorization")
 	}
 	c.generation()
 }
+
+// reservationsNamed are the reservations that an authorization's row names, in
+// its column and in its payload: one, unless the two differ. The payload's is
+// the one Python settles (read_gateway_authorization in
+// src/trusted_router/storage_gcp_request_records.py).
+func reservationsNamed(row store.CompareAuthRow, payload map[string]any) []string {
+	var ids []string
+	if row.ReservationID.Valid {
+		ids = append(ids, row.ReservationID.StringVal)
+	}
+	if id, named := payload["credit_reservation_id"].(string); named && !slices.Contains(ids, id) {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// fingerprintForm is how both that fingerprint a request write it
+// (_gateway_authorize_fingerprint in gateway.py, gwauth.IdentityOf).
+var fingerprintForm = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // record holds the record to the lease and to itself. One writer makes every
 // copy of a fact, so two that agree prove nothing that the lease or the
@@ -527,18 +569,22 @@ func (c *settleCompare) record() {
 	// its idempotency key.
 	diffs.when(rec.reservationID == nil, "record.reservation_id")
 	diffs.when(rec.workspaceID != s.lease.Workspace, "record.workspace_id")
-	finished, ok := rec.end(c.created)
-	c.finished = finished
-	diffs.when(!ok || rec.finishedAt != pyjson.ISOFormat(finished), "record.finished_at")
-
 	auth := &rec.authorization
 	diffs.when(auth.authorizationID != rec.authorizationID, "record.authorization.authorization_id")
 	diffs.when(auth.outcome != "settled", "record.authorization.finalization_outcome")
 	diffs.when(auth.cost != s.charge, "record.authorization.finalized_cost_microdollars")
 	// The record is this winner's only if it carries the envelope sealed for it.
+	// The hold's end is beside the envelope too, for Python, which cannot open
+	// one and goes by that to tell of a hold that should have ended
+	// (fastpath_settle._end_of_life).
 	sealed, _ := auth.payload["fastpath_envelope"].(string)
-	leaseAuth, lease, ok := c.open(sealed)
-	diffs.when(!ok || leaseAuth != s.leaseAuth || lease != s.lease, "record.authorization.payload.fastpath_envelope")
+	hold, opened := c.open(sealed)
+	if opened && hold.Auth == s.leaseAuth && hold.Lease == s.lease {
+		diffs.when(auth.payload["fastpath_end_of_life"] != gwauth.EndOfLifeText(hold.EndOfLife),
+			"record.authorization.payload.fastpath_end_of_life")
+	} else {
+		diffs.add("record.authorization.payload.fastpath_envelope")
+	}
 	kid, _ := auth.payload["stage_d_boot_kid"].(string)
 	diffs.when(rec.boot != base64.StdEncoding.EncodeToString([]byte(kid)), "record.boot")
 	for _, f := range heartbeatFields {
@@ -546,23 +592,23 @@ func (c *settleCompare) record() {
 		diffs.when(has, "record.authorization.payload."+f)
 	}
 	// A retry of a request with an idempotency key is refused unless its
-	// fingerprint is the one admitted, which is never an empty one: the
-	// authorize makes every copy, so the rows would agree on one left out.
+	// fingerprint is the one admitted. The authorize makes every copy, so the
+	// rows would agree on one left out, or on something else in its place.
 	fingerprint, _ := auth.payload["idempotency_fingerprint"].(string)
-	diffs.when(auth.payload["idempotency_key"] != nil && fingerprint == "", "record.authorization.payload.idempotency_fingerprint")
-	// With no generation, what is finalized is as it was admitted.
-	var generationID any
-	model, provider, region := auth.payload["model_id"], auth.payload["provider"], auth.payload["region"]
-	prompt, completion, reasoning, cached := any(number(0)), any(number(0)), any(number(0)), any(number(0))
+	diffs.when(auth.payload["idempotency_key"] != nil && !fingerprintForm.MatchString(fingerprint),
+		"record.authorization.payload.idempotency_fingerprint")
 	if g := rec.generation; g != nil {
-		generationID, model, region = c.generationID, g.payload["model"], g.payload["region"]
-		provider = or(g.payload["provider"], provider)
-		prompt, completion = count(g.payload["tokens_prompt"]), count(g.payload["tokens_completion"])
-		reasoning, cached = count(g.payload["reasoning_tokens"]), count(g.payload["cached_input_tokens"])
 		diffs.when(g.generationID != c.generationID, "record.generation.generation_id")
 		diffs.when(g.workspaceID != s.lease.Workspace, "record.generation.workspace_id")
 		diffs.when(g.keyHash != rec.keyHash, "record.generation.key_hash")
 		diffs.when(g.createdAt != rec.finishedAt, "record.generation.created_at")
+	}
+	// What the generation says is all there is to hold the settle's end and what
+	// the authorization is finalized with to.
+	if g := rec.generation; g != nil && g.payload != nil {
+		finished, ok := g.end(c.created)
+		c.finished = finished
+		diffs.when(!ok || rec.finishedAt != pyjson.ISOFormat(finished), "record.finished_at")
 		// The last five are the authorization's (Generation.from_settle_body).
 		diffs.twice("record.generation.payload.", g.payload, []twice{
 			{"id", c.generationID}, {"workspace_id", s.lease.Workspace}, {"key_hash", rec.keyHash},
@@ -571,32 +617,39 @@ func (c *settleCompare) record() {
 			{"region", auth.payload["region"]}, {"tags", or(auth.payload["tags"], pyjson.Object{})},
 			{"custom_model_id", or(auth.payload["custom_model_id"], auth.payload["user_provided_model_id"])},
 		})
+		// Each is measured, but for the monitor's own
+		// (SpannerGenerations.benchmark_sample).
+		diffs.when((rec.benchmark == nil) != (g.payload["app"] == "TrustedRouter Synthetic"), "record.benchmark")
 		for _, m := range generationRequired {
 			diffs.when(g.payload[m] == nil, "record.generation.payload."+m)
 		}
 		// An authorization admitted without a request id takes its generation's.
 		diffs.when(g.payload["gateway_request_id"] != nil && auth.payload["gateway_request_id"] == nil,
 			"record.authorization.payload.gateway_request_id")
+		diffs.twice("record.authorization.payload.", auth.payload, []twice{
+			{"finalized_model_id", g.payload["model"]}, {"finalized_region", g.payload["region"]},
+			{"finalized_provider", or(g.payload["provider"], auth.payload["provider"])},
+			{"finalized_input_tokens", count(g.payload["tokens_prompt"])},
+			{"finalized_output_tokens", count(g.payload["tokens_completion"])},
+			{"finalized_reasoning_tokens", count(g.payload["reasoning_tokens"])},
+			{"finalized_cached_input_tokens", count(g.payload["cached_input_tokens"])},
+		})
 	}
 	diffs.twice("record.authorization.payload.", auth.payload, []twice{
 		{"id", rec.authorizationID}, {"workspace_id", s.lease.Workspace}, {"key_hash", rec.keyHash},
 		{"credit_reservation_id", orNull(rec.reservationID)}, {"estimated_microdollars", number(rec.estimate)},
 		{"settled", true}, {"finalization_outcome", "settled"}, {"finalized_cost_microdollars", charge},
 		{"finalized_usage_type", rec.usageType}, {"gateway_request_id", orNull(auth.gatewayRequestID)},
-		{"finalized_generation_id", generationID}, {"finalized_provider", provider}, {"finalized_model_id", model},
-		{"finalized_region", region}, {"finalized_input_tokens", prompt}, {"finalized_output_tokens", completion},
-		{"finalized_reasoning_tokens", reasoning}, {"finalized_cached_input_tokens", cached},
+		{"finalized_generation_id", c.generationID},
 	})
 
-	// A settle that charged has a generation: one without charged nothing.
-	diffs.when(rec.generation == nil && s.charge != 0, "record.generation")
-	// A generation has one activity event, named for it, and only a generation
-	// is measured.
-	diffs.when((rec.activity == nil) != (rec.generation == nil), "record.activity")
+	// A generation has one activity event, named for it.
 	if rec.activity != nil {
 		diffs.twice("record.activity.", rec.activity, []twice{{"event_id", c.generationID}, {"event_kind", "activity"}})
 	}
-	diffs.when(rec.benchmark != nil && rec.generation == nil, "record.benchmark")
+	if rec.benchmark != nil {
+		diffs.twice("record.benchmark.", rec.benchmark, []twice{{"event_id", "bench-" + uuidOf(c.generationID)}})
+	}
 	// The key's usage is the charge, when there is one.
 	diffs.when((rec.keyUsage == nil) != (s.charge == 0), "record.key_usage")
 	if rec.keyUsage != nil {
@@ -608,11 +661,9 @@ func (c *settleCompare) record() {
 
 // authorization holds the authorization's row to the record. A row that is not
 // settled has only what the authorize wrote.
-func (c *settleCompare) authorization(auth store.CompareAuthRow) {
+func (c *settleCompare) authorization(auth store.CompareAuthRow, payload map[string]any) {
 	s, rec, diffs := c.s, c.rec, &c.diffs
-	if !auth.Settled {
-		c.missing = append(c.missing, "authorization_unsettled")
-	}
+	c.missing.when(!auth.Settled, "authorization_unsettled")
 	diffs.when(auth.WorkspaceID != s.lease.Workspace, "authorization.workspace_id")
 	diffs.when(auth.KeyHash != rec.keyHash, "authorization.key_hash")
 	diffs.when(!nullStringEqual(auth.ReservationID, rec.reservationID), "authorization.reservation_id")
@@ -638,7 +689,6 @@ func (c *settleCompare) authorization(auth store.CompareAuthRow) {
 	diffs.when(auth.ZeroReapAt.Valid, "authorization.zero_reap_at")
 	diffs.when(auth.FinalizedGenerationID.Valid && auth.FinalizedGenerationID.StringVal != c.generationID,
 		"authorization.finalized_generation_id")
-	payload, readable := decodePayload(auth.Payload.StringVal)
 	passed := append([]string{"created_at"}, heartbeatFields...)
 	if auth.Settled {
 		diffs.when(!nullStringEqual(auth.FinalizationOutcome, &rec.authorization.outcome), "authorization.finalization_outcome")
@@ -659,30 +709,25 @@ func (c *settleCompare) authorization(auth store.CompareAuthRow) {
 		}
 		passed = append(append(passed, "settled"), settledFields...)
 	}
-	if !readable {
+	if payload == nil {
 		diffs.add("authorization.payload")
-	} else {
-		diffs.when(payload["created_at"] != pyjson.ISOFormat(c.created), "authorization.payload.created_at")
-		comparePayloads(diffs, "authorization.payload.", authorizationMembers, payload, rec.authorization.payload, passed)
-		c.namesGeneration = payload["finalized_generation_id"] != nil
-	}
-	c.namesGeneration = c.namesGeneration || auth.FinalizedGenerationID.Valid
-}
-
-// reservation holds the reservation that the authorization's row names to the
-// record: one that neither names is already told of. The authorize writes
-// it beside the authorization, not from it, and a retry of the request is
-// answered from it: found by the scope of its idempotency key, and refused if
-// its fingerprint is another (read_reservation_by_idempotency). The lease has
-// the money, so it holds none and settles for none.
-func (c *settleCompare) reservation(id spanner.NullString) {
-	s, rec, diffs := c.s, c.rec, &c.diffs
-	if !id.Valid {
 		return
 	}
-	res, found := c.rows.reservations[id.StringVal]
+	diffs.when(payload["created_at"] != pyjson.ISOFormat(c.created), "authorization.payload.created_at")
+	comparePayloads(diffs, "authorization.payload.", authorizationMembers, payload, rec.authorization.payload, passed)
+}
+
+// reservation holds a reservation that the authorization's row names to the
+// record. The authorize writes it beside the authorization, not from it, and a
+// retry of the request is answered from it: found by the scope of its
+// idempotency key, and refused if its fingerprint is another
+// (read_reservation_by_idempotency). The lease has the money, so it holds none
+// and settles for none.
+func (c *settleCompare) reservation(id string) {
+	s, rec, diffs := c.s, c.rec, &c.diffs
+	res, found := c.rows.reservations[id]
 	if !found {
-		c.missing = append(c.missing, "reservation")
+		c.missing.add("reservation")
 		return
 	}
 	diffs.when(!nullStringEqual(res.AuthorizationID, &rec.authorizationID), "reservation.authorization_id")
@@ -704,35 +749,29 @@ func (c *settleCompare) reservation(id spanner.NullString) {
 	diffs.when(res.CreditReservedMicro != none, "reservation.credit_reserved_micro")
 	diffs.when(res.KeyReservedMicro != none, "reservation.key_reserved_micro")
 	diffs.when(res.HoldUsageType.StringVal != admitted["usage_type"], "reservation.hold_usage_type")
-	if !res.Settled {
-		c.missing = append(c.missing, "reservation_unsettled")
-	}
+	c.missing.when(!res.Settled, "reservation_unsettled")
 	// One that is not settled has these two empty, or as the settle writes them.
 	diffs.when((res.Settled || res.ActualMicro.Valid) && res.ActualMicro != none, "reservation.actual_micro")
 	diffs.when((res.Settled || res.SettledUsageType.Valid) && !nullStringEqual(res.SettledUsageType, &rec.usageType),
 		"reservation.settled_usage_type")
 }
 
-// generation holds the generation's row to the record. There is one if the
-// record, the authorization's row or tr_generation itself says so.
+// generation holds the generation's row to the record.
 func (c *settleCompare) generation() {
 	rec, diffs := c.rec, &c.diffs
 	gen, found := c.rows.generations[c.generationID]
-	if !found && (rec.generation != nil || c.namesGeneration) {
-		c.missing = append(c.missing, "generation")
-	}
-	if rec.generation == nil {
-		diffs.when(c.namesGeneration || found, "record.generation")
-		return
-	}
 	if !found {
+		c.missing.add("generation")
 		return
 	}
 	diffs.when(gen.WorkspaceID != c.s.lease.Workspace, "generation.workspace_id")
 	diffs.when(gen.KeyHash != rec.keyHash, "generation.key_hash")
 	payload, ok := decodePayload(gen.Payload)
+	diffs.when(!ok, "generation.payload")
+	if rec.generation == nil || rec.generation.payload == nil {
+		return
+	}
 	if !ok {
-		diffs.add("generation.payload")
 		diffs.when(!gen.CreatedAt.Equal(c.finished) && !gen.CreatedAt.Equal(c.created), "generation.created_at")
 		return
 	}
@@ -831,19 +870,22 @@ func jsonEqual(a, b any) bool {
 }
 
 // namespaceURL is RFC 4122 NameSpace_URL (6ba7b811-9dad-11d1-80b4-00c04fd430c8),
-// matching uuid.NAMESPACE_URL in Python's generation_id_for_authorization
-// (src/trusted_router/storage_models.py).
+// matching Python's uuid.NAMESPACE_URL.
 var namespaceURL = [16]byte{0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8}
+
+// uuidOf is Python's uuid.uuid5(uuid.NAMESPACE_URL, name).hex.
+func uuidOf(name string) string {
+	h := sha1.New()
+	h.Write(namespaceURL[:])
+	h.Write([]byte(name))
+	sum := h.Sum(nil)[:16]
+	sum[6] = (sum[6] & 0x0f) | 0x50
+	sum[8] = (sum[8] & 0x3f) | 0x80
+	return hex.EncodeToString(sum)
+}
 
 // generationIDForAuthorization is the id Python gives an authorization's
 // generation.
 func generationIDForAuthorization(authorizationID string) string {
-	h := sha1.New()
-	h.Write(namespaceURL[:])
-	h.Write([]byte("trustedrouter:"))
-	h.Write([]byte(authorizationID))
-	sum := h.Sum(nil)[:16]
-	sum[6] = (sum[6] & 0x0f) | 0x50
-	sum[8] = (sum[8] & 0x3f) | 0x80
-	return "gen-" + hex.EncodeToString(sum)
+	return "gen-" + uuidOf("trustedrouter:"+authorizationID)
 }

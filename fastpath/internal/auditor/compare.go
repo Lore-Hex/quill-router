@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -74,12 +75,13 @@ type CompareConfig struct {
 	// Self is the node's address, as its ring row names it.
 	Self string
 	// Open opens the envelope a record carries, which its authorization's row
-	// must have too, and gives the lease and the lease's authorization it was
-	// sealed for: what ties both to the winner they are compared with.
-	Open func(sealed string) (leaseAuth string, lease store.LeaseRef, ok bool)
+	// must have too, and gives what it was sealed for.
+	Open func(sealed string) (SealedHold, bool)
 	// Alert is called once for a settle that differs or misses a record or a
 	// row, with AlertRecordCompareDiff, and once for one whose work was done
-	// more than two minutes after its settle, with AlertRecordCompareLate.
+	// more than two minutes after its settle, with AlertRecordCompareLate: that
+	// is known once its pack is read, so a window that is read again tells it
+	// again.
 	Alert func(subject, what string)
 	// Window is the width of each aligned UTC work_done_at window (10 minutes).
 	Window time.Duration
@@ -112,6 +114,16 @@ type CompareConfig struct {
 	since func(read time.Time) time.Duration
 	sleep func(ctx context.Context, d time.Duration) error
 	logf  func(format string, args ...any)
+}
+
+// SealedHold is what a front door sealed an envelope for: the lease's
+// authorization and its lease, which tie a record and a row to the winner they
+// are compared with, and when the hold ends. The estimate it has besides is what
+// the lease holds, which can be less than the request's own.
+type SealedHold struct {
+	Auth      string
+	Lease     store.LeaseRef
+	EndOfLife time.Time
 }
 
 // Comparer walks aligned UTC windows of tr_lease_winners.work_done_at in order
@@ -271,8 +283,13 @@ type packSettle struct {
 	// charge is what the lease's books charged.
 	charge int64
 	// digest is the SHA-256 of the full record that won, nil if the winner's
-	// work cannot be read.
+	// work does not say which did.
 	digest []byte
+	// origin is the settle's, with when its full record was published, zero if
+	// the owner kept none.
+	origin record.SettleOrigin
+	// misread is whether the work is not as the auditor writes it.
+	misread bool
 }
 
 func (w *compareWindow) run(ctx context.Context) windowEnd {
@@ -317,11 +334,11 @@ func (w *compareWindow) read(ctx context.Context) windowEnd {
 					w.releases++
 				case "settle":
 					w.settles++
-					// Work that cannot be read has no digest and no time.
-					digest, began, _ := store.SettleWork(winner.Work)
-					w.time(winner.AuthorizationID, began, pack.WorkDoneAt)
+					// Work that is not as the auditor writes it has no time.
+					digest, origin, err := store.SettleWork(winner.Work)
+					w.time(winner.AuthorizationID, origin.PublishBegan, pack.WorkDoneAt)
 					batch = append(batch, packSettle{lease: pack.Ref, leaseAuth: winner.AuthorizationID,
-						charge: winner.Charge, digest: digest})
+						charge: winner.Charge, digest: digest, origin: origin, misread: err != nil})
 				}
 				if len(batch) == w.c.cfg.BatchSize {
 					if how := w.compare(ctx, batch); how != windowRead {
@@ -461,16 +478,23 @@ func (w *compareWindow) compare(ctx context.Context, batch []packSettle) windowE
 		}
 	}
 	for _, id := range auths.ids {
-		if row, found := rows.auths[id]; found && row.ReservationID.Valid {
-			reservations.add(row.ReservationID.StringVal)
+		if row, found := rows.auths[id]; found {
+			payload, _ := decodePayload(row.Payload.StringVal)
+			for _, named := range reservationsNamed(row, payload) {
+				reservations.add(named)
+			}
 		}
 	}
-	if len(reservations.ids) > 0 {
-		if rows.reservations, how = compareRead(ctx, w, "reading reservations", func(rctx context.Context) (map[string]store.CompareReservationRow, error) {
-			return st.ReadCompareReservations(rctx, reservations.ids)
-		}); how != windowRead {
+	// A row that names two reservations can make them more than a batch.
+	rows.reservations = map[string]store.CompareReservationRow{}
+	for ids := range slices.Chunk(reservations.ids, w.c.cfg.BatchSize) {
+		some, how := compareRead(ctx, w, "reading reservations", func(rctx context.Context) (map[string]store.CompareReservationRow, error) {
+			return st.ReadCompareReservations(rctx, ids)
+		})
+		if how != windowRead {
 			return how
 		}
+		maps.Copy(rows.reservations, some)
 	}
 	if len(generations.ids) > 0 {
 		if rows.generations, how = compareRead(ctx, w, "reading generations", func(rctx context.Context) (map[string]store.CompareGenerationRow, error) {
@@ -524,7 +548,7 @@ func (w *compareWindow) count(s packSettle, read readRecord, rows *compareRows) 
 		}
 		c := settleCompare{s: s, rec: read.full, rows: rows, open: w.c.cfg.Open, diffs: diffs}
 		c.compare()
-		missing, diffs = c.missing, c.diffs
+		missing, diffs = c.missing.list, c.diffs
 		switch {
 		case len(missing) > 0:
 			w.rowMissing++

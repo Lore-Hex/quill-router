@@ -115,7 +115,7 @@ EXPECTED_VECTOR_SHAS = {
     "non_ascii_header_and_tag": "a37c89eb9bd66823efee93e68d15b2333f1c9e9b880a44f71fd8ccdbe5379042",
     "tags_and_app_categories": "4645a2c9c959357c8634c929b46eb68c31e3ed9adc2cb6f02aecdcf938a7542f",
     "cached_and_reasoning_tokens": "d60ce931033d5e0a0922490464e11229b6ded7bcf3b80cb52c8bd02aebcb9269",  # gitleaks:allow (a test vector's sha256)
-    "all_optional_fields_absent": "27dce25b5386bf2867f2eb878a0348fd811dd2d025aba8ab7cc0e1a0d9aaa9a2",
+    "all_optional_fields_absent": "d42c9c0dd11fc60e7cd1ba8fc8e2632bb658dcbe653ac5f3b5b1c022817544b6",
     "idempotent_request": "a9a675bb5f9e02b284ce7107a47a6787a3ea09cf2a6c704a0ffa4f12a56062a9",
     "cached_count_below_nought": "28238106a6c451d112818083f55a3d81576d169233d40f02e7ea0b54886145d2",
 }

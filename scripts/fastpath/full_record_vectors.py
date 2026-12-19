@@ -740,7 +740,9 @@ def cases() -> list[dict[str, Any]]:
         credit_reservation_id="res-gwa-vec-minimal",
         created_at=CREATED_AT,
         endpoint_id=ENDPOINT_CREDITS_ID,
+        # A leased request's authorization always has these two.
         fastpath_envelope="ENVELOPE",
+        fastpath_end_of_life=END_OF_LIFE,
     )
     minimal_case, _ = _older_case(
         "all_optional_fields_absent",

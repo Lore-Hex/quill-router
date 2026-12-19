@@ -1408,23 +1408,31 @@ difference:
   if it carries the envelope sealed for that winner; and the row names its
   reservation and makes its generation's id. A record chooses none of them.
   Each member a record has is held to the lease, to Python's row or to another
-  of its own, but for what is in its activity and benchmark events. The
+  of its own, but for the shard and the payload of its two events. The
   day's coverage is the `window_start` of the `complete=true` lines. A window
-  holds the packs whose work was done in it, so a pack still waiting is in
-  none. The packs waiting once the day has ended are therefore listed, by one
-  strong read of `tr_lease_winners_by_work` where `work_done_at` is null, and
-  the windows that count run on past the day: to the one that read was made in,
-  since a pack done between the day's end and the read is not on the list, and
-  to the last one a listed pack was done in. Each of them, from the day's first,
-  has a `complete=true` line, or the day does not count. The comparer takes the
-  packs to decide each authorization once, and does not check it. The fleet
-  audit does (`winners`), so the day also needs a pass of it that began after
+  holds the packs whose work was done in it, so a settle the auditor has not
+  committed yet, or whose pack still waits, is in none. The day's settles are
+  therefore closed off in two steps once it has ended. First the auditor has
+  committed all that the settle log took in the day, which it acknowledges only
+  then: at some time T, a sample of `oldest_unacked_message_age` for the
+  `auditor` subscription is less than the time from the day's end to T, and T is at least
+  2 hours 40 minutes after that end, since a settle that waits in a drain log
+  wins only when the auditor closes its lease (`LEASED_REAP_OVERDUE` in
+  `services/fastpath_settle.py` has the same bound). Then, after T, the packs
+  that wait are listed by one strong read of `tr_lease_winners_by_work` where
+  `work_done_at` is null. The windows that count run on past the day: to the one
+  that read was made in, since a pack done before the read is not on the list,
+  and to the last one a listed pack was done in. Each of them, from the day's
+  first, has a `complete=true` line, or the day does not count. The comparer
+  takes the packs to decide each authorization once, and does not check it. The
+  fleet audit does (`winners`), so the day also needs a pass of it that began after
   the last of those windows ended, with `complete=true` and `faults=0`, and
   `fastpathctl audit` of any workspace turned off too long before it to be in
   it (26 hours). The age of a record is taken from
   when a front door began to publish its settle, which the winner keeps, and a
   settle that kept none is counted apart, as untimed: the 99% is of those timed,
-  and needs none untimed. Python's rows differ from
+  and needs none untimed. Every settle has a generation, whatever it charges, so
+  one that every copy has lost is a difference too. Python's rows differ from
   the record in three ways that its statements explain
   (`fastpath/testdata/leased_rows_v1.json` holds them, run by Python):
   - a leased reservation's `actual_micro` is 0, because the lease holds the
