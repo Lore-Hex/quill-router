@@ -1,0 +1,41 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+<div class="content-document" data-content-toc>
+<p><a href="https://capy.ai">Capy</a> is a hosted platform for running coding agents, from single threads to long-running Captains that coordinate many agents at once. It reaches TrustedRouter through its custom endpoint, which accepts any OpenAI-compatible server: you paste the base URL and a key, and Capy lists the models the key can run. Menu names follow Capy's settings and <a href="https://docs.capy.ai/models-and-pricing">models documentation</a> as of <time datetime="2026-12-19">December 19, 2026</time>.</p>
+<section class="content-section" id="why"><h2>Why run Capy on TrustedRouter</h2>
+<p>Capy sends your code to the model on every step, and a Captain can run many threads in parallel. TrustedRouter gives those threads one key for {{ public_catalog_claim() }} from 100+ providers, on one bill. You choose which providers may see your code: <a href="/who-can-see-your-data">Open, ZDR or TEE privacy tiers</a>, an EU-focused pool, or the end-to-end encrypted route. Keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a>, which helps when agents run unattended. Capy doesn't charge for tokens served by your own connection, so you pay TrustedRouter's price for each request.</p>
+<p>Capy's "Zero data retention models only" setting covers Capy's own routing, not custom keys. To keep a thread on providers with zero data retention, choose <code>trustedrouter/zdr</code> as its model.</p>
+</section>
+<section class="content-section" id="config"><h2>Set it up</h2>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li>In Capy, open <strong>Settings → Models</strong> and choose <strong>Add connection</strong>. TrustedRouter isn't in the provider list, so search for it and choose <strong>Use a custom endpoint</strong>.</li>
+<li>Set <strong>Base URL</strong> to <code>{{ api_base_url }}</code> and paste your key into <strong>API key</strong>. Capy shows that requests go to <code>{{ api_base_url }}/chat/completions</code>.</li>
+<li>Choose <strong>Test</strong>. Capy reads TrustedRouter's model list and reports how many models the key serves and how many of them match its own catalog.</li>
+<li>Name the connection <code>TrustedRouter</code>, keep the API format on <strong>Chat completions</strong>, and choose <strong>Connect</strong>.</li>
+</ol>
+<p>Add it under <strong>Your connections</strong> to use it for threads you own. An admin can add it under <strong>Organization connections</strong> so every member's threads can use it. Capy tries members' own connections first, then the organization's, in the order shown.</p>
+</section>
+<section class="content-section" id="models"><h2>Choose models</h2>
+<p>After Test, Capy turns on the TrustedRouter models that match its own catalog, grouped by vendor, and they appear in the model picker. Any other TrustedRouter model, including the <code>trustedrouter/</code> routing pools, can be added by ID: open the connection from <strong>Settings → Models</strong>, choose <strong>Add model</strong>, type the model ID from the <a href="/models">catalog</a> and a display name for the picker, then choose <strong>Save</strong>. Capy sends that ID to TrustedRouter in each request.</p>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>anthropic/claude-sonnet-5.5</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>A strong general coding model for Captains and long threads.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>anthropic/claude-haiku-5.5</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Fast and low-cost, for subagents and short tasks.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/zdr</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Routes only to providers with zero data retention. Add it by ID.</td></tr>
+</tbody></table></div>
+<p>The <code>trustedrouter/</code> pools choose the model as well as the provider, so two threads may answer from different model families. A specific model ID stays on that model but can be served by any provider on its model page.</p>
+</section>
+<section class="content-section" id="check"><h2>Check that threads use TrustedRouter</h2>
+<p>Pick a TrustedRouter model in the composer and start a short thread. When it finishes, open the token count under the message box. The model row should say <strong>API key</strong>, and <strong>Charged by Capy</strong> should be $0.00 for that model. The same request shows on the TrustedRouter <a href="/console/activity">Observability</a> page. Capy may still list a small free model of its own in that panel for thread housekeeping.</p>
+<p>Threads on a device you paired with the Capy desktop app don't use Capy machine time. Cloud threads need a Capy plan or credits for machine time, whichever connection serves the model.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>Test fails with 401:</strong> the key is wrong or disabled. Check it in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li><strong>A model isn't in the picker:</strong> Capy only turns on models that match its catalog. Add it by its full TrustedRouter ID with its vendor prefix, such as <code>anthropic/claude-sonnet-5.5</code>.</li>
+<li><strong>A thread asks before using Capy credits:</strong> the model isn't served by any of your connections, or the connection is turned off. Check the order and switches under <strong>Settings → Models</strong>.</li>
+</ul>
+</section>
+</div>
+{% endblock %}

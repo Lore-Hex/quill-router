@@ -190,6 +190,7 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
                           ("/docs/term-llm", "term_llm_docs"),
                           ("/docs/freefall", "freefall_docs"),
                           ("/docs/open-multi-agent", "open_multi_agent_docs"),
+                          ("/docs/capy", "capy_docs"),
                           ("/docs/cut-llm-api-costs", "cut_llm_api_costs_docs"),
                           ("/llm-gateway-pricing", "llm_gateway_pricing"),
                           ("/api/docs", "legacy_api_reference"),
