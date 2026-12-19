@@ -1156,7 +1156,9 @@ def test_production_config_requires_ses_delivery_credentials() -> None:
         )
 
 
-@pytest.mark.parametrize("missing", ["stripe_secret_key", "aws_access_key_id", "aws_secret_access_key", "ses_from_email"])
+@pytest.mark.parametrize("missing", [
+    "stripe_secret_key", "aws_access_key_id", "aws_secret_access_key", "ses_from_email", "ses_alert_from_email",
+    "ses_alert_configuration_set"])
 def test_a_deployed_process_that_takes_settle_followups_can_charge_and_mail(missing: str) -> None:
     values = {
         "environment": "canary", "service_surface": "control", "fastpath_settle_followups": True,

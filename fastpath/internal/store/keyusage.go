@@ -161,14 +161,19 @@ func bookUsageSQL(byok, current bool) string {
 // windows of the time as it begins, which Python reads here too: the claims
 // before it may have waited for longer than a window had left. The usage of a
 // shard in moved goes where that says, and is told; any other that finds no row
-// to take it fails the commit with shardsGone. It returns the rows that took
-// some too.
+// to take it fails the commit with shardsGone. It returns what each key has used
+// too, in each window instance that took some of it.
+//
+// It locks all of a key's rows before it writes to one: two batches with a key,
+// each on a shard of its own, then queue here, and the later sees what the
+// other added, so that the two do not both miss what they spend together.
 func (s *Store) bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransaction, usage map[usageRow]int64,
-	moved map[keyShard]movedUsage) ([]MissedUsage, []keyShard, error) {
+	moved map[keyShard]movedUsage) ([]MissedUsage, []windowUsage, error) {
 	if len(usage) == 0 {
 		return nil, nil, nil
 	}
 	var missed []MissedUsage
+	var keys []spanner.KeySet
 	booked := make(map[usageRow]int64, len(usage))
 	nowhere := map[string]bool{}
 	for _, r := range inOrder(usage) {
@@ -183,6 +188,11 @@ func (s *Store) bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransact
 			return nil, nil, LocalError{Err: err}
 		}
 		booked[to] = sum
+		keys = append(keys, spanner.Key{r.keyHash}.AsPrefix())
+	}
+	before, err := readCounters(ctx, txn, keys)
+	if err != nil {
+		return nil, nil, err
 	}
 	now, err := currentTime(ctx, txn)
 	if err != nil {
@@ -207,13 +217,13 @@ func (s *Store) bookKeyUsage(ctx context.Context, txn *spanner.ReadWriteTransact
 				missed[i].Booked = false
 			}
 		}
-		delete(booked, r)
 		return true
 	})
 	if len(gone) > 0 {
 		return nil, nil, &shardsGone{gone}
 	}
-	return missed, shardsOf(booked), nil
+	after, err := readCounters(ctx, txn, keys)
+	return missed, usageIn(before, after), err
 }
 
 // currentTime is Spanner's, as a statement of the transaction has it.

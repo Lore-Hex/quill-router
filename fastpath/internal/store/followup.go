@@ -1,9 +1,8 @@
 package store
 
 import (
-	"cmp"
 	"context"
-	"slices"
+	"math"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -34,97 +33,122 @@ type followUp struct {
 	generation          int64
 	dueAt, pendingSince spanner.NullTime
 	claimID             spanner.NullString
+	claimedUntil        spanner.NullTime
 	attempts            int64
-	// A workspace's: the latest settle's.
+	// A workspace's: the generation of the latest batch that charged, whose refill
+	// check is still to be made, and the latest settle's facts.
+	refill          spanner.NullInt64
 	model, provider spanner.NullString
 	calledAt        spanner.NullTime
-	// A key's: its usage in the window instance.
-	total spanner.NullInt64
+	// A key's: its usage in the window instance, and whether its owner has been
+	// told that it is over a budget there.
+	total   spanner.NullInt64
+	alerted bool
 }
 
 var followUpColumns = []string{"workspace_id", "key_hash", "spend_window", "window_start", "generation", "due_at",
-	"pending_since", "claim_id", "attempts", "model", "provider", "called_at", "total"}
+	"pending_since", "claim_id", "claimed_until", "attempts", "refill_generation", "model", "provider", "called_at",
+	"total", "alerted"}
 
-// after is the row with what a batch at now asks for on top of it, f being the
-// one it finds. It is due at once, unless a worker has it: that one sees the
-// generation move and leaves the row due. A total only grows here: a shard
-// whose own window has turned since has lost what it had of this one.
-func (f followUp) after(asked followUp, now time.Time) followUp {
-	asked.generation = f.generation + 1
-	asked.pendingSince = f.pendingSince
+// asked is what a batch asks of a row: of a workspace's, the checks of its
+// latest settle, and a refill check if one of them charged; of a key's, a budget
+// check of what it has used in the window instance, what the batch added there
+// included.
+type asked struct {
+	charged         bool
+	model, provider spanner.NullString
+	calledAt        spanner.NullTime
+	added           int64
+	total           spanner.NullInt64
+}
+
+// with is the row once a batch at now has asked for that. It is due at once, or
+// since it was, and its attempts start anew, also while a worker has it: that one
+// sees the generation move and leaves the row due. The total of a key whose other
+// shards have turned to their next window is no longer on them, so what is added
+// counts on top of the last one told as well.
+func (f followUp) with(a asked, now time.Time) followUp {
+	f.generation++
+	f.attempts = 0
 	if !f.pendingSince.Valid {
-		asked.pendingSince = spanner.NullTime{Time: now, Valid: true}
+		f.pendingSince = spanner.NullTime{Time: now, Valid: true}
 	}
-	if f.calledAt.Valid && f.calledAt.Time.After(asked.calledAt.Time) {
-		asked.model, asked.provider, asked.calledAt = f.model, f.provider, f.calledAt
+	if !f.dueAt.Valid || f.dueAt.Time.After(now) {
+		f.dueAt = spanner.NullTime{Time: now, Valid: true}
 	}
-	if f.total.Valid {
-		asked.total.Int64 = max(asked.total.Int64, f.total.Int64)
+	if a.charged {
+		f.refill = spanner.NullInt64{Int64: f.generation, Valid: true}
 	}
-	asked.dueAt = spanner.NullTime{Time: now, Valid: true}
-	if f.claimID.Valid {
-		asked.dueAt, asked.claimID, asked.attempts = f.dueAt, f.claimID, f.attempts
-	} else if f.dueAt.Valid && f.dueAt.Time.Before(now) {
-		asked.dueAt = f.dueAt
+	if !f.calledAt.Time.After(a.calledAt.Time) {
+		f.model, f.provider, f.calledAt = a.model, a.provider, a.calledAt
 	}
-	return asked
+	if a.total.Valid {
+		f.total = spanner.NullInt64{Int64: max(a.total.Int64, capped(f.total.Int64, a.added)), Valid: true}
+	}
+	return f
 }
 
 // followUps asks for the checks that follow the settles this transaction wrote
-// (section 4.5): for each workspace a refill check and a milestone, and for each
-// key whose usage it booked, on the shards in booked, a budget check for each
-// window instance it was booked in, with the key's total there. It reads every
-// counter of those keys, so two batches with one key, on whichever of its
-// shards, do not both miss what they spend together; Spanner has one of them
-// begin again if each holds a shard that the other reads.
-func followUps(ctx context.Context, txn *spanner.ReadWriteTransaction, settled []WonSettle, booked []keyShard,
+// (section 4.5): for each workspace a milestone, and a refill check if one of
+// its settles charged; and for each key whose usage it booked a budget check of
+// each window instance it was booked in. One whose owner has been told already
+// asks for nothing more.
+func followUps(ctx context.Context, txn *spanner.ReadWriteTransaction, settled []WonSettle, booked []windowUsage,
 	now time.Time) ([]*spanner.Mutation, error) {
-	asked := map[followUpKey]followUp{}
+	asks := map[followUpKey]asked{}
 	workspaces := map[string]string{}
 	for _, w := range settled {
 		workspaces[w.Rows.KeyHash] = w.Ref.Workspace
 		of, at := followUpOf(w.Ref.Workspace), w.Rows.Generation.CreatedAt
-		if last, has := asked[of]; !has || at.After(last.calledAt.Time) {
-			asked[of] = followUp{model: cut(w.Rows.Model, 200), provider: cut(w.Rows.Provider, 100),
-				calledAt: spanner.NullTime{Time: at, Valid: true}}
+		a := asks[of]
+		if at.After(a.calledAt.Time) {
+			a.model, a.provider = cut(w.Rows.Model, 200), cut(w.Rows.Provider, 100)
+			a.calledAt = spanner.NullTime{Time: at, Valid: true}
 		}
+		a.charged = a.charged || w.Winner.Charge > 0
+		asks[of] = a
 	}
-	if err := keyTotals(ctx, txn, booked, func(hash string, window keywindow.Window, start time.Time, total int64) {
-		asked[followUpKey{workspaces[hash], hash, window, start}] = followUp{total: spanner.NullInt64{Int64: total, Valid: true}}
-	}); err != nil {
-		return nil, err
+	for _, u := range booked {
+		asks[followUpKey{workspaces[u.keyHash], u.keyHash, u.window, u.start}] = asked{added: u.added,
+			total: spanner.NullInt64{Int64: u.total, Valid: true}}
 	}
-	keys := make([]spanner.KeySet, 0, len(asked))
-	for k := range asked {
+	keys := make([]spanner.KeySet, 0, len(asks))
+	for k := range asks {
 		keys = append(keys, k.spanner())
 	}
-	found := make(map[followUpKey]followUp, len(asked))
+	found := make(map[followUpKey]followUp, len(asks))
 	// Locked as they will be written: two batches of one workspace queue here.
 	err := txn.ReadWithOptions(ctx, "tr_settle_followup", spanner.KeySets(keys...), followUpColumns,
 		&spanner.ReadOptions{RequestTag: tag("write-settles"), LockHint: sppb.ReadRequest_LOCK_HINT_EXCLUSIVE}).
 		Do(func(row *spanner.Row) error {
-			var k followUpKey
-			var window string
-			var f followUp
-			if err := row.Columns(&k.workspace, &k.keyHash, &window, &k.start, &f.generation, &f.dueAt, &f.pendingSince,
-				&f.claimID, &f.attempts, &f.model, &f.provider, &f.calledAt, &f.total); err != nil {
-				return err
-			}
-			k.window, k.start = keywindow.Window(window), k.start.UTC()
+			k, f, err := readFollowUp(row)
 			found[k] = f
-			return nil
+			return err
 		})
 	if err != nil {
 		return nil, err
 	}
-	out := make([]*spanner.Mutation, 0, len(asked))
-	for k, f := range asked {
-		f = found[k].after(f, now)
+	out := make([]*spanner.Mutation, 0, len(asks))
+	for k, a := range asks {
+		f := found[k]
+		if f.alerted {
+			continue
+		}
+		f = f.with(a, now)
 		out = append(out, spanner.InsertOrUpdate("tr_settle_followup", followUpColumns, []any{k.workspace, k.keyHash,
-			string(k.window), k.start, f.generation, f.dueAt, f.pendingSince, f.claimID, f.attempts, f.model, f.provider,
-			f.calledAt, f.total}))
+			string(k.window), k.start, f.generation, f.dueAt, f.pendingSince, f.claimID, f.claimedUntil, f.attempts, f.refill,
+			f.model, f.provider, f.calledAt, f.total, f.alerted}))
 	}
 	return out, nil
+}
+
+// readFollowUp reads a row of followUpColumns.
+func readFollowUp(row *spanner.Row) (k followUpKey, f followUp, err error) {
+	var window string
+	err = row.Columns(&k.workspace, &k.keyHash, &window, &k.start, &f.generation, &f.dueAt, &f.pendingSince, &f.claimID,
+		&f.claimedUntil, &f.attempts, &f.refill, &f.model, &f.provider, &f.calledAt, &f.total, &f.alerted)
+	k.window, k.start = keywindow.Window(window), k.start.UTC()
+	return k, f, err
 }
 
 // cut is what a column of n characters has room for.
@@ -135,73 +159,74 @@ func cut(s string, n int) spanner.NullString {
 	return spanner.NullString{StringVal: s, Valid: true}
 }
 
-// keyTotals tells, for each key with a shard in booked, what the key has used in
-// each window instance those shards are in, over all of its shards. It reads the
-// keys' rows by the prefix key_hash, of at most keywindow.MaxShards each.
-func keyTotals(ctx context.Context, txn *spanner.ReadWriteTransaction, booked []keyShard,
-	tell func(hash string, window keywindow.Window, start time.Time, total int64)) error {
-	if len(booked) == 0 {
-		return nil
-	}
-	type counter struct {
-		keyShard
-		usage [3]spanner.NullInt64
-		start [3]spanner.NullTime
-	}
-	var rows []counter
-	var keys []spanner.KeySet
-	for i, b := range booked {
-		if i == 0 || booked[i-1].keyHash != b.keyHash {
-			keys = append(keys, spanner.Key{b.keyHash}.AsPrefix())
-		}
-	}
-	err := txn.ReadWithOptions(ctx, "tr_key_limit", spanner.KeySets(keys...), []string{"key_hash", "shard", "day_usage",
-		"day_start", "week_usage", "week_start", "month_usage", "month_start"}, &spanner.ReadOptions{RequestTag: tag("write-settles")}).
-		Do(func(row *spanner.Row) error {
-			var c counter
-			if err := row.Columns(&c.keyHash, &c.shard, &c.usage[0], &c.start[0], &c.usage[1], &c.start[1], &c.usage[2],
-				&c.start[2]); err != nil {
-				return err
-			}
-			rows = append(rows, c)
-			return nil
-		})
-	if err != nil {
-		return err
-	}
-	for i, window := range keywindow.Windows {
-		type instance struct {
-			keyHash string
-			start   time.Time
-		}
-		totals, in := map[instance]int64{}, map[instance]bool{}
-		for _, c := range rows {
-			if !c.start[i].Valid {
-				continue
-			}
-			at := instance{c.keyHash, c.start[i].Time.UTC()}
-			if totals[at], err = plus(totals[at], c.usage[i].Int64); err != nil {
-				return LocalError{Err: err}
-			}
-			in[at] = in[at] || slices.Contains(booked, c.keyShard)
-		}
-		for at, total := range totals {
-			if in[at] {
-				tell(at.keyHash, window, at.start, total)
-			}
-		}
-	}
-	return nil
+// keyCounter is what a row of a key's counters has used in its three windows.
+type keyCounter struct {
+	usage [3]spanner.NullInt64
+	start [3]spanner.NullTime
 }
 
-// shardsOf are the rows that took usage, each once, in order.
-func shardsOf(usage map[usageRow]int64) []keyShard {
-	var out []keyShard
-	for r := range usage {
-		out = append(out, r.keyShard)
+// readCounters reads every row of the keys' counters, each key's by its prefix,
+// of at most keywindow.MaxShards rows, and locks them as they will be written.
+func readCounters(ctx context.Context, txn *spanner.ReadWriteTransaction, keys []spanner.KeySet) (map[keyShard]keyCounter, error) {
+	out := map[keyShard]keyCounter{}
+	err := txn.ReadWithOptions(ctx, "tr_key_limit", spanner.KeySets(keys...), []string{"key_hash", "shard", "day_usage",
+		"day_start", "week_usage", "week_start", "month_usage", "month_start"},
+		&spanner.ReadOptions{RequestTag: tag("write-settles"), LockHint: sppb.ReadRequest_LOCK_HINT_EXCLUSIVE}).
+		Do(func(row *spanner.Row) error {
+			var of keyShard
+			var c keyCounter
+			err := row.Columns(&of.keyHash, &of.shard, &c.usage[0], &c.start[0], &c.usage[1], &c.start[1], &c.usage[2], &c.start[2])
+			out[of] = c
+			return err
+		})
+	return out, err
+}
+
+// windowUsage is what a batch added to a key's usage in one instance of a
+// window, and what all of the key's rows have there now.
+type windowUsage struct {
+	keyHash      string
+	window       keywindow.Window
+	start        time.Time
+	added, total int64
+}
+
+// usageIn is what the keys' rows have more after a batch than before it, in each
+// window instance that it added to, and what they all have there. A row can have
+// moved to the instance with the batch, and then has only what that added.
+func usageIn(before, after map[keyShard]keyCounter) []windowUsage {
+	type instance struct {
+		keyHash string
+		window  int
+		start   time.Time
 	}
-	slices.SortFunc(out, func(a, b keyShard) int {
-		return cmp.Or(cmp.Compare(a.keyHash, b.keyHash), cmp.Compare(a.shard, b.shard))
-	})
-	return slices.Compact(out)
+	found := map[instance]windowUsage{}
+	for of, c := range after {
+		had := before[of]
+		for i, window := range keywindow.Windows {
+			at := instance{of.keyHash, i, c.start[i].Time.UTC()}
+			added := c.usage[i].Int64
+			if had.start[i].Valid == c.start[i].Valid && had.start[i].Time.Equal(c.start[i].Time) {
+				added -= had.usage[i].Int64
+			}
+			u := found[at]
+			found[at] = windowUsage{at.keyHash, window, at.start, capped(u.added, added), capped(u.total, c.usage[i].Int64)}
+		}
+	}
+	var out []windowUsage
+	for _, u := range found {
+		if u.added > 0 {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// capped is the sum of two usages, or the most that there is room for: a check
+// only asks whether a key is over a budget, and no batch fails for it.
+func capped(a, b int64) int64 {
+	if sum, err := plus(a, b); err == nil {
+		return sum
+	}
+	return math.MaxInt64
 }

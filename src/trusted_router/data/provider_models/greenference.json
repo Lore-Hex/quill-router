@@ -428,7 +428,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": true,
+      "routable": false,
       "reliability": {
         "first_token_timeout_seconds": 30.0,
         "completion_timeout_seconds": 300.0,
@@ -446,7 +446,9 @@
       },
       "input_token_price_per_m": 70000,
       "output_token_price_per_m": 407560,
-      "cached_input_token_price_per_m": 14331
+      "cached_input_token_price_per_m": 14331,
+      "missing_since": "2026-12-19",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Glm 5.3 Flash",
@@ -502,7 +504,7 @@
     }
   ],
   "source": "https://llm.eu.greenference.com/trustedrouter/v1/models",
-  "generated_at": "2026-12-19T06:53:47Z",
+  "generated_at": "2026-12-19T09:30:49Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }

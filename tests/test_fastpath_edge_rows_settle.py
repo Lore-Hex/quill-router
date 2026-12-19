@@ -78,7 +78,7 @@ from trusted_router.main import create_app
 from trusted_router.receipt_keys import b64url_encode, normalize_receipt_jwk
 from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_frontdoor as fd
-from trusted_router.services import settle_outbox_drain
+from trusted_router.services import fastpath_marks, settle_outbox_drain
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp_codec import workspace_key_id
 from trusted_router.storage_gcp_counters import (
@@ -268,7 +268,8 @@ def _given_ids(ids: dict[str, str]) -> Iterator[None]:
     reservation = uuid.UUID(ids["reservation_id"])
     with _patched(gateway, "_new_gateway_authorization_id", lambda: ids["authorization_id"]), \
             _patched(gateway, "uuid", types.SimpleNamespace(uuid4=lambda: minted)), \
-            _patched(storage_gcp, "uuid", types.SimpleNamespace(uuid4=lambda: reservation)):
+            _patched(storage_gcp, "uuid", types.SimpleNamespace(uuid4=lambda: reservation)), \
+            _patched(fastpath_marks, "uuid", types.SimpleNamespace(uuid4=lambda: reservation)):
         yield
 
 
@@ -928,13 +929,23 @@ def _expect_refund(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> No
     _mismatch(steps["replay_other_body_after_refund"])
 
 
+def _asked_of_its_hold(case: dict[str, Any]) -> list[Any]:
+    """The reaper's question to the front door. A marked row says beside its
+    envelope what it has of the hold."""
+    asked, row = {"Envelope": case["admitted"]["envelope"]}, case["expect"]["authorization_row"]
+    if row.get("lease_mark") is not None:
+        asked["Row"] = {"Admission": case["expect"]["admission"], "Lease": POPULATED_LEASE_ID,
+                        "EndOfLife": case["admitted"]["end_of_life"]}
+    return [["/v1/disposition", asked]]
+
+
 def _expect_reap(case: dict[str, Any], steps: dict[str, dict[str, Any]]) -> None:
     before, after = steps["drain_before_expiry"], steps["drain_after_expiry"]
     assert before["status"] == 200 and before["body"]["reaped"] == 0, before
     assert before["authorization"]["changed"] == {} and before["reservation"] == {}, before
     assert after["status"] == 200 and after["body"]["reaped"] == 0, after
     # The background leased pass asks the lease, which released the hold, and records that.
-    assert after["door"] == [["/v1/disposition", {"Envelope": case["admitted"]["envelope"]}]], after
+    assert after["door"] == _asked_of_its_hold(case), after
     assert after["authorization"]["changed"]["finalization_outcome"] == "refunded", after
     assert after["reservation"]["settled"] is True, after
     _disposed(steps["disposition_reaped"], "already_finalized")
@@ -1002,7 +1013,7 @@ def _expect_marked_drain(case: dict[str, Any], steps: dict[str, dict[str, Any]])
     # keeps the reaper off the row: past its end it asks the lease, as of any
     # leased row, which here released the hold.
     after = steps["drain_still_undecided"]
-    assert after["door"] == [["/v1/disposition", {"Envelope": case["admitted"]["envelope"]}]], after
+    assert after["door"] == _asked_of_its_hold(case), after
     assert after["authorization"]["changed"]["finalization_outcome"] == "refunded", after
     assert steps["drain_decided"]["status"] == 200 and steps["drain_decided"]["door"] == [], steps["drain_decided"]
 

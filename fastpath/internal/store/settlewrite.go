@@ -265,8 +265,8 @@ func (s *Store) WriteSettles(ctx context.Context, won []WonSettle) (SettleWrites
 		return SettleWrites{}, nil
 	}
 	// A shard that has no row is found out by the commit it fails, and where
-	// its usage goes by a read outside it: so a commit takes its keys' rows in
-	// one order, and holds them through no read.
+	// its usage goes by a read outside it, so every commit locks its keys' rows
+	// in the one order.
 	moved := map[keyShard]movedUsage{}
 	for range 3 {
 		out, err := s.writeSettles(ctx, won, moved)
@@ -519,7 +519,7 @@ func (s *Store) writeClaimed(ctx context.Context, txn *spanner.ReadWriteTransact
 	if n != int64(len(claimed)) {
 		return fmt.Errorf("store: %d reservations of %d settles", n, len(claimed))
 	}
-	var booked []keyShard
+	var booked []windowUsage
 	if out.Missed, booked, err = s.bookKeyUsage(ctx, txn, usage, moved); err != nil {
 		return err
 	}

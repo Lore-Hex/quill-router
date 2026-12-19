@@ -1699,7 +1699,7 @@ func ownerTallyLine(t owner.Tally, c settlelog.Calls) string {
 func (c Config) openHold(sealed string) (auditor.SealedHold, bool) {
 	e, err := frontdoor.OpenWith(append([][]byte{c.Key}, c.AcceptKeys...), sealed)
 	return auditor.SealedHold{Auth: e.Auth, Lease: store.LeaseRef{Workspace: e.Workspace, LeaseID: e.Lease},
-		Estimate: e.Estimate, Stream: e.Stream, EndOfLife: e.EndOfLife}, err == nil
+		Estimate: e.Estimate, Stream: e.Stream, EndOfLife: e.EndOfLife, Admission: e.Admission}, err == nil
 }
 
 // frontDoorTallyLine is the front door's period line: the settles whose

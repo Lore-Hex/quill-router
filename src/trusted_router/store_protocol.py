@@ -1107,6 +1107,7 @@ class Store(Protocol):
     def clear_stripe_payment_method(self, workspace_id: str) -> CreditAccount | None: ...
     def claim_auto_refill(
         self, expected: CreditAccount, *, candidate: str, payload_hash: str,
+        still_ours: Callable[[Any], bool] | None = ...,
     ) -> tuple[str, str | None]: ...
     def record_auto_refill_outcome(
         self, workspace_id: str, *, status: str, attempt_key: str | None = ...
@@ -1599,6 +1600,7 @@ class TypedBillingStore(Protocol):
         fastpath_end_of_life: str | None = ...,
         fastpath_lease_id: str | None = ...,
         fastpath_mark: Callable[[GatewayAuthorization], str | None] | None = ...,
+        fastpath_reservation_id: str | None = ...,
         lease_headroom_503: bool = ...,
         lease_headroom_floor: int = ...,
     ) -> tuple[str, GatewayAuthorization | None]: ...

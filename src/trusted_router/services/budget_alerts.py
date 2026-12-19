@@ -9,7 +9,8 @@ booked, off the hot path via BackgroundTasks.
 Dedup: at most one email per window per window-instance in the common case. The
 key carries a JSON `budget_alerted` marker ({window: window_start_iso}); we mark
 before sending so a sequential retry doesn't re-notify, and a window reset (new
-floor) re-arms the alert. The marker read+write is NOT transactional, so two
+floor) re-arms the alert. A marker only moves forward, but is read before it is
+written (storage_key_patch), so two
 settles crossing the same window in the same instant can both send a duplicate
 alert. Accepted BY DESIGN (Joseph): an occasional extra "heads up" email is
 harmless (no money effect — the enforcement gate is unaffected) and strict
@@ -24,7 +25,7 @@ from datetime import UTC, datetime
 
 from trusted_router.config import Settings
 from trusted_router.money import microdollars_to_decimal
-from trusted_router.services.email import EmailMessage, get_email_service
+from trusted_router.services.email import EmailAddressRejected, EmailMessage, get_email_service
 from trusted_router.spend_windows import key_window_limits, utcnow, window_floors
 
 log = logging.getLogger(__name__)
@@ -50,51 +51,71 @@ def maybe_send_budget_alerts(*, api_key_hash: str, workspace_id: str, settings: 
     windows: dict[str, int] = usage.get("windows") or {}
 
     floors = window_floors(utcnow())
-    alerted = dict(key.budget_alerted or {})
+    alerted = key.budget_alerted or {}
+    told: dict[str, str] = {}
     crossings: list[tuple[str, int, int]] = []
     for window, limit in limits.items():
         used = int(windows.get(window, 0))
         if used < limit:
             continue
         floor_iso = floors[window].isoformat()
-        if alerted.get(window) == floor_iso:
-            continue  # already alerted for THIS window instance
+        if alerted.get(window, "") >= floor_iso:
+            continue  # already alerted for THIS window instance, or a later one
         crossings.append((window, used, limit))
-        alerted[window] = floor_iso
+        told[window] = floor_iso
     if not crossings:
         return
     # Mark before sending so a sequential retry doesn't re-notify. Not
     # transactional -> a rare concurrent duplicate is accepted (see module docstring).
-    STORE.update_key(api_key_hash, {"budget_alerted": alerted})
+    STORE.update_key(api_key_hash, {"budget_alerted_at_least": told})
     _deliver(api_key_hash, key.name, workspace_id, crossings, settings)
 
 
-def alert_on_window_totals(
+def tell_of_window_totals(
     *, api_key_hash: str, workspace_id: str, totals: list[tuple[str, datetime, int]], settings: Settings
-) -> None:
+) -> list[bool]:
     """As maybe_send_budget_alerts, of totals already read: the key's usage in
     each window instance, by its window and start, with no window twice. An
-    instance may have ended since, and one older than the last that was alerted
-    is let be, so that the marker never goes back (settle_followup_drain)."""
+    instance may have ended since (settle_followup_drain).
+
+    Returns of which instances the key's owner is told, now or before. The email
+    is sent before the key is marked, and one that was not sent raises: the
+    caller tries again, and knows itself what it told of, as a key's marker says
+    nothing of an instance older than its last."""
     from trusted_router.storage import STORE
 
     key = STORE.get_key_by_hash(api_key_hash)
     if key is None or not key.budget_alert_only:
-        return
+        return [False] * len(totals)
     limits = key_window_limits(key)
-    alerted = dict(key.budget_alerted or {})
     crossings: list[tuple[str, int, int]] = []
+    marks: dict[str, str] = {}
+    told = []
     for window, start, used in totals:
-        # Both sides are a UTC midnight in the same form, which sorts by time.
         floor_iso = start.astimezone(UTC).isoformat()
-        if window not in limits or used < limits[window] or alerted.get(window, "") >= floor_iso:
-            continue
-        crossings.append((window, used, limits[window]))
-        alerted[window] = floor_iso
-    if not crossings:
+        before = (key.budget_alerted or {}).get(window) == floor_iso
+        crossed = not before and window in limits and used >= limits[window]
+        if crossed:
+            crossings.append((window, used, limits[window]))
+            marks[window] = floor_iso
+        told.append(before or crossed)
+    if crossings:
+        message = _message(api_key_hash, key.name, workspace_id, crossings)
+        if message is not None:
+            _send(message, settings)
+        STORE.update_key(api_key_hash, {"budget_alerted_at_least": marks})
+    return told
+
+
+def _send(message: EmailMessage, settings: Settings) -> None:
+    """Send it, or raise. An address that takes no mail gets none, which is no
+    reason to try again."""
+    try:
+        sent = get_email_service(settings).send(message)
+    except EmailAddressRejected:
         return
-    STORE.update_key(api_key_hash, {"budget_alerted": alerted})
-    _deliver(api_key_hash, key.name, workspace_id, crossings, settings)
+    if not sent and get_email_service(settings).can_receive_product_email(message.to):
+        raise RuntimeError("a budget alert was not sent")
 
 
 def _deliver(
@@ -104,18 +125,33 @@ def _deliver(
     crossings: list[tuple[str, int, int]],
     settings: Settings,
 ) -> None:
+    message = _message(api_key_hash, key_name, workspace_id, crossings)
+    if message is None:
+        return
+    try:
+        get_email_service(settings).send(message)
+    except (
+        Exception
+    ):  # best-effort: the window is already marked (at-most-once); make a drop observable
+        log.exception("budget_alert.delivery_failed key=%s ws=%s", api_key_hash, workspace_id)
+
+
+def _message(
+    api_key_hash: str, key_name: str, workspace_id: str, crossings: list[tuple[str, int, int]]
+) -> EmailMessage | None:
+    """The email to the workspace's owner, if it has one with an address."""
     from trusted_router.storage import STORE
 
     workspace = STORE.get_workspace(workspace_id)
     if workspace is None:
-        return
+        return None
     owner = STORE.get_user(workspace.owner_user_id)
     if owner is None or not owner.email:
         log.info("budget_alert.no_owner_email key=%s ws=%s", api_key_hash, workspace_id)
-        return
+        return None
     attribution = STORE.get_acquisition_attribution(workspace_id)
     touch = attribution.last_touch if attribution is not None else {}
-    message = build_budget_alert_email(
+    return build_budget_alert_email(
         to=owner.email,
         key_name=key_name,
         workspace_name=workspace.name,
@@ -124,12 +160,6 @@ def _deliver(
         acquisition_medium=touch.get("utm_medium"),
         acquisition_campaign=touch.get("utm_campaign"),
     )
-    try:
-        get_email_service(settings).send(message)
-    except (
-        Exception
-    ):  # best-effort: the window is already marked (at-most-once); make a drop observable
-        log.exception("budget_alert.delivery_failed key=%s ws=%s", api_key_hash, workspace_id)
 
 
 def _usd(micro: int) -> str:

@@ -120,6 +120,15 @@ type streamPricing struct {
 // Input is what Stage was given, its instant as Python holds it.
 func (s Staged) Input() ComposeInput { return s.in }
 
+// Admission is what the lease is told that the authorization is admitted with
+// (marks.Admission): "" for a workspace whose settles are not marked.
+func (in ComposeInput) Admission() string {
+	if !in.MarksSettles {
+		return ""
+	}
+	return marks.Admission(in.AuthorizationID, in.ReservationID, in.IdempotencyScope, in.IdempotencyFingerprint, in.Estimate)
+}
+
 // Async is the async-v1 additions Stage spliced into the 200: AsyncNone
 // for an input without them.
 func (s Staged) Async() Async { return s.async }

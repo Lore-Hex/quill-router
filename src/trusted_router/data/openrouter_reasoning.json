@@ -1239,6 +1239,17 @@
       ],
       "default_effort": "max"
     },
+    "meta/muse-glimmer-1.5": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
     "meta/muse-glimmer-30b": {
       "mandatory": true,
       "default_enabled": false,
@@ -2782,6 +2793,17 @@
       "default_effort": null
     },
     "qwen/qwen4-35b-a3b": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "high"
+    },
+    "qwen/qwen4-35b-a3b:batch": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [

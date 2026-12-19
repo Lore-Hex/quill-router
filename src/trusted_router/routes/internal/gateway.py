@@ -1014,9 +1014,13 @@ def _gateway_authorization_disposition_sync(
     raw_body: bytes,
 ) -> dict[str, Any]:
     from trusted_router.services import fastpath_marked
+    from trusted_router.services.async_settle_handler import unreadable
 
     require_internal_gateway(request, settings)
-    authorization = STORE.get_gateway_authorization(authorization_id)
+    try:
+        authorization = STORE.get_gateway_authorization(authorization_id)
+    except AuthorizationDataError as broken:
+        raise unreadable(broken) from broken
     if authorization is None:
         raise api_error(404, "Gateway authorization not found", ErrorType.NOT_FOUND)
     if not _gateway_boot_auth_accepted(request, authorization, raw_body):
@@ -2011,6 +2015,9 @@ def _authorize_gateway_sync_impl(
         # and the typed store then reserves nothing for it; any other answer,
         # or no front door, is today's path. Decided here, with the estimate,
         # the key's caps and the boot in hand, before any hold is taken.
+        # Made here only where the lease is to be told of it.
+        fastpath_reservation_id = (
+            fastpath_marks.new_reservation_id() if settings.fastpath_marks_settles_of(workspace.id) else None)
         try:
             admitted = _fastpath_admission(
                 settings,
@@ -2048,6 +2055,11 @@ def _authorize_gateway_sync_impl(
                 heartbeat_declared=bool(boot_context.get("heartbeat_declared", False)),
                 hold_is_ceiling=reservation == estimate or stream_ceiling > 0,
                 ceiling=stream_ceiling,
+                admission=fastpath_marks.admission(
+                    authorization_id=authorization_id, reservation_id=fastpath_reservation_id,
+                    workspace_id=workspace.id, key_hash=api_key.hash, idempotency_key=request_idempotency_key,
+                    fingerprint=request_fingerprint, estimate=estimate,
+                ) if fastpath_reservation_id is not None else "",
             )
         except _fastpath.MalformedLeaseId as exc:
             # A Lease field that is present but malformed is never treated as
@@ -2145,6 +2157,7 @@ def _authorize_gateway_sync_impl(
                     ),
                     fastpath_lease_id=admitted.lease_id if admitted is not None else None,
                     fastpath_mark=functools.partial(fastpath_marks.lease_mark, settings),
+                    fastpath_reservation_id=fastpath_reservation_id,
                     lease_headroom_503=settings.fastpath_lease_headroom_503,
                     lease_headroom_floor=settings.fastpath_lease_headroom_503_floor_micro,
                 )
@@ -5185,7 +5198,7 @@ def _settle_gateway_authorization(
             rampart_byok_reference_microdollars=rampart_byok_reference,
         )
         generation_id = generation.id
-    if zero_reap_pending:
+    if zero_reap_pending and not marked_row:
         authorization = _record_zero_reap_settle_route(
             authorization,
             generation=generation,
@@ -6106,6 +6119,7 @@ def _fastpath_admission(
     heartbeat_declared: bool = False,
     hold_is_ceiling: bool = False,
     ceiling: int = 0,
+    admission: str = "",
 ) -> _fastpath.Admitted | None:
     """The pilot's admission, or None for today's path. The region is this
     control plane's own: the front doors are reachable from the region the
@@ -6114,7 +6128,8 @@ def _fastpath_admission(
     (docs/design/fast-admission-streams.md). ``ceiling`` is a stream's
     ceiling above its hold (``fastpath_frontdoor.stream_ceiling``), passed to
     the front door only when set, so with ``fastpath_stream_ceiling`` off the
-    call is the one from before the setting."""
+    call is the one from before the setting. ``admission`` is what a row whose
+    settles may be marked is admitted with, for its envelope to be sealed with."""
     def stream_reason() -> str | None:
         return _fastpath.pilot_stream_reason(
             streams_enabled=settings.fastpath_pilot_streams,
@@ -6173,13 +6188,15 @@ def _fastpath_admission(
         return None
     assert boot_kid is not None
     started = perf_counter()
+    only_when_set: dict[str, Any] = {
+        **({"ceiling": int(ceiling)} if ceiling else {}), **({"admission": admission} if admission else {})}
     admitted = client.authorize(
         workspace_id=workspace_id,
         request=authorization_id,
         estimate=int(estimate),
         stream=stream,
         boot=boot_kid.encode("utf-8"),
-        **({"ceiling": int(ceiling)} if ceiling else {}),
+        **only_when_set,
     )
     logger.info(
         "fastpath pilot authorize %s workspace_id=%s authorization_id=%s ms=%.1f",
@@ -7073,36 +7090,36 @@ def _marked_endpoint_id(authorization: GatewayAuthorization, body: GatewaySettle
     _select_authorized_endpoint chooses, but never by what today's catalog lists:
     a retry after a deploy must cost what the first try did. None when the row did
     not authorize the one that the body names."""
-    endpoint_ids = list(authorization.candidate_endpoint_ids or ())
-    if not endpoint_ids and authorization.endpoint_id:
-        endpoint_ids = [authorization.endpoint_id]
+    endpoint_ids = authorization.candidate_endpoint_ids
     model_id = body.selected_model_id or authorization.model_id
     if body.selected_endpoint_id is not None:
-        endpoint_ids = [each for each in endpoint_ids if each == body.selected_endpoint_id]
-    elif model_id == authorization.model_id and authorization.endpoint_id:
-        endpoint_ids = [authorization.endpoint_id]
-    else:
-        endpoint_ids = [each for each in endpoint_ids if each.rpartition("@")[0] == model_id]
-    return endpoint_ids[0] if endpoint_ids else None
+        return body.selected_endpoint_id if body.selected_endpoint_id in endpoint_ids else None
+    # The row's own is the first.
+    return next((each for each in endpoint_ids if each.rpartition("@")[0] == model_id), None)
 
 
 def _marked_settlement_endpoint(authorization: GatewayAuthorization, endpoint_id: str) -> ModelEndpoint | None:
     """The endpoint of a marked row's settle. One that the catalog no longer has at
     all is made from its id, and has no price: the row has that. A gateway that
     does not know which endpoint served names the first, so one that takes no new
-    requests is not taken against a heartbeat that names another, nor, where
-    today's waits, before a heartbeat names one (_held_settlement_endpoint)."""
+    requests is not taken against a heartbeat that names another, nor is the
+    first, where today's waits, before a heartbeat names one
+    (_held_settlement_endpoint). No heartbeat comes once the row has ended, and
+    what it ended with costs nothing at any endpoint."""
     listed = endpoint_for_id(endpoint_id)
     if listed is not None:
         return listed
     recorded = authorization.selected_endpoint_id
-    if recorded not in {None, endpoint_id}:
+    if not authorization.settled and recorded not in {None, endpoint_id}:
         return None
     kept = _endpoint_for_id_compat(endpoint_id)
     if kept is not None:
         return kept
     named = endpoint_provider_and_model(endpoint_id)
-    if named is None or recorded is None and _authorized_endpoint_ids(authorization) != {endpoint_id}:
+    if named is None:
+        return None
+    if not authorization.settled and recorded is None and authorization.candidate_endpoint_ids[1:] and (
+            endpoint_id == authorization.candidate_endpoint_ids[0]):
         return None
     return ModelEndpoint(
         id=endpoint_id, model_id=named[1], provider=named[0],

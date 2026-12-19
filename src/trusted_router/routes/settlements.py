@@ -93,24 +93,28 @@ def status(settlement_id: str, principal: Principal, settings: Settings) -> dict
         raise missing
     if getattr(STORE, "_database", None) is None:
         raise missing
+    asker = (principal.workspace.id, principal.api_key and principal.api_key.hash)
     with spanner_rpc_deadline(time.monotonic() + 2):
         row = spanner_settle_outbox().get(aid, kind)
-        if kind == "refund" and (row is None or row.async_version != 1):
+        if row is not None and row.async_version == 1:
+            if row.workspace_id != principal.workspace.id:
+                raise missing
+        elif kind == "refund":
             raise missing
         # A marked row's settle has no intent, also once its settles are asked no
-        # more of the lease: only the row tells of one that is not there.
+        # more of the lease: only the row tells of one that is not there, so a
+        # settle's status always reads it.
         try:
             auth = STORE.get_gateway_authorization(aid)
         except AuthorizationDataError as broken:
-            raise unreadable(broken) from broken
-        if (auth is None or auth.workspace_id != principal.workspace.id
-                or principal.api_key is None or auth.key_hash != principal.api_key.hash):
+            raise (unreadable(broken) if broken.owner == asker else missing) from broken
+        if auth is None or (auth.workspace_id, auth.key_hash) != asker:
             raise missing
         if kind == "settle" and auth.lease_mark is not None:
             # A marked row's settle writes no intent, and one that an older
             # process left says nothing of what the lease decided.
             row = None
-        elif row is None or row.async_version != 1 or row.workspace_id != principal.workspace.id:
+        elif row is None or row.async_version != 1:
             raise missing
         if row is not None:
             view = settlement(row)

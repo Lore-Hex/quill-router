@@ -24,6 +24,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from typing import Any
 
 from trusted_router.config import Settings
@@ -54,6 +55,9 @@ class AutoRefillOutcome:
     reason: str
     payment_intent_id: str | None = None
     retryable: bool = False
+    # The Stripe key that was charged under: the caller's own, or that of an
+    # earlier attempt whose answer was lost, which this one sent again.
+    attempt_key: str | None = None
 
 
 def settlement_auto_refill_idempotency_key(authorization_id: str) -> str:
@@ -66,6 +70,11 @@ def settlement_auto_refill_idempotency_key(authorization_id: str) -> str:
 # interval in each process; every check still retries as before.
 RECONCILE_ALERT_INTERVAL_SECONDS = 15 * 60
 _RECONCILE_ALERT_MAX_WORKSPACES = 1024
+
+# Stripe may forget a key after a day. A process that stalled for this long
+# between its payment claim and the call leaves the claim to be sent again
+# (refill_claim.decide_claim), which knows how old the key is.
+DISPATCH_WITHIN = timedelta(hours=1)
 _reconcile_alerted: OrderedDict[str, float] = OrderedDict()
 _reconcile_alert_lock = threading.Lock()
 
@@ -123,8 +132,13 @@ def maybe_charge_after_settle(
     *,
     settings: Settings,
     idempotency_key: str | None = None,
+    still_ours: Callable[[Any], bool] | None = None,
 ) -> AutoRefillOutcome:
     """Check the workspace's auto-refill state and fire a charge if due.
+
+    still_ours is asked in the transaction that claims the payment, with it,
+    whether the caller may still make this check: if not, nothing is claimed or
+    charged, and the reason is "lost".
 
     Returns a structured outcome so callers can log without re-deriving
     the decision. Never raises — Stripe / network failures are surfaced
@@ -229,7 +243,9 @@ def maybe_charge_after_settle(
         "amount_details": {"line_items": fee.payment_intent_line_items()}, "metadata": metadata,
     }
     payload_hash = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()
-    reason, key = STORE.claim_auto_refill(account, candidate=candidate, payload_hash=payload_hash)
+    asked_at = refill_now()
+    reason, key = STORE.claim_auto_refill(
+        account, candidate=candidate, payload_hash=payload_hash, still_ours=still_ours)
     if key is None:
         if reason == "reconcile_required":
             alert_reconcile_required(workspace_id, idempotency_key=idempotency_key)
@@ -237,6 +253,8 @@ def maybe_charge_after_settle(
             False, reason, retryable=reason in {"pending", "account_changed", "rate_limited", "reconcile_required"},
         )
     metadata["refill_attempt_key"] = key
+    if refill_now() - asked_at >= DISPATCH_WITHIN:
+        return AutoRefillOutcome(fired=False, reason="pending", retryable=True)
     try:
         intent = stripe.PaymentIntent.create(**params, idempotency_key=key)
     except stripe.CardError as exc:
@@ -256,4 +274,4 @@ def maybe_charge_after_settle(
     safe_log(
         log, logging.INFO, "auto_refill.charged workspace=%s payment_intent=%s", workspace_id, intent.id
     )
-    return AutoRefillOutcome(fired=True, reason="charged", payment_intent_id=intent.id)
+    return AutoRefillOutcome(fired=True, reason="charged", payment_intent_id=intent.id, attempt_key=key)

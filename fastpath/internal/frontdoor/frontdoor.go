@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
@@ -283,6 +284,18 @@ type AuthorizeOf struct {
 	// they are equal. It is sent only when set, in the order OpenHeartbeat
 	// is: owners and front doors take it before gateways send it.
 	Ceiling int64 `json:",omitempty"`
+	// Admission is what the stored authorization will be held to
+	// (marks.Admission), which the owner seals in the envelope. It is sent only
+	// for a workspace whose settles are marked: a release from before it opens no
+	// envelope that has one, so every node runs this one before the first mark,
+	// and none an older one until the last envelope with one has ended.
+	Admission string `json:",omitempty"`
+}
+
+// admissible says whether an authorize can carry the admission.
+func admissible(admission string) bool {
+	b, err := hex.DecodeString(admission)
+	return admission == "" || err == nil && len(admission) == marks.AdmissionSize && hex.EncodeToString(b) == admission
 }
 
 // Authorized is an authorize's answer: Admitted with the sealed envelope,
@@ -320,7 +333,7 @@ func (f *FrontDoor) Enabled(workspace string) bool {
 // Busy at once. A withdrawn front door takes no new request: Busy.
 func (f *FrontDoor) Authorize(ctx context.Context, a AuthorizeOf) Authorized {
 	k := f.cfg.Shards(a.Workspace)
-	if a.Workspace == "" || k < 1 || a.Estimate < 0 || a.Ceiling < 0 || len(a.Boot) == 0 {
+	if a.Workspace == "" || k < 1 || a.Estimate < 0 || a.Ceiling < 0 || len(a.Boot) == 0 || !admissible(a.Admission) {
 		return Authorized{Status: Invalid}
 	}
 	if !f.cfg.Enabled(a.Workspace) {
@@ -348,7 +361,8 @@ func (f *FrontDoor) Authorize(ctx context.Context, a AuthorizeOf) Authorized {
 		}
 		octx, cancel, full := hop(hops, f.cfg.OwnerWait)
 		got, err := f.cfg.Owners.Authorize(octx, m.Address, OwnerAuthorize{Workspace: a.Workspace, Shard: s,
-			Estimate: a.Estimate, Stream: a.Stream, Boot: a.Boot, OpenHeartbeat: a.OpenHeartbeat, Ceiling: a.Ceiling})
+			Estimate: a.Estimate, Stream: a.Stream, Boot: a.Boot, OpenHeartbeat: a.OpenHeartbeat, Ceiling: a.Ceiling,
+			Admission: a.Admission})
 		cancel()
 		switch {
 		case err == nil:
@@ -468,10 +482,35 @@ func (f *FrontDoor) Heartbeat(ctx context.Context, hb HeartbeatOf) HeartbeatAnsw
 	return got
 }
 
+// RowOf is the stored authorization that an envelope was read off, by what the
+// row says of its hold beside the envelope. Only a front door can open an
+// envelope, so only it can tell that one is on another request's row: it then
+// answers Invalid, and asks and sends nothing.
+type RowOf struct {
+	// Admission is what the row says it was admitted with (marks.Admission). One
+	// that was not sealed with its own is no row of this envelope's.
+	Admission string
+	Lease     string
+	// EndOfLife is the hold's, in the microseconds that a row keeps.
+	EndOfLife time.Time
+}
+
+// open opens an envelope whose seal holds, and which is its row's own when the
+// caller names one.
+func (f *FrontDoor) open(sealed string, row *RowOf) (Envelope, error) {
+	env, err := OpenWith(f.keys(), sealed)
+	if err == nil && row != nil && (env.Admission == "" || row.Admission != env.Admission || row.Lease != env.Lease ||
+		!row.EndOfLife.Equal(env.EndOfLife.Truncate(time.Microsecond))) {
+		return Envelope{}, errors.New("frontdoor: an envelope on another request's row")
+	}
+	return env, err
+}
+
 // DispositionOf asks for an authorization's disposition by the envelope its
 // gateway echoes.
 type DispositionOf struct {
 	Envelope string
+	Row      *RowOf `json:",omitempty"`
 	// Decided has the owner that the envelope names asked first. Only the owner
 	// knows a winner that the auditor has not stored yet.
 	Decided bool `json:",omitempty"`
@@ -503,7 +542,7 @@ type DispositionAnswer struct {
 // the caller never takes for a refund. An owner that does not answer, or has
 // nothing to tell, leaves the store's answer, and is no evidence against it.
 func (f *FrontDoor) Disposition(ctx context.Context, d DispositionOf) DispositionAnswer {
-	env, err := OpenWith(f.keys(), d.Envelope)
+	env, err := f.open(d.Envelope, d.Row)
 	if err != nil {
 		return DispositionAnswer{Status: Invalid}
 	}
@@ -557,6 +596,7 @@ func (f *FrontDoor) decidedAt(hops context.Context, env Envelope) (DispositionAn
 // full record, and its money fields, which a drain-log row carries (§4.13).
 type SettleOf struct {
 	Envelope string
+	Row      *RowOf `json:",omitempty"`
 	Charge   int64
 	Full     []byte
 	Money    []byte
@@ -569,6 +609,7 @@ type SettleOf struct {
 // fields.
 type RefundOf struct {
 	Envelope string
+	Row      *RowOf `json:",omitempty"`
 	Money    []byte
 }
 
@@ -600,7 +641,7 @@ type TerminalAnswer struct {
 // record topic first, and only once that is acknowledged is the settle sent
 // to its owner, or to the drain log, with the full record's digest.
 func (f *FrontDoor) Settle(ctx context.Context, s SettleOf) TerminalAnswer {
-	env, err := OpenWith(f.keys(), s.Envelope)
+	env, err := f.open(s.Envelope, s.Row)
 	if err != nil || s.Charge < 0 || len(s.Full) == 0 || len(s.Money) == 0 ||
 		(s.Origin != "" && !record.ValidOrigin(s.Origin)) {
 		return TerminalAnswer{Status: Invalid}
@@ -660,7 +701,7 @@ func rowID(req OwnerTerminal, money []byte) string {
 
 // Refund records a refund (§4.5).
 func (f *FrontDoor) Refund(ctx context.Context, r RefundOf) TerminalAnswer {
-	env, err := OpenWith(f.keys(), r.Envelope)
+	env, err := f.open(r.Envelope, r.Row)
 	if err != nil || len(r.Money) == 0 {
 		return TerminalAnswer{Status: Invalid}
 	}

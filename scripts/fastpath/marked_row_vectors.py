@@ -3,14 +3,12 @@
 A marked row's settle is charged before the lease's auditor holds its record to
 the row (docs/design/fast-admission-terminals.md section 4.4), so Python must
 take no row whose record the auditor would quarantine. This changes a good row in
-every way below, one at a time, and keeps the ones that Python still takes. The
-auditor's tests give each to the real check, which must write it
-(TestSettleWriterWritesWhatPythonTakes), and tests/test_fastpath_marked_rows.py
+every way below, one at a time, and keeps the ones that the lease is still asked
+for: those that Python takes, and the front door after it, which holds what
+Python says of the row to the envelope (FrontDoor.open). The auditor's tests give
+each to the real check, beside the reservation that the good row has, and it must
+write them (TestSettleWriterWritesWhatPythonTakes). tests/test_fastpath_marked_rows.py
 holds fastpath/testdata/marked_rows_v1.json to this script.
-
-Left out is what only the sealed envelope tells, which Python cannot open:
-another request's id, workspace, key or reservation in all of a row's places,
-and another estimate or end of life that is as good a one.
 
     PYTHONPATH=src:scripts/fastpath .venv/bin/python scripts/fastpath/marked_row_vectors.py
 """
@@ -26,10 +24,12 @@ from typing import Any
 from unittest import mock
 
 import full_record_vectors as full
+from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 from google.cloud.spanner_v1 import param_types
 
 from trusted_router.services import fastpath_marked, fastpath_settle
 from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document
+from trusted_router.storage_codec import json_body
 from trusted_router.storage_gcp_request_records import (
     AuthorizationDataError,
     _authorization_payload_json,
@@ -44,8 +44,6 @@ VALUES: dict[str, Any] = {
     "gone": GONE, "null": None, "empty": "", "x": "x", "0": 0, "1": 1, "-1": -1, "true": True, "false": False,
     "1.5": 1.5, "0.0": 0.0, "[]": [], "[x]": ["x"], "{}": {}, "{x}": {"x": "x"},
 }
-SEALED = {"id", "workspace_id", "key_hash", "credit_reservation_id", "estimated_microdollars", "fastpath_end_of_life",
-          "fastpath_envelope"}
 # A payload's members that a column of the row has too, by the column's name.
 COLUMNS = {name: name for name in (
     "workspace_id", "key_hash", "model_id", "provider", "usage_type", "estimated_microdollars", "settled", "created_at",
@@ -63,8 +61,11 @@ def _prices() -> dict[str, Any]:
 
 BASE = full._authorization(
     "gwa-vec-marked", stage_d_reason="ok", stage_d_prompt_tokens=40, stage_d_max_output_tokens=30,
-    pricing_snapshot=canonical_pricing_snapshot(_prices()), fastpath_envelope="ENVELOPE|streams",
+    pricing_snapshot=canonical_pricing_snapshot(_prices()), fastpath_envelope="ENVELOPE|streams", heartbeat_seq=0,
 )
+
+
+SEALED = fastpath_settle.row_of(dataclasses.replace(BASE, lease_mark="settle", lease_id="lease-1"))
 
 
 def _intent() -> SettleOutboxRow:
@@ -88,14 +89,34 @@ class _OneRow:
         return [tuple(self.row.get(name) for name in names)]
 
 
-def _row(payload: dict[str, Any], columns: dict[str, Any]) -> dict[str, Any]:
+def _row(payload: str, columns: dict[str, Any]) -> dict[str, Any]:
     row = {column: columns.get(member) for member, column in COLUMNS.items()}
-    row["created_at"] = dt.datetime.fromisoformat(full.CREATED_AT)
-    return {**row, "lease_mark": "settle", "payload": json.dumps(payload)}
+    return {"created_at": dt.datetime.fromisoformat(full.CREATED_AT), **{
+        name: value for name, value in row.items() if name != "created_at"},
+        **columns.get("_row", {}), "lease_mark": "settle", "lease_id": "lease-1", "payload": payload}
 
 
-def _changes(good: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any], dict[str, Any]]]:
-    """Each changed row: what it is called, its payload, and what its columns say."""
+def _changes(good: dict[str, Any]) -> Iterator[tuple[str, str, dict[str, Any]]]:
+    """Each changed row: what it is called, its payload as an authorize writes it
+    out, and what its columns say."""
+    for name, payload, columns in _changed_members(good):
+        yield name, json_body(payload), columns
+    text = json_body(good)
+    yield "written in another order", json.dumps(dict(reversed(good.items())), separators=(",", ":")), good
+    yield "written with spaces", json.dumps(good, sort_keys=True), good
+    yield "written after a space", " " + text, good
+    yield "written before a line", text + "\n", good
+    yield "written in escapes", text.replace("fixture", "\\u0066ixture", 1), good
+    for member in good:
+        yield f"{member} written twice", f'{{"{member}":"x",{text[1:]}', good
+        yield f"{member} written twice, the last another", f'{text[:-1]},"{member}":"x"}}', good
+    made = full.CREATED_AT.removesuffix("Z").partition(".")
+    for digits in ("000000001", "000000999", "000001", "999999999"):
+        time = DatetimeWithNanoseconds.from_rfc3339(f"{made[0]}.{digits}Z")
+        yield f"a column's time at .{digits}", text, {**good, "_row": {"created_at": time}}
+
+
+def _changed_members(good: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any], dict[str, Any]]]:
 
     def both(name: str, **changes: Any) -> tuple[str, dict[str, Any], dict[str, Any]]:
         payload = {**good, **changes}
@@ -105,12 +126,11 @@ def _changes(good: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any], dict[s
     for field in (*(each.name for each in dataclasses.fields(GatewayAuthorization)), "a_member_of_no_row"):
         for called, value in VALUES.items():
             payload = {name: value_ for name, value_ in {**good, field: value}.items() if value_ is not GONE}
+            # Only the front door can read an envelope.
             if field != "fastpath_envelope" or not isinstance(value, str):
                 yield f"{field} {called}", payload, good
-            if field in COLUMNS and field not in SEALED:
-                yield f"{field} {called}, its column too", payload, payload
-            elif type(value) not in {str, int}:
-                yield f"{field} {called}, its column too", payload, payload
+                if field in COLUMNS:
+                    yield f"{field} {called}, its column too", payload, payload
     yield from (both(name, **changes) for name, changes in _named(good))
 
 
@@ -120,14 +140,9 @@ def _named(good: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
     for text in ("2026-10-14T14:00:00+00:00", "2026-10-14T14:00:00.000000Z", "2026-10-14T14:00:00.0Z",
                  "2026-10-14 14:00:00Z", "2026-10-14T14:00:00", "2026-10-14T16:00:00+02:00", "2026-10-14T14:00:00z"):
         yield f"ends at {text}", {"fastpath_end_of_life": text}
-    for called, key in {"256 of a key": "k" * 256, "257 of a key": "k" * 257, "256 wide of a key": "\u00e9" * 256}.items():
-        yield called, {"idempotency_key": key}
-    for at in (*range(0x21), 0x7f, 0x85, 0xa0, 0x1680, 0x180e, *range(0x2000, 0x2010), 0x2028, 0x2029, 0x202f, 0x205f,
-               0x2060, 0x3000, 0xfeff, 0xd800):
-        yield f"a key that ends in U+{at:04X}", {"idempotency_key": "key" + chr(at)}
-    for called, fingerprint in {"in capitals": "F" * 64, "with a line after it": "f" * 64 + "\n", "short": "f" * 63,
-                                "in other digits": "\u0661" * 64}.items():
-        yield f"a fingerprint {called}", {"idempotency_fingerprint": fingerprint}
+    for called, key in {"of another request": "another", "in no encoding": "key\ud800"}.items():
+        yield f"the key {called}", {"idempotency_key": key}
+    yield "the fingerprint of another request", {"idempotency_fingerprint": "0f" * 32}
     for tokens in ("stage_d_prompt_tokens", "stage_d_max_output_tokens"):
         yield f"{tokens} 2**63", {tokens: 2**63}
     for called, (endpoints, models) in {
@@ -181,15 +196,24 @@ def _price_texts(good: str) -> Iterator[tuple[str, str]]:
 def cases() -> list[dict[str, Any]]:
     """The rows that Python takes, each as its payload and the record sent for it."""
     good = json.loads(_authorization_payload_json(BASE))
-    rows = [("as it is written", good, good), *(
-        each for each in _changes(good) if json.dumps(each[1:]) != json.dumps((good, good)))]
+    written = json_body(good)
+    rows = [("as it is written", written, good), *(
+        each for each in _changes(good) if (each[1], repr(each[2])) != (written, repr(good)))]
     intent, taken = _intent(), []
     with full._patched_env(BASE, full._settings()), mock.patch.object(fastpath_settle.logger, "error"):
         for name, payload, columns in rows:
             record = _record(_row(payload, columns), intent)
             if record is not None:
-                taken.append({"name": name, "payload": json.dumps(payload), "record": record.decode()})
+                taken.append({"name": name, "payload": payload, "record": record.decode(), "admission": SEALED["Admission"]})
     return taken
+
+
+def _its_own(authorization: GatewayAuthorization) -> bool:
+    """What the front door holds the row to: its envelope was sealed for it."""
+    row = fastpath_settle.row_of(authorization)
+    assert row is not None and SEALED is not None
+    ends = [dt.datetime.fromisoformat(each["EndOfLife"]) for each in (row, SEALED)]
+    return {**row, "EndOfLife": ends[0]} == {**SEALED, "EndOfLife": ends[1]}
 
 
 def _record(row: dict[str, Any], intent: SettleOutboxRow) -> bytes | None:
@@ -198,9 +222,10 @@ def _record(row: dict[str, Any], intent: SettleOutboxRow) -> bytes | None:
         assert authorization is not None
         if not fastpath_settle.let_in(authorization, intent):
             return None
-        return fastpath_settle.marked_record(
+        record = fastpath_settle.marked_record(
             authorization, generation=fastpath_marked._frozen_generation(authorization, intent),
             charge=intent.actual_cost_micro)
+        return record if _its_own(authorization) else None
     except (AuthorizationDataError, fastpath_settle.Undecided):
         return None
 

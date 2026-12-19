@@ -45,6 +45,33 @@ def test_refill_claim_store_contract(backend):
     assert claim("three", stale) == ("above_threshold", None)
 
 
+@pytest.mark.parametrize("backend", ["memory", "spanner"])
+def test_a_refill_is_claimed_only_while_its_caller_still_has_the_check(backend):
+    """Asked in the transaction that claims it, so that a caller which lost its
+    check a moment before charges nothing, and leaves nothing to send again."""
+    store = InMemoryStore() if backend == "memory" else make_fake_store()[0]
+    ws = store.create_workspace(owner_user_id="owner", name="workspace", trial_credit_microdollars=1).id
+    store.update_auto_refill_settings(
+        ws, enabled=True, amount_microdollars=20_000_000, threshold_microdollars=5_000_000)
+    store.set_stripe_customer(ws, customer_id="cus", payment_method_id="pm")
+    before, asked = replace(store.get_credit_account(ws)), []
+
+    def claim(key, still_ours):
+        def ask(transaction):
+            asked.append(transaction)
+            return still_ours
+
+        return store.claim_auto_refill(
+            replace(store.get_credit_account(ws)), candidate=key, payload_hash="payload", still_ours=ask)
+
+    assert claim("one", False) == ("lost", None)
+    assert store.get_credit_account(ws) == before
+    assert claim("one", True) == ("claimed", "one")
+    assert len(asked) == 2 and (backend == "memory" or None not in asked)
+    # There is nothing to ask about a payment that is not to be made.
+    assert claim("two", True)[1] is None and len(asked) == 2
+
+
 @pytest.mark.parametrize(
     ("age", "state", "payload", "expected"),
     [

@@ -7247,6 +7247,7 @@ class PostgresStore(OperationalAnalyticsReads):
 
     def claim_auto_refill(
         self, expected: CreditAccount, *, candidate: str, payload_hash: str,
+        still_ours: Callable[[Any], bool] | None = None,
     ) -> tuple[str, str | None]:
         self._not_implemented("claim_auto_refill")
 
