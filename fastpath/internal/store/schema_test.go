@@ -34,6 +34,7 @@ func TestSchemaIsAsWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]string{
+<<<<<<< HEAD
 		"tr_credit_balance":               " |  | ",
 		"tr_key_limit":                    " |  | ",
 		"tr_reservation":                  " |  | ",
@@ -57,6 +58,28 @@ func TestSchemaIsAsWritten(t *testing.T) {
 		"tr_fastpath_edge_decide":         " |  | ",
 		"tr_fastpath_workspace_hold":      " |  | ",
 		"tr_fastpath_kill":                " |  | ",
+=======
+		"tr_credit_balance":          " |  | ",
+		"tr_key_limit":               " |  | ",
+		"tr_reservation":             " |  | ",
+		"tr_gateway_authorization":   " |  | ",
+		"tr_generation":              " |  | ",
+		"tr_entities":                " |  | ",
+		"tr_lease":                   " |  | OLDER_THAN(retire_at, INTERVAL 7 DAY)",
+		"tr_lease_donor":             "tr_lease | CASCADE | ",
+		"tr_lease_hold":              "tr_lease | CASCADE | ",
+		"tr_lease_winners":           "tr_lease | CASCADE | ",
+		"tr_lease_drain":             "tr_lease | CASCADE | ",
+		"tr_lease_handoff":           "tr_lease | CASCADE | ",
+		"tr_lease_record":            " |  | ",
+		"tr_lease_staged":            " |  | ",
+		"tr_lease_quarantine":        " |  | ",
+		"tr_fastpath_member":         " |  | ",
+		"tr_fastpath_workspace":      " |  | ",
+		"tr_fastpath_edge_decide":    " |  | ",
+		"tr_fastpath_workspace_hold": " |  | ",
+		"tr_fastpath_kill":           " |  | ",
+>>>>>>> origin/main
 	}
 	if len(tables) != len(want) {
 		t.Errorf("the database has tables %v", tables)

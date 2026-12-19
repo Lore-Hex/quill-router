@@ -1479,11 +1479,16 @@ difference:
   - the generation has its authorization's `created_at`, in its column and its
     payload, where the record has the settle's end. It is counted apart, as
     harmless and by name, and only when both values are exactly those.
+<<<<<<< HEAD
   Stages A and C write the first two as Python does, and keep the heartbeat
   columns they find. Stage A writes the authorization's `created_at` as Python
   does too: in the generation's column and payload, and in the payloads of the
   activity event and the benchmark. Which one Stage C writes is decided with it
   (step 16).
+=======
+  Stage C writes the first two as Python does, and keeps the heartbeat columns
+  it finds; which `created_at` it writes is decided with it (step 16).
+>>>>>>> origin/main
   One more is known, and counts as a difference: an older-wire settle whose
   metadata marks it synthetic with spaces around the `true` is synthetic in its
   record, and not in the generation that the route writes (`synthetic` and

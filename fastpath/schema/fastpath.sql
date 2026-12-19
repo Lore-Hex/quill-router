@@ -4,9 +4,15 @@
 -- holds the two equal), and copies of the production tables and indexes it
 -- shares (tr_credit_balance, tr_key_limit, tr_reservation and its indexes
 -- by expiry, by idempotency scope and by authorization, tr_entities,
+<<<<<<< HEAD
 -- tr_gateway_authorization, tr_generation, tr_settle_outbox and the two
 -- analytics outboxes), which the migration leaves alone. The emulator's
 -- databases in CI are made from it whole.
+=======
+-- tr_gateway_authorization, tr_generation), which the
+-- migration leaves alone. The emulator's databases in CI are made from it
+-- whole.
+>>>>>>> origin/main
 --
 -- GoogleSQL, statements separated by semicolons. Section numbers are the
 -- design's (docs/design/fast-admission-and-batched-settlement.md). The
@@ -199,6 +205,7 @@ CREATE TABLE tr_generation (
   payload STRING(MAX) NOT NULL,
 ) PRIMARY KEY (generation_id);
 
+<<<<<<< HEAD
 -- Production's settle intents, as scripts/deploy/migrate_typed_counters.sh
 -- makes the table, word for word; the columns other scripts have added since
 -- are left out, as nothing here names one. The settle writer (section 4.4)
@@ -263,6 +270,8 @@ CREATE TABLE tr_analytics_outbox (
     payload STRING(MAX) NOT NULL,
   ) PRIMARY KEY (shard, commit_ts, event_id);
 
+=======
+>>>>>>> origin/main
 -- Production's entity table, as scripts/deploy/infra.sh creates
 -- it, word for word: the edge reads an enclave's registered boot from it
 -- by primary key (kind `spend_lease_boot`, id the key id). The service

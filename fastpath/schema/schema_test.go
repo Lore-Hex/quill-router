@@ -62,7 +62,10 @@ func TestStatementsAreTheFastPathsTablesAndIndexes(t *testing.T) {
 	want := "tr_credit_balance tr_key_limit tr_reservation tr_reservation_by_expiry tr_reservation_by_idemp " +
 		"tr_reservation_by_authorization tr_gateway_authorization tr_gateway_authorization_by_lease " +
 		"tr_gateway_authorization_by_zero_reap tr_gateway_authorization_by_mark tr_generation " +
+<<<<<<< HEAD
 		"tr_settle_outbox tr_operational_analytics_outbox tr_analytics_outbox " +
+=======
+>>>>>>> origin/main
 		"tr_entities tr_lease tr_lease_by_state tr_lease_by_owner tr_lease_by_id tr_lease_by_retirement " +
 		"tr_lease.admit_floor " +
 		"tr_lease_donor tr_lease_hold " +
@@ -336,6 +339,7 @@ func TestGenerationIsProductions(t *testing.T) {
 		}
 	}
 }
+<<<<<<< HEAD
 
 // TestOutboxesAreProductions holds fastpath.sql's three outboxes to the tables
 // their scripts make (without the two analytics ones' row deletion policies),
@@ -371,3 +375,5 @@ func TestOutboxesAreProductions(t *testing.T) {
 		}
 	}
 }
+=======
+>>>>>>> origin/main
