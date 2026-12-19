@@ -460,11 +460,11 @@
   },
   "inceptron": {
     "card_version": 2,
-    "model_count": 0,
+    "model_count": 6,
     "name": "Inceptron",
     "privacy": "Zero retention",
-    "route_count": 0,
-    "route_mode": "Catalog profile",
+    "route_count": 6,
+    "route_mode": "Prepaid",
     "slug": "inceptron"
   },
   "io-net": {
@@ -1090,12 +1090,12 @@
   },
   "wandb": {
     "card_version": 2,
-    "model_count": 24,
+    "model_count": 0,
     "name": "CoreWeave",
     "page_slug": "coreweave",
     "privacy": "Policy documented",
-    "route_count": 24,
-    "route_mode": "Prepaid",
+    "route_count": 0,
+    "route_mode": "Catalog profile",
     "slug": "wandb"
   },
   "xiaomi": {
