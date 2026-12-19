@@ -126,6 +126,9 @@ func TestControlUnsortedPayloadFails(t *testing.T) {
 		members := append(slices.Clone(staged.payload),
 			pyjson.Member{Key: "fastpath_envelope", Value: c.Admitted.Envelope},
 			pyjson.Member{Key: "fastpath_end_of_life", Value: EndOfLifeText(endOfLife(t, c))})
+		if mark := composed.Authorization.LeaseMark; mark != "" {
+			members = append(members, pyjson.Member{Key: "lease_mark", Value: mark})
+		}
 		unsorted, err := pyjson.Dumps(members, pyjson.Options{EnsureASCII: true})
 		if err != nil {
 			t.Fatal(err)

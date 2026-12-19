@@ -115,6 +115,7 @@ from trusted_router.storage import (
     normalize_provider_access_slug,
 )
 from trusted_router.storage_auth_context import build_session_auth_context
+from trusted_router.storage_codec import numbers_fit
 from trusted_router.storage_design_jobs import spanner_design_jobs
 from trusted_router.storage_errors import (
     CreditHeadroomRaced,
@@ -494,6 +495,11 @@ def _iso_timestamp(value: dt.datetime) -> str:
 
 # Per-page RPC deadline for the deploy-time receipt-key projection backfill.
 RECEIPT_KEY_BACKFILL_PAGE_TIMEOUT_SECONDS = 30.0
+
+
+def _unkept_generation(authorization_id: str) -> StoreUnavailable:
+    log.error("zero-reap settle makes no generation that can be kept authorization_id=%s", authorization_id)
+    return StoreUnavailable("Zero-reap settle's generation has a number that no row can hold")
 
 
 class SpannerStore(OperationalAnalyticsReads):
@@ -6613,12 +6619,20 @@ class SpannerStore(OperationalAnalyticsReads):
                         and existing_intent.lease_owner is None
                     )
                 if existing_intent.status == "pending":
-                    rebuilt = frozen_generation_for_row(live, existing_intent)
+                    try:
+                        rebuilt = frozen_generation_for_row(live, existing_intent)
+                    except OverflowError as unkept:  # a time that has no whole number of milliseconds
+                        if live.lease_mark is None:
+                            raise
+                        raise _unkept_generation(authorization_id) from unkept
                     if rebuilt is None:
                         raise StoreUnavailable(
                             "Pending settlement intent body is invalid"
                         )
                     effective_recorded = self._zero_reap_generation(authorization_id, rebuilt)
+            if live.lease_mark is not None and not numbers_fit(vars(effective_recorded)):
+                # Whichever settle it is made of: this one, or the one before it.
+                raise _unkept_generation(authorization_id)
             statements = self._zero_reap_settle_record_statements(
                 effective_recorded,
                 terminal_at=timestamp,

@@ -537,9 +537,11 @@ def test_a_marked_refund_that_an_intent_has_is_held_to_its_ticket_too(
     held = Held(env, kind="refund")
     _intent_of_an_older_process(held)
     held.settings.async_settle_enabled = False
-    # A refund's intent is its answer, as before.
+    # A refund's intent is its answer, as before, where that is looked for first.
     status, told = held.ask("async_v1")
     assert status in {200, 202} and told["data"]["acceptance"]["status"] != "sync_required"
+    held.settings.async_settle_enabled = True
+    assert held.ask("async_v1")[1]["data"]["acceptance"]["status"] == "sync_required"
     row = dataclasses.replace(held.row(), key_hash="another")
     monkeypatch.setattr(held.store, "get_gateway_authorization", lambda _id: row)
     assert held.ask(mode) == _golden(mode, "unauthorized") and not lease.seen

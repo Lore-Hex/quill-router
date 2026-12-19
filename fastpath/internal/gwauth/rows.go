@@ -34,7 +34,8 @@ type AuthorizationRow struct {
 	// LeaseID is the lease that admitted the hold (tr_gateway_authorization.lease_id).
 	LeaseID string
 	// LeaseMark says whose the records of the row's terminals are (package
-	// marks; lease_mark): "" writes NULL, and they are Python's.
+	// marks; lease_mark): "" writes NULL, and they are Python's. A mark is in
+	// the payload too, so that a row that lost either is not taken for another.
 	LeaseMark string
 }
 

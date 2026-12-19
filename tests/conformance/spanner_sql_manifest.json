@@ -5263,7 +5263,7 @@
     "storage_gcp:SpannerStore.ensure_earnings_account.txn": "3b8b24a33d9fd21c48fd2874d95cdb2180d64242ecb2319c151d41603bf75a20",
     "storage_gcp:SpannerStore._authorize_gateway_leased.txn": "d212acec06c0a7ed03c10a91f0b8993cd1febf70578630e953c84b417444e20d",
     "storage_gcp:SpannerStore.typed_finalize_leased_result.txn": "3b6d9f316719ef9cf348c8facd8d2572e3661e992d7fa827744f4d37b2c1f89f",
-    "storage_gcp:SpannerStore.typed_record_zero_reap_settle.txn": "ac171df416c6c662980595b269acd9976ee6d639d902ecc5641bae45cb4470bb",
+    "storage_gcp:SpannerStore.typed_record_zero_reap_settle.txn": "98acf5288089aacfee290ee00ff9f90140071fdd8a51fc47e452a43115fd62f0",
     "storage_gcp:SpannerStore.list_trust_tier_workspace_ids": "23274f4aadb7fb256a7d77dceeb8cc3eea2a821cfc5b57bc85ef38e3c20c7d49",
     "storage_gcp:SpannerStore.list_receipt_keys": "034fc4c2aa0e3f4e61b560cf0918985acb48d2df2ac8deeef6fa8bce0e0b4638",
     "storage_gcp:SpannerStore.backfill_receipt_key_versions_page.txn": "71478382c5ed383a324b6f00d917d82b8947cc4ce0813cad3e00f5a4e9c22185",

@@ -157,7 +157,12 @@ fetch among them, and are not marked either: each has a way of its own to price
 its settle, which that change is to take in. A stream with a receipt's fee is not
 marked, since its frozen prices do not have the fee in them, and Python bills it
 by the catalog. A video job never is marked: its reads and its 409 read the row's
-settle at once. The mark is a plain nullable column, `lease_mark`, with a null-filtered
+settle at once. The mark is in the row's payload too, so a row says it twice, and is
+the auditor's if either place does. The readers refuse a row whose two places
+differ (§4.2), and the auditor keeps its winner for a person: with the one place, a
+row that lost its mark would read as an unmarked one, and Python would write it
+for the body of whichever settle came last. The payload of a row with no mark is as
+it was. The column is plain and nullable, `lease_mark`, with a null-filtered
 index, `tr_gateway_authorization_by_mark`, on `(lease_mark, settled)`, so open
 marked rows are counted by a seek on a mark's value and `settled = false`, one
 seek for each value a mark may have, and no writer can forget to clear
@@ -451,12 +456,18 @@ a retry, 503, and never the memory handoff, also when an intent for it is there.
 
 Nor is a marked row taken that is not as its authorize or its end writes one: a
 column that says something else than the payload, a member that is missing, of
-another kind, or one that no row has, or an end in none of the ways there are,
-such as with another request's generation or in another region.
-The one reader of a row refuses it, so no wire charges by it or tells of it, each
-answers 503, and an error names the row. It refuses any row, marked or not, that
+another kind, or one that no row has, what no marked row is admitted with (no
+frozen prices, boot key, counts or end of life, a partner's model, a receipt's
+fee), or an end in none of the ways there are, such as with another request's
+generation or in another region. The one reader of a row refuses it, so no wire
+charges by it or tells of it, and an error names the row. Each answers 503, which
+is a retry: a settle and a refund on either wire, a heartbeat, a settlement's
+status, the gateway's reads of what became of a request, by the authorization's id
+and by the request's, and the customer's own read of a request's billing. A row whose payload and columns differ in its mark, its id or whose it is
+is refused so too, marked or not, and so is any that
 its column says is a lease's and that has no envelope to ask that lease by:
-settled as an ordinary one, it would charge the workspace beside the lease. An
+settled as an ordinary one, it would charge the workspace beside the lease. Only
+the workspace and key in the columns are told that such a row is there. An
 intent for one stays until the row is mended. What an intent of an older process says
 served the request is held to what the row let in, before a lease is asked of it
 and before a hold reaped at nothing gets its records from it. So is the endpoint that a
@@ -464,7 +475,8 @@ reap says it charged at: one that the row did not let in is an error and a retry
 with nothing written, for a settle, a refund, the drain and the reaper. And a whole
 number past an INT64, the row's or the settle's, is in no record that is sent: no
 column holds one, and Spanner refuses the JSON of most, so the rows could never be
-written. These are the auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
+written. Nor is such a number in the records of a hold reaped at nothing, also when
+they are made of an intent from before. These are the auditor's own rules: `fastpath/testdata/marked_rows_v1.json` has every row that
 Python takes of some two thousand changed ones, and the auditor has to write each.
 
 What a row was admitted with cannot all be told by the row: its estimate, its
@@ -499,7 +511,9 @@ the call is a retry too. One refuses an authorize that sends an admission, and
 such a release opens no envelope that has one. So every node, and the load
 generator, runs this release before any router answers marked settles, which is
 before the first workspace is marked, and none goes back to an older one until the
-last hold with an admission has ended and no router names its rows.
+last hold with an admission has ended and no router names its rows. A router of an
+older release would write the payload of a row that ends without its mark, so none
+of those goes back either while a marked row is open (§4.1).
 
 On a wire that carries a ticket a settle has two seconds for its own work, as
 today. The time that its call is with the front door is not part of them, since
@@ -643,7 +657,12 @@ decoder against a test server, asserting each cell's outcome, the pending 202's
 finality included, as the check that the test can fail.
 
 A marked row's refund never goes through the memory handoff (above): on
-`async-v1` it gets `sync_required`. Otherwise it is as today, and meets a settle
+`async-v1` it gets `sync_required`. An older process may have left an intent of
+its own. Where today looks for one first, when the ticket has run out, the wire
+is off or the request is of a kind that the wire does not take, that intent's
+pending or finished state is the answer, as today; a refund with a live ticket
+comes to it in `sync` mode.
+Otherwise it is as today, and meets a settle
 at the lease as it does today: on the older wire its intent is committed before
 it answers, and a fresh one in `sync` mode writes none, so that one the lease has
 not decided gets a retry. When the settle won, the refund's own answer is today's,
@@ -857,7 +876,8 @@ reaper, starts it in its own transaction (step 4 for the reaper).
   cost, so a worker that finds missing a record another worker already wrote
   and dropped does nothing. A missing row, or one settled otherwise, is
   quarantined whatever its state, marked or not, and the entry of an open row
-  with no mark goes, since Python writes it. A winner whose record is not
+  with no mark in either of its places goes, since Python writes it. One that has
+  lost one of the two stays, since neither may. A winner whose record is not
   staged cannot be given to the writer, which needs it to tell the row.
   Whatever quarantines it reads in the same transaction that its record is
   still not staged and its pack not done, so it cannot put back a winner that

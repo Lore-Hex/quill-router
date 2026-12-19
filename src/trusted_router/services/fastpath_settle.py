@@ -18,18 +18,15 @@ import datetime as dt
 import hashlib
 import json
 import logging
-import math
-import re
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
-from trusted_router.client_context import parse_gateway_request_id
 from trusted_router.services import fastpath_frontdoor as frontdoor
 from trusted_router.services import fastpath_marks
-from trusted_router.stage_d import billing_pricing_snapshot, frozen_pricing_text
+from trusted_router.storage_codec import numbers_fit
 from trusted_router.storage_models import (
     GatewayAuthorization,
     Generation,
@@ -445,48 +442,18 @@ def marked_record(authorization: GatewayAuthorization, *, generation: Generation
     raise Undecided(f"settle: no record for the auditor to write by ({wrong})")
 
 
-_END_OF_LIFE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{6})?(Z|[+-]\d\d:\d\d)", re.ASCII)
-
-
 def _unrecordable(authorization: GatewayAuthorization, generation: Generation | None) -> str | None:
-    """What the auditor would refuse a settle's record for, of the row and of the
-    generation: what it holds a marked admission and what served it to, by the
-    record alone (holdAdmission, holdCandidates and record in
-    fastpath/internal/auditor/compare_record.go). Every marked admission writes
-    all of it, so this is a row gone wrong, or an intent that is not the row's. What
-    its read holds already (storage_gcp_request_records._not_as_written) is left out,
-    and what the front door holds to the envelope (row_of).
-    scripts/fastpath/marked_row_vectors.py holds the two to each other."""
-    prices = billing_pricing_snapshot(authorization)
-    prompt, output = authorization.stage_d_prompt_tokens, authorization.stage_d_max_output_tokens
-    held = {
-        "pricing_snapshot": authorization.stage_d_reason == "ok" and prices is not None
-        and frozen_pricing_text(prices) == authorization.pricing_snapshot,
-        "stage_d_tokens": prompt is not None and prompt >= 0 and output is not None and output > 0,
-        "gateway_request_id": authorization.gateway_request_id is None
-        or parse_gateway_request_id(authorization.gateway_request_id) is not None,
-        "stage_d_boot_kid": bool(authorization.stage_d_boot_kid),
-        "fastpath_end_of_life": _is_end_of_life(authorization.fastpath_end_of_life or ""),
-        # Beside what billing_pricing_snapshot takes no row with (admittedAtNone).
-        "amounts": not authorization.key_reserved_microdollars and not authorization.rampart_fee_basis_points,
-        "generation": generation is not None and generation.usage_type == UsageType.CREDITS
-        and f"{generation.model}@{generation.provider}/prepaid" in authorization.candidate_endpoint_ids,
-        # Those of the settle's body are in the generation's.
-        "numbers": _numbers_fit(vars(authorization)) and _numbers_fit(vars(generation)),
-    }
-    return next((name for name, holds in held.items() if not holds), None)
-
-
-def _numbers_fit(value: Any) -> bool:
-    """Whether a row can hold every number in it: a whole one that is an INT64, and a
-    float that JSON has. The commit that writes the rows can fail on any other."""
-    if isinstance(value, int):
-        return -(2**63) <= value < 2**63
-    if isinstance(value, float):
-        return math.isfinite(value)
-    if isinstance(value, dict):
-        value = value.values()
-    return not isinstance(value, Iterable) or isinstance(value, str | bytes) or all(map(_numbers_fit, value))
+    """What the auditor would refuse a settle's record for, of the generation: what
+    it holds what served a marked request to, by the record alone (holdCandidates and
+    record in fastpath/internal/auditor/compare_record.go). An intent that is not the
+    row's can make such a one. What the row's own read holds
+    (storage_gcp_request_records._not_as_written) is left out, and what the front door
+    holds to the envelope (row_of). scripts/fastpath/marked_row_vectors.py holds the
+    two to each other."""
+    if generation is None or generation.usage_type != UsageType.CREDITS or (
+            f"{generation.model}@{generation.provider}/prepaid" not in authorization.candidate_endpoint_ids):
+        return "generation"
+    return None if numbers_fit(vars(generation)) else "numbers"
 
 
 def let_in(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> bool:
@@ -515,15 +482,6 @@ def row_of(authorization: GatewayAuthorization, *, every: bool) -> dict[str, Any
     if unmarked:
         return {"Admission": admitted, "Unmarked": True}
     return {"Admission": admitted, "Lease": str(authorization.lease_id), "EndOfLife": str(authorization.fastpath_end_of_life)}
-
-
-def _is_end_of_life(text: str) -> bool:
-    """Whether it is a time as both that admit a request write one (endsAt)."""
-    try:
-        return _END_OF_LIFE.fullmatch(text) is not None and (
-            dt.datetime.fromisoformat(text.replace("Z", "+00:00")).isoformat().replace("+00:00", "Z") == text)
-    except ValueError:
-        return False
 
 
 def forward_terminal(

@@ -106,11 +106,9 @@ def status(settlement_id: str, principal: Principal, settings: Settings) -> dict
         # more of the lease: only the row tells of one that is not there, so a
         # settle's status always reads it. Also where the intent is another's: the
         # answer tells how many reads it took, and it is the one for a settlement
-        # that nobody has. So only the caller's own intent has an older row read for.
+        # that nobody has.
         try:
             auth = outbox.authorization(aid)
-            if auth is None and row is not None and not another:
-                auth = STORE.get_gateway_authorization(aid)
         except AuthorizationDataError as broken:
             raise (unreadable(broken) if broken.owner == asker else missing) from broken
         if another or auth is None or (auth.workspace_id, auth.key_hash) != asker:
@@ -122,7 +120,7 @@ def status(settlement_id: str, principal: Principal, settings: Settings) -> dict
         elif row is None:
             raise missing
         if row is not None:
-            view = settlement(row)
+            view = settlement(row, _auth=auth)
             view.update(created_at=row.created_at, updated_at=row.updated_at, terminal_at=row.terminal_at)
         else:
             view = _marked_settlement(auth, settings)
