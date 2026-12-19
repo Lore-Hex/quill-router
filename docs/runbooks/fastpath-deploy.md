@@ -847,8 +847,9 @@ is not a day that counts:
 - 99% of records are written in 30 seconds, and none after two minutes, by the
   comparer's `over_30s` and `over_2m`.
 - The number of open marked rows goes down as well as up. It is read by its
-  index, and is small (those in flight, and the few that the auditor has not
-  reached):
+  index, and is small (those in flight, the few that the auditor has not
+  reached, and those that wait for a record or for a person,
+  `pending_work_overdue` and `settle_quarantined`):
 
   ```bash
   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \
@@ -892,8 +893,13 @@ loses. So, only if one has to go back, and in this order:
    intent, and a router from before them would call it not found.
 6. Only then take a node back to a release that does not write settles, every
    one of them and the load generator, with the unit's `-write-settles` gone from
-   the same pin. A router never goes back past the first release that reads the
-   mark.
+   the same pin.
+
+A router does not go back past the release that brought the marked settle while any
+marked row is left, open or settled: an older one writes a row without its mark,
+also that of a hold which ended at nothing long ago and whose settle comes now, and
+then nobody reads it. The last is deleted some 30 days after it ended. The lists and the
+setting are the way back; the code goes forward.
 
 ## Turning the fleet audit on
 
