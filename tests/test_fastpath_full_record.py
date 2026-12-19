@@ -23,6 +23,7 @@ from tests.fakes.spanner import make_fake_store
 from trusted_router import (
     catalog,
     config,
+    stage_d,
     storage_gcp,
     storage_gcp_authorize,
     storage_gcp_batch_dml,
@@ -108,7 +109,7 @@ EXPECTED_VECTOR_SHAS = {
     "sync_wire": "36fa915ce09695857c92206f7004d3f94140219003ac3dfd8f50359f9cd6df27",
     "async_v1_wire": "76bc1dd03b960f6734ed7b02db41ba02487621ab695a706d23a205559bbd90a9",
     "drain_from_async_v1": "76bc1dd03b960f6734ed7b02db41ba02487621ab695a706d23a205559bbd90a9",
-    "stream_with_heartbeats": "da7b3a6cc2c5564d0a10a88c0ab8cdcfe5a89db4944743d3cf1a3baa5bbf28ab",
+    "stream_with_heartbeats": "0213fbd763ce56c7c91eabfb36cd7a9a57fda389cf093aa4a2d356f46b5c346b",
     "byok_zero_lease_charge": "eeb7d11822a59363d55e7ab81e1891ff50acb64ac2aff4dd7c0b0f4fd01f318c",
     "zero_charge_credits": "34d55f0cf0f9d40824d42aa73e9b92645820edcb06ac777092d8b17e7c9ce601",
     "synthetic_request": "6e1f07eab251b4899e7163fbfb247af51cac51f2e3548b75005b6deb377a2ca9",
@@ -117,6 +118,11 @@ EXPECTED_VECTOR_SHAS = {
     "cached_and_reasoning_tokens": "0aba37b2efd1b6ca63cd4d13b900261085e563404d5b35961874cbc675061d24",  # gitleaks:allow (a test vector's sha256)
     "all_optional_fields_absent": "39ec62063455484dc72187b0d3313a082ba35085334eac05118e98831061cfc2",
     "cached_count_below_nought": "564f8b6a763a3e4a5d9f211d9a9366457ce5e71f3a5f39cd1be84db110b75042",
+    "a_fetch": "0e76162b8d9e52cfe2f4287df7e4805bdb1315375242c5cb2f16efd516c2e361",
+    "estimated_usage": "304e8ad654704f688331e1ba727de0f8b2c7272b471df784e9f74e6fa74b0d1a",
+    "speech": "1998882ef6f19b06a26646e89bfd574d3a1b334b38ccf8aabb8c3a81bad5c6fb",
+    "a_transcription": "fb99b1c5be951764feb5788c15f5edaeabf06af22036f4c13dd9f362bb55453e",
+    "a_quote": "0604ae6120fb4be0ff0bf83fc82b19733d15054d9950229a88f4cbda83dfe66d",
 }
 
 EXPECTED_OLDER_RECORD = {
@@ -1584,6 +1590,25 @@ def test_golden_vectors_match_script_and_literal_digests() -> None:
     assert dt.datetime.fromisoformat(minimal["finished_at"].replace("Z", "+00:00")) == dt.datetime(
         2026, 10, 14, 12, 0, 0, tzinfo=dt.UTC,
     )
+
+
+def test_the_comparer_has_every_route_whose_prices_python_freezes() -> None:
+    """The list that it has is Python's, and Python bills by the prices frozen at
+    each of them and at no other."""
+    assert VEC.OUTPUT_ROUTES.read_text(encoding="utf-8") == VEC.render_routes(), (
+        f"{VEC.OUTPUT_ROUTES.name} is stale: run "
+        "PYTHONPATH=src .venv/bin/python scripts/fastpath/full_record_vectors.py"
+    )
+    for reason, routes in VEC.frozen_routes().items():
+        for endpoint_id in (*routes, "fixture-lab/model-v1@fixture-provider/prepaid"):
+            model, at = endpoint_id.split("@")
+            endpoint = VEC._priced_as_the_fixture(model, at.removesuffix("/prepaid"))
+            auth = VEC._authorization(
+                "gwa-frozen", model_id=model, provider=endpoint.provider, endpoint_id=endpoint_id,
+                candidate_model_ids=[model], candidate_endpoint_ids=[endpoint_id], stage_d_reason=reason,
+                pricing_snapshot=stage_d.canonical_pricing_snapshot(stage_d.endpoint_pricing_document([endpoint])),
+            )
+            assert (stage_d.billing_pricing_snapshot(auth) is not None) == (endpoint_id in routes), (reason, endpoint_id)
 
 
 def test_the_comparer_requires_what_python_cannot_read_a_generation_without() -> None:

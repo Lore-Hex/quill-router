@@ -115,8 +115,8 @@ func pythonSettles(t *testing.T) []pythonSettle {
 			out = append(out, p)
 		}
 	}
-	if len(all) != 14 || len(out) != 12 {
-		t.Fatalf("%d golden settles of %d authorizations, want 14 of 12", len(all), len(out))
+	if len(all) != 19 || len(out) != 17 {
+		t.Fatalf("%d golden settles of %d authorizations, want 19 of 17", len(all), len(out))
 	}
 	return out
 }
@@ -413,7 +413,7 @@ func TestWriteSettlesWritesWhatPythonWrites(t *testing.T) {
 // batch, the one that can be is written, and of them nothing is but their
 // quarantine.
 func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
-	settles := pythonSettles(t)
+	settles := pythonSettles(t)[:12]
 	// More of the first, each by itself under an id of its own.
 	for i := range 11 {
 		settles = append(settles, settles[0].as(t, fmt.Sprintf("more-%d", i)))
@@ -966,6 +966,75 @@ func TestWriteSettlesFromTwoNodesAtOnce(t *testing.T) {
 	}
 }
 
+// A commit that Spanner has tried again says what its last try did, and nothing of
+// the one before.
+func TestWriteSettlesSaysNothingOfATryThatFailed(t *testing.T) {
+	settles := pythonSettles(t)[:2]
+	s, db := settleDB(t, settles)
+	apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{}, nil))
+	won := []WonSettle{settles[0].won(t), settles[1].won(t)}
+	mark := func(v any) {
+		apply(t, db, spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": won[1].Row, "workspace_id": v}))
+	}
+	mark("another")
+	tries := 0
+	s.booksAt = func(now time.Time) time.Time {
+		if tries++; tries == 1 {
+			mark(won[1].Ref.Workspace)
+		}
+		return now
+	}
+	if got := writeSettles(t, s, won...); !reflect.DeepEqual(got.Winners, results(SettleWritten, SettleWritten)) || tries != 2 {
+		t.Errorf("%+v after %d tries", got.Winners, tries)
+	}
+	if kept := readQuarantine(t, db); len(kept) != 0 {
+		t.Errorf("kept %+v", kept)
+	}
+}
+
+// Usage that finds no row to take it goes to shard 0 if that one does, waits for a
+// hand if the key has others alone, and goes nowhere if it has none, with all of
+// the key's that was to move before.
+func TestMoveUsageSaysWhereAKeysUsageGoes(t *testing.T) {
+	s, db := isolatedCompareStore(t)
+	deleted := map[string]any{"reserved": int64(-1)}
+	apply(t, db, keyRow("whole", 0, spanner.NullTime{}, nil), keyRow("other", 3, spanner.NullTime{}, nil),
+		keyRow("closed", 0, spanner.NullTime{}, deleted), keyRow("closed", 3, spanner.NullTime{}, nil))
+	type moves = map[keyShard]movedUsage
+	at := func(key string, shard int64) keyShard { return keyShard{key, shard} }
+	for name, tc := range map[string]struct {
+		gone          []keyShard
+		before, after moves
+		refused       string
+	}{
+		"to_shard_0":         {[]keyShard{at("whole", 9)}, moves{}, moves{at("whole", 9): toShardZero}, ""},
+		"shard_0_is_back":    {[]keyShard{at("whole", 0)}, moves{}, moves{}, ""},
+		"shard_0_is_not":     {[]keyShard{at("other", 9)}, moves{}, nil, "neither shard 9"},
+		"shard_0_takes_none": {[]keyShard{at("closed", 9)}, moves{}, nil, "neither shard 9"},
+		"its_own_takes_none": {[]keyShard{at("closed", 0)}, moves{}, nil, "neither shard 0"},
+		"a_deleted_key":      {[]keyShard{at("gone", 9)}, moves{}, moves{at("gone", 9): toNowhere}, ""},
+		"deleted_as_it_moved": {[]keyShard{at("gone", 0)}, moves{at("gone", 9): toShardZero, at("whole", 9): toShardZero},
+			moves{at("gone", 9): toNowhere, at("gone", 0): toNowhere, at("whole", 9): toShardZero}, ""},
+		"two_keys": {[]keyShard{at("gone", 1), at("whole", 1), at("whole", 2)}, moves{},
+			moves{at("gone", 1): toNowhere, at("whole", 1): toShardZero, at("whole", 2): toShardZero}, ""},
+	} {
+		var gone []usageRow
+		for _, k := range tc.gone {
+			gone = append(gone, usageRow{keyShard: k})
+		}
+		err := s.moveUsage(context.Background(), gone, tc.before)
+		if tc.refused != "" {
+			if local := (LocalError{}); !errors.As(err, &local) || !strings.Contains(err.Error(), tc.refused) {
+				t.Errorf("%s: %v, want %q", name, err, tc.refused)
+			}
+			continue
+		}
+		if err != nil || !reflect.DeepEqual(tc.before, tc.after) {
+			t.Errorf("%s: %v, %v, want %v", name, tc.before, err, tc.after)
+		}
+	}
+}
+
 // A batch that cannot be what its caller means is refused before Spanner is
 // asked anything.
 func TestWriteSettlesRefusesABatch(t *testing.T) {
@@ -1041,6 +1110,13 @@ func TestWriteSettlesRefusesABatch(t *testing.T) {
 	}
 	if err := checkWonSettles(many(1, 2*MaxSettleBytes)); err != nil {
 		t.Errorf("one long record: %v", err)
+	}
+	lost := many(2, 1)
+	for i := range lost {
+		lost[i].Row, lost[i].Rows, lost[i].Unwritable = "", nil, QuarantineRowMissing
+	}
+	if err := checkWonSettles(lost); err != nil {
+		t.Errorf("two with no row: %v", err)
 	}
 	if got, err := s.WriteSettles(context.Background(), nil); err != nil || !reflect.DeepEqual(got, SettleWrites{}) {
 		t.Errorf("no settles: %+v, %v", got, err)

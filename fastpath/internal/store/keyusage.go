@@ -264,7 +264,9 @@ func (s *Store) moveUsage(ctx context.Context, gone []usageRow, moved map[keySha
 				}
 			}
 			moved[r.keyShard] = toNowhere
-		case r.shard != 0 && takes:
+		case takes && r.shard == 0:
+			// It was put back since, and is tried again.
+		case takes:
 			moved[r.keyShard] = toShardZero
 		default:
 			return LocalError{Err: fmt.Errorf("store: a key's usage found neither shard %d nor a shard 0 that takes it", r.shard)}

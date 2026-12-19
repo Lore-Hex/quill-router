@@ -57,6 +57,12 @@ const CompareSummaryLine = "fastpath record compare: window_start=%s window_end=
 	"reaps=%d refunds=%d releases=%d timed=%d untimed=%d over_30s=%d over_2m=%d p99_ms=%d max_ms=%d " +
 	"short_timed=%d short_over_30s=%d short_load=%d untold=%d complete=%t"
 
+// CompareShortLine names a settle that the comparer had a short record of
+// Python's for, by its lease's id and its row's, up to maxShorts in a window. The
+// log of the service that sent one that was too large has the second. It does not
+// begin as CompareLine does, which is counted.
+const CompareShortLine = "fastpath record compare short: window_start=%s lease_auth=%s authorization_id=%s"
+
 const (
 	maxAlertFields = 16
 	// maxAlerts is how many alerts the comparer gives in an alertSpan. journald
@@ -64,8 +70,10 @@ const (
 	// seconds) until the 30 seconds are over, every other alert's and the
 	// period lines' among them (edge.ProviderChoiceRate), and a fault that all
 	// settles have makes an alert or two of each. Two spans can fall in one of
-	// journald's, so at most 1,000 of its lines are these.
-	maxAlerts      = 500
+	// journald's, so at most 1,002 of its lines are these.
+	maxAlerts = 500
+	// maxShorts is how many of a window's short records of Python's are named.
+	maxShorts      = 20
 	alertSpan      = 30 * time.Second
 	maxCompareRate = 1_000_000_000
 	lateWarn       = 30 * time.Second
@@ -186,8 +194,9 @@ type Comparer struct {
 	until time.Time
 	// nextAllowed is when Rate lets the next read begin.
 	nextAllowed time.Time
-	// told is how many alerts were given since spanStart.
+	// told is how many alerts were given since spanStart, and toldOf of what.
 	told      int
+	toldOf    map[string]bool
 	spanStart time.Time
 }
 
@@ -413,17 +422,20 @@ func (w *compareWindow) settlesOf(page []store.DonePack) []packSettle {
 	return settles
 }
 
-// alert tells of a settle, unless maxAlerts were told in this alertSpan.
+// alert tells of a settle, unless maxAlerts were told in this alertSpan and one of
+// them of the same thing: a fault that differs everywhere hides no settle that was
+// late.
 func (w *compareWindow) alert(subject, what string) {
 	c := w.c
 	if now := c.cfg.Clock(); now.Sub(c.spanStart) >= alertSpan {
-		c.spanStart, c.told = now, 0
+		c.spanStart, c.told, c.toldOf = now, 0, map[string]bool{}
 	}
-	if c.told == maxAlerts {
+	if c.told >= maxAlerts && c.toldOf[what] {
 		w.untold++
 		return
 	}
 	c.told++
+	c.toldOf[what] = true
 	c.cfg.Alert(subject, what)
 }
 
@@ -493,7 +505,7 @@ func compareRead[T any](ctx context.Context, w *compareWindow, op string, f func
 	if err == nil {
 		return v, windowRead
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || !w.c.owns() {
 		return none, windowStopped
 	}
 	w.c.j.printf("compare "+op, "auditor: record compare: %s failed: %s", op, errorClass(err))
@@ -613,6 +625,8 @@ func (w *compareWindow) count(s packSettle, read readRecord, c *settleCompare) {
 		w.short++
 		if read.load {
 			w.shortLoad++
+		} else if w.short-w.shortLoad <= maxShorts {
+			w.c.logf(CompareShortLine, w.start.Format(time.RFC3339), s.leaseAuth, authorizationForm.FindString(read.shortID))
 		}
 		if s.timed {
 			w.shortTimed++

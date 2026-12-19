@@ -303,7 +303,8 @@ func (s *Store) writeSettles(ctx context.Context, won []WonSettle, moved map[key
 		for i, w := range won {
 			id, got := w.Winner.AuthorizationID, &out.Winners[i]
 			reason, has := kept[id]
-			if got.Done == SettleAlready && reason == QuarantineUnbooked {
+			if reason == QuarantineUnbooked {
+				// Its rows are written, and stay so; the usage is for a hand.
 				got.Reason = reason
 			}
 			switch {
