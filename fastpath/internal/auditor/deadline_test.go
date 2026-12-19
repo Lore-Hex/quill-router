@@ -176,6 +176,27 @@ func (b *blocking) PendingPacks(ctx context.Context, _ store.PendingPack, _ int)
 func (b *blocking) ReadStagedBatch(ctx context.Context, _ ...store.StagedKey) ([]store.StagedRecord, error) {
 	return nil, b.block(ctx, "ReadStagedBatch")
 }
+func (b *blocking) ReadStagedUpTo(ctx context.Context, _ int, _ ...store.StagedKey) ([]store.StagedRecord, bool, error) {
+	return nil, false, b.block(ctx, "ReadStagedUpTo")
+}
+func (b *blocking) ReadSettleAuthorizations(ctx context.Context, _ []string) (map[string]store.CompareAuthRow, error) {
+	return nil, b.block(ctx, "ReadSettleAuthorizations")
+}
+func (b *blocking) ReadSettleReservations(ctx context.Context, _ []string) (map[string]store.CompareReservationRow, error) {
+	return nil, b.block(ctx, "ReadSettleReservations")
+}
+func (b *blocking) ReadSettleGenerations(ctx context.Context, _ []string) (map[string]store.CompareGenerationRow, error) {
+	return nil, b.block(ctx, "ReadSettleGenerations")
+}
+func (b *blocking) ReadKeyUsageShards(ctx context.Context, _ []string) (map[string]int64, error) {
+	return nil, b.block(ctx, "ReadKeyUsageShards")
+}
+func (b *blocking) ReadQuarantined(ctx context.Context, _ []string) (map[string]string, error) {
+	return nil, b.block(ctx, "ReadQuarantined")
+}
+func (b *blocking) WriteSettles(ctx context.Context, _ []store.WonSettle) (store.SettleWrites, error) {
+	return store.SettleWrites{}, b.block(ctx, "WriteSettles")
+}
 func (b *blocking) WriteRecords(ctx context.Context, _ []store.LeaseRecord) error {
 	return b.block(ctx, "WriteRecords")
 }
@@ -203,6 +224,7 @@ func TestEveryStoreCallHasADeadline(t *testing.T) {
 		bd := bound{d: d, j: newJournal(l.logf)}
 		rs, ts := boundStore{s: b, bound: bd}, boundTickStore{s: b, bound: bd}
 		ps, ss := boundPendingStore{s: b, bound: bd}, boundStagingStore{s: b, bound: bd}
+		ws := boundSettleRowStore{s: b, bound: bd}
 		ref := store.LeaseRef{Workspace: "ws-secret", LeaseID: "lease-1"}
 		ctx := context.Background()
 		calls := map[string]func() error{
@@ -229,10 +251,17 @@ func TestEveryStoreCallHasADeadline(t *testing.T) {
 			"pending PendingPacks":       func() error { _, err := ps.PendingPacks(ctx, store.PendingPack{}, 1); return err },
 			"pending LoadWinners":        func() error { _, _, err := ps.LoadWinners(ctx, ref); return err },
 			"pending ReadStagedBatch":    func() error { _, err := ps.ReadStagedBatch(ctx); return err },
+			"pending ReadStagedUpTo":     func() error { _, _, err := ps.ReadStagedUpTo(ctx, 1); return err },
 			"pending WriteRecords":       func() error { return ps.WriteRecords(ctx, nil) },
 			"pending MarkPackDone":       func() error { _, err := ps.MarkPackDone(ctx, ref, 1); return err },
 			"pending DropStaged":         func() error { return ps.DropStaged(ctx) },
 			"pending RetiredStaged":      func() error { _, err := ps.RetiredStaged(ctx, 1); return err },
+			"settle authorizations":      func() error { _, err := ws.ReadSettleAuthorizations(ctx, nil); return err },
+			"settle reservations":        func() error { _, err := ws.ReadSettleReservations(ctx, nil); return err },
+			"settle generations":         func() error { _, err := ws.ReadSettleGenerations(ctx, nil); return err },
+			"settle key shards":          func() error { _, err := ws.ReadKeyUsageShards(ctx, nil); return err },
+			"settle quarantined":         func() error { _, err := ws.ReadQuarantined(ctx, nil); return err },
+			"settle WriteSettles":        func() error { _, err := ws.WriteSettles(ctx, nil); return err },
 			"stager FindLease":           func() error { _, err := ss.FindLease(ctx, "lease-1"); return err },
 			"stager StageRecords": func() error {
 				_, err := ss.StageRecords(ctx, []store.StagedRecord{{Ref: ref}})
@@ -240,7 +269,7 @@ func TestEveryStoreCallHasADeadline(t *testing.T) {
 			},
 		}
 		// Every method of every store interface is called.
-		if n := 11 + 3 + 7 + 2; len(calls) != n {
+		if n := 11 + 3 + 8 + 6 + 2; len(calls) != n {
 			t.Fatalf("%d calls, of %d", len(calls), n)
 		}
 		for name, call := range calls {

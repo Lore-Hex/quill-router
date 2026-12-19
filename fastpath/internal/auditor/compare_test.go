@@ -3852,6 +3852,7 @@ type pythonRows struct {
 	Name      string            `json:"name"`
 	Authorize []pythonStatement `json:"authorize"`
 	Settle    []pythonStatement `json:"settle"`
+	Rest      []pythonStatement `json:"rest"`
 }
 
 type pythonStatement struct {
@@ -3925,9 +3926,24 @@ func (p pythonStatement) statement(t *testing.T, sealed, lease string) spanner.S
 	return spanner.Statement{SQL: p.SQL, Params: params}
 }
 
-// Python's own statements write the rows here, so a rule of the comparer's
-// that Python does not keep shows as a difference.
-func TestCompareFindsPythonsOwnRowsEqualOnEmulator(t *testing.T) {
+// vectorDB is a database of its own with the golden settles admitted by
+// Python's own statements under one lease, whose pack says each has won.
+type vectorDB struct {
+	s       *store.Store
+	db      *spanner.Client
+	ref     store.LeaseRef
+	winners []store.Winner
+	// bodies are the winners' full records, and settle what Python commits for
+	// each with them, both in the winners' order.
+	bodies [][]byte
+	settle [][]spanner.Statement
+}
+
+// vectorDone is when the pack's work is done, where a test says so.
+var vectorDone = time.Date(2026, 10, 14, 12, 2, 0, 0, time.UTC)
+
+func newVectorDB(t *testing.T) *vectorDB {
+	t.Helper()
 	if emulator == nil {
 		t.Skip(skipped)
 	}
@@ -3944,20 +3960,10 @@ func TestCompareFindsPythonsOwnRowsEqualOnEmulator(t *testing.T) {
 		t.Fatal(err)
 	}
 	lease := store.NewLeaseID()
-	doneAt := time.Date(2026, 10, 14, 12, 2, 0, 0, time.UTC)
-	muts := []*spanner.Mutation{
-		spanner.InsertMap("tr_lease", map[string]any{
-			"workspace_id": "ws-vec-1", "lease_id": lease, "region": "us-central1", "workspace_shard": int64(0),
-			"owner_node": "node-a", "owner_epoch": int64(1), "state": "open", "granted": int64(10000),
-			"allocation": int64(10000), "expiry": doneAt.Add(time.Hour), "key_status_version": int64(0),
-		}),
-	}
+	v := &vectorDB{s: s, db: db, ref: store.LeaseRef{Workspace: "ws-vec-1", LeaseID: lease}}
 	python := loadPythonRows(t)
-	var winners []store.Winner
-	var records []store.LeaseRecord
-	var admit, settle []spanner.Statement
+	var admit []spanner.Statement
 	written := map[string]vectorCase{}
-	ref := store.LeaseRef{Workspace: "ws-vec-1", LeaseID: lease}
 	for i, vc := range loadFullRecordVectors(t) {
 		if vc.Name == ownKeyVector {
 			continue
@@ -3979,62 +3985,76 @@ func TestCompareFindsPythonsOwnRowsEqualOnEmulator(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sealed := sealFor(leaseAuth, ref)
+		sealed := sealFor(leaseAuth, v.ref)
 		body := []byte(strings.ReplaceAll(vc.Record, "ENVELOPE", sealed))
-		winners = append(winners, store.Winner{
+		v.bodies = append(v.bodies, body)
+		v.winners = append(v.winners, store.Winner{
 			AuthorizationID: leaseAuth, Kind: "settle", Charge: rec.Charge,
-			RecordID: fmt.Sprintf("o%d", i+1), Work: wonWork(body, doneAt.Add(-5*time.Second), vc.Origin),
+			RecordID: fmt.Sprintf("o%d", i+1), Work: wonWork(body, vectorDone.Add(-5*time.Second), vc.Origin),
 		})
-		digest := sha256.Sum256(body)
-		records = append(records, store.LeaseRecord{AuthorizationID: leaseAuth, Kind: "generation", Ref: ref, Outcome: "settled",
-			Cost: spanner.NullInt64{Int64: rec.Charge, Valid: true}, WinnerDigest: digest[:], BootBinding: bootOf(body), Body: body})
 		for _, stmt := range rows.Authorize {
 			admit = append(admit, stmt.statement(t, sealed, lease))
 		}
+		var settle []spanner.Statement
 		for _, stmt := range rows.Settle {
 			settle = append(settle, stmt.statement(t, sealed, lease))
 		}
+		v.settle = append(v.settle, settle)
 	}
 	packBody, err := json.Marshal(struct {
 		V       int            `json:"v"`
 		Winners []store.Winner `json:"winners"`
-	}{1, winners})
+	}{1, v.winners})
 	if err != nil {
 		t.Fatal(err)
 	}
-	muts = append(muts, spanner.InsertMap("tr_lease_winners", map[string]any{
-		"workspace_id": "ws-vec-1", "lease_id": lease, "commit_version": int64(1),
-		"pack": packBody, "winner_count": int64(len(winners)), "work_done_at": doneAt,
-	}))
-	if _, err := db.Apply(ctx, muts); err != nil {
+	v.apply(t, spanner.InsertMap("tr_lease", map[string]any{
+		"workspace_id": v.ref.Workspace, "lease_id": lease, "region": "us-central1", "workspace_shard": int64(0),
+		"owner_node": "node-a", "owner_epoch": int64(1), "state": "open", "granted": int64(10000),
+		"allocation": int64(10000), "expiry": vectorDone.Add(time.Hour), "key_status_version": int64(0),
+	}), spanner.InsertMap("tr_lease_winners", map[string]any{"workspace_id": v.ref.Workspace, "lease_id": lease,
+		"commit_version": int64(1), "pack": packBody, "winner_count": int64(len(v.winners))}))
+	v.run(t, admit)
+	return v
+}
+
+func (v *vectorDB) apply(t *testing.T, mutations ...*spanner.Mutation) {
+	t.Helper()
+	if _, err := v.db.Apply(context.Background(), mutations); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.WriteRecords(ctx, records); err != nil {
-		t.Fatal(err)
-	}
-	for _, batch := range [][]spanner.Statement{admit, settle} {
-		if _, err := db.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
-			counts, err := txn.BatchUpdate(ctx, batch)
-			if err != nil {
-				return err
-			}
-			for i, n := range counts {
-				if n != 1 {
-					return fmt.Errorf("%d rows written by %s", n, batch[i].SQL)
-				}
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
+}
+
+// run runs statements in one transaction, each of which writes one row.
+func (v *vectorDB) run(t *testing.T, statements []spanner.Statement) {
+	t.Helper()
+	if _, err := v.db.ReadWriteTransaction(context.Background(), func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
+		counts, err := txn.BatchUpdate(ctx, statements)
+		if err != nil {
+			return err
 		}
+		for i, n := range counts {
+			if n != 1 {
+				return fmt.Errorf("%d rows written by %s", n, statements[i].SQL)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
+}
+
+// compare has the pack's work done at vectorDone, runs the comparer over it,
+// and returns its lines and alerts.
+func (v *vectorDB) compare(t *testing.T) (lines []string, alerts []compareAlert) {
+	t.Helper()
+	v.apply(t, spanner.UpdateMap("tr_lease_winners", map[string]any{"workspace_id": v.ref.Workspace, "lease_id": v.ref.LeaseID,
+		"commit_version": int64(1), "work_done_at": vectorDone}))
 	clock := &fakeClock{t: time.Date(2026, 10, 14, 12, 20, 0, 0, time.UTC)}
 	members := &fakeMembers{read: clock.now}
 	members.serving([]string{"node-a"})
-	var lines []string
-	var alerts []compareAlert
 	c, err := NewComparer(CompareConfig{
-		Store: s, Members: members, Self: "node-a", Open: openTest,
+		Store: v.s, Members: members, Self: "node-a", Open: openTest,
 		Window: 10 * time.Minute, Delay: 10 * time.Minute, Check: time.Minute,
 		Lookback: 0, PageSize: 2, BatchSize: 5, Rate: 1000, Deadline: time.Minute,
 		Clock: clock.now,
@@ -4046,11 +4066,32 @@ func TestCompareFindsPythonsOwnRowsEqualOnEmulator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.round(ctx)
-	// Three have no elapsed time; the others differ in the generation's time
-	// alone, for the named reason.
-	want := counted{settles: 18, compared: 18, equal: 3, harmless: 15, timed: 18, p99: 5000, maxLag: 5000}.line()
-	if len(lines) != 1 || lines[0] != want || len(alerts) != 0 {
-		t.Fatalf("lines=%q alerts=%+v\nwant=%q", lines, alerts, want)
+	c.round(context.Background())
+	return lines, alerts
+}
+
+// vectorsAlike is the comparer's line for the golden settles written as Python
+// writes them: three have no elapsed time, and the others differ in the
+// generation's time alone, for the named reason.
+func vectorsAlike() string {
+	return counted{settles: 18, compared: 18, equal: 3, harmless: 15, timed: 18, p99: 5000, maxLag: 5000}.line()
+}
+
+// Python's own statements write the rows here, so a rule of the comparer's
+// that Python does not keep shows as a difference.
+func TestCompareFindsPythonsOwnRowsEqualOnEmulator(t *testing.T) {
+	v := newVectorDB(t)
+	var records []store.LeaseRecord
+	for i, w := range v.winners {
+		digest := sha256.Sum256(v.bodies[i])
+		records = append(records, store.LeaseRecord{AuthorizationID: w.AuthorizationID, Kind: "generation", Ref: v.ref, Outcome: "settled",
+			Cost: spanner.NullInt64{Int64: w.Charge, Valid: true}, WinnerDigest: digest[:], BootBinding: bootOf(v.bodies[i]), Body: v.bodies[i]})
+	}
+	if err := v.s.WriteRecords(context.Background(), records); err != nil {
+		t.Fatal(err)
+	}
+	v.run(t, slices.Concat(v.settle...))
+	if lines, alerts := v.compare(t); len(lines) != 1 || lines[0] != vectorsAlike() || len(alerts) != 0 {
+		t.Fatalf("lines=%q alerts=%+v\nwant=%q", lines, alerts, vectorsAlike())
 	}
 }

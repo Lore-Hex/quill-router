@@ -4,9 +4,9 @@
 -- holds the two equal), and copies of the production tables and indexes it
 -- shares (tr_credit_balance, tr_key_limit, tr_reservation and its indexes
 -- by expiry, by idempotency scope and by authorization, tr_entities,
--- tr_gateway_authorization, tr_generation), which the
--- migration leaves alone. The emulator's databases in CI are made from it
--- whole.
+-- tr_gateway_authorization, tr_generation, tr_settle_outbox and the two
+-- analytics outboxes), which the migration leaves alone. The emulator's
+-- databases in CI are made from it whole.
 --
 -- GoogleSQL, statements separated by semicolons. Section numbers are the
 -- design's (docs/design/fast-admission-and-batched-settlement.md). The
@@ -41,10 +41,10 @@ CREATE TABLE tr_credit_balance (
 -- creates them, word for word; a test holds the two equal. The edge reads
 -- a windowed key's rows for its window check, outside any transaction
 -- (docs/design/fast-admission-e2-key-windows.md section 4.3): each window's
--- usage and start, and the limits mirrored from the key's entity. The
--- service never writes them. Databases older than the window columns have
--- them nullable (the script adds them so), so the edge reads every one as
--- nullable.
+-- usage and start, and the limits mirrored from the key's entity. The auditor
+-- books a marked settle's usage on them (-write-settles) and inserts and deletes
+-- none. Databases older than the window columns have them nullable (the script
+-- adds them so), so the service reads every one as nullable.
 CREATE TABLE tr_key_limit (
     key_hash STRING(64) NOT NULL,
     shard INT64 NOT NULL DEFAULT (0),
@@ -70,8 +70,9 @@ CREATE TABLE tr_key_limit (
 -- creates them, word for word, with the index by expiry: today's
 -- synchronous holds, which a credit shard's `reserved` carries beside its
 -- leases' (§4.7's combined identity), and which the audit reads unsettled,
--- through the index. The service never writes them; a test holds the two
--- equal, and the migration leaves both alone.
+-- through the index. The edge's decide path inserts a leased request's, and the
+-- auditor settles a marked one's (-write-settles); a test holds the two equal,
+-- and the migration leaves both alone.
 CREATE TABLE tr_reservation (
     reservation_id STRING(64) NOT NULL,
     workspace_id STRING(64),
@@ -116,8 +117,9 @@ CREATE NULL_FILTERED INDEX tr_reservation_by_authorization
 -- scripts/deploy/migrate_spend_lease.sh has added to it since, in its order,
 -- so the emulator's rows meet production's columns, types and nullability.
 -- Production's 30-day row deletion policy on terminal_at is left out, as it
--- is from tr_reservation here. The service does not write it yet; a test
--- holds the two equal, and the migration leaves it alone.
+-- is from tr_reservation here. The edge's decide path inserts it, and the auditor
+-- settles a marked one (-write-settles); a test holds the two equal, and the
+-- migration leaves it alone.
 CREATE TABLE tr_gateway_authorization (
     authorization_id STRING(64) NOT NULL,
     workspace_id STRING(64) NOT NULL,
@@ -188,8 +190,9 @@ CREATE NULL_FILTERED INDEX tr_gateway_authorization_by_mark
 -- makes the table, word for word, so the emulator's rows meet production's
 -- columns, types and nullability. Production's 30-day row deletion policy on
 -- terminal_at is left out, as it is from tr_reservation and
--- tr_gateway_authorization here. The service only reads it by primary key; a
--- test holds the two equal, and the migration leaves it alone.
+-- tr_gateway_authorization here. The auditor inserts a marked settle's
+-- (-write-settles), and the service reads it by primary key; a test holds the two
+-- equal, and the migration leaves it alone.
 CREATE TABLE tr_generation (
   generation_id STRING(128) NOT NULL,
   workspace_id STRING(64) NOT NULL,
@@ -198,6 +201,70 @@ CREATE TABLE tr_generation (
   terminal_at TIMESTAMP NOT NULL,
   payload STRING(MAX) NOT NULL,
 ) PRIMARY KEY (generation_id);
+
+-- Production's settle intents, as scripts/deploy/migrate_typed_counters.sh
+-- makes the table, word for word; the columns other scripts have added since
+-- are left out, as nothing here names one. The settle writer (section 4.4)
+-- reads, by the prefix authorization_id, whether an authorization has an intent
+-- that is not finished, and writes none. A test holds the two equal, and the
+-- migration leaves it alone.
+CREATE TABLE tr_settle_outbox (
+    authorization_id STRING(64) NOT NULL,
+    intent_kind STRING(16) NOT NULL,
+    settle_origin STRING(16) NOT NULL,
+    reservation_id STRING(64),
+    actual_cost_micro INT64 NOT NULL,
+    selected_endpoint_id STRING(128),
+    model_id STRING(128),
+    selected_usage_type STRING(16),
+    settle_body STRING(MAX),
+    status STRING(24) NOT NULL DEFAULT ('pending'),
+    attempts INT64 NOT NULL DEFAULT (0),
+    last_error STRING(MAX),
+    next_attempt_at TIMESTAMP,
+    lease_owner STRING(64),
+    leased_until TIMESTAMP,
+    created_at TIMESTAMP,
+    updated_at TIMESTAMP,
+    terminal_at TIMESTAMP,
+    auto_refill_workspace_id STRING(64),
+    auto_refill_status STRING(24),
+    auto_refill_attempts INT64 NOT NULL DEFAULT (0),
+    auto_refill_last_error STRING(MAX),
+    auto_refill_next_attempt_at TIMESTAMP,
+    auto_refill_lease_owner STRING(64),
+    auto_refill_leased_until TIMESTAMP,
+    auto_refill_enqueued_at TIMESTAMP,
+    auto_refill_updated_at TIMESTAMP,
+    auto_refill_terminal_at TIMESTAMP,
+    queue_shard INT64 NOT NULL AS (
+      MOD(
+        MOD(FARM_FINGERPRINT(CONCAT(authorization_id, '#', intent_kind)), 16) + 16,
+        16
+      )
+    ) STORED,
+  ) PRIMARY KEY (authorization_id, intent_kind);
+
+-- Production's two analytics outboxes, as
+-- scripts/deploy/migrate_operational_analytics_outbox.sh and
+-- scripts/deploy/migrate_analytics_outbox.sh make them, word for word, but for
+-- their row deletion policies. The settle writer inserts a won settle's
+-- activity event in the first and its benchmark in the second, and reads
+-- neither. A test holds each equal, and the migration leaves them alone.
+CREATE TABLE tr_operational_analytics_outbox (
+    shard INT64 NOT NULL,
+    commit_ts TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true),
+    event_kind STRING(32) NOT NULL,
+    event_id STRING(128) NOT NULL,
+    payload STRING(MAX) NOT NULL,
+  ) PRIMARY KEY (shard, commit_ts, event_kind, event_id);
+
+CREATE TABLE tr_analytics_outbox (
+    shard INT64 NOT NULL,
+    commit_ts TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true),
+    event_id STRING(128) NOT NULL,
+    payload STRING(MAX) NOT NULL,
+  ) PRIMARY KEY (shard, commit_ts, event_id);
 
 -- Production's entity table, as scripts/deploy/infra.sh creates
 -- it, word for word: the edge reads an enclave's registered boot from it
@@ -472,8 +539,10 @@ ALTER TABLE tr_lease_staged ADD COLUMN origins ARRAY<STRING(32)>;
 CREATE INDEX tr_lease_staged_by_lease ON tr_lease_staged (workspace_id, lease_id);
 
 -- The winners the auditor could not write to their rows (section 4.4): a
--- record that never came, cannot be read or is not its row's, or a row that
--- is missing or settled otherwise. winner is the pack's entry, with its
+-- record that never came, cannot be read or is not its row's, a row that is
+-- missing or settled otherwise, or rows that Spanner refuses; and those it wrote
+-- but for the usage of a key with no counters. authorization_id is the lease's id for it,
+-- which the pack has, and not its row's. winner is the pack's entry, with its
 -- digest, origin and publish interval; record is the staged record, if there
 -- was one. searched_to is the last archive file the repair worker has read,
 -- so it resumes after it. Not a child of the lease, so it does not expire

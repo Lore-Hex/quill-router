@@ -1677,6 +1677,7 @@ func TestPendingWorkIsolationOffline(t *testing.T) {
 						storetest.Field("body", sppb.TypeCode_BYTES),
 						storetest.Field("message_id", sppb.TypeCode_STRING),
 						storetest.Field("publish_time", sppb.TypeCode_TIMESTAMP),
+						{Name: "origins", Type: &sppb.Type{Code: sppb.TypeCode_ARRAY, ArrayElementType: &sppb.Type{Code: sppb.TypeCode_STRING}}},
 					}
 					meta := fake.BeginMetadata(req.GetTransaction(), fields)
 					var rows [][]*structpb.Value
@@ -1688,7 +1689,7 @@ func TestPendingWorkIsolationOffline(t *testing.T) {
 								storetest.StrVal(auth), storetest.BytesVal(sumB[:]),
 								storetest.StrVal(pRef.Workspace), storetest.StrVal(pRef.LeaseID),
 								storetest.BytesVal(b), storetest.StrVal("m-" + auth),
-								storetest.StrVal(start.Format(time.RFC3339Nano)),
+								storetest.StrVal(start.Format(time.RFC3339Nano)), storetest.NullVal(),
 							})
 						}
 					}

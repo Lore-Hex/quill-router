@@ -62,6 +62,9 @@ type CompareAuthRow struct {
 	FinalizedGenerationID     spanner.NullString
 	ZeroReapAt                spanner.NullTime
 	Payload                   spanner.NullString
+	// Marked is whether the auditor, and not Python, writes the rows of its
+	// settle (section 4.4). The comparer holds both to the same.
+	Marked bool
 }
 
 // CompareReservationRow is the subset of tr_reservation columns the record
@@ -251,6 +254,16 @@ func (s *Store) ReadLeaseRecords(ctx context.Context, authIDs []string) (map[str
 // tr_gateway_authorization rows by primary key (authorization_id) in one strong
 // single-use read at low priority. Absent keys are omitted.
 func (s *Store) ReadCompareAuthorizations(ctx context.Context, ids []string) (map[string]CompareAuthRow, error) {
+	return s.readAuthorizations(ctx, ids, lowPriorityRead("compare-auth"))
+}
+
+// ReadSettleAuthorizations reads as ReadCompareAuthorizations does, for the
+// settle writer, whose rows a customer waits to see.
+func (s *Store) ReadSettleAuthorizations(ctx context.Context, ids []string) (map[string]CompareAuthRow, error) {
+	return s.readAuthorizations(ctx, ids, &spanner.ReadOptions{RequestTag: tag("settle-auth")})
+}
+
+func (s *Store) readAuthorizations(ctx context.Context, ids []string, opts *spanner.ReadOptions) (map[string]CompareAuthRow, error) {
 	if len(ids) > MaxCompareBatch {
 		return nil, fmt.Errorf("store: %d authorizations read at once, past %d", len(ids), MaxCompareBatch)
 	}
@@ -265,16 +278,17 @@ func (s *Store) ReadCompareAuthorizations(ctx context.Context, ids []string) (ma
 		[]string{"authorization_id", "workspace_id", "key_hash", "reservation_id", "lease_id", "model_id", "provider",
 			"usage_type", "estimated_microdollars", "created_at", "settled", "idempotency_fingerprint",
 			"pricing_snapshot", "finalization_outcome", "finalized_cost_microdollars", "gateway_request_id",
-			"stage_d_boot_kid", "invocation_nonce", "finalized_generation_id", "zero_reap_at", "payload"},
-		lowPriorityRead("compare-auth")).Do(func(row *spanner.Row) error {
+			"stage_d_boot_kid", "invocation_nonce", "finalized_generation_id", "zero_reap_at", "payload", "lease_mark"},
+		opts).Do(func(row *spanner.Row) error {
 		var r CompareAuthRow
+		var mark spanner.NullString
 		if err := row.Columns(&r.AuthorizationID, &r.WorkspaceID, &r.KeyHash, &r.ReservationID, &r.LeaseID, &r.ModelID,
 			&r.Provider, &r.UsageType, &r.EstimatedMicrodollars, &r.CreatedAt, &r.Settled, &r.IdempotencyFingerprint,
 			&r.PricingSnapshot, &r.FinalizationOutcome, &r.FinalizedCostMicrodollars, &r.GatewayRequestID,
-			&r.StageDBootKid, &r.InvocationNonce, &r.FinalizedGenerationID, &r.ZeroReapAt, &r.Payload); err != nil {
+			&r.StageDBootKid, &r.InvocationNonce, &r.FinalizedGenerationID, &r.ZeroReapAt, &r.Payload, &mark); err != nil {
 			return err
 		}
-		r.CreatedAt = r.CreatedAt.UTC()
+		r.CreatedAt, r.Marked = r.CreatedAt.UTC(), mark.Valid
 		out[r.AuthorizationID] = r
 		return nil
 	})
@@ -288,6 +302,16 @@ func (s *Store) ReadCompareAuthorizations(ctx context.Context, ids []string) (ma
 // primary key (reservation_id) in one strong single-use read at low priority.
 // Absent keys are omitted.
 func (s *Store) ReadCompareReservations(ctx context.Context, ids []string) (map[string]CompareReservationRow, error) {
+	return s.readReservations(ctx, ids, lowPriorityRead("compare-res"))
+}
+
+// ReadSettleReservations reads as ReadCompareReservations does, for the settle
+// writer.
+func (s *Store) ReadSettleReservations(ctx context.Context, ids []string) (map[string]CompareReservationRow, error) {
+	return s.readReservations(ctx, ids, &spanner.ReadOptions{RequestTag: tag("settle-res")})
+}
+
+func (s *Store) readReservations(ctx context.Context, ids []string, opts *spanner.ReadOptions) (map[string]CompareReservationRow, error) {
 	if len(ids) > MaxCompareBatch {
 		return nil, fmt.Errorf("store: %d reservations read at once, past %d", len(ids), MaxCompareBatch)
 	}
@@ -302,7 +326,7 @@ func (s *Store) ReadCompareReservations(ctx context.Context, ids []string) (map[
 		[]string{"reservation_id", "authorization_id", "workspace_id", "key_hash", "idempotency_scope",
 			"idempotency_fingerprint", "credit_reserved_micro", "key_reserved_micro", "hold_usage_type", "settled",
 			"actual_micro", "settled_usage_type"},
-		lowPriorityRead("compare-res")).Do(func(row *spanner.Row) error {
+		opts).Do(func(row *spanner.Row) error {
 		var r CompareReservationRow
 		if err := row.Columns(&r.ReservationID, &r.AuthorizationID, &r.WorkspaceID, &r.KeyHash, &r.IdempotencyScope,
 			&r.IdempotencyFingerprint, &r.CreditReservedMicro, &r.KeyReservedMicro, &r.HoldUsageType, &r.Settled,
@@ -322,6 +346,16 @@ func (s *Store) ReadCompareReservations(ctx context.Context, ids []string) (map[
 // primary key (generation_id) in one strong single-use read at low priority.
 // Absent keys are omitted.
 func (s *Store) ReadCompareGenerations(ctx context.Context, ids []string) (map[string]CompareGenerationRow, error) {
+	return s.readGenerations(ctx, ids, lowPriorityRead("compare-gen"))
+}
+
+// ReadSettleGenerations reads as ReadCompareGenerations does, for the settle
+// writer.
+func (s *Store) ReadSettleGenerations(ctx context.Context, ids []string) (map[string]CompareGenerationRow, error) {
+	return s.readGenerations(ctx, ids, &spanner.ReadOptions{RequestTag: tag("settle-gen")})
+}
+
+func (s *Store) readGenerations(ctx context.Context, ids []string, opts *spanner.ReadOptions) (map[string]CompareGenerationRow, error) {
 	if len(ids) > MaxCompareBatch {
 		return nil, fmt.Errorf("store: %d generations read at once, past %d", len(ids), MaxCompareBatch)
 	}
@@ -334,7 +368,7 @@ func (s *Store) ReadCompareGenerations(ctx context.Context, ids []string) (map[s
 	// Primary key read on tr_generation (generation_id).
 	err := ro.ReadWithOptions(ctx, "tr_generation", stringKeySet(ids),
 		[]string{"generation_id", "workspace_id", "key_hash", "created_at", "payload"},
-		lowPriorityRead("compare-gen")).Do(func(row *spanner.Row) error {
+		opts).Do(func(row *spanner.Row) error {
 		var r CompareGenerationRow
 		if err := row.Columns(&r.GenerationID, &r.WorkspaceID, &r.KeyHash, &r.CreatedAt, &r.Payload); err != nil {
 			return err

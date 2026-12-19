@@ -112,6 +112,29 @@ func TestStagedRecordsAreReadManyAtOnce(t *testing.T) {
 		}
 		delete(want, r.AuthorizationID)
 	}
+	// As many as come to a size, and whether it read all there was to read.
+	one := len("full ") + len(keys[0].AuthorizationID)
+	for _, c := range []struct {
+		size, n int
+		more    bool
+	}{{1, 1, true}, {one, 1, true}, {one + 1, 2, true}, {3*one - 1, 3, true}, {3*one + 1, 3, false}} {
+		got, more, err := s.ReadStagedUpTo(ctx, c.size, asked...)
+		if err != nil || len(got) != c.n || more != c.more {
+			t.Errorf("%d bytes: read %d records, more %v, %v, want %d and %v", c.size, len(got), more, err, c.n, c.more)
+		}
+	}
+	if got, more, err := s.ReadStagedUpTo(ctx, 3*one, keys...); err != nil || len(got) != 3 || more {
+		t.Errorf("the last of every record: read %d, more %v, %v", len(got), more, err)
+	}
+	// An array's member can be null in Spanner.
+	if _, err := s.client.Apply(ctx, []*spanner.Mutation{spanner.UpdateMap("tr_lease_staged", map[string]any{
+		"authorization_id": keys[0].AuthorizationID, "record_digest": keys[0].Digest,
+		"origins": []spanner.NullString{{}, {StringVal: "drain", Valid: true}, {}}})}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.ReadStagedBatch(ctx, keys[0]); err != nil || len(got) != 1 || !slices.Equal(got[0].Origins, []string{"drain"}) {
+		t.Errorf("with a null origin: %+v, %v", got, err)
+	}
 	if got, err := s.ReadStagedBatch(ctx); got != nil || err != nil {
 		t.Fatalf("no keys: %v %v", got, err)
 	}

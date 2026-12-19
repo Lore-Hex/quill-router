@@ -126,6 +126,13 @@ type Config struct {
 	// only counted. Compare is its settings.
 	CompareRecords bool
 	Compare        auditor.CompareConfig
+	// WriteSettles has an auditor member's pending work write the rows of the
+	// settles whose authorization is marked
+	// (docs/design/fast-admission-terminals.md section 8, step 8), opening
+	// their envelopes with Key and AcceptKeys; off, the default, every
+	// settle's are Python's. Every auditor member needs it before the first
+	// authorization is marked, until the last one is settled.
+	WriteSettles bool
 
 	// Alert tells a person what the auditor finds that needs one; nil logs
 	// it.
@@ -381,6 +388,8 @@ func (c Config) valid() error {
 	case c.FleetAudit && !c.Admission:
 		// The key's owner is one of the members that take leases.
 		return errors.New("service: the fleet audit runs on an admission node, of which the ring picks its owner")
+	case c.WriteSettles && (!c.Auditor || len(c.Key) < frontdoor.MinKeySize):
+		return errors.New("service: settles' rows are written by an auditor member, which needs the fleet's envelope key")
 	case !c.Admission && !c.Auditor:
 		return errors.New("service: a process runs an admission node, an auditor member, or both")
 	case c.Address == "":
@@ -1253,7 +1262,7 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	if cfg.CompareRecords {
 		cc := cfg.Compare
 		cc.Store, cc.Members, cc.Self, cc.Alert = s, members, cfg.Address, cfg.Alert
-		cc.Open = holdOf(append([][]byte{cfg.Key}, cfg.AcceptKeys...))
+		cc.Open = cfg.openHold
 		comparer, err := auditor.NewComparer(cc)
 		if err != nil {
 			return err
@@ -1413,6 +1422,9 @@ func (p *parts) auditor(cfg Config, c Clients, s *store.Store, settle *settlelog
 
 	pc := cfg.Pending
 	pc.Store, pc.Records, pc.Alert = s, auditor.FromRecords(records), cfg.Alert
+	if cfg.WriteSettles {
+		pc.Settles = &auditor.SettleRowsConfig{Store: s, Open: cfg.openHold}
+	}
 	pending, err := auditor.NewPending(pc)
 	if err != nil {
 		return err
@@ -1672,13 +1684,12 @@ func ownerTallyLine(t owner.Tally, c settlelog.Calls) string {
 		c.Batches, c.Hedges, c.Won, c.Withheld, c.WithheldSize)
 }
 
-// holdOf opens an envelope any of the keys sealed, for the record comparer.
-func holdOf(keys [][]byte) func(sealed string) (auditor.SealedHold, bool) {
-	return func(sealed string) (auditor.SealedHold, bool) {
-		e, err := frontdoor.OpenWith(keys, sealed)
-		return auditor.SealedHold{Auth: e.Auth, Lease: store.LeaseRef{Workspace: e.Workspace, LeaseID: e.Lease},
-			Estimate: e.Estimate, Stream: e.Stream, EndOfLife: e.EndOfLife}, err == nil
-	}
+// openHold opens an envelope that any of the keys a process takes sealed, for
+// the record comparer and the settle writer.
+func (c Config) openHold(sealed string) (auditor.SealedHold, bool) {
+	e, err := frontdoor.OpenWith(append([][]byte{c.Key}, c.AcceptKeys...), sealed)
+	return auditor.SealedHold{Auth: e.Auth, Lease: store.LeaseRef{Workspace: e.Workspace, LeaseID: e.Lease},
+		Estimate: e.Estimate, Stream: e.Stream, EndOfLife: e.EndOfLife}, err == nil
 }
 
 // frontDoorTallyLine is the front door's period line: the settles whose

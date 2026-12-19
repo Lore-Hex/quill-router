@@ -24,6 +24,7 @@ const (
 	AlertCommitFailuresRepeated      = "auditor commits failed repeatedly without a request-local cause"
 	AlertRecordCompareDiff           = "a settle's full record differs from or is missing against its rows"
 	AlertRecordCompareLate           = "a settle's full record was ready past two minutes after terminal time"
+	AlertSettleQuarantined           = "a won settle was quarantined: the auditor did not write its rows, or not its usage"
 )
 
 var alertKinds = map[string]string{
@@ -47,6 +48,7 @@ var alertKinds = map[string]string{
 	AlertCommitFailuresRepeated:      "commit_failures_repeated",
 	AlertRecordCompareDiff:           "record_compare_diff",
 	AlertRecordCompareLate:           "record_compare_late",
+	AlertSettleQuarantined:           "settle_quarantined",
 }
 
 // AlertKind is an alert's kind, by its message; "" for a message that is

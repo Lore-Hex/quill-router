@@ -191,12 +191,13 @@ type fullRecordV1 struct {
 
 type fullRecordAuthorization struct {
 	authorizationID, outcome string
+	payload                  string
 	cost                     int64
 	gatewayRequestID         *string
 }
 
 type fullRecordGeneration struct {
-	generationID, workspaceID, keyHash, createdAt string
+	generationID, workspaceID, keyHash, createdAt, payload string
 }
 
 // readRecord is what tr_lease_record has for a settle: nothing, one written
@@ -205,12 +206,24 @@ type fullRecordGeneration struct {
 // work is beside a missing record too.
 type readRecord struct {
 	missing, short bool
-	// load is whether a short one is the load generator's, and of the
-	// authorization that one of Python's says it is of.
-	load  bool
-	of    string
-	full  *fullRecordV1
-	diffs names
+	// load is whether a short one is the load generator's, and shortID the
+	// authorization's id that one of Python's states.
+	load    bool
+	shortID string
+	full    *fullRecordV1
+	diffs   names
+}
+
+// ids are the authorization's, as the record states it: none in the load
+// generator's, or in one that cannot be read.
+func (r *readRecord) ids() []string {
+	if r.full != nil {
+		return r.full.ids
+	}
+	if r.shortID != "" {
+		return []string{r.shortID}
+	}
+	return nil
 }
 
 // readFullRecord reads the record of a settle. With the winner's digest held,
@@ -250,13 +263,9 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readR
 		return read
 	}
 	if _, versioned := top["v"]; !versioned {
-		readShortRecord(top, s, diffs)
+		read.shortID = readShortRecord(top, s, diffs)
 		read.short = len(diffs.list) == 0
 		read.load = read.short && top["kind"] == nil
-		// No row has been read that would show that it is an id and nothing else.
-		if of, _ := top["authorization_id"].(string); authorizationForm.MatchString(of) {
-			read.of = of
-		}
 		return read
 	}
 	if top["v"] != json.Number("1") {
@@ -297,6 +306,7 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readR
 			gatewayRequestID: r.textOrNull("record.authorization", auth, "gateway_request_id"),
 		}
 		full.admission = r.payload("record.authorization", auth)
+		full.authorization.payload, _ = auth["payload"].(string)
 		ids = append(ids, full.authorization.authorizationID)
 	}
 	// Every settle has a generation and its activity event, one that charges
@@ -310,6 +320,7 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readR
 			createdAt:    r.text("record.generation", gen, "created_at"),
 		}
 		full.product = r.payload("record.generation", gen)
+		full.generation.payload, _ = gen["payload"].(string)
 	}
 	if full.activity = r.needed("record.activity", top["activity"], recordActivityFields); full.activity != nil {
 		r.event("record.activity", full.activity)
@@ -337,18 +348,20 @@ func readFullRecord(row store.LeaseRecord, found bool, s packSettle) (read readR
 }
 
 // authorizationForm is an authorization's id ("gwa-" and more), no longer than its
-// column.
+// column. What a short record states is named only in this form: no row has been
+// read that would show that it is an id and nothing else.
 var authorizationForm = regexp.MustCompile(`^gwa-[0-9A-Za-z-]{1,60}$`)
 
 // readShortRecord names what is wrong with a record that has no version. It is
 // one of the two that are written on purpose only if each member is what its
-// writer writes there, and what the lease knows of the settle agrees.
-func readShortRecord(top map[string]any, s packSettle, diffs *names) {
+// writer writes there, and what the lease knows of the settle agrees. It returns
+// the authorization's id that Python's states.
+func readShortRecord(top map[string]any, s packSettle, diffs *names) (id string) {
 	r := recordReader{diffs}
 	switch {
 	case hasExactly(top, shortRecordFields):
 		r.want(top["kind"] == "settle", "record.kind")
-		id := r.text("record", top, "authorization_id")
+		id = r.text("record", top, "authorization_id")
 		r.want(r.text("record", top, "workspace_id") == s.lease.Workspace, "record.workspace_id")
 		r.want(top["generation_id"] == generationIDForAuthorization(id), "record.generation_id")
 		r.text("record", top, "model")
@@ -364,13 +377,14 @@ func readShortRecord(top map[string]any, s packSettle, diffs *names) {
 		r.want(s.origin.Origin == "" || s.origin.Origin == "sync", "winner.origin")
 	default:
 		diffs.add("record.v")
-		return
+		return ""
 	}
 	// A boot that bootOf cannot read is no boot to it.
 	boot := r.text("record", top, "boot")
 	binding, err := base64.StdEncoding.DecodeString(boot)
 	r.want(err == nil && base64.StdEncoding.EncodeToString(binding) == boot, "record.boot")
 	r.want(r.whole("record", top, "charge") == s.charge, "record.charge")
+	return id
 }
 
 // recordReader reads a record's members and names each that is wrong.
