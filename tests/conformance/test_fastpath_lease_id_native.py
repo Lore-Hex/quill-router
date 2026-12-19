@@ -15,6 +15,7 @@ from uuid import uuid4
 import pytest
 from fastapi import HTTPException, Request
 from google.api_core.datetime_helpers import DatetimeWithNanoseconds
+from google.cloud.spanner_v1 import KeySet
 from google.cloud.spanner_v1 import param_types as pt
 from google.cloud.spanner_v1.transaction import Transaction
 
@@ -668,9 +669,8 @@ def test_native_leased_replay_refuses_inconsistent_reservation_and_allows_settle
             )
         with pytest.raises(AuthorizationDataError):
             native_store._get_gateway_authorization(bad_aid, require_reservation_match=True)
-        # Ordinary reads remain unaffected after a failed strict read.
-        default_auth = native_store.get_gateway_authorization(bad_aid)
-        assert default_auth is not None and default_auth.credit_reservation_id == bad_first["credit_reservation_id"]
+        with pytest.raises(AuthorizationDataError):
+            native_store.get_gateway_authorization(bad_aid)
     else:
         corrupted = json.loads(orig_payload)
         corrupted["credit_reservation_id"] = "foreign-native-both"
@@ -693,8 +693,10 @@ def test_native_leased_replay_refuses_inconsistent_reservation_and_allows_settle
     assert [path for path, _ in door.seen] == ["/v1/authorize", "/v1/authorize", "/v1/refund"]
     assert door.seen[2][1]["Envelope"] == retry_envelope
     assert door.seen[2][1]["Envelope"] != orig_envelope
-    winner_after = native_store.get_gateway_authorization(bad_aid)
-    assert winner_after is not None and winner_after.fastpath_envelope == orig_envelope
+    with native_store._database.snapshot() as snapshot:
+        ((payload_after,),) = snapshot.read(
+            "tr_gateway_authorization", columns=("payload",), keyset=KeySet(keys=[(bad_aid,)]))
+    assert json.loads(payload_after)["fastpath_envelope"] == orig_envelope
     assert native_store.leased_replay_reservation_mismatches == 1
 
     # Busy front door and pilot-disabled retries take the atomic path and must
