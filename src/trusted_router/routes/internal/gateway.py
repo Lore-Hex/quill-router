@@ -136,6 +136,7 @@ from trusted_router.money import format_money_precise, money_pair
 from trusted_router.oauth_app_policy import oauth_app_is_effectively_suspended
 from trusted_router.openai_safety import owner_digest, valid_digest
 from trusted_router.partner_billing import (
+    NATIVE_BATCH_IDEMPOTENCY_PREFIX,
     PARASAIL_LIBERTY_2_0_MODEL_ID,
     PARTNER_OPERATOR_COST_SETTLE_FIELD,
     PartnerBillingMode,
@@ -268,6 +269,7 @@ from trusted_router.storage_errors import (
 )
 from trusted_router.storage_gcp_authorize import ReapPassResult
 from trusted_router.storage_gcp_io import spanner_rpc_budget
+from trusted_router.storage_gcp_request_records import AuthorizationDataError
 from trusted_router.storage_gcp_settle_outbox import (
     ENQ_EXISTS_TERMINAL,
     ENQ_INSERTED,
@@ -666,19 +668,29 @@ async def settle_gateway(
     """Run one settlement off-loop behind the process-local per-key gate."""
     require_internal_gateway(request, settings)
     boot_auth = await _terminal_boot_auth_input(request)
-    if settings.async_settle_shadow_workspace_ids:
-        from trusted_router.services.async_settle_shadow import observe_entry
-        return await observe_entry(request, body, settings, background_tasks,
-            lambda: run_in_threadpool(_settle_gateway_with_admission_sync, body,
-                settings=settings, background_tasks=background_tasks, _shadow_request=request,
-                _boot_auth=boot_auth), kind="settle")
-    return await run_in_threadpool(
-        _settle_gateway_with_admission_sync,
-        body,
-        settings=settings,
-        background_tasks=background_tasks,
-        _boot_auth=boot_auth,
-    )
+    from trusted_router.services.async_settle_handler import MarkedSettleFrontDoorFailed, unreadable
+
+    try:
+        if settings.async_settle_shadow_workspace_ids:
+            from trusted_router.services.async_settle_shadow import observe_entry
+            return await observe_entry(request, body, settings, background_tasks,
+                lambda: run_in_threadpool(_settle_gateway_with_admission_sync, body,
+                    settings=settings, background_tasks=background_tasks, _shadow_request=request,
+                    _boot_auth=boot_auth), kind="settle")
+        return await run_in_threadpool(
+            _settle_gateway_with_admission_sync,
+            body,
+            settings=settings,
+            background_tasks=background_tasks,
+            _boot_auth=boot_auth,
+        )
+    except MarkedSettleFrontDoorFailed as exc:
+        from trusted_router.routes.settlements import log_settle_frontdoor_failed
+
+        log_settle_frontdoor_failed(exc.authorization_id, trace_id=_cloud_trace_id(request))
+        raise
+    except AuthorizationDataError as broken:
+        raise unreadable(broken) from broken
 
 
 async def refund_gateway(
@@ -690,20 +702,25 @@ async def refund_gateway(
     """Run one refund off-loop; the settle path with ``success=False``."""
     require_internal_gateway(request, settings)
     boot_auth = await _terminal_boot_auth_input(request)
-    if settings.async_settle_shadow_workspace_ids:
-        from trusted_router.services.async_settle_shadow import observe_entry
-        return await observe_entry(request, body, settings, background_tasks,
-            lambda: run_in_threadpool(_settle_gateway_authorization, body, success=False,
-                settings=settings, background_tasks=background_tasks, _shadow_request=request,
-                _boot_auth=boot_auth), kind="refund")
-    return await run_in_threadpool(
-        _settle_gateway_authorization,
-        body,
-        success=False,
-        settings=settings,
-        background_tasks=background_tasks,
-        _boot_auth=boot_auth,
-    )
+    from trusted_router.services.async_settle_handler import unreadable
+
+    try:
+        if settings.async_settle_shadow_workspace_ids:
+            from trusted_router.services.async_settle_shadow import observe_entry
+            return await observe_entry(request, body, settings, background_tasks,
+                lambda: run_in_threadpool(_settle_gateway_authorization, body, success=False,
+                    settings=settings, background_tasks=background_tasks, _shadow_request=request,
+                    _boot_auth=boot_auth), kind="refund")
+        return await run_in_threadpool(
+            _settle_gateway_authorization,
+            body,
+            success=False,
+            settings=settings,
+            background_tasks=background_tasks,
+            _boot_auth=boot_auth,
+        )
+    except AuthorizationDataError as broken:
+        raise unreadable(broken) from broken
 
 
 async def _terminal_boot_auth_input(request: Request) -> tuple[Request, bytes]:
@@ -731,13 +748,18 @@ async def heartbeat_gateway(
             headers={"Retry-After": "1"},
         )
     raw_body = await request.body()
-    return await run_in_threadpool(
-        _heartbeat_gateway_sync,
-        request,
-        body,
-        settings,
-        raw_body,
-    )
+    from trusted_router.services.async_settle_handler import unreadable
+
+    try:
+        return await run_in_threadpool(
+            _heartbeat_gateway_sync,
+            request,
+            body,
+            settings,
+            raw_body,
+        )
+    except AuthorizationDataError as broken:
+        raise unreadable(broken) from broken
 
 
 @spanner_rpc_budget(_BILLING_PATH_SPANNER_BUDGET_SECONDS)
@@ -998,16 +1020,23 @@ def _gateway_authorization_disposition_sync(
     settings: Settings,
     raw_body: bytes,
 ) -> dict[str, Any]:
+    from trusted_router.services import fastpath_marked
+    from trusted_router.services.async_settle_handler import unreadable
+
     require_internal_gateway(request, settings)
-    authorization = STORE.get_gateway_authorization(authorization_id)
+    try:
+        authorization = STORE.get_gateway_authorization(authorization_id)
+    except AuthorizationDataError as broken:
+        raise unreadable(broken) from broken
     if authorization is None:
         raise api_error(404, "Gateway authorization not found", ErrorType.NOT_FOUND)
     if not _gateway_boot_auth_accepted(request, authorization, raw_body):
         raise api_error(401, "Gateway boot was not accepted", ErrorType.UNAUTHORIZED)
+    told = fastpath_marked.as_decided(_fastpath_front_door(settings), authorization)
     return {
         "data": {
             "authorization_id": authorization.id,
-            "disposition": _current_disposition(authorization),
+            "disposition": _current_disposition(told),
         }
     }
 
@@ -1035,6 +1064,8 @@ def _gateway_authorization_by_gateway_request_id_sync(
     gateway_request_id: str,
     settings: Settings,
 ) -> JSONResponse:
+    from trusted_router.services.async_settle_handler import unreadable
+
     require_internal_gateway(request, settings)
     if parse_gateway_request_id(gateway_request_id) is None:
         raise api_error(
@@ -1052,6 +1083,8 @@ def _gateway_authorization_by_gateway_request_id_sync(
             "Multiple authorizations share this trace; look up an authorization ID instead",
             "ambiguous_gateway_request_id",
         ) from None
+    except AuthorizationDataError as broken:
+        raise unreadable(broken) from broken
     if authorization is None:
         return JSONResponse(
             {
@@ -1993,6 +2026,9 @@ def _authorize_gateway_sync_impl(
         # and the typed store then reserves nothing for it; any other answer,
         # or no front door, is today's path. Decided here, with the estimate,
         # the key's caps and the boot in hand, before any hold is taken.
+        # Made here only where the lease is to be told of it.
+        fastpath_reservation_id = (
+            fastpath_marks.new_reservation_id() if settings.fastpath_marks_settles_of(workspace.id) else None)
         try:
             admitted = _fastpath_admission(
                 settings,
@@ -2030,6 +2066,11 @@ def _authorize_gateway_sync_impl(
                 heartbeat_declared=bool(boot_context.get("heartbeat_declared", False)),
                 hold_is_ceiling=reservation == estimate or stream_ceiling > 0,
                 ceiling=stream_ceiling,
+                admission=fastpath_marks.admission(
+                    authorization_id=authorization_id, reservation_id=fastpath_reservation_id,
+                    workspace_id=workspace.id, key_hash=api_key.hash, idempotency_key=request_idempotency_key,
+                    fingerprint=request_fingerprint, estimate=estimate,
+                ) if fastpath_reservation_id is not None else "",
             )
         except _fastpath.MalformedLeaseId as exc:
             # A Lease field that is present but malformed is never treated as
@@ -2127,6 +2168,7 @@ def _authorize_gateway_sync_impl(
                     ),
                     fastpath_lease_id=admitted.lease_id if admitted is not None else None,
                     fastpath_mark=functools.partial(fastpath_marks.lease_mark, settings),
+                    fastpath_reservation_id=fastpath_reservation_id,
                     lease_headroom_503=settings.fastpath_lease_headroom_503,
                     lease_headroom_floor=settings.fastpath_lease_headroom_503_floor_micro,
                 )
@@ -4674,11 +4716,24 @@ def _settle_gateway_authorization(
     settle_body.pop(PROVIDER_NAME_SETTLE_FIELD, None)
 
     user_model_pair = _authorized_user_model_pair(authorization)
-    selected_endpoint = _select_authorized_endpoint(authorization, body)
-    held_route = False
+    # A marked row's settle is priced from the row alone, and tells the lease's
+    # answer (services/fastpath_marked.py).
+    marked_row = success and authorization.lease_mark is not None
+    marked_endpoint_id = _marked_endpoint_id(authorization, body) if marked_row else None
+    if marked_row:
+        selected_endpoint = (
+            _marked_settlement_endpoint(authorization, marked_endpoint_id) if marked_endpoint_id is not None else None
+        )
+    else:
+        selected_endpoint = _select_authorized_endpoint(authorization, body)
+    # One that the catalog does not list takes no new requests, held or not.
+    held_route = marked_row and selected_endpoint is not None and endpoint_for_id(selected_endpoint.id) is None
     if selected_endpoint is None:
-        missing_here = _authorized_endpoint_missing_here(authorization, body)
-        selected_endpoint = _held_settlement_endpoint(authorization, body, missing_here, success=success)
+        missing_here = (
+            marked_endpoint_id if marked_row else _authorized_endpoint_missing_here(authorization, body)
+        )
+        if not marked_row:
+            selected_endpoint = _held_settlement_endpoint(authorization, body, missing_here, success=success)
         held_route = selected_endpoint is not None
         if selected_endpoint is None and missing_here is not None:
             # Authorized, but this revision's catalog does not list the
@@ -4737,6 +4792,12 @@ def _settle_gateway_authorization(
         if user_model_pair is not None
         else _model_for_authorized_endpoint(selected_endpoint)
     )
+    if model is None and marked_row:
+        # Only its id is used, and the row has that.
+        model = Model(
+            id=selected_endpoint.model_id, name=selected_endpoint.model_id,
+            provider=selected_endpoint.provider, context_length=0,
+        )
     if model is None:
         raise api_error(500, "Authorized model is no longer configured", ErrorType.INTERNAL_ERROR)
     auth_ms = (perf_counter() - timing_start) * 1000
@@ -5123,11 +5184,16 @@ def _settle_gateway_authorization(
     generation_provider = (
         "parasail" if partner_mode == PartnerBillingMode.TOP_LEVEL else selected_endpoint.provider
     )
-    generation_provider_name = PROVIDERS[generation_provider].name
+    generation_provider_name = (
+        generation_provider
+        if marked_row and generation_provider not in PROVIDERS
+        else PROVIDERS[generation_provider].name
+    )
 
     generation_id: str | None = None
     generation: Generation | None = None
-    if success:
+    # A marked row's is made of what an intent would say (fastpath_marked).
+    if success and not marked_row:
         generation = Generation.from_settle_body(
             authorization=authorization,
             provider_name=generation_provider_name,
@@ -5144,7 +5210,7 @@ def _settle_gateway_authorization(
             rampart_byok_reference_microdollars=rampart_byok_reference,
         )
         generation_id = generation.id
-    if zero_reap_pending:
+    if zero_reap_pending and not marked_row:
         authorization = _record_zero_reap_settle_route(
             authorization,
             generation=generation,
@@ -5302,6 +5368,10 @@ def _settle_gateway_authorization(
                 exc_info=True,
             )
 
+    if marked_row:
+        return _settle_marked_authorization(
+            authorization, settle_intent=settle_intent, typed_store=_typed_store, settings=settings,
+        )
     # Happy path: the intent, the charge, the done-mark and the benchmark in
     # ONE commit. Any failure (declined, aborted, deadline, unknown outcome)
     # falls through to the durable two-commit settle below; the store method
@@ -6007,6 +6077,7 @@ def _fastpath_front_door(settings: Settings) -> _fastpath.FrontDoorClient | None
             _fastpath_client = _fastpath.FrontDoorClient(
                 _fastpath.SpannerFrontDoors(database),
                 timeout_seconds=settings.fastpath_front_door_timeout_seconds,
+                names_every_row=settings.fastpath_marked_settles,
             )
     return _fastpath_client
 
@@ -6061,6 +6132,7 @@ def _fastpath_admission(
     heartbeat_declared: bool = False,
     hold_is_ceiling: bool = False,
     ceiling: int = 0,
+    admission: str = "",
 ) -> _fastpath.Admitted | None:
     """The pilot's admission, or None for today's path. The region is this
     control plane's own: the front doors are reachable from the region the
@@ -6069,7 +6141,8 @@ def _fastpath_admission(
     (docs/design/fast-admission-streams.md). ``ceiling`` is a stream's
     ceiling above its hold (``fastpath_frontdoor.stream_ceiling``), passed to
     the front door only when set, so with ``fastpath_stream_ceiling`` off the
-    call is the one from before the setting."""
+    call is the one from before the setting. ``admission`` is what a row whose
+    settles may be marked is admitted with, for its envelope to be sealed with."""
     def stream_reason() -> str | None:
         return _fastpath.pilot_stream_reason(
             streams_enabled=settings.fastpath_pilot_streams,
@@ -6128,13 +6201,15 @@ def _fastpath_admission(
         return None
     assert boot_kid is not None
     started = perf_counter()
+    only_when_set: dict[str, Any] = {
+        **({"ceiling": int(ceiling)} if ceiling else {}), **({"admission": admission} if admission else {})}
     admitted = client.authorize(
         workspace_id=workspace_id,
         request=authorization_id,
         estimate=int(estimate),
         stream=stream,
         boot=boot_kid.encode("utf-8"),
-        **({"ceiling": int(ceiling)} if ceiling else {}),
+        **only_when_set,
     )
     logger.info(
         "fastpath pilot authorize %s workspace_id=%s authorization_id=%s ms=%.1f",
@@ -6181,6 +6256,35 @@ def _fastpath_release_after_failure(
         authorization_id,
         terminal.status,
     )
+
+
+def _settle_marked_authorization(
+    authorization: GatewayAuthorization,
+    *,
+    settle_intent: SettleOutboxRow | None,
+    typed_store: Any,
+    settings: Settings,
+) -> dict[str, Any]:
+    """A marked row's settle on the older wire (services/fastpath_marked.py): the
+    lease is asked, and what it decided is the answer. Until it has decided the
+    answer is a 503 and nothing is kept here, since any answer below 400 ends the
+    gateway's copy. `settle_intent` holds the settle's frozen inputs, and is not
+    written."""
+    from trusted_router.services import fastpath_marked
+    from trusted_router.services.async_settle_handler import marked_settle_undecided, unavailable
+
+    if settle_intent is None:
+        raise unavailable("lease_undecided")
+    try:
+        answer = fastpath_marked.settle(
+            _fastpath_front_door(settings), STORE, typed_store, authorization, settle_intent, origin="older",
+            settings=settings,
+        )
+    except fastpath_marked.Undecided as undecided:
+        raise marked_settle_undecided(undecided, authorization.id) from None
+    if not answer.ours:
+        return {"data": _already_settled_gateway_data(answer.authorization)}
+    return {"data": fastpath_marked.finished(answer.authorization, settle_intent)}
 
 
 def _settle_leased_authorization(
@@ -6278,6 +6382,10 @@ def _settle_leased_authorization(
     # A terminal authorization answers its stored disposition and the front
     # door is not asked: a reaped hold ends uncharged at its end of life.
     if enqueued == ENQ_EXISTS_TERMINAL or current.settled:
+        if not current.settled and current.lease_mark is not None:
+            # A refund's intent, done since a settle won. The lease's auditor has
+            # not written that yet, and until then the answer is as it was.
+            return {"data": _intent_durable_gateway_data(authorization, intent)}
         refreshed = current
         if success:
             refreshed = _record_zero_reap_settle_route(
@@ -6977,6 +7085,46 @@ def _select_authorized_endpoint(
     return default_endpoint_for_model(model) if model is not None else None
 
 
+def _marked_endpoint_id(authorization: GatewayAuthorization, body: GatewaySettleRequest) -> str | None:
+    """The endpoint that a marked row's settle is at, of those the row froze, as
+    _select_authorized_endpoint chooses, but never by what today's catalog lists:
+    a retry after a deploy must cost what the first try did. None when the row did
+    not authorize the one that the body names."""
+    endpoint_ids = authorization.candidate_endpoint_ids
+    model_id = body.selected_model_id or authorization.model_id
+    if body.selected_endpoint_id is not None:
+        return body.selected_endpoint_id if body.selected_endpoint_id in endpoint_ids else None
+    # The row's own is the first.
+    return next((each for each in endpoint_ids if each.rpartition("@")[0] == model_id), None)
+
+
+def _marked_settlement_endpoint(authorization: GatewayAuthorization, endpoint_id: str) -> ModelEndpoint | None:
+    """The endpoint of a marked row's settle. One that the catalog no longer has at
+    all is made from its id, and has no price: the row has that. One that takes no
+    new requests is not taken against a heartbeat that names another, while the row
+    is open. None has to have named it: a gateway's stream is heartbeated from
+    before its head, at the endpoint that its settle names, so a heartbeat still on
+    its way names no other, and a settle that waited for one could wait for good.
+    What a row ended with costs nothing at any endpoint."""
+    listed = endpoint_for_id(endpoint_id)
+    if listed is not None:
+        return listed
+    recorded = authorization.selected_endpoint_id
+    if not authorization.settled and recorded not in {None, endpoint_id}:
+        return None
+    kept = _endpoint_for_id_compat(endpoint_id)
+    if kept is not None:
+        return kept
+    named = endpoint_provider_and_model(endpoint_id)
+    if named is None:
+        return None
+    return ModelEndpoint(
+        id=endpoint_id, model_id=named[1], provider=named[0],
+        # A lease admits a request to prepaid endpoints alone.
+        usage_type=UsageType.CREDITS.value,
+    )
+
+
 # The reason= of the designed 503 a settle or refund answers when its
 # authorized endpoint is missing from this process's catalog.
 SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG: UnavailableReason = "endpoint_not_in_this_catalog"
@@ -7265,7 +7413,7 @@ def _native_batch_request_allows_retention(body: dict[str, Any], settings: Setti
 
 
 def _is_native_batch_idempotency_key(idempotency_key: str | None) -> bool:
-    return (idempotency_key or "").startswith("tr-native-batch:")
+    return (idempotency_key or "").startswith(NATIVE_BATCH_IDEMPOTENCY_PREFIX)
 
 
 def _require_native_batch_route_binding(

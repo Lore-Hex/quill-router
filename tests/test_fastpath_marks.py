@@ -19,7 +19,8 @@ from scripts.fastpath import edge_policy_vectors
 from tests.fakes.spanner import make_fake_store
 from tests.test_settle_outbox_drain import _seed_credit
 from trusted_router.config import Settings
-from trusted_router.services import fastpath_marks
+from trusted_router.routes.internal import gateway
+from trusted_router.services import fastpath_marks, fastpath_shares
 from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document
 from trusted_router.storage_gcp_request_records import (
     gateway_authorization_insert_statement,
@@ -39,9 +40,12 @@ PRICES = canonical_pricing_snapshot(endpoint_pricing_document([SimpleNamespace(
     completion_price_microdollars_per_million_tokens=2_000, request_price_microdollars=0)]))
 
 
+STREAMED: dict[str, Any] = {"stage_d_reason": "ok", "stage_d_prompt_tokens": 8, "stage_d_max_output_tokens": 64}
+
+
 def _settings(**changes: Any) -> Settings:
     options: dict[str, Any] = {
-        "environment": "test", "fastpath_full_record": True, "fastpath_pilot_enabled": True,
+        "environment": "test", "fastpath_full_record": True, "fastpath_marked_settles": True, "fastpath_pilot_enabled": True,
         "fastpath_pilot_workspaces": f"{WORKSPACE},{OTHER}", "fastpath_settle_mark_workspaces": WORKSPACE,
         "fastpath_settle_mark_percent": 0,
     }
@@ -53,26 +57,17 @@ def _authorization(number: int = 0, **changes: Any) -> GatewayAuthorization:
         "id": f"gwa-{number:032x}", "workspace_id": WORKSPACE, "key_hash": "kh-marks", "model_id": MODEL,
         "provider": "fixture-provider", "usage_type": UsageType.CREDITS, "estimated_microdollars": 1_000,
         "credit_reservation_id": f"res-{number:032x}", "endpoint_id": ENDPOINT,
-        "candidate_model_ids": [MODEL], "candidate_endpoint_ids": [ENDPOINT], "stage_d_reason": "ok",
-        "pricing_snapshot": PRICES,
+        "candidate_model_ids": [MODEL], "candidate_endpoint_ids": [ENDPOINT], "stage_d_boot_kid": "boot-marks",
+        "pricing_snapshot": PRICES, "fastpath_end_of_life": "2026-12-19T06:00:00Z", **STREAMED,
     }
     return GatewayAuthorization(**{**facts, **changes})
 
 
 def _first_of_share(zero: bool) -> int:
-    return next(n for n in range(1000) if fastpath_marks.held_back(f"gwa-{n:032x}", 8) is zero)
+    return next(n for n in range(1000) if fastpath_shares.held_back(f"gwa-{n:032x}", 8) is zero)
 
 
-@pytest.fixture
-def frozen(monkeypatch: pytest.MonkeyPatch) -> None:
-    """billing_pricing_snapshot's own rules are tests/test_stage_d_*'s. Here it
-    answers whether the row froze prices."""
-    monkeypatch.setattr(
-        fastpath_marks, "billing_pricing_snapshot",
-        lambda a: None if a.pricing_snapshot is None else json.loads(a.pricing_snapshot))
-
-
-def test_a_stream_that_froze_its_prices_is_marked(frozen: None) -> None:
+def test_a_stream_that_froze_its_prices_is_marked() -> None:
     marked = _first_of_share(zero=False)
     assert fastpath_marks.lease_mark(_settings(), _authorization(marked)) == "settle"
     assert fastpath_marks.lease_mark(
@@ -89,25 +84,30 @@ def test_a_stream_that_froze_its_prices_is_marked(frozen: None) -> None:
         "not_streaming", None)),
     {"id": f"gwa-{_first_of_share(zero=True):032x}"},
 ], ids=str)
-def test_any_other_is_not(frozen: None, changes: dict[str, Any]) -> None:
+def test_any_other_is_not(changes: dict[str, Any]) -> None:
     assert fastpath_marks.lease_mark(_settings(), _authorization(_first_of_share(zero=False), **changes)) is None
 
 
-def test_one_that_bills_by_another_rule_is_not_marked() -> None:
-    """billing_pricing_snapshot itself refuses a fee on top of the tokens, which
-    the full record has no place for, and takes the same row without one."""
+@pytest.mark.parametrize("changes", [
+    # A fee on top of the tokens, which the full record has no place for.
+    {"receipt_fee_basis_points": 1200},
+    # What a caller may ask, and no column holds.
+    {"stage_d_max_output_tokens": 2**63}, {"stage_d_prompt_tokens": 2**63}, {"estimated_microdollars": 2**63},
+    {"stage_d_max_output_tokens": 0}, {"idempotency_key": "tr-native-batch:1"}, {"stage_d_boot_kid": None},
+], ids=str)
+def test_one_whose_row_no_read_would_take_is_not_marked(changes: dict[str, Any]) -> None:
     marked = _first_of_share(zero=False)
-    assert fastpath_marks.lease_mark(_settings(), _authorization(marked)) == "settle"
-    assert fastpath_marks.lease_mark(_settings(), _authorization(marked, receipt_fee_basis_points=1200)) is None
+    assert fastpath_marks.lease_mark(_settings(), _authorization(marked, stage_d_max_output_tokens=2**63 - 1)) == "settle"
+    assert fastpath_marks.lease_mark(_settings(), _authorization(marked, **changes)) is None
 
 
 def test_a_share_is_a_hundredth_and_each_step_has_its_own() -> None:
     ids = [f"gwa-{n:032x}" for n in range(10_000)]
-    settles = {i for i in ids if fastpath_marks.held_back(i, 8)}
-    later = {i for i in ids if fastpath_marks.held_back(i, 11)}
+    settles = {i for i in ids if fastpath_shares.held_back(i, 8)}
+    later = {i for i in ids if fastpath_shares.held_back(i, 11)}
     assert 60 < len(settles) < 140 and 60 < len(later) < 140
     assert len(settles & later) < 10
-    assert {fastpath_marks.share(i, 8) for i in ids} == set(range(100))
+    assert {fastpath_shares.share(i, 8) for i in ids} == set(range(100))
 
 
 def test_the_percent_only_grows_who_is_marked() -> None:
@@ -115,7 +115,7 @@ def test_the_percent_only_grows_who_is_marked() -> None:
     up takes none back."""
     ids = [f"ws-{n}" for n in range(500)]
     marked = [
-        {w for w in ids if fastpath_marks.marks_settles_of(w, workspaces=frozenset(), percent=percent)}
+        {w for w in ids if fastpath_shares.marks_settles_of(w, workspaces=frozenset(), percent=percent)}
         for percent in (0, 1, 10, 50, 100)]
     assert all(a < b for a, b in zip(marked, marked[1:], strict=False))
     assert not marked[0] and marked[-1] == set(ids)
@@ -123,8 +123,10 @@ def test_the_percent_only_grows_who_is_marked() -> None:
 
 @pytest.mark.parametrize(("changes", "message"), [
     ({"fastpath_full_record": False}, "require fastpath_full_record"),
-    ({"fastpath_full_record": False, "fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 1},
-     "require fastpath_full_record"),
+    ({"fastpath_marked_settles": False}, "require fastpath_marked_settles"),
+    ({"fastpath_full_record": False, "fastpath_settle_mark_workspaces": ""}, "require fastpath_full_record"),
+    ({"fastpath_marked_settles": False, "fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 1},
+     "require fastpath_marked_settles"),
     ({"fastpath_settle_mark_workspaces": "ws-elsewhere"}, "one the pilot covers"),
     ({"client_events_synthetic_workspace_ids": [WORKSPACE]}, "covers no probe's workspace"),
     ({"async_settle_shadow_workspaces": WORKSPACE}, "not one async settle shadows"),
@@ -165,18 +167,18 @@ def test_the_settings_mark_none_unless_told(monkeypatch: pytest.MonkeyPatch) -> 
         == {WORKSPACE, OTHER}
 
 
-def test_the_mark_is_the_columns_and_never_the_payloads() -> None:
+def test_the_mark_is_in_the_column_and_in_the_payload() -> None:
     marked = _authorization(lease_mark="settle")
     sql, params, types = gateway_authorization_insert_statement(
         param_types, marked, created_at=NOW, lease_id=LEASE_ID)
     assert "lease_id, lease_mark" in sql and "@lease_id, @lease_mark" in sql
     assert (params["lease_id"], params["lease_mark"], types["lease_mark"]) == (LEASE_ID, "settle", param_types.STRING)
-    assert "lease_mark" not in json.loads(params["payload"])
-    # A row with no mark has the same payload, and its column is NULL.
+    # A row with no mark has the same payload but for it, and its column is NULL.
     _, unmarked, _ = gateway_authorization_insert_statement(
         param_types, dataclasses.replace(marked, lease_mark=None), created_at=NOW, lease_id=LEASE_ID)
-    assert unmarked["payload"] == params["payload"] and unmarked["lease_mark"] is None
-    # A payload that says it is marked says nothing.
+    assert json.loads(params["payload"]) == {**json.loads(unmarked["payload"]), "lease_mark": "settle"}
+    assert "lease_mark" not in json.loads(unmarked["payload"]) and unmarked["lease_mark"] is None
+    # What is read is the column's.
     assert "lease_mark" not in merge_authorization_typed_columns({"lease_mark": "settle"}, {"lease_mark": None})
     assert merge_authorization_typed_columns({}, {"lease_mark": "settle"})["lease_mark"] == "settle"
 
@@ -209,7 +211,7 @@ def test_the_row_keeps_the_mark_it_was_admitted_with(mark: str | None) -> None:
             has_credit_candidate=True, reservation_usage_type="Credits", model_id=MODEL, provider="fixture-provider",
             requested_model_id=MODEL, candidate_model_ids=[MODEL], region="us-central1", endpoint_id=ENDPOINT,
             candidate_endpoint_ids=[ENDPOINT], idempotency_key=key_of, idempotency_fingerprint="f" * 64,
-            skip_key_limit=True, stage_d_boot_kid="boot-marks", fastpath_mark=ask, **leased,
+            skip_key_limit=True, stage_d_boot_kid="boot-marks", pricing_snapshot=PRICES, fastpath_mark=ask, **STREAMED, **leased,
         )
 
     leased = {"fastpath_envelope": "ENVELOPE", "fastpath_end_of_life": "2026-12-19T06:00:00Z",
@@ -219,14 +221,24 @@ def test_the_row_keeps_the_mark_it_was_admitted_with(mark: str | None) -> None:
     assert database.gateway_authorizations[first.id]["lease_mark"] == mark
     _, again = authorize("settle" if mark is None else None, 2, **leased)
     assert again.id == first.id and again.lease_mark == mark
+    # The lease is told beside the mark that names it, and only there.
+    assert first.lease_id == again.lease_id == (LEASE_ID if mark else None)
     assert asked == [first.id]
-    for payload in (database.gateway_authorizations[first.id]["payload"], None):
-        database.gateway_authorizations[first.id]["payload"] = payload
-        with database.snapshot() as reader:
-            read = read_gateway_authorization(reader, param_types, first.id)
-        assert read is not None and read.lease_mark == mark
+    with database.snapshot() as reader:
+        read = read_gateway_authorization(reader, param_types, first.id)
+    assert read is not None and read.lease_mark == mark
     # A lease whose id the front door did not tell, and no lease at all.
     for number, admitted in ((3, {**leased, "fastpath_lease_id": None}), (4, {})):
         _, row = authorize("settle", number, key_of=f"marks-key-{number}", **admitted)
         assert row.id == f"gwa-{number:032x}" and row.lease_mark is None and asked == [first.id]
         assert (row.fastpath_envelope is None) is (number == 4)
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_a_router_names_every_row_once_it_answers_marked_settles(monkeypatch: pytest.MonkeyPatch, marked: bool) -> None:
+    """A front door from before marks refuses a call that names one."""
+    monkeypatch.setattr(gateway, "_fastpath_client", None)
+    monkeypatch.setattr(gateway, "STORE", SimpleNamespace(_database=object()))
+    changes = {} if marked else {"fastpath_settle_mark_workspaces": "", "fastpath_marked_settles": False}
+    client = gateway._fastpath_front_door(_settings(**changes))
+    assert client is not None and client.names_every_row is marked

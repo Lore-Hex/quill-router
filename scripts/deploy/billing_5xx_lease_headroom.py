@@ -45,14 +45,15 @@ all. Its mark (_log_heartbeat_owner_retry):
 The other heartbeat 503s (no front door client, no front door answering in
 the budget, a basis that failed, the kill switch) are unmarked and count.
 
-One settle 503 is excused the same way: a leased snapshot settle whose
+One settle 503 is excused the same way: a leased snapshot settle, or a marked
+row's settle on either wire (services/fastpath_marked.py), whose
 fast-path front door answered `failed` to the settle terminal
 (services/fastpath_settle.forward_terminal: terminal.status == frontdoor.FAILED),
 because its full-record publish or owner call failed and the gateway retries
 on the same settlement identity. At most SETTLE_UNAVAILABLE_ALLOWANCE of them
 are excused per gate call (TR_BILLING_5XX_SETTLE_UNAVAILABLE_ALLOWANCE), and
 more fails at once (exit 3), for the same reason as heartbeats. Its mark
-(routes/settlements.py, _log_settle_frontdoor_failed):
+(routes/settlements.py, log_settle_frontdoor_failed):
 
     INFO trusted_router.routes.settlements billing.settle_frontdoor_failed ... trace=<32 hex>
 

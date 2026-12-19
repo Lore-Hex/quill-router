@@ -20,6 +20,7 @@ import (
 	"cloud.google.com/go/spanner"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -113,7 +114,7 @@ var (
 		stage_d_max_output_tokens finalization_outcome finalized_cost_microdollars finalized_usage_type
 		finalized_generation_id finalized_model_id finalized_provider finalized_region finalized_input_tokens
 		finalized_output_tokens finalized_reasoning_tokens finalized_cached_input_tokens fastpath_envelope
-		fastpath_end_of_life zero_reap_at`)
+		fastpath_end_of_life lease_mark zero_reap_at`)
 	generationMembers = members(`id request_id workspace_id key_hash model provider_name app tokens_prompt
 		tokens_completion total_cost_microdollars usage_type speed_tokens_per_second finish_reason status streamed app_id
 		rampart_byok_reference_microdollars app_markup_microdollars custom_model_markup_microdollars usage_estimated
@@ -621,6 +622,16 @@ func (c *settleCompare) hold(payload map[string]any) (SealedHold, bool) {
 	return hold, opened && hold.Auth == c.s.leaseAuth && hold.Lease == c.s.lease
 }
 
+// admittedWith is what the authorization says it was admitted with, as its
+// envelope is sealed with it.
+func (c *settleCompare) admittedWith() string {
+	rec, auth := c.rec, c.admission
+	key, _ := auth["idempotency_key"].(string)
+	fingerprint, _ := auth["idempotency_fingerprint"].(string)
+	reservation, _ := auth["credit_reservation_id"].(string)
+	return marks.Admission(c.id, reservation, gwauth.ScopeOf(c.s.lease.Workspace, rec.keyHash, key), fingerprint, rec.estimate)
+}
+
 // compare holds a settle's full record to what its lease's pack says won and to
 // itself, and Python's rows to the record. A payload of the record that cannot
 // be read hides nothing of the row's: that one is held to the same facts in its
@@ -803,8 +814,19 @@ func (c *settleCompare) holdAdmission(prefix string, settled bool) {
 		}
 		diffs.when(hold.Stream && auth["stage_d_max_output_tokens"] == number(0), prefix+"stage_d_max_output_tokens")
 		diffs.when(!endsAt(auth["fastpath_end_of_life"], hold.EndOfLife), prefix+"fastpath_end_of_life")
+		// A settle of a marked row is asked of its lease only if the row is as
+		// it was admitted, so its envelope always says how that was.
+		diffs.when((hold.Admission != "" || c.rows.auths[c.id].LeaseMark.Valid) && hold.Admission != c.admittedWith(), prefix+"fastpath_envelope")
 	} else {
 		diffs.add(prefix + "fastpath_envelope")
+	}
+	// Whose the records are is written with the row in both places.
+	if row, found := c.rows.auths[c.id]; found {
+		var mark any
+		if row.LeaseMark.Valid {
+			mark = row.LeaseMark.StringVal
+		}
+		diffs.when(auth["lease_mark"] != mark, prefix+"lease_mark")
 	}
 	c.holdCandidates(prefix)
 	diffs.when(!given(auth["stage_d_boot_kid"]), prefix+"stage_d_boot_kid")

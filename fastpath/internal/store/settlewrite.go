@@ -74,6 +74,9 @@ type WonSettle struct {
 	Rows *SettleRows
 	// Unwritable is the caller's reason to quarantine it.
 	Unwritable string
+	// Marked is whether the row's payload says that it is marked. No row with a
+	// mark in either place is Python's to write.
+	Marked bool
 }
 
 // SettleRows are the rows of a full record (section 4.3), as Python would have
@@ -597,10 +600,12 @@ func settleTheRest(ctx context.Context, txn *spanner.ReadWriteTransaction, won [
 			result.Done = SettleAlready
 		case got.settled:
 			quarantine(QuarantineSettledOtherwise)
-		case !got.marked:
+		case !got.marked && !w.Marked:
 			result.Done = SettleUnmarked
 		case w.Rows == nil:
 			quarantine(w.Unwritable)
+		case !got.marked:
+			quarantine(QuarantineNotItsRow)
 		default:
 			quarantine(QuarantineReservation)
 		}

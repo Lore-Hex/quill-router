@@ -27,8 +27,8 @@ const maxBody = 4 << 20
 
 // Handler serves a node: its front door's requests and relays, if it has a
 // front door, and its owner's part, if it has an owner. POST /owner/terminal
-// clears Digest unless fd is non-nil with Config.AnswerDigest on, so one
-// switch covers both node-to-node and front-door-to-client answers.
+// and /owner/decided clear Digest unless fd is non-nil with Config.AnswerDigest
+// on, so one switch covers both node-to-node and front-door-to-client answers.
 func Handler(fd *FrontDoor, local *Local) http.Handler {
 	mux := http.NewServeMux()
 	if fd != nil {
@@ -61,12 +61,17 @@ func Handler(fd *FrontDoor, local *Local) http.Handler {
 		mux.HandleFunc("POST /owner/heartbeat", serve(func(ctx context.Context, req OwnerHeartbeat) (HeartbeatAnswer, error) {
 			return local.Heartbeat(ctx, req), nil
 		}))
-		mux.HandleFunc("POST /owner/terminal", serve(func(ctx context.Context, req OwnerTerminal) (OwnerTerminalAnswer, error) {
-			ans := local.Terminal(ctx, req)
+		told := func(ans OwnerTerminalAnswer) (OwnerTerminalAnswer, error) {
 			if fd == nil || !fd.cfg.AnswerDigest {
 				ans.Digest = nil
 			}
 			return ans, nil
+		}
+		mux.HandleFunc("POST /owner/terminal", serve(func(ctx context.Context, req OwnerTerminal) (OwnerTerminalAnswer, error) {
+			return told(local.Terminal(ctx, req))
+		}))
+		mux.HandleFunc("POST /owner/decided", serve(func(ctx context.Context, req OwnerDecided) (OwnerTerminalAnswer, error) {
+			return told(local.Decided(ctx, req))
 		}))
 		mux.HandleFunc("GET /owner/ping", func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
@@ -93,7 +98,7 @@ const (
 )
 
 var (
-	heartbeatOfKnownKeys    = []string{"Envelope", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint"}
+	heartbeatOfKnownKeys    = []string{"Envelope", "Row", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint"}
 	ownerHeartbeatKnownKeys = []string{"Lease", "Auth", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint"}
 	heartbeatNoNullKeys     = []string{"Echoed", "EchoGranted", "Counts", "Endpoint"}
 	relayHeartbeatKeys      = []string{"Owner", "Request"}
@@ -411,12 +416,27 @@ func validateDigest(digest []byte, allowed bool) error {
 	return nil
 }
 
+// validateUncharged refuses an end that charges nothing and tells an amount.
+func validateUncharged(kind record.Kind, outcome string, amount int64) error {
+	if amount != 0 && (kind == record.Refund || kind == record.Release || outcome == dispositions[record.Refund] ||
+		outcome == dispositions[record.Release]) {
+		return errors.New("frontdoor: an end that is not charged tells an amount")
+	}
+	return nil
+}
+
 func validateOwnerTerminalContext(a OwnerTerminalAnswer, chargePresent bool) error {
 	if a.Status == "" {
 		return errors.New("frontdoor: missing answer status")
 	}
 	if a.Status == Won && !chargePresent {
 		return errors.New("frontdoor: won answer requires charge")
+	}
+	if (a.Kind != "" || a.Charge != 0) && a.Status != Won {
+		return errors.New("frontdoor: an answer's status has no such fields")
+	}
+	if err := validateUncharged(a.Kind, "", a.Charge); err != nil {
+		return err
 	}
 	if err := validateDigest(a.Digest, a.Status == Won && (a.Kind == record.Settle || a.Kind == record.Reap)); err != nil {
 		return err
@@ -437,23 +457,22 @@ func validateTerminalContext(a TerminalAnswer, chargePresent, costPresent bool) 
 	if (a.Status == Won && !chargePresent) || (a.CostKnown && !costPresent) {
 		return errors.New("frontdoor: won answer requires charge, and a known cost its cost")
 	}
+	if ((a.Kind != "" || a.Charge != 0) && a.Status != Won) ||
+		((a.Outcome != "" || a.CostKnown || a.Cost != 0) && a.Status != Settled) {
+		return errors.New("frontdoor: an answer's status has no such fields")
+	}
+	// One of the two is nothing, by the status.
+	if err := validateUncharged(a.Kind, a.Outcome, a.Charge+a.Cost); err != nil {
+		return err
+	}
 	if err := validateDigest(a.Digest, (a.Status == Won && (a.Kind == record.Settle || a.Kind == record.Reap)) ||
 		(a.Status == Settled && (a.Outcome == outcomeSettled || a.Outcome == outcomeReapedSnapshot))); err != nil {
 		return err
 	}
 	if a.Kind == record.Reap {
-		if a.Outcome != "" || a.CostKnown || a.Cost != 0 {
-			return errors.New("frontdoor: won reap cannot carry disposition fields")
-		}
 		return validateWonReap(a.Status, a.Charge, a.SnapshotSeq, a.Snapshot)
 	}
 	if a.Outcome == outcomeReapedSnapshot {
-		if a.Status != Settled {
-			return errors.New("frontdoor: reaped_snapshot outcome requires settled status")
-		}
-		if a.Kind != "" || a.Charge != 0 {
-			return errors.New("frontdoor: settled reap cannot carry terminal winner fields")
-		}
 		return validateSettledReap(a.Cost, a.CostKnown, a.SnapshotSeq, a.Snapshot)
 	}
 	if a.SnapshotSeq != nil || a.Snapshot != nil {
@@ -477,6 +496,9 @@ func validateDispositionContext(a DispositionAnswer) error {
 			return errors.New("frontdoor: non-settled disposition cannot carry outcome, cost or snapshot fields")
 		}
 		return nil
+	}
+	if err := validateUncharged("", a.Outcome, a.Cost); err != nil {
+		return err
 	}
 	if a.Outcome == outcomeReapedSnapshot {
 		return validateSettledReap(a.Cost, a.CostKnown, a.SnapshotSeq, a.Snapshot)
@@ -621,6 +643,12 @@ func (h HTTPOwners) Heartbeat(ctx context.Context, address string, req OwnerHear
 func (h HTTPOwners) Terminal(ctx context.Context, address string, req OwnerTerminal) (OwnerTerminalAnswer, error) {
 	var a OwnerTerminalAnswer
 	return a, post(ctx, h.Client, h.Scheme, address, "/owner/terminal", req, &a)
+}
+
+// Decided asks the owner at address.
+func (h HTTPOwners) Decided(ctx context.Context, address string, req OwnerDecided) (OwnerTerminalAnswer, error) {
+	var a OwnerTerminalAnswer
+	return a, post(ctx, h.Client, h.Scheme, address, "/owner/decided", req, &a)
 }
 
 // Ping reaches the owner at address.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -17,7 +18,10 @@ from trusted_router.stage_d import (
     parse_pricing_snapshot,
 )
 from trusted_router.storage_gcp_io import run_in_transaction_with_retry
-from trusted_router.storage_gcp_request_records import read_gateway_authorization
+from trusted_router.storage_gcp_request_records import (
+    AuthorizationDataError,
+    read_gateway_authorization,
+)
 
 HeartbeatReason = Literal[
     "unknown_authorization",
@@ -101,10 +105,13 @@ def heartbeat_gateway_atomic(
                 return reject("stale_seq")
             if stored_seq == 0:
                 return reject("stale_seq")
-            stored_usage = delivered_usage_counts(authorization.delivered_usage)
+            if (authorization.delivered_usage, authorization.selected_endpoint_id) != (
+                    delivered_usage, selected_endpoint_id):
+                # The hash is of both. What is forwarded is this heartbeat's, and its
+                # charge must be of what the row kept.
+                raise _unlike_its_heartbeat(authorization)
             document = parse_pricing_snapshot(authorization.pricing_snapshot)
             cap_micro = _cap_micro(authorization)
-            stored_endpoint_id = str(authorization.selected_endpoint_id)
             return HeartbeatResult(
                 accepted=True,
                 seq=seq,
@@ -113,17 +120,19 @@ def heartbeat_gateway_atomic(
                 running_micro=delivered_usage_charge_microdollars(
                     authorization,
                     document,
-                    _selected_provider(authorization, stored_endpoint_id),
-                    stored_endpoint_id,
-                    stored_usage,
+                    _selected_provider(authorization, selected_endpoint_id),
+                    selected_endpoint_id,
+                    usage,
                 ),
                 replay=True,
             )
 
+        # First, so that a row that cannot be read is a retry, which the gateway
+        # makes while it has time to, and not an end.
+        stored_usage = _kept_usage(authorization, stored_seq, usage)
         if seq > 1 and selected_endpoint_id != authorization.selected_endpoint_id:
             return reject("endpoint_mismatch")
-        stored_usage = delivered_usage_counts(authorization.delivered_usage)
-        if any(int(usage[name]) < int(stored_usage[name]) for name in usage):
+        if any(int(usage[name]) < stored_usage[name] for name in usage):
             return reject("usage_regression")
         if _usage_exceeds_authorized_tokens(authorization, usage, selected_endpoint_id):
             return reject("usage_exceeds_cap")
@@ -213,6 +222,29 @@ def heartbeat_gateway_atomic(
         )
     except _RollbackHeartbeat as rejected:
         return rejected.result
+
+
+def _unlike_its_heartbeat(authorization: Any) -> AuthorizationDataError:
+    broken = AuthorizationDataError("authorization's delivered usage is not as its heartbeat left it")
+    broken.owner, broken.authorization_id = (authorization.workspace_id, authorization.key_hash), authorization.id
+    return broken
+
+
+def _kept_usage(authorization: Any, stored_seq: int, named: Iterable[str]) -> dict[str, int]:
+    """What the row's last heartbeat delivered, by the counts that the next one
+    names, each of which every heartbeat writes."""
+    if stored_seq < 1:
+        if authorization.delivered_usage is not None:
+            raise _unlike_its_heartbeat(authorization)
+        return dict.fromkeys(named, 0)
+    try:
+        kept = json.loads(authorization.delivered_usage)
+        counts = {name: kept[name] for name in named}
+    except (ValueError, TypeError, LookupError, RecursionError) as exc:
+        raise _unlike_its_heartbeat(authorization) from exc
+    if any(type(count) is not int or count < 0 for count in counts.values()):
+        raise _unlike_its_heartbeat(authorization)
+    return counts
 
 
 def delivered_usage_counts(value: str | None) -> dict[str, int]:

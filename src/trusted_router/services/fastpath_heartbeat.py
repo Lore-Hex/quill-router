@@ -22,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from trusted_router.services import fastpath_frontdoor as frontdoor
+from trusted_router.services.fastpath_settle import row_of
 from trusted_router.stage_d import billing_pricing_snapshot, parse_pricing_snapshot
 from trusted_router.storage_models import GatewayAuthorization
 
@@ -164,6 +165,7 @@ def forward(
             basis=first_basis,
             counts=counts if send_fields else None,
             endpoint=selected_endpoint_id if send_fields else None,
+            row=row_of(authorization, every=client.names_every_row),
         )
     except frontdoor.FrontDoorUnavailable as exc:
         logger.warning(

@@ -451,6 +451,23 @@ func (l *Lease) Refund(ctx context.Context, auth string) (Outcome, error) {
 	return l.terminal(ctx, auth, record.Refund, 0, nil, record.SettleOrigin{})
 }
 
+// Decided is the outcome the lease decided for auth, and whether it has: as a
+// terminal sent again is answered, once the decision's record is acknowledged
+// before the cutoff. It has none for a hold still open, for one the lease never
+// had, and while the lease's order is still to say. It decides nothing.
+func (l *Lease) Decided(ctx context.Context, auth string) (Outcome, bool) {
+	l.mu.Lock()
+	d := l.decided[auth]
+	if d == nil {
+		l.mu.Unlock()
+		return Outcome{}, false
+	}
+	s, out := d.sent, d.outcome()
+	l.mu.Unlock()
+	out, err := l.terminalAnswer(ctx, s, out)
+	return out, err == nil && !out.Recorded
+}
+
 func (d *decision) outcome() Outcome {
 	out := Outcome{Kind: d.kind, Charge: d.charge}
 	if d.kind == record.Settle || d.kind == record.Reap {

@@ -1478,6 +1478,11 @@ func (o owners) Terminal(ctx context.Context, address string, req frontdoor.Owne
 	return o.at(address).Terminal(ctx, address, req)
 }
 
+func (o owners) Decided(ctx context.Context, address string, req frontdoor.OwnerDecided) (
+	frontdoor.OwnerTerminalAnswer, error) {
+	return o.at(address).Decided(ctx, address, req)
+}
+
 func (o owners) Ping(ctx context.Context, address string) error {
 	return o.at(address).Ping(ctx, address)
 }
@@ -1575,6 +1580,11 @@ func (lo *localOwner) Terminal(ctx context.Context, _ string, req frontdoor.Owne
 	frontdoor.OwnerTerminalAnswer, error) {
 	req.Digest = slices.Clone(req.Digest)
 	return callLocal(ctx, lo, func(l *frontdoor.Local) frontdoor.OwnerTerminalAnswer { return l.Terminal(ctx, req) })
+}
+
+func (lo *localOwner) Decided(ctx context.Context, _ string, req frontdoor.OwnerDecided) (
+	frontdoor.OwnerTerminalAnswer, error) {
+	return callLocal(ctx, lo, func(l *frontdoor.Local) frontdoor.OwnerTerminalAnswer { return l.Decided(ctx, req) })
 }
 
 func (lo *localOwner) Ping(ctx context.Context, _ string) error {
@@ -1689,7 +1699,7 @@ func ownerTallyLine(t owner.Tally, c settlelog.Calls) string {
 func (c Config) openHold(sealed string) (auditor.SealedHold, bool) {
 	e, err := frontdoor.OpenWith(append([][]byte{c.Key}, c.AcceptKeys...), sealed)
 	return auditor.SealedHold{Auth: e.Auth, Lease: store.LeaseRef{Workspace: e.Workspace, LeaseID: e.Lease},
-		Estimate: e.Estimate, Stream: e.Stream, EndOfLife: e.EndOfLife}, err == nil
+		Estimate: e.Estimate, Stream: e.Stream, EndOfLife: e.EndOfLife, Admission: e.Admission}, err == nil
 }
 
 // frontDoorTallyLine is the front door's period line: the settles whose

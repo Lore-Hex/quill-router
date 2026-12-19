@@ -70,6 +70,8 @@ type OwnerAuthorize struct {
 	OpenHeartbeat bool `json:",omitempty"`
 	// Ceiling is the authorize's, sent only when set (AuthorizeOf).
 	Ceiling int64 `json:",omitempty"`
+	// Admission is the authorize's, sent only when set (AuthorizeOf).
+	Admission string `json:",omitempty"`
 }
 
 // OwnerAdmitted is an owner's answer to an authorize: Admitted with the
@@ -122,6 +124,14 @@ type OwnerTerminal struct {
 	PublishAcked time.Time `json:",omitzero"`
 }
 
+// OwnerDecided asks an owner what it decided for an authorization, which
+// decides nothing. The answer is a terminal's (OwnerTerminalAnswer): Won with
+// the winner, or Pending while the owner has none to tell.
+type OwnerDecided struct {
+	Lease string
+	Auth  string
+}
+
 // OwnerTerminalAnswer is an owner's answer to a terminal: Won with the
 // winner's kind and charge, a reap's heartbeat (TerminalAnswer), and for a
 // settle or a reap the winning full record's SHA-256 (Config.AnswerDigest);
@@ -142,6 +152,7 @@ type Owners interface {
 	Authorize(ctx context.Context, address string, req OwnerAuthorize) (OwnerAdmitted, error)
 	Heartbeat(ctx context.Context, address string, req OwnerHeartbeat) (HeartbeatAnswer, error)
 	Terminal(ctx context.Context, address string, req OwnerTerminal) (OwnerTerminalAnswer, error)
+	Decided(ctx context.Context, address string, req OwnerDecided) (OwnerTerminalAnswer, error)
 	Ping(ctx context.Context, address string) error
 }
 
@@ -208,6 +219,11 @@ func (d Direct) Heartbeat(ctx context.Context, address string, req OwnerHeartbea
 func (d Direct) Terminal(ctx context.Context, address string, req OwnerTerminal) (OwnerTerminalAnswer, error) {
 	req.Digest = slices.Clone(req.Digest)
 	return call(ctx, d, address, func(l *Local) OwnerTerminalAnswer { return l.Terminal(ctx, req) })
+}
+
+// Decided asks the owner at address.
+func (d Direct) Decided(ctx context.Context, address string, req OwnerDecided) (OwnerTerminalAnswer, error) {
+	return call(ctx, d, address, func(l *Local) OwnerTerminalAnswer { return l.Decided(ctx, req) })
 }
 
 // Ping reaches the owner at address.

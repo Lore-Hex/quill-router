@@ -3,8 +3,10 @@ forward it to the fast path's front door (docs/design/fast-admission-pilot.md).
 
 The route makes the terminal durable first (today's settle-outbox intent),
 then asks the front door; the drain asks again later for an intent the front
-door had not decided. Both read the answer the same way: the records say
-what the fast path decided, never what the route asked.
+door had not decided. A marked row's settle (fastpath_marked) has no intent: the
+lease is asked first, with the record that its auditor writes the rows from, and
+the gateway's copy is all there is until it answers. Either way the answer is read
+alike: the records say what the fast path decided, never what the route asked.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ import base64
 import copy
 import dataclasses
 import datetime as dt
+import hashlib
 import json
 import logging
 import time
@@ -22,10 +25,13 @@ from types import SimpleNamespace
 from typing import Any
 
 from trusted_router.services import fastpath_frontdoor as frontdoor
+from trusted_router.services import fastpath_marks
+from trusted_router.storage_codec import fits_a_row
 from trusted_router.storage_models import (
     GatewayAuthorization,
     Generation,
     ProviderBenchmarkSample,
+    SettleOutboxRow,
     authorization_is_synthetic,
 )
 from trusted_router.types import SettleOrigin, UsageType
@@ -74,6 +80,9 @@ class Decision:
     zero_reap: bool = False
     # The answer's snapshot when outcome is REAPED_SNAPSHOT.
     reap_snapshot: frontdoor.ReapSnapshot | None = None
+    # Whether the settle that won is the one this call sent, by the SHA-256 of
+    # its record; None when the answer does not say which won, or none did.
+    ours: bool | None = None
 
 
 REAPED_SNAPSHOT = "reaped_snapshot"
@@ -100,8 +109,23 @@ class Undecided(Exception):
         self.frontdoor_recorded = frontdoor_recorded
 
 
+class Unrecordable(Undecided):
+    """A marked row's settle that makes no record its auditor would write by: the
+    lease was not asked, and is not until what made it so is mended."""
+
+
+class SettleWon(Undecided):
+    """A settle won over this refund, or had before it, at `charge`. To a row whose
+    settle Python writes that is undecided: the settle's own intent records it. A
+    marked row has no such intent, and its auditor writes the records."""
+
+    def __init__(self, message: str, *, charge: int) -> None:
+        super().__init__(message)
+        self.charge = charge
+
+
 def _read_reap(
-    authorization_id: str,
+    authorization: GatewayAuthorization,
     answer: frontdoor.Terminal | frontdoor.Disposition,
     *,
     kind: str | None = None,
@@ -111,7 +135,9 @@ def _read_reap(
     """Read a reap answer from its snapshot sequence and snapshot alone.
 
     Returns None when the reap is undecided (no sequence, or a positive
-    sequence without a snapshot, which is logged as an error once per attempt).
+    sequence without a snapshot, or one of a marked row that no read of the row
+    would take the records of: at an endpoint that it did not let in, or of counts
+    that no row holds; each is logged as an error once per attempt).
     Contradictory sequences, costs and snapshot charges are refused earlier by
     fastpath_frontdoor._read_answer. Never reads the row's heartbeat fields,
     which may hold an unforwarded heartbeat.
@@ -131,7 +157,21 @@ def _read_reap(
     if snapshot is None:
         logger.error(
             "fastpath leased reap without a snapshot authorization_id=%s snapshot_seq=%d",
-            authorization_id,
+            authorization.id,
+            seq,
+        )
+        return None
+    if authorization.lease_mark is not None and snapshot.endpoint not in authorization.candidate_endpoint_ids:
+        logger.error(
+            "fastpath leased reap at an endpoint its row did not let in authorization_id=%s snapshot_seq=%d",
+            authorization.id,
+            seq,
+        )
+        return None
+    if authorization.lease_mark is not None and not frontdoor.counts_fit(snapshot.counts):
+        logger.error(
+            "fastpath leased reap of counts that no row holds authorization_id=%s snapshot_seq=%d",
+            authorization.id,
             seq,
         )
         return None
@@ -139,7 +179,7 @@ def _read_reap(
     if kind is not None and priced is not None:
         logger.warning(
             "fastpath pilot terminal after a reap authorization_id=%s kind=%s cost=%d priced=%d",
-            authorization_id,
+            authorization.id,
             kind,
             snapshot_charge,
             priced,
@@ -151,6 +191,18 @@ def _read_reap(
         outcome=REAPED_SNAPSHOT,
         reap_snapshot=snapshot,
     )
+
+
+def disposed(authorization: GatewayAuthorization, answer: frontdoor.Disposition) -> Decision | None:
+    """The decision that a disposition tells of, with no generation; None for one
+    still pending, which has no outcome, or told without what its records need."""
+    if answer.outcome == REAPED_SNAPSHOT:
+        return _read_reap(authorization, answer)
+    if answer.outcome in REFUNDED_OUTCOMES:
+        return Decision(success=False, charge=0, generation=None)
+    if answer.outcome == "settled" and answer.cost_known:
+        return Decision(success=True, charge=answer.cost, generation=None)
+    return None
 
 
 def charge_for(*, success: bool, actual_cost: int, selected_usage_type: UsageType | str) -> int:
@@ -236,6 +288,27 @@ def full_record(authorization: GatewayAuthorization, *, generation: Generation |
     ).encode("utf-8")
 
 
+def finished_at(authorization: GatewayAuthorization, generation: Generation | None) -> str:
+    """When a settle ended: the row's time and what the settle says elapsed. The
+    auditor writes the generation itself at the row's time, as Python does."""
+    from trusted_router.storage_gcp_generation_records import _timestamp
+    from trusted_router.storage_gcp_request_records import _payload_timestamp
+
+    ended = _timestamp(authorization.created_at)
+    if (
+        generation is not None
+        and generation.elapsed_milliseconds is not None
+        and generation.elapsed_milliseconds > 0
+    ):
+        try:
+            ended = ended + dt.timedelta(milliseconds=int(generation.elapsed_milliseconds))
+        except OverflowError:
+            # An elapsed time past what a timestamp holds, which the settle's
+            # schema allows: the row's own time, the same on every path.
+            pass
+    return str(_payload_timestamp(ended))
+
+
 def full_record_v1(
     authorization: GatewayAuthorization,
     *,
@@ -247,10 +320,7 @@ def full_record_v1(
     statements would bind if the lease books ``charge``, with fixed fields in a
     fixed order and times derived from the row and settle rather than the clock."""
     from trusted_router.storage_gcp_analytics_outbox import SpannerAnalyticsOutbox
-    from trusted_router.storage_gcp_generation_records import (
-        _timestamp,
-        generation_insert_statement,
-    )
+    from trusted_router.storage_gcp_generation_records import generation_insert_statement
     from trusted_router.storage_gcp_operational_analytics_outbox import (
         SpannerOperationalAnalyticsOutbox,
     )
@@ -260,22 +330,10 @@ def full_record_v1(
     )
 
     booked = int(charge)
-    created = _timestamp(authorization.created_at)
-    if (
-        generation is not None
-        and generation.elapsed_milliseconds is not None
-        and generation.elapsed_milliseconds > 0
-    ):
-        try:
-            created = created + dt.timedelta(milliseconds=int(generation.elapsed_milliseconds))
-        except OverflowError:
-            # An elapsed time past what a timestamp holds, which the settle's
-            # schema allows: the row's own time, the same on every path.
-            pass
-    finished_at = str(_payload_timestamp(created))
+    ended = finished_at(authorization, generation)
     recorded = _recorded_generation(generation, booked_success=True, booked=booked)
     if recorded is not None:
-        recorded = dataclasses.replace(recorded, created_at=finished_at)
+        recorded = dataclasses.replace(recorded, created_at=ended)
     composed = compose_leased_finalization(
         authorization,
         success=True,
@@ -342,7 +400,7 @@ def full_record_v1(
             "charge": booked,
             "estimate": int(authorization.estimated_microdollars),
             "usage_type": str(composed.usage_type),
-            "finished_at": finished_at,
+            "finished_at": ended,
             "authorization": authorization_record,
             "generation": generation_record,
             "activity": activity_record,
@@ -377,6 +435,75 @@ def record_or_short(authorization_id: str, make: Callable[[], bytes]) -> bytes |
         return None
 
 
+def marked_record(authorization: GatewayAuthorization, *, generation: Generation | None, charge: int) -> bytes:
+    """The full record of a marked row's settle. The lease's auditor writes the
+    rows from it and has nothing else to, so one it would not write by is never
+    sent, short or whole: the lease would have charged it by then. Raises
+    Unrecordable, and no body is at fault."""
+    try:
+        wrong = _unrecordable(authorization, generation, charge)
+        if wrong is None:
+            full = full_record_v1(authorization, generation=generation, charge=charge, usage_type=UsageType.CREDITS)
+            if len(full) <= FULL_RECORD_MAX_BYTES:
+                return full
+            wrong = f"{len(full)} bytes"
+    except Exception as failed:  # noqa: BLE001 - whatever it is, the lease is not asked
+        # Its class alone: what it says can quote the request.
+        wrong = type(failed).__name__
+    logger.error("fastpath marked settle has no record to write by authorization_id=%s why=%s", authorization.id, wrong)
+    raise Unrecordable(f"settle: no record for the auditor to write by ({wrong})")
+
+
+def _unrecordable(authorization: GatewayAuthorization, generation: Generation | None, charge: int) -> str | None:
+    """What the auditor would refuse a settle's record for, of the generation: what
+    it holds what served a marked request to, by the record alone (holdCandidates and
+    record in fastpath/internal/auditor/compare_record.go). An intent that is not the
+    row's can make such a one. What the row's own read holds
+    (storage_gcp_request_records._not_as_written) is left out, and what the front door
+    holds to the envelope (row_of). scripts/fastpath/marked_row_vectors.py holds the
+    two to each other."""
+    from trusted_router.storage_gcp_request_records import let_in_at
+
+    if generation is None or generation.usage_type != UsageType.CREDITS or not let_in_at(
+            authorization, generation.model, generation.provider):
+        return "generation"
+    if charge != generation.total_cost_microdollars or charge < 0:
+        return "charge"
+    return None if fits_a_row(vars(generation)) else "values"
+
+
+def let_in(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> bool:
+    """Whether an intent is a marked row's own, and the row let in the endpoint that
+    it says served its request, with the model and the payment beside it. What an
+    intent becomes is made of all three, and the row is all that the auditor has to
+    hold it to. Only an async-v1 intent names its workspace, and each of those does."""
+    named = intent.workspace_id if intent.async_version == 1 else intent.workspace_id or authorization.workspace_id
+    if (named, intent.reservation_id) != (authorization.workspace_id, authorization.credit_reservation_id):
+        return False
+    return intent.selected_usage_type == UsageType.CREDITS.value and any(
+        pair == (intent.selected_endpoint_id, intent.model_id)
+        for pair in zip(authorization.candidate_endpoint_ids, authorization.candidate_model_ids, strict=True))
+
+
+def row_of(authorization: GatewayAuthorization, *, every: bool) -> dict[str, Any] | None:
+    """What a row says of its hold beside the envelope on it, which only a front
+    door can open: it acts on none that was sealed for another row, or for this one
+    as it was not admitted. A marked row always says it, and `every` other says its
+    admission while settles can be marked (FrontDoorClient.names_every_row), since
+    the envelope on it can be a marked one's."""
+    unmarked = authorization.lease_mark is None
+    if unmarked and not every:
+        return None
+    admitted = fastpath_marks.admission(
+        authorization_id=authorization.id, reservation_id=authorization.credit_reservation_id or "",
+        workspace_id=authorization.workspace_id, key_hash=authorization.key_hash,
+        idempotency_key=authorization.idempotency_key or "", fingerprint=authorization.idempotency_fingerprint or "",
+        estimate=authorization.estimated_microdollars)
+    if unmarked:
+        return {"Admission": admitted, "Unmarked": True}
+    return {"Admission": admitted, "Lease": str(authorization.lease_id), "EndOfLife": str(authorization.fastpath_end_of_life)}
+
+
 def forward_terminal(
     client: frontdoor.FrontDoorClient | None,
     authorization: GatewayAuthorization,
@@ -386,15 +513,18 @@ def forward_terminal(
     generation: Generation | None,
     full: bytes | None = None,
     origin: SettleOrigin | None = None,
+    budget: frontdoor.CallersBudget | None = None,
 ) -> Decision:
     """The terminal sent to the front door and its answer read as a decision.
     A settle goes with `full` and its `origin`, or with today's short record
-    and no origin: when `full` is None, or past FULL_RECORD_MAX_BYTES. Raises
-    Undecided when the fast path has not decided it."""
+    and no origin: when `full` is None, or past FULL_RECORD_MAX_BYTES. `budget`
+    is the caller's, which the time a settle is with its lease is no part of.
+    Raises Undecided when the fast path has not decided it."""
     if client is None:
         raise Undecided("no front door")
-    envelope = str(authorization.fastpath_envelope)
+    envelope, row = str(authorization.fastpath_envelope), row_of(authorization, every=client.names_every_row)
     kind = "settle" if success else "refund"
+    sent: bytes | None = None
     money = {"charge": charge, "estimate": int(authorization.estimated_microdollars)}
     try:
         if success:
@@ -408,11 +538,13 @@ def forward_terminal(
                 full = None
             if full is None:
                 full, origin = full_record(authorization, generation=generation, charge=charge), None
-            terminal = client.settle(envelope=envelope, charge=charge, full=full, money=money, origin=origin)
+            sent = hashlib.sha256(full).digest()
+            terminal = client.settle(
+                envelope=envelope, charge=charge, full=full, money=money, origin=origin, row=row, budget=budget)
         else:
             # The drain log may have nothing else to read the boot from.
             boot = boot_binding(authorization.stage_d_boot_kid, authorization_id=authorization.id)
-            terminal = client.refund(envelope=envelope, money={**money, "boot": boot})
+            terminal = client.refund(envelope=envelope, money={**money, "boot": boot}, row=row)
     except frontdoor.FrontDoorUnavailable as exc:
         raise Undecided(f"{kind}: no front door answered") from exc
     logger.info(
@@ -428,7 +560,7 @@ def forward_terminal(
     if terminal.status == frontdoor.WON:
         if terminal.kind == "reap":
             decision = _read_reap(
-                authorization.id,
+                authorization,
                 terminal,
                 kind=kind,
                 priced=charge,
@@ -450,8 +582,11 @@ def forward_terminal(
             )
             return Decision(success=False, charge=0, generation=None)
         if terminal.kind != kind:
-            # A settle won over this refund: its own intent writes the records.
-            raise Undecided(f"{kind}: lost to {terminal.kind}")
+            if terminal.kind != "settle":
+                # It names no winner, so it is no proof that there is one.
+                raise Undecided(f"{kind}: won by {terminal.kind or 'a terminal of no kind'}")
+            # A settle won over this refund: its own intent, or a marked row's auditor, writes the records.
+            raise SettleWon(f"{kind}: lost to {terminal.kind}", charge=int(terminal.charge))
         booked_success, booked = success, int(terminal.charge)
         if booked != charge:
             logger.warning(
@@ -463,7 +598,7 @@ def forward_terminal(
     elif terminal.status == frontdoor.SETTLED:
         if terminal.outcome == REAPED_SNAPSHOT:
             decision = _read_reap(
-                authorization.id,
+                authorization,
                 terminal,
                 kind=kind,
                 priced=charge,
@@ -482,7 +617,7 @@ def forward_terminal(
             return decision
         if terminal.outcome in SETTLED_OUTCOMES and terminal.cost_known:
             if not success:
-                raise Undecided(f"{kind}: answered with a booking")
+                raise SettleWon(f"{kind}: answered with a booking", charge=int(terminal.cost))
             booked_success, booked = True, int(terminal.cost)
         elif terminal.outcome in REFUNDED_OUTCOMES:
             booked_success, booked = False, 0
@@ -497,13 +632,26 @@ def forward_terminal(
             charge,
         )
     else:
+        if terminal.status == frontdoor.INVALID and row is not None:
+            logger.error("fastpath marked row's envelope is not its own authorization_id=%s", authorization.id)
         raise Undecided(
             f"{kind}: {terminal.status}",
             frontdoor_failed=terminal.status == frontdoor.FAILED,
             frontdoor_recorded=terminal.status == frontdoor.RECORDED,
         )
     recorded = _recorded_generation(generation, booked_success=booked_success, booked=booked)
-    return Decision(success=booked_success, charge=booked, generation=recorded, closed=closed)
+    ours = terminal.digest == sent if booked_success and terminal.digest is not None else None
+    if ours and booked != charge and authorization.lease_mark is not None:
+        # The auditor has this record alone to write the rows from, and refuses one
+        # whose charge is not the lease's.
+        logger.error(
+            "fastpath marked settle's record won at another charge authorization_id=%s won=%d sent=%d",
+            authorization.id,
+            booked,
+            charge,
+        )
+        raise Undecided(f"{kind}: its own record is answered with another charge")
+    return Decision(success=booked_success, charge=booked, generation=recorded, closed=closed, ours=ours)
 
 
 # What reconcile_reaped did with a leased row the reaper found expired. A
@@ -558,7 +706,9 @@ def reconcile_reaped(
       alone (sequence 0 records a marked credit refund, positive sequence with
       a snapshot records from that snapshot, and anything else stays pending);
     - refunded or released: refunded;
-    - settled: a settle the lease booked with no Python intent left to
+    - settled: for a marked row, pending until the auditor writes its records,
+      which tells by itself when it is late (pending_work_overdue). For any other,
+      a settle the lease booked with no Python intent left to
       write it (the reaper's scan passes over a row with a pending intent),
       told as fastpath.settled_without_intent and left;
     - anything else, a front door that does not answer, answers an error, or
@@ -578,12 +728,13 @@ def reconcile_reaped(
     answer: frontdoor.Disposition | None = None
     if client is not None:
         try:
-            answer = client.disposition(envelope=str(authorization.fastpath_envelope))
+            answer = client.disposition(
+                envelope=str(authorization.fastpath_envelope), row=row_of(authorization, every=client.names_every_row))
         except frontdoor.FrontDoorUnavailable as exc:
             logger.warning("fastpath leased reap disposition unanswered authorization_id=%s why=%s", authorization.id, exc)
     if answer is not None and answer.status == frontdoor.SETTLED:
         if answer.outcome == REAPED_SNAPSHOT:
-            decision = _read_reap(authorization.id, answer)
+            decision = _read_reap(authorization, answer)
             if decision is not None:
                 finalized = store.typed_finalize_leased_result(
                     authorization.id,
@@ -633,6 +784,8 @@ def reconcile_reaped(
             if finalized is None:
                 return RECONCILED_SKIPPED
             return RECONCILED_REFUND_SYNTHETIC if authorization_is_synthetic(authorization) else RECONCILED_REFUND
+        elif answer.outcome == "settled" and authorization.lease_mark is not None:
+            return asked_again_later(RECONCILED_PENDING)
         elif answer.outcome == "settled":
             # The intent first, then the row: the settle's intent is written
             # before it asks the lease, and resolved in the commit that

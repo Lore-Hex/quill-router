@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import datetime as dt
 import hashlib
@@ -18,6 +19,7 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import HTTPException
 
 from tests.fakes.spanner import make_fake_store
 from trusted_router import (
@@ -750,6 +752,43 @@ def test_an_oversized_settle_goes_short_from_the_route_and_the_drain() -> None:
         ]
         assert short["authorization_id"] == auth.id
     assert len(sent) == 1 and len(drained) == 1
+
+
+def test_a_marked_settles_record_is_an_unmarked_ones_but_for_its_mark_on_every_wire() -> None:
+    """The golden stream's is one that the Go auditor writes rows from
+    (fastpath/internal/auditor), so a marked one's are right too: nothing else writes them.
+    What the lease answers to it, and Python then, is in tests/test_fastpath_marked_settle.py
+    and tests/test_fastpath_marked_async_settle.py."""
+    [golden] = [case for case in json.loads(VEC.OUTPUT.read_text(encoding="utf-8"))
+                if case["name"] == "stream_with_heartbeats"]
+    auth = VEC._authorization(**{
+        "authorization_id": golden["inputs"]["authorization"]["id"], **golden["inputs"]["authorization"],
+        "usage_type": UsageType.CREDITS, "lease_mark": "settle", "lease_id": "lease-1"})
+    cfg = VEC._settings(fastpath_marked_settles=True)
+
+    def sent_by(row: GatewayAuthorization, settle: Any) -> bytes:
+        with VEC._patched_env(row, cfg) as (sent, _outbox), contextlib.suppress(HTTPException):
+            settle()
+        [call] = sent
+        record = base64.b64decode(call["body"]["Full"])
+        assert record.count(mark) == (row.lease_mark is not None)
+        return record.replace(mark, b"")
+
+    mark = rb'\"lease_mark\":\"settle\",'
+    older = GatewaySettleRequest.model_validate(golden["inputs"]["settle_body"])
+    assert sent_by(auth, lambda: gateway._settle_gateway_authorization(
+        older, success=True, settings=cfg)).decode() == golden["record"]
+
+    ticketed, runtime, _cfg = VEC._async_payload(auth)
+
+    def ticketed_settle(synchronous: bool) -> Any:
+        return lambda: VEC.async_settle_handler.handle(
+            json.dumps(ticketed).encode(), kind="settle", runtime=runtime, settings=cfg,
+            started=0.0, synchronous=synchronous)
+
+    unmarked = sent_by(dataclasses.replace(auth, lease_mark=None), ticketed_settle(True))
+    assert json.loads(unmarked)["v"] == 1
+    assert [sent_by(auth, ticketed_settle(synchronous)) for synchronous in (True, False)] == [unmarked] * 2
 
 
 def test_a_record_that_cannot_be_made_holds_no_settle_up(

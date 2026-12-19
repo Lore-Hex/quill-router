@@ -32,7 +32,7 @@ from trusted_router.storage_gcp_request_records import (
     gateway_authorization_retention_clear_statement,
     read_gateway_authorization,
 )
-from trusted_router.storage_models import AutoRefillOutboxRow, SettleOutboxRow
+from trusted_router.storage_models import AutoRefillOutboxRow, GatewayAuthorization, SettleOutboxRow
 
 # Column order shared by INSERT and the row-tuple SELECTs (keep in sync with the
 # DDL in scripts/deploy/migrate_typed_counters.sh).
@@ -1311,6 +1311,12 @@ class SpannerSettleOutbox:
             return read_settle_outbox_row(
                 snapshot, self._pt, authorization_id=authorization_id, intent_kind=intent_kind,
             )
+
+    def authorization(self, authorization_id: str) -> GatewayAuthorization | None:
+        """The typed row alone: one that is not there takes as many reads as one
+        that is."""
+        with self._database.snapshot() as snapshot:
+            return read_gateway_authorization(snapshot, self._pt, authorization_id)
 
     def get_with_zero_reap_state(
         self, authorization_id: str, intent_kind: str,

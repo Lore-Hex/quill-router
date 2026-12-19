@@ -118,14 +118,31 @@ func newSettleBench(t *testing.T) *settleBench {
 	return b
 }
 
+// marked is a record, or a payload by itself, of an authorization that is marked,
+// as the authorize writes one.
+func marked(text string) string {
+	for _, quote := range []string{`\"`, `"`} {
+		model := quote + "model_id" + quote + ":"
+		if strings.Contains(text, quote+"lease_mark"+quote) {
+			return text
+		}
+		if strings.Contains(text, model) {
+			return strings.Replace(text, model, quote+"lease_mark"+quote+":"+quote+"settle"+quote+","+model, 1)
+		}
+	}
+	return text
+}
+
 // seed has the lease say that a settle won, with its rows as the authorize left
 // them, marked.
 func (b *settleBench) seed(t *testing.T, leaseAuth, raw string) vectorRecord {
 	t.Helper()
+	raw = marked(raw)
+	raw = strings.ReplaceAll(raw, "ENVELOPE", sealedRow(leaseAuth, parseVector(t, raw)))
 	rec := seedSettle(t, b.store.fakeCompareStore, leaseAuth, raw, int64(len(b.store.packs)+1), compareDone, compareBegan)
 	row := b.store.auths[rec.AuthorizationID]
 	row.Settled, row.FinalizationOutcome, row.FinalizedCostMicrodollars = false, spanner.NullString{}, spanner.NullInt64{}
-	row.GatewayRequestID, row.Marked = spanner.NullString{}, true
+	row.GatewayRequestID, row.LeaseMark = spanner.NullString{}, text("settle")
 	row.Payload.StringVal = edited(t, row.Payload.StringVal, func(p map[string]any) {
 		p["settled"] = false
 		for _, f := range settledFields {
@@ -145,6 +162,15 @@ func (b *settleBench) row(id string, change func(*store.CompareAuthRow)) {
 	row := b.store.auths[id]
 	change(&row)
 	b.store.auths[id] = row
+}
+
+// unmark has the row of an authorization that was admitted with no mark.
+func (b *settleBench) unmark(t *testing.T, id string) {
+	t.Helper()
+	b.row(id, func(r *store.CompareAuthRow) {
+		r.LeaseMark = spanner.NullString{}
+		r.Payload.StringVal = edited(t, r.Payload.StringVal, func(p map[string]any) { delete(p, "lease_mark") })
+	})
 }
 
 // winners are the settles seeded, as Pending has them: each with its record,
@@ -215,7 +241,7 @@ func (p pythonRows) python(t *testing.T, sealed string) *store.SettleRows {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows := &store.SettleRows{KeyHash: str(p.Authorize[1], "key_hash"), Payload: str(settled, "payload"),
+	rows := &store.SettleRows{KeyHash: str(p.Authorize[1], "key_hash"), Payload: marked(str(settled, "payload")),
 		UsageType: str(reservation, "sut"), Generation: &store.SettledGeneration{ID: str(generation, "generation_id"),
 			WorkspaceID: str(generation, "workspace_id"), KeyHash: str(generation, "key_hash"), CreatedAt: created,
 			Payload: str(generation, "payload")}}
@@ -252,7 +278,7 @@ func TestSettleRowsAreWhatPythonWrites(t *testing.T) {
 				}
 				return
 			}
-			want := python[vc.Name].python(t, sealFor("lease-1", b.store.packs[0].Ref))
+			want := python[vc.Name].python(t, sealedRow("lease-1", rec))
 			want.Origins = []string{"older"}
 			if !reflect.DeepEqual(got.Rows, want) {
 				t.Errorf("rows\n%s\nwant\n%s", encoded(got.Rows), encoded(want))
@@ -323,8 +349,7 @@ func TestSettleWriterLeavesAloneWhatIsNotItsToWrite(t *testing.T) {
 	older := loadFullRecordVectors(t)[0].Record
 	b := newSettleBench(t)
 	rec := b.seed(t, "lease-1", older)
-	unmark := func() { b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) { r.Marked = false }) }
-	unmark()
+	b.unmark(t, rec.AuthorizationID)
 	b.none(t, settleTally{unmarked: 1})
 	if !reflect.DeepEqual(b.store.asked, [][]string{{"lease-1"}}) {
 		t.Errorf("asked of %v whether it is in quarantine", b.store.asked)
@@ -334,7 +359,7 @@ func TestSettleWriterLeavesAloneWhatIsNotItsToWrite(t *testing.T) {
 	b = newSettleBench(t)
 	rec = b.seed(t, "lease-1", older)
 	b.asWon(rec)
-	unmark()
+	b.unmark(t, rec.AuthorizationID)
 	b.none(t, settleTally{unmarked: 1})
 
 	// One of its own, which a node wrote and then died.
@@ -345,7 +370,7 @@ func TestSettleWriterLeavesAloneWhatIsNotItsToWrite(t *testing.T) {
 	// With the short record, too, which Python writes while it sends no full one.
 	b = newSettleBench(t)
 	rec = b.seed(t, "lease-1", older)
-	unmark()
+	b.unmark(t, rec.AuthorizationID)
 	b.store.won("lease-1", shortRecord(rec.AuthorizationID, rec.WorkspaceID, rec.Charge), time.Time{})
 	b.none(t, settleTally{unmarked: 1})
 
@@ -421,7 +446,9 @@ func TestSettleWriterAsksTheStoreOfARowThatNeedsAWord(t *testing.T) {
 				b := newSettleBench(t)
 				rec := b.seed(t, "lease-1", loadFullRecordVectors(t)[0].Record)
 				c.change(b, rec)
-				b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) { r.Marked = marked })
+				if !marked {
+					b.unmark(t, rec.AuthorizationID)
+				}
 				b.store.answer = func(store.WonSettle) store.SettleResult { return a.answer }
 				if got := b.only(t); got.Rows != nil || got.Unwritable != c.reason || got.Row != rec.AuthorizationID {
 					t.Errorf("%s, marked %v: given %+v", name, marked, got)
@@ -435,6 +462,52 @@ func TestSettleWriterAsksTheStoreOfARowThatNeedsAWord(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A row that has its mark in one place of the three and not in another lost it, or
+// was never to have it. Python settles no such row, so it is not left to Python: a
+// person has it.
+func TestSettleWriterLeavesNoRowThatLostItsMarkToPython(t *testing.T) {
+	lose := func(p map[string]any) { delete(p, "lease_mark") }
+	const inRecord = "record.authorization.payload.lease_mark"
+	for name, c := range map[string]struct {
+		column  spanner.NullString
+		payload func(map[string]any)
+		record  func(map[string]any)
+		diffs   []string
+	}{
+		"its column":               {spanner.NullString{}, nil, nil, []string{inRecord}},
+		"its payload":              {text("settle"), lose, nil, []string{"authorization.payload.lease_mark"}},
+		"its record":               {text("settle"), nil, lose, []string{inRecord, "authorization.payload.lease_mark"}},
+		"its column and record":    {spanner.NullString{}, nil, lose, []string{"authorization.payload.lease_mark"}},
+		"its payload and record":   {text("settle"), lose, lose, []string{inRecord}},
+		"its column, for another":  {text("x"), nil, nil, []string{inRecord}},
+		"its payload, for another": {text("settle"), func(p map[string]any) { p["lease_mark"] = "x" }, nil, []string{"authorization.payload.lease_mark"}},
+		"its payload, for no text": {spanner.NullString{}, func(p map[string]any) { p["lease_mark"] = 0 }, lose, []string{"authorization.payload.lease_mark"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newSettleBench(t)
+			rec := b.seed(t, "lease-1", loadFullRecordVectors(t)[0].Record)
+			b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) {
+				r.LeaseMark = c.column
+				if c.payload != nil {
+					r.Payload.StringVal = edited(t, r.Payload.StringVal, c.payload)
+				}
+			})
+			if c.record != nil {
+				b.store.write("lease-1", edited(t, b.store.body("lease-1"), func(r map[string]any) { inPayload(t, r, "authorization", c.record) }))
+			}
+			got := b.only(t)
+			if got.Rows != nil || got.Unwritable != store.QuarantineNotItsRow || got.Row != rec.AuthorizationID ||
+				got.Marked != (name != "its payload" && name != "its payload and record") {
+				t.Errorf("given %+v", got)
+			}
+			want := AlertSettleQuarantined + ": gwa-vec-older lease_auth=lease-1 reason=record_not_its_rows diff=" + strings.Join(c.diffs, ",")
+			if !slices.Equal(b.alerts, []string{want}) {
+				t.Errorf("told %q, want %q", b.alerts, want)
+			}
+		})
 	}
 }
 
@@ -540,6 +613,18 @@ func TestSettleWriterQuarantinesWhatItCannotWrite(t *testing.T) {
 				inPayload(t, r, "authorization", func(p map[string]any) { p["gateway_request_id"] = id })
 			}))
 		}, row + " reason=record_not_its_rows diff=record.authorization.gateway_request_id", store.QuarantineNotItsRow},
+		"a count of the row's that no row holds": {func(t *testing.T, b *settleBench, rec vectorRecord) {
+			count := func(p map[string]any) { p["stage_d_prompt_tokens"] = json.Number("9223372036854775808") }
+			b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) { r.Payload.StringVal = edited(t, r.Payload.StringVal, count) })
+			b.store.write("lease-1", edited(t, b.store.body("lease-1"), func(r map[string]any) { inPayload(t, r, "authorization", count) }))
+		}, row + " reason=record_not_its_rows diff=record.numbers", store.QuarantineNotItsRow},
+		"a count that no row holds": {func(t *testing.T, b *settleBench, _ vectorRecord) {
+			b.store.write("lease-1", edited(t, b.store.body("lease-1"), func(r map[string]any) {
+				for _, of := range []string{"generation", "activity", "benchmark"} {
+					inPayload(t, r, of, func(p map[string]any) { p["first_token_milliseconds"] = json.Number("9223372036854775808") })
+				}
+			}))
+		}, row + " reason=record_not_its_rows diff=record.numbers", store.QuarantineNotItsRow},
 		"request ids that cannot be compared": {func(t *testing.T, b *settleBench, rec vectorRecord) {
 			lists := func(p map[string]any) { p["gateway_request_id"] = []any{secret} }
 			b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) { r.Payload.StringVal = edited(t, r.Payload.StringVal, lists) })
@@ -573,6 +658,20 @@ func TestSettleWriterQuarantinesWhatItCannotWrite(t *testing.T) {
 }
 
 // A row admitted with a request id of its own keeps it, whatever its generation's is.
+func TestWholeNumbersFitWhatARowHolds(t *testing.T) {
+	for text, want := range map[string]bool{
+		"9223372036854775807": true, "-9223372036854775808": true, "0": true, "-0": true, "1e300": true, "9223372036854775808.5": true,
+		"9223372036854775808": false, "-9223372036854775809": false, "18446744073709551617": false,
+	} {
+		for _, in := range []string{`{"a":%s}`, `{"a":[0,%s]}`, `{"a":{"b":[{"c":%s,"e":0}],"f":0},"d":1}`} {
+			tree, ok := decodePayload(fmt.Sprintf(in, text))
+			if got := wholeNumbersFit(tree); !ok || got != want {
+				t.Errorf("%s in %s: %v", text, in, got)
+			}
+		}
+	}
+}
+
 func TestSettleWriterKeepsTheRowsOwnRequestID(t *testing.T) {
 	b := newSettleBench(t)
 	rec := b.seed(t, "lease-1", loadFullRecordVectors(t)[0].Record)
@@ -990,7 +1089,7 @@ func TestSettleWriterWritesNothingOnAFailedRead(t *testing.T) {
 		b := newSettleBench(t)
 		b.seedMany(t, 2)
 		if i == 4 {
-			b.row("gwa-000", func(r *store.CompareAuthRow) { r.Marked = false })
+			b.unmark(t, "gwa-000")
 		}
 		fail(b.store)
 		if err := b.write(b.winners()); !errors.Is(err, bad) || len(b.store.sent) != 0 || len(b.work.rows) != 0 {
@@ -1256,7 +1355,7 @@ func TestAPacksOtherWinnersAreWorkedBesideItsSettles(t *testing.T) {
 // the record comparer, which then reads every row, finds them as it finds
 // Python's own.
 func TestPendingWritesTheRowsOfAPackOnEmulator(t *testing.T) {
-	v := newVectorDB(t)
+	v := newVectorDB(t, func(i int) bool { return i != 2 })
 	ctx := context.Background()
 	python := parseVector(t, string(v.bodies[2]))
 	for shard := range int64(4) {

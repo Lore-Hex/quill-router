@@ -83,7 +83,7 @@ from trusted_router.services.edge_policy_publisher import (  # noqa: E402
     edge_streams_on,
     settings_facts,
 )
-from trusted_router.services.fastpath_marks import STEP_SETTLES, share  # noqa: E402
+from trusted_router.services.fastpath_shares import STEP_SETTLES, share  # noqa: E402
 from trusted_router.services.routing_snapshot_publisher import plane_of  # noqa: E402
 
 OUTPUT_BODY = ROOT / "fastpath" / "testdata" / "edge_policy_v1.body.json"
@@ -171,6 +171,7 @@ def fixture_settings(**overrides: object) -> Settings:
         fastpath_settle_mark_workspaces="",
         fastpath_settle_mark_percent=0,
         fastpath_full_record=False,
+        fastpath_marked_settles=False,
     )
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[call-arg, arg-type]
@@ -294,7 +295,8 @@ def settle_marks_cases() -> list[dict[str, object]]:
     cases: list[dict[str, object]] = []
     for named, percent in MARK_SETTINGS:
         settings = fixture_settings(
-            fastpath_settle_mark_workspaces=named, fastpath_settle_mark_percent=percent, fastpath_full_record=True)
+            fastpath_settle_mark_workspaces=named, fastpath_settle_mark_percent=percent, fastpath_full_record=True,
+            fastpath_marked_settles=True)
         body = canonical_edge_policy_bytes(policy(settings)).decode("ascii")
         if not named and not percent and body != render_body().decode("ascii"):
             raise AssertionError("the body that marks none is not the golden body")

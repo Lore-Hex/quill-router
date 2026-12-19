@@ -2,14 +2,16 @@
 // settles' records are the auditor's to write, in place of Python's
 // (docs/design/fast-admission-terminals.md, section 4.1). The edge and
 // Python's own lease admission mark by one rule
-// (src/trusted_router/services/fastpath_marks.py), and
+// (src/trusted_router/services/fastpath_shares.py), and
 // fastpath/testdata/settle_marks_v1.json holds the two to it.
 package marks
 
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"strconv"
+	"strings"
 )
 
 // Settles is the value of a row's lease_mark whose settle's records the
@@ -26,6 +28,20 @@ const StepSettles = 8
 func Share(id string, step int) int {
 	sum := sha256.Sum256([]byte(strconv.Itoa(step) + ":" + id))
 	return int(binary.BigEndian.Uint64(sum[:8]) % 100)
+}
+
+// AdmissionSize is the length of an Admission.
+const AdmissionSize = 2 * sha256.Size
+
+// Admission is a digest of what a stored authorization was admitted with that
+// nothing on its row can show to be wrong: its own id, its reservation's, the
+// reservation's idempotency scope and fingerprint, and the estimate. The lease's
+// owner seals it in the envelope, and a marked row's settle is held to it before
+// the lease is asked (section 4.2). Python's is fastpath_marks.admission.
+func Admission(authorizationID, reservationID, scope, fingerprint string, estimate int64) string {
+	sum := sha256.Sum256([]byte(strings.Join(
+		[]string{authorizationID, reservationID, scope, fingerprint, strconv.FormatInt(estimate, 10)}, "\n")))
+	return hex.EncodeToString(sum[:])
 }
 
 // HeldBack is whether an authorization is one of the hundredth that a step

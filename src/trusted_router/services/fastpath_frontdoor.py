@@ -32,7 +32,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
 
@@ -355,11 +355,25 @@ def spanner_enabled_workspaces(database: Any) -> Callable[[], frozenset[str]]:
     return read
 
 
+class CallersBudget(Protocol):
+    """The time that the caller of a settle has for its own work, which that of the
+    settle's lease is no part of."""
+
+    def ask(self) -> bool:
+        """Stop it while the settle is sent and answered, or False when none is left."""
+
+    def asked(self) -> None:
+        """Start it again, if it is stopped."""
+
+
 class FrontDoorClient:
     """Calls the front doors in turn, with one breaker per address.
 
     `front_doors` yields the serving addresses; `timeout_seconds` is the
     whole budget of one call, spent inline on a customer request.
+    `names_every_row` is whether a call says what its row says of its hold also
+    for a row with no mark (fastpath_settle.row_of), which a front door from
+    before marks refuses.
     """
 
     def __init__(
@@ -370,7 +384,9 @@ class FrontDoorClient:
         clock: Callable[[], float] = time.monotonic,
         transport: httpx.BaseTransport | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        names_every_row: bool = False,
     ) -> None:
+        self.names_every_row = names_every_row
         self._front_doors = front_doors
         self._budget = float(timeout_seconds)
         self._clock = clock
@@ -396,6 +412,7 @@ class FrontDoorClient:
 
     def authorize(
         self, *, workspace_id: str, request: str, estimate: int, stream: bool, boot: bytes, ceiling: int = 0,
+        admission: str = "",
     ) -> Admitted | None:
         """An admission under a lease, or None: today's path. None covers
         `off`, `busy`, `invalid`, a front door that failed, no front door at
@@ -417,7 +434,11 @@ class FrontDoorClient:
         authorize without one is the body it was before the field
         (docs/design/fast-admission-streams.md section 12.4). The owner
         refuses a ceiling below the hold or on a hold that is not a stream,
-        so neither is sent."""
+        so neither is sent.
+
+        ``admission`` is what the row is admitted with
+        (``fastpath_marks.admission``), sealed in the envelope, and sent only for
+        a workspace whose settles are marked."""
         if estimate < 0 or not boot or not workspace_id:
             return None
         if ceiling < 0 or (ceiling and (not stream or ceiling < estimate)):
@@ -430,6 +451,7 @@ class FrontDoorClient:
             "Stream": bool(stream),
             "Boot": base64.b64encode(boot).decode("ascii"),
             **({"Ceiling": int(ceiling)} if ceiling else {}),
+            **({"Admission": admission} if admission else {}),
         }
         answer = self._call("/v1/authorize", body)
         if answer is None:
@@ -465,11 +487,15 @@ class FrontDoorClient:
         full: bytes,
         money: dict[str, Any],
         origin: SettleOrigin | None = None,
+        row: Mapping[str, Any] | None = None,
+        budget: CallersBudget | None = None,
     ) -> Terminal:
         """The authorization's settle, with the charge Python priced and the
         full record the pending work needs. ``origin`` is sent as ``Origin``
-        only when given, since an older front door refuses unknown fields.
-        Raises FrontDoorUnavailable when no front door answered."""
+        only when given, since an older front door refuses unknown fields, and
+        so is ``row``, which the envelope was read off (fastpath_settle.row_of).
+        The settle is not sent once ``budget`` is spent. Raises
+        FrontDoorUnavailable when no front door answered."""
         body: dict[str, Any] = {
             "Envelope": envelope,
             "Charge": int(charge),
@@ -478,14 +504,18 @@ class FrontDoorClient:
         }
         if origin is not None:
             body["Origin"] = origin
-        return self._terminal("/v1/settle", body)
+        return self._terminal("/v1/settle", body, row, budget)
 
-    def refund(self, *, envelope: str, money: dict[str, Any]) -> Terminal:
+    def refund(self, *, envelope: str, money: dict[str, Any], row: Mapping[str, Any] | None = None) -> Terminal:
         body = {"Envelope": envelope, "Money": _money(money)}
-        return self._terminal("/v1/refund", body)
+        return self._terminal("/v1/refund", body, row)
 
-    def _terminal(self, path: str, body: dict[str, Any]) -> Terminal:
-        answer = self._call(path, body, strict_json=True)
+    def _terminal(
+        self, path: str, body: dict[str, Any], row: Mapping[str, Any] | None, budget: CallersBudget | None = None,
+    ) -> Terminal:
+        if row is not None:
+            body["Row"] = dict(row)
+        answer = self._call(path, body, strict_json=True, budget=budget)
         if answer is None:
             raise FrontDoorUnavailable(path)
         try:
@@ -506,13 +536,15 @@ class FrontDoorClient:
         basis: bytes | None,
         counts: Mapping[str, int] | None = None,
         endpoint: str | None = None,
+        row: Mapping[str, str] | None = None,
     ) -> HeartbeatAnswer:
         """A leased stream's heartbeat (docs/design/fast-admission-streams.md
         section 4.2), on the heartbeat permits. `digest` is the 32 bytes of
         the heartbeat's hash; `basis` is sent only on a hold's first
         heartbeat. `counts` and `endpoint` are the request's token counts so
         far (counts_fit) and the endpoint serving it, both or neither: a front
-        door refuses one alone. No echoed deadline is sent: Python keeps none,
+        door refuses one alone. `row` is the stream's (fastpath_settle.row_of).
+        No echoed deadline is sent: Python keeps none,
         so every
         heartbeat after a hold's first carries EchoGranted, which has the owner
         take the deadline it last granted as the echo (section 4.6 item 1). A
@@ -541,6 +573,8 @@ class FrontDoorClient:
         if counts is not None:
             body["Counts"] = dict(counts)
             body["Endpoint"] = endpoint
+        if row is not None:
+            body["Row"] = dict(row)
         began = self._clock()
         deadline = began + self._budget
         answer = self._call("/v1/heartbeat", body, permits=self._heartbeat_permits, deadline=deadline)
@@ -567,14 +601,24 @@ class FrontDoorClient:
 
     # -- disposition ------------------------------------------------------
 
-    def disposition(self, *, envelope: str) -> Disposition:
+    def disposition(
+        self, *, envelope: str, row: Mapping[str, Any] | None = None, decided: bool = False,
+    ) -> Disposition:
         """An authorization's disposition by its envelope
         (docs/design/fast-admission-streams.md section 6.4), the front
-        door's read-only POST /v1/disposition. Raises FrontDoorUnavailable
-        when no front door answered, the answer does not parse, or the front
-        doors do not serve the path (a release from before it): every one of
-        them is pending to the caller, never a refund."""
-        answer = self._call("/v1/disposition", {"Envelope": envelope}, unserved_ok=True, strict_json=True)
+        door's read-only POST /v1/disposition. `row` is the one that the envelope
+        was read off (fastpath_settle.row_of). With `decided` its owner is asked
+        first, which alone knows a winner that the auditor has not stored yet.
+        Raises FrontDoorUnavailable when no front door answered, the answer does
+        not parse, or the front doors do not serve the path or the question (a
+        release from before it): every one of them is pending to the caller,
+        never a refund."""
+        body: dict[str, Any] = {"Envelope": envelope}
+        if row is not None:
+            body["Row"] = dict(row)
+        if decided:
+            body["Decided"] = True
+        answer = self._call("/v1/disposition", body, unserved_ok=True, strict_json=True)
         if answer is None:
             raise FrontDoorUnavailable("/v1/disposition")
         if answer.get("Status") == UNSERVED:
@@ -604,6 +648,7 @@ class FrontDoorClient:
         unserved_ok: bool = False,
         deadline: float | None = None,
         strict_json: bool = False,
+        budget: CallersBudget | None = None,
     ) -> dict[str, Any] | None:
         """One JSON call within one budget for the whole call, the membership
         read included: the caller waits at most the budget, or until
@@ -611,7 +656,8 @@ class FrontDoorClient:
         caller has begun to spend. None when no front door answered 200 with
         a JSON object in time. `permits` is the pool the call's worker takes
         from: the authorize and terminal one unless named. `strict_json` reads
-        the answer with _strict_json."""
+        the answer with _strict_json. `budget` is asked before each send, and
+        stopped from then until the send is answered, or is waited for no more."""
         pool = permits if permits is not None else self._permits
         if not pool.acquire(blocking=False):
             logger.warning("fastpath %s: every worker busy", path)
@@ -628,7 +674,7 @@ class FrontDoorClient:
 
         def run() -> None:
             try:
-                answer[0] = self._call_within(path, body, deadline, unserved_ok, strict_json)
+                answer[0] = self._call_within(path, body, deadline, unserved_ok, strict_json, budget)
             except Exception:  # noqa: BLE001 - a front door call must not fail the request
                 logger.exception("fastpath %s failed", path)
             finally:
@@ -646,7 +692,10 @@ class FrontDoorClient:
             pool.release()
             logger.warning("fastpath %s: no thread", path)
             return None
-        if not done.wait(wait):
+        # A thread can take long to start, and the caller has no more time for it.
+        if not done.wait(max(0.0, min(wait, deadline - self._clock()))):
+            if budget is not None:
+                budget.asked()
             logger.warning("fastpath %s: budget spent", path)
             return None
         return answer[0]
@@ -658,13 +707,16 @@ class FrontDoorClient:
         deadline: float,
         unserved_ok: bool = False,
         strict_json: bool = False,
+        budget: CallersBudget | None = None,
     ) -> dict[str, Any] | None:
         """The call itself, tried on at most DOORS_PER_CALL front doors the
         breakers allow, in turn from a rotating start, each request given what
         remains of the budget. Past the deadline nothing is sent, and an
         answer that comes late changes no breaker: the caller has gone. With
         `unserved_ok`, a 404 is answered {"Status": "unserved"} and moves no
-        breaker: a front door from before a read-only path."""
+        breaker: a front door from before a read-only path. So is a 400 to a
+        question that names its row: one from before those refuses a body with a
+        field that it does not know."""
         if self._clock() >= deadline:
             return None
         addresses = tuple(self._front_doors(self._budget))
@@ -685,27 +737,35 @@ class FrontDoorClient:
             if remaining <= 0:
                 logger.warning("fastpath %s: budget spent before %s", path, address)
                 break
+            if budget is not None and not budget.ask():
+                logger.warning("fastpath %s: its caller's budget spent before %s", path, address)
+                break
             try:
-                response = self._client.post(
-                    f"http://{address}{path}",
-                    content=payload,
-                    headers={"Content-Type": "application/json"},
-                    timeout=httpx.Timeout(remaining, connect=min(CONNECT_TIMEOUT_SECONDS, remaining)),
-                )
+                try:
+                    response = self._client.post(
+                        f"http://{address}{path}",
+                        content=payload,
+                        headers={"Content-Type": "application/json"},
+                        timeout=httpx.Timeout(remaining, connect=min(CONNECT_TIMEOUT_SECONDS, remaining)),
+                    )
+                finally:
+                    # What a failure takes to tell of is the caller's time.
+                    if budget is not None:
+                        budget.asked()
             except httpx.HTTPError as exc:
                 self._failed(breaker, deadline)
                 logger.warning("fastpath %s via %s failed: %s", path, address, type(exc).__name__)
                 continue
-            if response.status_code == 404 and unserved_ok:
-                # A front door from before the path: it is up, and does not
-                # serve this. Neither its health nor a failure; the caller
+            if unserved_ok and (response.status_code == 404 or response.status_code == 400 and body.keys() & {"Row", "Decided"}):
+                # A front door from before the path, or the question: it is up, and
+                # does not serve this. Neither its health nor a failure; the caller
                 # reads it as no answer of the path's own.
                 logger.warning("fastpath %s via %s: not served", path, address)
                 return {"Status": UNSERVED}
             if response.status_code != 200:
                 # 400 and 500 are the front door's own answers to a bad body or
-                # a bad encode, not its health; 502 is an owner it could not
-                # reach. None is retried on another front door.
+                # a bad encode, and 502 is an owner that it could not reach. Each
+                # counts against it, and the call goes on to the next front door.
                 self._failed(breaker, deadline)
                 logger.warning("fastpath %s via %s answered %d", path, address, response.status_code)
                 continue
@@ -778,9 +838,13 @@ _INT64_MIN, _INT64_MAX = -(1 << 63), (1 << 63) - 1
 
 
 def counts_fit(counts: Mapping[str, int]) -> bool:
-    """Whether a lease's owner can keep a heartbeat's counts: each of them, and
-    input plus output, its scalar usage, fits a signed 64-bit integer."""
-    return max(counts["input_tokens"] + counts["output_tokens"], *counts.values()) <= _INT64_MAX
+    """Whether a heartbeat's counts fit a signed 64-bit integer, each of them and the
+    sums that are made of them: its scalar usage, input plus output, which the lease's
+    owner keeps, and the prompt of the generation that a reap makes of it, which has
+    the cached tokens too for some providers (normalized_delivered_prompt), and is held
+    to the bound as if for all."""
+    tokens = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+    return max(sum(counts[name] for name in tokens), *counts.values()) <= _INT64_MAX
 
 
 # -- reading a terminal's and a disposition's answer ----------------------------
@@ -853,7 +917,10 @@ def _read_answer(answer: dict[str, Any], *, disposition: bool) -> Terminal:
     """A terminal's answer, or a disposition's, which has no Kind or Charge and
     leaves a zero Cost out. ValueError for one that breaks the front door's
     rules, or has a key that is none of these: a new field is read here before
-    a front door sends it."""
+    a front door sends it. Refused too, for every row, is a winner told of in an
+    answer that is no winner's, a disposition in one that is not settled, and a
+    refund or a release that tells a charge: no front door answers with any of
+    them, and one part of such an answer was believed before any row was marked."""
     if unknown := answer.keys() - (_DISPOSITION_KEYS if disposition else _TERMINAL_KEYS):
         raise ValueError(f"an answer's keys {sorted(unknown)}")
     digest: bytes | None = None
@@ -882,24 +949,28 @@ def _read_answer(answer: dict[str, Any], *, disposition: bool) -> Terminal:
         raise ValueError("an answer cannot carry a digest")
     if not disposition and ((got.status == WON and "Charge" not in answer) or (got.cost_known and "Cost" not in answer)):
         raise ValueError("an answer with no amount")
-    disposed = bool(got.outcome or got.cost_known or got.cost)
-    if disposition and (got.status == WON or (disposed and got.status != SETTLED)):
+    if disposition and got.status == WON:
         raise ValueError("a disposition's status")
+    if ((got.kind or got.charge) and got.status != WON) or (
+            (got.outcome or got.cost_known or got.cost) and got.status != SETTLED):
+        raise ValueError("an answer's status has no such fields")
 
     charged: int | None = None  # what a reap's snapshot must say it charged
     if got.kind == "reap":
-        ok = got.status == WON and not disposed and got.snapshot_seq != 0
+        ok = got.snapshot_seq != 0
         charged = got.charge
     elif got.outcome == "reaped_snapshot":
-        ok = got.status == SETTLED and not got.kind and not got.charge
+        ok = True
         if got.cost_known:
             charged = got.cost
         else:
-            ok = ok and not got.cost
+            ok = not got.cost
         if got.snapshot_seq == 0:  # a reap of a hold no heartbeat reached
             ok = ok and charged == 0
     else:
         ok = got.snapshot_seq is None
+        if got.kind in {"refund", "release"} or got.outcome in {"refunded", "released"}:  # an uncharged end
+            ok = ok and not got.charge and not got.cost
     if got.snapshot is not None:
         ok = ok and bool(got.snapshot_seq) and got.snapshot.charge == charged
     if not ok:

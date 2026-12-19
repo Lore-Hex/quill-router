@@ -139,6 +139,7 @@ from trusted_router.schemas import GatewayAuthorizeRequest  # noqa: E402
 from trusted_router.scopes import SCOPE_INFERENCE  # noqa: E402
 from trusted_router.services import async_settle as async_settle_service  # noqa: E402
 from trusted_router.services import fastpath_frontdoor as fd  # noqa: E402
+from trusted_router.services import fastpath_marks  # noqa: E402
 from trusted_router.services.async_settle import (  # noqa: E402
     ORDINARY_PARAMETERS,
     PROGRAM_MODEL_PREFIXES,
@@ -152,7 +153,7 @@ from trusted_router.services.edge_policy_publisher import (  # noqa: E402
     ticket_authority,
     typed_records,
 )
-from trusted_router.services.fastpath_marks import STEP_SETTLES, held_back, share  # noqa: E402
+from trusted_router.services.fastpath_shares import STEP_SETTLES, held_back, share  # noqa: E402
 from trusted_router.spend_windows import enforced_window_limits, key_window_limits  # noqa: E402
 from trusted_router.stage_d import ESTIMATED_USAGE_SNAPSHOT_MODELS  # noqa: E402
 from trusted_router.storage import configure_store, typed_billing_store  # noqa: E402
@@ -315,7 +316,8 @@ def given_ids(ids: dict[str, str]) -> Iterator[None]:
     reservation = uuid.UUID(ids["reservation_id"])
     with patched(gateway, "_new_gateway_authorization_id", lambda: ids["authorization_id"]), \
             patched(gateway, "uuid", types.SimpleNamespace(uuid4=lambda: minted)), \
-            patched(storage_gcp, "uuid", types.SimpleNamespace(uuid4=lambda: reservation)):
+            patched(storage_gcp, "uuid", types.SimpleNamespace(uuid4=lambda: reservation)), \
+            patched(fastpath_marks, "uuid", types.SimpleNamespace(uuid4=lambda: reservation)):
         yield
 
 
@@ -551,6 +553,7 @@ def settings_for(policy: dict[str, Any], key: dict[str, Any]) -> Settings:
         fastpath_settle_mark_workspaces=",".join(policy.get("fastpath_settle_mark_workspaces", ())),
         fastpath_settle_mark_percent=policy.get("fastpath_settle_mark_percent", 0),
         fastpath_full_record=any(name in policy for name in SETTLE_MARK_MEMBERS),
+        fastpath_marked_settles=any(name in policy for name in SETTLE_MARK_MEMBERS),
     )
 
 
@@ -1176,6 +1179,8 @@ def _run_case(case: dict[str, Any], sessions: tuple[tuple[str, float], ...], *,
             # (docs/design/fast-admission-streams.md section 12.4, PR 4).
             **({"ceiling_microdollars": door.seen[0][1]["Ceiling"]}
                if leased and "Ceiling" in door.seen[0][1] else {}),
+            # What the lease seals of the row, where its settles are marked.
+            **({"admission": door.seen[0][1]["Admission"]} if leased and "Admission" in door.seen[0][1] else {}),
             "decide_region": data["region"],
             "fingerprint": fingerprint,
             "fingerprint_material": material,

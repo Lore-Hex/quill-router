@@ -269,10 +269,22 @@ class Runtime:
     # Direct constructors predating serving-region labels use region for both.
     journal_region: str | None = None
     memory: HandoffQueue | None = None
+    # Keys whose tickets are taken beside the signer's (settings
+    # .async_settle_ticket_public_keys).
+    other_ticket_keys: tuple[TrustedKey, ...] = ()
 
     @property
     def effective_journal_region(self) -> str:
         return self.region if self.journal_region is None else self.journal_region
+
+    @property
+    def ticket_keys(self) -> tuple[TrustedKey, ...]:
+        """The keys whose tickets are taken; none without a signer. The signer's
+        own is the one by its kid, whatever the list says of that kid."""
+        if self.signer is None:
+            return ()
+        own = self.signer.trusted
+        return (own, *(key for key in self.other_ticket_keys if key.kid != own.kid))
 
 
 def load_runtime(settings: Settings, backend: Any) -> Runtime:
@@ -315,7 +327,10 @@ def load_runtime(settings: Settings, backend: Any) -> Runtime:
                                    health_read=health_read)
         admission.lock = cast(Any, timing.AdmissionLock(admission.lock))
     return Runtime(signer, admission, settings.effective_serving_region,
-                   settings.async_settle_authority_epoch, journal_region=settings.primary_region)
+                   settings.async_settle_authority_epoch, journal_region=settings.primary_region,
+                   other_ticket_keys=tuple(
+                       TrustedKey(kid, PURPOSE, key, issuer, settings.async_settle_ticket_audience)
+                       for kid, (issuer, key) in settings.async_settle_ticket_public_keys_by_kid.items()))
 
 
 def projection(*, authorization: GatewayAuthorization, endpoints: Iterable[ModelEndpoint],
