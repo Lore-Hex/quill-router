@@ -417,6 +417,9 @@ func (b *settleBench) ended(t *testing.T, rec vectorRecord, outcome spanner.Null
 			}
 		})
 	})
+	res := b.store.res[*rec.ReservationID]
+	res.Settled, res.ActualMicro = true, spanner.NullInt64{Valid: true}
+	b.store.res[*rec.ReservationID] = res
 }
 
 // What is Python's to write, is written already, or has no rows, is left alone.
@@ -1367,10 +1370,33 @@ func TestReadsThatFailLeaveNoSettleByItself(t *testing.T) {
 				t.Fatalf("%s: done %v, %v, sent %v, said %q", name, done, err, b.sizes(), b.lines)
 			}
 		}
+		// They are as soon if their outcomes cannot be published yet.
 		unread(b, nil)
-		if b.do(t, true); !slices.Equal(b.sizes(), []int{5, 10, 5}) || len(b.store.settled) != 20 {
-			t.Errorf("%s: sent %v", name, b.sizes())
+		b.topic.failAuth = map[string]bool{"lease-000": true}
+		if done, err := b.p.Do(context.Background(), b.ref, b.pack); done || err == nil ||
+			!slices.Equal(b.sizes(), []int{5, 10, 5}) || len(b.store.settled) != 20 {
+			t.Errorf("%s: done %v, %v, sent %v", name, done, err, b.sizes())
 		}
+	}
+	// And so are those that have no rows read.
+	b := newPackBench(t, 20)
+	for i := range b.pack.Winners {
+		b.pack.Winners[i].Kind, b.pack.Winners[i].Work = "reap", encoded(Work{V: 1, Digest: b.digest(i)})
+	}
+	b.pending.unread = func([]string) error { return bad }
+	for range 2 {
+		if done, err := b.p.Do(context.Background(), b.ref, b.pack); done || !errors.Is(err, bad) {
+			t.Fatalf("done %v, %v", done, err)
+		}
+	}
+	b.pending.read, b.pending.unread = nil, nil
+	b.do(t, true)
+	var sizes []int
+	for _, ids := range b.pending.read {
+		sizes = append(sizes, len(ids))
+	}
+	if !slices.Equal(sizes, []int{5, 10, 5}) {
+		t.Errorf("read %v", sizes)
 	}
 }
 
@@ -1389,7 +1415,7 @@ func TestASettleWhoseReadAlwaysFailsIsFoundInItsGroup(t *testing.T) {
 			return nil
 		})
 		// Nine, four and two with it, the first by itself, it by itself, and the rest.
-		for sweep, want := range [][]int{nil, nil, nil, {1}, nil, {1, 2, 4}} {
+		for sweep, want := range [][]int{nil, nil, nil, {1}, nil, {7}} {
 			b.store.sent = nil
 			if done, err := b.p.Do(context.Background(), b.ref, b.pack); done || !errors.Is(err, bad) || !slices.Equal(b.sizes(), want) {
 				t.Errorf("%s, sweep %d: done %v, %v, sent %v, want %v", name, sweep, done, err, b.sizes(), want)
@@ -1398,6 +1424,71 @@ func TestASettleWhoseReadAlwaysFailsIsFoundInItsGroup(t *testing.T) {
 		if rows := b.under().rows; len(rows) != 8 || rows["lease-001"] {
 			t.Errorf("%s: finished with %v", name, rows)
 		}
+	}
+}
+
+// Nor do others that are read before it each time and whose records are late, or whose
+// outcomes are not published, keep it from being found.
+func TestWhatWaitsBeforeItKeepsNoSettleFromBeingFound(t *testing.T) {
+	bad := status.Error(codes.DeadlineExceeded, "")
+	for name, c := range map[string]struct {
+		waits  func(*packBench)
+		unread func(*packBench, func([]string) error)
+		rows   int
+	}{
+		"late, its record": {func(b *packBench) { delete(b.pending.staged, "lease-000") },
+			func(b *packBench, f func([]string) error) { b.pending.unread = f }, 1},
+		"late, its row": {func(b *packBench) { delete(b.pending.staged, "lease-000") },
+			func(b *packBench, f func([]string) error) { b.store.unread = f }, 1},
+		"not published, its record": {func(b *packBench) { b.pending.failWrite, b.pending.writes = errStopped, 0 },
+			func(b *packBench, f func([]string) error) { b.pending.unread = f }, 2},
+	} {
+		// What is read together with it fails, and what is read without it does not.
+		for with, always := range map[string]bool{"by itself": true, "with another": false} {
+			b := newPackBench(t, 4)
+			// One is finished before any read fails.
+			staged := maps.Clone(b.pending.staged)
+			maps.DeleteFunc(b.pending.staged, func(id string, _ store.StagedRecord) bool { return id != "lease-003" })
+			if b.do(t, false); !b.under().done["lease-003"] {
+				t.Fatalf("%s, %s: nothing is finished", name, with)
+			}
+			b.pending.staged = staged
+			c.waits(b)
+			c.unread(b, func(ids []string) error {
+				if (always || len(ids) > 1) && slices.ContainsFunc(ids, func(id string) bool { return strings.HasSuffix(id, "-001") }) {
+					return bad
+				}
+				return nil
+			})
+			want := c.rows + 1
+			if !always {
+				want++
+			}
+			for range 8 {
+				if done, _ := b.p.Do(context.Background(), b.ref, b.pack); done {
+					t.Fatalf("%s, %s: done", name, with)
+				}
+			}
+			if rows := b.under().rows; len(rows) != want || !rows["lease-002"] || rows["lease-001"] == always {
+				t.Errorf("%s, %s: finished with %v", name, with, rows)
+			}
+		}
+	}
+}
+
+// A reap's record that Spanner does not give is told of as that, and as no settle.
+func TestAReapWhoseRecordIsRefusedIsNoSettle(t *testing.T) {
+	b := newPackBench(t, 2)
+	b.pack.Winners[0].Kind, b.pack.Winners[0].Work = "reap", encoded(Work{V: 1, Digest: b.digest(0)})
+	b.pending.unread = func(ids []string) error {
+		if slices.Contains(ids, "lease-000") {
+			return status.Error(codes.InvalidArgument, "")
+		}
+		return nil
+	}
+	if b.do(t, false); b.p.settles.take() != (settleTally{written: 1}) || len(b.refusals()) != 0 ||
+		!slices.Contains(b.lines, "auditor: a staged record refused: lease-000 error=InvalidArgument") {
+		t.Errorf("said %q", b.lines)
 	}
 }
 
@@ -2108,10 +2199,13 @@ func TestAWinnerIsDoneOnceItsOwnRecordsAre(t *testing.T) {
 	recordBatch.rows = 3
 	b := newPackBench(t, 4)
 	for i := range b.pack.Winners {
-		b.pack.Winners[i].Kind, b.pack.Winners[i].Work = "reap", encoded(Work{V: 1, Digest: b.digest(i)})
-		staged := b.pending.staged[b.pack.Winners[i].AuthorizationID]
-		staged.Body = []byte("{}")
-		b.pending.staged[b.pack.Winners[i].AuthorizationID] = staged
+		id := b.pack.Winners[i].AuthorizationID
+		staged := b.pending.staged[id]
+		staged.Body = []byte(fmt.Sprintf(`{"n":%d}`, i))
+		sum := sha256.Sum256(staged.Body)
+		staged.Digest = sum[:]
+		b.pending.staged[id] = staged
+		b.pack.Winners[i].Kind, b.pack.Winners[i].Work = "reap", encoded(Work{V: 1, Digest: sum[:]})
 	}
 	told := func(ids ...int) (out []string) {
 		for _, i := range ids {

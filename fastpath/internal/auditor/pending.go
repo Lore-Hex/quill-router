@@ -599,7 +599,9 @@ type packWork struct {
 	failed map[string]failedTry
 	tries  int
 	// most is how many are read at a time: half as many as were in a read that
-	// failed, and twice as many again with each that does not.
+	// failed, and twice as many again after each group that some rows or records were
+	// finished of. So one whose read always fails is found, though others that wait
+	// for their records are read before it each time.
 	most int
 	// unread is when its winners whose work cannot be read were last told of.
 	unread time.Time
@@ -662,7 +664,8 @@ const maxRefused = 16
 // does, and is tried again, since nothing says that it is the settle and not the tables.
 // A failure that says nothing of what was written or read ends the sweep: the next most
 // likely has the same. After a read that failed so fewer are read at a time, down to
-// one by itself, which then waits for its turn too.
+// one by itself, which then waits for its turn too, and the others are read together
+// again.
 //
 // A failure to publish the outcomes or write the records of a group is the pack's, and
 // is returned; the later groups' rows, which are a customer's, are written all the
@@ -675,29 +678,23 @@ func (p *Pending) workEach(ctx context.Context, ref store.LeaseRef, winners []wi
 	alone := func(w winnerWork) bool { return work.failed[w.AuthorizationID].turn > 0 }
 	defer func() { p.settles.add(settleTally{refused: work.waits(winners)}) }()
 	var unrecorded error
-	for refusals := 0; refusals < maxRefused; {
-		if unrecorded != nil {
-			queue = slices.DeleteFunc(queue, func(w winnerWork) bool { return !work.needsRows(w) })
-		}
-		if len(queue) == 0 {
-			break
-		}
+	for refusals := 0; len(queue) > 0 && refusals < maxRefused; {
 		// Those that are worked by themselves are last.
 		n := 1
 		for n < min(len(queue), work.most) && !alone(queue[n]) {
 			n++
 		}
 		group := slices.Clone(queue[:n])
-		queue = queue[n:]
 		next, err := p.readGroup(ctx, &group)
-		queue = append(next, queue...)
+		queue = queue[n-len(next):]
+		copy(queue, next)
+		finished := len(work.rows) + len(work.done)
 		var batch []*wonSettle
 		if err == nil {
 			batch, err = p.settles.read(ctx, ref, group, work)
 		}
 		failed, sent := group, err == nil
 		if sent {
-			work.most = min(2*work.most, store.MaxSettleWinners)
 			if err = p.settles.send(ctx, ref, batch, work); err != nil {
 				failed = slices.DeleteFunc(slices.Clone(group), func(w winnerWork) bool { return !w.found || !work.needsRows(w) })
 			}
@@ -706,9 +703,13 @@ func (p *Pending) workEach(ctx context.Context, ref store.LeaseRef, winners []wi
 			if ctx.Err() != nil {
 				return false, err
 			}
-			if sent || refused(err) || n == 1 {
+			switch {
+			case sent || refused(err):
 				work.fail(failed)
-			} else {
+			case n == 1:
+				work.fail(failed)
+				work.most = store.MaxSettleWinners
+			default:
 				work.most = n / 2
 			}
 			if !refused(err) {
@@ -731,6 +732,12 @@ func (p *Pending) workEach(ctx context.Context, ref store.LeaseRef, winners []wi
 			unrecorded = p.record(ctx, ref, slices.DeleteFunc(group, func(w winnerWork) bool {
 				return w.staged() && !w.found || work.needsRows(w)
 			}), work)
+			if unrecorded != nil {
+				queue = slices.DeleteFunc(queue, func(w winnerWork) bool { return !work.needsRows(w) })
+			}
+		}
+		if len(work.rows)+len(work.done) > finished {
+			work.most = min(2*work.most, store.MaxSettleWinners)
 		}
 	}
 	return !slices.ContainsFunc(winners, func(w winnerWork) bool { return !work.done[w.AuthorizationID] }), unrecorded

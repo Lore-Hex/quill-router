@@ -309,6 +309,7 @@ func (w *settleWriter) read(ctx context.Context, ref store.LeaseRef, winners []w
 
 // refusal says which winner was refused by itself, once an overdueAgain, with the kind
 // of the error alone: its text can be a row's. batch is what it was sent in, if it was.
+// Of one that has no rows to be written it is the read of its staged record that was.
 func (w *settleWriter) refusal(of winnerWork, batch []*wonSettle, work *packWork, err error) {
 	f, now := work.failed[of.AuthorizationID], w.clock()
 	if !f.named.IsZero() && now.Sub(f.named) < overdueAgain {
@@ -316,11 +317,13 @@ func (w *settleWriter) refusal(of winnerWork, batch []*wonSettle, work *packWork
 	}
 	f.named = now
 	work.failed[of.AuthorizationID] = f
-	subject := of.AuthorizationID
-	if len(batch) == 1 {
+	what, subject := "settle rows", of.AuthorizationID
+	if !work.needsRows(of) {
+		what = "a staged record"
+	} else if len(batch) == 1 {
 		subject = batch[0].subject()
 	}
-	w.logf("auditor: settle rows refused: %s error=%s", subject, errorClass(err))
+	w.logf("auditor: %s refused: %s error=%s", what, subject, errorClass(err))
 }
 
 // refused is whether a failure says that Spanner, or the store, does not take what was
