@@ -1,0 +1,2882 @@
+package edge
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"cloud.google.com/go/spanner"
+
+	"github.com/Lore-Hex/quill-router/fastpath/internal/asyncsettle"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/billingv1"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
+)
+
+type settleVectorCase struct {
+	Name         string            `json:"name"`
+	Body         string            `json:"body"`
+	Rules        settleVectorRules `json:"rules"`
+	Now          int64             `json:"now"`
+	Row          settleVectorRow   `json:"row"`
+	Settle       settleVectorRead  `json:"settle"`
+	ProviderName string            `json:"provider_name"`
+	Expect       settleVectorExp   `json:"expect"`
+}
+
+type settleVectorRules struct {
+	Keys          []settleVectorKey `json:"keys"`
+	JournalRegion string            `json:"journal_region"`
+	Epoch         int64             `json:"epoch"`
+	Decide        bool              `json:"decide"`
+}
+
+type settleVectorKey struct {
+	Kid       string `json:"kid"`
+	PublicKey string `json:"public_key"`
+	Issuer    string `json:"issuer"`
+	Audience  string `json:"audience"`
+}
+
+type settleVectorRow struct {
+	AuthorizationID           string  `json:"authorization_id"`
+	WorkspaceID               string  `json:"workspace_id"`
+	KeyHash                   string  `json:"key_hash"`
+	ReservationID             *string `json:"reservation_id"`
+	ModelID                   string  `json:"model_id"`
+	Provider                  string  `json:"provider"`
+	UsageType                 string  `json:"usage_type"`
+	EstimatedMicrodollars     int64   `json:"estimated_microdollars"`
+	Settled                   bool    `json:"settled"`
+	CreatedAt                 string  `json:"created_at"`
+	Payload                   *string `json:"payload"`
+	IdempotencyFingerprint    *string `json:"idempotency_fingerprint"`
+	FinalizationOutcome       *string `json:"finalization_outcome"`
+	FinalizedCostMicrodollars *int64  `json:"finalized_cost_microdollars"`
+	StartedAt                 *string `json:"started_at"`
+	HeartbeatSeq              *int64  `json:"heartbeat_seq"`
+	HeartbeatAt               *string `json:"heartbeat_at"`
+	HeartbeatHash             *string `json:"heartbeat_hash"`
+	SelectedEndpointID        *string `json:"selected_endpoint_id"`
+	DeliveredUsage            *string `json:"delivered_usage"`
+	PricingSnapshot           *string `json:"pricing_snapshot"`
+	StageDBootKid             *string `json:"stage_d_boot_kid"`
+	InvocationNonce           *string `json:"invocation_nonce"`
+	GatewayRequestID          *string `json:"gateway_request_id"`
+	ZeroReapAt                *string `json:"zero_reap_at"`
+	FinalizedGenerationID     *string `json:"finalized_generation_id"`
+	LeaseMark                 *string `json:"lease_mark"`
+	LeaseID                   *string `json:"lease_id"`
+}
+
+type settleVectorRead struct {
+	AuthorizationID string                    `json:"authorization_id"`
+	GenerationID    string                    `json:"generation_id"`
+	WorkspaceID     string                    `json:"workspace_id"`
+	KeyHash         string                    `json:"key_hash"`
+	ReservationID   string                    `json:"reservation_id"`
+	InvocationNonce string                    `json:"invocation_nonce"`
+	Endpoint        string                    `json:"endpoint"`
+	Model           string                    `json:"model"`
+	Provider        string                    `json:"provider"`
+	RouteType       string                    `json:"route_type"`
+	Streamed        bool                      `json:"streamed"`
+	Usage           billingv1.NormalizedUsage `json:"usage"`
+	Charge          int64                     `json:"charge"`
+	PayloadHash     string                    `json:"payload_hash"`
+	Expires         int64                     `json:"expires"`
+}
+
+type settleVectorExp struct {
+	Ask     *settleVectorAsk     `json:"ask"`
+	Refusal *settleVectorRefusal `json:"refusal"`
+}
+
+type settleVectorAsk struct {
+	FrontDoorBody string            `json:"frontdoor_body"`
+	Envelope      string            `json:"envelope"`
+	Row           settleVectorRowOf `json:"row"`
+	Charge        int64             `json:"charge"`
+	Full          string            `json:"full"`
+	FullSHA256    string            `json:"full_sha256"`
+	Money         string            `json:"money"`
+	Origin        string            `json:"origin"`
+	Won           string            `json:"won"`
+}
+
+type settleVectorRowOf struct {
+	Admission string `json:"Admission"`
+	Lease     string `json:"Lease"`
+	EndOfLife string `json:"EndOfLife"`
+}
+
+type settleVectorRefusal struct {
+	Reason     string `json:"reason"`
+	PythonRule string `json:"python_rule"`
+	StatusCode int    `json:"status_code"`
+}
+
+var loadedSettleVectors = sync.OnceValues(func() ([]settleVectorCase, error) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "testdata", "edge_settles_v1.json"))
+	if err != nil {
+		return nil, err
+	}
+	var cases []settleVectorCase
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cases); err != nil {
+		return nil, err
+	}
+	return cases, nil
+})
+
+func settleVectors(t *testing.T) []settleVectorCase {
+	t.Helper()
+	cases, err := loadedSettleVectors()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cases) < 100 {
+		t.Fatalf("expected at least 100 settle vectors, got %d", len(cases))
+	}
+	return cases
+}
+
+func settleVectorNamed(t *testing.T, name string) settleVectorCase {
+	t.Helper()
+	for _, c := range settleVectors(t) {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("no settle vector named %q", name)
+	return settleVectorCase{}
+}
+
+func (v settleVectorRow) toSettleRow(t *testing.T) store.SettleRow {
+	t.Helper()
+	ns := func(s *string) spanner.NullString {
+		if s == nil {
+			return spanner.NullString{}
+		}
+		return spanner.NullString{StringVal: *s, Valid: true}
+	}
+	ni := func(n *int64) spanner.NullInt64 {
+		if n == nil {
+			return spanner.NullInt64{}
+		}
+		return spanner.NullInt64{Int64: *n, Valid: true}
+	}
+	nt := func(s *string) spanner.NullTime {
+		if s == nil {
+			return spanner.NullTime{}
+		}
+		at, err := time.Parse(time.RFC3339Nano, *s)
+		if err != nil {
+			t.Fatalf("parse timestamp %q: %v", *s, err)
+		}
+		return spanner.NullTime{Time: at.UTC(), Valid: true}
+	}
+	created, err := time.Parse(time.RFC3339Nano, v.CreatedAt)
+	if err != nil {
+		t.Fatalf("parse created_at %q: %v", v.CreatedAt, err)
+	}
+	return store.SettleRow{
+		AuthorizationID:           v.AuthorizationID,
+		WorkspaceID:               v.WorkspaceID,
+		KeyHash:                   v.KeyHash,
+		ReservationID:             ns(v.ReservationID),
+		ModelID:                   v.ModelID,
+		Provider:                  v.Provider,
+		UsageType:                 v.UsageType,
+		EstimatedMicrodollars:     v.EstimatedMicrodollars,
+		Settled:                   v.Settled,
+		CreatedAt:                 created.UTC(),
+		Payload:                   ns(v.Payload),
+		IdempotencyFingerprint:    ns(v.IdempotencyFingerprint),
+		FinalizationOutcome:       ns(v.FinalizationOutcome),
+		FinalizedCostMicrodollars: ni(v.FinalizedCostMicrodollars),
+		StartedAt:                 nt(v.StartedAt),
+		HeartbeatSeq:              ni(v.HeartbeatSeq),
+		HeartbeatAt:               nt(v.HeartbeatAt),
+		HeartbeatHash:             ns(v.HeartbeatHash),
+		SelectedEndpointID:        ns(v.SelectedEndpointID),
+		DeliveredUsage:            ns(v.DeliveredUsage),
+		PricingSnapshot:           ns(v.PricingSnapshot),
+		StageDBootKid:             ns(v.StageDBootKid),
+		InvocationNonce:           ns(v.InvocationNonce),
+		GatewayRequestID:          ns(v.GatewayRequestID),
+		ZeroReapAt:                nt(v.ZeroReapAt),
+		FinalizedGenerationID:     ns(v.FinalizedGenerationID),
+		LeaseMark:                 ns(v.LeaseMark),
+		LeaseID:                   ns(v.LeaseID),
+	}
+}
+
+func (r settleVectorRules) toAsyncRules() asyncsettle.Rules {
+	keys := make([]asyncsettle.Key, len(r.Keys))
+	for i, k := range r.Keys {
+		keys[i] = asyncsettle.Key{Kid: k.Kid, PublicKey: k.PublicKey, Issuer: k.Issuer, Audience: k.Audience}
+	}
+	return asyncsettle.Rules{Keys: keys, JournalRegion: r.JournalRegion, Epoch: r.Epoch, Decide: r.Decide}
+}
+
+// buildSettlePolicy builds and validates an EdgePolicy holding rules and
+// optional answer and admission workspace controls.
+func buildSettlePolicy(t *testing.T, now int64, rules settleVectorRules,
+	mutate func(*routingsnapshot.EdgePolicy)) *routingsnapshot.EdgePolicy {
+	t.Helper()
+	keys := make([]routingsnapshot.EdgeSettleKey, len(rules.Keys))
+	for i, k := range rules.Keys {
+		keys[i] = routingsnapshot.EdgeSettleKey{Aud: k.Audience, Iss: k.Issuer, Kid: k.Kid, PublicKey: k.PublicKey}
+	}
+	slices.SortFunc(keys, func(a, b routingsnapshot.EdgeSettleKey) int { return strings.Compare(a.Kid, b.Kid) })
+	var decideRoute *bool
+	if rules.Decide {
+		tr := true
+		decideRoute = &tr
+	}
+	p := routingsnapshot.EdgePolicy{
+		V:                                 1,
+		Kind:                              routingsnapshot.PolicyKind,
+		Plane:                             routingsnapshot.Plane{Cloud: "gcp", Region: "us-central1"},
+		IssuedAt:                          now - 5,
+		RefreshAt:                         now - 5 + routingsnapshot.PolicyRefreshSeconds,
+		NotAfter:                          now - 5 + routingsnapshot.PolicyLifetimeSeconds,
+		AcceptedImageDigests:              []string{},
+		StageD:                            routingsnapshot.StageDSetting{PilotWorkspaces: []string{}},
+		FastpathPilotWorkspaces:           []string{},
+		FastpathPilotRegions:              []string{"us-central1"},
+		GatewayAuthorizeMaxInFlightPerKey: 10,
+		AsyncSettleShadowWorkspaces:       []string{},
+		ConfiguredRegions:                 []string{"us-central1"},
+		PrimaryRegion:                     "us-central1",
+		InternalModels:                    []string{},
+		AsyncSettle: &routingsnapshot.AsyncSettle{
+			AdmissionEnabled: true,
+			TicketAuthority:  true,
+			TypedRecords:     true,
+		},
+		FastpathEdgeSettles: &routingsnapshot.EdgeSettles{
+			DecideRoute:   decideRoute,
+			Epoch:         rules.Epoch,
+			JournalRegion: rules.JournalRegion,
+			Keys:          keys,
+		},
+	}
+	if mutate != nil {
+		mutate(&p)
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := pyjson.Decode(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canon, err := pyjson.Canonical(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := routingsnapshot.ParseEdgePolicy(canon)
+	if err != nil {
+		t.Fatalf("ParseEdgePolicy: %v\nbody=%s", err, canon)
+	}
+	return parsed
+}
+
+// buildSettleSnapshot builds and validates a v3 Snapshot holding one endpoint
+// and provider display name, or none when endpointID is empty.
+func buildSettleSnapshot(t *testing.T, now int64, endpointID, modelID, providerSlug, providerName string) *routingsnapshot.Snapshot {
+	t.Helper()
+	compiledAt := now - 60
+	notAfter := compiledAt + 3600
+	var providers []routingsnapshot.Provider
+	var models []routingsnapshot.Model
+	var endpoints []routingsnapshot.Endpoint
+	if endpointID != "" {
+		providers = []routingsnapshot.Provider{{
+			Slug:             providerSlug,
+			Name:             providerName,
+			BYOKStorageSlugs: []string{},
+		}}
+		models = []routingsnapshot.Model{{
+			ID:           modelID,
+			Provider:     providerSlug,
+			SupportsChat: true,
+		}}
+		bv := true
+		endpoints = []routingsnapshot.Endpoint{{
+			ID:                  endpointID,
+			ModelID:             modelID,
+			Provider:            providerSlug,
+			UsageType:           "Credits",
+			UpstreamModel:       modelID,
+			SupportedParameters: []string{},
+			InputModalities:     []string{"text"},
+			Privacy:             routingsnapshot.Privacy{Meets: []int64{}},
+			GatewayRegions:      routingsnapshot.GatewayRegions{Deny: []string{}},
+			Epochs: []routingsnapshot.Epoch{{
+				StartsAt:     compiledAt,
+				BillingValid: &bv,
+				Price: routingsnapshot.Price{
+					EndpointID:          endpointID,
+					PriceHistoryVersion: 1,
+					Tiers:               []routingsnapshot.Tier{},
+					Rounding:            "half_up_per_million",
+				},
+			}},
+			Response: routingsnapshot.EndpointResponse{
+				InferenceLocation: routingsnapshot.InferenceLocation{
+					AdvertisedRegions:         []string{},
+					ProviderDeclaredLocations: []string{},
+				},
+			},
+		}}
+	} else {
+		providers = []routingsnapshot.Provider{}
+		models = []routingsnapshot.Model{}
+		endpoints = []routingsnapshot.Endpoint{}
+	}
+	snap := routingsnapshot.Snapshot{
+		V:              3,
+		Kind:           "tr-routing-snapshot",
+		CompiledAt:     compiledAt,
+		NotAfter:       notAfter,
+		EpochSeconds:   3600,
+		SourceRevision: "test-rev",
+		Plane:          routingsnapshot.Plane{Cloud: "gcp", Region: "us-central1"},
+		Settings: routingsnapshot.Settings{
+			Regions:       []string{"us-central1"},
+			PrimaryRegion: "us-central1",
+			RegionPayload: []routingsnapshot.RegionEntry{{
+				ID:         "us-central1",
+				Name:       "us-central1",
+				Primary:    true,
+				Enabled:    true,
+				APIBaseURL: "https://api.example.com",
+			}},
+			StageD:                 routingsnapshot.StageDSetting{PilotWorkspaces: []string{}},
+			RequestRecordWriteMode: "typed",
+		},
+		Providers: providers,
+		Models:    models,
+		Endpoints: endpoints,
+		Aliases: routingsnapshot.Aliases{
+			RouterPrefixRewrites: []routingsnapshot.PrefixRewrite{},
+			RouterBaseRewrites:   map[string]string{},
+			AliasTargets:         map[string]string{},
+			DatedSuffixPattern:   `-\d{4}-\d{2}-\d{2}$`,
+			VariantSuffixes:      []routingsnapshot.VariantSuffix{},
+			ProviderAliases:      map[string]string{},
+			ProviderGroupAliases: map[string][]string{},
+			RouterProviderSlugs:  []string{},
+			PrivacyTiers:         map[string]int64{},
+		},
+		Parameters: routingsnapshot.Parameters{
+			CapabilityRequired: map[string][]string{},
+			Aliases:            map[string][]string{},
+			RouteDeclared:      [][]string{},
+		},
+		RequestedModels: []routingsnapshot.RequestedModel{},
+		DecisionChains:  map[string][]string{},
+		Ranking: routingsnapshot.Ranking{
+			Default:                 map[string]int64{},
+			Latency:                 map[string]int64{},
+			Throughput:              map[string]int64{},
+			PrepaidMinRank:          map[string]int64{},
+			ModelProviderPreference: map[string]map[string]int64{},
+			ModelWorkload: routingsnapshot.ModelWorkloadRanking{
+				Version:   1,
+				Workloads: map[string]map[string]map[string]int64{},
+			},
+		},
+		Fees: routingsnapshot.Fees{
+			ReceiptRounding: "ceil_ratio",
+			TokenRounding:   "half_up_per_million",
+		},
+	}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// EnsureASCII keeps non-ASCII provider names printable ASCII for wireCheck.
+	tree, err := pyjson.Decode(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asciiRaw, err := pyjson.Dumps(tree, pyjson.Options{SortKeys: false, EnsureASCII: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := routingsnapshot.Parse(asciiRaw)
+	if err != nil {
+		t.Fatalf("routingsnapshot.Parse: %v", err)
+	}
+	return parsed
+}
+
+type fakeSettleRows struct {
+	mu   sync.Mutex
+	by   map[string]store.SettleRow
+	hook func(ctx context.Context, id string) (store.SettleRow, bool, error)
+}
+
+func (f *fakeSettleRows) ReadSettleRow(ctx context.Context, id string) (store.SettleRow, bool, error) {
+	f.mu.Lock()
+	hook := f.hook
+	row, ok := f.by[id]
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, id)
+	}
+	return row, ok, nil
+}
+
+type fakeSettleRecords struct {
+	mu          sync.Mutex
+	staged      map[string]store.StagedRecord // key: auth + ":" + hex(digest)
+	records     map[string]store.LeaseRecord
+	stagedHook  func(ctx context.Context, auth string, digest []byte) (store.StagedRecord, bool, error)
+	recordsHook func(ctx context.Context, authIDs []string) (map[string]store.LeaseRecord, error)
+	stagedCalls atomic.Int64
+	recordCalls atomic.Int64
+}
+
+func (f *fakeSettleRecords) putStaged(auth string, digest, body []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.staged == nil {
+		f.staged = map[string]store.StagedRecord{}
+	}
+	f.staged[auth+":"+hex.EncodeToString(digest)] = store.StagedRecord{
+		AuthorizationID: auth,
+		Digest:          slices.Clone(digest),
+		Body:            slices.Clone(body),
+	}
+}
+
+func (f *fakeSettleRecords) putRecord(auth string, digest, body []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.records == nil {
+		f.records = map[string]store.LeaseRecord{}
+	}
+	f.records[auth] = store.LeaseRecord{
+		AuthorizationID: auth,
+		Kind:            "generation",
+		WinnerDigest:    slices.Clone(digest),
+		Body:            slices.Clone(body),
+	}
+}
+
+func (f *fakeSettleRecords) ReadStaged(ctx context.Context, auth string, digest []byte) (store.StagedRecord, bool, error) {
+	f.stagedCalls.Add(1)
+	f.mu.Lock()
+	hook := f.stagedHook
+	rec, ok := f.staged[auth+":"+hex.EncodeToString(digest)]
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, auth, digest)
+	}
+	return rec, ok, nil
+}
+
+func (f *fakeSettleRecords) ReadLeaseRecords(ctx context.Context, authIDs []string) (map[string]store.LeaseRecord, error) {
+	f.recordCalls.Add(1)
+	f.mu.Lock()
+	hook := f.recordsHook
+	var out map[string]store.LeaseRecord
+	if hook == nil {
+		out = map[string]store.LeaseRecord{}
+		for _, id := range authIDs {
+			if rec, ok := f.records[id]; ok {
+				out[id] = rec
+			}
+		}
+	}
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, authIDs)
+	}
+	return out, nil
+}
+
+type fakeSettleAdmitter struct {
+	mu           sync.Mutex
+	settleFn     func(ctx context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, string)
+	dispFn       func(ctx context.Context, d frontdoor.DispositionOf) frontdoor.DispositionAnswer
+	settled      []frontdoor.SettleOf
+	dispositions []frontdoor.DispositionOf
+}
+
+func (f *fakeSettleAdmitter) Authorize(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+	return frontdoor.Authorized{Status: frontdoor.Busy}
+}
+
+func (f *fakeSettleAdmitter) Refund(context.Context, frontdoor.RefundOf) frontdoor.TerminalAnswer {
+	return frontdoor.TerminalAnswer{Status: frontdoor.Won}
+}
+
+func (f *fakeSettleAdmitter) Enabled(string) bool { return true }
+
+func (f *fakeSettleAdmitter) SettleByOwner(ctx context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
+	f.mu.Lock()
+	f.settled = append(f.settled, s)
+	fn := f.settleFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, s)
+	}
+	return frontdoor.TerminalAnswer{Status: frontdoor.Failed}, ""
+}
+
+func (f *fakeSettleAdmitter) Disposition(ctx context.Context, d frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+	f.mu.Lock()
+	f.dispositions = append(f.dispositions, d)
+	fn := f.dispFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, d)
+	}
+	return frontdoor.DispositionAnswer{Status: frontdoor.Pending}
+}
+
+func (f *fakeSettleAdmitter) counts() (settles, dispositions int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.settled), len(f.dispositions)
+}
+
+type settleHarness struct {
+	edge     *Edge
+	server   *httptest.Server
+	client   *http.Client
+	upstream *httptest.Server
+	rows     *fakeSettleRows
+	records  *fakeSettleRecords
+	admitter *fakeSettleAdmitter
+	holder   *LateAdmitter
+	logs     *logLines
+	clock    *clock
+	pyMu     sync.Mutex
+	pyFn     func(w http.ResponseWriter, r *http.Request)
+	pySeen   []seen
+	boots    *boots
+	bootPriv ed25519.PrivateKey
+}
+
+func newSettleHarness(t *testing.T, c settleVectorCase, cfgMut func(*Config),
+	polMut func(*routingsnapshot.EdgePolicy), snap *routingsnapshot.Snapshot) *settleHarness {
+	t.Helper()
+	h := &settleHarness{
+		rows:     &fakeSettleRows{by: map[string]store.SettleRow{c.Row.AuthorizationID: c.Row.toSettleRow(t)}},
+		records:  &fakeSettleRecords{},
+		admitter: &fakeSettleAdmitter{},
+		holder:   &LateAdmitter{},
+		logs:     &logLines{},
+		clock:    &clock{},
+	}
+	h.clock.setUnix(c.Now)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.bootPriv = priv
+	h.boots = &boots{by: map[string]Boot{"boot-1": {Kid: "boot-1", PublicKey: pub, Verified: true}}}
+	h.pyFn = func(w http.ResponseWriter, r *http.Request) {
+		if c.Expect.Ask != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(c.Expect.Ask.Won))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(c.Expect.Refusal.StatusCode)
+		_, _ = w.Write([]byte(`{"error":{"code":400,"message":"refused","type":"bad_request"}}`))
+	}
+	upSrv, upPipe := newPipeServer(10101, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/internal/fastpath/") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		h.pyMu.Lock()
+		h.pySeen = append(h.pySeen, seen{
+			method:  r.Method,
+			path:    r.URL.Path,
+			query:   r.URL.RawQuery,
+			verdict: r.Header.Get(VerdictHeader),
+			host:    r.Host,
+			body:    string(body),
+			headers: r.Header.Clone(),
+		})
+		fn := h.pyFn
+		h.pyMu.Unlock()
+		fn(w, r)
+	}))
+	h.upstream = upSrv
+	tr := &http.Transport{DisableCompression: true, DialContext: upPipe.dial}
+	t.Cleanup(upSrv.Close)
+	t.Cleanup(tr.CloseIdleConnections)
+
+	upstream, _ := url.Parse(upSrv.URL)
+	snapURL, _ := url.Parse(upSrv.URL + "/internal/fastpath/routing-snapshot")
+	polURL, _ := url.Parse(upSrv.URL + "/internal/fastpath/edge-policy")
+	snapPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := []SnapshotKey{{Kid: "routing-snapshot-1", PublicKey: snapPub}}
+
+	cfg := Config{
+		Token:     token,
+		Upstream:  upstream,
+		Boots:     h.boots,
+		Clock:     h.clock.now,
+		Logf:      h.logs.logf,
+		Transport: tr,
+		Snapshot:  SnapshotConfig{URL: snapURL, Keys: keys, Plane: "gcp/us-central1"},
+		Policy:    PolicyConfig{URL: polURL, Keys: keys, Plane: "gcp/us-central1"},
+		Admitter:  h.holder,
+		Settles:   &SettleConfig{Rows: h.rows, Records: h.records},
+	}
+	if cfgMut != nil {
+		cfgMut(&cfg)
+	}
+	e, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap == nil {
+		snap = buildSettleSnapshot(t, c.Now, c.Settle.Endpoint, c.Settle.Model, c.Settle.Provider, c.ProviderName)
+	}
+	pol := buildSettlePolicy(t, c.Now, c.Rules, polMut)
+	e.poller.current.Store(hold(snap, routingsnapshot.Claims{
+		CompiledAt: snap.CompiledAt, NotAfter: snap.NotAfter, SHA256: "test-snapshot",
+	}))
+	e.policy.current.Store(&heldPolicy{
+		policy: pol,
+		claims: routingsnapshot.PolicyClaims{IssuedAt: pol.IssuedAt, NotAfter: pol.NotAfter, SHA256: "test-policy"},
+	})
+	if c.Expect.Ask != nil {
+		digest, err := hex.DecodeString(c.Expect.Ask.FullSHA256)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.admitter.dispFn = func(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+			return frontdoor.DispositionAnswer{
+				Status:    frontdoor.Settled,
+				Outcome:   "settled",
+				Cost:      c.Expect.Ask.Charge,
+				CostKnown: true,
+				Digest:    digest,
+			}
+		}
+		h.admitter.settleFn = func(context.Context, frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
+			return frontdoor.TerminalAnswer{
+				Status: frontdoor.Won,
+				Kind:   record.Settle,
+				Charge: c.Expect.Ask.Charge,
+				Digest: digest,
+			}, ""
+		}
+	}
+	h.holder.Bind(h.admitter)
+	h.edge = e
+	edgeSrv, edgePipe := newPipeServer(10102, false, nil, e)
+	h.server = edgeSrv
+	h.client = &http.Client{Transport: &http.Transport{DisableCompression: true, DialContext: edgePipe.dial}}
+	t.Cleanup(edgeSrv.Close)
+	t.Cleanup(h.client.CloseIdleConnections)
+	return h
+}
+
+func (h *settleHarness) setPython(fn func(w http.ResponseWriter, r *http.Request)) {
+	h.pyMu.Lock()
+	h.pyFn = fn
+	h.pyMu.Unlock()
+}
+
+func (h *settleHarness) pyRequests() []seen {
+	h.pyMu.Lock()
+	defer h.pyMu.Unlock()
+	return slices.Clone(h.pySeen)
+}
+
+func (h *settleHarness) post(t *testing.T, body string, headers map[string]string) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, h.server.URL+settlePath, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(TokenHeader, token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(settlementModeHeader, "async-v1")
+	for k, v := range headers {
+		if v == "" {
+			req.Header.Del(k)
+		} else {
+			req.Header.Set(k, v)
+		}
+	}
+	resp, err := h.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, raw
+}
+
+func (h *settleHarness) waitInflight() {
+	if h.edge.settles != nil {
+		h.edge.settles.inflight.Wait()
+	}
+}
+
+func logFields(line string) map[string]string {
+	out := map[string]string{}
+	for _, f := range strings.Fields(line) {
+		if k, v, ok := strings.Cut(f, "="); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func (h *settleHarness) linesWith(prefix string) []string {
+	return h.logs.with(prefix)
+}
+
+func (h *settleHarness) assertPairs(t *testing.T) []map[string]string {
+	t.Helper()
+	arrived := h.linesWith("fastpath.comparison_arrived ")
+	ended := h.linesWith("fastpath.comparison_ended ")
+	if len(arrived) != len(ended) {
+		t.Fatalf("arrived %d != ended %d\narrived=%v\nended=%v", len(arrived), len(ended), arrived, ended)
+	}
+	hex16 := regexp.MustCompile(`^[0-9a-f]{16}$`)
+	var proc string
+	arrNums := map[string]int{}
+	for i, l := range arrived {
+		f := logFields(l)
+		if f["of"] != "settle" || !hex16.MatchString(f["process"]) {
+			t.Fatalf("bad arrived line: %q", l)
+		}
+		if proc == "" {
+			proc = f["process"]
+		} else if f["process"] != proc {
+			t.Fatalf("process changed: %q vs %q", proc, f["process"])
+		}
+		wantNum := strconv.Itoa(i + 1)
+		if f["number"] != wantNum {
+			t.Fatalf("arrived number %q, want %q: %q", f["number"], wantNum, l)
+		}
+		arrNums[f["number"]]++
+	}
+	endByNum := map[string]map[string]string{}
+	for _, l := range ended {
+		f := logFields(l)
+		if f["of"] != "settle" || f["process"] != proc || f["arrived_ms"] == "" ||
+			f["authorization_id"] == "" || f["end"] == "" {
+			t.Fatalf("bad ended line: %q", l)
+		}
+		if _, dup := endByNum[f["number"]]; dup {
+			t.Fatalf("duplicate ended line for number %s: %v", f["number"], ended)
+		}
+		endByNum[f["number"]] = f
+	}
+	out := make([]map[string]string, len(arrived))
+	for i := range arrived {
+		num := strconv.Itoa(i + 1)
+		f, ok := endByNum[num]
+		if !ok {
+			t.Fatalf("missing ended line for number %s", num)
+		}
+		out[i] = f
+	}
+	return out
+}
+
+// withSealedEnvelope swaps the row's placeholder envelope for a real v1
+// frontdoor.Seal envelope carrying leaseAuthID, and returns the updated row,
+// sealed envelope, and the new full record bytes and SHA-256 digest.
+func withSealedEnvelope(t *testing.T, c settleVectorCase, leaseAuthID string) (store.SettleRow, string, []byte, []byte) {
+	t.Helper()
+	row := c.Row.toSettleRow(t)
+	eol, err := time.Parse(time.RFC3339Nano, c.Expect.Ask.Row.EndOfLife)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := bytes.Repeat([]byte{0x42}, frontdoor.MinKeySize)
+	sealed, err := frontdoor.Seal(key, frontdoor.Envelope{
+		Auth:      leaseAuthID,
+		Workspace: row.WorkspaceID,
+		Lease:     row.LeaseID.StringVal,
+		Owner:     "owner-test-1",
+		Estimate:  row.EstimatedMicrodollars,
+		Stream:    true,
+		EndOfLife: eol.UTC(),
+		Admission: c.Expect.Ask.Row.Admission,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(row.Payload.StringVal, `"ENVELOPE|streams"`) {
+		t.Fatalf("row payload missing placeholder envelope")
+	}
+	row.Payload.StringVal = strings.Replace(row.Payload.StringVal, `"ENVELOPE|streams"`, `"`+sealed+`"`, 1)
+	parsed, why := asyncsettle.Read([]byte(c.Body), c.Rules.toAsyncRules(), c.Now)
+	if why != asyncsettle.ReasonNone || parsed == nil {
+		t.Fatalf("Read: %q", why)
+	}
+	ask, why := asyncsettle.Compose(parsed, row, c.ProviderName)
+	if why != asyncsettle.ReasonNone || ask == nil {
+		t.Fatalf("Compose: %q", why)
+	}
+	sum := sha256.Sum256(ask.Settle.Full)
+	return row, sealed, ask.Settle.Full, sum[:]
+}
+
+// mintSettleRequest creates a fresh signed async-v1 settle request, row, and
+// rules for an arbitrary authorizationID and workspaceID (used for testing
+// marks.HeldBack).
+func mintSettleRequest(t *testing.T, pub ed25519.PublicKey, priv ed25519.PrivateKey, authID, workspaceID string, now int64) settleVectorCase {
+	t.Helper()
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	kid := "test-mint-kid"
+	genID := gwauth.GenerationID(authID)
+	resID := "res-" + authID
+	nonce := "nonce-" + authID
+	idemKey := "idem-" + authID
+	endpoint := "fixture-lab/model-v1@fixture-provider/prepaid"
+	model := "fixture-lab/model-v1"
+	provider := "fixture-provider"
+	snapJSON := `{"candidates":[{"endpoint_id":"fixture-lab/model-v1@fixture-provider/prepaid","model_id":"fixture-lab/model-v1","output_convention":"includes_reasoning","price_history_version":1,"prompt_convention":"includes_cache","provider":"fixture-provider","rates":{"cache_creation_micro_per_million":1250000,"cached_input_micro_per_million":500000,"input_micro_per_million":1000000,"output_micro_per_million":2000000},"request_fee_micro":0,"rounding":"half_up_per_million","tiers":[],"usage_type":"Credits"}],"charge_cap":null,"kind":"credits_endpoint","minimum_charge":"one_micro_if_positive","tier_basis":"total_prompt","tier_boundary":"inclusive","tier_fallback":"last_tier","v":1}`
+	snapObj, err := billingv1.ParseSnapshot([]byte(snapJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapHash, err := billingv1.CanonicalHash(snapObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := struct {
+		AsyncEligible    bool   `json:"async_eligible"`
+		Aud              string `json:"aud"`
+		AuthorizationID  string `json:"authorization_id"`
+		BillingAuthority string `json:"billing_authority"`
+		Epoch            int64  `json:"epoch"`
+		Exp              int64  `json:"exp"`
+		GenerationID     string `json:"generation_id"`
+		Iat              int64  `json:"iat"`
+		InvocationNonce  string `json:"invocation_nonce"`
+		Iss              string `json:"iss"`
+		JournalRegion    string `json:"journal_region"`
+		KeyID            string `json:"key_id"`
+		ReservationID    string `json:"reservation_id"`
+		RouteType        string `json:"route_type"`
+		SettleOrigin     string `json:"settle_origin"`
+		SnapshotHash     string `json:"snapshot_hash"`
+		SnapshotVersion  int64  `json:"snapshot_version"`
+		Streamed         bool   `json:"streamed"`
+		WorkspaceID      string `json:"workspace_id"`
+	}{
+		AsyncEligible:    true,
+		Aud:              "router-settlement",
+		AuthorizationID:  authID,
+		BillingAuthority: "local",
+		Epoch:            1,
+		Exp:              now + 240,
+		GenerationID:     genID,
+		Iat:              now - 60,
+		InvocationNonce:  nonce,
+		Iss:              "router-fixture",
+		JournalRegion:    "us-central1",
+		KeyID:            "key-vec-1",
+		ReservationID:    resID,
+		RouteType:        "chat.completions",
+		SettleOrigin:     "typed",
+		SnapshotHash:     snapHash,
+		SnapshotVersion:  1,
+		Streamed:         true,
+		WorkspaceID:      workspaceID,
+	}
+	hdr := `{"alg":"EdDSA","kid":"` + kid + `","typ":"tr-async-settle-v1"}`
+	hdrB64 := base64.RawURLEncoding.EncodeToString([]byte(hdr))
+	payB64 := base64.RawURLEncoding.EncodeToString(routingsnapshot.CanonicalJSON(claims))
+	sig := ed25519.Sign(priv, []byte(hdrB64+"."+payB64))
+	ticket := hdrB64 + "." + payB64 + "." + base64.RawURLEncoding.EncodeToString(sig)
+
+	bodyObj := map[string]any{
+		"billing_snapshot":  json.RawMessage(snapJSON),
+		"settlement_ticket": ticket,
+		"raw_usage": map[string]any{
+			"cache_creation_tokens": 0, "cache_read_tokens": 0,
+			"input_tokens": 100, "output_tokens": 50, "reasoning_tokens": 0,
+		},
+		"observed": map[string]any{
+			"app_markup": 0, "authority": "local", "custom_markup": 0, "custom_model": false,
+			"fusion": false, "image_cost": false, "liberty": false, "native_batch": false,
+			"partner": false, "polyphemus": false, "private_tier_basis": false, "receipt_fee": 0,
+			"request_fee": 0, "route_type": "chat.completions", "search_cost": false, "service_tier": nil,
+			"streamed": true, "tool_cost": false, "typed": true, "usage_type": "Credits",
+			"user_model": false, "video_cost": false,
+		},
+		"terminal": map[string]any{
+			"authorization_id": authID, "billing_authority": "local", "charge_micro": 200, "epoch": 1,
+			"generation_id": genID, "invocation_nonce": nonce, "journal_region": "us-central1",
+			"key_id": "key-vec-1", "route_type": "chat.completions", "selected_endpoint": endpoint,
+			"snapshot_hash": snapHash, "snapshot_version": 1, "streamed": true, "terminal_kind": "settle",
+			"usage": map[string]any{
+				"cache_creation_tokens": 0, "cache_read_tokens": 0, "output_tokens": 50,
+				"reasoning_tokens": 0, "total_prompt_tokens": 100, "uncached_input_tokens": 100,
+			},
+			"v": 1, "workspace_id": workspaceID,
+		},
+	}
+	bodyBytes, err := json.Marshal(bodyObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rowPayload := *base.Row.Payload
+	rowPayload = strings.ReplaceAll(rowPayload, base.Row.AuthorizationID, authID)
+	rowPayload = strings.ReplaceAll(rowPayload, base.Row.WorkspaceID, workspaceID)
+	// Ensure canonical JSON order for open marked row check.
+	tree, err := pyjson.Decode([]byte(rowPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonPayload, err := pyjson.Canonical(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadStr := string(canonPayload)
+
+	out := base
+	out.Name = "minted-" + authID
+	out.Body = string(bodyBytes)
+	out.Now = now
+	out.Rules = settleVectorRules{
+		Keys: []settleVectorKey{{
+			Kid:       kid,
+			PublicKey: base64.RawURLEncoding.EncodeToString(pub),
+			Issuer:    "router-fixture",
+			Audience:  "router-settlement",
+		}},
+		JournalRegion: "us-central1",
+		Epoch:         1,
+		Decide:        true,
+	}
+	out.Row.AuthorizationID = authID
+	out.Row.WorkspaceID = workspaceID
+	out.Row.ReservationID = &resID
+	out.Row.InvocationNonce = &nonce
+	out.Row.Payload = &payloadStr
+	out.Settle.AuthorizationID = authID
+	out.Settle.GenerationID = genID
+	out.Settle.WorkspaceID = workspaceID
+	out.Settle.ReservationID = resID
+	out.Settle.InvocationNonce = nonce
+	out.Settle.Expires = now + 240
+	out.Settle.Endpoint = endpoint
+	out.Settle.Model = model
+	out.Settle.Provider = provider
+
+	parsed, why := asyncsettle.Read(bodyBytes, out.Rules.toAsyncRules(), now)
+	if why != asyncsettle.ReasonNone || parsed == nil {
+		t.Fatalf("mint Read failed: %q", why)
+	}
+	ask, why := asyncsettle.Compose(parsed, out.Row.toSettleRow(t), out.ProviderName)
+	if why != asyncsettle.ReasonNone || ask == nil {
+		t.Fatalf("mint Compose failed: %q (idem=%s)", why, idemKey)
+	}
+	sum := sha256.Sum256(ask.Settle.Full)
+	out.Expect.Ask = &settleVectorAsk{
+		Envelope:   ask.Settle.Envelope,
+		Charge:     ask.Settle.Charge,
+		Full:       string(ask.Settle.Full),
+		FullSHA256: hex.EncodeToString(sum[:]),
+		Money:      string(ask.Settle.Money),
+		Origin:     ask.Settle.Origin,
+		Won:        string(ask.Won),
+		Row: settleVectorRowOf{
+			Admission: ask.Settle.Row.Admission,
+			Lease:     ask.Settle.Row.Lease,
+			EndOfLife: ask.Settle.Row.EndOfLife.UTC().Format(time.RFC3339Nano),
+		},
+	}
+	return out
+}
+
+func TestSettleNewValidation(t *testing.T) {
+	upstream, _ := url.Parse("http://python.internal")
+	snapURL, _ := url.Parse("http://python.internal/internal/fastpath/routing-snapshot")
+	polURL, _ := url.Parse("http://python.internal/internal/fastpath/edge-policy")
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := []SnapshotKey{{Kid: "k1", PublicKey: pub}}
+	b := &boots{}
+	rows := &fakeSettleRows{}
+	recs := &fakeSettleRecords{}
+	snapCfg := SnapshotConfig{URL: snapURL, Keys: keys, Plane: "gcp/us-central1"}
+	polCfg := PolicyConfig{URL: polURL, Keys: keys, Plane: "gcp/us-central1"}
+
+	bad := []struct {
+		name string
+		cfg  Config
+	}{
+		{"no snapshot url", Config{Token: token, Upstream: upstream, Boots: b, Policy: polCfg, Settles: &SettleConfig{Rows: rows, Records: recs}}},
+		{"no policy url", Config{Token: token, Upstream: upstream, Boots: b, Snapshot: snapCfg, Settles: &SettleConfig{Rows: rows, Records: recs}}},
+		{"no rows", Config{Token: token, Upstream: upstream, Boots: b, Snapshot: snapCfg, Policy: polCfg, Settles: &SettleConfig{Records: recs}}},
+		{"no records", Config{Token: token, Upstream: upstream, Boots: b, Snapshot: snapCfg, Policy: polCfg, Settles: &SettleConfig{Rows: rows}}},
+		{"negative AtOnce", Config{Token: token, Upstream: upstream, Boots: b, Snapshot: snapCfg, Policy: polCfg, Settles: &SettleConfig{Rows: rows, Records: recs, AtOnce: -1}}},
+		{"negative ReadWithin", Config{Token: token, Upstream: upstream, Boots: b, Snapshot: snapCfg, Policy: polCfg, Settles: &SettleConfig{Rows: rows, Records: recs, ReadWithin: -time.Millisecond}}},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := New(tc.cfg); err == nil {
+				t.Fatalf("New accepted %s", tc.name)
+			}
+		})
+	}
+	e, err := New(Config{
+		Token: token, Upstream: upstream, Boots: b, Snapshot: snapCfg, Policy: polCfg,
+		Settles: &SettleConfig{Rows: rows, Records: recs},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.settles.cfg.AtOnce != 256 || e.settles.cfg.ReadWithin != time.Second {
+		t.Fatalf("defaults: AtOnce=%d ReadWithin=%v", e.settles.cfg.AtOnce, e.settles.cfg.ReadWithin)
+	}
+}
+
+func TestSettleVectors(t *testing.T) {
+	cases := settleVectors(t)
+	var asks, refusals int
+	for _, c := range cases {
+		t.Run(c.Name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				h := newSettleHarness(t, c, nil, nil, nil)
+				if c.Expect.Ask != nil {
+					asks++
+					var gotDisp frontdoor.DispositionOf
+					orig := h.admitter.dispFn
+					h.admitter.dispFn = func(ctx context.Context, d frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+						gotDisp = d
+						return orig(ctx, d)
+					}
+					resp, body := h.post(t, c.Body, nil)
+					h.waitInflight()
+					if resp.StatusCode != http.StatusOK || string(body) != c.Expect.Ask.Won {
+						t.Fatalf("response: %d %q", resp.StatusCode, body)
+					}
+					ended := h.assertPairs(t)
+					if len(ended) != 1 || ended[0]["end"] != "same" ||
+						ended[0]["authorization_id"] != c.Settle.AuthorizationID {
+						t.Fatalf("ended: %+v", ended)
+					}
+					if !gotDisp.Decided || gotDisp.Envelope != c.Expect.Ask.Envelope ||
+						gotDisp.Row == nil || gotDisp.Row.Admission != c.Expect.Ask.Row.Admission ||
+						gotDisp.Row.Lease != c.Expect.Ask.Row.Lease {
+						t.Fatalf("disposition ask: %+v", gotDisp)
+					}
+					if diffs := h.linesWith("fastpath.settle_differs "); len(diffs) != 0 {
+						t.Fatalf("unexpected differs: %v", diffs)
+					}
+					h.edge.settles.flush()
+					lines := parsedLines(t, h.logs)
+					if len(lines) != 1 || lines[0].Of != CountsSettles || lines[0].Counts["arrived"] != 1 ||
+						lines[0].Counts["answered"] != 0 || lines[0].ByName["ends"]["same"] != 1 ||
+						lines[0].ByName["wires"]["async_v1"] != 1 {
+						t.Fatalf("counts: %+v", lines)
+					}
+					return
+				}
+
+				refusals++
+				// Two cases have endpoint or model over 128 chars, which Read catches as ReasonBody.
+				wantReason := c.Expect.Refusal.Reason
+				if _, readWhy := asyncsettle.Read([]byte(c.Body), c.Rules.toAsyncRules(), c.Now); readWhy != asyncsettle.ReasonNone {
+					if c.Name != "refuse_endpoint_over_128_chars" && c.Name != "refuse_model_over_128_chars" {
+						t.Fatalf("unexpected Read refusal %q for %s", readWhy, c.Name)
+					}
+					wantReason = string(readWhy)
+				}
+				resp, _ := h.post(t, c.Body, nil)
+				h.waitInflight()
+				if resp.StatusCode != c.Expect.Refusal.StatusCode {
+					t.Fatalf("status %d, want %d", resp.StatusCode, c.Expect.Refusal.StatusCode)
+				}
+				ended := h.assertPairs(t)
+				wantEnd := "passed." + wantReason
+				if len(ended) != 1 || ended[0]["end"] != wantEnd {
+					t.Fatalf("ended: %+v, want %q", ended, wantEnd)
+				}
+				if _, d := h.admitter.counts(); d != 0 {
+					t.Fatalf("refused case asked disposition %d times", d)
+				}
+			})
+		})
+	}
+	if asks == 0 || refusals == 0 {
+		t.Fatalf("asks=%d refusals=%d", asks, refusals)
+	}
+}
+
+func TestSettleComparisonEndsAndDiffers(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+
+	t.Run("same with gzipped python answer", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			var gz bytes.Buffer
+			zw := gzip.NewWriter(&gz)
+			_, _ = zw.Write([]byte(base.Expect.Ask.Won))
+			_ = zw.Close()
+			rawGZ := gz.Bytes()
+			h.setPython(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Encoding", "gzip")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(rawGZ)
+			})
+			resp, got := h.post(t, base.Body, nil)
+			h.waitInflight()
+			if resp.StatusCode != http.StatusOK || !bytes.Equal(got, rawGZ) {
+				t.Fatalf("gzipped bytes changed: %d len=%d", resp.StatusCode, len(got))
+			}
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "same" {
+				t.Fatalf("ended=%+v", ended)
+			}
+		})
+	})
+
+	t.Run("differs answer paths sorted capped at eight and no values", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			// Ten differing paths, with a sentinel value that must never be logged.
+			pyBody := `{"data":{"acceptance":{"status":"duplicate","payload_hash":"SECRET_HASH_VALUE","settlement_status":"failed","z_extra":"SECRET_Z"},"trusted_router_settlement":{"v":9,"settlement_id":"SECRET_SID","settlement_status":"failed","cost_microdollars":999999,"status_url":"SECRET_URL","poll_after_ms":500,"a_extra":"SECRET_A","b_extra":"SECRET_B"}}}`
+			h.setPython(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(pyBody))
+			})
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "differs" {
+				t.Fatalf("ended=%+v", ended)
+			}
+			diffs := h.linesWith("fastpath.settle_differs ")
+			if len(diffs) != 1 {
+				t.Fatalf("diff lines: %v", diffs)
+			}
+			f := logFields(diffs[0])
+			wantMembers := strings.Join([]string{
+				"data.acceptance.payload_hash",
+				"data.acceptance.settlement_status",
+				"data.acceptance.z_extra",
+				"data.trusted_router_settlement.a_extra",
+				"data.trusted_router_settlement.b_extra",
+				"data.trusted_router_settlement.cost_microdollars",
+				"data.trusted_router_settlement.poll_after_ms",
+				"data.trusted_router_settlement.settlement_id",
+			}, ",")
+			if f["authorization_id"] != base.Settle.AuthorizationID || f["what"] != "answer" ||
+				f["python"] != "200" || f["members"] != wantMembers {
+				t.Fatalf("diff fields: %+v\nwant members: %s", f, wantMembers)
+			}
+			allLogs := h.logs.all()
+			for _, secret := range []string{"SECRET_HASH_VALUE", "SECRET_SID", "SECRET_URL", "999999", "SECRET_A"} {
+				if strings.Contains(allLogs, secret) {
+					t.Fatalf("logged secret value %q in %s", secret, allLogs)
+				}
+			}
+		})
+	})
+
+	t.Run("differs answer encoding only logs members=bytes", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			h.setPython(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(" " + base.Expect.Ask.Won))
+			})
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			diffs := h.linesWith("fastpath.settle_differs ")
+			if ended[0]["end"] != "differs" || len(diffs) != 1 || logFields(diffs[0])["members"] != "bytes" {
+				t.Fatalf("ended=%+v diffs=%v", ended, diffs)
+			}
+		})
+	})
+
+	t.Run("differs winner and charge", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			disp frontdoor.DispositionAnswer
+			what string
+		}{
+			{"winner refunded", frontdoor.DispositionAnswer{Status: frontdoor.Settled, Outcome: "refunded", Cost: 0, CostKnown: true}, "winner"},
+			{"winner reaped", frontdoor.DispositionAnswer{Status: frontdoor.Settled, Outcome: "reaped_snapshot", Cost: base.Expect.Ask.Charge, CostKnown: true}, "winner"},
+			{"charge differs", frontdoor.DispositionAnswer{Status: frontdoor.Settled, Outcome: "settled", Cost: base.Expect.Ask.Charge + 1, CostKnown: true}, "charge"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					h := newSettleHarness(t, base, nil, nil, nil)
+					h.admitter.dispFn = func(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer { return tc.disp }
+					h.post(t, base.Body, nil)
+					h.waitInflight()
+					ended := h.assertPairs(t)
+					diffs := h.linesWith("fastpath.settle_differs ")
+					if ended[0]["end"] != "differs" || len(diffs) != 1 {
+						t.Fatalf("ended=%+v diffs=%v", ended, diffs)
+					}
+					f := logFields(diffs[0])
+					if f["what"] != tc.what || f["python"] != "200" || f["members"] != "-" {
+						t.Fatalf("diff fields: %+v", f)
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("differs record immediate staged, lease record fallback, tags privacy, bad envelope", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			row, _, ourFull, _ := withSealedEnvelope(t, base, "lease-auth-1")
+			otherFull := strings.Replace(string(ourFull), `\"provider_name\":\"Fixture Provider\"`, `\"provider_name\":\"SECRET PROVIDER\"`, 1)
+			otherFull = strings.Replace(otherFull, `\"tags\":{}`, `\"tags\":{\"secret_tag_key\":\"secret_tag_val\"}`, 1)
+			otherFull = strings.Replace(otherFull, `"shard":16`, `"shard":3`, 1)
+			otherSum := sha256.Sum256([]byte(otherFull))
+
+			// 1. Found immediately in ReadStaged.
+			h := newSettleHarness(t, base, nil, nil, nil)
+			h.rows.by[row.AuthorizationID] = row
+			h.records.putStaged("lease-auth-1", otherSum[:], []byte(otherFull))
+			h.admitter.dispFn = func(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+				return frontdoor.DispositionAnswer{
+					Status: frontdoor.Settled, Outcome: "settled",
+					Cost: base.Expect.Ask.Charge, CostKnown: true, Digest: otherSum[:],
+				}
+			}
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			diffs := h.linesWith("fastpath.settle_differs ")
+			if ended[0]["end"] != "differs" || len(diffs) != 1 {
+				t.Fatalf("ended=%+v diffs=%v", ended, diffs)
+			}
+			f := logFields(diffs[0])
+			want := "activity.shard,generation.payload.provider_name,generation.payload.tags"
+			if f["what"] != "record" || f["python"] != "200" || f["members"] != want {
+				t.Fatalf("staged record diff: %+v, want %q", f, want)
+			}
+			if strings.Contains(h.logs.all(), "secret_tag") || strings.Contains(h.logs.all(), "SECRET PROVIDER") {
+				t.Fatalf("leaked tag or provider value: %s", h.logs.all())
+			}
+
+			// 2. Absent in ReadStaged, found in ReadLeaseRecords.
+			h2 := newSettleHarness(t, base, nil, nil, nil)
+			h2.rows.by[row.AuthorizationID] = row
+			h2.records.putRecord("lease-auth-1", otherSum[:], []byte(otherFull))
+			h2.admitter.dispFn = h.admitter.dispFn
+			h2.post(t, base.Body, nil)
+			h2.waitInflight()
+			diffs2 := h2.linesWith("fastpath.settle_differs ")
+			if len(diffs2) != 1 || logFields(diffs2[0])["members"] != want || h2.records.recordCalls.Load() != 1 {
+				t.Fatalf("lease record fallback: diffs=%v calls=%d", diffs2, h2.records.recordCalls.Load())
+			}
+
+			// 3. Unparseable placeholder envelope gives members=unread without reading store.
+			h3 := newSettleHarness(t, base, nil, nil, nil)
+			h3.admitter.dispFn = h.admitter.dispFn
+			h3.post(t, base.Body, nil)
+			h3.waitInflight()
+			diffs3 := h3.linesWith("fastpath.settle_differs ")
+			if len(diffs3) != 1 || logFields(diffs3[0])["members"] != "unread" || h3.records.stagedCalls.Load() != 0 {
+				t.Fatalf("bad envelope diff: diffs=%v stagedCalls=%d", diffs3, h3.records.stagedCalls.Load())
+			}
+		})
+	})
+
+	t.Run("no_verdict cases", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			disp frontdoor.DispositionAnswer
+		}{
+			{"pending", frontdoor.DispositionAnswer{Status: frontdoor.Pending}},
+			{"failed", frontdoor.DispositionAnswer{Status: frontdoor.Failed}},
+			{"invalid", frontdoor.DispositionAnswer{Status: frontdoor.Invalid}},
+			{"settled no digest", frontdoor.DispositionAnswer{Status: frontdoor.Settled, Outcome: "settled", Cost: base.Expect.Ask.Charge, CostKnown: true}},
+			{"settled cost unknown", frontdoor.DispositionAnswer{Status: frontdoor.Settled, Outcome: "settled", CostKnown: false, Digest: make([]byte, 32)}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					h := newSettleHarness(t, base, nil, nil, nil)
+					h.admitter.dispFn = func(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer { return tc.disp }
+					h.post(t, base.Body, nil)
+					h.waitInflight()
+					ended := h.assertPairs(t)
+					if ended[0]["end"] != "no_verdict" || len(h.linesWith("fastpath.settle_differs ")) != 0 {
+						t.Fatalf("ended=%+v diffs=%v", ended, h.linesWith("fastpath.settle_differs "))
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("lost undecided expired and refused", func(t *testing.T) {
+		syncBody := func(reason string) string {
+			return fmt.Sprintf(`{"data":{"acceptance":{"status":"sync_required","payload_hash":null,"settlement_status":null},"reason":%q}}`, reason)
+		}
+		for _, tc := range []struct {
+			name     string
+			status   int
+			body     string
+			advance  int64
+			wantEnd  string
+			wantWhat string
+		}{
+			{"lost 409", http.StatusConflict, `{"error":{"code":409}}`, 0, "lost", ""},
+			{"undecided admission_stale", http.StatusOK, syncBody("admission_stale"), 0, "undecided", ""},
+			{"expired after clock passes exp", http.StatusOK, syncBody("ticket_expired"), base.Settle.Expires - base.Now, "expired", ""},
+			{"refused ticket_expired before exp", http.StatusOK, syncBody("ticket_expired"), 0, "differs", "refused"},
+			{"refused sync_required disabled", http.StatusOK, syncBody("disabled"), 0, "differs", "refused"},
+			{"refused 200 accepted", http.StatusOK, `{"data":{"acceptance":{"status":"accepted"}}}`, 0, "differs", "refused"},
+			{"refused 200 malformed json", http.StatusOK, `not-json`, 0, "differs", "refused"},
+			{"refused 202 pending", http.StatusAccepted, `{"data":{"acceptance":{"status":"accepted"}}}`, 0, "differs", "refused"},
+			{"refused 400", http.StatusBadRequest, `{"error":{"code":400}}`, 0, "differs", "refused"},
+			{"refused 401", http.StatusUnauthorized, `{"error":{"code":401}}`, 0, "differs", "refused"},
+			{"refused 422", http.StatusUnprocessableEntity, `{"error":{"code":422}}`, 0, "differs", "refused"},
+			{"unanswered 500", http.StatusInternalServerError, `{"error":{"code":500}}`, 0, "unanswered", ""},
+			{"unanswered 503", http.StatusServiceUnavailable, `{"error":{"code":503}}`, 0, "unanswered", ""},
+			{"unanswered 204", http.StatusNoContent, "", 0, "unanswered", ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					h := newSettleHarness(t, base, nil, nil, nil)
+					h.setPython(func(w http.ResponseWriter, r *http.Request) {
+						if tc.advance > 0 {
+							h.clock.setUnix(base.Now + tc.advance)
+						}
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(tc.status)
+						_, _ = w.Write([]byte(tc.body))
+					})
+					h.post(t, base.Body, nil)
+					h.waitInflight()
+					ended := h.assertPairs(t)
+					if ended[0]["end"] != tc.wantEnd {
+						t.Fatalf("ended=%+v, want %q", ended, tc.wantEnd)
+					}
+					diffs := h.linesWith("fastpath.settle_differs ")
+					if tc.wantWhat == "" {
+						if len(diffs) != 0 {
+							t.Fatalf("unexpected diffs: %v", diffs)
+						}
+					} else {
+						if len(diffs) != 1 || logFields(diffs[0])["what"] != tc.wantWhat ||
+							logFields(diffs[0])["python"] != strconv.Itoa(tc.status) {
+							t.Fatalf("diffs=%v want what=%q status=%d", diffs, tc.wantWhat, tc.status)
+						}
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("unanswered longer than 64 KiB and bad encoding", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			big := strings.Repeat("a", maxSettleResponse+1)
+			h.setPython(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(big))
+			})
+			resp, got := h.post(t, base.Body, nil)
+			h.waitInflight()
+			if resp.StatusCode != http.StatusOK || len(got) != len(big) {
+				t.Fatalf("big response changed: %d %d", resp.StatusCode, len(got))
+			}
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "unanswered" {
+				t.Fatalf("ended=%+v", ended)
+			}
+
+			h.setPython(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Encoding", "br")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("compressed"))
+			})
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			ended = h.assertPairs(t)
+			if ended[1]["end"] != "unanswered" {
+				t.Fatalf("bad encoding ended=%+v", ended[1])
+			}
+
+			// Slow python past answerWait ends unanswered without affecting caller.
+			releaseSlow := make(chan struct{})
+			h.setPython(func(w http.ResponseWriter, r *http.Request) {
+				<-releaseSlow
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(base.Expect.Ask.Won))
+			})
+			slowDone := make(chan []byte, 1)
+			go func() {
+				_, got := h.post(t, base.Body, nil)
+				slowDone <- got
+			}()
+			time.Sleep(settleAnswerWait + time.Second)
+			synctest.Wait()
+			h.waitInflight()
+			ended = h.assertPairs(t)
+			if ended[2]["end"] != "unanswered" {
+				t.Fatalf("timed-out answer ended=%+v", ended[2])
+			}
+			close(releaseSlow)
+			if got := <-slowDone; string(got) != base.Expect.Ask.Won {
+				t.Fatalf("slow python answer changed: %q", got)
+			}
+			// No duplicate comparison_ended after Python finally finishes.
+			h.assertPairs(t)
+		})
+	})
+
+	t.Run("passed vs gap reasons and not_marked/settled never gap", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			finished bool
+			setup    func(*testing.T, *settleHarness)
+			wantEnd  string
+			wantAuth string
+		}{
+			{
+				name: "not_taken passed", finished: false,
+				setup: func(t *testing.T, h *settleHarness) {
+					pol := buildSettlePolicy(t, base.Now, base.Rules, func(p *routingsnapshot.EdgePolicy) {
+						ws := []string{"other-ws"}
+						p.AsyncSettle.AdmissionWorkspaces = &ws
+					})
+					h.edge.policy.current.Store(&heldPolicy{policy: pol, claims: routingsnapshot.PolicyClaims{IssuedAt: pol.IssuedAt, NotAfter: pol.NotAfter, SHA256: "p"}})
+				},
+				wantEnd: "passed.not_taken", wantAuth: base.Settle.AuthorizationID,
+			},
+			{
+				name: "not_taken gap", finished: true,
+				setup: func(t *testing.T, h *settleHarness) {
+					pol := buildSettlePolicy(t, base.Now, base.Rules, func(p *routingsnapshot.EdgePolicy) {
+						ws := []string{"other-ws"}
+						p.AsyncSettle.AdmissionWorkspaces = &ws
+					})
+					h.edge.policy.current.Store(&heldPolicy{policy: pol, claims: routingsnapshot.PolicyClaims{IssuedAt: pol.IssuedAt, NotAfter: pol.NotAfter, SHA256: "p"}})
+				},
+				wantEnd: "gap.not_taken", wantAuth: base.Settle.AuthorizationID,
+			},
+			{
+				name: "no_row passed", finished: false,
+				setup: func(t *testing.T, h *settleHarness) {
+					delete(h.rows.by, base.Row.AuthorizationID)
+				},
+				wantEnd: "passed.no_row", wantAuth: base.Settle.AuthorizationID,
+			},
+			{
+				name: "no_row gap", finished: true,
+				setup: func(t *testing.T, h *settleHarness) {
+					delete(h.rows.by, base.Row.AuthorizationID)
+				},
+				wantEnd: "gap.no_row", wantAuth: base.Settle.AuthorizationID,
+			},
+			{
+				name: "no_provider_name gap", finished: true,
+				setup: func(t *testing.T, h *settleHarness) {
+					snap := buildSettleSnapshot(t, base.Now, "", "", "", "")
+					h.edge.poller.current.Store(hold(snap, routingsnapshot.Claims{CompiledAt: snap.CompiledAt, NotAfter: snap.NotAfter, SHA256: "empty"}))
+				},
+				wantEnd: "gap.no_provider_name", wantAuth: base.Settle.AuthorizationID,
+			},
+			{
+				name: "read expired gap", finished: true,
+				setup: func(t *testing.T, h *settleHarness) {
+					h.clock.setUnix(base.Settle.Expires)
+					pol := buildSettlePolicy(t, base.Settle.Expires, base.Rules, nil)
+					h.edge.policy.current.Store(&heldPolicy{policy: pol, claims: routingsnapshot.PolicyClaims{IssuedAt: pol.IssuedAt, NotAfter: pol.NotAfter, SHA256: "p"}})
+				},
+				wantEnd: "gap.ticket_expired", wantAuth: "-",
+			},
+			{
+				name: "read decide_off gap when policy omits decide_route", finished: true,
+				setup: func(t *testing.T, h *settleHarness) {
+					dec := settleVectorNamed(t, "decide_non_stream")
+					h.rows.by[dec.Row.AuthorizationID] = dec.Row.toSettleRow(t)
+					pol := buildSettlePolicy(t, dec.Now, dec.Rules, func(p *routingsnapshot.EdgePolicy) {
+						p.FastpathEdgeSettles.DecideRoute = nil
+					})
+					h.edge.policy.current.Store(&heldPolicy{policy: pol, claims: routingsnapshot.PolicyClaims{IssuedAt: pol.IssuedAt, NotAfter: pol.NotAfter, SHA256: "p"}})
+				},
+				wantEnd: "gap.decide_off", wantAuth: "-",
+			},
+			{
+				name: "not_marked never gap even when finished", finished: true,
+				setup: func(t *testing.T, h *settleHarness) {
+					unmarked := settleVectorNamed(t, "refuse_unmarked_row")
+					r := unmarked.Row.toSettleRow(t)
+					r.AuthorizationID = base.Row.AuthorizationID
+					h.rows.by[base.Row.AuthorizationID] = r
+				},
+				wantEnd: "passed.not_marked", wantAuth: base.Settle.AuthorizationID,
+			},
+			{
+				name: "settled never gap even when finished", finished: true,
+				setup: func(t *testing.T, h *settleHarness) {
+					settled := settleVectorNamed(t, "refuse_settled_normal")
+					r := settled.Row.toSettleRow(t)
+					r.AuthorizationID = base.Row.AuthorizationID
+					h.rows.by[base.Row.AuthorizationID] = r
+				},
+				wantEnd: "passed.settled", wantAuth: base.Settle.AuthorizationID,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					h := newSettleHarness(t, base, nil, nil, nil)
+					tc.setup(t, h)
+					if tc.finished {
+						h.setPython(func(w http.ResponseWriter, r *http.Request) {
+							w.WriteHeader(http.StatusOK)
+							_, _ = w.Write([]byte(base.Expect.Ask.Won))
+						})
+					} else {
+						h.setPython(func(w http.ResponseWriter, r *http.Request) {
+							w.WriteHeader(http.StatusBadRequest)
+							_, _ = w.Write([]byte(`{"error":{"code":400}}`))
+						})
+					}
+					body := base.Body
+					if strings.Contains(tc.name, "decide_off") {
+						body = settleVectorNamed(t, "decide_non_stream").Body
+					}
+					h.post(t, body, nil)
+					h.waitInflight()
+					ended := h.assertPairs(t)
+					if ended[0]["end"] != tc.wantEnd || ended[0]["authorization_id"] != tc.wantAuth {
+						t.Fatalf("ended=%+v want end=%q auth=%q", ended[0], tc.wantEnd, tc.wantAuth)
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("failed reasons whatever python says", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			setup    func(*testing.T, *settleHarness)
+			wantEnd  string
+			wantAuth string
+		}{
+			{
+				name: "row_unread error",
+				setup: func(t *testing.T, h *settleHarness) {
+					h.rows.hook = func(context.Context, string) (store.SettleRow, bool, error) {
+						return store.SettleRow{}, false, errors.New("spanner unavailable")
+					}
+				},
+				wantEnd: "failed.row_unread", wantAuth: base.Settle.AuthorizationID,
+			},
+			{
+				name: "row_unread timeout",
+				setup: func(t *testing.T, h *settleHarness) {
+					h.rows.hook = func(ctx context.Context, _ string) (store.SettleRow, bool, error) {
+						<-ctx.Done()
+						return store.SettleRow{}, false, ctx.Err()
+					}
+				},
+				wantEnd: "failed.row_unread", wantAuth: base.Settle.AuthorizationID,
+			},
+			{
+				name: "no_snapshot",
+				setup: func(t *testing.T, h *settleHarness) {
+					h.edge.poller.current.Store(nil)
+				},
+				wantEnd: "failed.no_snapshot", wantAuth: base.Settle.AuthorizationID,
+			},
+			{
+				name: "no_admitter",
+				setup: func(t *testing.T, h *settleHarness) {
+					h.holder.Bind(nil)
+				},
+				wantEnd: "failed.no_admitter", wantAuth: base.Settle.AuthorizationID,
+			},
+			{
+				name: "panic in row read",
+				setup: func(t *testing.T, h *settleHarness) {
+					h.rows.hook = func(context.Context, string) (store.SettleRow, bool, error) {
+						panic("boom in row read")
+					}
+				},
+				wantEnd: "failed.panic", wantAuth: base.Settle.AuthorizationID,
+			},
+			{
+				name: "panic in disposition",
+				setup: func(t *testing.T, h *settleHarness) {
+					h.admitter.dispFn = func(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+						panic("boom in disposition")
+					}
+				},
+				wantEnd: "failed.panic", wantAuth: base.Settle.AuthorizationID,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					h := newSettleHarness(t, base, nil, nil, nil)
+					tc.setup(t, h)
+					resp, body := h.post(t, base.Body, nil)
+					h.waitInflight()
+					if resp.StatusCode != http.StatusOK || string(body) != base.Expect.Ask.Won {
+						t.Fatalf("failure disturbed python answer: %d %q", resp.StatusCode, body)
+					}
+					ended := h.assertPairs(t)
+					if ended[0]["end"] != tc.wantEnd || ended[0]["authorization_id"] != tc.wantAuth {
+						t.Fatalf("ended=%+v want end=%q auth=%q", ended[0], tc.wantEnd, tc.wantAuth)
+					}
+				})
+			})
+		}
+	})
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("read broke") }
+func (failingReader) Close() error             { return nil }
+
+func TestSettleTwoLinesInEveryWayARequestEnds(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+
+	t.Run("unreadable body returns 400 and logs failed.body", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			req := httptest.NewRequest(http.MethodPost, settlePath, failingReader{})
+			req.Header.Set(TokenHeader, token)
+			req.Header.Set(settlementModeHeader, "async-v1")
+			rec := httptest.NewRecorder()
+			h.edge.ServeHTTP(rec, req)
+			h.waitInflight()
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status %d, want 400", rec.Code)
+			}
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "failed.body" || ended[0]["authorization_id"] != "-" ||
+				ended[0]["arrived_ms"] != strconv.FormatInt(base.Now*1000, 10) {
+				t.Fatalf("ended=%+v", ended[0])
+			}
+			if len(h.pyRequests()) != 0 {
+				t.Fatalf("unreadable body reached python")
+			}
+		})
+	})
+
+	t.Run("body over maxBody streams to python and logs failed.body", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			big := strings.Repeat("x", maxBody+5)
+			h.setPython(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_, _ = w.Write([]byte(`{"error":{"code":413}}`))
+			})
+			resp, _ := h.post(t, big, nil)
+			h.waitInflight()
+			if resp.StatusCode != http.StatusRequestEntityTooLarge {
+				t.Fatalf("status %d", resp.StatusCode)
+			}
+			reqs := h.pyRequests()
+			if len(reqs) != 1 || len(reqs[0].body) != len(big) || reqs[0].verdict != string(Absent) {
+				t.Fatalf("python got len=%d verdict=%q", len(reqs[0].body), reqs[0].verdict)
+			}
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "failed.body" || ended[0]["authorization_id"] != "-" {
+				t.Fatalf("ended=%+v", ended[0])
+			}
+		})
+	})
+
+	t.Run("python not reached logs unanswered once", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			h.upstream.Close()
+			resp, _ := h.post(t, base.Body, nil)
+			h.waitInflight()
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Fatalf("status %d, want 502", resp.StatusCode)
+			}
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "unanswered" {
+				t.Fatalf("ended=%+v", ended[0])
+			}
+		})
+	})
+
+	t.Run("python answer cut in the middle logs unanswered once", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			h.setPython(func(w http.ResponseWriter, r *http.Request) {
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("no hijacker")
+					return
+				}
+				conn, buf, err := hj.Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{\"data\":")
+				_ = buf.Flush()
+				_ = conn.Close()
+			})
+			req, _ := http.NewRequest(http.MethodPost, h.server.URL+settlePath, strings.NewReader(base.Body))
+			req.Header.Set(TokenHeader, token)
+			req.Header.Set(settlementModeHeader, "async-v1")
+			resp, err := h.client.Do(req)
+			if err == nil {
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+			}
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "unanswered" {
+				t.Fatalf("cut response ended=%+v", ended[0])
+			}
+		})
+	})
+
+	t.Run("caller leaves before python answers logs unanswered once and does not cancel row read", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			pyArrived := make(chan struct{})
+			pyRelease := make(chan struct{})
+			rowStarted := make(chan struct{})
+			rowRelease := make(chan struct{})
+			var rowCtxErr error
+			h.rows.hook = func(ctx context.Context, id string) (store.SettleRow, bool, error) {
+				close(rowStarted)
+				<-rowRelease
+				rowCtxErr = ctx.Err()
+				return base.Row.toSettleRow(t), true, nil
+			}
+			h.setPython(func(w http.ResponseWriter, r *http.Request) {
+				close(pyArrived)
+				select {
+				case <-pyRelease:
+				case <-r.Context().Done():
+				}
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, h.server.URL+settlePath, strings.NewReader(base.Body))
+			req.Header.Set(TokenHeader, token)
+			req.Header.Set(settlementModeHeader, "async-v1")
+			done := make(chan error, 1)
+			go func() {
+				resp, err := h.client.Do(req)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				done <- err
+			}()
+			<-pyArrived
+			<-rowStarted
+			cancel()
+			<-done
+			synctest.Wait()
+			// Row read must still be alive after the HTTP caller left.
+			close(rowRelease)
+			close(pyRelease)
+			h.waitInflight()
+			if rowCtxErr != nil {
+				t.Fatalf("row read context was canceled by caller: %v", rowCtxErr)
+			}
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "unanswered" {
+				t.Fatalf("ended=%+v", ended[0])
+			}
+		})
+	})
+
+	t.Run("caller leaves mid-response body logs unanswered once", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			flushed := make(chan struct{})
+			donePy := make(chan struct{})
+			h.setPython(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"data":`))
+				w.(http.Flusher).Flush()
+				close(flushed)
+				<-r.Context().Done()
+				close(donePy)
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, h.server.URL+settlePath, strings.NewReader(base.Body))
+			req.Header.Set(TokenHeader, token)
+			req.Header.Set(settlementModeHeader, "async-v1")
+			resp, err := h.client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			<-flushed
+			cancel()
+			_ = resp.Body.Close()
+			<-donePy
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "unanswered" {
+				t.Fatalf("ended=%+v", ended[0])
+			}
+		})
+	})
+
+	t.Run("numbers increment across requests and logs contain no settle body or key", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			for range 3 {
+				h.post(t, base.Body, nil)
+			}
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			if len(ended) != 3 {
+				t.Fatalf("got %d ended", len(ended))
+			}
+			for _, l := range h.linesWith("fastpath.comparison_arrived ") {
+				if f := logFields(l); len(f) != 3 {
+					t.Fatalf("unexpected fields in arrived line: %q", l)
+				}
+			}
+			for _, l := range h.linesWith("fastpath.comparison_ended ") {
+				if f := logFields(l); len(f) != 6 {
+					t.Fatalf("unexpected fields in ended line: %q", l)
+				}
+			}
+			all := h.logs.all()
+			for _, forbidden := range []string{"key-vec-1", "Fixture Provider", "billing_snapshot", "settlement_ticket", "1000"} {
+				if strings.Contains(all, forbidden) {
+					t.Fatalf("forbidden string %q appeared in logs: %s", forbidden, all)
+				}
+			}
+		})
+	})
+}
+
+func TestSettlePassThroughMatchesSettlesNil(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	bubble.Test(t, func(t *testing.T) {
+		var offSeen, onSeen seen
+		pyRespond := func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Python-Custom", "keep-me")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(base.Expect.Ask.Won))
+		}
+		hOff := newSettleHarness(t, base, func(cfg *Config) { cfg.Settles = nil }, nil, nil)
+		hOff.setPython(func(w http.ResponseWriter, r *http.Request) {
+			offSeen = hOff.pyRequests()[len(hOff.pyRequests())-1]
+			pyRespond(w, r)
+		})
+		hOn := newSettleHarness(t, base, nil, nil, nil)
+		hOn.setPython(func(w http.ResponseWriter, r *http.Request) {
+			onSeen = hOn.pyRequests()[len(hOn.pyRequests())-1]
+			pyRespond(w, r)
+		})
+
+		compare := func(name string, makeReq func(baseURL string) *http.Request) {
+			t.Helper()
+			respOff, err := hOff.client.Do(makeReq(hOff.server.URL))
+			if err != nil {
+				t.Fatalf("%s off: %v", name, err)
+			}
+			bodyOff, _ := io.ReadAll(respOff.Body)
+			respOff.Body.Close()
+
+			respOn, err := hOn.client.Do(makeReq(hOn.server.URL))
+			if err != nil {
+				t.Fatalf("%s on: %v", name, err)
+			}
+			bodyOn, _ := io.ReadAll(respOn.Body)
+			respOn.Body.Close()
+			hOn.waitInflight()
+
+			if respOff.StatusCode != respOn.StatusCode || !bytes.Equal(bodyOff, bodyOn) {
+				t.Fatalf("%s caller response differs: off=(%d %q) on=(%d %q)",
+					name, respOff.StatusCode, bodyOff, respOn.StatusCode, bodyOn)
+			}
+			for _, k := range []string{"Content-Type", "Content-Length", "X-Python-Custom"} {
+				if !slices.Equal(respOff.Header.Values(k), respOn.Header.Values(k)) {
+					t.Fatalf("%s caller header %s differs: off=%v on=%v", name, k, respOff.Header.Values(k), respOn.Header.Values(k))
+				}
+			}
+			if offSeen.method != onSeen.method || offSeen.path != onSeen.path ||
+				offSeen.query != onSeen.query || offSeen.verdict != onSeen.verdict ||
+				offSeen.body != onSeen.body {
+				t.Fatalf("%s python saw diff:\noff=%+v\non =%+v", name, offSeen, onSeen)
+			}
+			if len(offSeen.headers) != len(onSeen.headers) {
+				t.Fatalf("%s python header sets differ:\noff=%v\non =%v", name, offSeen.headers, onSeen.headers)
+			}
+			for k, v := range offSeen.headers {
+				if !slices.Equal(v, onSeen.headers[k]) {
+					t.Fatalf("%s python header %s differs: off=%v on=%v", name, k, v, onSeen.headers[k])
+				}
+			}
+		}
+
+		compare("normal async-v1", func(u string) *http.Request {
+			req, _ := http.NewRequest(http.MethodPost, u+settlePath+"?a=1;b=2", strings.NewReader(base.Body))
+			req.Header.Set(TokenHeader, token)
+			req.Header.Set(settlementModeHeader, "async-v1")
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Custom", "v1")
+			return req
+		})
+		compare("chunked async-v1", func(u string) *http.Request {
+			req, _ := http.NewRequest(http.MethodPost, u+settlePath, io.NopCloser(strings.NewReader(base.Body)))
+			req.ContentLength = -1
+			req.Header.Set(TokenHeader, token)
+			req.Header.Set(settlementModeHeader, "async-v1")
+			return req
+		})
+		compare("empty body", func(u string) *http.Request {
+			req, _ := http.NewRequest(http.MethodPost, u+settlePath, http.NoBody)
+			req.Header.Set(TokenHeader, token)
+			req.Header.Set(settlementModeHeader, "async-v1")
+			return req
+		})
+		compare("body over maxBody", func(u string) *http.Request {
+			req, _ := http.NewRequest(http.MethodPost, u+settlePath, strings.NewReader(strings.Repeat("z", maxBody+7)))
+			req.Header.Set(TokenHeader, token)
+			req.Header.Set(settlementModeHeader, "async-v1")
+			return req
+		})
+		// Also when the comparison panics.
+		hOn.rows.hook = func(context.Context, string) (store.SettleRow, bool, error) { panic("boom") }
+		compare("when work panics", func(u string) *http.Request {
+			req, _ := http.NewRequest(http.MethodPost, u+settlePath, strings.NewReader(base.Body))
+			req.Header.Set(TokenHeader, token)
+			req.Header.Set(settlementModeHeader, "async-v1")
+			return req
+		})
+	})
+}
+
+func TestSettleWiresAndRouting(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	bubble.Test(t, func(t *testing.T) {
+		h := newSettleHarness(t, base, nil, nil, nil)
+
+		// Non-POST, wrong token, and /v1 path are not counted at all.
+		req, _ := http.NewRequest(http.MethodGet, h.server.URL+settlePath, nil)
+		req.Header.Set(TokenHeader, token)
+		resp, _ := h.client.Do(req)
+		resp.Body.Close()
+
+		req, _ = http.NewRequest(http.MethodPost, h.server.URL+settlePath, strings.NewReader(base.Body))
+		req.Header.Set(TokenHeader, "wrong")
+		req.Header.Set(settlementModeHeader, "async-v1")
+		resp, _ = h.client.Do(req)
+		resp.Body.Close()
+
+		req, _ = http.NewRequest(http.MethodPost, h.server.URL+"/v1"+settlePath, strings.NewReader(base.Body))
+		req.Header.Set(TokenHeader, token)
+		req.Header.Set(settlementModeHeader, "async-v1")
+		resp, _ = h.client.Do(req)
+		resp.Body.Close()
+
+		// older: no mode header.
+		h.post(t, base.Body, map[string]string{settlementModeHeader: ""})
+		// older: mode listed in Connection (dropped by proxy).
+		h.post(t, base.Body, map[string]string{"Connection": "keep-alive, X-TR-Settlement-Mode"})
+		// sync wire.
+		h.post(t, base.Body, map[string]string{settlementModeHeader: "sync"})
+		// other: unknown value.
+		h.post(t, base.Body, map[string]string{settlementModeHeader: "v2"})
+		// other: duplicate async-v1 headers.
+		req, _ = http.NewRequest(http.MethodPost, h.server.URL+settlePath, strings.NewReader(base.Body))
+		req.Header.Set(TokenHeader, token)
+		req.Header.Add(settlementModeHeader, "async-v1")
+		req.Header.Add(settlementModeHeader, "async-v1")
+		resp, _ = h.client.Do(req)
+		resp.Body.Close()
+
+		// async-v1 with BootHeader passes through boot verification, not compared.
+		sig := ed25519.Sign(h.bootPriv, Digest(http.MethodPost, settlePath, []byte(base.Body)))
+		bootHdr := "kid=boot-1,sig=" + base64.RawURLEncoding.EncodeToString(sig)
+		h.post(t, base.Body, map[string]string{BootHeader: bootHdr})
+		reqs := h.pyRequests()
+		if got := reqs[len(reqs)-1].verdict; got != string(Verified) {
+			t.Fatalf("boot-signed settle verdict=%q, want verified", got)
+		}
+
+		// async-v1 with BootHeader listed in Connection IS compared.
+		h.post(t, base.Body, map[string]string{BootHeader: bootHdr, "Connection": BootHeader})
+		h.waitInflight()
+
+		// async-v1 without rules held (policy has no FastpathEdgeSettles).
+		noRulesPol := buildSettlePolicy(t, base.Now, base.Rules, func(p *routingsnapshot.EdgePolicy) {
+			p.FastpathEdgeSettles = nil
+		})
+		h.edge.policy.current.Store(&heldPolicy{
+			policy: noRulesPol,
+			claims: routingsnapshot.PolicyClaims{IssuedAt: noRulesPol.IssuedAt, NotAfter: noRulesPol.NotAfter, SHA256: "nr"},
+		})
+		h.post(t, base.Body, nil)
+		// async-v1 with policy absent (nil).
+		h.edge.policy.current.Store(nil)
+		h.post(t, base.Body, nil)
+
+		ended := h.assertPairs(t)
+		if len(ended) != 1 || ended[0]["end"] != "same" {
+			t.Fatalf("only the hop-by-hop-boot async-v1 should arrive: %+v", ended)
+		}
+		h.edge.settles.flush()
+		lines := parsedLines(t, h.logs)
+		if len(lines) != 1 || lines[0].Of != CountsSettles {
+			t.Fatalf("counts lines: %+v", lines)
+		}
+		wantWires := map[string]int64{
+			"older":    2,
+			"sync":     1,
+			"other":    2,
+			"async_v1": 4,
+			"no_rules": 2,
+		}
+		if lines[0].Counts["arrived"] != 1 || lines[0].Counts["answered"] != 0 ||
+			!maps.Equal(lines[0].ByName["wires"], wantWires) ||
+			!maps.Equal(lines[0].ByName["ends"], map[string]int64{"same": 1}) ||
+			len(lines[0].ByName["reasons"]) != 0 {
+			t.Fatalf("counts=%+v want wires=%v", lines[0], wantWires)
+		}
+	})
+}
+
+func TestSettleAtOnceNeverWaits(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	bubble.Test(t, func(t *testing.T) {
+		h := newSettleHarness(t, base, func(cfg *Config) {
+			cfg.Settles.AtOnce = 2
+			cfg.Settles.ReadWithin = 10 * time.Second
+		}, nil, nil)
+		started := make(chan struct{}, 2)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		defer func() {
+			unblock()
+			h.waitInflight()
+		}()
+		var calls atomic.Int32
+		h.rows.hook = func(ctx context.Context, id string) (store.SettleRow, bool, error) {
+			if calls.Add(1) <= 2 {
+				started <- struct{}{}
+				<-release
+			}
+			return base.Row.toSettleRow(t), true, nil
+		}
+		// Requests 1 and 2 pass to Python at once while their goroutines block in ReadSettleRow.
+		h.post(t, base.Body, nil)
+		h.post(t, base.Body, nil)
+		<-started
+		<-started
+
+		// Request 3 must not wait for a turn and ends failed.busy at once.
+		resp, body := h.post(t, base.Body, nil)
+		if resp.StatusCode != http.StatusOK || string(body) != base.Expect.Ask.Won {
+			t.Fatalf("busy request disturbed python: %d %q", resp.StatusCode, body)
+		}
+		ended := h.linesWith("fastpath.comparison_ended ")
+		if len(ended) != 1 || logFields(ended[0])["end"] != "failed.busy" ||
+			logFields(ended[0])["authorization_id"] != "-" {
+			t.Fatalf("expected immediate failed.busy, got %v", ended)
+		}
+
+		// Release the first two, then request 4 gets a turn and ends same.
+		unblock()
+		h.waitInflight()
+		h.post(t, base.Body, nil)
+		h.waitInflight()
+
+		pairs := h.assertPairs(t)
+		if pairs[0]["end"] != "same" || pairs[1]["end"] != "same" ||
+			pairs[2]["end"] != "failed.busy" || pairs[3]["end"] != "same" {
+			t.Fatalf("pairs=%+v", pairs)
+		}
+	})
+}
+
+func TestWaitSettlesWaitsForArrivedRequests(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	bubble.Test(t, func(t *testing.T) {
+		h := newSettleHarness(t, base, func(cfg *Config) {
+			cfg.Settles.ReadWithin = 5 * time.Second
+			cfg.ShadowEvery = time.Minute
+		}, nil, nil)
+		// Do not poll snapshot/policy over the test server during Run.
+		h.edge.poller.cfg.Interval = time.Hour
+		h.edge.policy.cfg.Interval = time.Hour
+
+		dispEntered := make(chan struct{})
+		dispRelease := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(dispRelease) }) }
+		origDisp := h.admitter.dispFn
+		h.admitter.dispFn = func(ctx context.Context, d frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+			close(dispEntered)
+			<-dispRelease
+			return origDisp(ctx, d)
+		}
+
+		runCtx, cancelRun := context.WithCancel(context.Background())
+		runDone := make(chan struct{})
+		go func() {
+			h.edge.Run(runCtx)
+			close(runDone)
+		}()
+		defer func() {
+			unblock()
+			cancelRun()
+			<-runDone
+		}()
+
+		h.post(t, base.Body, nil)
+		<-dispEntered
+		cancelRun()
+		<-runDone
+		waited := make(chan struct{})
+		go func() {
+			h.edge.WaitSettles()
+			close(waited)
+		}()
+		synctest.Wait()
+		select {
+		case <-waited:
+			t.Fatal("WaitSettles returned before comparison_ended was written")
+		default:
+		}
+		if len(h.linesWith("fastpath.comparison_ended ")) != 0 {
+			t.Fatal("comparison_ended written while disposition was still blocked")
+		}
+
+		unblock()
+		<-waited
+		ended := h.assertPairs(t)
+		if len(ended) != 1 || ended[0]["end"] != "same" {
+			t.Fatalf("ended=%+v", ended)
+		}
+		lines := parsedLines(t, h.logs)
+		if len(lines) != 1 || lines[0].Of != CountsSettles || lines[0].Counts["arrived"] != 1 ||
+			lines[0].ByName["ends"]["same"] != 1 {
+			t.Fatalf("final flush counts: %+v", lines)
+		}
+	})
+}
+
+func TestSettleLateRecordLookup(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+
+	makeDiffHarness := func(t *testing.T, leaseAuthID string) (*settleHarness, []byte, []byte) {
+		t.Helper()
+		row, _, ourFull, _ := withSealedEnvelope(t, base, leaseAuthID)
+		otherFull := strings.Replace(string(ourFull), `"shard":16`, `"shard":9`, 1)
+		otherSum := sha256.Sum256([]byte(otherFull))
+		h := newSettleHarness(t, base, func(cfg *Config) {
+			cfg.ShadowEvery = time.Minute
+		}, nil, nil)
+		h.rows.by[row.AuthorizationID] = row
+		h.admitter.dispFn = func(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+			return frontdoor.DispositionAnswer{
+				Status: frontdoor.Settled, Outcome: "settled",
+				Cost: base.Expect.Ask.Charge, CostKnown: true, Digest: otherSum[:],
+			}
+		}
+		return h, []byte(otherFull), otherSum[:]
+	}
+
+	t.Run("found on flush 2 in ReadStaged", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h, otherFull, otherSum := makeDiffHarness(t, "lease-late-1")
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			runDone := make(chan struct{})
+			go func() {
+				h.edge.settles.run(runCtx)
+				close(runDone)
+			}()
+			defer func() {
+				cancelRun()
+				<-runDone
+			}()
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			if len(h.linesWith("fastpath.settle_differs ")) != 0 {
+				t.Fatal("logged differs before record arrived")
+			}
+			// Flush 1 (attempt 2): still missing.
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			if len(h.linesWith("fastpath.settle_differs ")) != 0 {
+				t.Fatal("logged differs on flush 1 while still missing")
+			}
+			// Record arrives before flush 2 (attempt 3).
+			h.records.putStaged("lease-late-1", otherSum, otherFull)
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			diffs := h.linesWith("fastpath.settle_differs ")
+			if len(diffs) != 1 || logFields(diffs[0])["members"] != "activity.shard" {
+				t.Fatalf("flush 2 diffs=%v", diffs)
+			}
+			cancelRun()
+			<-runDone
+		})
+	})
+
+	t.Run("found on flush 3 in ReadLeaseRecords", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h, otherFull, otherSum := makeDiffHarness(t, "lease-late-2")
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			runDone := make(chan struct{})
+			go func() {
+				h.edge.settles.run(runCtx)
+				close(runDone)
+			}()
+			defer func() {
+				cancelRun()
+				<-runDone
+			}()
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			time.Sleep(2 * time.Minute)
+			synctest.Wait()
+			if len(h.linesWith("fastpath.settle_differs ")) != 0 {
+				t.Fatal("logged differs too early")
+			}
+			h.records.putRecord("lease-late-2", otherSum, otherFull)
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			diffs := h.linesWith("fastpath.settle_differs ")
+			if len(diffs) != 1 || logFields(diffs[0])["members"] != "activity.shard" {
+				t.Fatalf("flush 3 diffs=%v", diffs)
+			}
+			cancelRun()
+			<-runDone
+		})
+	})
+
+	t.Run("gives up after five tries total with members=unread", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h, _, _ := makeDiffHarness(t, "lease-late-3")
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			runDone := make(chan struct{})
+			go func() {
+				h.edge.settles.run(runCtx)
+				close(runDone)
+			}()
+			defer func() {
+				cancelRun()
+				<-runDone
+			}()
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			// Attempt 1 immediate + flushes 1, 2, 3 = 4 attempts: still pending.
+			time.Sleep(3 * time.Minute)
+			synctest.Wait()
+			if len(h.linesWith("fastpath.settle_differs ")) != 0 {
+				t.Fatalf("gave up before 5 tries: %v", h.linesWith("fastpath.settle_differs "))
+			}
+			// Flush 4 = attempt 5: gives up.
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			diffs := h.linesWith("fastpath.settle_differs ")
+			if len(diffs) != 1 || logFields(diffs[0])["members"] != "unread" {
+				t.Fatalf("attempt 5 diffs=%v", diffs)
+			}
+			if h.records.stagedCalls.Load() != 5 || h.records.recordCalls.Load() != 5 {
+				t.Fatalf("calls staged=%d records=%d, want 5 each", h.records.stagedCalls.Load(), h.records.recordCalls.Load())
+			}
+			cancelRun()
+			<-runDone
+		})
+	})
+
+	t.Run("at most sixteen pending settles", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h, _, _ := makeDiffHarness(t, "lease-late-cap")
+			for range 16 {
+				h.post(t, base.Body, nil)
+			}
+			h.waitInflight()
+			if len(h.linesWith("fastpath.settle_differs ")) != 0 {
+				t.Fatalf("first 16 should stay pending, got %v", h.linesWith("fastpath.settle_differs "))
+			}
+			// 17th cannot wait and logs members=unread at once.
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			diffs := h.linesWith("fastpath.settle_differs ")
+			if len(diffs) != 1 || logFields(diffs[0])["members"] != "unread" {
+				t.Fatalf("17th settle diffs=%v", diffs)
+			}
+		})
+	})
+
+	t.Run("the wait at shutdown writes the differences that waited for a record", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h, _, _ := makeDiffHarness(t, "lease-late-shutdown")
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			runDone := make(chan struct{})
+			go func() {
+				h.edge.settles.run(runCtx)
+				close(runDone)
+			}()
+			defer func() {
+				cancelRun()
+				<-runDone
+			}()
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			if len(h.linesWith("fastpath.settle_differs ")) != 0 {
+				t.Fatal("logged differs before shutdown")
+			}
+			cancelRun()
+			<-runDone
+			h.edge.WaitSettles()
+			diffs := h.linesWith("fastpath.settle_differs ")
+			if len(diffs) != 1 || logFields(diffs[0])["members"] != "unread" {
+				t.Fatalf("shutdown diffs=%v", diffs)
+			}
+		})
+	})
+
+	t.Run("panic in ReadStaged keeps end=differs and retries cleanly", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h, otherFull, otherSum := makeDiffHarness(t, "lease-late-panic")
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			runDone := make(chan struct{})
+			go func() {
+				h.edge.settles.run(runCtx)
+				close(runDone)
+			}()
+			defer func() {
+				cancelRun()
+				<-runDone
+			}()
+			h.records.stagedHook = func(context.Context, string, []byte) (store.StagedRecord, bool, error) {
+				panic("records boom")
+			}
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			if len(ended) != 1 || ended[0]["end"] != "differs" {
+				t.Fatalf("ended=%+v", ended)
+			}
+			// Next flush finds the record once the panic clears.
+			h.records.mu.Lock()
+			h.records.stagedHook = nil
+			h.records.mu.Unlock()
+			h.records.putStaged("lease-late-panic", otherSum, otherFull)
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			diffs := h.linesWith("fastpath.settle_differs ")
+			if len(diffs) != 1 || logFields(diffs[0])["members"] != "activity.shard" {
+				t.Fatalf("diffs after panic=%v", diffs)
+			}
+			cancelRun()
+			<-runDone
+		})
+	})
+}
+
+func TestSettleAnsweringAndEveryWayOut(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	// Confirm base.Settle.AuthorizationID is not in the held-back hundredth.
+	if marks.HeldBack(base.Settle.AuthorizationID, marks.StepAnswers) {
+		t.Fatalf("base vector %s happens to be held back", base.Settle.AuthorizationID)
+	}
+	answerAll := func(p *routingsnapshot.EdgePolicy) {
+		ws := []string{base.Settle.WorkspaceID}
+		p.FastpathEdgeSettles.AnswerWorkspaces = &ws
+	}
+
+	t.Run("answered by edge via AnswerWorkspaces and AnswerPercent", func(t *testing.T) {
+		for _, mode := range []string{"workspaces", "percent"} {
+			t.Run(mode, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					mut := answerAll
+					if mode == "percent" {
+						mut = func(p *routingsnapshot.EdgePolicy) {
+							pct := int64(100)
+							p.FastpathEdgeSettles.AnswerPercent = &pct
+						}
+					}
+					h := newSettleHarness(t, base, nil, mut, nil)
+					resp, body := h.post(t, base.Body, nil)
+					h.waitInflight()
+					if resp.StatusCode != http.StatusOK || string(body) != base.Expect.Ask.Won ||
+						resp.Header.Get("Content-Type") != "application/json" ||
+						resp.Header.Get("Content-Length") != strconv.Itoa(len(base.Expect.Ask.Won)) {
+						t.Fatalf("edge answer: %d %v %q", resp.StatusCode, resp.Header, body)
+					}
+					if len(h.pyRequests()) != 0 {
+						t.Fatalf("answered request still reached python")
+					}
+					sCalls, dCalls := h.admitter.counts()
+					if sCalls != 1 || dCalls != 0 {
+						t.Fatalf("admitter calls settles=%d disp=%d", sCalls, dCalls)
+					}
+					ended := h.assertPairs(t)
+					if ended[0]["end"] != "answered" || ended[0]["authorization_id"] != base.Settle.AuthorizationID {
+						t.Fatalf("ended=%+v", ended[0])
+					}
+					h.edge.settles.flush()
+					lines := parsedLines(t, h.logs)
+					if len(lines) != 1 || lines[0].Counts["arrived"] != 1 || lines[0].Counts["answered"] != 1 ||
+						lines[0].ByName["ends"]["answered"] != 1 {
+						t.Fatalf("counts=%+v", lines)
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("every non-winning SettleByOwner passes to python with no comparison", func(t *testing.T) {
+		goodDigest, _ := hex.DecodeString(base.Expect.Ask.FullSHA256)
+		badDigest := bytes.Repeat([]byte{0x11}, sha256.Size)
+		for _, tc := range []struct {
+			name    string
+			ans     frontdoor.TerminalAnswer
+			cause   string
+			wantEnd string
+		}{
+			{"past_cutoff", frontdoor.TerminalAnswer{Status: frontdoor.Failed}, "past_cutoff", "asked.past_cutoff"},
+			{"unreachable", frontdoor.TerminalAnswer{Status: frontdoor.Failed}, "UNREACHABLE", "asked.unreachable"},
+			{"budget", frontdoor.TerminalAnswer{Status: frontdoor.Failed}, "budget", "asked.budget"},
+			{"failed", frontdoor.TerminalAnswer{Status: frontdoor.Failed}, "", "asked.failed"},
+			{"invalid", frontdoor.TerminalAnswer{Status: frontdoor.Invalid}, "", "asked.invalid"},
+			{"recorded", frontdoor.TerminalAnswer{Status: frontdoor.Recorded}, "", "asked.recorded"},
+			{"won refund", frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Refund, Charge: 0, Digest: goodDigest}, "", "asked.won"},
+			{"won wrong charge", frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Settle, Charge: base.Expect.Ask.Charge + 1, Digest: goodDigest}, "", "asked.won"},
+			{"won missing digest", frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Settle, Charge: base.Expect.Ask.Charge}, "", "asked.won"},
+			{"won wrong digest", frontdoor.TerminalAnswer{Status: frontdoor.Won, Kind: record.Settle, Charge: base.Expect.Ask.Charge, Digest: badDigest}, "", "asked.won"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					h := newSettleHarness(t, base, nil, answerAll, nil)
+					h.admitter.settleFn = func(context.Context, frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
+						return tc.ans, tc.cause
+					}
+					// Python returns a different 200 duplicate to prove nothing is compared.
+					otherWon := strings.Replace(base.Expect.Ask.Won, `"cost_microdollars":200`, `"cost_microdollars":999`, 1)
+					h.setPython(func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte(otherWon))
+					})
+					resp, body := h.post(t, base.Body, nil)
+					h.waitInflight()
+					if resp.StatusCode != http.StatusOK || string(body) != otherWon {
+						t.Fatalf("python answer not passed: %d %q", resp.StatusCode, body)
+					}
+					ended := h.assertPairs(t)
+					if ended[0]["end"] != tc.wantEnd {
+						t.Fatalf("ended=%+v want %q", ended[0], tc.wantEnd)
+					}
+					if _, dCalls := h.admitter.counts(); dCalls != 0 {
+						t.Fatalf("unexpected disposition call %d", dCalls)
+					}
+					if diffs := h.linesWith("fastpath.settle_differs "); len(diffs) != 0 {
+						t.Fatalf("unexpected differs: %v", diffs)
+					}
+					h.edge.settles.flush()
+					lines := parsedLines(t, h.logs)
+					_, reason, _ := strings.Cut(tc.wantEnd, ".")
+					if lines[0].Counts["answered"] != 0 || lines[0].ByName["ends"]["asked"] != 1 ||
+						lines[0].ByName["reasons"][reason] != 1 {
+						t.Fatalf("counts=%+v", lines[0])
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("pre-ask exits in answering mode pass with no comparison", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			setup   func(*testing.T, *settleHarness)
+			wantEnd string
+		}{
+			{"not_taken", func(t *testing.T, h *settleHarness) {
+				pol := buildSettlePolicy(t, base.Now, base.Rules, func(p *routingsnapshot.EdgePolicy) {
+					answerAll(p)
+					ws := []string{"other-ws"}
+					p.AsyncSettle.AdmissionWorkspaces = &ws
+				})
+				h.edge.policy.current.Store(&heldPolicy{policy: pol, claims: routingsnapshot.PolicyClaims{IssuedAt: pol.IssuedAt, NotAfter: pol.NotAfter, SHA256: "p"}})
+			}, "passed.not_taken"},
+			{"no_row", func(t *testing.T, h *settleHarness) { delete(h.rows.by, base.Row.AuthorizationID) }, "passed.no_row"},
+			{"row_unread", func(t *testing.T, h *settleHarness) {
+				h.rows.hook = func(context.Context, string) (store.SettleRow, bool, error) {
+					return store.SettleRow{}, false, errors.New("db down")
+				}
+			}, "failed.row_unread"},
+			{"row_unread timeout", func(t *testing.T, h *settleHarness) {
+				h.rows.hook = func(ctx context.Context, _ string) (store.SettleRow, bool, error) {
+					<-ctx.Done()
+					return store.SettleRow{}, false, ctx.Err()
+				}
+			}, "failed.row_unread"},
+			{"not_marked", func(t *testing.T, h *settleHarness) {
+				unmarked := settleVectorNamed(t, "refuse_unmarked_row")
+				r := unmarked.Row.toSettleRow(t)
+				r.AuthorizationID = base.Row.AuthorizationID
+				h.rows.by[base.Row.AuthorizationID] = r
+			}, "passed.not_marked"},
+			{"settled", func(t *testing.T, h *settleHarness) {
+				settled := settleVectorNamed(t, "refuse_settled_normal")
+				r := settled.Row.toSettleRow(t)
+				r.AuthorizationID = base.Row.AuthorizationID
+				h.rows.by[base.Row.AuthorizationID] = r
+			}, "passed.settled"},
+			{"no_snapshot", func(t *testing.T, h *settleHarness) { h.edge.poller.current.Store(nil) }, "failed.no_snapshot"},
+			{"no_provider_name", func(t *testing.T, h *settleHarness) {
+				snap := buildSettleSnapshot(t, base.Now, "", "", "", "")
+				h.edge.poller.current.Store(hold(snap, routingsnapshot.Claims{CompiledAt: snap.CompiledAt, NotAfter: snap.NotAfter, SHA256: "s"}))
+			}, "passed.no_provider_name"},
+			{"no_admitter", func(t *testing.T, h *settleHarness) { h.holder.Bind(nil) }, "failed.no_admitter"},
+			{"panic in row read", func(t *testing.T, h *settleHarness) {
+				h.rows.hook = func(context.Context, string) (store.SettleRow, bool, error) { panic("boom") }
+			}, "failed.panic"},
+			{"panic in SettleByOwner", func(t *testing.T, h *settleHarness) {
+				h.admitter.settleFn = func(context.Context, frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) { panic("boom") }
+			}, "failed.panic"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					h := newSettleHarness(t, base, nil, answerAll, nil)
+					tc.setup(t, h)
+					// Python returns FINISHED to confirm answering mode does not compare (no gap.*).
+					resp, body := h.post(t, base.Body, nil)
+					h.waitInflight()
+					if resp.StatusCode != http.StatusOK || string(body) != base.Expect.Ask.Won {
+						t.Fatalf("python answer: %d %q", resp.StatusCode, body)
+					}
+					ended := h.assertPairs(t)
+					if ended[0]["end"] != tc.wantEnd {
+						t.Fatalf("ended=%+v want %q", ended[0], tc.wantEnd)
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("answering uses request context so leaving caller stops work", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, answerAll, nil)
+			entered := make(chan struct{})
+			canceled := make(chan error, 1)
+			h.admitter.settleFn = func(ctx context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
+				close(entered)
+				<-ctx.Done()
+				canceled <- ctx.Err()
+				return frontdoor.TerminalAnswer{Status: frontdoor.Failed}, "unreachable"
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, h.server.URL+settlePath, strings.NewReader(base.Body))
+			req.Header.Set(TokenHeader, token)
+			req.Header.Set(settlementModeHeader, "async-v1")
+			done := make(chan struct{})
+			go func() {
+				resp, _ := h.client.Do(req)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+				close(done)
+			}()
+			<-entered
+			cancel()
+			if err := <-canceled; !errors.Is(err, context.Canceled) {
+				t.Fatalf("SettleByOwner context err=%v", err)
+			}
+			<-done
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "asked.unreachable" {
+				t.Fatalf("ended=%+v", ended[0])
+			}
+		})
+	})
+
+	t.Run("non-answering workspace is still compared when another workspace answers", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			otherOnly := func(p *routingsnapshot.EdgePolicy) {
+				ws := []string{"ws-other-answering"}
+				p.FastpathEdgeSettles.AnswerWorkspaces = &ws
+			}
+			h := newSettleHarness(t, base, nil, otherOnly, nil)
+			resp, body := h.post(t, base.Body, nil)
+			h.waitInflight()
+			if resp.StatusCode != http.StatusOK || string(body) != base.Expect.Ask.Won {
+				t.Fatalf("response: %d %q", resp.StatusCode, body)
+			}
+			if len(h.pyRequests()) != 1 {
+				t.Fatalf("expected python call, got %d", len(h.pyRequests()))
+			}
+			if sCalls, dCalls := h.admitter.counts(); sCalls != 0 || dCalls != 1 {
+				t.Fatalf("calls settles=%d disp=%d, want 0 and 1", sCalls, dCalls)
+			}
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "same" {
+				t.Fatalf("ended=%+v", ended[0])
+			}
+		})
+	})
+
+	t.Run("answering busy when AtOnce is full passes to python", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, func(cfg *Config) {
+				cfg.Settles.AtOnce = 1
+			}, answerAll, nil)
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			h.admitter.settleFn = func(ctx context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
+				close(entered)
+				<-release
+				digest, _ := hex.DecodeString(base.Expect.Ask.FullSHA256)
+				return frontdoor.TerminalAnswer{
+					Status: frontdoor.Won, Kind: record.Settle, Charge: s.Charge, Digest: digest,
+				}, ""
+			}
+			firstDone := make(chan struct{})
+			go func() {
+				resp, body := h.post(t, base.Body, nil)
+				if resp.StatusCode != http.StatusOK || string(body) != base.Expect.Ask.Won {
+					t.Errorf("first response: %d %q", resp.StatusCode, body)
+				}
+				close(firstDone)
+			}()
+			<-entered
+			// Second request cannot acquire a slot and passes straight to Python.
+			resp, body := h.post(t, base.Body, nil)
+			if resp.StatusCode != http.StatusOK || string(body) != base.Expect.Ask.Won {
+				t.Fatalf("busy response: %d %q", resp.StatusCode, body)
+			}
+			if len(h.pyRequests()) != 1 {
+				t.Fatalf("expected busy request to pass to python, got %d", len(h.pyRequests()))
+			}
+			close(release)
+			<-firstDone
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "answered" || ended[1]["end"] != "failed.busy" {
+				t.Fatalf("ended=%+v", ended)
+			}
+		})
+	})
+}
+
+func TestSettleHeldBackHundredthIsCompared(t *testing.T) {
+	var heldID, normalID string
+	for i := 0; heldID == "" || normalID == ""; i++ {
+		id := fmt.Sprintf("gwa-edge-step11-%d", i)
+		if marks.HeldBack(id, marks.StepAnswers) {
+			if heldID == "" {
+				heldID = id
+			}
+		} else if normalID == "" {
+			normalID = id
+		}
+	}
+	now := int64(1791979200)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	heldCase := mintSettleRequest(t, pub, priv, heldID, "ws-vec-1", now)
+	normalCase := mintSettleRequest(t, pub, priv, normalID, "ws-vec-1", now)
+
+	bubble.Test(t, func(t *testing.T) {
+		answerWS := func(p *routingsnapshot.EdgePolicy) {
+			ws := []string{"ws-vec-1"}
+			p.FastpathEdgeSettles.AnswerWorkspaces = &ws
+		}
+		h := newSettleHarness(t, heldCase, nil, answerWS, nil)
+		h.rows.by[normalCase.Row.AuthorizationID] = normalCase.Row.toSettleRow(t)
+		normalDigest, _ := hex.DecodeString(normalCase.Expect.Ask.FullSHA256)
+		heldDigest, _ := hex.DecodeString(heldCase.Expect.Ask.FullSHA256)
+
+		h.admitter.settleFn = func(ctx context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
+			return frontdoor.TerminalAnswer{
+				Status: frontdoor.Won, Kind: record.Settle, Charge: s.Charge, Digest: normalDigest,
+			}, ""
+		}
+		h.admitter.dispFn = func(ctx context.Context, d frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+			return frontdoor.DispositionAnswer{
+				Status: frontdoor.Settled, Outcome: "settled", Cost: 200, CostKnown: true, Digest: heldDigest,
+			}
+		}
+
+		// Held-back authorization passes to Python and is compared, never SettleByOwner.
+		resp, body := h.post(t, heldCase.Body, nil)
+		h.waitInflight()
+		if resp.StatusCode != http.StatusOK || string(body) != heldCase.Expect.Ask.Won {
+			t.Fatalf("held-back response: %d %q", resp.StatusCode, body)
+		}
+		if len(h.pyRequests()) != 1 {
+			t.Fatalf("held-back did not pass to python: %d", len(h.pyRequests()))
+		}
+		if sCalls, dCalls := h.admitter.counts(); sCalls != 0 || dCalls != 1 {
+			t.Fatalf("held-back calls settles=%d disp=%d, want 0 and 1", sCalls, dCalls)
+		}
+
+		// Normal authorization is answered by the edge and does not reach Python.
+		resp, body = h.post(t, normalCase.Body, nil)
+		h.waitInflight()
+		if resp.StatusCode != http.StatusOK || string(body) != normalCase.Expect.Ask.Won {
+			t.Fatalf("normal response: %d %q", resp.StatusCode, body)
+		}
+		if len(h.pyRequests()) != 1 {
+			t.Fatalf("normal request reached python: %d", len(h.pyRequests()))
+		}
+		if sCalls, dCalls := h.admitter.counts(); sCalls != 1 || dCalls != 1 {
+			t.Fatalf("after normal calls settles=%d disp=%d, want 1 and 1", sCalls, dCalls)
+		}
+
+		ended := h.assertPairs(t)
+		if ended[0]["authorization_id"] != heldID || ended[0]["end"] != "same" ||
+			ended[1]["authorization_id"] != normalID || ended[1]["end"] != "answered" {
+			t.Fatalf("ended=%+v", ended)
+		}
+	})
+}
+
+func TestSettleReadsPolicyAndSnapshotOnceAndReadsRowBeforePythonAnswers(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	bubble.Test(t, func(t *testing.T) {
+		h := newSettleHarness(t, base, nil, nil, nil)
+		rowEntered := make(chan struct{})
+		rowRelease := make(chan struct{})
+		rowDone := make(chan struct{})
+		h.rows.hook = func(ctx context.Context, id string) (store.SettleRow, bool, error) {
+			close(rowEntered)
+			<-rowRelease
+			row := base.Row.toSettleRow(t)
+			close(rowDone)
+			return row, true, nil
+		}
+		// Python waits until the row read has already completed (proving the row
+		// is read as the request arrives and not after Python answers).
+		h.setPython(func(w http.ResponseWriter, r *http.Request) {
+			<-rowDone
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(base.Expect.Ask.Won))
+		})
+
+		done := make(chan struct{})
+		go func() {
+			resp, body := h.post(t, base.Body, nil)
+			if resp.StatusCode != http.StatusOK || string(body) != base.Expect.Ask.Won {
+				t.Errorf("response: %d %q", resp.StatusCode, body)
+			}
+			close(done)
+		}()
+
+		<-rowEntered
+		// Clear both policy and snapshot mid-request; the in-flight request must
+		// keep using the copies it read at arrival.
+		h.edge.policy.current.Store(nil)
+		h.edge.poller.current.Store(nil)
+		close(rowRelease)
+
+		<-done
+		h.waitInflight()
+		ended := h.assertPairs(t)
+		if ended[0]["end"] != "same" {
+			t.Fatalf("mid-request policy/snapshot change broke request: %+v", ended[0])
+		}
+	})
+
+	t.Run("answering mode keeps arrival policy and snapshot", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			answerWS := func(p *routingsnapshot.EdgePolicy) {
+				ws := []string{base.Settle.WorkspaceID}
+				p.FastpathEdgeSettles.AnswerWorkspaces = &ws
+			}
+			h := newSettleHarness(t, base, nil, answerWS, nil)
+			rowEntered := make(chan struct{})
+			rowRelease := make(chan struct{})
+			h.rows.hook = func(ctx context.Context, id string) (store.SettleRow, bool, error) {
+				close(rowEntered)
+				<-rowRelease
+				return base.Row.toSettleRow(t), true, nil
+			}
+			done := make(chan struct{})
+			go func() {
+				resp, body := h.post(t, base.Body, nil)
+				if resp.StatusCode != http.StatusOK || string(body) != base.Expect.Ask.Won {
+					t.Errorf("response: %d %q", resp.StatusCode, body)
+				}
+				close(done)
+			}()
+			<-rowEntered
+			h.edge.policy.current.Store(nil)
+			h.edge.poller.current.Store(nil)
+			close(rowRelease)
+			<-done
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "answered" {
+				t.Fatalf("mid-request policy/snapshot change broke answering: %+v", ended[0])
+			}
+		})
+	})
+}

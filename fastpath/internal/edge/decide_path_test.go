@@ -85,6 +85,14 @@ func (f *fakeAdmitter) Refund(ctx context.Context, r frontdoor.RefundOf) frontdo
 	return frontdoor.TerminalAnswer{Status: frontdoor.Won}
 }
 
+func (f *fakeAdmitter) SettleByOwner(context.Context, frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
+	return frontdoor.TerminalAnswer{Status: frontdoor.Failed}, ""
+}
+
+func (f *fakeAdmitter) Disposition(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+	return frontdoor.DispositionAnswer{Status: frontdoor.Pending}
+}
+
 func (f *fakeAdmitter) seen() ([]frontdoor.AuthorizeOf, []frontdoor.RefundOf, []bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -18,6 +18,14 @@ func (s stubAdmitter) Refund(context.Context, frontdoor.RefundOf) frontdoor.Term
 	return frontdoor.TerminalAnswer{Status: s.status}
 }
 
+func (s stubAdmitter) SettleByOwner(context.Context, frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
+	return frontdoor.TerminalAnswer{Status: s.status}, ""
+}
+
+func (s stubAdmitter) Disposition(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+	return frontdoor.DispositionAnswer{Status: s.status}
+}
+
 func (s stubAdmitter) Enabled(string) bool { return true }
 
 // The node's front door is an admitter.

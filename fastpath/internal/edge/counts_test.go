@@ -231,4 +231,13 @@ func TestParseCountsLine(t *testing.T) {
 		line.ByName["fields"]["row.idempotency_fingerprint"] != 1 {
 		t.Fatalf("%+v %v %v", line, ok, err)
 	}
+	sline, ok, err := ParseCountsLine(`2026/10/24 12:00:00 fastpath edge settles: arrived=5 answered=1 ` +
+		`wires={"async_v1":5,"older":2} ends={"answered":1,"differs":1,"passed":1,"same":2} reasons={"not_marked":1}`)
+	if !ok || err != nil || sline.Of != CountsSettles || sline.Digest != "" ||
+		sline.Counts["arrived"] != 5 || sline.Counts["answered"] != 1 ||
+		!maps.Equal(sline.ByName["wires"], map[string]int64{"async_v1": 5, "older": 2}) ||
+		!maps.Equal(sline.ByName["ends"], map[string]int64{"answered": 1, "differs": 1, "passed": 1, "same": 2}) ||
+		!maps.Equal(sline.ByName["reasons"], map[string]int64{"not_marked": 1}) {
+		t.Fatalf("settles line: %+v %v %v", sline, ok, err)
+	}
 }

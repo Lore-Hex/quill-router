@@ -700,3 +700,27 @@ func TestTicketTimerMaximumAcrossPeriods(t *testing.T) {
 		t.Fatal(sums)
 	}
 }
+
+func TestTheEdgeReportIgnoresSettleCountLines(t *testing.T) {
+	entries := append(slices.Clone(edgeEntries), logEntry{
+		InsertID: "10",
+		Node:     "tr-fastpath-5",
+		Message: `2026/10/24 12:00:00 fastpath edge settles: arrived=9 answered=4 ` +
+			`wires={"async_v1":9} ends={"answered":4,"same":5} reasons={}`,
+	})
+	d, _ := edgeDeps(entries, nil)
+	var out bytes.Buffer
+	if code, err := run(context.Background(), []string{"edge", "-project", "p", "-since", "2026-10-24T11:00:00Z"},
+		&out, d); code != 0 || err != nil {
+		t.Fatalf("%d %v", code, err)
+	}
+	var r edgeReport
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+		t.Fatalf("%v: %s", err, out.Bytes())
+	}
+	if r.Decide.Counts["answered"] != 7 || r.Decide.Counts["arrived"] != 0 ||
+		len(r.Decide.ByName["wires"]) != 0 || len(r.Decide.ByName["ends"]) != 0 ||
+		r.Periods["tr-fastpath-5"][edge.CountsSettles] != 0 {
+		t.Fatalf("settles line disturbed edge report: decide=%+v periods=%+v", r.Decide, r.Periods)
+	}
+}

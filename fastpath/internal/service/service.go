@@ -730,11 +730,18 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	// (docs/runbooks/fastpath-alerts.md).
 	edgeAlert := func(kind, subject, what string) { writeAlertOf(alertOutput, subject, what, kind) }
 	decideShadow, decide := edgeDecide(cfg.Edge, cache, s, edgeAlert)
+	// The settles that reach the edge are worked out beside Python whenever the
+	// policy has rules for them, and answered only as it says, so no flag of the
+	// node's is about them (docs/design/fast-admission-terminals.md section 5.1).
+	var settles *edge.SettleConfig
+	if snapshot.URL != nil && policy.URL != nil {
+		settles = &edge.SettleConfig{Rows: s, Records: s}
+	}
 	e, err := newEdge(edge.Config{Token: cfg.Edge.Token, Upstream: upstream, Boots: storeBoots{s},
 		BootWait: cfg.Edge.BootWait, BootAttempt: cfg.Edge.BootAttempt,
 		Clock: cfg.edgeClock, Transport: transport, Serving: p.serving, Snapshot: snapshot, Policy: policy,
 		Admitter:     &p.admitter,
-		DecideShadow: decideShadow, Decide: decide})
+		DecideShadow: decideShadow, Decide: decide, Settles: settles})
 	if err != nil {
 		_ = ln.Close()
 		return err
@@ -804,6 +811,8 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 		// What the decide shadow follows ends with its requests; its reads
 		// end with them, and then the cache may close.
 		e.WaitDecideShadow()
+		// So do the settles worked out beside Python.
+		e.WaitSettles()
 		// The timed passes' last counts, after their queued lines, once no
 		// handler can time another (pass_timing.go).
 		e.FlushPasses()
