@@ -997,12 +997,15 @@ while [ $# -gt 0 ]; do
   esac
 done
 printf '%s\\n' "$url" >> "$CURL_URL_LOG"
-[ -z "$out" ] || cat "$CURL_BODY" > "$out"
 # CURL_HTTP_CODES answers one code per call, then repeats the last.
 codes=(${CURL_HTTP_CODES:-200})
 call=$(wc -l < "$CURL_URL_LOG")
 [ "$call" -le "${#codes[@]}" ] || call=${#codes[@]}
-printf '%s' "${codes[$((call - 1))]}"
+# A trailing "!" is an answer that broke off: no body, and curl fails.
+code="${codes[$((call - 1))]}"
+[ -z "$out" ] || [ "$code" != "${code%!}" ] || cat "$CURL_BODY" > "$out"
+printf '%s' "${code%!}"
+[ "$code" = "${code%!}" ] || exit 28
 """
 
 
@@ -1120,6 +1123,17 @@ def test_a_status_page_that_stays_down_still_fails(tmp_path: Path) -> None:
     assert len(harness.fetched_urls) == 6
     assert len((harness.root / "sleeps.txt").read_text().split()) == 5
     # Nothing was judged from a page that never answered.
+    assert '["section"' not in harness.argv_log.read_text()
+
+
+def test_a_broken_off_200_is_not_judged_from_an_earlier_body(tmp_path: Path) -> None:
+    harness = _harness(tmp_path / "broken-off", plan=_ALL_PASS)
+
+    run = harness.run("azure", env={"CURL_HTTP_CODES": "503 200!"})
+
+    assert run.returncode != 0
+    assert "returned '200, incomplete'" in run.stderr
+    assert len(harness.fetched_urls) == 6
     assert '["section"' not in harness.argv_log.read_text()
 
 

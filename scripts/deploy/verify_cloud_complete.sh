@@ -285,7 +285,11 @@ BODY="$(mktemp)"
 trap 'rm -f "$BODY"' EXIT
 HTTP_CODE=""
 for ((attempt = 1; attempt <= FETCH_ATTEMPTS; attempt++)); do
-  HTTP_CODE="$(curl -sS -o "$BODY" -w '%{http_code}' --max-time 30 "$STATUS_URL" 2>/dev/null || true)"
+  # Emptied first, and a broken-off 200 does not count: otherwise the body of an
+  # earlier try could be judged as this one's.
+  : > "$BODY"
+  HTTP_CODE="$(curl -sS -o "$BODY" -w '%{http_code}' --max-time 30 "$STATUS_URL" 2>/dev/null)" \
+    || HTTP_CODE="${HTTP_CODE:-000}, incomplete"
   [ "$HTTP_CODE" != "200" ] || break
   log "(b) GET ${STATUS_URL} returned '${HTTP_CODE}' (try ${attempt} of ${FETCH_ATTEMPTS})"
   [ "$attempt" -eq "$FETCH_ATTEMPTS" ] || sleep "$FETCH_RETRY_SECONDS"
