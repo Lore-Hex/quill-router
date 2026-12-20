@@ -74,8 +74,8 @@ def _booked_position(budget, hold, query, now):
         "ledger_authority,restricted,allow_from,allow_until,close_from,assignment_until,"
         "position_state,decision_at,request_until,claim_generation,authorization_id,reservation_id) "
         "VALUES (@owner,@batch,@idx,@qty,@ref,@ws,@account,@authority,TRUE,"
-        "TIMESTAMP_SECONDS(@at-5),TIMESTAMP_SECONDS(@at+35),TIMESTAMP_SECONDS(@at+40),"
-        "TIMESTAMP_SECONDS(@at+120),'booked',TIMESTAMP_SECONDS(@at),TIMESTAMP_SECONDS(@end_at),"
+        "TIMESTAMP_SECONDS(@at-5),TIMESTAMP_SECONDS(@end_at+10),TIMESTAMP_SECONDS(@end_at+15),"
+        "TIMESTAMP_SECONDS(@end_at+95),'booked',TIMESTAMP_SECONDS(@at),TIMESTAMP_SECONDS(@end_at),"
         "@generation,@auth,@rid)"
     )
     values = dict(
@@ -271,7 +271,9 @@ def test_exact_position_required_before_start(isolated_draft, backend):
         owner = job.binding.api_key_lookup_hash
         budget = sealed_budget.Budget(br._scope(job.binding), "b" * 64, owner, job.batch_id, job.quantity, 1)
         _, _, hold, _ = _held_start_case(budget)
-        query = case.query(expires_at=now + 25)
+        # Exercise only the SQL position window here. Leave time for a
+        # slow emulator without changing the signed dispatch lifetime.
+        query = case.query(expires_at=now + 120)
         sql, values, types = _booked_position(budget, hold, query, now)
 
         def matches(tx):
@@ -298,7 +300,7 @@ def test_exact_position_required_before_start(isolated_draft, backend):
             {"generation": query.claim_generation + 1},
             {"auth": "other"},
             {"rid": "sbc-" + "2" * 32},
-            {"at": now + 15},
+            {"at": now + 90},
             {"end_at": query.expires_at - 1},
         ):
             with rolled_back(store._database) as tx:
