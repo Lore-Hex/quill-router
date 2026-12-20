@@ -72,13 +72,20 @@ def _env(tmp: Path, **extra: str) -> dict[str, str]:
 # --- The pinned digests (infra/fastpath.tf) ----------------------------------
 
 
+def _digest_entries(tf: str) -> list[tuple[str, str]]:
+    """local.fastpath_release_digests as it is written: each entry's release
+    and its body, in order, an entry that names a release a second time
+    too. Terraform takes the last of such entries and says nothing."""
+    start = tf.index("  fastpath_release_digests = {\n")
+    end = tf.index("\n  }\n", start)
+    return re.findall(r'^\s*"([^"]*)"\s*=\s*\{\n(.*?)^\s*\}$', tf[start:end], re.M | re.S)
+
+
 def _digests(tf: str) -> dict[str, dict[str, str]]:
     """local.fastpath_release_digests: each release's fastpath and
     sha256sums values, as written."""
-    start = tf.index("  fastpath_release_digests = {\n")
-    end = tf.index("\n  }\n", start)
-    entries = re.findall(r'^\s*"([^"]*)"\s*=\s*\{\n(.*?)^\s*\}$', tf[start:end], re.M | re.S)
-    return {release: dict(re.findall(r'^\s*(\w+)\s*=\s*"([^"]*)"$', body, re.M)) for release, body in entries}
+    return {release: dict(re.findall(r'^\s*(\w+)\s*=\s*"([^"]*)"$', body, re.M))
+            for release, body in _digest_entries(tf)}
 
 
 def _digest_problems(tf: str) -> list[str]:
@@ -89,6 +96,10 @@ def _digest_problems(tf: str) -> list[str]:
         return ["no fastpath_release pin"]
     digests = _digests(tf)
     problems = []
+    listed = [release for release, _ in _digest_entries(tf)]
+    for release in sorted(set(listed)):
+        if listed.count(release) != 1:
+            problems.append(f"{release} has {listed.count(release)} entries of digests")
     if pinned.group(1) not in digests:
         problems.append(f"the pinned release {pinned.group(1)} has no digests")
     for release, entry in digests.items():
@@ -124,7 +135,8 @@ def _ways_back(tf: str) -> tuple[str, str]:
     assert len(back) == 1 and len(runs) == 1 and back != runs, (back, runs)
     whole = []
     for short in (*back, *runs):
-        entries = [release for release in _digests(tf) if release.startswith(short)]
+        # Counted as they are written: a release that is listed twice is not one entry.
+        entries = [release for release, _ in _digest_entries(tf) if release.startswith(short)]
         assert len(entries) == 1, (short, entries)
         whole.append(entries[0])
     pinned = PIN.findall(tf)
@@ -148,6 +160,17 @@ def test_the_releases_that_the_pin_goes_back_to_keep_their_digests() -> None:
     on_the_old = PIN.sub(lambda found: found.group(1) + runs + found.group(3), tf)
     with pytest.raises(AssertionError):
         _ways_back(on_the_old)
+    # Nor is a release a way back that the map lists twice, the second time with another digest:
+    # Terraform would take the second and say nothing.
+    for release in (back, runs):
+        (body,) = [body for listed, body in _digest_entries(tf) if listed == release]
+        entry = f'    "{release}" = {{\n{body}    }}\n'
+        assert tf.count(entry) == 1
+        twice = tf.replace(entry, entry + entry.replace(_digests(tf)[release]["fastpath"], "0" * 64))
+        assert [listed for listed, _ in _digest_entries(twice)].count(release) == 2
+        with pytest.raises(AssertionError):
+            _ways_back(twice)
+        assert _digest_problems(twice) == [f"{release} has 2 entries of digests"]
 
 
 def test_a_pin_without_its_digests_is_found() -> None:
