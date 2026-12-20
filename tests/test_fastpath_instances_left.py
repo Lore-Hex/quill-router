@@ -10,6 +10,7 @@ import copy
 import datetime as dt
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -77,8 +78,7 @@ def test_only_the_serving_revisions_have_instances(tmp_path: Path, capsys: pytes
 
 def test_an_instance_of_a_revision_before_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     old = _revision("trusted-router-settle-drain", 6)
-    # The most of its points counts, whichever comes first.
-    assert _run(tmp_path, _response(_series("trusted-router-settle-drain", "us-central1", old, 0, 1, 0))) == 1
+    assert _run(tmp_path, _response(_series("trusted-router-settle-drain", "us-central1", old, 1))) == 1
     out = json.loads(capsys.readouterr().out)
     assert out["left"] == [["trusted-router-settle-drain", "us-central1", old, 1]]
     assert out["faults"] == [f"trusted-router-settle-drain/us-central1: 1 of {old} left"]
@@ -117,6 +117,7 @@ def _spoiled(change: Any) -> dict[str, Any]:
     _spoiled(lambda r: r["timeSeries"][0]["resource"]["labels"].pop("revision_name")),
     _spoiled(lambda r: r["timeSeries"][0]["resource"].pop("labels")),
     _spoiled(lambda r: r["timeSeries"][0].update(points=[])),
+    _spoiled(lambda r: r["timeSeries"][0]["points"].append(copy.deepcopy(r["timeSeries"][0]["points"][0]))),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0].pop("interval")),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["value"].pop("int64Value")),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["value"].update(int64Value=2)),
@@ -124,9 +125,18 @@ def _spoiled(change: Any) -> dict[str, Any]:
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(endTime=_z(END + dt.timedelta(seconds=1)))),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(
         startTime=_z(START - dt.timedelta(seconds=1)))),
+    _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(startTime=_z(START))),
+    _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(
+        startTime=_z(START + dt.timedelta(minutes=5)))),
+    _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(startTime=None)),
+    _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(startTime="2026-12-21T12:10:00.5Z")),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(endTime="soon")),
-    # A part of a second past the end is past it: nothing of a time is cut off.
+    # A part of a second before or past the end is not the aligned endpoint.
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(endTime="2026-12-21T12:10:00.001Z")),
+    _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(
+        startTime="2026-12-21T12:09:59.999999999Z", endTime="2026-12-21T12:09:59.999999999Z")),
+    _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(
+        startTime="2026-12-21T12:10:00.000000001Z", endTime="2026-12-21T12:10:00.000000001Z")),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(
         startTime="2026-12-21T12:10:00.5Z", endTime="2026-12-21T12:10:00.25Z")),
     # An answer to another query has series, labels and counts too.
@@ -134,15 +144,17 @@ def _spoiled(change: Any) -> dict[str, Any]:
     _spoiled(lambda r: r["timeSeries"][0].pop("metric")),
     _spoiled(lambda r: r["timeSeries"][0]["resource"].update(type="cloud_run_job")),
     _spoiled(lambda r: r["timeSeries"][0]["resource"].pop("type")),
+    _spoiled(lambda r: r["timeSeries"][0].update(metricKind="DELTA")),
     [],
     "{",
     # A member named twice: which of the two a reader takes is the reader's choice.
     json.dumps(_response())[:-1] + ', "timeSeries": []}',
     json.dumps(_response()).replace('"int64Value": "2"', '"int64Value": "0", "int64Value": "2"', 1),
 ], ids=["page", "errors", "unreachable", "empty", "no series", "twice", "no revision", "no labels", "no points",
-        "no interval", "no count", "number", "negative", "after", "before", "time", "a millisecond after",
-        "ends before it begins", "another metric", "no metric", "another resource", "no resource type", "list",
-        "not json", "two lists", "two counts"])
+        "two points", "no interval", "no count", "number", "negative", "after", "before", "start not end",
+        "partial interval", "null start", "start after end", "time", "a millisecond after", "a nanosecond before",
+        "a nanosecond after", "ends before it begins", "another metric", "no metric", "another resource",
+        "no resource type", "not a gauge", "list", "not json", "two lists", "two counts"])
 def test_an_answer_that_is_not_whole_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], response: Any,
 ) -> None:
@@ -153,15 +165,40 @@ def test_an_answer_that_is_not_whole_is_refused(
 
 def test_a_point_with_a_fraction_of_a_second_is_read(tmp_path: Path) -> None:
     response = _response()
+    # Trailing zero fractional digits still name the exact aligned endpoint.
+    response["timeSeries"][0]["points"][0]["interval"] = {"startTime": "2026-12-21T12:10:00.000Z",
+                                                         "endTime": "2026-12-21T12:10:00.000000000Z"}
+    assert _run(tmp_path, response) == 0
+    # For a GAUGE metric, startTime is optional and defaults to endTime.
+    response["timeSeries"][0]["points"][0]["interval"] = {"endTime": "2026-12-21T12:10:00.0Z"}
+    response["timeSeries"][0]["metricKind"] = "GAUGE"
+    assert _run(tmp_path, response) == 0
+    # Points ending before END, even by a nanosecond, are not aligned to END.
     response["timeSeries"][0]["points"][0]["interval"] = {"startTime": "2026-12-21T12:05:00.250Z",
                                                          "endTime": "2026-12-21T12:05:00.250Z"}
-    assert _run(tmp_path, response) == 0
-    # To the nanosecond, and with as few digits as it is written with.
+    assert _run(tmp_path, response) == 2
     response["timeSeries"][0]["points"][0]["interval"] = {"startTime": "2026-12-21T12:09:59.9Z",
                                                          "endTime": "2026-12-21T12:09:59.999999999Z"}
-    assert _run(tmp_path, response) == 0
+    assert _run(tmp_path, response) == 2
     assert instances_left._point_time("2026-12-21T12:09:59.5Z")[1] == 500_000_000
     assert instances_left._point_time("2026-12-21T12:09:59Z")[1] == 0
+
+
+def test_a_shorter_or_unaligned_response_is_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # A response from the first second alone cannot pass the ten-minute gate.
+    first_second = _z(START + dt.timedelta(seconds=1))
+    response = _response()
+    for entry in response["timeSeries"]:
+        entry["points"] = [{"interval": {"startTime": first_second, "endTime": first_second},
+                            "value": {"int64Value": "1"}}]
+    assert _run(tmp_path, response) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and said.err.startswith("refused: ")
+    # An answer with several points in a series was not aligned over one period.
+    old = _revision("trusted-router-settle-drain", 6)
+    assert _run(tmp_path, _response(_series("trusted-router-settle-drain", "us-central1", old, 0, 1, 0))) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and said.err.startswith("refused: ")
 
 
 @pytest.mark.parametrize("serving", [
@@ -201,9 +238,10 @@ def test_the_runbook_asks_for_what_this_reads() -> None:
     runbook = (Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-deploy.md").read_text(
         encoding="utf-8")
     step = runbook[runbook.index("**Gate: no instance with the setting on is left.**"):]
-    step = step[:step.index("7. Only then do nodes")]
+    step = step[:step.index("7. Only then, and no sooner than two hours")]
     for label in ("service_name", "location", "revision_name"):
         assert f"aggregation.groupByFields=resource.labels.{label}" in step
+    assert "aggregation.alignmentPeriod=600s" in step
     assert "aggregation.perSeriesAligner=ALIGN_MAX" in step and "aggregation.crossSeriesReducer=REDUCE_SUM" in step
     assert 'interval.startTime=$START' in step and 'interval.endTime=$END' in step
     assert 'scripts/fastpath/instances_left.py --serving serving.txt --after "$DEPLOYED" --start "$START" --end "$END"' in step
@@ -219,31 +257,45 @@ def test_the_runbook_asks_for_what_this_reads() -> None:
 def test_the_follow_ups_row_is_gone_only_of_an_answer_that_has_the_list() -> None:
     """Going back with the follow-ups off, the public page has their row no
     more (the runbook's step 5). An answer that failed, or that has no list of
-    heartbeats, has no such row either, and shows nothing: the check is run
-    here as the runbook has it."""
+    heartbeats, has no such row either, and fails with a message on stderr:
+    the check is run here as the runbook has it, both plain and with -O."""
     runbook = (Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-deploy.md").read_text(
         encoding="utf-8")
     step = runbook[runbook.index("### Stopping, and going back"):]
     [program] = re.findall(r"curl -sS --fail https://trustedrouter\.com/fleet\.json \\\n\s*\| python3 -c '([^']*)'", step)
 
-    def check(answer: str) -> tuple[int, str]:
+    def check(answer: str, *, flags: tuple[str, ...] = (), optimize_env: bool = False) -> tuple[int, str, str]:
+        env = {**os.environ, "PYTHONOPTIMIZE": "1"} if optimize_env else None
         ran = subprocess.run(  # noqa: S603 - the runbook's own one-line check
-            [sys.executable, "-c", program], input=answer, capture_output=True, text=True, check=False)
-        return ran.returncode, ran.stdout.strip()
+            [sys.executable, *flags, "-c", program],
+            input=answer, capture_output=True, text=True, check=False, env=env,
+        )
+        return ran.returncode, ran.stdout.strip(), ran.stderr.strip()
 
     others = [{"name": "scheduler:refill-outbox"}, {"name": "scheduler:settle-outbox"}]
-    assert check(json.dumps({"data": {"heartbeats": others}})) == (0, "gone, of 2")
     row = {"name": "scheduler:settle-followups", "last_beat_at": "2026-12-21T12:00:00Z"}
-    for answer in (
-        json.dumps({"data": {"heartbeats": [*others, row]}}),      # the row is still there
-        json.dumps({"data": {"heartbeats": []}}),                  # a list with nothing in it
-        json.dumps({"data": {}}),                                  # no list
-        json.dumps({"data": {"heartbeats": {"scheduler:refill-outbox": {}}}}),
-        json.dumps({"error": {"message": "unavailable"}}),
-        "",                                                        # curl failed, and wrote nothing
-        "<html>",
-    ):
-        code, said = check(answer)
-        assert code != 0 and said == "", answer
+    for flags, optimize_env in (((), False), (("-O",), False), ((), True)):
+        assert check(json.dumps({"data": {"heartbeats": others}}), flags=flags, optimize_env=optimize_env) == (
+            0, "gone, of 2", "")
+        code, said, err = check(json.dumps({"data": {"heartbeats": [row]}}), flags=flags, optimize_env=optimize_env)
+        assert code != 0 and said == "" and err == "the row is still there"
+        code, said, err = check(json.dumps({"data": {"heartbeats": []}}), flags=flags, optimize_env=optimize_env)
+        assert code != 0 and said == "" and err == "no list of heartbeats"
+        for answer in (
+            json.dumps({"data": {"heartbeats": [*others, row]}}),      # the row is still there
+            json.dumps({"data": {}}),                                  # no list
+            json.dumps({"data": None}),
+            json.dumps([]),
+            json.dumps({"data": {"heartbeats": {"scheduler:refill-outbox": {}}}}),
+            json.dumps({"data": {"heartbeats": [{}]}}),
+            json.dumps({"data": {"heartbeats": [{"name": ""}]}}),
+            json.dumps({"data": {"heartbeats": [{"name": 1}]}}),
+            json.dumps({"data": {"heartbeats": [None]}}),
+            json.dumps({"error": {"message": "unavailable"}}),
+            "",                                                        # curl failed, and wrote nothing
+            "<html>",
+        ):
+            code, said, err = check(answer, flags=flags, optimize_env=optimize_env)
+            assert code != 0 and said == "" and err != "", (flags, optimize_env, answer, code, said, err)
     # And the step says when the row is to stay.
     assert "If the follow-ups stay on, the row stays" in " ".join(step.split())

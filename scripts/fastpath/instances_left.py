@@ -10,11 +10,11 @@ them: `service/region revision ...`. T is when the last deploy ended.
 
 The read is refused (exit 2), and shows nothing, when the answer is not whole
 (another page, an error of the query's, a place that could not be reached),
-when it is of another metric, when a point is outside the interval or has no
-count, when the interval began before the last deploy ended, when it is
-shorter than ten minutes, and when it ends less than five minutes ago, whose
-samples may not have arrived: an instance that the answer left out is not one
-that is gone.
+when it is of another metric or not a gauge, when a series does not have one
+aligned point ending at E or has no count, when the interval began before the
+last deploy ended, when it is shorter than ten minutes, and when it ends less
+than five minutes ago, whose samples may not have arrived: an instance that the
+answer left out is not one that is gone.
 
 Exit 1 is a read that was made and does not pass: an instance of another
 revision, an instance of a service or region that the loop did not print, or
@@ -121,30 +121,38 @@ def read_response(data: Any, *, start: dt.datetime, end: dt.datetime) -> dict[tu
         # An answer to another query has series and labels too.
         if not isinstance(metric, dict) or metric.get("type") != METRIC or resource.get("type") != RESOURCE:
             raise Refused("a time series that is not of a revision's instances")
+        if "metricKind" in entry and entry["metricKind"] != "GAUGE":
+            raise Refused("a time series that is not a gauge")
         names = [labels.get(name) for name in ("service_name", "location", "revision_name")]
         if not all(isinstance(name, str) and NAME.fullmatch(name) for name in names):
             raise Refused(f"a time series that does not say whose it is: {labels!r}")
         key = (str(names[0]), str(names[1]), str(names[2]))
         if key in most:
             raise Refused(f"two time series of {'/'.join(key)}: the answer was not summed by revision")
+        # run.googleapis.com/container/instance_count is a GAUGE metric. With
+        # ALIGN_MAX over one 600 s alignment period on (start, end], Cloud
+        # Monitoring returns one point per series at the end of that period:
+        # endTime is end, and startTime equals endTime (or is omitted, which
+        # defaults to endTime). A series with another number of points or a
+        # point at another time does not match the runbook's query.
         points = entry.get("points")
-        if not isinstance(points, list) or not points:
-            raise Refused(f"{'/'.join(key)} has no points")
-        counts = []
-        for point in points:
-            interval = point.get("interval") if isinstance(point, dict) else None
-            value = point.get("value") if isinstance(point, dict) else None
-            if not isinstance(interval, dict) or not isinstance(value, dict):
-                raise Refused(f"{'/'.join(key)} has a point without its interval or value")
-            begins = _point_time(interval.get("startTime", interval.get("endTime")))
-            ends = _point_time(interval.get("endTime"))
-            if not (start, 0) <= begins <= ends <= (end, 0):
-                raise Refused(f"{'/'.join(key)} has a point outside the interval asked for")
-            count = value.get("int64Value")
-            if not isinstance(count, str) or not re.fullmatch(r"\d{1,9}", count):
-                raise Refused(f"{'/'.join(key)} has a point without a count")
-            counts.append(int(count))
-        most[key] = max(counts)
+        if not isinstance(points, list) or len(points) != 1:
+            raise Refused(f"{'/'.join(key)} does not have one aligned point")
+        point = points[0]
+        interval = point.get("interval") if isinstance(point, dict) else None
+        value = point.get("value") if isinstance(point, dict) else None
+        if not isinstance(interval, dict) or not isinstance(value, dict):
+            raise Refused(f"{'/'.join(key)} has a point without its interval or value")
+        ends = _point_time(interval.get("endTime"))
+        begins = _point_time(interval.get("startTime", interval.get("endTime")))
+        if ends != (end, 0):
+            raise Refused(f"{'/'.join(key)} has a point that does not end at the interval's end")
+        if begins != ends:
+            raise Refused(f"{'/'.join(key)} has a point whose start time is not its end time")
+        count = value.get("int64Value")
+        if not isinstance(count, str) or not re.fullmatch(r"\d{1,9}", count):
+            raise Refused(f"{'/'.join(key)} has a point without a count")
+        most[key] = int(count)
     return most
 
 

@@ -969,7 +969,7 @@ with S the start and E the end:
    E=2026-12-21T12:00:00Z
    curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
      https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
-     --data-urlencode 'filter=resource.type = "pubsub_subscription" AND metric.type = "pubsub.googleapis.com/subscription/oldest_unacked_message_age" AND resource.labels.subscription_id = "auditor"' \
+     --data-urlencode 'filter=resource.type = "pubsub_subscription" AND metric.type = "pubsub.googleapis.com/subscription/oldest_unacked_message_age" AND resource.labels.project_id = "quill-cloud-proxy" AND resource.labels.subscription_id = "auditor"' \
      --data-urlencode "interval.startTime=$E" \
      --data-urlencode "interval.endTime=$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" \
      > age.json
@@ -977,8 +977,9 @@ with S the start and E the end:
    ```
 
    It exits 0 and prints T (`at`) and the sample: the first after E that is
-   less than the time since E. It fails while there is none, and refuses an
-   answer that is not whole or is of another subscription. No `gap` page is
+   less than the time since E, to the fraction of a second. It fails while
+   there is none, and refuses an answer that is not whole or is of another
+   project or subscription. No `gap` page is
    open, and none of `a record the auditor
    cannot read`, `a record the auditor cannot apply` and `a record of a lease
    the store does not have`: a day or a size with one waits until that lease is
@@ -1010,10 +1011,13 @@ with S the start and E the end:
    counts both kinds, and names no row. Given the one file twice it passes
    only when that read has no row of either kind: then R is when that read
    returned. Otherwise make the read again five minutes later, into the next
-   file, and again, until the command, given the first file that was whole and
-   the last, exits 0: the last has no `undecided` row, and no pack of the first
-   list is in it (`fastpath-key-rotation.md` has the same rule; one that stays
-   pages as `pending_work_overdue`). R is when the last of these reads
+   file, and again. A read with an `undecided` row is no first list: a row
+   that is in no pack yet is in none of its list's, so nothing later could be
+   held to it. The first list is the first read that was whole and had no
+   `undecided` row, and the reads go on until the command, given that file and
+   the last, exits 0: neither has an `undecided` row, and no pack of the first
+   list is in the last (`fastpath-key-rotation.md` has the same rule; one that
+   stays pages as `pending_work_overdue`). R is when the last of these reads
    returned. No file is written over: the first list is what every later one is
    held to.
 3. **Every window that counts is whole.** The windows that count are those
@@ -1026,13 +1030,19 @@ with S the start and E the end:
      AND jsonPayload.MESSAGE:"fastpath record compare: window_start="
      AND timestamp>="2026-12-20T12:00:00Z"' \
      --project=quill-cloud-proxy --limit=5000 \
-     --format='value(timestamp,jsonPayload.MESSAGE)' > windows.txt
-   python3 scripts/fastpath/close_off.py windows --from 2026-12-20T12:00:00Z \
+     --format='value(timestamp,jsonPayload.MESSAGE)' > windows.txt \
+     && test "$(wc -l < windows.txt)" -lt 5000 \
+     && python3 scripts/fastpath/close_off.py windows --from 2026-12-20T12:00:00Z \
      --through 2026-12-21T12:31:00Z --day-end 2026-12-21T12:00:00Z windows.txt
    ```
 
    with S, R and E in place of the times of `--from` (and of the read),
-   `--through` and `--day-end`. A day's S and E are the starts of windows, 24
+   `--through` and `--day-end`. The reader runs only if the read exited 0 and
+   gave fewer lines than its limit. The read gives the newest lines first, so
+   one that its limit cut off has lost the oldest, and with them an earlier
+   line of a window, which can say what a later one no longer does: read again
+   with a higher `--limit`, and the same number in the `test`. A day's S and E
+   are the starts of windows, 24
    hours apart, and the command refuses others: a day that began within a
    window would be given all of it. For a size, `--of` goes in place of
    `--day-end`, with the N of "A size has its numbers":
@@ -1054,16 +1064,30 @@ with S the start and E the end:
    whose counts cannot be, and two lines of one window and one time that
    differ.
 
+   A gate's day has one number more, which the command does not read. Once
+   the comparison has run a day, the day's `in_day.compared` is at least half
+   the mean of that number over the days that it has run before, up to seven
+   of them (section 8.1): each day's answer is kept for that. A comparison's
+   first day has the thousand alone.
+
    `python_short` is how many records Python sent short (`short` less
    `short_load`), which must be none but for one that was too large. Each has a
-   `fastpath record compare short:` line in a window that counts, whose
+   `fastpath record compare short:` line of a window that counts, whose
    `authorization_id` is in a service's `fastpath full record too large, sent
-   short`. Both are searched for by the times of the windows that count, given
-   as `timestamp>=` and `timestamp<=` in the filter and with a `--limit` above
-   what it returns, and not by the `--freshness` and the limits of the
-   commands in "Turning the full record on", step 5, which are for a look at
-   the last day: `--too-large` takes how many were so named, and the command
-   fails while `python_short` is more. The settle drain's worker writes no
+   short`. Neither is searched for by the windows' own times. The comparer
+   writes its line as it reads the window, ten minutes after the window ends,
+   and later still when it reads it again: its lines are taken from S to the
+   time of the read above, with no earlier end, and of them those whose
+   `window_start` is of a window that counts. A service writes its line as
+   the settle is sent, which can be before the window in which its winner's
+   work was done, and before S: its lines are taken from a day before S. A
+   line that a search does not reach leaves its record named by nobody, so a
+   search that is too narrow fails the day and never passes it. Each search
+   has its `timestamp>=` in the filter and a `--limit` above what it returns,
+   and not the `--freshness` and the limits of the commands in "Turning the
+   full record on", step 5, which are for a look at the last day:
+   `--too-large` takes how many were so named, and the command fails while
+   `python_short` is more. The settle drain's worker writes no
    such line (its log keeps a warning's logger and level alone), so a short
    record that only it sent is named by nobody and cannot be allowed: the day
    or the size does not count. One `not made, sent short` is a fault in the
@@ -1141,7 +1165,10 @@ loses. So, only if one has to go back, and in this order:
    `test_the_worker_has_all_three_on_as_the_routers_have_them_for_a_mark` in
    `tests/test_settle_drain_deploy.py`), deploy every region and then the settle
    drain, and check by the loop of step 3 above that no revision with it on
-   serves. Keep the loop's lines in `serving.txt` and write down when the last
+   serves. The fleet's tests (`tests/test_fastpath_marked_settles_fleet.py`)
+   ask what they ask only while the setting is on, so this change and 7's
+   leave them as they are, and turning the setting on again asks it all
+   again. Keep the loop's lines in `serving.txt` and write down when the last
    deploy ended: the gate below reads both. `TR_FASTPATH_SETTLE_FOLLOWUPS` may
    go off with it, in the same places. The public service took that setting
    from the routers' revision when it was deployed
@@ -1153,12 +1180,13 @@ loses. So, only if one has to go back, and in this order:
 
    ```bash
    curl -sS --fail https://trustedrouter.com/fleet.json \
-     | python3 -c 'import json,sys; beats=json.load(sys.stdin)["data"]["heartbeats"]; assert isinstance(beats, list) and beats, "no list of heartbeats"; assert all(beat["name"]!="scheduler:settle-followups" for beat in beats), "the row is still there"; print("gone, of", len(beats))'
+     | python3 -c 'import json,sys; body=json.load(sys.stdin); beats=body["data"].get("heartbeats") if isinstance(body, dict) and isinstance(body.get("data"), dict) else None; sys.exit("no list of heartbeats") if not (isinstance(beats, list) and beats) else sys.exit("bad heartbeat row") if not all(isinstance(b, dict) and isinstance(b.get("name"), str) and b["name"] for b in beats) else sys.exit("the row is still there") if any(b["name"] == "scheduler:settle-followups" for b in beats) else print("gone, of", len(beats))'
    ```
 
    It prints `gone, of` and how many heartbeats there are, and exits 0, only
-   for an answer that has the list of heartbeats and no such row in it: an
-   answer that failed, or one without the list, shows nothing. A row that
+   for an answer with a non-empty list of heartbeats and no such row in it:
+   otherwise it exits nonzero with a message on standard error and writes
+   nothing to standard output. A row that
    stays is a public revision from before, and
    would turn stale with nothing wrong. If the follow-ups stay on, the row
    stays, with a `last_beat_at` of the last ten minutes, as before.
@@ -1206,9 +1234,21 @@ loses. So, only if one has to go back, and in this order:
    went by while the gate was read serves another revision than the one the
    gate was held to: the gate is made again from 5's check, with the new
    lines.
-7. Only then do nodes whose unit has no `-write-settles` take over, on a release
+7. Only then, and no sooner than two hours after the count of 3 first read 0
+   with no `pending_work_overdue` since, do nodes whose unit has no
+   `-write-settles` take over, on a release
    that does not write settles, and the load generator with them ("A flag the
-   unit passes" has the order, which is the same in both directions). A release
+   unit passes" has the order, which is the same in both directions). The two
+   hours are for the older release's comparer. A node that takes the key
+   reads the hour before the newest window that is ready, which with the ten
+   minutes that a window waits and the windows' own twenty is an hour and a
+   half back, and a release from before the mark reads a marked row's envelope
+   as broken, for the admission in it that it does not know: a
+   `fastpath_envelope` difference, and `record_compare_diff` for a settle that
+   was right. A marked settle's pack has its work done within ten minutes of
+   its row, or `pending_work_overdue` says that it has not, so after two hours
+   no marked pack is in a window that such a node reads. The tests that hold
+   the unit's flags and the pin change with the unit and the pin. A release
    from before the flag does not start with it, so no node that has the flag is
    given such a release in place ("Taking a pinned release"): the unit and the
    binary go back together, as nodes made anew from the startup script

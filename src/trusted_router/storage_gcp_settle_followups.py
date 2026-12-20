@@ -32,6 +32,8 @@ from trusted_router.storage_gcp_io import run_in_transaction_with_retry
 
 # How long a claim holds its rows.
 CLAIM_SECONDS = 300
+# How many shards tr_settle_followup.due_shard splits pending rows across.
+DUE_SHARDS = 16
 
 _TABLE = "tr_settle_followup"
 _KEY = ("workspace_id", "key_hash", "spend_window", "window_start")
@@ -47,15 +49,18 @@ _TOLD = (*_KEY, "generation", "due_at", "pending_since", "total", "alerted")
 # The rows that may be claimed, first the one that could have been for longest: a
 # check that takes longer than its claim, each time that it is made, is then in the
 # way of no other. Those of one moment have one order, so that each look finds those
-# that the last one did. The index holds the pending rows alone, so reading it whole
-# reads no more than waits.
+# that the last one did. The apply join reads only the due rows of each shard, by a
+# seek on due_shard and due_at <= @now, so rows due later are not read.
 _DUE_SQL = (
-    "SELECT workspace_id, key_hash, spend_window, window_start, due_at, "
-    "GREATEST(due_at, COALESCE(claimed_until, due_at)) AS since "
-    "FROM tr_settle_followup@{FORCE_INDEX=tr_settle_followup_by_due} "
-    "WHERE due_shard IS NOT NULL AND due_at IS NOT NULL AND due_at <= @now "
-    "AND (claimed_until IS NULL OR claimed_until <= @now) "
-    "ORDER BY since, workspace_id, key_hash, spend_window, window_start LIMIT @limit"
+    "SELECT f.workspace_id, f.key_hash, f.spend_window, f.window_start, f.due_at, "  # noqa: S608 - constant shard count
+    "GREATEST(f.due_at, COALESCE(f.claimed_until, f.due_at)) AS since "
+    f"FROM UNNEST(GENERATE_ARRAY(0, {DUE_SHARDS - 1})) AS shard "
+    "JOIN@{JOIN_METHOD=APPLY_JOIN, FORCE_JOIN_ORDER=TRUE} "
+    "tr_settle_followup@{FORCE_INDEX=tr_settle_followup_by_due} AS f "
+    "ON f.due_shard = shard "
+    "WHERE f.due_shard IS NOT NULL AND f.due_at IS NOT NULL AND f.due_at <= @now "
+    "AND (f.claimed_until IS NULL OR f.claimed_until <= @now) "
+    "ORDER BY since, f.workspace_id, f.key_hash, f.spend_window, f.window_start LIMIT @limit"
 )
 
 Key = tuple[str, str, str, datetime]
