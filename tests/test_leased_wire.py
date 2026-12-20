@@ -45,9 +45,7 @@ CREATED = "2026-12-12T10:00:00Z"
 def _counted(kind: str) -> dict[str, int]:
     pattern = SETTLE if kind == "settle" else AUTHORIZE
     counted = shape_counts.LEASED.pending()
-    assert all(
-        SETTLE.fullmatch(name) or AUTHORIZE.fullmatch(name) or name == leased_wire.HELD_BACK for name in counted
-    ), counted
+    assert all(SETTLE.fullmatch(name) or AUTHORIZE.fullmatch(name) for name in counted), counted
     return {name: count for name, count in counted.items() if pattern.fullmatch(name)}
 
 
@@ -203,13 +201,16 @@ def _of_a_marked_workspace(*, held: bool = True, **changes: Any) -> Any:
 def test_a_settle_of_the_hundredth_is_counted_beside_its_settle() -> None:
     """Step 8 leaves a hundredth of what it would mark with Python, and a size's gate
     counts those (section 8.1): nothing else says whose a settle was."""
-    assert leased_wire.HELD_BACK == "settle_held_back step=8"
-    leased_wire.settled(
-        _of_a_marked_workspace(), wire=leased_wire.WIRE_ASYNC, settings=marks._settings(), arrived_at=_after(1))
-    assert shape_counts.LEASED.pending() == {"settle wire=async-v1 age=live seq=0": 1, leased_wire.HELD_BACK: 1}
+    assert leased_wire.HELD_BACK_STEP == "step=8"
+    for count in (1, 2):
+        leased_wire.settled(
+            _of_a_marked_workspace(), wire=leased_wire.WIRE_ASYNC, settings=marks._settings(), arrived_at=_after(1))
+        # In totals of its own, from the process's start, and not in the minute's
+        # counts, which are carried from one line to the next.
+        assert shape_counts.HELD_BACK.totals() == {"step=8": count}
+        assert shape_counts.LEASED.pending() == {"settle wire=async-v1 age=live seq=0": count}
     assert shape_counts.LEASED.names is not None
-    allowed = shape_counts.LEASED.names()
-    assert allowed(leased_wire.HELD_BACK) is True and allowed("settle_held_back step=11") is False
+    assert shape_counts.LEASED.names()("settle_held_back step=8") is False
 
 
 @pytest.mark.parametrize(("held", "changes", "options", "closed"), [
@@ -232,8 +233,7 @@ def test_no_other_settle_is_counted_as_the_hundredths(
     leased_wire.settled(
         _of_a_marked_workspace(held=held, **changes), wire=leased_wire.WIRE_OLDER,
         settings=marks._settings(**options), arrived_at=_after(1), closed=closed)
-    counted = shape_counts.LEASED.pending()
-    assert leased_wire.HELD_BACK not in counted and sum(counted.values()) == 1
+    assert shape_counts.HELD_BACK.totals() == {} and sum(shape_counts.LEASED.pending().values()) == 1
 
 
 def test_a_settle_its_closed_lease_had_decided_is_counted_apart() -> None:

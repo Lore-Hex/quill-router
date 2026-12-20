@@ -57,24 +57,24 @@ Fixed output budget per process:
 
 - Ordinary passes run at most once every 60 seconds, scheduled 60 seconds
   after the last pass finished so missed ticks do not accumulate. Each pass
-  writes at most one line per tally, and one of running totals (below): at
-  most 4 lines, each under 3,500 encoded bytes, so under 14,000 bytes a
-  minute a process.
+  writes at most one line per tally, and one of each of the two running totals
+  (below): at most 5 lines, each under 3,500 encoded bytes, so under 17,500
+  bytes a minute a process.
 - Shutdown asking adds at most 2 extra passes in the life of a process: one
   non-waiting ask before the server drains requests in flight, and one
   waiting ask (at most 0.5 seconds) only with positive evidence that the
   drain completed cleanly (connections and tasks drained without
   `force_exit` or graceful-timeout cancellation, lifespan shutdown completed
   without failure, and every dedicated settle-drain worker started by the
-  process finished). That adds at most 8 lines, under 28,000 bytes, once at
+  process finished). That adds at most 10 lines, under 35,000 bytes, once at
   shutdown. Even a clean drain writes at most two extra lines per tally, so
   a large backlog (such as 500 long signatures) cannot be emptied at exit.
 
 Counting does no output and starts no thread on a request's thread. The
 writer holds no lock a request takes while it validates, formats, or
-writes. It adds under 14,000 bytes a minute a process to standard error,
+writes. It adds under 17,500 bytes a minute a process to standard error,
 which every request's own log lines already write to synchronously, and at
-most 28,000 more at shutdown. That can add to the backpressure on request
+most 35,000 more at shutdown. That can add to the backpressure on request
 logging when the log's reader is behind; it is bounded traffic, not
 isolation.
 
@@ -290,7 +290,6 @@ did (section 8.1 of that design).
 ```text
 settle wire=<async-v1|older> age=<live|expired|unknown> seq=<0|1|2-9|10+>
 settle_already_decided wire=<async-v1|older> age=<live|expired|unknown> seq=<0|1|2-9|10+>
-settle_held_back step=8
 authorize async=<ticket|ticket_ineligible|not_admitted|false_only|replay|no_header>
 ```
 
@@ -306,15 +305,8 @@ answer. The lease may be closed or still draining. A zero reap
 met by a settle is recorded as a refund (not a successful settle) and is not
 counted here, nor is a snapshot reap.
 
-`settle_held_back step=8` is counted beside `settle`, for a settle of the
-hundredth that step 8 leaves with Python: a row of a workspace whose settles are
-marked, which would have been marked but for its id
-(`services/fastpath_marks.py`, `held_back_of`). One counted as
-`settle_already_decided` is not counted again. A size of step 8 needs ten of
-them (`fastpath-deploy.md`, "Marking settles"), and for that the count is a
-lower bound, never a share: whatever the limits below lose makes it smaller. A
-row admitted before its workspace was marked, and settled after, is counted too:
-Python wrote it the same.
+A settle of the hundredth that step 8 leaves with Python is counted beside its
+`settle`, in a line of another kind (`settle_held_back`, below).
 
 `age` is an estimate of whether a ticket would still have verified when the
 settle arrived. `leased_wire.py` compares the hold's elapsed time from the
@@ -344,6 +336,34 @@ heartbeat written while the settle ran is not in it.
 
 `authorize` is counted once for each leased hold Python's authorize
 answered, by what it said of a ticket.
+
+### `settle_held_back`
+
+While settles can be marked (`TR_FASTPATH_MARKED_SETTLES`), each process also
+writes, once a minute, how many settles of a step's hundredth it has written
+since it started: a row of a workspace whose settles are marked, which would
+have been marked but for its id (`services/fastpath_marks.py`, `held_back_of`).
+As `heartbeat_rules` above, the line is whole each time and is written though
+nothing was counted, and `last=1` says that the server had drained:
+
+```text
+INFO trusted_router.services.shape_counts metric=settle_held_back process=<hex> last=<0|1> at_ms=<epoch> totals={"step=8":<n>}
+```
+
+A row admitted before its workspace was marked, and settled after, is counted
+too: Python wrote it the same. One counted as `settle_already_decided` is not
+counted again, and one that the drain worker wrote first is not counted at all.
+
+A size of step 8 needs ten of them compared (`fastpath-deploy.md`, "A size has
+its numbers"). What a process counted between two of its lines is their
+difference, so a time span has ends that a line's own time (`at_ms`) says, which
+no count that is carried from one minute's line to the next has.
+`scripts/fastpath/close_off.py held-back` takes, for each process, its last line
+at or before the span's end less its first at or after the span's start, and
+refuses the read if any line is not whole or a process's totals fall. What a
+process counted before the one line or after the other is left out, and a line
+that the read lost only lowers the sum: it is of no more than were held back in
+that time, never a share.
 
 ## The edge's line
 

@@ -192,6 +192,7 @@ def reset_process_memory() -> None:
     for counts in shape_counts.ALL:
         counts.clear()
     shape_counts.HEARTBEAT_RULES.clear()
+    shape_counts.HELD_BACK.clear()
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -213,6 +214,7 @@ def no_minute_counts_are_left_for_the_process_to_log() -> Iterator[None]:
     for counts in shape_counts.ALL:
         counts.clear()
     shape_counts.HEARTBEAT_RULES.clear()
+    shape_counts.HELD_BACK.clear()
 
 
 @pytest.fixture(autouse=True)

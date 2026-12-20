@@ -33,11 +33,14 @@ once a minute by each process, with the settle and heartbeat kinds
   may be closed or still draining. A settle
   that finds the auditor's reap at the hold's end of life records a refund
   or the reap's snapshot, and is in neither count.
-- `settle_held_back step=8`, beside `settle`, for one of the hundredth that step 8
-  leaves with Python (section 8.1): a row that would have been marked but for its
-  id (fastpath_marks.held_back_of). A size's gate counts them, since the lease's
-  auditor compares each as it does any other and keeps no count of its own of
-  whose they are. One counted as `settle_already_decided` is not counted again.
+- `step=8` in a line of its own (`metric=settle_held_back`, the totals from the
+  process's start, shape_counts.HELD_BACK), beside `settle`, for one of the
+  hundredth that step 8 leaves with Python (section 8.1): a row that would have
+  been marked but for its id (fastpath_marks.held_back_of). A size's gate counts
+  them, since the lease's auditor compares each as it does any other and keeps
+  no count of its own of whose they are. One counted as `settle_already_decided`
+  is not counted again, and one that the drain worker wrote first is not counted
+  at all: the count is of no more than were written.
 - `authorize async=<outcome>`, once for each leased hold Python's authorize
   answered (the edge's own answers are in its minute line's `tickets`, and
   Python's `async_settle_edge_ticket` line says why it declined one the
@@ -63,7 +66,7 @@ from trusted_router.storage_models import GatewayAuthorization
 
 WIRE_ASYNC = "async-v1"
 WIRE_OLDER = "older"
-HELD_BACK = "settle_held_back step=8"
+HELD_BACK_STEP = "step=8"
 
 
 def _instant(value: str | None) -> dt.datetime | None:
@@ -125,7 +128,7 @@ def settled(
             f" seq={heartbeats(authorization.heartbeat_seq)}"
         )
         if not closed and fastpath_marks.held_back_of(settings, authorization):
-            shape_counts.LEASED.add(HELD_BACK)
+            shape_counts.HELD_BACK.add(HELD_BACK_STEP)
     except Exception:  # noqa: BLE001, S110 - a count never fails a settle
         pass
 

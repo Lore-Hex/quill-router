@@ -36,7 +36,6 @@ from trusted_router.services import (
     fastpath_marked,
     fastpath_marks,
     fastpath_settle,
-    leased_wire,
     settle_outbox_apply,
     settle_outbox_drain,
     shape_counts,
@@ -661,9 +660,9 @@ def test_an_unmarked_row_of_a_workspace_with_marks_is_its_envelopes_own(
     (_path, sent) = lease.seen[-1]
     assert sent["Row"] == {"Admission": lease.sealed["Admission"], "Unmarked": True} and lease.winner is not None
     # The hundredth is a stream that its id alone kept unmarked, and its settle says so
-    # in the minute's counts, where a size's gate reads it. Another's does not.
+    # in the totals that a size's gate reads. Another's does not.
     counted = shape_counts.LEASED.pending()
-    assert counted.get(leased_wire.HELD_BACK, 0) == (1 if body["stream"] else 0), counted
+    assert shape_counts.HELD_BACK.totals() == ({"step=8": 1} if body["stream"] else {})
     assert sum(count for name, count in counted.items() if name.startswith("settle wire=")) == 1
 
 

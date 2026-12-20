@@ -48,18 +48,18 @@ doubled.
 Fixed output budget per process:
 - Ordinary passes run at most once every INTERVAL_SECONDS (60 s), scheduled
   INTERVAL_SECONDS after the last pass finished so missed ticks do not
-  accumulate. Each pass writes at most one line per tally (at most 4 lines,
-  under PASS_BYTES = 14,000 bytes).
+  accumulate. Each pass writes at most one line per tally (at most 5 lines,
+  under PASS_BYTES = 17,500 bytes).
 - Shutdown asking (`Flusher.ask`) can add at most SHUTDOWN_PASSES (2) extra
-  passes in the life of a process (at most 8 lines, under SHUTDOWN_BYTES =
-  28,000 bytes), waiting at most SHUTDOWN_SECONDS (0.5 s) across waiting
+  passes in the life of a process (at most 10 lines, under SHUTDOWN_BYTES =
+  35,000 bytes), waiting at most SHUTDOWN_SECONDS (0.5 s) across waiting
   calls after a completed drain.
 
 Guarantee: counting does no output and starts no thread on a request's
 thread. The writer holds no lock a request takes while it validates, formats
-or writes. It adds under 14,000 bytes a minute a process to standard error,
+or writes. It adds under 17,500 bytes a minute a process to standard error,
 which every request's own log lines already write to synchronously, and at
-most 28,000 more at shutdown. That can add to the backpressure on request
+most 35,000 more at shutdown. That can add to the backpressure on request
 logging when the log's reader is behind; it is bounded traffic, not
 isolation.
 
@@ -133,9 +133,9 @@ SHUTDOWN_SECONDS = 0.5
 # At most two extra passes from asking in the life of a process: pre-drain
 # and post-drain.
 SHUTDOWN_PASSES = 2
-# Three tallies and one RunningTotals, at most one line under LINE_BYTES each
+# Three tallies and two RunningTotals, at most one line under LINE_BYTES each
 # per pass.
-PASS_BYTES = 4 * LINE_BYTES
+PASS_BYTES = 5 * LINE_BYTES
 SHUTDOWN_BYTES = SHUTDOWN_PASSES * PASS_BYTES
 
 # The route types the gateway and the control plane send, by name. The field
@@ -937,7 +937,6 @@ def leased_names() -> Callable[[str], bool]:
     return _pattern_check(re.compile(
         OTHER
         + "|settle(?:_already_decided)? wire=(?:async-v1|older) age=(?:live|expired|unknown) seq=(?:0|1|2-9|10\\+)"
-        + "|settle_held_back step=8"
         + "|authorize async=(?:ticket|ticket_ineligible|not_admitted|false_only|replay|no_header)"
     ))
 
@@ -959,8 +958,13 @@ def _once(make: Callable[[], Callable[[str], bool]]) -> Callable[[], Callable[[s
 # Names this process's running totals, among those of the others.
 PROCESS = secrets.token_hex(8)
 HEARTBEAT_RULES = RunningTotals("heartbeat_rules")
+# services/leased_wire.py: the settles of a step's hundredth that this process
+# wrote. A size's gate takes the difference of two of a process's lines
+# (scripts/fastpath/close_off.py), which a minute's count that is carried from
+# one line to the next cannot give.
+HELD_BACK = RunningTotals("settle_held_back")
 ALL: tuple[MinuteCounts, ...] = ()
-FLUSHER = Flusher(lambda: (*ALL, HEARTBEAT_RULES))
+FLUSHER = Flusher(lambda: (*ALL, HEARTBEAT_RULES, HELD_BACK))
 SETTLES = MinuteCounts("settle_shapes", names=_once(settle_names))
 HEARTBEATS = MinuteCounts("heartbeat_verdicts", names=_once(heartbeat_names))
 # services/leased_wire.py: a leased settle's wire, and its authorize's ticket.
@@ -1006,5 +1010,5 @@ def ask_for_lines() -> None:
 def last_lines() -> None:
     """Have the flusher run a pass now, and wait SHUTDOWN_SECONDS at most
     after a completed server drain. Nothing is written on this thread."""
-    HEARTBEAT_RULES.last = True
+    HEARTBEAT_RULES.last = HELD_BACK.last = True
     FLUSHER.ask(SHUTDOWN_SECONDS)
