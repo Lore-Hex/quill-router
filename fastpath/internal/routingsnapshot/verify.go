@@ -7,8 +7,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -166,13 +168,25 @@ func Verify(token string, keys []TrustedKey, body []byte, opts VerifyOptions) (*
 	return snapshot, claims, nil
 }
 
-// verifyJWS checks a compact JWS of this typ, signed by the routing-snapshot
-// key (detached_jws.verify): the canonical header {alg EdDSA, kid, typ}, the
-// typ before anything else is read (so neither the snapshot's nor the edge
-// policy's manifest can stand in for the other), the one key of that kid
-// with this purpose, its Ed25519 signature, and the public test key refused
-// unless allowed. It returns the signed payload, wire-checked, and the key.
-func verifyJWS(token string, keys []TrustedKey, typ string, allowTestKey bool) ([]byte, TrustedKey, error) {
+// CanonicalJSON encodes v as compact JSON with HTML characters unescaped.
+// Callers supply a struct whose exported fields are in lexical JSON order and
+// whose string values are printable ASCII without escapes.
+func CanonicalJSON(v any) []byte { return canonical(v) }
+
+// DecodeBase64URL decodes a non-empty canonical unpadded base64url string
+// (detached_jws.b64decode).
+func DecodeBase64URL(value string) ([]byte, error) { return b64decode(value) }
+
+// DecodeExact decodes wire-checked JSON into v, refusing missing fields,
+// unknown fields, nulls on non-pointer fields and values of another kind.
+func DecodeExact(raw []byte, v any) error { return exact(raw, v) }
+
+// VerifyDetachedJWS checks a compact JWS by detached_jws.verify's rules:
+// canonical header {alg EdDSA, kid, typ}, the one key of that kid with this
+// purpose, unpadded canonical base64url parts, printable-ASCII payload without
+// backslashes, an Ed25519 signature over header.payload, and a wire-checked
+// JSON object payload.
+func VerifyDetachedJWS(token string, keys []TrustedKey, typ, purpose string) ([]byte, TrustedKey, error) {
 	var none TrustedKey
 	if len(token) > maxToken || strings.Count(token, ".") != 2 {
 		return nil, none, refuse("compact")
@@ -209,15 +223,17 @@ func verifyJWS(token string, keys []TrustedKey, typ string, allowTestKey bool) (
 		return nil, none, refuse("key")
 	}
 	key := matches[0]
-	if key.Purpose != Purpose {
+	if key.Purpose != purpose {
 		return nil, none, refuse("purpose")
 	}
 	payload, err := b64decode(parts[1])
 	if err != nil {
 		return nil, none, err
 	}
-	if err := wireCheck(payload, maxClaimDepth, false); err != nil {
-		return nil, none, refuse("json")
+	for _, b := range payload {
+		if b < 0x20 || b > 0x7e || b == '\\' {
+			return nil, none, refuse("json")
+		}
 	}
 	signature, err := b64decode(parts[2])
 	if err != nil {
@@ -227,8 +243,58 @@ func verifyJWS(token string, keys []TrustedKey, typ string, allowTestKey bool) (
 		!ed25519.Verify(key.PublicKey, []byte(parts[0]+"."+parts[1]), signature) {
 		return nil, none, refuse("signature")
 	}
+	if err := wireCheck(payload, maxClaimDepth, false); err != nil {
+		return nil, none, refuse("json")
+	}
+	if !jwsIntsValid(payload) {
+		return nil, none, refuse("integer")
+	}
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, none, refuse("fields")
+	}
+	return payload, key, nil
+}
+
+// jwsIntsValid enforces detached_jws._parse_int on wire-checked JSON: every
+// number token must be a non-negative signed 64-bit integer with at most 19 digits.
+func jwsIntsValid(raw []byte) bool {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	for {
+		tok, err := d.Token()
+		if err == io.EOF {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		if n, ok := tok.(json.Number); ok {
+			s := string(n)
+			if len(strings.TrimPrefix(s, "-")) > 19 {
+				return false
+			}
+			v, err := strconv.ParseInt(s, 10, 64)
+			if err != nil || v < 0 {
+				return false
+			}
+		}
+	}
+}
+
+// verifyJWS checks a compact JWS of this typ, signed by the routing-snapshot
+// key (detached_jws.verify): the canonical header {alg EdDSA, kid, typ}, the
+// typ before anything else is read (so neither the snapshot's nor the edge
+// policy's manifest can stand in for the other), the one key of that kid
+// with this purpose, its Ed25519 signature, and the public test key refused
+// unless allowed. It returns the signed payload, wire-checked, and the key.
+func verifyJWS(token string, keys []TrustedKey, typ string, allowTestKey bool) ([]byte, TrustedKey, error) {
+	payload, key, err := VerifyDetachedJWS(token, keys, typ, Purpose)
+	if err != nil {
+		return nil, TrustedKey{}, err
+	}
 	if isTestKey(key) && !allowTestKey {
-		return nil, none, refuse("test key outside test mode")
+		return nil, TrustedKey{}, refuse("test key outside test mode")
 	}
 	return payload, key, nil
 }

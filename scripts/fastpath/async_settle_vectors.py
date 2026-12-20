@@ -1,0 +1,1071 @@
+"""Golden async-v1 settle bodies and what Python makes of them.
+
+Each case runs the real parse, verify, billing.exclusion, price, intent and
+verify_ticket functions from async_settle_handler.py and async_settle_ticket.py
+in _handle's order, with Ed25519 signers derived from fixed test seeds.
+tests/test_fastpath_async_settle_vectors.py holds
+fastpath/testdata/async_settle_bodies_v1.json to this script, and Go tests in
+fastpath/internal/asyncsettle hold Read to every case.
+
+    PYTHONPATH=src .venv/bin/python scripts/fastpath/async_settle_vectors.py
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi import HTTPException
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+import trusted_router.billing_snapshot as billing  # noqa: E402
+import trusted_router.detached_jws as detached_jws  # noqa: E402
+from trusted_router.async_settle_ticket import (  # noqa: E402
+    PURPOSE,
+    TYP,
+    TicketClaims,
+    TicketSigner,
+    verify_lookup_ticket,
+    verify_ticket,
+)
+from trusted_router.services import async_settle_handler as handler  # noqa: E402
+from trusted_router.storage_models import generation_id_for_authorization  # noqa: E402
+
+OUTPUT = ROOT / "fastpath" / "testdata" / "async_settle_bodies_v1.json"
+
+MAX_INT = (1 << 63) - 1
+BASE_IAT = 1791244800
+BASE_EXP = BASE_IAT + 300
+BASE_NOW = BASE_IAT + 60
+AUDIENCE = "router-settlement"
+REGION = "us-central1"
+EPOCH = 1
+
+SEED_A = bytes.fromhex("21" * 32)
+SEED_B = bytes.fromhex("22" * 32)
+SEED_OTHER = bytes.fromhex("23" * 32)
+
+
+def _make_key(seed: bytes, kid: str, issuer: str, audience: str = AUDIENCE) -> tuple[Ed25519PrivateKey, dict[str, str]]:
+    private = Ed25519PrivateKey.from_private_bytes(seed)
+    public = detached_jws.b64encode(private.public_key().public_bytes_raw())
+    return private, {"kid": kid, "public_key": public, "issuer": issuer, "audience": audience}
+
+
+PRIV_A, KEY_A = _make_key(SEED_A, "async-settle-test-key-a", "router-test-a")
+PRIV_B, KEY_B = _make_key(SEED_B, "async-settle-test-key-b", "router-test-b")
+PRIV_OTHER, KEY_OTHER = _make_key(SEED_OTHER, "async-settle-test-key-other", "router-test-other")
+
+
+def _trusted_key(entry: dict[str, str]) -> detached_jws.TrustedKey:
+    return detached_jws.TrustedKey(
+        kid=entry["kid"],
+        purpose=PURPOSE,
+        public_key_b64url=entry["public_key"],
+        iss=entry["issuer"],
+        aud=entry["audience"],
+    )
+
+
+def _sign_raw(private: Ed25519PrivateKey, header_bytes: bytes, payload_bytes: bytes) -> str:
+    material = detached_jws.b64encode(header_bytes) + "." + detached_jws.b64encode(payload_bytes)
+    sig = detached_jws.b64encode(private.sign(material.encode("ascii")))
+    return material + "." + sig
+
+
+def _sign_claims(
+    private: Ed25519PrivateKey,
+    key: dict[str, str],
+    claims: dict[str, Any],
+    *,
+    header: dict[str, Any] | None = None,
+) -> str:
+    hdr = {"alg": "EdDSA", "kid": key["kid"], "typ": TYP} if header is None else header
+    return _sign_raw(private, detached_jws.canonical(hdr), detached_jws.canonical(claims))
+
+
+def _rates(inp: int, cached: int, create: int, out: int) -> dict[str, int]:
+    return {
+        "input_micro_per_million": inp,
+        "cached_input_micro_per_million": cached,
+        "cache_creation_micro_per_million": create,
+        "output_micro_per_million": out,
+    }
+
+
+def _candidate(
+    endpoint_id: str,
+    provider: str,
+    model_id: str,
+    rates: dict[str, int],
+    *,
+    tiers: list[dict[str, Any]] | None = None,
+    prompt_convention: str | None = None,
+) -> dict[str, Any]:
+    if prompt_convention is None:
+        excludes = provider == "anthropic" or (
+            provider in {"amazon-bedrock", "google-vertex"} and model_id.startswith("anthropic/")
+        )
+        prompt_convention = "excludes_cache" if excludes else "includes_cache"
+    return {
+        "endpoint_id": endpoint_id,
+        "provider": provider,
+        "model_id": model_id,
+        "usage_type": "Credits",
+        "price_history_version": 1,
+        "rates": rates,
+        "tiers": [] if tiers is None else tiers,
+        "request_fee_micro": 0,
+        "rounding": "half_up_per_million",
+        "prompt_convention": prompt_convention,
+        "output_convention": "includes_reasoning",
+    }
+
+
+def _snapshot(candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    ordered = sorted(candidates, key=lambda c: c["endpoint_id"])
+    return {
+        "v": 1,
+        "kind": "credits_endpoint",
+        "candidates": ordered,
+        "minimum_charge": "one_micro_if_positive",
+        "charge_cap": None,
+        "tier_basis": "total_prompt",
+        "tier_boundary": "inclusive",
+        "tier_fallback": "last_tier",
+    }
+
+
+def _default_candidate() -> dict[str, Any]:
+    return _candidate(
+        "openai/billing-v1@openai/prepaid",
+        "openai",
+        "openai/billing-v1",
+        _rates(1_000_000, 250_000, 1_250_000, 2_000_000),
+    )
+
+
+def _default_rules(
+    *,
+    keys: list[dict[str, str]] | None = None,
+    journal_region: str = REGION,
+    epoch: int = EPOCH,
+    decide: bool = True,
+) -> dict[str, Any]:
+    return {
+        "keys": [KEY_A] if keys is None else keys,
+        "journal_region": journal_region,
+        "epoch": epoch,
+        "decide": decide,
+    }
+
+
+def _build_good_parts(
+    *,
+    candidates: list[dict[str, Any]] | None = None,
+    selected_endpoint: str | None = None,
+    raw_usage: dict[str, int] | None = None,
+    observed: dict[str, Any] | None = None,
+    route_type: str = "chat.completions",
+    streamed: bool = False,
+    auth_id: str = "gwa-vec-001",
+    workspace_id: str = "ws-vec-1",
+    key_id: str = "key-vec-1",
+    reservation_id: str = "res-vec-1",
+    nonce: str = "nonce-vec-1",
+    journal_region: str = REGION,
+    epoch: int = EPOCH,
+    iat: int = BASE_IAT,
+    exp: int = BASE_EXP,
+    async_eligible: bool = True,
+    signer_priv: Ed25519PrivateKey = PRIV_A,
+    signer_key: dict[str, str] = KEY_A,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build a valid settle body and its claims dict using real billing evaluation."""
+    cands = [_default_candidate()] if candidates is None else candidates
+    snap_dict = _snapshot(cands)
+    snap = billing.BillingSnapshot.model_validate(snap_dict)
+    snap_hash = billing.canonical_hash(snap)
+    endpoint = snap.candidates[0].endpoint_id if selected_endpoint is None else selected_endpoint
+    raw_dict = (
+        {"input_tokens": 1000, "output_tokens": 200, "cache_read_tokens": 0,
+         "cache_creation_tokens": 0, "reasoning_tokens": 0}
+        if raw_usage is None else raw_usage
+    )
+    obs_dict: dict[str, Any] = {"route_type": route_type, "streamed": streamed}
+    if observed is not None:
+        obs_dict.update(observed)
+    eval_obs = billing.Eligibility.model_validate(obs_dict)
+    evaluated = billing.evaluate(snap, endpoint, billing.RawUsage.model_validate(raw_dict), eval_obs)
+    gen_id = generation_id_for_authorization(auth_id)
+
+    claims: dict[str, Any] = {
+        "async_eligible": async_eligible,
+        "aud": signer_key["audience"],
+        "authorization_id": auth_id,
+        "billing_authority": "local",
+        "epoch": epoch,
+        "exp": exp,
+        "generation_id": gen_id,
+        "iat": iat,
+        "invocation_nonce": nonce,
+        "iss": signer_key["issuer"],
+        "journal_region": journal_region,
+        "key_id": key_id,
+        "reservation_id": reservation_id,
+        "route_type": route_type,
+        "settle_origin": "typed",
+        "snapshot_hash": snap_hash,
+        "snapshot_version": 1,
+        "streamed": streamed,
+        "workspace_id": workspace_id,
+    }
+    ticket = TicketSigner(signer_priv, _trusted_key(signer_key)).sign(claims, iat)
+    terminal = {
+        "v": 1,
+        "authorization_id": auth_id,
+        "generation_id": gen_id,
+        "workspace_id": workspace_id,
+        "key_id": key_id,
+        "invocation_nonce": nonce,
+        "billing_authority": "local",
+        "journal_region": journal_region,
+        "epoch": epoch,
+        "selected_endpoint": endpoint,
+        "snapshot_version": 1,
+        "snapshot_hash": snap_hash,
+        "usage": evaluated.usage.model_dump(mode="json"),
+        "charge_micro": evaluated.charge_micro,
+        "terminal_kind": "settle",
+        "route_type": route_type,
+        "streamed": streamed,
+    }
+    body = {
+        "billing_snapshot": snap_dict,
+        "settlement_ticket": ticket,
+        "raw_usage": raw_dict,
+        "observed": obs_dict,
+        "terminal": terminal,
+    }
+    return body, claims
+
+
+def _classify_verify_failure(
+    value: handler.Input,
+    trusted_keys: tuple[detached_jws.TrustedKey, ...],
+    now: int,
+    exc: HTTPException,
+) -> str:
+    try:
+        raw_claims, key, payload = detached_jws.verify(value.ticket, trusted_keys, TYP, PURPOSE)
+    except detached_jws.JWSError as jws_err:
+        if str(jws_err) in {"key", "purpose", "signature"}:
+            return "ticket_signature"
+        return "ticket_form"
+
+    try:
+        claims = verify_lookup_ticket(value.ticket, trusted_keys, now)
+    except (ValueError, TypeError):
+        try:
+            parsed = TicketClaims.model_validate(raw_claims)
+        except (ValueError, TypeError):
+            return "ticket_claims"
+        if payload != detached_jws.canonical(raw_claims) or parsed.iss != key.iss:
+            return "ticket_claims"
+        if parsed.aud != key.aud or parsed.aud != AUDIENCE:
+            return "ticket_audience"
+        return "ticket_claims"
+
+    if value.terminal.terminal_kind != "settle":
+        return "refund"
+
+    terminal = value.terminal.model_dump(mode="json")
+    bindings = claims.model_dump(mode="json")
+    if (
+        any(terminal[k] != bindings[k] for k in terminal.keys() & bindings.keys())
+        or value.observed.route_type != claims.route_type
+        or value.observed.streamed != claims.streamed
+    ):
+        return "ticket_binding"
+
+    if billing.canonical_hash(value.snapshot) != claims.snapshot_hash:
+        return "snapshot_hash"
+
+    raise AssertionError(f"unexpected verify refusal: {exc.status_code} {exc.detail}")
+
+
+def _classify_price_failure(value: handler.Input, exc: HTTPException) -> str:
+    if exc.status_code == 409:
+        return "price"
+    try:
+        result = billing.evaluate(
+            value.snapshot, value.terminal.selected_endpoint, value.raw, value.observed,
+        )
+    except (ValueError, OverflowError) as eval_err:
+        text = str(eval_err)
+        if "malformed_usage" in text:
+            return "usage"
+        if "arithmetic_overflow" in text:
+            candidate = next(
+                (c for c in value.snapshot.candidates if c.endpoint_id == value.terminal.selected_endpoint),
+                None,
+            )
+            cached = value.raw.cache_read_tokens + value.raw.cache_creation_tokens
+            if cached > MAX_INT or (
+                candidate is not None
+                and candidate.prompt_convention == "excludes_cache"
+                and value.raw.input_tokens + cached > MAX_INT
+            ):
+                return "usage"
+        return "price"
+    if result.usage != value.terminal.usage:
+        return "usage"
+    return "price"
+
+
+def run_python(raw: bytes, rules: dict[str, Any], now: int) -> tuple[dict[str, Any] | None, str]:
+    """Run parse, verify, exclusion, decide, price, intent and verify_ticket in _handle's order."""
+    trusted_keys = tuple(_trusted_key(k) for k in rules["keys"])
+    runtime = SimpleNamespace(
+        ticket_keys=trusted_keys,
+        effective_journal_region=rules["journal_region"],
+        epoch=rules["epoch"],
+    )
+    try:
+        value = handler.parse(raw)
+    except HTTPException:
+        return None, "parse"
+
+    try:
+        claims = handler.verify(value, runtime, "settle", now)
+    except HTTPException as exc:
+        return None, _classify_verify_failure(value, trusted_keys, now, exc)
+
+    if billing.exclusion(value.observed) is not None:
+        return None, "exclusion"
+
+    if claims.route_type == "decide" and not rules["decide"]:
+        return None, "decide_off"
+
+    try:
+        amount = handler.price(value)
+    except HTTPException as exc:
+        return None, _classify_price_failure(value, exc)
+
+    try:
+        row = handler.intent(value, claims, amount)
+    except HTTPException:
+        return None, "parse"
+
+    if now >= claims.exp:
+        return None, "ticket_expired"
+
+    expected = claims.model_dump(mode="json")
+    expected.update(
+        journal_region=runtime.effective_journal_region,
+        epoch=runtime.epoch,
+        aud=AUDIENCE,
+    )
+    try:
+        verify_ticket(value.ticket, trusted_keys, expected, now)
+    except ValueError:
+        if claims.epoch != runtime.epoch:
+            return None, "ticket_epoch"
+        if claims.journal_region != runtime.effective_journal_region:
+            return None, "journal_region"
+        return None, "ticket_audience"
+
+    candidate = next(c for c in value.snapshot.candidates if c.endpoint_id == value.terminal.selected_endpoint)
+    return {
+        "authorization_id": claims.authorization_id,
+        "generation_id": claims.generation_id,
+        "workspace_id": claims.workspace_id,
+        "key_hash": claims.key_id,
+        "reservation_id": claims.reservation_id,
+        "invocation_nonce": claims.invocation_nonce,
+        "endpoint": candidate.endpoint_id,
+        "model": candidate.model_id,
+        "provider": candidate.provider,
+        "route_type": claims.route_type,
+        "streamed": claims.streamed,
+        "usage": {
+            "uncached_input_tokens": value.terminal.usage.uncached_input_tokens,
+            "total_prompt_tokens": value.terminal.usage.total_prompt_tokens,
+            "output_tokens": value.terminal.usage.output_tokens,
+            "cache_read_tokens": value.terminal.usage.cache_read_tokens,
+            "cache_creation_tokens": value.terminal.usage.cache_creation_tokens,
+            "reasoning_tokens": value.terminal.usage.reasoning_tokens,
+        },
+        "charge": amount,
+        "payload_hash": row.payload_hash,
+        "expires": claims.exp,
+    }, ""
+
+
+def _record_case(
+    name: str,
+    raw: bytes,
+    rules: dict[str, Any],
+    now: int,
+    *,
+    expect_refused: str = "",
+) -> dict[str, Any]:
+    settle, refused = run_python(raw, rules, now)
+    if refused != expect_refused:
+        raise AssertionError(f"{name}: expected refused={expect_refused!r}, got {refused!r}")
+    if expect_refused == "" and settle is None:
+        raise AssertionError(f"{name}: expected settle result")
+    entry: dict[str, Any] = {"name": name, "rules": rules, "now": now, "refused": refused}
+    if settle is not None:
+        entry["settle"] = settle
+    is_plain_text = False
+    if not raw.startswith(b"\xef\xbb\xbf") and b"\x00" not in raw:
+        try:
+            text = raw.decode("utf-8", errors="strict")
+            is_plain_text = True
+        except UnicodeDecodeError:
+            text = ""
+    if is_plain_text:
+        entry["body"] = text
+    else:
+        entry["body_b64"] = base64.b64encode(raw).decode("ascii")
+    return entry
+
+
+def _encode(body: dict[str, Any]) -> bytes:
+    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def cases() -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    add = out.append
+
+    # 1. Every route and both streamed settings.
+    for name, route, streamed in (
+        ("route_chat_completions_plain", "chat.completions", False),
+        ("route_chat_completions_streamed", "chat.completions", True),
+        ("route_responses_plain", "responses", False),
+        ("route_responses_streamed", "responses", True),
+        ("route_decide_plain", "decide", False),
+    ):
+        body, _ = _build_good_parts(route_type=route, streamed=streamed)
+        add(_record_case(name, _encode(body), _default_rules(decide=True), BASE_NOW))
+
+    # Default observed {} and explicit service_tier="default", plus ticket time boundaries and async_eligible=false.
+    body, _ = _build_good_parts(observed={})
+    body["observed"] = {}
+    add(_record_case("observed_defaults_empty_object", _encode(body), _default_rules(), BASE_NOW))
+
+    body, _ = _build_good_parts(observed={"service_tier": "default"})
+    add(_record_case("observed_service_tier_default", _encode(body), _default_rules(), BASE_NOW))
+
+    body, _ = _build_good_parts(async_eligible=False)
+    add(_record_case("ticket_async_eligible_false", _encode(body), _default_rules(), BASE_NOW))
+
+    body, _ = _build_good_parts(iat=BASE_IAT, exp=BASE_EXP)
+    add(_record_case("ticket_at_iat_boundary", _encode(body), _default_rules(), BASE_IAT))
+    add(_record_case("ticket_at_exp_minus_one", _encode(body), _default_rules(), BASE_EXP - 1))
+
+    # 2. Each prompt convention (direct and resold Anthropic relays, plus non-Anthropic on Bedrock).
+    cache_raw = {
+        "input_tokens": 1000,
+        "output_tokens": 200,
+        "cache_read_tokens": 600,
+        "cache_creation_tokens": 100,
+        "reasoning_tokens": 50,
+    }
+    for name, endpoint, provider, model in (
+        ("convention_includes_cache_openai", "openai/billing-v1@openai/prepaid", "openai", "openai/billing-v1"),
+        (
+            "convention_includes_cache_bedrock_other",
+            "amazon/billing-v1@amazon-bedrock/prepaid",
+            "amazon-bedrock",
+            "amazon/billing-v1",
+        ),
+        (
+            "convention_excludes_cache_anthropic",
+            "anthropic/billing-v1@anthropic/prepaid",
+            "anthropic",
+            "anthropic/billing-v1",
+        ),
+        (
+            "convention_excludes_cache_bedrock_anthropic",
+            "anthropic/billing-v1@amazon-bedrock/prepaid",
+            "amazon-bedrock",
+            "anthropic/billing-v1",
+        ),
+        (
+            "convention_excludes_cache_vertex_anthropic",
+            "anthropic/billing-v1@google-vertex/prepaid",
+            "google-vertex",
+            "anthropic/billing-v1",
+        ),
+    ):
+        cand = _candidate(endpoint, provider, model, _rates(3_000_000, 300_000, 3_750_000, 15_000_000))
+        body, _ = _build_good_parts(candidates=[cand], raw_usage=cache_raw)
+        add(_record_case(name, _encode(body), _default_rules(), BASE_NOW))
+
+    # 3. Tiers at, below and above a boundary, unbounded last tier, and bounded last-tier fallback.
+    tiered_cand = _candidate(
+        "openai/tiered-v1@openai/prepaid",
+        "openai",
+        "openai/tiered-v1",
+        _rates(1_000_000, 500_000, 1_250_000, 2_000_000),
+        tiers=[
+            {"max_prompt_tokens": 1000, "rates": _rates(1_000_000, 500_000, 1_250_000, 2_000_000)},
+            {"max_prompt_tokens": 5000, "rates": _rates(2_000_000, 1_000_000, 2_500_000, 4_000_000)},
+            {"max_prompt_tokens": None, "rates": _rates(3_000_000, 1_500_000, 3_750_000, 6_000_000)},
+        ],
+    )
+    for name, prompt_tokens in (
+        ("tier_below_boundary", 999),
+        ("tier_at_boundary", 1000),
+        ("tier_above_boundary", 1001),
+        ("tier_at_second_boundary", 5000),
+        ("tier_unbounded_last", 5001),
+    ):
+        raw = {
+            "input_tokens": prompt_tokens, "output_tokens": 100,
+            "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0,
+        }
+        body, _ = _build_good_parts(candidates=[tiered_cand], raw_usage=raw)
+        add(_record_case(name, _encode(body), _default_rules(), BASE_NOW))
+
+    bounded_fallback_cand = _candidate(
+        "openai/bounded-v1@openai/prepaid",
+        "openai",
+        "openai/bounded-v1",
+        _rates(1_000_000, 500_000, 1_250_000, 2_000_000),
+        tiers=[
+            {"max_prompt_tokens": 1000, "rates": _rates(1_000_000, 500_000, 1_250_000, 2_000_000)},
+            {"max_prompt_tokens": 2000, "rates": _rates(4_000_000, 2_000_000, 5_000_000, 8_000_000)},
+        ],
+    )
+    body, _ = _build_good_parts(
+        candidates=[bounded_fallback_cand],
+        raw_usage={"input_tokens": 3000, "output_tokens": 100,
+                   "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
+    )
+    add(_record_case("tier_last_fallback", _encode(body), _default_rules(), BASE_NOW))
+
+    # 4. Cache reads, cache creation and reasoning with half-up rounding.
+    body, _ = _build_good_parts(
+        candidates=[_candidate(
+            "deepseek/billing-v1@venice/prepaid", "venice", "deepseek/billing-v1",
+            _rates(700_000, 700_000, 875_000, 1_100_000),
+        )],
+        raw_usage={
+            "input_tokens": 1000, "output_tokens": 200,
+            "cache_read_tokens": 600, "cache_creation_tokens": 100, "reasoning_tokens": 199,
+        },
+    )
+    add(_record_case("cache_creation_half_up_and_reasoning", _encode(body), _default_rules(), BASE_NOW))
+
+    # 5. A charge of 0 and the least charge of 1.
+    body, _ = _build_good_parts(
+        raw_usage={"input_tokens": 0, "output_tokens": 0,
+                   "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
+    )
+    add(_record_case("charge_zero_no_tokens", _encode(body), _default_rules(), BASE_NOW))
+
+    body, _ = _build_good_parts(
+        candidates=[_candidate(
+            "openai/free-v1@openai/prepaid", "openai", "openai/free-v1", _rates(0, 0, 0, 0),
+        )],
+        raw_usage={"input_tokens": 500, "output_tokens": 500,
+                   "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
+    )
+    add(_record_case("charge_zero_free_rates", _encode(body), _default_rules(), BASE_NOW))
+
+    body, _ = _build_good_parts(
+        candidates=[_candidate(
+            "openai/min-v1@openai/prepaid", "openai", "openai/min-v1", _rates(1, 0, 0, 0),
+        )],
+        raw_usage={"input_tokens": 1, "output_tokens": 0,
+                   "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
+    )
+    add(_record_case("charge_minimum_one", _encode(body), _default_rules(), BASE_NOW))
+
+    # 6. Numbers at the ends of 64 bits.
+    body, _ = _build_good_parts(
+        candidates=[_candidate(
+            "openai/max-v1@openai/prepaid", "openai", "openai/max-v1", _rates(0, 0, 0, 0),
+        )],
+        raw_usage={
+            "input_tokens": MAX_INT, "output_tokens": MAX_INT,
+            "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": MAX_INT,
+        },
+        epoch=MAX_INT,
+        iat=MAX_INT - 300,
+        exp=MAX_INT,
+    )
+    add(_record_case(
+        "int64_max_counts_epoch_and_times",
+        _encode(body),
+        _default_rules(epoch=MAX_INT),
+        MAX_INT - 1,
+    ))
+
+    body, _ = _build_good_parts(
+        candidates=[_candidate(
+            "openai/maxrate-v1@openai/prepaid",
+            "openai",
+            "openai/maxrate-v1",
+            _rates(MAX_INT - 500_000, MAX_INT, MAX_INT, 0),
+        )],
+        raw_usage={"input_tokens": 1, "output_tokens": 0,
+                   "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
+        iat=0,
+        exp=1,
+    )
+    add(_record_case("int64_max_rate_and_min_times", _encode(body), _default_rules(), 0))
+
+    # 7. Several candidates with the selected one first, in the middle and last.
+    multi = [
+        _candidate("a/model-1@openai/prepaid", "openai", "a/model-1", _rates(1_000_000, 500_000, 1_250_000, 2_000_000)),
+        _candidate(
+            "m/model-2@anthropic/prepaid", "anthropic", "m/model-2", _rates(3_000_000, 300_000, 3_750_000, 15_000_000),
+        ),
+        _candidate("z/model-3@venice/prepaid", "venice", "z/model-3", _rates(700_000, 700_000, 875_000, 1_100_000)),
+    ]
+    for name, selected in (
+        ("multi_candidate_first", "a/model-1@openai/prepaid"),
+        ("multi_candidate_middle", "m/model-2@anthropic/prepaid"),
+        ("multi_candidate_last", "z/model-3@venice/prepaid"),
+    ):
+        body, _ = _build_good_parts(candidates=multi, selected_endpoint=selected, raw_usage=cache_raw)
+        add(_record_case(name, _encode(body), _default_rules(), BASE_NOW))
+
+    # 8. Two keys with the ticket of each.
+    two_keys = _default_rules(keys=[KEY_A, KEY_B])
+    body_a, _ = _build_good_parts(signer_priv=PRIV_A, signer_key=KEY_A)
+    add(_record_case("two_keys_first", _encode(body_a), two_keys, BASE_NOW))
+    body_b, _ = _build_good_parts(signer_priv=PRIV_B, signer_key=KEY_B)
+    add(_record_case("two_keys_second", _encode(body_b), two_keys, BASE_NOW))
+
+    # 9. Refused cases, changed one at a time from a good body.
+    good_body, good_claims = _build_good_parts()
+    good_raw = _encode(good_body)
+    good_text = good_raw.decode("utf-8")
+    good_rules = _default_rules()
+
+    # 9a. Body shape refusals (parse).
+    add(_record_case("refuse_body_truncated", good_raw[:-5], good_rules, BASE_NOW, expect_refused="parse"))
+    add(_record_case("refuse_body_utf8_bom", b"\xef\xbb\xbf" + good_raw, good_rules, BASE_NOW, expect_refused="parse"))
+    add(_record_case("refuse_body_invalid_utf8", b"\xff" + good_raw, good_rules, BASE_NOW, expect_refused="parse"))
+    add(_record_case("refuse_body_raw_nul", good_raw + b"\x00", good_rules, BASE_NOW, expect_refused="parse"))
+    add(_record_case(
+        "refuse_body_lone_surrogate",
+        good_text.replace(good_body["settlement_ticket"], "\\ud800").encode("utf-8"),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
+
+    b = copy.deepcopy(good_body)
+    del b["observed"]
+    add(_record_case("refuse_body_missing_member", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
+
+    b = copy.deepcopy(good_body)
+    b["extra"] = 1
+    add(_record_case("refuse_body_extra_member", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
+
+    add(_record_case(
+        "refuse_body_duplicate_outer_key",
+        good_raw[:-1] + b',"observed":{}}',
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
+    add(_record_case(
+        "refuse_body_duplicate_inner_key",
+        good_text.replace('"input_tokens":1000', '"input_tokens":1000,"input_tokens":1000').encode("utf-8"),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
+
+    b = copy.deepcopy(good_body)
+    b["settlement_ticket"] = 123
+    add(_record_case("refuse_body_ticket_not_string", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
+
+    b = copy.deepcopy(good_body)
+    b["settlement_ticket"] = None
+    add(_record_case("refuse_body_ticket_null", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
+
+    add(_record_case(
+        "refuse_body_float_in_raw_usage",
+        good_text.replace('"input_tokens":1000', '"input_tokens":1000.0').encode("utf-8"),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
+    add(_record_case(
+        "refuse_body_exponent_in_snapshot",
+        good_text.replace('"input_micro_per_million":1000000', '"input_micro_per_million":1e6').encode("utf-8"),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
+    add(_record_case(
+        "refuse_body_bool_for_int",
+        good_text.replace('"input_tokens":1000', '"input_tokens":true').encode("utf-8"),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
+    add(_record_case(
+        "refuse_body_int_for_bool",
+        good_text.replace('"streamed":false', '"streamed":0', 1).encode("utf-8"),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
+    add(_record_case(
+        "refuse_body_huge_int",
+        good_text.replace('"input_tokens":1000', f'"input_tokens":{MAX_INT + 1}').encode("utf-8"),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
+
+    b = copy.deepcopy(good_body)
+    b["billing_snapshot"]["candidates"] = [multi[1], multi[0]]
+    add(_record_case("refuse_body_unsorted_candidates", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
+
+    b = copy.deepcopy(good_body)
+    b["billing_snapshot"]["candidates"][0]["prompt_convention"] = "excludes_cache"
+    add(_record_case("refuse_body_wrong_prompt_convention", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
+
+    b = copy.deepcopy(good_body)
+    b["terminal"]["route_type"] = "decide"
+    b["terminal"]["streamed"] = True
+    add(_record_case("refuse_body_terminal_decide_streamed", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
+
+    b = copy.deepcopy(good_body)
+    b["terminal"]["terminal_kind"] = "refund"
+    b["terminal"]["charge_micro"] = 1
+    add(_record_case("refuse_body_refund_nonzero_charge", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
+
+    long_ep = "a" * 129
+    long_body, _ = _build_good_parts(
+        candidates=[_candidate(long_ep, "openai", "openai/billing-v1", _rates(1_000_000, 250_000, 1_250_000, 2_000_000))],
+        selected_endpoint=long_ep,
+    )
+    add(_record_case("refuse_body_endpoint_over_128", _encode(long_body), good_rules, BASE_NOW, expect_refused="parse"))
+
+    long_model = "m" * 129
+    long_model_body, _ = _build_good_parts(
+        candidates=[_candidate("openai/m@openai/prepaid", "openai", long_model, _rates(1_000_000, 250_000, 1_250_000, 2_000_000))],
+    )
+    add(_record_case("refuse_body_model_over_128", _encode(long_model_body), good_rules, BASE_NOW, expect_refused="parse"))
+
+    # 9b. Ticket form refusals (ticket_form).
+    def _with_ticket(ticket: str) -> bytes:
+        changed = copy.deepcopy(good_body)
+        changed["settlement_ticket"] = ticket
+        return _encode(changed)
+
+    h_part, p_part, s_part = good_body["settlement_ticket"].split(".")
+    hdr_bytes = detached_jws.canonical({"alg": "EdDSA", "kid": KEY_A["kid"], "typ": TYP})
+    claims_bytes = detached_jws.canonical(good_claims)
+
+    add(_record_case("refuse_ticket_two_parts", _with_ticket(h_part + "." + p_part), good_rules, BASE_NOW, expect_refused="ticket_form"))
+    add(_record_case("refuse_ticket_over_65536", _with_ticket("a" * 65537), good_rules, BASE_NOW, expect_refused="ticket_form"))
+    add(_record_case(
+        "refuse_ticket_padded_header_b64",
+        _with_ticket(h_part + "=" + "." + p_part + "." + s_part),
+        good_rules, BASE_NOW, expect_refused="ticket_form",
+    ))
+    add(_record_case(
+        "refuse_ticket_header_noncanonical",
+        _with_ticket(_sign_raw(PRIV_A, hdr_bytes.replace(b'":"', b'": "', 1), claims_bytes)),
+        good_rules, BASE_NOW, expect_refused="ticket_form",
+    ))
+    add(_record_case(
+        "refuse_ticket_header_wrong_alg",
+        _with_ticket(_sign_claims(PRIV_A, KEY_A, good_claims, header={"alg": "HS256", "kid": KEY_A["kid"], "typ": TYP})),
+        good_rules, BASE_NOW, expect_refused="ticket_form",
+    ))
+    add(_record_case(
+        "refuse_ticket_header_wrong_typ",
+        _with_ticket(_sign_claims(PRIV_A, KEY_A, good_claims, header={"alg": "EdDSA", "kid": KEY_A["kid"], "typ": "tr-other-v1"})),
+        good_rules, BASE_NOW, expect_refused="ticket_form",
+    ))
+    add(_record_case(
+        "refuse_ticket_header_extra_field",
+        _with_ticket(_sign_claims(PRIV_A, KEY_A, good_claims, header={"alg": "EdDSA", "kid": KEY_A["kid"], "typ": TYP, "x": "y"})),
+        good_rules, BASE_NOW, expect_refused="ticket_form",
+    ))
+    add(_record_case(
+        "refuse_ticket_payload_backslash",
+        _with_ticket(_sign_raw(PRIV_A, hdr_bytes, claims_bytes.replace(b'"local"', b'"loc\\u0061l"'))),
+        good_rules, BASE_NOW, expect_refused="ticket_form",
+    ))
+    add(_record_case(
+        "refuse_ticket_payload_float",
+        _with_ticket(_sign_raw(PRIV_A, hdr_bytes, claims_bytes.replace(b'"epoch":1', b'"epoch":1.0'))),
+        good_rules, BASE_NOW, expect_refused="ticket_form",
+    ))
+    add(_record_case(
+        "refuse_ticket_payload_duplicate_key",
+        _with_ticket(_sign_raw(PRIV_A, hdr_bytes, claims_bytes.replace(b'"epoch":1', b'"epoch":1,"epoch":1'))),
+        good_rules, BASE_NOW, expect_refused="ticket_form",
+    ))
+    add(_record_case(
+        "refuse_ticket_payload_not_object",
+        _with_ticket(_sign_raw(PRIV_A, hdr_bytes, b"[]")),
+        good_rules, BASE_NOW, expect_refused="ticket_form",
+    ))
+    add(_record_case(
+        "refuse_ticket_payload_negative_int",
+        _with_ticket(_sign_raw(PRIV_A, hdr_bytes, claims_bytes.replace(b'"epoch":1', b'"epoch":-1'))),
+        good_rules, BASE_NOW, expect_refused="ticket_form",
+    ))
+    add(_record_case(
+        "refuse_ticket_payload_huge_int",
+        _with_ticket(_sign_raw(PRIV_A, hdr_bytes, claims_bytes.replace(b'"epoch":1', f'"epoch":{MAX_INT + 1}'.encode("ascii")))),
+        good_rules, BASE_NOW, expect_refused="ticket_form",
+    ))
+    # Non-canonical base64url trailing bits: len(hdr_bytes) % 3 == 2, so the last
+    # base64url character has 2 unused low bits; flipping bit 0 changes the encoding
+    # without changing the decoded bytes.
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    noncanon_h = h_part[:-1] + alphabet[alphabet.index(h_part[-1]) ^ 1]
+    assert base64.urlsafe_b64decode(noncanon_h + "=") == hdr_bytes
+    add(_record_case(
+        "refuse_ticket_noncanonical_b64",
+        _with_ticket(noncanon_h + "." + p_part + "." + s_part),
+        good_rules, BASE_NOW, expect_refused="ticket_form",
+    ))
+
+    # 9c. Ticket signature and key refusals (ticket_signature).
+    sig_raw = bytearray(detached_jws.b64decode(s_part))
+    sig_raw[0] ^= 0x01
+    bad_sig_token = h_part + "." + p_part + "." + detached_jws.b64encode(bytes(sig_raw))
+    add(_record_case("refuse_ticket_bad_signature", _with_ticket(bad_sig_token), good_rules, BASE_NOW, expect_refused="ticket_signature"))
+    add(_record_case("refuse_ticket_unknown_kid", good_raw, _default_rules(keys=[KEY_B]), BASE_NOW, expect_refused="ticket_signature"))
+    add(_record_case("refuse_ticket_duplicate_kid", good_raw, _default_rules(keys=[KEY_A, KEY_A]), BASE_NOW, expect_refused="ticket_signature"))
+    impostor_key = {**KEY_A, "public_key": KEY_OTHER["public_key"]}
+    add(_record_case("refuse_ticket_wrong_public_key", good_raw, _default_rules(keys=[impostor_key]), BASE_NOW, expect_refused="ticket_signature"))
+    broken_key = {**KEY_A, "public_key": "not-valid-b64=="}
+    add(_record_case("refuse_ticket_bad_public_key_encoding", good_raw, _default_rules(keys=[broken_key]), BASE_NOW, expect_refused="ticket_signature"))
+
+    # 9d. Ticket claim refusals (ticket_claims); every altered claim set is re-signed.
+    def _resigned(mutated_claims: dict[str, Any]) -> bytes:
+        return _with_ticket(_sign_claims(PRIV_A, KEY_A, mutated_claims))
+
+    c = copy.deepcopy(good_claims)
+    del c["reservation_id"]
+    add(_record_case("refuse_claim_missing", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+
+    c = copy.deepcopy(good_claims)
+    c["extra"] = 1
+    add(_record_case("refuse_claim_extra", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+
+    add(_record_case(
+        "refuse_claim_noncanonical_spacing",
+        _with_ticket(_sign_raw(PRIV_A, hdr_bytes, claims_bytes.replace(b'"epoch":1', b'"epoch": 1'))),
+        good_rules, BASE_NOW, expect_refused="ticket_claims",
+    ))
+
+    c = copy.deepcopy(good_claims)
+    c["streamed"] = 0
+    add(_record_case("refuse_claim_wrong_type", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+
+    c = copy.deepcopy(good_claims)
+    c["invocation_nonce"] = "bad/nonce"
+    add(_record_case("refuse_claim_bad_nonce_alphabet", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+
+    c = copy.deepcopy(good_claims)
+    c["workspace_id"] = "w" * 65
+    add(_record_case("refuse_claim_workspace_over_64", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+
+    c = copy.deepcopy(good_claims)
+    c["billing_authority"] = "remote"
+    add(_record_case("refuse_claim_billing_authority", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+
+    c = copy.deepcopy(good_claims)
+    c["settle_origin"] = "older"
+    add(_record_case("refuse_claim_settle_origin", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+
+    c = copy.deepcopy(good_claims)
+    c["snapshot_version"] = 2
+    add(_record_case("refuse_claim_snapshot_version", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+
+    c = copy.deepcopy(good_claims)
+    c["snapshot_hash"] = "G" * 64
+    add(_record_case("refuse_claim_bad_snapshot_hash", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+
+    c = copy.deepcopy(good_claims)
+    c["route_type"] = "decide"
+    c["streamed"] = True
+    add(_record_case("refuse_claim_decide_streamed", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+
+    c = copy.deepcopy(good_claims)
+    c["iss"] = "other-issuer"
+    add(_record_case("refuse_claim_wrong_issuer", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+
+    add(_record_case("refuse_claim_future_iat", good_raw, good_rules, BASE_IAT - 1, expect_refused="ticket_claims"))
+
+    c = copy.deepcopy(good_claims)
+    c["exp"] = c["iat"]
+    add(_record_case("refuse_claim_zero_ttl", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+
+    c = copy.deepcopy(good_claims)
+    c["exp"] = c["iat"] + 301
+    add(_record_case("refuse_claim_ttl_over_300", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+
+    c = copy.deepcopy(good_claims)
+    c["epoch"] = 0
+    add(_record_case("refuse_claim_epoch_zero", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+
+    c = copy.deepcopy(good_claims)
+    c["generation_id"] = "gen-" + "0" * 32
+    add(_record_case("refuse_claim_wrong_generation_id", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+
+    # 9e. Ticket audience refusals (ticket_audience).
+    c = copy.deepcopy(good_claims)
+    c["aud"] = "other-audience"
+    add(_record_case("refuse_audience_claim_wrong", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_audience"))
+
+    other_aud_key = {**KEY_A, "audience": "other-audience"}
+    add(_record_case(
+        "refuse_audience_key_and_claim_wrong",
+        _resigned(c),
+        _default_rules(keys=[other_aud_key]),
+        BASE_NOW,
+        expect_refused="ticket_audience",
+    ))
+    add(_record_case(
+        "refuse_audience_key_mismatch",
+        good_raw,
+        _default_rules(keys=[other_aud_key]),
+        BASE_NOW,
+        expect_refused="ticket_audience",
+    ))
+
+    # 9f. Refund refusal (refund).
+    b = copy.deepcopy(good_body)
+    b["terminal"]["terminal_kind"] = "refund"
+    b["terminal"]["charge_micro"] = 0
+    add(_record_case("refuse_refund", _encode(b), good_rules, BASE_NOW, expect_refused="refund"))
+
+    # 9g. Terminal and observed binding refusals (ticket_binding).
+    binding_mutations: list[tuple[str, str, str, Any]] = [
+        ("refuse_binding_authorization_id", "terminal", "authorization_id", "gwa-other"),
+        ("refuse_binding_generation_id", "terminal", "generation_id", generation_id_for_authorization("gwa-other")),
+        ("refuse_binding_workspace_id", "terminal", "workspace_id", "ws-other"),
+        ("refuse_binding_key_id", "terminal", "key_id", "key-other"),
+        ("refuse_binding_invocation_nonce", "terminal", "invocation_nonce", "nonce-other"),
+        ("refuse_binding_journal_region", "terminal", "journal_region", "europe-west4"),
+        ("refuse_binding_epoch", "terminal", "epoch", 2),
+        ("refuse_binding_snapshot_hash", "terminal", "snapshot_hash", "0" * 64),
+        ("refuse_binding_terminal_route_type", "terminal", "route_type", "responses"),
+        ("refuse_binding_terminal_streamed", "terminal", "streamed", True),
+        ("refuse_binding_observed_route_type", "observed", "route_type", "responses"),
+        ("refuse_binding_observed_streamed", "observed", "streamed", True),
+    ]
+    for name, section, field, value in binding_mutations:
+        b = copy.deepcopy(good_body)
+        b[section][field] = value
+        add(_record_case(name, _encode(b), good_rules, BASE_NOW, expect_refused="ticket_binding"))
+
+    # 9h. Snapshot hash refusal (snapshot_hash).
+    b = copy.deepcopy(good_body)
+    b["billing_snapshot"]["candidates"][0]["rates"]["input_micro_per_million"] += 1
+    add(_record_case("refuse_snapshot_hash_mismatch", _encode(b), good_rules, BASE_NOW, expect_refused="snapshot_hash"))
+
+    # 9i. Excluded cohort refusals (exclusion).
+    for name, field, value in (
+        ("refuse_excluded_untyped", "typed", False),
+        ("refuse_excluded_non_credits", "usage_type", "BYOK"),
+        ("refuse_excluded_authority", "authority", "remote"),
+        ("refuse_excluded_service_tier", "service_tier", "priority"),
+        ("refuse_excluded_app_markup", "app_markup", 1),
+        ("refuse_excluded_custom_model", "custom_model", True),
+        ("refuse_excluded_partner", "partner", True),
+        ("refuse_excluded_private_tier_basis", "private_tier_basis", True),
+    ):
+        b = copy.deepcopy(good_body)
+        b["observed"][field] = value
+        add(_record_case(name, _encode(b), good_rules, BASE_NOW, expect_refused="exclusion"))
+
+    # 9j. Decide route while off (decide_off).
+    decide_body, _ = _build_good_parts(route_type="decide", streamed=False)
+    add(_record_case(
+        "refuse_decide_off",
+        _encode(decide_body),
+        _default_rules(decide=False),
+        BASE_NOW,
+        expect_refused="decide_off",
+    ))
+
+    # 9k. Price refusals (price).
+    b = copy.deepcopy(good_body)
+    b["terminal"]["charge_micro"] += 1
+    add(_record_case("refuse_price_mismatch", _encode(b), good_rules, BASE_NOW, expect_refused="price"))
+
+    b = copy.deepcopy(good_body)
+    b["terminal"]["selected_endpoint"] = "openai/other@openai/prepaid"
+    add(_record_case("refuse_price_unknown_endpoint", _encode(b), good_rules, BASE_NOW, expect_refused="price"))
+
+    # Overflow in tokens * rate during pricing.
+    overflow_cand = _candidate("openai/overflow@openai/prepaid", "openai", "openai/overflow", _rates(2, 0, 0, 0))
+    overflow_body, _ = _build_good_parts(
+        candidates=[overflow_cand],
+        raw_usage={"input_tokens": 1, "output_tokens": 0,
+                   "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
+    )
+    overflow_body["raw_usage"]["input_tokens"] = MAX_INT
+    add(_record_case("refuse_price_overflow", _encode(overflow_body), good_rules, BASE_NOW, expect_refused="price"))
+
+    # 9l. Usage refusals (usage).
+    # Change reasoning_tokens only so charge_micro still equals the evaluated charge.
+    b = copy.deepcopy(good_body)
+    b["raw_usage"]["reasoning_tokens"] = 10
+    add(_record_case("refuse_usage_mismatch", _encode(b), good_rules, BASE_NOW, expect_refused="usage"))
+
+    b = copy.deepcopy(good_body)
+    b["raw_usage"]["cache_read_tokens"] = b["raw_usage"]["input_tokens"] + 1
+    add(_record_case("refuse_usage_cache_exceeds_input", _encode(b), good_rules, BASE_NOW, expect_refused="usage"))
+
+    b = copy.deepcopy(good_body)
+    b["raw_usage"]["reasoning_tokens"] = b["raw_usage"]["output_tokens"] + 1
+    add(_record_case("refuse_usage_reasoning_exceeds_output", _encode(b), good_rules, BASE_NOW, expect_refused="usage"))
+
+    excl_cand = _candidate(
+        "anthropic/overflow@anthropic/prepaid", "anthropic", "anthropic/overflow", _rates(0, 0, 0, 0),
+    )
+    excl_body, _ = _build_good_parts(
+        candidates=[excl_cand],
+        raw_usage={"input_tokens": 1, "output_tokens": 0,
+                   "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
+    )
+    excl_body["raw_usage"]["input_tokens"] = MAX_INT
+    excl_body["raw_usage"]["cache_read_tokens"] = 1
+    add(_record_case("refuse_usage_sum_overflow", _encode(excl_body), good_rules, BASE_NOW, expect_refused="usage"))
+
+    # 9m. Expired ticket refusals (ticket_expired).
+    add(_record_case("refuse_ticket_expired_exact", good_raw, good_rules, BASE_EXP, expect_refused="ticket_expired"))
+    add(_record_case("refuse_ticket_expired_past", good_raw, good_rules, BASE_EXP + 10, expect_refused="ticket_expired"))
+
+    # 9n. Epoch and journal region refusals (ticket_epoch, journal_region).
+    add(_record_case(
+        "refuse_ticket_wrong_epoch",
+        good_raw,
+        _default_rules(epoch=EPOCH + 1),
+        BASE_NOW,
+        expect_refused="ticket_epoch",
+    ))
+    add(_record_case(
+        "refuse_ticket_wrong_journal_region",
+        good_raw,
+        _default_rules(journal_region="europe-west4"),
+        BASE_NOW,
+        expect_refused="journal_region",
+    ))
+
+    return out
+
+
+def render() -> str:
+    lines = [json.dumps(case, sort_keys=True, separators=(",", ":")) for case in cases()]
+    return "[\n" + ",\n".join(lines) + "\n]\n"
+
+
+if __name__ == "__main__":
+    OUTPUT.write_text(render(), encoding="utf-8")
+    print(f"wrote {OUTPUT.relative_to(ROOT)}")
