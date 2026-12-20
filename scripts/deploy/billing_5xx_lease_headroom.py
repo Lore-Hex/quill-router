@@ -85,7 +85,9 @@ usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON [OVERLAP_JSON]
        billing_5xx_lease_headroom.py --count JSON
        billing_5xx_lease_headroom.py --line-cutoff REQUESTS_JSON CUTOFF
        billing_5xx_lease_headroom.py --edge-cutoff EDGE_JSON CUTOFF
-       billing_5xx_lease_headroom.py --edge-5xx EDGE_JSON CLOUD_RUN_JSON
+       billing_5xx_lease_headroom.py --edge-5xx EDGE_JSON CLOUD_RUN_JSON [REVISION]
+       billing_5xx_lease_headroom.py --candidate-503s CLOUD_RUN_JSON REVISION CUTOFF
+       billing_5xx_lease_headroom.py --settle-route-timeout URL_MAP_TF
        billing_5xx_lease_headroom.py --keep-seen SEEN_JSON NEW_JSON
        billing_5xx_lease_headroom.py --unconfirmed REQUESTS_JSON LINES_JSON OVERLAP_JSON CUTOFF SEEN_JSON
   REQUESTS_JSON:  gcloud logging read --format=json of the authorize,
@@ -95,6 +97,7 @@ usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON [OVERLAP_JSON]
                   gate's cutoff. They are neither counted nor excused; a mark
                   that may be one of theirs excuses no other request.
   EDGE_JSON:      gcloud logging read --format=json of tr-fastpath-edge-backend
+                  and balancer-generated trusted-router-control-terminal-c1-backend
                   http_load_balancer settle 5xx entries
   CLOUD_RUN_JSON: gcloud logging read --format=json of us-central1 Cloud Run
                   settle 5xx request logs across all revisions
@@ -102,13 +105,16 @@ usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON [OVERLAP_JSON]
 still counts when a later read leaves it out.
 --unconfirmed prints how many excused requests rest only on marks written after
 CUTOFF that no earlier read returned, and adds this read's marks to SEEN_JSON.
---edge-5xx separates balancer-generated settle 5xx (statusDetails !=
-response_sent_by_backend, exit 3) and edge-originated settle 5xx (no matching
-Cloud Run settle 5xx by trace, status and overlapping window, exit 1) from
-Cloud Run settle 5xx passed on by the edge (exit 0).
+--edge-5xx separates balancer-generated settle 5xx (statusDetails other than
+response_sent_by_backend, exit 3), candidate-revision non-503 settle 5xx when
+REVISION is given (exit 4), and edge-originated settle 5xx (exit 1) from Cloud
+Run settle 5xx passed on by the edge (exit 0). An edge failure is passed on
+only when its trace has one edge entry and one Cloud Run failure, the Cloud Run
+request lies wholly within the edge request in time, and both have the same
+status.
 Exits 0 when every 503 is paired, 1 when any is not (printing those), 2 on
-unreadable input or setting, and 3 when more heartbeat or settle 503s are
-paired than their allowance excuses (no read of the lines can pass that).
+unreadable input or setting, 3 on balancer 5xx or over-allowance 503s, and 4 on
+a candidate revision non-503 settle 5xx.
 """
 
 from __future__ import annotations
@@ -120,6 +126,7 @@ import re
 import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -168,6 +175,8 @@ _LATENCY = re.compile(r"\A([0-9]+)(?:\.([0-9]{1,9}))?s\Z")
 # Exact URL paths of the designed 503 routes; parsed from the URL's path alone
 # so a query string or prefix path can never match.
 SETTLE_UNVERSIONED_PATH = "/internal/gateway/settle"
+EDGE_BACKEND = "tr-fastpath-edge-backend"
+CONTROL_TERMINAL_C1_BACKEND = "trusted-router-control-terminal-c1-backend"
 EDGE_BACKEND_SENT = "response_sent_by_backend"
 _ROUTE_PATHS = {
     "/internal/gateway/authorize": "authorize",
@@ -219,6 +228,70 @@ def status_details(entry: dict[str, Any]) -> str | None:
     payload = entry.get("jsonPayload")
     details = payload.get("statusDetails") if isinstance(payload, dict) else None
     return details if isinstance(details, str) else None
+
+
+def backend_service_name(entry: dict[str, Any]) -> str | None:
+    """The load balancer log's resource.labels.backend_service_name, or None."""
+    resource = entry.get("resource")
+    if not isinstance(resource, dict):
+        return None
+    labels = resource.get("labels")
+    if not isinstance(labels, dict):
+        return None
+    name = labels.get("backend_service_name")
+    return name if isinstance(name, str) else None
+
+
+def revision_name(entry: dict[str, Any]) -> str | None:
+    """The Cloud Run log's resource.labels.revision_name, or None."""
+    resource = entry.get("resource")
+    if not isinstance(resource, dict):
+        return None
+    labels = resource.get("labels")
+    if not isinstance(labels, dict):
+        return None
+    name = labels.get("revision_name")
+    return name if isinstance(name, str) else None
+
+
+def settle_route_timeout_seconds(url_map_path: str | Path) -> int:
+    """Read the unversioned /internal/gateway/settle route timeout from
+    infra/control_lb_url_map.tf."""
+    try:
+        source = Path(url_map_path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"cannot read URL map {url_map_path}: {exc}") from exc
+    uncommented = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
+    matcher_match = re.search(
+        r'name\s*=\s*"trusted-router-service-surfaces"', uncommented
+    )
+    if matcher_match is None:
+        raise ValueError("trusted-router-service-surfaces path matcher not found")
+    matcher = uncommented[matcher_match.end() :].split("\n  }\n", 1)[0]
+    blocks = re.findall(
+        r'^    (?:dynamic "path_rule"|path_rule) \{\n(.*?)^    \}',
+        matcher,
+        re.MULTILINE | re.DOTALL,
+    )
+    settle_blocks = [
+        block
+        for block in blocks
+        if re.search(r'paths\s*=\s*\["/internal/gateway/settle"\]', block)
+    ]
+    if len(settle_blocks) != 1:
+        raise ValueError(
+            f"expected one /internal/gateway/settle rule, found {len(settle_blocks)}"
+        )
+    timeouts = re.findall(
+        r"route_action\s*\{\s*timeout\s*\{\s*seconds\s*=\s*(\d+)\s*\}",
+        settle_blocks[0],
+    )
+    if len(timeouts) != 1:
+        raise ValueError("settle route timeout not found")
+    seconds = int(timeouts[0], 10)
+    if seconds <= 0:
+        raise ValueError(f"invalid settle route timeout: {seconds}")
+    return seconds
 
 
 def line_kind(entry: dict[str, Any]) -> str | None:
@@ -342,103 +415,148 @@ def edge_cutoff(entries: list[dict[str, Any]], base_cutoff: str) -> str:
     return format_timestamp_ns(latest_ns)
 
 
-def _max_overlap_matches(
-    edge_windows: list[tuple[int, int, int]],
-    run_windows: list[tuple[int, int]],
-) -> set[int]:
-    """Maximum 1-to-1 matching between edge (index, start, end) and Cloud Run
-    (start, end) windows that overlap. Returns the matched edge indices."""
-    run_owner: dict[int, int] = {}
-
-    def augment(edge_pos: int, visited: set[int]) -> bool:
-        _, lb_start, lb_end = edge_windows[edge_pos]
-        for run_pos, (cr_start, cr_end) in enumerate(run_windows):
-            if run_pos in visited or not (cr_start <= lb_end and cr_end >= lb_start):
-                continue
-            visited.add(run_pos)
-            if run_pos not in run_owner or augment(run_owner[run_pos], visited):
-                run_owner[run_pos] = edge_pos
-                return True
-        return False
-
-    for pos in range(len(edge_windows)):
-        augment(pos, set())
-    return {edge_windows[edge_pos][0] for edge_pos in run_owner.values()}
-
-
-def pair_edge_5xx(
+def _evaluate_edge_5xx(
     edge_entries: list[dict[str, Any]],
     cloud_run_entries: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-    """Separate edge load balancer settle 5xx into balancer-generated failures,
-    edge-originated failures, and Cloud Run 5xx passed on by the edge.
+    *,
+    candidate_revision: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Separate load balancer settle 5xx into balancer-generated failures,
+    edge-originated failures, candidate-revision non-503 failures, and Cloud Run
+    5xx passed on by the edge.
 
-    An entry whose jsonPayload.statusDetails is not response_sent_by_backend
-    (such as backend_timeout or failed_to_connect_to_backend) was generated by
-    the load balancer itself and is never excused by any Cloud Run log.
-    An entry with response_sent_by_backend was sent by the edge VM; it is
-    attributed to Cloud Run (and excluded from the edge's own count) only when
-    paired 1-to-1 with a Cloud Run request log entry sharing the same trace,
-    HTTP status, unversioned /internal/gateway/settle path, and overlapping
-    [start, start + latency] lifetime window.
+    For trusted-router-control-terminal-c1-backend, any entry whose
+    jsonPayload.statusDetails is not response_sent_by_backend is a balancer
+    failure; response_sent_by_backend is Cloud Run's own answer and is ignored
+    here because Cloud Run logs already cover it.
+
+    For tr-fastpath-edge-backend, any entry whose statusDetails is not
+    response_sent_by_backend is a balancer failure and is never excused. An
+    entry sent by the edge is passed on from Cloud Run only when its trace has
+    exactly one entry of the edge backend's and exactly one Cloud Run failure,
+    the Cloud Run request lies wholly within the edge's request in time, and the
+    statuses are the same; anything else is the edge's own failure.
     """
     balancer_failures: list[dict[str, Any]] = []
-    edge_candidates: dict[tuple[str, int], list[tuple[int, int, int]]] = {}
-    ineligible_edge_own: set[int] = set()
+    edge_count_by_trace: Counter[str] = Counter()
+    edge_sent_by_trace: dict[str, list[tuple[int, int, tuple[int, int]]]] = {}
     edge_sent_indices: list[int] = []
 
     for index, entry in enumerate(edge_entries):
-        if status_details(entry) != EDGE_BACKEND_SENT:
+        backend = backend_service_name(entry)
+        details = status_details(entry)
+        if backend == CONTROL_TERMINAL_C1_BACKEND:
+            if details != EDGE_BACKEND_SENT:
+                balancer_failures.append(entry)
+            continue
+        trace = request_trace(entry)
+        if trace is not None:
+            edge_count_by_trace[trace] += 1
+        if details != EDGE_BACKEND_SENT:
             balancer_failures.append(entry)
             continue
         edge_sent_indices.append(index)
-        trace = request_trace(entry)
         status = request_status(entry)
         path = request_path(entry)
         window = request_window_ns(entry)
         if (
-            trace is None
+            backend not in {EDGE_BACKEND, None}
+            or trace is None
             or status is None
             or not 500 <= status < 600
             or path != SETTLE_UNVERSIONED_PATH
             or window is None
         ):
-            ineligible_edge_own.add(index)
             continue
-        edge_candidates.setdefault((trace, status), []).append((index, window[0], window[1]))
+        edge_sent_by_trace.setdefault(trace, []).append((index, status, window))
 
-    run_by_key: dict[tuple[str, int], list[tuple[int, int]]] = {}
+    run_count_by_trace: Counter[str] = Counter()
+    run_valid_by_trace: dict[str, list[tuple[int, tuple[int, int], dict[str, Any]]]] = {}
     for entry in cloud_run_entries:
         resource = entry.get("resource")
         if resource is not None:
             if not isinstance(resource, dict) or resource.get("type") != "cloud_run_revision":
                 continue
         trace = request_trace(entry)
+        if trace is None:
+            continue
         status = request_status(entry)
+        if status is not None and not 500 <= status < 600:
+            continue
+        run_count_by_trace[trace] += 1
         path = request_path(entry)
         window = request_window_ns(entry)
-        if (
-            trace is None
-            or status is None
-            or not 500 <= status < 600
-            or path != SETTLE_UNVERSIONED_PATH
-            or window is None
-        ):
+        if status is None or path != SETTLE_UNVERSIONED_PATH or window is None:
             continue
-        run_by_key.setdefault((trace, status), []).append(window)
+        run_valid_by_trace.setdefault(trace, []).append((status, window, entry))
 
     matched: set[int] = set()
-    for key, windows in edge_candidates.items():
-        runs = run_by_key.get(key)
-        if runs:
-            matched.update(_max_overlap_matches(windows, runs))
+    candidate_failures: list[dict[str, Any]] = []
+    for trace, candidates in edge_sent_by_trace.items():
+        if edge_count_by_trace[trace] != 1 or len(candidates) != 1:
+            continue
+        runs = run_valid_by_trace.get(trace)
+        if run_count_by_trace[trace] != 1 or not runs or len(runs) != 1:
+            continue
+        index, edge_status, (edge_start, edge_end) = candidates[0]
+        cr_status, (cr_start, cr_end), cr_entry = runs[0]
+        if edge_status != cr_status:
+            continue
+        if not (edge_start <= cr_start and cr_end <= edge_end):
+            continue
+        matched.add(index)
+        if candidate_revision is not None and cr_status != 503:
+            rev = revision_name(cr_entry)
+            if rev is None or rev == candidate_revision:
+                candidate_failures.append(cr_entry)
 
     edge_own_failures = [
         edge_entries[index]
         for index in edge_sent_indices
-        if index in ineligible_edge_own or index not in matched
+        if index not in matched
     ]
-    return balancer_failures, edge_own_failures, len(matched)
+    return balancer_failures, edge_own_failures, candidate_failures, len(matched)
+
+
+def pair_edge_5xx(
+    edge_entries: list[dict[str, Any]],
+    cloud_run_entries: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Separate load balancer settle 5xx into balancer-generated failures,
+    edge-originated failures, and Cloud Run 5xx passed on by the edge."""
+    balancer_failures, edge_own_failures, _candidate, passed_on = _evaluate_edge_5xx(
+        edge_entries, cloud_run_entries
+    )
+    return balancer_failures, edge_own_failures, passed_on
+
+
+def candidate_503s(
+    cloud_run_entries: list[dict[str, Any]],
+    candidate_revision: str,
+    cutoff: str,
+) -> list[dict[str, Any]]:
+    """Return settle 503 entries from cloud_run_entries belonging to
+    candidate_revision (or missing revision_name) that started at or before
+    cutoff, normalized to the candidate 503 read schema."""
+    cutoff_ns = parse_timestamp_ns(cutoff)
+    if cutoff_ns is None:
+        raise ValueError(f"invalid cutoff: {cutoff!r}")
+    found: list[dict[str, Any]] = []
+    for entry in cloud_run_entries:
+        resource = entry.get("resource")
+        if resource is not None:
+            if not isinstance(resource, dict) or resource.get("type") != "cloud_run_revision":
+                continue
+        if request_status(entry) != 503:
+            continue
+        rev = revision_name(entry)
+        if rev is not None and rev != candidate_revision:
+            continue
+        start_ns = parse_timestamp_ns(entry.get("timestamp"))
+        if start_ns is not None and start_ns > cutoff_ns:
+            continue
+        found.append({key: value for key, value in entry.items() if key != "resource"})
+    return found
 
 
 def merge(seen: list[dict[str, Any]], new: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -612,13 +730,30 @@ def main(argv: list[str]) -> int:
             print(f"unreadable gate input: {exc}", file=sys.stderr)
             return 2
         return 0
-    if len(argv) == 4 and argv[1] == "--edge-5xx":
+    if len(argv) == 3 and argv[1] == "--settle-route-timeout":
+        try:
+            print(settle_route_timeout_seconds(argv[2]))
+        except (OSError, ValueError) as exc:
+            print(f"unreadable gate input: {exc}", file=sys.stderr)
+            return 2
+        return 0
+    if len(argv) == 5 and argv[1] == "--candidate-503s":
+        try:
+            print(json.dumps(candidate_503s(_load(argv[2]), argv[3], argv[4])))
+        except (OSError, ValueError) as exc:
+            print(f"unreadable gate input: {exc}", file=sys.stderr)
+            return 2
+        return 0
+    if len(argv) in {4, 5} and argv[1] == "--edge-5xx":
         try:
             edge_entries, cloud_run_entries = _load(argv[2]), _load(argv[3])
         except (OSError, ValueError) as exc:
             print(f"unreadable gate input: {exc}", file=sys.stderr)
             return 2
-        balancer_failures, edge_own_failures, passed_on = pair_edge_5xx(edge_entries, cloud_run_entries)
+        candidate_rev = argv[4] if len(argv) == 5 else None
+        balancer_failures, edge_own_failures, candidate_failures, passed_on = _evaluate_edge_5xx(
+            edge_entries, cloud_run_entries, candidate_revision=candidate_rev,
+        )
         print(
             f"edge settle 5xx: {len(edge_entries)}, passed on from Cloud Run: {passed_on}, "
             f"edge own: {len(edge_own_failures)}, balancer: {len(balancer_failures)}"
@@ -627,7 +762,15 @@ def main(argv: list[str]) -> int:
             http = entry.get("httpRequest") or {}
             print(
                 f"balancer 5xx: {entry.get('timestamp')} {http.get('requestUrl')} "
-                f"{http.get('status')} statusDetails={status_details(entry) or '-'} "
+                f"{http.get('status')} backend={backend_service_name(entry) or '-'} "
+                f"statusDetails={status_details(entry) or '-'} "
+                f"trace={entry.get('trace') or '-'}"
+            )
+        for entry in candidate_failures:
+            http = entry.get("httpRequest") or {}
+            print(
+                f"candidate settle 5xx: {entry.get('timestamp')} {http.get('requestUrl')} "
+                f"{http.get('status')} revision={revision_name(entry) or '-'} "
                 f"trace={entry.get('trace') or '-'}"
             )
         for entry in edge_own_failures:
@@ -638,6 +781,8 @@ def main(argv: list[str]) -> int:
             )
         if balancer_failures:
             return 3
+        if candidate_failures:
+            return 4
         if edge_own_failures:
             return 1
         return 0

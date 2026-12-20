@@ -314,7 +314,7 @@ func Defaults() Config {
 		CompareRecords: true,
 		Compare: auditor.CompareConfig{Window: 10 * time.Minute, Delay: 10 * time.Minute, Check: time.Minute,
 			Lookback: time.Hour, PageSize: 100, BatchSize: 100, Rate: 200, Deadline: auditor.StoreDeadline},
-		Stopping: 25 * time.Second,
+		Stopping: defaultStopping,
 		HandOff:  10 * time.Second,
 	}
 }
@@ -746,7 +746,11 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	// node's is about them (docs/design/fast-admission-terminals.md section 5.1).
 	var settles *edge.SettleConfig
 	if snapshot.URL != nil && policy.URL != nil {
-		settles = &edge.SettleConfig{Rows: s, Records: s}
+		settles = &edge.SettleConfig{
+			Rows:    s,
+			Records: s,
+			LogDiff: func(line string) { writeError(alertOutput, line) },
+		}
 	}
 	e, err := newEdge(edge.Config{Token: cfg.Edge.Token, Upstream: upstream, Boots: storeBoots{s},
 		BootWait: cfg.Edge.BootWait, BootAttempt: cfg.Edge.BootAttempt,
@@ -773,11 +777,14 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	if cfg.edgeMade != nil {
 		cfg.edgeMade(e)
 	}
-	// The snapshot's and the policy's polls and the shadow comparator,
-	// beside the server and never in its way; with none configured this
-	// returns at once.
+	// The snapshot's and the policy's polls, the shadow comparator, and the
+	// settles minute worker, beside the server and never in its way; with none
+	// configured this returns at once.
+	edgeRunCtx, stopEdgeRun := context.WithCancel(p.ctx)
+	edgeRunDone := make(chan struct{})
 	p.run("edge snapshot", func(ctx context.Context) error {
-		e.Run(ctx)
+		defer close(edgeRunDone)
+		e.Run(edgeRunCtx)
 		return nil
 	})
 	p.whenLeaving(func() { p.retiring.Store(true) })
@@ -786,6 +793,7 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	srv := &http.Server{Handler: handlers.wrap(e), ReadHeaderTimeout: 5 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return requests }}
 	p.run("edge", func(ctx context.Context) error {
+		defer stopEdgeRun()
 		served := make(chan error, 1)
 		go func() { served <- srv.Serve(ln) }()
 		var err error
@@ -822,8 +830,16 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 		// What the decide shadow follows ends with its requests; its reads
 		// end with them, and then the cache may close.
 		e.WaitDecideShadow()
-		// So do the settles worked out beside Python.
-		e.WaitSettles()
+		// Stop the edge's background workers (including the settles minute
+		// worker) and wait for them to return before the final settle drain so
+		// no periodic retry or flush can race WaitSettles or write after last=1.
+		stopEdgeRun()
+		<-edgeRunDone
+		// Bound the final retry of pending settle differences so the drain and
+		// last totals line finish well inside FailStop.
+		drainCtx, cancelDrain := context.WithTimeout(context.Background(), settleDrainBound(p.failStop, cfg.Stopping))
+		e.WaitSettles(drainCtx)
+		cancelDrain()
 		// The timed passes' last counts, after their queued lines, once no
 		// handler can time another (pass_timing.go).
 		e.FlushPasses()
@@ -962,6 +978,10 @@ func (p *parts) serving() bool {
 	return !p.retiring.Load() && p.ctx.Err() == nil
 }
 
+// defaultStopping is Defaults().Stopping: past the load balancer's 24 s
+// route timeout so in-flight requests finish before connections close.
+const defaultStopping = 25 * time.Second
+
 // FailStop bounds how long a failed process takes to exit. A part's
 // failure stops the others, and the process exits once each has returned;
 // a part wedged in a call that does not heed its context would keep it
@@ -973,6 +993,29 @@ func (p *parts) serving() bool {
 // the exit loses nothing another member needs; 40 s is past that, and
 // past the HTTP servers' Stopping and what the edge ends after it.
 const FailStop = 40 * time.Second
+
+// settleDrainBound bounds WaitSettles's final retry of pending settle
+// differences at shutdown so the HTTP drain, other post-handler waits, the
+// retry, and the final totals line finish within FailStop.
+func settleDrainBound(failStop, stopping time.Duration) time.Duration {
+	if failStop <= 0 {
+		failStop = FailStop
+	}
+	if stopping <= 0 || stopping >= failStop {
+		stopping = defaultStopping
+	}
+	rem := failStop - stopping
+	if rem <= 0 {
+		return 0
+	}
+	// Reserve two thirds of the post-Stopping gap for WaitDecide,
+	// WaitLeasedInserts, WaitDecideShadow, and the final totals line.
+	bound := rem / 3
+	if def := (FailStop - defaultStopping) / 3; bound > def {
+		bound = def
+	}
+	return bound
+}
 
 // fail ends the process with err, the first failure kept; the first arms
 // the process's exit (FailStop).
@@ -1695,6 +1738,12 @@ func writeAlertOf(w io.Writer, subject, what, kind string) {
 	// agent's special field included, is parsed but outranked by the
 	// priority (seen in Cloud Logging as INFO alerts, 2026-10-14).
 	fmt.Fprintln(w, "<3>"+string(line))
+}
+
+// writeError writes an error-severity line with journald's "<3>" priority
+// prefix, the same way writeAlertOf writes alerts, keeping the line unchanged.
+func writeError(w io.Writer, line string) {
+	fmt.Fprintln(w, "<3>"+line)
 }
 
 // ownerTallyLine is the owner's period line: what its records waited from

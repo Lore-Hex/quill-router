@@ -3104,3 +3104,33 @@ def test_edge_settles_four_keys_publish_and_five_keys_fail_at_start(key, tmp_pat
     five = {k.kid: f"{k.iss}~{k.public_key_b64url}" for _, k in signers}
     with pytest.raises(ValidationError, match="TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS"):
         _settings(key, **{**base, "async_settle_ticket_kid": ""}, async_settle_ticket_public_keys=json.dumps(five))
+
+
+def test_edge_settles_epoch_at_max_int64_publishes_and_two_to_63_fails_at_start(key, tmp_path: Path) -> None:
+    """An epoch of 2**63 - 1 starts and publishes cleanly; 2**63 fails at
+    Settings startup rather than when the policy is built."""
+    from trusted_router.services.async_settle import load_runtime
+
+    signer, _ = VECTORS.ticket_key_pair(40, "key-epoch")
+    pem_path = tmp_path / "ticket.pem"
+    pem_path.write_bytes(signer.private.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+    ))
+    base: dict[str, Any] = {
+        "async_settle_enabled": True, "async_settle_protection": True,
+        "fastpath_full_record": True, "fastpath_marked_settles": True,
+        "fastpath_edge_settles": True,
+        "async_settle_ticket_private_key_file": str(pem_path),
+        "async_settle_ticket_kid": "key-epoch",
+        "async_settle_ticket_issuer": "https://api.trustedrouter.com",
+        "async_settle_ticket_audience": "router-settlement",
+    }
+    max_epoch = (1 << 63) - 1
+    ok_settings = _settings(key, **base, async_settle_authority_epoch=max_epoch)
+    rt = load_runtime(ok_settings, None)
+    body = _publisher(ok_settings, Clock(T0), runtime=lambda: rt).current().body
+    parsed = parse_edge_policy(body)
+    assert parsed.fastpath_edge_settles is not None
+    assert parsed.fastpath_edge_settles.epoch == max_epoch
+    with pytest.raises(ValidationError, match="TR_ASYNC_SETTLE_AUTHORITY_EPOCH"):
+        _settings(key, **base, async_settle_authority_epoch=1 << 63)

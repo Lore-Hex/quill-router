@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -199,6 +203,183 @@ func TestReadVectors(t *testing.T) {
 	for check, reason := range pythonCheckToReason {
 		if seenReasons[reason] == 0 {
 			t.Errorf("reason %q (Python check %q) was not exercised by any vector", reason, check)
+		}
+	}
+}
+
+// directReasonTests lists every Reason that is not produced by any generated
+// vector fixture, naming the Go test (and subtest) that covers it directly.
+var directReasonTests = map[Reason]string{
+	ReasonNoProviderName: "TestComposeGoBoundaryRules/provider_display_name",
+	ReasonUnrecordable:   "TestComposeGoBoundaryRules/unrecordable_settle_fields",
+	ReasonRecordTooLarge: "TestComposeGoBoundaryRules/full_record_max_bytes_exact_boundary",
+}
+
+func declaredReasons(t *testing.T) map[Reason]string {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "reason.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse reason.go: %v", err)
+	}
+	found := map[Reason]string{}
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, ident := range vs.Names {
+				if i >= len(vs.Values) {
+					t.Fatalf("reason.go: const %s has no explicit value", ident.Name)
+				}
+				lit, ok := vs.Values[i].(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					if call, ok := vs.Values[i].(*ast.CallExpr); ok && len(call.Args) == 1 {
+						lit, ok = call.Args[0].(*ast.BasicLit)
+					}
+					if !ok || lit == nil || lit.Kind != token.STRING {
+						t.Fatalf("reason.go: const %s is not a string literal", ident.Name)
+					}
+				}
+				val, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					t.Fatalf("reason.go: unquote %s: %v", ident.Name, err)
+				}
+				r := Reason(val)
+				if prev, dup := found[r]; dup {
+					t.Fatalf("reason.go: duplicate reason value %q for %s and %s", r, prev, ident.Name)
+				}
+				found[r] = ident.Name
+			}
+		}
+	}
+	if len(found) == 0 {
+		t.Fatal("no Reason constants found in reason.go")
+	}
+	return found
+}
+
+func packageTestExists(t *testing.T, target string) bool {
+	t.Helper()
+	funcName, subtest, hasSub := strings.Cut(target, "/")
+	if !strings.HasPrefix(funcName, "Test") {
+		return false
+	}
+	matches, err := filepath.Glob("*_test.go")
+	if err != nil {
+		t.Fatalf("glob test files: %v", err)
+	}
+	fset := token.NewFileSet()
+	for _, path := range matches {
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || fn.Name.Name != funcName || fn.Body == nil || !isTestingTFunc(fn) {
+				continue
+			}
+			if !hasSub {
+				return true
+			}
+			foundSub := false
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok || len(call.Args) < 2 {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "Run" {
+					return true
+				}
+				lit, ok := call.Args[0].(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					return true
+				}
+				name, err := strconv.Unquote(lit.Value)
+				if err == nil && name == subtest {
+					foundSub = true
+					return false
+				}
+				return true
+			})
+			if foundSub {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isTestingTFunc(fn *ast.FuncDecl) bool {
+	if fn.Type.Params == nil || len(fn.Type.Params.List) != 1 || fn.Type.Results != nil {
+		return false
+	}
+	param := fn.Type.Params.List[0]
+	if len(param.Names) > 1 {
+		return false
+	}
+	star, ok := param.Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := star.X.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	return ok && pkg.Name == "testing" && sel.Sel.Name == "T"
+}
+
+func TestDeclaredReasonsCovered(t *testing.T) {
+	declared := declaredReasons(t)
+	coveredByVectors := map[Reason]bool{}
+
+	for _, tc := range loadVectors(t) {
+		r, ok := pythonCheckToReason[tc.Refused]
+		if !ok {
+			t.Fatalf("unknown Python check %q in async_settle_bodies_v1.json", tc.Refused)
+		}
+		coveredByVectors[r] = true
+	}
+	for _, c := range loadSettleCases(t) {
+		if c.Expect.Ask != nil {
+			coveredByVectors[ReasonNone] = true
+			continue
+		}
+		if c.Expect.Refusal != nil {
+			coveredByVectors[Reason(c.Expect.Refusal.Reason)] = true
+		}
+	}
+
+	for r, constName := range declared {
+		if coveredByVectors[r] {
+			continue
+		}
+		testName, ok := directReasonTests[r]
+		if !ok {
+			t.Errorf("declared reason %s (%q) is not covered by any generated vector or directReasonTests", constName, r)
+			continue
+		}
+		if !packageTestExists(t, testName) {
+			t.Errorf("directReasonTests[%s] names %q, which does not exist in package tests", constName, testName)
+		}
+	}
+	for r, testName := range directReasonTests {
+		if _, ok := declared[r]; !ok {
+			t.Errorf("directReasonTests lists undeclared reason %q", r)
+		}
+		if coveredByVectors[r] {
+			t.Errorf("directReasonTests lists %q, which is already covered by generated vectors", r)
+		}
+		if !packageTestExists(t, testName) {
+			t.Errorf("directReasonTests[%q] names %q, which does not exist in package tests", r, testName)
 		}
 	}
 }

@@ -28,6 +28,16 @@ def test_authorize_route_has_an_explicit_deadline_above_billing_budget() -> None
     assert seconds < enclave_response_header_seconds
 
 
+SETTLE_WEIGHT_STEPS = frozenset({0, 1, 5, 50, 100})
+
+
+def _settle_weight(edge_backend_source: str) -> int:
+    uncommented = re.sub(r"^\s*#.*$", "", edge_backend_source, flags=re.MULTILINE)
+    matches = re.findall(r"^\s*fastpath_edge_settle_weight\s*=\s*(-?\d+)\s*$", uncommented, re.MULTILINE)
+    assert len(matches) == 1, matches
+    return int(matches[0], 10)
+
+
 def test_settle_route_has_an_explicit_deadline_and_keeps_existing_rule_indices() -> None:
     source = (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
     source = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
@@ -62,10 +72,35 @@ def test_settle_route_has_an_explicit_deadline_and_keeps_existing_rule_indices()
         ("google_compute_backend_service.control_terminal_c1.id", "100 - local.fastpath_edge_settle_weight"),
         ("google_compute_backend_service.fastpath_edge.id", "local.fastpath_edge_settle_weight"),
     ]
-    edge_backend = re.sub(
-        r"^\s*#.*$", "", (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8"), flags=re.MULTILINE
-    )
-    assert re.findall(r"^\s*fastpath_edge_settle_weight\s*=\s*(\d+)\s*$", edge_backend, re.MULTILINE) == ["0"]
+    edge_backend = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
+    assert _settle_weight(edge_backend) in SETTLE_WEIGHT_STEPS
+
+
+def test_settle_weight_accepts_every_runbook_step_and_rejects_other_weights() -> None:
+    source = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
+    configured = _settle_weight(source)
+    assert configured in SETTLE_WEIGHT_STEPS
+    for step in sorted(SETTLE_WEIGHT_STEPS):
+        updated, count = re.subn(
+            rf"^(\s*fastpath_edge_settle_weight\s*=\s*){configured}(\s*)$",
+            rf"\g<1>{step}\g<2>",
+            source,
+            flags=re.MULTILINE,
+        )
+        assert count == 1
+        if step != configured:
+            assert updated != source
+        assert _settle_weight(updated) in SETTLE_WEIGHT_STEPS
+    for invalid in (-1, 2, 10, 25, 101):
+        updated, count = re.subn(
+            rf"^(\s*fastpath_edge_settle_weight\s*=\s*){configured}(\s*)$",
+            rf"\g<1>{invalid}\g<2>",
+            source,
+            flags=re.MULTILINE,
+        )
+        assert count == 1
+        assert updated != source
+        assert _settle_weight(updated) not in SETTLE_WEIGHT_STEPS
 
 
 def test_authorize_rule_is_byte_for_byte_unchanged() -> None:
@@ -89,12 +124,15 @@ def test_terminal_backend_matches_reviewed_control_subset() -> None:
         "protocol": control["protocol"],
         "load_balancing_scheme": control["loadBalancingScheme"],
         "enable": control["logConfig"]["enable"],
-        "sample_rate": control["logConfig"]["sampleRate"],
         "optional_mode": control["logConfig"]["optionalMode"],
     }.items():
         assert re.search(rf"\b{field}\s*=\s*{re.escape(json.dumps(value))}(?:\s|$)", source), field
     # Reviewed exceptions: CDN off, and so no compression mode (the API takes
-    # one only with CDN on); serverless timeout omitted (API reports 30).
+    # one only with CDN on); serverless timeout omitted (API reports 30);
+    # log sample_rate is 1.0 so balancer-generated failures on the 24 s settle
+    # route are never sampled out (fast successes are sampled in logging_sampling.tf).
+    assert control["logConfig"]["sampleRate"] == 0.1
+    assert re.search(r"\bsample_rate\s*=\s*1\.0(?:\s|$)", source)
     # Optional/computed port name is omitted; serverless NEGs forbid health checks.
     assert control["timeoutSec"] == 30 and control["portName"] == "http"
     assert control["enableCDN"] is True and control["compressionMode"] == "AUTOMATIC"

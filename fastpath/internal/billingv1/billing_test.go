@@ -3,7 +3,10 @@ package billingv1
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -184,4 +187,151 @@ func TestDirectGoValuesValidated(t *testing.T) {
 	if err = ValidateEnvelope(s, envelope); err == nil {
 		t.Fatal("invalid Go envelope")
 	}
+}
+
+func TestDecodeCollectionBoundsStopEarly(t *testing.T) {
+	const wide = 500
+
+	t.Run("wide_empty_candidates", func(t *testing.T) {
+		elems := make([]string, wide)
+		for i := range elems {
+			elems[i] = "{}"
+		}
+		raw := snapshotText(elems...)
+		var data snapshotData
+		var counts decodeCounts
+		err := parseModelCounted(raw, &data, "invalid_snapshot", &counts)
+		var typed *Error
+		if !errors.As(err, &typed) || typed.Code != "invalid_snapshot" {
+			t.Fatalf("want invalid_snapshot, got %v", err)
+		}
+		if counts.sliceElements > maxCollectionLen {
+			t.Fatalf("decoded %d candidate elements, want at most %d", counts.sliceElements, maxCollectionLen)
+		}
+	})
+
+	t.Run("wide_valid_candidates", func(t *testing.T) {
+		elems := make([]string, wide)
+		for i := range elems {
+			model := fmt.Sprintf("openai/m-%04d", i)
+			ep := model + "@openai/prepaid"
+			elems[i] = candidateText(ep, `"openai"`, model, "includes_cache")
+		}
+		raw := snapshotText(elems...)
+		var data snapshotData
+		var counts decodeCounts
+		err := parseModelCounted(raw, &data, "invalid_snapshot", &counts)
+		var typed *Error
+		if !errors.As(err, &typed) || typed.Code != "invalid_snapshot" {
+			t.Fatalf("want invalid_snapshot, got %v", err)
+		}
+		if counts.sliceElements != maxCollectionLen {
+			t.Fatalf("decoded %d candidate elements, want exactly %d", counts.sliceElements, maxCollectionLen)
+		}
+	})
+
+	t.Run("wide_valid_tiers", func(t *testing.T) {
+		tiers := make([]string, wide)
+		for i := range tiers {
+			tiers[i] = fmt.Sprintf(
+				`{"max_prompt_tokens":%d,"rates":{"input_micro_per_million":1000,"cached_input_micro_per_million":500,"cache_creation_micro_per_million":1250,"output_micro_per_million":2000}}`,
+				i+1,
+			)
+		}
+		cand := strings.Replace(
+			candidateText("openai/m@openai/prepaid", `"openai"`, "openai/m", "includes_cache"),
+			`"tiers":[]`,
+			`"tiers":[`+strings.Join(tiers, ",")+`]`,
+			1,
+		)
+		raw := snapshotText(cand)
+		var data snapshotData
+		var counts decodeCounts
+		err := parseModelCounted(raw, &data, "invalid_snapshot", &counts)
+		var typed *Error
+		if !errors.As(err, &typed) || typed.Code != "invalid_snapshot" {
+			t.Fatalf("want invalid_snapshot, got %v", err)
+		}
+		// 1 candidate element plus at most 64 tier elements.
+		if counts.sliceElements != 1+maxCollectionLen {
+			t.Fatalf("decoded %d slice elements, want %d", counts.sliceElements, 1+maxCollectionLen)
+		}
+	})
+
+	t.Run("wide_unknown_object_fields", func(t *testing.T) {
+		members := make([]string, wide)
+		for i := range members {
+			members[i] = fmt.Sprintf(`"u%d":1`, i)
+		}
+		raw := []byte("{" + strings.Join(members, ",") + "}")
+		var data snapshotData
+		var counts decodeCounts
+		err := parseModelCounted(raw, &data, "invalid_snapshot", &counts)
+		var typed *Error
+		if !errors.As(err, &typed) || typed.Code != "invalid_snapshot" {
+			t.Fatalf("want invalid_snapshot, got %v", err)
+		}
+		if counts.objectFields > maxCollectionLen {
+			t.Fatalf("decoded %d object fields, want at most %d", counts.objectFields, maxCollectionLen)
+		}
+	})
+
+	t.Run("generic_decodeJSON_bounds", func(t *testing.T) {
+		elems := make([]string, wide)
+		for i := range elems {
+			elems[i] = "{}"
+		}
+		var arrCounts decodeCounts
+		if _, err := decodeJSONCounted([]byte("["+strings.Join(elems, ",")+"]"), &arrCounts); err == nil {
+			t.Fatal("expected error for wide array")
+		}
+		if arrCounts.sliceElements != maxCollectionLen {
+			t.Fatalf("decodeJSON decoded %d array elements, want %d", arrCounts.sliceElements, maxCollectionLen)
+		}
+
+		members := make([]string, wide)
+		for i := range members {
+			members[i] = fmt.Sprintf(`"k%d":1`, i)
+		}
+		var objCounts decodeCounts
+		if _, err := decodeJSONCounted([]byte("{"+strings.Join(members, ",")+"}"), &objCounts); err == nil {
+			t.Fatal("expected error for wide object")
+		}
+		if objCounts.objectFields != maxCollectionLen {
+			t.Fatalf("decodeJSON decoded %d object fields, want %d", objCounts.objectFields, maxCollectionLen)
+		}
+	})
+
+	t.Run("exact_limit_64_candidates_and_64_tiers_accepted", func(t *testing.T) {
+		tiers := make([]string, maxCollectionLen)
+		for i := range tiers {
+			tiers[i] = fmt.Sprintf(
+				`{"max_prompt_tokens":%d,"rates":{"input_micro_per_million":1000,"cached_input_micro_per_million":500,"cache_creation_micro_per_million":1250,"output_micro_per_million":2000}}`,
+				i+1,
+			)
+		}
+		tierJSON := `"tiers":[` + strings.Join(tiers, ",") + `]`
+		cands := make([]string, maxCollectionLen)
+		for i := range cands {
+			model := fmt.Sprintf("openai/m-%04d", i)
+			ep := model + "@openai/prepaid"
+			cands[i] = strings.Replace(
+				candidateText(ep, `"openai"`, model, "includes_cache"),
+				`"tiers":[]`,
+				tierJSON,
+				1,
+			)
+		}
+		raw := snapshotText(cands...)
+		s, err := ParseSnapshot(raw)
+		if err != nil {
+			t.Fatalf("64 candidates with 64 tiers failed: %v", err)
+		}
+		if len(s.Candidates()) != maxCollectionLen || len(s.Candidates()[0].Tiers) != maxCollectionLen {
+			t.Fatalf("unexpected lengths: %d candidates, %d tiers", len(s.Candidates()), len(s.Candidates()[0].Tiers))
+		}
+		if _, err := CanonicalBytes(s); err != nil {
+			t.Fatalf("CanonicalBytes on 64x64 snapshot failed: %v", err)
+		}
+	})
 }

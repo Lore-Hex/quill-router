@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -672,6 +673,11 @@ func testATerminalTheOwnerDoesNotTakeGoesToTheDrainLog(t *testing.T) {
 // Where Settle would write the drain log, it writes nothing, and answers Failed
 // and why.
 func TestASettleAskedOfItsOwnerAloneIsNeverInTheDrainLog(t *testing.T) {
+	bubble.Test(t, testASettleAskedOfItsOwnerAloneIsNeverInTheDrainLog)
+}
+
+func testASettleAskedOfItsOwnerAloneIsNeverInTheDrainLog(t *testing.T) {
+	synctest.Wait()
 	ctx := context.Background()
 	_, sealed := envelope(t)
 	s := settle(sealed)
@@ -679,6 +685,7 @@ func TestASettleAskedOfItsOwnerAloneIsNeverInTheDrainLog(t *testing.T) {
 	for name, c := range map[string]struct {
 		owner       OwnerTerminalAnswer
 		unreachable bool
+		holding     bool
 		want        TerminalAnswer
 		cause       string
 	}{
@@ -688,9 +695,13 @@ func TestASettleAskedOfItsOwnerAloneIsNeverInTheDrainLog(t *testing.T) {
 		"failed":             {owner: OwnerTerminalAnswer{Status: Failed}, want: TerminalAnswer{Status: Failed}},
 		"past its cutoff":    {owner: OwnerTerminalAnswer{Status: PastCutoff}, want: TerminalAnswer{Status: Failed}, cause: "past_cutoff"},
 		"an owner not there": {unreachable: true, want: TerminalAnswer{Status: Failed}, cause: "unreachable"},
+		"an owner holding":   {holding: true, want: TerminalAnswer{Status: Failed}, cause: "unreachable"},
 	} {
 		f := newDoor(t, 1)
 		f.owners.terminal, f.owners.unreachable["node-b"] = c.owner, c.unreachable
+		if c.holding {
+			f.owners.holding = map[string]bool{"node-b": true}
+		}
 		got, cause := f.door.SettleByOwner(ctx, s)
 		if !reflect.DeepEqual(got, c.want) || cause != c.cause {
 			t.Errorf("%s: %+v because %q, want %+v because %q", name, got, cause, c.want, c.cause)

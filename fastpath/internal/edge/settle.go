@@ -51,6 +51,9 @@ type SettleConfig struct {
 	AtOnce int
 	// ReadWithin is how long the read of a settle's row may take, a second when 0.
 	ReadWithin time.Duration
+	// LogDiff, when set, writes a formatted settle difference line at error
+	// severity (for example with journald's <3> priority prefix at byte 0).
+	LogDiff func(line string)
 }
 
 // SettleRows reads the row of a settle's authorization (store.Store).
@@ -88,6 +91,7 @@ type settles struct {
 	cfg             SettleConfig
 	clock           func() time.Time
 	logf            func(string, ...any)
+	logDiffLine     func(string)
 	every           time.Duration
 	process         string
 	slots           chan struct{}
@@ -95,12 +99,18 @@ type settles struct {
 	answerWait      time.Duration
 	dispositionWait time.Duration
 
+	flushMu     sync.Mutex
+	flushedLast bool
+
 	mu     sync.Mutex
 	period settleTally
 	// totals is what this process's settles came to since it started, each
 	// counted as it arrives and by one word as it ends (docs/design/
 	// fast-admission-terminals.md, section 8.1, "A day that counts").
-	totals   map[string]int64
+	totals map[string]int64
+	// heldBack counts the ends of settles the edge would have answered but
+	// for their id (step 11's held-back hundredth). They stay in totals too.
+	heldBack map[string]int64
 	pending  []pendingRecordDiff
 	retrying int
 
@@ -129,10 +139,15 @@ func newSettles(cfg SettleConfig, clock func() time.Time, logf func(string, ...a
 	if _, err := rand.Read(proc[:]); err != nil {
 		return nil, err
 	}
+	logDiffLine := cfg.LogDiff
+	if logDiffLine == nil {
+		logDiffLine = func(line string) { logf("<3>%s", line) }
+	}
 	return &settles{
 		cfg:             cfg,
 		clock:           clock,
 		logf:            logf,
+		logDiffLine:     logDiffLine,
 		every:           every,
 		process:         hex.EncodeToString(proc[:]),
 		slots:           make(chan struct{}, cfg.AtOnce),
@@ -140,14 +155,16 @@ func newSettles(cfg SettleConfig, clock func() time.Time, logf func(string, ...a
 		dispositionWait: max(settleDispositionWait, cfg.ReadWithin),
 		period:          newSettleTally(),
 		totals:          map[string]int64{},
+		heldBack:        map[string]int64{},
 	}, nil
 }
 
 // settleReq counts one request's end, the first that is said.
 type settleReq struct {
-	s      *settles
-	number int64
-	once   sync.Once
+	s        *settles
+	number   int64
+	heldBack bool
+	once     sync.Once
 }
 
 func (s *settles) beginRequest() *settleReq {
@@ -168,7 +185,7 @@ func (r *settleReq) finish(authID, end string) {
 		if authID == "" {
 			authID = "-"
 		}
-		word, number := r.s.recordEnd(end)
+		word, number := r.s.recordEnd(end, r.heldBack)
 		if settleApart(word) {
 			r.s.logf("fastpath.settle_apart process=%s end=%s number=%d authorization_id=%s",
 				r.s.process, word, number, authID)
@@ -199,7 +216,7 @@ func (s *settles) countWire(wire string, noRules bool) {
 
 // recordEnd counts an end, and says the word that the totals have it by and how
 // many of that word there are now.
-func (s *settles) recordEnd(end string) (word string, number int64) {
+func (s *settles) recordEnd(end string, heldBack bool) (word string, number int64) {
 	head, rest, hasDot := strings.Cut(end, ".")
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -219,6 +236,9 @@ func (s *settles) recordEnd(end string) (word string, number int64) {
 		word = head + ".other"
 	}
 	s.totals[word]++
+	if heldBack {
+		s.heldBack[word]++
+	}
 	return word, s.totals[word]
 }
 
@@ -234,7 +254,7 @@ func (s *settles) acquire() bool {
 func (s *settles) release() { <-s.slots }
 
 // run retries pending record diffs and logs the period's counts each flush,
-// until ctx ends. WaitSettles writes the last ones.
+// until ctx ends. WaitSettles writes the last ones after run returns.
 func (s *settles) run(ctx context.Context) {
 	ticker := time.NewTicker(s.every)
 	defer ticker.Stop()
@@ -243,44 +263,57 @@ func (s *settles) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.retryPendingDiffs(false)
+			s.retryPendingDiffs(ctx, false)
+			if ctx.Err() != nil {
+				return
+			}
 			s.flush(false)
 		}
 	}
 }
 
 // WaitSettles waits for every settle that arrived to have its end, then writes the
-// differences that still waited for a record, the period's last counts and the
-// totals, with last=1 to say that nothing comes after them. It is called at shutdown, as WaitDecideShadow is: once the edge's
-// handlers have returned, so that none can begin another settle, and before the
+// differences that still waited for a record (bounded by ctx), the period's last
+// counts and the totals, with last=1 to say that nothing comes after them. It is
+// called at shutdown, as WaitDecideShadow is: once the edge's handlers and Run
+// have returned, so that none can begin another settle or flush, and before the
 // store's client closes.
-func (e *Edge) WaitSettles() {
+func (e *Edge) WaitSettles(ctx context.Context) {
 	if s := e.settles; s != nil {
 		s.inflight.Wait()
-		s.retryPendingDiffs(true)
+		s.retryPendingDiffs(ctx, true)
 		s.flush(true)
 	}
 }
 
 // flush writes the period's counts, which start again, and the totals, which are
-// whole in every line: the next has what a lost one had.
+// whole in every line: the next has what a lost one had. After last=1 is written,
+// no further line is written.
 func (s *settles) flush(last bool) {
-	// The time and the totals under the lock that a count takes: none comes between
-	// the two, so a line has exactly what was counted by its time.
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	if s.flushedLast {
+		return
+	}
+	// The time, totals and held-back counts are taken under the lock that a
+	// count takes: none comes between them, so a line has exactly what was
+	// counted by its time.
 	s.mu.Lock()
 	p := s.period
 	s.period = newSettleTally()
 	at := s.clock().UnixMilli()
 	totals := jsonOf(s.totals)
+	heldBack := jsonOf(s.heldBack)
 	s.mu.Unlock()
 	s.logf("fastpath edge settles: arrived=%d answered=%d wires=%s ends=%s reasons=%s",
 		p.arrived, p.answered, jsonOf(p.wires), jsonOf(p.ends), jsonOf(p.reasons))
 	ended := 0
 	if last {
 		ended = 1
+		s.flushedLast = true
 	}
-	s.logf(settlesTotalPrefix+"process=%s last=%d at_ms=%d totals=%s",
-		s.process, ended, at, totals)
+	s.logf(settlesTotalPrefix+"process=%s last=%d at_ms=%d totals=%s held_back=%s",
+		s.process, ended, at, totals, heldBack)
 }
 
 func settleWire(h http.Header) string {
@@ -340,29 +373,51 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request) bool {
 	edgeRules, hasRules := pol.SettleRules()
 	s.countWire(wire, wire == wireAsyncV1 && !hasRules)
 	hasBoot := len(r.Header.Values(BootHeader)) > 0 && !listedAsHopByHop(r.Header, BootHeader)
-	if wire != wireAsyncV1 || !hasRules || hasBoot {
+	if wire != wireAsyncV1 || hasBoot {
+		return false
+	}
+	if !hasRules {
+		req := s.beginRequest()
+		req.finish("-", "passed.no_rules")
+		s.inflight.Done()
 		return false
 	}
 
-	at := e.cfg.Clock()
 	snap := e.snapshot()
 	admitter := e.Admitter()
 	req := s.beginRequest()
 	handedOff := false
+	slotHeld := false
 	defer func() {
+		if slotHeld {
+			s.release()
+		}
 		if !handedOff {
 			req.finish("-", "failed.panic")
 			s.inflight.Done()
 		}
 	}()
 
+	// Ask for a comparison slot before reading the body so a busy node passes
+	// the request to Python unbuffered and logs failed.busy only afterwards.
+	if !s.acquire() {
+		defer req.finish("-", "failed.busy")
+		e.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, Absent)))
+		return true
+	}
+	slotHeld = true
+
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 	if err != nil {
+		slotHeld = false
+		s.release()
 		req.finish("-", "failed.body")
 		answer(w, http.StatusBadRequest, "The request body could not be read", "bad_request")
 		return true
 	}
 	if len(body) > maxBody {
+		slotHeld = false
+		s.release()
 		req.finish("-", "failed.body")
 		ctx := context.WithValue(r.Context(), verdictKey{}, Absent)
 		out := r.Clone(ctx)
@@ -370,33 +425,35 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request) bool {
 		e.proxy.ServeHTTP(w, out)
 		return true
 	}
-	if !s.acquire() {
-		req.finish("-", "failed.busy")
-		e.forwardSettle(w, r, body, nil)
-		return true
-	}
+	// Read the clock after the full body has arrived so a ticket that expired
+	// in transit is treated as expired, matching Python.
+	at := e.cfg.Clock()
 
 	rules := settleRulesOf(edgeRules)
 	if edgeRules.AnswerWorkspaces != nil || edgeRules.AnswerPercent != nil {
 		parsed, readReason, panicked := safeSettleRead(body, rules, at.Unix())
 		if panicked {
+			slotHeld = false
 			s.release()
 			req.finish("-", "failed.panic")
 			e.forwardSettle(w, r, body, nil)
 			return true
 		}
-		if parsed != nil && pol.AnswersSettles(parsed.WorkspaceID) &&
-			!marks.HeldBack(parsed.AuthorizationID, marks.StepAnswers) {
-			won, end := s.answer(r.Context(), parsed, pol, snap, admitter)
-			s.release()
-			if won != nil {
-				writeAnswer(w, http.StatusOK, won)
-				req.finish(parsed.AuthorizationID, "answered")
+		if parsed != nil && pol.AnswersSettles(parsed.WorkspaceID) {
+			if !marks.HeldBack(parsed.AuthorizationID, marks.StepAnswers) {
+				won, end := s.answer(r.Context(), parsed, pol, snap, admitter)
+				slotHeld = false
+				s.release()
+				if won != nil {
+					writeAnswer(w, http.StatusOK, won)
+					req.finish(parsed.AuthorizationID, "answered")
+					return true
+				}
+				req.finish(parsed.AuthorizationID, end)
+				e.forwardSettle(w, r, body, nil)
 				return true
 			}
-			req.finish(parsed.AuthorizationID, end)
-			e.forwardSettle(w, r, body, nil)
-			return true
+			req.heldBack = true
 		}
 		job := &settleJob{
 			body:       body,
@@ -412,6 +469,7 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request) bool {
 			answer:     make(chan settleAnswer, 1),
 		}
 		handedOff = true
+		slotHeld = false
 		go s.compare(job)
 		e.forwardSettle(w, r, body, job)
 		return true
@@ -428,6 +486,7 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request) bool {
 		answer:   make(chan settleAnswer, 1),
 	}
 	handedOff = true
+	slotHeld = false
 	go s.compare(job)
 	e.forwardSettle(w, r, body, job)
 	return true

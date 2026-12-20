@@ -67,10 +67,22 @@ var namespaceURL = [16]byte{
 	0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
 }
 
+// recordBuildStats counts work done while sizing and serializing full_record_v1
+// so tests can verify the 2 MiB limit stops before payloads are built.
+type recordBuildStats struct {
+	payloadsBuilt   int
+	bytesBuilt      int
+	tagEntriesSized int
+}
+
 // Compose is what the lease is asked with for a marked row's settle, and the answer to
 // the gateway once the lease says that it won. A settle or a row that it does not make
 // exactly as the router does has a reason instead.
 func Compose(s *Settle, row store.SettleRow, provider string) (*Ask, Reason) {
+	return composeWithStats(s, row, provider, nil)
+}
+
+func composeWithStats(s *Settle, row store.SettleRow, provider string, stats *recordBuildStats) (*Ask, Reason) {
 	if s == nil {
 		return nil, ReasonUnrecordable
 	}
@@ -106,7 +118,10 @@ func Compose(s *Settle, row store.SettleRow, provider string) (*Ask, Reason) {
 		return nil, ReasonUnrecordable
 	}
 
-	full, err := buildFullRecordV1(s, row, open, provider)
+	full, tooLarge, err := buildFullRecordV1(s, row, open, provider, stats)
+	if tooLarge {
+		return nil, ReasonRecordTooLarge
+	}
 	if err != nil {
 		return nil, ReasonUnrecordable
 	}
@@ -709,29 +724,74 @@ func validUsage(u billingv1.NormalizedUsage) bool {
 	return sum+u.CacheCreationTokens == u.TotalPromptTokens
 }
 
-func buildFullRecordV1(s *Settle, row store.SettleRow, open openRow, provider string) ([]byte, error) {
+func buildFullRecordV1(
+	s *Settle, row store.SettleRow, open openRow, provider string, stats *recordBuildStats,
+) ([]byte, bool, error) {
 	ended := pyjson.ISOFormat(row.CreatedAt.UTC())
 	generationID := s.GenerationID
 	requestID := "req-" + uuid5Hyphenated(row.AuthorizationID)
 	benchID := "bench-" + uuid5Hex(generationID)
 
-	authPayload, err := buildSettledAuthPayload(s, open, generationID)
-	if err != nil {
-		return nil, err
-	}
-	genPayload, err := buildGenerationPayload(s, row, open, provider, generationID, requestID, ended)
-	if err != nil {
-		return nil, err
-	}
-	activityPayload, err := buildActivityPayload(s, row, open, provider, generationID, requestID, ended)
-	if err != nil {
-		return nil, err
-	}
-	benchmarkPayload, err := buildBenchmarkPayload(s, row, open, provider, benchID, ended)
-	if err != nil {
-		return nil, err
+	authObj := settledAuthPayloadObject(s, open, generationID)
+	genObj := generationPayloadObject(s, row, open, provider, generationID, requestID, ended)
+	activityObj := activityPayloadObject(s, row, open, provider, generationID, requestID, ended)
+	benchmarkObj := benchmarkPayloadObject(s, row, open, provider, benchID, ended)
+
+	// Bound the encoded record size before serializing any sub-payload or the
+	// enclosing full record.
+	if _, fits := fullRecordV1EncodedLen(
+		s, row, open, generationID, benchID, ended,
+		authObj, genObj, activityObj, benchmarkObj,
+		FullRecordMaxBytes, stats,
+	); !fits {
+		return nil, true, nil
 	}
 
+	authPayload, err := pyjson.Canonical(authObj)
+	if err != nil {
+		return nil, false, err
+	}
+	noteBuilt(stats, len(authPayload))
+	genPayload, err := pyjson.Canonical(genObj)
+	if err != nil {
+		return nil, false, err
+	}
+	noteBuilt(stats, len(genPayload))
+	activityPayload, err := pyjson.Canonical(activityObj)
+	if err != nil {
+		return nil, false, err
+	}
+	noteBuilt(stats, len(activityPayload))
+	benchmarkPayload, err := pyjson.Canonical(benchmarkObj)
+	if err != nil {
+		return nil, false, err
+	}
+	noteBuilt(stats, len(benchmarkPayload))
+
+	top := fullRecordV1TopObject(
+		s, row, open, generationID, benchID, ended,
+		string(authPayload), string(genPayload), string(activityPayload), string(benchmarkPayload),
+	)
+	full, err := pyjson.Dumps(top, pyjson.Options{SortKeys: false, EnsureASCII: true})
+	if err != nil {
+		return nil, false, err
+	}
+	noteBuilt(stats, len(full))
+	return full, false, nil
+}
+
+func noteBuilt(stats *recordBuildStats, n int) {
+	if stats != nil {
+		stats.payloadsBuilt++
+		stats.bytesBuilt += n
+	}
+}
+
+func fullRecordV1TopObject(
+	s *Settle, row store.SettleRow, open openRow,
+	generationID, benchID, ended string,
+	authPayload, genPayload, activityPayload, benchmarkPayload string,
+) pyjson.Object {
 	var gwReqID any
 	if open.hasGatewayRequestID {
 		gwReqID = open.gatewayRequestID
@@ -746,7 +806,7 @@ func buildFullRecordV1(s *Settle, row store.SettleRow, open openRow, provider st
 	}
 
 	// Insertion order matches full_record_v1 in fastpath_settle.py.
-	top := pyjson.Object{
+	return pyjson.Object{
 		{Key: "v", Value: int64(1)},
 		{Key: "boot", Value: base64.StdEncoding.EncodeToString([]byte(open.stageDBootKid))},
 		{Key: "kind", Value: "settle"},
@@ -760,7 +820,7 @@ func buildFullRecordV1(s *Settle, row store.SettleRow, open openRow, provider st
 		{Key: "finished_at", Value: ended},
 		{Key: "authorization", Value: pyjson.Object{
 			{Key: "authorization_id", Value: row.AuthorizationID},
-			{Key: "payload", Value: string(authPayload)},
+			{Key: "payload", Value: authPayload},
 			{Key: "finalization_outcome", Value: "settled"},
 			{Key: "finalized_cost_microdollars", Value: s.Charge},
 			{Key: "gateway_request_id", Value: gwReqID},
@@ -770,25 +830,292 @@ func buildFullRecordV1(s *Settle, row store.SettleRow, open openRow, provider st
 			{Key: "workspace_id", Value: row.WorkspaceID},
 			{Key: "key_hash", Value: row.KeyHash},
 			{Key: "created_at", Value: ended},
-			{Key: "payload", Value: string(genPayload)},
+			{Key: "payload", Value: genPayload},
 		}},
 		{Key: "activity", Value: pyjson.Object{
 			{Key: "shard", Value: outboxShard("activity:"+generationID, activityOutboxShards)},
 			{Key: "event_id", Value: generationID},
 			{Key: "event_kind", Value: "activity"},
-			{Key: "payload", Value: string(activityPayload)},
+			{Key: "payload", Value: activityPayload},
 		}},
 		{Key: "benchmark", Value: pyjson.Object{
 			{Key: "shard", Value: outboxShard(benchID, benchmarkOutboxShards)},
 			{Key: "event_id", Value: benchID},
-			{Key: "payload", Value: string(benchmarkPayload)},
+			{Key: "payload", Value: benchmarkPayload},
 		}},
 		{Key: "key_usage", Value: keyUsage},
 	}
-	return pyjson.Dumps(top, pyjson.Options{SortKeys: false, EnsureASCII: true})
 }
 
-func buildSettledAuthPayload(s *Settle, open openRow, generationID string) ([]byte, error) {
+// fullRecordV1EncodedLen computes the exact byte length of full_record_v1
+// without serializing any payload, stopping as soon as the running total
+// exceeds limit.
+func fullRecordV1EncodedLen(
+	s *Settle, row store.SettleRow, open openRow,
+	generationID, benchID, ended string,
+	authObj, genObj, activityObj, benchmarkObj pyjson.Object,
+	limit int, stats *recordBuildStats,
+) (int, bool) {
+	// open.tags appears identically in authorization, generation and activity
+	// payloads, so measuring it once against limit/3 stops early on wide tags.
+	tagsNestedLen := 2 // "{}"
+	if len(open.tags) > 0 {
+		var ok bool
+		tagsNestedLen, ok = encodedTagsNestedLen(open.tags, limit/3, stats)
+		if !ok {
+			return limit + 1, false
+		}
+	}
+
+	rem := limit
+	authLen, ok := encodedPayloadObjectLen(authObj, tagsNestedLen, rem)
+	if !ok {
+		return limit + 1, false
+	}
+	rem -= authLen
+
+	genLen, ok := encodedPayloadObjectLen(genObj, tagsNestedLen, rem)
+	if !ok {
+		return limit + 1, false
+	}
+	rem -= genLen
+
+	activityLen, ok := encodedPayloadObjectLen(activityObj, tagsNestedLen, rem)
+	if !ok {
+		return limit + 1, false
+	}
+	rem -= activityLen
+
+	benchmarkLen, ok := encodedPayloadObjectLen(benchmarkObj, 0, rem)
+	if !ok {
+		return limit + 1, false
+	}
+	rem -= benchmarkLen
+
+	// Empty payload strings in topShell account for each payload's outer quotes.
+	topShell := fullRecordV1TopObject(s, row, open, generationID, benchID, ended, "", "", "", "")
+	shellLen, ok := encodedValueLen(topShell, false, rem)
+	if !ok {
+		return limit + 1, false
+	}
+	return authLen + genLen + activityLen + benchmarkLen + shellLen, true
+}
+
+func encodedTagsNestedLen(tags pyjson.Object, limit int, stats *recordBuildStats) (int, bool) {
+	total := 2 // '{' and '}'
+	if total > limit {
+		return total, false
+	}
+	for i, m := range tags {
+		if stats != nil {
+			stats.tagEntriesSized++
+		}
+		if i > 0 {
+			total++
+		}
+		kLen, ok := asciiStringLen(m.Key, true, limit-total)
+		if !ok {
+			return limit + 1, false
+		}
+		total += kLen + 1 // ':'
+		if total > limit {
+			return total, false
+		}
+		s, ok := m.Value.(string)
+		if !ok {
+			return limit + 1, false
+		}
+		vLen, ok := asciiStringLen(s, true, limit-total)
+		if !ok {
+			return limit + 1, false
+		}
+		total += vLen
+	}
+	return total, true
+}
+
+// encodedPayloadObjectLen measures an inner EnsureASCII canonical payload as
+// escaped inside the outer JSON string, substituting tagsNestedLen for its
+// top-level "tags" member.
+func encodedPayloadObjectLen(obj pyjson.Object, tagsNestedLen int, limit int) (int, bool) {
+	total := 2 // '{' and '}'
+	if total > limit {
+		return total, false
+	}
+	for i, m := range obj {
+		if i > 0 {
+			total++
+		}
+		kLen, ok := asciiStringLen(m.Key, true, limit-total)
+		if !ok {
+			return limit + 1, false
+		}
+		total += kLen + 1 // ':'
+		if total > limit {
+			return total, false
+		}
+		var vLen int
+		if m.Key == "tags" {
+			vLen = tagsNestedLen
+			if vLen > limit-total {
+				return limit + 1, false
+			}
+		} else {
+			vLen, ok = encodedValueLen(m.Value, true, limit-total)
+			if !ok {
+				return limit + 1, false
+			}
+		}
+		total += vLen
+	}
+	return total, true
+}
+
+func encodedValueLen(v any, nested bool, limit int) (int, bool) {
+	if limit < 0 {
+		return limit + 1, false
+	}
+	switch v := v.(type) {
+	case nil:
+		return 4, 4 <= limit
+	case bool:
+		if v {
+			return 4, 4 <= limit
+		}
+		return 5, 5 <= limit
+	case int64:
+		var buf [20]byte
+		n := len(strconv.AppendInt(buf[:0], v, 10))
+		return n, n <= limit
+	case float64:
+		n := len(pyjson.FormatFloat(v))
+		return n, n <= limit
+	case json.Number:
+		n := len(string(v))
+		return n, n <= limit
+	case string:
+		return asciiStringLen(v, nested, limit)
+	case []string:
+		total := 2
+		if total > limit {
+			return total, false
+		}
+		for i, item := range v {
+			if i > 0 {
+				total++
+			}
+			n, ok := asciiStringLen(item, nested, limit-total)
+			if !ok {
+				return limit + 1, false
+			}
+			total += n
+		}
+		return total, true
+	case []any:
+		total := 2
+		if total > limit {
+			return total, false
+		}
+		for i, item := range v {
+			if i > 0 {
+				total++
+			}
+			n, ok := encodedValueLen(item, nested, limit-total)
+			if !ok {
+				return limit + 1, false
+			}
+			total += n
+		}
+		return total, true
+	case pyjson.Object:
+		total := 2
+		if total > limit {
+			return total, false
+		}
+		for i, m := range v {
+			if i > 0 {
+				total++
+			}
+			kLen, ok := asciiStringLen(m.Key, nested, limit-total)
+			if !ok {
+				return limit + 1, false
+			}
+			total += kLen + 1
+			if total > limit {
+				return total, false
+			}
+			vLen, ok := encodedValueLen(m.Value, nested, limit-total)
+			if !ok {
+				return limit + 1, false
+			}
+			total += vLen
+		}
+		return total, true
+	default:
+		return limit + 1, false
+	}
+}
+
+// asciiStringLen computes the exact byte length of s encoded with
+// pyjson.Options{EnsureASCII: true}. When nested is true, it adds the extra
+// backslashes produced when that ASCII JSON text is itself JSON-encoded as a
+// string value inside the outer record.
+func asciiStringLen(s string, nested bool, limit int) (int, bool) {
+	quotes := 2
+	if nested {
+		quotes = 4
+	}
+	// Every valid UTF-8 byte expands to at least one byte in EnsureASCII JSON.
+	if len(s)+quotes > limit {
+		return limit + 1, false
+	}
+	n := quotes
+	for _, r := range s {
+		switch r {
+		case '"', '\\':
+			if nested {
+				n += 4
+			} else {
+				n += 2
+			}
+		case '\b', '\f', '\n', '\r', '\t':
+			if nested {
+				n += 3
+			} else {
+				n += 2
+			}
+		default:
+			switch {
+			case r < 0x20:
+				if nested {
+					n += 7
+				} else {
+					n += 6
+				}
+			case r > 0xffff:
+				if nested {
+					n += 14
+				} else {
+					n += 12
+				}
+			case r >= 0x7f:
+				if nested {
+					n += 7
+				} else {
+					n += 6
+				}
+			default:
+				n++
+			}
+		}
+		if n > limit {
+			return n, false
+		}
+	}
+	return n, true
+}
+
+func settledAuthPayloadObject(s *Settle, open openRow, generationID string) pyjson.Object {
 	out := make(pyjson.Object, 0, len(open.payload)+11)
 	for _, m := range open.payload {
 		// gateway_authorization_settled_statement excludes heartbeat fields;
@@ -817,10 +1144,10 @@ func buildSettledAuthPayload(s *Settle, open openRow, generationID string) ([]by
 	if open.hasRegion {
 		out = append(out, pyjson.Member{Key: "finalized_region", Value: open.region})
 	}
-	return pyjson.Canonical(out)
+	return out
 }
 
-func buildGenerationPayload(s *Settle, row store.SettleRow, open openRow, provider, generationID, requestID, ended string) ([]byte, error) {
+func generationPayloadObject(s *Settle, row store.SettleRow, open openRow, provider, generationID, requestID, ended string) pyjson.Object {
 	var region any
 	if open.hasRegion {
 		region = open.region
@@ -831,7 +1158,7 @@ func buildGenerationPayload(s *Settle, row store.SettleRow, open openRow, provid
 	}
 	// Matches generation_record_body(Generation) in storage_gcp_generation_records.py:
 	// every field but tool_calls and null rampart_byok_reference_microdollars.
-	return pyjson.Canonical(pyjson.Object{
+	return pyjson.Object{
 		{Key: "id", Value: generationID},
 		{Key: "request_id", Value: requestID},
 		{Key: "workspace_id", Value: row.WorkspaceID},
@@ -893,10 +1220,10 @@ func buildGenerationPayload(s *Settle, row store.SettleRow, open openRow, provid
 		{Key: "video_resolution", Value: nil},
 		{Key: "video_aspect_ratio", Value: nil},
 		{Key: "video_generate_audio", Value: nil},
-	})
+	}
 }
 
-func buildActivityPayload(s *Settle, row store.SettleRow, open openRow, provider, generationID, requestID, ended string) ([]byte, error) {
+func activityPayloadObject(s *Settle, row store.SettleRow, open openRow, provider, generationID, requestID, ended string) pyjson.Object {
 	var region any
 	if open.hasRegion {
 		region = open.region
@@ -909,7 +1236,7 @@ func buildActivityPayload(s *Settle, row store.SettleRow, open openRow, provider
 	if tags == nil {
 		tags = pyjson.Object{}
 	}
-	return pyjson.Canonical(pyjson.Object{
+	return pyjson.Object{
 		{Key: "generation_id", Value: generationID},
 		{Key: "request_id", Value: requestID},
 		{Key: "tenant_id", Value: analyticsSurrogate("workspace", row.WorkspaceID)},
@@ -962,10 +1289,10 @@ func buildActivityPayload(s *Settle, row store.SettleRow, open openRow, provider
 		{Key: "client_stream", Value: nil},
 		{Key: "client_failover_used", Value: nil},
 		{Key: "created_at", Value: ended},
-	})
+	}
 }
 
-func buildBenchmarkPayload(s *Settle, row store.SettleRow, open openRow, provider, benchID, ended string) ([]byte, error) {
+func benchmarkPayloadObject(s *Settle, row store.SettleRow, open openRow, provider, benchID, ended string) pyjson.Object {
 	// json_body(ProviderBenchmarkSample) omits every field whose value is None
 	// with a None default (including speed_tokens_per_second when elapsed is None).
 	obj := pyjson.Object{
@@ -989,7 +1316,7 @@ func buildBenchmarkPayload(s *Settle, row store.SettleRow, open openRow, provide
 	if open.hasRegion {
 		obj = append(obj, pyjson.Member{Key: "region", Value: open.region})
 	}
-	return pyjson.Canonical(obj)
+	return obj
 }
 
 func buildWonBody(s *Settle, authorizationID string) ([]byte, error) {
@@ -1071,11 +1398,17 @@ func validPyYear(t time.Time) bool {
 	return y >= 1 && y <= 9999
 }
 
-// parseEndOfLife matches _is_end_of_life in storage_gcp_request_records.py and
-// endsAt in auditor/compare_record.go.
+// parseEndOfLife matches _is_end_of_life in storage_gcp_request_records.py.
+// Python's datetime.fromisoformat requires a UTC offset strictly under 24 hours
+// in either direction, while Go's time.Parse accepts offsets of 24 hours or more.
 func parseEndOfLife(text string) (time.Time, bool) {
 	at, err := time.Parse(time.RFC3339Nano, text)
 	if err != nil || !validPyYear(at) || gwauth.EndOfLifeText(at) != text {
+		return time.Time{}, false
+	}
+	const daySeconds = 24 * 60 * 60
+	_, offset := at.Zone()
+	if offset <= -daySeconds || offset >= daySeconds {
 		return time.Time{}, false
 	}
 	return at, true

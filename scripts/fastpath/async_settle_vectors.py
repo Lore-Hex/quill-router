@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import itertools
 import json
 import sys
 from pathlib import Path
@@ -695,6 +696,10 @@ def cases() -> list[dict[str, Any]]:
     b["settlement_ticket"] = None
     add(_record_case("refuse_body_ticket_null", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
 
+    b = copy.deepcopy(good_body)
+    del b["settlement_ticket"]
+    add(_record_case("refuse_body_ticket_missing", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
+
     add(_record_case(
         "refuse_body_float_in_raw_usage",
         good_text.replace('"input_tokens":1000', '"input_tokens":1000.0').encode("utf-8"),
@@ -968,20 +973,51 @@ def cases() -> list[dict[str, Any]]:
     b["billing_snapshot"]["candidates"][0]["rates"]["input_micro_per_million"] += 1
     add(_record_case("refuse_snapshot_hash_mismatch", _encode(b), good_rules, BASE_NOW, expect_refused="snapshot_hash"))
 
-    # 9i. Excluded cohort refusals (exclusion).
+    # 9i. Excluded cohort refusals (exclusion): cohort gates, then all sixteen
+    # billing exclusion fields alone and in every pair (section 8.1).
     for name, field, value in (
         ("refuse_excluded_untyped", "typed", False),
         ("refuse_excluded_non_credits", "usage_type", "BYOK"),
         ("refuse_excluded_authority", "authority", "remote"),
         ("refuse_excluded_service_tier", "service_tier", "priority"),
-        ("refuse_excluded_app_markup", "app_markup", 1),
-        ("refuse_excluded_custom_model", "custom_model", True),
-        ("refuse_excluded_partner", "partner", True),
-        ("refuse_excluded_private_tier_basis", "private_tier_basis", True),
     ):
         b = copy.deepcopy(good_body)
         b["observed"][field] = value
         add(_record_case(name, _encode(b), good_rules, BASE_NOW, expect_refused="exclusion"))
+
+    billing_exclusions: tuple[tuple[str, int | bool], ...] = (
+        ("app_markup", 1),
+        ("custom_markup", 1),
+        ("receipt_fee", 1),
+        ("request_fee", 1),
+        ("custom_model", True),
+        ("user_model", True),
+        ("tool_cost", True),
+        ("search_cost", True),
+        ("image_cost", True),
+        ("video_cost", True),
+        ("partner", True),
+        ("liberty", True),
+        ("native_batch", True),
+        ("fusion", True),
+        ("polyphemus", True),
+        ("private_tier_basis", True),
+    )
+    for field, value in billing_exclusions:
+        b = copy.deepcopy(good_body)
+        b["observed"][field] = value
+        add(_record_case(f"refuse_excluded_{field}", _encode(b), good_rules, BASE_NOW, expect_refused="exclusion"))
+    for (field_a, val_a), (field_b, val_b) in itertools.combinations(billing_exclusions, 2):
+        b = copy.deepcopy(good_body)
+        b["observed"][field_a] = val_a
+        b["observed"][field_b] = val_b
+        add(_record_case(
+            f"refuse_excluded_pair_{field_a}_and_{field_b}",
+            _encode(b),
+            good_rules,
+            BASE_NOW,
+            expect_refused="exclusion",
+        ))
 
     # 9j. Decide route while off (decide_off).
     decide_body, _ = _build_good_parts(route_type="decide", streamed=False)

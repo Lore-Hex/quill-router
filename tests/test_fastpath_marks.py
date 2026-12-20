@@ -296,6 +296,7 @@ def _edge_settle_settings(**changes: Any) -> Settings:
     ({"fastpath_edge_settle_workspaces": ",".join(f"ws-{n}" for n in range(33))}, "invalid fast path edge settle"),
     ({"fastpath_edge_settle_percent": 101}, "less than or equal to 100"),
     ({"fastpath_edge_settle_percent": -1}, "greater than or equal to 0"),
+    ({"async_settle_authority_epoch": 1 << 63}, "TR_ASYNC_SETTLE_AUTHORITY_EPOCH"),
 ])
 def test_edge_settle_settings_that_cannot_hold_do_not_start(changes: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=message):

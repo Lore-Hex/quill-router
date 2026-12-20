@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -109,6 +110,7 @@ type caseAskRow struct {
 }
 
 type caseRefusal struct {
+	Stage      string `json:"stage"`
 	Reason     string `json:"reason"`
 	PythonRule string `json:"python_rule"`
 	StatusCode int    `json:"status_code"`
@@ -216,6 +218,86 @@ func (v caseSettle) toSettle() Settle {
 	}
 }
 
+// refusalStageKind reports whether a Python refusal stage occurred before the
+// authorization row was read (true) or during row checks (false), and verifies
+// that the recorded reason belongs to that stage.
+func refusalStageKind(t *testing.T, stage string, want Reason) bool {
+	t.Helper()
+	switch stage {
+	case "parse", "intent":
+		if want != ReasonBody {
+			t.Fatalf("stage %q expects reason %q, got %q", stage, ReasonBody, want)
+		}
+		return true
+	case "verify":
+		switch want {
+		case ReasonTicketForm, ReasonTicketSig, ReasonTicketClaims, ReasonAudience,
+			ReasonRefund, ReasonTicketBinding, ReasonSnapshotHash:
+			return true
+		default:
+			t.Fatalf("stage %q does not match reason %q", stage, want)
+		}
+	case "exclusion":
+		if want != ReasonExcluded {
+			t.Fatalf("stage %q expects reason %q, got %q", stage, ReasonExcluded, want)
+		}
+		return true
+	case "decide_off":
+		if want != ReasonDecideOff {
+			t.Fatalf("stage %q expects reason %q, got %q", stage, ReasonDecideOff, want)
+		}
+		return true
+	case "price":
+		if want != ReasonPrice && want != ReasonUsage {
+			t.Fatalf("stage %q does not match reason %q", stage, want)
+		}
+		return true
+	case "ticket_expired":
+		if want != ReasonExpired {
+			t.Fatalf("stage %q expects reason %q, got %q", stage, ReasonExpired, want)
+		}
+		return true
+	case "verify_ticket":
+		if want != ReasonEpoch && want != ReasonJournalRegion && want != ReasonAudience {
+			t.Fatalf("stage %q does not match reason %q", stage, want)
+		}
+		return true
+	case "unmarked":
+		if want != ReasonNotMarked {
+			t.Fatalf("stage %q expects reason %q, got %q", stage, ReasonNotMarked, want)
+		}
+		return false
+	case "read_row":
+		if want != ReasonNotAsWritten {
+			t.Fatalf("stage %q expects reason %q, got %q", stage, ReasonNotAsWritten, want)
+		}
+		return false
+	case "ticketed_row":
+		if want != ReasonNotTickets {
+			t.Fatalf("stage %q expects reason %q, got %q", stage, ReasonNotTickets, want)
+		}
+		return false
+	case "let_in":
+		if want != ReasonNotLetIn {
+			t.Fatalf("stage %q expects reason %q, got %q", stage, ReasonNotLetIn, want)
+		}
+		return false
+	case "settled":
+		if want != ReasonSettled {
+			t.Fatalf("stage %q expects reason %q, got %q", stage, ReasonSettled, want)
+		}
+		return false
+	case "record":
+		if want != ReasonUnrecordable && want != ReasonRecordTooLarge {
+			t.Fatalf("stage %q does not match reason %q", stage, want)
+		}
+		return false
+	default:
+		t.Fatalf("unknown refusal stage %q", stage)
+	}
+	return false
+}
+
 func TestComposeVectors(t *testing.T) {
 	cases := loadSettleCases(t)
 	var goodCount, refusedCount int
@@ -223,15 +305,17 @@ func TestComposeVectors(t *testing.T) {
 		t.Run(c.Name, func(t *testing.T) {
 			row := c.Row.toSettleRow(t)
 			s := c.Settle.toSettle()
-			// One that the row refuses may be refused by its body already.
-			if read, why := Read([]byte(c.Body), c.Rules.toRules(), c.Now); why == ReasonNone && *read != s ||
-				why != ReasonNone && c.Expect.Ask != nil {
-				t.Fatalf("read of its body: %+v %q, want %+v", read, why, s)
-			}
-			ask, reason := Compose(&s, row, c.ProviderName)
+			read, readReason := Read([]byte(c.Body), c.Rules.toRules(), c.Now)
 
 			if c.Expect.Ask != nil {
 				goodCount++
+				if readReason != ReasonNone || read == nil {
+					t.Fatalf("Read refused good case: reason=%q", readReason)
+				}
+				if *read != s {
+					t.Fatalf("Read settle mismatch:\ngot:  %+v\nwant: %+v", *read, s)
+				}
+				ask, reason := Compose(read, row, c.ProviderName)
 				exp := c.Expect.Ask
 				if reason != "" || ask == nil {
 					t.Fatalf("expected Ask, got reason=%q ask=%v", reason, ask)
@@ -301,11 +385,33 @@ func TestComposeVectors(t *testing.T) {
 			if c.Expect.Refusal == nil {
 				t.Fatalf("vector has neither ask nor refusal")
 			}
+			want := Reason(c.Expect.Refusal.Reason)
+			if refusalStageKind(t, c.Expect.Refusal.Stage, want) {
+				if read != nil {
+					t.Fatalf("expected nil Settle on Read refusal (%s), got %+v", c.Expect.Refusal.Stage, read)
+				}
+				if readReason != want {
+					t.Fatalf("Read reason mismatch for stage %q (%s): got %q want %q",
+						c.Expect.Refusal.Stage, c.Expect.Refusal.PythonRule, readReason, want)
+				}
+				return
+			}
+
+			// Row-stage refusal: Read must succeed before Compose checks the row.
+			if readReason != ReasonNone || read == nil {
+				t.Fatalf("row-stage refusal (%s) was refused early by Read: reason=%q",
+					c.Expect.Refusal.Stage, readReason)
+			}
+			if *read != s {
+				t.Fatalf("Read settle mismatch:\ngot:  %+v\nwant: %+v", *read, s)
+			}
+			ask, reason := Compose(read, row, c.ProviderName)
 			if ask != nil {
 				t.Errorf("expected nil Ask on refusal (%s), got non-nil Ask", c.Expect.Refusal.PythonRule)
 			}
-			if want := Reason(c.Expect.Refusal.Reason); reason != want {
-				t.Errorf("reason mismatch for %s: got %q want %q", c.Expect.Refusal.PythonRule, reason, want)
+			if reason != want {
+				t.Errorf("Compose reason mismatch for stage %q (%s): got %q want %q",
+					c.Expect.Refusal.Stage, c.Expect.Refusal.PythonRule, reason, want)
 			}
 		})
 	}
@@ -529,8 +635,6 @@ func runAuditorOnRecord(t *testing.T, row store.SettleRow, ask *Ask, full []byte
 func TestComposeGoodVectorsAcceptedByAuditor(t *testing.T) {
 	cases := loadSettleCases(t)
 	checked := 0
-	var firstRow store.SettleRow
-	var firstAsk *Ask
 	for _, c := range cases {
 		if c.Expect.Ask == nil {
 			continue
@@ -542,9 +646,6 @@ func TestComposeGoodVectorsAcceptedByAuditor(t *testing.T) {
 			ask, reason := Compose(&s, row, c.ProviderName)
 			if reason != "" || ask == nil {
 				t.Fatalf("Compose failed: reason=%q", reason)
-			}
-			if firstAsk == nil {
-				firstRow, firstAsk = row, ask
 			}
 			got, alerts := runAuditorOnRecord(t, row, ask, ask.Settle.Full)
 			if got.Unwritable != "" || got.Rows == nil {
@@ -573,17 +674,23 @@ func TestComposeGoodVectorsAcceptedByAuditor(t *testing.T) {
 	}
 
 	// Prove the auditor harness genuinely quarantines a tampered record.
+	// Build the case inside the subtest so it runs standalone with -run.
 	t.Run("tampered_record_quarantined", func(t *testing.T) {
+		s, row, provider := firstGoodVector(t)
+		ask, reason := Compose(&s, row, provider)
+		if reason != "" || ask == nil {
+			t.Fatalf("Compose failed: reason=%q", reason)
+		}
 		tampered := bytes.Replace(
-			firstAsk.Settle.Full,
+			ask.Settle.Full,
 			[]byte(`\"finalized_input_tokens\":100`),
 			[]byte(`\"finalized_input_tokens\":101`),
 			1,
 		)
-		if bytes.Equal(tampered, firstAsk.Settle.Full) {
+		if bytes.Equal(tampered, ask.Settle.Full) {
 			t.Fatalf("failed to mutate test record")
 		}
-		got, alerts := runAuditorOnRecord(t, firstRow, firstAsk, tampered)
+		got, alerts := runAuditorOnRecord(t, row, ask, tampered)
 		if got.Unwritable == "" || got.Rows != nil {
 			t.Fatalf("expected auditor to reject tampered record, got unwritable=%q rows=%v", got.Unwritable, got.Rows)
 		}
@@ -721,6 +828,19 @@ func TestComposeGoBoundaryRules(t *testing.T) {
 		}
 	})
 
+	t.Run("let_in_identity_over_128_runes", func(t *testing.T) {
+		s := baseSettle
+		s.Endpoint = strings.Repeat("e", 129)
+		if ask, reason := Compose(&s, baseRow, baseProvider); ask != nil || reason != ReasonNotLetIn {
+			t.Errorf("endpoint over 128: got ask=%v reason=%q, want %q", ask, reason, ReasonNotLetIn)
+		}
+		s = baseSettle
+		s.Model = strings.Repeat("m", 129)
+		if ask, reason := Compose(&s, baseRow, baseProvider); ask != nil || reason != ReasonNotLetIn {
+			t.Errorf("model over 128: got ask=%v reason=%q, want %q", ask, reason, ReasonNotLetIn)
+		}
+	})
+
 	t.Run("admitted_key_and_fingerprint_bounds", func(t *testing.T) {
 		// 256-rune idempotency key is accepted; 257 runes, empty, whitespace-padded
 		// and malformed fingerprint are refused as not_as_written.
@@ -788,17 +908,98 @@ func TestComposeGoBoundaryRules(t *testing.T) {
 
 		rExact := rewritePayloadField(t, baseRow, "tags", pyjson.Object{{Key: "pad", Value: strings.Repeat("a", 1+tagAdd)}}, false)
 		rExact = rewritePayloadField(t, rExact, "app_owner_user_id", strings.Repeat("b", ownerAdd), false)
-		askExact, reason := Compose(&s, rExact, baseProvider)
+		var exactStats recordBuildStats
+		askExact, reason := composeWithStats(&s, rExact, baseProvider, &exactStats)
 		if reason != "" || askExact == nil {
 			t.Fatalf("at exact bound: got reason=%q", reason)
 		}
 		if len(askExact.Settle.Full) != FullRecordMaxBytes {
 			t.Fatalf("expected exact length %d, got %d", FullRecordMaxBytes, len(askExact.Settle.Full))
 		}
+		if exactStats.payloadsBuilt != 5 {
+			t.Fatalf("at exact bound: built %d payloads, want 5", exactStats.payloadsBuilt)
+		}
 
 		rOver := rewritePayloadField(t, rExact, "app_owner_user_id", strings.Repeat("b", ownerAdd+1), false)
-		if askOver, reason := Compose(&s, rOver, baseProvider); askOver != nil || reason != ReasonRecordTooLarge {
+		var overStats recordBuildStats
+		if askOver, reason := composeWithStats(&s, rOver, baseProvider, &overStats); askOver != nil || reason != ReasonRecordTooLarge {
 			t.Fatalf("1 byte past bound: got ask!=nil=%v reason=%q, want %q", askOver != nil, reason, ReasonRecordTooLarge)
+		}
+		if overStats.payloadsBuilt != 0 || overStats.bytesBuilt != 0 {
+			t.Fatalf("1 byte past bound built before refusing: payloads=%d bytes=%d", overStats.payloadsBuilt, overStats.bytesBuilt)
+		}
+	})
+
+	t.Run("full_record_wide_tags_stopped_before_building", func(t *testing.T) {
+		s := baseSettle
+		const tagCount = 10000
+		tags := make(pyjson.Object, tagCount)
+		val := strings.Repeat("x", 100)
+		for i := range tags {
+			tags[i] = pyjson.Member{Key: fmt.Sprintf("k%05d", i), Value: val}
+		}
+		rWide := rewritePayloadField(t, baseRow, "tags", tags, false)
+		var stats recordBuildStats
+		ask, reason := composeWithStats(&s, rWide, baseProvider, &stats)
+		if ask != nil || reason != ReasonRecordTooLarge {
+			t.Fatalf("wide tags: got ask!=nil=%v reason=%q, want %q", ask != nil, reason, ReasonRecordTooLarge)
+		}
+		if stats.payloadsBuilt != 0 || stats.bytesBuilt != 0 {
+			t.Fatalf("wide tags built before refusing: payloads=%d bytes=%d", stats.payloadsBuilt, stats.bytesBuilt)
+		}
+		if stats.tagEntriesSized >= tagCount {
+			t.Fatalf("wide tags sized all %d entries instead of stopping at the limit", stats.tagEntriesSized)
+		}
+	})
+
+	t.Run("full_record_size_estimator_exact_on_all_good_vectors", func(t *testing.T) {
+		for _, c := range loadSettleCases(t) {
+			if c.Expect.Ask == nil {
+				continue
+			}
+			row := c.Row.toSettleRow(t)
+			s := c.Settle.toSettle()
+			open, ok := parseOpenMarkedRow(row)
+			if !ok {
+				t.Fatalf("%s: parseOpenMarkedRow failed", c.Name)
+			}
+			ended := pyjson.ISOFormat(row.CreatedAt.UTC())
+			requestID := "req-" + uuid5Hyphenated(row.AuthorizationID)
+			benchID := "bench-" + uuid5Hex(s.GenerationID)
+			gotLen, fits := fullRecordV1EncodedLen(
+				&s, row, open, s.GenerationID, benchID, ended,
+				settledAuthPayloadObject(&s, open, s.GenerationID),
+				generationPayloadObject(&s, row, open, c.ProviderName, s.GenerationID, requestID, ended),
+				activityPayloadObject(&s, row, open, c.ProviderName, s.GenerationID, requestID, ended),
+				benchmarkPayloadObject(&s, row, open, c.ProviderName, benchID, ended),
+				FullRecordMaxBytes, nil,
+			)
+			if !fits || gotLen != len(c.Expect.Ask.Full) {
+				t.Errorf("%s: estimated len=%d (fits=%v), want exact %d", c.Name, gotLen, fits, len(c.Expect.Ask.Full))
+			}
+		}
+	})
+
+	t.Run("end_of_life_offset_bounds", func(t *testing.T) {
+		for _, okText := range []string{
+			"2026-10-15T13:59:00+23:59",
+			"2026-10-13T14:01:00-23:59",
+		} {
+			if _, ok := parseEndOfLife(okText); !ok {
+				t.Errorf("parseEndOfLife(%q) = false, want true", okText)
+			}
+		}
+		for _, badText := range []string{
+			"2026-10-15T14:00:00+24:00",
+			"2026-10-13T14:00:00-24:00",
+			"2026-10-15T14:01:00+24:01",
+			"2026-10-13T13:59:00-24:01",
+			"2026-10-15T14:00:00+99:59",
+			"2026-10-13T14:00:00-99:59",
+		} {
+			if _, ok := parseEndOfLife(badText); ok {
+				t.Errorf("parseEndOfLife(%q) = true, want false", badText)
+			}
 		}
 	})
 

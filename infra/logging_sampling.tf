@@ -120,6 +120,40 @@ resource "google_logging_project_exclusion" "sample_edge_lb_request_successes" {
   EOT
 }
 
+# The us-central1 direct terminal backend's load balancer request log:
+# control_terminal_backend.tf logs every request (sample_rate = 1.0) so
+# balancer-generated failures on /internal/gateway/settle (such as a 504 at
+# the 24 s route timeout) are never sampled out, even while
+# fastpath_edge_settle_weight is 0. Almost all entries are fast successes.
+# Readers: scripts/deploy/gateway-alerts/billing-5xx.yaml ("TR Gateway:
+# billing path 5xx"), scripts/deploy/assert_no_billing_5xx.sh (with
+# scripts/deploy/billing_5xx_lease_headroom.py), and the post-apply check in
+# docs/runbooks/fastpath-deploy.md each read balancer-generated settle 5xx
+# (status >= 500 with statusDetails other than response_sent_by_backend).
+# Kept whole: every status of 400 or more, every call of 1 s or more, every
+# response the backend did not send (statusDetails other than
+# response_sent_by_backend), every entry with a previewed Cloud Armor rule,
+# and every entry at WARNING or above. The balancer's own metrics
+# (https/request_count, backend_request_count, backend_latencies) are not
+# log-based and are unaffected. A backend sample_rate would sample the
+# failures as well, so the sampling is here.
+resource "google_logging_project_exclusion" "sample_control_terminal_c1_lb_request_successes" {
+  project     = local.gcp_project_id
+  name        = "sample-control-terminal-c1-lb-request-successes"
+  description = "Keep 10% of fast successful us-central1 terminal load balancer request logs; keep every 4xx/5xx, every call of 1s or longer, every response the backend did not send and every entry at WARNING or above."
+  filter      = <<-EOT
+    logName="projects/quill-cloud-proxy/logs/requests"
+    AND resource.type="http_load_balancer"
+    AND resource.labels.backend_service_name="trusted-router-control-terminal-c1-backend"
+    AND severity<WARNING
+    AND httpRequest.status<400
+    AND httpRequest.latency<"1s"
+    AND jsonPayload.statusDetails="response_sent_by_backend"
+    AND NOT jsonPayload.previewSecurityPolicy:*
+    AND sample(insertId, 0.9)
+  EOT
+}
+
 # The Shielded VM integrity log. Compute Engine writes a
 # tdxLaunchAttestationReportEvent, which carries the raw TD quote, for every
 # quote a TDX guest asks for, and an enclave asks for one on every

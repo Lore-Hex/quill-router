@@ -1790,31 +1790,41 @@ set -euo pipefail
 printf '%s\n' "$*" | tr '\n' ' ' >>"$STUB_LOG"; printf '\n' >>"$STUB_LOG"
 query="$3"
 case "$query" in
-  *"NOT (httpRequest.status=503"*) printf '%s' "$query" >"$STUB_DIR/immediate_query.txt"; cat "$STUB_DIR/other.txt" ;;
+  *"NOT (httpRequest.status=503"*)
+    printf '%s' "$query" >"$STUB_DIR/immediate_query.txt"
+    n="$(cat "$STUB_DIR/other_calls" 2>/dev/null || echo 0)"
+    echo $((n + 1)) >"$STUB_DIR/other_calls"
+    if [ -f "$STUB_DIR/other.$n.txt" ]; then cat "$STUB_DIR/other.$n.txt"
+    else cat "$STUB_DIR/other.txt"; fi
+    if [ -f "$STUB_DIR/other.rc" ]; then exit "$(cat "$STUB_DIR/other.rc")"; fi ;;
   *'resource.type="http_load_balancer"'*)
     printf '%s' "$query" >"$STUB_DIR/edge_query.txt"
     n="$(cat "$STUB_DIR/edge_calls" 2>/dev/null || echo 0)"
     echo $((n + 1)) >"$STUB_DIR/edge_calls"
     if [ -f "$STUB_DIR/edge.$n.json" ]; then cat "$STUB_DIR/edge.$n.json"
     elif [ -f "$STUB_DIR/edge.json" ]; then cat "$STUB_DIR/edge.json"
-    else echo '[]'; fi ;;
+    else echo '[]'; fi
+    if [ -f "$STUB_DIR/edge.rc" ]; then exit "$(cat "$STUB_DIR/edge.rc")"; fi ;;
   *"billing.lease_headroom_unavailable"*"billing.credit_rebalance_busy"*"billing.strict_budget_busy"*"billing.credit_headroom_raced"*)
     printf '%s' "$query" >"$STUB_DIR/line_query.txt"
     n="$(cat "$STUB_DIR/line_calls" 2>/dev/null || echo 0)"
     echo $((n + 1)) >"$STUB_DIR/line_calls"
-    if [ -f "$STUB_DIR/lines.$n.json" ]; then cat "$STUB_DIR/lines.$n.json"; else cat "$STUB_DIR/lines.json"; fi ;;
+    if [ -f "$STUB_DIR/lines.$n.json" ]; then cat "$STUB_DIR/lines.$n.json"; else cat "$STUB_DIR/lines.json"; fi
+    if [ -f "$STUB_DIR/lines.rc" ]; then exit "$(cat "$STUB_DIR/lines.rc")"; fi ;;
   *"httpRequest.status=503"*)
     printf '%s' "$query" >"$STUB_DIR/read_query.txt"
     n="$(cat "$STUB_DIR/request_calls" 2>/dev/null || echo 0)"
     echo $((n + 1)) >"$STUB_DIR/request_calls"
-    if [ -f "$STUB_DIR/requests.$n.json" ]; then cat "$STUB_DIR/requests.$n.json"; else cat "$STUB_DIR/requests.json"; fi ;;
+    if [ -f "$STUB_DIR/requests.$n.json" ]; then cat "$STUB_DIR/requests.$n.json"; else cat "$STUB_DIR/requests.json"; fi
+    if [ -f "$STUB_DIR/requests.rc" ]; then exit "$(cat "$STUB_DIR/requests.rc")"; fi ;;
   *'resource.type="cloud_run_revision"'*'httpRequest.status>=500'*)
     printf '%s' "$query" >"$STUB_DIR/edge_cr_query.txt"
     n="$(cat "$STUB_DIR/edge_cr_calls" 2>/dev/null || echo 0)"
     echo $((n + 1)) >"$STUB_DIR/edge_cr_calls"
     if [ -f "$STUB_DIR/edge_cr.$n.json" ]; then cat "$STUB_DIR/edge_cr.$n.json"
     elif [ -f "$STUB_DIR/edge_cr.json" ]; then cat "$STUB_DIR/edge_cr.json"
-    else echo '[]'; fi ;;
+    else echo '[]'; fi
+    if [ -f "$STUB_DIR/edge_cr.rc" ]; then exit "$(cat "$STUB_DIR/edge_cr.rc")"; fi ;;
   *) echo "unexpected query: $query" >&2; exit 3 ;;
 esac
 """
@@ -1870,6 +1880,7 @@ def _run_gate(
     *,
     region: str = "us-central1",
     other: str = "",
+    later_other: str | None = None,
     requests: list[dict[str, Any]] | None = None,
     later_requests: list[dict[str, Any]] | None = None,
     lines: list[dict[str, Any]] | None = None,
@@ -1880,13 +1891,20 @@ def _run_gate(
     later_edge: list[dict[str, Any]] | None = None,
     edge_cr: list[dict[str, Any]] | None = None,
     later_edge_cr: list[dict[str, Any]] | None = None,
+    fail_reads: dict[str, int] | None = None,
     env: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     stub = tmp_path / "bin"
     stub.mkdir()
     (stub / "gcloud").write_text(STUB_GCLOUD, encoding="utf-8")
     (stub / "gcloud").chmod(0o755)
-    (tmp_path / "other.txt").write_text(other, encoding="utf-8")
+    if later_other is not None:
+        (tmp_path / "other.0.txt").write_text(other, encoding="utf-8")
+        (tmp_path / "other.txt").write_text(later_other, encoding="utf-8")
+    else:
+        (tmp_path / "other.txt").write_text(other, encoding="utf-8")
+    for name, code in (fail_reads or {}).items():
+        (tmp_path / f"{name}.rc").write_text(str(code), encoding="utf-8")
     if requests_raw is not None:
         (tmp_path / "requests.json").write_text(requests_raw, encoding="utf-8")
     elif later_requests is not None:

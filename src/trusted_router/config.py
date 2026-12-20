@@ -2634,6 +2634,13 @@ class Settings(BaseSettings):
                     "TR_FASTPATH_EDGE_SETTLES allows at most 4 ticket keys "
                     "(TR_ASYNC_SETTLE_TICKET_KID and TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS)"
                 )
+            # EdgeSettles.epoch is a signed 64-bit positive integer (edge_policy.py),
+            # so refuse an epoch past 2**63 - 1 at startup rather than at policy publish.
+            if self.async_settle_authority_epoch > (1 << 63) - 1:
+                raise ValueError(
+                    "TR_FASTPATH_EDGE_SETTLES requires TR_ASYNC_SETTLE_AUTHORITY_EPOCH "
+                    f"to be at most {(1 << 63) - 1}"
+                )
         if not all(self.fastpath_covers(value) for value in workspaces):
             raise ValueError("a fast path edge settle workspace is one the pilot covers")
         if workspaces.intersection(self._async_settle_shadow_workspace_ids):

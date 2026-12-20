@@ -56,6 +56,8 @@ from trusted_router.schemas import GatewayAuthorizeRequest  # noqa: E402
 from trusted_router.services import (  # noqa: E402
     async_settle_handler,
     fastpath_frontdoor,
+    fastpath_marked,
+    fastpath_settle,
     settle_outbox_apply,
 )
 from trusted_router.services.async_settle import (  # noqa: E402
@@ -69,6 +71,7 @@ from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_
 from trusted_router.storage_codec import json_body  # noqa: E402
 from trusted_router.storage_gcp_request_records import (  # noqa: E402
     AUTHORIZATION_READ_TYPED_COLUMNS,
+    AuthorizationDataError,
     _authorization_payload_json,
     read_gateway_authorization,
 )
@@ -528,6 +531,37 @@ class _FakeOutbox:
         return dataclasses.replace(row) if row is not None else None
 
 
+# Refusal stages observed before the authorization row is read (Go Read stage).
+READ_STAGE_REASONS: dict[str, set[str]] = {
+    "parse": {"body"},
+    "verify": {
+        "ticket_form",
+        "ticket_signature",
+        "ticket_claims",
+        "ticket_audience",
+        "refund",
+        "ticket_binding",
+        "snapshot_hash",
+    },
+    "exclusion": {"excluded"},
+    "decide_off": {"decide_off"},
+    "price": {"price", "usage"},
+    "intent": {"body"},
+    "ticket_expired": {"ticket_expired"},
+    "verify_ticket": {"ticket_epoch", "journal_region", "ticket_audience"},
+}
+
+# Refusal stages observed after the authorization row is read (Go Compose stage).
+ROW_STAGE_REASONS: dict[str, set[str]] = {
+    "unmarked": {"not_marked"},
+    "read_row": {"not_as_written"},
+    "ticketed_row": {"not_the_tickets"},
+    "let_in": {"not_let_in"},
+    "settled": {"settled"},
+    "record": {"unrecordable", "record_too_large"},
+}
+
+
 @contextmanager
 def _patched_env(
     db_row: dict[str, Any],
@@ -536,18 +570,129 @@ def _patched_env(
     providers: dict[str, Provider],
     models: dict[str, Model],
     endpoints: dict[str, ModelEndpoint],
+    trace: dict[str, Any] | None = None,
 ) -> Iterator[tuple[list[dict[str, Any]], _FakeOutbox]]:
     outbox = _FakeOutbox()
     client, sent = _make_client()
     auth_id = str(db_row["authorization_id"])
 
+    def note_stage(stage: str) -> None:
+        if trace is not None and trace.get("stage") is None:
+            trace["stage"] = stage
+
+    real_parse = async_settle_handler.parse
+    real_verify = async_settle_handler.verify
+    real_exclusion = billing.exclusion
+    real_price = async_settle_handler.price
+    real_intent = async_settle_handler.intent
+    real_verify_ticket = async_settle_handler.verify_ticket
+    real_ticketed_row = async_settle_handler._ticketed_row
+    real_let_in = async_settle_handler._let_in
+    real_marked_settle = fastpath_marked.settle
+    real_marked_record = fastpath_settle.marked_record
+
+    def traced_parse(raw: bytes) -> async_settle_handler.Input:
+        try:
+            return real_parse(raw)
+        except Exception:
+            note_stage("parse")
+            raise
+
+    def traced_verify(
+        value: async_settle_handler.Input, runtime: Runtime, kind: str, now: int,
+    ) -> Any:
+        try:
+            return real_verify(value, runtime, kind, now)
+        except Exception:
+            note_stage("verify")
+            raise
+
+    def traced_exclusion(context: billing.Eligibility, *, allow_decide: bool = True) -> str | None:
+        excluded = real_exclusion(context, allow_decide=allow_decide)
+        if excluded is not None and trace is not None:
+            trace["excluded"] = excluded
+        return excluded
+
+    def traced_price(value: async_settle_handler.Input) -> int:
+        try:
+            return real_price(value)
+        except Exception:
+            note_stage("price")
+            raise
+
+    def traced_intent(*args: Any, **kwargs: Any) -> SettleOutboxRow:
+        try:
+            return real_intent(*args, **kwargs)
+        except Exception:
+            note_stage("intent")
+            raise
+
+    def traced_verify_ticket(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return real_verify_ticket(*args, **kwargs)
+        except Exception:
+            note_stage("verify_ticket")
+            raise
+
     def get_auth(aid: str) -> GatewayAuthorization | None:
+        if trace is not None:
+            trace["row_read"] = True
         if aid != auth_id:
+            note_stage("row_missing")
             return None
-        return read_gateway_authorization(_OneRow(db_row), param_types, aid)
+        try:
+            row = read_gateway_authorization(_OneRow(db_row), param_types, aid)
+        except AuthorizationDataError:
+            note_stage("read_row")
+            raise
+        if row is None:
+            note_stage("row_missing")
+        return row
+
+    def traced_ticketed_row(claims: Any) -> GatewayAuthorization:
+        try:
+            return real_ticketed_row(claims)
+        except Exception:
+            note_stage("ticketed_row")
+            raise
+
+    def traced_let_in(authorization: GatewayAuthorization, row: SettleOutboxRow) -> None:
+        try:
+            real_let_in(authorization, row)
+        except Exception:
+            note_stage("let_in")
+            raise
+
+    def traced_marked_record(*args: Any, **kwargs: Any) -> bytes:
+        try:
+            return real_marked_record(*args, **kwargs)
+        except Exception:
+            note_stage("record")
+            raise
+
+    def traced_marked_settle(
+        fd_client: Any,
+        row_store: Any,
+        typed_store: Any,
+        authorization: GatewayAuthorization,
+        intent_row: SettleOutboxRow,
+        **kwargs: Any,
+    ) -> fastpath_marked.Answer:
+        try:
+            answer = real_marked_settle(
+                fd_client, row_store, typed_store, authorization, intent_row, **kwargs,
+            )
+        except Exception:
+            note_stage("record")
+            raise
+        if not answer.ours and authorization.settled:
+            note_stage("settled")
+        return answer
 
     def fake_enqueue(box: _FakeOutbox, row: SettleOutboxRow, _deadline: float) -> None:
         box.enqueue(row)
+        if trace is not None:
+            trace["enqueued"] = True
 
     store = SimpleNamespace(
         _database=object(),
@@ -561,6 +706,9 @@ def _patched_env(
         mock.patch.dict(catalog.MODELS, models, clear=True),
         mock.patch.dict(catalog.MODEL_ENDPOINTS, endpoints, clear=True),
         mock.patch.object(tr_config, "get_settings", lambda: cfg),
+        mock.patch.object(billing, "exclusion", traced_exclusion),
+        mock.patch.object(fastpath_marked, "settle", traced_marked_settle),
+        mock.patch.object(fastpath_settle, "marked_record", traced_marked_record),
         mock.patch.multiple(
             gateway,
             STORE=store,
@@ -585,6 +733,13 @@ def _patched_env(
             spanner_settle_outbox=lambda: outbox,
             enqueue=fake_enqueue,
             time=fake_time,
+            parse=traced_parse,
+            verify=traced_verify,
+            price=traced_price,
+            intent=traced_intent,
+            verify_ticket=traced_verify_ticket,
+            _ticketed_row=traced_ticketed_row,
+            _let_in=traced_let_in,
         ),
         mock.patch.object(timing, "monotonic", lambda: 0.0),
         mock.patch.object(storage_gcp_io, "time", fake_time),
@@ -688,6 +843,36 @@ def _signed_settle_request(
     return raw_bytes, settle_facts
 
 
+def _observed_refusal_stage(
+    name: str,
+    trace: dict[str, Any],
+    status_code: int,
+    resp_body: dict[str, Any] | None,
+) -> str:
+    """Derive the stage where Python refused directly from what ran."""
+    stage = trace.get("stage")
+    if isinstance(stage, str):
+        return stage
+    if trace.get("enqueued") and trace.get("row_read") and status_code == 202:
+        return "unmarked"
+    if (
+        status_code == 200
+        and not trace.get("row_read")
+        and isinstance(resp_body, dict)
+        and isinstance(resp_body.get("data"), dict)
+        and isinstance(resp_body["data"].get("acceptance"), dict)
+        and resp_body["data"]["acceptance"].get("status") == "sync_required"
+    ):
+        reason = resp_body["data"].get("reason")
+        if reason == "ticket_expired":
+            return "ticket_expired"
+        if reason == "unsupported_cohort":
+            return "exclusion" if trace.get("excluded") is not None else "decide_off"
+    raise AssertionError(
+        f"{name}: could not observe Python refusal stage (status={status_code}, trace={trace})"
+    )
+
+
 def _run_case(
     name: str,
     *,
@@ -731,7 +916,10 @@ def _run_case(
         c.endpoint_id: _endpoint(c.model_id, c.provider) for c in snapshot.candidates
     }
 
-    with _patched_env(db_row, cfg, providers=providers, models=models, endpoints=endpoints) as (sent, _outbox):
+    trace: dict[str, Any] = {"row_read": False, "enqueued": False}
+    with _patched_env(
+        db_row, cfg, providers=providers, models=models, endpoints=endpoints, trace=trace,
+    ) as (sent, _outbox):
         if expect_reason is None:
             resp = async_settle_handler.handle(
                 raw_bytes,
@@ -764,6 +952,7 @@ def _run_case(
             }
         else:
             status_code: int
+            resp_body: dict[str, Any] | None = None
             try:
                 resp = async_settle_handler.handle(
                     raw_bytes,
@@ -774,14 +963,29 @@ def _run_case(
                     synchronous=False,
                 )
                 status_code = resp.status_code
+                resp_body = json.loads(bytes(resp.body).decode("utf-8"))
             except HTTPException as exc:
                 status_code = exc.status_code
             assert len(sent) == 0, (name, "expected no /v1/settle call on refusal", sent)
             assert expect_status is not None and status_code == expect_status, (name, status_code, expect_status)
             assert expect_rule is not None
+            observed_stage = _observed_refusal_stage(name, trace, status_code, resp_body)
+            if observed_stage in READ_STAGE_REASONS:
+                assert not trace["row_read"], (name, observed_stage, trace)
+                assert expect_reason in READ_STAGE_REASONS[observed_stage], (
+                    name, observed_stage, expect_reason,
+                )
+            elif observed_stage in ROW_STAGE_REASONS:
+                assert trace["row_read"], (name, observed_stage, trace)
+                assert expect_reason in ROW_STAGE_REASONS[observed_stage], (
+                    name, observed_stage, expect_reason,
+                )
+            else:
+                raise AssertionError(f"{name}: unrecognized stage {observed_stage!r}")
             expect_obj = {
                 "ask": None,
                 "refusal": {
+                    "stage": observed_stage,
                     "reason": expect_reason,
                     "python_rule": expect_rule,
                     "status_code": status_code,
@@ -1280,6 +1484,43 @@ def _good_cases() -> list[dict[str, Any]]:
                 "cache_creation_tokens": 0,
                 "reasoning_tokens": 0,
             },
+            route_type="chat.completions",
+            streamed=True,
+        )
+    )
+
+    # 23. End of life at the largest UTC offsets Python accepts (+23:59 and -23:59).
+    a23 = _auth(
+        "gwa-edge-eol-plus-2359",
+        fastpath_end_of_life="2026-10-15T13:59:00+23:59",
+        region="us-central1",
+    )
+    out.append(
+        _run_case(
+            "end_of_life_offset_plus_2359",
+            db_row=_db_row_from_auth(a23),
+            ticket_auth=a23,
+            snapshot=base_snap,
+            selected_endpoint=ENDPOINT_ID,
+            raw_usage=std_usage,
+            route_type="chat.completions",
+            streamed=True,
+        )
+    )
+
+    a24 = _auth(
+        "gwa-edge-eol-minus-2359",
+        fastpath_end_of_life="2026-10-13T14:01:00-23:59",
+        region="us-central1",
+    )
+    out.append(
+        _run_case(
+            "end_of_life_offset_minus_2359",
+            db_row=_db_row_from_auth(a24),
+            ticket_auth=a24,
+            snapshot=base_snap,
+            selected_endpoint=ENDPOINT_ID,
+            raw_usage=std_usage,
             route_type="chat.completions",
             streamed=True,
         )
@@ -1873,6 +2114,8 @@ def _refused_cases() -> list[dict[str, Any]]:
         ("zero_micros", "2026-10-14T14:00:00.000000Z"),
         ("plus_zero", "2026-10-14T14:00:00+00:00"),
         ("lower_z", "2026-10-14T14:00:00z"),
+        ("offset_plus_2400", "2026-10-15T14:00:00+24:00"),
+        ("offset_minus_2400", "2026-10-13T14:00:00-24:00"),
     ):
         refuse(
             f"refuse_end_of_life_{label}",
@@ -2030,6 +2273,7 @@ def _refused_cases() -> list[dict[str, Any]]:
         rule="_let_in:model_not_in_candidates",
         status=401,
     )
+    # -- 6. Body refused in intent before the row is read (intent -> 400) --
     # Selected endpoint longer than 128 characters (model is <= 128 chars).
     long_ep_model = "fixture-lab/" + "m" * 95
     long_ep = _endpoint(long_ep_model, PROVIDER_SLUG)
@@ -2041,7 +2285,7 @@ def _refused_cases() -> list[dict[str, Any]]:
         ticket_auth=long_ep_auth,
         snapshot=_billing_snapshot([long_ep]),
         selected_endpoint=long_ep.id,
-        reason="not_let_in",
+        reason="body",
         rule="intent:endpoint_id_over_128",
         status=400,
     )
@@ -2056,7 +2300,7 @@ def _refused_cases() -> list[dict[str, Any]]:
         ticket_auth=long_model_auth,
         snapshot=_billing_snapshot([long_model_ep]),
         selected_endpoint=long_model_ep.id,
-        reason="not_let_in",
+        reason="body",
         rule="intent:model_id_over_128",
         status=400,
     )

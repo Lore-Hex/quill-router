@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -211,7 +212,7 @@ func (s *settles) compare(job *settleJob) {
 		job.req.finish(authID, "failed."+failed)
 		return
 	}
-	if ask == nil && (reason == string(asyncsettle.ReasonNotMarked) || reason == string(asyncsettle.ReasonSettled)) {
+	if ask == nil && reason == string(asyncsettle.ReasonNotMarked) {
 		job.abandon()
 		job.req.finish(authID, "passed."+reason)
 		return
@@ -226,7 +227,10 @@ func (s *settles) compare(job *settleJob) {
 
 	if ask == nil {
 		if complete && a.status == http.StatusOK {
-			if status, _, ok := parseAcceptance(pyBody); ok && status == "duplicate" {
+			if status, _, pyAuthID, ok := parseAcceptance(pyBody); ok && status == "duplicate" {
+				if authID == "" {
+					authID = pyAuthID
+				}
 				job.req.finish(authID, "gap."+reason)
 				return
 			}
@@ -240,11 +244,20 @@ func (s *settles) compare(job *settleJob) {
 		return
 	}
 	if a.status == http.StatusConflict {
-		job.req.finish(authID, "lost")
+		switch classifyConflict409(pyBody) {
+		case "lost":
+			job.req.finish(authID, "lost")
+		case "charge":
+			s.logDiff(authID, "charge", a.status, "-")
+			job.req.finish(authID, "differs")
+		default:
+			s.logDiff(authID, "refused", a.status, "-")
+			job.req.finish(authID, "differs")
+		}
 		return
 	}
 	if a.status == http.StatusOK {
-		accStatus, syncReason, ok := parseAcceptance(pyBody)
+		accStatus, syncReason, _, ok := parseAcceptance(pyBody)
 		if ok && accStatus == "duplicate" {
 			if !bytes.Equal(pyBody, ask.Won) {
 				s.logDiff(authID, "answer", a.status, diffJSON(ask.Won, pyBody, false))
@@ -325,8 +338,8 @@ func (s *settles) compareWinner(job *settleJob, authID string, pyStatus int, ask
 }
 
 func (s *settles) logDiff(authID, what string, pyStatus int, members string) {
-	s.logf("fastpath.settle_differs authorization_id=%s what=%s python=%d members=%s",
-		authID, what, pyStatus, members)
+	s.logDiffLine(fmt.Sprintf("fastpath.settle_differs authorization_id=%s what=%s python=%d members=%s",
+		authID, what, pyStatus, members))
 }
 
 type pendingRecordDiff struct {
@@ -345,7 +358,7 @@ func (s *settles) recordDiffNow(authID string, pyStatus int, sealedEnvelope, lea
 		s.logDiff(authID, "record", pyStatus, "unread")
 		return
 	}
-	if other, found := s.readOtherRecord(leaseAuthID, digest); found {
+	if other, found := s.readOtherRecord(context.Background(), leaseAuthID, digest); found {
 		s.logDiff(authID, "record", pyStatus, diffJSON(ourFull, other, true))
 		return
 	}
@@ -366,7 +379,7 @@ func (s *settles) recordDiffNow(authID string, pyStatus int, sealedEnvelope, lea
 	s.mu.Unlock()
 }
 
-func (s *settles) retryPendingDiffs(final bool) {
+func (s *settles) retryPendingDiffs(ctx context.Context, final bool) {
 	s.mu.Lock()
 	items := s.pending
 	s.pending = nil
@@ -377,11 +390,23 @@ func (s *settles) retryPendingDiffs(final bool) {
 	}
 	var remaining []pendingRecordDiff
 	for _, item := range items {
-		item.tries++
-		if other, found := s.readOtherRecord(item.leaseAuthID, item.digest); found {
+		if ctx.Err() != nil {
+			if final {
+				s.logDiff(item.authID, "record", item.python, "unread")
+			} else {
+				remaining = append(remaining, item)
+			}
+			continue
+		}
+		if other, found := s.readOtherRecord(ctx, item.leaseAuthID, item.digest); found {
 			s.logDiff(item.authID, "record", item.python, diffJSON(item.ourFull, other, true))
 			continue
 		}
+		if !final && ctx.Err() != nil {
+			remaining = append(remaining, item)
+			continue
+		}
+		item.tries++
 		if final || item.tries >= maxRecordDiffTries {
 			s.logDiff(item.authID, "record", item.python, "unread")
 			continue
@@ -396,13 +421,16 @@ func (s *settles) retryPendingDiffs(final bool) {
 	s.mu.Unlock()
 }
 
-func (s *settles) readOtherRecord(leaseAuthID string, digest []byte) (body []byte, found bool) {
+func (s *settles) readOtherRecord(ctx context.Context, leaseAuthID string, digest []byte) (body []byte, found bool) {
 	defer func() {
 		if recover() != nil {
 			body, found = nil, false
 		}
 	}()
-	stagedCtx, cancelStaged := context.WithTimeout(context.Background(), s.cfg.ReadWithin)
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	stagedCtx, cancelStaged := context.WithTimeout(ctx, s.cfg.ReadWithin)
 	staged, ok, err := s.cfg.Records.ReadStaged(stagedCtx, leaseAuthID, digest)
 	cancelStaged()
 	if err != nil {
@@ -415,7 +443,10 @@ func (s *settles) readOtherRecord(leaseAuthID string, digest []byte) (body []byt
 		}
 		return nil, false
 	}
-	recCtx, cancelRec := context.WithTimeout(context.Background(), s.cfg.ReadWithin)
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	recCtx, cancelRec := context.WithTimeout(ctx, s.cfg.ReadWithin)
 	recs, err := s.cfg.Records.ReadLeaseRecords(recCtx, []string{leaseAuthID})
 	cancelRec()
 	if err != nil {
@@ -455,31 +486,97 @@ func envelopeAuthID(sealed, wantLease string) (string, bool) {
 	return env.Auth, true
 }
 
-// parseAcceptance reads data.acceptance.status and data.reason from a JSON
-// response body.
-func parseAcceptance(body []byte) (status, reason string, ok bool) {
+const (
+	conflictCompetingTerminal = "Settlement intent already exists with a different payload"
+	conflictAmountMismatch    = "Async settlement amount mismatch"
+)
+
+// classifyConflict409 distinguishes Python's competing-terminal 409 from an
+// amount-mismatch 409 and any other 409 by the fixed fields of errors.error_body.
+func classifyConflict409(body []byte) string {
 	tree, err := pyjson.Decode(body)
 	if err != nil {
-		return "", "", false
+		return "other"
+	}
+	top, ok := tree.(pyjson.Object)
+	if !ok || len(top) != 1 {
+		return "other"
+	}
+	errObj, ok := memberOf(top, "error").(pyjson.Object)
+	if !ok {
+		return "other"
+	}
+	code, ok := memberOf(errObj, "code").(json.Number)
+	if !ok || code.String() != "409" {
+		return "other"
+	}
+	errType, _ := memberOf(errObj, "type").(string)
+	source, _ := memberOf(errObj, "source").(string)
+	message, _ := memberOf(errObj, "message").(string)
+	if errType != "conflict" || source != "router" {
+		return "other"
+	}
+	if message == conflictCompetingTerminal && len(errObj) == 4 {
+		return "lost"
+	}
+	if message == conflictAmountMismatch && len(errObj) == 6 {
+		_, hasExp := memberOf(errObj, "expected_cost_microdollars").(json.Number)
+		_, hasClaim := memberOf(errObj, "claimed_cost_microdollars").(json.Number)
+		if hasExp && hasClaim {
+			return "charge"
+		}
+	}
+	return "other"
+}
+
+// validAuthID checks that an authorization id matches the native identity form
+// (1 to 64 ASCII identity characters, never the absent marker "-").
+func validAuthID(s string) bool {
+	if len(s) == 0 || len(s) > 64 || s == "-" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '.' || c == '/' || c == ':' || c == '@' || c == '+' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// parseAcceptance reads data.acceptance.status, data.reason, and, when well
+// formed, the authorization id from data.trusted_router_settlement.settlement_id.
+func parseAcceptance(body []byte) (status, reason, authID string, ok bool) {
+	tree, err := pyjson.Decode(body)
+	if err != nil {
+		return "", "", "", false
 	}
 	top, isObj := tree.(pyjson.Object)
 	if !isObj {
-		return "", "", false
+		return "", "", "", false
 	}
 	data, isData := memberOf(top, "data").(pyjson.Object)
 	if !isData {
-		return "", "", false
+		return "", "", "", false
 	}
 	acc, isAcc := memberOf(data, "acceptance").(pyjson.Object)
 	if !isAcc {
-		return "", "", false
+		return "", "", "", false
 	}
 	status, isStr := memberOf(acc, "status").(string)
 	if !isStr {
-		return "", "", false
+		return "", "", "", false
 	}
 	reason, _ = memberOf(data, "reason").(string)
-	return status, reason, true
+	if trs, isTrs := memberOf(data, "trusted_router_settlement").(pyjson.Object); isTrs {
+		if sid, isSid := memberOf(trs, "settlement_id").(string); isSid {
+			if id, cut := strings.CutSuffix(sid, ".settle"); cut && validAuthID(id) {
+				authID = id
+			}
+		}
+	}
+	return status, reason, authID, true
 }
 
 // diffJSON returns up to maxDiffMembers sorted JSON paths on which ours and

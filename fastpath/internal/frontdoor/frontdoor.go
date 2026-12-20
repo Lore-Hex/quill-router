@@ -665,10 +665,10 @@ func (f *FrontDoor) Settle(ctx context.Context, s SettleOf) TerminalAnswer {
 
 // SettleByOwner is Settle for a caller that has another way to settle: the
 // edge, which passes what is not decided here to the control plane
-// (docs/design/fast-admission-terminals.md, section 5.1). It writes nothing in
-// the drain log. Where Settle would, its owner not reached or not to publish it
-// any more, it answers Failed and the cause, and the control plane's own call
-// of the same settle is the one that is logged.
+// (docs/design/fast-admission-terminals.md, section 5.1). It asks the owner
+// directly, never a peer, and writes nothing in the drain log. Where Settle
+// would ask a peer or write the drain log, it answers Failed and the cause,
+// and the control plane's own call of the same settle takes over.
 func (f *FrontDoor) SettleByOwner(ctx context.Context, s SettleOf) (ans TerminalAnswer, cause string) {
 	return f.settle(ctx, s, false)
 }
@@ -717,7 +717,7 @@ func (f *FrontDoor) settle(ctx context.Context, s SettleOf, drain bool) (Termina
 	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Settle, Charge: s.Charge, Digest: digest[:],
 		Origin: s.Origin, PublishBegan: pubBegan, PublishAcked: pubAcked}
 	if !drain {
-		return f.decided(ctx, hops, env, req)
+		return f.decided(ctx, hops, env, req, false)
 	}
 	return f.terminal(ctx, answer, hops, env, req, rowID(req, s.Money), s.Money), ""
 }
@@ -756,7 +756,7 @@ func (f *FrontDoor) Refund(ctx context.Context, r RefundOf) TerminalAnswer {
 // (budget).
 func (f *FrontDoor) terminal(ctx, answer, hops context.Context, env Envelope, req OwnerTerminal, recordID string,
 	money []byte) TerminalAnswer {
-	ans, cause := f.decided(ctx, hops, env, req)
+	ans, cause := f.decided(ctx, hops, env, req, true)
 	if cause == "" {
 		return ans
 	}
@@ -770,9 +770,9 @@ func (f *FrontDoor) terminal(ctx, answer, hops context.Context, env Envelope, re
 
 // decided is the answer of the owner that a terminal's envelope names, or
 // Failed and the cause when none decides it: one not reached, or one that
-// may never publish it.
-func (f *FrontDoor) decided(ctx, hops context.Context, env Envelope, req OwnerTerminal) (TerminalAnswer, string) {
-	got, cause := f.terminalAt(ctx, hops, env, req)
+// may never publish it. With allowPeer false, only the owner is asked directly.
+func (f *FrontDoor) decided(ctx, hops context.Context, env Envelope, req OwnerTerminal, allowPeer bool) (TerminalAnswer, string) {
+	got, cause := f.terminalAt(ctx, hops, env, req, allowPeer)
 	switch {
 	case cause != "":
 		return TerminalAnswer{Status: Failed}, cause

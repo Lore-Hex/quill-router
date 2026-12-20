@@ -272,7 +272,8 @@ func New(cfg Config) (*Edge, error) {
 			IdleConnTimeout:     90 * time.Second,
 		}
 	}
-	if cfg.Logf == nil {
+	defaultLog := cfg.Logf == nil
+	if defaultLog {
 		cfg.Logf = log.Printf
 	}
 	e := &Edge{cfg: cfg, boots: map[string]cachedBoot{}, passes: newPassTimer(cfg.Logf, cfg.ShadowEvery)}
@@ -337,7 +338,13 @@ func New(cfg Config) (*Edge, error) {
 		if s.Rows == nil || s.Records == nil {
 			return nil, errors.New("edge: settles needs its row and record readers")
 		}
-		settles, err := newSettles(*s, cfg.Clock, cfg.Logf, cfg.ShadowEvery)
+		sc := *s
+		if sc.LogDiff == nil && defaultLog {
+			// log.Printf prepends a timestamp, which hides journald's <3>
+			// priority prefix; write difference lines directly to log.Writer().
+			sc.LogDiff = func(line string) { fmt.Fprintln(log.Writer(), "<3>"+line) }
+		}
+		settles, err := newSettles(sc, cfg.Clock, cfg.Logf, cfg.ShadowEvery)
 		if err != nil {
 			return nil, err
 		}
