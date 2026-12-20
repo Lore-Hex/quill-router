@@ -135,6 +135,8 @@ UNREADABLE = "unreadable"
 URL_MAP_NAME = "trusted-router-control-map"
 SURFACE_MATCHER = "trusted-router-service-surfaces"
 CONTROL_LB_URL_MAP_TF = REPO_ROOT / "infra" / "control_lb_url_map.tf"
+FASTPATH_EDGE_BACKEND_TF = REPO_ROOT / "infra" / "fastpath_edge_backend.tf"
+FASTPATH_TF = REPO_ROOT / "infra" / "fastpath.tf"
 # status.py: two monitor cadences (180 s) plus a minute.
 CURRENT_SAMPLE_TTL_SECONDS = 2 * 180 + 60
 _warned_unknown: set[str] = set()
@@ -157,6 +159,31 @@ def terraform_lb_hosts(path: Path = CONTROL_LB_URL_MAP_TF) -> frozenset[str]:
     return frozenset(re.findall(r'"([a-z0-9.-]+)"', match[1])) if match else frozenset()
 
 
+def _backend_group_region(group: str) -> str | None:
+    region = re.search(r"/regions/([a-z0-9-]+)/", group)
+    if region:
+        return region.group(1)
+    zone = re.search(r"/zones/([a-z0-9-]+)-[a-z]/", group)
+    if zone:
+        return zone.group(1)
+    return None
+
+
+def _backend_regions(backend: dict[str, Any]) -> set[str] | None:
+    entries = backend.get("backends", [])
+    if not isinstance(entries, list) or not entries:
+        return None
+    regions: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return None
+        region = _backend_group_region(str(entry.get("group") or ""))
+        if region is None:
+            return None
+        regions.add(region)
+    return regions
+
+
 def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes:
     """Read the terminal route and its hosts from the live URL map."""
     project = project or os.environ.get("PROJECT_ID") or "quill-cloud-proxy"
@@ -168,19 +195,66 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
             raise RuntimeError(f"gcloud compute {args[0]} describe failed: {result.stderr.strip()[:200]}")
         return json.loads(result.stdout)
 
+    backend_cache: dict[str, set[str] | None] = {}
+
+    def describe_regions(link: str) -> set[str] | None:
+        name = link.rsplit("/", 1)[-1]
+        if name not in backend_cache:
+            backend_cache[name] = _backend_regions(describe("backend-services", "describe", name))
+        return backend_cache[name]
+
+    def rule_region(rule: dict[str, Any]) -> str | None:
+        service = rule.get("service")
+        action = rule.get("routeAction")
+        if service and action is not None:
+            return UNREADABLE
+        if service:
+            regions = describe_regions(str(service))
+            if regions is None:
+                return UNREADABLE
+            # A multi-region plain backend serves each monitor from its own region.
+            return next(iter(regions)) if len(regions) == 1 else None
+        if isinstance(action, dict):
+            weighted = action.get("weightedBackendServices")
+            if not isinstance(weighted, list) or not weighted:
+                return UNREADABLE
+            total_weight = 0
+            split_regions: set[str] = set()
+            for entry in weighted:
+                if not isinstance(entry, dict):
+                    return UNREADABLE
+                link = entry.get("backendService")
+                weight = entry.get("weight")
+                if not isinstance(link, str) or not link or type(weight) is not int or weight < 0:
+                    return UNREADABLE
+                total_weight += weight
+                regions = describe_regions(link)
+                if regions is None or len(regions) != 1:
+                    return UNREADABLE
+                split_regions.update(regions)
+            if total_weight <= 0 or len(split_regions) != 1:
+                return UNREADABLE
+            return next(iter(split_regions))
+        return UNREADABLE
+
     url_map = describe("url-maps", "describe", URL_MAP_NAME)
     matcher = next(m for m in url_map["pathMatchers"] if m["name"] == SURFACE_MATCHER)
     hosts = frozenset(h for rule in url_map.get("hostRules", []) if rule.get("pathMatcher") == SURFACE_MATCHER
                       for h in rule.get("hosts", []))
-    rule = next((r for r in matcher.get("pathRules", [])
-                 if f"/v1{TERMINAL_PATHS[0]}" in r.get("paths", [])), None)
-    if rule is None or not rule.get("service"):
+    path_rules = matcher.get("pathRules", [])
+    v1_rules = [r for r in path_rules if f"/v1{TERMINAL_PATHS[0]}" in r.get("paths", [])]
+    unversioned_rules = [r for r in path_rules if TERMINAL_PATHS[0] in r.get("paths", [])]
+    if len(v1_rules) > 1 or len(unversioned_rules) > 1:
+        return Routes(UNREADABLE, hosts)
+    if not v1_rules and not unversioned_rules:
         return Routes(None, hosts)
-    backend = describe("backend-services", "describe", rule["service"].rsplit("/", 1)[1])
-    regions = {re.search(r"/regions/([a-z0-9-]+)/", b.get("group", "")).group(1)
-               for b in backend.get("backends", []) if re.search(r"/regions/([a-z0-9-]+)/", b.get("group", ""))}
-    # A multi-region backend serves each monitor from its own region.
-    return Routes(regions.pop() if len(regions) == 1 else None, hosts)
+    if bool(v1_rules) != bool(unversioned_rules):
+        return Routes(UNREADABLE, hosts)
+    v1_region = rule_region(v1_rules[0])
+    unversioned_region = v1_region if unversioned_rules[0] is v1_rules[0] else rule_region(unversioned_rules[0])
+    if v1_region == UNREADABLE or unversioned_region == UNREADABLE or v1_region != unversioned_region:
+        return Routes(UNREADABLE, hosts)
+    return Routes(v1_region, hosts)
 
 
 def load_routes(run: Any = subprocess.run) -> Routes:
@@ -199,7 +273,11 @@ def load_routes(run: Any = subprocess.run) -> Routes:
             routes = Routes(tf_terminal, tf_hosts)
         else:
             terminal = live.terminal
-            if tf_terminal != UNREADABLE and tf_terminal != live.terminal:
+            if live.terminal == UNREADABLE:
+                print("::warning::watchdog: the live URL map settle route is unreadable; "
+                      "settle evidence is inconclusive", flush=True)
+                terminal = UNREADABLE
+            elif tf_terminal != UNREADABLE and tf_terminal != live.terminal:
                 print(f"::warning::watchdog: the live URL map serves settle from {live.terminal} but infra/ says "
                       f"{tf_terminal}; settle evidence is inconclusive until they agree", flush=True)
                 terminal = UNREADABLE
@@ -208,9 +286,86 @@ def load_routes(run: Any = subprocess.run) -> Routes:
     return routes
 
 
-def terminal_route_region(path: Path = TERMINAL_BACKEND_TF) -> str | None:
-    """us-central1 (the terminal NEG's region) when the terminal route is on,
-    None when it is off, UNREADABLE when the Terraform cannot be read."""
+def _strip_tf_comments(text: str) -> str:
+    return re.sub(r"^\s*#.*$", "", text, flags=re.MULTILINE)
+
+
+def _edge_backend_region(
+    edge_backend_path: Path = FASTPATH_EDGE_BACKEND_TF,
+    fastpath_path: Path = FASTPATH_TF,
+) -> str | None:
+    """The single region of fastpath_edge's zonal instance groups, or UNREADABLE."""
+    try:
+        edge_text = _strip_tf_comments(edge_backend_path.read_text(encoding="utf-8"))
+        fastpath_text = _strip_tf_comments(fastpath_path.read_text(encoding="utf-8"))
+    except OSError:
+        return UNREADABLE
+    weights = re.findall(r"^\s*fastpath_edge_settle_weight\s*=\s*(-?\d+)\s*$", edge_text, re.MULTILINE)
+    if len(weights) != 1 or not 0 <= int(weights[0]) <= 100:
+        return UNREADABLE
+    if "for_each = google_compute_instance.fastpath_node" not in edge_text:
+        return UNREADABLE
+    node_block = re.search(
+        r'^resource\s+"google_compute_instance"\s+"fastpath_node"\s*\{\n(.*?)^\}',
+        fastpath_text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if node_block is None:
+        return UNREADABLE
+    raw_zones = re.findall(r'\bzone\s*=\s*"([^"]+)"', node_block.group(1))
+    if not raw_zones:
+        return UNREADABLE
+    regions: set[str] = set()
+    for zone in raw_zones:
+        match = re.fullmatch(r"([a-z0-9-]+)-[a-z]", zone)
+        if not match:
+            return UNREADABLE
+        regions.add(match.group(1))
+    return regions.pop() if len(regions) == 1 else UNREADABLE
+
+
+def _tf_settle_block_region(
+    block: str,
+    c1_region: str,
+    edge_backend_path: Path,
+    fastpath_path: Path,
+) -> str | None:
+    if "for_each = local.terminal_c1_route_enabled ? [1] : []" not in block:
+        return UNREADABLE
+    has_service = re.search(r"\bservice\s*=", block) is not None
+    has_action = re.search(r"\broute_action\s*\{", block) is not None
+    if has_service and not has_action:
+        services = re.findall(r"\bservice\s*=\s*([^\n]+)", block)
+        if [s.strip() for s in services] == ["google_compute_backend_service.control_terminal_c1.id"]:
+            return c1_region
+        return UNREADABLE
+    if has_action and not has_service:
+        weighted = re.findall(
+            r"weighted_backend_services\s*\{\s*backend_service\s*=\s*([^\n]+?)\s*weight\s*=\s*([^\n]+?)\s*\}",
+            block,
+        )
+        expected = {
+            ("google_compute_backend_service.control_terminal_c1.id", "100 - local.fastpath_edge_settle_weight"),
+            ("google_compute_backend_service.fastpath_edge.id", "local.fastpath_edge_settle_weight"),
+        }
+        if len(weighted) != 2 or {(b.strip(), w.strip()) for b, w in weighted} != expected:
+            return UNREADABLE
+        edge_region = _edge_backend_region(edge_backend_path, fastpath_path)
+        if edge_region == UNREADABLE or edge_region != c1_region:
+            return UNREADABLE
+        return c1_region
+    return UNREADABLE
+
+
+def terminal_route_region(
+    path: Path = TERMINAL_BACKEND_TF,
+    url_map_path: Path = CONTROL_LB_URL_MAP_TF,
+    edge_backend_path: Path = FASTPATH_EDGE_BACKEND_TF,
+    fastpath_path: Path = FASTPATH_TF,
+) -> str | None:
+    """us-central1 when the terminal route is on (plain or split between
+    control_terminal_c1 and fastpath_edge), None when it is off, UNREADABLE
+    when the Terraform cannot be read or the split sides disagree."""
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
@@ -219,7 +374,31 @@ def terminal_route_region(path: Path = TERMINAL_BACKEND_TF) -> str | None:
     regions = set(re.findall(r"/regions/([a-z0-9-]+)/networkEndpointGroups/", text))
     if len(enabled) != 1 or len(regions) != 1:
         return UNREADABLE
-    return regions.pop() if enabled[0] == "true" else None
+    if enabled[0] == "false":
+        return None
+    c1_region = regions.pop()
+    try:
+        url_map_text = _strip_tf_comments(url_map_path.read_text(encoding="utf-8"))
+    except OSError:
+        return UNREADABLE
+    matcher_match = re.search(r'name\s*=\s*"' + re.escape(SURFACE_MATCHER) + r'"', url_map_text)
+    if matcher_match is None:
+        return UNREADABLE
+    matcher = url_map_text[matcher_match.end():].split("\n  }\n", 1)[0]
+    blocks = re.findall(r'^    (?:dynamic "path_rule"|path_rule) \{\n(.*?)^    \}', matcher, re.MULTILINE | re.DOTALL)
+    v1_blocks = [b for b in blocks if f'"/v1{TERMINAL_PATHS[0]}"' in b]
+    unversioned_blocks = [b for b in blocks if f'"{TERMINAL_PATHS[0]}"' in b]
+    if len(v1_blocks) != 1 or len(unversioned_blocks) != 1:
+        return UNREADABLE
+    v1_region = _tf_settle_block_region(v1_blocks[0], c1_region, edge_backend_path, fastpath_path)
+    unv_region = (
+        v1_region
+        if unversioned_blocks[0] == v1_blocks[0]
+        else _tf_settle_block_region(unversioned_blocks[0], c1_region, edge_backend_path, fastpath_path)
+    )
+    if v1_region == UNREADABLE or unv_region == UNREADABLE or v1_region != unv_region:
+        return UNREADABLE
+    return v1_region
 
 
 def normalize_watchdog_status(status: object) -> str:

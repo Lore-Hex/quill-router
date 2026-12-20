@@ -28,6 +28,46 @@ def test_authorize_route_has_an_explicit_deadline_above_billing_budget() -> None
     assert seconds < enclave_response_header_seconds
 
 
+def test_settle_route_has_an_explicit_deadline_and_keeps_existing_rule_indices() -> None:
+    source = (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
+    source = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
+    matcher = source.split('name            = "trusted-router-service-surfaces"', 1)[1]
+    matcher = matcher.split('\n  }\n', 1)[0]
+    blocks = re.findall(r'^    (?:dynamic "path_rule"|path_rule) \{\n(.*?)^    \}', matcher, re.MULTILINE | re.DOTALL)
+    assert len(blocks) == 8
+    # Existing rules stay at their original indices 0..6, with the new weighted
+    # settle rule appended at index 7.
+    assert '"/v1/internal/gateway/settle"' in blocks[4]
+    assert '"/internal/gateway/settle"' not in blocks[4]
+    assert 'paths = ["/internal/gateway/authorize"]' in blocks[5]
+    assert "local.webfont_paths" in blocks[6]
+    settle = blocks[7]
+    assert "for_each = local.terminal_c1_route_enabled ? [1] : []" in settle
+    assert 'paths = ["/internal/gateway/settle"]' in settle
+    assert "trusted-router-control-backend" not in settle
+    timeout = re.search(r"route_action\s*\{\s*timeout\s*\{\s*seconds\s*=\s*(\d+)\s*\}", settle)
+    assert timeout is not None, "Settle must not inherit the fast-path backend's 8s timeout"
+    from trusted_router.routes.internal.gateway import _BILLING_PATH_SPANNER_BUDGET_SECONDS
+    from trusted_router.storage_gcp_io import _ROLLBACK_FLOOR_SECONDS
+
+    enclave_response_header_seconds = 25
+    seconds = int(timeout.group(1))
+    assert _BILLING_PATH_SPANNER_BUDGET_SECONDS + _ROLLBACK_FLOOR_SECONDS <= seconds
+    assert seconds < enclave_response_header_seconds
+    weights = re.findall(
+        r"weighted_backend_services\s*\{\s*backend_service\s*=\s*([^\n]+?)\s*weight\s*=\s*([^\n]+?)\s*\}",
+        settle,
+    )
+    assert weights == [
+        ("google_compute_backend_service.control_terminal_c1.id", "100 - local.fastpath_edge_settle_weight"),
+        ("google_compute_backend_service.fastpath_edge.id", "local.fastpath_edge_settle_weight"),
+    ]
+    edge_backend = re.sub(
+        r"^\s*#.*$", "", (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8"), flags=re.MULTILINE
+    )
+    assert re.findall(r"^\s*fastpath_edge_settle_weight\s*=\s*(\d+)\s*$", edge_backend, re.MULTILINE) == ["0"]
+
+
 def test_authorize_rule_is_byte_for_byte_unchanged() -> None:
     import hashlib
 

@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -358,14 +359,24 @@ def test_live_shape_europe_authorize_fault_rolls_back_europe(monkeypatch, tmp_pa
 def test_terminal_route_is_read_from_terraform_and_matches_the_url_map_and_probes() -> None:
     watchdog = _load_watchdog()
     assert watchdog.terminal_route_region() == "us-central1"
-    url_map = (ROOT / "infra" / "control_lb_url_map.tf").read_text()
-    block = url_map[url_map.index("for_each = local.terminal_c1_route_enabled ? [1] : []"):]
-    block = block[:block.index("service = google_compute_backend_service.control_terminal_c1.id")]
-    for path in watchdog.TERMINAL_PATHS:
-        assert f'"{path}"' in block and f'"/v1{path}"' in block
-    # Authorize is not a terminal path: the probe's /v1 authorize falls to the
-    # regional control backend.
-    assert watchdog.AUTHORIZE_PATH not in block
+    url_map = re.sub(r"^\s*#.*$", "", (ROOT / "infra" / "control_lb_url_map.tf").read_text(), flags=re.MULTILINE)
+    matcher = url_map.split('name            = "trusted-router-service-surfaces"', 1)[1].split("\n  }\n", 1)[0]
+    blocks = re.findall(r'^    dynamic "path_rule" \{\n(.*?)^    \}', matcher, re.MULTILINE | re.DOTALL)
+    assert len(blocks) == 2
+    plain_block, settle_block = blocks
+    for block in blocks:
+        assert "for_each = local.terminal_c1_route_enabled ? [1] : []" in block
+        # Authorize is not a terminal path: the probe's /v1 authorize falls to
+        # the regional control backend.
+        assert watchdog.AUTHORIZE_PATH not in block
+    assert "service = google_compute_backend_service.control_terminal_c1.id" in plain_block
+    assert '"/internal/gateway/settle"' not in plain_block
+    assert '"/v1/internal/gateway/settle"' in plain_block
+    for path in watchdog.TERMINAL_PATHS[1:]:
+        assert f'"{path}"' in plain_block and f'"/v1{path}"' in plain_block
+    assert 'paths = ["/internal/gateway/settle"]' in settle_block
+    assert "google_compute_backend_service.control_terminal_c1.id" in settle_block
+    assert "google_compute_backend_service.fastpath_edge.id" in settle_block
     probes = (ROOT / "src" / "trusted_router" / "synthetic" / "probes.py").read_text()
     assert 'f"{base}/v1/internal/gateway/authorize"' in probes
     assert 'f"{base}/v1/internal/gateway/settle"' in probes
@@ -1482,3 +1493,141 @@ def test_unreadable_live_url_map_falls_back_to_terraform_with_a_warning(monkeypa
     routes = watchdog.load_routes(_gcloud(URL_MAP, {}, fail=True))
     assert routes == watchdog.Routes(watchdog.terminal_route_region(), watchdog.terraform_lb_hosts())
     assert "live URL map unreadable" in capsys.readouterr().out
+
+
+ZONE_IG = "https://compute/projects/p/zones/{}/instanceGroups/tr-fastpath-17-edge"
+
+
+def _split_url_map(c1_weight: int, edge_weight: int) -> dict:
+    return {
+        "hostRules": [
+            {"hosts": ["trustedrouter.com", "www.trustedrouter.com"], "pathMatcher": "trusted-router-service-surfaces"},
+            {"hosts": ["exchange.example"], "pathMatcher": "exchange-global"},
+        ],
+        "pathMatchers": [{"name": "trusted-router-service-surfaces", "pathRules": [
+            {"paths": ["/v1/internal/*"], "service": "https://compute/projects/p/global/backendServices/trusted-router-control-backend"},
+            {"paths": ["/v1/internal/gateway/settle", "/internal/gateway/heartbeat", "/internal/gateway/refund"],
+             "service": "https://compute/projects/p/global/backendServices/trusted-router-control-terminal-c1-backend"},
+            {"paths": ["/internal/gateway/settle"], "routeAction": {
+                "timeout": {"seconds": 24},
+                "weightedBackendServices": [
+                    {"backendService": "https://compute/projects/p/global/backendServices/trusted-router-control-terminal-c1-backend", "weight": c1_weight},
+                    {"backendService": "https://compute/projects/p/global/backendServices/tr-fastpath-edge-backend", "weight": edge_weight},
+                ],
+            }},
+        ]}],
+    }
+
+
+@pytest.mark.parametrize(("c1_weight", "edge_weight"), [(100, 0), (95, 5), (50, 50), (0, 100)])
+def test_live_split_settle_route_stays_conclusive_at_any_weight(
+    monkeypatch, capsys, c1_weight: int, edge_weight: int,
+) -> None:
+    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
+    watchdog = _load_watchdog()
+    backends = {
+        "trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")],
+        "tr-fastpath-edge-backend": [ZONE_IG.format("us-central1-a"), ZONE_IG.format("us-central1-b")],
+    }
+    run = _gcloud(_split_url_map(c1_weight, edge_weight), backends)
+    routes = watchdog.load_routes(run)
+    assert routes == watchdog.Routes("us-central1", frozenset({"trustedrouter.com", "www.trustedrouter.com"}))
+    described = {call[4] for call in run.calls if call[2] == "backend-services"}
+    assert described == {"trusted-router-control-terminal-c1-backend", "tr-fastpath-edge-backend"}
+    assert "::warning::" not in capsys.readouterr().out
+    # Both /v1 and unversioned settle samples remain attributable to us-central1.
+    for path in ("/v1/internal/gateway/settle", "/internal/gateway/settle"):
+        check = _cp("down", "europe-west4", "gateway_settle", target_url=f"https://trustedrouter.com{path}")
+        assert watchdog.control_plane_region(check, routes, {"europe-west4"}) == "us-central1"
+
+
+@pytest.mark.parametrize("bad_case", [
+    "edge-in-other-region",
+    "edge-multi-region",
+    "edge-empty-backends",
+    "edge-unparseable-group",
+    "zero-total-weight",
+    "negative-weight",
+    "missing-weighted-services",
+    "only-v1-rule",
+    "only-unversioned-rule",
+])
+def test_unreadable_live_split_makes_settle_inconclusive(monkeypatch, capsys, bad_case: str) -> None:
+    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
+    watchdog = _load_watchdog()
+    url_map = _split_url_map(50, 50)
+    backends = {
+        "trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")],
+        "tr-fastpath-edge-backend": [ZONE_IG.format("us-central1-a"), ZONE_IG.format("us-central1-b")],
+    }
+    if bad_case == "edge-in-other-region":
+        backends["tr-fastpath-edge-backend"] = [ZONE_IG.format("europe-west4-a")]
+    elif bad_case == "edge-multi-region":
+        backends["tr-fastpath-edge-backend"] = [ZONE_IG.format("us-central1-a"), ZONE_IG.format("europe-west4-a")]
+    elif bad_case == "edge-empty-backends":
+        backends["tr-fastpath-edge-backend"] = []
+    elif bad_case == "edge-unparseable-group":
+        backends["tr-fastpath-edge-backend"] = ["https://compute/projects/p/global/networkEndpointGroups/unknown"]
+    elif bad_case == "zero-total-weight":
+        url_map = _split_url_map(0, 0)
+    elif bad_case == "negative-weight":
+        url_map = _split_url_map(101, -1)
+    elif bad_case == "missing-weighted-services":
+        url_map["pathMatchers"][0]["pathRules"][-1]["routeAction"] = {"timeout": {"seconds": 24}}
+    elif bad_case == "only-v1-rule":
+        url_map["pathMatchers"][0]["pathRules"].pop()
+    elif bad_case == "only-unversioned-rule":
+        url_map["pathMatchers"][0]["pathRules"].pop(1)
+    routes = watchdog.load_routes(_gcloud(url_map, backends))
+    assert routes.terminal == watchdog.UNREADABLE
+    assert "settle route is unreadable" in capsys.readouterr().out
+    settle = _cp("down", "europe-west4", "gateway_settle")
+    assert watchdog.control_plane_region(settle, routes, {"europe-west4"}) is None
+
+
+@pytest.mark.parametrize("weight", [0, 5, 50, 100])
+def test_terraform_split_settle_route_is_conclusive_at_any_weight(tmp_path: Path, weight: int) -> None:
+    watchdog = _load_watchdog()
+    edge_tf = tmp_path / "fastpath_edge_backend.tf"
+    source = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
+    edge_tf.write_text(source.replace("fastpath_edge_settle_weight = 0", f"fastpath_edge_settle_weight = {weight}"),
+                       encoding="utf-8")
+    assert watchdog.terminal_route_region(edge_backend_path=edge_tf) == "us-central1"
+
+
+@pytest.mark.parametrize("bad_case", [
+    "weight-over-100",
+    "weight-negative",
+    "node-in-other-region",
+    "multi-region-control-in-split",
+    "missing-settle-rule",
+    "missing-fastpath-file",
+])
+def test_terraform_unreadable_split_returns_unreadable(tmp_path: Path, bad_case: str) -> None:
+    watchdog = _load_watchdog()
+    url_map = tmp_path / "control_lb_url_map.tf"
+    edge_tf = tmp_path / "fastpath_edge_backend.tf"
+    fastpath_tf = tmp_path / "fastpath.tf"
+    url_map.write_text((ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8"), encoding="utf-8")
+    edge_tf.write_text((ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8"), encoding="utf-8")
+    fastpath_tf.write_text((ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"), encoding="utf-8")
+    if bad_case == "weight-over-100":
+        edge_tf.write_text(edge_tf.read_text().replace("fastpath_edge_settle_weight = 0", "fastpath_edge_settle_weight = 101"))
+    elif bad_case == "weight-negative":
+        edge_tf.write_text(edge_tf.read_text().replace("fastpath_edge_settle_weight = 0", "fastpath_edge_settle_weight = -1"))
+    elif bad_case == "node-in-other-region":
+        fastpath_tf.write_text(fastpath_tf.read_text().replace('zone = "us-central1-b"', 'zone = "europe-west4-a"'))
+    elif bad_case == "multi-region-control-in-split":
+        url_map.write_text(
+            url_map.read_text().replace(
+                "backend_service = google_compute_backend_service.control_terminal_c1.id",
+                'backend_service = "projects/${local.gcp_project_id}/global/backendServices/trusted-router-control-backend"',
+            )
+        )
+    elif bad_case == "missing-settle-rule":
+        url_map.write_text(url_map.read_text().replace('paths = ["/internal/gateway/settle"]', 'paths = ["/other"]'))
+    elif bad_case == "missing-fastpath-file":
+        fastpath_tf = tmp_path / "missing.tf"
+    assert watchdog.terminal_route_region(
+        url_map_path=url_map, edge_backend_path=edge_tf, fastpath_path=fastpath_tf,
+    ) == watchdog.UNREADABLE

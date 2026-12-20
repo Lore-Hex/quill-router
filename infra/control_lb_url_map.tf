@@ -128,12 +128,13 @@ resource "google_compute_url_map" "control" {
     }
     # Enabled exact terminal paths beat both internal/* and gateway/* surface
     # cutovers. Disabled emits nothing, preserving their existing semantics.
+    # Unversioned /internal/gateway/settle has its own weighted rule below.
     # Disposition remains regional; see control-terminals-us-central1.md.
     dynamic "path_rule" {
       for_each = local.terminal_c1_route_enabled ? [1] : []
       content {
         paths = [
-          "/internal/gateway/settle", "/internal/gateway/heartbeat", "/internal/gateway/refund",
+          "/internal/gateway/heartbeat", "/internal/gateway/refund",
           "/v1/internal/gateway/settle", "/v1/internal/gateway/heartbeat", "/v1/internal/gateway/refund",
         ]
         service = google_compute_backend_service.control_terminal_c1.id
@@ -182,6 +183,40 @@ resource "google_compute_url_map" "control" {
     path_rule {
       paths   = local.webfont_paths
       service = local.webfont_link
+    }
+
+    # Unversioned /internal/gateway/settle (docs/design/fast-admission-terminals.md,
+    # section 5.1, step 10): weighted between control_terminal_c1 and the fast-path
+    # edge, never the multi-region backend authorize falls back to, because only
+    # some regions accept async-v1. While terminal_c1_route_enabled is false, no
+    # rule for settles is emitted. Appended after webfonts so every existing
+    # path_rule stays at its state index; Terraform plan shows 0 to add, 1 to
+    # change, 0 to destroy on google_compute_url_map.control (removing
+    # /internal/gateway/settle from rule 4 and adding this rule at index 7).
+    dynamic "path_rule" {
+      for_each = local.terminal_c1_route_enabled ? [1] : []
+      content {
+        paths = ["/internal/gateway/settle"]
+        route_action {
+          # Older-wire settle has a 20 s Spanner budget
+          # (_BILLING_PATH_SPANNER_BUDGET_SECONDS in routes/internal/gateway.py)
+          # plus 2 s rollback cleanup (_ROLLBACK_FLOOR_SECONDS in
+          # storage_gcp_io.py), and the enclave waits 25 s for response headers
+          # (ResponseHeaderTimeout). Keep this explicit so the edge backend's
+          # 8 s default cannot cut a slow settle short even at weight 0.
+          timeout {
+            seconds = 24
+          }
+          weighted_backend_services {
+            backend_service = google_compute_backend_service.control_terminal_c1.id
+            weight          = 100 - local.fastpath_edge_settle_weight
+          }
+          weighted_backend_services {
+            backend_service = google_compute_backend_service.fastpath_edge.id
+            weight          = local.fastpath_edge_settle_weight
+          }
+        }
+      }
     }
   }
 

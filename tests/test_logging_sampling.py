@@ -1032,7 +1032,13 @@ def test_no_exclusion_matches_a_line_a_gateway_alert_reads() -> None:
     pool_fence_stopped = "ERROR:trusted_router.token_auction.fence:auction_fence.stopped reason=restored book_mark=1 ledger_mark=2"
     pool_round_error = 'ERROR:trusted_router.token_auction.tick_cli:auction_tick.report {"error_count":1}'
     entries: dict[str, list[dict[str, Any]]] = {
-        "billing-5xx.yaml": [run_request(500, "0.4s", "https://x/internal/gateway/settle")],
+        "billing-5xx.yaml": [
+            run_request(500, "0.4s", "https://x/internal/gateway/settle"),
+            {**lb(502, "0.2s", "response_sent_by_backend"),
+             "httpRequest": {"status": 502, "latency": "0.2s", "requestUrl": "https://trustedrouter.com/internal/gateway/settle"}},
+            {**lb(504, "24.0s", "backend_timeout"),
+             "httpRequest": {"status": 504, "latency": "24.0s", "requestUrl": "https://trustedrouter.com/internal/gateway/settle"}},
+        ],
         "client-invisible-outage.yaml": [
             run_line("INFO trusted_router.routes.client_events client_observed.invisible_outage t")
         ],

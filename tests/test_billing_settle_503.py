@@ -36,11 +36,13 @@ from tests.test_billing_5xx_lease_headroom import (
     DEPLOY,
     HEADROOM_COUNTER,
     ORIGINAL_5XX_FILTER,
+    OTHER_TRACE,
     RACED_COUNTER,
     SETTLE_503_COUNTER,
     SETTLE_UNAVAILABLE_COUNTER,
     SETTLE_UNAVAILABLE_SURGE_COUNTER,
     STRICT_COUNTER,
+    TRACE,
     Promql,
     _alert_5xx_filter,
     _applies,
@@ -50,7 +52,10 @@ from tests.test_billing_5xx_lease_headroom import (
     _rendered_headroom_line,
     _rendered_raced_line,
     _rendered_strict_line,
+    _run_gate,
     _run_reliability,
+    _settle_503,
+    _settle_frontdoor_failed_line_entry,
     app_line,
     matches,
     request_log,
@@ -242,13 +247,13 @@ def test_the_503_counter_counts_settle_and_refund_503s_alone(status: int, path: 
     ],
 )
 def test_every_refund_5xx_and_every_other_settle_5xx_still_pages_at_once(status: int, path: str) -> None:
-    assert matches(_alert_5xx_filter(), request_log(status, path))
+    assert matches(_alert_5xx_filter(), request_log(status, path), allow_or=True)
 
 
 def test_the_settle_503_is_set_aside_only_for_the_counted_policy() -> None:
     for path in ("/internal/gateway/settle", "/internal/gateway/settle?attempt=3"):
         entry = request_log(503, path)
-        assert not matches(_alert_5xx_filter(), entry)
+        assert not matches(_alert_5xx_filter(), entry, allow_or=True)
         assert matches(_metric_filters()[SETTLE_503_COUNTER], entry)
 
 
@@ -258,15 +263,15 @@ def test_nothing_the_original_filter_paged_on_is_lost() -> None:
     authorize = _metric_filters()["trustedrouter_gateway_authorize_503"]
     for entry in CORPUS:
         if not matches(ORIGINAL_5XX_FILTER, entry):
-            assert not matches(narrowed, entry), entry
+            assert not matches(narrowed, entry, allow_or=True), entry
             continue
         url = entry["httpRequest"]["requestUrl"]
         if entry["httpRequest"]["status"] == 503 and re.search(r"/internal/gateway/settle([?].*)?$", url):
-            assert not matches(narrowed, entry) and matches(settle, entry), entry
+            assert not matches(narrowed, entry, allow_or=True) and matches(settle, entry), entry
         elif entry["httpRequest"]["status"] == 503 and re.search(r"/internal/gateway/authorize([?].*)?$", url):
-            assert not matches(narrowed, entry) and matches(authorize, entry), entry
+            assert not matches(narrowed, entry, allow_or=True) and matches(authorize, entry), entry
         else:
-            assert matches(narrowed, entry), entry
+            assert matches(narrowed, entry, allow_or=True), entry
 
 
 @pytest.mark.parametrize(
@@ -290,8 +295,8 @@ def test_the_split_check_kills_a_wider_settle_exclusion(mutant: str) -> None:
         request_log(503, "/internal/gateway/refund"),
         request_log(500, "/internal/gateway/settle"),
     ]
-    assert all(matches(narrowed, entry) for entry in must_page_at_once)
-    assert not all(matches(mutated, entry) for entry in must_page_at_once), mutant
+    assert all(matches(narrowed, entry, allow_or=True) for entry in must_page_at_once)
+    assert not all(matches(mutated, entry, allow_or=True) for entry in must_page_at_once), mutant
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +345,7 @@ def test_a_marked_settle_503_does_not_page() -> None:
     assert not _settle_fires(4, 4)
     # A marked refund 503 balances here, and pages at once on billing-5xx.
     assert not _settle_fires(1, 1)
-    assert matches(_alert_5xx_filter(), request_log(503, "/internal/gateway/refund"))
+    assert matches(_alert_5xx_filter(), request_log(503, "/internal/gateway/refund"), allow_or=True)
 
 
 def test_an_unmarked_settle_503_pages_among_marked_ones() -> None:
@@ -545,3 +550,231 @@ def test_reliability_retries_only_the_surge_counter_reader(tmp_path: Path) -> No
     )
     assert status != 0
     assert len(_applies(calls, "billing-settle-unavailable.yaml")) == 1
+
+
+# ---------------------------------------------------------------------------
+# Edge load balancer settle 5xx: alert filter and deploy gate.
+
+
+def _edge_lb_log(
+    status: int,
+    path: str = "/internal/gateway/settle",
+    *,
+    details: str | None = "response_sent_by_backend",
+    backend: str = "tr-fastpath-edge-backend",
+    trace: str | None = TRACE,
+    timestamp: str = "2026-11-13T13:04:15.200000Z",
+    latency: str | None = "0.100s",
+) -> dict[str, Any]:
+    http_request: dict[str, Any] = {
+        "status": status,
+        "requestUrl": f"https://trustedrouter.com{path}",
+    }
+    if latency is not None:
+        http_request["latency"] = latency
+    entry: dict[str, Any] = {
+        "resource": {
+            "type": "http_load_balancer",
+            "labels": {"backend_service_name": backend},
+        },
+        "timestamp": timestamp,
+        "httpRequest": http_request,
+    }
+    if details is not None:
+        entry["jsonPayload"] = {"statusDetails": details}
+    if trace is not None:
+        entry["trace"] = f"projects/quill-cloud-proxy/traces/{trace}"
+    return entry
+
+
+@pytest.mark.parametrize(
+    ("status", "path", "details", "backend", "expected"),
+    [
+        # Edge's own 502 (cannot reach Cloud Run) and future Go 500/504 page at once.
+        (502, "/internal/gateway/settle", "response_sent_by_backend", "tr-fastpath-edge-backend", True),
+        (500, "/internal/gateway/settle", "response_sent_by_backend", "tr-fastpath-edge-backend", True),
+        (504, "/internal/gateway/settle", "response_sent_by_backend", "tr-fastpath-edge-backend", True),
+        (502, "/internal/gateway/settle?attempt=2", "response_sent_by_backend", "tr-fastpath-edge-backend", True),
+        # Balancer-generated 504 timeout, 502 connect failure, and 503 no-backend page at once.
+        (504, "/internal/gateway/settle", "backend_timeout", "tr-fastpath-edge-backend", True),
+        (502, "/internal/gateway/settle", "failed_to_connect_to_backend", "tr-fastpath-edge-backend", True),
+        (503, "/internal/gateway/settle", "failed_to_pick_backend", "tr-fastpath-edge-backend", True),
+        (503, "/internal/gateway/settle", None, "tr-fastpath-edge-backend", True),
+        # Edge backend-sent 503 stays set aside so designed Cloud Run settle 503s do not page here.
+        (503, "/internal/gateway/settle", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
+        # Intentional 501 compatibility rejection stays excluded.
+        (501, "/internal/gateway/settle", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
+        # Non-5xx, other paths, and other backends do not match the edge settle branch.
+        (200, "/internal/gateway/settle", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
+        (400, "/internal/gateway/settle", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
+        (502, "/v1/internal/gateway/settle", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
+        (502, "/internal/gateway/authorize", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
+        (502, "/internal/gateway/refund", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
+        (502, "/internal/gateway/settle/extra", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
+        (502, "/internal/gateway/settle-outbox/drain", "response_sent_by_backend", "tr-fastpath-edge-backend", False),
+        (502, "/internal/gateway/settle", "response_sent_by_backend", "trusted-router-control-terminal-c1-backend", False),
+    ],
+)
+def test_billing_5xx_alert_reads_edge_settle_answers_and_keeps_designed_503s_aside(
+    status: int, path: str, details: str | None, backend: str, expected: bool,
+) -> None:
+    assert matches(
+        _alert_5xx_filter(),
+        _edge_lb_log(status, path, details=details, backend=backend),
+        allow_or=True,
+    ) is expected
+
+
+def test_edge_settle_5xx_lives_in_one_rate_limited_policy_so_one_failure_pages_once() -> None:
+    readers = [
+        path.name
+        for path in sorted((DEPLOY / "gateway-alerts").glob("*.yaml"))
+        if "tr-fastpath-edge-backend" in path.read_text(encoding="utf-8")
+    ]
+    assert readers == ["billing-5xx.yaml"]
+    policy = yaml.safe_load(ALERT_5XX.read_text(encoding="utf-8"))
+    assert len(policy["conditions"]) == 1
+    assert policy["alertStrategy"]["notificationRateLimit"]["period"] == "1800s"
+
+
+def test_edge_5xx_pairing_separates_cloud_run_passthrough_from_edge_and_balancer_own() -> None:
+    from scripts.deploy import billing_5xx_lease_headroom as pairing
+
+    cr_503 = request_log(
+        503, "/internal/gateway/settle", trace=TRACE,
+        timestamp="2026-11-13T13:04:15.210000Z", latency="0.080s",
+    )
+    edge_503 = _edge_lb_log(
+        503, trace=TRACE, details="response_sent_by_backend",
+        timestamp="2026-11-13T13:04:15.200000Z", latency="0.100s",
+    )
+    assert pairing.pair_edge_5xx([edge_503], [cr_503]) == ([], [], 1)
+
+    # Edge's own 502 (cannot reach Cloud Run): no matching Cloud Run log.
+    edge_502 = _edge_lb_log(502, trace=TRACE, details="response_sent_by_backend")
+    assert pairing.pair_edge_5xx([edge_502], []) == ([], [edge_502], 0)
+    # Different status on the same trace does not excuse Go's 502.
+    assert pairing.pair_edge_5xx([edge_502], [cr_503]) == ([], [edge_502], 0)
+
+    # Non-overlapping Cloud Run 503 on the same trace (later retry) does not excuse an earlier edge 503.
+    later_cr_503 = request_log(
+        503, "/internal/gateway/settle", trace=TRACE,
+        timestamp="2026-11-13T13:04:15.500000Z", latency="0.080s",
+    )
+    assert pairing.pair_edge_5xx([edge_503], [later_cr_503]) == ([], [edge_503], 0)
+
+    # One-to-one matching: two overlapping edge 503s with only one Cloud Run 503 leaves one failing.
+    second_edge_503 = _edge_lb_log(
+        503, trace=TRACE, details="response_sent_by_backend",
+        timestamp="2026-11-13T13:04:15.205000Z", latency="0.100s",
+    )
+    bal, own, passed = pairing.pair_edge_5xx([edge_503, second_edge_503], [cr_503])
+    assert bal == [] and len(own) == 1 and passed == 1
+    second_cr_503 = request_log(
+        503, "/internal/gateway/settle", trace=TRACE,
+        timestamp="2026-11-13T13:04:15.215000Z", latency="0.080s",
+    )
+    assert pairing.pair_edge_5xx([edge_503, second_edge_503], [cr_503, second_cr_503]) == ([], [], 2)
+
+    # Balancer timeout (504 backend_timeout) is never excused even if Cloud Run logged the same trace and status.
+    lb_504 = _edge_lb_log(504, trace=TRACE, details="backend_timeout", latency="24.000s")
+    cr_504 = request_log(504, "/internal/gateway/settle", trace=TRACE, latency="24.000s")
+    assert pairing.pair_edge_5xx([lb_504], [cr_504]) == ([lb_504], [], 0)
+
+    # Missing statusDetails or balancer 503 fails as balancer failure.
+    lb_503_no_backend = _edge_lb_log(503, trace=TRACE, details="failed_to_pick_backend")
+    lb_missing_details = _edge_lb_log(502, trace=TRACE, details=None)
+    assert pairing.pair_edge_5xx([lb_503_no_backend, lb_missing_details], [cr_503]) == (
+        [lb_503_no_backend, lb_missing_details], [], 0,
+    )
+
+    # Cloud Run /v1 settle 503 or missing trace cannot excuse an unversioned edge settle 503.
+    cr_v1_503 = request_log(503, "/v1/internal/gateway/settle", trace=TRACE)
+    assert pairing.pair_edge_5xx([edge_503], [cr_v1_503]) == ([], [edge_503], 0)
+    edge_no_trace = _edge_lb_log(503, trace=None, details="response_sent_by_backend")
+    assert pairing.pair_edge_5xx([edge_no_trace], [cr_503]) == ([], [edge_no_trace], 0)
+
+
+def test_gate_passes_when_edge_settle_5xx_came_from_cloud_run(tmp_path: Path) -> None:
+    """Both a designed candidate settle 503 and an older revision's settle 500
+    passed on by the edge are Cloud Run's, not the edge's own."""
+    cr_503 = _settle_503(TRACE, timestamp="2026-11-13T13:04:15.210000Z", latency="0.080s")
+    edge_503 = _edge_lb_log(
+        503, trace=TRACE, details="response_sent_by_backend",
+        timestamp="2026-11-13T13:04:15.200000Z", latency="0.100s",
+    )
+    old_cr_500 = request_log(
+        500, "/internal/gateway/settle", trace=OTHER_TRACE,
+        revision="trusted-router-01999-old",
+        timestamp="2026-11-13T13:04:16.210000Z", latency="0.050s",
+    )
+    edge_500 = _edge_lb_log(
+        500, trace=OTHER_TRACE, details="response_sent_by_backend",
+        timestamp="2026-11-13T13:04:16.200000Z", latency="0.070s",
+    )
+    result, _calls = _run_gate(
+        tmp_path,
+        requests=[cr_503],
+        lines=[_settle_frontdoor_failed_line_entry(TRACE, timestamp="2026-11-13T13:04:15.240000Z")],
+        edge=[edge_503, edge_500],
+        edge_cr=[cr_503, old_cr_500],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "edge settle 5xx: 2, passed on from Cloud Run: 2, edge own: 0, balancer: 0" in result.stdout
+    edge_query = (tmp_path / "edge_query.txt").read_text(encoding="utf-8")
+    assert matches(edge_query, _edge_lb_log(502, "/internal/gateway/settle"))
+    assert not matches(edge_query, _edge_lb_log(502, "/internal/gateway/authorize"))
+    assert not matches(edge_query, _edge_lb_log(502, "/v1/internal/gateway/settle"))
+    assert not matches(edge_query, _edge_lb_log(502, "/internal/gateway/settle", backend="trusted-router-control-terminal-c1-backend"))
+    assert not matches(edge_query, _edge_lb_log(200, "/internal/gateway/settle"))
+
+
+def test_gate_fails_on_edge_own_502_after_retries_and_passes_if_cloud_run_log_arrives_late(tmp_path: Path) -> None:
+    edge_502 = _edge_lb_log(502, trace=TRACE, details="response_sent_by_backend")
+    fail_dir = tmp_path / "edge_own"
+    fail_dir.mkdir()
+    failed, calls = _run_gate(
+        fail_dir,
+        edge=[edge_502],
+        edge_cr=[],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "2"},
+    )
+    assert failed.returncode == 1
+    assert "edge settle 5xx not matched by a Cloud Run request log" in failed.stdout
+    assert sum('resource.type="http_load_balancer"' in c for c in calls) == 3
+
+    late_dir = tmp_path / "late_cr"
+    late_dir.mkdir()
+    cr_502 = request_log(
+        502, "/internal/gateway/settle", trace=TRACE,
+        timestamp="2026-11-13T13:04:15.210000Z", latency="0.080s",
+    )
+    passed, _calls = _run_gate(
+        late_dir,
+        edge=[edge_502],
+        edge_cr=[],
+        later_edge_cr=[cr_502],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "1"},
+    )
+    assert passed.returncode == 0, passed.stdout + passed.stderr
+
+
+def test_gate_fails_at_once_on_balancer_timeout_504_without_retrying(tmp_path: Path) -> None:
+    lb_504 = _edge_lb_log(504, trace=TRACE, details="backend_timeout", latency="24.000s")
+    cr_504 = request_log(504, "/internal/gateway/settle", trace=TRACE, latency="24.000s")
+    result, calls = _run_gate(
+        tmp_path,
+        edge=[lb_504],
+        edge_cr=[cr_504],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "3"},
+    )
+    assert result.returncode == 1
+    assert "balancer-generated settle 5xx" in result.stdout
+    assert sum('resource.type="http_load_balancer"' in c for c in calls) == 1
+
+
+def test_gate_skips_edge_check_in_secondary_regions(tmp_path: Path) -> None:
+    result, calls = _run_gate(tmp_path, region="europe-west4")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(calls) == 2
+    assert not any('resource.type="http_load_balancer"' in c for c in calls)

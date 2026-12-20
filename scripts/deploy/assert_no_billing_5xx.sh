@@ -52,6 +52,17 @@
 #
 # Every other 5xx fails at once, and a designed-shape 503 with no line fails
 # after the line has had time to arrive.
+#
+# In us-central1 for trusted-router, unversioned /internal/gateway/settle can
+# route through tr-fastpath-edge-backend. An answer the edge or balancer makes
+# itself (a 502 when Cloud Run cannot be reached, a 504 balancer timeout, a
+# balancer 503 when no edge node is healthy, or a future Go 5xx answer) is in
+# no Cloud Run log. After the candidate revision check passes, the gate also
+# reads tr-fastpath-edge-backend's http_load_balancer settle 5xx logs and
+# counts only balancer-generated 5xx (jsonPayload.statusDetails !=
+# response_sent_by_backend, failing at once) and edge-originated 5xx (no
+# matching us-central1 Cloud Run settle 5xx request log with the same trace,
+# status and overlapping window), never Cloud Run 5xx passed on by the edge.
 set -euo pipefail
 
 REGION="${1:?usage: assert_no_billing_5xx.sh REGION SINCE_TIMESTAMP REVISION}"
@@ -163,6 +174,7 @@ line_filter='(textPayload:"INFO trusted_router.routes.internal.gateway billing.l
 echo '[]' >"${work}/requests.json"
 echo '[]' >"${work}/overlap.json"
 echo '[]' >"${work}/marks.json"
+echo '[]' >"${work}/edge.json"
 
 # Add the read in $1.new.json to what earlier attempts read. A 503 seen once
 # counts for the rest of this call, even when a later read leaves it out. Mark
@@ -171,6 +183,92 @@ keep_seen() {
   python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --keep-seen \
     "${work}/$1.json" "${work}/$1.new.json" >"${work}/$1.seen.json" &&
     mv "${work}/$1.seen.json" "${work}/$1.json"
+}
+
+# Count only the edge's and balancer's own settle 5xx on
+# tr-fastpath-edge-backend in us-central1, never Cloud Run 5xx passed on by
+# the edge.
+check_edge_settle_5xx() {
+  if [ "${REGION}" != "us-central1" ] || [ "${SERVICE}" != "trusted-router" ]; then
+    return 0
+  fi
+  local edge_query edge_cr_scope edge_attempt=0 edge_count edge_cr_cutoff edge_cr_count edge_report edge_status
+  edge_query="resource.type=\"http_load_balancer\"
+resource.labels.backend_service_name=\"tr-fastpath-edge-backend\"
+timestamp>=\"${SINCE}\"
+timestamp<=\"${CUTOFF}\"
+httpRequest.status>=500
+httpRequest.status<600
+httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?$\""
+  edge_cr_scope="resource.type=\"cloud_run_revision\"
+resource.labels.service_name=\"${SERVICE}\"
+resource.labels.location=\"${REGION}\"
+timestamp>=\"${SINCE}\"
+httpRequest.status>=500
+httpRequest.status<600
+httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?$\""
+
+  while :; do
+    gcloud logging read "${edge_query}" \
+      --project="${PROJECT_ID}" \
+      --limit="${LEASE_503_LIMIT}" \
+      --order=desc \
+      --format='json(insertId,timestamp,trace,httpRequest.requestUrl,httpRequest.status,httpRequest.latency,jsonPayload.statusDetails)' >"${work}/edge.new.json"
+    if ! keep_seen edge || ! edge_count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/edge.json")"; then
+      echo "billing-path 5xx gate could not read edge settle 5xx logs for ${REGION} after ${SINCE}; failing closed"
+      return 1
+    fi
+    if [ "${edge_attempt}" -eq 0 ] && [ "${edge_count}" -eq 0 ]; then
+      return 0
+    fi
+    if [ "${edge_count}" -ge "${LEASE_503_LIMIT}" ]; then
+      echo "billing-path 5xx gate: ${edge_count} edge settle 5xx entries for ${REGION} after ${SINCE} reach the read limit; cannot pair them all"
+      return 1
+    fi
+    if ! edge_cr_cutoff="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --edge-cutoff "${work}/edge.json" "${LINE_CUTOFF}")"; then
+      echo "billing-path 5xx gate could not compute edge Cloud Run cutoff for ${REGION} after ${SINCE}; failing closed"
+      return 1
+    fi
+    gcloud logging read "${edge_cr_scope}
+timestamp<=\"${edge_cr_cutoff}\"" \
+      --project="${PROJECT_ID}" \
+      --limit="${LINE_LIMIT}" \
+      --order=desc \
+      --format='json(insertId,timestamp,trace,httpRequest.requestUrl,httpRequest.status,httpRequest.latency)' >"${work}/edge_cr.json"
+    if ! edge_cr_count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/edge_cr.json")"; then
+      echo "billing-path 5xx gate could not read Cloud Run settle 5xx logs for ${REGION} after ${SINCE}; failing closed"
+      return 1
+    fi
+    if [ "${edge_cr_count}" -ge "${LINE_LIMIT}" ]; then
+      echo "billing-path 5xx gate: ${edge_cr_count} Cloud Run settle 5xx entries for ${REGION} after ${SINCE} reach the read limit; cannot pair edge logs"
+      return 1
+    fi
+    set +e
+    edge_report="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --edge-5xx "${work}/edge.json" "${work}/edge_cr.json")"
+    edge_status=$?
+    set -e
+    if [ "${edge_status}" -eq 0 ]; then
+      echo "${edge_report}"
+      return 0
+    fi
+    if [ "${edge_status}" -eq 3 ]; then
+      echo "${edge_report}"
+      echo "billing-path 5xx detected on tr-fastpath-edge-backend in ${REGION} after ${SINCE}: balancer-generated settle 5xx"
+      return 1
+    fi
+    if [ "${edge_status}" -ne 1 ]; then
+      echo "${edge_report}"
+      echo "billing-path 5xx gate could not evaluate edge settle 5xx in ${REGION} after ${SINCE} (helper exit ${edge_status}); failing closed"
+      return 1
+    fi
+    if [ "${edge_attempt}" -ge "${LINE_RETRIES}" ]; then
+      echo "${edge_report}"
+      echo "billing-path 5xx detected on tr-fastpath-edge-backend in ${REGION} after ${SINCE}: edge settle 5xx not matched by a Cloud Run request log"
+      return 1
+    fi
+    edge_attempt=$((edge_attempt + 1))
+    sleep "${LINE_RETRY_SECONDS}"
+  done
 }
 
 attempt=0
@@ -195,6 +293,9 @@ ${lease_503_shape}" \
     status=$?
     set -e
     if [ "${status}" -eq 0 ]; then
+      if ! check_edge_settle_5xx; then
+        exit 1
+      fi
       echo "billing-path 5xx gate passed for ${REGION} revision ${REVISION}"
       exit 0
     fi
@@ -279,6 +380,9 @@ ${lease_503_shape}" \
   fi
   if [ "${status}" -eq 0 ]; then
     echo "${report}"
+    if ! check_edge_settle_5xx; then
+      exit 1
+    fi
     echo "billing-path 5xx gate passed for ${REGION} revision ${REVISION} (authorize 503s all lease headroom, rebalance busy, strict budget busy or headroom raced; heartbeat 503s all owner retry; settle 503s all frontdoor failed)"
     exit 0
   fi

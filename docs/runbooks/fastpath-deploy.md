@@ -492,6 +492,258 @@ one-line change merged and applied; the balancer takes it at once. Keep
 the shadow's comparison counts from before the step apart from those
 after it.
 
+## Raising the settle route weight
+
+`fastpath_edge_settle_weight` (`infra/fastpath_edge_backend.tf`) is the
+share, in percent, of the enclave's unversioned `/internal/gateway/settle`
+calls that the control load balancer sends through `tr-fastpath-edge-backend`.
+The remainder stays on `trusted-router-control-terminal-c1-backend`, never on
+the multi-region `trusted-router-control-backend`, because only some regions
+accept `async-v1`. `/v1/internal/gateway/settle`, both heartbeats, and both
+refunds stay on the plain `trusted-router-control-terminal-c1-backend` rule.
+Both sides of the split serve from `us-central1`, so raising this weight
+moves no settle across regions.
+
+Follow step 10 of `docs/design/fast-admission-terminals.md` (section 5.1 and
+section 8) in strict order. Do not raise `fastpath_edge_settle_weight` above
+`0` until steps 1 through 4 are complete.
+
+### 1. Go on every node
+
+Pin and roll out the Go release that accepts `fastpath_edge_settles` in the
+signed edge policy, prices marked settles beside Python, and raises
+`Stopping` (`fastpath/internal/service/service.go`) past the 24 s settle
+route timeout. Use "Pinning a release" and "Taking a pinned release" below,
+one node at a time, with the other serving.
+
+Before starting:
+
+- Verify the release's `SHA256SUMS` and `fastpath` digests in
+  `gs://tr-fastpath-releases-quill-cloud-proxy/fastpath/COMMIT/`.
+- Confirm every serving node reports `HEALTHY`:
+
+  ```bash
+  gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy
+  ```
+
+After each node rolls:
+
+- Confirm `/opt/fastpath/release` names the pinned commit and the running
+  process matches `/opt/fastpath/fastpath`:
+
+  ```bash
+  cat /opt/fastpath/release
+  sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe /opt/fastpath/fastpath
+  ```
+
+- Confirm the node serves and the balancer sees it `HEALTHY`:
+
+  ```bash
+  fastpathctl -database projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router node ADDRESS
+  gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy
+  ```
+
+### 2. The router's policy fields
+
+Deploy the control-plane change (`scripts/deploy/rollout.sh` via
+`.github/workflows/deploy-production.yml`) that turns on
+`TR_FASTPATH_EDGE_SETTLES=true` (leaving `TR_FASTPATH_EDGE_SETTLE_WORKSPACES`
+empty and `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` so Go only compares beside
+Python during step 10) and stops tying `decide_route` to hosted decide.
+
+Before deploying:
+
+- Confirm step 1 is complete on every fast-path node. The edge policy parser
+  refuses unknown fields, so publishing `fastpath_edge_settles` before every
+  node runs the reader release breaks policy refreshes on older nodes.
+
+After deploying:
+
+- Confirm every region serves the new `trusted-router` revision:
+
+  ```bash
+  gcloud run services describe trusted-router --region=REGION --project=quill-cloud-proxy --format='value(status.traffic)'
+  ```
+
+- Confirm clean policy polls on the nodes (`fastpath_journal` has no policy
+  parse errors) and no open `TR Fast path` alert.
+
+### 3. New nodes for updated stop timeouts
+
+Running nodes ignore changes to `metadata_startup_script`
+(`ignore_changes = [metadata_startup_script]` in `infra/fastpath.tf`). Once
+`infra/fastpath_node_startup.sh.tftpl` raises `TimeoutStopSec` past the live
+window, `HandOff`, `Stopping`, and the drain, and
+`infra/fastpath_edge_backend.tf` raises `connection_draining_timeout_sec` to
+match, replace the nodes under new names in `infra/fastpath.tf`.
+
+Before replacing:
+
+- Inspect the running nodes' startup script and note any pilot watch or audit
+  scripts running from `/var/tmp` (`scripts/fastpath/pilot/`):
+
+  ```bash
+  gcloud compute instances describe NODE --zone=ZONE --project=quill-cloud-proxy \
+    --format='value(metadata.startup-script)' | grep -E 'TimeoutStopSec='
+  ```
+
+Procedure and checks after each sub-step:
+
+1. Add the new nodes in `infra/fastpath.tf` and raise
+   `connection_draining_timeout_sec` in `infra/fastpath_edge_backend.tf`;
+   merge and let `.github/workflows/infra-apply.yml` apply (run a second
+   apply if the instance group membership needs it, as in "Turning the edge
+   on").
+2. Verify each new node shows the updated `TimeoutStopSec`, runs the pinned
+   binary, answers `fastpathctl -database ... node ADDRESS` with
+   `"State": "serving"` and `"Live": true`, and reports `HEALTHY` in
+   `gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy`.
+3. Move any pilot watches and `pilot-audit-hourly.sh` to a new node as in
+   "Turning the edge on".
+4. Drain each old node one at a time: send `sudo systemctl kill -s USR1 fastpath`,
+   wait for `fastpathctl -database ... node OLD_ADDRESS` to exit `0`, wait for
+   `tr-fastpath-edge-backend` to report it `UNHEALTHY`, and wait 24 s more
+   (the authorize and settle route timeout).
+5. List the drained old nodes in `local.fastpath_edge_retiring`
+   (`infra/fastpath_edge_backend.tf`) and apply so they leave the backend
+   service.
+6. Remove the old nodes from `infra/fastpath.tf` and `local.fastpath_edge_retiring`
+   with a second hand `terraform apply` (the automated `infra-apply.yml`
+   workflow refuses deletes). Confirm only the new nodes remain `HEALTHY` in
+   `tr-fastpath-edge-backend`.
+
+### 4. The watchdog, the URL map script, alerts, and the zero-weight route
+
+Deploy the control-plane scripts that read the split route and edge settle
+5xx before applying the split URL map:
+
+- `scripts/deploy/watchdog.py` (reads both sides of the settle split in
+  `us-central1` from the live URL map and `infra/`).
+- `scripts/deploy/service_surface_url_map.py` (preserves the live settle
+  split pair verbatim once applied while still accepting the six-path plain
+  rule between merge and apply).
+- `scripts/deploy/assert_no_billing_5xx.sh` and
+  `scripts/deploy/billing_5xx_lease_headroom.py` (count edge-originated and
+  balancer-originated settle 5xx on `tr-fastpath-edge-backend`, excluding
+  Cloud Run 5xx passed on by the edge).
+- `scripts/deploy/gateway-alerts/billing-5xx.yaml` (reconciled live via
+  `bash scripts/deploy/gateway_reliability.sh --apply` or
+  `.github/workflows/gateway-reliability.yml`).
+
+Before applying the zero-weight route in `infra/control_lb_url_map.tf`:
+
+- Confirm `fastpath_edge_settle_weight = 0` in `infra/fastpath_edge_backend.tf`
+  and `terminal_c1_route_enabled = true` in `infra/control_terminal_backend.tf`.
+- Confirm `"TR Gateway: billing path 5xx"` has been reconciled with the
+  `tr-fastpath-edge-backend` settle clause.
+- Check live Cloud Armor 429s and per-IP request rates on
+  `tr-fastpath-edge-backend` against the 12,000 requests/min per-IP limit
+  (`google_compute_security_policy.legacy_edge`, rule 1150 in
+  `infra/cloud_armor.tf`):
+
+  ```bash
+  gcloud logging read \
+    'resource.type="http_load_balancer" AND resource.labels.backend_service_name="tr-fastpath-edge-backend" AND httpRequest.status=429' \
+    --project=quill-cloud-proxy --freshness=1h --limit=50 \
+    --format='table(timestamp,httpRequest.remoteIp,httpRequest.requestUrl,jsonPayload.statusDetails)'
+  ```
+
+After `infra-apply.yml` applies the route (plan: `0 to add, 1 to change, 0 to destroy`
+on `google_compute_url_map.control`, removing `/internal/gateway/settle` from
+rule 4 and appending the weighted settle rule at index 7):
+
+- Read back the live URL map and confirm `/v1/internal/gateway/settle`, both
+  heartbeats, and both refunds stay on the plain
+  `trusted-router-control-terminal-c1-backend` rule, while
+  `/internal/gateway/settle` has `routeAction.timeout.seconds = 24` and
+  weights `100` on `trusted-router-control-terminal-c1-backend` and `0` on
+  `tr-fastpath-edge-backend` (never `trusted-router-control-backend`):
+
+  ```bash
+  gcloud compute url-maps describe trusted-router-control-map --global --project=quill-cloud-proxy --format=json
+  ```
+
+- Confirm zero balancer timeout (504 `backend_timeout`) or edge 502 entries
+  appear for `/internal/gateway/settle`:
+
+  ```bash
+  gcloud logging read \
+    'resource.type="http_load_balancer" AND resource.labels.backend_service_name="tr-fastpath-edge-backend" AND httpRequest.status>=500 AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"' \
+    --project=quill-cloud-proxy --freshness=1h --limit=50 \
+    --format='table(timestamp,httpRequest.status,jsonPayload.statusDetails,httpRequest.latency,trace)'
+  ```
+
+### 5. Steps of the weight
+
+Raise `fastpath_edge_settle_weight` (`infra/fastpath_edge_backend.tf`) one
+step at a time: `0 -> 1 -> 5 -> 50 -> 100`. Each step is a one-line change
+merged and applied through `.github/workflows/infra-apply.yml`, whose plan is
+`0 to add, 1 to change, 0 to destroy` on `google_compute_url_map.control`
+with the 24 s route timeout untouched.
+
+Before each step:
+
+- Confirm every node is `HEALTHY` in `tr-fastpath-edge-backend`.
+- Confirm no `"TR Gateway: billing path 5xx"`,
+  `"TR Gateway: settle 503 not marked retryable"`, or `"TR Fast path"` alert
+  is open.
+- Confirm zero Cloud Armor 429 entries on `tr-fastpath-edge-backend` in the
+  preceding window.
+
+Hold each step for an hour and 1,000 settles through the edge, then read the
+gates against the hours before it, using
+`loadbalancing.googleapis.com/https/request_count` and
+`loadbalancing.googleapis.com/https/backend_latencies` (grouped by
+`backend_name`, `response_code_class`, and `proxy_continent`) plus the
+`http_load_balancer` log query above:
+
+- Hard: zero edge-originated 5xx (502 when Cloud Run is unreachable, or a Go
+  5xx) and zero balancer-originated 5xx (504 `backend_timeout`, 502
+  `failed_to_connect_to_backend`, or balancer 503) on
+  `tr-fastpath-edge-backend` for `/internal/gateway/settle`; zero Cloud Armor
+  429 throttles on `tr-fastpath-edge-backend`.
+- Latency: edge settle p50 within 1.2x and p99 within 1.5x of
+  `trusted-router-control-terminal-c1-backend` over the same window and proxy
+  continent. At `100`, `trusted-router-control-terminal-c1-backend` carries
+  no direct unversioned settles, so compare against the hour at `50`.
+- Traffic and health: settle request counts on `tr-fastpath-edge-backend`
+  rise in proportion to the weight; every node stays `HEALTHY`; and no
+  `TR Fast path` alert fires.
+- The comparison: no `fastpath.settle_differs` line on either node.
+
+The comparison's counted day is a day at `100`, since a settle that does not
+pass the edge is not compared. Read both nodes' lines of that day:
+
+```bash
+python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:00Z NODE_A.log NODE_B.log
+```
+
+It exits 0 only if every settle that arrived has both its lines, none differs
+or failed, and at least 1,000 were compared. Only then go on to step 11
+(`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and `TR_FASTPATH_EDGE_SETTLE_PERCENT`
+in `scripts/deploy/rollout.sh`).
+
+### 6. The way back
+
+To stop routing settles through the edge at any point:
+
+1. If step 11 has already enabled Go settle answers, clear
+   `TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and set
+   `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` in `scripts/deploy/rollout.sh` and
+   deploy through `.github/workflows/deploy-production.yml`.
+2. Set `fastpath_edge_settle_weight = 0` in `infra/fastpath_edge_backend.tf`,
+   merge, and let `.github/workflows/infra-apply.yml` apply (`0 to add, 1 to
+   change, 0 to destroy` on `google_compute_url_map.control`). Because
+   `trusted-router-control-terminal-c1-backend` remains in the weighted rule
+   at weight `0` even when the edge is at `100`, setting
+   `fastpath_edge_settle_weight = 0` sends 100% of `/internal/gateway/settle`
+   straight back to `trusted-router-control-terminal-c1-backend` at once
+   without shifting any URL map rule index.
+3. Read back `gcloud compute url-maps describe trusted-router-control-map --global --project=quill-cloud-proxy --format=json`
+   to confirm weight `100` on `trusted-router-control-terminal-c1-backend`
+   and `0` on `tr-fastpath-edge-backend`, and verify `/internal/gateway/settle`
+   traffic on `tr-fastpath-edge-backend` drops to zero.
+
 ## Turning the edge policy and the decide shadow on
 
 The edge polls Python's signed edge policy
