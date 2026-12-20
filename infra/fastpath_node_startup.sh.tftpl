@@ -461,6 +461,7 @@ ExecStart=/opt/fastpath/fastpath \
   -project ${project} \
   -key-secret ${key_secret} \
   -topics settle-log,records \
+  -write-settles \
   -subscriptions auditor,stager $edge_flags $snapshot_flags $money_flags $fleet_flags $starved_flags $cache_wait_flags $hedge_flags
 # SIGUSR1 marks the node leaving (the deploy runbook); SIGTERM stops it.
 KillSignal=SIGTERM

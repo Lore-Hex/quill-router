@@ -680,6 +680,28 @@ func TestOurOwnRowIsLanded(t *testing.T) {
 	}
 }
 
+// TestLeasedInsertLeavesTerminalAtNull checks that an open leased insert
+// leaves terminal_at NULL on both rows so Spanner's retention policy cannot
+// delete an unsettled request.
+func TestLeasedInsertLeavesTerminalAtNull(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	a, r := leasedRows("")
+	if out, code := s.InsertLeasedAuthorization(ctx, a, r); out != Inserted {
+		t.Fatalf("insert open leased authorization: %v (%v), want inserted", out, code)
+	}
+	got, found, err := s.ReadAuthorizationForCompare(ctx, a.AuthorizationID)
+	if err != nil || !found || got.Reservation == nil {
+		t.Fatalf("read back inserted rows: found=%v res=%v err=%v", found, got.Reservation, err)
+	}
+	if got.Authorization.TerminalAt.Valid {
+		t.Fatalf("open authorization row has non-null terminal_at: %v", got.Authorization.TerminalAt.Time)
+	}
+	if got.Reservation.TerminalAt.Valid {
+		t.Fatalf("open reservation row has non-null terminal_at: %v", got.Reservation.TerminalAt.Time)
+	}
+}
+
 // TestAClockAheadOfTheCommitInserts: an edge whose clock runs an hour
 // ahead of the emulator's inserts, on either path's statements, and the
 // reservation's created_at is the commit's timestamp, while the

@@ -1330,7 +1330,7 @@ the client:
   the edge waits for its handlers, then its refunds, then
   `WaitLeasedInserts`, and only then does `service.Run` return and the
   caller close the client. With the session warmed the drain is an
-  insert's 1.5 s and a refund's 1 s at most, inside the node's 30 s stop
+  insert's 1.5 s and a refund's 1 s at most, inside the node's 60 s stop
   (`TimeoutStopSec`) after the hand-off (10 s) and the server's
   `Stopping` (10 s). The refunds are best effort at shutdown: the owner
   and the front door may stop first, and a refund they no longer serve

@@ -652,7 +652,36 @@ locals {
   #   the load generator and every other sender of an origin, with
   #   TR_FASTPATH_FULL_RECORD off on the routers and then in the settle drain
   #   if it was on, and the router's reaper and mark writers, before any node.
-  fastpath_release        = "f09be9f6d1650d1e917443682ade436f32ce85f6"
+  # 811386743 (#3687, #3696, #3709, #3712, #3713): step 8 of
+  #   docs/design/fast-admission-terminals.md, with nobody marked. The main
+  #   changes on a node:
+  #   - the auditor writes the rows of a settle whose authorization was marked
+  #     when it was admitted, its follow-up's among them, with its pending work.
+  #     -write-settles turns it on, which the startup script passes from 19 and
+  #     20 on (below);
+  #   - the edge marks the authorizations that the edge policy says to, and a
+  #     lease's envelope holds the admission that its row was made with. The
+  #     policy names nobody until TR_FASTPATH_SETTLE_MARK_WORKSPACES or
+  #     TR_FASTPATH_SETTLE_MARK_PERCENT does;
+  #   - the front door holds a call that names its row to the envelope. The
+  #     routers name none until TR_FASTPATH_MARKED_SETTLES is true, which waits
+  #     for this release on every node and the load generator: an older front
+  #     door refuses such a call.
+  #   No policy member, permission or startup attribute is new, and the table that
+  #   it writes, tr_settle_followup, is in production. The nodes take it as 19
+  #   and 20 take the places of 17 and 18; then the load generator. The way back,
+  #   while nobody was marked and no router names rows
+  #   (TR_FASTPATH_MARKED_SETTLES, in any region), is 17 and 18, which run
+  #   f09be9f6d until somebody restarts them: their metadata names this release
+  #   already, so neither is reset or its startup script run before 19 and 20
+  #   have served, and the hash of what its process runs says which it is
+  #   (docs/runbooks/fastpath-deploy.md, "Taking a pinned release", 3). Either way
+  #   the pair that stays serves before the other is touched, and
+  #   tr_lease_quarantine is read once the pair that goes has stopped ("A flag the
+  #   unit passes" there). The script of 19 and 20 passes a flag that no release
+  #   before c37953bf9 takes. Once anybody was marked, the way back is that of
+  #   section 4.2 of that design.
+  fastpath_release        = "81138674348a755ae0f6403ad1f63314c2302e9d"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -670,6 +699,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "81138674348a755ae0f6403ad1f63314c2302e9d" = {
+      fastpath   = "c41d050279958f502df0382c23e6092b493e8a66c5a66bed196c36e8ab92f1ff"
+      sha256sums = "9521c6726ebe6d0d0a586877d151efcd2df2b575311fda63c567ab5d24db391d"
+    }
     "f09be9f6d1650d1e917443682ade436f32ce85f6" = {
       fastpath   = "de23e122a0e53fecaee1c014bbe6fc634f5f3bfde9db639d9c02719b0dd5e1b2"
       sha256sums = "e74c9845b947a02e49411f4d1d5fbe04b075ba210dd8f8a8b5b08c1eb8788af9"
@@ -1272,6 +1305,12 @@ resource "google_compute_instance" "fastpath_node" {
   # The same release and metadata; 15 and 16 were drained, left the edge
   # backend one apply before their removal, then were removed.
   #
+  # 19 and 20 take the places of 17 and 18 the same way, for the settle
+  # writer (-write-settles) and the longer stop: the script 17 and 18 run,
+  # from before them, passes no such flag and ends a stopping node after
+  # 30 s. 17 and 18 are drained, leave the edge backend one apply before
+  # their removal, then are removed.
+  #
   # cache_wait is the node's own fastpath-edge-decide-cache-wait: "" adds
   # nothing, so the node carries local.fastpath_edge_decide_cache_wait's
   # value or none; "0" or 1ms to 250ms is the node's alone and takes the
@@ -1284,6 +1323,8 @@ resource "google_compute_instance" "fastpath_node" {
   for_each = {
     "tr-fastpath-17" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-18" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
+    "tr-fastpath-19" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
+    "tr-fastpath-20" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
   }
 
   project      = local.gcp_project_id

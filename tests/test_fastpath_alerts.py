@@ -489,8 +489,16 @@ def test_the_record_topics_31_days_and_its_two_pages_match_the_calendar() -> Non
     fastpath = _tf(FASTPATH)
     tf = _tf(POLICIES)
     assert _retention_seconds(_resource(fastpath, "google_pubsub_topic", "fastpath_records")) == thirty_one_days
-    assert _retention_seconds(_resource(fastpath, "google_pubsub_subscription", "fastpath_stager")) == thirty_one_days
+    stager = _resource(fastpath, "google_pubsub_subscription", "fastpath_stager")
+    archive_sub = _resource(fastpath, "google_pubsub_subscription", "fastpath_archive")
+    archive_bucket = _resource(fastpath, "google_storage_bucket", "fastpath_archive")
+    assert _retention_seconds(stager) == thirty_one_days
     assert _archive_retentions(fastpath)["records"][1] == thirty_one_days
+    # Neither subscription expires for idleness, and the archive bucket keeps every written record.
+    for sub in (stager, archive_sub):
+        assert re.search(r'expiration_policy \{\n\s+ttl = ""\n\s+\}', sub)
+    assert "lifecycle_rule" not in archive_bucket
+    assert re.search(r"lifecycle \{\n\s+prevent_destroy = true\n\s+\}", archive_bucket)
     assert _threshold(_resource(tf, "google_monitoring_alert_policy", "fastpath_record_lag_one_hour")) == one_hour
     assert _threshold(_resource(tf, "google_monitoring_alert_policy", "fastpath_record_lag_seven_days")) == seven_days
 

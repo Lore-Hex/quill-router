@@ -1738,9 +1738,9 @@ def test_lookup_ticket_rejects_other_audience(env):
 
 
 @pytest.mark.parametrize('synchronous', [False, True])
-def test_a_ticket_of_a_retired_key_is_taken_while_the_key_is_listed(env, synchronous):
+def test_a_ticket_of_a_retired_key_is_taken_while_the_key_is_listed(env, monkeypatch, synchronous):
     """The router signs by another key now, and the gateway still replays a settle
-    whose ticket the last one signed."""
+    whose ticket the last one signed, including an expired sync replay 55 hours later."""
     from dataclasses import replace
 
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -1754,6 +1754,10 @@ def test_a_ticket_of_a_retired_key_is_taken_while_the_key_is_listed(env, synchro
     private = Ed25519PrivateKey.from_private_bytes(bytes([7]) * 32)
     rt.signer = TicketSigner(private, replace(
         retired, kid='key-now', iss='issuer-now', public_key_b64url=b64encode(private.public_key().public_bytes_raw())))
+    if synchronous:
+        # Sync mode allows expiry, so a ticket signed by a retired key is still
+        # verified across the 55-hour retention window while the key stays listed.
+        monkeypatch.setattr(time, 'time', lambda: NOW + 55 * 3600)
     with pytest.raises(HTTPException) as refused:
         call(env, body, synchronous=synchronous)
     assert refused.value.status_code == 401 and not database.settle_outbox

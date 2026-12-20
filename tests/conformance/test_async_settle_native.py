@@ -1,4 +1,5 @@
 """GoogleSQL semantics for the additive row and bounded exposure query."""
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -515,3 +516,134 @@ def test_native_leased_wait_is_left_out_until_its_park_falls_due(c1_database, mo
     with database.snapshot() as snapshot:
         assert list(snapshot.execute_sql(sql, params=params, param_types=types)) == [
             [now + timedelta(seconds=60), now - timedelta(seconds=100)]]
+
+
+class _PatientDatabase:
+    """Give advisory snapshot reads a long limit so slow machines do not time out."""
+
+    def __init__(self, database):
+        self._database = database
+
+    def __getattr__(self, name):
+        return getattr(self._database, name)
+
+    @contextmanager
+    def snapshot(self, *args, **kwargs):
+        with self._database.snapshot(*args, **kwargs) as snap:
+            class _Snapshot:
+                def __getattr__(self, name):
+                    return getattr(snap, name)
+
+                def execute_sql(self, *sql_args, **sql_kwargs):
+                    if sql_kwargs.get('timeout') is not None:
+                        sql_kwargs['timeout'] = max(float(sql_kwargs['timeout']), 30.0)
+                    return snap.execute_sql(*sql_args, **sql_kwargs)
+
+            yield _Snapshot()
+
+
+def test_native_claim_skips_actively_leased_row(c1_database, monkeypatch):  # noqa: F811 - shared fixture
+    """Verify active drain leases block a second claim on GoogleSQL."""
+    from google.cloud.spanner_v1 import param_types as pt
+
+    from trusted_router import storage_gcp_settle_outbox as outbox_module
+
+    database = c1_database
+    now = NOW.isoformat().replace('+00:00', 'Z')
+    monkeypatch.setattr(outbox_module, '_iso_now', lambda: now)
+    with database.batch() as batch:
+        batch.insert('tr_settle_outbox',
+            columns=('authorization_id', 'intent_kind', 'settle_origin', 'actual_cost_micro',
+                     'created_at', 'next_attempt_at'),
+            values=[('claim-busy', 'refund', 'typed', 0, NOW - timedelta(seconds=3), NOW - timedelta(seconds=1))])
+    with database.snapshot() as snapshot:
+        [[shard]] = list(snapshot.execute_sql(
+            "SELECT queue_shard FROM tr_settle_outbox WHERE authorization_id='claim-busy' AND intent_kind='refund'"
+        ))
+    outbox = outbox_module.SpannerSettleOutbox(_PatientDatabase(database), pt)
+    [claimed] = outbox.claim(limit=5, lease_seconds=60)
+    assert claimed.authorization_id == 'claim-busy'
+    # A live lease blocks both shard scans and direct claims until it expires.
+    assert outbox.due_shard(shard=shard) == []
+    assert outbox.claim(limit=5, lease_seconds=60) == []
+    assert outbox.claim_candidates([claimed], lease_seconds=60) == []
+    assert outbox.get('claim-busy', 'refund').lease_owner == claimed.lease_owner
+
+
+def test_native_claim_takes_pending_rows_only(c1_database, monkeypatch):  # noqa: F811 - shared fixture
+    """Verify due scans and claims ignore non-pending rows on GoogleSQL."""
+    from google.cloud.spanner_v1 import param_types as pt
+
+    from trusted_router import storage_gcp_settle_outbox as outbox_module
+
+    database = c1_database
+    now = NOW.isoformat().replace('+00:00', 'Z')
+    monkeypatch.setattr(outbox_module, '_iso_now', lambda: now)
+    with database.batch() as batch:
+        batch.insert('tr_settle_outbox',
+            columns=('authorization_id', 'intent_kind', 'settle_origin', 'actual_cost_micro',
+                     'status', 'created_at', 'next_attempt_at'),
+            values=[('claim-dead', 'refund', 'typed', 0, 'dead', NOW - timedelta(seconds=3), NOW - timedelta(seconds=1)),
+                    ('claim-done', 'refund', 'typed', 0, 'done', NOW - timedelta(seconds=3), NOW - timedelta(seconds=1))])
+    with database.snapshot() as snapshot:
+        shards = {row[0] for row in snapshot.execute_sql(
+            "SELECT queue_shard FROM tr_settle_outbox WHERE authorization_id IN ('claim-dead', 'claim-done')"
+        )}
+    outbox = outbox_module.SpannerSettleOutbox(_PatientDatabase(database), pt)
+    assert outbox.due() == []
+    for shard in shards:
+        assert outbox.due_shard(shard=shard) == []
+    assert outbox.claim(limit=5, lease_seconds=60) == []
+    dead = outbox.get('claim-dead', 'refund')
+    done = outbox.get('claim-done', 'refund')
+    assert dead is not None and done is not None
+    assert outbox.claim_candidates([dead, done], lease_seconds=60) == []
+    assert outbox.get('claim-dead', 'refund').lease_owner is None
+    assert outbox.get('claim-done', 'refund').lease_owner is None
+
+
+def test_native_mark_done_updates_pending_rows_only(c1_database, monkeypatch):  # noqa: F811 - shared fixture
+    """Verify mark(done=True) leaves non-pending rows unchanged on GoogleSQL."""
+    from google.cloud.spanner_v1 import param_types as pt
+
+    from trusted_router import storage_gcp_settle_outbox as outbox_module
+
+    database = c1_database
+    now = NOW.isoformat().replace('+00:00', 'Z')
+    monkeypatch.setattr(outbox_module, '_iso_now', lambda: now)
+    with database.batch() as batch:
+        batch.insert('tr_settle_outbox',
+            columns=('authorization_id', 'intent_kind', 'settle_origin', 'actual_cost_micro',
+                     'status', 'created_at'),
+            values=[('mark-done-dead', 'refund', 'typed', 0, 'dead', NOW - timedelta(seconds=3)),
+                    ('mark-done-approved', 'refund', 'typed', 0, 'release_approved', NOW - timedelta(seconds=3))])
+    outbox = outbox_module.SpannerSettleOutbox(database, pt)
+    assert outbox.mark('mark-done-dead', 'refund', done=True) is None
+    assert outbox.mark('mark-done-approved', 'refund', done=True) is None
+    assert outbox.get('mark-done-dead', 'refund').status == 'dead'
+    assert outbox.get('mark-done-approved', 'refund').status == 'release_approved'
+
+
+def test_native_mark_failure_updates_pending_rows_only(c1_database, monkeypatch):  # noqa: F811 - shared fixture
+    """Verify mark(done=False) never turns a done intent back into dead on GoogleSQL."""
+    from google.cloud.spanner_v1 import param_types as pt
+
+    from trusted_router import storage_gcp_settle_outbox as outbox_module
+
+    database = c1_database
+    now = NOW.isoformat().replace('+00:00', 'Z')
+    monkeypatch.setattr(outbox_module, '_iso_now', lambda: now)
+    with database.batch() as batch:
+        batch.insert('tr_settle_outbox',
+            columns=('authorization_id', 'intent_kind', 'settle_origin', 'actual_cost_micro',
+                     'status', 'attempts', 'created_at'),
+            values=[('mark-fail-done', 'refund', 'typed', 0, 'done', 1, NOW - timedelta(seconds=3))])
+    outbox = outbox_module.SpannerSettleOutbox(database, pt)
+    done = outbox.get('mark-fail-done', 'refund')
+    assert done is not None
+    expected = outbox_module.frozen_intent_inputs(done)
+    assert outbox.mark(
+        'mark-fail-done', 'refund', done=False, error='failed', force_dead=True, expected_intent_inputs=expected,
+    ) is None
+    assert outbox.mark('mark-fail-done', 'refund', done=False, error='failed', force_dead=True) is None
+    assert outbox.get('mark-fail-done', 'refund').status == 'done'

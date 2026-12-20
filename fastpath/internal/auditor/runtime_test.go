@@ -1890,6 +1890,8 @@ type memStore struct {
 	readDrainCalls   int
 	stopForGapCalls  int
 	loadWinnersCalls int
+	reapCalls        int
+	closeCalls       int
 	onCommit         func(ctx context.Context, reqs []store.CommitRequest) ([]store.CommitResult, time.Time, error, bool)
 	onStopForGap     func(ctx context.Context, ref store.LeaseRef, ver, seq int64) (bool, time.Time, error, bool)
 	onReadDrain      func(ctx context.Context, ref store.LeaseRef, cursor time.Time) ([]store.DrainRow, time.Time, error, bool)
@@ -2170,9 +2172,15 @@ func (m *memStore) ReadDrainSince(ctx context.Context, ref store.LeaseRef, curso
 }
 
 func (m *memStore) Reap(context.Context, store.LeaseRef, int64, time.Time, store.ReapRow) (store.Refusal, time.Time, error) {
+	m.mu.Lock()
+	m.reapCalls++
+	m.mu.Unlock()
 	return "", m.now(), nil
 }
 func (m *memStore) CloseLease(context.Context, store.LeaseRef, int64, time.Time, time.Time) (store.CloseResult, error) {
+	m.mu.Lock()
+	m.closeCalls++
+	m.mu.Unlock()
 	return store.CloseResult{Refused: store.RefusedTooSoon}, nil
 }
 func (m *memStore) ScanUnretired(context.Context, store.LeaseRef, int) ([]store.LeaseRef, error) {
@@ -9725,4 +9733,314 @@ func TestAuditorSnapshotAndLegacyTransitionEmulator(t *testing.T) {
 	if err != nil || !afterLease.HoldsListedSeq.Valid || afterLease.HoldsListedSeq.Int64 != int64(2+n) {
 		t.Fatalf("holds_listed_seq not preserved: %+v err=%v", afterLease.HoldsListedSeq, err)
 	}
+}
+
+// TestStaleGapStopRefusalRereadsLease checks that a clean member whose
+// StopForGap is refused by a newer commit version reloads instead of stopping
+// the lease or alerting a gap.
+func TestStaleGapStopRefusalRereadsLease(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		ms := newMemStore()
+		r := store.LeaseRef{Workspace: "ws-stale-gap", LeaseID: "L-stale-gap"}
+		ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
+		rt, alerts, alertsMu := newOfflineRuntime(t, ms, &fakeClock{t: start})
+
+		r1 := settle(1, "a1", 10, 0)
+		r1.Lease = r.LeaseID
+		handleAll(rt, on(t, r, r1))
+		round(rt)
+
+		// Another member advances the stored version and applied sequence past record 2.
+		ms.mu.Lock()
+		ms.leases[r].lease.CommitVersion = 2
+		ms.leases[r].lease.AppliedSeq = 2
+		ms.mu.Unlock()
+
+		r3 := settle(3, "a3", 5, 0)
+		r3.Lease = r.LeaseID
+		d3 := on(t, r, r3)
+		handleAll(rt, d3)
+
+		if ms.getStopForGapCalls() != 1 {
+			t.Fatalf("stopForGapCalls = %d, want 1", ms.getStopForGapCalls())
+		}
+		alertsMu.Lock()
+		gotAlerts := slices.Clone(*alerts)
+		alertsMu.Unlock()
+		if len(gotAlerts) != 0 {
+			t.Fatalf("unexpected alerts on refused gap stop: %+v", gotAlerts)
+		}
+		if d3.acked() != 0 {
+			t.Fatalf("record 3 acknowledged before its commit: %d", d3.acked())
+		}
+		round(rt)
+		finalLease, _, _, _ := ms.snapshot(r)
+		if finalLease.AppliedSeq != 3 || finalLease.CommitVersion != 3 || finalLease.GapSeq.Valid || d3.acked() != 1 {
+			t.Fatalf("lease after reload and commit: %+v, ack=%d", finalLease, d3.acked())
+		}
+	})
+}
+
+// TestDrainWaitsForStoredBoundary checks that drain does not apply drain-log
+// rows, reap open holds, or call CloseLease before S is stored.
+func TestDrainWaitsForStoredBoundary(t *testing.T) {
+	t.Run("apply_row", func(t *testing.T) {
+		ms := newMemStore()
+		r := store.LeaseRef{Workspace: "ws-nos", LeaseID: "L-nos-row"}
+		ms.addLease(store.Lease{
+			Ref: r, State: "draining", Allocation: 1000, Granted: 1000,
+			FenceTime: spanner.NullTime{Time: fence, Valid: true},
+		})
+		ms.addDrain(r, store.DrainRow{
+			AuthorizationID: "a1", RecordID: "d1", Kind: "settle", Charge: 5, Estimate: 10,
+			Digest: sum("d1"), Money: []byte(`{}`), Cause: "past_cutoff",
+		})
+		rt, alerts, alertsMu := newOfflineRuntime(t, ms, &fakeClock{t: fence})
+		rec := tick(1, fence.Add(time.Second))
+		rec.Lease = r.LeaseID
+		handleAll(rt, on(t, r, rec))
+		alertsMu.Lock()
+		gotAlerts := slices.Clone(*alerts)
+		alertsMu.Unlock()
+		if ms.getReadDrainCalls() != 0 || len(gotAlerts) != 0 {
+			t.Fatalf("drain read before S stored: readDrainCalls=%d alerts=%+v", ms.getReadDrainCalls(), gotAlerts)
+		}
+	})
+
+	t.Run("reap", func(t *testing.T) {
+		ms := newMemStore()
+		r := store.LeaseRef{Workspace: "ws-nos", LeaseID: "L-nos-reap"}
+		ms.addLease(store.Lease{
+			Ref: r, State: "draining", Allocation: 1000, Granted: 1000, AppliedSeq: 1,
+			FenceTime: spanner.NullTime{Time: fence, Valid: true},
+		})
+		ms.mu.Lock()
+		ms.leases[r].holds["a1"] = store.HoldRow{
+			AuthorizationID: "a1", Estimate: 100, Deadline: deadline,
+			SnapshotSeq:      spanner.NullInt64{Int64: 1, Valid: true},
+			SnapshotHash:     sum("a1@1"),
+			SnapshotUsage:    []byte(`{"tokens":1}`),
+			RunningCharge:    spanner.NullInt64{Int64: 10, Valid: true},
+			SnapshotOwnerSeq: spanner.NullInt64{Int64: 1, Valid: true},
+			ReapBasis:        []byte("terms"),
+		}
+		ms.mu.Unlock()
+		recs := &fakeRecords{}
+		rt, _, _ := newOfflineRuntime(t, ms, &fakeClock{t: fence.Add(time.Hour)}, func(c *Config) {
+			c.Records = recs
+		})
+		rec := tick(1, fence.Add(time.Hour))
+		rec.Lease = r.LeaseID
+		handleAll(rt, on(t, r, rec))
+		ms.mu.Lock()
+		reapCalls := ms.reapCalls
+		ms.mu.Unlock()
+		if reapCalls != 0 || len(recs.published()) != 0 {
+			t.Fatalf("reap before S stored: reapCalls=%d published=%v", reapCalls, recs.published())
+		}
+	})
+
+	t.Run("close", func(t *testing.T) {
+		ms := newMemStore()
+		r := store.LeaseRef{Workspace: "ws-nos", LeaseID: "L-nos-close"}
+		ms.addLease(store.Lease{
+			Ref: r, State: "draining", Allocation: 1000, Granted: 1000,
+			FenceTime:      spanner.NullTime{Time: fence, Valid: true},
+			HoldsListedSeq: spanner.NullInt64{Int64: 1, Valid: true},
+		})
+		clock := &fakeClock{t: fence.Add(-10 * time.Second)}
+		rt, _, _ := newOfflineRuntime(t, ms, clock)
+		t1 := tick(1, fence.Add(-5*time.Second))
+		t1.Lease = r.LeaseID
+		handleAll(rt, on(t, r, t1))
+		clock.advance(3 * time.Second)
+		t2 := tick(2, fence.Add(-time.Second))
+		t2.Lease = r.LeaseID
+		handleAll(rt, on(t, r, t2))
+		ms.mu.Lock()
+		closeCalls := ms.closeCalls
+		ms.mu.Unlock()
+		if closeCalls != 0 {
+			t.Fatalf("CloseLease called %d times before S stored", closeCalls)
+		}
+	})
+}
+
+// TestCloseAtWaitsForOpenHoldsAndCommit checks that closeAt does not call
+// CloseLease while an open hold remains or while the member has uncommitted work.
+func TestCloseAtWaitsForOpenHoldsAndCommit(t *testing.T) {
+	t.Run("open_hold", func(t *testing.T) {
+		ms := newMemStore()
+		r := store.LeaseRef{Workspace: "ws-close", LeaseID: "L-close-hold"}
+		ms.addLease(store.Lease{
+			Ref: r, State: "draining", Allocation: 1000, Granted: 1000, AppliedSeq: 1,
+			FenceTime:      spanner.NullTime{Time: fence, Valid: true},
+			BoundarySeq:    spanner.NullInt64{Int64: 1, Valid: true},
+			HoldsListedSeq: spanner.NullInt64{Int64: 1, Valid: true},
+		})
+		ms.mu.Lock()
+		ms.leases[r].holds["a1"] = store.HoldRow{
+			AuthorizationID: "a1", Estimate: 100, Deadline: fence.Add(time.Hour), Listed: true,
+		}
+		ms.mu.Unlock()
+		clock := &fakeClock{t: fence.Add(3 * time.Second)}
+		rt, _, _ := newOfflineRuntime(t, ms, clock)
+		t1 := tick(1, fence.Add(3*time.Second))
+		t1.Lease = r.LeaseID
+		handleAll(rt, on(t, r, t1))
+		clock.advance(3 * time.Second)
+		t2 := tick(2, fence.Add(6*time.Second))
+		t2.Lease = r.LeaseID
+		handleAll(rt, on(t, r, t2))
+		ms.mu.Lock()
+		closeCalls := ms.closeCalls
+		ms.mu.Unlock()
+		if closeCalls != 0 {
+			t.Fatalf("CloseLease called %d times while a hold is open", closeCalls)
+		}
+	})
+
+	t.Run("dirty", func(t *testing.T) {
+		ms := newMemStore()
+		r := store.LeaseRef{Workspace: "ws-close", LeaseID: "L-close-dirty"}
+		ms.addLease(store.Lease{
+			Ref: r, State: "draining", Allocation: 1000, Granted: 1000, AppliedSeq: 1,
+			FenceTime:      spanner.NullTime{Time: fence, Valid: true},
+			BoundarySeq:    spanner.NullInt64{Int64: 1, Valid: true},
+			HoldsListedSeq: spanner.NullInt64{Int64: 1, Valid: true},
+		})
+		ms.addDrain(r, store.DrainRow{
+			AuthorizationID: "a1", RecordID: "d1", Kind: "settle", Charge: 5, Estimate: 10,
+			Digest: sum("d1"), Money: []byte(`{}`), Cause: "past_cutoff",
+		})
+		clock := &fakeClock{t: fence.Add(3 * time.Second)}
+		rt, _, _ := newOfflineRuntime(t, ms, clock)
+		t1 := tick(1, fence.Add(3*time.Second))
+		t1.Lease = r.LeaseID
+		handleAll(rt, on(t, r, t1))
+		clock.advance(3 * time.Second)
+		t2 := tick(2, fence.Add(6*time.Second))
+		t2.Lease = r.LeaseID
+		handleAll(rt, on(t, r, t2))
+		ms.mu.Lock()
+		closeCalls := ms.closeCalls
+		ms.mu.Unlock()
+		if closeCalls != 0 {
+			t.Fatalf("CloseLease called %d times while member is dirty", closeCalls)
+		}
+	})
+}
+
+// TestAGapStopsBeforeAFenceTick checks that replay stops at a gap instead of
+// continuing to a fence tick queued behind it and storing S over the hole.
+func TestAGapStopsBeforeAFenceTick(t *testing.T) {
+	clock := &fakeClock{t: start}
+	ms := newMemStore()
+	r := store.LeaseRef{Workspace: "ws-gap", LeaseID: "L-gap"}
+	ms.addLease(store.Lease{
+		Ref: r, State: "draining", Allocation: 1000, Granted: 1000,
+		FenceTime: spanner.NullTime{Time: fence, Valid: true},
+	})
+	wLen := len(encoded(load(t, "draining").terminalWinner(settle(1, "a1", 10, 0))))
+	packCap := emptyPackBytes + wLen + 1
+	rt, _, _ := newOfflineRuntime(t, ms, clock, func(c *Config) { c.maxPackBytes = packCap })
+
+	// Fill the pack with record 1 so record 2 pauses the lease, then queue a
+	// gap (record 4) and a fence tick behind it in pending.
+	d1 := on(t, r, settle(1, "a1", 10, 0))
+	d2 := on(t, r, settle(2, "a2", 20, 0))
+	d4 := on(t, r, settle(4, "a4", 5, 0))
+	dt := on(t, r, tick(1, fence.Add(3*time.Second)))
+	handleAll(rt, d1, d2, d4, dt)
+
+	round(rt)
+	finalLease, _, _, _ := ms.snapshot(r)
+	if finalLease.AppliedSeq != 2 || !finalLease.GapSeq.Valid || finalLease.GapSeq.Int64 != 4 ||
+		finalLease.BoundarySeq.Valid {
+		t.Fatalf("after replay of gap before fence tick: lease=%+v", finalLease)
+	}
+}
+
+// TestBehindManifestSeesClosedLease checks that a member that loaded an open
+// lease stops and loads no winners when a manifest's Behind read finds the
+// lease already closed.
+func TestBehindManifestSeesClosedLease(t *testing.T) {
+	clock := &fakeClock{t: start}
+	ms := newMemStore()
+	r := store.LeaseRef{Workspace: "ws-closed", LeaseID: "L-closed"}
+	ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000})
+	rt, _, _ := newOfflineRuntime(t, ms, clock)
+
+	handleAll(rt, on(t, r, settle(1, "a1", 10, 0)))
+	round(rt)
+	ms.mu.Lock()
+	ms.leases[r].lease.State = "closed"
+	ms.mu.Unlock()
+
+	held := []record.HeldHold{{Auth: "b", Estimate: 50, Deadline: deadline, Boot: boot}}
+	dm := on(t, r, manifestRec(2, digestOf(t, held...)))
+	handleAll(rt, dm)
+	ms.mu.Lock()
+	lw := ms.loadWinnersCalls
+	ms.mu.Unlock()
+	if !doneHeld(rt, r.LeaseID) || dm.acked() != 1 || lw != 0 {
+		t.Fatalf("manifest on closed lease: done=%v ack=%d loadWinners=%d", doneHeld(rt, r.LeaseID), dm.acked(), lw)
+	}
+}
+
+// TestReplayLoadsBeforeApplying checks that replay loads persisted lease state
+// before applying an owner record or a fence tick on takeover.
+func TestReplayLoadsBeforeApplying(t *testing.T) {
+	t.Run("owner_record", func(t *testing.T) {
+		ms := newMemStore()
+		r := store.LeaseRef{Workspace: "ws-load", LeaseID: "L-load-rec"}
+		ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000, AppliedSeq: 1, CommitVersion: 1})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ms.onStopForGap = func(context.Context, store.LeaseRef, int64, int64) (bool, time.Time, error, bool) {
+			cancel()
+			return false, time.Time{}, nil, false
+		}
+		rt, _, _ := newOfflineRuntime(t, ms, &fakeClock{t: start})
+		r2 := settle(2, "a2", 10, 0)
+		r2.Lease = r.LeaseID
+		d2 := on(t, r, r2)
+		rt.handle(ctx, d2)
+		if calls := ms.getStopForGapCalls(); calls != 0 {
+			t.Fatalf("false gap reported on takeover without loading lease: stopForGapCalls=%d", calls)
+		}
+		round(rt)
+		finalLease, _, _, _ := ms.snapshot(r)
+		if finalLease.AppliedSeq != 2 || finalLease.CommitVersion != 2 || d2.acked() != 1 {
+			t.Fatalf("after takeover owner record: lease=%+v ack=%d", finalLease, d2.acked())
+		}
+	})
+
+	t.Run("fence_tick", func(t *testing.T) {
+		ms := newMemStore()
+		r := store.LeaseRef{Workspace: "ws-load", LeaseID: "L-load-tick"}
+		ms.addLease(store.Lease{
+			Ref:                 r,
+			State:               "draining",
+			Allocation:          1000,
+			Granted:             1000,
+			Expiry:              fence,
+			AppliedSeq:          1,
+			CommitVersion:       1,
+			FenceTime:           spanner.NullTime{Time: fence, Valid: true},
+			BoundarySeq:         spanner.NullInt64{Int64: 1, Valid: true},
+			BoundaryPublishTime: spanner.NullTime{Time: fence, Valid: true},
+		})
+		rt, _, _ := newOfflineRuntime(t, ms, &fakeClock{t: fence.Add(3 * time.Second)})
+		rec := tick(2, fence.Add(3*time.Second))
+		rec.Lease = r.LeaseID
+		handleAll(rt, on(t, r, rec))
+		h := rt.held(r.LeaseID)
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.lease == nil || h.lease.s != 1 || !h.lease.sStored || h.lease.boundary != nil {
+			t.Fatalf("fence tick on takeover ignored existing boundary S=1: s=%d sStored=%v boundary=%+v",
+				h.lease.s, h.lease.sStored, h.lease.boundary)
+		}
+	})
 }

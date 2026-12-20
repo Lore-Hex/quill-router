@@ -381,7 +381,13 @@ def test_the_unit_passes_only_flags_the_pinned_release_takes() -> None:
     pinned = re.search(r'fastpath_release\s*=\s*"([0-9a-f]{40})"', (ROOT / "infra" / "fastpath.tf").read_text())
     assert pinned
     passed = _unit_flags(script)
-    assert {"roles", "address", "database"} <= passed
+    assert {"roles", "address", "database", "topics", "write-settles", "subscriptions"} <= passed
+    # The writer is an auditor's, and the service refuses it of a node that is none.
+    assert [line.strip() for line in script.splitlines() if line.lstrip().startswith("-roles ")] == [
+        "-roles admission,auditor \\"
+    ]
+    # A line of its own, with no value that would turn it off.
+    assert [line.strip() for line in script.splitlines() if "-write-settles" in line] == ["-write-settles \\"]
     taken = _command_flags(_source_at(pinned.group(1), "fastpath/cmd/fastpath/main.go"))
     assert passed <= taken, sorted(passed - taken)
     deploy = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
@@ -408,6 +414,14 @@ def test_a_stopping_node_has_time_to_finish_what_it_passes_on() -> None:
     assert routes and seconds("Stopping") > max(routes)
     assert int(unit) >= seconds("LiveFor") + seconds("HandOff") + seconds("Stopping") + 5
     assert int(draining) >= int(unit)
+
+
+def test_a_stopping_node_has_a_minute() -> None:
+    """For its hand-off and its requests; and the balancer drains it for as long."""
+    script = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
+    backend = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
+    assert re.findall(r"^TimeoutStopSec=(\d+)$", script, re.MULTILINE) == ["60"]
+    assert re.findall(r"^  connection_draining_timeout_sec = (\d+)$", backend, re.MULTILINE) == ["60"]
 
 
 _SNAPSHOT_ATTRIBUTES = (

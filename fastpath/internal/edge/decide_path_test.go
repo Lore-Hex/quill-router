@@ -476,45 +476,51 @@ func baseDecide(t *testing.T) (*decideEdge, authorizeCase) {
 // and keeps the hold, and ScopeTaken and Failed refund and pass. An admit
 // with no envelope passes, with nothing to refund with.
 func TestOnlyARowOfOursIsAnswered(t *testing.T) {
-	bubble.Test(t, func(t *testing.T) {
-		for _, tc := range []struct {
-			outcome  store.InsertOutcome
-			status   int
-			refunds  int
-			toPython bool
-			wantRPCs string
-		}{
-			{store.Inserted, http.StatusOK, 0, false, `"spanner_rpcs":2,`},
-			{store.Landed, http.StatusOK, 0, false, `"spanner_rpcs":3,`},
-			{store.Unknown, http.StatusServiceUnavailable, 0, false, `"spanner_rpcs":3,`},
-			{store.ScopeTaken, http.StatusTeapot, 1, true, ""},
-			{store.Failed, http.StatusTeapot, 1, true, ""},
-		} {
+	for _, tc := range []struct {
+		outcome  store.InsertOutcome
+		status   int
+		refunds  int
+		toPython bool
+		wantRPCs string
+	}{
+		{store.Inserted, http.StatusOK, 0, false, `"spanner_rpcs":2,`},
+		{store.Landed, http.StatusOK, 0, false, `"spanner_rpcs":3,`},
+		{store.Unknown, http.StatusServiceUnavailable, 0, false, `"spanner_rpcs":3,`},
+		{store.ScopeTaken, http.StatusTeapot, 1, true, ""},
+		{store.Failed, http.StatusTeapot, 1, true, ""},
+	} {
+		t.Run(tc.outcome.String(), func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				h, c := baseDecide(t)
+				h.rows.insert = func(context.Context) store.InsertOutcome { return tc.outcome }
+				rec := h.send(t, c)
+				_, refunds, _ := h.admitter.seen()
+				if rec.Code != tc.status || len(refunds) != tc.refunds || (h.python.hits.Load() == 1) != tc.toPython {
+					t.Errorf("%v: %d, %d refunds, Python reached %d", tc.outcome, rec.Code, len(refunds), h.python.hits.Load())
+				}
+				if tc.wantRPCs != "" && !bytes.Contains(rec.Body.Bytes(), []byte(tc.wantRPCs)) {
+					t.Errorf("%v: want %s in %s", tc.outcome, tc.wantRPCs, rec.Body.Bytes())
+				}
+				if tc.outcome == store.Unknown && !bytes.HasPrefix(rec.Body.Bytes(),
+					[]byte(`{"error":{"code":503,"message":"Authorization unavailable; retry","type":"service_unavailable",`)) {
+					t.Errorf("unknown: %s", rec.Body.Bytes())
+				}
+			})
+		})
+	}
+	t.Run("no_envelope", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
 			h, c := baseDecide(t)
-			h.rows.insert = func(context.Context) store.InsertOutcome { return tc.outcome }
+			h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+				return frontdoor.Authorized{Status: frontdoor.Admitted, EndOfLife: c.at()}
+			}
 			rec := h.send(t, c)
 			_, refunds, _ := h.admitter.seen()
-			if rec.Code != tc.status || len(refunds) != tc.refunds || (h.python.hits.Load() == 1) != tc.toPython {
-				t.Errorf("%v: %d, %d refunds, Python reached %d", tc.outcome, rec.Code, len(refunds), h.python.hits.Load())
+			if rec.Code != http.StatusTeapot || len(refunds) != 0 || len(h.rows.inserted()) != 0 ||
+				h.edge.DecideCounts().Passed[PassOwnerInvalid] != 1 {
+				t.Errorf("admitted with no envelope: %d, %d refunds, %d inserts", rec.Code, len(refunds), len(h.rows.inserted()))
 			}
-			if tc.wantRPCs != "" && !bytes.Contains(rec.Body.Bytes(), []byte(tc.wantRPCs)) {
-				t.Errorf("%v: want %s in %s", tc.outcome, tc.wantRPCs, rec.Body.Bytes())
-			}
-			if tc.outcome == store.Unknown && !bytes.HasPrefix(rec.Body.Bytes(),
-				[]byte(`{"error":{"code":503,"message":"Authorization unavailable; retry","type":"service_unavailable",`)) {
-				t.Errorf("unknown: %s", rec.Body.Bytes())
-			}
-		}
-		h, c := baseDecide(t)
-		h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
-			return frontdoor.Authorized{Status: frontdoor.Admitted, EndOfLife: c.at()}
-		}
-		rec := h.send(t, c)
-		_, refunds, _ := h.admitter.seen()
-		if rec.Code != http.StatusTeapot || len(refunds) != 0 || len(h.rows.inserted()) != 0 ||
-			h.edge.DecideCounts().Passed[PassOwnerInvalid] != 1 {
-			t.Errorf("admitted with no envelope: %d, %d refunds, %d inserts", rec.Code, len(refunds), len(h.rows.inserted()))
-		}
+		})
 	})
 }
 

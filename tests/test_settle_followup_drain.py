@@ -675,33 +675,69 @@ def test_a_mail_is_not_sent_again_because_the_key_could_not_be_marked(
     assert drain.run() == {} and len(drain.mail) == 1
 
 
-def test_a_budget_crossed_just_before_midnight_is_told_of_after_it(drain: Drain) -> None:
-    drain.table.batch(windows={("daily", TODAY): 1_200})
-    drain.table.now = TOMORROW + dt.timedelta(seconds=1)
-    drain.table.batch(windows={("daily", TOMORROW): 3})
+# A window that ends, the one after it, and a key's budget for each.
+TURNS = pytest.mark.parametrize(
+    ("window", "old_start", "new_start", "limit"),
+    [
+        ("daily", TODAY, TOMORROW, 1_000),
+        ("weekly", dt.datetime(2026, 12, 14, tzinfo=dt.UTC), dt.datetime(2026, 12, 21, tzinfo=dt.UTC), 5_000),
+        ("monthly", dt.datetime(2026, 12, 1, tzinfo=dt.UTC), dt.datetime(2027, 1, 1, tzinfo=dt.UTC), 20_000),
+    ],
+    ids=["day", "week", "month"],
+)
+
+
+@TURNS
+def test_a_budget_crossed_just_before_midnight_is_told_of_after_it(
+    drain: Drain, window: str, old_start: dt.datetime, new_start: dt.datetime, limit: int,
+) -> None:
+    drain.key = drain.table.key = drain.new_key(
+        limit_daily_microdollars=1_000,
+        limit_weekly_microdollars=5_000,
+        limit_monthly_microdollars=20_000,
+    )
+    drain.table.now = new_start - dt.timedelta(seconds=10)
+    drain.table.batch(windows={(window, old_start): limit + 200})
+    drain.table.now = new_start + dt.timedelta(seconds=1)
+    drain.table.batch(windows={(window, new_start): 3})
     assert drain.run() == {"finished": 3} and len(drain.mail) == 1
-    assert drain.marker() == {"daily": TODAY.isoformat()}
-    drain.table.batch(windows={("daily", TOMORROW): 1_001})
+    assert drain.marker() == {window: old_start.isoformat()}
+    assert f"{window} (from {old_start:%Y-%m-%d} UTC)" in drain.mail[0].text_body
+    drain.table.batch(windows={(window, new_start): limit + 1})
     assert drain.run() == {"finished": 2} and len(drain.mail) == 2
-    assert drain.marker() == {"daily": TOMORROW.isoformat()} and drain.mail[0].text_body != drain.mail[1].text_body
-    # The older day asks for nothing more.
-    drain.table.batch(windows={("daily", TODAY): 1_300})
+    assert drain.marker() == {window: new_start.isoformat()} and drain.mail[0].text_body != drain.mail[1].text_body
+    assert f"{window} (from {new_start:%Y-%m-%d} UTC)" in drain.mail[1].text_body
+    # The older window asks for nothing more.
+    drain.table.batch(windows={(window, old_start): limit + 300})
     assert drain.run() == {"finished": 1} and len(drain.mail) == 2
 
 
+@TURNS
 @pytest.mark.parametrize("together", [True, False])
-@pytest.mark.parametrize("asked", [(TODAY, TOMORROW), (TOMORROW, TODAY)])
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["old-first", "new-first"])
 def test_both_days_over_the_budget_are_two_mails(
-    drain: Drain, asked: tuple[dt.datetime, ...], together: bool,
+    drain: Drain,
+    window: str,
+    old_start: dt.datetime,
+    new_start: dt.datetime,
+    limit: int,
+    order: tuple[int, int],
+    together: bool,
 ) -> None:
-    """Whichever is checked first, in one pass or in two."""
-    for second, day in enumerate(asked):
-        drain.table.now = TOMORROW + dt.timedelta(seconds=second)
-        drain.table.batch(windows={("daily", day): 1_200}, workspace=False)
+    """Whichever is checked first, in one pass or in two, across a day's, a week's or a month's turn."""
+    drain.key = drain.table.key = drain.new_key(
+        limit_daily_microdollars=1_000,
+        limit_weekly_microdollars=5_000,
+        limit_monthly_microdollars=20_000,
+    )
+    pair = (old_start, new_start)
+    for second, idx in enumerate(order):
+        drain.table.now = new_start + dt.timedelta(seconds=second)
+        drain.table.batch(windows={(window, pair[idx]): limit + 200}, workspace=False)
         if not together:
             assert drain.run() == {"finished": 1} and len(drain.mail) == second + 1
     assert drain.run() == ({"finished": 2} if together else {}) and len(drain.mail) == 2
-    assert drain.marker() == {"daily": TOMORROW.isoformat()}
+    assert drain.marker() == {window: new_start.isoformat()}
 
 
 @pytest.mark.parametrize("last", [TODAY, TOMORROW])
