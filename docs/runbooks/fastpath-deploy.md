@@ -817,10 +817,12 @@ with, so no setting changes one that is open. Whom new marks go to is
    a router's calls name their row, which an older front door refuses.
    **Gate:** on every node `/opt/fastpath/release` is the pin, the binary that
    runs is the installed one (step 3 of "Taking a pinned release"), and this
-   prints `-write-settles`:
+   prints `-write-settles` once and exits 0 (it prints every occurrence of the
+   flag in the running command line and exits nonzero unless there is only the
+   bare `-write-settles`):
 
    ```bash
-   sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\0' '\n' | grep -x -e '-write-settles'
+   sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\0' '\n' | awk '/^-+write-settles(=|$)/ { print; n++; ok = ($0 == "-write-settles") } END { exit !(n == 1 && ok) }'
    ```
 
 3. The routers of every region roll out with `TR_FASTPATH_MARKED_SETTLES` and
@@ -1263,6 +1265,14 @@ loses. So, only if one has to go back, and in this order:
    given such a release in place ("Taking a pinned release"): the unit and the
    binary go back together, as nodes made anew from the startup script
    without the flag and the older pin.
+
+   A node made while the repository's unit does not pass `-write-settles` is
+   never added to `WRITING_NODES` in
+   `tests/test_fastpath_marked_settles_fleet.py`. Because Terraform keeps the
+   startup script each node was made with (`ignore_changes`), turning
+   `TR_FASTPATH_MARKED_SETTLES` on again then fails that test until every such
+   node is replaced by one made while the unit passes the flag, whose name is
+   added to `WRITING_NODES` in the same change.
 
 A router does not go back past the release that brought the marked settle while any
 marked row is left, open or settled: an older one writes a row without its mark,
