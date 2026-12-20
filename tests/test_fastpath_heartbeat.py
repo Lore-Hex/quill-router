@@ -1930,3 +1930,13 @@ def test_an_endpoint_that_the_row_had_before_its_first_heartbeat_is_what_is_comp
         assert _beat(private, boot, _raw(1), _rules_settings(rules=True, fields=True))["accepted"] is True
     assert db.gateway_authorizations[AUTH_ID]["selected_endpoint_id"] == "anthropic/other"
     assert _ends(caplog) == ["differs"]
+
+
+def test_the_route_has_no_lines_while_the_rules_are_off(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    _db, private, boot = _store(leased=True)
+    _use(monkeypatch, _client(_Door(ACCEPT)))
+    with caplog.at_level("INFO", logger="trusted_router"):
+        assert _route(private, boot, _raw(1), _rules_settings(rules=False, fields=True))["accepted"] is True
+    assert "fastpath.comparison_" not in caplog.text
