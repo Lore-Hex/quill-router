@@ -110,10 +110,11 @@ html {
    it on the same line, so the mark and name sit on the same centre line as
    the search box, links and buttons. The byline is quieter than the nav
    links (13px, tertiary) so it reads as an endorsement, not a sixth link.
-   It costs about 170px, so it shows only where the search box keeps about
-   200px (1360px and up). Below that the lockup is the mark and name alone,
-   the menu carries the byline wherever the menu button shows (.nav-parent),
-   and the footer carries it at every width. */
+   It costs about 160px. To keep it, the nav links fold into the menu below
+   1200px rather than the byline going. It shows from 768px up; below that
+   the search box would drop under 160px, so on phones the lockup is the
+   mark (and name) alone and the menu carries the byline (.nav-parent). The
+   footer carries it at every width. */
 .trnav .brand-lockup {
   display: flex;
   flex: none;
@@ -130,6 +131,9 @@ html {
   display: none;
   flex: none;
   color: var(--tr-color-text-tertiary);
+  /* Padding gives a 25px tap target without moving the text off the
+     name's baseline. */
+  padding-block: 6px;
   font: 400 13px/1 var(--tr-font-family-sans);
   text-decoration: none;
   white-space: nowrap;
@@ -141,14 +145,14 @@ html {
   text-underline-offset: 3px;
 }
 
-@media (min-width: 1360px) {
+@media (min-width: 768px) {
   .trnav .brand-parent { display: inline; }
 }
 
-/* Menu copy of the byline: wherever the menu button shows. */
+/* Menu copy of the byline: only where the header hides it. */
 .trnav nav .nav-parent { display: none; }
 
-@media (max-width: 880px) {
+@media (max-width: 767px) {
   .trnav nav .nav-parent {
     display: inline-flex;
     border-top: 1px solid var(--tr-color-line-control);
@@ -263,8 +267,9 @@ html {
   white-space: nowrap;
 }
 
-/* Outlined "Sign in" beside "Sign up": same size, shown only where the full
-   link row fits (1100px and up). Below that "Sign in" is the first menu item
+/* Outlined "Sign in" beside "Sign up": same size, shown from 1000px up (the
+   links fold into the menu below 1200px, which leaves it room). Below 1000px
+   "Sign in" is the first menu item
    (.nav-signin, a button that opens the same dialog) wherever the menu button
    shows. The negative margin closes the header gap to 10px so the two read as
    a pair. Its colours come from the shared secondary button rules. The
@@ -285,16 +290,16 @@ html {
 
 /* One shared minimum in em, a little above either label's own width, keeps
    the pair equal whatever font or text size renders. */
-@media (min-width: 1100px) {
+@media (min-width: 1000px) {
   .trnav .button.signin-alt,
   .trnav .button.signin { min-width: 6.75em; }
 }
 
-@media (max-width: 1200px) {
+@media (max-width: 1279px) {
   .trnav .button.signin-alt { margin-right: -10px; }
 }
 
-@media (max-width: 1099px) {
+@media (max-width: 999px) {
   .trnav .button.signin-alt { display: none; }
 }
 
@@ -351,10 +356,13 @@ html.signed-in .trnav [data-header-signin] { display: none; }
   }
 }
 
-@media (max-width: 1200px) {
+/* A tighter row gap until the full row has room for the 220px search box
+   beside the byline (1280px). The links keep their own spacing. */
+@media (max-width: 1279px) {
   .trnav .tbar { gap: 20px; }
-  .trnav nav { gap: 12px; }
+}
 
+@media (max-width: 1200px) {
   .trnav .search {
     display: flex;
     flex: 1 1 120px;
@@ -380,17 +388,9 @@ html.signed-in .trnav [data-header-signin] { display: none; }
   .trnav .search kbd { display: inline-block; }
 }
 
-@media (max-width: 880px) {
-  :root {
-    --sticky-header-height: var(--site-header-height, var(--tr-space-header-height-880));
-  }
-
-  .trnav .tbar {
-    gap: 10px;
-    height: var(--tr-space-header-height-880);
-    padding-inline: 24px;
-  }
-
+/* Menu mode: below 1200px the nav links fold into the menu, so the brand
+   keeps its byline and the search box keeps its width. */
+@media (max-width: 1199px) {
   .trnav nav {
     display: none;
     position: absolute;
@@ -418,8 +418,9 @@ html.signed-in .trnav [data-header-signin] { display: none; }
     padding: 16px 0;
   }
 
-  .trnav .search { max-width: none; }
-  .trnav .signin { margin-left: 0; }
+  /* The search box stops at 360px, so the buttons take the slack and stay
+     on the right edge. */
+  .trnav .signin { margin-left: auto; }
   .trnav nav .nav-signin { display: flex; align-items: center; }
 
   .trnav .menu {
@@ -436,6 +437,47 @@ html.signed-in .trnav [data-header-signin] { display: none; }
   /* The dialog needs script, so the menu item is left out without it. */
   html.js-off .trnav nav .nav-signin { display: none; }
   html.js-off .trnav .menu { display: none; }
+}
+
+/* 1000px up, Sign in stays in the bar, so the menu leaves it out and the
+   pair takes the slack together. */
+@media (min-width: 1000px) and (max-width: 1199px) {
+  .trnav nav .nav-signin { display: none; }
+  html:not(.signed-in) .trnav .signin-alt { margin-left: auto; }
+  html:not(.signed-in) .trnav .signin-alt + .signin { margin-left: 0; }
+}
+
+/* Tablets and small laptops: the menu opens as a panel under the button
+   rather than a full-width sheet over the page. */
+@media (min-width: 881px) and (max-width: 1199px) {
+  .trnav nav {
+    left: auto;
+    right: 24px;
+    width: 260px;
+    margin-top: -8px;
+    padding: 8px 20px;
+    border: 1px solid var(--tr-color-line-control);
+    border-radius: var(--tr-radius-control);
+  }
+
+  .trnav nav a,
+  .trnav nav .nav-signin { min-height: 44px; padding: 12px 0; }
+}
+
+@media (max-width: 880px) {
+  :root {
+    --sticky-header-height: var(--site-header-height, var(--tr-space-header-height-880));
+  }
+
+  .trnav .tbar {
+    gap: 10px;
+    height: var(--tr-space-header-height-880);
+    padding-inline: 24px;
+  }
+
+  .trnav .search { max-width: none; }
+  /* The 10px row gap would read the byline as the search box's label. */
+  .trnav .brand-parent { margin-right: 14px; }
 }
 
 @media (max-width: 600px) {
