@@ -1178,11 +1178,18 @@ and in this order:
    Where it goes on exiting 3 for a row that does not finish, the row may be a
    marked one whose settle the auditor kept: an entry of `tr_lease_quarantine`
    whose authorization is open (`reservation_not_open`, say) is tried by
-   nothing again, so the census says the same until a person mends it. Read
-   the table by the read of 7, mend each entry whose authorization is open as
-   its `settle_quarantined` says (`fastpath-alerts.md`), and run the whole
-   guarded census again with the same T. The two reads of the table in 7 are
-   made all the same.
+   nothing again once its pack is done, and whatever tries it before then
+   keeps it again while what was wrong is still wrong, so the census says
+   the same until a person mends it. Read the table by the read of 7, mend
+   each entry whose authorization is open as its `settle_quarantined` says
+   (`fastpath-alerts.md`), and run the whole guarded census again with the
+   same T. A mend is not alone with its entry while the entry's pack still
+   waits, for another winner's record, say: an auditor that starts anew, or
+   that takes the pack over, tries the entry again, and where it finds what
+   was wrong mended it writes the settle itself and takes the entry out. So
+   each transaction of a mend reads the entry first and writes only while
+   it is there: one that finds it gone writes nothing, since the settle is
+   written. The two reads of the table in 7 are made all the same.
 3. Wait until no marked row is open (the count above is 0). That count is of
    authorizations, and it is not the quarantine's. A settle that the auditor
    kept in `tr_lease_quarantine` holds the count above 0 only while its

@@ -406,10 +406,10 @@ def test_worker_rejects_incompatible_pins(overrides):
 
 
 def test_the_worker_writes_its_held_back_totals_from_its_start():
-    """The worker writes most leased settles' records. A size's gate takes the
-    difference of two of a process's totals lines (scripts/fastpath/close_off.py),
-    so the worker writes them from its first minute, as the routers do, and not
-    only once it has counted one."""
+    """The worker writes most leased settles' records. A size's gate reads the
+    last of a process's totals lines before the size's end
+    (scripts/fastpath/close_off.py), so the worker writes them from its first
+    minute, as the routers do, and not only once it has counted one."""
     source = ast.parse(inspect.getsource(worker))
     start, = [n for n in ast.walk(source) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_start_settle_drain"]
     said = [ast.unparse(statement) for statement in start.body]

@@ -389,8 +389,8 @@ def create_app(
             # One that compares says so each minute, and when it has drained,
             # though no heartbeat reached it.
             shape_counts.HEARTBEAT_RULES.on = settings.fastpath_heartbeat_rules
-            # And one that can hold a settle back: a size's gate takes the
-            # difference of two of its lines, so it needs them from the start.
+            # And one that can hold a settle back: a size's gate reads the last
+            # of its lines before the size's end, so it writes them from its start.
             shape_counts.HELD_BACK.on = settings.fastpath_marked_settles
             shape_counts.start()
 

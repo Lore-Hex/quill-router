@@ -803,9 +803,16 @@ def test_a_sizes_count_is_each_processs_last_line_before_its_end_and_the_hours_a
     assert closed["compared_at_least"] == 12 and closed["faults"] == []
     # A line read twice is one, and their order in the read is nothing.
     assert _held([*reversed(lines), *lines])["held_back_at_least"] == 12
-    # A line that the read lost only lowers the sum.
+    # Of these lines, one that the read lost only lowers the sum.
     for lost in range(len(lines)):
         assert _held(lines[:lost] + lines[lost + 1:])["held_back_at_least"] <= 12, lost
+    # That is not so of every read: the line that was lost can be the one that shows a total to have
+    # fallen, and the read that would have been refused passes. So the runbook runs the reader only
+    # after a read that is whole (test_lines_are_read_whole_or_their_reader_does_not_run).
+    fell = [_totals(A, 300, {1: 11}), _totals(A, 301, {1: 10})]
+    with pytest.raises(close_off.Refused, match="fall"):
+        _held(fell)
+    assert _held(fell[1:])["held_back_at_least"] == 10
     assert _held([line for line in lines if line != _totals(A, 300, {0: 41, 1: 3, 4: 2})])["held_back_at_least"] == 12
 
 
@@ -1069,6 +1076,12 @@ def test_the_packs_of_the_first_read_have_all_been_done_by_the_last() -> None:
     _read(metadata={"rowType": None}),
     _read(metadata={"rowType": {"fields": FIELDS[:4]}}),
     _read(metadata={"rowType": {"fields": [*FIELDS[1:], FIELDS[0]]}}),
+    _read(metadata={"rowType": {"fields": FIELDS}, "partial": True}),             # a member more, at each depth
+    _read(metadata={"rowType": {"fields": FIELDS, "partial": True}}),
+    _read(metadata={"rowType": {"fields": [{**FIELDS[0], "partial": True}, *FIELDS[1:]]}}),
+    _read(metadata={"rowType": {"fields": FIELDS}, "transaction": {"id": "t"}}),
+    _read(metadata={"rowType": {"fields": FIELDS}, "undeclaredParameters": {"fields": []}}),
+    _read(metadata={"rowType": {"fields": FIELDS}, "transaction": None}),
     _read(stats={"queryPlan": {"planNodes": []}}),                        # plan-only response
     _read(_waits("lease-1", 7), stats={"queryStats": {}}),
     _read(stats={}),
@@ -1101,6 +1114,7 @@ def test_the_packs_of_the_first_read_have_all_been_done_by_the_last() -> None:
     _read(Rows=[_undecided("lease-1")]),
     _read(_waits("lease-1", 7), warnings=[]),
 ], ids=["empty", "cut", "a list", "no columns", "null metadata", "null rowType", "four columns", "another order",
+        "metadata member", "rowType member", "field member", "a transaction", "a parameter", "null transaction",
         "queryPlan stats", "queryStats", "empty stats", "top queryPlan", "values", "chunkedValue", "resumeToken",
         "last", "nextPageToken", "error", "rows", "short row", "another kind", "no workspace", "no lease",
         "no version", "waiting with auth", "a number", "leading zero", "double zero", "plus sign", "negative",
@@ -1569,7 +1583,9 @@ def as_the_shell_reads(block: str) -> list[str]:
     """A command block's lines, for holding to what was reviewed, once
     nothing of its whitespace can change what the shell runs: a blank line
     ends a command that a backslash was to continue, and so does a space
-    after the backslash. The spaces before a line are the document's."""
+    after the backslash. The spaces before a line are the document's, and
+    nothing else is taken off it: any other character there, one that
+    looks like a space too, is the shell's to read as part of a word."""
     lines = block.split("\n")
     assert lines[-1].strip() == "", lines[-1]
     lines = lines[:-1]
@@ -1578,7 +1594,63 @@ def as_the_shell_reads(block: str) -> list[str]:
     checked = subprocess.run(  # noqa: S603 - the shell reads the block and runs nothing
         ["bash", "-n"], input=textwrap.dedent("\n".join(lines)) + "\n", capture_output=True, text=True, check=False)  # noqa: S607
     assert checked.returncode == 0, checked.stderr
-    return [line.strip() for line in lines]
+    return [line.lstrip(" ") for line in lines]
+
+
+def test_a_commands_lines_keep_what_is_no_plain_space() -> None:
+    plain = "   gcloud read \\\n     > out.txt \\\n     && python3 reader out.txt\n"
+    assert as_the_shell_reads(plain) == ["gcloud read \\", "> out.txt \\", "&& python3 reader out.txt"]
+    # A space that is not one: bash reads it as the first character of the command's name.
+    other = plain.replace("&& python3", "&& \u00a0python3")
+    assert as_the_shell_reads(other) != as_the_shell_reads(plain)
+    assert as_the_shell_reads(plain.replace("     > out", "\u00a0    > out")) != as_the_shell_reads(plain)
+    assert as_the_shell_reads(plain.replace("     > out", "\t> out")) != as_the_shell_reads(plain)
+    with pytest.raises(AssertionError, match="ends in a space"):
+        as_the_shell_reads(plain.replace("gcloud read \\\n", "gcloud read \\\u00a0\n"))
+
+
+# The two statements that a size and a day are closed off by, whole: the count of marked rows that a
+# settle ended, and the read of what waits. A predicate more, or one fewer, reads other rows and says
+# nothing of it: the answer has the same columns.
+STORE_READS = {
+    "AS written": [
+        "gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \\",
+        "--project=quill-cloud-proxy --priority=low --timeout=30s --read-timestamp=2026-12-21T00:10:00Z \\",
+        '--sql="SELECT COUNT(*) AS written FROM '
+        "tr_gateway_authorization@{FORCE_INDEX=tr_gateway_authorization_by_mark} "
+        "WHERE lease_mark = 'settle' AND settled = TRUE AND finalization_outcome = 'settled'\"",
+    ],
+    "> closeoff-1.json": [
+        "gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \\",
+        "--project=quill-cloud-proxy --priority=low --timeout=30s --format=json \\",
+        '--sql="'
+        'WITH live AS (SELECT workspace_id, lease_id FROM tr_lease@{FORCE_INDEX=tr_lease_by_state} WHERE '
+        "state IN ('open', 'draining')), won AS (SELECT p.workspace_id, p.lease_id, JSON_VALUE(w, '$.a') "
+        'AS authorization_id FROM live l JOIN tr_lease_winners p ON p.workspace_id = l.workspace_id AND '
+        'p.lease_id = l.lease_id CROSS JOIN UNNEST(JSON_QUERY_ARRAY(SAFE_CONVERT_BYTES_TO_STRING(p.pack), '
+        "'$.winners')) AS w), drained AS (SELECT DISTINCT d.workspace_id, d.lease_id, d.authorization_id "
+        'FROM live l JOIN tr_lease_drain d ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id '
+        "WHERE d.commit_ts < TIMESTAMP '2026-12-21T12:00:00Z') SELECT 'undecided' AS what, d.workspace_id, "
+        'd.lease_id, d.authorization_id, CAST(NULL AS INT64) AS commit_version FROM drained d LEFT '
+        'JOIN@{JOIN_METHOD=HASH_JOIN} won w ON w.workspace_id = d.workspace_id AND w.lease_id = d.lease_id '
+        'AND w.authorization_id = d.authorization_id WHERE w.authorization_id IS NULL UNION ALL SELECT '
+        "'waiting' AS what, workspace_id, lease_id, CAST(NULL AS STRING) AS authorization_id, "
+        'commit_version FROM tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work} WHERE work_done_at IS '
+        'NULL'
+        '" \\',
+        "> closeoff-1.json",
+        "python3 scripts/fastpath/close_off.py waiting closeoff-1.json closeoff-1.json",
+    ],
+}
+
+
+@pytest.mark.parametrize("mark", sorted(STORE_READS))
+def test_the_close_offs_statements_are_the_ones_that_were_reviewed(mark: str) -> None:
+    runbook = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
+    blocks = [block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", runbook, re.MULTILINE | re.DOTALL)
+              if mark in block]
+    assert len(blocks) == 1
+    assert as_the_shell_reads(blocks[0]) == STORE_READS[mark]
 
 
 READ_WHOLE = {
@@ -1670,6 +1742,9 @@ def test_lines_are_read_whole_or_their_reader_does_not_run(tmp_path: Path, reade
         assert flat.count(sentence) == 1, sentence
     # The old words took a lost line for one that only lowers the number.
     assert "a line that the read lost only lowers the number" not in flat
+    # And no other text of the reader's says so of the sum.
+    for said in ("scripts/fastpath/close_off.py", "docs/runbooks/fastpath-terminal-counts.md"):
+        assert "read lost only" not in " ".join((ROOT / said).read_text(encoding="utf-8").split()), said
 
 
 def test_the_runbook_says_what_the_reader_does_not_read() -> None:
@@ -1797,10 +1872,18 @@ def test_going_back_accounts_for_every_settle_that_was_kept() -> None:
         # A census that goes on failing for a kept settle is mended before the count is waited for.
         "Where it goes on exiting 3 for a row that does not finish, the row may be a marked one whose settle the "
         "auditor kept: an entry of `tr_lease_quarantine` whose authorization is open (`reservation_not_open`, "
-        "say) is tried by nothing again, so the census says the same until a person mends it.",
+        "say) is tried by nothing again once its pack is done, and whatever tries it before then keeps it again "
+        "while what was wrong is still wrong, so the census says the same until a person mends it.",
         "Read the table by the read of 7, mend each entry whose authorization is open as its "
         "`settle_quarantined` says (`fastpath-alerts.md`), and run the whole guarded census again with the same "
-        "T. The two reads of the table in 7 are made all the same.",
+        "T.",
+        # An entry whose pack still waits is not a person's alone.
+        "A mend is not alone with its entry while the entry's pack still waits, for another winner's record, "
+        "say: an auditor that starts anew, or that takes the pack over, tries the entry again, and where it "
+        "finds what was wrong mended it writes the settle itself and takes the entry out.",
+        "So each transaction of a mend reads the entry first and writes only while it is there: one that finds "
+        "it gone writes nothing, since the settle is written. The two reads of the table in 7 are made all the "
+        "same.",
         "Every settle that was kept is accounted for before the nodes change. After R, read "
         "`tr_lease_quarantine` whole, a page at a time by its key, with `\"\"` for AFTER and then the last id of "
         "the page before, until a page has fewer than a hundred rows:",
@@ -1846,6 +1929,20 @@ def test_going_back_accounts_for_every_settle_that_was_kept() -> None:
     for reason in ("usage_unbooked", "row_missing", "row_settled_otherwise"):
         assert f'= "{reason}"\n' in writer and f"`{reason}`" in alerts and f"`{reason}`" in flat
     assert "read the table a page at a time by its key, which holds nothing while all is well" in alerts
+    # What "tried again while its pack waits" stands on: what a pack's work has finished with is kept in the
+    # process, until the pack is marked done, and a batch that finds a kept settle written takes its entry out,
+    # having read the entry under a lock that a mend's read waits for.
+    assert "tried by nothing again, so the census" not in flat
+    pending = (ROOT / "fastpath" / "internal" / "auditor" / "pending.go").read_text(encoding="utf-8")
+    assert pending.count("\tkept, _ := p.under.LoadOrStore(key, newPackWork())\n") == 1
+    assert pending.count("\tif _, err := p.cfg.Store.MarkPackDone(ctx, ref, pack.CommitVersion); err != nil {\n"
+                         "\t\treturn false, err\n\t}\n\tp.under.Delete(key)\n") == 1
+    rows = (ROOT / "fastpath" / "internal" / "auditor" / "settlerows.go").read_text(encoding="utf-8")
+    assert rows.count('if winner.Kind != "settle" || !winner.found || work.rows[winner.AuthorizationID] {') == 1
+    assert writer.count("kept, err := readQuarantined(ctx, txn, leaseAuths(won), sppb.ReadRequest_LOCK_HINT_EXCLUSIVE)") == 1
+    assert writer.count('\t\t\tcase has && got.Reason == "":\n\t\t\t\tmutations = append(mutations, '
+                        'spanner.Delete("tr_lease_quarantine", spanner.Key{id}))\n') == 1
+    assert "nothing tries an entry again whose pack is done" in alerts
     # A key whose usage was not booked is written with its rows, in one commit: its authorization is settled.
     assert "An entry goes by itself only when a later pass finds its settle written" in alerts
 

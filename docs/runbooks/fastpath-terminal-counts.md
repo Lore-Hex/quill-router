@@ -444,8 +444,10 @@ after the size's start (the ten minutes are for a router's clock) and before
 its end. It refuses the read if any line is not whole, if a name is not a
 step's and an hour's, or if a process's totals fall, but for the oldest hours,
 which a process drops. A settle admitted in the hour in which the size began
-is left out, and a line that the read lost only lowers the sum: it is of no
-more than were held back and compared in that size, never a share.
+is left out: with every line there the sum is of no more than were held back
+and compared in that size, never a share. A read that lost a line can have
+lost the one that shows a total to have fallen, so the reader is run only
+after a read that is whole (`fastpath-deploy.md`).
 
 ## The edge's line
 

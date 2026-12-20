@@ -44,9 +44,10 @@ process writes its totals whole each minute, by the hour in which each settle's
 request was admitted. Of each process the last line before E is taken, and of
 that the hours that began ten minutes or more after S: the lease let such a
 settle win after it admitted the request, so it was compared in a window of
-the size's, though a router's clock be minutes off. The sum is no more than
-were held back and compared in the size, and a line that the read lost only
-lowers it.
+the size's, though a router's clock be minutes off. With every line there the
+sum is no more than were held back and compared in the size. A read that lost
+a line can have lost the one that shows a process's total to have fallen,
+which refuses the read: the runbook runs this only after a read that is whole.
 
 An input that is not whole, or says what cannot be, refuses the read (exit 2):
 nothing is summed around it. Exit 1 is a read that was made and does not pass;
@@ -639,6 +640,7 @@ def close_held_back(
 
 
 Waiting = tuple[int, set[tuple[str, str, int]]]
+READ_METADATA_EMPTY = ("transaction", "undeclaredParameters")
 
 
 def read_store(text: str, what: str) -> Waiting:
@@ -654,13 +656,19 @@ def read_store(text: str, what: str) -> Waiting:
     extra = sorted(set(data) - {"metadata", "rows"})
     if extra:
         raise Refused(f"{what}: not a whole result: it has {extra[0]}, which the read's answer has not")
+    # And its metadata is the read's, whole: the five columns with their
+    # types and nothing beside them at any depth, and of the two members
+    # that the command prints beside them, each empty as it prints it for a
+    # read with no parameter and no transaction of its own. A member more is
+    # of an answer that is not this read's, whatever it says.
     metadata = data.get("metadata")
-    row_type = metadata.get("rowType") if isinstance(metadata, dict) else None
-    fields = row_type.get("fields") if isinstance(row_type, dict) else None
-    if not isinstance(fields, list) or [
-        (field.get("name"), field.get("type")) if isinstance(field, dict) else None
-        for field in fields
-    ] != [(name, {"code": code}) for name, code in READ_COLUMNS]:
+    columns = {"fields": [{"name": name, "type": {"code": code}} for name, code in READ_COLUMNS]}
+    if (
+        not isinstance(metadata, dict)
+        or metadata.get("rowType") != columns
+        or set(metadata) - {"rowType", *READ_METADATA_EMPTY}
+        or any(metadata[member] != {} for member in READ_METADATA_EMPTY if member in metadata)
+    ):
         raise Refused(f"{what}: not an answer of the close-off's read, with its five columns and types")
     rows = data.get("rows", [])
     if not isinstance(rows, list):

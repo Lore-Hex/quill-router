@@ -70,13 +70,41 @@ WRITING_UNIT = (
 ROW_FIELD = r'^\tRow\s+\*RowOf `json:",omitempty"`$'
 
 
+# What the router sends within a row (services/fastpath_settle.py), as the front door declares it.
+ROW_OF = [("Admission", "string", ""), ("Lease", "string", ""), ("EndOfLife", "time.Time", ""),
+          ("Unmarked", "bool", '`json:",omitempty"`')]
+
+
+def _structs(source: str) -> list[tuple[str, str]]:
+    """A Go source's struct types, each with its body. One with a block
+    comment is not read at all: a declaration within one declares nothing,
+    and this reads by lines."""
+    assert "/*" not in source and "*/" not in source, "a block comment, whose lines declare nothing"
+    return re.findall(r"^type (\w+) struct \{\n(.*?)^\}", source, re.MULTILINE | re.DOTALL)
+
+
 def _requests_with_a_row(source: str) -> set[str]:
     """The request types of the front door that carry the row they are of, by
     the field as it is declared: the router sends a member named `Row`, the
     decoder refuses a member that no field takes, and a field whose tag named
     another member, or none (`json:"-"`), would take none."""
-    types = re.findall(r"^type (\w+) struct \{\n(.*?)^\}", source, re.MULTILINE | re.DOTALL)
-    return {name for name, body in types if re.search(ROW_FIELD, body, re.MULTILINE)}
+    return {name for name, body in _structs(source) if re.search(ROW_FIELD, body, re.MULTILINE)}
+
+
+def _row_of(source: str) -> list[tuple[str, str, str]]:
+    """The members of the row that such a request carries, as they are
+    declared: name, type and tag. The same decoder reads them, so one whose
+    tag named no member would refuse every request that has it."""
+    bodies = [body for name, body in _structs(source) if name == "RowOf"]
+    assert len(bodies) == 1, len(bodies)
+    fields = []
+    for line in bodies[0].splitlines():
+        if not line.strip() or line.strip().startswith("//"):
+            continue
+        found = re.fullmatch(r"\t(\w+) +([\w.*\[\]]+)(?: (`[^`]*`))?", line)
+        assert found, line
+        fields.append((found.group(1), found.group(2), found.group(3) or ""))
+    return fields
 
 
 def _routers_name_rows(rollout: str) -> bool:
@@ -444,14 +472,30 @@ def test_the_pinned_release_takes_a_row_in_every_request_that_names_one() -> Non
     assert len(now) >= 4, sorted(now)
     # Every field that is a row's is declared so: none of another tag is left out of the question.
     assert len(re.findall(r"^\tRow\s+\*RowOf\b", head, re.MULTILINE)) == len(re.findall(ROW_FIELD, head, re.MULTILINE)) == len(now)
-    assert _requests_with_a_row('type A struct {\n\tRow *RowOf `json:",omitempty"`\n}\n'
-                                'type B struct {\n\tRow *RowOf `json:"-"`\n}\n'
-                                'type C struct {\n\tRow *RowOf\n}\n') == {"A"}
+    made_up = ('type A struct {\n\tRow *RowOf `json:",omitempty"`\n}\n'
+               'type B struct {\n\tRow *RowOf `json:"-"`\n}\n'
+               'type C struct {\n\tRow *RowOf\n}\n')
+    assert _requests_with_a_row(made_up) == {"A"}
+    # A declaration that a block comment holds declares nothing: such a source is not read.
+    with pytest.raises(AssertionError, match="block comment"):
+        _requests_with_a_row(made_up.replace('\tRow *RowOf `json:",omitempty"`\n',
+                                             '\t/*\n\tRow *RowOf `json:",omitempty"`\n\t*/\n\tRow *RowOf `json:"-"`\n'))
+    # The row's own members are what the router sends, each declared so that the decoder takes it.
+    assert _row_of(head) == ROW_OF
+    settle = (ROOT / "src" / "trusted_router" / "services" / "fastpath_settle.py").read_text(encoding="utf-8")
+    sent = [line for line in settle.splitlines() if line.strip().startswith('return {"Admission": admitted')]
+    assert len(sent) == 2 and set(re.findall(r'"(\w+)": ', " ".join(sent))) == {name for name, _, _ in ROW_OF}
+    row = 'type RowOf struct {\n\t// Its admission.\n\tAdmission string\n\tUnmarked bool `json:",omitempty"`\n}\n'
+    assert _row_of(row) == [ROW_OF[0], ROW_OF[3]]
+    assert _row_of(row.replace('`json:",omitempty"`', '`json:"-"`'))[1] != ROW_OF[3]
     tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
     pinned = re.findall(r'^\s*fastpath_release\s*=\s*"([0-9a-f]{40})"$', tf, re.MULTILINE)
     assert len(pinned) == 1, pinned
-    then = _requests_with_a_row(_source_at(pinned[0], FRONT_DOOR))
+    released = _source_at(pinned[0], FRONT_DOOR)
+    then = _requests_with_a_row(released)
     assert now <= then, f"the pinned release {pinned[0][:9]} takes no Row in {sorted(now - then)}"
+    missing = [member for member in ROW_OF if member not in _row_of(released)]
+    assert not missing, f"the pinned release {pinned[0][:9]} does not take {missing} of a row"
 
 
 def test_every_node_was_made_with_the_unit_that_writes_marked_settles() -> None:
