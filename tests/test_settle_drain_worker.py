@@ -810,6 +810,7 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
         "    @app.on_event('startup')\n"
         "    async def _start_shape_counts() -> None:\n"
         "        from trusted_router.services import shape_counts\n"
+        "        shape_counts.HEARTBEAT_RULES.on = settings.fastpath_heartbeat_rules\n"
         "        shape_counts.start()\n").body[0])
     node.body.remove(shape_counts_start)
     # And New York Token Exchange's 404 relay, on the public surfaces only.

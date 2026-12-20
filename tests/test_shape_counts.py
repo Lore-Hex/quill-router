@@ -4949,19 +4949,43 @@ def test_running_totals_are_written_whole_each_minute_and_once_more_at_the_end(
     assert re.fullmatch("[0-9a-f]{16}", shape_counts.PROCESS)
 
 
-def test_totals_have_whatever_came_before_the_time_they_give(
+def test_nothing_is_counted_between_a_lines_time_and_its_totals(
     logs: list[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A day's end falls between two lines. One counted after a line's time and in
+    its totals would be taken out of the day that it is of."""
     rules = shape_counts.HEARTBEAT_RULES
     rules.add("arrived")
+    held: list[bool] = []
 
     def now() -> int:
-        rules.add("arrived")
+        # A count waits for the lock that the line's time is read under: one made
+        # here would never come back.
+        held.append(rules._lock.locked())
         return 1_788_307_200_123_456_789
 
     monkeypatch.setattr(shape_counts.time, "time_ns", now)
     rules.flush()
-    assert logs[0].endswith('at_ms=1788307200123 totals={"arrived":2}\n')
+    assert held == [True] and not rules._lock.locked()
+    assert logs[0].endswith('at_ms=1788307200123 totals={"arrived":1}\n')
+
+
+def test_a_process_that_compares_tells_of_itself_though_nothing_reached_it(logs: list[str]) -> None:
+    """Without its lines, and its last, an idle one that drained would pass for one
+    that was ended by force."""
+    rules = shape_counts.HEARTBEAT_RULES
+    rules.flush()
+    assert logs == []  # the setting is off, and nothing is said
+    rules.on = True
+    rules.flush()
+    shape_counts.last_lines()
+    rules.flush()
+    assert [line.split(" at_ms=")[0].split(" metric=")[1] for line in logs] == [
+        f"heartbeat_rules process={shape_counts.PROCESS} last=0", f"heartbeat_rules process={shape_counts.PROCESS} last=1",
+    ]
+    assert all(line.endswith(" totals={}\n") for line in logs)
+    rules.clear()
+    assert not rules.on and not rules.last
 
 
 def test_the_longest_totals_fit_their_line(logs: list[str]) -> None:

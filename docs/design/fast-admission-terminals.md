@@ -1834,7 +1834,9 @@ difference:
   compared when the owner gave a verdict on an open hold and the two held
   one sequence before: both accept, and the owner's snapshot after has the
   row's counts and endpoint at that sequence, or both refuse by the same
-  rule. The rest is counted by what it was and is not a difference:
+  rule. A verdict on an open hold that does not say what the owner held, or
+  says it in a form that cannot be read, is a difference too: the owner was
+  asked for it. The rest is counted by what it was and is not a difference:
   - a heartbeat the row refused by a rule that stays Python's (pricing,
     the token budget, the prompt's overrun): the owner is not asked;
   - a heartbeat the owner gave no verdict on: out of reach, `retry`, or
@@ -2163,7 +2165,9 @@ day is twenty-four hours in a row, and it counts when:
   reason like any other. A replay is a request of its own. Each process
   writes its totals since it started, whole, every minute, and a last time
   once its last request has ended, so that a line that is lost costs
-  nothing. What arrived and has no end is a comparison missing, which is a
+  nothing; one that nothing reached writes them all the same. A line's time
+  and its totals are taken together, with no count between the two. What
+  arrived and has no end is a comparison missing, which is a
   difference. The day's two ends fall between lines: what ended between the
   lines on either side of one counts against the day if it differs or failed,
   and not towards its thousand. A process whose totals stop without that last
