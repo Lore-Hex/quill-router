@@ -34,18 +34,26 @@ SCRIPT = ROOT / "scripts" / "deploy" / "check_apply_is_of_main.py"
 WORKFLOW = ROOT / ".github" / "workflows" / "infra-apply.yml"
 CALL = 'python3 src/scripts/deploy/check_apply_is_of_main.py src "$GITHUB_REPOSITORY"'
 REPOSITORY = "example-owner/example-repository"
+NEWEST = (
+    'test "$(git rev-parse --is-shallow-repository)" = false && '
+    "git fetch --no-tags {of} refs/heads/main && "
+    "git log -1 --format=%H FETCH_HEAD -- :/infra :/sites/token-exchange/markets.json"
+)
 WHAT_NOW = (
     "This plan is not applied, and this run starts no other.\n"
     "What main has at these paths is applied by main's own run: the run of this workflow that the push of "
-    "main's newest commit that changed them started. That commit, in a clone that has main's history "
-    "(git fetch origin main):\n"
-    "  git log -1 --format=%H origin/main -- infra sites/token-exchange/markets.json\n"
+    "main's newest commit that changed them started. That commit, by a command that prints nothing in a "
+    "clone that lacks a part of main's history:\n"
+    f"  {NEWEST.format(of=f'https://github.com/{REPOSITORY}.git')}\n"
     "Its run, and how it ended:\n"
     f"  gh run list --repo {REPOSITORY} --workflow infra-apply.yml --event push --commit COMMIT\n"
-    "If that run ended in success, nothing is left to do. If it has not ended, look again when it has. "
-    "If it ended otherwise, start it again, which restricts it as that commit's title did:\n"
+    "If that run ended in success, nothing is left to do. If it has not ended, or none is listed, look "
+    "again later, from the first command on. If it ended otherwise, name the commit once more, by the first "
+    "command, and only if it is the same commit still, start that run again, which restricts it as that "
+    "commit's title did:\n"
     f"  gh run rerun ID --repo {REPOSITORY}\n"
-    "Start no other run again for this. If that commit has no run, infra/README.md says what applies main.\n"
+    "Start no other run again for this, and none in the place of a run that is not listed: infra/README.md "
+    "says when a push made no run, and what applies main then.\n"
 )
 # The stand-in writes down what it was asked, and no test finds that it was asked anything.
 FAKE_GH = """import json, os, sys
@@ -58,8 +66,13 @@ GIT_ENV = {
     # And no file of the developer's that says what git leaves out of an `add`: without a
     # configuration git still reads one below the home folder. Nor one that says how it
     # reads a file in: it reads such a file there as well.
-    "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.excludesFile", "GIT_CONFIG_VALUE_0": os.devnull,
+    "GIT_CONFIG_COUNT": "3", "GIT_CONFIG_KEY_0": "core.excludesFile", "GIT_CONFIG_VALUE_0": os.devnull,
     "GIT_CONFIG_KEY_1": "core.attributesFile", "GIT_CONFIG_VALUE_1": os.devnull,
+    # Nor the attributes that an installation of git has for every repository.
+    "GIT_ATTR_NOSYSTEM": "1",
+    # And nothing that an installation copies into a new repository, a hook above all: a hook
+    # that a commit runs could write anywhere. No folder is one that hooks are run from.
+    "GIT_TEMPLATE_DIR": "", "GIT_CONFIG_KEY_2": "core.hooksPath", "GIT_CONFIG_VALUE_2": os.devnull,
     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
 }
@@ -122,18 +135,22 @@ class Ran:
         self.returncode, self.stdout, self.stderr, self.asked = done.returncode, done.stdout, done.stderr, asked
 
 
-def _run(work: Path, *args: str) -> Ran:
-    """Run the script as the job does, with a stand-in for gh that writes down what it is asked."""
+def _run(work: Path, *args: str, git: Path | None = None) -> Ran:
+    """Run the script as the job does, with a stand-in for gh that writes down what it is asked,
+    and with the machine's git or the stand-in for it that the test gives."""
     bin_dir = work / f"bin-{len(list(work.iterdir()))}"
     bin_dir.mkdir()
-    git = shutil.which("git")
-    assert git, "the script asks git"
-    (bin_dir / "git").symlink_to(git)
+    real = shutil.which("git")
+    assert real, "the script asks git"
+    (bin_dir / "git").symlink_to(git or real)
     asked_file = bin_dir / "asked.jsonl"
     (bin_dir / "fake_gh.py").write_text(FAKE_GH, encoding="utf-8")
     gh = bin_dir / "gh"
     gh.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B "{bin_dir / "fake_gh.py"}" "$@"\n', encoding="utf-8")
     gh.chmod(0o700)
+    # One folder is the whole path, and it is one: a folder whose name has the separator
+    # would be read as two, neither of them this one.
+    assert os.pathsep not in str(bin_dir)
     done = subprocess.run(  # noqa: S603 - the repository's script on a temporary repository
         [sys.executable, "-B", str(SCRIPT), *(args or ("src", REPOSITORY))], cwd=work, capture_output=True, text=True,
         # Nothing of the machine's own path: only this git and this gh. And no repository but one
@@ -187,7 +204,9 @@ def test_a_later_change_of_a_path_refuses_the_run(
     repositories: Repositories, files: dict[str, str | None], path: str,
 ) -> None:
     """The removal of a machine is such a change: a run of a commit that still
-    names the machine applies nothing once the removal's change is on main.
+    names the machine is refused where the removal's change is on main when
+    the check asks. (One that comes to main after that, and before the apply,
+    is not seen: the check is of one moment, as the workflow's comment says.)
     The refusal starts nothing and asks GitHub nothing. It says what a person
     does, and no more than that this plan is not applied: the workflow's one
     retry plans again after a first apply that wrote a part, and a refusal of
@@ -217,6 +236,17 @@ def test_both_paths_changed_are_both_named(repositories: Repositories) -> None:
     assert refused.asked == []
 
 
+def _named(clone: Path, origin: Path) -> str:
+    """What the printed command names in a clone, with the fixture's origin for GitHub's address."""
+    command = check.newest_change(origin.as_uri())
+    assert command == NEWEST.format(of=origin.as_uri())
+    inherited = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    done = subprocess.run(  # noqa: S603 - the script's own printed command in a temporary repository
+        ["sh", "-c", command], cwd=clone, capture_output=True, text=True, env={**inherited, **GIT_ENV},  # noqa: S607
+    )
+    return done.stdout.strip()
+
+
 def test_the_commit_that_a_person_is_sent_to_is_mains_newest_change_of_the_paths(repositories: Repositories) -> None:
     """The refusal sends a person to the run of one commit: main's newest that
     changed the paths, by a command that it prints. Main moves every hour by
@@ -224,26 +254,44 @@ def test_the_commit_that_a_person_is_sent_to_is_mains_newest_change_of_the_paths
     And it is not any commit whose files are the same as main's: a change
     that was taken back and then made again, by a restricted release, leaves
     an earlier commit with the same files, whose run is restricted by another
-    title or by none. The command names the release's commit."""
+    title or by none. The command names the release's commit then, and at
+    each moment before the one that was the newest change then: a person who
+    names it anew before a run is started again is not left with an old one."""
+    author, origin = repositories.author, repositories.origin
     first = repositories.commit({"infra/nodes.tf": "nodes = [17, 18, 19]\n"}, "a change that no title restricts")
-    repositories.commit({"infra/nodes.tf": "nodes = [17, 18]\n"}, "take it back [skip ci]")
+    assert _named(author, origin) == first
+    back = repositories.commit({"infra/nodes.tf": "nodes = [17, 18]\n"}, "take it back [skip ci]")
+    assert _named(author, origin) == back
     release = repositories.commit({"infra/nodes.tf": "nodes = [17, 18, 19]\n"}, "[nyte-404-only] the same again")
+    assert _named(author, origin) == release
     newest = repositories.commit({"src/app.py": "print()\n"}, "a commit that changes none of the paths")
-    assert len({first, release, newest}) == 3
+    assert len({first, back, release, newest}) == 4
     for path in check.PATHS:
-        assert _git(repositories.author, "rev-parse", f"{first}:{path}") == _git(
-            repositories.author, "rev-parse", f"{release}:{path}")
-    command = check.newest_change()
-    assert command == "git log -1 --format=%H origin/main -- infra sites/token-exchange/markets.json"
-    assert command.split()[0] == "git" and f"  {command}\n" in WHAT_NOW
-    _git(repositories.author, "fetch", "--quiet", "origin", "main")
-    assert _git(repositories.author, *command.split()[1:]) == release
+        assert _git(author, "rev-parse", f"{first}:{path}") == _git(author, "rev-parse", f"{release}:{path}")
+    assert _named(author, origin) == release
     # A change of the one file outside the root is such a change as well.
     markets = repositories.commit({MARKETS: "[1]\n"})
     repositories.commit({"src/app.py": "pass\n"})
-    _git(repositories.author, "fetch", "--quiet", "origin", "main")
-    assert _git(repositories.author, *command.split()[1:]) == markets
-    # And the run that it is sent to is that commit's, of this workflow, that a push started.
+    assert _named(author, origin) == markets
+    # From any folder of the clone: the paths are named from its top.
+    assert _named(author / "infra" / "tools", origin) == markets
+    # In a clone whose own name for main a fetch does not move, and that is behind: what is asked
+    # is what the fetch gave. Such a clone's `origin/main` still names the first of these commits.
+    behind = repositories.tmp_path / "behind"
+    _git(repositories.tmp_path, "clone", "--quiet", origin.as_uri(), "behind")
+    _git(behind, "config", "remote.origin.fetch", "+refs/heads/other:refs/remotes/origin/other")
+    _git(behind, "update-ref", "refs/remotes/origin/main", first)
+    later = repositories.commit({"infra/nodes.tf": "nodes = [18]\n"})
+    assert _named(behind, origin) == later
+    assert _git(behind, "rev-parse", "refs/remotes/origin/main") == first
+    # And in a clone that lacks a part of the history, where the oldest commit that it has would
+    # look like one that changed everything, the command names nothing.
+    work = repositories.checkout("shallow")
+    repositories.commit({"src/app.py": "print(1)\n"})
+    assert _git(work / "src", "rev-parse", "--is-shallow-repository") == "true"
+    assert _named(work / "src", origin) == ""
+    # The commands as the refusal prints them, for GitHub's address of the repository.
+    assert check.source(REPOSITORY) == f"https://github.com/{REPOSITORY}.git"
     assert check.its_run(REPOSITORY) == (
         f"gh run list --repo {REPOSITORY} --workflow infra-apply.yml --event push --commit COMMIT")
     assert check.again(REPOSITORY) == f"gh run rerun ID --repo {REPOSITORY}"
@@ -322,22 +370,34 @@ def test_a_main_that_cannot_be_read_refuses(repositories: Repositories, tmp_path
 def test_an_answer_of_gits_that_is_no_text_refuses_with_the_same_words(tmp_path: Path) -> None:
     """Whatever git prints is read. Bytes that are no text are no object's id,
     and the run ends as any that could not read main does: refused, with what
-    a person does, and with no trace of an error of the script's own."""
+    a person does, with no trace of an error of the script's own, and with
+    nothing asked of gh."""
     (tmp_path / "src").mkdir()
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    git = bin_dir / "git"
-    git.write_text("#!/bin/sh\nprintf '\\377\\376\\n'\n", encoding="utf-8")
-    git.chmod(0o700)
-    done = subprocess.run(  # noqa: S603 - the repository's script with a stand-in for git
-        [sys.executable, "-B", str(SCRIPT), "src", REPOSITORY], cwd=tmp_path, capture_output=True, text=True,
-        env={"PATH": f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin"},
-    )
+    fake = tmp_path / "git-that-prints-no-text"
+    fake.write_text("#!/bin/sh\nprintf '\\377\\376\\n'\n", encoding="utf-8")
+    fake.chmod(0o700)
+    done = _run(tmp_path, git=fake)
     assert done.returncode == 1 and done.stdout == ""
     assert done.stderr == (
         "Refusing automated Terraform apply: main could not be compared with this run: "
         "HEAD^{commit} is not one object.\n" + WHAT_NOW
     )
+    assert done.asked == []
+
+
+def test_no_fixture_takes_anything_from_the_machines_git(tmp_path: Path) -> None:
+    """A new repository is given what the installation's template has, hooks
+    among it, and a hook that a commit runs can write anywhere. No repository
+    of a fixture's is given a template, none runs a hook from any folder, and
+    none reads the attributes that an installation has for every repository."""
+    repositories = Repositories(tmp_path)
+    work = repositories.checkout()
+    for made in (repositories.origin, repositories.author / ".git", work / "src" / ".git"):
+        assert made.is_dir() and not (made / "hooks").exists() and not (made / "info").exists(), made
+    assert _git(repositories.author, "config", "core.hooksPath") == os.devnull
+    assert GIT_ENV["GIT_TEMPLATE_DIR"] == "" and GIT_ENV["GIT_ATTR_NOSYSTEM"] == "1"
+    # A run of the script is given the same.
+    assert _run(work).returncode == 0 and not (work / "src" / ".git" / "hooks").exists()
 
 
 def test_a_folder_that_is_no_checkout_refuses(tmp_path: Path) -> None:
@@ -455,10 +515,17 @@ def test_the_paths_compared_are_those_that_start_the_workflow() -> None:
     assert tuple(started_by) == check.PATHS
     assert triggers["pull_request"]["paths"] == triggers["push"]["paths"]
     assert triggers["push"]["branches"] == ["main"]
+    # Every string of the Terraform that leaves a folder, however it is written: by a path of
+    # Terraform's own, or as it stands. Each is resolved from the file's folder, as Terraform does.
     read = set()
     for source in sorted((ROOT / "infra").rglob("*.tf")):
-        for outside in re.findall(r'\$\{path\.(?:module|root|cwd)\}/\.\./([^"]*)"', source.read_text(encoding="utf-8")):
-            read.add(outside)
+        code = "\n".join(line for line in source.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith(("#", "//")))
+        for found in re.findall(r'"([^"\n]*\.\./[^"\n]*)"', code):
+            relative = re.sub(r"\$\{path\.(?:module|root|cwd)\}/?", "", found)
+            assert "${" not in relative, (source.name, found)
+            there = os.path.normpath(os.path.join(source.parent.relative_to(ROOT), relative))
+            if not there.startswith("infra/"):
+                read.add(there)
     assert read == {MARKETS}
     assert read <= set(check.PATHS)
 
@@ -502,7 +569,7 @@ def test_the_workflow_asks_after_each_plan_and_before_each_apply() -> None:
         "guard_plan", "terraform -chdir=src/infra apply tfplan",
         "terraform -chdir=src/infra plan -out=tfplan", "guard_plan", "terraform -chdir=src/infra apply tfplan",
     ]
-    # The plan that the first guards pass is the one made by the step before.
+    # The plan that the first guards pass is the one that an earlier step made.
     names = [s.get("name") for s in steps]
     assert names.index("Plan static infrastructure") < names.index("Apply reviewed plan")
     # The checkout that the script asks is the job's own, of the run's commit:
@@ -561,11 +628,19 @@ def test_the_readme_says_what_a_person_does_after_a_refusal() -> None:
         "ends as failed, and says what a person does.",
         "What main has at these paths is applied by main's own run, the run of this workflow that the push of "
         "main's newest commit that changed them started.",
+        "(A change comes to main as one commit, by one push, whose run is of that commit.)",
+        "That commit is named from what a fetch of GitHub's main gives, and from no branch of a clone, which a "
+        "fetch need not move.",
+        "The command is run anywhere in a clone that has all of main's history; in a shallow one, where another "
+        "commit would look the newest, it prints nothing:",
         "A run that ended in success has applied what main has.",
-        "One that has not ended may still: look again when it has, since a run that waits can lose the one "
-        "waiting place of the workflow's concurrency group to a later run, and one that runs can end at a lock.",
+        "One that has not ended may still, and may not: a run that waits can lose the one waiting place of the "
+        "workflow's concurrency group to a later run, and one that runs can end at a lock.",
+        "Look again later, and begin then with the first command: a push since may have changed these paths, and "
+        "main's own run is then that push's.",
         "One that ended otherwise is started again, by its id (`gh run rerun ID --repo Lore-Hex/quill-router`, or "
-        "\"Re-run all jobs\" on its page).",
+        "\"Re-run all jobs\" on its page), and only right after the first command has named its commit once more.",
+        "Where that names another commit, the other's run is main's own, and this one is left as it ended.",
         "A run that is started again is of the commit that it was of and by the push that it was by, so a "
         "restricted release's own run is restricted again, by its title, however often it is started.",
         "No other run is started again for this.",
@@ -575,15 +650,20 @@ def test_the_readme_says_what_a_person_does_after_a_refusal() -> None:
         "And a run of a commit from before this check does not ask it.",
         "Main's newest commit that changed these paths has the check, since the change that added the check "
         "changed them.",
-        "Where that commit has no run, since GitHub lists a run some time after its push and a push can make none "
-        "(`[skip ci]` in its message), what main has is applied as it was before this check: by that push's run "
-        "once it is there, or by the next push or a dispatch by hand (`gh workflow run infra-apply.yml --ref main "
-        "-f operation=terraform`), neither of which the title of an earlier push restricts.",
+        "A list that is empty does not say that the push made no run: GitHub lists a run some time after its "
+        "push.",
+        "Look again later, from the first command on, and start nothing in its place meanwhile.",
+        "A push made no run where its commit's message tells GitHub to make none (`[skip ci]`, or another of the "
+        "forms that GitHub documents for it; `git log -1 --format=%B COMMIT` prints the message), or where the "
+        "list is still empty an hour after the push.",
+        "What main has is applied then as it was before this check: by the next push that changes these paths, "
+        "or by a dispatch by hand (`gh workflow run infra-apply.yml --repo Lore-Hex/quill-router --ref main -f "
+        "operation=terraform`), neither of which the title of an earlier push restricts.",
         "A restricted release is merged once what was merged before it at these paths is applied.",
         "While an earlier change is not applied, a run of it that comes to this check after the release is merged "
-        "is refused, that change is in the release's plan, and the release's own check can refuse the plan: "
-        "nothing is applied until a later push or a dispatch by hand applies main, as when a restricted release's "
-        "check refuses for any other reason.",
+        "is refused, and that change, unless the release takes it back, is in the release's plan, where the "
+        "release's own check can refuse it: nothing is applied then until a later push that changes these paths, "
+        "or a dispatch by hand, applies main, as when a restricted release's check refuses for any other reason.",
         "A run can also end with nothing applied before its plan is made, because another apply holds the state's "
         "lock or a provider fails.",
         "When what stopped it is over, see whether a run of main as it is now has applied or waits. If none has, "
@@ -595,7 +675,10 @@ def test_the_readme_says_what_a_person_does_after_a_refusal() -> None:
         assert gone not in readme, gone
     # The two commands are the ones that the refusal prints, each on a line of its own.
     lines = [line.strip() for line in text.splitlines()]
-    assert lines.count(check.newest_change()) == 1
+    assert lines.count(check.newest_change(check.source("Lore-Hex/quill-router"))) == 1
+    # Every command of gh's that it has names the repository: none is left to what a shell has set.
+    for command in re.findall(r"`(gh [^`]+)`", readme) + [line for line in lines if line.startswith("gh ")]:
+        assert " --repo Lore-Hex/quill-router" in command, command
     assert lines.count(check.its_run("Lore-Hex/quill-router")) == 1
     assert check.again("Lore-Hex/quill-router") in readme
     # The change that adds the check changes the paths, as the README says of it: this file is below the root.
