@@ -96,45 +96,58 @@ title of the pushed commit).
 
 A run that this check refuses starts no other run, and neither does one that
 could not read main: each ends as failed, and says what a person does. What
-main has at these paths is applied by main's own run, the run of this
-workflow that the push of main's newest commit that changed them started. In
-a clone that has main's history (`git fetch origin main`), that commit is
+main has at these paths is applied by main's own run, the run of this workflow
+that the push of main's newest commit that changed them started. (A change
+comes to main as one commit, by one push, whose run is of that commit.) That
+commit is named from what a fetch of GitHub's main gives, and from no branch of
+a clone, which a fetch need not move. The command is run anywhere in a clone
+that has all of main's history; in a shallow one, where another commit would
+look the newest, it prints nothing:
 
-    git log -1 --format=%H origin/main -- infra sites/token-exchange/markets.json
+    test "$(git rev-parse --is-shallow-repository)" = false && git fetch --no-tags https://github.com/Lore-Hex/quill-router.git refs/heads/main && git log -1 --format=%H FETCH_HEAD -- :/infra :/sites/token-exchange/markets.json
 
-and its run, with how it ended, is
+Its run, with how it ended, is
 
     gh run list --repo Lore-Hex/quill-router --workflow infra-apply.yml --event push --commit COMMIT
 
 A run that ended in success has applied what main has. One that has not ended
-may still: look again when it has, since a run that waits can lose the one
-waiting place of the workflow's concurrency group to a later run, and one
-that runs can end at a lock. One that ended otherwise is started again, by its
-id (`gh run rerun ID --repo Lore-Hex/quill-router`, or "Re-run all jobs" on
-its page). A run that is started again is of the commit that it was of and by
-the push that it was by, so a restricted release's own run is restricted
-again, by its title, however often it is started.
+may still, and may not: a run that waits can lose the one waiting place of the
+workflow's concurrency group to a later run, and one that runs can end at a
+lock. Look again later, and begin then with the first command: a push since may
+have changed these paths, and main's own run is then that push's. One that
+ended otherwise is started again, by its id (`gh run rerun ID --repo
+Lore-Hex/quill-router`, or "Re-run all jobs" on its page), and only right after
+the first command has named its commit once more. Where that names another
+commit, the other's run is main's own, and this one is left as it ended. A run
+that is started again is of the commit that it was of and by the push that it
+was by, so a restricted release's own run is restricted again, by its title,
+however often it is started.
 
 No other run is started again for this. The run of an earlier push is of an
 earlier commit, whose title restricts other changes or none, also where its
-files at these paths are the same as main's now: main can come back to what
-an earlier commit had. And a run of a commit from before this check does not
-ask it. Main's newest commit that changed these paths has the check, since
-the change that added the check changed them.
+files at these paths are the same as main's now: main can come back to what an
+earlier commit had. And a run of a commit from before this check does not ask
+it. Main's newest commit that changed these paths has the check, since the
+change that added the check changed them.
 
-Where that commit has no run, since GitHub lists a run some time after its
-push and a push can make none (`[skip ci]` in its message), what main has is
-applied as it was before this check: by that push's run once it is there, or
-by the next push or a dispatch by hand (`gh workflow run infra-apply.yml
---ref main -f operation=terraform`), neither of which the title of an earlier
-push restricts.
+A list that is empty does not say that the push made no run: GitHub lists a run
+some time after its push. Look again later, from the first command on, and
+start nothing in its place meanwhile. A push made no run where its commit's
+message tells GitHub to make none (`[skip ci]`, or another of the forms that
+GitHub documents for it; `git log -1 --format=%B COMMIT` prints the message),
+or where the list is still empty an hour after the push. What main has is
+applied then as it was before this check: by the next push that changes these
+paths, or by a dispatch by hand (`gh workflow run infra-apply.yml --repo
+Lore-Hex/quill-router --ref main -f operation=terraform`), neither of which the
+title of an earlier push restricts.
 
-A restricted release is merged once what was merged before it at these paths
-is applied. While an earlier change is not applied, a run of it that comes to
-this check after the release is merged is refused, that change is in the
-release's plan, and the release's own check can refuse the plan: nothing is
-applied until a later push or a dispatch by hand applies main, as when a
-restricted release's check refuses for any other reason.
+A restricted release is merged once what was merged before it at these paths is
+applied. While an earlier change is not applied, a run of it that comes to this
+check after the release is merged is refused, and that change, unless the
+release takes it back, is in the release's plan, where the release's own check
+can refuse it: nothing is applied then until a later push that changes these
+paths, or a dispatch by hand, applies main, as when a restricted release's
+check refuses for any other reason.
 
 A run can also end with nothing applied before its plan is made, because
 another apply holds the state's lock or a provider fails. When what stopped it

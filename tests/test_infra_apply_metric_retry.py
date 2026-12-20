@@ -270,8 +270,14 @@ def run_apply_step(
     bin_dir, state, runner_temp = tmp_path / "bin", tmp_path / "state", tmp_path / "runner-temp"
     for directory in (bin_dir, state, runner_temp):
         directory.mkdir()
-    # The job checks the repository out at src/; the classifier runs from it.
-    (tmp_path / "src").symlink_to(ROOT, target_is_directory=True)
+    # The job checks the repository out at src/; the classifier runs from it. What is at src/
+    # here is the two folders that the step names and no checkout: nothing that asked git there
+    # would be asking this repository.
+    (tmp_path / "src").mkdir()
+    for folder in ("infra", "scripts"):
+        (tmp_path / "src" / folder).symlink_to(ROOT / folder, target_is_directory=True)
+    assert sorted(entry.name for entry in (tmp_path / "src").iterdir()) == ["infra", "scripts"]
+    assert not (tmp_path / "src" / ".git").exists(), "what the step has at src/ is a checkout"
     fakes = [("terraform", FAKE_TERRAFORM), ("python3", FAKE_PYTHON), ("sleep", FAKE_SLEEP)]
     if tee_keeps is not None:
         fakes.append(("tee", FAKE_TEE))
@@ -284,12 +290,23 @@ def run_apply_step(
     script = tmp_path / "apply.sh"
     script.write_text(str(step["run"]), encoding="utf-8")
     flag = "true" if only_flags else "false"
+    # Each stand-in is what the step's shell finds by its name, before the step runs: a folder
+    # whose name has the path's separator would be read as two, and the machine's own python3
+    # would run the guards themselves.
+    path = f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin"
+    found = subprocess.run(  # noqa: S603 -- the shell's own lookup, of names fixed here
+        [bash, "--noprofile", "--norc", "-c", 'command -v "$@"', "bash", *(name for name, _ in fakes)],
+        capture_output=True, text=True, encoding="utf-8", timeout=120, env={"PATH": path},
+    )
+    assert found.stdout.splitlines() == [str(bin_dir / name) for name, _ in fakes], found.stdout
     result = subprocess.run(  # noqa: S603 -- the workflow step against fake tools
         # GitHub's own invocation of `shell: bash`.
         [bash, "--noprofile", "--norc", "-eo", "pipefail", str(script)],
         cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=120,
         env={
-            "PATH": f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "PATH": path,
+            # No repository above the working folder is one that git finds from it.
+            "GIT_CEILING_DIRECTORIES": str(tmp_path.resolve()),
             "RUNNER_TEMP": str(runner_temp),
             "FAKE_STATE": str(state),
             "FAKE_APPLIES": json.dumps([{"stdout": out, "stderr": err, "code": code} for out, err, code in applies]),
