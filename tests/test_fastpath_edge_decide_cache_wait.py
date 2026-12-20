@@ -166,8 +166,11 @@ def test_a_nodes_own_wait_is_only_on_a_node_from_17_on() -> None:
     waits = _node_cache_waits(tf)
     assert [name for name, wait in waits.items() if wait and int(name.rsplit("-", 1)[1]) < FIRST_READING_NODE] == []
     # 17 was the canary, read beside 18 for an hour (the runbook's step 3);
-    # both now carry the runbook's value.
-    assert {name: wait for name, wait in waits.items() if wait} == {"tr-fastpath-17": "100ms", "tr-fastpath-18": "100ms"}
+    # both now carry the runbook's value, and so do 19 and 20, which take their
+    # places.
+    assert {name: wait for name, wait in waits.items() if wait} == {
+        f"tr-fastpath-{number}": "100ms" for number in (17, 18, 19, 20)
+    }
 
 
 def test_a_nodes_own_wait_needs_the_decide_path() -> None:
