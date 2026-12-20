@@ -742,16 +742,64 @@ quick success that the log kept, and `quick_median_ms` is the median of those.
 - The comparison: no `fastpath.settle_differs` line on either node.
 
 The comparison's counted day is a day at `100`, since a settle that does not
-pass the edge is not compared. Read both nodes' lines of that day, from ten minutes
-before it to ten minutes after it (`fastpath edge settles total:`, each node's totals
-since its process started, and `fastpath.settle_apart`):
+pass the edge is not compared. It is read no sooner than ten minutes after its
+end, from two things, with the day's own times in place of these.
+
+What the nodes said, from ten minutes before the day to ten minutes after it:
+each node's totals since its process started (`fastpath edge settles total:`),
+and the line of each settle that was counted apart or that differs, each line
+with its node's name before it:
 
 ```bash
-python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:00Z NODE_A.log NODE_B.log
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND labels."unit"="fastpath.service"
+  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE:"fastpath.settle_apart" OR jsonPayload.MESSAGE:"fastpath.settle_differs")
+  AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \
+  --project=quill-cloud-proxy --limit=1000000 \
+  --format='value(labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)' > settles.log
+```
+
+And which node served a settle within the day, and when, by the balancer's log
+and by nothing that a node says of itself. That log has the address that a
+request went to, so the nodes' addresses are read first:
+
+```bash
+gcloud compute instances list --project=quill-cloud-proxy --filter='name~"^tr-fastpath-[0-9]+$"' \
+  --format='value(networkInterfaces[0].networkIP,name)' > nodes.txt
+gcloud logging read 'resource.type="http_load_balancer"
+  AND resource.labels.backend_service_name="tr-fastpath-edge-backend"
+  AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"
+  AND httpRequest.serverIp:*
+  AND timestamp>="2026-12-23T00:00:00Z" AND timestamp<"2026-12-24T00:00:00Z"' \
+  --project=quill-cloud-proxy --limit=1000000 --format='value(httpRequest.serverIp,timestamp)' \
+  | awk -F'\t' 'FILENAME == ARGV[1] { node[$1] = $2; known++; next }
+      !($1 in node) { print "no node has " $1 ", which served at " $2 > "/dev/stderr"; bad = 1; next }
+      { print node[$1], $2 }
+      END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt - > served.txt
+```
+
+The second read keeps a tenth of the quick successes, as the gates above say,
+so `served.txt` is a sample of the day's settles and not all of them. An
+address that no node has ends the command with an error, and so does a list
+with no node: a node was made or removed since the day began, and such a day
+is not read by this text, so the gate takes a later day. Each read is whole only if it ended under its limit:
+
+```bash
+test "$(wc -l < settles.log)" -lt 1000000 && test "$(wc -l < served.txt)" -lt 1000000 && echo whole
+```
+
+One that is not is read again in parts of the day, and the parts put together.
+Then:
+
+```bash
+python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:00Z \
+  --served served.txt --apart apart.txt settles.log
 ```
 
 It exits 0 only if every settle that arrived has its end, none differs or failed,
-each that was counted apart has its line, and at least 1,000 were compared. It names
+each that was counted apart has its line, every node that served within the day
+reported for the time it served, and at least 1,000 were compared. `apart.txt`
+has the authorization of each settle that was counted apart. It names
 a process whose totals stop without `last=1`: see in the node's journal what ended
 it, and if that was no settle's doing, say so with `--explained PROCESS`. Only then go on to step 11
 (`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and `TR_FASTPATH_EDGE_SETTLE_PERCENT`

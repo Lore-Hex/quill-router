@@ -7,6 +7,8 @@ import datetime as dt
 import importlib.util
 import json
 import re
+import shlex
+import subprocess
 import sys
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -708,3 +710,139 @@ def test_edge_totals_with_held_back_is_read_and_ignored() -> None:
     bad = _day([*lines, bad_tail], "settle", served=_served_for(lines, "settle"))
     assert not bad["whole"] and not bad["counts"]
     assert any("malformed edge_settles totals line" in fault for fault in bad["first_of_them"])
+
+
+RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-deploy.md"
+EDGE_BACKEND = Path(__file__).resolve().parents[1] / "infra" / "fastpath_edge_backend.tf"
+NODES_LINES = """gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND labels."unit"="fastpath.service"
+  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE:"fastpath.settle_apart" OR jsonPayload.MESSAGE:"fastpath.settle_differs")
+  AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \\
+  --project=quill-cloud-proxy --limit=1000000 \\
+  --format='value(labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)' > settles.log
+"""
+SERVED_LINES = """gcloud compute instances list --project=quill-cloud-proxy --filter='name~"^tr-fastpath-[0-9]+$"' \\
+  --format='value(networkInterfaces[0].networkIP,name)' > nodes.txt
+gcloud logging read 'resource.type="http_load_balancer"
+  AND resource.labels.backend_service_name="tr-fastpath-edge-backend"
+  AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"
+  AND httpRequest.serverIp:*
+  AND timestamp>="2026-12-23T00:00:00Z" AND timestamp<"2026-12-24T00:00:00Z"' \\
+  --project=quill-cloud-proxy --limit=1000000 --format='value(httpRequest.serverIp,timestamp)' \\
+  | awk -F'\\t' 'FILENAME == ARGV[1] { node[$1] = $2; known++; next }
+      !($1 in node) { print "no node has " $1 ", which served at " $2 > "/dev/stderr"; bad = 1; next }
+      { print node[$1], $2 }
+      END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt - > served.txt
+"""
+WHOLE_LINES = """test "$(wc -l < settles.log)" -lt 1000000 && test "$(wc -l < served.txt)" -lt 1000000 && echo whole
+"""
+DAY_LINES = """python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:00Z \\
+  --served served.txt --apart apart.txt settles.log
+"""
+
+
+def _counted_day_blocks() -> list[str]:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    section = text[text.index("### 5. Steps of the weight") : text.index("### 6. The way back")]
+    day = section[section.index("The comparison's counted day is a day at `100`") :]
+    return re.findall(r"```bash\n(.*?)```", day, flags=re.S)
+
+
+def _served_awk(nodes: Path, answer: str) -> subprocess.CompletedProcess[str]:
+    """The runbook's own awk, over a list of nodes and the balancer log's answer."""
+    words = shlex.split(SERVED_LINES[SERVED_LINES.index("| awk") + 2 : SERVED_LINES.index("nodes.txt - >")])
+    assert words[:2] == ["awk", "-F\\t"] and len(words) == 3
+    return subprocess.run(  # noqa: S603
+        [*words, str(nodes), "-"],  # noqa: S607
+        input=answer,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
+    """What a filter leaves out cannot be seen in what it returns, so each command of the
+    counted day is held as it is, and what it names is what the tool and the balancer have."""
+    assert _counted_day_blocks() == [NODES_LINES, SERVED_LINES, WHOLE_LINES, DAY_LINES]
+    for name in (
+        f"metric={comparison_day.METRIC['settle']}",
+        comparison_day.APART_LINE["settle"],
+        comparison_day.DIFF_LINE["settle"],
+    ):
+        assert f'jsonPayload.MESSAGE:"{name}"' in NODES_LINES
+    assert re.search(r'^\s*name\s*= "tr-fastpath-edge-backend"$', EDGE_BACKEND.read_text(encoding="utf-8"), flags=re.M)
+    # The nodes' lines from ten minutes before the day to ten minutes after it; the
+    # balancer's of the day itself; and the day is the one the tool is given.
+    start = dt.datetime(2026, 12, 23, tzinfo=dt.UTC)
+    stamp = "%Y-%m-%dT%H:%M:%SZ"
+    ten, day = dt.timedelta(minutes=10), dt.timedelta(hours=24)
+    assert f'timestamp>="{(start - ten).strftime(stamp)}" AND timestamp<"{(start + day + ten).strftime(stamp)}"' in NODES_LINES
+    assert f'timestamp>="{start.strftime(stamp)}" AND timestamp<"{(start + day).strftime(stamp)}"' in SERVED_LINES
+    assert f"--start {start.strftime(stamp)} " in DAY_LINES
+    assert NODES_LINES.count("--limit=1000000") == SERVED_LINES.count("--limit=1000000") == 1
+    assert WHOLE_LINES.count("-lt 1000000") == 2
+
+
+def test_the_runbooks_counted_day_of_settles_is_one_the_tool_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The commands' own output, in the shape gcloud writes it, is a day that counts; and
+    the same day does not count once a node that served says nothing."""
+    start = comparison_day.milliseconds("2026-12-23T00:00:00Z")
+    end = start + DAY
+
+    def node_lines(node: str, process: str) -> list[str]:
+        # One settle from before the day, one by the day's first line, one counted apart
+        # in its middle, and the rest the same by its last.
+        said = [(start - MINUTE, 1, 0, 0), (start + MINUTE, 2, 0, 0)]
+        said += [(at, 600, 1, 0) for at in range(start + 5 * MINUTE, end, 5 * MINUTE)]
+        said.append((end + MINUTE, 601, 1, 1))
+        return [
+            f"{node}\tfastpath edge settles total: metric=edge_settles process={process} last={last} "
+            f'at_ms={at} totals={{"arrived":{same + apart},"same":{same},"undecided":{apart}}} held_back={{}}\n'
+            for at, same, apart, last in said
+        ] + [f"{node}\tfastpath.settle_apart process={process} end=undecided number=1 authorization_id=gwa-{process}\n"]
+
+    nodes = tmp_path / "nodes.txt"
+    nodes.write_text("10.0.0.19\ttr-fastpath-19\n10.0.0.20\ttr-fastpath-20\n", encoding="utf-8")
+    answer = "".join(
+        f"10.0.0.{node}\t{_iso(at)}\n" for node in (19, 20) for at in range(start + 2 * MINUTE, end - MINUTE, 7 * MINUTE)
+    )
+    made = _served_awk(nodes, answer)
+    assert made.returncode == 0 and made.stderr == ""
+    assert set(comparison_day.read_served(made.stdout.splitlines())) == {"tr-fastpath-19", "tr-fastpath-20"}
+    (tmp_path / "served.txt").write_text(made.stdout, encoding="utf-8")
+
+    words = shlex.split(DAY_LINES.replace("\\\n", " "))
+    assert words[:2] == ["python3", "scripts/fastpath/comparison_day.py"]
+    monkeypatch.chdir(tmp_path)
+
+    (tmp_path / "settles.log").write_text(
+        "".join(node_lines("tr-fastpath-19", "a1") + node_lines("tr-fastpath-20", "b2")), encoding="utf-8"
+    )
+    assert comparison_day.main(words[2:]) == 0
+    found = json.loads(capsys.readouterr().out)
+    assert found["counts"] and found["whole"] and found["ends"] == {"same": 1200, "undecided": 2}
+    assert (tmp_path / "apart.txt").read_text(encoding="utf-8").split() == ["gwa-a1", "gwa-b2"]
+
+    # A node that served within the day and whose lines are not there: the day does not count.
+    (tmp_path / "settles.log").write_text("".join(node_lines("tr-fastpath-19", "a1")), encoding="utf-8")
+    assert comparison_day.main(words[2:]) == 1
+    found = json.loads(capsys.readouterr().out)
+    assert not found["whole"] and not found["counts"]
+
+
+def test_the_served_file_is_not_made_from_an_address_that_no_node_has(tmp_path: Path) -> None:
+    nodes = tmp_path / "nodes.txt"
+    nodes.write_text("10.0.0.19\ttr-fastpath-19\n", encoding="utf-8")
+    made = _served_awk(nodes, "10.0.0.19\t2026-12-23T00:00:01Z\n10.0.0.77\t2026-12-23T00:00:02Z\n")
+    assert made.returncode == 1
+    assert made.stdout == "tr-fastpath-19 2026-12-23T00:00:01Z\n"
+    assert made.stderr == "no node has 10.0.0.77, which served at 2026-12-23T00:00:02Z\n"
+
+    # A list with no node in it makes no file either, whatever was served.
+    nodes.write_text("", encoding="utf-8")
+    made = _served_awk(nodes, "10.0.0.19\t2026-12-23T00:00:01Z\n")
+    assert made.returncode == 1 and made.stdout == ""
+    assert made.stderr.endswith("no node was read\n")
