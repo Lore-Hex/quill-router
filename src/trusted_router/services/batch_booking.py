@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from trusted_router import sealed_budget, sealed_start
+from trusted_router import sealed_assigned, sealed_budget, sealed_start
 from trusted_router.sealed_budget import Budget, ParamTypes
 from trusted_router.services.batch_dispatch import DispatchQuery
 from trusted_router.services.batch_runs import Binding, Job, RunRefused
@@ -283,6 +283,13 @@ def consume_held(
             or not isinstance(deadline, datetime) or not _is_utc_datetime(deadline)
             or deadline < _EPOCH + timedelta(seconds=query.expires_at)
         ):
+            return None
+        # Check the independently resolved hold against the exact item in
+        # this attempt before staging the start or writing a dispatch marker.
+        if sealed_assigned.assigned(
+            transaction, pt, budget=saved.budget, hold=hold, index=saved.index,
+            generation=saved.claim_generation, until=deadline,
+        ) is not True:
             return None
         return sealed_start.start_held(transaction, pt, hold=hold, until=deadline)
 
