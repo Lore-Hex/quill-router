@@ -382,7 +382,7 @@
   ],
   "source": "https://zro.moonmath.ai/v1/models",
   "pricing_source": "https://zro.moonmath.ai/docs/models",
-  "generated_at": "2026-12-20T02:46:40Z",
+  "generated_at": "2026-12-20T03:45:17Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }
