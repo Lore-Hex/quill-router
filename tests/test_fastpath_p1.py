@@ -404,9 +404,12 @@ def test_a_stopping_node_has_time_to_finish_what_it_passes_on() -> None:
     backend = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
     script = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
 
+    named = dict(re.findall(r"^const (\w+) = (\d+) \* time\.Second$", service, re.MULTILINE))
+
     def seconds(name: str) -> int:
-        (found,) = set(re.findall(rf"\b{name}:\s+(\d+) \* time\.Second", service))
-        return int(found)
+        """A default of the service's, written out or by a constant that is."""
+        (found,) = set(re.findall(rf"\b{name}:\s+(\d+ \* time\.Second|\w+),", service))
+        return int(named[found] if found in named else found.removesuffix(" * time.Second"))
 
     routes = [int(found) for found in re.findall(r"timeout \{\s*seconds = (\d+)", url_map)]
     (unit,) = re.findall(r"^TimeoutStopSec=(\d+)$", script, re.MULTILINE)
