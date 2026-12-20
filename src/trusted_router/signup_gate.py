@@ -159,14 +159,14 @@ def starter_credit_for_email(email: str, starter_credit_microdollars: int) -> in
     """Starter credit a new account with this address receives.
 
     Only addresses on ``.com`` or ``.ai`` domains qualify. Hotmail and Outlook
-    remain excluded after the 2026-10-14 starter-credit farming waves, and GMX
+    remain excluded after the 2026-10-14 starter-credit farming waves, and gmx.com
     after scripted GitHub sign-ups on 2026-12-20. These addresses can still
     create accounts and pay.
     """
     domain = email.rsplit("@", 1)[-1].strip().lower().rstrip(".")
     if not domain.endswith((".com", ".ai")):
         return 0
-    if domain.startswith(("hotmail.", "outlook.", "gmx.")):
+    if domain == "gmx.com" or domain.startswith(("hotmail.", "outlook.")):
         return 0
     return starter_credit_microdollars
 
