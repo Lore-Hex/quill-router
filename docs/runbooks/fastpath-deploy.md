@@ -508,6 +508,24 @@ Follow step 10 of `docs/design/fast-admission-terminals.md` (section 5.1 and
 section 8) in strict order. Do not raise `fastpath_edge_settle_weight` above
 `0` until steps 1 through 4 are complete.
 
+The step comes as two changes, and the second is not merged before the first
+has rolled out, since each rolls out by itself as soon as it is merged
+(`deploy-production.yml` for the routers and the scripts, `infra-apply.yml`
+for `infra/`, whatever else has or has not happened):
+
+1. Everything but the route: Go (steps 1 and 3 below), the router's policy
+   fields (step 2), which publish nothing until their setting is on, and what
+   watches the route (step 4, up to "Before applying"): the watchdog, the URL
+   map script, the 5xx gate, the alert, and both backends' request logs kept
+   in full for what fails. These read the map as it is today and as it will
+   be.
+2. The route itself, at weight 0 (`infra/control_lb_url_map.tf` and
+   `fastpath_edge_settle_weight`; the rest of step 4). Merged only once the
+   first change's deploy has ended in every region, its alert has been
+   reconciled and its infra applied: the route's 24 s holds for every settle
+   from its apply on, also at weight 0, and nothing before the first change
+   pages or fails a deploy for a settle that the balancer cut off there.
+
 ### 1. Go on every node
 
 Pin and roll out the Go release that accepts `fastpath_edge_settles` in the
@@ -659,28 +677,68 @@ Before each step:
 - Confirm no `"TR Gateway: billing path 5xx"`,
   `"TR Gateway: settle 503 not marked retryable"`, or `"TR Fast path"` alert
   is open.
-- Confirm zero Cloud Armor 429 entries on `tr-fastpath-edge-backend` in the
-  preceding window.
+- Confirm that the step leaves room under the edge's request ceiling. Cloud
+  Armor throttles one source past 12,000 requests a minute on
+  `tr-fastpath-edge-backend` (rule 1150 in `infra/cloud_armor.tf`), and at
+  weight 100 a source's settles are added to its authorizes there. The
+  balancer's metrics do not tell paths or sources apart, so the check is of
+  more than is needed: the busiest minute of the last day, of every request
+  to either backend from every source, is under half the ceiling:
 
-Hold each step for an hour and 1,000 settles through the edge, then read the
-gates against the hours before it, using
-`loadbalancing.googleapis.com/https/request_count` and
-`loadbalancing.googleapis.com/https/backend_latencies` (grouped by
-`backend_name`, `response_code_class`, and `proxy_continent`) plus the
-`http_load_balancer` log query above:
+  ```bash
+  curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+    https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+    --data-urlencode 'filter=metric.type="loadbalancing.googleapis.com/https/backend_request_count" AND resource.labels.backend_target_name=one_of("tr-fastpath-edge-backend","trusted-router-control-terminal-c1-backend")' \
+    --data-urlencode "interval.startTime=$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ"))')" \
+    --data-urlencode "interval.endTime=$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" \
+    --data-urlencode 'aggregation.alignmentPeriod=60s' \
+    --data-urlencode 'aggregation.perSeriesAligner=ALIGN_SUM' \
+    --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
+    | jq '[.timeSeries[]?.points[].value.int64Value | tonumber] | max'
+  ```
 
-- Hard: zero edge-originated 5xx (502 when Cloud Run is unreachable, or a Go
-  5xx) and zero balancer-originated 5xx (504 `backend_timeout`, 502
-  `failed_to_connect_to_backend`, or balancer 503) on
-  `tr-fastpath-edge-backend` for `/internal/gateway/settle`; zero Cloud Armor
-  429 throttles on `tr-fastpath-edge-backend`.
-- Latency: edge settle p50 within 1.2x and p99 within 1.5x of
-  `trusted-router-control-terminal-c1-backend` over the same window and proxy
-  continent. At `100`, `trusted-router-control-terminal-c1-backend` carries
-  no direct unversioned settles, so compare against the hour at `50`.
-- Traffic and health: settle request counts on `tr-fastpath-edge-backend`
-  rise in proportion to the weight; every node stays `HEALTHY`; and no
-  `TR Fast path` alert fires.
+  It prints one number, under 6,000. Past that, the per-source rates have to
+  be read from the request logs before the weight goes up.
+
+Hold each step for an hour and 1,000 settles through the edge: the sum, over
+the nodes, of what `arrived` grew by in their `fastpath edge settles total:`
+lines of the hour. Then read the gates of that hour. The balancer's metrics
+are of a whole backend, and the edge's backend has the authorizes too, so
+each gate is read from the two backends' request logs, by the path. Both logs
+keep every answer of 400 or more, every call of a second or longer and every
+answer that the backend did not send, and a tenth of the quick successes
+(`infra/logging_sampling.tf`). With `BACKEND` each of
+`tr-fastpath-edge-backend` and `trusted-router-control-terminal-c1-backend`,
+and the hour's start in place of the time:
+
+```bash
+gcloud logging read 'resource.type="http_load_balancer"
+  AND resource.labels.backend_service_name="BACKEND"
+  AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"
+  AND timestamp>="2026-12-22T10:00:00Z" AND timestamp<"2026-12-22T11:00:00Z"' \
+  --project=quill-cloud-proxy --limit=100000 --format=json \
+  | jq '[.[] | {s: .httpRequest.status, l: (.httpRequest.latency | rtrimstr("s") | tonumber), d: .jsonPayload.statusDetails}]
+      | ([.[] | select(.s < 400 and .l < 1) | .l] | sort) as $quick
+      | {failed: [.[] | select(.s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
+         throttled: ([.[] | select(.s == 429)] | length),
+         slow: ([.[] | select(.l >= 1)] | length),
+         all: (10 * ($quick | length) + ([.[] | select(.s >= 400 or .l >= 1)] | length)),
+         quick_median_ms: (if ($quick | length) > 0 then ($quick[($quick | length) / 2 | floor] * 1000 | round) else null end)}'
+```
+
+`failed`, `throttled` and `slow` are exact. `all` is an estimate, ten for each
+quick success that the log kept, and `quick_median_ms` is the median of those.
+
+- Hard: on the edge's backend `failed` has nothing but 503s with
+  `response_sent_by_backend` (Python's own, which the 503 alerts read), and
+  `throttled` is 0; on the other backend `failed` has nothing that the
+  backend did not send (a 504 `backend_timeout` there is the route's 24 s).
+- Latency: the edge's `quick_median_ms` is within 1.2 times the other
+  backend's, and its `slow` over its `all` within 1.5 times the other's (with
+  none slow on the other side, at most one in a thousand). At `100` the other
+  backend carries no unversioned settle, so compare with the hour at `50`.
+- Traffic and health: the edge's `all` over both backends' is about the
+  weight; every node stays `HEALTHY`; and no `TR Fast path` alert fires.
 - The comparison: no `fastpath.settle_differs` line on either node.
 
 The comparison's counted day is a day at `100`, since a settle that does not
@@ -719,6 +777,29 @@ To stop routing settles through the edge at any point:
    to confirm weight `100` on `trusted-router-control-terminal-c1-backend`
    and `0` on `tr-fastpath-edge-backend`, and verify `/internal/gateway/settle`
    traffic on `tr-fastpath-edge-backend` drops to zero.
+
+That is all that is done in a hurry, and it leaves two things as they were:
+
+- **The policy still has `fastpath_edge_settles`, which a release from before
+  step 1 refuses.** Such a node keeps the policy that it holds and, once that
+  has expired, passes every request to Python. So before any node is given
+  such a release: set `TR_FASTPATH_EDGE_SETTLES=false` in
+  `scripts/deploy/rollout.sh` and deploy every region; wait until no instance
+  of a revision before is left (the routers' instance counts by revision, as
+  in "Marking settles", "Stopping, and going back"); and wait until every
+  node's journal has
+  `fastpath edge policy: poll status=200 outcome=installed` with an
+  `issued_at` later than the end of the last region's deploy. Only then pin
+  the older release ("Pinning a release"). The first node that takes it must
+  then log `outcome=installed` or `outcome=unchanged`; `outcome=refused`
+  means that the member is still published: stop there, with the other node
+  serving on the release it has.
+- **The route keeps its 24 s at weight 0**, for the settles that go straight
+  to Python too. The limit is the weighted rule's, so it goes only with the
+  rule: a change of `infra/control_lb_url_map.tf` that puts
+  `/internal/gateway/settle` back among the plain terminal paths, which the
+  watchdog and the URL map script read as they do today's map. Nothing calls
+  for that while the alert and the gate read both backends.
 
 ## Turning the edge policy and the decide shadow on
 
