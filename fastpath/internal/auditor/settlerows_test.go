@@ -477,11 +477,15 @@ func TestSettleWriterLeavesAloneWhatIsNotItsToWrite(t *testing.T) {
 }
 
 // A row that a node wrote, which then died, is the store's to find written: what a
-// marked one is held to is there alone.
+// marked one is held to is there alone, and the store is given the record's payload,
+// to which it adds what the row says of its heartbeats, as here that it had none.
 func TestSettleWriterAsksTheStoreWhetherItsOwnAreWritten(t *testing.T) {
 	b := newSettleBench(t)
 	rec := b.seed(t, "lease-1", loadFullRecordVectors(t)[0].Record)
 	b.asWon(t, rec)
+	b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) {
+		r.Payload.StringVal = edited(t, r.Payload.StringVal, func(p map[string]any) { p["heartbeat_seq"] = 0 })
+	})
 	if got := b.only(t); got.Rows != nil || got.Unwritable != store.QuarantineSettledOtherwise || got.Row != rec.AuthorizationID ||
 		got.Payload != rec.Authorization.Payload {
 		t.Errorf("given %+v", got)

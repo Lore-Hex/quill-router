@@ -892,8 +892,9 @@ reaper, starts it in its own transaction (step 4 for the reaper).
   failure that is no refusal, which the next would most likely have too. After a read
   of several that failed so, which says nothing of a settle, half as many are read at a
   time, down to one, which then waits for its turn, and twice as many again after each
-  group that was read and something was finished of. After any other failure, and at the
-  end of a sweep, it is as many as ever.
+  group that was read and something was finished of. After a read of one alone that
+  failed, a refused read or a failed write of rows, and at the end of a sweep, it is as
+  many as ever.
 - Only the envelope sealed on a row says whose winner it is. A record names its
   row by an id that its writer chose, and the row's workspace, lease, outcome and
   cost can all be another request's with the same. So nothing is settled, found

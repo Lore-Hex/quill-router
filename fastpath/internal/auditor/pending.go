@@ -601,8 +601,9 @@ type packWork struct {
 	// most is how many are read at a time: half as many as were in a read of several
 	// that failed, and twice as many again after each group that some rows or records
 	// were finished of. So one whose read always fails is found, though others that
-	// wait for their records are read before it each time. After any other failure, and
-	// at the end of a sweep, it is as many as ever.
+	// wait for their records are read before it each time. After a read of one alone
+	// that failed, a refused one or a failed write of rows, and at the end of a sweep,
+	// it is as many as ever.
 	most int
 	// unread is when its winners whose work cannot be read were last told of.
 	unread time.Time
