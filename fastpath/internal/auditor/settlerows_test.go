@@ -103,9 +103,11 @@ func (s *fakeSettles) WriteSettles(_ context.Context, won []store.WonSettle) (st
 	out := store.SettleWrites{Missed: s.missed}
 	for _, w := range won {
 		result := store.SettleResult{Done: store.SettleWritten}
+		// The row's says of a stream that had no heartbeat that it had 0.
+		unbeaten := func(payload string) string { return strings.Replace(payload, `"heartbeat_seq":0,`, "", 1) }
 		if row := s.auths[w.Row]; row.Settled && row.FinalizationOutcome == text("settled") &&
 			row.FinalizedCostMicrodollars.Int64 == w.Winner.Charge &&
-			(row.LeaseMark.Valid && row.Payload.StringVal == w.Payload || !row.LeaseMark.Valid && w.Unwritable != store.QuarantineNotItsRow) {
+			(row.LeaseMark.Valid && unbeaten(row.Payload.StringVal) == w.Payload || !row.LeaseMark.Valid && w.Unwritable != store.QuarantineNotItsRow) {
 			result = store.SettleResult{Done: store.SettleAlready}
 		} else if w.Rows == nil {
 			result = store.SettleResult{Done: store.SettleQuarantined, Reason: w.Unwritable}
@@ -400,10 +402,12 @@ func TestSettleRowsPickTheKeysShard(t *testing.T) {
 	}
 }
 
-// asWon settles the row of a settle as its lease has it.
+// asWon settles the row of a settle as its lease and its record have it.
 func (b *settleBench) asWon(t *testing.T, rec vectorRecord) {
 	b.ended(t, rec, text("settled"), spanner.NullInt64{Int64: rec.Charge, Valid: true})
-	b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) { r.GatewayRequestID = nullable(rec.Authorization.GatewayRequestID) })
+	b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) {
+		r.GatewayRequestID, r.Payload.StringVal = nullable(rec.Authorization.GatewayRequestID), rec.Authorization.Payload
+	})
 	res := b.store.res[*rec.ReservationID]
 	res.SettledUsageType = text(rec.UsageType)
 	b.store.res[*rec.ReservationID] = res
@@ -475,16 +479,17 @@ func TestSettleWriterLeavesAloneWhatIsNotItsToWrite(t *testing.T) {
 }
 
 // A row that a node wrote, which then died, is the store's to find written: what a
-// marked one is held to is there alone.
+// marked one is held to is there alone, and the store is given the record's payload,
+// to which it adds what the row says of its heartbeats, as here that it had none.
 func TestSettleWriterAsksTheStoreWhetherItsOwnAreWritten(t *testing.T) {
 	b := newSettleBench(t)
 	rec := b.seed(t, "lease-1", loadFullRecordVectors(t)[0].Record)
 	b.asWon(t, rec)
-	var payload string
-	edited(t, b.store.body("lease-1"), func(r map[string]any) { payload = part(r, "authorization")["payload"].(string) })
-	b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) { r.Payload.StringVal = payload })
+	b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) {
+		r.Payload.StringVal = edited(t, r.Payload.StringVal, func(p map[string]any) { p["heartbeat_seq"] = 0 })
+	})
 	if got := b.only(t); got.Rows != nil || got.Unwritable != store.QuarantineSettledOtherwise || got.Row != rec.AuthorizationID ||
-		got.Payload != payload {
+		got.Payload != rec.Authorization.Payload {
 		t.Errorf("given %+v", got)
 	}
 	if tally := b.writer.take(); tally != (settleTally{already: 1}) || len(b.alerts) != 0 || len(b.store.kept) != 0 || !b.work.rows["lease-1"] {
@@ -722,9 +727,10 @@ func TestSettleWriterLeavesNoRowToPythonThatWasNotAdmittedSo(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			b := newSettleBench(t)
 			rec := b.seed(t, "lease-1", loadFullRecordVectors(t)[0].Record)
-			if b.unmark(t, rec.AuthorizationID); c.settled {
+			if c.settled {
 				b.asWon(t, rec)
 			}
+			b.unmark(t, rec.AuthorizationID)
 			if b.row(rec.AuthorizationID, c.change); !c.wrong {
 				b.none(t, settleTally{unmarked: 1})
 				return
@@ -1483,30 +1489,39 @@ func TestWhatWaitsBeforeItKeepsNoSettleFromBeingFound(t *testing.T) {
 }
 
 // Nor are those that only wait for their records read one by one for longer than a
-// sweep after a read that failed, though nothing is finished of any.
+// sweep after a read that failed: not though nothing is finished of any, nor though
+// the write of one that does not wait fails each time.
 func TestWinnersThatWaitAreReadTogetherAgain(t *testing.T) {
-	b := newPackBench(t, 4)
-	b.pending.staged = nil
 	bad := status.Error(codes.Unavailable, "")
-	b.pending.unread = func(ids []string) error {
-		if len(ids) > 1 {
-			return bad
+	for name, c := range map[string]struct {
+		staged bool
+		fails  []error
+		read   []int
+	}{
+		"none is staged":       {false, []error{bad, bad, nil, nil}, []int{4, 2, 1, 1, 1, 1, 4}},
+		"the last is not sent": {true, []error{bad, bad, bad, bad}, []int{4, 2, 1, 1, 1, 1, 3, 1}},
+	} {
+		b := newPackBench(t, 4)
+		maps.DeleteFunc(b.pending.staged, func(id string, _ store.StagedRecord) bool { return id != "lease-003" || !c.staged })
+		b.store.fail = func([]store.WonSettle) error { return bad }
+		for sweep, want := range c.fails {
+			b.pending.unread = func(ids []string) error {
+				if sweep < 2 && len(ids) > 1 {
+					return bad
+				}
+				return nil
+			}
+			if done, err := b.p.Do(context.Background(), b.ref, b.pack); done || !errors.Is(err, want) {
+				t.Fatalf("%s: done %v, %v, want %v", name, done, err, want)
+			}
 		}
-		return nil
-	}
-	for _, want := range []error{bad, bad, nil} {
-		if done, err := b.p.Do(context.Background(), b.ref, b.pack); done || !errors.Is(err, want) {
-			t.Fatalf("done %v, %v, want %v", done, err, want)
+		var sizes []int
+		for _, ids := range b.pending.read {
+			sizes = append(sizes, len(ids))
 		}
-	}
-	b.pending.unread = nil
-	b.do(t, false)
-	var sizes []int
-	for _, ids := range b.pending.read {
-		sizes = append(sizes, len(ids))
-	}
-	if !slices.Equal(sizes, []int{4, 2, 1, 1, 1, 1, 4}) {
-		t.Errorf("read %v", sizes)
+		if !slices.Equal(sizes, c.read) {
+			t.Errorf("%s: read %v, want %v", name, sizes, c.read)
+		}
 	}
 }
 
