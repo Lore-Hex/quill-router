@@ -32,7 +32,9 @@ since the message was written: both messages say what is done first (FIRST).
 The workflow asks this before its other guards. A plan of what main no longer
 has is one that they refuse as well, a deletion or more than a restricted
 release's own change, and none of them asks for a run of main. A run that
-ends before its plan is made never comes to this check, and asks for nothing.
+ends before its plan is made never comes to this check, and asks for nothing;
+if it was a restricted release's own, that release's check was never made,
+and infra/README.md says how it is made before anything applies the release.
 """
 
 from __future__ import annotations
@@ -56,8 +58,9 @@ REPOSITORY = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*/[A-Za-z0-9_.][A-Za-z0-9_.
 # not.
 FIRST = (
     "A run that is started so applies everything that main has when it starts. If main has a restricted "
-    "release that its own check refused, revert that release on main, or mend it there, before starting one "
-    "(infra/README.md)."
+    "release that its own check refused, revert that release on main, or mend it there, before starting one. "
+    "If it has one whose own run ended before its check was made, start that run again instead where it is "
+    "still of what main has, and otherwise do the same as for one refused (infra/README.md)."
 )
 
 

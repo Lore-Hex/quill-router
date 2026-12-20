@@ -116,7 +116,19 @@ was written for main as it was then, and says so. A run that ends before its
 plan is made, because another apply holds the state's lock or a provider
 fails, comes to no check: it applies nothing and asks for nothing. When what
 stopped it is over, see whether a run of main as it is now has applied or
-waits, and if none has, start one.
+waits. If none has, and no run that ended so was a restricted release's own,
+start one by hand. If one was, that release's check was never made, and a run
+started by hand would apply the release with nothing to restrict it. So where
+main still has at these paths what that release's commit
+has (`git diff --quiet COMMIT origin/main -- infra
+sites/token-exchange/markets.json` exits 0), start that same run again
+(`gh run rerun RUN`) and none by hand: started again it is the push that it
+was, restricted by its title, so the release's check is made, and this check
+lets it through. Where main has changed at these paths since, start nothing:
+that run would be refused by this check and would ask for an unrestricted run
+of main. Its check can then be made by no run, and the release is treated as
+one that its check refused: it is reverted on main, or mended there, before
+anything else.
 Updates still need review of the
 whole plan. A pull request that changes
 one line therefore also reverts every live-only edit made to anything declared
