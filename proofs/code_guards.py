@@ -206,7 +206,7 @@ def _run(test: str, *, emulator: bool, tree: Path) -> tuple[bool, dict[str, str]
         pattern = "/".join(f"^{re.escape(part)}$" for part in name.split("/"))
         command, cwd = ["go", "test", "-count=1", "-json", "-run", pattern, f"./{inside}"], tree / module
     try:
-        ran = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, timeout=TIMEOUT_SECONDS)
+        ran = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, timeout=TIMEOUT_SECONDS)  # noqa: S603 - a test command that a reviewed table names
     except subprocess.TimeoutExpired:
         return False, {}, f"no end in {TIMEOUT_SECONDS} s"
     if "::" in test:
@@ -235,12 +235,12 @@ def plant(places: Iterable[tuple[str, Place]], root: Path = ROOT) -> int:
     with tempfile.TemporaryDirectory(prefix="code-guards-") as folder:
         # Some tests hold the path that git says they are at to their own.
         tree = Path(folder).resolve()
-        tracked = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        tracked = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],  # noqa: S603,S607 - git, fixed argv
                                  cwd=root, capture_output=True, check=True).stdout
-        subprocess.run(["rsync", "-a", "--from0", "--files-from=-", f"{root}/", f"{tree}/"], input=tracked, check=True)
+        subprocess.run(["rsync", "-a", "--from0", "--files-from=-", f"{root}/", f"{tree}/"], input=tracked, check=True)  # noqa: S603,S607 - rsync, fixed argv
         for command in (["init", "-q"], ["add", "-A", "-f"]):
             # Some tests ask git what is tracked.
-            subprocess.run(["git", "-C", str(tree), *command], check=True)
+            subprocess.run(["git", "-C", str(tree), *command], check=True)  # noqa: S603,S607 - git, fixed argv
         sound: dict[tuple[str, bool], dict[str, str]] = {}
         for spec, place in places:
             test, emulator = place["test"], place.get("emulator", False)
@@ -387,7 +387,7 @@ def _planted(place: Place, missed: int) -> None:
         (root / "own.py").write_text("def add(n):\n    return n if n < 3 else 0\n")
         (root / "test_own.py").write_text(OWN_TESTS)
         for command in (["git", "init", "-q"], ["git", "add", "-A"]):
-            subprocess.run(command, cwd=root, check=True)
+            subprocess.run(command, cwd=root, check=True)  # noqa: S603 - a planting command made here
         assert plant([("S", place)], root) == missed, place
 
 
