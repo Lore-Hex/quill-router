@@ -25,7 +25,14 @@ The check does not know why a run is of an earlier commit, and asks the same
 of one that somebody started again long after its own change was applied. The
 run that is asked for applies whatever main has then, a restricted release
 that its own check refused and that was left on main as well (infra/README.md
-says what is done with such a release first).
+says what is done with such a release first). So does a run that a person
+starts because a message of this check says to, and main may have changed
+since the message was written: both messages say what is done first (FIRST).
+
+The workflow asks this before its other guards. A plan of what main no longer
+has is one that they refuse as well, a deletion or more than a restricted
+release's own change, and none of them asks for a run of main. A run that
+ends before its plan is made never comes to this check, and asks for nothing.
 """
 
 from __future__ import annotations
@@ -44,6 +51,14 @@ OBJECT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 WORKFLOW = "infra-apply.yml"
 OPERATION = "operation=terraform"
 REPOSITORY = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*/[A-Za-z0-9_.][A-Za-z0-9_.-]*")
+# What both messages that say to start a run say after it. The message is
+# read later than it is written, and main may have a release then that it had
+# not.
+FIRST = (
+    "A run that is started so applies everything that main has when it starts. If main has a restricted "
+    "release that its own check refused, revert that release on main, or mend it there, before starting one "
+    "(infra/README.md)."
+)
 
 
 class Unread(Exception):
@@ -130,13 +145,15 @@ def main(argv: list[str] | None = None) -> int:
             # run was taken, and main may be applied already by another run.
             print(
                 f"This plan is not applied, and it is not known that a run of this workflow on main was asked for: {why}.\n"
-                f"See whether a run of main as it is now has applied or waits. If none has, start one: {again}",
+                f"See whether a run of main as it is now has applied or waits. If none has, start one: {again}\n"
+                f"{FIRST}",
                 file=sys.stderr,
             )
         else:
             print(
                 "This plan is not applied. A run of this workflow on main was asked for, to apply what main has.\n"
-                f"If that run is cancelled before it starts, start another: {again}",
+                f"If that run is cancelled before it starts, start another: {again}\n"
+                f"{FIRST}",
                 file=sys.stderr,
             )
         return 1

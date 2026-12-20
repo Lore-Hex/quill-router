@@ -37,6 +37,7 @@ CALL = 'python3 src/scripts/deploy/check_apply_is_of_main.py src "$GITHUB_REPOSI
 REPOSITORY = "example-owner/example-repository"
 ASKED = ["workflow", "run", "infra-apply.yml", "--repo", REPOSITORY, "--ref", "main", "-f", "operation=terraform"]
 AGAIN = "gh " + " ".join(ASKED)
+FIRST = check.FIRST
 FAKE_GH = """import json, os, sys
 with open(os.environ["FAKE_GH_ASKED"], "a", encoding="utf-8") as asked:
     asked.write(json.dumps(sys.argv[1:]) + "\\n")
@@ -181,6 +182,7 @@ def test_a_later_change_of_a_path_refuses_the_run(
         f"has since changed {path}.\n"
         "This plan is not applied. A run of this workflow on main was asked for, to apply what main has.\n"
         f"If that run is cancelled before it starts, start another: {AGAIN}\n"
+        f"{FIRST}\n"
     )
     # It asked once, for the workflow's operation that plans and applies, on main.
     assert refused.asked == [ASKED]
@@ -208,6 +210,7 @@ def test_a_run_that_cannot_be_asked_for_is_said_so(repositories: Repositories, g
         "has since changed infra.\n"
         f"This plan is not applied, and it is not known that a run of this workflow on main was asked for: {why}.\n"
         f"See whether a run of main as it is now has applied or waits. If none has, start one: {AGAIN}\n"
+        f"{FIRST}\n"
     )
     assert refused.asked == ([] if gh_exits is None else [ASKED])
 
@@ -360,8 +363,11 @@ def test_the_paths_compared_are_those_that_start_the_workflow() -> None:
 def test_the_workflow_asks_after_each_plan_and_before_each_apply() -> None:
     """The check is one of the guards that every plan passes: inside
     guard_plan, which runs after a plan is made and right before it is applied,
-    for the first apply and for the one retry. It comes after the guard against
-    deletions and before the autoscaler's, which stays the last."""
+    for the first apply and for the one retry. It is the first of the guards:
+    a plan of what main no longer has is one that the guard against deletions
+    or a restricted release's refuses as well, and a run that one of those
+    refused first would end having asked for nothing. The autoscaler's stays
+    the last."""
     jobs = _workflow()["jobs"]
     assert isinstance(jobs, dict)
     steps = jobs["apply"]["steps"]
@@ -372,10 +378,17 @@ def test_the_workflow_asks_after_each_plan_and_before_each_apply() -> None:
     guards = lines[lines.index("guard_plan() {") + 1 : lines.index("}")]
     commands = [line for line in guards if line and not line.startswith("#")]
     deletions = "terraform -chdir=src/infra show -json tfplan | python3 src/scripts/deploy/check_terraform_plan.py"
-    assert commands.index(deletions) < commands.index(CALL) == len(commands) - 2
-    # Unconditional: no `if` of the guards is open where it stands.
-    before = guards[: guards.index(CALL)]
-    assert sum(line.startswith("if ") for line in before) == before.count("fi")
+    autoscaler = (
+        "terraform -chdir=src/infra show -json tfplan | (cd src && python3 -m scripts.deploy.check_gateway_autoscaler_plan)"
+    )
+    assert commands.index(CALL) == 0 and commands[1] == deletions and commands[-1] == autoscaler
+    # Every other guard reads the plan, and so does nothing that this one asks about.
+    assert all("tfplan" in line for line in commands[1:] if not line.startswith(("if ", "fi")))
+    # A guard that refuses ends the step there: the step's shell stops at the
+    # first command that fails, and nothing in the function turns that off
+    # or returns.
+    assert step["shell"] == "bash" and lines[0] == "set -euo pipefail"
+    assert not any(line.split()[0] in ("return", "exit", "set", "trap") for line in commands)
     # Each plan that is applied passed the guards after it was made.
     order = [
         line.split(" 2>&1")[0] for line in lines
@@ -448,15 +461,32 @@ def test_the_readme_says_what_starting_an_old_run_again_applies() -> None:
         "unrestricted.",
         "One that its own check refused is not applied only until the next run that applies main: the next "
         "ordinary push, a dispatch, or the run that this check asks for.",
-        "The check asks whenever a run of an earlier commit is started again, also one whose own change was "
-        "applied long ago, so starting an old run again puts into production a restricted release that was "
-        "refused and left on main.",
+        "The check asks whenever a run of an earlier commit is started again and comes to it, also one whose own "
+        "change was applied long ago, so starting an old run again puts into production a restricted release "
+        "that was refused and left on main.",
         "A restricted release that its check refused is therefore reverted on main, or mended there, before any "
-        "other change of these paths is merged and before any earlier run is started again.",
+        "other change of these paths is merged, before any earlier run is started again, and before a run of "
+        "main is started by hand.",
+        "That holds also when a message of this check says to start one: the message was written for main as it "
+        "was then, and says so.",
+        "It is the first check of a plan, before the one against deletions and those of a restricted release, "
+        "which refuse such a plan as well and ask for nothing.",
+        "A run that ends before its plan is made, because another apply holds the state's lock or a provider "
+        "fails, comes to no check: it applies nothing and asks for nothing.",
+        "When what stopped it is over, see whether a run of main as it is now has applied or waits, and if none "
+        "has, start one.",
     ):
         assert readme.count(sentence) == 1, sentence
+    # Both messages that say to start a run say what is done first, and name these instructions.
+    assert check.FIRST == (
+        "A run that is started so applies everything that main has when it starts. If main has a restricted "
+        "release that its own check refused, revert that release on main, or mend it there, before starting one "
+        "(infra/README.md)."
+    )
     # Nothing is left that says a restriction holds for a release merged with nothing waiting.
     assert "checked only if it is merged when nothing waits" not in readme
     # The script asks of every run that it refuses for this, whatever number its attempt has.
     source = (ROOT / "scripts" / "deploy" / "check_apply_is_of_main.py").read_text(encoding="utf-8")
     assert "RUN_ATTEMPT" not in source and source.count("why = ask_for_main(repository)") == 1
+    assert source.count('f"{FIRST}",') == 2 and source.count("start one: {again}") == 1
+    assert source.count("start another: {again}") == 1

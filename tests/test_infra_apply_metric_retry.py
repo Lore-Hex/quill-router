@@ -308,7 +308,7 @@ def run_apply_step(
 
 def guards(plan: int, *, only_flags: bool = False) -> list[list[object]]:
     names = [DELETION_GUARD, WEBFONT_GUARD, NYTE_GUARD] if only_flags else [DELETION_GUARD]
-    return [["guard", name, plan] for name in [*names, OF_MAIN_GUARD, AUTOSCALER_GUARD]]
+    return [["guard", name, plan] for name in [OF_MAIN_GUARD, *names, AUTOSCALER_GUARD]]
 
 
 # The progress lines go to stdout and the diagnostics to stderr, as Terraform

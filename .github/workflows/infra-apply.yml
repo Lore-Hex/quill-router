@@ -143,16 +143,6 @@ jobs:
           # a plain command: bash ignores set -e inside a function called as a
           # condition, so a guard's refusal would no longer stop the apply.
           guard_plan() {
-            terraform -chdir=src/infra show -json tfplan | python3 src/scripts/deploy/check_terraform_plan.py
-            if [[ "${STANDBY_WIF_ONLY:-false}" == true ]]; then
-              terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_standby_wif_plan.py
-            fi
-            if [[ "$WEBFONTS_ONLY" == true ]]; then
-              terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_webfont_plan.py
-            fi
-            if [[ "$NYTE_404_ONLY" == true ]]; then
-              terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_nyte_404_plan.py
-            fi
             # Nothing is applied that main no longer has. A run applies the
             # commit that it was started for, and one of an earlier commit,
             # that waited or was started again, would put back what a later
@@ -163,9 +153,23 @@ jobs:
             # workflow on main before it ends: the run that the change of
             # main started may be a restricted release, which refuses a plan
             # with more in it than its own change, or may have lost the
-            # group's one waiting place to a later run
+            # group's one waiting place to a later run. The first of the
+            # guards, so that a run of an earlier commit is refused for that,
+            # and asks, whatever else its plan would be refused for: a plan
+            # of what main no longer has is one that the guards below refuse
+            # as well, and none of them asks for anything
             # (scripts/deploy/check_apply_is_of_main.py).
             python3 src/scripts/deploy/check_apply_is_of_main.py src "$GITHUB_REPOSITORY"
+            terraform -chdir=src/infra show -json tfplan | python3 src/scripts/deploy/check_terraform_plan.py
+            if [[ "${STANDBY_WIF_ONLY:-false}" == true ]]; then
+              terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_standby_wif_plan.py
+            fi
+            if [[ "$WEBFONTS_ONLY" == true ]]; then
+              terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_webfont_plan.py
+            fi
+            if [[ "$NYTE_404_ONLY" == true ]]; then
+              terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_nyte_404_plan.py
+            fi
             # No autoscaler change while a GCP gateway rollout runs
             # (docs/design/gateway-load-balancer.md, step 5). Last, so the read
             # of the deploy journal is as close to the apply as it can be.
