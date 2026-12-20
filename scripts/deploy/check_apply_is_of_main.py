@@ -16,8 +16,8 @@ main has.
 A run that is refused for this does not apply its plan, and before it ends it
 asks for a run of the workflow on main (ask_for_main). The change of main that
 it was refused for started a run of its own, but that run may never apply what
-main has: it may be a restricted release, whose own check refuses a plan with
-more in it than its change, or it may have lost the one waiting place of the
+main has: it may be a restricted release, whose own check can refuse a plan
+with the earlier change in it, or it may have lost the one waiting place of the
 workflow's concurrency group to a run that came after it. The run that is
 asked for is of main as it is then, and is restricted by no title: a dispatch
 never is (infra/tools/release_scope.py).
@@ -62,9 +62,10 @@ REPOSITORY = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*/[A-Za-z0-9_.][A-Za-z0-9_.
 # not.
 FIRST = (
     "A run that is started so is restricted by no title: its plan is of everything that main has when it "
-    "starts. If main has a restricted release that no run has applied, for whatever reason its own run did "
-    "not, revert on main every such release, in one change, or mend it there, before starting one, and do "
-    "not start such a release's own run again (infra/README.md)."
+    "starts. If main has a restricted release that no run has applied, start none. While that release's own "
+    "run has not ended, wait for it, and merge no change of these paths. Once it has ended and did not apply "
+    "the release, for whatever reason, revert on main every such release, in one change, or mend it there, "
+    "before starting a run, and do not start such a release's own run again (infra/README.md)."
 )
 
 

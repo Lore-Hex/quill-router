@@ -54,9 +54,12 @@ GIT_ENV = {
 
 
 def _git(where: Path, *args: str) -> str:
+    # Nothing of git's own from the machine's environment: an index, a folder or a work tree
+    # that it names (GIT_INDEX_FILE, GIT_DIR, as inside a hook) would be the one written to.
+    inherited = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     done = subprocess.run(  # noqa: S603 - fixed arguments in a temporary repository
         ["git", "-C", str(where), *args],  # noqa: S607
-        check=True, capture_output=True, text=True, env={**os.environ, **GIT_ENV},
+        check=True, capture_output=True, text=True, env={**inherited, **GIT_ENV},
     )
     return done.stdout.strip()
 
@@ -122,7 +125,7 @@ def _run(work: Path, *args: str, gh_exits: int | None = 0) -> Ran:
         gh.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{bin_dir / "fake_gh.py"}" "$@"\n', encoding="utf-8")
         gh.chmod(0o700)
     done = subprocess.run(  # noqa: S603 - the repository's script on a temporary repository
-        [sys.executable, str(SCRIPT), *(args or ("src", REPOSITORY))], cwd=work, capture_output=True, text=True,
+        [sys.executable, "-B", str(SCRIPT), *(args or ("src", REPOSITORY))], cwd=work, capture_output=True, text=True,
         # Nothing of the machine's own path: only this git, and this gh or none. And no repository
         # but one below the working folder: git looks for one in every folder above the one it is
         # asked in, and the folder that a test is given can be inside a checkout of this repository.
@@ -270,8 +273,9 @@ def test_main_put_back_as_the_run_has_it_is_what_the_run_applies(repositories: R
 
 
 def test_the_commits_are_compared_and_not_the_work_tree(repositories: Repositories) -> None:
-    """The job edits files of its checkout before the plan (the quota contact's
-    mask). What is compared is what was committed."""
+    """The job leaves files in its checkout before the check, the saved plan
+    among them, and a step could edit one. What is compared is what was
+    committed."""
     work = repositories.checkout()
     (work / "src" / "infra" / "nodes.tf").write_text("masked\n", encoding="utf-8")
     (work / "src" / "infra" / "tfplan").write_text("a plan\n", encoding="utf-8")
@@ -326,6 +330,26 @@ def test_no_run_here_finds_a_repository_above_its_working_folder(repositories: R
     assert "main could not be compared with this run: git rev-parse did not answer" in refused.stderr
     # The repository above was asked nothing: nothing was fetched into it.
     assert not (repositories.author / ".git" / "FETCH_HEAD").exists()
+
+
+def test_no_fixture_writes_to_an_index_that_the_environment_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """git takes its index from the environment where that names one, as it
+    does inside a hook. A fixture's `git add` would then be written to that
+    index, which is the developer's, with the fixture's files in it. No git
+    of a fixture's or of a run's has anything of git's from the environment."""
+    theirs = tmp_path / "theirs" / "index"
+    theirs.parent.mkdir()
+    monkeypatch.setenv("GIT_INDEX_FILE", str(theirs))
+    ours = tmp_path / "ours"
+    ours.mkdir()
+    repositories = Repositories(ours)
+    later = repositories.commit({"infra/nodes.tf": "nodes = [18]\n"})
+    passed = _run(repositories.checkout())
+    assert passed.returncode == 0, passed.stderr
+    assert passed.stdout == f"This run, of {later}, has at these paths what main has at {later}.\n"
+    assert not theirs.exists()
 
 
 @pytest.mark.parametrize("args", [
@@ -474,19 +498,28 @@ def test_the_readme_says_what_starting_an_old_run_again_applies() -> None:
     operating instructions say that it is not left on main."""
     readme = " ".join((ROOT / "infra" / "README.md").read_text(encoding="utf-8").split())
     for sentence in (
+        # Why the check asks: the later change's own run can be one that never applies main.
+        "it may be a restricted release (`[...-only]` in its title), whose check can refuse a plan that has the "
+        "earlier change in it as well, or it may have lost the one waiting place of the workflow's concurrency "
+        "group to a later run.",
         "The run that is asked for is a dispatch, and so restricted by no title: its plan is of everything that "
         "main has and that is not yet applied, and it applies that plan if the other checks let it through.",
         "A restricted release is held to its restriction by its own run alone.",
         "One that is merged while an earlier change of these paths is not yet applied is applied with it, "
         "unrestricted.",
         # Nor is a release merged beside a run of what was applied long ago.
-        "So can one be that is merged while any run of the workflow runs or waits, a dispatch of what was "
-        "applied long ago as much as any other: that run comes to this check with the release on main, is "
+        "So can one be that is merged while a run of the workflow's apply job runs or waits, a dispatch of what "
+        "was applied long ago as much as any other: that run comes to this check with the release on main, is "
         "refused, and asks for a run that no title restricts, which can take the waiting place of the "
         "release's own.",
-        "A restricted release is therefore merged only when no run of the workflow runs or waits, and until its "
-        "own run has ended nobody starts one and no other change of these paths is merged: its own run, coming "
-        "to this check after such a change, is refused and asks the same.",
+        "A run that was asked for and is not listed yet does the same when it comes: GitHub lists a dispatch, "
+        "or a run started again, some time after it was asked for, by this check or by a person.",
+        "A restricted release is therefore merged only when no run of the workflow runs or waits, whichever of "
+        "its jobs the run is of, and every run that was asked for is listed and has ended; a run that this "
+        "check refused says in its log whether it asked for one.",
+        "Until the release's own run has ended nobody starts a run and no other change of these paths is "
+        "merged, a mend of the release neither: its own run, coming to this check after such a change, is "
+        "refused and asks the same.",
         "One that its own check refused is not applied only until the next run that applies main: the next "
         "ordinary push, a dispatch, or the run that this check asks for.",
         "The check asks whenever a run of a commit whose `infra/**` or `markets.json` main has changed since is "
@@ -558,9 +591,10 @@ def test_the_readme_says_what_starting_an_old_run_again_applies() -> None:
     # Both messages that say to start a run say what is done first, and name these instructions.
     assert check.FIRST == (
         "A run that is started so is restricted by no title: its plan is of everything that main has when it "
-        "starts. If main has a restricted release that no run has applied, for whatever reason its own run did "
-        "not, revert on main every such release, in one change, or mend it there, before starting one, and do "
-        "not start such a release's own run again (infra/README.md)."
+        "starts. If main has a restricted release that no run has applied, start none. While that release's own "
+        "run has not ended, wait for it, and merge no change of these paths. Once it has ended and did not apply "
+        "the release, for whatever reason, revert on main every such release, in one change, or mend it there, "
+        "before starting a run, and do not start such a release's own run again (infra/README.md)."
     )
     # Nothing is left that says a restriction holds for a release merged with nothing waiting.
     assert "checked only if it is merged when nothing waits" not in readme
@@ -595,8 +629,9 @@ def test_a_revert_of_a_mend_alone_would_apply_what_the_releases_check_refused() 
 
     def asked(script: str, of: str) -> subprocess.CompletedProcess[str]:
         command = ["-m", script] if "/" not in script else [str(ROOT / script)]
+        # -B: a module that is run so would have its imports' bytecode written beside them.
         return subprocess.run(  # noqa: S603 -- repository script with fixture input
-            [sys.executable, *command], input=of, text=True, capture_output=True, cwd=ROOT,
+            [sys.executable, "-B", *command], input=of, text=True, capture_output=True, cwd=ROOT,
         )
 
     # The release: the reviewed policy, and a route beside it that nobody reviewed for this release.

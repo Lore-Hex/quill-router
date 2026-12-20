@@ -96,22 +96,27 @@ such a plan as well and ask for nothing. Before it ends it asks for a run of the
 workflow on main (`gh workflow run infra-apply.yml --ref main -f
 operation=terraform`, which anybody with access can also start), because the
 later change's own run may never apply what main has: it may be a restricted
-release (`[...-only]` in its title), whose check refuses a plan that has the
-earlier change in it as well, or it may have lost the one waiting place of
+release (`[...-only]` in its title), whose check can refuse a plan that has
+the earlier change in it as well, or it may have lost the one waiting place of
 the workflow's concurrency group to a later run. The run that is asked for is
 a dispatch, and so restricted by no title: its plan is of everything that
 main has and that is not yet applied, and it applies that plan if the other
 checks let it through. A restricted release is held to its restriction
 by its own run alone. One that is merged while an earlier change of these
 paths is not yet applied is applied with it, unrestricted. So can one be that
-is merged while any run of the workflow runs or waits, a dispatch of what was
-applied long ago as much as any other: that run comes to this check with the
-release on main, is refused, and asks for a run that no title restricts,
-which can take the waiting place of the release's own. A restricted release
-is therefore merged only when no run of the workflow runs or waits, and
-until its own run has ended nobody starts one and no other change of these
-paths is merged: its own run, coming to this check after such a change, is
-refused and asks the same. One that its own
+is merged while a run of the workflow's apply job runs or waits, a dispatch
+of what was applied long ago as much as any other: that run comes to this
+check with the release on main, is refused, and asks for a run that no title
+restricts, which can take the waiting place of the release's own. A run that
+was asked for and is not listed yet does the same when it comes: GitHub
+lists a dispatch, or a run started again, some time after it was asked for,
+by this check or by a person. A restricted release is therefore merged only
+when no run of the workflow runs or waits, whichever of its jobs the run is
+of, and every run that was asked for is listed and has ended; a run that
+this check refused says in its log whether it asked for one. Until the
+release's own run has ended nobody starts a run and no other change of
+these paths is merged, a mend of the release neither: its own run, coming
+to this check after such a change, is refused and asks the same. One that its own
 check refused is not applied only until the next run that applies main: the
 next ordinary push, a dispatch, or the run that this check asks for. The check
 asks whenever a run of a commit whose `infra/**` or `markets.json` main has
