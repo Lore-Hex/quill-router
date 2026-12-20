@@ -41,7 +41,7 @@ from trusted_router.receipt_keys import b64url_encode
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewayHeartbeatRequest
 from trusted_router.services import settle_outbox_drain
-from trusted_router.services.comparison_lines import Compared
+from trusted_router.services.shape_counts import Compared
 from trusted_router.stage_d import endpoint_cost_microdollars_from_document
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp import SpannerStore

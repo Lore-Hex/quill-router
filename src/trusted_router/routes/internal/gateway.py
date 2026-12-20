@@ -203,8 +203,8 @@ from trusted_router.scopes import BATCH_SCOPE, SCOPE_INFERENCE, batch_marked, ba
 
 # Stable injected ports also consumed by the byte-pinned gateway regression oracle.
 from trusted_router.security import lookup_hash_api_key as lookup_hash_api_key
+from trusted_router.services import fastpath_frontdoor as _fastpath
 from trusted_router.services import (
-    comparison_lines,
     fastpath_marks,
     federation,
     leased_wire,
@@ -212,7 +212,6 @@ from trusted_router.services import (
     shape_counts,
     starter_session_gate,
 )
-from trusted_router.services import fastpath_frontdoor as _fastpath
 from trusted_router.services.broadcast import (
     drain_broadcast_queue,
     enqueue_metadata_broadcast,
@@ -741,9 +740,9 @@ async def heartbeat_gateway(
     settings: Settings,
 ) -> dict[str, Any]:
     require_internal_gateway(request, settings)
-    with comparison_lines.heartbeat(on=settings.fastpath_heartbeat_rules, seq=int(body.seq)) as compared:
+    with shape_counts.heartbeat_compared(on=settings.fastpath_heartbeat_rules) as compared:
         if not settings.stage_d_heartbeat_enabled:
-            compared.end = "not_taken"
+            compared.came_to("not_taken")
             shape_counts.heartbeat_not_taken("disabled")
             raise api_error(
                 503,
@@ -764,7 +763,6 @@ async def heartbeat_gateway(
                 compared,
             )
         except AuthorizationDataError as broken:
-            compared.authorization_id = broken.authorization_id or "-"
             raise unreadable(broken) from broken
 
 
@@ -774,23 +772,21 @@ def _heartbeat_gateway_sync(
     body: GatewayHeartbeatRequest,
     settings: Settings,
     raw_body: bytes,
-    compared: comparison_lines.Compared,
+    compared: shape_counts.Compared,
 ) -> dict[str, Any]:
     require_internal_gateway(request, settings)
     authorization = STORE.get_gateway_authorization(body.authorization_id)
 
     def not_taken(refusal: Exception) -> Exception:
         """The refusal of a heartbeat before its row's transaction: not compared."""
-        if compared.end == "failed":
-            compared.end = "not_taken"
+        compared.came_to("not_taken")
         return refusal
 
     if authorization is None:
         raise not_taken(_heartbeat_rejection("unknown_authorization"))
-    compared.authorization_id = authorization.id
     if authorization.fastpath_envelope is None:
         # No owner has it, so whatever becomes of it is nothing to compare.
-        compared.end = "not_leased"
+        compared.came_to("not_leased")
     if not _gateway_boot_auth_accepted(request, authorization, raw_body):
         raise not_taken(_heartbeat_rejection("boot_not_accepted"))
     typed_store = typed_billing_store(STORE)
@@ -827,8 +823,8 @@ def _heartbeat_gateway_sync(
     )
     if not result.accepted:
         if settings.fastpath_heartbeat_rules and authorization.fastpath_envelope is not None:
-            compared.end = "not_asked" if not result.owner_rule else _check_leased_heartbeat(
-                authorization, body, settings, result, canonical_body=canonical_body, counts=counts,
+            _check_leased_heartbeat(
+                authorization, body, settings, result, canonical_body=canonical_body, counts=counts, compared=compared,
             )
         raise _heartbeat_rejection(str(result.reason))
     expires_at_ms = int(result.expires_at_ms)
@@ -874,12 +870,16 @@ def _check_leased_heartbeat(
     *,
     canonical_body: bytes,
     counts: dict[str, int],
-) -> str:
+    compared: shape_counts.Compared,
+) -> None:
     """Ask the lease's owner what it would say of a heartbeat that the row has
-    refused by a rule that is the owner's too, and say how that compares. The
-    row's refusal is the answer, whatever becomes of this."""
+    refused, if by a rule that is the owner's too, and count how that compares.
+    The row's refusal is the answer, whatever becomes of this."""
     from trusted_router.services import fastpath_heartbeat
 
+    if not result.owner_rule:
+        fastpath_heartbeat.ended(compared, "not_asked", authorization.id, seq=int(body.seq))
+        return
     answer: _fastpath.HeartbeatAnswer | None = None
     try:
         answer = fastpath_heartbeat.check(
@@ -891,13 +891,13 @@ def _check_leased_heartbeat(
             selected_endpoint_id=body.selected_endpoint_id,
         )
     except Exception as exc:  # noqa: BLE001
-        comparison_lines.say(
+        fastpath_heartbeat.say(
             logging.WARNING,
             "fastpath heartbeat check failed authorization_id=%s seq=%d error=%s",
             _log_value(authorization.id), int(body.seq), type(exc).__name__,
         )
-    return fastpath_heartbeat.record_owner_rules(
-        authorization.id, seq=int(body.seq), result=result, answer=answer, counts=counts,
+    fastpath_heartbeat.record_owner_rules(
+        compared, authorization.id, seq=int(body.seq), result=result, answer=answer, counts=counts,
     )
 
 
@@ -910,7 +910,7 @@ def _forward_leased_heartbeat(
     canonical_body: bytes,
     counts: dict[str, int],
     running: int,
-    compared: comparison_lines.Compared,
+    compared: shape_counts.Compared,
     trace_id: str = "-",
 ) -> int:
     """The owner's answer to a leased heartbeat today's transaction accepted:
@@ -934,8 +934,8 @@ def _forward_leased_heartbeat(
         tell=settings.fastpath_heartbeat_rules,
     )
     if settings.fastpath_heartbeat_rules:
-        compared.end = fastpath_heartbeat.record_owner_rules(
-            authorization.id, seq=int(body.seq), result=result, answer=forwarded.answer, counts=counts,
+        fastpath_heartbeat.record_owner_rules(
+            compared, authorization.id, seq=int(body.seq), result=result, answer=forwarded.answer, counts=counts,
         )
     if forwarded.deadline is not None:
         return fastpath_heartbeat.epoch_millis(forwarded.deadline)

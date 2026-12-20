@@ -115,7 +115,6 @@ from trusted_router.routes.verification_status import register_verification_stat
 from trusted_router.routes.wallet_oauth import register_wallet_oauth_routes
 from trusted_router.routes.workspaces import register_workspace_routes
 from trusted_router.sentry_config import init_sentry
-from trusted_router.services import comparison_lines, shape_counts
 from trusted_router.stage_d_policy import StageDPolicyResolver, StorePolicyWatermark
 from trusted_router.storage import (
     STORE,
@@ -256,16 +255,6 @@ def _route_path(path: str, root_path: str) -> str:
     return path[len(root_path) :] if path[len(root_path)] == "/" else path
 
 
-class _ApplicationConsole(logging.StreamHandler):
-    """The console, which says nothing to its caller of a line that it could not
-    write: one that a comparison counts on is counted here."""
-
-    def handleError(self, record: logging.LogRecord) -> None:
-        super().handleError(record)
-        if record.name == comparison_lines.logger.name:
-            shape_counts.comparison_line_lost()
-
-
 def _configure_application_logging() -> None:
     """Make app logs visible to the container runtime, exactly once.
 
@@ -288,7 +277,7 @@ def _configure_application_logging() -> None:
         getattr(handler, _APP_CONSOLE_HANDLER_MARKER, False)
         for handler in app_logger.handlers
     ):
-        handler = _ApplicationConsole(sys.stderr)
+        handler = logging.StreamHandler(sys.stderr)
         handler.setLevel(logging.INFO)
         handler.setFormatter(
             _ApplicationConsoleFormatter("%(levelname)s %(name)s %(message)s")

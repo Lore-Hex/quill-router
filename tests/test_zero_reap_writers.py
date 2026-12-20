@@ -63,7 +63,7 @@ from trusted_router.services import (
     settle_outbox_apply,
     settle_outbox_drain,
 )
-from trusted_router.services.comparison_lines import Compared
+from trusted_router.services.shape_counts import Compared
 from trusted_router.stage_d import parse_pricing_snapshot
 from trusted_router.storage import InMemoryStore, configure_store
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE

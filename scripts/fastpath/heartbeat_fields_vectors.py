@@ -30,7 +30,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from trusted_router.routes.internal import gateway  # noqa: E402
 from trusted_router.schemas import GatewayHeartbeatRequest  # noqa: E402
-from trusted_router.services import comparison_lines, fastpath_frontdoor, fastpath_heartbeat  # noqa: E402
+from trusted_router.services import fastpath_frontdoor, fastpath_heartbeat, shape_counts  # noqa: E402
 from trusted_router.storage_models import GatewayAuthorization  # noqa: E402
 from trusted_router.types import UsageType  # noqa: E402
 
@@ -131,7 +131,7 @@ def _case(
                     heartbeat_grace_seconds=30, fastpath_heartbeat_fields=send, fastpath_heartbeat_rules=rules,
                 ),
                 b"",
-                comparison_lines.Compared(seq=seq),
+                shape_counts.Compared(),
             )
     client.close()
     [body] = sent

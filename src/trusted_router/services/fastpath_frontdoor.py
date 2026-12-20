@@ -249,8 +249,8 @@ class SpannerFrontDoors:
     def __call__(self, timeout_seconds: float | None = None) -> tuple[str, ...]:
         """The addresses, read within `timeout_seconds` when the cache is
         stale: the read is part of the caller's budget."""
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             if now - self._read_at < FRONT_DOORS_TTL_SECONDS:
                 return self._addresses
             try:

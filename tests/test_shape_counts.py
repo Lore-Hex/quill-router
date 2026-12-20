@@ -74,7 +74,6 @@ VERDICT = re.compile(
     r"|stale_seq|endpoint_mismatch|usage_regression|usage_exceeds_cap)"
     r"|refused\.owner\.(other|already_terminal|out_of_cohort|stale_seq|endpoint_mismatch|usage_regression)"
     r"|not_taken\.(other|disabled|bad_started_at|bad_usage)"
-    r"|owner_rules\.(other|line_lost|no_verdict|decided|other_sequence|same|differs)"
 )
 
 
@@ -294,19 +293,22 @@ def test_counts_from_many_threads_are_all_counted_once(logs: list[str]) -> None:
 
 def test_the_tallies_are_named_as_the_log_filters_read_them() -> None:
     assert [counts.metric for counts in shape_counts.ALL] == ["settle_shapes", "heartbeat_verdicts", "leased_wire"]
+    assert [tally.metric for tally in shape_counts.FLUSHER._tallies()] == [
+        "settle_shapes", "heartbeat_verdicts", "leased_wire", "heartbeat_rules",
+    ]
 
 
 def test_the_numbers_are_the_ones_the_runbook_states() -> None:
     """docs/runbooks/fastpath-terminal-counts.md: at most one line per tally a
     minute, at most 500 kinds plus `other`, each line under 3,500 bytes, under
-    10,500 bytes a minute, at most 2 shutdown passes (under 21,000 bytes), and
+    14,000 bytes a minute, at most 2 shutdown passes (under 28,000 bytes), and
     a completed shutdown wait of half a second."""
     assert shape_counts.INTERVAL_SECONDS == 60 and shape_counts.FLUSHER._interval == 60
     assert shape_counts.MAX_NAMES == 500 and all(counts._max_names == 500 for counts in shape_counts.ALL)
     assert shape_counts.LINE_BYTES == 3_500 and shape_counts.SHUTDOWN_SECONDS == 0.5
     assert shape_counts.SHUTDOWN_PASSES == 2 and shape_counts.FLUSHER._shutdown_passes == 2
-    assert shape_counts.PASS_BYTES == 10_500 == len(shape_counts.ALL) * shape_counts.LINE_BYTES
-    assert shape_counts.SHUTDOWN_BYTES == 21_000 == shape_counts.SHUTDOWN_PASSES * shape_counts.PASS_BYTES
+    assert shape_counts.PASS_BYTES == 14_000 == len(list(shape_counts.FLUSHER._tallies())) * shape_counts.LINE_BYTES
+    assert shape_counts.SHUTDOWN_BYTES == 28_000 == shape_counts.SHUTDOWN_PASSES * shape_counts.PASS_BYTES
     assert shape_counts.OLDER_NOT_ADMITTED == "wire=older kind=settle admission=limited"
     assert shape_counts.PREFIX == f"INFO {LOGGER} "
 
@@ -4923,22 +4925,36 @@ def test_the_owners_reasons_are_the_ones_the_forward_gives() -> None:
     assert shape_counts.HEARTBEATS.pending() == {"refused.owner.other": 1, "refused.python.usage_exceeds_cap": 1}
 
 
-def test_owner_rules_verdicts_are_counted_and_validated() -> None:
-    for word in sorted(shape_counts.OWNER_RULE_VERDICTS):
-        shape_counts.heartbeat_owner_rules(word)
-    shape_counts.heartbeat_owner_rules("gwa-4d2e9a17")
-    shape_counts.comparison_line_lost()
-    pending = shape_counts.HEARTBEATS.pending()
-    assert pending == {
-        **{f"owner_rules.{word}": 1 for word in shape_counts.OWNER_RULE_VERDICTS},
-        "owner_rules.other": 1,
-        "owner_rules.line_lost": 1,
-    }
-    assert all(VERDICT.fullmatch(name) for name in pending)
-    assert shape_counts.HEARTBEATS.names is not None
-    beats = shape_counts.HEARTBEATS.names()
-    assert all(beats(name) is True for name in pending)
-    assert beats("owner_rules.gwa-4d2e9a17") is False
+def test_running_totals_are_written_whole_each_minute_and_once_more_at_the_end(
+    logs: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A line that was lost costs nothing: the next one has what it had."""
+    monkeypatch.setattr(shape_counts.time, "time_ns", lambda: 1_788_307_200_123_456_789)
+    rules = shape_counts.HEARTBEAT_RULES
+    head = f"{shape_counts.PREFIX}metric=heartbeat_rules process={shape_counts.PROCESS} "
+    shape_counts.FLUSHER.flush()
+    assert logs == []  # none while nothing is compared
+    assert [rules.add(name) for name in ("arrived", "arrived", "same")] == [1, 2, 1]
+    with monkeypatch.context() as broken:
+        broken.setattr(shape_counts, "emit", lambda _text: 0)
+        shape_counts.FLUSHER.flush()
+    shape_counts.FLUSHER.flush()
+    rules.add("failed")
+    shape_counts.last_lines()  # the flusher is stopped in a test, so this writes nothing
+    shape_counts.FLUSHER.flush()
+    assert logs == [
+        head + 'last=0 at_ms=1788307200123 totals={"arrived":2,"same":1}\n',
+        head + 'last=1 at_ms=1788307200123 totals={"arrived":2,"same":1,"failed":1}\n',
+    ]
+    assert re.fullmatch("[0-9a-f]{16}", shape_counts.PROCESS)
+
+
+def test_the_longest_totals_fit_their_line(logs: list[str]) -> None:
+    rules = shape_counts.HEARTBEAT_RULES
+    for name in ("arrived", "other", *shape_counts.HEARTBEAT_RULE_ENDS):
+        rules._totals[name] = (1 << 63) - 1
+    shape_counts.FLUSHER.flush()
+    assert len(logs) == 1 and len(logs[0].encode("ascii")) < shape_counts.LINE_BYTES
 
 
 def test_a_count_line_never_reaches_a_logger_or_the_drain_workers_filter(

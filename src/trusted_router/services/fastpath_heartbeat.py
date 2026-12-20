@@ -22,8 +22,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from trusted_router.services import comparison_lines, shape_counts
 from trusted_router.services import fastpath_frontdoor as frontdoor
+from trusted_router.services import shape_counts
 from trusted_router.services.fastpath_settle import row_of
 from trusted_router.stage_d import billing_pricing_snapshot, parse_pricing_snapshot
 from trusted_router.storage_models import GatewayAuthorization
@@ -263,21 +263,47 @@ def compare_owner_rules(
     return "same" if same else "differs"
 
 
+# What is no comparison of a leased stream's heartbeat. Step 12's gate asks that
+# the stream of each ended in its lease's books, and so each has a line.
+APART = frozenset({"no_verdict", "decided", "other_sequence", "not_asked"})
+
+
+def say(level: int, line: str, *args: object) -> None:
+    """Log what a comparison has to say, which is never a heartbeat's failure. The
+    running totals tell of a line that is missing."""
+    try:
+        logger.log(level, line, *args)
+    except Exception:  # noqa: BLE001, S110
+        pass
+
+
+def ended(compared: shape_counts.Compared, word: str, authorization_id: str, *, seq: int) -> None:
+    """Count what a leased stream's heartbeat came to, and name one counted apart,
+    with its number among this process's of that word."""
+    number = compared.came_to(word)
+    if number and word in APART:
+        say(
+            logging.INFO,
+            "fastpath.heartbeat_rules_apart process=%s end=%s number=%d authorization_id=%s seq=%d",
+            shape_counts.PROCESS, word, number, authorization_id, seq,
+        )
+
+
 def record_owner_rules(
+    compared: shape_counts.Compared,
     authorization_id: str,
     *,
     seq: int,
     result: HeartbeatResult,
     answer: frontdoor.HeartbeatAnswer | None,
     counts: Mapping[str, int],
-) -> str:
-    """Count how the owner's word was to the row's, log what differs, and say which
-    it was."""
+) -> None:
+    """Count how the owner's word was to the row's, and log what differs."""
     word = compare_owner_rules(result, answer, counts=counts)
-    shape_counts.heartbeat_owner_rules(word)
+    ended(compared, word, authorization_id, seq=seq)
     if word == "differs" and answer is not None:
         hold = answer.hold
-        comparison_lines.say(
+        say(
             logging.ERROR,
             "fastpath.heartbeat_rules_differ authorization_id=%s seq=%d "
             "row_before=%s owner_before=%s row=%s owner=%s",
@@ -288,4 +314,3 @@ def record_owner_rules(
             "accepted" if result.accepted else result.reason,
             hold.rule if hold is not None and hold.rule is not None else answer.status,
         )
-    return word

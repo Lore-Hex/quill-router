@@ -57,23 +57,24 @@ Fixed output budget per process:
 
 - Ordinary passes run at most once every 60 seconds, scheduled 60 seconds
   after the last pass finished so missed ticks do not accumulate. Each pass
-  writes at most one line per tally: at most 3 lines, each under 3,500
-  encoded bytes, so under 10,500 bytes a minute a process.
+  writes at most one line per tally, and one of running totals (below): at
+  most 4 lines, each under 3,500 encoded bytes, so under 14,000 bytes a
+  minute a process.
 - Shutdown asking adds at most 2 extra passes in the life of a process: one
   non-waiting ask before the server drains requests in flight, and one
   waiting ask (at most 0.5 seconds) only with positive evidence that the
   drain completed cleanly (connections and tasks drained without
   `force_exit` or graceful-timeout cancellation, lifespan shutdown completed
   without failure, and every dedicated settle-drain worker started by the
-  process finished). That adds at most 6 lines, under 21,000 bytes, once at
+  process finished). That adds at most 8 lines, under 28,000 bytes, once at
   shutdown. Even a clean drain writes at most two extra lines per tally, so
   a large backlog (such as 500 long signatures) cannot be emptied at exit.
 
 Counting does no output and starts no thread on a request's thread. The
 writer holds no lock a request takes while it validates, formats, or
-writes. It adds under 10,500 bytes a minute a process to standard error,
+writes. It adds under 14,000 bytes a minute a process to standard error,
 which every request's own log lines already write to synchronously, and at
-most 21,000 more at shutdown. That can add to the backpressure on request
+most 28,000 more at shutdown. That can add to the backpressure on request
 logging when the log's reader is behind; it is bounded traffic, not
 isolation.
 
@@ -112,10 +113,10 @@ of `docs/design/fast-admission-terminals.md`):
   leased settles by wire, age, and heartbeat class, and authorize ticket
   outcomes. Output loss, short writes, backlog, or exit with pending counts
   can bias those shares, particularly under overload or long backlogs.
-- **Later production comparison gates**: require two lines of their own for
-  each request, as it arrives and as it ends, numbered in its process's count
-  (added in steps 9, 10, and 13). Step 1's aggregate counts by kind cannot
-  stand in for them.
+- **Later production comparison gates**: read totals of their own, which count
+  each request as it arrives and as it ends, and are written whole each time
+  (added in steps 9, 10, and 13; `heartbeat_rules`, below). Step 1's counts by
+  kind, each written once, cannot stand in for them.
 
 Each of the following is a limit on the evidence, and a reader watches for
 it:
@@ -217,14 +218,11 @@ the initial internal gateway credential check (`gateway.py`).
 | `not_taken.disabled` | heartbeats are off: a 503 before the row is read |
 | `not_taken.bad_started_at` | the heartbeat's start time is no time: a 400 after the row and boot-auth checks |
 | `not_taken.bad_usage` | a leased heartbeat has a count, or input plus output, above `2^63 - 1`, which the lease's owner could not keep: a 400 after the row and boot-auth checks |
-| `owner_rules.<word>` | beside the verdict and no answer of its own: how the owner's word on a leased heartbeat was to the row's (below) |
 
 Not counted (in no line): requests rejected by `GatewayHeartbeatRequest`
 body validation (400), requests that fail the initial internal gateway
 credential check (`require_internal_gateway`, 401/403), and requests
-that abort on a storage or unexpected error before a verdict is reached
-(but those have their two lines, while the comparison is on, and end `failed`, or
-`not_leased` where the row was known by then to have no lease).
+that abort on a storage or unexpected error before a verdict is reached.
 Gateway boot-auth failures on an existing authorization row happen after
 the initial credential check and are counted as
 `refused.python.boot_not_accepted`.
@@ -237,37 +235,49 @@ deadline that passed, or, once owners are asked by which rule
 (`TR_FASTPATH_HEARTBEAT_RULES`), by that rule: `stale_seq`,
 `endpoint_mismatch` or `usage_regression`.
 
-With that setting on, each leased heartbeat that the row took, or refused by
-one of those three rules, is counted once more by how the owner's word on it was
-to the row's (`docs/design/fast-admission-terminals.md` sections 5.2 and 8, step
-12's gate):
+### `heartbeat_rules`
+
+While the owner's rules are compared with the row's
+(`TR_FASTPATH_HEARTBEAT_RULES`; `docs/design/fast-admission-terminals.md`
+sections 5.2 and 8, step 12's gate), each process also writes, once a minute,
+what its heartbeats came to since it started. Unlike the lines above, this one is
+whole each time, so the next one has what a lost one had. It is no addition to the
+one before it.
+
+```text
+INFO trusted_router.services.shape_counts metric=heartbeat_rules process=<hex> last=<0|1> at_ms=<epoch> totals={"arrived":<n>,"<word>":<n>,...}
+```
+
+`arrived` counts each heartbeat past the checks that `heartbeat_verdicts` names
+first, before anything is decided of it. Each is counted once more as it ends, by
+one word, so what `arrived` has above the sum of the others was in flight. One
+that fails before it is known what it comes to ends `failed`.
 
 | Word | Meaning |
 |---|---|
 | `same` | both held one sequence before, and both took it, the owner keeping the counts and the endpoint that the row did, or both refused it by one rule |
-| `differs` | both held one sequence before and that is not so, or the owner did not say what it holds in a form that can be read; an error line `fastpath.heartbeat_rules_differ` names the authorization, the sequence, and what each said |
+| `differs` | both held one sequence before and that is not so, or the owner did not say what it holds in a form that can be read; an error line `fastpath.heartbeat_rules_differ` names the authorization |
 | `other_sequence` | the two held another sequence before, so nothing is compared |
 | `decided` | the hold had its terminal already |
 | `no_verdict` | no owner answered, or one that answered `retry` or that its deadline passed |
+| `not_asked` | the row refused it by a rule that stays Python's |
+| `not_leased` | no owner has the stream, whatever became of the heartbeat |
+| `not_taken` | refused before the row's transaction |
+| `failed` | ended before any of these was known: a read or a transaction that broke |
 
-The last three are no differences. `owner_rules.line_lost` is no heartbeat but a
-line about the comparison that could not be written (one of the two below, the
-error line above, or the warning `fastpath heartbeat check failed`): a day of the
-comparison needs none. While the setting is on, each heartbeat also
-has two lines of its own (`src/trusted_router/services/comparison_lines.py`),
-which step 12's gate reads:
+The four from `other_sequence` to `not_asked` are no differences, but step 12's
+gate asks what became of the stream of each, so each has a line of its own,
+numbered among its process's of that word. A number that is missing is a line that
+was lost:
 
 ```text
-fastpath.comparison_arrived of=heartbeat process=<hex> number=<n>
-fastpath.comparison_ended of=heartbeat process=<hex> number=<n> arrived_ms=<epoch> authorization_id=<id> seq=<n> end=<word>
+fastpath.heartbeat_rules_apart process=<hex> end=<word> number=<n> authorization_id=<id> seq=<n>
 ```
 
-`number` counts the heartbeats of one process from 1, so one with no second
-line, or a number that is nowhere, was not compared. `end` is one of the words
-above, or `not_leased` (no owner has the stream, whatever became of the
-heartbeat), `not_taken` (refused before the row's transaction), `not_asked`
-(refused by the row alone, by a rule that stays Python's) or `failed` (ended
-before any of these was known: a read or a transaction that broke).
+`last=1` says that the server had drained, and so that the line has everything. Of
+a process whose lines stop without it, up to a minute is unknown: Cloud Run's own
+log of requests, by the instance that its lines name, tells whether any heartbeat
+reached it after its last line.
 
 ### `leased_wire`
 

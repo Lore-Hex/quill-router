@@ -2155,20 +2155,22 @@ day is twenty-four hours in a row, and it counts when:
   (steps 10 and 13, step 12's gate, and the hundredths of 11, 12 and 14)
   have no such list: an accepted replay writes no owner record, a check
   writes none, and a heartbeat Python refuses is never sent on. So the
-  edge or Python's route, whichever compares, writes a line for each
-  request in the comparison's scope as it arrives, before anything is
-  decided, and one as it ends. Both give its number in that process's
-  count, from 1. The last gives the row's authorization id, the sequence
-  of a heartbeat, when it arrived, and whether it was compared, counted
-  apart by a reason the gate names, or failed. It has the first before
+  edge or Python's route, whichever compares, counts each request in the
+  comparison's scope as it arrives, before anything is decided, and once
+  more, by one word, as it ends: as compared (the same, or not), as counted
+  apart by a reason the gate names, or as failed. It has the first before
   anything can pass it by, and what is out of the comparison's scope is a
-  reason like any other. A replay is a request of its own. Steps 9, 10 and
-  13 each add the two lines with their comparison; step 1's counts are of
-  kinds and cannot stand in. For each process every number up to its last
-  has both lines, once each: one without is a comparison missing, which is
-  a difference, and totals alone would hide it behind one written twice.
-  A line that could not be written is counted, and the day needs none, since
-  the last number of a process is known by its lines alone.
+  reason like any other. A replay is a request of its own. Each process
+  writes its totals since it started, whole, every minute, and a last time
+  once its last request has ended, so that a line that is lost costs
+  nothing. What arrived and has no end is a comparison missing, which is a
+  difference. So is whatever the service's own log of requests has for a
+  process after its totals stop without that last line. What differs, and
+  what is counted apart, has a line of its own besides, with the row's
+  authorization id and the sequence of a heartbeat; one counted apart gives
+  its number among its process's of that word too, so that one lost is
+  seen. Steps 9, 10 and 13 each add this with their comparison; step 1's
+  counts are of kinds, and each is written once.
   The last ten minutes' are in before the day is called. The lease's books
   stay the check of what was recorded (§9);
 - there was traffic of the right kind. At a gate, the comparison compared
