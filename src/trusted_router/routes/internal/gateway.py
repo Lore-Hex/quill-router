@@ -892,7 +892,7 @@ def _check_leased_heartbeat(
         )
     except Exception as exc:  # noqa: BLE001
         comparison_lines.say(
-            logger.warning,
+            logging.WARNING,
             "fastpath heartbeat check failed authorization_id=%s seq=%d error=%s",
             _log_value(authorization.id), int(body.seq), type(exc).__name__,
         )

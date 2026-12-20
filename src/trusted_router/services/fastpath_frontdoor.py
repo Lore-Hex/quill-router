@@ -262,8 +262,8 @@ class SpannerFrontDoors:
                     )
                     found = tuple(str(row[0]) for row in rows)
             except Exception:  # noqa: BLE001 - a membership read is advisory; the request goes on
-                logger.warning("fastpath front doors: membership read failed; keeping %d", len(self._addresses))
                 self._read_at = now
+                logger.warning("fastpath front doors: membership read failed; keeping %d", len(self._addresses))
                 return self._addresses
             self._addresses = found
             self._read_at = now

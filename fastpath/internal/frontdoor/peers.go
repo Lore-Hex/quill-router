@@ -56,9 +56,10 @@ func (f *FrontDoor) heartbeatAt(ctx, hops context.Context, env Envelope, req Own
 	return HeartbeatAnswer{}, false
 }
 
-// checkAt asks an owner what it would say of a heartbeat. No stream waits for
-// the answer, so nothing that becomes of it, as of decidedAt, is evidence about
-// the owner, its leases or this front door, and no peer is asked.
+// checkAt asks an owner what it would say of a heartbeat, which the row refused
+// already, so no stream's life depends on the answer: nothing that becomes of it,
+// as of decidedAt, is evidence about the owner, its leases or this front door, and
+// no peer is asked.
 func (f *FrontDoor) checkAt(_, hops context.Context, env Envelope, req OwnerHeartbeat) (HeartbeatAnswer, bool) {
 	octx, cancel, _ := hop(hops, f.cfg.OwnerWait)
 	defer cancel()

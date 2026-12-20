@@ -278,7 +278,7 @@ def record_owner_rules(
     if word == "differs" and answer is not None:
         hold = answer.hold
         comparison_lines.say(
-            logger.error,
+            logging.ERROR,
             "fastpath.heartbeat_rules_differ authorization_id=%s seq=%d "
             "row_before=%s owner_before=%s row=%s owner=%s",
             authorization_id,

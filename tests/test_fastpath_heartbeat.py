@@ -14,9 +14,12 @@ import base64
 import contextlib
 import hashlib
 import inspect
+import io
 import itertools
 import json
 import logging
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -31,6 +34,7 @@ from starlette.requests import Request
 
 from tests.fakes.spanner import FakeSpannerDatabase, _ParamTypes, make_fake_store
 from tests.test_stage_d_heartbeat import NOW, _boot, _boot_auth_header, _json, _literal, _request
+from trusted_router import main
 from trusted_router.config import Settings
 from trusted_router.errors import ExpectedHTTPException
 from trusted_router.routes.internal import gateway
@@ -251,10 +255,13 @@ def _raw(seq: int = 1, *, output_tokens: int = 10, input_tokens: int | None = No
 def _beat(private: Any, boot: Any, raw: bytes, settings: Settings | None = None) -> dict[str, Any]:
     body = GatewayHeartbeatRequest.model_validate_json(raw)
     settings = settings or Settings(environment="test")
-    with comparison_lines.heartbeat(on=settings.fastpath_heartbeat_rules, seq=0) as compared:
-        return gateway._heartbeat_gateway_sync(
-            _request(_boot_auth_header(private, boot, raw)), body, settings, raw, compared,
-        )
+    try:
+        with comparison_lines.heartbeat(on=settings.fastpath_heartbeat_rules, seq=0) as compared:
+            return gateway._heartbeat_gateway_sync(
+                _request(_boot_auth_header(private, boot, raw)), body, settings, raw, compared,
+            )
+    finally:
+        comparison_lines.written()
 
 
 def _canonical(raw: bytes) -> bytes:
@@ -1814,7 +1821,10 @@ def _route(private: Any, boot: Any, raw: bytes, settings: Settings) -> dict[str,
         return {"type": "http.request", "body": raw, "more_body": False}
 
     request._receive = receive
-    return asyncio.run(gateway.heartbeat_gateway(request, GatewayHeartbeatRequest.model_validate_json(raw), settings))
+    try:
+        return asyncio.run(gateway.heartbeat_gateway(request, GatewayHeartbeatRequest.model_validate_json(raw), settings))
+    finally:
+        comparison_lines.written()
 
 
 @pytest.mark.parametrize("case, end", [
@@ -1894,6 +1904,7 @@ def test_heartbeats_are_numbered_by_their_arrival_and_none_is_while_the_rules_ar
         with comparison_lines.heartbeat(on=True, seq=1) as first, comparison_lines.heartbeat(on=False, seq=2) as off:
             with comparison_lines.heartbeat(on=True, seq=3) as second:
                 first.end, off.end, second.end = "one", "off", "two"
+        comparison_lines.written()
     said = [tuple(rec.getMessage().split()[i] for i in (0, 3, -1)) for rec in caplog.records]
     n = int(said[0][1].removeprefix("number="))
     assert said == [
@@ -1937,6 +1948,64 @@ def test_lines_that_cannot_be_written_change_no_answer(
     assert shape_counts.HEARTBEATS.pending()["owner_rules.line_lost"] == lost
     if least == "WARNING":
         assert [m.split()[-1] for m in caplog.messages if "comparison_ended" in m] == [f"end={end}"]
+
+
+def test_a_line_that_the_console_could_not_write_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The console of the app raises nothing for one."""
+    class Broken(io.StringIO):
+        def write(self, _text: str) -> int:
+            raise OSError("no room for a line")
+
+    monkeypatch.setattr(logging, "raiseExceptions", False)
+    app_logger = logging.getLogger("trusted_router")
+    monkeypatch.setattr(app_logger, "handlers", [])
+    monkeypatch.setattr("sys.stderr", Broken())
+    main._configure_application_logging()
+    with comparison_lines.heartbeat(on=True, seq=1):
+        pass
+    app_logger.warning("of something else")
+    comparison_lines.written()
+    assert shape_counts.HEARTBEATS.pending() == {"owner_rules.line_lost": 2}
+
+
+def test_no_heartbeat_waits_for_a_console_that_is_stuck(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nor for room among the lines that wait for it: a line too many is lost."""
+    stuck, go_on = threading.Event(), threading.Event()
+    written: list[str] = []
+
+    class Console(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            stuck.set()
+            assert go_on.wait(HANG_GUARD_SECONDS)
+            written.append(record.getMessage().split()[0])
+
+    console = Console("INFO")
+    writer = comparison_lines.Writer(1)
+    monkeypatch.setattr(comparison_lines, "say", writer.say)
+    monkeypatch.setattr(comparison_lines.logger, "handlers", [console])
+    monkeypatch.setattr(comparison_lines.logger, "level", logging.INFO)
+    try:
+        writer.say(logging.INFO, "first")
+        assert stuck.wait(HANG_GUARD_SECONDS)
+        _, private, boot = _store(leased=True)
+        _use(monkeypatch, _client(_Door(ACCEPT)))
+        assert _route(private, boot, _raw(1), _rules_settings(rules=True, fields=True))["expires_at_ms"] == DEADLINE_MS
+    finally:
+        go_on.set()
+    writer.written()
+    # Room for one: the arrival waits, and the error line and the ending are lost.
+    assert written == ["first", "fastpath.comparison_arrived"]
+    assert shape_counts.HEARTBEATS.pending()["owner_rules.line_lost"] == 2
+
+
+def test_the_last_lines_are_written_as_the_process_ends() -> None:
+    ran = subprocess.run(  # noqa: S603 - this repository's own module
+        [sys.executable, "-c", "import logging\n"
+         "from trusted_router.services import comparison_lines as lines\n"
+         "logging.basicConfig(level='INFO', format='%(message)s')\n"
+         "for n in range(500): lines.say(logging.INFO, 'line %d', n)"],
+        capture_output=True, text=True, check=True)
+    assert ran.stderr.splitlines()[-500:] == [f"line {n}" for n in range(500)]
 
 
 def test_a_heartbeat_that_the_owner_missed_is_compared_again_after_its_replay(

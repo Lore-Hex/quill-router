@@ -443,6 +443,7 @@ func TestHeartbeatCheckChangesNothingAndAnswersLikeHeartbeat(t *testing.T) {
 	holdBefore := *f.lease.holds[s]
 	holdBefore.hash, holdBefore.boot = bytes.Clone(holdBefore.hash), bytes.Clone(holdBefore.boot)
 	holdBefore.basis, holdBefore.counts = bytes.Clone(holdBefore.basis), holdBefore.counts.Clone()
+	sentBefore := *holdBefore.sent
 	f.lease.mu.Unlock()
 	// Later than the heartbeat, so that a deadline granted anew would show.
 	f.clock.advance(time.Second)
@@ -481,7 +482,7 @@ func TestHeartbeatCheckChangesNothingAndAnswersLikeHeartbeat(t *testing.T) {
 	// that a reap of it goes by.
 	f.lease.mu.Lock()
 	if got := *f.lease.holds[s]; !reflect.DeepEqual(got, holdBefore) || got.running != 10 || got.gatewaySeq != 1 ||
-		!got.deadline.Equal(res1.Deadline) {
+		!got.deadline.Equal(res1.Deadline) || !reflect.DeepEqual(*got.sent, sentBefore) || !sentBefore.beforeCutoff {
 		f.lease.mu.Unlock()
 		t.Fatalf("a check changed the hold: %+v, was %+v", got, holdBefore)
 	}

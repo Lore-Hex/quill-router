@@ -734,6 +734,22 @@ def test_front_doors_are_the_serving_members_read_at_most_once_per_ttl() -> None
     assert db.reads == 2
 
 
+def test_a_failed_membership_read_is_not_made_again_when_its_warning_is_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = _Database()
+    db.rows = RuntimeError("spanner down")
+    doors = fd.SpannerFrontDoors(db, clock=lambda: 0.0)
+
+    def lost(*_args: Any) -> None:
+        raise OSError("no room for a line")
+
+    monkeypatch.setattr(fd.logger, "warning", lost)
+    with pytest.raises(OSError, match="no room"):
+        doors(1.5)
+    assert doors(1.5) == () and db.reads == 1
+
+
 def test_a_membership_read_that_fails_keeps_the_last_front_doors() -> None:
     db = _Database()
     db.rows = [("10.0.0.1:8080",)]
