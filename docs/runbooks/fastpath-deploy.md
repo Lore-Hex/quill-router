@@ -1153,12 +1153,13 @@ loses. So, only if one has to go back, and in this order:
 
    ```bash
    curl -sS --fail https://trustedrouter.com/fleet.json \
-     | jq -e '.data.heartbeats | type == "array" and all(.[]; .name != "scheduler:settle-followups")'
+     | python3 -c 'import json,sys; beats=json.load(sys.stdin)["data"]["heartbeats"]; assert isinstance(beats, list) and beats, "no list of heartbeats"; assert all(beat["name"]!="scheduler:settle-followups" for beat in beats), "the row is still there"; print("gone, of", len(beats))'
    ```
 
-   It prints `true` and exits 0 only for an answer that has the list of
-   heartbeats and no such row in it: an answer that failed, or one without the
-   list, shows nothing. A row that stays is a public revision from before, and
+   It prints `gone, of` and how many heartbeats there are, and exits 0, only
+   for an answer that has the list of heartbeats and no such row in it: an
+   answer that failed, or one without the list, shows nothing. A row that
+   stays is a public revision from before, and
    would turn stale with nothing wrong. If the follow-ups stay on, the row
    stays, with a `last_beat_at` of the last ten minutes, as before.
    The settlement status reads stay as they are: a settled marked row has no

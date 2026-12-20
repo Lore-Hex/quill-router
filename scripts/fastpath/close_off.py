@@ -464,9 +464,8 @@ def close_age(data: Any, *, end: dt.datetime) -> dict[str, Any]:
             raise Refused("a point without its time or its age in whole seconds")
         # Cut to the second, which makes the time since the end no longer.
         samples.append((instant(found[1] + "Z"), int(age)))
-    passing = sorted(
-        (taken, age) for taken, age in samples if taken > end and age < (taken - end).total_seconds()
-    )
+    # One taken at the end or before it cannot pass: no age is less than nothing.
+    passing = sorted((taken, age) for taken, age in samples if age < (taken - end).total_seconds())
     result: dict[str, Any] = {"end": _stamp(end), "samples": len(samples)}
     if passing:
         taken, age = passing[0]

@@ -648,3 +648,36 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
     # A day's and a size's: each of the two forms of `windows` is there.
     forms = sorted(("--day-end" in command, "--of" in command) for command in commands if command.startswith("windows"))
     assert forms == [(False, True), (True, False)]
+
+
+def test_the_runbooks_reads_are_each_of_a_time_that_can_be_said() -> None:
+    """What a size or a day is closed off by is read at times that the runbook
+    states, and kept: a count read "now" is of rows written after the size's
+    end too, and a list written over is no longer the one to hold a later to."""
+    runbook = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```bash\n(.*?)```", runbook, re.DOTALL)
+    # The marked rows are counted as of the size's start and as of its end.
+    counts = [block for block in blocks if "AS written" in block]
+    assert len(counts) == 1 and re.search(r"--read-timestamp=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", counts[0])
+    assert "--strong" not in counts[0]
+    flat = " ".join(runbook.split())
+    assert "with S, and then E, in place of the time" in flat
+    assert "The store keeps an instant for a day (`version_retention_period`)" in flat
+    # The store's lists are each kept: the first is what every later one is held to.
+    reads = [block for block in blocks if "> closeoff" in block]
+    assert len(reads) == 1 and "> closeoff-1.json" in reads[0] and "closeoff.json" not in runbook
+    assert "No file is written over" in flat
+    # The auditor's backlog is read of its own metric and subscription, from the end on.
+    ages = [block for block in blocks if "close_off.py age" in block]
+    assert len(ages) == 1
+    assert f'metric.type = "{close_off.AGE_METRIC}"' in ages[0]
+    assert 'resource.labels.subscription_id = "auditor"' in ages[0]
+    assert 'interval.startTime=$E' in ages[0] and '--end "$E" age.json' in ages[0]
+    # The routers' totals are read by times of their own, not by how fresh a line is.
+    held = [block for block in blocks if "close_off.py held-back" in block]
+    assert len(held) == 1 and 'timestamp>="' in held[0] and 'timestamp<="' in held[0]
+    assert "--freshness" not in held[0]
+    # A short record is allowed only if a service named it as too large within the windows that count.
+    assert "a short record that only it sent is named by nobody and cannot be allowed" in flat
+    # A size's end is chosen, and the list stays until the size is closed off.
+    assert "E is a later time that a person chooses, and is written down before anything is read" in flat

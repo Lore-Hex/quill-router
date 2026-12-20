@@ -10,6 +10,9 @@ import copy
 import datetime as dt
 import io
 import json
+import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -211,3 +214,36 @@ def test_the_runbook_asks_for_what_this_reads() -> None:
     assert "read -r START END < <(python3 -c" in step
     # And the revisions that serve are read again after the gate, and are the same.
     assert "cmp serving.txt serving-after.txt" in step
+
+
+def test_the_follow_ups_row_is_gone_only_of_an_answer_that_has_the_list() -> None:
+    """Going back with the follow-ups off, the public page has their row no
+    more (the runbook's step 5). An answer that failed, or that has no list of
+    heartbeats, has no such row either, and shows nothing: the check is run
+    here as the runbook has it."""
+    runbook = (Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-deploy.md").read_text(
+        encoding="utf-8")
+    step = runbook[runbook.index("### Stopping, and going back"):]
+    [program] = re.findall(r"curl -sS --fail https://trustedrouter\.com/fleet\.json \\\n\s*\| python3 -c '([^']*)'", step)
+
+    def check(answer: str) -> tuple[int, str]:
+        ran = subprocess.run(  # noqa: S603 - the runbook's own one-line check
+            [sys.executable, "-c", program], input=answer, capture_output=True, text=True, check=False)
+        return ran.returncode, ran.stdout.strip()
+
+    others = [{"name": "scheduler:refill-outbox"}, {"name": "scheduler:settle-outbox"}]
+    assert check(json.dumps({"data": {"heartbeats": others}})) == (0, "gone, of 2")
+    row = {"name": "scheduler:settle-followups", "last_beat_at": "2026-12-21T12:00:00Z"}
+    for answer in (
+        json.dumps({"data": {"heartbeats": [*others, row]}}),      # the row is still there
+        json.dumps({"data": {"heartbeats": []}}),                  # a list with nothing in it
+        json.dumps({"data": {}}),                                  # no list
+        json.dumps({"data": {"heartbeats": {"scheduler:refill-outbox": {}}}}),
+        json.dumps({"error": {"message": "unavailable"}}),
+        "",                                                        # curl failed, and wrote nothing
+        "<html>",
+    ):
+        code, said = check(answer)
+        assert code != 0 and said == "", answer
+    # And the step says when the row is to stay.
+    assert "If the follow-ups stay on, the row stays" in " ".join(step.split())
