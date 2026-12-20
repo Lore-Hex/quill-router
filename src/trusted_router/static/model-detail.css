@@ -97,6 +97,16 @@
   white-space: nowrap;
 }
 
+/* Let the example scroll inside its panel instead of sizing the section to the curl command. */
+.md-section:has(.md-first-request),
+.md-first-request {
+  min-width: 0;
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+.md-first-request .md-code { min-width: 0; max-width: 100%; }
+.model-detail-page .md-note code { overflow-wrap: anywhere; white-space: normal; }
+
 /* Hero */
 .md-hero {
   display: flex;

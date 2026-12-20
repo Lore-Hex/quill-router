@@ -1156,6 +1156,20 @@ def _extract_ci_pytest_args(run_cmd: str) -> list[str] | None:
     return None
 
 
+def _strip_ci_pytest_execution_args(expanded: list[str]) -> list[str]:
+    """Strip execution-only pytest flags while preserving all test selection flags."""
+    exec_val = {"-n", "--dist", "--splits", "--group", "--splitting-algorithm", "--durations-path", "--cov", "--cov-report"}
+    exec_solo = {"-q", "--store-durations", "--clean-durations"}
+    selection_args: list[str] = []
+    it = iter(expanded)
+    for tok in it:
+        if tok in exec_val:
+            next(it, None)
+        elif tok not in exec_solo and not any(tok.startswith(f"{f}=") for f in exec_val):
+            selection_args.append(tok)
+    return selection_args
+
+
 def _extract_ci_pytest_selection_args(workflow: dict) -> list[str]:
     """Validate mandatory CI test-job gating and return pytest selection arguments."""
     from scripts.ci import commit_scope
@@ -1178,16 +1192,34 @@ def _extract_ci_pytest_selection_args(workflow: dict) -> list[str]:
         arg for tok in raw_args
         for arg in ([f"--ignore={p}" for p in commit_scope.HEAVY_TESTS] if tok == "${HEAVY_IGNORE}" else [tok])
     ]
-    exec_val = {"-n", "--dist", "--splits", "--group", "--splitting-algorithm", "--durations-path", "--cov", "--cov-report"}
-    exec_solo = {"-q", "--store-durations", "--clean-durations"}
-    selection_args: list[str] = []
-    it = iter(expanded)
-    for tok in it:
-        if tok in exec_val:
-            next(it, None)
-        elif tok not in exec_solo and not any(tok.startswith(f"{f}=") for f in exec_val):
-            selection_args.append(tok)
-    return selection_args
+    return _strip_ci_pytest_execution_args(expanded)
+
+
+def _extract_post_cutover_pytest_selection_args(
+    workflow: dict,
+    selected_tests: tuple[str, ...] = (),
+) -> list[str]:
+    """Validate test-post-cutover gating and return pytest selection arguments."""
+    from scripts.ci import commit_scope
+
+    jobs = workflow["jobs"]
+    job = jobs["test-post-cutover"]
+    assert "continue-on-error" not in job and "test-post-cutover" in jobs["ci"]["needs"]
+    job_if = str(job.get("if", ""))
+    assert commit_scope.PUSH_SKIP_CONDITION in job_if
+    assert commit_scope.path_condition("run_post_cutover") in job_if
+
+    pytest_steps = [(s, a) for s in job["steps"] if (a := _extract_ci_pytest_args(str(s.get("run", "")))) is not None]
+    assert len(pytest_steps) == 1
+    pytest_step, raw_args = pytest_steps[0]
+    assert "if" not in pytest_step and "continue-on-error" not in pytest_step
+    assert "${POST_CUTOVER_TESTS}" in raw_args
+
+    expanded = [
+        arg for tok in raw_args
+        for arg in (list(selected_tests) if tok == "${POST_CUTOVER_TESTS}" else [tok])
+    ]
+    return _strip_ci_pytest_execution_args(expanded)
 
 
 def _is_unconditional_disable_marker(mark: pytest.Mark) -> bool:
@@ -1206,28 +1238,65 @@ def _is_unconditional_disable_marker(mark: pytest.Mark) -> bool:
     return not conditions or any(cond is True for cond in conditions)
 
 
-def _assert_mandatory_ci_collects_async_v1_corpus(workflow: dict) -> list[str]:
-    """Collect tests/test_terminal_corpus_async_v1_*.py via isolated pytest.main using CI selection args."""
+def _assert_ci_job_collects_terminal_corpus(
+    workflow: dict,
+    *,
+    job_name: str = "test",
+    selected_tests: tuple[str, ...] = (),
+) -> list[str]:
+    """Collect every tests/test_terminal_corpus_*.py via isolated pytest.main using a CI job's selection args."""
     import contextlib
     import io
     import os
 
-    selection_args = _extract_ci_pytest_selection_args(workflow)
-    corpus_files = sorted(ROOT.glob("tests/test_terminal_corpus_async_v1_*.py"))
-    allowed = {p for p in corpus_files} | {p.resolve() for p in corpus_files}
+    if job_name == "test":
+        selection_args = _extract_ci_pytest_selection_args(workflow)
+    elif job_name == "test-post-cutover":
+        selection_args = _extract_post_cutover_pytest_selection_args(workflow, selected_tests)
+    else:
+        raise ValueError(f"unsupported CI job for terminal corpus check: {job_name!r}")
+
+    all_corpus_files = sorted(ROOT.glob("tests/test_terminal_corpus_*.py"))
+    all_corpus_rels = {p.relative_to(ROOT).as_posix() for p in all_corpus_files}
+    assert {
+        "tests/test_terminal_corpus_observed.py",
+        "tests/test_terminal_corpus_older.py",
+        "tests/test_terminal_corpus_async_v1_answers.py",
+    } <= all_corpus_rels
+    if selected_tests:
+        selected_set = set(selected_tests)
+        expected_corpus_files = [
+            p for p in all_corpus_files if p.relative_to(ROOT).as_posix() in selected_set
+        ]
+        assert expected_corpus_files, f"no terminal corpus files in selected_tests={selected_tests!r}"
+    else:
+        expected_corpus_files = all_corpus_files
+
+    expected_rels = {p.relative_to(ROOT).as_posix() for p in expected_corpus_files}
+    allowed = {p for p in expected_corpus_files} | {p.resolve() for p in expected_corpus_files}
     keep_dirs = {ROOT, ROOT.resolve(), ROOT / "tests", (ROOT / "tests").resolve()}
+
+    pinned_nodes = tuple(
+        nodeid
+        for nodeid in (
+            "tests/test_terminal_corpus_async_v1_answers.py::test_recorded_answers_match_real_handler",
+            "tests/test_terminal_corpus_older.py::test_replay_matches_golden_digest_and_canonical_contract",
+            "tests/test_terminal_corpus_observed.py::test_corpus_covers_every_observed_kind_and_gaps_catches_removal",
+        )
+        if nodeid.split("::", 1)[0] in expected_rels
+    )
 
     class _Recorder:
         def __init__(self) -> None:
             self.before_hooks: list[str] = []
             self.after_hooks: list[str] = []
             self.deselected: list[str] = []
-            self.answers_markers: list[pytest.Mark] = []
+            self.pinned_markers: dict[str, list[pytest.Mark]] = {}
 
         @pytest.hookimpl(tryfirst=True)
         def pytest_ignore_collect(self, collection_path: Path) -> bool | None:
             # Skip non-corpus paths before pytest evaluates every --ignore flag;
-            # return None for keep_dirs and corpus files so --ignore/--ignore-glob still run on them.
+            # return None for keep_dirs and expected corpus files so --ignore/--ignore-glob still run on them.
             p = Path(collection_path)
             return None if (p in keep_dirs or p in allowed) else True
 
@@ -1241,10 +1310,9 @@ def _assert_mandatory_ci_collects_async_v1_corpus(workflow: dict) -> list[str]:
         def pytest_collection_finish(self, session: pytest.Session) -> None:
             self.after_hooks = [item.nodeid for item in session.items]
             for item in session.items:
-                if item.nodeid == answers_nodeid:
-                    self.answers_markers = list(item.iter_markers())
+                if item.nodeid in pinned_nodes:
+                    self.pinned_markers[item.nodeid] = list(item.iter_markers())
 
-    answers_nodeid = "tests/test_terminal_corpus_async_v1_answers.py::test_recorded_answers_match_real_handler"
     recorder, buf = _Recorder(), io.StringIO()
     prev_cwd, prev_addopts = os.getcwd(), os.environ.pop("PYTEST_ADDOPTS", None)
     try:
@@ -1263,21 +1331,27 @@ def _assert_mandatory_ci_collects_async_v1_corpus(workflow: dict) -> list[str]:
         if prev_addopts is not None:
             os.environ["PYTEST_ADDOPTS"] = prev_addopts
     assert rc in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED), buf.getvalue()
-    assert not recorder.deselected, f"corpus items deselected by CI selection: {recorder.deselected}"
+    assert not recorder.deselected, f"corpus items deselected by CI {job_name} selection: {recorder.deselected}"
     removed_by_hooks = sorted(set(recorder.before_hooks) - set(recorder.after_hooks))
-    assert not removed_by_hooks, f"corpus items removed by pytest collection hooks: {removed_by_hooks}"
+    assert not removed_by_hooks, f"corpus items removed by pytest collection hooks in {job_name}: {removed_by_hooks}"
     selected_files = {nodeid.split("::", 1)[0] for nodeid in recorder.after_hooks}
-    for path in corpus_files:
+    for path in expected_corpus_files:
         rel = path.relative_to(ROOT).as_posix()
-        assert rel in selected_files, f"{rel} not collected by mandatory CI pytest selection"
-    assert answers_nodeid in recorder.after_hooks, f"{answers_nodeid} missing after pytest collection hooks"
-    disallowed = [
-        mark.name
-        for mark in recorder.answers_markers
-        if _is_unconditional_disable_marker(mark)
-    ]
-    assert not disallowed, f"{answers_nodeid} carries unconditional skip/skipif/xfail markers: {disallowed}"
+        assert rel in selected_files, f"{rel} not collected by CI {job_name} pytest selection"
+    for nodeid in pinned_nodes:
+        assert nodeid in recorder.after_hooks, f"{nodeid} missing after pytest collection hooks in {job_name}"
+        disallowed = [
+            mark.name
+            for mark in recorder.pinned_markers.get(nodeid, ())
+            if _is_unconditional_disable_marker(mark)
+        ]
+        assert not disallowed, f"{nodeid} carries unconditional skip/skipif/xfail markers: {disallowed}"
     return recorder.after_hooks
+
+
+def _assert_mandatory_ci_collects_async_v1_corpus(workflow: dict) -> list[str]:
+    """Collect the entire terminal corpus (including async-v1) under CI's mandatory test job."""
+    return _assert_ci_job_collects_terminal_corpus(workflow, job_name="test")
 
 
 def test_ci_pytest_selection_arg_extraction(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1410,3 +1484,135 @@ def test_mandatory_ci_pytest_selection_collects_async_v1_corpus(monkeypatch: pyt
         pytest.mark.usefixtures(),
     ):
         assert _is_unconditional_disable_marker(decorator.mark) is False, decorator
+
+
+def _mutate_ci_workflow_job_pytest_text(
+    raw_yaml: str,
+    *,
+    job_name: str,
+    old_fragment: str,
+    new_fragment: str,
+) -> dict:
+    """Replace one fragment in a copy of ci.yml's text inside `job_name` and re-parse it."""
+    anchor = (
+        "      - name: Tests and coverage\n"
+        if job_name == "test"
+        else "      - name: Tests with every scheduled cutover already past\n"
+    )
+    start = raw_yaml.index(anchor)
+    next_step = raw_yaml.index("      - name: Upload this shard's durations\n", start)
+    segment = raw_yaml[start:next_step]
+    assert segment.count(old_fragment) == 1, (job_name, old_fragment)
+    mutated_yaml = raw_yaml[:start] + segment.replace(old_fragment, new_fragment, 1) + raw_yaml[next_step:]
+    assert mutated_yaml != raw_yaml
+    return yaml.safe_load(mutated_yaml)
+
+
+def test_observed_corpus_files_start_the_corpus_ci_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every terminal corpus test file is collected in test and test-post-cutover and rejects selection exclusions."""
+    from datetime import UTC, datetime
+
+    from scripts.ci import commit_scope
+
+    raw_yaml = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    workflow = yaml.safe_load(raw_yaml)
+
+    corpus_files = sorted(
+        p.relative_to(ROOT).as_posix() for p in ROOT.glob("tests/test_terminal_corpus_*.py")
+    )
+    assert "tests/test_terminal_corpus_observed.py" in corpus_files
+    assert "tests/test_terminal_corpus_older.py" in corpus_files
+    for rel in corpus_files:
+        assert rel not in commit_scope.HEAVY_TESTS, rel
+
+    # Both the ordinary `test` job and full `test-post-cutover` job collect every corpus file on disk.
+    test_collected = _assert_ci_job_collects_terminal_corpus(workflow, job_name="test")
+    post_collected = _assert_ci_job_collects_terminal_corpus(workflow, job_name="test-post-cutover")
+    assert {n.split("::", 1)[0] for n in test_collected} == set(corpus_files)
+    assert {n.split("::", 1)[0] for n in post_collected} == set(corpus_files)
+
+    # Moving any corpus file into HEAVY_TESTS excludes it via ${HEAVY_IGNORE} and fails the guard.
+    with monkeypatch.context() as mp:
+        mp.setattr(commit_scope, "HEAVY_TESTS", (*commit_scope.HEAVY_TESTS, "tests/test_terminal_corpus_observed.py"))
+        with pytest.raises(AssertionError, match="tests/test_terminal_corpus_observed.py not collected"):
+            _assert_ci_job_collects_terminal_corpus(workflow, job_name="test")
+
+    # Plant each of -k, --deselect, -m, and --ignore in a copy of ci.yml's text for BOTH jobs.
+    base_marker = '-m "not provider_health and not proof_oracle"'
+    planted_exclusions: tuple[tuple[str, str], ...] = (
+        ("-k", f'{base_marker} -k "not test_terminal_corpus_observed"'),
+        (
+            "--deselect",
+            f"{base_marker} --deselect=tests/test_terminal_corpus_observed.py::test_corpus_covers_every_observed_kind_and_gaps_catches_removal",
+        ),
+        ("-m", '-m "proof_oracle"'),
+        ("--ignore", f"{base_marker} --ignore=tests/test_terminal_corpus_observed.py"),
+    )
+    for job_name in ("test", "test-post-cutover"):
+        for flag_name, replacement in planted_exclusions:
+            mutated = _mutate_ci_workflow_job_pytest_text(
+                raw_yaml,
+                job_name=job_name,
+                old_fragment=base_marker,
+                new_fragment=replacement,
+            )
+            with pytest.raises(AssertionError, match="deselected|not collected") as exc_info:
+                _assert_ci_job_collects_terminal_corpus(mutated, job_name=job_name)
+            assert exc_info.value is not None, (job_name, flag_name)
+
+    # Post-cutover selection for observed corpus files runs every corpus test file (whole suite or narrowed).
+    for path in (
+        "tests/terminal_corpus/observed_kinds.txt",
+        "tests/terminal_corpus/observed.py",
+    ):
+        raw_record = f":100644 100644 {'a' * 7} {'b' * 7} M\t{path}"
+        assert not commit_scope.classify([raw_record]), path
+        reason, selected = commit_scope.post_cutover_plan(
+            [commit_scope.Change("M", path)],
+            ROOT,
+            "pull_request",
+            f"diff --git a/{path} b/{path}\n@@ -1 +1 @@\n+ordinary line\n",
+            datetime.now(UTC),
+        )
+        assert reason is not None, path
+        assert selected == () or set(corpus_files) <= set(selected), (path, selected)
+        _assert_ci_job_collects_terminal_corpus(
+            workflow,
+            job_name="test-post-cutover",
+            selected_tests=selected,
+        )
+
+    # Narrowed post-cutover selection when editing test_terminal_corpus_observed.py collects it
+    # and still rejects -k, --deselect, and -m (--ignore is overridden by explicit positional paths
+    # in pytest, and is already rejected in full test-post-cutover above).
+    obs_test = "tests/test_terminal_corpus_observed.py"
+    reason_obs, selected_obs = commit_scope.post_cutover_plan(
+        [commit_scope.Change("M", obs_test)],
+        ROOT,
+        "pull_request",
+        f"diff --git a/{obs_test} b/{obs_test}\n@@ -1 +1 @@\n+ordinary line\n",
+        datetime.now(UTC),
+    )
+    assert reason_obs is not None
+    assert selected_obs == () or obs_test in selected_obs
+    _assert_ci_job_collects_terminal_corpus(
+        workflow,
+        job_name="test-post-cutover",
+        selected_tests=selected_obs,
+    )
+    for flag_name, replacement in planted_exclusions:
+        if flag_name == "--ignore" and selected_obs:
+            continue
+        mutated = _mutate_ci_workflow_job_pytest_text(
+            raw_yaml,
+            job_name="test-post-cutover",
+            old_fragment=base_marker,
+            new_fragment=replacement,
+        )
+        with pytest.raises(AssertionError, match="deselected|not collected") as exc_info:
+            _assert_ci_job_collects_terminal_corpus(
+                mutated,
+                job_name="test-post-cutover",
+                selected_tests=selected_obs,
+            )
+        assert exc_info.value is not None, flag_name

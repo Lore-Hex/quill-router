@@ -5,8 +5,9 @@ from __future__ import annotations
 import copy
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, cast
 
 from pydantic import ValidationError
@@ -2239,8 +2240,8 @@ def counted_refusal_cases() -> list[AsyncV1Case]:
     ]
 
 
-def generate_cases() -> list[AsyncV1Case]:
-    """Generate the full deterministic corpus of counted async-v1 cases."""
+def _base_cases() -> list[AsyncV1Case]:
+    """Generate the non-observed corpus of counted async-v1 cases."""
     require_default_int_max_str_digits()
     return [
         *singles_cases(),
@@ -2253,3 +2254,18 @@ def generate_cases() -> list[AsyncV1Case]:
         *exclusion_cases(),
         *encoding_cases(),
     ]
+
+
+def generate_cases(
+    *,
+    base_cases: Iterable[AsyncV1Case] | None = None,
+    kinds_path: Path | None = None,
+) -> list[AsyncV1Case]:
+    """Generate the full deterministic corpus of counted async-v1 cases."""
+    from tests.terminal_corpus import async_v1_inverse, observed
+
+    require_default_int_max_str_digits()
+    base = _base_cases() if base_cases is None else list(base_cases)
+    existing = {async_v1_inverse.signature_of(case) for case in base}
+    path = observed.KINDS_PATH if kinds_path is None else kinds_path
+    return [*base, *observed.async_v1_cases(existing, path=path)]

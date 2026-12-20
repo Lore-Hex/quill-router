@@ -25,6 +25,7 @@ import types
 import typing
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Literal, cast
 
 from pydantic import ValidationError
@@ -2999,8 +3000,8 @@ def case_for(signature: str) -> OlderCase:
     )
 
 
-def generate_cases() -> list[OlderCase]:
-    """Generate the full deterministic corpus of older-wire settle/refund cases."""
+def _base_cases() -> list[OlderCase]:
+    """Generate the non-observed corpus of older-wire settle/refund cases."""
     singles = singles_cases()
     pairs = pairwise_cases()
     crossings = crossing_cases()
@@ -3010,6 +3011,20 @@ def generate_cases() -> list[OlderCase]:
     named = named_example_cases()
     invalid_reps = invalid_representative_cases()
     return [*singles, *pairs, *crossings, *words, *encodings, *boundaries, *named, *invalid_reps]
+
+
+def generate_cases(
+    *,
+    base_cases: Iterable[OlderCase] | None = None,
+    kinds_path: Path | None = None,
+) -> list[OlderCase]:
+    """Generate the full deterministic corpus of older-wire settle/refund cases."""
+    from tests.terminal_corpus import observed
+
+    base = _base_cases() if base_cases is None else list(base_cases)
+    existing = {signature_of(case) for case in base}
+    path = observed.KINDS_PATH if kinds_path is None else kinds_path
+    return [*base, *observed.older_cases(existing, path=path)]
 
 
 CountLineError = count_lines.CountLineError

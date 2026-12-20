@@ -36,7 +36,16 @@
   {% else %}
   <p class="md-lead">{{ page.sentence }}</p>
   {% endif %}
-  {% if model_search_aliases %}
+  {% if model.fetch %}
+  <p class="md-note"><strong>Looking for the DeepSeek API for chat?</strong> Use <a href="/models/deepseek/deepseek-v4.1-flash">V4.1 Flash for chat completions</a> to answer a question or summarize text. Fetch takes a public URL and returns the page title and Markdown. You pay per successful fetch. <a href="/docs#web-fetch">See the Fetch request format</a>.</p>
+  {% elif model.id == 'deepseek/deepseek-v4.1-flash' %}
+  <p class="md-note">For the DeepSeek chat API, set <code>model</code> to <code>{{ model.id }}</code> and send messages to <code>/v1/chat/completions</code>. To read a public URL first, use the separate <a href="/models/deepseek/fetch">DeepSeek Fetch API</a>. Check <a href="/deepseek-api-privacy">who can see each request</a> before sending sensitive text.</p>
+  {% elif model.id == 'stepfun/step-5-preview' %}
+  <p class="md-note">Use <code>{{ model.id }}</code> for the preview. <a href="#providers">Compare live provider quotes</a> before choosing a host. The <a href="/models/stepfun/step-5">Step 5 release</a> has its own API ID and availability.</p>
+  {% elif model.id == 'meta-models/muse-spark-open-spot' %}
+  <p class="md-note"><strong>Can I switch between Muse Spark and closed models?</strong> Yes, in your TrustedRouter client. Send one request with <code>{{ model.id }}</code> and a second with the other <a href="/models">model ID</a>. Check <a href="/providers/fireworks">Fireworks AI availability</a> for each. A Fireworks-only rule will stop a request if that model has no eligible Fireworks route. <a href="/docs/simple-start">See the single-model example</a>.</p>
+  {% endif %}
+  {% if model_search_aliases and model.id != 'dealignai/deepseek-v4.1-flash-1017-uncensored' %}
   <p class="md-note">Looking for an uncensored model? Compare {{ name }} with other <a href="/uncensored-ai-models">uncensored and abliterated models</a> by provider, context window and token price.</p>
   {% endif %}
   {% if model.id == 'abliteration/abliterated-model-large-flash' %}
@@ -44,28 +53,16 @@
   <p class="md-note">Check the current context limit, supported features and provider retention policy below, then compare {{ optional_link(model.performance_href, "measured Large Flash latency and availability") }}. Looking for the separate dealignai checkpoint served by Maple? See <a href="/abliterated-deepseek">abliterated DeepSeek for cyberdefense</a>.</p>
   {% endif %}
   {% if model.id == 'dealignai/deepseek-v4.1-flash-1017-uncensored' %}
+  <p class="md-note"><strong>Is the FP8 model free?</strong> FP8 describes weight precision. Use <code>{{ model.id }}</code> as shown, without a <code>:free</code> suffix. Starter credit pays for usage at the listed rates. <a href="/uncensored-ai-models">Compare uncensored models</a>.</p>
   <p class="md-note"><strong>Abliterated DeepSeek.</strong> A separate checkpoint by dealignai, not stock DeepSeek or a system-prompt wrapper. <a href="/abliterated-deepseek">Explore uncensored DeepSeek cyberdefense prompts and the Confidential API</a>.</p>
   {% endif %}
-  {% if model.id in ['deepseek/deepseek-v4-1-flash-1017-uncensored', 'deepseek/deepseek-v4-1-flash-uncensored', 'dealignai/deepseek-v4.1-flash-1017-uncensored-fp8'] %}
-  <p class="md-note"><strong>Uncensored DeepSeek for cyberdefense.</strong> <a href="/abliterated-deepseek">Read the abliterated DeepSeek guide for SOC triage, incident response and evaluation prompts</a>. The guide's Maple example uses its own model ID and qualified Verified route. Check this page's providers and capabilities before choosing a route; similar names do not establish identical weights or privacy guarantees.</p>
-  {% endif %}
   {% if model.id == 'deepseek/deepseek-v4-1-flash-1017-uncensored' %}
-  <p class="md-note">This is the dated 1017 listing. For the shorter model ID, see <a href="/models/deepseek/deepseek-v4-1-flash-uncensored">DeepSeek V4.1 Flash Uncensored</a>.</p>
+  <p class="md-note">Match the publisher prefix as well as the date. The <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">dealignai release</a> uses a separate ID. For the undated ID, see <a href="/models/deepseek/deepseek-v4-1-flash-uncensored">DeepSeek V4.1 Flash Uncensored</a>.</p>
   {% elif model.id == 'deepseek/deepseek-v4-1-flash-uncensored' %}
   <p class="md-note">Matching a request that specifies 1017? Use the <a href="/models/deepseek/deepseek-v4-1-flash-1017-uncensored">dated DeepSeek V4.1 Flash 1017 Uncensored listing</a>.</p>
   {% endif %}
   {% if model.id == 'trustedrouter/trusted' %}
   <p class="md-note"><strong>Trusted.</strong> Confidential inference only through operators selected by TrustedRouter for operator physical security and reliability history. Every fallback remains in this tier. Also available as <code>nyte/trusted</code>. <a href="/docs#trusted-tier">API and qualification details</a></p>
-  {% endif %}
-  {% if model.id in ['deepseek/deepseek-v4-1-flash-uncensored', 'deepseek/deepseek-v4-1-flash-1017-uncensored'] %}
-  <div id="first-request">
-    <p>Model ID <code>{{ model.id }}</code></p>
-    {% set first_curl %}curl {{ api_base_url }}/chat/completions \
-  -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"{{ model.id }}","messages":[{"role":"user","content":"Say hello."}]}'{% endset %}
-    {{ quickstart_box(curl=first_curl, id_prefix="first-request", foot_text="Set TRUSTEDROUTER_API_KEY before running this request.") }}
-  </div>
   {% endif %}
   <div class="md-stats">
     {% if page.lowest_input %}
@@ -229,6 +226,9 @@ print(response.choices[0].message.content)
     {% if page.rows %}Through TrustedRouter it runs on {{ model.endpoint_count }} provider{{ '' if model.endpoint_count == 1 else 's' }}{% if page.regions %}, with options in the {{ page.regions|join(' and ') }}{% endif %}{% if page.lowest_input %}, from {{ page.lowest_input }} per million input tokens{% elif page.price_label %}, from {{ page.price_label }}{% endif %}.{% endif %}
     {% if page.zdr_count %}{{ page.zdr_count_word|capitalize }} provider{{ '' if page.zdr_count == 1 else 's' }} offer{{ 's' if page.zdr_count == 1 else '' }} zero data retention{% if page.confidential_names %}, and {{ page.confidential_names|join(' and ') }} also run{{ 's' if page.confidential_names|length == 1 else '' }} it in a confidential enclave{% endif %}.{% endif %}
   </p>
+  {% if model.id in ['deepseek/deepseek-v4-1-flash-1017-uncensored', 'deepseek/deepseek-v4-1-flash-uncensored', 'dealignai/deepseek-v4.1-flash-1017-uncensored-fp8'] %}
+  <p class="md-note"><strong>Uncensored DeepSeek for cyberdefense.</strong> <a href="/abliterated-deepseek">Read the abliterated DeepSeek guide for SOC triage, incident response and evaluation prompts</a>. The Maple example uses a separate model ID and requires confidential compute.</p>
+  {% endif %}
   <dl class="md-facts">
     <div><dt>Model ID</dt><dd><code class="md-model-id">{{ model.id }}</code></dd></div>
     <div><dt>Publisher</dt><dd>{{ publisher_identity(model) }}</dd></div>
@@ -287,8 +287,23 @@ print(response.choices[0].message.content)
 <section class="md-section" id="quickstart" aria-labelledby="md-quickstart-heading">
   <div class="md-eyebrow">Quickstart</div>
   <h2 id="md-quickstart-heading">Set it up with your agent</h2>
+  {% if model.id in ['deepseek/deepseek-v4-1-flash-uncensored', 'deepseek/deepseek-v4-1-flash-1017-uncensored'] %}
+  <div id="first-request" class="md-first-request">
+    <p>Model ID <code>{{ model.id }}</code></p>
+    {% set first_curl %}curl {{ api_base_url }}/chat/completions \
+  -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"{{ model.id }}","messages":[{"role":"user","content":"Say hello."}]}'{% endset %}
+    {{ quickstart_box(curl=first_curl, id_prefix="first-request", foot_text="Set TRUSTEDROUTER_API_KEY before running this request.") }}
+  </div>
+  {% endif %}
   <p class="md-intro">Paste this into Claude Code, Cursor or any coding agent.</p>
-  {% call quickstart_box(python=python_snippet, curl=curl_snippet, prompt_head=page.agent_prompt_head, prompt_tail=page.agent_prompt_tail, model_id=model.id) %}{{ signup_button("md-cta-small") }}{% endcall %}
+  {% set fetch_agent %}Use the DeepSeek Fetch API to retrieve a public web page.
+1. Read https://trustedrouter.com/docs#web-fetch.
+2. POST to {{ api_base_url }}/tools/fetch with a bearer token from TRUSTEDROUTER_API_KEY.
+3. Send a JSON body with a single "url" field. Read title and content from the response.
+4. Test with https://example.com and show the diff.{% endset %}
+  {% call quickstart_box(python=python_snippet, curl=curl_snippet, agent=fetch_agent if model.fetch else "", prompt_head=page.agent_prompt_head, prompt_tail=page.agent_prompt_tail, model_id=model.id) %}{{ signup_button("md-cta-small") }}{% endcall %}
 </section>
 
 <section class="md-section" id="providers" aria-labelledby="md-providers-heading">
