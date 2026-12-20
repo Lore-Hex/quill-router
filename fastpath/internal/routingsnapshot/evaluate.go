@@ -1303,22 +1303,6 @@ type StageDInputs struct {
 	SettlementBackend           bool
 }
 
-// FullySponsored mirrors gateway._fully_sponsored_stream. Check the whole
-// tariff, not a rounded estimate; paid streams still require cap enforcement.
-func (s *Snapshot) FullySponsored(req Request, r Result) bool {
-	const id = "stealth/eliza-quark@stealth/prepaid"
-	if len(r.Candidates) != 1 || r.Candidates[0] != id {
-		return false
-	}
-	e := &s.Endpoints[s.endpointIndex[id]]
-	if e.Provider != "stealth" || e.ModelID != "stealth/eliza-quark" || e.UsageType != usageCredits {
-		return false
-	}
-	p := e.priceAt(req.At.Unix())
-	return p.RequestFeeMicro == 0 && p.Rates == (Rates{}) && len(p.Tiers) > 0 &&
-		!slices.ContainsFunc(p.Tiers, func(t Tier) bool { return t.Rates != (Rates{}) })
-}
-
 // StageDReason is gateway._stage_d_eligibility_reason for req and r, the
 // Result Evaluate gave for it. It reads req through the same schemaStrip as
 // Evaluate, so the route type it compares is the one the candidates were
@@ -1351,7 +1335,7 @@ func (s *Snapshot) StageDReason(in StageDInputs, req Request, r Result) (reason 
 		}
 	}
 	switch {
-	case !in.StandardEndpointPricing || s.FullySponsored(req, r):
+	case !in.StandardEndpointPricing:
 		return "pricing_kind", true
 	case r.ServiceTier == "priority" || r.ServiceTier == "auto":
 		return "service_tier", true

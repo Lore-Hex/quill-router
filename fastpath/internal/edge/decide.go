@@ -767,7 +767,7 @@ func Decide(in DecideInputs) Decided {
 		WorkspaceID: key.WorkspaceID, BootAccepted: true,
 		BootDeclaresHeartbeat: in.Request.Boot.Boot.DeclaresUsageHeartbeat,
 		Stream:                r.Streamed(), RouteType: r.Routing.RouteType,
-		CreditsOnly: true, StandardPricing: !snap.FullySponsored(req, res), ServiceTier: res.ServiceTier,
+		CreditsOnly: true, StandardPricing: true, ServiceTier: res.ServiceTier,
 		TypedSettlement: policy.AsyncSettle != nil && policy.AsyncSettle.TypedRecords,
 	})
 	if r.Streamed() {
