@@ -122,10 +122,24 @@ def _spoiled(change: Any) -> dict[str, Any]:
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(
         startTime=_z(START - dt.timedelta(seconds=1)))),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(endTime="soon")),
+    # A part of a second past the end is past it: nothing of a time is cut off.
+    _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(endTime="2026-12-21T12:10:00.001Z")),
+    _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(
+        startTime="2026-12-21T12:10:00.5Z", endTime="2026-12-21T12:10:00.25Z")),
+    # An answer to another query has series, labels and counts too.
+    _spoiled(lambda r: r["timeSeries"][0]["metric"].update(type="run.googleapis.com/request_count")),
+    _spoiled(lambda r: r["timeSeries"][0].pop("metric")),
+    _spoiled(lambda r: r["timeSeries"][0]["resource"].update(type="cloud_run_job")),
+    _spoiled(lambda r: r["timeSeries"][0]["resource"].pop("type")),
     [],
     "{",
+    # A member named twice: which of the two a reader takes is the reader's choice.
+    json.dumps(_response())[:-1] + ', "timeSeries": []}',
+    json.dumps(_response()).replace('"int64Value": "2"', '"int64Value": "0", "int64Value": "2"', 1),
 ], ids=["page", "errors", "unreachable", "empty", "no series", "twice", "no revision", "no labels", "no points",
-        "no interval", "no count", "number", "negative", "after", "before", "time", "list", "not json"])
+        "no interval", "no count", "number", "negative", "after", "before", "time", "a millisecond after",
+        "ends before it begins", "another metric", "no metric", "another resource", "no resource type", "list",
+        "not json", "two lists", "two counts"])
 def test_an_answer_that_is_not_whole_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], response: Any,
 ) -> None:
@@ -139,6 +153,12 @@ def test_a_point_with_a_fraction_of_a_second_is_read(tmp_path: Path) -> None:
     response["timeSeries"][0]["points"][0]["interval"] = {"startTime": "2026-12-21T12:05:00.250Z",
                                                          "endTime": "2026-12-21T12:05:00.250Z"}
     assert _run(tmp_path, response) == 0
+    # To the nanosecond, and with as few digits as it is written with.
+    response["timeSeries"][0]["points"][0]["interval"] = {"startTime": "2026-12-21T12:09:59.9Z",
+                                                         "endTime": "2026-12-21T12:09:59.999999999Z"}
+    assert _run(tmp_path, response) == 0
+    assert instances_left._point_time("2026-12-21T12:09:59.5Z")[1] == 500_000_000
+    assert instances_left._point_time("2026-12-21T12:09:59Z")[1] == 0
 
 
 @pytest.mark.parametrize("serving", [
@@ -157,6 +177,13 @@ def test_the_interval_is_after_the_deploy_and_settled(tmp_path: Path, capsys: py
     # Begun before the last deploy ended: an instance of then is not one of now.
     assert _run(tmp_path, _response(), after=START + dt.timedelta(seconds=1)) == 2
     assert _run(tmp_path, _response(), end=START) == 2
+    capsys.readouterr()
+    # An instance is sampled once a minute: a second, or nine minutes, could have no sample of one.
+    assert _run(tmp_path, _response(), start=START + dt.timedelta(seconds=1)) == 2
+    assert "shorter than ten minutes" in capsys.readouterr().err
+    assert _run(tmp_path, _response(), start=END - dt.timedelta(seconds=1)) == 2
+    assert _run(tmp_path, _response(), after=START - dt.timedelta(hours=1), start=START - dt.timedelta(minutes=5)) == 0
+    capsys.readouterr()
     # Its last five minutes may have samples yet to come.
     assert _run(tmp_path, _response(), now=END + dt.timedelta(seconds=299)) == 2
     assert "less than five minutes ago" in capsys.readouterr().err
@@ -178,3 +205,9 @@ def test_the_runbook_asks_for_what_this_reads() -> None:
     assert 'interval.startTime=$START' in step and 'interval.endTime=$END' in step
     assert 'scripts/fastpath/instances_left.py --serving serving.txt --after "$DEPLOYED" --start "$START" --end "$END"' in step
     assert "jq" not in step
+    # The two ends are of one reading of the clock, ten minutes apart: read
+    # twice, they could be a second less.
+    assert step.count("datetime.now") == 1 and "for m in (15, 5)" in step
+    assert "read -r START END < <(python3 -c" in step
+    # And the revisions that serve are read again after the gate, and are the same.
+    assert "cmp serving.txt serving-after.txt" in step

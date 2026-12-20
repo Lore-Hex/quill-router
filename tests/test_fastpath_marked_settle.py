@@ -662,7 +662,8 @@ def test_an_unmarked_row_of_a_workspace_with_marks_is_its_envelopes_own(
     # The hundredth is a stream that its id alone kept unmarked, and its settle says so
     # in the totals that a size's gate reads. Another's does not.
     counted = shape_counts.LEASED.pending()
-    assert shape_counts.HELD_BACK.totals() == ({"step=8": 1} if body["stream"] else {})
+    hour = dt.datetime.fromisoformat(marked.row().created_at).astimezone(dt.UTC)
+    assert shape_counts.HELD_BACK.totals() == ({f"step=8 admitted={hour:%Y-%m-%dT%H}": 1} if body["stream"] else {})
     assert sum(count for name, count in counted.items() if name.startswith("settle wire=")) == 1
 
 

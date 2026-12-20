@@ -298,6 +298,23 @@ def test_the_tallies_are_named_as_the_log_filters_read_them() -> None:
     ]
 
 
+def test_totals_by_the_hour_keep_their_last_names_and_the_others_keep_all() -> None:
+    """A tally whose names end in a time would grow for as long as its process
+    lives: it keeps the last so many by their text, and drops the others."""
+    totals = shape_counts.RunningTotals("by_hour", keep=3)
+    for name in ("t=02", "t=03", "t=01", "t=04", "t=04"):
+        totals.add(name)
+    assert totals.totals() == {"t=02": 1, "t=03": 1, "t=04": 2}
+    # One from before all that are kept is dropped as it is counted.
+    assert totals.add("t=00") == 1 and totals.totals() == {"t=02": 1, "t=03": 1, "t=04": 2}
+    assert totals.add("t=05") == 1 and totals.totals() == {"t=03": 1, "t=04": 2, "t=05": 1}
+    every = shape_counts.RunningTotals("every")
+    for number in range(200):
+        every.add(f"n={number}")
+    assert len(every.totals()) == 200 and every.keep is None
+    assert shape_counts.HEARTBEAT_RULES.keep is None and shape_counts.HELD_BACK.keep == 48
+
+
 def test_the_numbers_are_the_ones_the_runbook_states() -> None:
     """docs/runbooks/fastpath-terminal-counts.md: at most one line per tally a
     minute, at most 500 kinds plus `other`, each line under 3,500 bytes, under

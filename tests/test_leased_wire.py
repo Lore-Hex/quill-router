@@ -195,7 +195,7 @@ def test_a_leased_settle_is_counted_by_its_wire_its_age_and_its_streams_length()
 def _of_a_marked_workspace(*, held: bool = True, **changes: Any) -> Any:
     """A leased stream that froze its prices, of a workspace whose settles are marked."""
     return marks._authorization(
-        marks._first_of_share(zero=held), fastpath_envelope="sealed", created_at=CREATED, **changes)
+        marks._first_of_share(zero=held), **{"fastpath_envelope": "sealed", "created_at": CREATED, **changes})
 
 
 def test_a_settle_of_the_hundredth_is_counted_beside_its_settle() -> None:
@@ -206,11 +206,43 @@ def test_a_settle_of_the_hundredth_is_counted_beside_its_settle() -> None:
         leased_wire.settled(
             _of_a_marked_workspace(), wire=leased_wire.WIRE_ASYNC, settings=marks._settings(), arrived_at=_after(1))
         # In totals of its own, from the process's start, and not in the minute's
-        # counts, which are carried from one line to the next.
-        assert shape_counts.HELD_BACK.totals() == {"step=8": count}
+        # counts, which are carried from one line to the next. By the hour in
+        # which its request was admitted, whenever its settle is written.
+        assert shape_counts.HELD_BACK.totals() == {"step=8 admitted=2026-12-12T10": count}
         assert shape_counts.LEASED.pending() == {"settle wire=async-v1 age=live seq=0": count}
     assert shape_counts.LEASED.names is not None
     assert shape_counts.LEASED.names()("settle_held_back step=8") is False
+
+
+@pytest.mark.parametrize(("created", "name"), [
+    ("2026-12-12T10:59:59.999999Z", "step=8 admitted=2026-12-12T10"),
+    ("2026-12-12T11:00:00Z", "step=8 admitted=2026-12-12T11"),
+    # The hour is UTC's, whatever offset the time was written with.
+    ("2026-12-12T01:30:00+02:00", "step=8 admitted=2026-12-11T23"),
+    ("2026-12-31T23:30:00-01:00", "step=8 admitted=2027-01-01T00"),
+    ("2026-12-12T10:00:00", "step=8 admitted=2026-12-12T10"),
+    # Of one width, so the names are in the order of their hours.
+    ("0999-01-02T03:04:05Z", "step=8 admitted=0999-01-02T03"),
+])
+def test_the_hundredths_settle_is_counted_under_the_hour_of_its_admission(created: str, name: str) -> None:
+    """A size's gate takes the hours after its start (scripts/fastpath/close_off.py):
+    a settle that was admitted before it may have been compared before it."""
+    from scripts.fastpath import close_off
+
+    leased_wire.settled(
+        _of_a_marked_workspace(created_at=created), wire=leased_wire.WIRE_ASYNC, settings=marks._settings(),
+        arrived_at=_after(90_000))
+    assert shape_counts.HELD_BACK.totals() == {name: 1}
+    assert close_off.HELD_BACK_NAME.fullmatch(name)
+
+
+@pytest.mark.parametrize("created", [None, "", "soon", "2026-12-12"[:7]])
+def test_a_hundredths_settle_that_says_no_time_of_admission_is_in_no_hour(created: str | None) -> None:
+    """No hour is guessed for it: the gate's count is of what was surely admitted after the size began."""
+    leased_wire.settled(
+        _of_a_marked_workspace(created_at=created), wire=leased_wire.WIRE_ASYNC, settings=marks._settings(),
+        arrived_at=_after(1))
+    assert shape_counts.HELD_BACK.totals() == {} and sum(shape_counts.LEASED.pending().values()) == 1
 
 
 @pytest.mark.parametrize(("held", "changes", "options", "closed"), [

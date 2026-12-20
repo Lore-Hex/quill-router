@@ -1,32 +1,51 @@
 """Reads what closes off a counted day, or a size of a step, out of lines taken
-from the logs (docs/design/fast-admission-terminals.md, section 8, step 7 and
-section 8.1; docs/runbooks/fastpath-deploy.md, "Closing off a day, or a size").
+from the logs and answers taken from the store and the monitor
+(docs/design/fast-admission-terminals.md, section 8, step 7 and section 8.1;
+docs/runbooks/fastpath-deploy.md, "Closing off a day, or a size").
 
-    close_off.py windows --from S --through R [--day-end E] [--of N] [--too-large N] FILE
+    close_off.py age --end E FILE
+    close_off.py waiting FIRST LAST
+    close_off.py windows --from S --through R (--day-end E | --of N) [--too-large N] FILE
     close_off.py held-back --from S --to E [--short N] [--need N] FILE
+
+`age` reads Cloud Monitoring's answer for the `auditor` subscription's
+`oldest_unacked_message_age`, and passes when a sample taken at some time T
+after E is less than the time from E to T: the auditor has by then taken
+everything that the settle log had at E.
+
+`waiting` reads two answers of the close-off's read of the store, as gcloud
+printed them with `--format=json`: the first one that was whole, and the last.
+It passes when the last has no row that says `undecided`, and no pack that
+waited in the first waits in the last. It prints counts, and no id.
 
 `windows` reads the record comparer's lines, one for each ten minutes of
 settles, each with the time of its log entry before a tab:
 
     gcloud logging read ... --format='value(timestamp,jsonPayload.MESSAGE)'
 
-Every window from the one S is in to the one R is in counts. Each counts once,
-by the last of its lines that say `complete=true`, and one with no such line
-is missing. What is wrong is summed over them all; what there is, the settles
-compared and those timed, over those before `--day-end` alone. A record that
+S is the start of a window. Every window from it to the one R is in counts.
+Each counts once, by the last of its lines that say `complete=true`, and one
+with no such line is missing. What is wrong is summed over them all. A day
+(`--day-end`) is 24 hours from S to E, both the start of a window; what there
+is of it, the settles compared and those timed, is of its own windows alone,
+and it has a thousand compared. A size (`--of N`, the marked rows that the
+auditor wrote in it) has as many compared as were written and the ten of the
+hundredth beside them, and no more than a hundredth of N late. A record that
 Python sent short was not compared, and there may be none but those that a
 service named as too large: `--too-large` says how many were.
 
 `held-back` reads the lines of the routers' `settle_held_back` totals. A
-process writes its totals whole each minute, so what it counted between two of
-its lines is their difference. For each process that is from its first line at
-or after S to its last before E, which leaves out what it counted before
-the one and after the other: the sum is no more than was held back in that
-time, and a line that the read lost only lowers it.
+process writes its totals whole each minute, by the hour in which each settle's
+request was admitted. Of each process the last line before E is taken, and of
+that the hours that began ten minutes or more after S: the lease let such a
+settle win after it admitted the request, so it was compared in a window of
+the size's, though a router's clock be minutes off. The sum is no more than
+were held back and compared in the size, and a line that the read lost only
+lowers it.
 
-A line that begins as one of the kind asked for and is not one whole, or says
-what cannot be, refuses the read (exit 2): nothing is summed around it. Exit 1
-is a read that was made and does not pass; 0 is one that does.
+An input that is not whole, or says what cannot be, refuses the read (exit 2):
+nothing is summed around it. Exit 1 is a read that was made and does not pass;
+0 is one that does.
 """
 
 from __future__ import annotations
@@ -54,7 +73,13 @@ WINDOW_LINE = re.compile(
     + " ".join(rf"{name}=(?P<{name}>\S+)" if name in WORDS else rf"{name}=(?P<{name}>\d+)" for name in COUNTS)
     + r" complete=(?P<complete>true|false)"
 )
-ENTRY_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z")
+ENTRY_TIME = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z")
+# A count that is a part of another, in every line.
+PARTS = (
+    ("short_load", "short"), ("short_timed", "short"), ("short_timed", "timed"),
+    ("short_over_30s", "short_timed"), ("short_over_30s", "over_30s"),
+    ("over_2m", "over_30s"), ("over_30s", "timed"), ("p99_ms", "max_ms"),
+)  # fmt: skip
 # What is wrong, wherever in the windows that count it is.
 WRONG = ("differing", "record_missing", "row_missing", "untimed", "over_2m")
 # A difference that any of a window's lines has is one to explain, though a
@@ -67,7 +92,19 @@ HELD_BACK_LINE = re.compile(
     r"INFO trusted_router\.services\.shape_counts metric=settle_held_back process=(?P<process>[0-9a-f]{16}) "
     r"last=(?P<last>[01]) at_ms=(?P<at_ms>\d{1,15}) totals=(?P<totals>\{.*\})"
 )
-HELD_BACK_NAME = "step=8"
+# src/trusted_router/services/leased_wire.py, settled: the hour of admission.
+HELD_BACK_NAME = re.compile(r"step=8 admitted=(\d{4}-\d{2}-\d{2}T\d{2})")
+# How far a router's clock may be from the store's, and more.
+CLOCK_SECONDS = 600
+# Section 8.1: what a gate's day compared, and what a size's hundredth did.
+DAY_NEED = 1000
+HELD_BACK_NEED = 10
+# Cloud Monitoring: a whole answer says nothing under these.
+NOT_WHOLE = ("nextPageToken", "executionErrors", "unreachable")
+AGE_METRIC = "pubsub.googleapis.com/subscription/oldest_unacked_message_age"
+# The close-off's read of the store: its columns, and what a row says.
+READ_FIELDS = ("what", "workspace_id", "lease_id", "authorization_id", "commit_version")
+READ_KINDS = ("undecided", "waiting")
 
 
 class Refused(Exception):
@@ -87,6 +124,32 @@ def _stamp(when: dt.datetime) -> str:
     return when.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    names = [name for name, _ in pairs]
+    if len(set(names)) != len(names):
+        raise Refused("a JSON object that names a member twice")
+    return dict(pairs)
+
+
+def _json(text: str, what: str) -> Any:
+    """JSON in which no object names a member twice: a reader that took the
+    last of two would pass over the first."""
+    try:
+        return json.loads(text, object_pairs_hook=_members)
+    except ValueError as exc:
+        raise Refused(f"{what}: not JSON") from exc
+
+
+def _entry(entry: str, number: int) -> str:
+    """A log entry's time as text that sorts by time: a fraction of any length
+    is filled to nine digits."""
+    found = ENTRY_TIME.fullmatch(entry)
+    if not found:
+        raise Refused(f"line {number}: no time of its log entry before a tab")
+    instant(found[1] + "Z")
+    return f"{found[1]}.{found[2] or '':0<9}"
+
+
 def window_of(when: dt.datetime) -> dt.datetime:
     """The start of the ten minutes that an instant is in."""
     seconds = int(when.timestamp())
@@ -101,8 +164,9 @@ def read_windows(lines: Iterable[str]) -> dict[dt.datetime, list[tuple[str, dict
         if WINDOW_MARK not in line:
             continue
         entry, tab, message = line.partition("\t")
-        if not tab or not ENTRY_TIME.fullmatch(entry):
+        if not tab:
             raise Refused(f"line {number}: no time of its log entry before a tab")
+        at = _entry(entry, number)
         found = WINDOW_LINE.search(message)
         if not found or found.end() != len(message) or message.count(WINDOW_MARK) != 1:
             raise Refused(f"line {number}: not one whole window line")
@@ -115,20 +179,26 @@ def read_windows(lines: Iterable[str]) -> dict[dt.datetime, list[tuple[str, dict
             raise Refused(f"line {number}: not a window of ten minutes from a tenth minute")
         if fields["timed"] + fields["untimed"] != fields["settles"]:
             raise Refused(f"line {number}: timed and untimed are not its settles")
-        if fields["short_load"] > fields["short"] or fields["short_timed"] > fields["timed"]:
-            raise Refused(f"line {number}: more of a part than of its whole")
-        if fields["short_over_30s"] > min(fields["over_30s"], fields["short_timed"]):
-            raise Refused(f"line {number}: more of a part than of its whole")
+        # fastpath/internal/auditor/compare.go, count: each is a part of the other.
+        for part, whole in PARTS:
+            if fields[part] > fields[whole]:
+                raise Refused(f"line {number}: more {part} than {whole}")
+        if fields["over_30s"] and fields["max_ms"] < 30_000 or fields["over_2m"] and fields["max_ms"] <= 120_000:
+            raise Refused(f"line {number}: a late settle, and no time as long")
         if fields["complete"] and (
             fields["settles"]
             != fields["compared"] + fields["record_missing"] + fields["row_missing"] + fields["short"]
             or fields["compared"] != fields["equal"] + fields["harmless"] + fields["differing"]
         ):
             raise Refused(f"line {number}: a complete window whose counts do not add up")
-        # The entry's time orders a window's lines: a fraction of any length
-        # sorts as text once it is filled to nine digits.
-        whole, _, fraction = entry[:-1].partition(".")
-        windows.setdefault(start, []).append((f"{whole}.{fraction:0<9}", fields))
+        # The entry's time orders a window's lines. The same line read twice is
+        # one, and two of one time that differ have no order.
+        lines_of = windows.setdefault(start, [])
+        same = [other for when, other in lines_of if when == at]
+        if any(other != fields for other in same):
+            raise Refused(f"line {number}: two lines of one window and one time that differ")
+        if not same:
+            lines_of.append((at, fields))
     return windows
 
 
@@ -141,10 +211,19 @@ def close_windows(
     of: int | None = None,
     too_large: int = 0,
 ) -> dict[str, Any]:
+    if (day_end is None) == (of is None):
+        raise Refused("one of --day-end, for a day, and --of, for a size, is needed")
+    if window_of(start) != start:
+        raise Refused("--from is not the start of a window: a tenth minute, and no seconds")
     if through < start:
         raise Refused("--through is before --from")
-    if day_end is not None and not start < day_end <= through:
-        raise Refused("--day-end is not after --from and at or before --through")
+    if day_end is not None:
+        # A day's own windows are whole ones, and a day is no shorter, so that
+        # nothing from outside it is counted as of it.
+        if (day_end - start).total_seconds() != 86_400:
+            raise Refused("--day-end is not 24 hours after --from")
+        if through < day_end:
+            raise Refused("--through is before --day-end")
     numbers = [name for name in COUNTS if name not in WORDS]
     sums = dict.fromkeys(numbers, 0)
     in_day = dict.fromkeys(("settles", "compared", "timed", "short_timed"), 0)
@@ -191,6 +270,12 @@ def close_windows(
         faults.append("nothing to take the share that was ready in time of")
     elif late * 100 > whole:
         faults.append(f"{late} of {whole} were ready after 30 seconds: more than a hundredth")
+    if of is None and in_day["compared"] < DAY_NEED:
+        faults.append(f"{in_day['compared']} were compared in the day, of {DAY_NEED} needed")
+    if of is not None and sums["compared"] < of + HELD_BACK_NEED:
+        faults.append(
+            f"{sums['compared']} were compared, fewer than the {of} written and the {HELD_BACK_NEED} of the hundredth"
+        )
     return {
         "from": _stamp(window_of(start)),
         "through": _stamp(last),
@@ -206,9 +291,9 @@ def close_windows(
     }
 
 
-def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, bool, dict[str, int]]]]:
-    """Each process's lines, as (its time, whether its last, its totals), by time."""
-    processes: dict[str, set[tuple[int, bool, str]]] = {}
+def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, dict[str, int]]]]:
+    """Each process's lines, as (its time, its totals by the hour of admission), by time."""
+    processes: dict[str, set[tuple[int, str]]] = {}
     for number, raw in enumerate(lines, 1):
         line = raw.rstrip("\n")
         if HELD_BACK_MARK not in line:
@@ -216,60 +301,75 @@ def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, bool, dict
         found = HELD_BACK_LINE.fullmatch(line)
         if not found:
             raise Refused(f"line {number}: not one whole line of the totals")
-        try:
-            totals = json.loads(found["totals"])
-        except ValueError as exc:
-            raise Refused(f"line {number}: totals that are not JSON") from exc
+        totals = _json(found["totals"], f"line {number}: its totals")
         if not isinstance(totals, dict) or not all(
             type(count) is int and count >= 0 for count in totals.values()
         ):
             raise Refused(f"line {number}: totals that are not counts by name")
+        for name in totals:
+            hour = HELD_BACK_NAME.fullmatch(name)
+            if not hour:
+                raise Refused(f"line {number}: a name that is not a step's hour of admission: {name!r}")
+            instant(hour[1] + ":00:00Z")
         # As text, so that the same line read twice is one.
-        processes.setdefault(found["process"], set()).add(
-            (int(found["at_ms"]), found["last"] == "1", json.dumps(totals, sort_keys=True))
-        )
-    out: dict[str, list[tuple[int, bool, dict[str, int]]]] = {}
+        processes.setdefault(found["process"], set()).add((int(found["at_ms"]), json.dumps(totals, sort_keys=True)))
+    out: dict[str, list[tuple[int, dict[str, int]]]] = {}
     for process, seen in processes.items():
-        # By time, and two of one millisecond by how much they have: the
-        # totals only grow, so that is the order they were written in.
+        # By time, and two of one millisecond by their last hour and how much
+        # they have: the totals only grow, so that is the order they were
+        # written in.
         ordered = sorted(
-            ((at, last, json.loads(text)) for at, last, text in seen),
-            key=lambda line: (line[0], sum(line[2].values())),
+            ((at, json.loads(text)) for at, text in seen),
+            key=lambda line: (line[0], max(line[1], default=""), sum(line[1].values())),
         )
-        for (_, _, before), (_, _, after) in zip(ordered, ordered[1:], strict=False):
-            if any(after.get(name, 0) < count for name, count in before.items()):
-                raise Refused(f"process {process}: totals that fall")
+        for (_, before), (_, after) in zip(ordered, ordered[1:], strict=False):
+            # A process keeps its last hours only (shape_counts.HELD_BACK_HOURS),
+            # so an hour may go, but only one before every hour that stayed.
+            first = min(after, default="")
+            for name, count in before.items():
+                if after.get(name, count if name < first else -1) < count:
+                    raise Refused(f"process {process}: totals that fall")
         out[process] = ordered
     return out
 
 
 def close_held_back(
-    processes: dict[str, list[tuple[int, bool, dict[str, int]]]],
+    processes: dict[str, list[tuple[int, dict[str, int]]]],
     *,
     start: dt.datetime,
     end: dt.datetime,
     short: int = 0,
-    need: int = 10,
-    name: str = HELD_BACK_NAME,
+    need: int = HELD_BACK_NEED,
 ) -> dict[str, Any]:
+    if window_of(start) != start:
+        raise Refused("--from is not the start of a window: a tenth minute, and no seconds")
     if end <= start:
         raise Refused("--to is not after --from")
     if short < 0 or need < 0:
         raise Refused("--short and --need are counts")
-    first_ms, last_ms = int(start.timestamp() * 1000), int(end.timestamp() * 1000)
+    # The first hour that began a clock's error or more after the size did.
+    guarded = int((start + dt.timedelta(seconds=CLOCK_SECONDS)).timestamp())
+    first = dt.datetime.fromtimestamp(guarded + -guarded % 3600, tz=dt.UTC)
+    first_name, last_ms = f"step=8 admitted={first:%Y-%m-%dT%H}", int(end.timestamp() * 1000)
     held = counted = 0
     for lines in processes.values():
         # A line's time is cut to the millisecond, so one of the end's own
         # millisecond may be of after it.
-        within = [totals for at, _, totals in lines if first_ms <= at < last_ms]
-        if len(within) >= 2:
+        before = [totals for at, totals in lines if at < last_ms]
+        if before:
             counted += 1
-            held += within[-1].get(name, 0) - within[0].get(name, 0)
+            # A name's text orders it by its hour. No request was admitted in an
+            # hour that began at the end or after it, by a clock that is right.
+            held += sum(
+                count for name, count in before[-1].items()
+                if name >= first_name and instant(name.rpartition("=")[2] + ":00:00Z") < end
+            )
     compared = held - short
     faults = [] if compared >= need else [f"{compared} held back and compared at least, of {need} needed"]
     return {
         "from": _stamp(start),
         "to": _stamp(end),
+        "hours_from": _stamp(first),
         "processes": len(processes),
         "counted_processes": counted,
         "held_back_at_least": held,
@@ -278,6 +378,101 @@ def close_held_back(
         "need": need,
         "faults": faults,
     }
+
+
+Waiting = tuple[int, set[tuple[str, str, str]]]
+
+
+def read_store(text: str, what: str) -> Waiting:
+    """How many rows of the close-off's read say `undecided`, and the packs that wait."""
+    data = _json(text, what)
+    fields = data.get("metadata", {}).get("rowType", {}).get("fields") if isinstance(data, dict) else None
+    if not isinstance(fields, list) or [
+        field.get("name") if isinstance(field, dict) else None for field in fields
+    ] != list(READ_FIELDS):
+        raise Refused(f"{what}: not an answer of the close-off's read, with its five columns")
+    rows = data.get("rows", [])
+    if not isinstance(rows, list):
+        raise Refused(f"{what}: rows that are not a list")
+    undecided = 0
+    waiting: set[tuple[str, str, str]] = set()
+    for row in rows:
+        if not isinstance(row, list) or len(row) != len(READ_FIELDS) or row[0] not in READ_KINDS:
+            raise Refused(f"{what}: a row that is not one of the read's")
+        kind, workspace, lease, authorization, version = row
+        if not all(isinstance(value, str) and value for value in (workspace, lease)):
+            raise Refused(f"{what}: a row without its lease")
+        if kind == "undecided":
+            if not isinstance(authorization, str) or not authorization:
+                raise Refused(f"{what}: an undecided row without its authorization")
+            undecided += 1
+        elif not isinstance(version, str) or not re.fullmatch(r"\d{1,19}", version):
+            raise Refused(f"{what}: a pack that waits without its version")
+        elif (workspace, lease, version) in waiting:
+            raise Refused(f"{what}: a pack that waits twice")
+        else:
+            waiting.add((workspace, lease, version))
+    return undecided, waiting
+
+
+def close_waiting(first: Waiting, last: Waiting) -> dict[str, Any]:
+    still = len(first[1] & last[1])
+    faults = [f"{last[0]} rows of a drain log from before the end are in no pack"] if last[0] else []
+    faults += [f"{still} packs that waited in the first read wait in the last"] if still else []
+    return {
+        "first_undecided": first[0],
+        "first_waiting": len(first[1]),
+        "last_undecided": last[0],
+        "last_waiting": len(last[1]),
+        "still_waiting": still,
+        "faults": faults,
+    }
+
+
+def close_age(data: Any, *, end: dt.datetime) -> dict[str, Any]:
+    """The first sample after the end that is less than the time since it."""
+    if not isinstance(data, dict):
+        raise Refused("the answer is not a JSON object")
+    for name in NOT_WHOLE:
+        if data.get(name):
+            raise Refused(f"the answer is not whole: it has {name}")
+    series = data.get("timeSeries")
+    if not isinstance(series, list) or len(series) != 1 or not isinstance(series[0], dict):
+        raise Refused("the answer is not one time series")
+    metric, resource = series[0].get("metric"), series[0].get("resource")
+    if not isinstance(metric, dict) or metric.get("type") != AGE_METRIC:
+        raise Refused("the time series is not of the oldest message's age")
+    labels = resource.get("labels") if isinstance(resource, dict) else None
+    if (
+        not isinstance(resource, dict)
+        or not isinstance(labels, dict)
+        or resource.get("type") != "pubsub_subscription"
+        or labels.get("subscription_id") != "auditor"
+    ):
+        raise Refused("the time series is not of the auditor's subscription")
+    points = series[0].get("points")
+    if not isinstance(points, list) or not points:
+        raise Refused("the time series has no points")
+    samples = []
+    for point in points:
+        interval = point.get("interval") if isinstance(point, dict) else None
+        value = point.get("value") if isinstance(point, dict) else None
+        taken = interval.get("endTime") if isinstance(interval, dict) else None
+        age = value.get("int64Value") if isinstance(value, dict) else None
+        found = ENTRY_TIME.fullmatch(taken) if isinstance(taken, str) else None
+        if not found or not isinstance(age, str) or not re.fullmatch(r"\d{1,12}", age):
+            raise Refused("a point without its time or its age in whole seconds")
+        # Cut to the second, which makes the time since the end no longer.
+        samples.append((instant(found[1] + "Z"), int(age)))
+    passing = sorted(
+        (taken, age) for taken, age in samples if taken > end and age < (taken - end).total_seconds()
+    )
+    result: dict[str, Any] = {"end": _stamp(end), "samples": len(samples)}
+    if passing:
+        taken, age = passing[0]
+        result |= {"at": _stamp(taken), "age_seconds": age, "since_end_seconds": int((taken - end).total_seconds())}
+    result["faults"] = [] if passing else ["no sample after the end is less than the time since it"]
+    return result
 
 
 def _count(text: str) -> int:
@@ -289,6 +484,12 @@ def _count(text: str) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
+    age = commands.add_parser("age")
+    age.add_argument("--end", required=True)
+    age.add_argument("file")
+    waiting = commands.add_parser("waiting")
+    waiting.add_argument("first")
+    waiting.add_argument("last")
     windows = commands.add_parser("windows")
     windows.add_argument("--from", dest="start", required=True)
     windows.add_argument("--through", required=True)
@@ -300,15 +501,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     held.add_argument("--from", dest="start", required=True)
     held.add_argument("--to", required=True)
     held.add_argument("--short", type=_count, default=0)
-    held.add_argument("--need", type=_count, default=10)
+    held.add_argument("--need", type=_count, default=HELD_BACK_NEED)
     held.add_argument("file")
     args = parser.parse_args(argv)
+
+    def text(path: str) -> str:
+        with open(path, encoding="utf-8", errors="strict") as fh:
+            return fh.read()
+
     try:
-        with open(args.file, encoding="utf-8", errors="strict") as fh:
-            lines = fh.read().split("\n")
-        if args.command == "windows":
+        if args.command == "age":
+            result = close_age(_json(text(args.file), "the answer"), end=instant(args.end))
+        elif args.command == "waiting":
+            result = close_waiting(
+                read_store(text(args.first), "the first read"), read_store(text(args.last), "the last read")
+            )
+        elif args.command == "windows":
             result = close_windows(
-                read_windows(lines),
+                read_windows(text(args.file).split("\n")),
                 start=instant(args.start),
                 through=instant(args.through),
                 day_end=instant(args.day_end) if args.day_end else None,
@@ -317,7 +527,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         else:
             result = close_held_back(
-                read_held_back(lines),
+                read_held_back(text(args.file).split("\n")),
                 start=instant(args.start),
                 end=instant(args.to),
                 short=args.short,

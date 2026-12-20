@@ -205,7 +205,7 @@ def test_worker_plan_rejects_a_switch_it_cannot_read(name, entry):
 @pytest.mark.parametrize("hotfix", [None, "false", "true"])
 @pytest.mark.parametrize("failure,network,subnet", [
     ("", None, None), ("", "worker-network", "worker-subnet"), ("", "", ""),
-    *((failure, None, None) for failure in ("ci", "ci_pending", "ci_pull_request", "bake", "mutex", "held", "public", "enabled_worker", "idle", "missing_mutex", "wrong_cloud", "held_region", "other_region")),
+    *((failure, None, None) for failure in ("ci", "ci_pending", "ci_pull_request", "bake", "mutex", "held", "public", "enabled_worker", "idle", "missing_mutex", "wrong_cloud", "held_region", "other_region", "lost_value", "lost_bool")),
 ])
 def test_deploy_executes_gates_and_worker_only_commands(tmp_path, monkeypatch, failure, network, subnet, hotfix):
     harness = DeployScriptHarness(tmp_path)
@@ -227,9 +227,15 @@ def test_deploy_executes_gates_and_worker_only_commands(tmp_path, monkeypatch, f
     namespace = {}
     exec(compile(plan_config, "settle_drain_config.py", "exec"), namespace)  # noqa: S102 - repository config
     plan = namespace["worker_plan"](router)
+    # As Cloud Run describes the revision: a plain entry that is empty has no
+    # "value" member (the marks' workspaces, while nobody is marked).
+    assert plan["env"]["TR_FASTPATH_SETTLE_MARK_WORKSPACES"] == ""
+    lost = {"lost_value": "TR_RELEASE", "lost_bool": "TR_FASTPATH_MARKED_SETTLES"}.get(failure)
     actual = {"spec": {"serviceAccountName": plan["service_account"], "containers": [
-        {"image": plan["image"], "env": [{"name": k, "value": v} for k, v in plan["env"].items()] +
+        {"image": plan["image"], "env": [{"name": k, **({"value": v} if v and k != lost else {})}
+                                         for k, v in plan["env"].items()] +
          [{"name": k, "valueFrom": {"secretKeyRef": v}} for k, v in plan["secrets"].items()]}]}}
+    assert {"name": "TR_FASTPATH_SETTLE_MARK_WORKSPACES"} in actual["spec"]["containers"][0]["env"]
     def service(name):
         return json.dumps({"status": {"traffic": [{"percent": 100, "revisionName": name}]}})
     responses = (
@@ -266,11 +272,13 @@ def test_deploy_executes_gates_and_worker_only_commands(tmp_path, monkeypatch, f
         assert "held: settle-drain worker not deployed" in run.stdout
         assert not run.calls, summarise(run)
         return
-    if failure in {"bake", "mutex", "public", "missing_mutex", "wrong_cloud"} or (
+    if failure in {"bake", "mutex", "public", "missing_mutex", "wrong_cloud", "lost_value", "lost_bool"} or (
         failure in {"ci", "ci_pending", "ci_pull_request"} and hotfix != "true"
     ):
         assert run.returncode != 0, summarise(run)
-        assert len(deploys) == (1 if failure == "public" else 0)
+        # What is checked of the worker after it is deployed fails the deploy:
+        # a setting that came back empty where the plan has a value, too.
+        assert len(deploys) == (1 if failure in {"public", "lost_value", "lost_bool"} else 0)
         if failure in {"missing_mutex", "wrong_cloud"}:
             assert not run.calls, summarise(run)
         return

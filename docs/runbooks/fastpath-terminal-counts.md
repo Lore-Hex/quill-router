@@ -343,12 +343,19 @@ While settles can be marked (`TR_FASTPATH_MARKED_SETTLES`), each process also
 writes, once a minute, how many settles of a step's hundredth it has written
 since it started: a row of a workspace whose settles are marked, which would
 have been marked but for its id (`services/fastpath_marks.py`, `held_back_of`).
-As `heartbeat_rules` above, the line is whole each time and is written though
-nothing was counted, and `last=1` says that the server had drained:
+Each is counted under the UTC hour in which its request was admitted (the row's
+`created_at`), whenever its settle is written. As `heartbeat_rules` above, the
+line is whole each time and is written though nothing was counted, and `last=1`
+says that the server had drained:
 
 ```text
-INFO trusted_router.services.shape_counts metric=settle_held_back process=<hex> last=<0|1> at_ms=<epoch> totals={"step=8":<n>}
+INFO trusted_router.services.shape_counts metric=settle_held_back process=<hex> last=<0|1> at_ms=<epoch> totals={"step=8 admitted=2026-12-21T14":<n>,"step=8 admitted=2026-12-21T15":<n>}
 ```
+
+A process keeps its last 48 hours' names, by their text, and drops the ones
+before: the line stays under its limit however long the process lives, and a
+size reads no hour that old. A row that says no time of admission is counted
+under no hour.
 
 A row admitted before its workspace was marked, and settled after, is counted
 too: Python wrote it the same. One counted as `settle_already_decided` is not
@@ -359,15 +366,19 @@ size's deploy of the routers and of the worker it counts by the list before,
 which leaves some out and adds none.
 
 A size of step 8 needs ten of them compared (`fastpath-deploy.md`, "A size has
-its numbers"). What a process counted between two of its lines is their
-difference, so a time span has ends that a line's own time (`at_ms`) says, which
-no count that is carried from one minute's line to the next has.
-`scripts/fastpath/close_off.py held-back` takes, for each process, its last line
-before the span's end less its first at or after the span's start, and
-refuses the read if any line is not whole or a process's totals fall. What a
-process counted before the one line or after the other is left out, and a line
-that the read lost only lowers the sum: it is of no more than were held back in
-that time, never a share.
+its numbers"). The comparer's windows are by when a lease's pack was done, and
+a settle's row may be written long after that, so the time at which a settle
+was counted says nothing of the window it was compared in. Its admission does:
+a lease lets a settle win only after it admitted the request, so one admitted
+after a size began was compared in a window of that size.
+`scripts/fastpath/close_off.py held-back` takes, for each process, its last
+line before the size's end, and of it the hours that began ten minutes or more
+after the size's start (the ten minutes are for a router's clock) and before
+its end. It refuses the read if any line is not whole, if a name is not a
+step's and an hour's, or if a process's totals fall, but for the oldest hours,
+which a process drops. A settle admitted in the hour in which the size began
+is left out, and a line that the read lost only lowers the sum: it is of no
+more than were held back and compared in that size, never a share.
 
 ## The edge's line
 

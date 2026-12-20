@@ -353,10 +353,16 @@ class RunningTotals:
     two lines, never their sum. One that arrived and has no end in a line was in
     flight then. A process whose lines stop without that last one has counts that
     nothing tells of. So one that compares (`on`) writes its line though it has
-    counted nothing yet: an idle one that drained is told from one that was ended."""
+    counted nothing yet: an idle one that drained is told from one that was ended.
 
-    def __init__(self, metric: str) -> None:
+    `keep` is for names that end in a time, which grow in number as a process
+    lives: only that many are kept, the last by their text, so the line stays
+    under LINE_BYTES. A name that was dropped is of longer ago than any reader
+    takes."""
+
+    def __init__(self, metric: str, *, keep: int | None = None) -> None:
         self.metric = metric
+        self.keep = keep
         self.on = False
         self.last = False
         self._lock = threading.Lock()
@@ -366,6 +372,9 @@ class RunningTotals:
         """Count one, and say how many of its name there are now."""
         with self._lock:
             self._totals[name] = number = self._totals.get(name, 0) + 1
+            if self.keep is not None and len(self._totals) > self.keep:
+                for old in sorted(self._totals)[: len(self._totals) - self.keep]:
+                    del self._totals[old]
             return number
 
     def totals(self) -> dict[str, int]:
@@ -959,10 +968,14 @@ def _once(make: Callable[[], Callable[[str], bool]]) -> Callable[[], Callable[[s
 PROCESS = secrets.token_hex(8)
 HEARTBEAT_RULES = RunningTotals("heartbeat_rules")
 # services/leased_wire.py: the settles of a step's hundredth that this process
-# wrote. A size's gate takes the difference of two of a process's lines
-# (scripts/fastpath/close_off.py), which a minute's count that is carried from
-# one line to the next cannot give.
-HELD_BACK = RunningTotals("settle_held_back")
+# wrote, by the hour in which each was admitted. A size's gate takes a
+# process's last line before the size's end (scripts/fastpath/close_off.py),
+# which a minute's count that is carried from one line to the next cannot
+# give, and of it the hours that began after the size did: a settle that was
+# admitted then was compared in a window of the size's. Two days of hours are
+# more than a size lasts.
+HELD_BACK_HOURS = 48
+HELD_BACK = RunningTotals("settle_held_back", keep=HELD_BACK_HOURS)
 ALL: tuple[MinuteCounts, ...] = ()
 FLUSHER = Flusher(lambda: (*ALL, HEARTBEAT_RULES, HELD_BACK))
 SETTLES = MinuteCounts("settle_shapes", names=_once(settle_names))

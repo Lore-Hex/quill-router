@@ -10,10 +10,11 @@ them: `service/region revision ...`. T is when the last deploy ended.
 
 The read is refused (exit 2), and shows nothing, when the answer is not whole
 (another page, an error of the query's, a place that could not be reached),
-when a point is outside the interval or has no count, when the interval began
-before the last deploy ended, and when it ends less than five minutes ago,
-whose samples may not have arrived: an instance that the answer left out is
-not one that is gone.
+when it is of another metric, when a point is outside the interval or has no
+count, when the interval began before the last deploy ended, when it is
+shorter than ten minutes, and when it ends less than five minutes ago, whose
+samples may not have arrived: an instance that the answer left out is not one
+that is gone.
 
 Exit 1 is a read that was made and does not pass: an instance of another
 revision, an instance of a service or region that the loop did not print, or
@@ -32,12 +33,20 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any, TextIO
 
 INSTANT = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"
-POINT_TIME = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d{1,9})?Z")
+POINT_TIME = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z")
+METRIC = "run.googleapis.com/container/instance_count"
+RESOURCE = "cloud_run_revision"
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 # A whole response says nothing under these.
 NOT_WHOLE = ("nextPageToken", "executionErrors", "unreachable")
 # Samples of the last minutes may not have arrived.
 SETTLED_SECONDS = 300
+# An instance is sampled once a minute: a shorter time could have no sample of one.
+INTERVAL_SECONDS = 600
+
+# A time and what is after its second, in nanoseconds: nothing is cut off, so a
+# point a part of a second past the end is past it.
+Moment = tuple[dt.datetime, int]
 
 Key = tuple[str, str]
 
@@ -55,14 +64,22 @@ def instant(text: str) -> dt.datetime:
         raise Refused(f"not a time: {text!r}") from exc
 
 
-def _point_time(raw: Any) -> dt.datetime:
+def _point_time(raw: Any) -> Moment:
     found = POINT_TIME.fullmatch(raw) if isinstance(raw, str) else None
     if not found:
         raise Refused(f"a point's time that is not one: {raw!r}")
     try:
-        return dt.datetime.strptime(found[1], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.UTC)
+        second = dt.datetime.strptime(found[1], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.UTC)
     except ValueError as exc:
         raise Refused(f"a point's time that is not one: {raw!r}") from exc
+    return second, int(f"{found[2] or '':0<9}")
+
+
+def _members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    names = [name for name, _ in pairs]
+    if len(set(names)) != len(names):
+        raise Refused("the response names a member of an object twice")
+    return dict(pairs)
 
 
 def read_serving(lines: Iterable[str], *, expect: int) -> dict[Key, str]:
@@ -97,13 +114,17 @@ def read_response(data: Any, *, start: dt.datetime, end: dt.datetime) -> dict[tu
     most: dict[tuple[str, str, str], int] = {}
     for entry in series:
         resource = entry.get("resource") if isinstance(entry, dict) else None
+        metric = entry.get("metric") if isinstance(entry, dict) else None
         labels = resource.get("labels") if isinstance(resource, dict) else None
-        if not isinstance(labels, dict):
+        if not isinstance(resource, dict) or not isinstance(labels, dict):
             raise Refused("a time series without its resource's labels")
-        names = tuple(labels.get(name) for name in ("service_name", "location", "revision_name"))
+        # An answer to another query has series and labels too.
+        if not isinstance(metric, dict) or metric.get("type") != METRIC or resource.get("type") != RESOURCE:
+            raise Refused("a time series that is not of a revision's instances")
+        names = [labels.get(name) for name in ("service_name", "location", "revision_name")]
         if not all(isinstance(name, str) and NAME.fullmatch(name) for name in names):
             raise Refused(f"a time series that does not say whose it is: {labels!r}")
-        key = (names[0], names[1], names[2])
+        key = (str(names[0]), str(names[1]), str(names[2]))
         if key in most:
             raise Refused(f"two time series of {'/'.join(key)}: the answer was not summed by revision")
         points = entry.get("points")
@@ -117,7 +138,7 @@ def read_response(data: Any, *, start: dt.datetime, end: dt.datetime) -> dict[tu
                 raise Refused(f"{'/'.join(key)} has a point without its interval or value")
             begins = _point_time(interval.get("startTime", interval.get("endTime")))
             ends = _point_time(interval.get("endTime"))
-            if not start <= begins <= ends <= end:
+            if not (start, 0) <= begins <= ends <= (end, 0):
                 raise Refused(f"{'/'.join(key)} has a point outside the interval asked for")
             count = value.get("int64Value")
             if not isinstance(count, str) or not re.fullmatch(r"\d{1,9}", count):
@@ -159,12 +180,14 @@ def main(
         after, start, end = instant(args.after), instant(args.start), instant(args.end)
         if not after <= start < end:
             raise Refused("the interval begins before the last deploy ended, or does not end after it begins")
+        if (end - start).total_seconds() < INTERVAL_SECONDS:
+            raise Refused("the interval is shorter than ten minutes")
         if (now() - end).total_seconds() < SETTLED_SECONDS:
             raise Refused("the interval ends less than five minutes ago: its samples may not have arrived")
         with open(args.serving, encoding="utf-8") as fh:
             serving = read_serving(fh.read().split("\n"), expect=args.expect)
         try:
-            data = json.load(stdin if stdin is not None else sys.stdin)
+            data = json.load(stdin if stdin is not None else sys.stdin, object_pairs_hook=_members)
         except ValueError as exc:
             raise Refused("the response is not JSON") from exc
         result = close(serving, read_response(data, start=start, end=end))
