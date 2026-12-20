@@ -4949,6 +4949,21 @@ def test_running_totals_are_written_whole_each_minute_and_once_more_at_the_end(
     assert re.fullmatch("[0-9a-f]{16}", shape_counts.PROCESS)
 
 
+def test_totals_have_whatever_came_before_the_time_they_give(
+    logs: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rules = shape_counts.HEARTBEAT_RULES
+    rules.add("arrived")
+
+    def now() -> int:
+        rules.add("arrived")
+        return 1_788_307_200_123_456_789
+
+    monkeypatch.setattr(shape_counts.time, "time_ns", now)
+    rules.flush()
+    assert logs[0].endswith('at_ms=1788307200123 totals={"arrived":2}\n')
+
+
 def test_the_longest_totals_fit_their_line(logs: list[str]) -> None:
     rules = shape_counts.HEARTBEAT_RULES
     for name in ("arrived", "other", *shape_counts.HEARTBEAT_RULE_ENDS):

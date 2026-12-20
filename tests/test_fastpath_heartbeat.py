@@ -1456,6 +1456,7 @@ def test_route_with_rules_off_sends_exact_same_bytes_and_counts_nothing_new(
     assert raised.value.status_code == 409 and raised.value.detail == _json("rejection_usage_regression.json")
     assert len(door.seen) == 1
     assert shape_counts.HEARTBEATS.pending() == {"leased.accepted": 1, "refused.python.usage_regression": 1}
+    assert shape_counts.HEARTBEAT_RULES.totals() == {}
 
 
 def test_route_with_rules_on_sends_tell_counts_and_logs_verdicts(
@@ -1764,16 +1765,15 @@ def test_route_with_rules_on_asks_nobody_for_an_unleased_stream(
     on = _rules_settings(rules=True, fields=True)
     _db, private, boot = _store(leased=False)
 
-    def no_front_door(_settings: Settings) -> fd.FrontDoorClient:
-        raise AssertionError("an unleased stream asked for a front door")
-
-    monkeypatch.setattr(gateway, "_fastpath_front_door", no_front_door)
-    monkeypatch.setattr(gateway, "_fastpath_checks", no_front_door)
+    asked: list[str] = []
+    for name in ("_fastpath_front_door", "_fastpath_checks"):
+        monkeypatch.setattr(gateway, name, lambda _settings, name=name: asked.append(name))
     _forget()
     assert _beat(private, boot, _raw(1, output_tokens=20), on)["accepted"] is True
     with pytest.raises(HTTPException) as raised:
         _beat(private, boot, _raw(2, output_tokens=10), on)
     assert raised.value.status_code == 409 and raised.value.detail == _json("rejection_usage_regression.json")
+    assert asked == []
     assert shape_counts.HEARTBEATS.pending() == {"accepted": 1, "refused.python.usage_regression": 1}
 
 
@@ -1914,8 +1914,33 @@ def test_a_heartbeat_counts_once_and_not_while_the_rules_are_off(caplog: pytest.
             fh.ended(second, "not_asked", "gwa-b", seq=5)
         with shape_counts.heartbeat_compared(on=True) as third:
             assert third.came_to("gwa-c") == 1
-    assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 3, "not_asked": 2, "other": 1}
+    assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 3, "not_asked": 2, "failed": 1}
     assert [m.split()[3:5] for m in _apart(caplog)] == [["number=1", "authorization_id=gwa-a"], ["number=2", "authorization_id=gwa-b"]]
+
+
+def test_a_heartbeat_whose_caller_goes_as_its_end_is_said_has_one_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The route says `failed` of one whose caller has gone, while its thread may
+    be saying what it came to."""
+    saying, go_on = threading.Event(), threading.Event()
+    add = shape_counts.HEARTBEAT_RULES.add
+
+    def slowly(name: str) -> int:
+        if name == "same":
+            saying.set()
+            assert go_on.wait(HANG_GUARD_SECONDS)
+        return add(name)
+
+    monkeypatch.setattr(shape_counts.HEARTBEAT_RULES, "add", slowly)
+    one = shape_counts.Compared(on=True)
+    worker = threading.Thread(target=one.came_to, args=("same",))
+    worker.start()
+    assert saying.wait(HANG_GUARD_SECONDS)
+    # The other cannot count it now: the first has it.
+    assert not one._lock.acquire(blocking=False)
+    go_on.set()
+    worker.join(HANG_GUARD_SECONDS)
+    assert one.came_to("failed") == 0 and one.end == "same"
+    assert shape_counts.HEARTBEAT_RULES.totals() == {"same": 1}
 
 
 @pytest.mark.parametrize("seq, status, end", [(1, 200, "differs"), (2, 409, "no_verdict")])
@@ -2044,4 +2069,4 @@ def test_the_route_has_no_lines_while_the_rules_are_off(
     _use(monkeypatch, _client(_Door(ACCEPT)))
     with caplog.at_level("INFO", logger="trusted_router"):
         assert _route(private, boot, _raw(1), _rules_settings(rules=False, fields=True))["accepted"] is True
-    assert "fastpath.comparison_" not in caplog.text
+    assert "fastpath.heartbeat_rules" not in caplog.text and shape_counts.HEARTBEAT_RULES.totals() == {}

@@ -68,7 +68,8 @@ Linux's 4,096-byte PIPE_BUF) is contiguous, though it can land between
 fragments of another writer's larger record. On other destinations (a file,
 a socket, a terminal, macOS pipes) delivery is best effort. A reader takes
 each valid line on its own, adds counts by name across lines and processes,
-and refuses a malformed or cut line whole.
+and refuses a malformed or cut line whole. The running totals are the exception:
+each of their lines has everything since its process started (`RunningTotals`).
 
 Evidence limits: a kind seen once in a valid line was sent. Silence proves
 nothing by itself: "other" (when distinct kinds exceed MAX_NAMES = 500),
@@ -348,9 +349,10 @@ class RunningTotals:
     start (docs/design/fast-admission-terminals.md section 8.1, "A day that
     counts"): each as it arrives and, by one word, as it ends. The whole is
     written each minute, so the next line has what a lost one had, and once more
-    with `last=1` when the server has drained. One that arrived and has no end
-    in a line was in flight then. A process whose lines stop without that last
-    one has counts that nothing tells of."""
+    with `last=1` when the server has drained. A reader takes the difference of
+    two lines, never their sum. One that arrived and has no end in a line was in
+    flight then. A process whose lines stop without that last one has counts that
+    nothing tells of."""
 
     def __init__(self, metric: str) -> None:
         self.metric = metric
@@ -370,11 +372,13 @@ class RunningTotals:
 
     def flush(self) -> None:
         """Write the one line, if there is anything to tell of. The flusher's to call."""
-        last, totals = self.last, self.totals()
+        # The time before the totals: what they do not have came after it.
+        last, at_ms = self.last, time.time_ns() // 1_000_000
+        totals = self.totals()
         if totals:
             emit(
                 f"{PREFIX}metric={self.metric} process={PROCESS} last={int(last)} "
-                f"at_ms={time.time_ns() // 1_000_000} totals={json.dumps(totals, separators=(',', ':'))}\n"
+                f"at_ms={at_ms} totals={json.dumps(totals, separators=(',', ':'))}\n"
             )
 
     def clear(self) -> None:
@@ -680,15 +684,19 @@ class Compared:
 
     def __init__(self, *, on: bool = False) -> None:
         self._on = on
+        self._lock = threading.Lock()
         self.end = ""
 
     def came_to(self, word: str) -> int:
         """Count it by what it came to, and say how many of that word there are
-        now. It comes to one thing, the first that is said."""
-        if self.end:
-            return 0
-        self.end = word if word in HEARTBEAT_RULE_ENDS else OTHER
-        return HEARTBEAT_RULES.add(self.end) if self._on else 0
+        now. It comes to one thing, the first that is said: by the route when its
+        caller has gone, or by the thread that still works for it. A word that is
+        none of them is a failure to say it."""
+        with self._lock:
+            if self.end:
+                return 0
+            self.end = word if word in HEARTBEAT_RULE_ENDS else "failed"
+            return HEARTBEAT_RULES.add(self.end) if self._on else 0
 
 
 @contextmanager

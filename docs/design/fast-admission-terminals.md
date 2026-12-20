@@ -2164,11 +2164,16 @@ day is twenty-four hours in a row, and it counts when:
   writes its totals since it started, whole, every minute, and a last time
   once its last request has ended, so that a line that is lost costs
   nothing. What arrived and has no end is a comparison missing, which is a
-  difference. So is whatever the service's own log of requests has for a
-  process after its totals stop without that last line. What differs, and
-  what is counted apart, has a line of its own besides, with the row's
-  authorization id and the sequence of a heartbeat; one counted apart gives
-  its number among its process's of that word too, so that one lost is
+  difference. The day's two ends fall between lines: what ended between the
+  lines on either side of one counts against the day if it differs or failed,
+  and not towards its thousand. A process whose totals stop without that last
+  line, or that has none, was ended by force, and what reached it after its
+  last is not known: the logs of requests keep only a sample. The day counts
+  with such a process only if the platform's log says what ended it and that is
+  nothing that a request compared did, and with no more than five of them.
+  What differs, and what is counted apart, has a line of its own besides, with
+  the row's authorization id and the sequence of a heartbeat; one counted apart
+  gives its number among its process's of that word too, so that one lost is
   seen. Steps 9, 10 and 13 each add this with their comparison; step 1's
   counts are of kinds, and each is written once.
   The last ten minutes' are in before the day is called. The lease's books

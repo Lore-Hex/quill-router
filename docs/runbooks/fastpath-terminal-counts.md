@@ -222,7 +222,8 @@ the initial internal gateway credential check (`gateway.py`).
 Not counted (in no line): requests rejected by `GatewayHeartbeatRequest`
 body validation (400), requests that fail the initial internal gateway
 credential check (`require_internal_gateway`, 401/403), and requests
-that abort on a storage or unexpected error before a verdict is reached.
+that abort on a storage or unexpected error before a verdict is reached
+(`heartbeat_rules`, below, has those as `failed`).
 Gateway boot-auth failures on an existing authorization row happen after
 the initial credential check and are counted as
 `refused.python.boot_not_accepted`.
@@ -274,10 +275,13 @@ was lost:
 fastpath.heartbeat_rules_apart process=<hex> end=<word> number=<n> authorization_id=<id> seq=<n>
 ```
 
-`last=1` says that the server had drained, and so that the line has everything. Of
-a process whose lines stop without it, up to a minute is unknown: Cloud Run's own
-log of requests, by the instance that its lines name, tells whether any heartbeat
-reached it after its last line.
+`last=1` says that the server had drained, and so that the line has everything. A
+process whose lines stop without it, or an instance that started and has none, was
+ended by force, and what reached it after its last line is not known: Cloud Run's
+log of requests keeps a tenth of the quick ones that succeed
+(`infra/logging_sampling.tf`). Its log of the instance says what ended it. A day that
+is to count may have five such processes, each ended by something that no heartbeat
+did (section 8.1 of that design).
 
 ### `leased_wire`
 
@@ -350,4 +354,7 @@ two of a request's lines together. Each tally's validator is made from the
 schemas, the wire checks before counting, and the lists in the module; a
 line is written from nothing the validator does not allow, and the tests
 hold each name to a pattern written out by hand
-(`tests/test_shape_counts.py`, `tests/test_leased_wire.py`).
+(`tests/test_shape_counts.py`, `tests/test_leased_wire.py`). The lines that
+`heartbeat_rules` has beside it, `fastpath.heartbeat_rules_apart` and
+`fastpath.heartbeat_rules_differ`, are the app's ordinary log of one heartbeat, and
+name its authorization.
