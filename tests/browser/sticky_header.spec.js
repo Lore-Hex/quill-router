@@ -1,6 +1,6 @@
 const { expect, test } = require("@playwright/test");
 
-for (const width of [1440, 1280, 1201, 1200, 881, 880, 601, 600, 390, 320]) {
+for (const width of [1440, 1360, 1359, 1280, 1201, 1200, 881, 880, 601, 600, 390, 320]) {
   test(`header controls remain reachable after scrolling at ${width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 844 });
     await page.route("**/v1/models/picker", route => route.fulfill({ json: { data: [] } }));
@@ -19,18 +19,25 @@ for (const width of [1440, 1280, 1201, 1200, 881, 880, 601, 600, 390, 320]) {
       await expect(mark).toHaveCSS("width", "27px");
       await expect(mark).toHaveCSS("height", "27px");
       const search = await page.locator(".trnav .search").boundingBox();
-      // The lockup is the name with "from NY Token Exchange" stacked under it. At 600px
-      // and under the name is hidden and the byline moves into the menu instead.
+      // The lockup is one line: the mark and name, with "from NY Token Exchange" beside the
+      // name from 1360px up. Below that the byline lives in the menu and footer instead.
       const lockup = await page.locator(".trnav .brand-lockup").boundingBox();
       const byline = page.locator(".trnav .brand-parent");
-      if (width > 600) {
+      if (width >= 1360) {
         await expect(byline).toBeVisible();
         await expect(byline).toHaveAccessibleName("from NY Token Exchange (opens nytokenexchange.com in a new tab)");
         const bylineBox = await byline.boundingBox();
-        expect(bylineBox.y).toBeGreaterThanOrEqual(brand.y + brand.height / 2);
+        expect(bylineBox.x).toBeGreaterThan(brand.x + brand.width);
+        expect(bylineBox.y).toBeGreaterThan(brand.y);
+        expect(bylineBox.y + bylineBox.height).toBeLessThan(brand.y + brand.height);
+        // The search box keeps a usable width beside the byline.
+        expect(search.width).toBeGreaterThanOrEqual(180);
       } else {
         await expect(byline).toBeHidden();
       }
+      // The mark sits on the row's centre line, like the search box and buttons.
+      const markBox = await mark.boundingBox();
+      expect(Math.abs(markBox.y + markBox.height / 2 - header.y - header.height / 2)).toBeLessThan(1.5);
       expect(lockup.y).toBeGreaterThanOrEqual(header.y);
       expect(lockup.y + lockup.height).toBeLessThanOrEqual(header.y + header.height);
       // Every page, /models included, keeps the search box in the header row beside the brand.
@@ -198,13 +205,13 @@ test("signed-in visitors get one Console link and no Sign in controls", async ({
 });
 
 for (const width of [880, 601]) {
-  test(`menu does not repeat the NY Token Exchange byline at ${width}px`, async ({ page }) => {
+  test(`menu carries the NY Token Exchange byline at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
     await page.goto("/");
     await page.locator(".trnav .menu").click();
     await expect(page.locator("#homepage-nav")).toBeVisible();
-    await expect(page.locator("#homepage-nav .nav-parent")).toBeHidden();
-    await expect(page.locator(".trnav .brand-parent")).toBeVisible();
+    await expect(page.locator("#homepage-nav .nav-parent")).toBeVisible();
+    await expect(page.locator(".trnav .brand-parent")).toBeHidden();
   });
 }
 
