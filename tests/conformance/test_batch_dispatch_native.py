@@ -111,8 +111,10 @@ def _check_pending_rows(database, budget, hold, query):
         "UPDATE tr_gateway_authorization SET provider='changed' WHERE authorization_id=@aid",
         "UPDATE tr_gateway_authorization SET estimated_microdollars=2 WHERE authorization_id=@aid",
         "UPDATE tr_gateway_authorization SET idempotency_fingerprint=@ref WHERE authorization_id=@aid",
+        "UPDATE tr_sealed_budget SET opens=expires, expires=TIMESTAMP_ADD(expires, INTERVAL 1 SECOND) WHERE run_id=@run",
+        "UPDATE tr_sealed_budget SET expires=TIMESTAMP_SUB(expires, INTERVAL 1 SECOND) WHERE run_id=@run",
     ):
-        values = {"aid": hold.authorization, "ref": hold.reference}
+        values = {"aid": hold.authorization, "ref": hold.reference, "run": budget.run_id}
         params = {name: value for name, value in values.items() if "@" + name in statement}
         with rolled_back(database) as tx:
             assert read(tx) is not None
@@ -241,6 +243,15 @@ def test_single_dispatch_across_native_sessions(isolated_draft, backend):
         )
         assert observed.record.request_sha256 == query.request_sha256
         fresh.halt(job.binding)
+
+        def disable(tx):
+            assert tx.execute_update(
+                "UPDATE tr_sealed_budget SET enabled=FALSE, expires=@end_at WHERE run_id=@run",
+                params={"end_at": until, "run": budget.run_id},
+                param_types={"end_at": pt.TIMESTAMP, "run": pt.STRING},
+            ) == 1
+
+        second._run_in_transaction(disable)
         assert read_pair(fresh) == (recorded, payment, started)
 
     with emulator_store(isolated_draft) as third:

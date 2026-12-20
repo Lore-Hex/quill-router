@@ -63,8 +63,16 @@ def test_malformed_or_ambiguous_evidence(rows):
     {"budget": None}, {"budget": replace(_BUDGET, count=61)},
     {"budget": replace(_BUDGET, per_item_maximum=(1 << 53) + 1)},
     {"budget": replace(_BUDGET, authority="1")},
+    {"budget": replace(_BUDGET, authority="0" * 64)},
+    {"budget": replace(_BUDGET, owner="0" * 64)},
+    {"budget": replace(_BUDGET, run_id="0" * 64)},
+    {"budget": replace(_BUDGET, per_item_maximum=(1 << 52) + 1)},
 ])
 def test_invalid_inputs_do_not_query(changes):
     reader = Reader([_ROW])
     assert _read(reader, **changes) is None
     assert not reader.calls
+
+
+def test_total_ceiling_is_inclusive():
+    assert _read(Reader([_ROW]), budget=replace(_BUDGET, per_item_maximum=1 << 52)) is not None

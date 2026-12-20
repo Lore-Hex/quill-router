@@ -72,6 +72,7 @@ def test_no_current_authority_needed_for_reconciliation(booked):
 
 @pytest.mark.parametrize("change", [
     {"index": True}, {"index": -1}, {"index": 60}, {"maximum": True},
+    {"authority": "0" * 64}, {"maximum": (1 << 53) // 11 + 1},
     {"maximum": 0}, {"maximum": (1 << 53) + 1}, {"provider": " "}, {"authority": "short"},
     {"model_id": ""}, {"batch_id": "batch_" + "0" * 32},
 ])
@@ -86,7 +87,8 @@ def test_wrong_reconciler_terms(booked, change):
     {"index": True}, {"index": 1}, {"claim_generation": True}, {"boot_id": ""},
     {"record_digest": "a" * 64}, {"request_sha256": "0" * 64}, {"extra": 1},
     {"batch_id": "batch_" + "9" * 32}, {"expires_at": 19}, {"expires_at": 9},
-    {"sequence": False}, {"binding": None},
+    {"sequence": False}, {"binding": None}, {"boot_id": "B" * 32},
+    {"sequence": 1 << 64}, {"expires_at": True}, {"claim_generation": 0},
 ])
 def test_conflicting_marker(booked, change):
     case, args, marker, calls = booked
@@ -139,9 +141,27 @@ def test_conflict_rechecks_marker_before_returning(booked):
 
 def test_uncertain_or_incomplete_evidence_is_inconclusive(booked, monkeypatch):
     _, args, _, _ = booked
-    monkeypatch.setattr(history, "read_pending", lambda *a, **kw: None)
-    with pytest.raises(RunRefused, match="missing pending"):
+    for missing in (None, {}, "other"):
+        monkeypatch.setattr(history, "read_pending", lambda *a, value=missing, **kw: value)
+        with pytest.raises(RunRefused, match="missing pending"):
+            history.pending_dispatch(**args)
+    for unconfirmed in (False, None, 0, 1, "true"):
+        monkeypatch.setattr(history, "covered", lambda *a, value=unconfirmed, **kw: value)
+        with pytest.raises(RunRefused, match="uncovered"):
+            history.pending_dispatch(**args)
+
+
+def test_store_error_and_retried_read_under_stop(booked):
+    case, args, marker, calls = booked
+    db = case.fixture.db
+    db.unavailable = marker
+    with pytest.raises(OSError):
         history.pending_dispatch(**args)
-    monkeypatch.setattr(history, "covered", lambda *a, **kw: 1)
-    with pytest.raises(RunRefused, match="uncovered"):
-        history.pending_dispatch(**args)
+    assert not calls
+    db.unavailable = None
+    db.interleave = lambda: case.fixture.api.halt(case.job.binding)
+    observed = history.pending_dispatch(**args)
+    assert observed.record.record_digest == dispatch._DIGEST
+    assert db.conflicts == 1 and len(calls) == 2
+    assert calls[0] is not calls[1]
+    assert all(not tx.writes for tx in calls)

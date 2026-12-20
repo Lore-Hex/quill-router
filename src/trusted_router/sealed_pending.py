@@ -8,6 +8,7 @@ from typing import Any
 
 from trusted_router.sealed_budget import Budget
 from trusted_router.sealed_start import (
+    MAX_MICRO,
     ParamTypes,
     _is_hex64,
     _is_identifier,
@@ -38,7 +39,14 @@ JOIN tr_reservation AS r
 JOIN tr_gateway_authorization AS a
   ON a.authorization_id = p.authorization_id
  AND a.reservation_id = r.reservation_id
+JOIN tr_sealed_budget AS b
+  ON b.run_id = r.sealed_run
+ AND b.owner = p.owner_lookup_hash
+ AND b.authority = @authority
+ AND b.per_item_maximum = r.sealed_cap
 WHERE p.owner_lookup_hash = @owner
+  AND b.opens < @expires_at
+  AND b.expires >= @expires_at
   AND p.batch_id = @batch
   AND p.item_index = @index
   AND p.item_count = @count
@@ -125,7 +133,9 @@ def read_pending(
         return None
     if not _is_micro(budget.per_item_maximum):
         return None
-    if budget.count > _MAX_COUNT:
+    if "0" * 64 in (budget.run_id, budget.authority, budget.owner):
+        return None
+    if budget.count > _MAX_COUNT or budget.count * budget.per_item_maximum > MAX_MICRO:
         return None
     if type(index) is not int or not (0 <= index < budget.count):
         return None

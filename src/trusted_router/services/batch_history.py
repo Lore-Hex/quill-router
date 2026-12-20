@@ -15,6 +15,7 @@ from typing import Any
 from trusted_router.sealed_budget import Budget, covered
 from trusted_router.sealed_pending import PendingRow, read_pending
 from trusted_router.sealed_start import ParamTypes, _is_hex64, _is_micro, _is_visible_ascii
+from trusted_router.services.batch_booking import _is_valid_budget, _is_valid_job
 from trusted_router.services.batch_dispatch import (
     DISPATCH_KIND,
     DispatchRecord,
@@ -116,7 +117,7 @@ def pending_dispatch(
             raise RunRefused("missing work pin")
 
         job = saved.reservation.job
-        if not (index < job.quantity <= _MAX_MANAGED_ITEMS):
+        if not _is_valid_job(job) or index >= job.quantity:
             raise RunRefused("mismatched batch admission")
 
         record = _read_dispatch_record(runs, tx, dispatch_key)
@@ -138,7 +139,7 @@ def pending_dispatch(
             count=job.quantity,
             per_item_maximum=maximum,
         )
-        if not budget.valid():
+        if not _is_valid_budget(budget, job):
             raise RunRefused("invalid batch budget")
 
         if covered(tx, pt, budget, active=False) is not True:
