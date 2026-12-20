@@ -15,6 +15,8 @@ here:
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 from proofs.code_guards import ROOT, _test_exists
@@ -39,7 +41,9 @@ CASES: dict[str, tuple[str, ...]] = {
         "tests/test_settle_followup_drain.py::test_both_days_over_the_budget_are_two_mails",
         "tests/test_settle_followup_drain.py::test_a_total_is_told_of_as_the_window_that_it_was_summed_for",
     ),
-    "Python accepts a ticket signed with a retired key while the key stays in its configured list, including an expired sync replay 55 hours later, and refuses it once the key is removed.": (
+    # That a key is listed for those 55 hours is a person's work, at a rotation
+    # (docs/runbooks/fastpath-key-rotation.md): no test holds it.
+    "Python accepts a ticket signed with a retired key for as long as the key is listed, including an expired sync replay 55 hours later, and refuses it when the key is not listed.": (
         "tests/test_async_settle_ticket.py::test_the_runtime_takes_the_tickets_of_the_listed_keys_beside_its_own",
         "tests/test_async_settle_handler.py::test_a_ticket_of_a_retired_key_is_taken_while_the_key_is_listed",
     ),
@@ -103,7 +107,19 @@ def test_every_calendar_case_has_existing_tests() -> None:
         for test in tests:
             if not _test_exists(test, ROOT):
                 missing.append(f"{case} -> {test}")
+            # A case of a Go test has its name only once it runs.
+            assert "::" in test or "/" not in test.partition(" ")[2], test
     assert not missing, "missing calendar tests:\n" + "\n".join(missing)
+
+
+def test_every_case_of_a_python_test_is_collected() -> None:
+    named = {test for tests in CASES.values() for test in tests if test.endswith("]")}
+    assert named
+    files = sorted({test.partition("::")[0] for test in named})
+    listed = subprocess.run(  # noqa: S603 - this repository's own tests, only listed
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *files],
+        cwd=ROOT, capture_output=True, text=True)
+    assert named <= set(listed.stdout.splitlines()), sorted(named - set(listed.stdout.splitlines())) or listed.stderr
 
 
 def test_schema_deletion_policies_match_the_design() -> None:

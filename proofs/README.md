@@ -41,6 +41,11 @@ It needs a JVM (17 or later) and Python 3.11 or later. The model checker,
 `proofs/tla2tools.jar`, is in the repository, pinned by its sha256; the top of
 `check.sh` says how to move to another build.
 
+`code_guards.py --plant` runs the code's own tests, in a copy of the repository:
+it needs git, rsync, the Go of `fastpath/go.mod`, the project's Python with its
+test packages (`uv run python proofs/code_guards.py ...`), and a Spanner emulator
+whose address is in `SPANNER_EMULATOR_HOST`, for the places that say `emulator`.
+
 ## What every spec has
 
 - **A `.cfg` that names each invariant and property, one by one.** A spec

@@ -801,9 +801,11 @@ def test_settle_after_settled_rows_are_deleted_finds_no_row_and_writes_nothing(
     database.generation_records.clear()
     del database.settle_outbox[(authorization.id, "settle")]
 
-    typed_before = copy.deepcopy(database.typed)
-    activity_before = copy.deepcopy(database.operational_analytics_outbox)
-    benchmark_before = copy.deepcopy(database.analytics_outbox)
+    books = (
+        "gateway_authorizations", "reservations", "generation_records", "settle_outbox", "typed",
+        "operational_analytics_outbox", "analytics_outbox",
+    )
+    before = {name: copy.deepcopy(getattr(database, name)) for name in books}
 
     replay = client.post(
         "/v1/internal/gateway/settle",
@@ -811,8 +813,4 @@ def test_settle_after_settled_rows_are_deleted_finds_no_row_and_writes_nothing(
     )
     assert replay.status_code == 404, replay.text
     assert replay.json()["error"]["type"] == "not_found"
-    assert database.typed == typed_before
-    assert database.generation_records == {}
-    assert database.settle_outbox == {}
-    assert database.operational_analytics_outbox == activity_before
-    assert database.analytics_outbox == benchmark_before
+    assert {name: getattr(database, name) for name in books} == before

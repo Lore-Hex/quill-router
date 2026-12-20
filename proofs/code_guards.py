@@ -11,12 +11,14 @@ does. <Spec>.code.toml says where, for each, and which test says so:
   file = "fastpath/internal/store/sweep.go"
   old = '''...'''           the code that is the guard, once in the file
   new = '''...'''           the same without it, which compiles
-  test = "fastpath/internal/store TestX"    or "tests/test_x.py::test_y"
+  test = "fastpath/internal/store TestX"    or "tests/test_x.py::test_y", or one
+                            case of it: "... TestX/case", "...::test_y[case]"
   emulator = true           if the test needs the Spanner emulator
 
 A guard can stand in several places, and has a [[place]] for each. Where two
 checks in a file each hold it alone, `old` and `new` are lists, which are taken out
-together. One that no code of ours can break says who holds it instead:
+together, and do not overlap. One that no code of ours can break says who holds it
+instead:
 
   [[place]]
   action = "Drop"
@@ -34,27 +36,32 @@ Run: proofs/code_guards.py                   check the tables, in seconds: every
                                              code, and see its test fail
      proofs/code_guards.py --self-test       test this script
 
---plant first runs each test on the code as it is, where it must pass. A test
-fails of the guard only if it says so by name: code that does not compile, or a
-test that was skipped or did not run, fails the check. The emulator is found by
-SPANNER_EMULATOR_HOST.
+--plant first runs each test on the code as it is, where it and each case of it
+must pass, with none skipped. With the guard out a case that passed has to fail,
+then to pass once the guard is back, and to fail again without it, so that a slow
+emulator is not taken for the guard. Code that does not compile fails the check.
+The emulator is found by SPANNER_EMULATOR_HOST.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
 import tomllib
+import xml.etree.ElementTree as ET
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 PROOFS = Path(__file__).resolve().parent
 ROOT = PROOFS.parent
+# The specs whose guards are held to the code. A table that goes missing is missed.
+SPECS = ("AuditorCommit", "RecordHandover", "TerminalOrder", "WinnerRepair")
 PLACE = {"action", "text", "file", "old", "new", "test", "emulator"}
 OUTSIDE = {"action", "text", "outside"}
 TIMEOUT_SECONDS = 600
@@ -62,10 +69,6 @@ TIMEOUT_SECONDS = 600
 EMULATOR = {"SPANNER_EMULATOR_HOST", "FASTPATH_SPANNER_EMULATOR", "TR_CONFORMANCE_EMULATOR_SCHEMA"}
 
 Place = dict[str, Any]
-
-
-def specs(proofs: Path = PROOFS) -> list[str]:
-    return sorted(path.name.removesuffix(".code.toml") for path in proofs.glob("*.code.toml"))
 
 
 def _table(path: Path, name: str) -> list[dict[str, Any]]:
@@ -86,6 +89,24 @@ def edits(place: Place) -> list[tuple[str, str]]:
     return list(zip(old, new, strict=True))
 
 
+def without(whole: str, place: Place) -> str:
+    """A file's text with the place's guard taken out. Raises ValueError where that
+    cannot be done as the place says."""
+    taken = sorted((whole.find(old), old, new) for old, new in edits(place))
+    if not taken:
+        raise ValueError("nothing is taken out")
+    changed, end = "", 0
+    for at, old, new in taken:
+        if whole.count(old) != 1 or not old.strip():
+            raise ValueError(f"its code is {whole.count(old)} times in {place['file']}")
+        if old == new:
+            raise ValueError("nothing is taken out")
+        if at < end:
+            raise ValueError("what is taken out overlaps")
+        changed, end = changed + whole[end:at] + new, at + len(old)
+    return changed + whole[end:]
+
+
 def _test_exists(test: str, root: Path) -> bool:
     if "::" in test:
         path, _, name = test.partition("::")
@@ -100,6 +121,8 @@ def _test_exists(test: str, root: Path) -> bool:
 def problems(spec: str, root: Path = ROOT) -> list[str]:
     """What is wrong with the table of a spec."""
     proofs = root / "proofs"
+    if not (proofs / f"{spec}.code.toml").is_file():
+        return [f"{spec}: it has no table"]
     guards = _table(proofs / f"{spec}.guards.toml", "guard")
     places: list[Place] = _table(proofs / f"{spec}.code.toml", "place")
     needed, known = rested_on(guards), {(row["action"], row["text"]) for row in guards}
@@ -119,12 +142,10 @@ def problems(spec: str, root: Path = ROOT) -> list[str]:
             found.append(f"{where}: needs {sorted(PLACE - {'emulator'})}")
             continue
         path = root / place["file"]
-        for old, new in edits(place):
-            times = path.read_text().count(old) if path.is_file() else 0
-            if times != 1 or not old.strip():
-                found.append(f"{where}: its code is {times} times in {place['file']}")
-            if old == new:
-                found.append(f"{where}: nothing is taken out")
+        try:
+            without(path.read_text() if path.is_file() else "", place)
+        except ValueError as wrong:
+            found.append(f"{where}: {wrong}")
         if not _test_exists(place["test"], root):
             found.append(f"{where}: there is no test {place['test']}")
     found += [f"{spec}: no place for the guard of {action}: {text}" for action, text in sorted(needed - set(held))]
@@ -133,8 +154,40 @@ def problems(spec: str, root: Path = ROOT) -> list[str]:
     return found
 
 
-def _run(test: str, *, emulator: bool, tree: Path) -> tuple[str, str]:
-    """"passed", "failed" if the test itself says so, or "neither"; and the output."""
+def _go_cases(said: str, test: str) -> tuple[dict[str, str], str]:
+    """How a test of Go and each case of it ended, and the output, from go test -json."""
+    ends: dict[str, str] = {}
+    out: list[str] = []
+    for line in said.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            out.append(line + "\n")
+            continue
+        out.append(event.get("Output", ""))
+        name = event.get("Test", "")
+        if event["Action"] in {"pass", "fail", "skip"} and (name == test or name.startswith(test + "/")):
+            ends[name] = event["Action"]
+    return ends, "".join(out)
+
+
+def _python_cases(report: Path, test: str) -> dict[str, str]:
+    """The same of a test of Python, from pytest's own report."""
+    path, *classes, name = test.split("::")
+    inside = ".".join((path.removesuffix(".py").replace("/", "."), *classes))
+    if not report.is_file():
+        return {}
+    return {
+        case.attrib["name"]: "skip" if case.find("skipped") is not None
+        else "fail" if case.find("failure") is not None or case.find("error") is not None else "pass"
+        for case in ET.parse(report).iter("testcase")  # noqa: S314 - pytest's own, of this run
+        if case.attrib.get("classname") == inside
+        and (case.attrib["name"] == name or case.attrib["name"].startswith(name + "["))
+    }
+
+
+def _run(test: str, *, emulator: bool, tree: Path) -> tuple[bool, dict[str, str], str]:
+    """Whether the run ended well, how the test and each case of it ended, and the output."""
     env = {name: value for name, value in os.environ.items() if emulator or name not in EMULATOR}
     for name in ("GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"):
         env.pop(name, None)
@@ -143,22 +196,37 @@ def _run(test: str, *, emulator: bool, tree: Path) -> tuple[str, str]:
     if "::" in test:
         # Nor a compiled file, which one of the same size and second would be taken for.
         env |= {"PYTHONPATH": "src:.", "PYTHONDONTWRITEBYTECODE": "1"}
-        command, cwd = [sys.executable, "-m", "pytest", "-q", "-rA", "-p", "no:cacheprovider", test], tree
-        failed, passed = rf"^FAILED {re.escape(test)}", rf"^PASSED {re.escape(test)}"
+        report = tree / ".code-guards.xml"
+        report.unlink(missing_ok=True)
+        command = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--junitxml={report}", test]
+        cwd = tree
     else:
         package, _, name = test.partition(" ")
         module, _, inside = package.partition("/")
         pattern = "/".join(f"^{re.escape(part)}$" for part in name.split("/"))
-        command, cwd = ["go", "test", "-count=1", "-v", "-run", pattern, f"./{inside}"], tree / module
-        failed, passed = rf"^\s*--- FAIL: {re.escape(name)} ", rf"^\s*--- PASS: {re.escape(name)} "
+        command, cwd = ["go", "test", "-count=1", "-json", "-run", pattern, f"./{inside}"], tree / module
     try:
         ran = subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, timeout=TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
-        return "neither", f"no end in {TIMEOUT_SECONDS} s"
-    out = ran.stdout + ran.stderr
-    if re.search(failed, out, re.M):
-        return "failed", out
-    return ("passed" if ran.returncode == 0 and re.search(passed, out, re.M) else "neither"), out
+        return False, {}, f"no end in {TIMEOUT_SECONDS} s"
+    if "::" in test:
+        ends, out = _python_cases(report, test), ran.stdout
+    else:
+        ends, out = _go_cases(ran.stdout, name)
+    return ran.returncode == 0, ends, out + ran.stderr
+
+
+def _passes(run: tuple[bool, dict[str, str], str]) -> bool:
+    """The test ran, and it and each case of it passed."""
+    well, ends, _ = run
+    return well and bool(ends) and set(ends.values()) == {"pass"}
+
+
+def _fails(run: tuple[bool, dict[str, str], str], sound: dict[str, str]) -> bool:
+    """A case that passed before failed, and none that did not."""
+    well, ends, _ = run
+    failed = {case for case, end in ends.items() if end == "fail"}
+    return not well and bool(failed) and failed <= set(sound)
 
 
 def plant(places: Iterable[tuple[str, Place]], root: Path = ROOT) -> int:
@@ -173,25 +241,29 @@ def plant(places: Iterable[tuple[str, Place]], root: Path = ROOT) -> int:
         for command in (["init", "-q"], ["add", "-A", "-f"]):
             # Some tests ask git what is tracked.
             subprocess.run(["git", "-C", str(tree), *command], check=True)
-        sound: dict[tuple[str, bool], bool] = {}
+        sound: dict[tuple[str, bool], dict[str, str]] = {}
         for spec, place in places:
             test, emulator = place["test"], place.get("emulator", False)
             what = f"{spec} {place['action']}: {' '.join(place['text'].split())} [{place['file']}]"
-            if (test, emulator) not in sound:
-                end, out = _run(test, emulator=emulator, tree=tree)
-                sound[test, emulator] = end == "passed"
-                if end != "passed":
-                    print(f"{test} does not pass on the code as it is\n{out[-2000:]}", flush=True)
             path = tree / place["file"]
             whole = path.read_text()
-            changed = whole
-            for old, new in edits(place):
-                changed = changed.replace(old, new)
-            path.write_text(changed)
-            end, out = _run(test, emulator=emulator, tree=tree) if sound[test, emulator] else ("neither", "")
+
+            if (test, emulator) not in sound:
+                first = _run(test, emulator=emulator, tree=tree)
+                sound[test, emulator] = first[1] if _passes(first) else {}
+                if not _passes(first):
+                    print(f"{test} does not pass on the code as it is\n{first[2][-2000:]}", flush=True)
+            before, changed, out = sound[test, emulator], without(whole, place), ""
+            noticed = bool(before)
+            for text in (changed, whole, changed) if noticed else ():
+                path.write_text(text)
+                again = _run(test, emulator=emulator, tree=tree)
+                if not (_passes(again) if text == whole else _fails(again, before)):
+                    noticed, out = False, again[2]
+                    break
             path.write_text(whole)
-            print(f"{'noticed' if end == 'failed' else 'MISSED '} {what} {test}", flush=True)
-            if end != "failed":
+            print(f"{'noticed' if noticed else 'MISSED '} {what} {test}", flush=True)
+            if not noticed:
                 missed += 1
                 print(out[-2000:], flush=True)
     return missed
@@ -228,20 +300,80 @@ outside = "the caller"
             (root / "proofs/S.code.toml").write_text(table)
             return problems("S", root)
 
-        assert specs(root / "proofs") == [] and said(good) == [] and specs(root / "proofs") == ["S"]
+        assert problems("S", root) == ["S: it has no table"] and said(good) == []
         for old, new, problem in (
             ('text = "small"', 'text = "odd"', "no place for the guard of Add: small"),
             ('text = "small"', 'text = "big"', "the spec has no such guard"),
             ("if n < 3", "if n < 4", "0 times in code.py"), ("if n < 3", "n", "times in code.py"),
             ('new = "if True"', 'new = "if n < 3"', "nothing is taken out"),
+            ('old = "if n < 3"\nnew = "if True"', "old = []\nnew = []", "nothing is taken out"),
+            ('old = "if n < 3"\nnew = "if True"', 'old = ["if n < 3", "3 else"]\nnew = ["if True", "4 else"]', "overlaps"),
             ("test_small", "test_big", "there is no test"), ('"the caller"', '" "', "says by what"),
             ('file = "code.py"\n', "", "needs"), ('text = "outer"', 'text = "small"', "both in the code and outside"),
         ):
             table = good.replace(old, new, 1)
             assert table != good and any(problem in each for each in said(table)), (old, new, said(table))
+    # What one puts in is nothing to another: "n < 3" comes from the first here.
+    both = dict(_placed(good)[0], old=["add(n)", "if n < 3"], new=["add(n, m=n < 3)", "if m"])
+    assert without("def add(n):\n    return n if n < 3 else 0\n", both) == "def add(n, m=n < 3):\n    return n if m else 0\n"
     place = _placed(good)[0]
-    for missed, test, new in ((0, "test_small", "if True"), (1, "test_any", "if True"), (1, "test_small", "if (")):
+    for missed, test, new in (
+        (0, "test_small", "if True"), (1, "test_any", "if True"), (1, "test_small", "if ("),
+        (1, "test_says_so", "if True"), (0, "test_each", "if True"), (0, "test_each[9]", "if True"),
+        (1, "test_each[1]", "if True"), (1, "test_some", "if True"), (1, "test_once", "if True"),
+    ):
         _planted(dict(place, test=f"test_own.py::{test}", file="own.py", new=new), missed)
+    events = [("run", "TestX"), ("fail", "TestX/a"), ("pass", "TestX/b"), ("output", "TestX"), ("fail", "TestX"), ("pass", "TestXs")]
+    said_by_go = "\n".join(json.dumps({"Action": action, "Test": test, "Output": "--- FAIL: TestXs (0.00s)\n" * (action == "output")})
+                          for action, test in events)
+    assert _go_cases("# built\n" + said_by_go, "TestX") == (
+        {"TestX/a": "fail", "TestX/b": "pass", "TestX": "fail"}, "# built\n--- FAIL: TestXs (0.00s)\n")
+    passed = {"TestX": "pass", "TestX/a": "pass"}
+    for well, ends, seen in (
+        (False, {"TestX": "fail", "TestX/a": "fail"}, True), (True, {"TestX": "fail"}, False), (False, {}, False),
+        (False, {"TestX": "fail", "TestX/new": "fail"}, False), (False, {"TestX": "pass"}, False),
+    ):
+        assert _fails((well, ends, ""), passed) is seen
+    assert not _passes((True, {"TestX": "pass", "TestX/a": "skip"}, "")) and not _passes((True, {}, ""))
+
+
+OWN_TESTS = '''
+from pathlib import Path
+
+import pytest
+from own import add
+
+
+def test_small():
+    assert add(9) == 0
+
+
+def test_any():
+    assert add(1) == 1
+
+
+def test_says_so():
+    print("FAILED test_own.py::test_says_so", add(9))
+
+
+@pytest.mark.parametrize("n", [1, 9])
+def test_each(n):
+    assert add(n) == n % 9
+
+
+@pytest.mark.parametrize("n", [1, 9])
+def test_some(n):
+    if n == 1:
+        pytest.skip("this one is not run")
+    assert add(n) == 0
+
+
+def test_once():
+    # Fails at its second run, whatever the code is, as on a slow machine.
+    runs = Path("runs")
+    runs.write_text(runs.read_text() + "x" if runs.exists() else "x")
+    assert runs.read_text() != "xx"
+'''
 
 
 def _placed(table: str) -> list[Place]:
@@ -253,8 +385,7 @@ def _planted(place: Place, missed: int) -> None:
     with tempfile.TemporaryDirectory(prefix="code-guards-test-") as folder:
         root = Path(folder)
         (root / "own.py").write_text("def add(n):\n    return n if n < 3 else 0\n")
-        (root / "test_own.py").write_text(
-            "from own import add\n\n\ndef test_small():\n    assert add(9) == 0\n\n\ndef test_any():\n    assert add(1) == 1\n")
+        (root / "test_own.py").write_text(OWN_TESTS)
         for command in (["git", "init", "-q"], ["git", "add", "-A"]):
             subprocess.run(command, cwd=root, check=True)
         assert plant([("S", place)], root) == missed, place
@@ -271,15 +402,19 @@ def main(arguments: list[str]) -> int:
     if asked.self_test:
         self_test()
         return 0
-    names = asked.spec or specs()
+    names = asked.spec or SPECS
     wrong = [problem for name in names for problem in problems(name)]
     for problem in wrong:
         print(problem, file=sys.stderr)
     if wrong or not asked.plant:
         return bool(wrong)
     index, of = (int(part) for part in asked.shard.split("/"))
+    if not 0 <= index < of:
+        parser.error(f"there is no shard {asked.shard}")
     places = [(name, place) for name in names for place in _table(PROOFS / f"{name}.code.toml", "place")
               if "outside" not in place and asked.action in (None, place["action"])]
+    if not places[index::of]:
+        parser.error("that is no place at all")
     return bool(plant(places[index::of]))
 
 

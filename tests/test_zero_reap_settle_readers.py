@@ -1389,9 +1389,8 @@ def test_zero_reap_mark_goes_with_deleted_authorization_row(
 
     credit_before = copy.deepcopy(env.db.typed[CREDIT_BALANCE_TABLE][(env.auth.workspace_id, 0)])
     key_before = _key_usage_snapshot(env.db, env.key.hash)
-    activities_before = len(_activities(env.db, "ws-v1"))
-    benchmarks_before = len(_benchmarks(env.db))
-    outbox_before = copy.deepcopy(env.db.settle_outbox)
+    events = ("operational_analytics_outbox", "analytics_outbox", "settle_outbox")
+    events_before = {name: copy.deepcopy(getattr(env.db, name)) for name in events}
 
     if path == "storage":
         assert (
@@ -1412,11 +1411,9 @@ def test_zero_reap_mark_goes_with_deleted_authorization_row(
     assert env.db.gateway_authorizations == {}
     assert env.db.reservations == {}
     assert env.db.generation_records == {}
-    assert len(_activities(env.db, "ws-v1")) == activities_before
-    assert len(_benchmarks(env.db)) == benchmarks_before
+    assert {name: getattr(env.db, name) for name in events} == events_before
     assert env.db.typed[CREDIT_BALANCE_TABLE][(env.auth.workspace_id, 0)] == credit_before
     assert _key_usage_snapshot(env.db, env.key.hash) == key_before
-    assert env.db.settle_outbox == outbox_before
     assert env.fleet.seen == []
 
 

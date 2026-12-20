@@ -1540,8 +1540,7 @@ after it last signed. That is more than it needs: the gateway sends an
 (`qcp:enclave-go/internal/trustedrouter/settlement_retry.go:13`), and its queue
 and bucket replay only the older wire's body, frozen with no ticket and no
 mode header (`qcp:enclave-go/internal/trustedrouter/frozen_terminal.go`).
-Today it trusts one key, so a rotation already refuses a retry within that
-budget. Until
+The rotation keeps the list (`docs/runbooks/fastpath-key-rotation.md`). Until
 it answers, the edge does all this beside Python, and compares it with the
 record Python published.
 
@@ -1994,11 +1993,21 @@ signature is a class, not a request: it says the corpus has a case of
 that kind, and each case's expected record comes from the case's own
 numbers.
 
-The corpus runs in CI as one job that a change to either side, to a fixture
-or to a spec starts. Today's Go jobs start on their own paths
-(`scripts/ci/commit_scope.py`), so a change to Python's side would not run
-them; this job's paths name both. It goes on after the gate, and a
-difference found in production is a case in it before the day restarts.
+The corpus runs in CI in two halves that meet in files. Python's half is in
+the suite that every pull request runs; it holds each case to the files
+that Go's half reads (`fastpath/testdata/`), so a change of Python that
+changes a case fails until the file is written anew, and the file starts
+Go's jobs (`fastpath` and `fastpath-spanner`, by the paths of
+`scripts/ci/commit_scope.py`). Those hold Go to the same files, with the
+calendar's and the faults' Go tests beside them. The guards of the models
+have a job that takes each out of the code (`proofs-code-guards.yml`, whose
+paths name both sides), and the faults that need a router and nodes
+together have one that starts on either side's paths, which comes with
+them before step 8 marks. A commit whose paths started fewer of these has
+not passed them: before a day starts, they are all run on the commits
+being gated, by a dispatch, which takes every job. It goes on after the
+gate, and a difference found in production is a case in it before the day
+restarts.
 
 Each case's answer from Python's real handler is checked in beside the corpus
 (`tests/terminal_corpus/async_v1_answers.jsonl`) and replayed in CI. What that
