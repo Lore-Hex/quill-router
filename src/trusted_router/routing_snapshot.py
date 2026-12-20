@@ -72,6 +72,7 @@ from trusted_router.provider_contracts import (
     CREDENTIAL_GATEWAY_REGIONS,
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER,
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
+    SPONSORED_PROVIDER_MODELS,
     UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     maple_gateway_regions,
     maple_managed_endpoint,
@@ -601,6 +602,10 @@ def live_requested_models(settings: Settings) -> tuple[RequestedModel, ...]:
         set(META_MODEL_IDS) | set(ROUTING_MODEL_MIN_PRIVACY_TIERS)
         | set(PRIVATE_PROXY_MODEL_TARGETS) | set(US_PROVIDER_ONLY_MODEL_IDS)
         | set(ROUTING_MODEL_ALIAS_TARGETS.values()) | {GREEN_MODEL_ID, AUTO_MODEL_ID}
+        # Edge releases pass requested_models to Python. Keep sponsored
+        # streams on the authorizer that distinguishes a free tariff from a
+        # paid estimate rounded to zero, including on older edge releases.
+        | {model_id for _, model_id in SPONSORED_PROVIDER_MODELS if model_id in MODELS}
         # An alias key is a canonical id of its own only when it is a model.
         | (set(ROUTING_MODEL_ALIAS_TARGETS) & set(MODELS))
     )
