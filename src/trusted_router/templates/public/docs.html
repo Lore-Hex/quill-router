@@ -353,11 +353,12 @@ HTTP 200
   <p>Before a request runs, TrustedRouter holds enough credit to cover it: the estimated input plus the output-token limit you sent (<code>max_tokens</code>, <code>max_completion_tokens</code> or <code>max_output_tokens</code>), counted up to 16,384 output tokens and priced at the most expensive route that could serve the request. When the request finishes, you are charged for the tokens actually used and the rest of the hold is released. The hold is not a charge.</p>
   <p>If the hold is larger than your available credit, the request fails with <code>402</code> and a message that names the amount: <code>Insufficient credits for this request&#39;s upfront reservation of $…</code>. This happens most with coding agents. Many send the model&#39;s full output limit on every call, and a routing pool can route to an expensive model, so a one-word reply can need a hold of several cents to tens of cents. A direct call with a small output limit still works on the same balance.</p>
   <ul class="check-list">
-    <li>Lower the output-token limit in the agent&#39;s settings. Any limit under 16,384 shrinks the hold in proportion.</li>
+    <li>Lower the output-token limit in the agent&#39;s settings. Any limit under 16,384 shrinks the output part of the hold in proportion; the input estimate is unchanged.</li>
     <li>Name a model instead of a pool when the balance is low, so the hold uses that model&#39;s routes only.</li>
     <li>Wait for requests in flight to finish. Each one keeps its own hold until it settles, including background calls such as session titles.</li>
     <li>Add credits. A few cents is enough for direct calls but often not for agent turns.</li>
   </ul>
+</section>
 
 <section style="margin-top:48px" id="rate-limit-headers">
   <h2 class="section-center" id="spend-window-rate-limits">{{ topic("rate-limit-headers", "Spend-window rate limits") }}</h2>

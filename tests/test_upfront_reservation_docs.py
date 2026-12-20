@@ -17,7 +17,11 @@ def test_docs_explain_the_reservation_and_the_402(client: TestClient) -> None:
     text = section.get_text(" ", strip=True)
     assert "The hold is not a charge." in text
     assert f"counted up to {HOLD_OUTPUT_TOKENS:,} output tokens" in text
-    assert f"Any limit under {HOLD_OUTPUT_TOKENS:,} shrinks the hold" in text
+    assert f"Any limit under {HOLD_OUTPUT_TOKENS:,} shrinks the output part of the hold" in text
+    # The new subsection must not swallow the sections that follow it.
+    assert section["id"] == "billing-usage"
+    assert section.select_one("#rate-limit-headers") is None
+    assert page.select_one("#rate-limit-headers").find_parent("section", id="billing-usage") is None
     assert "Insufficient credits for this request's upfront reservation of" in text
     for name in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
         assert name in text

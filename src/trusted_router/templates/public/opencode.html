@@ -91,7 +91,7 @@
 <section class="content-section" id="budget">
 <h2>Keep the agent's bill bounded</h2>
 <p>Create a dedicated key with daily and monthly limits, <code>budget_strict: true</code> and <code>budget_alert_only: false</code>.</p>
-<p>Each request holds credit for its output-token limit before it runs, so a low balance can return <code>402</code> even when the final charge would be small. See <a href="/docs#upfront-reservation">upfront reservation</a>.</p>
+<p>Each request holds credit for its estimated input and its output-token limit before it runs, so a low balance can return <code>402</code> even when the final charge would be small. See <a href="/docs#upfront-reservation">upfront reservation</a>.</p>
 <p>Strict mode counts outstanding estimates; actual charges can exceed an estimate. See <a href="/docs/spend-controls">spend controls</a> and <a href="/docs/cut-llm-api-costs">cheaper models, caching and Batch</a>.</p>
 </section>
 <section class="content-section" id="switch">
