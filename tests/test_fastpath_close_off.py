@@ -333,3 +333,27 @@ def test_the_command_says_what_it_read_and_how_it_ended(
     assert json.loads(capsys.readouterr().out)["faults"] == ["9 held back and compared at least, of 10 needed"]
     with pytest.raises(SystemExit):
         close_off.main(["held-back", *span, "--short", "-1", str(totals)])
+
+
+def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Each command of the deploy runbook that runs this reader, a size's
+    and a day's, is one that it parses: an argument that it has not would end
+    a close-off at its last step."""
+    import shlex
+
+    runbook = (Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
+    commands = re.findall(r"python3 scripts/fastpath/close_off\.py ((?:[^\n]*\\\n)*[^\n]*)", runbook)
+    assert sorted(command.split()[0] for command in commands) == ["held-back", "windows"]
+    empty = tmp_path / "lines.txt"
+    empty.write_text("", encoding="utf-8")
+    for command in commands:
+        words = shlex.split(command.replace("\\\n", " "))
+        assert words[-1].endswith(".txt"), words
+        # Parsed, and then failed or refused for a file with no line in it:
+        # never argparse's exit, which raises.
+        assert close_off.main([*words[:-1], str(empty)]) in (1, 2), words
+        assert "usage:" not in capsys.readouterr().err
+    # The size's form, which the runbook describes in words.
+    assert "`--of N` goes in place of" in " ".join(runbook.split())
+    assert close_off.main(["windows", "--from", "2026-12-20T12:00:00Z", "--through", "2026-12-21T12:31:00Z", "--of", "1000",
+                           "--too-large", "0", str(empty)]) in (1, 2)
