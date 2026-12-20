@@ -514,6 +514,9 @@ class SealedBudgetTest(unittest.TestCase):
         self.db.run_in_transaction(lambda tx: reserve(tx, PT, j1_b))
         self.assertEqual(self.db.held_micro(self.run1), 500)
         self.assertEqual(self.db.held_micro(self.run2), 450)
+        self.assertTrue(self.db.read(lambda r: covered(r, PT, j1_a, active=True)))
+        self.assertTrue(self.db.read(lambda r: covered(r, PT, j1_b, active=False)))
+        self.assertTrue(self.db.read(lambda r: covered(r, PT, j2_a, active=True)))
 
         with self.assertRaises(BudgetError):
             self.db.run_in_transaction(lambda tx: reserve(tx, PT, j1_over))
@@ -818,6 +821,7 @@ class SealedBudgetTest(unittest.TestCase):
             [valid_row[:7] + (self.expires, self.opens) + valid_row[9:]],  # opens > expires
             [valid_row[:7] + ("not-a-timestamp", self.expires) + valid_row[9:]],
             [valid_row[:7] + (self.opens.replace(tzinfo=None), self.expires) + valid_row[9:]],
+            [valid_row[:7] + (self.opens.replace(tzinfo=None), self.expires.replace(tzinfo=None)) + valid_row[9:]],
             [valid_row[:13] + (3,) + valid_row[14:]],  # mismatched count
         ]
         for rows in malformed_sets:
