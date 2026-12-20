@@ -262,6 +262,14 @@ class FastpathNodes:
         self._send({"cmd": "start", "node": node})
         self._running.add(node)
 
+    def stop_auditor(self) -> None:
+        """Stop the auditor member so settled holds wait to project into Spanner."""
+        self._send({"cmd": "stop_auditor"})
+
+    def start_auditor(self) -> None:
+        """Start the auditor member again so queued settles project into Spanner."""
+        self._send({"cmd": "start_auditor"})
+
     def advance(self, seconds: float) -> None:
         """Advance both admission nodes' owner clocks and the auditor's clock."""
         if seconds < 0:

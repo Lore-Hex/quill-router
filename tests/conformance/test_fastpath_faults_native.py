@@ -55,7 +55,6 @@ from trusted_router.services import (
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services.auto_refill import AutoRefillOutcome
 from trusted_router.services.settle_followup_drain import drain_settle_followups
-from trusted_router.services.settle_outbox_drain import drain_settle_outbox
 from trusted_router.storage import InMemoryStore, configure_store
 from trusted_router.storage_gcp_async_admission import HEALTH_ID, HEALTH_KIND
 from trusted_router.storage_gcp_settle_followups import settle_followups
@@ -1295,6 +1294,234 @@ def _assert_workspace_whole(
     return books
 
 
+def _terminal_payload_hash(body: dict[str, Any]) -> str:
+    """Compute the canonical SHA-256 hash of an async-v1 terminal envelope."""
+    return billing.canonical_hash(billing.parse_envelope(json.dumps(body["terminal"])))
+
+
+def _settle_async_v1_expect_duplicate(
+    h: Harness,
+    raw: bytes,
+    *,
+    auth_id: str,
+    expected_hash: str,
+    expected_charge: int,
+    what: str,
+) -> dict[str, Any]:
+    """Send a marked async-v1 settle and require a direct 200 duplicate
+    acceptance carrying the canonical terminal hash and settled status."""
+    def send() -> dict[str, Any] | None:
+        resp = h.settle_async_raw(raw, mode="async-v1")
+        if resp.status_code == 503:
+            assert "Retry-After" in resp.headers, resp.headers
+            return None
+        assert resp.status_code == 200, f"{what}: status={resp.status_code} body={resp.text}"
+        data = dict(resp.json()["data"])
+        acceptance = data["acceptance"]
+        assert acceptance["status"] == "duplicate", data
+        assert acceptance["payload_hash"] == expected_hash, data
+        assert acceptance["settlement_status"] == "settled", data
+        view = data["trusted_router_settlement"]
+        assert view["v"] == 1, data
+        assert view["settlement_id"] == f"{auth_id}.settle", data
+        assert view["settlement_status"] == "settled", data
+        assert int(view["cost_microdollars"]) == expected_charge, data
+        assert view["poll_after_ms"] is None, data
+        return data
+
+    return wait_until(send, what=what, interval=0.2)
+
+
+def _assert_settled_winner_response(
+    data: dict[str, Any],
+    *,
+    auth_id: str,
+    expected_charge: int,
+    expected_input_tokens: int,
+    expected_output_tokens: int,
+    already_settled: bool,
+) -> None:
+    """Assert that a plain settle or replay answer carries the winning charge,
+    generation, and token counts."""
+    assert data["authorization_id"] == auth_id, data
+    assert data["settled"] is True, data
+    assert data["finalization_outcome"] == "settled", data
+    assert int(data["cost_microdollars"]) == expected_charge, data
+    assert data["generation_id"] == generation_id_for_authorization(auth_id), data
+    assert data["model"] == MODEL, data
+    assert int(data["input_tokens"]) == expected_input_tokens, data
+    assert int(data["output_tokens"]) == expected_output_tokens, data
+    assert int(data["reasoning_tokens"]) == 0, data
+    assert int(data["cache_read_input_tokens"]) == 0, data
+    if already_settled:
+        assert data["already_settled"] is True, data
+        assert data["disposition"] == "already_finalized", data
+    else:
+        assert data["disposition"] == "finalized", data
+
+
+def _window_floor_choices(before: dt.datetime, after: dt.datetime) -> dict[str, set[dt.datetime]]:
+    """Return the valid UTC window starts spanned between before and after."""
+    from trusted_router.spend_windows import WINDOWS, window_floors
+
+    lo = window_floors(before)
+    hi = window_floors(after)
+    return {window: {lo[window], hi[window]} for window in WINDOWS}
+
+
+def _clear_warmup_key_window_starts(h: Harness, key_hash: str) -> None:
+    """Clear window starts left by authorize's warmup refund so the settle under
+    test must write day_start, week_start, and month_start itself."""
+    def reset(tx: Any) -> None:
+        updated = tx.execute_update(
+            "UPDATE tr_key_limit "
+            "SET day_start = NULL, week_start = NULL, month_start = NULL "
+            "WHERE key_hash = @k AND usage = 0",
+            params={"k": key_hash},
+            param_types={"k": pt.STRING},
+        )
+        assert updated >= 1, f"expected unused tr_key_limit rows for {key_hash}"
+
+    h.database.run_in_transaction(reset)
+
+
+def _assert_key_limit_window_usage(
+    h: Harness,
+    *,
+    key_hash: str,
+    expected_charge: int,
+    valid_floors: dict[str, set[dt.datetime]],
+) -> dict[str, Any]:
+    """Validate tr_key_limit totals and booking window starts before normalization."""
+    from trusted_router.spend_windows import window_floors
+
+    key_rows = h.read_rows("tr_key_limit", "key_hash = @k", {"k": key_hash}, {"k": pt.STRING})
+    assert sum(int(r["usage"] or 0) for r in key_rows) == expected_charge, key_rows
+    assert sum(int(r["day_usage"] or 0) for r in key_rows) == expected_charge, key_rows
+    assert sum(int(r["week_usage"] or 0) for r in key_rows) == expected_charge, key_rows
+    assert sum(int(r["month_usage"] or 0) for r in key_rows) == expected_charge, key_rows
+    used_shards = [r for r in key_rows if int(r["usage"] or 0) > 0]
+    assert len(used_shards) == 1, f"expected usage on one shard, got {used_shards}"
+    used = used_shards[0]
+    assert int(used["usage"]) == expected_charge, used
+    assert int(used["day_usage"]) == expected_charge, used
+    assert int(used["week_usage"]) == expected_charge, used
+    assert int(used["month_usage"]) == expected_charge, used
+    for col, window in (("day_start", "daily"), ("week_start", "weekly"), ("month_start", "monthly")):
+        start = used[col]
+        assert start is not None, f"expected non-null {col} on {used}"
+        assert start in valid_floors[window], f"{col}={start!r} outside expected {valid_floors[window]!r}"
+    coherent = window_floors(used["day_start"])
+    assert used["week_start"] == coherent["weekly"], used
+    assert used["month_start"] == coherent["monthly"], used
+    return used
+
+
+def _collect_and_validate_settled_rows(
+    h: Harness,
+    *,
+    tenant: Tenant,
+    auth_id: str,
+    reservation_id: str,
+    gateway_request_id: str,
+    nonce: str,
+    expected_charge: int,
+    expected_lease_id: str,
+    expected_envelope: str,
+    expected_lease_mark: str | None,
+    expected_settle_origins: list[str] | None,
+    valid_floors: dict[str, set[dt.datetime]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Validate raw identities, booking windows, and wire origins across the six
+    settled tables before normalizing them for the differential."""
+    from trusted_router.storage_gcp_analytics_outbox import analytics_outbox_shard
+    from trusted_router.storage_operational_analytics import (
+        analytics_surrogate,
+        operational_analytics_shard,
+    )
+
+    gen_id = generation_id_for_authorization(auth_id)
+    bench_id = _benchmark_id(gen_id)
+    (auth_row,) = h.read_rows("tr_gateway_authorization", "authorization_id = @id", {"id": auth_id}, {"id": pt.STRING})
+    (res_row,) = h.read_rows("tr_reservation", "reservation_id = @id", {"id": reservation_id}, {"id": pt.STRING})
+    (gen_row,) = h.read_rows("tr_generation", "generation_id = @id", {"id": gen_id}, {"id": pt.STRING})
+    (act_row,) = h.read_rows(
+        "tr_operational_analytics_outbox",
+        "event_id = @id AND event_kind = 'activity'",
+        {"id": gen_id},
+        {"id": pt.STRING},
+    )
+    (bench_row,) = h.read_rows(
+        "tr_analytics_outbox",
+        "event_id = @id",
+        {"id": bench_id},
+        {"id": pt.STRING},
+    )
+    used_key_row = _assert_key_limit_window_usage(
+        h,
+        key_hash=tenant.api_key.hash,
+        expected_charge=expected_charge,
+        valid_floors=valid_floors,
+    )
+
+    assert auth_row["workspace_id"] == tenant.workspace_id, auth_row
+    assert auth_row["key_hash"] == tenant.api_key.hash, auth_row
+    assert auth_row["lease_id"] == expected_lease_id, auth_row
+    assert auth_row["lease_mark"] == expected_lease_mark, auth_row
+    assert auth_row["settle_origins"] == expected_settle_origins, auth_row
+    auth_payload = json.loads(auth_row["payload"])
+    assert auth_payload["id"] == auth_id, auth_payload
+    assert auth_payload["workspace_id"] == tenant.workspace_id, auth_payload
+    assert auth_payload["key_hash"] == tenant.api_key.hash, auth_payload
+    assert auth_payload["fastpath_envelope"] == expected_envelope, auth_payload
+    if expected_lease_mark is not None:
+        assert auth_payload.get("lease_mark") == expected_lease_mark, auth_payload
+    else:
+        assert "lease_mark" not in auth_payload, auth_payload
+
+    assert act_row["shard"] == operational_analytics_shard(f"activity:{gen_id}"), act_row
+    act_payload = json.loads(act_row["payload"])
+    assert act_payload["tenant_id"] == analytics_surrogate("workspace", tenant.workspace_id), act_payload
+    assert act_payload["key_id"] == analytics_surrogate("api-key", tenant.api_key.hash), act_payload
+    assert act_payload["workspace_id"] == tenant.workspace_id, act_payload
+    assert act_payload["generation_id"] == gen_id, act_payload
+
+    assert bench_row["shard"] == analytics_outbox_shard(bench_id), bench_row
+    bench_payload = json.loads(bench_row["payload"])
+    assert bench_payload["workspace_id"] == tenant.workspace_id, bench_payload
+    assert bench_payload["id"] == bench_id, bench_payload
+
+    assert gen_row["workspace_id"] == tenant.workspace_id, gen_row
+    assert gen_row["key_hash"] == tenant.api_key.hash, gen_row
+    gen_payload = json.loads(gen_row["payload"])
+    assert gen_payload["workspace_id"] == tenant.workspace_id, gen_payload
+    assert gen_payload["key_hash"] == tenant.api_key.hash, gen_payload
+
+    raw_map = {
+        "tr_gateway_authorization": auth_row,
+        "tr_reservation": res_row,
+        "tr_generation": gen_row,
+        "tr_operational_analytics_outbox": act_row,
+        "tr_analytics_outbox": bench_row,
+        "tr_key_limit": used_key_row,
+    }
+    normalized = {
+        table: _normalize_row(
+            table,
+            row,
+            workspace_id=tenant.workspace_id,
+            key_hash=tenant.api_key.hash,
+            auth_id=auth_id,
+            reservation_id=reservation_id,
+            generation_id=gen_id,
+            gateway_request_id=gateway_request_id,
+            nonce=nonce,
+        )
+        for table, row in raw_map.items()
+    }
+    return normalized, used_key_row
+
+
 @pytest.mark.parametrize("wire", ["older", "async-v1"])
 def test_marked_stream_matches_python_rows_and_followups(harness: Harness, wire: str) -> None:
     """A marked stream settles through the lease and the Go auditor writes the
@@ -1311,6 +1538,7 @@ def test_marked_stream_matches_python_rows_and_followups(harness: Harness, wire:
     assert open_m.fastpath_envelope is not None
     env_m = harness.nodes.open_envelope(open_m.fastpath_envelope)
     assert env_m["w"] == harness.marked.workspace_id and env_m["l"] == open_m.lease_id
+    _clear_warmup_key_window_starts(harness, harness.marked.api_key.hash)
 
     for seq, out_tok in ((1, 10), (2, 25)):
         harness.heartbeat(
@@ -1322,24 +1550,36 @@ def test_marked_stream_matches_python_rows_and_followups(harness: Harness, wire:
             elapsed_ms=seq * 100,
         )
 
+    before_marked_settle = dt.datetime.now(dt.UTC)
     if wire == "older":
         settle_data = harness.settle_older_final(auth_m, input_tokens=90, output_tokens=40)
-        assert settle_data["settled"] is True
-        assert settle_data["disposition"] == "finalized"
-        assert settle_data["finalization_outcome"] == "settled"
         charge = int(settle_data["cost_microdollars"])
+        assert charge > 0
+        _assert_settled_winner_response(
+            settle_data,
+            auth_id=auth_id_m,
+            expected_charge=charge,
+            expected_input_tokens=90,
+            expected_output_tokens=40,
+            already_settled=False,
+        )
     else:
         async_body_m = harness.build_async_body(
             harness.marked, auth_m, nonce_m, input_tokens=90, output_tokens=40,
         )
-        settle_data = harness.settle_async_final(async_body_m)
-        assert settle_data["settled"] is True
-        assert settle_data["finalization_outcome"] == "settled"
-        charge = int(settle_data["cost_microdollars"])
+        charge = int(async_body_m["terminal"]["charge_micro"])
+        assert charge > 0
+        raw_m = json.dumps(async_body_m, separators=(",", ":")).encode("utf-8")
+        _settle_async_v1_expect_duplicate(
+            harness,
+            raw_m,
+            auth_id=auth_id_m,
+            expected_hash=_terminal_payload_hash(async_body_m),
+            expected_charge=charge,
+            what=f"marked async-v1 settle for {auth_id_m}",
+        )
         # Marked async-v1 settles write no settle_outbox intent.
         assert not harness.read_rows("tr_settle_outbox", "authorization_id = @id", {"id": auth_id_m}, {"id": pt.STRING})
-
-    assert charge > 0
 
     settled_m, books_m = _wait_auditor_wrote(
         harness,
@@ -1354,6 +1594,9 @@ def test_marked_stream_matches_python_rows_and_followups(harness: Harness, wire:
             f"alerts={harness.nodes.alerts()!r}"
         ),
     )
+    after_marked_settle = dt.datetime.now(dt.UTC)
+    marked_floors = _window_floor_choices(before_marked_settle, after_marked_settle)
+
     assert settled_m.finalization_outcome == "settled"
     assert settled_m.finalized_cost_microdollars == charge
     assert settled_m.credit_reservation_id is not None
@@ -1366,29 +1609,24 @@ def test_marked_stream_matches_python_rows_and_followups(harness: Harness, wire:
     )
     assert res_m["settled"] is True and res_m["actual_micro"] == 0 and res_m["terminal_at"] is not None
 
-    key_rows_m = harness.read_rows(
-        "tr_key_limit", "key_hash = @k", {"k": harness.marked.api_key.hash}, {"k": pt.STRING},
-    )
-    assert sum(r["usage"] for r in key_rows_m) == charge
-    assert sum(r["day_usage"] for r in key_rows_m) == charge
-    assert sum(r["week_usage"] for r in key_rows_m) == charge
-    assert sum(r["month_usage"] for r in key_rows_m) == charge
-
     gen_id_m = generation_id_for_authorization(auth_id_m)
     gen_rows_m = harness.read_rows("tr_generation", "generation_id = @id", {"id": gen_id_m}, {"id": pt.STRING})
     assert len(gen_rows_m) == 1
     assert json.loads(gen_rows_m[0]["payload"])["total_cost_microdollars"] == charge
-    assert harness.read_rows(
-        "tr_operational_analytics_outbox",
-        "event_id = @id AND event_kind = 'activity'",
-        {"id": gen_id_m},
-        {"id": pt.STRING},
-    )
-    assert harness.read_rows(
-        "tr_analytics_outbox",
-        "event_id = @id",
-        {"id": _benchmark_id(gen_id_m)},
-        {"id": pt.STRING},
+
+    auditor_rows, marked_key_row = _collect_and_validate_settled_rows(
+        harness,
+        tenant=harness.marked,
+        auth_id=auth_id_m,
+        reservation_id=settled_m.credit_reservation_id,
+        gateway_request_id=trace_m,
+        nonce=nonce_m,
+        expected_charge=charge,
+        expected_lease_id=env_m["l"],
+        expected_envelope=open_m.fastpath_envelope,
+        expected_lease_mark="settle",
+        expected_settle_origins=["older" if wire == "older" else "async_v1"],
+        valid_floors=marked_floors,
     )
 
     assert books_m["booked"] == charge
@@ -1414,9 +1652,30 @@ def test_marked_stream_matches_python_rows_and_followups(harness: Harness, wire:
         {"w": harness.marked.workspace_id},
         {"w": pt.STRING},
     )
-    assert {r["spend_window"] for r in due_followups} == {"", "daily", "weekly", "monthly"}
-    ws_followup = next(r for r in due_followups if r["spend_window"] == "")
-    assert ws_followup["refill_generation"] == 1 and ws_followup["called_at"] is not None
+    assert len(due_followups) == 4, due_followups
+    by_window = {r["spend_window"]: r for r in due_followups}
+    assert set(by_window) == {"", "daily", "weekly", "monthly"}, due_followups
+
+    ws_followup = by_window[""]
+    assert ws_followup["key_hash"] == "", ws_followup
+    assert ws_followup["window_start"] == dt.datetime(1970, 1, 1, tzinfo=dt.UTC), ws_followup
+    assert ws_followup["generation"] == 1, ws_followup
+    assert ws_followup["refill_generation"] == 1, ws_followup
+    assert ws_followup["model"] == MODEL, ws_followup
+    assert ws_followup["provider"] == "anthropic", ws_followup
+    assert ws_followup["called_at"] == gen_rows_m[0]["created_at"], ws_followup
+    assert ws_followup["total"] is None, ws_followup
+    assert ws_followup["alerted"] is False, ws_followup
+
+    for window, start_col in (("daily", "day_start"), ("weekly", "week_start"), ("monthly", "month_start")):
+        row = by_window[window]
+        assert row["key_hash"] == harness.marked.api_key.hash, row
+        assert row["window_start"] == marked_key_row[start_col], row
+        assert row["window_start"] in marked_floors[window], row
+        assert row["generation"] == 1, row
+        assert row["total"] == charge, row
+        assert row["refill_generation"] is None, row
+        assert row["alerted"] is False, row
 
     refill_calls: list[tuple[str, str]] = []
 
@@ -1435,8 +1694,9 @@ def test_marked_stream_matches_python_rows_and_followups(harness: Harness, wire:
     followup_queue = settle_followups()
     followup_queue.clock = lambda: followup_now
     ended = drain_settle_followups(harness.settings, queue=followup_queue)
-    assert ended.get("finished", 0) >= 4
-    assert any(ws == harness.marked.workspace_id for ws, _key in refill_calls)
+    assert ended == {"finished": 4}, ended
+    expected_refill_key = f"auto-refill-followup:{harness.marked.workspace_id}:1"
+    assert refill_calls == [(harness.marked.workspace_id, expected_refill_key)], refill_calls
     assert not harness.read_rows(
         "tr_settle_followup",
         "workspace_id = @w AND due_at IS NOT NULL",
@@ -1450,6 +1710,8 @@ def test_marked_stream_matches_python_rows_and_followups(harness: Harness, wire:
     auth_id_u = auth_u["authorization_id"]
     open_u = harness.store.get_gateway_authorization(auth_id_u)
     assert open_u is not None and open_u.lease_mark is None and open_u.fastpath_envelope is not None
+    env_u = harness.nodes.open_envelope(open_u.fastpath_envelope)
+    _clear_warmup_key_window_starts(harness, harness.unmarked.api_key.hash)
 
     for seq, out_tok in ((1, 10), (2, 25)):
         harness.heartbeat(
@@ -1461,6 +1723,7 @@ def test_marked_stream_matches_python_rows_and_followups(harness: Harness, wire:
             elapsed_ms=seq * 100,
         )
 
+    before_unmarked_settle = dt.datetime.now(dt.UTC)
     if wire == "older":
         harness.settle_older_final(auth_u, input_tokens=90, output_tokens=40)
     else:
@@ -1468,26 +1731,26 @@ def test_marked_stream_matches_python_rows_and_followups(harness: Harness, wire:
             harness.unmarked, auth_u, nonce_u, input_tokens=90, output_tokens=40,
         )
         harness.settle_async_final(async_body_u, start_sync=True)
+    after_unmarked_settle = dt.datetime.now(dt.UTC)
+    unmarked_floors = _window_floor_choices(before_unmarked_settle, after_unmarked_settle)
 
     settled_u = harness.store.get_gateway_authorization(auth_id_u)
     assert settled_u is not None and settled_u.settled and settled_u.credit_reservation_id is not None
 
     # 3. Column-by-column comparison across all six tables.
-    auditor_rows = _collect_settled_rows(
-        harness,
-        tenant=harness.marked,
-        auth_id=auth_id_m,
-        reservation_id=settled_m.credit_reservation_id,
-        gateway_request_id=trace_m,
-        nonce=nonce_m,
-    )
-    python_rows = _collect_settled_rows(
+    python_rows, _ = _collect_and_validate_settled_rows(
         harness,
         tenant=harness.unmarked,
         auth_id=auth_id_u,
         reservation_id=settled_u.credit_reservation_id,
         gateway_request_id=trace_u,
         nonce=nonce_u,
+        expected_charge=charge,
+        expected_lease_id=env_u["l"],
+        expected_envelope=open_u.fastpath_envelope,
+        expected_lease_mark=None,
+        expected_settle_origins=None,
+        valid_floors=unmarked_floors,
     )
     diffs = [
         (table, auditor_rows[table], python_rows[table])
@@ -1507,24 +1770,81 @@ def test_non_stream_request_is_unmarked_and_written_by_python(harness: Harness) 
     auth_id = auth["authorization_id"]
     open_row = harness.store.get_gateway_authorization(auth_id)
     assert open_row is not None and open_row.fastpath_envelope is not None and open_row.lease_mark is None
+    assert open_row.credit_reservation_id is not None
+    lease_auth_id = harness.nodes.open_envelope(open_row.fastpath_envelope)["a"]
+    _clear_warmup_key_window_starts(harness, harness.marked.api_key.hash)
 
+    before_settle = dt.datetime.now(dt.UTC)
     settle_data = harness.settle_older_final(auth, input_tokens=90, output_tokens=40, streamed=False)
+    after_settle = dt.datetime.now(dt.UTC)
     charge = int(settle_data["cost_microdollars"])
     assert charge > 0
+    _assert_settled_winner_response(
+        settle_data,
+        auth_id=auth_id,
+        expected_charge=charge,
+        expected_input_tokens=90,
+        expected_output_tokens=40,
+        already_settled=True,
+    )
 
     # Written synchronously by Python, before any auditor pending work.
     settled = harness.store.get_gateway_authorization(auth_id)
-    assert settled is not None and settled.settled and settled.finalized_cost_microdollars == charge
-    gen_id = generation_id_for_authorization(auth_id)
-    assert harness.read_rows("tr_generation", "generation_id = @id", {"id": gen_id}, {"id": pt.STRING})
-
-    books = wait_until(
-        lambda: b if (b := harness.nodes.leases(harness.marked.workspace_id))["booked"] == charge else None,
-        what="lease books for non-stream settle",
+    assert settled is not None and settled.settled
+    assert settled.finalization_outcome == "settled"
+    assert settled.finalized_cost_microdollars == charge
+    assert settled.lease_mark is None
+    assert settled.credit_reservation_id == open_row.credit_reservation_id
+    (auth_row,) = harness.read_rows(
+        "tr_gateway_authorization", "authorization_id = @id", {"id": auth_id}, {"id": pt.STRING},
     )
+    assert auth_row["settle_origins"] is None, auth_row
+
+    (res_row,) = harness.read_rows(
+        "tr_reservation", "reservation_id = @id", {"id": settled.credit_reservation_id}, {"id": pt.STRING},
+    )
+    assert res_row["settled"] is True, res_row
+    assert res_row["actual_micro"] == 0, res_row
+    assert res_row["settled_usage_type"] == "Credits", res_row
+    assert res_row["terminal_at"] is not None, res_row
+
+    _assert_key_limit_window_usage(
+        harness,
+        key_hash=harness.marked.api_key.hash,
+        expected_charge=charge,
+        valid_floors=_window_floor_choices(before_settle, after_settle),
+    )
+
+    (intent_row,) = harness.read_rows(
+        "tr_settle_outbox", "authorization_id = @id", {"id": auth_id}, {"id": pt.STRING},
+    )
+    assert intent_row["intent_kind"] == "settle", intent_row
+    assert intent_row["status"] == "done", intent_row
+    assert intent_row["actual_cost_micro"] == charge, intent_row
+    assert intent_row["terminal_at"] is not None, intent_row
+
+    gen_id = generation_id_for_authorization(auth_id)
+    (gen_row,) = harness.read_rows("tr_generation", "generation_id = @id", {"id": gen_id}, {"id": pt.STRING})
+    gen_payload = json.loads(gen_row["payload"])
+    assert gen_payload["total_cost_microdollars"] == charge
+    assert gen_payload["tokens_prompt"] == 90 and gen_payload["tokens_completion"] == 40
+
+    def booked_and_done() -> dict[str, Any] | None:
+        b = harness.nodes.leases(harness.marked.workspace_id)
+        w = _find_winner(b, lease_auth_id)
+        if b["booked"] != charge or w is None or not w["work_done"]:
+            return None
+        return b
+
+    books = wait_until(booked_and_done, what="lease books for non-stream settle")
+    matching = [w for lease in books["leases"] for w in lease["winners"] if w["authorization_id"] == lease_auth_id]
+    assert len(matching) == 1 and matching[0]["kind"] == "settle" and matching[0]["charge"] == charge
     assert books["identity_problems"] == []
     assert books["winner_problems"] == []
     assert books["booked_usage_problems"] == []
+    assert not harness.read_rows(
+        "tr_settle_followup", "workspace_id = @w", {"w": harness.marked.workspace_id}, {"w": pt.STRING},
+    )
 
     billing_data = harness.get_billing(harness.marked, trace_id)
     assert billing_data["billing_status"] == "settled"
@@ -1537,33 +1857,50 @@ def test_marked_stream_refund_before_first_heartbeat(harness: Harness) -> None:
     auth_id = auth["authorization_id"]
     open_row = harness.store.get_gateway_authorization(auth_id)
     assert open_row is not None and open_row.lease_mark == "settle" and open_row.fastpath_envelope is not None
+    assert open_row.credit_reservation_id is not None
     lease_auth_id = harness.nodes.open_envelope(open_row.fastpath_envelope)["a"]
 
     refund_data = harness.refund_older_final(auth, streamed=True)
-    assert refund_data["disposition"] in {"finalized", "already_finalized", "intent_durable"}, refund_data
-    row = harness.store.get_gateway_authorization(auth_id)
-    if refund_data["disposition"] == "intent_durable" or (row is not None and not row.settled):
-        def refund_settled() -> Any:
-            current = harness.store.get_gateway_authorization(auth_id)
-            if current is not None and current.settled:
-                return current
-            intents = harness.read_rows(
-                "tr_settle_outbox",
-                "authorization_id = @id AND intent_kind = 'refund'",
-                {"id": auth_id},
-                {"id": pt.STRING},
-            )
-            if intents and intents[0]["next_attempt_at"] is not None:
-                harness.queue_clock.set(intents[0]["next_attempt_at"])
-            drain_settle_outbox(10, settings=harness.settings)
-            current = harness.store.get_gateway_authorization(auth_id)
-            return current if (current is not None and current.settled) else None
+    assert refund_data["authorization_id"] == auth_id, refund_data
+    assert refund_data["settled"] is False, refund_data
+    assert refund_data["already_settled"] is True, refund_data
+    assert refund_data["disposition"] == "already_finalized", refund_data
+    assert refund_data["finalization_outcome"] == "refunded", refund_data
+    assert int(refund_data["cost_microdollars"]) == 0, refund_data
+    assert "generation_id" not in refund_data, refund_data
 
-        row = wait_until(refund_settled, what=f"refund outbox drain for {auth_id}", interval=0.2)
+    row = harness.store.get_gateway_authorization(auth_id)
     assert row is not None and row.settled
     assert row.finalization_outcome == "refunded"
     assert row.finalized_cost_microdollars == 0
     assert row.finalized_generation_id is None
+    assert row.zero_reap_at is None
+    assert row.credit_reservation_id == open_row.credit_reservation_id
+
+    (res_row,) = harness.read_rows(
+        "tr_reservation", "reservation_id = @id", {"id": row.credit_reservation_id}, {"id": pt.STRING},
+    )
+    assert res_row["settled"] is True, res_row
+    assert res_row["actual_micro"] == 0, res_row
+    assert res_row["settled_usage_type"] == "Credits", res_row
+    assert res_row["terminal_at"] is not None, res_row
+
+    (intent_row,) = harness.read_rows(
+        "tr_settle_outbox", "authorization_id = @id", {"id": auth_id}, {"id": pt.STRING},
+    )
+    assert intent_row["intent_kind"] == "refund", intent_row
+    assert intent_row["status"] == "done", intent_row
+    assert intent_row["actual_cost_micro"] == 0, intent_row
+    assert intent_row["terminal_at"] is not None, intent_row
+
+    key_rows = harness.read_rows(
+        "tr_key_limit", "key_hash = @k", {"k": harness.marked.api_key.hash}, {"k": pt.STRING},
+    )
+    assert sum(int(r["usage"] or 0) for r in key_rows) == 0, key_rows
+    assert sum(int(r["day_usage"] or 0) for r in key_rows) == 0, key_rows
+    assert sum(int(r["week_usage"] or 0) for r in key_rows) == 0, key_rows
+    assert sum(int(r["month_usage"] or 0) for r in key_rows) == 0, key_rows
+
     assert not harness.read_rows(
         "tr_generation",
         "generation_id = @id",
@@ -1572,14 +1909,23 @@ def test_marked_stream_refund_before_first_heartbeat(harness: Harness) -> None:
     )
 
     _, books = _wait_auditor_wrote(harness, auth_id, lease_auth_id, what="auditor winner pack after refund")
+    matching = [w for lease in books["leases"] for w in lease["winners"] if w["authorization_id"] == lease_auth_id]
+    assert len(matching) == 1, matching
+    assert matching[0]["kind"] == "refund", matching[0]
+    assert matching[0]["charge"] == 0, matching[0]
+    assert matching[0]["work_done"] is True, matching[0]
     assert books["booked"] == 0 and books["sums"]["consumed"] == 0
     assert books["identity_problems"] == []
     assert books["winner_problems"] == []
     assert books["booked_usage_problems"] == []
+    assert not harness.read_rows(
+        "tr_settle_followup", "workspace_id = @w", {"w": harness.marked.workspace_id}, {"w": pt.STRING},
+    )
 
     billing_data = harness.get_billing(harness.marked, trace_id)
     assert billing_data["billing_status"] == "refunded"
     assert billing_data["cost_microdollars"] == 0
+    assert billing_data["generation_id"] is None
 
 
 @pytest.mark.parametrize("wire", ["older", "async-v1"])
@@ -1598,56 +1944,155 @@ def test_duplicate_and_competing_settle_keeps_first_winner(harness: Harness, wir
             auth, seq=seq, input_tokens=60, output_tokens=out_tok, started_at_ms=started_ms, elapsed_ms=seq * 100,
         )
 
-    if wire == "older":
-        raw_win = harness.older_settle_bytes(auth, input_tokens=90, output_tokens=40)
-        first = harness.settle_older_bytes_final(raw_win, what="first older settle")
-        charge = int(first["cost_microdollars"])
-        assert charge > 0
+    # Hold back auditor projection so the lease has decided while the row stays open.
+    auditor_stopped = False
+    harness.nodes.stop_auditor()
+    auditor_stopped = True
+    try:
+        if wire == "older":
+            raw_win = harness.older_settle_bytes(auth, input_tokens=90, output_tokens=40)
+            raw_other = harness.older_settle_bytes(auth, input_tokens=180, output_tokens=75, request_id="req-other")
+            first = harness.settle_older_bytes_final(raw_win, what="first older settle")
+            charge = int(first["cost_microdollars"])
+            assert charge > 0
+            _assert_settled_winner_response(
+                first,
+                auth_id=auth_id,
+                expected_charge=charge,
+                expected_input_tokens=90,
+                expected_output_tokens=40,
+                already_settled=False,
+            )
 
-        # Same bytes sent again before waiting for the auditor.
-        second = harness.settle_older_bytes_final(raw_win, what="duplicate older settle")
-        assert second["settled"] is True
-        assert second["finalization_outcome"] == "settled"
-        assert int(second["cost_microdollars"]) == charge
-    else:
-        body_win = harness.build_async_body(harness.marked, auth, nonce, input_tokens=90, output_tokens=40)
-        charge = body_win["terminal"]["charge_micro"]
-        assert charge > 0
-        raw_win = json.dumps(body_win, separators=(",", ":")).encode("utf-8")
-        first = harness.settle_async_bytes_final(raw_win, what="first async-v1 settle")
-        assert int(first["cost_microdollars"]) == charge
+            still_open = harness.store.get_gateway_authorization(auth_id)
+            assert still_open is not None and not still_open.settled
 
-        # Same bytes sent again before waiting for the auditor.
-        second = harness.settle_async_bytes_final(raw_win, what="duplicate async-v1 settle")
-        assert second["settled"] is True
-        assert second["finalization_outcome"] == "settled"
-        assert int(second["cost_microdollars"]) == charge
+            # Same bytes sent again while the row is still open.
+            second = harness.settle_older_bytes_final(raw_win, what="duplicate older settle while open")
+            _assert_settled_winner_response(
+                second,
+                auth_id=auth_id,
+                expected_charge=charge,
+                expected_input_tokens=90,
+                expected_output_tokens=40,
+                already_settled=False,
+            )
+
+            # Competing body delivered while the lease has decided and the row is still open.
+            competing_open = harness.settle_older_raw(raw_other)
+            assert competing_open.status_code == 503, (competing_open.status_code, competing_open.text)
+            assert "Retry-After" in competing_open.headers, competing_open.headers
+        else:
+            body_win = harness.build_async_body(harness.marked, auth, nonce, input_tokens=90, output_tokens=40)
+            charge = int(body_win["terminal"]["charge_micro"])
+            assert charge > 0
+            win_hash = _terminal_payload_hash(body_win)
+            raw_win = json.dumps(body_win, separators=(",", ":")).encode("utf-8")
+            body_other = harness.build_async_body(harness.marked, auth, nonce, input_tokens=180, output_tokens=75)
+            assert int(body_other["terminal"]["charge_micro"]) > charge
+            raw_other = json.dumps(body_other, separators=(",", ":")).encode("utf-8")
+
+            _settle_async_v1_expect_duplicate(
+                harness,
+                raw_win,
+                auth_id=auth_id,
+                expected_hash=win_hash,
+                expected_charge=charge,
+                what="first async-v1 settle",
+            )
+
+            still_open = harness.store.get_gateway_authorization(auth_id)
+            assert still_open is not None and not still_open.settled
+
+            # Same bytes sent again while the row is still open.
+            _settle_async_v1_expect_duplicate(
+                harness,
+                raw_win,
+                auth_id=auth_id,
+                expected_hash=win_hash,
+                expected_charge=charge,
+                what="duplicate async-v1 settle while open",
+            )
+
+            # Competing body delivered while the lease has decided and the row is still open.
+            def competing_sync_required() -> bool:
+                resp = harness.settle_async_raw(raw_other, mode="async-v1")
+                if resp.status_code == 503:
+                    assert "Retry-After" in resp.headers, resp.headers
+                    return False
+                assert resp.status_code == 200, (resp.status_code, resp.text)
+                acceptance = resp.json()["data"]["acceptance"]
+                assert acceptance["status"] == "sync_required", acceptance
+                assert acceptance["payload_hash"] is None, acceptance
+                assert acceptance["settlement_status"] is None, acceptance
+                return True
+
+            wait_until(competing_sync_required, what="competing async-v1 sync_required while open", interval=0.2)
+
+            competing_sync = harness.settle_async_raw(raw_other, mode="sync")
+            assert competing_sync.status_code == 503, (competing_sync.status_code, competing_sync.text)
+            assert "Retry-After" in competing_sync.headers, competing_sync.headers
+
+        still_open = harness.store.get_gateway_authorization(auth_id)
+        assert still_open is not None and not still_open.settled
+        assert not harness.read_rows(
+            "tr_generation",
+            "generation_id = @id",
+            {"id": generation_id_for_authorization(auth_id)},
+            {"id": pt.STRING},
+        )
+        assert not harness.read_rows("tr_settle_outbox", "authorization_id = @id", {"id": auth_id}, {"id": pt.STRING})
+
+        harness.nodes.start_auditor()
+        auditor_stopped = False
+    finally:
+        if auditor_stopped:
+            harness.nodes.start_auditor()
 
     settled_row, _ = _wait_auditor_wrote(
         harness, auth_id, lease_auth_id, what=f"auditor to write {wire} settle before duplicate checks",
     )
     assert settled_row.finalized_cost_microdollars == charge
+    (settled_auth_row,) = harness.read_rows(
+        "tr_gateway_authorization", "authorization_id = @id", {"id": auth_id}, {"id": pt.STRING},
+    )
+    assert settled_auth_row["settle_origins"] == ["older" if wire == "older" else "async_v1"], settled_auth_row
 
-    # After the auditor wrote the row, both the original bytes and a larger
-    # competing body must answer with the stored winner's facts.
+    # After the auditor wrote the row, both the original bytes and the larger
+    # competing body must answer with the stored winner's full facts.
     if wire == "older":
-        raw_other = harness.older_settle_bytes(auth, input_tokens=180, output_tokens=75, request_id="req-other")
-        for replay_raw in (raw_win, raw_other):
-            data = harness.settle_older_bytes_final(replay_raw, what="replay older settle after write")
-            assert data["settled"] is True
-            assert data["already_settled"] is True
-            assert data["finalization_outcome"] == "settled"
-            assert int(data["cost_microdollars"]) == charge
+        for label, replay_raw in (("winner replay", raw_win), ("competing replay", raw_other)):
+            data = harness.settle_older_bytes_final(replay_raw, what=f"older {label} after write")
+            _assert_settled_winner_response(
+                data,
+                auth_id=auth_id,
+                expected_charge=charge,
+                expected_input_tokens=90,
+                expected_output_tokens=40,
+                already_settled=True,
+            )
     else:
-        body_other = harness.build_async_body(harness.marked, auth, nonce, input_tokens=180, output_tokens=75)
-        assert body_other["terminal"]["charge_micro"] > charge
-        raw_other = json.dumps(body_other, separators=(",", ":")).encode("utf-8")
-        for replay_raw in (raw_win, raw_other):
-            data = harness.settle_async_bytes_final(replay_raw, what="replay async settle after write")
-            assert data["settled"] is True
-            assert data["already_settled"] is True
-            assert data["finalization_outcome"] == "settled"
-            assert int(data["cost_microdollars"]) == charge
+        for label, replay_raw in (("winner replay", raw_win), ("competing replay", raw_other)):
+            def replay_conflict(payload: bytes = replay_raw, name: str = label) -> bool:
+                resp = harness.settle_async_raw(payload, mode="async-v1")
+                if resp.status_code == 503:
+                    assert "Retry-After" in resp.headers, resp.headers
+                    return False
+                assert resp.status_code == 409, (name, resp.status_code, resp.text)
+                return True
+
+            wait_until(replay_conflict, what=f"async-v1 409 for {label}", interval=0.2)
+            data = harness.settle_async_bytes_final(
+                replay_raw, start_sync=True, what=f"sync {label} after write",
+            )
+            _assert_settled_winner_response(
+                data,
+                auth_id=auth_id,
+                expected_charge=charge,
+                expected_input_tokens=90,
+                expected_output_tokens=40,
+                already_settled=True,
+            )
 
     key_rows = harness.read_rows(
         "tr_key_limit", "key_hash = @k", {"k": harness.marked.api_key.hash}, {"k": pt.STRING},

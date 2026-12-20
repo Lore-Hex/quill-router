@@ -531,6 +531,106 @@ func (n *serveNode) stop(kill bool) error {
 	}
 }
 
+type serveAuditor struct {
+	member  Config
+	clients Clients
+	mu      sync.Mutex
+	running bool
+	run     *serveRun
+	epoch   int64
+}
+
+func (a *serveAuditor) launch() (int64, *serveRun, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.running {
+		return 0, nil, fmt.Errorf("auditor %s is already running", a.member.Address)
+	}
+	run := startRun(a.member, a.clients)
+	a.running = true
+	a.run = run
+	return a.epoch, run, nil
+}
+
+func (a *serveAuditor) waitServing(ctx context.Context, s ring.Membership, prevEpoch int64, run *serveRun) error {
+	deadline := time.Now().Add(serveHangGuard)
+	var epoch int64
+	var startErr error
+	for {
+		select {
+		case <-run.done:
+			startErr = fmt.Errorf("auditor %s exited before serving: %v", a.member.Address, run.err)
+		default:
+		}
+		if startErr != nil {
+			break
+		}
+		members, _, err := s.Members(ctx)
+		if err == nil {
+			for _, m := range members {
+				if m.Address == a.member.Address && m.State == store.Serving && m.Live && m.Epoch > prevEpoch {
+					epoch = m.Epoch
+					break
+				}
+			}
+		}
+		if epoch > prevEpoch {
+			break
+		}
+		if time.Now().After(deadline) {
+			startErr = fmt.Errorf("member %s did not serve within %v", a.member.Address, serveHangGuard)
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if startErr != nil {
+		run.cancel()
+		select {
+		case <-run.done:
+		case <-time.After(serveHangGuard):
+		}
+		a.mu.Lock()
+		if a.run == run {
+			a.running = false
+			a.run = nil
+		}
+		a.mu.Unlock()
+		return startErr
+	}
+	a.mu.Lock()
+	a.epoch = epoch
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *serveAuditor) start(ctx context.Context, s ring.Membership) error {
+	prevEpoch, run, err := a.launch()
+	if err != nil {
+		return err
+	}
+	return a.waitServing(ctx, s, prevEpoch, run)
+}
+
+func (a *serveAuditor) stop() error {
+	a.mu.Lock()
+	if !a.running {
+		a.mu.Unlock()
+		return nil
+	}
+	run := a.run
+	a.running = false
+	a.run = nil
+	a.mu.Unlock()
+
+	run.cancel()
+	select {
+	case <-run.done:
+		return run.err
+	case <-time.After(serveHangGuard):
+		return fmt.Errorf("auditor %s did not stop within %v", a.member.Address, serveHangGuard)
+	}
+}
+
 func readWorkspaceBooks(ctx context.Context, db *spanner.Client, s *store.Store, workspace string) (map[string]any, error) {
 	var ids []string
 	retired := map[string]bool{}
@@ -754,16 +854,14 @@ func TestServeForPython(t *testing.T) {
 	member.Ring = 5 * time.Minute
 	member.auditorClock = clock
 	member.Alert = onAlert
-	auditorRun := startRun(member, clients)
+	auditorNode := &serveAuditor{member: member, clients: clients}
+	auditorPrevEpoch, auditorRun, err := auditorNode.launch()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
-		auditorRun.cancel()
-		select {
-		case <-auditorRun.done:
-			if auditorRun.err != nil {
-				t.Errorf("stopping auditor %s: %v", member.Address, auditorRun.err)
-			}
-		case <-time.After(serveHangGuard):
-			t.Errorf("auditor %s did not stop within %v", member.Address, serveHangGuard)
+		if err := auditorNode.stop(); err != nil {
+			t.Errorf("stopping auditor %s: %v", member.Address, err)
 		}
 	})
 
@@ -790,30 +888,8 @@ func TestServeForPython(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	auditorDeadline := time.Now().Add(serveHangGuard)
-	for {
-		select {
-		case <-auditorRun.done:
-			t.Fatalf("auditor %s exited before serving: %v", member.Address, auditorRun.err)
-		default:
-		}
-		members, _, err := s.Members(ctx)
-		serving := false
-		if err == nil {
-			for _, m := range members {
-				if m.Address == member.Address && m.State == store.Serving && m.Live {
-					serving = true
-					break
-				}
-			}
-		}
-		if serving {
-			break
-		}
-		if time.Now().After(auditorDeadline) {
-			t.Fatalf("member %s did not serve within %v", member.Address, serveHangGuard)
-		}
-		time.Sleep(50 * time.Millisecond)
+	if err := auditorNode.waitServing(ctx, s, auditorPrevEpoch, auditorRun); err != nil {
+		t.Fatal(err)
 	}
 
 	writeJSON := func(v any) {
@@ -879,6 +955,18 @@ func TestServeForPython(t *testing.T) {
 				continue
 			}
 			writeJSON(map[string]any{"ok": true, "node": n.address})
+		case "stop_auditor":
+			if err := auditorNode.stop(); err != nil {
+				writeJSON(map[string]any{"ok": false, "error": err.Error()})
+				continue
+			}
+			writeJSON(map[string]any{"ok": true})
+		case "start_auditor":
+			if err := auditorNode.start(ctx, s); err != nil {
+				writeJSON(map[string]any{"ok": false, "error": err.Error()})
+				continue
+			}
+			writeJSON(map[string]any{"ok": true})
 		case "advance":
 			if math.IsNaN(req.Seconds) || math.IsInf(req.Seconds, 0) || req.Seconds < 0 {
 				writeJSON(map[string]any{"ok": false, "error": fmt.Sprintf("invalid advance seconds %v", req.Seconds)})
