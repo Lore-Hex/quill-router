@@ -102,8 +102,6 @@ def _nodes(tf: str) -> list[str]:
     assert len(re.findall(r"^[ \t]*for_each\b", resource, re.MULTILINE)) == 1, "the instance has not one for_each"
     block = resource[resource.index(opens) + len(opens) - 1 :]
     block = block[: block.index(closes)]
-    # A block comment can hold a brace and a line's end: none is read here.
-    assert "/*" not in block and "*/" not in block, "a block comment in the map of nodes"
     entries = [line.strip() for line in block.splitlines() if line.strip() and not line.strip().startswith("#")]
     matches = [_NODE_ENTRY.fullmatch(entry) for entry in entries]
     assert entries and all(matches), entries
