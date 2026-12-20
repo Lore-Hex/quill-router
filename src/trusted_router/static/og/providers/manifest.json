@@ -469,10 +469,10 @@
   },
   "io-net": {
     "card_version": 2,
-    "model_count": 41,
+    "model_count": 42,
     "name": "IO Intelligence",
     "privacy": "Policy documented",
-    "route_count": 41,
+    "route_count": 42,
     "route_mode": "Prepaid",
     "slug": "io-net"
   },
