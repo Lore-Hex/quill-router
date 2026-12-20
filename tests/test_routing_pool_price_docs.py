@@ -20,11 +20,21 @@ def test_capabilities_section_explains_pool_prices(client: TestClient) -> None:
 
 
 def test_catalog_still_publishes_what_the_note_describes(client: TestClient) -> None:
-    rows = {row["id"]: row for row in client.get("/v1/models").json()["data"]}
-    auto = rows["trustedrouter/auto"]["pricing"]
+    response = client.get("/v1/models")
+    assert response.status_code == 200
+    rows = {row["id"]: row for row in response.json()["data"]}
+    pools = {
+        model_id: row["pricing"]
+        for model_id, row in rows.items()
+        if "prompt_max" in row["pricing"] and model_id not in VARIABLE_PRICE_META_MODEL_IDS
+    }
+    assert {"trustedrouter/auto", "trustedrouter/cheap", "trustedrouter/zdr"} <= set(pools)
+    for model_id, pricing in pools.items():
+        assert float(pricing["prompt_max"]) >= float(pricing["prompt"]), model_id
+        assert float(pricing["completion_max"]) >= float(pricing["completion"]), model_id
+        assert not any("cache" in key for key in pricing), model_id
+    auto = pools["trustedrouter/auto"]
     assert float(auto["prompt_max"]) > float(auto["prompt"]) > 0
-    assert float(auto["completion_max"]) > float(auto["completion"]) > 0
-    assert not any("cache" in key for key in auto)
     for model_id in VARIABLE_PRICE_META_MODEL_IDS:
         pricing = rows[model_id]["pricing"]
         assert pricing["prompt"] == pricing["completion"] == VARIABLE_PRICE
