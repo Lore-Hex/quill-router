@@ -697,9 +697,18 @@ fleet by new nodes alone.
 **`-write-settles`, from 19 and 20 on.** A node without it finishes a pack as it
 always did, and knows nothing of `tr_lease_quarantine`. If a node with it kept a
 settle there and stopped before it told of it, and one without it then finished
-the pack, no alert says so. So once the last node without it has left (`fastpathctl
-node ADDRESS` exits 0), read that table, in pages on its primary key, from `""` on,
-until one has fewer than a hundred rows:
+the pack, no alert says so. `fastpathctl node ADDRESS` exiting 0 is too early to
+look: a node that is leaving finishes packs until its process ends. So the two kinds
+never serve together unread, whichever of them stays:
+
+- Going forward, stop the process on both 17 and 18 (`sudo systemctl stop fastpath`,
+  once `fastpathctl node` exits 0; `systemctl is-active fastpath` then says
+  `inactive`).
+- Going back, stop it on both 19 and 20 in the same way. 17 and 18 stay.
+
+Ten minutes after the last of those has stopped, by when a sweep that began beside it
+and a write that it left behind are over, read the table from its beginning, in pages
+on its primary key, from `""` on, until one has fewer than a hundred rows:
 
 ```sql
 SELECT authorization_id, reason, quarantined_at FROM tr_lease_quarantine
@@ -708,7 +717,7 @@ WHERE authorization_id > @after ORDER BY authorization_id LIMIT 100
 
 Nothing writes the table before the first node with the flag, so every row is of
 this time. Do with each what its `settle_quarantined` would have said
-(`fastpath-alerts.md`). The replacement is complete, and 17 and 18 can go, only then.
+(`fastpath-alerts.md`). The replacement is complete only then, and so is the way back.
 
 ## Turning the record comparer on
 
