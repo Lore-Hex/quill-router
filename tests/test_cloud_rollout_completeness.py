@@ -998,7 +998,11 @@ while [ $# -gt 0 ]; do
 done
 printf '%s\\n' "$url" >> "$CURL_URL_LOG"
 [ -z "$out" ] || cat "$CURL_BODY" > "$out"
-printf '%s' "${CURL_HTTP_CODE:-200}"
+# CURL_HTTP_CODES answers one code per call, then repeats the last.
+codes=(${CURL_HTTP_CODES:-200})
+call=$(wc -l < "$CURL_URL_LOG")
+[ "$call" -le "${#codes[@]}" ] || call=${#codes[@]}
+printf '%s' "${codes[$((call - 1))]}"
 """
 
 
@@ -1034,6 +1038,9 @@ class _Harness:
         self.curl_dir.mkdir()
         (self.curl_dir / "curl").write_text(_FAKE_CURL)
         (self.curl_dir / "curl").chmod(0o755)
+        # Records the wait instead of waiting.
+        (self.curl_dir / "sleep").write_text('#!/bin/sh\necho "$1" >> "$SLEEP_LOG"\n')
+        (self.curl_dir / "sleep").chmod(0o755)
         self.body.write_text(json.dumps(body))
 
     @property
@@ -1060,6 +1067,7 @@ class _Harness:
                 "STUB_ARGV_LOG": str(self.argv_log),
                 "CURL_URL_LOG": str(self.curl_log),
                 "CURL_BODY": str(self.body),
+                "SLEEP_LOG": str(self.root / "sleeps.txt"),
             }
         )
         environment.update(env or {})
@@ -1089,6 +1097,48 @@ _ALL_PASS: dict[str, list[Any]] = {
     "lag": [0, ["a lag under the bound proves nothing is STUCK"]],
     "outbox": [0, ["TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED='true' in the working tree"]],
 }
+
+
+def test_a_status_page_that_recovers_is_verified(tmp_path: Path) -> None:
+    harness = _harness(tmp_path / "recovers", plan=_ALL_PASS)
+
+    run = harness.run("azure", env={"CURL_HTTP_CODES": "503 000 200"})
+
+    assert run.returncode == 0, run.stderr
+    assert harness.fetched_urls == [REGISTRY_URL] * 3
+    assert (harness.root / "sleeps.txt").read_text().split() == ["30", "30"]
+    assert "returned '503' (try 1 of 6)" in run.stderr
+
+
+def test_a_status_page_that_stays_down_still_fails(tmp_path: Path) -> None:
+    harness = _harness(tmp_path / "down", plan=_ALL_PASS)
+
+    run = harness.run("azure", env={"CURL_HTTP_CODES": "503"})
+
+    assert run.returncode != 0
+    assert "NOT VERIFIED" in run.stderr
+    assert len(harness.fetched_urls) == 6
+    assert len((harness.root / "sleeps.txt").read_text().split()) == 5
+    # Nothing was judged from a page that never answered.
+    assert '["section"' not in harness.argv_log.read_text()
+
+
+def test_gcp_asks_once_because_its_caller_repeats_the_check(tmp_path: Path) -> None:
+    harness = _harness(tmp_path / "gcp", plan=_ALL_PASS)
+
+    run = harness.run("gcp", env={"CURL_HTTP_CODES": "503 200"})
+
+    assert run.returncode != 0
+    assert harness.fetched_urls == [REGISTRY_URL]
+
+
+def test_a_bad_answer_is_not_asked_for_again(tmp_path: Path) -> None:
+    harness = _harness(tmp_path / "bad", plan={**_ALL_PASS, "available": [1, []]})
+
+    run = harness.run("azure")
+
+    assert run.returncode != 0
+    assert harness.fetched_urls == [REGISTRY_URL]
 
 
 def test_exported_status_url_cannot_redirect_the_check(tmp_path: Path) -> None:

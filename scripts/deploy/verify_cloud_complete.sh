@@ -26,7 +26,8 @@
 #
 # WHAT IT COSTS TO RUN
 # --------------------
-# One HTTPS GET of a public status page, and a text read of a deploy script in
+# One HTTPS GET of a public status page (repeated for up to about five minutes
+# while it does not answer 200), and a text read of a deploy script in
 # this repository. No credentials, no cloud CLI.
 #
 # What it writes: one mktemp file holding the fetched body, removed on exit. And
@@ -267,12 +268,30 @@ log "(a) registry URL: ${STATUS_URL}"
 
 # ---------------------------------------------------------------------------
 # (b) Does the cloud publish an answer? The one network call.
+#
+# Asked up to FETCH_ATTEMPTS times, because one refused request is not yet news:
+# on December 20, 2026 the new Azure revision could not resolve its database's
+# name for two minutes, this asked once inside them, and a deploy that had
+# worked was reported failed with its lease left blocked. A cloud that is still
+# not answering 200 on the last try fails exactly as before, and only the fetch
+# is repeated: an answer of 200 is judged once, whatever it says.
 # ---------------------------------------------------------------------------
+FETCH_ATTEMPTS=6
+FETCH_RETRY_SECONDS=30
+# verify_gcp_complete.sh already repeats this whole check for five minutes, in a
+# job limited to fifteen.
+[ "$CLOUD" != "gcp" ] || FETCH_ATTEMPTS=1
 BODY="$(mktemp)"
 trap 'rm -f "$BODY"' EXIT
-HTTP_CODE="$(curl -sS -o "$BODY" -w '%{http_code}' --max-time 30 "$STATUS_URL" 2>/dev/null || true)"
+HTTP_CODE=""
+for ((attempt = 1; attempt <= FETCH_ATTEMPTS; attempt++)); do
+  HTTP_CODE="$(curl -sS -o "$BODY" -w '%{http_code}' --max-time 30 "$STATUS_URL" 2>/dev/null || true)"
+  [ "$HTTP_CODE" != "200" ] || break
+  log "(b) GET ${STATUS_URL} returned '${HTTP_CODE}' (try ${attempt} of ${FETCH_ATTEMPTS})"
+  [ "$attempt" -eq "$FETCH_ATTEMPTS" ] || sleep "$FETCH_RETRY_SECONDS"
+done
 if [ "$HTTP_CODE" != "200" ]; then
-  die "(b) GET ${STATUS_URL} returned '${HTTP_CODE}' — the control plane is not
+  die "(b) GET ${STATUS_URL} returned '${HTTP_CODE}' on the last of ${FETCH_ATTEMPTS} tries — the control plane is not
 serving its public status page, so nothing downstream can be checked.
 Fix: deploy this cloud's control plane and confirm ${STATUS_URL} answers 200."
 fi
