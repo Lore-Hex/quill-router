@@ -7106,6 +7106,10 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         "custom endpoint setup for the hosted agent platform, adding models by ID, and privacy pools.",
         f"- [Cut LLM API costs](https://{domain}/docs/cut-llm-api-costs): "
         "cheaper models, fallback, quality escalation, prompt caching, and Batch examples.",
+        f"- [Upfront reservation and 402 errors](https://{domain}/docs#upfront-reservation): "
+        "each request holds credit for its estimated input plus its output-token "
+        "limit (up to 16,384 tokens) before it runs and releases the unused part afterwards. An agent that "
+        "sends a large max_tokens on a low balance gets 402; lower the limit or add credits.",
         "",
     ]
 
