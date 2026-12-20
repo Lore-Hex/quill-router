@@ -389,6 +389,27 @@ def test_the_unit_passes_only_flags_the_pinned_release_takes() -> None:
     assert "two releases, and no flag" in " ".join(deploy.split())  # wherever its lines break
 
 
+def test_a_stopping_node_has_time_to_finish_what_it_passes_on() -> None:
+    """The limits that follow one another at a stop, each past what it waits
+    for: the balancer's timeout of the edge's routes, the servers' wait for
+    their requests, the unit's stop and the balancer's draining."""
+    service = (ROOT / "fastpath" / "internal" / "service" / "service.go").read_text(encoding="utf-8")
+    url_map = (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
+    backend = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
+    script = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
+
+    def seconds(name: str) -> int:
+        (found,) = set(re.findall(rf"\b{name}:\s+(\d+) \* time\.Second", service))
+        return int(found)
+
+    routes = [int(found) for found in re.findall(r"timeout \{\s*seconds = (\d+)", url_map)]
+    (unit,) = re.findall(r"^TimeoutStopSec=(\d+)$", script, re.MULTILINE)
+    (draining,) = re.findall(r"connection_draining_timeout_sec = (\d+)", backend)
+    assert routes and seconds("Stopping") > max(routes)
+    assert int(unit) >= seconds("LiveFor") + seconds("HandOff") + seconds("Stopping") + 5
+    assert int(draining) >= int(unit)
+
+
 _SNAPSHOT_ATTRIBUTES = (
     "fastpath-edge-snapshot-url",
     "fastpath-edge-snapshot-public-key",

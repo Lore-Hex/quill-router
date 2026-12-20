@@ -137,8 +137,10 @@ type Config struct {
 	// Alert tells a person what the auditor finds that needs one; nil logs
 	// it.
 	Alert func(subject, what string)
-	// Stopping bounds how long the HTTP server waits for its requests when
-	// the process stops.
+	// Stopping bounds how long an HTTP server waits for its requests when
+	// the process stops. It is past the balancer's timeout of the edge's
+	// routes (24 s, infra/control_lb_url_map.tf), so that a request the edge
+	// has passed on gets its answer.
 	Stopping time.Duration
 	// HandOff is how long a stopping admission node's owner has to hand its
 	// leases off (§4.2, spike plan K2): it lists each lease's open holds in
@@ -304,7 +306,7 @@ func Defaults() Config {
 		CompareRecords: true,
 		Compare: auditor.CompareConfig{Window: 10 * time.Minute, Delay: 10 * time.Minute, Check: time.Minute,
 			Lookback: time.Hour, PageSize: 100, BatchSize: 100, Rate: 200, Deadline: auditor.StoreDeadline},
-		Stopping: 10 * time.Second,
+		Stopping: 25 * time.Second,
 		HandOff:  10 * time.Second,
 	}
 }
@@ -795,7 +797,7 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 		// fails within its 1 s, its hold ending with the lease as any refund
 		// not sent does (decision 12). The drain is short: with the session
 		// warmed no take waits, an insert's transaction ends within its
-		// 1.5 s, a refund within 1 s, all well inside the node's 30 s stop
+		// 1.5 s, a refund within 1 s, all well inside the node's 60 s stop
 		// (TimeoutStopSec) after the hand-off and the server's Stopping.
 		e.WaitDecide()
 		s.WaitLeasedInserts()
@@ -948,9 +950,9 @@ func (p *parts) serving() bool {
 // FailStop, and then it exits with code 1 whatever still runs. Its parts
 // let go of what they hold when the failure cancels them, the auditor's
 // subscription its records among it (within its own releaseWait, 15 s), so
-// the exit loses nothing another member needs; 30 s is past that, and
-// past the HTTP server's Stopping.
-const FailStop = 30 * time.Second
+// the exit loses nothing another member needs; 40 s is past that, and
+// past the HTTP servers' Stopping and what the edge ends after it.
+const FailStop = 40 * time.Second
 
 // fail ends the process with err, the first failure kept; the first arms
 // the process's exit (FailStop).
