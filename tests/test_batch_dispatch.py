@@ -9,6 +9,7 @@ from dataclasses import asdict, replace
 from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from google.cloud.spanner_v1 import param_types as pt
 
 from tests import test_batch_classification as classifications
 from tests.test_storage_batch_runs import (
@@ -116,6 +117,7 @@ class TestBatchDispatch(unittest.TestCase):
         raw = (query or self.query()).encode() if body is None else body
         args: dict[str, Any] = {
             "runs": self.fixture.api,
+            "pt": pt,
             "authenticate_service": lambda: True,
             "method": "POST",
             "path": PATH,
@@ -619,6 +621,20 @@ class TestBatchDispatch(unittest.TestCase):
         reply2, proof2 = self.dispatch(next_item)
         self.verify_proof(next_item.encode(), reply2, proof2)
         self.assertEqual(self.consumed, [first, next_item])
+
+    def test_marker_insert_requires_exactly_one_row(self) -> None:
+        from unittest.mock import patch
+
+        from tests.test_storage_batch_runs import _Transaction
+
+        before = self.fixture.db.rows.copy()
+        for rows in (False, True, None, -1, 0, 2, 1.0):
+            with self.subTest(rows=rows), patch.object(_Transaction, "execute_update", return_value=rows):
+                with self.assertRaises(RunRefused):
+                    self.dispatch()
+                self.assertEqual(self.fixture.db.rows, before)
+        reply, proof = self.dispatch()
+        self.verify_proof(self.query().encode(), reply, proof)
 
     def test_rejected_consume_rolled_back(self) -> None:
         before = self.fixture.db.rows.copy()

@@ -1,73 +1,143 @@
-"""A dispatch grant and its consumption share one native transaction."""
+"""A signed dispatch starts its exact hold and records the item in a single commit."""
 
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import UTC, datetime
 from threading import Barrier
-from types import SimpleNamespace
 
 import pytest
+from google.cloud.spanner_v1 import param_types as pt
 
+from tests import test_batch_classification as identity
 from tests import test_batch_dispatch as cases
-from tests.conformance.spanner_emulator import emulator_store
+from tests.conformance.spanner_emulator import emulator_resources, emulator_store
+from tests.conformance.test_spanner_sql_acceptance import (
+    _apply_draft,
+    _held_start_case,
+    execute_dml,
+)
+from trusted_router import sealed_budget
+from trusted_router import storage_batch_runs as br
+from trusted_router.services.batch_booking import Booking, consume_held, route_digest
 from trusted_router.services.batch_dispatch import DISPATCH_KIND, _dispatch_key
 from trusted_router.services.batch_runs import RunRefused
-from trusted_router.storage_batch_runs import BatchRuns
+from trusted_router.storage_codec import json_body
+from trusted_router.storage_gcp_counter_dml import insert_entity_dml
 
 pytestmark = pytest.mark.xdist_group("conformance-spanner-emulator")
 
 
-@pytest.mark.parametrize("backend", ["spanner-emulator"])
-def test_single_dispatch_across_native_sessions(native_emulator_resources, backend, unique):
-    _, instance_id = native_emulator_resources
+@pytest.fixture
+def isolated_draft():
+    # Committed draft holds must not change the shared conformance database.
+    with emulator_resources() as (database, instance_id):
+        _apply_draft(database)
+        yield instance_id
+
+
+def _current_case(now):
     case = cases.TestBatchDispatch()
     case.setUp()
-    query = case.query()
+    fixture = case.fixture
+    binding = replace(case.job.binding, work_deadline=now + 150)
+    job = case.job = replace(case.job, binding=binding)
+    expiry = datetime.fromtimestamp(binding.work_deadline, UTC).isoformat()
+    fixture.now = now
+    fixture.pin = replace(fixture.pin, valid_until=now + 180)
+    case.issuer = replace(case.issuer, valid_from=now - 1, valid_until=now + 180)
+    fixture.db.rows = {
+        k: v for k, v in fixture.db.rows.items() if not k[0].startswith("batch_run_")
+    }
+    fixture.db.rows[identity._KEY] = json_body(replace(identity._RESERVED, expires_at=expiry))
+    fixture.db.seed(identity._ASSIGNMENT, binding)
+    fixture.db.seed(identity._HISTORY, br.WorkspaceHistory(binding))
+    fixture.db.seed(identity._ROLE, br.WorkspaceRole(binding, True))
+    fixture.db.seed(identity._POLICY, br.Policy(binding, now - 5, now + 60, identity._LIMITS, 30))
+    run = br.RunState(binding, now - 5, now + 60, identity._LIMITS, permission_seconds=30)
+    fixture.db.seed(("batch_run", br._scope(binding)), run)
+    fixture.db.seed(
+        cases._slot(cases._MANAGED, binding), br.Slot(binding, job.kind, job.quantity, cases._MANAGED, None),
+    )
+    fixture.api.reserve_pinned(job, cases._MANAGED, record_digest=cases._DIGEST)
+    fixture.api.issue(binding, cases._BOOT, 1, now + 30)
+    return case
+
+
+@pytest.mark.parametrize("backend", ["spanner-emulator"])
+def test_single_dispatch_across_native_sessions(isolated_draft, backend):
+    now = int(time.time())
+    case = _current_case(now)
+    query = case.query(expires_at=now + 25)
     job = case.job
     owner = job.binding.api_key_lookup_hash
     marker = _dispatch_key(owner, job.batch_id, query.index)
     accounting = case.consume_key(query.index)
+    budget = sealed_budget.Budget(br._scope(job.binding), "b" * 64, owner, job.batch_id, job.quantity, 1)
+    _, seeds, hold, _ = _held_start_case(budget)
+    until = datetime.fromtimestamp(query.expires_at, UTC)
+    booking = Booking(
+        job=job, index=query.index, record_digest=query.record_digest, request_sha256=query.request_sha256,
+        permit_sha256=query.permit_sha256, boot_id=query.boot_id, sequence=query.sequence,
+        claim_generation=query.claim_generation, expires_at=query.expires_at, budget=budget,
+        route_sha256=route_digest(hold.provider, hold.model_id, "v1", hold.maximum),
+        authorization_id=hold.authorization, reservation_id=hold.reservation,
+    )
 
     def connect(store):
-        scoped = SimpleNamespace(
-            _run_in_transaction=store._run_in_transaction,
-            _read_entity_tx=lambda tx, k, i, cls: store._read_entity_tx(tx, k, unique + i, cls),
-            _write_entity_tx=lambda tx, k, i, value: store._write_entity_tx(tx, k, unique + i, value),
-        )
-        return BatchRuns(scoped, job.binding.workspace_id, owner, lambda tx: 11)
+        return br.BatchRuns(store, job.binding.workspace_id, owner, lambda tx: int(time.time()))
 
     def read_pair(api):
         def check(tx):
             read = api._store._read_entity_tx
-            return read(tx, DISPATCH_KIND, marker, dict), read(tx, *accounting, dict)
+            rows = list(tx.execute_sql(
+                "SELECT sealed_started FROM tr_reservation WHERE reservation_id=@rid",
+                params={"rid": hold.reservation}, param_types={"rid": pt.STRING},
+            ))
+            assert len(rows) == 1
+            return read(tx, DISPATCH_KIND, marker, dict), read(tx, *accounting, dict), rows[0][0]
 
         return api._store._run_in_transaction(check)
 
-    with emulator_store(instance_id) as first:
+    def consume(tx, item):
+        if not consume_held(
+            tx, item, booking=booking, authority=budget.authority, provider=hold.provider,
+            model=hold.model_id, revision="v1", unit_maximum=hold.maximum, pt=pt,
+            resolve=lambda current, saved: (hold, until) if current is tx and saved is booking else None,
+        ):
+            return False
+        insert_entity_dml(tx, pt, *accounting, json_body({"nonce": item.nonce}))
+        return True
+
+    with emulator_store(isolated_draft) as first:
         def seed(tx):
             for (kind, name), raw in case.fixture.db.rows.items():
-                first._write_entity_tx(tx, kind, unique + name, json.loads(raw))
+                first._write_entity_tx(tx, kind, name, json.loads(raw))
+
+        def fund(tx):
+            assert execute_dml(tx, seeds, batch=False) == [1] * len(seeds)
+            sealed_budget.reserve(tx, pt, budget)
 
         first._run_in_transaction(seed)
+        first._run_in_transaction(fund)
         initial = connect(first)
+        staged = []
 
         def refuse(tx, item):
-            initial._store._write_entity_tx(tx, *accounting, {"nonce": item.nonce})
+            staged.append(consume(tx, item))
             return False
 
         with pytest.raises(RunRefused):
-            case.dispatch(runs=initial, consume=refuse)
-        assert read_pair(initial) == (None, None)
+            case.dispatch(query, runs=initial, consume=refuse)
+        assert staged and all(staged)
+        assert read_pair(initial) == (None, None, None)
 
         start = Barrier(2)
 
         def attempt(nonce):
             api = connect(first)
-            item = case.query(nonce=nonce)
-
-            def consume(tx, request):
-                api._store._write_entity_tx(tx, *accounting, {"nonce": request.nonce})
-                return True
-
+            item = replace(query, nonce=nonce)
             start.wait(timeout=10)
             try:
                 reply, proof = case.dispatch(item, runs=api, consume=consume)
@@ -83,9 +153,10 @@ def test_single_dispatch_across_native_sessions(native_emulator_resources, backe
         winner, = (value for value in results if value is not None)
         assert winner in candidates
 
-    with emulator_store(instance_id) as second:
+    with emulator_store(isolated_draft) as second:
         fresh = connect(second)
-        recorded, payment = read_pair(fresh)
+        recorded, payment, started = read_pair(fresh)
+        assert started is True
         assert recorded["value"]["record_digest"] == query.record_digest
         assert recorded["value"]["request_sha256"] == query.request_sha256
         assert payment == {"nonce": winner}
@@ -96,6 +167,6 @@ def test_single_dispatch_across_native_sessions(native_emulator_resources, backe
             return True
 
         with pytest.raises(RunRefused):
-            case.dispatch(case.query(nonce="c" * 32), runs=fresh, consume=refuse_replay)
+            case.dispatch(replace(query, nonce="c" * 32), runs=fresh, consume=refuse_replay)
         assert not invoked
-        assert read_pair(fresh) == (recorded, payment)
+        assert read_pair(fresh) == (recorded, payment, started)

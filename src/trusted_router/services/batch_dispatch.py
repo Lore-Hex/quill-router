@@ -31,6 +31,8 @@ from trusted_router.receipt_keys import (
 from trusted_router.services.batch_classification import Pin, _verify_pinned_query
 from trusted_router.services.batch_runs import Binding, Job, RunRefused
 from trusted_router.storage_batch_runs import BatchRuns, Shape
+from trusted_router.storage_codec import json_body
+from trusted_router.storage_gcp_counter_dml import entity_insert_statement
 from trusted_router.storage_models import GatewayBoot
 
 PATH = "/internal/gateway/batch-dispatch"
@@ -192,6 +194,7 @@ def _dispatch_key(owner: str, batch_id: str, index: int) -> str:
 def signed_dispatch(
     *,
     runs: BatchRuns,
+    pt: Any,
     authenticate_service: Callable[[], bool],
     method: str,
     path: str,
@@ -211,7 +214,7 @@ def signed_dispatch(
     The trusted consume callback must use the supplied transaction on every
     attempt. It must match the exact booking, run, live claim and worker,
     request, route, fixed amount, reservation and permit, consume once and
-    cover the full requested interval. It may stage database writes only.
+    cover the full requested interval. It may stage DML only. Do not mix DML with buffered mutations.
     Returning anything except True aborts the transaction. Never send work
     or sign from this callback. The transaction runner may repeat it.
     """
@@ -329,7 +332,14 @@ def signed_dispatch(
                 raise RunRefused("item already dispatched")
             if consume(tx, query) is not True:
                 raise RunRefused("dispatch consumption refused")
-            runs._store._write_entity_tx(tx, DISPATCH_KIND, dispatch_key, {"v": 1, "value": asdict(record)})
+            # Use an insert, never an upsert. This must be the last DML
+            # in the billing transaction, after the conditional start.
+            sql, params, types = entity_insert_statement(
+                pt, DISPATCH_KIND, dispatch_key, json_body({"v": 1, "value": asdict(record)}),
+            )
+            written = tx.execute_update(sql, params=params, param_types=types)
+            if type(written) is not int or written != 1:
+                raise RunRefused("dispatch record incomplete")
             check_now()
             granted = True
             return True

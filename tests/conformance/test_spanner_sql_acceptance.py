@@ -75,16 +75,16 @@ def _sealed_cases():
     }
 
 
-def _held_start_case():
+def _held_start_case(budget=_BUDGET):
     from datetime import UTC, datetime, timedelta
 
     from trusted_router.sealed_start import Hold, start_held
 
     hold = Hold(
         reservation="sbc-" + "1" * 32, authorization="auth-example", workspace="example",
-        account="e" * 64, run_id=_BUDGET.run_id, reference="f" * 64,
+        account="e" * 64, run_id=budget.run_id, reference="f" * 64,
         fingerprint="3" * 64, commitment="4" * 64, model_id="example-model",
-        provider="example-provider", maximum=_BUDGET.per_item_maximum,
+        provider="example-provider", maximum=budget.per_item_maximum,
     )
     until = datetime.now(UTC) + timedelta(hours=1)
     capture = Capture()
@@ -119,7 +119,9 @@ def _held_start_case():
         "TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL 1 DAY), FALSE, @run, @ref, @cap, @commitment)",
         **common, run=hold.run_id, ref=hold.reference, commitment=hold.commitment,
     )
-    return statement, [_budget_parent(14), credit, authorization, reservation], hold, until
+    sql, params, types = _budget_parent(14 if budget == _BUDGET else 0)
+    params.update(run_id=budget.run_id, owner=budget.owner, maximum=budget.per_item_maximum)
+    return statement, [(sql, params, types), credit, authorization, reservation], hold, until
 
 
 def literal_cases():
@@ -288,9 +290,12 @@ def test_registered_builders_are_actually_called():
 
 @pytest.fixture(scope="session")
 def sql_database(native_emulator_resources):
+    return _apply_draft(native_emulator_resources[0])
+
+
+def _apply_draft(database):
     # Only the disposable loopback emulator gets this draft schema. It is
     # deliberately outside the production migration and schema manifests.
-    database = native_emulator_resources[0]
     draft = Path(__file__).resolve().parents[2] / "docs/design/sealed-budget.sql"
     statements = [part.strip() for part in draft.read_text().split(";") if part.strip()]
     assert [sql.split(" (", 1)[0] for sql in statements] == [
