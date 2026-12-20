@@ -140,6 +140,47 @@ it:
   waiting flush altogether. Lost counts can cover more than one minute when
   a backlog or output stall accumulated.
 
+### The gate's read
+
+A gate reads seven days of `settle_shapes` lines, and thirty days once that
+many exist. Run one read per day so each day's file can be seen whole against
+its limit (a day has about twelve thousand lines):
+
+```bash
+gcloud logging read 'resource.type="cloud_run_revision" AND textPayload:"trusted_router.services.shape_counts metric=settle_shapes" AND timestamp>="2026-12-19T10:30:00Z" AND timestamp<"2026-12-20T10:30:00Z"' --project=quill-cloud-proxy --limit=60000 --format='value(textPayload)' > settle_shapes-2026-12-19.txt
+```
+
+Each read must exit 0 and return fewer lines than `--limit`, or that day is
+read again with a higher limit.
+
+Check the day files against the corpus:
+
+```bash
+uv run python -m tests.terminal_corpus.observed --check settle_shapes-2026-12-19.txt
+```
+
+Pass every day's file on the command line (the tool rejects any empty export
+or damaged count line and prints evidence limits without request counts).
+It exits 0 only when every kind that the lines name has a case and no line
+counted kinds without naming them: a line with `other` or `invalid` has kinds
+that the read cannot show a case for, so the gate waits until its cause is
+found (above). `more=1` is a backlog that later lines carry, and does not
+fail the read.
+
+If `--check` exits 1 because one or more kinds have no case, add the missing
+kinds to `tests/terminal_corpus/observed_kinds.txt` and write both checked-in
+answer files again:
+
+```bash
+uv run python -m tests.terminal_corpus.observed --add settle_shapes-2026-12-19.txt
+uv run python -m tests.terminal_corpus.generate_golden
+PYTHONPATH=src uv run python -m tests.terminal_corpus.async_v1_answers --write
+```
+
+Confirm that no prior case changed and that no counts or production data
+entered the repository. The gate waits for the change that brings the new
+kinds and updated answers.
+
 ### `settle_shapes`
 
 One count for each settle or refund Python answers.

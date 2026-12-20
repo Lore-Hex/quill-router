@@ -2999,8 +2999,8 @@ def case_for(signature: str) -> OlderCase:
     )
 
 
-def generate_cases() -> list[OlderCase]:
-    """Generate the full deterministic corpus of older-wire settle/refund cases."""
+def _base_cases() -> list[OlderCase]:
+    """Generate the non-observed corpus of older-wire settle/refund cases."""
     singles = singles_cases()
     pairs = pairwise_cases()
     crossings = crossing_cases()
@@ -3010,6 +3010,15 @@ def generate_cases() -> list[OlderCase]:
     named = named_example_cases()
     invalid_reps = invalid_representative_cases()
     return [*singles, *pairs, *crossings, *words, *encodings, *boundaries, *named, *invalid_reps]
+
+
+def generate_cases() -> list[OlderCase]:
+    """Generate the full deterministic corpus of older-wire settle/refund cases."""
+    from tests.terminal_corpus import observed
+
+    base = _base_cases()
+    existing = {signature_of(case) for case in base}
+    return [*base, *observed.older_cases(existing)]
 
 
 CountLineError = count_lines.CountLineError

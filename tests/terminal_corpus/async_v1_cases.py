@@ -2239,8 +2239,8 @@ def counted_refusal_cases() -> list[AsyncV1Case]:
     ]
 
 
-def generate_cases() -> list[AsyncV1Case]:
-    """Generate the full deterministic corpus of counted async-v1 cases."""
+def _base_cases() -> list[AsyncV1Case]:
+    """Generate the non-observed corpus of counted async-v1 cases."""
     require_default_int_max_str_digits()
     return [
         *singles_cases(),
@@ -2253,3 +2253,12 @@ def generate_cases() -> list[AsyncV1Case]:
         *exclusion_cases(),
         *encoding_cases(),
     ]
+
+
+def generate_cases() -> list[AsyncV1Case]:
+    """Generate the full deterministic corpus of counted async-v1 cases."""
+    from tests.terminal_corpus import async_v1_inverse, observed
+
+    base = _base_cases()
+    existing = {async_v1_inverse.signature_of(case) for case in base}
+    return [*base, *observed.async_v1_cases(existing)]

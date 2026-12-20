@@ -1410,3 +1410,40 @@ def test_mandatory_ci_pytest_selection_collects_async_v1_corpus(monkeypatch: pyt
         pytest.mark.usefixtures(),
     ):
         assert _is_unconditional_disable_marker(decorator.mark) is False, decorator
+
+
+def test_observed_corpus_files_start_the_corpus_ci_jobs() -> None:
+    """Changing observed_kinds.txt or observed.py runs the corpus in CI's test and test-post-cutover jobs."""
+    from datetime import UTC, datetime
+
+    from scripts.ci import commit_scope
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    # _extract_ci_pytest_selection_args enforces that ci.yml's mandatory `test` job has no
+    # paths/paths-ignore trigger filter, no `if:` condition, and is never skipped.
+    selection_args = _extract_ci_pytest_selection_args(workflow)
+
+    corpus_files = sorted(
+        p.relative_to(ROOT).as_posix() for p in ROOT.glob("tests/test_terminal_corpus_*.py")
+    )
+    assert "tests/test_terminal_corpus_observed.py" in corpus_files
+    assert "tests/test_terminal_corpus_older.py" in corpus_files
+    for rel in corpus_files:
+        assert f"--ignore={rel}" not in selection_args, rel
+        assert rel not in commit_scope.HEAVY_TESTS, rel
+
+    for path in (
+        "tests/terminal_corpus/observed_kinds.txt",
+        "tests/terminal_corpus/observed.py",
+    ):
+        raw_record = f":100644 100644 {'a' * 7} {'b' * 7} M\t{path}"
+        assert not commit_scope.classify([raw_record]), path
+        reason, selected = commit_scope.post_cutover_plan(
+            [commit_scope.Change("M", path)],
+            ROOT,
+            "pull_request",
+            f"diff --git a/{path} b/{path}\n@@ -1 +1 @@\n+ordinary line\n",
+            datetime.now(UTC),
+        )
+        assert reason is not None, path
+        assert selected == () or set(corpus_files) <= set(selected), (path, selected)

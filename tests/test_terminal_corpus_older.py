@@ -26,7 +26,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic import ValidationError
 
-from tests.terminal_corpus import older, older_replay
+from tests.terminal_corpus import observed, older, older_replay
 from trusted_router import (
     authorize_candidates,
     catalog,
@@ -552,7 +552,8 @@ def test_replay_isolation_outcome_classes_and_consistency(
         if (o.finalization is not None and o.finalization.refund_benchmark is not None)
         or (o.leased_handoff is not None and o.leased_handoff.refund_benchmark is not None)
     ]
-    assert {tag for tag, _ in bench_pairs} == {
+    non_observed_bench_tags = {tag for tag, _ in bench_pairs if not tag.startswith("observed:")}
+    assert non_observed_bench_tags == {
         "word:kind:refund",
         "named:refund:benchmark",
         "named:refund:benchmark_repeat",
@@ -563,7 +564,16 @@ def test_replay_isolation_outcome_classes_and_consistency(
         "named:user_model:refund_caller_disconnect",
         "named:user_model:refund_timeout_no_status",
     }
-    assert all(older_replay.is_bench_uuid4(bid) for _, bid in bench_pairs) and len({bid for _, bid in bench_pairs}) == 9
+    observed_bench_tags = {tag for tag, _ in bench_pairs if tag.startswith("observed:")}
+    expected_observed_refund_tags = {
+        o.tag
+        for o in replay_bundle.observations
+        if o.tag.startswith("observed:") and o.outcome_kind == "finalized_refund"
+    }
+    assert observed_bench_tags == expected_observed_refund_tags
+    assert len(observed_bench_tags) >= 17
+    assert all(older_replay.is_bench_uuid4(bid) for _, bid in bench_pairs)
+    assert len({bid for _, bid in bench_pairs}) == 9 + len(observed_bench_tags)
 
 
 def _usage_type_value(value: Any, *, require_enum: bool, tag: str) -> str:
@@ -3702,11 +3712,18 @@ def test_non_invalid_cases_pass_authorized_endpoint_selection_and_partner_routes
                 obs.selected_endpoint_id,
                 obs.authorization_candidate_endpoint_ids,
             )
-            assert obs.selected_model_id in obs.authorization_candidate_model_ids, (
-                case.tag,
-                obs.selected_model_id,
-                obs.authorization_candidate_model_ids,
-            )
+            if case.authorization_requirement.partner_mode == "top_level":
+                # Top-level partner settles record the partner model id on the generation.
+                assert obs.selected_model_id == older.PARASAIL_LIBERTY_2_0_MODEL_ID, (
+                    case.tag,
+                    obs.selected_model_id,
+                )
+            else:
+                assert obs.selected_model_id in obs.authorization_candidate_model_ids, (
+                    case.tag,
+                    obs.selected_model_id,
+                    obs.authorization_candidate_model_ids,
+                )
     assert checked_with_selection >= 81
     assert finalized_with_selection >= 81
 
@@ -3805,6 +3822,12 @@ def test_generator_is_deterministic_and_bounded(corpus: list[older.OlderCase]) -
     expected_boundaries = 2 * unbounded_count + 2 * bounded_count + 9 + 3 + 6 + 6
     expected_named = len(_PINNED_NAMED_EXAMPLE_KINDS)
     expected_invalid_reps = len(_PINNED_INVALID_REPRESENTATIVE_FIELDS)
+    # Production's kinds that the generator has not of itself: as many as the
+    # file has of this wire, which a gate's read adds to and nothing takes from.
+    base = {older.signature_of(case) for case in older._base_cases()}
+    expected_observed = sum(
+        1 for kind in observed.read_kinds() if observed.wire_of(kind) == "older" and kind not in base)
+    assert expected_observed >= 914
     room = 50
     expected_ceiling = (
         expected_singles
@@ -3815,6 +3838,7 @@ def test_generator_is_deterministic_and_bounded(corpus: list[older.OlderCase]) -
         + expected_boundaries
         + expected_named
         + expected_invalid_reps
+        + expected_observed
         + room
     )
     expected_floor = (
@@ -3825,6 +3849,7 @@ def test_generator_is_deterministic_and_bounded(corpus: list[older.OlderCase]) -
         + expected_boundaries
         + expected_named
         + expected_invalid_reps
+        + expected_observed
     )
     assert len(older.singles_cases()) == expected_singles
     assert len(older.pairwise_cases()) <= max_pairs
@@ -3834,6 +3859,7 @@ def test_generator_is_deterministic_and_bounded(corpus: list[older.OlderCase]) -
     assert len(older.boundary_cases()) == expected_boundaries
     assert len(older.named_example_cases()) == expected_named
     assert len(older.invalid_representative_cases()) == expected_invalid_reps
+    assert sum(1 for c in first if c.tag.startswith("observed:")) == expected_observed
     assert expected_floor <= len(first) <= expected_ceiling
 
 

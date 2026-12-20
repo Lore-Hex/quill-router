@@ -14,7 +14,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from tests.fakes.spanner import make_fake_store
-from tests.terminal_corpus import async_v1, async_v1_cases, async_v1_fixtures
+from tests.terminal_corpus import async_v1, async_v1_cases, async_v1_fixtures, observed
 from tests.terminal_corpus._async_v1_test_helpers import (
     _PINNED_COERCION_PROBES,
     _PINNED_ERROR_CONTRACT,
@@ -228,8 +228,15 @@ def test_generator_is_deterministic_and_within_size_bounds(
     assert corpus == second
     assert [c.wire_bytes() for c in corpus] == [c.wire_bytes() for c in second]
     assert len({c.tag for c in corpus}) == len(corpus)
-    assert 400 <= len(corpus) <= 800
-    assert 250 <= sum(1 for c in corpus if c.accepted) <= 500
+    # Production's kinds that the generator has not of itself: as many as the
+    # file has of this wire, which a gate's read adds to and nothing takes from.
+    base = {async_v1.signature_of(case) for case in async_v1_cases._base_cases()}
+    expected_observed = sum(
+        1 for kind in observed.read_kinds() if observed.wire_of(kind) == "async-v1" and kind not in base)
+    assert expected_observed >= 1_104
+    assert sum(1 for c in corpus if c.tag.startswith("observed:")) == expected_observed
+    assert 400 + expected_observed <= len(corpus) <= 800 + expected_observed
+    assert 250 + expected_observed <= sum(1 for c in corpus if c.accepted) <= 500 + expected_observed
 
 
 # -- representatives and pinned pricing-unaccepted table ---------------------
