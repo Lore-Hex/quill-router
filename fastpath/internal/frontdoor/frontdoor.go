@@ -485,9 +485,6 @@ func (f *FrontDoor) Heartbeat(ctx context.Context, hb HeartbeatOf) HeartbeatAnsw
 	if !ok {
 		return HeartbeatAnswer{Status: Retry}
 	}
-	if !hb.Tell && !hb.Check {
-		got.Hold = nil
-	}
 	return got
 }
 
