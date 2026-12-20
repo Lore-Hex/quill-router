@@ -1,6 +1,6 @@
 const { expect, test } = require("@playwright/test");
 
-for (const width of [1440, 1280, 1201, 1200, 881, 880, 601, 600, 390, 320]) {
+for (const width of [1440, 1280, 1201, 1200, 1199, 1024, 1000, 999, 881, 880, 768, 767, 601, 600, 390, 320]) {
   test(`header controls remain reachable after scrolling at ${width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 844 });
     await page.route("**/v1/models/picker", route => route.fulfill({ json: { data: [] } }));
@@ -19,18 +19,26 @@ for (const width of [1440, 1280, 1201, 1200, 881, 880, 601, 600, 390, 320]) {
       await expect(mark).toHaveCSS("width", "27px");
       await expect(mark).toHaveCSS("height", "27px");
       const search = await page.locator(".trnav .search").boundingBox();
-      // The lockup is the name with "from NY Token Exchange" stacked under it. At 600px
-      // and under the name is hidden and the byline moves into the menu instead.
+      // The lockup is one line: the mark and name, with "from NY Token Exchange" beside the
+      // name from 768px up (the nav links fold into the menu below 1200px to make room).
+      // Below 768px the byline is in the menu instead; the footer carries it at every width.
       const lockup = await page.locator(".trnav .brand-lockup").boundingBox();
       const byline = page.locator(".trnav .brand-parent");
-      if (width > 600) {
+      if (width >= 768) {
         await expect(byline).toBeVisible();
         await expect(byline).toHaveAccessibleName("from NY Token Exchange (opens nytokenexchange.com in a new tab)");
         const bylineBox = await byline.boundingBox();
-        expect(bylineBox.y).toBeGreaterThanOrEqual(brand.y + brand.height / 2);
+        expect(bylineBox.x).toBeGreaterThan(brand.x + brand.width);
+        expect(bylineBox.y).toBeGreaterThan(brand.y);
+        expect(bylineBox.y + bylineBox.height).toBeLessThan(brand.y + brand.height);
+        // The search box keeps a usable width beside the byline.
+        expect(search.width).toBeGreaterThanOrEqual(160);
       } else {
         await expect(byline).toBeHidden();
       }
+      // The mark sits on the row's centre line, like the search box and buttons.
+      const markBox = await mark.boundingBox();
+      expect(Math.abs(markBox.y + markBox.height / 2 - header.y - header.height / 2)).toBeLessThan(1.5);
       expect(lockup.y).toBeGreaterThanOrEqual(header.y);
       expect(lockup.y + lockup.height).toBeLessThanOrEqual(header.y + header.height);
       // Every page, /models included, keeps the search box in the header row beside the brand.
@@ -137,7 +145,7 @@ for (const width of [600, 390, 320]) {
   });
 }
 
-for (const width of [1440, 1280, 1100]) {
+for (const width of [1440, 1280, 1200, 1024, 1000]) {
   test(`header pairs an outlined Sign in with Sign up at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
     for (const path of ["/", "/models", "/pricing"]) {
@@ -157,17 +165,7 @@ for (const width of [1440, 1280, 1100]) {
   });
 }
 
-for (const width of [1099, 881]) {
-  test(`header keeps one account button at ${width}px`, async ({ page }) => {
-    await page.setViewportSize({ width, height: 844 });
-    await page.goto("/");
-    await expect(page.locator(".trnav .signin-alt")).toBeHidden();
-    await expect(page.locator("#homepage-nav .nav-signin")).toBeHidden();
-    await expect(page.locator(".trnav .signin")).toHaveText("Sign up");
-  });
-}
-
-for (const width of [880, 390]) {
+for (const width of [999, 880, 390]) {
   test(`menu opens with Sign in first at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
     await page.goto("/");
@@ -197,14 +195,27 @@ test("signed-in visitors get one Console link and no Sign in controls", async ({
   await expect(page.locator(".trnav .signin")).toHaveText("Console");
 });
 
-for (const width of [880, 601]) {
-  test(`menu does not repeat the NY Token Exchange byline at ${width}px`, async ({ page }) => {
+for (const width of [767, 601]) {
+  test(`menu carries the NY Token Exchange byline at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto("/");
+    await page.locator(".trnav .menu").click();
+    await expect(page.locator("#homepage-nav")).toBeVisible();
+    await expect(page.locator("#homepage-nav .nav-parent")).toBeVisible();
+    await expect(page.locator(".trnav .brand-parent")).toBeHidden();
+  });
+}
+
+for (const width of [1199, 1000, 999, 768]) {
+  test(`menu does not repeat the header byline at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
     await page.goto("/");
     await page.locator(".trnav .menu").click();
     await expect(page.locator("#homepage-nav")).toBeVisible();
     await expect(page.locator("#homepage-nav .nav-parent")).toBeHidden();
     await expect(page.locator(".trnav .brand-parent")).toBeVisible();
+    // From 1000px Sign in is in the bar, so the menu does not repeat it.
+    await expect(page.locator("#homepage-nav .nav-signin")).toBeVisible({ visible: width < 1000 });
   });
 }
 
