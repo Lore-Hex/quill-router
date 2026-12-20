@@ -179,13 +179,6 @@ READ_COLUMNS = (
 )
 READ_FIELDS = tuple(name for name, _ in READ_COLUMNS)
 READ_KINDS = ("undecided", "waiting")
-# google.spanner.v1.ResultSet for a NORMAL read-only SELECT has metadata and
-# optional rows. stats belongs to PLAN, PROFILE, WITH_STATS, or DML; values,
-# chunkedValue, resumeToken, and last belong to PartialResultSet chunks.
-STORE_NOT_WHOLE = (
-    "stats", "queryPlan", "query_plan", "values", "chunkedValue", "chunked_value",
-    "resumeToken", "resume_token", "last", "nextPageToken", "error", "executionErrors", "unreachable",
-)
 
 
 class Refused(Exception):
@@ -652,12 +645,11 @@ def read_store(text: str, what: str) -> Waiting:
     data = _json(text, what)
     if not isinstance(data, dict):
         raise Refused(f"{what}: not a JSON object")
-    for name in STORE_NOT_WHOLE:
-        if name in data:
-            raise Refused(f"{what}: not a whole result: it has {name}")
-    # The command's answer for the read has its metadata, and its rows if it
-    # has any. Anything else beside them, whatever it is called, is of an
-    # answer that is not the whole result of that read.
+    # The command's answer for the read (google.spanner.v1.ResultSet for a
+    # NORMAL read-only SELECT) has its metadata, and its rows if it has any.
+    # Anything else beside them, whatever it is called, is of an answer that
+    # is not the whole result of that read: stats is of a PLAN, a PROFILE or
+    # DML, and values, chunkedValue, resumeToken and last are of a part.
     extra = sorted(set(data) - {"metadata", "rows"})
     if extra:
         raise Refused(f"{what}: not a whole result: it has {extra[0]}, which the read's answer has not")
