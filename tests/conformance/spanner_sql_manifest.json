@@ -2971,7 +2971,7 @@
       ]
     },
     "storage_gcp_stage_d:txn:1": {
-      "fingerprint": "ae45e93d7e5e6a310dd90fd41a13b13e0213e6b2040106402ed4b8269c9d37d9",
+      "fingerprint": "93288f39002883cf9b62ae15c59fe3c2b132cbb3f29948bb6613c149848eb6ed",
       "scenarios": [
         {
           "bindings": {},
@@ -2982,7 +2982,7 @@
       ]
     },
     "storage_gcp_stage_d:txn:2": {
-      "fingerprint": "ae45e93d7e5e6a310dd90fd41a13b13e0213e6b2040106402ed4b8269c9d37d9",
+      "fingerprint": "93288f39002883cf9b62ae15c59fe3c2b132cbb3f29948bb6613c149848eb6ed",
       "scenarios": [
         {
           "bindings": {},
@@ -2999,7 +2999,7 @@
       ]
     },
     "storage_gcp_stage_d:txn:3": {
-      "fingerprint": "ae45e93d7e5e6a310dd90fd41a13b13e0213e6b2040106402ed4b8269c9d37d9",
+      "fingerprint": "93288f39002883cf9b62ae15c59fe3c2b132cbb3f29948bb6613c149848eb6ed",
       "scenarios": [
         {
           "bindings": {},
@@ -4989,7 +4989,7 @@
       ]
     },
     "services.fastpath_frontdoor:constants:1": {
-      "fingerprint": "cb03d9520449ae0b8915b6c270a003d04bcbf7261e6d8af72776e230e15c85a4",
+      "fingerprint": "ecc6d69de88729ce4399c36437cfc133188a81e6640aa7eae10e74987ad3a93b",
       "scenarios": [
         {
           "bindings": {},
@@ -5245,7 +5245,7 @@
   "sinks": {
     "byok_aad_backfill:SpannerEntityStore.scan": "cbcb8994d09d078c7ad24a01c07dc5b581d0f7576876ead1765c794295c58edd",
     "byok_aad_backfill:SpannerEntityStore.census": "1a7ab3c8c71257ae9cc02e40a716ec4beef925476fbfea0c054dcda3024b2e49",
-    "services.fastpath_frontdoor:SpannerFrontDoors.__call__": "ab6e1774269d5e5a41db17067e914e2521d06e823c52d7fa169f3e069fd3a66c",
+    "services.fastpath_frontdoor:SpannerFrontDoors.__call__": "2cec11339059e47027f43f297e2392a2e7e28c6f03f0efebb058737204b9c94a",
     "services.fastpath_frontdoor:spanner_enabled_workspaces.read": "56796e4097edc9000f984e03ed567a8ddf63427a07dc4c6d143bfc40495593b8",
     "storage_gcp:SpannerStore._workspace_trust_events_tx": "2667a0cbd3785bf54838fe1360410dd3e9b5d50f603fcbe6c8c2009db9df3111",
     "storage_gcp:SpannerStore._increment_lifetime_topup_tx": "b8e66263f19c8fcce2a80c366e63a4b052ec668fdadb89e96274e9c36e22e931",
@@ -5399,7 +5399,7 @@
     "storage_gcp_shadow_observation:ObservationStore.snapshot_query": "3ba01c37908cd1a6cb113ac4bb5302961cc207a7d9b0c1ea8a4405999e1988b5",
     "storage_gcp_shadow_v2_export:open_page": "9f96c5fe6fb1fa21be6fe58d56f4c8dffed10a376870b43a940086010b0773e1",
     "storage_gcp_speculation_shadow:SpannerSpeculationShadow.resolve": "60b4164bcc55c1a951cc255c39ead135495fc8040f1a2543c71d0a487eb143b6",
-    "storage_gcp_stage_d:heartbeat_gateway_atomic.txn": "ae45e93d7e5e6a310dd90fd41a13b13e0213e6b2040106402ed4b8269c9d37d9",
+    "storage_gcp_stage_d:heartbeat_gateway_atomic.txn": "93288f39002883cf9b62ae15c59fe3c2b132cbb3f29948bb6613c149848eb6ed",
     "storage_gcp_stage_d_policy:advance_stage_d_policy_watermark.txn": "f8692a3d8d16677e42220de0981b22ff0872777f5a80f690e3a91236d0874df8",
     "storage_gcp_stage_d_policy:get_stage_d_policy_watermark": "8a15b7d23674a778d0b3a0267e0a8ed3080f8e99d94c926c79bbcee32f13839d",
     "storage_gcp_strict_budget:reserve_strict_key": "e04729c0c164a2da9412ae17ed4709c8f5bcda80e84d4eb82750a5741dbced62",

@@ -13,6 +13,7 @@ posts each body to a front door, with ENVELOPE replaced by one it sealed, and
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import sys
@@ -22,13 +23,14 @@ from typing import Any
 from unittest import mock
 
 import httpx
+from fastapi import HTTPException
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from trusted_router.routes.internal import gateway  # noqa: E402
 from trusted_router.schemas import GatewayHeartbeatRequest  # noqa: E402
-from trusted_router.services import fastpath_frontdoor, fastpath_heartbeat  # noqa: E402
+from trusted_router.services import fastpath_frontdoor, fastpath_heartbeat, shape_counts  # noqa: E402
 from trusted_router.storage_models import GatewayAuthorization  # noqa: E402
 from trusted_router.types import UsageType  # noqa: E402
 
@@ -75,9 +77,12 @@ def _case(
     running: int = 120,
     cap: int = 300,
     send: bool = True,
+    rules: bool = False,
+    refused: bool = False,
 ) -> dict[str, Any]:
     """A heartbeat whose usage is `usage`, or else `counts`, which are the
-    counts its owner must receive."""
+    counts its owner must receive. With `rules` the owner's are compared with the
+    row's, which has `refused` it by one of them or not."""
     request = {
         "authorization_id": AUTHORIZATION.id,
         "elapsed_ms": 1000,
@@ -94,17 +99,20 @@ def _case(
         return httpx.Response(200, json={"Status": "accepted", "Deadline": "2026-10-08T12:01:00Z"})
 
     accepted = SimpleNamespace(
-        accepted=True, replay=False, seq=seq, expires_at_ms=1788307500000, cap_micro=cap, running_micro=running,
+        accepted=not refused, replay=False, seq=seq, expires_at_ms=1788307500000, cap_micro=cap, running_micro=running,
+        reason="usage_regression" if refused else None, held_seq=seq - 1, owner_rule=refused,
     )
     store = SimpleNamespace(
         request_record_write_mode="typed",
         get_gateway_authorization=lambda _id: AUTHORIZATION,
         heartbeat_gateway_typed=lambda **_: accepted,
     )
+    # Its clock stands, so the limit only ends a hang.
     client = fastpath_frontdoor.FrontDoorClient(
-        lambda _budget: ("10.0.0.1:8080",), timeout_seconds=5.0, transport=httpx.MockTransport(answer),
+        lambda _budget: ("10.0.0.1:8080",), timeout_seconds=120.0, clock=lambda: 0.0, transport=httpx.MockTransport(answer),
     )
-    with mock.patch.multiple(
+    # How its answer compares is nothing to the request.
+    with mock.patch.object(fastpath_heartbeat, "record_owner_rules", return_value="same"), mock.patch.multiple(
         gateway,
         STORE=store,
         typed_billing_store=lambda _store: store,
@@ -112,14 +120,19 @@ def _case(
         _gateway_boot_auth_accepted=lambda *_: True,
         _cloud_trace_id=lambda _request: "-",
         _fastpath_front_door=lambda _settings: client,
+        _fastpath_checks=lambda _settings: client,
         shape_counts=mock.MagicMock(),
     ):
-        gateway._heartbeat_gateway_sync(
-            mock.MagicMock(),
-            GatewayHeartbeatRequest.model_validate(request),
-            SimpleNamespace(heartbeat_grace_seconds=30, fastpath_heartbeat_fields=send),  # type: ignore[arg-type]
-            b"",
-        )
+        with contextlib.suppress(HTTPException):
+            gateway._heartbeat_gateway_sync(
+                mock.MagicMock(),
+                GatewayHeartbeatRequest.model_validate(request),
+                SimpleNamespace(  # type: ignore[arg-type]
+                    heartbeat_grace_seconds=30, fastpath_heartbeat_fields=send, fastpath_heartbeat_rules=rules,
+                ),
+                b"",
+                shape_counts.Compared(),
+            )
     client.close()
     [body] = sent
 
@@ -128,12 +141,14 @@ def _case(
         "GatewaySeq": seq,
         "Hash": base64.b64encode(hashlib.sha256(canonical).digest()).decode("ascii"),
         "Usage": counts["input_tokens"] + counts["output_tokens"],
-        "Running": min(running, cap),
+        "Running": 0 if refused else min(running, cap),
     }
-    if seq == 1:
+    if rules:
+        owner["Check" if refused else "Tell"] = True
+    if seq == 1 and not refused:
         basis = fastpath_heartbeat.basis(AUTHORIZATION, selected_endpoint_id=endpoint)
         owner["Basis"] = base64.b64encode(basis).decode("ascii")
-    else:
+    if seq > 1:
         owner["EchoGranted"] = True
     if send:
         owner |= {"Counts": counts, "Endpoint": endpoint}
@@ -160,6 +175,9 @@ def cases() -> list[dict[str, Any]]:
         _case("an endpoint that Go would escape", SOME, endpoint="<" * 128),
         _case("a running charge above the cap", SOME, running=420),
         _case("the setting off", SOME, seq=1, send=False),
+        _case("a first heartbeat whose owner tells what it holds", SOME, seq=1, rules=True),
+        _case("a later heartbeat whose owner tells what it holds", SOME, rules=True),
+        _case("a heartbeat that the row refused, checked", SOME, rules=True, refused=True),
     ]
 
 

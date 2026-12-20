@@ -174,8 +174,8 @@ func TestTheStrictDecodersKnowEveryField(t *testing.T) {
 		noNull     []string
 		wantNoNull []string
 	}{
-		{"HeartbeatOf", reflect.TypeOf(HeartbeatOf{}), heartbeatOfKnownKeys, heartbeatNoNullKeys, []string{"Echoed", "EchoGranted", "Counts", "Endpoint"}},
-		{"OwnerHeartbeat", reflect.TypeOf(OwnerHeartbeat{}), ownerHeartbeatKnownKeys, heartbeatNoNullKeys, []string{"Echoed", "EchoGranted", "Counts", "Endpoint"}},
+		{"HeartbeatOf", reflect.TypeOf(HeartbeatOf{}), heartbeatOfKnownKeys, heartbeatNoNullKeys, []string{"Echoed", "EchoGranted", "Counts", "Endpoint", "Tell", "Check"}},
+		{"OwnerHeartbeat", reflect.TypeOf(OwnerHeartbeat{}), ownerHeartbeatKnownKeys, heartbeatNoNullKeys, []string{"Echoed", "EchoGranted", "Counts", "Endpoint", "Tell", "Check"}},
 		{"relayHeartbeat", reflect.TypeOf(relayHeartbeat{}), relayHeartbeatKeys, relayHeartbeatKeys, []string{"Owner", "Request"}},
 		{"OwnerTerminal", reflect.TypeOf(OwnerTerminal{}), ownerTerminalKnownKeys, ownerTerminalNoNullKeys, []string{"Lease", "Auth", "Kind", "Charge", "Origin", "PublishBegan", "PublishAcked"}},
 		{"OwnerTerminalAnswer", reflect.TypeOf(OwnerTerminalAnswer{}), ownerTerminalAnswerKeys, ownerTerminalAnswerKeys, ownerTerminalAnswerKeys},
@@ -224,6 +224,8 @@ func TestTheStrictDecodersRefuse(t *testing.T) {
 		{"Basis", basisJSON},
 		{"Counts", countsJSON},
 		{"Endpoint", `"ep-1"`},
+		{"Tell", "true"},
+		{"Check", "true"},
 	}
 
 	specs := []struct {
@@ -250,10 +252,12 @@ func TestTheStrictDecodersRefuse(t *testing.T) {
 				{"Basis", basisJSON},
 				{"Counts", countsJSON},
 				{"Endpoint", `"ep-1"`},
+				{"Tell", "true"},
+				{"Check", "true"},
 			},
 			known:     heartbeatOfKnownKeys,
 			noNull:    heartbeatNoNullKeys,
-			foldKeys:  map[string]string{"Basis": `Ba\u017fis`, "Hash": `Ha\u017fh`, "Usage": `U\u017fage`, "Counts": `Count\u017f`},
+			foldKeys:  map[string]string{"Basis": `Ba\u017fis`, "Hash": `Ha\u017fh`, "Usage": `U\u017fage`, "Counts": `Count\u017f`, "Check": `Chec\u212a`},
 			dupEscape: [2]string{"Envelope", `\u0045nvelope`},
 			newDst:    func() any { return new(HeartbeatOf) },
 			seeded:    func() any { return &HeartbeatOf{Envelope: "keep", GatewaySeq: 9} },
@@ -263,7 +267,7 @@ func TestTheStrictDecodersRefuse(t *testing.T) {
 			base:      ownerReqObj,
 			known:     ownerHeartbeatKnownKeys,
 			noNull:    heartbeatNoNullKeys,
-			foldKeys:  map[string]string{"Lease": `Lea\u017fe`, "Basis": `Ba\u017fis`, "Usage": `U\u017fage`},
+			foldKeys:  map[string]string{"Lease": `Lea\u017fe`, "Basis": `Ba\u017fis`, "Usage": `U\u017fage`, "Check": `Chec\u212a`},
 			dupEscape: [2]string{"Lease", `\u004cease`},
 			newDst:    func() any { return new(OwnerHeartbeat) },
 			seeded:    func() any { return &OwnerHeartbeat{Lease: "keep", GatewaySeq: 9} },

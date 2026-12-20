@@ -327,6 +327,7 @@ from trusted_router.workspace_origin_policy import POLICIES, eligible_candidates
 
 if TYPE_CHECKING:
     from trusted_router.services.async_settle_handler import UnavailableReason
+    from trusted_router.storage_gcp_stage_d import HeartbeatResult
 
 logger = logging.getLogger(__name__)
 
@@ -739,27 +740,30 @@ async def heartbeat_gateway(
     settings: Settings,
 ) -> dict[str, Any]:
     require_internal_gateway(request, settings)
-    if not settings.stage_d_heartbeat_enabled:
-        shape_counts.heartbeat_not_taken("disabled")
-        raise api_error(
-            503,
-            "Stage D heartbeats are disabled",
-            ErrorType.SERVICE_UNAVAILABLE,
-            headers={"Retry-After": "1"},
-        )
-    raw_body = await request.body()
-    from trusted_router.services.async_settle_handler import unreadable
+    with shape_counts.heartbeat_compared(on=settings.fastpath_heartbeat_rules) as compared:
+        if not settings.stage_d_heartbeat_enabled:
+            compared.came_to("not_taken")
+            shape_counts.heartbeat_not_taken("disabled")
+            raise api_error(
+                503,
+                "Stage D heartbeats are disabled",
+                ErrorType.SERVICE_UNAVAILABLE,
+                headers={"Retry-After": "1"},
+            )
+        raw_body = await request.body()
+        from trusted_router.services.async_settle_handler import unreadable
 
-    try:
-        return await run_in_threadpool(
-            _heartbeat_gateway_sync,
-            request,
-            body,
-            settings,
-            raw_body,
-        )
-    except AuthorizationDataError as broken:
-        raise unreadable(broken) from broken
+        try:
+            return await run_in_threadpool(
+                _heartbeat_gateway_sync,
+                request,
+                body,
+                settings,
+                raw_body,
+                compared,
+            )
+        except AuthorizationDataError as broken:
+            raise unreadable(broken) from broken
 
 
 @spanner_rpc_budget(_BILLING_PATH_SPANNER_BUDGET_SECONDS)
@@ -768,13 +772,23 @@ def _heartbeat_gateway_sync(
     body: GatewayHeartbeatRequest,
     settings: Settings,
     raw_body: bytes,
+    compared: shape_counts.Compared,
 ) -> dict[str, Any]:
     require_internal_gateway(request, settings)
     authorization = STORE.get_gateway_authorization(body.authorization_id)
+
+    def not_taken(refusal: Exception) -> Exception:
+        """The refusal of a heartbeat before its row's transaction: not compared."""
+        compared.came_to("not_taken")
+        return refusal
+
     if authorization is None:
-        raise _heartbeat_rejection("unknown_authorization")
+        raise not_taken(_heartbeat_rejection("unknown_authorization"))
+    if authorization.fastpath_envelope is None:
+        # No owner has it, so whatever becomes of it is nothing to compare.
+        compared.came_to("not_leased")
     if not _gateway_boot_auth_accepted(request, authorization, raw_body):
-        raise _heartbeat_rejection("boot_not_accepted")
+        raise not_taken(_heartbeat_rejection("boot_not_accepted"))
     typed_store = typed_billing_store(STORE)
     heartbeat = getattr(typed_store, "heartbeat_gateway_typed", None)
     if (
@@ -782,16 +796,16 @@ def _heartbeat_gateway_sync(
         or getattr(typed_store, "request_record_write_mode", "legacy") != "typed"
         or not callable(heartbeat)
     ):
-        raise _heartbeat_rejection("out_of_cohort")
+        raise not_taken(_heartbeat_rejection("out_of_cohort"))
     try:
         started_at = dt.datetime.fromtimestamp(body.started_at_ms / 1000, tz=dt.UTC)
     except (OverflowError, OSError, ValueError) as exc:
         shape_counts.heartbeat_not_taken("bad_started_at")
-        raise api_error(400, "started_at_ms is invalid", ErrorType.BAD_REQUEST) from exc
+        raise not_taken(api_error(400, "started_at_ms is invalid", ErrorType.BAD_REQUEST)) from exc
     counts = body.usage.canonical_counts()
     if authorization.fastpath_envelope is not None and not _fastpath.counts_fit(counts):
         shape_counts.heartbeat_not_taken("bad_usage")
-        raise api_error(400, "usage is too large", ErrorType.BAD_REQUEST)
+        raise not_taken(api_error(400, "usage is too large", ErrorType.BAD_REQUEST))
     canonical_body = json.dumps(
         body.model_dump(exclude_none=True),
         sort_keys=True,
@@ -808,6 +822,10 @@ def _heartbeat_gateway_sync(
         grace_seconds=settings.heartbeat_grace_seconds,
     )
     if not result.accepted:
+        if settings.fastpath_heartbeat_rules and authorization.fastpath_envelope is not None:
+            _check_leased_heartbeat(
+                authorization, body, settings, result, canonical_body=canonical_body, counts=counts, compared=compared,
+            )
         raise _heartbeat_rejection(str(result.reason))
     expires_at_ms = int(result.expires_at_ms)
     if authorization.fastpath_envelope is not None:
@@ -818,7 +836,9 @@ def _heartbeat_gateway_sync(
             authorization,
             body,
             settings,
+            result,
             canonical_body=canonical_body,
+            counts=counts,
             # The owner refuses a running charge above the hold's ceiling,
             # the cap (fastpath owner runningBound), and reaps at most the
             # cap. The row's transaction lets a prompt above its estimate
@@ -827,6 +847,7 @@ def _heartbeat_gateway_sync(
             # prompt, takes the charge clamped to the cap, which is what its
             # reap would charge either way.
             running=min(int(result.running_micro), int(result.cap_micro)),
+            compared=compared,
             trace_id=_cloud_trace_id(request),
         )
     shape_counts.heartbeat_accepted(
@@ -841,13 +862,55 @@ def _heartbeat_gateway_sync(
     }
 
 
+def _check_leased_heartbeat(
+    authorization: GatewayAuthorization,
+    body: GatewayHeartbeatRequest,
+    settings: Settings,
+    result: HeartbeatResult,
+    *,
+    canonical_body: bytes,
+    counts: dict[str, int],
+    compared: shape_counts.Compared,
+) -> None:
+    """Ask the lease's owner what it would say of a heartbeat that the row has
+    refused, if by a rule that is the owner's too, and count how that compares.
+    The row's refusal is the answer, whatever becomes of this."""
+    from trusted_router.services import fastpath_heartbeat
+
+    if not result.owner_rule:
+        fastpath_heartbeat.ended(compared, "not_asked", authorization.id, seq=int(body.seq))
+        return
+    answer: _fastpath.HeartbeatAnswer | None = None
+    try:
+        answer = fastpath_heartbeat.check(
+            _fastpath_checks(settings),
+            authorization,
+            seq=int(body.seq),
+            digest=fastpath_heartbeat.heartbeat_digest(canonical_body),
+            counts=counts,
+            selected_endpoint_id=body.selected_endpoint_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        fastpath_heartbeat.say(
+            logging.WARNING,
+            "fastpath heartbeat check failed authorization_id=%s seq=%d error=%s",
+            _log_value(authorization.id), int(body.seq), type(exc).__name__,
+        )
+    fastpath_heartbeat.record_owner_rules(
+        compared, authorization.id, seq=int(body.seq), result=result, answer=answer, counts=counts,
+    )
+
+
 def _forward_leased_heartbeat(
     authorization: GatewayAuthorization,
     body: GatewayHeartbeatRequest,
     settings: Settings,
+    result: HeartbeatResult,
     *,
     canonical_body: bytes,
+    counts: dict[str, int],
     running: int,
+    compared: shape_counts.Compared,
     trace_id: str = "-",
 ) -> int:
     """The owner's answer to a leased heartbeat today's transaction accepted:
@@ -864,11 +927,16 @@ def _forward_leased_heartbeat(
         authorization,
         seq=int(body.seq),
         digest=fastpath_heartbeat.heartbeat_digest(canonical_body),
-        counts=body.usage.canonical_counts(),
+        counts=counts,
         running=running,
         selected_endpoint_id=body.selected_endpoint_id,
         send_fields=settings.fastpath_heartbeat_fields,
+        tell=settings.fastpath_heartbeat_rules,
     )
+    if settings.fastpath_heartbeat_rules:
+        fastpath_heartbeat.record_owner_rules(
+            compared, authorization.id, seq=int(body.seq), result=result, answer=forwarded.answer, counts=counts,
+        )
     if forwarded.deadline is not None:
         return fastpath_heartbeat.epoch_millis(forwarded.deadline)
     if forwarded.reason is not None:
@@ -6059,7 +6127,9 @@ def _record_user_model_gateway_outcome_safely(
 
 
 _fastpath_client: _fastpath.FrontDoorClient | None = None
+_fastpath_check_client: _fastpath.FrontDoorClient | None = None
 _fastpath_client_lock = threading.Lock()
+_fastpath_check_client_lock = threading.Lock()
 
 
 def _fastpath_front_door(settings: Settings) -> _fastpath.FrontDoorClient | None:
@@ -6069,17 +6139,33 @@ def _fastpath_front_door(settings: Settings) -> _fastpath.FrontDoorClient | None
     global _fastpath_client  # noqa: PLW0603 - one client per process, as the federation client
     if _fastpath_client is not None:
         return _fastpath_client
+    with _fastpath_client_lock:
+        if _fastpath_client is None:
+            _fastpath_client = _new_front_door(settings)
+    return _fastpath_client
+
+
+def _fastpath_checks(settings: Settings) -> _fastpath.FrontDoorClient | None:
+    """A client for the questions of a comparison. A refusal waits for the answer
+    to its own, and no other request for any: what they find of a front door, and
+    the workers and connections that they take, are nothing to the calls of the
+    other one."""
+    global _fastpath_check_client  # noqa: PLW0603 - one client per process
+    with _fastpath_check_client_lock:
+        if _fastpath_check_client is None:
+            _fastpath_check_client = _new_front_door(settings)
+    return _fastpath_check_client
+
+
+def _new_front_door(settings: Settings) -> _fastpath.FrontDoorClient | None:
     database = getattr(STORE, "_database", None)
     if database is None:
         return None
-    with _fastpath_client_lock:
-        if _fastpath_client is None:
-            _fastpath_client = _fastpath.FrontDoorClient(
-                _fastpath.SpannerFrontDoors(database),
-                timeout_seconds=settings.fastpath_front_door_timeout_seconds,
-                names_every_row=settings.fastpath_marked_settles,
-            )
-    return _fastpath_client
+    return _fastpath.FrontDoorClient(
+        _fastpath.SpannerFrontDoors(database),
+        timeout_seconds=settings.fastpath_front_door_timeout_seconds,
+        names_every_row=settings.fastpath_marked_settles,
+    )
 
 
 _fastpath_switch: _fastpath.EnabledWorkspaceCopy | None = None

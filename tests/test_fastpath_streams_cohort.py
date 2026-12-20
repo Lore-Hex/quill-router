@@ -317,6 +317,19 @@ def test_the_heartbeat_fields_setting_is_off_by_default_and_a_literal_on_in_roll
     assert re.findall(r'"TR_FASTPATH_HEARTBEAT_FIELDS=[^"]*"', rollout) == ['"TR_FASTPATH_HEARTBEAT_FIELDS=true"']
 
 
+def test_the_heartbeat_rules_setting_is_off_by_default_and_requires_heartbeat_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TR_FASTPATH_HEARTBEAT_FIELDS", raising=False)
+    monkeypatch.delenv("TR_FASTPATH_HEARTBEAT_RULES", raising=False)
+    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_heartbeat_rules is False  # type: ignore[call-arg]
+    monkeypatch.setenv("TR_FASTPATH_HEARTBEAT_RULES", "true")
+    with pytest.raises(ValueError, match="require fastpath_heartbeat_fields"):
+        Settings(_env_file=None, environment="test", sentry_dsn=None)  # type: ignore[call-arg]
+    monkeypatch.setenv("TR_FASTPATH_HEARTBEAT_FIELDS", "true")
+    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_heartbeat_rules is True  # type: ignore[call-arg]
+
+
 def test_the_admission_passes_a_ceiling_only_when_there_is_one(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = _pilot(fastpath_pilot_streams=True, reap_snapshot_booking_enabled=True)
     with_ceiling = _admission(monkeypatch, settings, stage_d_reason="ok", heartbeat_declared=True,

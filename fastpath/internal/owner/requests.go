@@ -34,9 +34,11 @@ var (
 	// ErrDecided: a heartbeat for a hold whose terminal is decided.
 	ErrDecided = errors.New("owner: the hold has its terminal")
 	// ErrStale, ErrRejected and ErrDeadlinePassed are a heartbeat's (§4.5).
-	ErrStale          = errors.New("owner: a stale heartbeat")
-	ErrRejected       = errors.New("owner: a heartbeat the hold cannot take")
-	ErrDeadlinePassed = errors.New("owner: the heartbeat's record was acknowledged after the deadline it echoed")
+	ErrStale            = errors.New("owner: a stale heartbeat")
+	ErrRejected         = errors.New("owner: a heartbeat the hold cannot take")
+	ErrEndpointMismatch = fmt.Errorf("%w: endpoint mismatch", ErrRejected)
+	ErrUsageRegression  = fmt.Errorf("%w: usage regression", ErrRejected)
+	ErrDeadlinePassed   = errors.New("owner: the heartbeat's record was acknowledged after the deadline it echoed")
 	// ErrTooLarge: a record larger than the settle log carries.
 	ErrTooLarge = errors.New("owner: a record past the settle log's size")
 	// ErrOff: the workspace is not enabled for the fast path (the
@@ -218,6 +220,13 @@ func (l *Lease) booksLocked() Books {
 		Shortfall: l.shortfall, NextSeq: l.nextSeq, Open: len(l.holds)}
 }
 
+// Rule names for the heartbeat rules shared with the authorization row.
+const (
+	RuleStaleSeq         = "stale_seq"
+	RuleEndpointMismatch = "endpoint_mismatch"
+	RuleUsageRegression  = "usage_regression"
+)
+
 // HeartbeatOf is a gateway's heartbeat: its sequence, from 1, and its
 // snapshot's SHA-256 hash, the tokens delivered so far, the running charge
 // priced from them, the deadline it echoes, which every heartbeat after the
@@ -229,8 +238,10 @@ func (l *Lease) booksLocked() Books {
 // asserts by it that its answer was the last one granted; one that lost an
 // answer sends the same sequence again, a replay. Counts and Endpoint, both
 // or neither, are the token counts and the endpoint so far, which a reap at
-// this heartbeat hands on; the owner checks their form, never their values
-// against the usage or the heartbeat before.
+// this heartbeat hands on; when both the hold and the heartbeat carry them,
+// the owner enforces the row's endpoint and non-regressing count rules.
+// Check judges the heartbeat by the shared rules without logging, keeping or
+// changing anything; it needs no basis, and its Running is not judged.
 type HeartbeatOf struct {
 	GatewaySeq  int64
 	Hash        []byte
@@ -241,6 +252,26 @@ type HeartbeatOf struct {
 	Basis       []byte
 	Counts      *record.Counts
 	Endpoint    string
+	Check       bool
+}
+
+// HeartbeatHold is what an open hold said to a heartbeat or a check: the
+// gateway's sequence it held before (0 for none), the rule that refused it
+// when one of the shared rules did, and the counts and endpoint the hold
+// keeps after an accepted heartbeat (omitted on a check or refusal).
+type HeartbeatHold struct {
+	Before   int64
+	Rule     string
+	Counts   *record.Counts
+	Endpoint string
+}
+
+// HeartbeatResult is a heartbeat's or a check's answer: the deadline it
+// grants (zero for a check), and what the open hold said when the owner
+// found it and answered accepted, stale or rejected.
+type HeartbeatResult struct {
+	Deadline time.Time
+	Hold     *HeartbeatHold
 }
 
 // Heartbeat validates a stream's heartbeat as today (§4.5), publishes the
@@ -249,8 +280,17 @@ type HeartbeatOf struct {
 // and hash, is answered as the heartbeat it repeats, without a second
 // publish. Until the lease's drain log is adopted, each is answered retry.
 func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (time.Time, error) {
-	began := l.o.tally.clock()
-	defer func() { l.o.tally.heartbeat(l.o.tally.clock().Sub(began)) }()
+	res, err := l.HeartbeatWith(ctx, auth, hb)
+	return res.Deadline, err
+}
+
+// HeartbeatWith is Heartbeat, also returning what the open hold said to the
+// heartbeat or check.
+func (l *Lease) HeartbeatWith(ctx context.Context, auth string, hb HeartbeatOf) (HeartbeatResult, error) {
+	if !hb.Check {
+		began := l.o.tally.clock()
+		defer func() { l.o.tally.heartbeat(l.o.tally.clock().Sub(began)) }()
+	}
 	// A basis whose encoding alone passes a heartbeat record's size is
 	// refused before the lease's lock, at a cost that does not grow with
 	// it: encoding it under the lock would keep a hand-off waiting. The
@@ -258,14 +298,14 @@ func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (tim
 	// counts without an endpoint, an endpoint without counts, and either
 	// invalid, a replay's too.
 	if base64.StdEncoding.EncodedLen(len(hb.Basis)) > maxHeartbeat {
-		return time.Time{}, ErrRejected
+		return HeartbeatResult{}, ErrRejected
 	}
 	if hb.Counts != nil {
 		if !hb.Counts.Valid() || !record.ValidEndpoint(hb.Endpoint) {
-			return time.Time{}, ErrRejected
+			return HeartbeatResult{}, ErrRejected
 		}
 	} else if hb.Endpoint != "" {
-		return time.Time{}, ErrRejected
+		return HeartbeatResult{}, ErrRejected
 	}
 	l.mu.Lock()
 	h := l.holds[auth]
@@ -273,33 +313,72 @@ func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (tim
 		_, decided := l.decided[auth]
 		l.mu.Unlock()
 		if decided {
-			return time.Time{}, ErrDecided
+			return HeartbeatResult{}, ErrDecided
 		}
-		return time.Time{}, ErrUnknownHold
+		return HeartbeatResult{}, ErrUnknownHold
 	}
+	before := h.gatewaySeq
 	if !h.stream {
 		// Only a stream heartbeats; another hold keeps its end of life.
 		l.mu.Unlock()
-		return time.Time{}, ErrRejected
+		return HeartbeatResult{Hold: &HeartbeatHold{Before: before}}, ErrRejected
 	}
 	if l.unadopted {
 		// The drain log a renewal left to adopt may have this hold's
 		// terminal, so no deadline is answered, a replay's either.
 		l.mu.Unlock()
-		return time.Time{}, ErrRetry
+		return HeartbeatResult{}, ErrRetry
 	}
+	if hb.Check && (!l.withinCutoff(l.o.cfg.Clock()) || l.failed || l.handedOff) {
+		// Past the cutoff or on a failed lease, what the owner holds may no
+		// longer be the lease's.
+		l.mu.Unlock()
+		return HeartbeatResult{}, ErrRetry
+	}
+	// Rules shared with the authorization row, in its order, for both
+	// heartbeats and checks.
+	replay := false
 	if h.heartbeat {
 		switch {
 		case hb.GatewaySeq < h.gatewaySeq, hb.GatewaySeq == h.gatewaySeq && !bytes.Equal(hb.Hash, h.hash):
 			l.mu.Unlock()
-			return time.Time{}, ErrStale
+			return HeartbeatResult{Hold: &HeartbeatHold{Before: before, Rule: RuleStaleSeq}}, ErrStale
 		case hb.GatewaySeq == h.gatewaySeq:
-			// A replay is answered as the heartbeat it repeats, by the
-			// deadline that one echoed.
-			s, granted, echoed := h.sent, h.deadline, h.echoed
-			l.mu.Unlock()
-			return l.heartbeatAnswer(ctx, s, granted, echoed)
+			replay = true
 		}
+	}
+	if !replay {
+		if (!h.heartbeat && hb.GatewaySeq != 1) ||
+			(h.heartbeat && h.endpoint != "" && hb.Endpoint != "" && hb.Endpoint != h.endpoint) {
+			l.mu.Unlock()
+			return HeartbeatResult{Hold: &HeartbeatHold{Before: before, Rule: RuleEndpointMismatch}}, ErrEndpointMismatch
+		}
+		if hb.Usage < h.usage || (h.counts != nil && hb.Counts != nil &&
+			(hb.Counts.CacheCreationInputTokens < h.counts.CacheCreationInputTokens ||
+				hb.Counts.CacheReadInputTokens < h.counts.CacheReadInputTokens ||
+				hb.Counts.InputTokens < h.counts.InputTokens ||
+				hb.Counts.OutputTokens < h.counts.OutputTokens ||
+				hb.Counts.PriceTierInputTokens < h.counts.PriceTierInputTokens ||
+				hb.Counts.ReasoningTokens < h.counts.ReasoningTokens)) {
+			l.mu.Unlock()
+			return HeartbeatResult{Hold: &HeartbeatHold{Before: before, Rule: RuleUsageRegression}}, ErrUsageRegression
+		}
+	}
+	if hb.Check {
+		l.mu.Unlock()
+		return HeartbeatResult{Hold: &HeartbeatHold{Before: before}}, nil
+	}
+	if replay {
+		// A replay is answered as the heartbeat it repeats, by the
+		// deadline that one echoed.
+		s, granted, echoed := h.sent, h.deadline, h.echoed
+		counts, endpoint := h.counts.Clone(), h.endpoint
+		l.mu.Unlock()
+		d, err := l.heartbeatAnswer(ctx, s, granted, echoed)
+		if err != nil {
+			return HeartbeatResult{}, err
+		}
+		return HeartbeatResult{Deadline: d, Hold: &HeartbeatHold{Before: before, Counts: counts, Endpoint: endpoint}}, nil
 	}
 	echoed := hb.Echoed
 	if hb.EchoGranted && h.heartbeat {
@@ -312,11 +391,11 @@ func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (tim
 	// passes the hold, or a stream's ceiling when its records state one: a
 	// record refuses a snapshot above its estimate that carries no ceiling
 	// (section 12.4, PR 3).
-	if hb.GatewaySeq < 1 || len(hb.Hash) != record.DigestSize || (!h.heartbeat && len(hb.Basis) == 0) ||
-		(hb.EchoGranted && !hb.Echoed.IsZero()) || (h.heartbeat && echoed.IsZero()) || hb.Usage < h.usage ||
+	if len(hb.Hash) != record.DigestSize || (!h.heartbeat && len(hb.Basis) == 0) ||
+		(hb.EchoGranted && !hb.Echoed.IsZero()) || (h.heartbeat && echoed.IsZero()) ||
 		hb.Running < 0 || hb.Running > l.runningBound(h) {
 		l.mu.Unlock()
-		return time.Time{}, ErrRejected
+		return HeartbeatResult{Hold: &HeartbeatHold{Before: before}}, ErrRejected
 	}
 	// A stream's buffer joins the lease's at its first heartbeat.
 	buffer := l.buffer
@@ -324,13 +403,13 @@ func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (tim
 		var ok bool
 		if buffer, ok = add(l.buffer, h.overrun); !ok {
 			l.mu.Unlock()
-			return time.Time{}, ErrRejected
+			return HeartbeatResult{Hold: &HeartbeatHold{Before: before}}, ErrRejected
 		}
 	}
 	now := l.o.cfg.Clock()
 	if !l.withinCutoff(now) || l.failed {
 		l.mu.Unlock()
-		return time.Time{}, ErrRetry
+		return HeartbeatResult{}, ErrRetry
 	}
 	deadline := now.Add(l.o.cfg.HeartbeatEvery)
 	if deadline.After(h.endOfLife) {
@@ -339,7 +418,7 @@ func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (tim
 	usage, err := json.Marshal(map[string]int64{"tokens": hb.Usage})
 	if err != nil {
 		l.mu.Unlock()
-		return time.Time{}, err
+		return HeartbeatResult{}, err
 	}
 	reapDeadline := l.o.cfg.StreamReap.reapDeadline(h, now, deadline, l.o.cfg.Grace, l.o.cfg.Skew)
 	var counts *record.Counts
@@ -372,7 +451,10 @@ func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (tim
 	}
 	if err != nil {
 		l.mu.Unlock()
-		return time.Time{}, err
+		if errors.Is(err, ErrRejected) {
+			return HeartbeatResult{Hold: &HeartbeatHold{Before: before}}, err
+		}
+		return HeartbeatResult{}, err
 	}
 	l.buffer = buffer
 	if r.First {
@@ -383,7 +465,11 @@ func (l *Lease) Heartbeat(ctx context.Context, auth string, hb HeartbeatOf) (tim
 	h.reapDeadline = reapDeadline
 	h.counts, h.endpoint = counts, endpoint
 	l.mu.Unlock()
-	return l.heartbeatAnswer(ctx, s, deadline, echoed)
+	d, err := l.heartbeatAnswer(ctx, s, deadline, echoed)
+	if err != nil {
+		return HeartbeatResult{}, err
+	}
+	return HeartbeatResult{Deadline: d, Hold: &HeartbeatHold{Before: before, Counts: counts.Clone(), Endpoint: endpoint}}, nil
 }
 
 // heartbeatAnswer answers a heartbeat whose record is s: the deadline it

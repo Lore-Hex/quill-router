@@ -98,9 +98,9 @@ const (
 )
 
 var (
-	heartbeatOfKnownKeys    = []string{"Envelope", "Row", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint"}
-	ownerHeartbeatKnownKeys = []string{"Lease", "Auth", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint"}
-	heartbeatNoNullKeys     = []string{"Echoed", "EchoGranted", "Counts", "Endpoint"}
+	heartbeatOfKnownKeys    = []string{"Envelope", "Row", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint", "Tell", "Check"}
+	ownerHeartbeatKnownKeys = []string{"Lease", "Auth", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint", "Tell", "Check"}
+	heartbeatNoNullKeys     = []string{"Echoed", "EchoGranted", "Counts", "Endpoint", "Tell", "Check"}
 	relayHeartbeatKeys      = []string{"Owner", "Request"}
 	ownerTerminalKnownKeys  = []string{"Lease", "Auth", "Kind", "Charge", "Digest", "Origin", "PublishBegan", "PublishAcked"}
 	ownerTerminalNoNullKeys = []string{"Lease", "Auth", "Kind", "Charge", "Origin", "PublishBegan", "PublishAcked"}

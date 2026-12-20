@@ -1655,6 +1655,35 @@ pinned release" does:
    that writes `lease_id` has run on any node, never pin any Go node below
    the retirement guard release (`6cca24c2e`) ("Taking a pinned release").
 
+### Comparing the owner's heartbeat rules with the row's
+
+From step 9 of `docs/design/fast-admission-terminals.md` a lease's owner holds a
+stream's heartbeat to the rules that the row's transaction has: its sequence, its
+endpoint, and no count lower than before. It does so on every node from the release
+that has them, with no switch: the row refuses the same heartbeats first, so none
+gets that far. To compare the two, the control plane asks an owner what it holds
+(`Tell`), and puts to it, to judge and not to keep (`Check`), each heartbeat that
+the row refused by one of those rules.
+
+1. Pin that release on every node and the load generator ("Taking a pinned
+   release"). A node from before it refuses a request with either member: a
+   heartbeat with `Tell` is then a stream that ends, and a check, whose heartbeat
+   the row had refused already, is one that nothing is learned from.
+2. Then set `TR_FASTPATH_HEARTBEAT_RULES=true` in `scripts/deploy/rollout.sh`.
+3. Read the totals of `heartbeat_rules` for a day
+   (`docs/runbooks/fastpath-terminal-counts.md`): no `differs`, and no
+   `fastpath.heartbeat_rules_differ` line. Each line has everything since its
+   process started, so take the difference of two, not their sum. That day is no gate. Step 12's
+   asks, beside it, that every heartbeat that arrived in its day has its end, and
+   none ended `failed`; that at least a thousand were compared; and that each stream
+   with one that ended `no_verdict`, `decided`, `other_sequence` or `not_asked`
+   ended in its lease's books in time. That gate and what a day needs to count
+   are in `docs/design/fast-admission-terminals.md`, section 8 (step 12) and 8.1,
+   and nothing here replaces them.
+
+Before any node goes back to a release before that one, set it to false, and wait
+for that deploy in every region.
+
 ## Holds: the backfill, the arm, the pause and rolling back below them
 
 `docs/design/fast-admission-widening.md` §5.6 (PR 4). The enabler (PR 6)
