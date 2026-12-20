@@ -243,7 +243,7 @@ def edge_leased(settings: Settings) -> dict[str, Any]:
 
 def settings_facts(
     settings: Settings, *, accepted: frozenset[str], durable: bool, internal: frozenset[str],
-    ticket_authority: bool, typed_records: bool,
+    ticket_authority: bool, typed_records: bool, runtime: Runtime | None = None,
 ) -> dict[str, Any]:
     """Every body field but the version, kind, plane and window, from these
     settings and the five live facts that are not settings."""
@@ -313,6 +313,35 @@ def settings_facts(
         # Absent otherwise, so the default body stays byte-identical.
         **({"fastpath_stream_ceiling": True} if settings.fastpath_stream_ceiling else {}),
         **settle_marks(settings),
+        **edge_settles(settings, runtime),
+    }
+
+
+def edge_settles(settings: Settings, runtime: Runtime | None) -> dict[str, Any]:
+    """The policy's optional fastpath_edge_settles member (docs/design/
+    fast-admission-terminals.md section 5.1): written when fastpath_edge_settles
+    and async admission are on and this process holds ticket authority (a
+    signer, an epoch of at least 1 and a journal region). Absent otherwise, so
+    the default body stays byte-identical and a node that predates the member is
+    unaffected."""
+    if not (settings.fastpath_edge_settles and settings.async_settle_admission_enabled and ticket_authority(runtime)):
+        return {}
+    assert runtime is not None
+    keys = [
+        {"aud": key.aud, "iss": key.iss, "kid": key.kid, "public_key": key.public_key_b64url}
+        for key in sorted(runtime.ticket_keys, key=lambda key: key.kid)
+    ]
+    named = sorted(settings.fastpath_edge_settle_workspace_ids)
+    return {
+        "fastpath_edge_settles": {
+            **({"answer_percent": settings.fastpath_edge_settle_percent}
+               if settings.fastpath_edge_settle_percent else {}),
+            **({"answer_workspaces": named} if named else {}),
+            **({"decide_route": True} if settings.async_settle_decide_route else {}),
+            "epoch": runtime.epoch,
+            "journal_region": runtime.effective_journal_region,
+            "keys": keys,
+        },
     }
 
 
@@ -383,13 +412,15 @@ class LiveFacts:
         settings = self._settings
         accepted = refreshed_accepted_image_digests(self._resolver(), settings)
         store = self._typed_store()
+        runtime = self._runtime()
         return settings_facts(
             settings,
             accepted=accepted,
             durable=records_durable(settings.settle_outbox_enabled, store),
             internal=internal_model_ids(),
-            ticket_authority=ticket_authority(self._runtime()),
+            ticket_authority=ticket_authority(runtime),
             typed_records=typed_records(store),
+            runtime=runtime,
         )
 
 
