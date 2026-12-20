@@ -123,8 +123,11 @@ def _run(work: Path, *args: str, gh_exits: int | None = 0) -> Ran:
         gh.chmod(0o700)
     done = subprocess.run(  # noqa: S603 - the repository's script on a temporary repository
         [sys.executable, str(SCRIPT), *(args or ("src", REPOSITORY))], cwd=work, capture_output=True, text=True,
-        # Nothing of the machine's own path: only this git, and this gh or none.
-        env={**GIT_ENV, "PATH": str(bin_dir), "FAKE_GH_ASKED": str(asked_file), "FAKE_GH_EXIT": str(gh_exits or 0)},
+        # Nothing of the machine's own path: only this git, and this gh or none. And no repository
+        # but one below the working folder: git looks for one in every folder above the one it is
+        # asked in, and the folder that a test is given can be inside a checkout of this repository.
+        env={**GIT_ENV, "PATH": str(bin_dir), "FAKE_GH_ASKED": str(asked_file), "FAKE_GH_EXIT": str(gh_exits or 0),
+             "GIT_CEILING_DIRECTORIES": str(work.resolve())},
     )
     asked = [json.loads(line) for line in asked_file.read_text(encoding="utf-8").splitlines()] if asked_file.exists() else []
     return Ran(done, asked)
@@ -308,6 +311,23 @@ def test_a_folder_that_is_no_checkout_refuses(tmp_path: Path) -> None:
     assert "main could not be compared with this run: git rev-parse did not answer" in refused.stderr
 
 
+def test_no_run_here_finds_a_repository_above_its_working_folder(repositories: Repositories) -> None:
+    """The folder that pytest gives a test can be inside a checkout, of this
+    repository if `--basetemp` says so. git looks for a repository in every
+    folder above the one it is asked in, so a run of the script on a folder
+    that is no checkout would find that one, fetch into it, and pass. Every
+    run here is kept below its working folder: the folder inside a
+    repository that has main and an origin is still no checkout."""
+    work = repositories.author / "inner"
+    (work / "src").mkdir(parents=True)
+    assert _git(work / "src", "rev-parse", "--verify", "HEAD") == repositories.first
+    refused = _run(work)
+    assert refused.returncode == 1 and refused.stdout == "" and refused.asked == []
+    assert "main could not be compared with this run: git rev-parse did not answer" in refused.stderr
+    # The repository above was asked nothing: nothing was fetched into it.
+    assert not (repositories.author / ".git" / "FETCH_HEAD").exists()
+
+
 @pytest.mark.parametrize("args", [
     ("src",), ("src", REPOSITORY, "more"), ("--help",), ("",),
     # The second is a repository's name and nothing that gh could read as an option or as another host's.
@@ -459,6 +479,14 @@ def test_the_readme_says_what_starting_an_old_run_again_applies() -> None:
         "A restricted release is held to its restriction by its own run alone.",
         "One that is merged while an earlier change of these paths is not yet applied is applied with it, "
         "unrestricted.",
+        # Nor is a release merged beside a run of what was applied long ago.
+        "So can one be that is merged while any run of the workflow runs or waits, a dispatch of what was "
+        "applied long ago as much as any other: that run comes to this check with the release on main, is "
+        "refused, and asks for a run that no title restricts, which can take the waiting place of the "
+        "release's own.",
+        "A restricted release is therefore merged only when no run of the workflow runs or waits, and until its "
+        "own run has ended nobody starts one and no other change of these paths is merged: its own run, coming "
+        "to this check after such a change, is refused and asks the same.",
         "One that its own check refused is not applied only until the next run that applies main: the next "
         "ordinary push, a dispatch, or the run that this check asks for.",
         "The check asks whenever a run of a commit whose `infra/**` or `markets.json` main has changed since is "
@@ -479,7 +507,7 @@ def test_the_readme_says_what_starting_an_old_run_again_applies() -> None:
         "When what stopped it is over, see whether a run of main as it is now has applied or waits.",
         "If none has, start one by hand, unless main has a restricted release that no run has applied: its "
         "own run did not, at whatever point that run ended, and no later run of main did.",
-        "A run started by hand would apply such a release with nothing to restrict it, whether its check "
+        "A run started by hand has nothing to restrict it and can apply such a release whole, whether its check "
         "refused it, was never made, or let through a plan that was then not applied.",
         "So would its own run started again, wherever main has changed at these paths since: this check would "
         "refuse that run and ask for an unrestricted run of main.",
@@ -493,7 +521,7 @@ def test_the_readme_says_what_starting_an_old_run_again_applies() -> None:
         "A revert takes out, in the one change, every restricted release that no run has applied: a release "
         "that was to mend another goes together with the one that it was to mend.",
         "A revert of the mend alone puts the first release back as it was, and the revert's run, which no title "
-        "restricts, would apply what that release's check refused.",
+        "restricts, can apply what that release's check refused.",
     ):
         assert readme.count(sentence) == 1, sentence
     assert "and if none has, start one." not in readme
@@ -561,13 +589,14 @@ def test_a_revert_of_a_mend_alone_would_apply_what_the_releases_check_refused() 
 
     def plan(after: list[dict[str, object]]) -> str:
         return json.dumps({"format_version": "1.2", "resource_changes": [{
-            "address": "google_compute_url_map.control", "change": {
+            "address": "google_compute_url_map.control", "type": "google_compute_url_map", "change": {
                 "actions": ["update"], "before": {"path_matcher": matchers, "fingerprint": "old"},
                 "after": {"path_matcher": after}, "after_unknown": {"fingerprint": True}}}]})
 
     def asked(script: str, of: str) -> subprocess.CompletedProcess[str]:
+        command = ["-m", script] if "/" not in script else [str(ROOT / script)]
         return subprocess.run(  # noqa: S603 -- repository script with fixture input
-            [sys.executable, str(ROOT / script)], input=of, text=True, capture_output=True,
+            [sys.executable, *command], input=of, text=True, capture_output=True, cwd=ROOT,
         )
 
     # The release: the reviewed policy, and a route beside it that nobody reviewed for this release.
@@ -577,9 +606,13 @@ def test_a_revert_of_a_mend_alone_would_apply_what_the_releases_check_refused() 
     refused = asked("infra/tools/check_nyte_404_plan.py", release)
     assert refused.returncode != 0 and "URL map change outside the New York error policy" in refused.stderr
     assert asked("infra/tools/check_nyte_404_plan.py", mended).returncode == 0
-    # The guard that every run has passes both: neither deletes.
-    assert asked("scripts/deploy/check_terraform_plan.py", release).returncode == 0
-    assert asked("scripts/deploy/check_terraform_plan.py", mended).returncode == 0
+    # The guards that every run has pass both: neither deletes, and neither changes an autoscaler,
+    # so the last of them reads nothing but the plan.
+    for plan_of in (release, mended):
+        assert asked("scripts/deploy/check_terraform_plan.py", plan_of).returncode == 0
+        last = asked("scripts.deploy.check_gateway_autoscaler_plan", plan_of)
+        assert last.returncode == 0 and last.stdout == (
+            "Terraform plan changes no region autoscaler; no rollout check needed.\n")
     # And the release's check is asked only of a run that its title restricts, which a revert under a
     # title of its own is not: main with the mend alone reverted has the release as it was.
     workflow = WORKFLOW.read_text(encoding="utf-8")

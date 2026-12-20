@@ -103,7 +103,15 @@ a dispatch, and so restricted by no title: its plan is of everything that
 main has and that is not yet applied, and it applies that plan if the other
 checks let it through. A restricted release is held to its restriction
 by its own run alone. One that is merged while an earlier change of these
-paths is not yet applied is applied with it, unrestricted. One that its own
+paths is not yet applied is applied with it, unrestricted. So can one be that
+is merged while any run of the workflow runs or waits, a dispatch of what was
+applied long ago as much as any other: that run comes to this check with the
+release on main, is refused, and asks for a run that no title restricts,
+which can take the waiting place of the release's own. A restricted release
+is therefore merged only when no run of the workflow runs or waits, and
+until its own run has ended nobody starts one and no other change of these
+paths is merged: its own run, coming to this check after such a change, is
+refused and asks the same. One that its own
 check refused is not applied only until the next run that applies main: the
 next ordinary push, a dispatch, or the run that this check asks for. The check
 asks whenever a run of a commit whose `infra/**` or `markets.json` main has
@@ -122,9 +130,9 @@ When what stopped it is over, see whether a run of main as it is now has
 applied or waits. If none has, start one by hand, unless main has a
 restricted release that no run has applied: its own run did not, at
 whatever point that run ended, and no later run of main did. A run started
-by hand would apply such a release with nothing to restrict it, whether its
-check refused it, was never made, or let through a plan that was then not
-applied. So would its own run started again, wherever main has changed at
+by hand has nothing to restrict it and can apply such a release whole,
+whether its check refused it, was never made, or let through a plan that
+was then not applied. So would its own run started again, wherever main has changed at
 these paths since: this check would refuse that run and ask for an
 unrestricted run of main. Whether main has changed is not judged from a
 checkout, which may be behind, so neither run is started. The release is
@@ -135,7 +143,7 @@ quotes the release's, and its run would be restricted as the release's was.
 A revert takes out, in the one change, every restricted release that no run
 has applied: a release that was to mend another goes together with the one
 that it was to mend. A revert of the mend alone puts the first release back
-as it was, and the revert's run, which no title restricts, would apply what
+as it was, and the revert's run, which no title restricts, can apply what
 that release's check refused.
 Updates still need review of the
 whole plan. A pull request that changes
