@@ -112,23 +112,24 @@ A restricted release that its check refused is therefore reverted on main, or
 mended there, before any other change of these paths is merged, before any
 earlier run is started again, and before a run of main is started by hand.
 That holds also when a message of this check says to start one: the message
-was written for main as it was then, and says so. A run that ends before its
-plan is made, because another apply holds the state's lock or a provider
-fails, comes to no check: it applies nothing and asks for nothing. When what
-stopped it is over, see whether a run of main as it is now has applied or
-waits. If none has, and no run that ended so was a restricted release's own,
-start one by hand. If one was, that release's check was never made, and a run
-started by hand would apply the release with nothing to restrict it. So where
-main still has at these paths what that release's commit
-has (`git diff --quiet COMMIT origin/main -- infra
-sites/token-exchange/markets.json` exits 0), start that same run again
-(`gh run rerun RUN`) and none by hand: started again it is the push that it
-was, restricted by its title, so the release's check is made, and this check
-lets it through. Where main has changed at these paths since, start nothing:
-that run would be refused by this check and would ask for an unrestricted run
-of main. Its check can then be made by no run, and the release is treated as
-one that its check refused: it is reverted on main, or mended there, before
-anything else.
+was written for main as it was then, and says so. A run can also end with nothing applied and
+nothing asked for: before its plan is made, because another apply holds the
+state's lock or a provider fails, or at this check, because main could not
+be read.
+When what stopped it is over, see whether a run of main as it is now has
+applied or waits. If none has, start one by hand, unless main has a
+restricted release that no run has applied: its own run did not, at
+whatever point that run ended, and no later run of main did. A run started
+by hand would apply such a release with nothing to restrict it, whether its
+check refused it, was never made, or let through a plan that was then not
+applied. So would its own run started again, wherever main has changed at
+these paths since: this check would refuse that run and ask for an
+unrestricted run of main. Whether main has changed is not judged from a
+checkout, which may be behind, so neither run is started. The release is
+treated as one that its check refused: it is reverted on main, or mended
+there, before anything else. The commit that reverts it has a title of its
+own, with no `[...-only]` in it: the title that git writes for a revert
+quotes the release's, and its run would be restricted as the release's was.
 Updates still need review of the
 whole plan. A pull request that changes
 one line therefore also reverts every live-only edit made to anything declared

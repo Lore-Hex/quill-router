@@ -471,25 +471,42 @@ def test_the_readme_says_what_starting_an_old_run_again_applies() -> None:
         "was then, and says so.",
         "It is the first check of a plan, before the one against deletions and those of a restricted release, "
         "which refuse such a plan as well and ask for nothing.",
-        "A run that ends before its plan is made, because another apply holds the state's lock or a provider "
-        "fails, comes to no check: it applies nothing and asks for nothing.",
+        # A run that ended with nothing applied and nothing asked for, wherever it ended: before its plan,
+        # or at this check, which a plan comes to before any check of a restricted release.
+        "A run can also end with nothing applied and nothing asked for: before its plan is made, because "
+        "another apply holds the state's lock or a provider fails, or at this check, because main could not "
+        "be read.",
         "When what stopped it is over, see whether a run of main as it is now has applied or waits.",
-        "If none has, and no run that ended so was a restricted release's own, start one by hand.",
-        "If one was, that release's check was never made, and a run started by hand would apply the release "
-        "with nothing to restrict it.",
-        "So where main still has at these paths what that release's commit has (`git diff --quiet COMMIT "
-        "origin/main -- infra sites/token-exchange/markets.json` exits 0), start that same run again (`gh run "
-        "rerun RUN`) and none by hand: started again it is the push that it was, restricted by its title, so "
-        "the release's check is made, and this check lets it through.",
-        "Where main has changed at these paths since, start nothing: that run would be refused by this check "
-        "and would ask for an unrestricted run of main.",
-        "Its check can then be made by no run, and the release is treated as one that its check refused: it is "
-        "reverted on main, or mended there, before anything else.",
+        "If none has, start one by hand, unless main has a restricted release that no run has applied: its "
+        "own run did not, at whatever point that run ended, and no later run of main did.",
+        "A run started by hand would apply such a release with nothing to restrict it, whether its check "
+        "refused it, was never made, or let through a plan that was then not applied.",
+        "So would its own run started again, wherever main has changed at these paths since: this check would "
+        "refuse that run and ask for an unrestricted run of main.",
+        "Whether main has changed is not judged from a checkout, which may be behind, so neither run is "
+        "started.",
+        "The release is treated as one that its check refused: it is reverted on main, or mended there, before "
+        "anything else.",
+        "The commit that reverts it has a title of its own, with no `[...-only]` in it: the title that git "
+        "writes for a revert quotes the release's, and its run would be restricted as the release's was.",
     ):
         assert readme.count(sentence) == 1, sentence
     assert "and if none has, start one." not in readme
-    # The paths of that command are the ones this check compares.
-    assert " ".join(check.PATHS) == "infra sites/token-exchange/markets.json"
+    # A revert under the title that git writes for it is restricted as the release was, and one under a
+    # title of its own is not.
+    for token, name in release_scope.TOKENS.items():
+        assert release_scope.scope("push", f'Revert "A release [{token}] (#1)"\n\nThis reverts commit 0.')[name] is True
+        assert not any(release_scope.scope("push", f"Take the release of #1 out again\n\nIt was [{token}].").values())
+    # No instruction is left that starts a restricted release's own run again, or that judges main by a
+    # checkout's copy of it: such a copy may be behind, and the run that it lets start is then refused
+    # by this check, which asks for a run of main that nothing restricts.
+    for gone in ("gh run rerun", "origin/main", "git diff --quiet", "start that same run again",
+                 "no run that ended so was a restricted release's own"):
+        assert gone not in readme, gone
+    # A run that cannot read main ends at this check with nothing asked for, as the instructions say.
+    script = (ROOT / "scripts" / "deploy" / "check_apply_is_of_main.py").read_text(encoding="utf-8")
+    refused = script[script.index("    except Unread as exc:") :]
+    assert "ask_for_main" not in refused[: refused.index("return 1")]
     # A run started again is restricted as it was at first: the scope is read from the event and
     # from the pushed commit's message alone, which a run started again has as it had them, and
     # from nothing that counts attempts.
@@ -508,9 +525,8 @@ def test_the_readme_says_what_starting_an_old_run_again_applies() -> None:
     # Both messages that say to start a run say what is done first, and name these instructions.
     assert check.FIRST == (
         "A run that is started so applies everything that main has when it starts. If main has a restricted "
-        "release that its own check refused, revert that release on main, or mend it there, before starting one. "
-        "If it has one whose own run ended before its check was made, start that run again instead where it is "
-        "still of what main has, and otherwise do the same as for one refused (infra/README.md)."
+        "release that no run has applied, for whatever reason its own run did not, revert that release on main, "
+        "or mend it there, before starting one, and do not start that release's own run again (infra/README.md)."
     )
     # Nothing is left that says a restriction holds for a release merged with nothing waiting.
     assert "checked only if it is merged when nothing waits" not in readme
