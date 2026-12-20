@@ -2239,10 +2239,10 @@ PROVIDERS: dict[str, Provider] = {
         provider_confidential_compute=False, provider_e2ee=False,
         provider_headquarters_country="US", renewable_energy_inference=False,
         provider_policy=(
-            "Open preview from an undisclosed US provider. Zero retention and "
-            "confidential compute have not been verified. Do not send sensitive data."
+            "Provider-sponsored text preview. The linked general privacy policy does not "
+            "establish zero retention for API prompts or outputs. Do not send sensitive data."
         ),
-        provider_policy_url="https://trustedrouter.com/privacy",
+        provider_policy_url="https://www.iubenda.com/privacy-policy/77537026/full-legal",
     ),
     "onton": Provider(
         slug="onton", name="Onton", supports_prepaid=True, supports_byok=False, internal_only=True,

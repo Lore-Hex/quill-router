@@ -310,9 +310,12 @@ RELIC_NATIVE = "relic-y2k-20b-chat"
 RELIC_MODEL = f"general-reasoning/{RELIC_NATIVE}"
 ONTON_NEURAL = "onton/ontology-neural"
 STEALTH_RED_DOLPHIN = "stealth/red-dolphin"
+STEALTH_ELIZA_QUARK = "stealth/eliza-quark"
 ONTON_INTRO_MODELS = frozenset({"onton/ontology", ONTON_NEURAL})
 
-PASSTHROUGH_RETAIL_PROVIDER_MODELS = frozenset(
+# Both prices must be explicit zeros; onton_intro_price_is_valid rejects paid tariffs.
+SPONSORED_PROVIDER_MODELS = frozenset({("stealth", STEALTH_ELIZA_QUARK)})
+PASSTHROUGH_RETAIL_PROVIDER_MODELS = SPONSORED_PROVIDER_MODELS | frozenset(
     {
         ("scaledown", "scaledown/toolcall"),
         # Match the public Fugu price used by other router marketplaces while
@@ -617,7 +620,7 @@ def provider_model_operator_held(
     if provider_slug == "general-reasoning":
         return model_id != RELIC_MODEL or native_id != RELIC_NATIVE
     if provider_slug == "stealth":
-        return model_id != STEALTH_RED_DOLPHIN or native_id != STEALTH_RED_DOLPHIN
+        return model_id != STEALTH_ELIZA_QUARK or native_id != STEALTH_ELIZA_QUARK
     if provider_slug == "onton":
         # The base ID returned Neural, including mixed IDs in one stream.
         return model_id != ONTON_NEURAL or native_id != ONTON_NEURAL

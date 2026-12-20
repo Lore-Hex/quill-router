@@ -178,6 +178,7 @@ from trusted_router.provider_contracts import (
     INPUT_ONLY_PROVIDER_MODELS,
     MAPLE_UNCENSORED_1214_MODEL_ID,
     PHALA_QWEN_EMBED,
+    SPONSORED_PROVIDER_MODELS,
 )
 from trusted_router.provider_lifecycle import provider_pricing_schedule
 from trusted_router.provider_locations import (
@@ -3280,6 +3281,8 @@ def _provider_hero_figures(
     ]
     if prices:
         figures.append(("Input / 1M from", _short_dollars(min(prices), digits=2)))
+    elif served_models and all(row.get("sponsored") for row in served_models):
+        figures.append(("Input and output / 1M", "$0"))
     if provider.slug != "trustedrouter":
         if view.get("zero_data_retention_scope_label") == "All routes":
             figures.append(("Zero retention", "All routes"))
@@ -8133,7 +8136,11 @@ def _model_detail_view(
                 "provider_slug": endpoint.provider,
                 "provider_href": f"/providers/{provider_page_slug(endpoint.provider)}",
                 "provider_logo_url": provider_logo_url(endpoint.provider),
-                "prompt_price": fetch_price_label() if model.id == FETCH_MODEL_ID else transcription.price_label if transcription else speech.non_token_price_label if speech and not speech.token_billed else _price(endpoint.prompt_price_microdollars_per_million_tokens, include_zero=model_kind(model) in ("image", "video")),
+                "prompt_price": fetch_price_label() if model.id == FETCH_MODEL_ID else transcription.price_label if transcription else speech.non_token_price_label if speech and not speech.token_billed else _price(
+                    endpoint.prompt_price_microdollars_per_million_tokens,
+                    include_zero=model_kind(model) in ("image", "video")
+                    or (endpoint.provider, endpoint.model_id) in SPONSORED_PROVIDER_MODELS,
+                ),
                 "cached_prompt_price": "Not applicable" if speech or transcription or model.id == FETCH_MODEL_ID else _cached_prompt_price_range((endpoint,)),
                 "completion_price": "Included" if transcription or (speech and not speech.token_billed) or model.id == FETCH_MODEL_ID else _endpoint_price_range(
                     (endpoint,), "completion_price_microdollars_per_million_tokens"
@@ -8192,7 +8199,10 @@ def _model_detail_view(
         "speech": speech_metadata(model.id) if speech else None,
         "transcription": transcription_metadata(model.id) if transcription else None,
         "fetch": fetch_metadata() if model.id == FETCH_MODEL_ID else None,
-        "prompt_price": fetch_price_label() if model.id == FETCH_MODEL_ID else transcription.price_label if transcription else speech.non_token_price_label if speech and not speech.token_billed else _price(model.prompt_price_microdollars_per_million_tokens),
+        "prompt_price": fetch_price_label() if model.id == FETCH_MODEL_ID else transcription.price_label if transcription else speech.non_token_price_label if speech and not speech.token_billed else _price(
+            model.prompt_price_microdollars_per_million_tokens,
+            include_zero=(model.provider, model.id) in SPONSORED_PROVIDER_MODELS,
+        ),
         "cached_prompt_price": (
             "Not applicable" if speech or transcription or model.id == FETCH_MODEL_ID else "selected route" if is_meta else _cached_prompt_price_range(endpoints)
         ),
@@ -8201,7 +8211,7 @@ def _model_detail_view(
         ),
         "completion_price": "Included" if transcription or (speech and not speech.token_billed) or model.id == FETCH_MODEL_ID else _price(
             model.completion_price_microdollars_per_million_tokens,
-            include_zero=(model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS,
+            include_zero=(model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
         ),
         "minimum_charge": (
             format_money_precise(model.minimum_charge_microdollars)
@@ -8770,14 +8780,17 @@ def _model_route_evidence(
         "media_price_listed": media_kind is not None and audio_price is not None,
         # Some video models bill output tokens only; their input price is a real $0.
         "lowest_prompt_price": (
-            (audio_price or _price(lowest_prompt, include_zero=kind in ("image", "video")))
+            (audio_price or _price(
+                lowest_prompt, include_zero=kind in ("image", "video")
+                or (model.provider, model.id) in SPONSORED_PROVIDER_MODELS,
+            ))
             if lowest_prompt is not None
             else None
         ),
         "lowest_completion_price": (
             "Included" if audio_price and endpoints else _price(
                 lowest_completion,
-                include_zero=(model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS,
+                include_zero=(model.provider, model.id) in INPUT_ONLY_PROVIDER_MODELS | SPONSORED_PROVIDER_MODELS,
             )
             if lowest_completion is not None
             else None
@@ -9588,6 +9601,11 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
                 "id": model.id,
                 "name": model_display_name(model),
                 "media": media,
+                "sponsored": (provider_slug, model.id) in SPONSORED_PROVIDER_MODELS and all(
+                    endpoint.prompt_price_microdollars_per_million_tokens == 0
+                    and endpoint.completion_price_microdollars_per_million_tokens == 0
+                    for endpoint in endpoints
+                ),
                 "detail_href": f"/models/{model.id}",
                 "benchmarks_href": (
                     f"/models/{model.id}/benchmarks" if scores_for_model(model.id) else None
@@ -9760,7 +9778,7 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
 
 
 def _endpoint_price_values(endpoints: Sequence[ModelEndpoint], attr: str) -> list[int]:
-    """Include free output only when the pinned contract makes zero authoritative."""
+    """Only show zero when the pinned contract makes it authoritative."""
     values = []
     for endpoint in endpoints:
         value = getattr(endpoint, attr)
@@ -9769,7 +9787,9 @@ def _endpoint_price_values(endpoints: Sequence[ModelEndpoint], attr: str) -> lis
             and attr == "completion_price_microdollars_per_million_tokens"
             and (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS
         )
-        if value > 0 or free_output:
+        if value > 0 or free_output or (
+            value == 0 and (endpoint.provider, endpoint.model_id) in SPONSORED_PROVIDER_MODELS
+        ):
             values.append(value)
     return values
 
