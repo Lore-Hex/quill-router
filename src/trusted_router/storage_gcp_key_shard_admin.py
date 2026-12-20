@@ -7,6 +7,7 @@ authorized requests can settle normally after new shards are added.
 
 from __future__ import annotations
 
+import datetime as dt
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -49,6 +50,10 @@ _KEY_RESHARD_COLUMNS = (
     "source_updated_at",
     "updated_at",
 )
+
+# How far ahead of this process's clock that of one that books usage can be
+# (clocksApart in fastpath/internal/store/keyusage.go).
+_CLOCKS_APART = dt.timedelta(minutes=1)
 
 
 @dataclass
@@ -230,8 +235,11 @@ def reshard_key_usage(
         return status
     target_count = status.target_shard_count
     pt = store._param_types
+    refused = changed_meanwhile = "atomic key reshard preconditions changed; workspace remains paused"
 
     def txn(transaction: Any) -> dict[str, int] | None:
+        nonlocal refused
+        refused = changed_meanwhile
         # Derive floors per transaction attempt so a calendar-boundary crossing
         # (including one during an abort retry) cannot rewrite a current window
         # to a stale floor.
@@ -286,11 +294,36 @@ def reshard_key_usage(
             if open_typed != 0 or reserved != 0:
                 return None
 
+        # Each row follows the latest start below. One that no clock wrote, further
+        # ahead than clocks are apart or not where a window begins, would cost the
+        # others the usage of the window that is now.
+        if any(
+            start is not None
+            and (start >= utcnow() + _CLOCKS_APART or window_floors(start)[window] != start
+                 # Which no datetime's comparison has.
+                 or getattr(start, "nanosecond", 0) % 1000)
+            for row in rows
+            for window, start in (("daily", row[10]), ("weekly", row[12]), ("monthly", row[14]))
+        ):
+            refused = "a usage window of the key starts where none does; mend its row first"
+            return None
+
+        # A settle that this waited for, or whose clock is ahead, can have turned
+        # a window past its floor. The latest start is the window's, so that what
+        # the settle booked stays, and nothing of the window before it is added.
+        starts = {
+            window: max(
+                [floors[window]]
+                + [row[start_index] for row in rows if row[start_index] is not None]
+            )
+            for window, start_index in (("daily", 10), ("weekly", 12), ("monthly", 14))
+        }
+
         def window_total(usage_index: int, start_index: int, window: str) -> int:
             return sum(
                 int(row[usage_index] or 0)
                 for row in rows
-                if row[start_index] is not None and row[start_index] >= floors[window]
+                if row[start_index] is not None and row[start_index] >= starts[window]
             )
 
         day_usage = window_total(9, 10, "daily")
@@ -313,7 +346,7 @@ def reshard_key_usage(
                 return [
                     int(row[usage_index] or 0)
                     if row[start_index] is not None
-                    and row[start_index] >= floors[window]
+                    and row[start_index] >= starts[window]
                     else 0
                     for row in rows
                 ] + [0] * (target_count - current_count)
@@ -355,11 +388,11 @@ def reshard_key_usage(
                     key.limit_weekly_microdollars,
                     key.limit_monthly_microdollars,
                     day_parts[shard],
-                    floors["daily"],
+                    starts["daily"],
                     week_parts[shard],
-                    floors["weekly"],
+                    starts["weekly"],
                     month_parts[shard],
-                    floors["monthly"],
+                    starts["monthly"],
                     commit_timestamp,
                     commit_timestamp,
                 )
@@ -397,9 +430,7 @@ def reshard_key_usage(
 
     changed = store._run_in_transaction(txn)
     if changed is None:
-        status.reasons.append(
-            "atomic key reshard preconditions changed; workspace remains paused"
-        )
+        status.reasons.append(refused)
         return status
     verified = inspect_key_usage_reshard(
         store,

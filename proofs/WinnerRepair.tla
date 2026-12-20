@@ -2,11 +2,11 @@
 (***************************************************************************)
 (* The auditor's half of one leased request, from                           *)
 (* docs/design/fast-admission-terminals.md sections 4.1 and 4.3: the pack   *)
-(* the auditor writes on two nodes, the stager that stages the winner's     *)
-(* record, the quarantine table and the repair worker, and the sweep that   *)
-(* retires the lease, with step 4's backfill; and retention, which deletes  *)
-(* the written rows 30 days later, and the person a winner whose rows are   *)
-(* gone is quarantined for.                                                 *)
+(* the auditor works on two nodes, the stager that stages the winner's      *)
+(* record, the person who publishes again one that the stager lost, the     *)
+(* quarantine table and the person it is for, the sweep that retires the    *)
+(* lease, with step 4's backfill, and retention, which deletes the written  *)
+(* rows 30 days later.                                                      *)
 (*                                                                          *)
 (* This is written before the code. Nothing implements it yet.              *)
 (*                                                                          *)
@@ -37,27 +37,23 @@
 (*   since the gateway is answered only after it. Mutant                    *)
 (*   a-late-insert-names-a-retired-lease.                                   *)
 (*                                                                          *)
-(*   The stager. It stages the winner's record from the record topic,       *)
-(*   unless its subscription drops the message first (after 31 days).       *)
-(*                                                                          *)
-(*   The auditor. It writes the winner, the body the lease remembers, from  *)
-(*   the record the stager staged; with none staged, it moves the winner to *)
-(*   the quarantine table, and with the rows gone it moves the winner there *)
-(*   for a person, whatever its state (section 4.4). A record that does not *)
-(*   match its row, or cannot be read, it never writes: it moves the winner *)
-(*   there for a person too (section 4.3). Then it marks its pack done.     *)
-(*   Every node sweeps every pack not marked done, so two nodes can work    *)
-(*   one pack at once: a node's batch is in flight from the moment it takes *)
-(*   the pack until its transaction lands, which may be after the other     *)
-(*   node marked the pack done, and after retention deleted the rows.       *)
-(*                                                                          *)
-(*   The repair worker. It writes a quarantined winner once it finds the    *)
-(*   winner's record, from the stager or, once the stager's subscription    *)
-(*   has dropped it, from the archive, with the auditor's guards, and       *)
-(*   clears it from the table in the same transaction. An entry whose rows  *)
-(*   are gone, or whose record does not match its row, it leaves for the    *)
-(*   person.                                                                *)
-(*                                                                          *)
+(*   The stager. It stages the winner's record from the record topic,        *)
+(*   unless its subscription drops the message first (after 31 days). Then   *)
+(*   a person publishes the record again from the archive, and it stages     *)
+(*   that.                                                                   *)
+(*                                                                           *)
+(*   The auditor. It writes the winner, the body the lease remembers, from   *)
+(*   the record the stager staged. With none staged it writes nothing and    *)
+(*   puts the pack down, not done, so that it is worked again (section       *)
+(*   4.3). With the rows gone it moves the winner to the quarantine table    *)
+(*   for a person, whatever its state (section 4.4). A record that does not  *)
+(*   match its row, or cannot be read, it never writes: it moves the winner  *)
+(*   there for a person too (section 4.3). Then it marks its pack done.      *)
+(*   Every node sweeps every pack not marked done, so two nodes can work     *)
+(*   one pack at once: a node's batch is in flight from the moment it takes  *)
+(*   the pack until its transaction lands, which may be after the other      *)
+(*   node marked the pack done, and after retention deleted the rows.        *)
+(*                                                                           *)
 (*   Retention. It deletes the request's rows 30 days after they are        *)
 (*   written (B5).                                                          *)
 (*                                                                          *)
@@ -103,22 +99,23 @@
 (*     (section 4.3). It is one fault, before the winner is written; which  *)
 (*     check it fails is not modeled.                                       *)
 (*                                                                          *)
-(*   - Time. The auditor may quarantine the winner as soon as it reaches    *)
-(*     it, not only ten minutes after its pack; a closed lease may retire   *)
-(*     at any moment once allowed, before or after the edge's insert;       *)
-(*     retention may delete the written rows at any moment.                 *)
-(*                                                                          *)
+(*   - Time. The auditor may reach the winner at any moment, before its      *)
+(*   record or after it; a closed lease may retire at any moment once        *)
+(*   allowed, before or after the edge's insert; retention may delete the    *)
+(*   written rows at any moment.                                             *)
+(*                                                                           *)
 (* ASSUMPTIONS, each with a mutant that widens it (proofs/manifest.toml)    *)
 (*                                                                          *)
 (*   B1. Every settle of a marked request carries the rows to write         *)
 (*   (RecordHandover's A2). Mutant a-settle-without-its-rows.               *)
 (*                                                                          *)
-(*   B2. The repair worker finds a quarantined winner's record at last: the *)
-(*   stager's and the archive's subscriptions keep it 31 days, and two      *)
-(*   pages watch them (section 4.3), so it is staged or, once the stager's  *)
-(*   subscription has dropped it, in the archive. Mutants                   *)
-(*   the-record-is-never-found and the-repair-waits-for-the-stager.         *)
-(*                                                                          *)
+(*   B2. The winner's record is staged at last: the stager's and the         *)
+(*   archive's subscriptions keep it 31 days, and two pages watch them       *)
+(*   (section 4.3), so it is staged or, once the stager's subscription has   *)
+(*   dropped it, it is in the archive, and the page that a pending pack      *)
+(*   raises each hour has a person publish it again. Mutants the-record-is-  *)
+(*   never-staged and nobody-publishes-it-again.                             *)
+(*                                                                           *)
 (*   B3. A decision that is not a settle has a writer that asks the lease   *)
 (*   at last: the reaper, as RecordHandover has it. Mutant                  *)
 (*   nobody-writes-the-release.                                             *)
@@ -132,12 +129,12 @@
 (*   only a writer of the rows starts it. Mutant                            *)
 (*   retention-deletes-an-open-row.                                         *)
 (*                                                                          *)
-(*   B6. A person resolves every winner the repair worker leaves, both of   *)
-(*   which page: one quarantined with its rows gone (section 4.4), which    *)
-(*   they clear, and one whose record does not match its row (section 4.3), *)
-(*   which they write. Mutants nobody-resolves-a-gone-row and               *)
-(*   nobody-resolves-a-bad-record.                                          *)
-(*                                                                          *)
+(*   B6. A person resolves every winner in the quarantine table, both of     *)
+(*   which page: one quarantined with its rows gone (section 4.4), which     *)
+(*   they clear, and one whose record does not match its row (section 4.3),  *)
+(*   which they write. Mutants nobody-resolves-a-gone-row and nobody-        *)
+(*   resolves-a-bad-record.                                                  *)
+(*                                                                           *)
 (*   B7. The lease decides at last: TerminalOrder and LeaseLifecycle, and   *)
 (*   for a lease a gap stops, a person. AuditorCommit shows that a draining *)
 (*   lease closes unless a gap in its log stops it (DrainingLeaseCloses),   *)
@@ -161,9 +158,9 @@
 (*   DoneIsWritten. The pack is done only once the winner is written, or in *)
 (*   the quarantine table.                                                  *)
 (*                                                                          *)
-(*   QuarantinedIsWon. Only a settle the lease decided is quarantined,      *)
-(*   since the repair worker writes what it finds there as the winner.      *)
-(*                                                                          *)
+(*   QuarantinedIsWon. Only a settle the lease decided is quarantined,       *)
+(*   since a person writes what they find there as the winner.               *)
+(*                                                                           *)
 (*   RetiredIsWritten. A retired lease has no open row that names it, a row *)
 (*   the edge inserts late included, so no writer that would ask it is told *)
 (*   pending.                                                               *)
@@ -189,7 +186,7 @@
 EXTENDS Naturals
 
 CONSTANTS
-    MaxFaults,  \* auditor crashes, quarantines and dropped records
+    MaxFaults,  \* auditor crashes, dropped records and bad ones
     Backfill    \* the row was admitted before it kept its lease's id
 
 \* Two bodies of a settle: its two wires, or a retry with other bytes.
@@ -210,7 +207,7 @@ VARIABLES
     usage,      \* times the request was counted on its key
     gone,       \* retention deleted the written rows
     staged,     \* the winner's record is staged
-    dropped,    \* the stager's subscription dropped it: never staged, the archive has it
+    dropped,    \* the stager's subscription dropped it: the archive has it
     bad,        \* the winner's record does not match its row, or cannot be read
     node,       \* per auditor node: "idle", "busy" (its transaction in flight) or "wrote"
     done,       \* the pack is marked done
@@ -243,17 +240,18 @@ Close ==
     /\ UNCHANGED << decided, carried, wincopy, retired, named, records, audit, faults >>
 
 \* The stager stages the winner's record, from the record topic, unless its
-\* subscription has dropped the message.
+\* subscription has dropped the message; or that of a settle that lost, which is
+\* published before the lease decides and read by nobody.
 Stage ==
-    /\ decided = "settle"
+    /\ decided # "none"
     /\ ~staged
     /\ ~dropped
     /\ staged' = TRUE
     /\ UNCHANGED << lease, records, dropped, bad, node, done, quar, faults >>
 
 \* The stager's subscription drops the winner's record, the stager down for
-\* its 31 days through both pages, which costs a fault: it is never staged,
-\* and the archive, whose subscription keeps it as long, has it (B2).
+\* its 31 days through both pages, which costs a fault: the archive, whose
+\* subscription keeps it as long, has it (B2).
 Drop ==
     /\ decided = "settle"
     /\ ~staged
@@ -274,34 +272,46 @@ Take(n) ==
     /\ node' = [node EXCEPT ![n] = "busy"]
     /\ UNCHANGED << lease, records, staged, dropped, bad, done, quar, faults >>
 
+\* Once the stager's subscription has dropped the record, a person finds it in
+\* the archive and publishes the same bytes again, and the stager stages them
+\* (B2).
+Republish ==
+    /\ dropped
+    /\ ~staged
+    /\ staged' = TRUE
+    /\ UNCHANGED << lease, records, dropped, bad, node, done, quar, faults >>
+
 \* The node's transaction for the winner lands. With its record staged it
 \* claims the rows only if they are open and counts the key's usage if it
 \* did, writing the staged record's facts (with none staged it would have no
-\* facts to write: "none"). With none staged, with the rows gone, or with a
-\* record that does not match its row or cannot be read, it moves the winner
-\* to the quarantine table, unless the rows are there and already record it:
-\* a missing row is quarantined for a person whatever its state, and so is a
-\* record that does not match. None staged with the rows there costs a
-\* fault, unless the stager's subscription dropped it. It may land after the other node marked the pack
-\* done, and after retention deleted the rows.
+\* facts to write: "none"). With the rows gone, or with a record that does not
+\* match its row or cannot be read, it moves the winner to the quarantine
+\* table for a person, unless the rows are there and already record it. It may
+\* land after the other node marked the pack done, and after retention deleted
+\* the rows.
 AuditorWrite(n) ==
     /\ node[n] = "busy"
-    /\ \/ /\ staged
-          /\ ~gone
+    /\ staged
+    /\ \/ /\ ~gone
           /\ ~bad
           /\ row' = IF row = "open" THEN "settle" ELSE row
           /\ rowcopy' = IF row = "open" THEN (IF staged /\ ~bad THEN wincopy ELSE "none") ELSE rowcopy
           /\ usage' = IF row = "open" THEN usage + 1 ELSE usage
           /\ gone' = gone
           /\ quar' = quar
-          /\ faults' = faults
-       \/ /\ ~staged \/ gone \/ bad
-          /\ dropped \/ gone \/ bad \/ faults < MaxFaults
+       \/ /\ gone \/ bad
           /\ quar' = IF row = "settle" /\ ~gone THEN quar ELSE TRUE
-          /\ faults' = IF dropped \/ gone \/ bad THEN faults ELSE faults + 1
           /\ UNCHANGED records
     /\ node' = [node EXCEPT ![n] = "wrote"]
-    /\ UNCHANGED << lease, staged, dropped, bad, done >>
+    /\ UNCHANGED << lease, staged, dropped, bad, done, faults >>
+
+\* With no record staged the node writes nothing and puts the pack down, not
+\* done, so that a later sweep takes it again.
+AuditorWaits(n) ==
+    /\ node[n] = "busy"
+    /\ ~staged
+    /\ node' = [node EXCEPT ![n] = "idle"]
+    /\ UNCHANGED << lease, records, staged, dropped, bad, done, quar, faults >>
 
 \* The node marks the pack done, only after its transaction landed.
 AuditorDone(n) ==
@@ -318,22 +328,6 @@ AuditorCrash(n) ==
     /\ node' = [node EXCEPT ![n] = "idle"]
     /\ faults' = faults + 1
     /\ UNCHANGED << lease, records, staged, dropped, bad, done, quar >>
-
-\* The repair worker writes a quarantined winner from its record, with the
-\* auditor's guards, and clears it from the table in the same transaction:
-\* from the staged record once it arrives or, once the stager's subscription
-\* has dropped it, from the archive (B2). An entry whose rows are gone, or
-\* whose record does not match its row, it leaves for a person.
-Repair ==
-    /\ quar
-    /\ ~gone
-    /\ ~bad
-    /\ staged \/ dropped
-    /\ row' = IF row = "open" THEN "settle" ELSE row
-    /\ rowcopy' = IF row = "open" THEN (IF (staged \/ dropped) /\ ~bad THEN wincopy ELSE "none") ELSE rowcopy
-    /\ usage' = IF row = "open" THEN usage + 1 ELSE usage
-    /\ quar' = FALSE
-    /\ UNCHANGED << lease, gone, staged, dropped, bad, node, done, faults >>
 
 \* The winner's record does not match its row (its lease, authorization,
 \* workspace, key or charge is not that row's) or cannot be read: a defect,
@@ -448,8 +442,8 @@ Next ==
     \/ Close
     \/ Stage
     \/ Drop
-    \/ \E n \in Nodes : Take(n) \/ AuditorWrite(n) \/ AuditorDone(n) \/ AuditorCrash(n)
-    \/ Repair
+    \/ Republish
+    \/ \E n \in Nodes : Take(n) \/ AuditorWrite(n) \/ AuditorWaits(n) \/ AuditorDone(n) \/ AuditorCrash(n)
     \/ Spoil
     \/ Expire
     \/ PersonClears
@@ -461,16 +455,16 @@ Next ==
 \* A closed lease may never retire, a second node never take the pack,
 \* retention never delete the rows, no record fail to match its row, and no
 \* fault has to happen. The lease decides and closes, the edge's insert,
-\* the stager, the auditor's nodes, the repair worker, the person, the
-\* reaper and the backfill keep doing what they can: a pack not marked done
+\* the stager, the auditor's nodes, the person, the reaper and the
+\* backfill keep doing what they can: a pack not marked done
 \* is taken, by one node or the other, and a node's batch in flight lands.
 \* Five of these stand for things outside this model: the lease decides and
 \* closes, a person rebuilding one a gap stops (B7); the stager stages the
 \* winner's record, which the record topic's consumer receives in time,
 \* unless its subscription drops it first (Drop, which nothing forces and
-\* nothing rules out); the repair worker finds a record (B2); a decision
-\* that is not a settle has a writer (B3); and a person resolves a winner
-\* the repair worker leaves (B6).
+\* nothing rules out); a person publishes that one again (B2); a decision
+\* that is not a settle has a writer (B3); and a person resolves a
+\* quarantined winner (B6).
 Fairness ==
     /\ WF_vars(Decides)
     /\ WF_vars(Insert)
@@ -478,8 +472,9 @@ Fairness ==
     /\ WF_vars(Stage)
     /\ WF_vars(\E n \in Nodes : Take(n))
     /\ \A n \in Nodes : WF_vars(AuditorWrite(n))
+    /\ \A n \in Nodes : WF_vars(AuditorWaits(n))
     /\ \A n \in Nodes : WF_vars(AuditorDone(n))
-    /\ WF_vars(Repair)
+    /\ WF_vars(Republish)
     /\ WF_vars(PersonClears)
     /\ WF_vars(PersonWrites)
     /\ WF_vars(Reap)

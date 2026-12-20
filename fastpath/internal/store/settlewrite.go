@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"cloud.google.com/go/spanner"
+	sppb "cloud.google.com/go/spanner/apiv1/spannerpb"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/keywindow"
 )
@@ -36,7 +38,8 @@ const (
 	QuarantineRowMissing = "row_missing"
 	// QuarantineSettledOtherwise: the row has another outcome or cost.
 	QuarantineSettledOtherwise = "row_settled_otherwise"
-	// QuarantineNotItsRow: the row is another workspace's, key's or lease's.
+	// QuarantineNotItsRow: the row is another workspace's, key's or lease's, or is
+	// settled and has not all that its settle writes there and in its reservation.
 	QuarantineNotItsRow = "record_not_its_rows"
 	// QuarantineReservation: the open row's reservation is missing, settled,
 	// another's, or holds something.
@@ -48,8 +51,6 @@ const (
 	QuarantineUnbooked = "usage_unbooked"
 	// QuarantineUnreadable: the record cannot be read.
 	QuarantineUnreadable = "record_unreadable"
-	// QuarantineRefused: Spanner refuses the rows, for something in them.
-	QuarantineRefused = "rows_refused"
 )
 
 // WonSettle is a settle the lease decided won, and the rows to write for it,
@@ -62,31 +63,31 @@ type WonSettle struct {
 	// caller opened and found to be for this winner, which no row loses: another
 	// request of the same lease can be settled for the same cost. Empty if the
 	// caller found none, and then Rows is nil and the settle is quarantined.
-	Row string
+	// Envelope is that envelope, which the row still has when it is written.
+	Row, Envelope string
 	// Winner is the pack's entry, and Record the staged record it won with.
 	// Both are kept if the settle is quarantined, by the lease's id. A settle
 	// whose record is not staged is not for WriteSettles: without it nothing
 	// says whether the settle is written.
 	Winner Winner
 	Record []byte
+	// Payload is the authorization's that the record has, a JSON object without
+	// the members a heartbeat writes, which are taken from the row. It is there
+	// also of a settle that has no rows to write, if its record can be read: what
+	// a settled row has says whether it is the winner's.
+	Payload string
 	// Rows are what the record says, checked by the caller against the pack
 	// and the row's envelope. Nil with Unwritable set.
 	Rows *SettleRows
 	// Unwritable is the caller's reason to quarantine it.
 	Unwritable string
-	// Marked is whether the row's payload says that it is marked. No row with a
-	// mark in either place is Python's to write.
-	Marked bool
 }
 
 // SettleRows are the rows of a full record (section 4.3), as Python would have
 // written them (typed_finalize_leased_result in
 // src/trusted_router/storage_gcp.py).
 type SettleRows struct {
-	KeyHash string
-	// Payload is the authorization's, a JSON object without the members a
-	// heartbeat writes, which are taken from the row.
-	Payload          string
+	KeyHash          string
 	GatewayRequestID spanner.NullString
 	UsageType        string
 	// Origins are where the settle came from, the winner's first.
@@ -128,7 +129,8 @@ type SettleDone string
 const (
 	// SettleWritten: this commit wrote its rows.
 	SettleWritten SettleDone = "written"
-	// SettleAlready: its row is settled with its outcome and cost.
+	// SettleAlready: its row is settled with its outcome and cost, and one that is
+	// marked as this settles it.
 	SettleAlready SettleDone = "already"
 	// SettleUnmarked: its open row has no mark, so Python writes its records.
 	SettleUnmarked SettleDone = "unmarked"
@@ -155,37 +157,84 @@ type SettleWrites struct {
 // heartbeatMembers are the members of an authorization's payload that a
 // heartbeat writes after the row was admitted
 // (_AUTHORIZATION_HEARTBEAT_FIELDS in
-// src/trusted_router/storage_gcp_request_records.py), and whether each is a
-// time. A settle keeps the row's.
-var heartbeatMembers = []struct {
-	name string
-	time bool
-}{
-	{"heartbeat_seq", false}, {"heartbeat_at", true}, {"heartbeat_hash", false}, {"started_at", true},
-	{"selected_endpoint_id", false}, {"delivered_usage", false},
+// src/trusted_router/storage_gcp_request_records.py), each with the column that
+// it wrote it in, as the payload says it. A settle keeps the row's. One that had none
+// has 0 for its sequence if its payload has any, as its authorize wrote it: Python
+// reads no marked row whose payload says another than its column.
+var heartbeatMembers = []heartbeatMember{
+	{"heartbeat_seq", "COALESCE(a.heartbeat_seq, IF(JSON_QUERY(a.payload, '$.heartbeat_seq') IS NULL, NULL, 0))"},
+	{"heartbeat_at", timeText("a.heartbeat_at")},
+	{"heartbeat_hash", "a.heartbeat_hash"}, {"started_at", timeText("a.started_at")},
+	{"selected_endpoint_id", "a.selected_endpoint_id"}, {"delivered_usage", "a.delivered_usage"},
+}
+
+type heartbeatMember struct{ name, value string }
+
+// timeText is a time as Python writes one.
+func timeText(column string) string {
+	return "FORMAT_TIMESTAMP(IF(MOD(UNIX_MICROS(" + column + "), 1000000) = 0, " +
+		"'%Y-%m-%dT%H:%M:%SZ', '%Y-%m-%dT%H:%M:%E6SZ'), " + column + ", 'UTC')"
 }
 
 // settledPayloadSQL is the payload a settle writes: the record's, with the
 // row's live heartbeat members, as _settled_payload_sql in
-// src/trusted_router/storage_gcp_request_records.py has it. A heartbeat that
-// commits first is in it, and one that commits beside it aborts one of them.
-func settledPayloadSQL() string {
-	members := ""
-	for _, m := range heartbeatMembers {
-		value := "a." + m.name
-		if m.time {
-			value = "FORMAT_TIMESTAMP(IF(MOD(UNIX_MICROS(" + value + "), 1000000) = 0, " +
-				"'%Y-%m-%dT%H:%M:%SZ', '%Y-%m-%dT%H:%M:%E6SZ'), " + value + ", 'UTC')"
-		}
-		live := "IF(a." + m.name + " IS NULL, JSON_QUERY(PARSE_JSON(a.payload), '$." + m.name + "'), TO_JSON(" + value + "))"
-		members += ", IF(COALESCE(JSON_TYPE(" + live + "), 'null') = 'null', '', " +
-			"CONCAT(',\"" + m.name + "\":', TO_JSON_STRING(" + live + ")))"
+// src/trusted_router/storage_gcp_request_records.py has it, but that they are the
+// columns' alone: a heartbeat of a marked row writes nothing in its payload, and
+// Python reads no settled one that tells another. A heartbeat that commits first
+// is in it, and one that commits beside it aborts one of them. parse is the function
+// that reads the text. What it makes of a row that it has settled is the same text
+// again, which readSettledSQL tells the winner's row by: a change here is one of that
+// rule too, for the rows that a release before it settled.
+func settledPayloadSQL(parse string) string {
+	members := eachBeat(", ", func(name, value string) string {
+		return "IF(" + value + " IS NULL, '', CONCAT(',\"" + name + "\":', " + textJSON(value) + "))"
+	}, heartbeatMembers)
+	return "TO_JSON_STRING(" + parse + "(CONCAT(SUBSTR(r.payload, 1, LENGTH(r.payload) - 1), " + members + ", '}')))"
+}
+
+// asWrittenSQL is whether an authorization's payload names what its columns do: the
+// request, its workspace, key and reservation, and whether the row is marked. Of a
+// marked row it is too whether the payload says the same of its end, none of the
+// columns of an end is filled while it is open, and all of a heartbeat's are or none
+// is, since the first writes every one. Python reads no marked row that is otherwise
+// (_authorization_of in src/trusted_router/storage_gcp_request_records.py).
+var asWrittenSQL = `(COALESCE(JSON_VALUE(a.payload, '$.id') = a.authorization_id
+   AND JSON_VALUE(a.payload, '$.workspace_id') = a.workspace_id AND JSON_VALUE(a.payload, '$.key_hash') = a.key_hash
+   AND JSON_VALUE(a.payload, '$.credit_reservation_id') = a.reservation_id, false)
+   AND ` + memberJSON("lease_mark") + ` = ` + textJSON("a.lease_mark") + `
+   AND (a.lease_mark IS NULL OR
+        ` + memberJSON("settled") + ` = IF(a.settled, 'true', 'false')
+    AND ` + memberJSON("finalization_outcome") + ` = ` + textJSON("a.finalization_outcome") + `
+    AND ` + memberJSON("finalized_cost_microdollars") + ` = COALESCE(CAST(a.finalized_cost_microdollars AS STRING), 'null')
+    AND (a.settled OR a.finalization_outcome IS NULL AND a.finalized_cost_microdollars IS NULL AND a.zero_reap_at IS NULL
+                      AND a.finalized_generation_id IS NULL AND a.terminal_at IS NULL AND a.settle_origins IS NULL)
+    AND COALESCE(a.heartbeat_seq, 0) >= 0 AND ` + eachBeat(" AND ", func(name, value string) string {
+	return "(" + value + " IS NULL) = (COALESCE(a.heartbeat_seq, 0) = 0)"
+}, heartbeatMembers[1:]) + `))`
+
+// memberJSON is a member of an authorization's payload as JSON, null if it has none:
+// not its value, since one that is empty is not one that is not there.
+func memberJSON(name string) string {
+	return "COALESCE(JSON_QUERY(a.payload, '$." + name + "'), 'null')"
+}
+
+// textJSON is a column's value as JSON, null if it is NULL.
+func textJSON(value string) string {
+	return "TO_JSON_STRING(TO_JSON(" + value + "))"
+}
+
+// eachBeat is what it says of each of some members of a heartbeat, joined.
+func eachBeat(by string, says func(name, value string) string, of []heartbeatMember) string {
+	each := make([]string, len(of))
+	for i, m := range of {
+		each[i] = says(m.name, m.value)
 	}
-	return "TO_JSON_STRING(PARSE_JSON(CONCAT(SUBSTR(r.payload, 1, LENGTH(r.payload) - 1)" + members + ", '}')))"
+	return strings.Join(each, by)
 }
 
 // claimSettlesSQL settles the batch's rows: each only if it is open and
-// marked, is the workspace's, the key's and the lease's the record says, and
+// marked, is as it was written (asWrittenSQL) with the envelope that the caller
+// opened, is the workspace's, the key's and the lease's the record says, and
 // has an open reservation of its own that holds nothing, so that what it
 // returns is what this transaction may write the rest for. A row's retention starts with it unless an intent
 // of the authorization's is unfinished, whose end then starts it. It seeks
@@ -193,7 +242,7 @@ func settledPayloadSQL() string {
 // intents by the prefix authorization_id.
 var claimSettlesSQL = `@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_gateway_authorization AS a
    SET settled = true, finalization_outcome = 'settled',
-       payload = (SELECT ` + settledPayloadSQL() + ` FROM UNNEST(@rows) AS r WHERE r.id = a.authorization_id),
+       payload = (SELECT ` + settledPayloadSQL("PARSE_JSON") + ` FROM UNNEST(@rows) AS r WHERE r.id = a.authorization_id),
        finalized_cost_microdollars = (SELECT r.cost FROM UNNEST(@rows) AS r WHERE r.id = a.authorization_id),
        gateway_request_id = (SELECT r.request_id FROM UNNEST(@rows) AS r WHERE r.id = a.authorization_id),
        settle_origins = (SELECT r.origins FROM UNNEST(@rows) AS r WHERE r.id = a.authorization_id),
@@ -201,8 +250,10 @@ var claimSettlesSQL = `@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_gateway_author
                                  WHERE o.authorization_id = a.authorization_id AND o.status IN ('pending', 'dead')),
                         NULL, CURRENT_TIMESTAMP())
  WHERE a.authorization_id IN UNNEST(@ids) AND a.settled = false AND a.lease_mark IS NOT NULL
+   AND ` + asWrittenSQL + `
    AND EXISTS (SELECT 1 FROM UNNEST(@rows) AS r WHERE r.id = a.authorization_id
-                  AND r.workspace = a.workspace_id AND r.key_hash = a.key_hash AND r.lease = a.lease_id)
+                  AND r.workspace = a.workspace_id AND r.key_hash = a.key_hash AND r.lease = a.lease_id
+                  AND r.envelope = JSON_VALUE(a.payload, '$.fastpath_envelope'))
    AND EXISTS (SELECT 1 FROM tr_reservation AS h WHERE h.reservation_id = a.reservation_id AND h.settled = false
                   AND h.authorization_id = a.authorization_id AND h.credit_reserved_micro = 0 AND h.key_reserved_micro = 0)
   THEN RETURN authorization_id, reservation_id, terminal_at IS NULL, CURRENT_TIMESTAMP()`
@@ -213,6 +264,7 @@ type settleRow struct {
 	Workspace string             `spanner:"workspace"`
 	KeyHash   string             `spanner:"key_hash"`
 	Lease     string             `spanner:"lease"`
+	Envelope  string             `spanner:"envelope"`
 	Payload   string             `spanner:"payload"`
 	Cost      int64              `spanner:"cost"`
 	RequestID spanner.NullString `spanner:"request_id"`
@@ -236,11 +288,35 @@ type reservationRow struct {
 	TerminalAt spanner.NullTime `spanner:"terminal_at"`
 }
 
-// readSettledSQL says why a row was not claimed. It seeks by authorization_id.
-const readSettledSQL = `SELECT a.authorization_id, a.lease_mark IS NOT NULL, a.settled, a.finalization_outcome,
-       a.finalized_cost_microdollars, a.workspace_id, a.key_hash, a.lease_id
+// readSettledSQL says why a row was not claimed, and whether a settled one has what
+// the settle that won writes: of one with no mark that is Python's to say, and one
+// with a mark has what claimSettlesSQL and claimReservationsSQL write: the very
+// payload, with its request id in its column too, the winner's origin first, if the
+// lease knew one, nothing that only a zero reap writes, and a settled reservation,
+// but for one that its retention has deleted. What admission wrote in its other
+// columns is not compared again, nor when the two rows are deleted, which the end of an
+// intent changes. It seeks by authorization_id and reservation_id.
+var readSettledSQL = `SELECT a.authorization_id, a.lease_mark IS NOT NULL, a.settled, a.finalization_outcome,
+       a.finalized_cost_microdollars, a.workspace_id, a.key_hash, a.lease_id, ` + asWrittenSQL + `,
+       JSON_VALUE(a.payload, '$.fastpath_envelope'),
+       a.lease_mark IS NULL OR a.zero_reap_at IS NULL AND a.finalized_generation_id IS NULL
+         AND ` + memberJSON("gateway_request_id") + ` = ` + textJSON("a.gateway_request_id") + `
+         AND COALESCE((SELECT a.payload = ` + settledPayloadSQL("SAFE.PARSE_JSON") + `
+                          AND (r.origin = '' OR a.settle_origins[SAFE_OFFSET(0)] = r.origin)
+                         FROM UNNEST(@rows) AS r WHERE r.id = a.authorization_id), false)
+         AND COALESCE((SELECT h.settled AND h.actual_micro = 0
+                          AND h.settled_usage_type = JSON_VALUE(a.payload, '$.finalized_usage_type')
+                         FROM tr_reservation AS h WHERE h.reservation_id = a.reservation_id),
+                      NOT EXISTS (SELECT 1 FROM tr_reservation AS h WHERE h.reservation_id = a.reservation_id))
   FROM tr_gateway_authorization AS a
  WHERE a.authorization_id IN UNNEST(@ids)`
+
+// settledRow is a row of @rows in readSettledSQL.
+type settledRow struct {
+	ID      string `spanner:"id"`
+	Payload string `spanner:"payload"`
+	Origin  string `spanner:"origin"`
+}
 
 // WriteSettles writes the rows of a batch of won settles, at most
 // MaxSettleWinners and MaxSettleBytes, in one transaction, as Python writes
@@ -258,7 +334,7 @@ const readSettledSQL = `SELECT a.authorization_id, a.lease_mark IS NOT NULL, a.s
 // at once.
 //
 // One winner's unexpected failure fails the batch, such as a generation that
-// is there without its settle; the caller sends the batch in parts. A failure of
+// is there without its settle; the caller then sends each by itself. A failure of
 // the store's own for what is in the batch is a LocalError.
 func (s *Store) WriteSettles(ctx context.Context, won []WonSettle) (SettleWrites, error) {
 	if err := checkWonSettles(won); err != nil {
@@ -290,7 +366,7 @@ func (s *Store) writeSettles(ctx context.Context, won []WonSettle, moved map[key
 	var out SettleWrites
 	resp, err := s.client.ReadWriteTransactionWithOptions(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 		out = SettleWrites{Winners: make([]SettleResult, len(won))}
-		kept, err := quarantined(ctx, txn, won)
+		kept, err := readQuarantined(ctx, txn, leaseAuths(won), sppb.ReadRequest_LOCK_HINT_EXCLUSIVE)
 		if err != nil {
 			return err
 		}
@@ -310,11 +386,11 @@ func (s *Store) writeSettles(ctx context.Context, won []WonSettle, moved map[key
 		for i, w := range won {
 			id, got := w.Winner.AuthorizationID, &out.Winners[i]
 			reason, has := kept[id]
-			if reason == QuarantineUnbooked {
-				// Its rows are written, and stay so; the usage is for a hand.
-				got.Reason = reason
-			}
 			switch {
+			case reason == QuarantineUnbooked:
+				// Its rows are written, and stay so; the usage, and the entry, are for
+				// a hand.
+				got.Reason = reason
 			case has && got.Reason == "":
 				mutations = append(mutations, spanner.Delete("tr_lease_quarantine", spanner.Key{id}))
 			case got.Reason != "":
@@ -364,8 +440,12 @@ func wonSettlesRefused(won []WonSettle) error {
 			return fmt.Errorf("store: authorization %s has no record", id)
 		case (w.Rows == nil) == (w.Unwritable == ""):
 			return fmt.Errorf("store: authorization %s needs its rows, or why it has none", id)
-		case w.Rows != nil && w.Row == "":
-			return fmt.Errorf("store: authorization %s has rows to write and no row of its own", id)
+		case w.Rows != nil && w.Row == "" || (w.Row == "") != (w.Envelope == ""):
+			return fmt.Errorf("store: authorization %s has rows to write and no row of its own, or no envelope with it", id)
+		case w.Rows != nil || w.Payload != "":
+			if err := CheckPayload(w.Payload); err != nil {
+				return fmt.Errorf("store: authorization %s: %w", id, err)
+			}
 		}
 		seen[id], rows[w.Row] = true, true
 		if w.Rows != nil {
@@ -380,12 +460,12 @@ func wonSettlesRefused(won []WonSettle) error {
 	return nil
 }
 
-// Check says what keeps rows from being written: what would fail the
-// statement they are in, and every other winner's with them.
-func (r *SettleRows) Check() error {
+// CheckPayload says what keeps a payload from being a WonSettle's: what would fail
+// the statement it is in, and every other winner's with it.
+func CheckPayload(payload string) error {
 	var members map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(r.Payload), &members); err != nil || len(members) == 0 ||
-		r.Payload[0] != '{' || r.Payload[len(r.Payload)-1] != '}' {
+	if err := json.Unmarshal([]byte(payload), &members); err != nil || len(members) == 0 ||
+		payload[0] != '{' || payload[len(payload)-1] != '}' {
 		return errors.New("its payload is not a JSON object with a member")
 	}
 	for _, m := range heartbeatMembers {
@@ -393,6 +473,11 @@ func (r *SettleRows) Check() error {
 			return fmt.Errorf("its payload has a heartbeat's %s", m.name)
 		}
 	}
+	return nil
+}
+
+// Check says what keeps rows from being written, as CheckPayload does.
+func (r *SettleRows) Check() error {
 	switch {
 	case r.KeyHash == "" || r.UsageType == "":
 		return errors.New("it has no key or no usage type")
@@ -412,24 +497,26 @@ func (s *Store) ReadQuarantined(ctx context.Context, ids []string) (map[string]s
 	}
 	ro := s.client.Single()
 	defer ro.Close()
-	return readQuarantined(ctx, ro, ids)
+	return readQuarantined(ctx, ro, ids, sppb.ReadRequest_LOCK_HINT_UNSPECIFIED)
 }
 
-// quarantined is ReadQuarantined of a batch, in its transaction.
-func quarantined(ctx context.Context, txn *spanner.ReadWriteTransaction, won []WonSettle) (map[string]string, error) {
+func leaseAuths(won []WonSettle) []string {
 	ids := make([]string, len(won))
 	for i, w := range won {
 		ids[i] = w.Winner.AuthorizationID
 	}
-	return readQuarantined(ctx, txn, ids)
+	return ids
 }
 
+// readQuarantined reads them with a lock: a transaction that goes on to write an
+// entry takes the one it will need, since two that each had the lesser would wait
+// for one another.
 func readQuarantined(ctx context.Context, from interface {
 	ReadWithOptions(context.Context, string, spanner.KeySet, []string, *spanner.ReadOptions) *spanner.RowIterator
-}, ids []string) (map[string]string, error) {
+}, ids []string, lock sppb.ReadRequest_LockHint) (map[string]string, error) {
 	kept := map[string]string{}
 	err := from.ReadWithOptions(ctx, "tr_lease_quarantine", stringKeySet(ids), []string{"authorization_id", "reason"},
-		&spanner.ReadOptions{RequestTag: tag("write-settles")}).Do(func(row *spanner.Row) error {
+		&spanner.ReadOptions{RequestTag: tag("write-settles"), LockHint: lock}).Do(func(row *spanner.Row) error {
 		var id, reason string
 		if err := row.Columns(&id, &reason); err != nil {
 			return err
@@ -458,7 +545,7 @@ func claimSettles(ctx context.Context, txn *spanner.ReadWriteTransaction, won []
 		}
 		ids = append(ids, w.Row)
 		rows = append(rows, settleRow{ID: w.Row, Workspace: w.Ref.Workspace, KeyHash: w.Rows.KeyHash,
-			Lease: w.Ref.LeaseID, Payload: w.Rows.Payload, Cost: w.Winner.Charge, RequestID: w.Rows.GatewayRequestID,
+			Lease: w.Ref.LeaseID, Envelope: w.Envelope, Payload: w.Payload, Cost: w.Winner.Charge, RequestID: w.Rows.GatewayRequestID,
 			Origins: w.Rows.Origins})
 	}
 	claimed := map[string]claimedSettle{}
@@ -564,9 +651,16 @@ func (r *SettleRows) mutations(now time.Time) []*spanner.Mutation {
 func settleTheRest(ctx context.Context, txn *spanner.ReadWriteTransaction, won []WonSettle, claimed map[string]claimedSettle,
 	out *SettleWrites) error {
 	var ids []string
+	var payloads []settledRow
 	for _, w := range won {
-		if _, ours := claimed[w.Row]; !ours {
-			ids = append(ids, w.Row)
+		if _, ours := claimed[w.Row]; ours {
+			continue
+		}
+		ids = append(ids, w.Row)
+		if w.Payload != "" {
+			// One that cannot be read gives none.
+			_, _, won, _ := SettleWork(w.Winner.Work)
+			payloads = append(payloads, settledRow{ID: w.Row, Payload: w.Payload, Origin: won.Origin})
 		}
 	}
 	type row struct {
@@ -574,16 +668,18 @@ func settleTheRest(ctx context.Context, txn *spanner.ReadWriteTransaction, won [
 		outcome            spanner.NullString
 		cost               spanner.NullInt64
 		workspace, keyHash string
-		lease              spanner.NullString
+		lease, envelope    spanner.NullString
+		asWritten, asWon   bool
 	}
 	rows := map[string]row{}
 	if len(ids) > 0 {
-		err := txn.QueryWithOptions(ctx, spanner.Statement{SQL: readSettledSQL, Params: map[string]any{"ids": ids}},
+		err := txn.QueryWithOptions(ctx, spanner.Statement{SQL: readSettledSQL,
+			Params: map[string]any{"ids": ids, "rows": payloads}},
 			spanner.QueryOptions{RequestTag: tag("write-settles")}).Do(func(r *spanner.Row) error {
 			var id string
 			var got row
 			if err := r.Columns(&id, &got.marked, &got.settled, &got.outcome, &got.cost, &got.workspace, &got.keyHash,
-				&got.lease); err != nil {
+				&got.lease, &got.asWritten, &got.envelope, &got.asWon); err != nil {
 				return err
 			}
 			rows[id] = got
@@ -605,18 +701,25 @@ func settleTheRest(ctx context.Context, txn *spanner.ReadWriteTransaction, won [
 			quarantine(w.Unwritable)
 		case !has:
 			quarantine(QuarantineRowMissing)
-		case got.workspace != w.Ref.Workspace || got.lease.StringVal != w.Ref.LeaseID || w.Rows != nil && got.keyHash != w.Rows.KeyHash:
+		case got.workspace != w.Ref.Workspace || got.lease.StringVal != w.Ref.LeaseID || w.Rows != nil && got.keyHash != w.Rows.KeyHash ||
+			!got.asWritten || got.envelope.StringVal != w.Envelope:
 			quarantine(QuarantineNotItsRow)
-		case got.settled && got.outcome.StringVal == "settled" && got.cost.Valid && got.cost.Int64 == w.Winner.Charge:
-			result.Done = SettleAlready
-		case got.settled:
+		case got.settled && (got.outcome.StringVal != "settled" || !got.cost.Valid || got.cost.Int64 != w.Winner.Charge):
 			quarantine(QuarantineSettledOtherwise)
-		case !got.marked && !w.Marked:
+		case got.settled && got.asWon:
+			result.Done = SettleAlready
+		case got.settled && w.Payload != "":
+			quarantine(QuarantineNotItsRow)
+		case got.settled:
+			quarantine(w.Unwritable)
+		case !got.marked && w.Unwritable != QuarantineNotItsRow:
 			result.Done = SettleUnmarked
+		case !got.marked:
+			// Nor is Python's one that the caller found to be no winner's as it is: the
+			// front door opens no envelope for it.
+			quarantine(w.Unwritable)
 		case w.Rows == nil:
 			quarantine(w.Unwritable)
-		case !got.marked:
-			quarantine(QuarantineNotItsRow)
 		default:
 			quarantine(QuarantineReservation)
 		}

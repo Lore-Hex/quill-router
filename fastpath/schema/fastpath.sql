@@ -488,7 +488,7 @@ CREATE TABLE tr_lease_drain (
 
 -- Where a settle came from, its route and wire, the drain or the edge, and
 -- when its full record was published: from when the front door began to when
--- Pub/Sub acknowledged it, which bounds the archive files a repair reads
+-- Pub/Sub acknowledged it, which bounds the archive files it can be in
 -- (docs/design/fast-admission-terminals.md, section 4.3). A settle's alone,
 -- and NULL on one appended without a full record. No index stores them: a
 -- row's few readers take them from the row. Added to the table after it was
@@ -539,17 +539,16 @@ ALTER TABLE tr_lease_staged ADD COLUMN origins ARRAY<STRING(32)>;
 CREATE INDEX tr_lease_staged_by_lease ON tr_lease_staged (workspace_id, lease_id);
 
 -- The winners the auditor could not write to their rows (section 4.4): a
--- record that never came, cannot be read or is not its row's, a row that is
--- missing or settled otherwise, or rows that Spanner refuses; and those it wrote
--- but for the usage of a key with no counters. authorization_id is the lease's id for it,
--- which the pack has, and not its row's. winner is the pack's entry, with its
--- digest, origin and publish interval; record is the staged record, if there
--- was one. searched_to is the last archive file the repair worker has read,
--- so it resumes after it. Not a child of the lease, so it does not expire
--- with it, and no policy deletes a row: the transaction that settles the
--- authorization from here does, or a person. Empty while all is well, and
--- as large as what went wrong otherwise, so it is read a page at a time, by
--- key.
+-- record that cannot be read or is not its row's, or a row that is missing, not
+-- as it was written, or settled otherwise; and those it wrote but for the usage
+-- of a key with no counters. One whose rows Spanner refuses is not here: it waits
+-- in its pack. authorization_id is the lease's id for it, which the pack has, and
+-- not its row's. winner is the pack's entry, with its digest, origin and publish
+-- interval, and record the staged record, which every entry has. searched_to is
+-- not used. Not a child of the lease, so it does not expire with it, and no policy
+-- deletes a row: the transaction that settles the authorization does, or a
+-- person. Empty while all is well, and as large as what went wrong otherwise, so
+-- it is read a page at a time, by key.
 CREATE TABLE tr_lease_quarantine (
   authorization_id STRING(64) NOT NULL,
   workspace_id STRING(64) NOT NULL,
