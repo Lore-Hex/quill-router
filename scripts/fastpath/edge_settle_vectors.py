@@ -788,8 +788,17 @@ def _run_case(
                 },
             }
 
+    key = rt.ticket_keys[0]
     return {
         "name": name,
+        "body": raw_bytes.decode("utf-8"),
+        "rules": {
+            "keys": [{"kid": key.kid, "public_key": key.public_key_b64url, "issuer": key.iss, "audience": key.aud}],
+            "journal_region": rt.effective_journal_region,
+            "epoch": rt.epoch,
+            "decide": cfg.async_settle_decide_route,
+        },
+        "now": NOW,
         "row": _export_row(db_row),
         "settle": settle_facts,
         "provider_name": provider_display,

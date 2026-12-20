@@ -25,11 +25,15 @@ import (
 )
 
 type settleCase struct {
-	Name         string     `json:"name"`
-	Row          caseRow    `json:"row"`
-	Settle       caseSettle `json:"settle"`
-	ProviderName string     `json:"provider_name"`
-	Expect       caseExpect `json:"expect"`
+	Name string `json:"name"`
+	// Body is what the gateway sent, and Rules and Now what Python held it to.
+	Body         string      `json:"body"`
+	Rules        vectorRules `json:"rules"`
+	Now          int64       `json:"now"`
+	Row          caseRow     `json:"row"`
+	Settle       caseSettle  `json:"settle"`
+	ProviderName string      `json:"provider_name"`
+	Expect       caseExpect  `json:"expect"`
 }
 
 type caseRow struct {
@@ -219,6 +223,11 @@ func TestComposeVectors(t *testing.T) {
 		t.Run(c.Name, func(t *testing.T) {
 			row := c.Row.toSettleRow(t)
 			s := c.Settle.toSettle()
+			// One that the row refuses may be refused by its body already.
+			if read, why := Read([]byte(c.Body), c.Rules.toRules(), c.Now); why == ReasonNone && *read != s ||
+				why != ReasonNone && c.Expect.Ask != nil {
+				t.Fatalf("read of its body: %+v %q, want %+v", read, why, s)
+			}
 			ask, reason := Compose(&s, row, c.ProviderName)
 
 			if c.Expect.Ask != nil {
