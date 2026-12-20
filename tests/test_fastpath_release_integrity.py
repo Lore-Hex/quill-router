@@ -18,6 +18,7 @@ import subprocess
 import textwrap
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -108,22 +109,45 @@ def test_the_pin_carries_well_formed_digests_for_the_pinned_release() -> None:
     assert pinned and pinned.group(1) in _digests(tf)
 
 
-def test_the_releases_that_the_pin_goes_back_to_keep_their_digests() -> None:
-    """The pin's comment names two releases that are a way back: the one
-    before this step, and the one that 17 and 18 run. A node refuses a
-    release that the map has no digests for, so each is a way back only
-    while its entry stays, beside the pin's."""
-    tf = _read(TF)
+PIN = re.compile(r'^(\s*fastpath_release\s*=\s*")([0-9a-f]{40})("$)', re.M)
+
+
+def _ways_back(tf: str) -> tuple[str, str]:
+    """The two releases that the pin's comment names as a way back, whole:
+    the one before this step, and the one that 17 and 18 run. Each has one
+    entry of digests, and the pin is not the second, which does not take the
+    flag that the unit of 19 and 20 passes."""
     comment = " ".join(line.strip().lstrip("#").strip() for line in tf.splitlines() if line.strip().startswith("#"))
     back = re.findall(r"The way back for this step alone, [^.]*?, is ([0-9a-f]{9}), which takes the flag that the "
                       r"unit of 19 and 20 passes and whose digests stay below\.", comment)
     runs = re.findall(r"is 17 and 18 as they run now, on ([0-9a-f]{9}), and only until one of them is touched", comment)
     assert len(back) == 1 and len(runs) == 1 and back != runs, (back, runs)
-    pinned = re.search(r'^\s*fastpath_release\s*=\s*"([0-9a-f]{40})"$', tf, re.M)
-    assert pinned
+    whole = []
     for short in (*back, *runs):
-        whole = [release for release in _digests(tf) if release.startswith(short)]
-        assert len(whole) == 1 and whole[0] != pinned.group(1), (short, whole)
+        entries = [release for release in _digests(tf) if release.startswith(short)]
+        assert len(entries) == 1, (short, entries)
+        whole.append(entries[0])
+    pinned = PIN.findall(tf)
+    assert len(pinned) == 1 and pinned[0][1] in _digests(tf) and pinned[0][1] != whole[1], (pinned, whole)
+    return whole[0], whole[1]
+
+
+def test_the_releases_that_the_pin_goes_back_to_keep_their_digests() -> None:
+    """A node refuses a release that the map has no digests for, so each of
+    the two is a way back only while its entry stays, beside the pin's. And
+    going back for this step alone is the pin's line changed to the first of
+    them, with nothing else: the file as it is then holds to the same rules,
+    so that change is not one that these tests refuse."""
+    tf = _read(TF)
+    back, runs = _ways_back(tf)
+    assert back != runs and _digest_problems(tf) == []
+    gone_back = PIN.sub(lambda found: found.group(1) + back + found.group(3), tf)
+    assert [found[1] for found in PIN.findall(gone_back)] == [back]
+    assert _ways_back(gone_back) == (back, runs) and _digest_problems(gone_back) == []
+    # The release that 17 and 18 run is no pin for a unit that passes the flag.
+    on_the_old = PIN.sub(lambda found: found.group(1) + runs + found.group(3), tf)
+    with pytest.raises(AssertionError):
+        _ways_back(on_the_old)
 
 
 def test_a_pin_without_its_digests_is_found() -> None:

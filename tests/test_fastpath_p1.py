@@ -671,6 +671,36 @@ def test_the_unit_passes_only_flags_the_pinned_release_takes() -> None:
     assert "two releases, and no flag" in " ".join(deploy.split())  # wherever its lines break
 
 
+def test_a_node_is_added_only_where_a_run_asks_first_whether_it_is_of_main() -> None:
+    """Making a machine deletes nothing, so the guard against deletions does
+    not refuse a run of an earlier commit that somebody starts again, and such
+    a run of a commit that names a node would make that node anew after it
+    was taken out. The apply workflow's first check of a plan asks whether
+    main still has what the run's commit has
+    (scripts/deploy/check_apply_is_of_main.py). So the map names a node
+    beyond 17 and 18 only in a tree whose workflow asks that first: this
+    change is merged after that check's, and a run of any commit that names
+    19 has it."""
+    tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
+    resource = tf[tf.index('resource "google_compute_instance" "fastpath_node"'):]
+    resource = resource[: resource.index("\n}\n")]
+    for_each = re.search(r"^\s*for_each\s*=\s*\{\n(.*?)^\s*\}$", resource, re.M | re.S)
+    assert for_each
+    named = re.findall(r'^\s*"(tr-fastpath-\d+)"\s*=', for_each.group(1), re.M)
+    assert set(named) > {"tr-fastpath-17", "tr-fastpath-18"}, named
+    workflow = (ROOT / ".github" / "workflows" / "infra-apply.yml").read_text(encoding="utf-8")
+    asks = 'python3 src/scripts/deploy/check_apply_is_of_main.py src "$GITHUB_REPOSITORY"'
+    guard = workflow[workflow.index("          guard_plan() {\n"):]
+    guard = guard[: guard.index("\n          }\n")]
+    commands = [line.strip() for line in guard.splitlines()[1:] if line.strip() and not line.strip().startswith("#")]
+    assert commands[0] == asks and workflow.count(asks) == 1
+    # Every plan that is applied goes through it: no apply of a plan is but after the guards.
+    lines = [line.strip() for line in workflow.splitlines()]
+    applies = [number for number, line in enumerate(lines) if line.startswith("terraform -chdir=src/infra apply tfplan")]
+    assert len(applies) == 2 and all(lines[number - 1] == "guard_plan" for number in applies)
+    assert (ROOT / "scripts" / "deploy" / "check_apply_is_of_main.py").is_file()
+
+
 def test_a_stopping_node_has_a_minute() -> None:
     """For its hand-off and its requests; and the balancer drains it for as long."""
     script = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")

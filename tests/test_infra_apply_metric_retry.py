@@ -31,6 +31,7 @@ CLASSIFIER = ROOT / "infra" / "tools" / "check_metric_propagation_failure.py"
 DELETION_GUARD = "src/scripts/deploy/check_terraform_plan.py"
 WEBFONT_GUARD = "src/infra/tools/check_webfont_plan.py"
 NYTE_GUARD = "src/infra/tools/check_nyte_404_plan.py"
+OF_MAIN_GUARD = "src/scripts/deploy/check_apply_is_of_main.py"
 AUTOSCALER_GUARD = "scripts.deploy.check_gateway_autoscaler_plan"
 
 RED_BAR = "\x1b[31m│\x1b[0m "
@@ -213,8 +214,15 @@ def log(*entry):
 if args == ["src/infra/tools/check_metric_propagation_failure.py"]:
     log("classify")
     os.execv(sys.executable, [sys.executable, *args])
-guard = args[1] if args[0] == "-m" else args[0]
-plan = json.loads(sys.stdin.read())["plan"]
+if args == ["src/scripts/deploy/check_apply_is_of_main.py", "src", "example-owner/example-repository"]:
+    # The one guard that reads no plan: it asks the checkout. The plan it
+    # stands before is the last that was made.
+    guard = args[0]
+    plans = state / "plans"
+    plan = int(plans.read_text()) if plans.exists() else 0
+else:
+    guard = args[1] if args[0] == "-m" else args[0]
+    plan = json.loads(sys.stdin.read())["plan"]
 log("guard", guard, plan)
 if os.environ.get("FAKE_REFUSE") == "%s@%d" % (guard, plan):
     sys.stderr.write("refused\n")
@@ -289,6 +297,8 @@ def run_apply_step(
             "WEBFONTS_ONLY": flag,
             "NYTE_404_ONLY": flag,
             "GH_TOKEN": "unused",
+            # GitHub sets it for every step; the guard of main is given it.
+            "GITHUB_REPOSITORY": "example-owner/example-repository",
         },
     )
     calls_file = state / "calls.jsonl"
@@ -298,7 +308,7 @@ def run_apply_step(
 
 def guards(plan: int, *, only_flags: bool = False) -> list[list[object]]:
     names = [DELETION_GUARD, WEBFONT_GUARD, NYTE_GUARD] if only_flags else [DELETION_GUARD]
-    return [["guard", name, plan] for name in [*names, AUTOSCALER_GUARD]]
+    return [["guard", name, plan] for name in [OF_MAIN_GUARD, *names, AUTOSCALER_GUARD]]
 
 
 # The progress lines go to stdout and the diagnostics to stderr, as Terraform
@@ -364,7 +374,7 @@ def test_a_failed_tee_fails_the_step_without_a_retry(tmp_path: Path, apply: tupl
     assert apply[0] + apply[1] in result.stdout
 
 
-@pytest.mark.parametrize("guard", [DELETION_GUARD, AUTOSCALER_GUARD])
+@pytest.mark.parametrize("guard", [DELETION_GUARD, OF_MAIN_GUARD, AUTOSCALER_GUARD])
 def test_a_guard_refusing_the_new_plan_stops_the_retry(tmp_path: Path, guard: str) -> None:
     # The guards are a function; a refusal inside it must still stop the step.
     result, calls = run_apply_step(tmp_path, [METRIC_404, APPLIED], refuse=f"{guard}@1")
@@ -373,7 +383,7 @@ def test_a_guard_refusing_the_new_plan_stops_the_retry(tmp_path: Path, guard: st
     assert calls[-1] == ["guard", guard, 1]
 
 
-@pytest.mark.parametrize("guard", [DELETION_GUARD, AUTOSCALER_GUARD])
+@pytest.mark.parametrize("guard", [DELETION_GUARD, OF_MAIN_GUARD, AUTOSCALER_GUARD])
 def test_a_guard_refusing_the_first_plan_stops_before_any_apply(tmp_path: Path, guard: str) -> None:
     result, calls = run_apply_step(tmp_path, [APPLIED], refuse=f"{guard}@0")
     assert result.returncode != 0

@@ -86,7 +86,50 @@ merge that touches `infra/**` or `sites/token-exchange/markets.json`. Before
 applying the saved plan, `scripts/deploy/check_terraform_plan.py` rejects any
 resource deletion or replacement, including unrelated state drift. An intentional
 deletion requires a separately reviewed operator plan and apply; automated
-deployment has no override for this guard. Updates still need review of the
+deployment has no override for this guard. A run applies the commit it was
+started for, so `scripts/deploy/check_apply_is_of_main.py` also refuses, after
+each plan is made, a run whose `infra/**` or `markets.json` is no longer what
+main has: a run of an earlier commit that waited, or that somebody started
+again, does not apply its plan. It is the first check of a plan, before the
+one against deletions and those of a restricted release, which refuse such a
+plan as well and ask for nothing. Before it ends it asks for a run of the
+workflow on main (`gh workflow run infra-apply.yml --ref main -f
+operation=terraform`, which anybody with access can also start), because the
+later change's own run may never apply what main has: it may be a restricted
+release (`[...-only]` in its title), whose check refuses a plan that has the
+earlier change in it as well, or it may have lost the one waiting place of
+the workflow's concurrency group to a later run. The run that is asked for is
+a dispatch, and so restricted by no title: it applies everything that main has
+and that is not yet applied. A restricted release is held to its restriction
+by its own run alone. One that is merged while an earlier change of these
+paths is not yet applied is applied with it, unrestricted. One that its own
+check refused is not applied only until the next run that applies main: the
+next ordinary push, a dispatch, or the run that this check asks for. The check
+asks whenever a run of an earlier commit is started again and comes to it,
+also one whose own change was applied long ago, so starting an old run again
+puts into production a restricted release that was refused and left on main.
+A restricted release that its check refused is therefore reverted on main, or
+mended there, before any other change of these paths is merged, before any
+earlier run is started again, and before a run of main is started by hand.
+That holds also when a message of this check says to start one: the message
+was written for main as it was then, and says so. A run that ends before its
+plan is made, because another apply holds the state's lock or a provider
+fails, comes to no check: it applies nothing and asks for nothing. When what
+stopped it is over, see whether a run of main as it is now has applied or
+waits. If none has, and no run that ended so was a restricted release's own,
+start one by hand. If one was, that release's check was never made, and a run
+started by hand would apply the release with nothing to restrict it. So where
+main still has at these paths what that release's commit
+has (`git diff --quiet COMMIT origin/main -- infra
+sites/token-exchange/markets.json` exits 0), start that same run again
+(`gh run rerun RUN`) and none by hand: started again it is the push that it
+was, restricted by its title, so the release's check is made, and this check
+lets it through. Where main has changed at these paths since, start nothing:
+that run would be refused by this check and would ask for an unrestricted run
+of main. Its check can then be made by no run, and the release is treated as
+one that its check refused: it is reverted on main, or mended there, before
+anything else.
+Updates still need review of the
 whole plan. A pull request that changes
 one line therefore also reverts every live-only edit made to anything declared
 here since the last apply. That is what happened on 2026-09-21: a one-line
