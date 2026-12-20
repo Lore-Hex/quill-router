@@ -110,8 +110,8 @@ html {
    it on the same line, so the mark and name sit on the same centre line as
    the search box, links and buttons. The byline is quieter than the nav
    links (13px, tertiary) so it reads as an endorsement, not a sixth link.
-   It costs about 170px, so it shows only where the search box keeps about
-   200px (1360px and up). Below that the lockup is the mark and name alone,
+   It costs about 170px, so it shows only where the search box keeps its
+   full 220px (1360px and up). Below that the lockup is the mark and name alone,
    the menu carries the byline wherever the menu button shows (.nav-parent),
    and the footer carries it at every width. */
 .trnav .brand-lockup {
@@ -130,6 +130,9 @@ html {
   display: none;
   flex: none;
   color: var(--tr-color-text-tertiary);
+  /* Block padding on an inline link grows the tap target to 25px without
+     moving the line, so the byline keeps the name's baseline. */
+  padding-block: 6px;
   font: 400 13px/1 var(--tr-font-family-sans);
   text-decoration: none;
   white-space: nowrap;

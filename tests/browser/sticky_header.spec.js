@@ -20,7 +20,7 @@ for (const width of [1440, 1360, 1359, 1280, 1201, 1200, 881, 880, 601, 600, 390
       await expect(mark).toHaveCSS("height", "27px");
       const search = await page.locator(".trnav .search").boundingBox();
       // The lockup is one line: the mark and name, with "from NY Token Exchange" beside the
-      // name from 1360px up. Below that the byline lives in the menu and footer instead.
+      // name from 1360px up. Below that it is in the footer, and also in the menu at 880px and under.
       const lockup = await page.locator(".trnav .brand-lockup").boundingBox();
       const byline = page.locator(".trnav .brand-parent");
       if (width >= 1360) {
