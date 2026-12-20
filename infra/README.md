@@ -86,7 +86,12 @@ merge that touches `infra/**` or `sites/token-exchange/markets.json`. Before
 applying the saved plan, `scripts/deploy/check_terraform_plan.py` rejects any
 resource deletion or replacement, including unrelated state drift. An intentional
 deletion requires a separately reviewed operator plan and apply; automated
-deployment has no override for this guard. Updates still need review of the
+deployment has no override for this guard. A run applies the commit it was
+started for, so `scripts/deploy/check_apply_is_of_main.py` also refuses, after
+each plan is made, a run whose `infra/**` or `markets.json` is no longer what
+main has: a run of an earlier commit that waited, or that somebody started
+again, applies nothing, and the later change's own run applies what main has.
+Updates still need review of the
 whole plan. A pull request that changes
 one line therefore also reverts every live-only edit made to anything declared
 here since the last apply. That is what happened on 2026-09-21: a one-line

@@ -148,6 +148,14 @@ jobs:
             if [[ "$NYTE_404_ONLY" == true ]]; then
               terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_nyte_404_plan.py
             fi
+            # Nothing is applied that main no longer has. A run applies the
+            # commit that it was started for, and one of an earlier commit,
+            # that waited or was started again, would put back what a later
+            # change took out. Asked after the plan is made, so every plan
+            # that is made after main changed is refused. A commit that
+            # changes none of the paths that start this workflow refuses
+            # nothing (scripts/deploy/check_apply_is_of_main.py).
+            python3 src/scripts/deploy/check_apply_is_of_main.py src
             # No autoscaler change while a GCP gateway rollout runs
             # (docs/design/gateway-load-balancer.md, step 5). Last, so the read
             # of the deploy journal is as close to the apply as it can be.
