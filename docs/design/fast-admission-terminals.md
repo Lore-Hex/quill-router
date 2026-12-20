@@ -1930,26 +1930,24 @@ from three places.
    in steps, and one retried at each heartbeat.
 3. **The models.** The specs list every guard of every action
    (`proofs/*.guards.toml`: 370 across `RecordHandover`, `SettleAnswers`,
-   `WinnerRepair`, `TerminalOrder` and `AuditorCommit`). Each guard is a
-   case where it lets its action through, and, where the model reaches a
-   state in which it alone stops the action, a case there too, each by
-   one trace the model checker writes from the start. A guard no state
-   isolates is listed with why, as its table already says for each:
-   another guard implies it, it is a bound of the model, or it is an
-   assumption about what is outside. That is some hundreds of traces, not
-   the millions of states the configurations reach. A trace is replayed
-   through the real code by one call for one model action, and that
-   mapping is work to build: the walkers that exist go part of the way
-   (`fastpath/internal/store/walk_test.go`, the store's operations;
-   `fastpath/internal/auditor/walk_test.go`, the auditor's up to a
-   lease's close), and `fastpath/internal/terminalorder` is a shadow of
-   its model, not the code. The first gate reads `RecordHandover`,
+   `WinnerRepair`, `TerminalOrder` and `AuditorCommit`), and for each
+   which claim breaks without it. A guard that a claim rests on has to
+   stand in the code too. `proofs/<Spec>.code.toml` says where, in each
+   place that it stands, and names the test that fails without it; CI takes
+   each out of the real code, one at a time, and sees that test fail
+   (`proofs/code_guards.py`). One that no code of ours can break is listed
+   with what holds it instead, and so is, in its guard table, each that no
+   claim rests on: another guard implies it, it is a bound of the model, or
+   it is an assumption about what is outside. So a test shows each guard at
+   work in the code, where a trace of the model replayed through it would
+   show that the code can go where the model does, which the tests of each
+   step show already. The first gate reads `RecordHandover`,
    `WinnerRepair`, `TerminalOrder` and `AuditorCommit`, and the second
-   `SettleAnswers`, each with the mapping its step builds; the heartbeat
+   `SettleAnswers`, whose table its step writes; the heartbeat
    gates have no spec of their own and rest on the whole streams above.
    A retry that returns to the state it left (a recorded terminal sent
-   again, `SettleAnswers`) is a cycle no trace ends, so it is three named
-   cases: one, two and sixty-four retries.
+   again, `SettleAnswers`) is three named cases: one, two and sixty-four
+   retries.
 
 Production checks the generator. It does not feed it, since today's
 analytics keep no wire, no record of which usage fields were sent, no
@@ -2137,7 +2135,7 @@ router's code on the path compared, which is the list of paths that starts
 the corpus's job. Step 7's day alone needs only the corpus: the comparer
 answers nothing and writes no row, so what the calendar or a fault would find in
 it reaches no customer, and its day is begun again if one finds anything on the
-path compared. The calendar, the faults and the replayed traces have all
+path compared. The calendar, the faults and the models' guards have all
 passed before step 8 marks its first request. A release that changes any of
 those starts the match and the day again. One that changes none does not, and a
 node replaced within the day reports for the time it served. So the release that

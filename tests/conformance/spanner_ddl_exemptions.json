@@ -562,6 +562,12 @@
         "reason": "IAM service-account provisioning, not Spanner schema."
       }
     },
+    "proofs/WinnerRepair.code.toml": {
+      "test = \"tests/conformance/test_spanner_schema.py::test_spanner_ddl_matches_migrations\"": {
+        "count": 1,
+        "reason": "Names the test that holds the schema to its migrations; proofs/code_guards.py runs it and submits nothing."
+      }
+    },
     "scripts/audit_spanner_schema.py": {
       "from tests.conformance.spanner_ddl import DDL": {
         "count": 1,

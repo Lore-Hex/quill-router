@@ -1,0 +1,456 @@
+# Where the code has each guard of AuditorCommit that a claim rests on, and the
+# test that fails without it (proofs/code_guards.py).
+
+[[place]]
+action = "IssueHeartbeat"
+text = '''/\ a \notin ownerDone'''
+file = "fastpath/internal/owner/requests.go"
+old = '''	l.pending += freed
+	delete(l.holds, auth)'''
+new = '''	l.pending += freed'''
+test = "fastpath/internal/owner TestHeartbeatValidity"
+
+[[place]]
+action = "IssueTerminal"
+text = '''/\ a \notin ownerDone'''
+file = "fastpath/internal/owner/requests.go"
+old = ['''	if d := l.decided[auth]; d != nil {''', '''	l.pending += freed
+	delete(l.holds, auth)
+	heap.Remove(&l.ends, h.endIndex)''']
+new = ['''	if d := l.decided[auth]; d != nil && false {''', '''	l.pending += freed''']
+test = "fastpath/internal/owner TestTheFirstTerminalWins"
+
+[[place]]
+action = "FrontDoorAppend"
+text = '''/\ st = "draining"'''
+file = "fastpath/internal/store/drain.go"
+old = ['''return state == "closed", nil''', '''WHERE workspace_id = @w AND lease_id = @l AND state != 'closed'''']
+new = ['''return false, nil''', '''WHERE workspace_id = @w AND lease_id = @l''']
+test = "fastpath/internal/store TestAnAppendToAClosedLeaseIsRefused"
+emulator = true
+
+[[place]]
+action = "Load"
+text = '''/\ ~mem[m].loaded'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''		if h.lease == nil {
+			if !rt.load(ctx, h) {'''
+new = '''		if true {
+			if !rt.load(ctx, h) {'''
+test = "fastpath/internal/auditor TestS1OfflineOpenToDrainingAndPausedEdgeCases"
+
+[[place]]
+action = "ApplyRecord"
+text = '''/\ mem[m].loaded'''
+outside = '''
+A member applies an owner record only through a Lease constructed by Load (fastpath/internal/auditor/member.go and runtime.go replay), and has no Lease before loading.
+'''
+
+[[place]]
+action = "ApplyRecord"
+text = '''/\ mem[m].S = NoS'''
+file = "fastpath/internal/auditor/member.go"
+old = '''case l.sKnown || r.Seq <= l.applied:'''
+new = '''case r.Seq <= l.applied:'''
+test = "fastpath/internal/auditor TestTheFenceTickStoresS"
+
+[[place]]
+action = "ApplyRecord"
+text = '''/\ mem[m].S = NoS'''
+file = "fastpath/internal/store/commit.go"
+old = ['''			case l.BoundarySeq.Valid && l.BoundarySeq.Int64 != r.AppliedSeq:''', '''AND (boundary_seq IS NULL OR boundary_seq = @applied)''']
+new = ['''			case false:''', '''''']
+test = "fastpath/internal/store TestSIsStoredOnceWithItsProgress"
+emulator = true
+
+[[place]]
+action = "ApplyRecord"
+text = '''/\ log[pos[m]].seq = mem[m].prog + 1'''
+file = "fastpath/internal/auditor/member.go"
+old = '''case l.sKnown || r.Seq <= l.applied:'''
+new = '''case l.sKnown:'''
+test = "fastpath/internal/auditor TestRedeliveriesAndGaps"
+
+[[place]]
+action = "ApplyRecord"
+text = '''/\ log[pos[m]].seq = mem[m].prog + 1'''
+file = "fastpath/internal/auditor/member.go"
+old = '''case r.Seq > l.applied+1:'''
+new = '''case false:'''
+test = "fastpath/internal/auditor TestRedeliveriesAndGaps"
+
+[[place]]
+action = "SkipRecord"
+text = '''/\ log[pos[m]].k # "tick"'''
+file = "fastpath/internal/auditor/member.go"
+old = '''if r.Kind == record.Tick {'''
+new = '''if false {'''
+test = "fastpath/internal/auditor TestTheFenceTickStoresS"
+
+[[place]]
+action = "SkipRecord"
+text = '''/\ log[pos[m]].seq <= mem[m].prog \/ mem[m].S # NoS'''
+file = "fastpath/internal/auditor/member.go"
+old = '''case l.sKnown || r.Seq <= l.applied:'''
+new = '''case true:'''
+test = "fastpath/internal/auditor TestTheMemberAppliesALeasesRecords"
+
+[[place]]
+action = "Gap"
+text = '''/\ log[pos[m]].seq > mem[m].prog + 1'''
+file = "fastpath/internal/auditor/member.go"
+old = '''case r.Seq > l.applied+1:'''
+new = '''case true:'''
+test = "fastpath/internal/auditor TestTheMemberAppliesALeasesRecords"
+
+[[place]]
+action = "Gap"
+text = '''/\ log[pos[m]].seq > mem[m].prog + 1'''
+file = "fastpath/internal/store/commit.go"
+old = '''AND boundary_seq IS NULL AND applied_seq < @seq - 1'''
+new = '''AND boundary_seq IS NULL'''
+test = "fastpath/internal/store TestAGapStopsTheLease"
+emulator = true
+
+[[place]]
+action = "Gap"
+text = '''/\ ~mem[m].dirty'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''func (rt *Runtime) stopAtGap(ctx context.Context, h *held, i int) bool {
+	if h.lease.Dirty() {'''
+new = '''func (rt *Runtime) stopAtGap(ctx context.Context, h *held, i int) bool {
+	if false {'''
+test = "fastpath/internal/auditor TestAGapStopsTheLease"
+emulator = true
+
+[[place]]
+action = "Gap"
+text = '''/\ ver = mem[m].ver'''
+file = "fastpath/internal/store/commit.go"
+old = '''WHERE workspace_id = @w AND lease_id = @l AND commit_version = @read AND gap_seq IS NULL'''
+new = '''WHERE workspace_id = @w AND lease_id = @l AND gap_seq IS NULL'''
+test = "fastpath/internal/store TestAGapStopsTheLease"
+emulator = true
+
+[[place]]
+action = "Gap"
+text = '''/\ ver = mem[m].ver'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''	stopped, _, err := rt.cfg.Store.StopForGap(ctx, h.ref, h.lease.version, h.pending[i].r.Seq)
+	if err != nil || !stopped {'''
+new = '''	stopped, _, err := rt.cfg.Store.StopForGap(ctx, h.ref, h.lease.version, h.pending[i].r.Seq)
+	if err != nil || !stopped && false {'''
+test = "fastpath/internal/auditor TestStaleGapStopRefusalRereadsLease"
+
+[[place]]
+action = "ApplyTick"
+text = '''/\ mem[m].loaded'''
+outside = '''
+A member applies a tick only through a Lease constructed by Load (fastpath/internal/auditor/member.go and runtime.go replay), and has no Lease before loading.
+'''
+
+[[place]]
+action = "ApplyTick"
+text = '''/\ log[pos[m]].k = "tick"'''
+file = "fastpath/internal/auditor/member.go"
+old = '''if r.Kind == record.Tick {'''
+new = '''if true {'''
+test = "fastpath/internal/auditor TestTheMemberAppliesALeasesRecords"
+
+[[place]]
+action = "ApplyTick"
+text = '''/\ log[pos[m]].k = "tick"'''
+file = "fastpath/internal/auditor/member.go"
+old = '''if !l.sKnown && !r.TickAt.Before(l.fence.Add(l.skew)) {'''
+new = '''if !l.sKnown {'''
+test = "fastpath/internal/auditor TestTheFenceTickStoresS"
+
+[[place]]
+action = "ApplyRow"
+text = '''/\ mem[m].wl'''
+file = "fastpath/internal/auditor/member.go"
+old = '''if !l.draining || !l.sStored || !l.winnersLoaded {'''
+new = '''if !l.draining || !l.sStored {'''
+test = "fastpath/internal/auditor TestApplyRowRequiresLoadedWinners"
+
+[[place]]
+action = "ApplyRow"
+text = '''/\ mem[m].wl'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''	if !l.winnersLoaded {
+		lease, _, err := rt.cfg.Store.ReadLease(ctx, h.ref)'''
+new = '''	if false {
+		lease, _, err := rt.cfg.Store.ReadLease(ctx, h.ref)'''
+test = "fastpath/internal/auditor TestADrainedLeaseIsBookedReapedAndClosed"
+emulator = true
+
+[[place]]
+action = "ApplyRow"
+text = '''/\ S # NoS'''
+file = "fastpath/internal/auditor/member.go"
+old = '''if !l.draining || !l.sStored || !l.winnersLoaded {'''
+new = '''if !l.draining || !l.winnersLoaded {'''
+test = "fastpath/internal/auditor TestDrainRowsAfterS"
+
+[[place]]
+action = "ApplyRow"
+text = '''/\ S # NoS'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''	if !l.sStored {
+		return
+	}'''
+new = '''	if false {
+		return
+	}'''
+test = "fastpath/internal/auditor TestDrainWaitsForStoredBoundary/apply_row"
+
+[[place]]
+action = "ApplyRow"
+text = '''/\ S # NoS'''
+file = "fastpath/internal/store/commit.go"
+old = '''if w.FromDrain && !l.BoundarySeq.Valid {'''
+new = '''if w.FromDrain && false {'''
+test = "fastpath/internal/store TestSIsStoredOnceWithItsProgress"
+emulator = true
+
+[[place]]
+action = "Reap"
+text = '''/\ S # NoS'''
+file = "fastpath/internal/store/reap.go"
+old = '''		case !boundary.Valid:
+			refused = RefusedNoBoundary'''
+new = '''		case false:
+			refused = RefusedNoBoundary'''
+test = "fastpath/internal/store TestAReapIsGuardedAsEveryWriteIs"
+emulator = true
+
+[[place]]
+action = "Reap"
+text = '''/\ S # NoS'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''	if !l.sStored {
+		return
+	}'''
+new = '''	if false {
+		return
+	}'''
+test = "fastpath/internal/auditor TestDrainWaitsForStoredBoundary/reap"
+
+[[place]]
+action = "Reap"
+text = '''/\ mem[m].holds[a] # NoHold'''
+file = "fastpath/internal/store/reap.go"
+old = '''		if !holdFound {
+			refused = RefusedNoHold
+			return nil
+		}'''
+new = '''		if !holdFound && false {
+			refused = RefusedNoHold
+			return nil
+		}'''
+test = "fastpath/internal/store TestAReapNeedsItsOpenHold"
+emulator = true
+
+[[place]]
+action = "Reap"
+text = '''/\ mem[m].holds[a] # NoHold'''
+file = "fastpath/internal/store/commit.go"
+old = '''			for _, w := range r.Winners {
+				mutations = append(mutations, spanner.Delete("tr_lease_hold", spanner.Key{r.Ref.Workspace, r.Ref.LeaseID, w.AuthorizationID}))
+			}'''
+new = ''''''
+test = "fastpath/internal/store TestHoldsGoWithTheirWinners"
+emulator = true
+
+[[place]]
+action = "Reap"
+text = '''/\ mem[m].holds[a] # NoHold'''
+file = "fastpath/internal/auditor/member.go"
+old = '''		l.unput(r.Auth)
+		delete(l.holds, r.Auth)'''
+new = '''		l.unput(r.Auth)'''
+test = "fastpath/internal/auditor TestDecidedHoldLeavesOpenHolds/owner_terminal"
+
+[[place]]
+action = "Reap"
+text = '''/\ mem[m].holds[a] # NoHold'''
+file = "fastpath/internal/auditor/member.go"
+old = '''	l.unput(row.AuthorizationID)
+	delete(l.holds, row.AuthorizationID)'''
+new = '''	l.unput(row.AuthorizationID)'''
+test = "fastpath/internal/auditor TestDecidedHoldLeavesOpenHolds/drain_row"
+
+[[place]]
+action = "Reap"
+text = '''/\ ver = mem[m].ver'''
+file = "fastpath/internal/store/reap.go"
+old = '''		case version != readVersion:
+			refused = RefusedVersion'''
+new = '''		case false:
+			refused = RefusedVersion'''
+test = "fastpath/internal/store TestAReapIsGuardedAsEveryWriteIs"
+emulator = true
+
+[[place]]
+action = "Commit"
+text = '''/\ ver = mem[m].ver'''
+file = "fastpath/internal/store/commit.go"
+old = ['''			case l.CommitVersion != r.ReadVersion:''', '''WHERE workspace_id = @w AND lease_id = @l AND commit_version = @read AND state != 'closed'''']
+new = ['''			case false:''', '''WHERE workspace_id = @w AND lease_id = @l AND state != 'closed'''']
+test = "fastpath/internal/store TestAStaleMemberIsRefused"
+emulator = true
+
+[[place]]
+action = "Reread"
+text = '''/\ ver # mem[m].ver'''
+file = "fastpath/internal/auditor/member.go"
+old = '''	if got.Refused != "" {'''
+new = '''	if true {'''
+test = "fastpath/internal/auditor TestTheMemberAppliesALeasesRecords"
+
+[[place]]
+action = "Reread"
+text = '''/\ ver # mem[m].ver'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''		if res.Refused != "" {
+			rt.dropLease(h)'''
+new = '''		if true {
+			rt.dropLease(h)'''
+test = "fastpath/internal/auditor TestAcceptCommitResultsAndS41StateValidation/stopAtGap/valid"
+
+[[place]]
+action = "Reread"
+text = '''/\ ver # mem[m].ver'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''	if err == nil && (refused == store.RefusedVersion || refused == store.RefusedGap) {'''
+new = '''	if err == nil && (refused == store.RefusedVersion || refused == store.RefusedGap || true) {'''
+test = "fastpath/internal/auditor TestRuntimeReapGuardsAndUnwrap"
+
+[[place]]
+action = "Reread"
+text = '''/\ ver # mem[m].ver'''
+file = "fastpath/internal/store/commit.go"
+old = '''			case l.CommitVersion != r.ReadVersion:
+				out[i].Refused = RefusedVersion'''
+new = '''			case true:
+				out[i].Refused = RefusedVersion'''
+test = "fastpath/internal/store TestACommitBooksAndAdvancesTheVersion"
+emulator = true
+
+[[place]]
+action = "Reread"
+text = '''/\ ver # mem[m].ver'''
+file = "fastpath/internal/store/reap.go"
+old = '''		case version != readVersion:
+			refused = RefusedVersion'''
+new = '''		case true:
+			refused = RefusedVersion'''
+test = "fastpath/internal/store TestAReapIsGuardedAsEveryWriteIs"
+emulator = true
+
+[[place]]
+action = "Reread"
+text = '''/\ ver # mem[m].ver'''
+file = "fastpath/internal/store/close.go"
+old = '''		case l.CommitVersion != readVersion:
+			out.Refused = RefusedVersion'''
+new = '''		case true:
+			out.Refused = RefusedVersion'''
+test = "fastpath/internal/store TestCloseReleasesWhatTheLeaseHolds"
+emulator = true
+
+[[place]]
+action = "Close"
+text = '''/\ mem[m].S # NoS'''
+file = "fastpath/internal/store/close.go"
+old = '''		case !l.BoundarySeq.Valid:
+			out.Refused = RefusedNoBoundary'''
+new = '''		case false:
+			out.Refused = RefusedNoBoundary'''
+test = "fastpath/internal/store TestCloseRefusesWhatTheDesignRefuses"
+emulator = true
+
+[[place]]
+action = "Close"
+text = '''/\ mem[m].S # NoS'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''	if !l.sStored {
+		return
+	}'''
+new = '''	if false {
+		return
+	}'''
+test = "fastpath/internal/auditor TestDrainWaitsForStoredBoundary/close"
+
+[[place]]
+action = "Close"
+text = '''/\ dpos[m] = Len(drain) + 1'''
+file = "fastpath/internal/store/close.go"
+old = '''		case beyond > 0:
+			out.Refused = RefusedRowsBeyond'''
+new = '''		case false:
+			out.Refused = RefusedRowsBeyond'''
+test = "fastpath/internal/store TestCloseRefusesWhatTheDesignRefuses"
+emulator = true
+
+[[place]]
+action = "Close"
+text = '''/\ dpos[m] = Len(drain) + 1'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''	if h.drainPaused {
+		return
+	}'''
+new = '''	if false {
+		return
+	}'''
+test = "fastpath/internal/auditor TestDrainCapacityPauseDeterministic"
+
+[[place]]
+action = "Close"
+text = '''/\ dpos[m] = Len(drain) + 1'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''			return
+		}
+	}
+	h.cursor = read'''
+new = '''			break
+		}
+	}
+	h.cursor = read'''
+test = "fastpath/internal/auditor TestRuntimeDrainStopsAtAnInvalidReapRow"
+
+[[place]]
+action = "Close"
+text = '''/\ ~mem[m].dirty'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''if len(l.holds) > 0 || l.Dirty() || (!l.listed && now.Before(l.expiry.Add(rt.cfg.MaxLife+rt.cfg.Grace))) {'''
+new = '''if len(l.holds) > 0 || (!l.listed && now.Before(l.expiry.Add(rt.cfg.MaxLife+rt.cfg.Grace))) {'''
+test = "fastpath/internal/auditor TestCloseAtWaitsForOpenHoldsAndCommit/dirty"
+
+[[place]]
+action = "Close"
+text = '''/\ ~mem[m].dirty'''
+file = "fastpath/internal/store/close.go"
+old = '''		if undecided, err := undecidedRows(ctx, txn, ref); err != nil || undecided {'''
+new = '''		if undecided, err := undecidedRows(ctx, txn, ref); err != nil {'''
+test = "fastpath/internal/store TestNoCloseWithAnUndecidedDrainRow"
+emulator = true
+
+[[place]]
+action = "Close"
+text = '''/\ \A a \in Auths : mem[m].holds[a] = NoHold'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''if len(l.holds) > 0 || l.Dirty() || (!l.listed && now.Before(l.expiry.Add(rt.cfg.MaxLife+rt.cfg.Grace))) {'''
+new = '''if l.Dirty() || (!l.listed && now.Before(l.expiry.Add(rt.cfg.MaxLife+rt.cfg.Grace))) {'''
+test = "fastpath/internal/auditor TestCloseAtWaitsForOpenHoldsAndCommit/open_hold"
+
+[[place]]
+action = "Close"
+text = '''/\ \A a \in Auths : mem[m].holds[a] = NoHold'''
+file = "fastpath/internal/store/close.go"
+old = '''		case holds > 0:
+			out.Refused = RefusedHoldsOpen'''
+new = '''		case false:
+			out.Refused = RefusedHoldsOpen'''
+test = "fastpath/internal/store TestCloseRefusesWhatTheDesignRefuses"
+emulator = true

@@ -1,0 +1,532 @@
+# Where the code has each guard of RecordHandover that a claim rests on, and the
+# test that fails without it (proofs/code_guards.py).
+
+[[place]]
+action = "Send"
+text = '''/\ pc[h] = "idle"'''
+outside = '''
+Each HTTP request runs in its own Python handler invocation with local variables for its terminal and body, so no request overwrites an in-flight call.
+'''
+
+[[place]]
+action = "DrainTake"
+text = '''/\ pc["drain"] = "idle"'''
+file = "src/trusted_router/storage_gcp_settle_outbox.py"
+old = [
+'''                "AND status='pending' AND (leased_until IS NULL OR leased_until < @now)",''',
+'''        "AND (leased_until IS NULL OR leased_until < @now) "''',
+]
+new = [
+'''                "AND status='pending'",''',
+'''        ""''',
+]
+test = "tests/conformance/test_async_settle_native.py::test_native_claim_skips_actively_leased_row"
+emulator = true
+
+[[place]]
+action = "DrainTake"
+text = '''/\ intent = "pending"'''
+file = "src/trusted_router/storage_gcp_settle_outbox.py"
+old = [
+'''                    "AND status='pending' AND next_attempt_at <= @now "''',
+'''                "AND status='pending' AND (leased_until IS NULL OR leased_until < @now)",''',
+'''        "AND next_attempt_at IS NOT NULL AND status='pending' AND next_attempt_at <= @now "''',
+]
+new = [
+'''                    "AND next_attempt_at <= @now "''',
+'''                "AND (leased_until IS NULL OR leased_until < @now)",''',
+'''        "AND next_attempt_at IS NOT NULL AND next_attempt_at <= @now "''',
+]
+test = "tests/conformance/test_async_settle_native.py::test_native_claim_takes_pending_rows_only"
+emulator = true
+
+[[place]]
+action = "DrainDone"
+text = '''/\ intent = "pending"'''
+file = "src/trusted_router/storage_gcp_settle_outbox.py"
+old = '''    "WHERE authorization_id=@aid AND intent_kind=@kind AND status='pending' "'''
+new = '''    "WHERE authorization_id=@aid AND intent_kind=@kind "'''
+test = "tests/conformance/test_async_settle_native.py::test_native_mark_done_updates_pending_rows_only"
+emulator = true
+
+[[place]]
+action = "DrainDone"
+text = '''/\ row # "open"'''
+file = "src/trusted_router/services/settle_outbox_apply.py"
+old = '''    if auth.settled:
+        return _leased_ended_already(auth, success=success)'''
+new = '''    if True:
+        return _leased_ended_already(auth, success=success)'''
+test = "tests/test_fastpath_pilot_route.py::test_the_drain_parks_an_undecided_leased_intent_without_spending_an_attempt"
+
+[[place]]
+action = "ReaperTake"
+text = '''/\ pc["reaper"] = "idle"'''
+file = "src/trusted_router/services/settle_outbox_drain.py"
+old = '''        if not acquired:
+            logger.info("fastpath leased reap already running; skipping")'''
+new = '''        if False:
+            logger.info("fastpath leased reap already running; skipping")'''
+test = "tests/test_fastpath_streams_terminals.py::test_second_leased_pass_returns_at_once_while_first_runs"
+
+[[place]]
+action = "Decide"
+text = '''/\ pc[p] = "ask"'''
+outside = '''
+An owner decides a terminal only inside Lease.terminal when serving an incoming Settle or Refund call from frontdoor.Local.Terminal; read-only Decided calls never decide.
+'''
+
+[[place]]
+action = "Decide"
+text = '''/\ decided = "none"'''
+file = "fastpath/internal/owner/requests.go"
+old = [
+'''	if d := l.decided[auth]; d != nil {''',
+'''	delete(l.holds, auth)
+	heap.Remove(&l.ends, h.endIndex)
+''',
+]
+new = [
+'''	if d := l.decided[auth]; d != nil && false {''',
+'''''',
+]
+test = "fastpath/internal/owner TestTheFirstTerminalWins"
+emulator = true
+
+[[place]]
+action = "Decide"
+text = '''/\ decided = "none"'''
+file = "fastpath/internal/auditor/member.go"
+old = [
+'''	case record.Settle, record.Refund, record.Reap, record.Release:
+		if !l.winners[r.Auth] {''',
+'''func (l *Lease) terminal(r record.Record, prep preparedRecord) {
+	if !l.winners[r.Auth] {''',
+]
+new = [
+'''	case record.Settle, record.Refund, record.Reap, record.Release:
+		if true {''',
+'''func (l *Lease) terminal(r record.Record, prep preparedRecord) {
+	if true {''',
+]
+test = "fastpath/internal/auditor TestALaterTerminalChargesNothing"
+emulator = true
+
+[[place]]
+action = "Decided"
+text = '''/\ pc[p] = "ask"'''
+outside = '''
+A lease returns its decided answer only as the return value of an in-flight Terminal, Decided or Disposition call, so no idle process receives an answer.
+'''
+
+[[place]]
+action = "Record"
+text = '''/\ pc[p] = "ask"'''
+outside = '''
+FrontDoor.appendTerminal runs only inside an active FrontDoor.Settle or FrontDoor.Refund call using that call's own terminal and body.
+'''
+
+[[place]]
+action = "Record"
+text = '''/\ job[p] \in Terminals'''
+file = "fastpath/internal/store/drain.go"
+old = '''(t.Kind != "settle" && t.Kind != "refund") ||'''
+new = '''false ||'''
+test = "fastpath/internal/store TestAppendRejectsNonTerminalKind"
+emulator = true
+
+[[place]]
+action = "Record"
+text = '''/\ ~closed'''
+file = "fastpath/internal/store/drain.go"
+old = [
+'''		if err != nil || closed {''',
+''' AND state != 'closed'''',
+]
+new = [
+'''		if err != nil {''',
+'''''',
+]
+test = "fastpath/internal/store TestAnAppendToAClosedLeaseIsRefused"
+emulator = true
+
+[[place]]
+action = "Record"
+text = '''/\ ~closed'''
+file = "fastpath/internal/frontdoor/frontdoor.go"
+old = '''	case got.Refused != "":'''
+new = '''	case got.Refused != "" && false:'''
+test = "fastpath/internal/frontdoor TestAClosedLeasesTerminalIsAnsweredFromItsDisposition"
+emulator = true
+
+[[place]]
+action = "Look"
+text = '''/\ decided = "none"'''
+file = "fastpath/internal/frontdoor/frontdoor.go"
+old = '''	case got.Outcome == "" || got.Outcome == string(Pending):'''
+new = '''	case true:'''
+test = "fastpath/internal/frontdoor TestADispositionIsReadByItsEnvelope"
+emulator = true
+
+[[place]]
+action = "Look"
+text = '''/\ decided = "none"'''
+file = "fastpath/internal/store/records.go"
+old = [
+'''					if w.AuthorizationID == authorization {''',
+'''	case found:
+		return d, nil''',
+'''	case lease != nil && lease.State == "closed" && lease.CloseKind.StringVal == "auditor":''',
+]
+new = [
+'''					if false {''',
+'''	case found && false:
+		return d, nil''',
+'''	case false:''',
+]
+test = "fastpath/internal/store TestDispositionAnswersAsTheDesignSays"
+emulator = true
+
+[[place]]
+action = "Won"
+text = '''/\ ans[h] = "settle"'''
+file = "src/trusted_router/services/fastpath_marked.py"
+old = '''        if decision.success and decision.outcome is None:'''
+new = '''        if True:'''
+test = "tests/test_fastpath_marked_settle.py::test_a_hold_reaped_at_a_heartbeat_has_the_reaps_records"
+
+[[place]]
+action = "Won"
+text = '''/\ ans[h] = "settle"'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''            if terminal.kind != "settle":'''
+new = '''            if False:'''
+test = "tests/test_fastpath_marked_settle.py::test_a_refund_that_is_answered_with_a_winner_of_no_kind_is_asked_again"
+
+[[place]]
+action = "Won"
+text = '''/\ ans[h] = "settle"'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''        if terminal.outcome in SETTLED_OUTCOMES and terminal.cost_known:'''
+new = '''        if terminal.cost_known:'''
+test = "tests/test_fastpath_pilot_route.py::test_a_lease_closed_before_the_terminal_records_the_disposition"
+
+[[place]]
+action = "Otherwise"
+text = '''/\ ans[h] \in Ended'''
+file = "src/trusted_router/services/fastpath_marked.py"
+old = [
+'''    if decision.success and decision.outcome is None and decision.ours:''',
+'''        if decision.success and decision.outcome is None:''',
+]
+new = [
+'''    if False:''',
+'''        if False:''',
+]
+test = "tests/test_fastpath_marked_settle.py::test_a_settle_that_won_is_finished_and_leaves_its_records_to_the_auditor"
+
+[[place]]
+action = "Otherwise"
+text = '''/\ ans[h] \in Ended'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''        if terminal.kind != kind:'''
+new = '''        if False:'''
+test = "tests/test_fastpath_marked_settle.py::test_a_refund_whose_settle_won_is_done_with_nothing_written"
+
+[[place]]
+action = "Otherwise"
+text = '''/\ ans[h] \in Ended'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''            if not success:
+                raise SettleWon(f"{kind}: answered with a booking", charge=int(terminal.cost))'''
+new = '''            if False:
+                raise SettleWon(f"{kind}: answered with a booking", charge=int(terminal.cost))'''
+test = "tests/test_fastpath_marked_settle.py::test_a_refund_is_done_as_the_row_of_the_settle_that_won_will_say[True-3-already_settled_with_charge]"
+
+[[place]]
+action = "Keep"
+text = '''/\ job[h] = "refund"'''
+file = "src/trusted_router/routes/internal/gateway.py"
+old = '''    if marked_row:
+        return _settle_marked_authorization('''
+new = '''    if False:
+        return _settle_marked_authorization('''
+test = "tests/test_fastpath_marked_settle.py::test_until_the_lease_decides_the_answer_is_a_retry_and_nothing_is_kept"
+
+[[place]]
+action = "Keep"
+text = '''/\ job[h] = "refund"'''
+file = "src/trusted_router/services/async_settle_handler.py"
+old = '''                if marked is not None:
+                    # What follows protects an intent'''
+new = '''                if False:
+                    # What follows protects an intent'''
+test = "tests/test_fastpath_marked_async_settle.py::test_marked_async_v1_settle_without_decision_answers_sync_required"
+
+[[place]]
+action = "Keep"
+text = '''/\ ans[h] \notin Decisions'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''    if terminal.status == frontdoor.WON:'''
+new = '''    if False:'''
+test = "tests/test_fastpath_marked_settle.py::test_a_refund_of_a_marked_row_is_as_it_was"
+
+[[place]]
+action = "Keep"
+text = '''/\ ans[h] \notin Decisions'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''    elif terminal.status == frontdoor.SETTLED:'''
+new = '''    elif False:'''
+test = "tests/test_fastpath_pilot_route.py::test_a_lease_closed_before_the_terminal_records_the_disposition"
+
+[[place]]
+action = "DrainWon"
+text = '''/\ ans["drain"] = "settle"'''
+file = "src/trusted_router/services/settle_outbox_apply.py"
+old = '''        if marked and isinstance(undecided, fastpath_settle.SettleWon):
+            # As its row says once the auditor has written it (_leased_ended_already).
+            return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE if undecided.charge else ApplyOutcome.ALREADY_RELEASED_FREE'''
+new = '''        if marked:
+            # As its row says once the auditor has written it (_leased_ended_already).
+            return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE if getattr(undecided, "charge", 0) else ApplyOutcome.ALREADY_RELEASED_FREE'''
+test = "tests/test_fastpath_marked_settle.py::test_a_refund_that_is_answered_with_a_winner_of_no_kind_is_asked_again"
+
+[[place]]
+action = "DrainWon"
+text = '''/\ ans["drain"] = "settle"'''
+file = "src/trusted_router/services/settle_outbox_apply.py"
+old = '''        if marked and decision.success and decision.outcome is None:'''
+new = '''        if marked:'''
+test = "tests/test_fastpath_marked_settle.py::test_the_drain_writes_a_marked_rows_refund"
+
+[[place]]
+action = "DrainOtherwise"
+text = '''/\ ans["drain"] \in Ended'''
+file = "src/trusted_router/services/settle_outbox_apply.py"
+old = '''        if marked and decision.success and decision.outcome is None:'''
+new = '''        if False:'''
+test = "tests/test_fastpath_marked_settle.py::test_a_settles_intent_left_by_a_process_that_reads_no_mark_is_the_auditors_too"
+
+[[place]]
+action = "DrainOtherwise"
+text = '''/\ ans["drain"] \in Ended'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''        if terminal.kind != kind:'''
+new = '''        if False:'''
+test = "tests/test_fastpath_marked_settle.py::test_a_refund_is_done_as_the_row_of_the_settle_that_won_will_say[False-3-already_settled_with_charge]"
+
+[[place]]
+action = "DrainLeave"
+text = '''/\ pc["drain"] = "asked"'''
+outside = '''
+_apply_leased calls fastpath_settle.forward_terminal synchronously and returns PARK_LEASED_UNDECIDED only after that call returns or raises Undecided.
+'''
+
+[[place]]
+action = "DrainLeave"
+text = '''/\ ans["drain"] \notin Decisions'''
+file = "src/trusted_router/services/settle_outbox_apply.py"
+old = '''        if marked and isinstance(undecided, fastpath_settle.SettleWon):'''
+new = '''        if False:'''
+test = "tests/test_fastpath_marked_settle.py::test_a_refund_whose_settle_won_is_done_with_nothing_written"
+
+[[place]]
+action = "DrainLeave"
+text = '''/\ ans["drain"] \notin Decisions'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = [
+'''    if terminal.status == frontdoor.WON:''',
+'''    elif terminal.status == frontdoor.SETTLED:''',
+]
+new = [
+'''    if False:''',
+'''    elif False:''',
+]
+test = "tests/test_fastpath_pilot_route.py::test_the_drain_finishes_a_leased_intent_the_front_door_decides_later"
+
+[[place]]
+action = "GiveUp"
+text = '''/\ intent = "pending"'''
+file = "src/trusted_router/storage_gcp_settle_outbox.py"
+old = [
+'''                if live is None or live.status != "pending":''',
+'''                    transaction.execute_sql(
+                        "SELECT attempts, lease_owner, reservation_id FROM tr_settle_outbox "
+                        "WHERE authorization_id=@aid AND intent_kind=@kind AND status='pending'",''',
+'''                "AND intent_kind=@kind AND status='pending' "''',
+]
+new = [
+'''                if live is None:''',
+'''                    transaction.execute_sql(
+                        "SELECT attempts, lease_owner, reservation_id FROM tr_settle_outbox "
+                        "WHERE authorization_id=@aid AND intent_kind=@kind",''',
+'''                "AND intent_kind=@kind "''',
+]
+test = "tests/conformance/test_async_settle_native.py::test_native_mark_failure_updates_pending_rows_only"
+emulator = true
+
+[[place]]
+action = "Requeue"
+text = '''/\ intent = "dead"'''
+outside = '''
+A person re-arms a dead intent manually by docs/runbook.md, whose Spanner UPDATE scopes the transition with AND status='dead', and no code re-arms dead intents on its own.
+'''
+
+[[place]]
+action = "ReaperOtherwise"
+text = '''/\ ans["reaper"] \in Ended'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''        elif answer.outcome in REFUNDED_OUTCOMES:
+            finalized'''
+new = '''        elif answer.outcome in (*REFUNDED_OUTCOMES, "settled"):
+            finalized'''
+test = "tests/test_fastpath_marked_settle.py::test_the_reaper_leaves_a_marked_rows_settle_to_the_auditor"
+
+[[place]]
+action = "ReaperLeave"
+text = '''/\ pc["reaper"] = "asked"'''
+outside = '''
+reconcile_reaped calls client.disposition synchronously and pushes the row's expiry only after that call returns or raises FrontDoorUnavailable.
+'''
+
+[[place]]
+action = "ReaperLeave"
+text = '''/\ ans["reaper"] \notin Ended'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''    if answer is not None and answer.status == frontdoor.SETTLED:'''
+new = '''    if answer is not None and False:'''
+test = "tests/test_fastpath_streams_terminals.py::test_a_records_commit_that_lost_to_a_settle_is_skipped_not_an_error"
+
+[[place]]
+action = "AuditorWrite"
+text = '''/\ decided = "settle"'''
+file = "fastpath/internal/auditor/settlerows.go"
+old = '''if winner.Kind != "settle" || !winner.found ||'''
+new = '''if !winner.found ||'''
+test = "fastpath/internal/auditor TestAPacksOtherWinnersAreWorkedBesideItsSettles"
+emulator = true
+
+[[place]]
+action = "AuditorWrite"
+text = '''/\ decided = "settle"'''
+file = "fastpath/internal/store/settlewrite.go"
+old = '''case w.Winner.Kind != "settle" || w.Winner.Charge < 0:'''
+new = '''case w.Winner.Charge < 0:'''
+test = "fastpath/internal/store TestWriteSettlesRefusesABatch"
+emulator = true
+
+[[place]]
+action = "OwnerEnds"
+text = '''/\ seen = "empty"'''
+file = "fastpath/internal/owner/adopt.go"
+old = '''	case len(rows) > 0:
+		_ = l.adopt(rows[0])
+		return false'''
+new = '''	case false:
+		_ = l.adopt(rows[0])
+		return false'''
+test = "fastpath/internal/owner TestTheReaperAdoptsTheHoldsRowFirst"
+emulator = true
+
+[[place]]
+action = "OwnerEnds"
+text = '''/\ seen = "empty"'''
+file = "fastpath/internal/owner/adopt.go"
+old = '''	return !l.let && !l.unadopted && l.withinCutoff(l.o.cfg.Clock())'''
+new = '''	return !l.let && l.withinCutoff(l.o.cfg.Clock())'''
+test = "fastpath/internal/owner TestTheReaperSkipsALeaseThatDecidesNothing"
+emulator = true
+
+[[place]]
+action = "TakeRow"
+text = '''/\ decided = "none"'''
+file = "fastpath/internal/owner/adopt.go"
+old = '''	if l.holds[row.AuthorizationID] == nil {
+		return nil
+	}'''
+new = '''	if false {
+		return nil
+	}'''
+test = "fastpath/internal/owner TestARenewalAdoptsTheFirstRow"
+emulator = true
+
+[[place]]
+action = "TakeRow"
+text = '''/\ decided = "none"'''
+file = "fastpath/internal/owner/requests.go"
+old = '''	delete(l.holds, auth)
+	heap.Remove(&l.ends, h.endIndex)
+'''
+new = ''''''
+test = "fastpath/internal/owner TestARowOfADecidedHoldIsNotAdoptedBesideAnOpenHold"
+emulator = true
+
+[[place]]
+action = "TakeRow"
+text = '''/\ decided = "none"'''
+file = "fastpath/internal/auditor/member.go"
+old = '''	if l.winners[row.AuthorizationID] {
+		return nil
+	}'''
+new = '''	if false {
+		return nil
+	}'''
+test = "fastpath/internal/auditor TestDrainRowsAfterS"
+emulator = true
+
+[[place]]
+action = "Close"
+text = '''/\ decided = "none"'''
+file = "fastpath/internal/store/records.go"
+old = [
+'''					if w.AuthorizationID == authorization {''',
+'''	case found:
+		return d, nil''',
+]
+new = [
+'''					if w.AuthorizationID == authorization && !(l.State == "closed" && l.CloseKind.StringVal == "auditor") {''',
+'''	case found && !(lease != nil && lease.State == "closed" && lease.CloseKind.StringVal == "auditor"):
+		return d, nil''',
+]
+test = "fastpath/internal/store TestDispositionAndPackStrictEmulator"
+emulator = true
+
+[[place]]
+action = "Close"
+text = '''/\ decided = "none"'''
+file = "fastpath/internal/store/commit.go"
+old = '''			for _, w := range r.Winners {
+				mutations = append(mutations, spanner.Delete("tr_lease_hold", spanner.Key{r.Ref.Workspace, r.Ref.LeaseID, w.AuthorizationID}))
+			}'''
+new = ''''''
+test = "fastpath/internal/store TestHoldsGoWithTheirWinners"
+emulator = true
+
+[[place]]
+action = "Close"
+text = '''/\ decided = "none"'''
+file = "fastpath/internal/store/reap.go"
+old = '''		if !holdFound {
+			refused = RefusedNoHold
+			return nil
+		}'''
+new = '''		if !holdFound && false {
+			refused = RefusedNoHold
+			return nil
+		}'''
+test = "fastpath/internal/store TestAReapNeedsItsOpenHold"
+emulator = true
+
+[[place]]
+action = "DropHandlers"
+text = '''/\ row # "open"'''
+outside = '''
+A later router release deletes step 4's zero-reap settle handlers only after the mark's writers are rolled back once no marked row is open, checked by tr_gateway_authorization_by_mark and fastpathctl lease-census per docs/design/fast-admission-terminals.md sections 4.1 and 4.4.
+'''
+
+[[place]]
+action = "DropHandlers"
+text = '''/\ row # "zero"'''
+outside = '''
+A later router release deletes step 4's zero-reap settle handlers only after the zero-reap gate query against tr_gateway_authorization_by_zero_reap returns no row per docs/design/fast-admission-terminals.md section 4.4 and docs/runbooks/fastpath-deploy.md.
+'''

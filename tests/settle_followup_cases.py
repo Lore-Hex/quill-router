@@ -14,6 +14,7 @@ from typing import Any
 from google.cloud.spanner_v1 import KeySet, param_types
 
 from trusted_router import storage_gcp_settle_followups as followups
+from trusted_router.spend_windows import window_floors
 from trusted_router.storage_gcp_settle_followups import (
     Checked,
     Claim,
@@ -382,13 +383,23 @@ def a_batch_at_no_cost_asks_for_no_refill(table: Table) -> None:
 
 
 def batches_on_both_sides_of_midnight_are_two_rows(table: Table) -> None:
-    month = TODAY.replace(day=1)
-    table.batch(windows={("daily", TODAY): 1_200, ("monthly", month): 1_200}, workspace=False)
-    table.now = TOMORROW + dt.timedelta(seconds=1)
-    table.batch(windows={("daily", TOMORROW): 3, ("monthly", month): 1_203}, workspace=False)
-    claims = [table.queue.claim(row.key) for row in table.queue.due(limit=50)]
-    assert {(claim.row.window, claim.row.window_start): claim.row.total for claim in claims if claim} == {
-        ("daily", TODAY): 1_200, ("daily", TOMORROW): 3, ("monthly", month): 1_203}
+    """Nor do two on both sides of a week's or a month's turn share one; what does not
+    turn with them is one."""
+    key = table.key
+    for n, turn in enumerate((dt.datetime(2026, 12, 20, tzinfo=dt.UTC), dt.datetime(2026, 12, 21, tzinfo=dt.UTC),
+                              dt.datetime(2027, 1, 1, tzinfo=dt.UTC))):
+        table.key, table.now = f"{key}-{n}", turn - dt.timedelta(seconds=1)
+        ended, began = window_floors(table.now), window_floors(turn)
+        assert sum(ended[window] != began[window] for window in began) == (1, 2, 2)[n]
+        table.batch(windows={each: 1_200 for each in ended.items()}, workspace=False)
+        table.now = turn + dt.timedelta(seconds=1)
+        table.batch(windows={each: 1_203 if each in ended.items() else 3 for each in began.items()}, workspace=False)
+        claims = [claim for row in table.queue.due(limit=50) if (claim := table.queue.claim(row.key))]
+        assert {(claim.row.window, claim.row.window_start): claim.row.total for claim in claims} == {
+            **{each: 1_200 for each in ended.items()},
+            **{each: 1_203 if each in ended.items() else 3 for each in began.items()}}
+        assert {table.queue.finish(claim, MADE) for claim in claims} == {"finished"}
+    table.key = key
 
 
 def a_check_of_a_window_that_is_no_clocks_ends_too(table: Table) -> None:

@@ -1785,3 +1785,12 @@ def test_the_reaper_leaves_a_marked_rows_settle_to_the_auditor(
     assert told == fastpath_settle.RECONCILED_PENDING
     assert not marked.row().settled and not marked.database.generation_records
     assert "settled_without_intent" not in caplog.text
+
+
+def test_the_drain_writes_a_marked_rows_refund(lease: Lease) -> None:
+    marked = Marked()
+    lease.instead_refund = {"Status": "recorded"}
+    assert _refund(marked)["disposition"] == "intent_durable"
+    lease.instead_refund = None
+    assert _drain(marked) == "done"
+    assert marked.row().settled and marked.row().finalization_outcome == "refunded"

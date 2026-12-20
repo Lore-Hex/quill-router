@@ -765,3 +765,54 @@ def test_sibling_completion_clears_already_armed_retention(
     assert outbox.get(authorization.id, "refund").status == "pending"
     assert database.reservations[reservation_id]["terminal_at"] is None
     assert database.gateway_authorizations[authorization.id]["terminal_at"] is None
+
+
+def test_settle_after_settled_rows_are_deleted_finds_no_row_and_writes_nothing(
+    typed_request_store: tuple[Any, Any],
+) -> None:
+    """Once Spanner's 30-day deletion policy removes the settled rows, a late
+    older-wire settle finds no row (404) and writes no records or charges twice."""
+    store, database = typed_request_store
+    workspace_id = "ws-deleted-after-retention"
+    _seed_credit(store, workspace_id)
+    key = _make_key(store, workspace_id)
+    outcome, authorization = _authorize(
+        store,
+        workspace_id=workspace_id,
+        key_hash=key.hash,
+    )
+    assert outcome == AuthorizeOutcome.ACCEPTED and authorization is not None
+    reservation_id = authorization.credit_reservation_id
+    assert reservation_id is not None
+
+    client = _client()
+    first = client.post(
+        "/v1/internal/gateway/settle",
+        json=_settle_body(authorization.id),
+    )
+    assert first.status_code == 200, first.text
+    assert database.gateway_authorizations[authorization.id]["terminal_at"] is not None
+    assert database.reservations[reservation_id]["terminal_at"] is not None
+    assert database.settle_outbox[(authorization.id, "settle")]["terminal_at"] is not None
+
+    # Simulate Spanner's background row deletion policy removing the settled rows.
+    del database.gateway_authorizations[authorization.id]
+    del database.reservations[reservation_id]
+    database.generation_records.clear()
+    del database.settle_outbox[(authorization.id, "settle")]
+
+    typed_before = copy.deepcopy(database.typed)
+    activity_before = copy.deepcopy(database.operational_analytics_outbox)
+    benchmark_before = copy.deepcopy(database.analytics_outbox)
+
+    replay = client.post(
+        "/v1/internal/gateway/settle",
+        json=_settle_body(authorization.id),
+    )
+    assert replay.status_code == 404, replay.text
+    assert replay.json()["error"]["type"] == "not_found"
+    assert database.typed == typed_before
+    assert database.generation_records == {}
+    assert database.settle_outbox == {}
+    assert database.operational_analytics_outbox == activity_before
+    assert database.analytics_outbox == benchmark_before

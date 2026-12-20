@@ -2135,3 +2135,17 @@ func TestHandoffFullHeartbeatRoundTripMergeAndOldReader(t *testing.T) {
 		t.Fatalf("dark-mode hand-off failed old-reader HoldsDigest: err=%v", err)
 	}
 }
+
+// TestAReleasePastTheCutoffDecidesNothing checks that releaseDue issues no
+// release record once the lease passes its cutoff.
+func TestAReleasePastTheCutoffDecidesNothing(t *testing.T) {
+	f, _ := releaseFixture(t)
+	if _, err := f.lease.Admit(Admission{Estimate: 40, Stream: true, Boot: boot, OpenHeartbeat: true}); err != nil {
+		t.Fatal(err)
+	}
+	f.clock.advance(10 * time.Minute)
+	f.lease.releaseDue(f.clock.Now(), f.owner.cfg.FirstHeartbeat, f.owner.cfg.Grace)
+	if ts := terminals(t, f); len(ts) != 0 || f.lease.Books().Open != 1 {
+		t.Fatalf("releaseDue past the cutoff decided: terminals=%+v open=%d", ts, f.lease.Books().Open)
+	}
+}

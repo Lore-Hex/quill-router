@@ -195,6 +195,45 @@ func TestARowOfADecidedHoldIsNotAdopted(t *testing.T) {
 	if got, b := len(terminals(t, f)), f.lease.Books(); got != n || b.Allocation != before.Allocation {
 		t.Fatalf("a row of a decided hold: %d records, %d before; books %+v, before %+v", got, n, b, before)
 	}
+
+	// Keep another hold open so held room stays positive if decide were called again.
+	f2, sp2, _ := adoptFixture(t)
+	a2 := f2.admit(t, 10, false)
+	_ = f2.admit(t, 10, false)
+	if _, err := f2.lease.Settle(ctx, a2, 4, sum("a2")); err != nil {
+		t.Fatal(err)
+	}
+	sp2.appendRow("lease-1", store.DrainRow{AuthorizationID: a2, RecordID: "d2", Kind: "settle", Charge: 15, Estimate: 10,
+		DoorRaise: 5, Digest: sum("d2")}, start.Add(time.Second))
+	n2, before2 := len(terminals(t, f2)), f2.lease.Books()
+	renew(t, f2)
+	if got, b := len(terminals(t, f2)), f2.lease.Books(); got != n2 || b.Allocation != before2.Allocation {
+		t.Fatalf("a row of a decided hold with another hold open: %d records, %d before; books %+v, before %+v", got, n2, b, before2)
+	}
+}
+
+// TestARowOfADecidedHoldIsNotAdoptedBesideAnOpenHold: with another hold still
+// open keeping the lease's held balance positive, a drain row for a hold the
+// owner already decided publishes no second terminal and leaves the books and
+// outcome unchanged.
+func TestARowOfADecidedHoldIsNotAdoptedBesideAnOpenHold(t *testing.T) {
+	f, sp, _ := adoptFixture(t)
+	ctx := context.Background()
+	a := f.admit(t, 10, false)
+	f.admit(t, 10, false)
+	if _, err := f.lease.Settle(ctx, a, 4, sum("a")); err != nil {
+		t.Fatal(err)
+	}
+	sp.appendRow("lease-1", store.DrainRow{AuthorizationID: a, RecordID: "d1", Kind: "settle", Charge: 15, Estimate: 10,
+		DoorRaise: 5, Digest: sum("d1")}, start.Add(time.Second))
+	n, before := len(terminals(t, f)), f.lease.Books()
+	renew(t, f)
+	if got, b := len(terminals(t, f)), f.lease.Books(); got != n || b.Allocation != before.Allocation {
+		t.Fatalf("a row of a decided hold beside an open hold: %d records, %d before; books %+v, before %+v", got, n, b, before)
+	}
+	if out, ok := f.lease.Decided(ctx, a); !ok || out.Kind != record.Settle || out.Charge != 4 {
+		t.Fatalf("the decided hold's outcome changed: %+v %v", out, ok)
+	}
 }
 
 // TestAnAdoptedRefundCarriesItsBoot: a refund's record names the hold's boot
@@ -1002,5 +1041,97 @@ func TestHeartbeatBetweenDueAndReapBothDirections(t *testing.T) {
 			out, err := f.lease.Settle(ctx, a, 1, sum("late"))
 			assertReapOutcome(t, "final outcome", out, err, 35, false, ptrInt64(hb2Seq), wantSnap)
 		})
+	}
+}
+
+// TestAReapPastTheCutoffDecidesNothing checks that a reap whose full record
+// finishes publishing after the lease passes its cutoff issues no reap record.
+func TestAReapPastTheCutoffDecidesNothing(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		f, _, rec := adoptFixture(t)
+		ctx := context.Background()
+		a := f.admit(t, 100, true)
+		if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20,
+			Basis: []byte("terms")}); err != nil {
+			t.Fatal(err)
+		}
+		renew(t, f)
+		f.clock.advance(2 * time.Minute)
+		hold := make(chan struct{})
+		openHold := sync.OnceFunc(func() { close(hold) })
+		defer openHold()
+		rec.mu.Lock()
+		rec.hold = hold
+		rec.mu.Unlock()
+		reaped := make(chan error, 1)
+		go func() { reaped <- f.owner.Reap(ctx) }()
+		synctest.Wait()
+		if got, _ := rec.published(); len(got) != 1 {
+			t.Fatal("the reap published no full record")
+		}
+		f.clock.advance(9 * time.Minute)
+		openHold()
+		synctest.Wait()
+		select {
+		case err := <-reaped:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("the reap did not end after acknowledgement")
+		}
+		if ts := terminals(t, f); len(ts) != 0 {
+			t.Fatalf("a reap decided past the cutoff: %+v", ts)
+		}
+	})
+}
+
+// TestADecidedHoldIsNotReaped checks that a settled heartbeated hold is not
+// reaped once its heartbeat deadline and grace pass.
+func TestADecidedHoldIsNotReaped(t *testing.T) {
+	f, _, rec := adoptFixture(t)
+	ctx := context.Background()
+	a := f.admit(t, 100, true)
+	_ = f.admit(t, 100, false)
+	if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 10, Running: 20,
+		Basis: []byte("terms")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.lease.Settle(ctx, a, 25, sum("s1")); err != nil {
+		t.Fatal(err)
+	}
+	f.clock.advance(2 * time.Minute)
+	renewAndReap(t, f)
+	if got, _ := rec.published(); len(got) != 0 {
+		t.Fatalf("published reap full record for a settled hold: %v", got)
+	}
+	if ts := terminals(t, f); len(ts) != 1 || ts[0].Kind != record.Settle {
+		t.Fatalf("terminals after reap pass: %+v", ts)
+	}
+}
+
+// TestAdoptionSkipsALeasePastTheCutoff checks that neither adoptDrain nor adopt
+// issues an adopted terminal once the lease passes its cutoff.
+func TestAdoptionSkipsALeasePastTheCutoff(t *testing.T) {
+	f, sp, _ := adoptFixture(t)
+	ctx := context.Background()
+	a := f.admit(t, 10, false)
+	row := store.DrainRow{AuthorizationID: a, RecordID: "d1", Kind: "settle", Charge: 15, Estimate: 10,
+		DoorRaise: 5, Digest: sum("d1")}
+	sp.appendRow("lease-1", row, start.Add(time.Second))
+	f.clock.advance(5 * time.Minute)
+	f.owner.adoptDrain(ctx, f.lease)
+	sp.mu.Lock()
+	reads := len(sp.cursors)
+	sp.mu.Unlock()
+	if reads != 0 {
+		t.Fatalf("adoptDrain read the drain log %d times past the cutoff", reads)
+	}
+	before := f.lease.Books()
+	if err := f.lease.adopt(row); !errors.Is(err, ErrPastCutoff) {
+		t.Fatalf("adopt past the cutoff returned %v, want ErrPastCutoff", err)
+	}
+	if ts := terminals(t, f); len(ts) != 0 || f.lease.Books() != before {
+		t.Fatalf("adopt past the cutoff changed state: terminals=%+v books=%+v", ts, f.lease.Books())
 	}
 }

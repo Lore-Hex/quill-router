@@ -1362,6 +1362,64 @@ def test_zero_reap_settle_replayed_after_its_generation_is_deleted(monkeypatch: 
     assert env.db.generation_records == {} and len(_activities(env.db, "ws-v1")) == 1 and len(_benchmarks(env.db)) == 1
 
 
+@pytest.mark.parametrize("had_generation", [False, True], ids=["unrecorded", "recorded"])
+@pytest.mark.parametrize("path", ["storage", "older", "async_sync"])
+def test_zero_reap_mark_goes_with_deleted_authorization_row(
+    monkeypatch: pytest.MonkeyPatch,
+    had_generation: bool,
+    path: str,
+) -> None:
+    """When Spanner deletes a zero-reaped authorization row past its 30-day
+    retention, its zero-reap mark goes with it and later settle calls write and
+    bill nothing."""
+    env = _setup_env(monkeypatch)
+    env.mark_settled(mark=True, terminal_at=FIXED_NOW)
+    expected_gid = generation_id_for_authorization(env.auth.id)
+    if had_generation:
+        env.run_path("older")
+        assert expected_gid in env.db.generation_records
+    assert env.auth.credit_reservation_id is not None
+    assert env.db.gateway_authorizations[env.auth.id]["terminal_at"] is not None
+
+    # Simulate Spanner deleting the settled authorization, reservation, and generation rows.
+    del env.db.gateway_authorizations[env.auth.id]
+    del env.db.reservations[env.auth.credit_reservation_id]
+    env.db.generation_records.pop(expected_gid, None)
+    env.fleet.seen.clear()
+
+    credit_before = copy.deepcopy(env.db.typed[CREDIT_BALANCE_TABLE][(env.auth.workspace_id, 0)])
+    key_before = _key_usage_snapshot(env.db, env.key.hash)
+    activities_before = len(_activities(env.db, "ws-v1"))
+    benchmarks_before = len(_benchmarks(env.db))
+    outbox_before = copy.deepcopy(env.db.settle_outbox)
+
+    if path == "storage":
+        assert (
+            env.store.typed_record_zero_reap_settle(
+                env.auth.id, generation=env.sample_generation(), now=FIXED_NOW,
+            )
+            is None
+        )
+    elif path == "older":
+        with pytest.raises(HTTPException) as exc_info:
+            gateway._settle_gateway_authorization(env.older_body, success=True, settings=env.cfg)
+        assert exc_info.value.status_code == 404
+    else:
+        with pytest.raises(HTTPException) as exc_info:
+            call(env.pair, env.body, synchronous=True)
+        assert exc_info.value.status_code == 503
+
+    assert env.db.gateway_authorizations == {}
+    assert env.db.reservations == {}
+    assert env.db.generation_records == {}
+    assert len(_activities(env.db, "ws-v1")) == activities_before
+    assert len(_benchmarks(env.db)) == benchmarks_before
+    assert env.db.typed[CREDIT_BALANCE_TABLE][(env.auth.workspace_id, 0)] == credit_before
+    assert _key_usage_snapshot(env.db, env.key.hash) == key_before
+    assert env.db.settle_outbox == outbox_before
+    assert env.fleet.seen == []
+
+
 # -- Settled rows WITHOUT the mark behave byte-for-byte as today --------------
 
 

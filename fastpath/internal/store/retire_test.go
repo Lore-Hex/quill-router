@@ -239,6 +239,21 @@ func TestOpenRowKeepsClosedLeaseFromRetiringUntilSettledAndPacksDone(t *testing.
 		t.Fatalf("lease retired while pack 2 pending: %v", at)
 	}
 
+	// Case D: with no open row, neither the close nor a pack's mark retires while a
+	// pack is pending, and the last one's mark does.
+	refD, versionD, readD := withPacks(t, s, 2)
+	closeOf(t, s, refD, versionD, readD)
+	for v := int64(0); v <= 2; v++ {
+		if v > 0 {
+			if ok, err := s.MarkPackDone(ctx, refD, v); err != nil || !ok {
+				t.Fatalf("mark pack %d on refD: %v %v", v, ok, err)
+			}
+		}
+		if at := leaseRetireAt(t, shared, refD); at.Valid != (v == 2) {
+			t.Fatalf("after pack %d of 2, retired: %v", v, at)
+		}
+	}
+
 	// Non-closed or nonexistent leases are not eligible for RetireLease. Give
 	// the open lease an open authorization row and no pending work so that only
 	// the state recheck refuses it before the open-row seek.

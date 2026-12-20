@@ -366,6 +366,14 @@ func TestPendingPacksPageInKeyOrder(t *testing.T) {
 		}
 		cursor = page[0]
 	}
+	// One that is done is in no page.
+	if ok, err := s.MarkPackDone(ctx, refs[1], 1); err != nil || !ok {
+		t.Fatalf("mark the second's: %v %v", ok, err)
+	}
+	page, err := s.PendingPacks(ctx, PendingPack{Ref: LeaseRef{Workspace: ws}}, 2)
+	if want := []PendingPack{{Ref: refs[0], CommitVersion: 1}, {Ref: refs[2], CommitVersion: 1}}; err != nil || !slices.Equal(page, want) {
+		t.Fatalf("with the second's done: %+v %v, want %v", page, err, want)
+	}
 }
 
 // TestStageRecordsAnswersEachInOneTransaction: StageRecords stages, in one

@@ -629,3 +629,18 @@ func TestAppendRecordIDConflictIsAnError(t *testing.T) {
 	}
 	checkLeaseAndDonors(t, s, ref, 12, 2, 12, 0, []int64{0, 0})
 }
+
+// TestAppendRejectsNonTerminalKind: Append only takes front-door terminals
+// (settle and refund), never a reap or an unknown kind.
+func TestAppendRejectsNonTerminalKind(t *testing.T) {
+	s := spikeStore(t)
+	ctx := context.Background()
+	ref := grantLease(t, s, 30, 100)
+	for _, kind := range []string{"reap", "look"} {
+		bad := DrainTerminal{Ref: ref, AuthorizationID: "a1", RecordID: "r-" + kind, Kind: kind, Estimate: 10,
+			Money: []byte(`{"cost":0}`), Cause: "test"}
+		if got, err := s.Append(ctx, bad); err == nil || got != (AppendResult{}) {
+			t.Fatalf("append of kind %q: got %+v %v, want error", kind, got, err)
+		}
+	}
+}
