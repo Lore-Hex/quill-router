@@ -931,7 +931,7 @@ func TestHeartbeatBetweenDueAndReapBothDirections(t *testing.T) {
 	}{
 		{"r2_to_r1", &c1, "ep-1", nil, "", false},
 		{"r1_to_r2", nil, "", &c2, "ep-2", true},
-		{"r2_to_r2", &c1, "ep-1", &c2, "ep-2", true},
+		{"r2_to_r2", &c1, "ep-1", &c2, "ep-1", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

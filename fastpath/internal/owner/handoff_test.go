@@ -315,8 +315,13 @@ func TestAForcedExitHandsOffItsOpenHolds(t *testing.T) {
 	f, sp := releaseFixture(t)
 	ctx := context.Background()
 	a := f.admit(t, 40, true)
-	granted, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 5, Running: 7,
+	first, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 2, Running: 3,
 		Basis: []byte("terms")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	granted, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 5, Running: 7,
+		Echoed: first})
 	if err != nil {
 		t.Fatal(err)
 	}

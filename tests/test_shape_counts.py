@@ -72,7 +72,7 @@ VERDICT = re.compile(
     r"accepted|replay|leased\.accepted|leased\.replay|leased\.owner_unavailable"
     r"|refused\.python\.(other|unknown_authorization|boot_not_accepted|already_terminal|out_of_cohort"
     r"|stale_seq|endpoint_mismatch|usage_regression|usage_exceeds_cap)"
-    r"|refused\.owner\.(other|already_terminal|out_of_cohort|stale_seq)"
+    r"|refused\.owner\.(other|already_terminal|out_of_cohort|stale_seq|endpoint_mismatch|usage_regression)"
     r"|not_taken\.(other|disabled|bad_started_at|bad_usage)"
 )
 
@@ -293,19 +293,22 @@ def test_counts_from_many_threads_are_all_counted_once(logs: list[str]) -> None:
 
 def test_the_tallies_are_named_as_the_log_filters_read_them() -> None:
     assert [counts.metric for counts in shape_counts.ALL] == ["settle_shapes", "heartbeat_verdicts", "leased_wire"]
+    assert [tally.metric for tally in shape_counts.FLUSHER._tallies()] == [
+        "settle_shapes", "heartbeat_verdicts", "leased_wire", "heartbeat_rules",
+    ]
 
 
 def test_the_numbers_are_the_ones_the_runbook_states() -> None:
     """docs/runbooks/fastpath-terminal-counts.md: at most one line per tally a
     minute, at most 500 kinds plus `other`, each line under 3,500 bytes, under
-    10,500 bytes a minute, at most 2 shutdown passes (under 21,000 bytes), and
+    14,000 bytes a minute, at most 2 shutdown passes (under 28,000 bytes), and
     a completed shutdown wait of half a second."""
     assert shape_counts.INTERVAL_SECONDS == 60 and shape_counts.FLUSHER._interval == 60
     assert shape_counts.MAX_NAMES == 500 and all(counts._max_names == 500 for counts in shape_counts.ALL)
     assert shape_counts.LINE_BYTES == 3_500 and shape_counts.SHUTDOWN_SECONDS == 0.5
     assert shape_counts.SHUTDOWN_PASSES == 2 and shape_counts.FLUSHER._shutdown_passes == 2
-    assert shape_counts.PASS_BYTES == 10_500 == len(shape_counts.ALL) * shape_counts.LINE_BYTES
-    assert shape_counts.SHUTDOWN_BYTES == 21_000 == shape_counts.SHUTDOWN_PASSES * shape_counts.PASS_BYTES
+    assert shape_counts.PASS_BYTES == 14_000 == len(list(shape_counts.FLUSHER._tallies())) * shape_counts.LINE_BYTES
+    assert shape_counts.SHUTDOWN_BYTES == 28_000 == shape_counts.SHUTDOWN_PASSES * shape_counts.PASS_BYTES
     assert shape_counts.OLDER_NOT_ADMITTED == "wire=older kind=settle admission=limited"
     assert shape_counts.PREFIX == f"INFO {LOGGER} "
 
@@ -4907,16 +4910,90 @@ def test_a_models_pattern_holds_what_its_fields_say_whatever_is_sent() -> None:
 def test_the_owners_reasons_are_the_ones_the_forward_gives() -> None:
     from trusted_router.services import fastpath_heartbeat
 
-    assert set(fastpath_heartbeat.REJECTION_REASONS.values()) == shape_counts.OWNER_REASONS
+    assert fastpath_heartbeat.OWNER_REASONS == shape_counts.OWNER_REASONS
     assert shape_counts.OWNER_REASONS <= shape_counts.HEARTBEAT_REASONS
     assert shape_counts.HEARTBEATS.names is not None
     beats = shape_counts.HEARTBEATS.names()
-    assert beats("refused.owner.stale_seq") is True and beats("refused.python.usage_regression") is True
+    assert beats("refused.owner.stale_seq") is True
+    assert beats("refused.owner.endpoint_mismatch") is True
+    assert beats("refused.owner.usage_regression") is True
+    assert beats("refused.python.usage_exceeds_cap") is True
     # A reason only Python gives is not the owner's, in the count or the validator.
-    assert beats("refused.owner.usage_regression") is False
-    shape_counts.heartbeat_refused("usage_regression", by="owner")
-    shape_counts.heartbeat_refused("usage_regression", by="python")
-    assert shape_counts.HEARTBEATS.pending() == {"refused.owner.other": 1, "refused.python.usage_regression": 1}
+    assert beats("refused.owner.usage_exceeds_cap") is False
+    shape_counts.heartbeat_refused("usage_exceeds_cap", by="owner")
+    shape_counts.heartbeat_refused("usage_exceeds_cap", by="python")
+    assert shape_counts.HEARTBEATS.pending() == {"refused.owner.other": 1, "refused.python.usage_exceeds_cap": 1}
+
+
+def test_running_totals_are_written_whole_each_minute_and_once_more_at_the_end(
+    logs: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A line that was lost costs nothing: the next one has what it had."""
+    monkeypatch.setattr(shape_counts.time, "time_ns", lambda: 1_788_307_200_123_456_789)
+    rules = shape_counts.HEARTBEAT_RULES
+    head = f"{shape_counts.PREFIX}metric=heartbeat_rules process={shape_counts.PROCESS} "
+    shape_counts.FLUSHER.flush()
+    assert logs == []  # none while nothing is compared
+    assert [rules.add(name) for name in ("arrived", "arrived", "same")] == [1, 2, 1]
+    with monkeypatch.context() as broken:
+        broken.setattr(shape_counts, "emit", lambda _text: 0)
+        shape_counts.FLUSHER.flush()
+    shape_counts.FLUSHER.flush()
+    rules.add("failed")
+    shape_counts.last_lines()  # the flusher is stopped in a test, so this writes nothing
+    shape_counts.FLUSHER.flush()
+    assert logs == [
+        head + 'last=0 at_ms=1788307200123 totals={"arrived":2,"same":1}\n',
+        head + 'last=1 at_ms=1788307200123 totals={"arrived":2,"same":1,"failed":1}\n',
+    ]
+    assert re.fullmatch("[0-9a-f]{16}", shape_counts.PROCESS)
+
+
+def test_nothing_is_counted_between_a_lines_time_and_its_totals(
+    logs: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A day's end falls between two lines. One counted after a line's time and in
+    its totals would be taken out of the day that it is of."""
+    rules = shape_counts.HEARTBEAT_RULES
+    rules.add("arrived")
+    held: list[bool] = []
+
+    def now() -> int:
+        # A count waits for the lock that the line's time is read under: one made
+        # here would never come back.
+        held.append(rules._lock.locked())
+        return 1_788_307_200_123_456_789
+
+    monkeypatch.setattr(shape_counts.time, "time_ns", now)
+    rules.flush()
+    assert held == [True] and not rules._lock.locked()
+    assert logs[0].endswith('at_ms=1788307200123 totals={"arrived":1}\n')
+
+
+def test_a_process_that_compares_tells_of_itself_though_nothing_reached_it(logs: list[str]) -> None:
+    """Without its lines, and its last, an idle one that drained would pass for one
+    that was ended by force."""
+    rules = shape_counts.HEARTBEAT_RULES
+    rules.flush()
+    assert logs == []  # the setting is off, and nothing is said
+    rules.on = True
+    rules.flush()
+    shape_counts.last_lines()
+    rules.flush()
+    assert [line.split(" at_ms=")[0].split(" metric=")[1] for line in logs] == [
+        f"heartbeat_rules process={shape_counts.PROCESS} last=0", f"heartbeat_rules process={shape_counts.PROCESS} last=1",
+    ]
+    assert all(line.endswith(" totals={}\n") for line in logs)
+    rules.clear()
+    assert not rules.on and not rules.last
+
+
+def test_the_longest_totals_fit_their_line(logs: list[str]) -> None:
+    rules = shape_counts.HEARTBEAT_RULES
+    for name in ("arrived", "other", *shape_counts.HEARTBEAT_RULE_ENDS):
+        rules._totals[name] = (1 << 63) - 1
+    shape_counts.FLUSHER.flush()
+    assert len(logs) == 1 and len(logs[0].encode("ascii")) < shape_counts.LINE_BYTES
 
 
 def test_a_count_line_never_reaches_a_logger_or_the_drain_workers_filter(

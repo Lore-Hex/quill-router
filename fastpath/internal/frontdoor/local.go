@@ -63,23 +63,32 @@ func (l *Local) Authorize(req OwnerAuthorize) OwnerAdmitted {
 	return OwnerAdmitted{Status: Admitted, Envelope: sealed, EndOfLife: got.EndOfLife}
 }
 
-// Heartbeat hands a heartbeat to its lease. Every answer other than the
-// owner's own, a lease it does not hold or a heartbeat it could not take, is
-// Retry, which stops the stream.
+// Heartbeat hands a heartbeat or a check to its lease. Every answer other
+// than the owner's own, a lease it does not hold or a heartbeat it could not
+// take, is Retry, which stops the stream. Hold is included only when Tell or
+// Check was requested and the owner found the open hold and answered
+// accepted, stale or rejected.
 func (l *Local) Heartbeat(ctx context.Context, req OwnerHeartbeat) HeartbeatAnswer {
 	lease, ok := l.owner.Lease(req.Lease)
 	if !ok {
 		return HeartbeatAnswer{Status: Retry}
 	}
-	deadline, err := lease.Heartbeat(ctx, req.Auth, owner.HeartbeatOf{GatewaySeq: req.GatewaySeq, Hash: req.Hash,
+	res, err := lease.HeartbeatWith(ctx, req.Auth, owner.HeartbeatOf{GatewaySeq: req.GatewaySeq, Hash: req.Hash,
 		Usage: req.Usage, Running: req.Running, Echoed: req.Echoed, EchoGranted: req.EchoGranted, Basis: req.Basis,
-		Counts: req.Counts, Endpoint: req.Endpoint})
+		Counts: req.Counts, Endpoint: req.Endpoint, Check: req.Check})
+	var hold *HeartbeatHold
+	if (req.Tell || req.Check) && res.Hold != nil {
+		hold = &HeartbeatHold{Before: res.Hold.Before, Rule: res.Hold.Rule, Counts: res.Hold.Counts,
+			Endpoint: res.Hold.Endpoint}
+	}
 	switch {
 	case err == nil:
-		return HeartbeatAnswer{Status: Accepted, Deadline: deadline}
+		return HeartbeatAnswer{Status: Accepted, Deadline: res.Deadline, Hold: hold}
 	case errors.Is(err, owner.ErrStale):
-		return HeartbeatAnswer{Status: Stale}
-	case errors.Is(err, owner.ErrRejected), errors.Is(err, owner.ErrUnknownHold):
+		return HeartbeatAnswer{Status: Stale, Hold: hold}
+	case errors.Is(err, owner.ErrRejected):
+		return HeartbeatAnswer{Status: Rejected, Hold: hold}
+	case errors.Is(err, owner.ErrUnknownHold):
 		return HeartbeatAnswer{Status: Rejected}
 	case errors.Is(err, owner.ErrDeadlinePassed):
 		return HeartbeatAnswer{Status: DeadlinePassed}
