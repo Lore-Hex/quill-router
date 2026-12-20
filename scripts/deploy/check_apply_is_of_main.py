@@ -24,9 +24,10 @@ never is (infra/tools/release_scope.py).
 
 The check does not know why a run is of an earlier commit, and asks the same
 of one that somebody started again long after its own change was applied. The
-run that is asked for applies whatever main has then, a restricted release
-that its own check refused and that was left on main as well (infra/README.md
-says what is done with such a release first). So does a run that a person
+run that is asked for plans whatever main has then, with nothing to restrict
+it: a restricted release that its own check refused and that was left on main
+is in its plan as well (infra/README.md says what is done with such a release
+first). So does a run that a person
 starts because a message of this check says to, and main may have changed
 since the message was written: both messages say what is done first (FIRST).
 
