@@ -214,7 +214,11 @@ from trusted_router.pricing import (  # noqa: F401 - re-exported for back-compat
     customer_fixed_price_microdollars,
     select_price_tier,
 )
-from trusted_router.provider_contracts import GCP_NATIVE_SPEECH, PREPAID_PROVIDER_HOLD_REASONS
+from trusted_router.provider_contracts import (
+    GCP_NATIVE_SPEECH,
+    PREPAID_PROVIDER_HOLD_REASONS,
+    STEALTH_RED_DOLPHIN,
+)
 from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.request_capabilities import normalize_request_capabilities
 from trusted_router.speech import SPEECH_MODELS
@@ -999,9 +1003,34 @@ _DECISION_MODELS = _decision_models()
 _INGESTED_MODELS, _INGESTED_ENDPOINTS = _ingested_models_and_endpoints(
     at=CATALOG_RESOLVED_AT,
 )
+
+
+def _red_dolphin_settlement_route() -> tuple[Model, ModelEndpoint]:
+    # A pre-rename authorization must keep its original $0.01/M rate, even
+    # if the sponsored successor expires or disappears before settlement.
+    rate = 10_000
+    tiers = _flat_tier(rate, rate, None)
+    model = Model(
+        id=STEALTH_RED_DOLPHIN, name="Red Dolphin", provider="stealth",
+        upstream_id=STEALTH_RED_DOLPHIN, context_length=262_144, byok_available=False,
+        supported_parameters=("max_tokens",),
+        prompt_price_microdollars_per_million_tokens=rate,
+        completion_price_microdollars_per_million_tokens=rate,
+        published_prompt_price_microdollars_per_million_tokens=rate,
+        published_completion_price_microdollars_per_million_tokens=rate,
+        price_tiers=tiers, published_price_tiers=tiers,
+    )
+    return model, replace(
+        _endpoint(model, usage_type="Credits"), supported_parameters=model.supported_parameters,
+        price_tiers=tiers, published_price_tiers=tiers, max_completion_tokens=262_144,
+    )
+
+
 # Old holds can outlive a provider's listing. Keep their exact model and
 # endpoint outside MODELS and MODEL_ENDPOINTS, even for the last host.
-DELISTED_CHAT_SETTLEMENT_ROUTES: dict[str, tuple[Model, ModelEndpoint]] = {}
+DELISTED_CHAT_SETTLEMENT_ROUTES: dict[str, tuple[Model, ModelEndpoint]] = {
+    f"{STEALTH_RED_DOLPHIN}@stealth/prepaid": _red_dolphin_settlement_route(),
+}
 # The same for rows held for another reason. Their tariff can change while
 # held, so it never prices a settlement: a refund charges nothing, and a
 # settlement needs the prices its authorization froze.

@@ -648,7 +648,7 @@ def test_native_decision_origin_contract_is_byte_identical(
     ("us-central1", {"usage": "byok"}, 400),
 ])
 def test_onton_neural_pinned_open_credits_only(monkeypatch, caplog, tmp_path, region, extra, expected):
-    model = "stealth/red-dolphin"
+    model = "stealth/eliza-quark"
     serve_committed_route(monkeypatch, tmp_path, f"{model}@stealth/prepaid")
     case = {"model": model, "route_type": "chat.completions", "region": region,
             "provider": {"only": ["stealth"], "allow_fallbacks": False, "usage": "credits", **extra}}
