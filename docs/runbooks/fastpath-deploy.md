@@ -712,14 +712,18 @@ gates against the hours before it, using
 - The comparison: no `fastpath.settle_differs` line on either node.
 
 The comparison's counted day is a day at `100`, since a settle that does not
-pass the edge is not compared. Read both nodes' lines of that day:
+pass the edge is not compared. Read both nodes' lines of that day, from ten minutes
+before it to ten minutes after it (`fastpath edge settles total:`, each node's totals
+since its process started, and `fastpath.settle_apart`):
 
 ```bash
 python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:00Z NODE_A.log NODE_B.log
 ```
 
-It exits 0 only if every settle that arrived has both its lines, none differs
-or failed, and at least 1,000 were compared. Only then go on to step 11
+It exits 0 only if every settle that arrived has its end, none differs or failed,
+each that was counted apart has its line, and at least 1,000 were compared. It names
+a process whose totals stop without `last=1`: see in the node's journal what ended
+it, and if that was no settle's doing, say so with `--explained PROCESS`. Only then go on to step 11
 (`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and `TR_FASTPATH_EDGE_SETTLE_PERCENT`
 in `scripts/deploy/rollout.sh`).
 

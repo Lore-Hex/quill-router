@@ -317,8 +317,8 @@ func (s *settles) compareWinner(job *settleJob, authID string, pyStatus int, ask
 			job.req.finish(authID, "same")
 			return
 		}
-		// comparison_ended is written once before record diff lookup so a read
-		// failure or panic in Records does not change the recorded end.
+		// The end is counted before the records are looked up, so that a failed
+		// read of them does not change it.
 		job.req.finish(authID, "differs")
 		s.recordDiffNow(authID, pyStatus, ask.Settle.Envelope, ask.Settle.Row.Lease, ask.Settle.Full, disp.Digest)
 	}

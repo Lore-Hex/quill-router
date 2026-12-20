@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/asyncsettle"
@@ -37,6 +36,7 @@ const (
 	maxRecordDiffTries      = 5
 	maxDiffMembers          = 8
 	maxSettleReasons        = 64
+	settlesTotalPrefix      = "fastpath edge settles total: metric=edge_settles "
 	settleAnswerWait        = 30 * time.Second
 	settleDispositionWait   = 2 * time.Second
 )
@@ -90,16 +90,22 @@ type settles struct {
 	logf            func(string, ...any)
 	every           time.Duration
 	process         string
-	seq             atomic.Uint64
 	slots           chan struct{}
 	inflight        sync.WaitGroup
 	answerWait      time.Duration
 	dispositionWait time.Duration
 
-	mu       sync.Mutex
-	period   settleTally
+	mu     sync.Mutex
+	period settleTally
+	// totals is what this process's settles came to since it started, each
+	// counted as it arrives and by one word as it ends (docs/design/
+	// fast-admission-terminals.md, section 8.1, "A day that counts").
+	totals   map[string]int64
 	pending  []pendingRecordDiff
 	retrying int
+
+	// ended, if set, is told of each settle's end, by its number: a test's.
+	ended func(number int64, authID, end string)
 }
 
 func newSettles(cfg SettleConfig, clock func() time.Time, logf func(string, ...any),
@@ -133,36 +139,53 @@ func newSettles(cfg SettleConfig, clock func() time.Time, logf func(string, ...a
 		answerWait:      settleAnswerWait,
 		dispositionWait: max(settleDispositionWait, cfg.ReadWithin),
 		period:          newSettleTally(),
+		totals:          map[string]int64{},
 	}, nil
 }
 
-// settleReq writes a request's comparison_ended line and counts its end once.
+// settleReq counts one request's end, the first that is said.
 type settleReq struct {
-	s       *settles
-	num     uint64
-	arrived time.Time
-	once    sync.Once
+	s      *settles
+	number int64
+	once   sync.Once
 }
 
-func (s *settles) beginRequest(at time.Time) *settleReq {
+func (s *settles) beginRequest() *settleReq {
 	s.inflight.Add(1)
 	s.mu.Lock()
 	s.period.arrived++
+	s.totals["arrived"]++
+	number := s.totals["arrived"]
 	s.mu.Unlock()
-	num := s.seq.Add(1)
-	s.logf("fastpath.comparison_arrived of=settle process=%s number=%d", s.process, num)
-	return &settleReq{s: s, num: num, arrived: at}
+	return &settleReq{s: s, number: number}
 }
 
+// finish counts what the request came to. One that was neither compared nor out
+// of the comparison's scope has a line of its own too, with its number among its
+// process's of that word, so that a line that is lost is seen by the totals.
 func (r *settleReq) finish(authID, end string) {
 	r.once.Do(func() {
 		if authID == "" {
 			authID = "-"
 		}
-		r.s.recordEnd(end)
-		r.s.logf("fastpath.comparison_ended of=settle process=%s number=%d arrived_ms=%d authorization_id=%s end=%s",
-			r.s.process, r.num, r.arrived.UnixMilli(), authID, end)
+		word, number := r.s.recordEnd(end)
+		if settleApart(word) {
+			r.s.logf("fastpath.settle_apart process=%s end=%s number=%d authorization_id=%s",
+				r.s.process, word, number, authID)
+		}
+		if r.s.ended != nil {
+			r.s.ended(r.number, authID, end)
+		}
 	})
+}
+
+func settleApart(word string) bool {
+	head, _, _ := strings.Cut(word, ".")
+	switch head {
+	case "undecided", "unanswered", "lost", "expired", "no_verdict", "gap", "failed":
+		return true
+	}
+	return false
 }
 
 func (s *settles) countWire(wire string, noRules bool) {
@@ -174,9 +197,12 @@ func (s *settles) countWire(wire string, noRules bool) {
 	s.mu.Unlock()
 }
 
-func (s *settles) recordEnd(end string) {
+// recordEnd counts an end, and says the word that the totals have it by and how
+// many of that word there are now.
+func (s *settles) recordEnd(end string) (word string, number int64) {
 	head, rest, hasDot := strings.Cut(end, ".")
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.period.ends[head]++
 	if hasDot {
 		if _, exists := s.period.reasons[rest]; !exists && len(s.period.reasons) >= maxSettleReasons {
@@ -188,7 +214,12 @@ func (s *settles) recordEnd(end string) {
 	if end == "answered" {
 		s.period.answered++
 	}
-	s.mu.Unlock()
+	word = end
+	if _, exists := s.totals[word]; hasDot && !exists && len(s.totals) >= maxSettleReasons {
+		word = head + ".other"
+	}
+	s.totals[word]++
+	return word, s.totals[word]
 }
 
 func (s *settles) acquire() bool {
@@ -213,31 +244,40 @@ func (s *settles) run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			s.retryPendingDiffs(false)
-			s.flush()
+			s.flush(false)
 		}
 	}
 }
 
-// WaitSettles waits for every settle that arrived to have its last line, then
-// writes the differences that still waited for a record and the period's last
-// counts. It is called at shutdown, as WaitDecideShadow is: once the edge's
+// WaitSettles waits for every settle that arrived to have its end, then writes the
+// differences that still waited for a record, the period's last counts and the
+// totals, with last=1 to say that nothing comes after them. It is called at shutdown, as WaitDecideShadow is: once the edge's
 // handlers have returned, so that none can begin another settle, and before the
 // store's client closes.
 func (e *Edge) WaitSettles() {
 	if s := e.settles; s != nil {
 		s.inflight.Wait()
 		s.retryPendingDiffs(true)
-		s.flush()
+		s.flush(true)
 	}
 }
 
-func (s *settles) flush() {
+// flush writes the period's counts, which start again, and the totals, which are
+// whole in every line: the next has what a lost one had.
+func (s *settles) flush(last bool) {
 	s.mu.Lock()
 	p := s.period
 	s.period = newSettleTally()
+	totals := jsonOf(s.totals)
 	s.mu.Unlock()
 	s.logf("fastpath edge settles: arrived=%d answered=%d wires=%s ends=%s reasons=%s",
 		p.arrived, p.answered, jsonOf(p.wires), jsonOf(p.ends), jsonOf(p.reasons))
+	ended := 0
+	if last {
+		ended = 1
+	}
+	s.logf(settlesTotalPrefix+"process=%s last=%d at_ms=%d totals=%s",
+		s.process, ended, s.clock().UnixMilli(), totals)
 }
 
 func settleWire(h http.Header) string {
@@ -304,7 +344,7 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request) bool {
 	at := e.cfg.Clock()
 	snap := e.snapshot()
 	admitter := e.Admitter()
-	req := s.beginRequest(at)
+	req := s.beginRequest()
 	handedOff := false
 	defer func() {
 		if !handedOff {

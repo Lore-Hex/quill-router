@@ -19,7 +19,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -593,6 +592,8 @@ type settleHarness struct {
 	pyMu     sync.Mutex
 	pyFn     func(w http.ResponseWriter, r *http.Request)
 	pySeen   []seen
+	// ends is each settle's ends, by its number as it arrived.
+	ends     map[int64][]map[string]string
 	boots    *boots
 	bootPriv ed25519.PrivateKey
 }
@@ -715,6 +716,14 @@ func newSettleHarness(t *testing.T, c settleVectorCase, cfgMut func(*Config),
 	}
 	h.holder.Bind(h.admitter)
 	h.edge = e
+	h.ends = map[int64][]map[string]string{}
+	if e.settles != nil {
+		e.settles.ended = func(number int64, authID, end string) {
+			h.pyMu.Lock()
+			h.ends[number] = append(h.ends[number], map[string]string{"authorization_id": authID, "end": end})
+			h.pyMu.Unlock()
+		}
+	}
 	edgeSrv, edgePipe := newPipeServer(10102, false, nil, e)
 	h.server = edgeSrv
 	h.client = &http.Client{Transport: &http.Transport{DisableCompression: true, DialContext: edgePipe.dial}}
@@ -783,52 +792,51 @@ func (h *settleHarness) linesWith(prefix string) []string {
 	return h.logs.with(prefix)
 }
 
+// assertPairs holds the totals to one end for each settle that arrived, and each
+// end counted apart to its numbered line, and returns the ends as they arrived.
 func (h *settleHarness) assertPairs(t *testing.T) []map[string]string {
 	t.Helper()
-	arrived := h.linesWith("fastpath.comparison_arrived ")
-	ended := h.linesWith("fastpath.comparison_ended ")
-	if len(arrived) != len(ended) {
-		t.Fatalf("arrived %d != ended %d\narrived=%v\nended=%v", len(arrived), len(ended), arrived, ended)
+	h.pyMu.Lock()
+	ends := maps.Clone(h.ends)
+	h.pyMu.Unlock()
+	s := h.edge.settles
+	s.mu.Lock()
+	totals := maps.Clone(s.totals)
+	s.mu.Unlock()
+	want := map[string]int64{}
+	if len(ends) > 0 {
+		want["arrived"] = int64(len(ends))
 	}
-	hex16 := regexp.MustCompile(`^[0-9a-f]{16}$`)
-	var proc string
-	arrNums := map[string]int{}
-	for i, l := range arrived {
+	out := make([]map[string]string, 0, len(ends))
+	var apart []string
+	for number := int64(1); number <= int64(len(ends)); number++ {
+		said := ends[number]
+		if len(said) != 1 {
+			t.Fatalf("settle %d of %d ended %d times: %v", number, len(ends), len(said), ends)
+		}
+		want[said[0]["end"]]++
+		if settleApart(said[0]["end"]) {
+			apart = append(apart, said[0]["end"]+" "+said[0]["authorization_id"])
+		}
+		out = append(out, said[0])
+	}
+	if !maps.Equal(totals, want) {
+		t.Fatalf("totals %v, want %v", totals, want)
+	}
+	var told []string
+	numbers := map[string]int{}
+	for _, l := range h.linesWith("fastpath.settle_apart ") {
 		f := logFields(l)
-		if f["of"] != "settle" || !hex16.MatchString(f["process"]) {
-			t.Fatalf("bad arrived line: %q", l)
+		numbers[f["end"]]++
+		if len(f) != 4 || f["process"] != s.process || f["number"] != strconv.Itoa(numbers[f["end"]]) {
+			t.Fatalf("line %q, want number %d of its word", l, numbers[f["end"]])
 		}
-		if proc == "" {
-			proc = f["process"]
-		} else if f["process"] != proc {
-			t.Fatalf("process changed: %q vs %q", proc, f["process"])
-		}
-		wantNum := strconv.Itoa(i + 1)
-		if f["number"] != wantNum {
-			t.Fatalf("arrived number %q, want %q: %q", f["number"], wantNum, l)
-		}
-		arrNums[f["number"]]++
+		told = append(told, f["end"]+" "+f["authorization_id"])
 	}
-	endByNum := map[string]map[string]string{}
-	for _, l := range ended {
-		f := logFields(l)
-		if f["of"] != "settle" || f["process"] != proc || f["arrived_ms"] == "" ||
-			f["authorization_id"] == "" || f["end"] == "" {
-			t.Fatalf("bad ended line: %q", l)
-		}
-		if _, dup := endByNum[f["number"]]; dup {
-			t.Fatalf("duplicate ended line for number %s: %v", f["number"], ended)
-		}
-		endByNum[f["number"]] = f
-	}
-	out := make([]map[string]string, len(arrived))
-	for i := range arrived {
-		num := strconv.Itoa(i + 1)
-		f, ok := endByNum[num]
-		if !ok {
-			t.Fatalf("missing ended line for number %s", num)
-		}
-		out[i] = f
+	slices.Sort(apart)
+	slices.Sort(told)
+	if !slices.Equal(apart, told) {
+		t.Fatalf("told of %v, want %v", told, apart)
 	}
 	return out
 }
@@ -1123,7 +1131,7 @@ func TestSettleVectors(t *testing.T) {
 					if diffs := h.linesWith("fastpath.settle_differs "); len(diffs) != 0 {
 						t.Fatalf("unexpected differs: %v", diffs)
 					}
-					h.edge.settles.flush()
+					h.edge.settles.flush(false)
 					lines := parsedLines(t, h.logs)
 					if len(lines) != 1 || lines[0].Of != CountsSettles || lines[0].Counts["arrived"] != 1 ||
 						lines[0].Counts["answered"] != 0 || lines[0].ByName["ends"]["same"] != 1 ||
@@ -1483,7 +1491,7 @@ func TestSettleComparisonEndsAndDiffers(t *testing.T) {
 			if got := <-slowDone; string(got) != base.Expect.Ask.Won {
 				t.Fatalf("slow python answer changed: %q", got)
 			}
-			// No duplicate comparison_ended after Python finally finishes.
+			// It has no second end once Python finishes after all.
 			h.assertPairs(t)
 		})
 	})
@@ -1711,8 +1719,7 @@ func TestSettleTwoLinesInEveryWayARequestEnds(t *testing.T) {
 				t.Fatalf("status %d, want 400", rec.Code)
 			}
 			ended := h.assertPairs(t)
-			if ended[0]["end"] != "failed.body" || ended[0]["authorization_id"] != "-" ||
-				ended[0]["arrived_ms"] != strconv.FormatInt(base.Now*1000, 10) {
+			if ended[0]["end"] != "failed.body" || ended[0]["authorization_id"] != "-" {
 				t.Fatalf("ended=%+v", ended[0])
 			}
 			if len(h.pyRequests()) != 0 {
@@ -1891,16 +1898,6 @@ func TestSettleTwoLinesInEveryWayARequestEnds(t *testing.T) {
 			ended := h.assertPairs(t)
 			if len(ended) != 3 {
 				t.Fatalf("got %d ended", len(ended))
-			}
-			for _, l := range h.linesWith("fastpath.comparison_arrived ") {
-				if f := logFields(l); len(f) != 3 {
-					t.Fatalf("unexpected fields in arrived line: %q", l)
-				}
-			}
-			for _, l := range h.linesWith("fastpath.comparison_ended ") {
-				if f := logFields(l); len(f) != 6 {
-					t.Fatalf("unexpected fields in ended line: %q", l)
-				}
 			}
 			all := h.logs.all()
 			for _, forbidden := range []string{"key-vec-1", "Fixture Provider", "billing_snapshot", "settlement_ticket", "1000"} {
@@ -2081,7 +2078,7 @@ func TestSettleWiresAndRouting(t *testing.T) {
 		if len(ended) != 1 || ended[0]["end"] != "same" {
 			t.Fatalf("only the hop-by-hop-boot async-v1 should arrive: %+v", ended)
 		}
-		h.edge.settles.flush()
+		h.edge.settles.flush(false)
 		lines := parsedLines(t, h.logs)
 		if len(lines) != 1 || lines[0].Of != CountsSettles {
 			t.Fatalf("counts lines: %+v", lines)
@@ -2136,7 +2133,7 @@ func TestSettleAtOnceNeverWaits(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || string(body) != base.Expect.Ask.Won {
 			t.Fatalf("busy request disturbed python: %d %q", resp.StatusCode, body)
 		}
-		ended := h.linesWith("fastpath.comparison_ended ")
+		ended := h.linesWith("fastpath.settle_apart ")
 		if len(ended) != 1 || logFields(ended[0])["end"] != "failed.busy" ||
 			logFields(ended[0])["authorization_id"] != "-" {
 			t.Fatalf("expected immediate failed.busy, got %v", ended)
@@ -2202,11 +2199,11 @@ func TestWaitSettlesWaitsForArrivedRequests(t *testing.T) {
 		synctest.Wait()
 		select {
 		case <-waited:
-			t.Fatal("WaitSettles returned before comparison_ended was written")
+			t.Fatal("WaitSettles returned before the settle had its end")
 		default:
 		}
-		if len(h.linesWith("fastpath.comparison_ended ")) != 0 {
-			t.Fatal("comparison_ended written while disposition was still blocked")
+		if lines := h.linesWith(settlesTotalPrefix); len(lines) != 0 {
+			t.Fatalf("the last totals were written with a settle still open: %q", lines)
 		}
 
 		unblock()
@@ -2220,7 +2217,75 @@ func TestWaitSettlesWaitsForArrivedRequests(t *testing.T) {
 			lines[0].ByName["ends"]["same"] != 1 {
 			t.Fatalf("final flush counts: %+v", lines)
 		}
+		wantTotal := settlesTotalPrefix + "process=" + h.edge.settles.process + " last=1 at_ms=" +
+			strconv.FormatInt(base.Now*1000, 10) + ` totals={"arrived":1,"same":1}`
+		if got := h.linesWith(settlesTotalPrefix); len(got) != 1 || got[0] != wantTotal {
+			t.Fatalf("last totals %q, want %q", got, wantTotal)
+		}
 	})
+}
+
+// TestSettleTotalsAreWholeInEachLine: a minute's line has all that the process
+// counted since it started, so that the next one has what a lost one had, while
+// the counts beside it are the minute's alone.
+func TestSettleTotalsAreWholeInEachLine(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	bubble.Test(t, func(t *testing.T) {
+		h := newSettleHarness(t, base, nil, nil, nil)
+		s := h.edge.settles
+		totals := func() map[string]string {
+			return logFields(h.linesWith(settlesTotalPrefix)[len(h.linesWith(settlesTotalPrefix))-1])
+		}
+		s.flush(false)
+		if f := totals(); f["totals"] != "{}" || f["last"] != "0" || f["metric"] != "edge_settles" {
+			t.Fatalf("before any settle: %v", f)
+		}
+		h.post(t, base.Body, nil)
+		h.waitInflight()
+		s.flush(false)
+		h.setPython(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusConflict) })
+		h.post(t, base.Body, nil)
+		h.waitInflight()
+		s.flush(false)
+		if f := totals(); f["totals"] != `{"arrived":2,"lost":1,"same":1}` || f["last"] != "0" {
+			t.Fatalf("after two: %v", f)
+		}
+		lines := parsedLines(t, h.logs)
+		if last := lines[len(lines)-1]; last.Counts["arrived"] != 1 || last.ByName["ends"]["lost"] != 1 || last.ByName["ends"]["same"] != 0 {
+			t.Fatalf("the minute's own counts: %+v", last)
+		}
+		h.assertPairs(t)
+	})
+}
+
+// TestSettleTotalsKeepTheirLineShort: however many words there are, a line has
+// some sixty, and a settle is still counted, and told of, by the word that has it.
+func TestSettleTotalsKeepTheirLineShort(t *testing.T) {
+	logs := &logLines{}
+	s, err := newSettles(SettleConfig{}, time.Now, logs.logf, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const many = maxSettleReasons + 10
+	for i := range many {
+		req := s.beginRequest()
+		req.finish("gwa-1", fmt.Sprintf("gap.reason_%d", i))
+		s.inflight.Done()
+	}
+	var ends int64
+	for word, n := range s.totals {
+		if word != "arrived" {
+			ends += n
+		}
+	}
+	// arrived, the words there is room for, and the one for the rest.
+	if len(s.totals) != maxSettleReasons+1 || ends != many || s.totals["arrived"] != many || s.totals["gap.other"] != many-maxSettleReasons+1 {
+		t.Fatalf("%d words, %d ends: %v", len(s.totals), ends, s.totals)
+	}
+	last := logs.with("fastpath.settle_apart ")
+	if f := logFields(last[len(last)-1]); len(last) != many || f["end"] != "gap.other" || f["number"] != strconv.Itoa(many-maxSettleReasons+1) {
+		t.Fatalf("%d lines, the last %v", len(last), f)
+	}
 }
 
 func TestSettleLateRecordLookup(t *testing.T) {
@@ -2477,7 +2542,7 @@ func TestSettleAnsweringAndEveryWayOut(t *testing.T) {
 					if ended[0]["end"] != "answered" || ended[0]["authorization_id"] != base.Settle.AuthorizationID {
 						t.Fatalf("ended=%+v", ended[0])
 					}
-					h.edge.settles.flush()
+					h.edge.settles.flush(false)
 					lines := parsedLines(t, h.logs)
 					if len(lines) != 1 || lines[0].Counts["arrived"] != 1 || lines[0].Counts["answered"] != 1 ||
 						lines[0].ByName["ends"]["answered"] != 1 {
@@ -2536,7 +2601,7 @@ func TestSettleAnsweringAndEveryWayOut(t *testing.T) {
 					if diffs := h.linesWith("fastpath.settle_differs "); len(diffs) != 0 {
 						t.Fatalf("unexpected differs: %v", diffs)
 					}
-					h.edge.settles.flush()
+					h.edge.settles.flush(false)
 					lines := parsedLines(t, h.logs)
 					_, reason, _ := strings.Cut(tc.wantEnd, ".")
 					if lines[0].Counts["answered"] != 0 || lines[0].ByName["ends"]["asked"] != 1 ||
