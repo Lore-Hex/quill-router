@@ -2,7 +2,7 @@
 from the logs (docs/design/fast-admission-terminals.md, section 8, step 7 and
 section 8.1; docs/runbooks/fastpath-deploy.md, "Closing off a day, or a size").
 
-    close_off.py windows --from S --through R [--day-end E] [--of N] FILE
+    close_off.py windows --from S --through R [--day-end E] [--of N] [--too-large N] FILE
     close_off.py held-back --from S --to E [--short N] [--need N] FILE
 
 `windows` reads the record comparer's lines, one for each ten minutes of
@@ -13,7 +13,9 @@ settles, each with the time of its log entry before a tab:
 Every window from the one S is in to the one R is in counts. Each counts once,
 by the last of its lines that say `complete=true`, and one with no such line
 is missing. What is wrong is summed over them all; what there is, the settles
-compared and those timed, over those before `--day-end` alone.
+compared and those timed, over those before `--day-end` alone. A record that
+Python sent short was not compared, and there may be none but those that a
+service named as too large: `--too-large` says how many were.
 
 `held-back` reads the lines of the routers' `settle_held_back` totals. A
 process writes its totals whole each minute, so what it counted between two of
@@ -137,6 +139,7 @@ def close_windows(
     through: dt.datetime,
     day_end: dt.datetime | None = None,
     of: int | None = None,
+    too_large: int = 0,
 ) -> dict[str, Any]:
     if through < start:
         raise Refused("--through is before --from")
@@ -177,8 +180,13 @@ def close_windows(
     faults = [f"{len(missing)} windows have no complete line"] if missing else []
     faults += [f"{name}={sums[name]}" for name in WRONG if sums[name]]
     faults += [f"{len(explain)} differences in a line of a window to explain"] if explain else []
-    if python_short:
-        faults.append(f"short is {python_short} more than short_load")
+    if too_large > python_short:
+        raise Refused(f"--too-large is {too_large}, and Python sent {python_short} short")
+    if python_short > too_large:
+        faults.append(
+            f"short is {python_short} more than short_load"
+            + (f", of which {too_large} were too large" if too_large else "")
+        )
     if whole <= 0:
         faults.append("nothing to take the share that was ready in time of")
     elif late * 100 > whole:
@@ -286,6 +294,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     windows.add_argument("--through", required=True)
     windows.add_argument("--day-end")
     windows.add_argument("--of", type=_count)
+    windows.add_argument("--too-large", type=_count, default=0)
     windows.add_argument("file")
     held = commands.add_parser("held-back")
     held.add_argument("--from", dest="start", required=True)
@@ -304,6 +313,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 through=instant(args.through),
                 day_end=instant(args.day_end) if args.day_end else None,
                 of=args.of,
+                too_large=args.too_large,
             )
         else:
             result = close_held_back(

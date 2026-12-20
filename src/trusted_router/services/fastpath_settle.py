@@ -494,11 +494,22 @@ def row_of(authorization: GatewayAuthorization, *, every: bool) -> dict[str, Any
     unmarked = authorization.lease_mark is None
     if unmarked and not every:
         return None
-    admitted = fastpath_marks.admission(
-        authorization_id=authorization.id, reservation_id=authorization.credit_reservation_id or "",
-        workspace_id=authorization.workspace_id, key_hash=authorization.key_hash,
-        idempotency_key=authorization.idempotency_key or "", fingerprint=authorization.idempotency_fingerprint or "",
-        estimate=authorization.estimated_microdollars)
+    # A stored row whose columns are not what an admission wrote says no
+    # admission, and nothing here fails on it. An envelope that was sealed without
+    # one is taken as it was before any row was named, and one that has one is not
+    # this row's: the front door refuses it (frontdoor.go, open).
+    texts = (authorization.id, authorization.workspace_id, authorization.key_hash)
+    optional = (authorization.credit_reservation_id, authorization.idempotency_key, authorization.idempotency_fingerprint)
+    admitted = ""
+    if (all(isinstance(value, str) for value in texts)
+            and all(value is None or isinstance(value, str) for value in optional)
+            and type(authorization.estimated_microdollars) is int):
+        admitted = fastpath_marks.admission(
+            authorization_id=authorization.id, reservation_id=authorization.credit_reservation_id or "",
+            workspace_id=authorization.workspace_id, key_hash=authorization.key_hash,
+            idempotency_key=authorization.idempotency_key or "",
+            fingerprint=authorization.idempotency_fingerprint or "",
+            estimate=authorization.estimated_microdollars)
     if unmarked:
         return {"Admission": admitted, "Unmarked": True}
     return {"Admission": admitted, "Lease": str(authorization.lease_id), "EndOfLife": str(authorization.fastpath_end_of_life)}

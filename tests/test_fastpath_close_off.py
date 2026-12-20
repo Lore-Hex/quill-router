@@ -143,8 +143,17 @@ def test_the_share_ready_in_time_is_of_full_records_and_fails_past_a_hundredth()
 
 
 def test_a_short_record_that_is_not_the_load_generators_fails() -> None:
-    closed = _close([_window(0, short=3, short_load=2, short_timed=3)], through=5)
-    assert closed["python_short"] == 1 and closed["faults"] == ["short is 1 more than short_load"]
+    lines = [_window(0, short=3, short_load=1, short_timed=3)]
+    closed = _close(lines, through=5)
+    assert closed["python_short"] == 2 and closed["faults"] == ["short is 2 more than short_load"]
+    # But for those that a service named as too large to send whole.
+    windows = close_off.read_windows(lines)
+    ends = {"start": DAY, "through": _at(5)}
+    assert close_off.close_windows(windows, **ends, too_large=1)["faults"] == [
+        "short is 2 more than short_load, of which 1 were too large"]
+    assert close_off.close_windows(windows, **ends, too_large=2)["faults"] == []
+    with pytest.raises(close_off.Refused, match="Python sent 2 short"):
+        close_off.close_windows(windows, **ends, too_large=3)
 
 
 def test_other_lines_are_passed_over() -> None:
@@ -304,6 +313,7 @@ def test_the_command_says_what_it_read_and_how_it_ended(
     assert close_off.main(["windows", "--from", _z(DAY), "--through", _z(_at(25)), str(windows)]) == 1
     assert json.loads(capsys.readouterr().out)["missing"] == ["2026-12-19T10:50:00Z"]
     assert close_off.main(["windows", *ends, "--of", "0", str(windows)]) == 1
+    assert close_off.main(["windows", *ends, "--too-large", "1", str(windows)]) == 2
     capsys.readouterr()
     # One that cannot be read is 2, and nothing is summed.
     windows.write_text(_window(0)[:-5] + "\n", encoding="utf-8")

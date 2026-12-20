@@ -145,8 +145,17 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert SHADOWED in deployed
     for name in ("TR_FASTPATH_FULL_RECORD", "TR_FASTPATH_MARKED_SETTLES", "TR_FASTPATH_SETTLE_FOLLOWUPS"):
         assert deployed[name] == "true", name
-        # Set nowhere else in the script, in any case, for a region of its own.
-        assert len(re.findall(f"{name}=", ROLLOUT.read_text(encoding="utf-8"), re.I)) == 1, name
+    # Each is set nowhere else in the script, in any case, for a region of its
+    # own or by a line added to the list later: what is read here is what a
+    # router gets. And no line of the script makes a setting of these kinds
+    # from anything but its own name.
+    script = "\n".join(
+        line for line in ROLLOUT.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
+    for name in deployed:
+        assert len(re.findall(rf"(?<![A-Za-z0-9_]){name}=", script, re.I)) == 1, name
+    assert not re.findall(r"^\s*ENV_VARS\+=.*(?:TR_FASTPATH_|TR_ASYNC_SETTLE_)", script, re.I | re.M)
+    added = re.findall(r"^\s*ENV_VARS\+=\(\n(.*?)^\s*\)$", script, re.M | re.S)
+    assert not [block for block in added if re.search(r"TR_FASTPATH_|TR_ASYNC_SETTLE_", block, re.I)]
     for name, value in deployed.items():
         monkeypatch.setenv(name, value)
     settings = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]

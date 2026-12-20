@@ -843,7 +843,8 @@ with, so no setting changes one that is open. Whom new marks go to is
    It prints one row, whose `last_beat_at` is of the last ten minutes. No row
    is a public service without the setting: its deploy has not ended, or it
    read a router's revision from before. A row with no `last_beat_at` is a
-   drain that has never run, which the page calls stale only once the process
+   drain that has never run, or one whose first beat has not reached the page's
+   store yet: it is read again. The page calls it stale only once the process
    that serves it has waited for eleven minutes. The drain's own two alerts are
    in `fastpath-alerts.md`, "The settle follow-ups' lines".
 4. Before the first mark, the rest of the gate of step 8 in the design: step 7's
@@ -855,17 +856,23 @@ its deploy to every region: one workspace by name; a tenth (`10`), with the
 name kept; and all (`100`). A hundredth of what a size would mark stays with
 Python at every size, as the reference. A node takes the new list with its next
 edge policy, within two minutes of the last region's deploy: a size begins
-then, and the time is written down. The one workspace is one of some thousands
-of stream settles a day, since a thousand of them leave about ten to the
-hundredth, which needs ten.
+then, and the time is written down. The same deploy ends with the settle drain's,
+which takes the list as the routers have it (`scripts/deploy/settle_drain_config.py`).
+The drain's worker writes most leased settles' records, and until it is deployed
+it counts the hundredth by the list before, which only lowers that count. The
+one workspace is one of some thousands of stream settles a day, since a thousand
+of them leave about ten to the hundredth, which needs ten.
 
 **A size has its numbers** (section 8.1 of the design) when all four are so of
-the time since it began. The comparer's shares are of every settle on a lease,
-marked or not, and do not show them: each is read of the marked ones.
+the time from when it began, S, to its end, E: when the next size is to begin, or
+the day's end. The comparer's shares are of every settle on a lease, marked or
+not, and do not show them: each is read of the marked ones. A size is closed off
+as a day is ("Closing off a day, or a size", below), and 2 to 4 are read from
+that.
 
 1. *The auditor wrote a thousand.* The marked rows that a settle ended, read
-   when the size begins and again at its end, are a thousand more. Before the
-   first mark there is none.
+   when the size begins and again at E, are a thousand more: N is how many more.
+   Before the first mark there is none.
 
    ```bash
    gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \
@@ -876,50 +883,150 @@ marked or not, and do not show them: each is read of the marked ones.
    It seeks the marks' index, which has nothing but marked rows, each until 30
    days after it ended, and reads how each ended by its key. The sizes are
    the step's first days, so the index has some tens of thousands of rows
-   when this is read. Should that not
-   end in time at the last size, leave `finalization_outcome` out, which the
-   index answers by itself and which counts a refund's and a reap's end too,
-   and take from the difference the comparer's `refunds` and `reaps` of the
-   size's windows: each of those may have been a marked row's.
-2. *Each was compared, and none differed.* Every window of the comparer's from
-   the size's first to its last has a line with `complete=true`, and
-   `differing`, `record_missing` and `row_missing` are 0 in each
-   (`fastpath-alerts.md`, "The record comparer"). The comparer reads every
-   settle that a lease says won, a marked row's with the rest, so a complete
-   window left none out.
-3. *They were written in time.* Over those windows, the sum of `over_30s` less
-   `short_over_30s` is no more than a hundredth of the number of 1, and
-   `over_2m` and `untimed` are 0 in each. A pack is done only once its marked
-   settles' rows are written, so one written late is in `over_30s`. So is any
-   other late settle with a full record: the sum holds the marked ones to the
-   99% that the design asks of them, and may fail a size for the others'. A
-   marked settle whose record came short is not among those taken away for
-   being short, since the auditor writes none from a short record: it is
-   `settle_quarantined`, which pages.
-4. *The hundredth had ten.* The routers counted ten settles of rows that the
-   step would have marked but for their ids, in the minute's counts
-   (`fastpath-terminal-counts.md`, `leased_wire`), and by 2 each was compared:
+   when this is read. A read that does not end in time shows nothing, and no
+   other count stands in for it: one without `finalization_outcome` counts the
+   holds that were released and refunded too, which no line of the comparer's
+   takes off again. It is made again.
+2. *Each was compared, and none differed.* The close-off's `windows` command
+   exits 0: every window that counts has a line with `complete=true`, and
+   `differing`, `record_missing` and `row_missing` are 0 in each, and in every
+   line of each (`fastpath-alerts.md`, "The record comparer"). The comparer
+   reads every settle that a lease says won, a marked row's with the rest, so a
+   complete window left none out. The windows run on past E, to the one in
+   which the close-off's last read was made: a row that the auditor wrote
+   before E is in the window in which its pack was done, which may be a later
+   one.
+3. *They were written in time.* The same command is given `--of N`. Over the
+   windows that count, the sum of `over_30s` less `short_over_30s` (its `late`)
+   is no more than a hundredth of N, and `over_2m` and `untimed` are 0 in each.
+   A pack is done only once its marked settles' rows are written, so one written
+   late is in `over_30s`. So is any other late settle with a full record, and
+   one of the time after E: the sum holds the marked ones to the 99% that the
+   design asks of them, and may fail a size for the others'. A marked settle
+   whose record came short is not among those taken away for being short, since
+   the auditor writes none from a short record: it is `settle_quarantined`,
+   which pages.
+4. *The hundredth had ten, compared.* The routers and the drain's worker count
+   each settle that they write of a row that the step would have marked but for
+   its id, in totals that each process writes whole once a minute
+   (`fastpath-terminal-counts.md`, `settle_held_back`). What a process counted
+   between two of its lines is their difference, so the lines of a little
+   before S to a little after E are taken, and read:
 
    ```bash
    gcloud logging read 'resource.type="cloud_run_revision"
-     AND textPayload:"metric=leased_wire" AND textPayload:"settle_held_back step=8"
-     AND timestamp>="2026-12-21T00:00:00Z"' \
-     --project=quill-cloud-proxy --limit=10000 --format='value(textPayload)' \
-     | grep -oE '"settle_held_back step=8":[0-9]+' | cut -d: -f2 | paste -sd+ - | bc
+     AND textPayload:"metric=settle_held_back"
+     AND timestamp>="2026-12-21T00:00:00Z" AND timestamp<="2026-12-21T12:10:00Z"' \
+     --project=quill-cloud-proxy --limit=200000 --format='value(textPayload)' > held.txt
+   python3 scripts/fastpath/close_off.py held-back --from 2026-12-21T00:02:00Z \
+     --to 2026-12-21T12:00:00Z --short 0 held.txt
    ```
 
-   with the time that the size began in place of the one here. A process that
-   was killed loses its last minute's, so the sum is never too large.
+   with S and E in place of the times of `--from` and `--to`, the ends of the
+   read a few minutes outside them, and in place of the 0 of `--short` the
+   `python_short` that the `windows` command printed: a record that Python sent
+   short is not compared, and no line says whose it was, so each is taken off.
+   It exits 0 with `compared_at_least` ten or more. The command refuses lines
+   that are not whole, and a process's first and last minute are left out, so
+   the number is never too large. A size that has fewer waits for more.
+
+### Closing off a day, or a size
+
+A window holds the packs whose work was done in it. A settle that the auditor
+had not committed at an end E, or whose pack waited, is in a later window or in
+none yet, so the windows up to E do not have all that was written before E
+(`docs/design/fast-admission-terminals.md` section 8, step 7). A day that
+counts and each size are therefore closed off after their end, the same way,
+with S the start and E the end:
+
+1. **The auditor has committed what the settle log took before E.** At some
+   time T after E, a sample of the `auditor` subscription's
+   `oldest_unacked_message_age` is less than the time from E to T (the command
+   of `fastpath-alerts.md`, "Exercising the alert path", prints the series:
+   read its points). No `gap` page is open, and none of `a record the auditor
+   cannot read`, `a record the auditor cannot apply` and `a record of a lease
+   the store does not have`: a day or a size with one waits until that lease is
+   recovered or that record read by hand.
+2. **Nothing from before E waits to be decided.** One strong read after T, with
+   E in place of the time in it:
+
+   ```bash
+   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \
+     --project=quill-cloud-proxy --priority=low --timeout=30s --format=json \
+     --sql="WITH live AS (SELECT workspace_id, lease_id FROM tr_lease@{FORCE_INDEX=tr_lease_by_state} WHERE state IN ('open', 'draining')), won AS (SELECT p.workspace_id, p.lease_id, JSON_VALUE(w, '$.a') AS authorization_id FROM live l JOIN tr_lease_winners p ON p.workspace_id = l.workspace_id AND p.lease_id = l.lease_id CROSS JOIN UNNEST(JSON_QUERY_ARRAY(SAFE_CONVERT_BYTES_TO_STRING(p.pack), '$.winners')) AS w), drained AS (SELECT DISTINCT d.workspace_id, d.lease_id, d.authorization_id FROM live l JOIN tr_lease_drain d ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id WHERE d.commit_ts < TIMESTAMP '2026-12-21T12:00:00Z') SELECT 'undecided' AS what, d.workspace_id, d.lease_id, d.authorization_id, CAST(NULL AS INT64) AS commit_version FROM drained d LEFT JOIN@{JOIN_METHOD=HASH_JOIN} won w ON w.workspace_id = d.workspace_id AND w.lease_id = d.lease_id AND w.authorization_id = d.authorization_id WHERE w.authorization_id IS NULL UNION ALL SELECT 'waiting' AS what, workspace_id, lease_id, CAST(NULL AS STRING) AS authorization_id, commit_version FROM tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work} WHERE work_done_at IS NULL" \
+     > closeoff.json
+   python3 -c 'import collections, json; print(dict(collections.Counter(row[0] for row in json.load(open("closeoff.json")).get("rows", []))))'
+   ```
+
+   It seeks the leases that are open or draining by `tr_lease_by_state`, each
+   one's rows in `tr_lease_drain` and its packs by the lease's key, and the
+   packs that wait by `tr_lease_winners_by_work`: some tens of leases and a few
+   thousand packs. Its rows name workspaces and authorizations, so the file
+   stays on the machine and only the counts are written anywhere.
+
+   No row says `undecided`: a row of a lease's drain log from before E whose
+   authorization is in none of that lease's packs. While one does, the day or
+   size is not closed off, and the read is made again later. A closed lease has
+   none, since its close refuses while there is one.
+
+   The rows that say `waiting` are packs whose work is not done. Make the read
+   again five minutes later, and again, until no pack of the first list is in a
+   later one (`fastpath-key-rotation.md` has the same rule; one that stays
+   pages as `pending_work_overdue`). R is when the last of these reads
+   returned. With none waiting in the first, R is when that one returned.
+3. **Every window that counts is whole.** The windows that count are those
+   from the one S is in to the one R is in. The comparer reads a window ten
+   minutes after it ends, so some twenty minutes after R, take its lines of
+   the whole time and read them:
+
+   ```bash
+   gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+     AND jsonPayload.MESSAGE:"fastpath record compare: window_start="
+     AND timestamp>="2026-12-20T12:00:00Z"' \
+     --project=quill-cloud-proxy --limit=5000 \
+     --format='value(timestamp,jsonPayload.MESSAGE)' > windows.txt
+   python3 scripts/fastpath/close_off.py windows --from 2026-12-20T12:00:00Z \
+     --through 2026-12-21T12:31:00Z --day-end 2026-12-21T12:00:00Z windows.txt
+   ```
+
+   with S, R and E in place of the times of `--from` (and of the read),
+   `--through` and `--day-end`. For a size, `--of N` goes in place of
+   `--day-end`, with the N of "A size has its numbers". Each window counts
+   once, by the last of its lines that say `complete=true`; what is wrong is
+   summed over them all, and what there is, the settles compared and those
+   timed, over the windows before E alone. It exits 0, or says what does not
+   hold: a window with no complete line, a settle that differed, missed its
+   record or its row, was untimed or took two minutes, a difference in any
+   line of a window, which is one to explain though a later line has it no
+   more, and more than a hundredth late. It refuses a line that is not whole.
+
+   `python_short` is how many records Python sent short (`short` less
+   `short_load`), which must be none but for one that was too large. Each has a
+   `fastpath record compare short:` line, whose `authorization_id` is in a
+   service's `fastpath full record too large, sent short` ("Turning the full
+   record on", step 5): `--too-large` takes how many were so named, and the
+   command fails while `python_short` is more. One `not made, sent short` is a
+   fault in the service.
+4. **The winners were checked.** A pass of the fleet audit that began after the
+   last of those windows ended has `complete=true` and `faults=0`
+   (`fastpath-alerts.md`, "The fleet audit"), and `fastpathctl audit` has
+   passed for any workspace that was turned off too long before that pass to
+   be in it (26 hours).
 
 A day that counts has more to it (section 8.1): nothing that pages did, which is
 the list below, and every count was reported for every ten minutes.
 
-**The first two sizes share a day only if the one workspace has its numbers in
-the day's first twelve hours.** The tenth is marked then, with nothing paged
-and no difference so far, has the rest of the day, and has its own four
-numbers, of the time since it began, by the day's end. If the workspace is not
-there by the twelfth hour, the day is the workspace's alone: the tenth is
-marked when it ends and has the next day, and all the day after that.
+**The first two sizes share a day only if the tenth begins in the day's first
+twelve hours.** It begins two minutes after the last region's deploy of its list
+has ended, and that time, not the one at which the workspace had its numbers,
+is what the twelfth hour is held to: a workspace that has them at the twelfth
+hour leaves a tenth that begins after it. So the workspace's size is closed off,
+with its four numbers, early enough for the deploy, the tenth is marked with
+nothing paged and no difference so far, has the rest of the day, twelve hours at
+least, and has its own four numbers, of the time since it began, by the day's
+end. If the tenth cannot begin by the twelfth hour, the day is the workspace's
+alone: the tenth is marked when it ends and has the next day, and all the day
+after that.
 
 **While any row is marked**, all of these hold, and a day with one that does not
 is not a day that counts:
@@ -966,10 +1073,23 @@ loses. So, only if one has to go back, and in this order:
      --sql="SELECT COUNT(*) AS waiting FROM tr_settle_followup@{FORCE_INDEX=tr_settle_followup_by_due} WHERE due_shard BETWEEN 0 AND 15 AND due_at IS NOT NULL"
    ```
 
-5. Set `TR_FASTPATH_MARKED_SETTLES` to false in `scripts/deploy/rollout.sh` (and
-   in `tests/test_fastpath_lists.py`, which holds it there), deploy every region
-   and then the settle drain, and check by the loop of step 3 above that no
-   revision with it on serves. `TR_FASTPATH_SETTLE_FOLLOWUPS` may go off with it.
+5. Set `TR_FASTPATH_MARKED_SETTLES` to false in `scripts/deploy/rollout.sh`, and
+   in the two tests that hold it there
+   (`test_the_deployed_marks_are_ones_the_settings_start_with` in
+   `tests/test_fastpath_lists.py` and
+   `test_the_worker_has_all_three_on_as_the_routers_have_them_for_a_mark` in
+   `tests/test_settle_drain_deploy.py`), deploy every region and then the settle
+   drain, and check by the loop of step 3 above that no revision with it on
+   serves. Keep the loop's lines in `serving.txt` and write down when the last
+   deploy ended: the gate below reads both. `TR_FASTPATH_SETTLE_FOLLOWUPS` may
+   go off with it, in the same places. The public service took that setting
+   from the routers' revision when it was deployed
+   (`scripts/deploy/public_surface.sh`), and goes on listing the drain's
+   heartbeat until it is deployed again, which the same workflow does after the
+   routers: once it has ended, `https://trustedrouter.com/fleet.json` has no
+   `scheduler:settle-followups` row (the `jq` of "Everything that reads a mark
+   is live", step 3, prints nothing). A row that stays is a public revision
+   from before, and would turn stale with nothing wrong.
    The settlement status reads stay as they are: a settled marked row has no
    intent, and a router from before them would call it not found.
 6. **Gate: no instance with the setting on is left.** The loop reads where
@@ -977,28 +1097,35 @@ loses. So, only if one has to go back, and in this order:
    finishes what it began, and the settle drain's works without requests. One
    with the setting on names its row to a front door, and an older front door
    refuses that. So, for each service and region, the only revision with an
-   instance in the last ten minutes is the one that the loop printed:
+   instance in ten minutes that began after the last deploy ended is the one
+   that the loop printed. The metric is some minutes behind, so the ten minutes
+   end five minutes ago or more:
 
    ```bash
+   DEPLOYED=2026-12-21T12:00:00Z
+   END=$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+   START=$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ"))')
    curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
      https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
      --data-urlencode 'filter=metric.type="run.googleapis.com/container/instance_count" AND resource.labels.service_name=one_of("trusted-router","trusted-router-settle-drain")' \
-     --data-urlencode "interval.startTime=$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"))')" \
-     --data-urlencode "interval.endTime=$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" \
+     --data-urlencode "interval.startTime=$START" \
+     --data-urlencode "interval.endTime=$END" \
      --data-urlencode 'aggregation.alignmentPeriod=600s' \
      --data-urlencode 'aggregation.perSeriesAligner=ALIGN_MAX' \
      --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
      --data-urlencode 'aggregation.groupByFields=resource.labels.service_name' \
      --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
      --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
-     | jq -r '.timeSeries[]? | select((.points[0].value.int64Value // "0") != "0")
-         | [.resource.labels.service_name, .resource.labels.location, .resource.labels.revision_name, .points[0].value.int64Value] | @tsv'
+     | python3 scripts/fastpath/instances_left.py --serving serving.txt --after "$DEPLOYED" --start "$START" --end "$END"
    ```
 
-   It prints five lines, one for each line of the loop and with its revision.
-   A sixth is an instance of a revision before: wait, and read again. The
-   metric is some minutes behind, so the read that counts begins ten minutes
-   or more after the last deploy ended.
+   with the time that the last deploy ended in place of the one here. It exits
+   0 and lists nothing `left`. An instance of a revision before is named, and
+   so is one of a service or region that the loop printed no line for: wait,
+   and read again. An answer that is not whole (another page, an error of the
+   query's, a place that it could not reach, a point without a count) is
+   refused, and shows nothing: an instance that it left out is not one that is
+   gone.
 7. Only then do nodes whose unit has no `-write-settles` take over, on a release
    that does not write settles, and the load generator with them ("A flag the
    unit passes" has the order, which is the same in both directions). A release

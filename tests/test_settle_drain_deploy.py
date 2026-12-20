@@ -121,6 +121,61 @@ def test_the_worker_has_all_three_on_as_the_routers_have_them_for_a_mark():
         assert f'  "{name}=true"\n' in rollout, name
 
 
+# Whose settles the routers mark, which the worker has to count the hundredth by.
+MARK_LIST, MARK_PERCENT = "TR_FASTPATH_SETTLE_MARK_WORKSPACES", "TR_FASTPATH_SETTLE_MARK_PERCENT"
+ALL_ON = [{"name": name, "value": "true"} for name in COPIED_SWITCHES]
+
+
+def test_the_worker_copies_these_marks_alone():
+    assert tuple(CONFIG["OPTIONAL_COPIED_MARKS"]) == (MARK_LIST, MARK_PERCENT)
+
+
+@pytest.mark.parametrize(("given", "expected"), [
+    ({}, ("", "0")),
+    ({MARK_LIST: "", MARK_PERCENT: ""}, ("", "0")),
+    ({MARK_LIST: "ws-one", MARK_PERCENT: "0"}, ("ws-one", "0")),
+    ({MARK_LIST: "ws-one,ws.two:3", MARK_PERCENT: "10"}, ("ws-one,ws.two:3", "10")),
+    ({MARK_PERCENT: "100"}, ("", "100")),
+    ({MARK_LIST.lower(): "ws-one"}, ("ws-one", "0")),
+])
+def test_worker_plan_copies_whose_settles_are_marked(given, expected):
+    """And the worker starts with them, with no list of the pilot's: it counts by
+    them whose settle was left with Python, and marks nothing."""
+    revision = router_revision()
+    revision["spec"]["containers"][0]["env"] += [*ALL_ON, *({"name": n, "value": v} for n, v in given.items())]
+    plan = worker_plan(revision)
+    assert (plan["env"][MARK_LIST], plan["env"][MARK_PERCENT]) == expected
+    cfg = Settings(
+        sentry_dsn="https://public@example.com/1",
+        **{env.removeprefix("TR_").lower(): value for env, value in plan["env"].items()},
+    )
+    assert cfg.service_surface == "settle-drain"
+    assert cfg.fastpath_settle_mark_workspace_ids == frozenset(filter(None, expected[0].split(",")))
+    assert str(cfg.fastpath_settle_mark_percent) == expected[1]
+    assert cfg.fastpath_marks_settles_of("ws-one") is (expected != ("", "0"))
+
+
+@pytest.mark.parametrize("entries", [
+    [{"name": MARK_LIST, "value": "ws-one, ws-two"}],
+    [{"name": MARK_LIST, "value": "ws-one|TR_ENVIRONMENT=dev"}],
+    [{"name": MARK_LIST, "value": "ws-one,"}],
+    [{"name": MARK_LIST, "value": ",".join(f"ws-{n}" for n in range(33))}],
+    [{"name": MARK_LIST, "valueFrom": {"secretKeyRef": {"name": "s", "key": "1"}}}],
+    [{"name": MARK_LIST, "value": "ws-one"}, {"name": MARK_LIST.lower(), "value": "ws-two"}],
+    [{"name": MARK_PERCENT, "value": "101"}],
+    [{"name": MARK_PERCENT, "value": "010"}],
+    [{"name": MARK_PERCENT, "value": "10%"}],
+    [{"name": MARK_PERCENT, "value": "-1"}],
+    [{"name": MARK_PERCENT, "value": 10}],
+    [{"name": MARK_PERCENT, "valueFrom": {"secretKeyRef": {"name": "s", "key": "1"}}}],
+])
+def test_worker_plan_rejects_marks_it_cannot_read(entries):
+    revision = router_revision()
+    revision["spec"]["containers"][0]["env"] += [*ALL_ON, *entries]
+    with pytest.raises(ValueError, match="TR_FASTPATH_SETTLE_MARK"):
+        worker_plan(revision)
+
+
 @pytest.mark.parametrize("name", COPIED_SWITCHES)
 def test_worker_plan_copies_the_setting_named_in_any_case(name):
     revision = router_revision()

@@ -352,14 +352,18 @@ INFO trusted_router.services.shape_counts metric=settle_held_back process=<hex> 
 
 A row admitted before its workspace was marked, and settled after, is counted
 too: Python wrote it the same. One counted as `settle_already_decided` is not
-counted again, and one that the drain worker wrote first is not counted at all.
+counted, though that write was its row's first. The settle drain's worker writes
+most leased settles' records, and counts by the marks of the router's revision
+that it was deployed from (`scripts/deploy/settle_drain_config.py`): between a
+size's deploy of the routers and of the worker it counts by the list before,
+which leaves some out and adds none.
 
 A size of step 8 needs ten of them compared (`fastpath-deploy.md`, "A size has
 its numbers"). What a process counted between two of its lines is their
 difference, so a time span has ends that a line's own time (`at_ms`) says, which
 no count that is carried from one minute's line to the next has.
 `scripts/fastpath/close_off.py held-back` takes, for each process, its last line
-at or before the span's end less its first at or after the span's start, and
+before the span's end less its first at or after the span's start, and
 refuses the read if any line is not whole or a process's totals fall. What a
 process counted before the one line or after the other is left out, and a line
 that the read lost only lowers the sum: it is of no more than were held back in
