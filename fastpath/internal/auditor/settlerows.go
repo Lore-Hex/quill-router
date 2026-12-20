@@ -564,6 +564,8 @@ func (c *settleCompare) settleRows(staged []string, shards int64) (*store.Settle
 		Generation: &store.SettledGeneration{ID: rec.generation.generationID, WorkspaceID: rec.generation.workspaceID,
 			KeyHash: rec.generation.keyHash, CreatedAt: c.created, Payload: timed(rec.generation.payload)},
 		Activity: event(rec.activity), Benchmark: event(rec.benchmark)}
+	rows.Model, _ = rec.product["model"].(string)
+	rows.Provider, _ = rec.product["provider"].(string)
 	if id := rec.authorization.gatewayRequestID; id != nil {
 		rows.GatewayRequestID = spanner.NullString{StringVal: *id, Valid: true}
 	}

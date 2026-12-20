@@ -1656,15 +1656,20 @@ class InMemoryStore:
     ) -> dict[str, Any] | None:
         """InMemory twin of the Spanner typed point-read: lifetime counters are
         already live on the ApiKey; windows come from the lazy snapshot."""
+        from trusted_router.spend_windows import utcnow, window_floors
+
         key = self.api_keys.get_by_hash(key_hash)
         if key is None:
             return None
-        return {
-            "usage": key.usage_microdollars,
-            "byok_usage": key.byok_usage_microdollars,
-            "reserved": key.reserved_microdollars,
-            "windows": self.api_keys.window_usage_snapshot(key_hash),
-        }
+        with self.api_keys._lock:  # no usage is booked after this reading of the clock
+            now = utcnow()
+            return {
+                "usage": key.usage_microdollars,
+                "byok_usage": key.byok_usage_microdollars,
+                "reserved": key.reserved_microdollars,
+                "windows": self.api_keys.window_usage_snapshot(key_hash, now=now),
+                "window_starts": window_floors(now),
+            }
 
     def upsert_federated_api_key(self, record: dict[str, Any]) -> ApiKey:
         """Persist a key record resolved from the home plane.

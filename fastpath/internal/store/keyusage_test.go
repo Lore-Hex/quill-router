@@ -93,7 +93,7 @@ func TestAddUsageBooksWhatPythonBooks(t *testing.T) {
 	var missed []usageRow
 	if _, err := ours.ReadWriteTransaction(context.Background(), func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
 		var err error
-		missed, err = addUsage(ctx, txn, usage, vectors.Now)
+		missed, err = addUsage(ctx, txn, usage, vectors.Now, nil)
 		return err
 	}); err != nil {
 		t.Fatal(err)

@@ -230,13 +230,13 @@ REVIEWED_FINGERPRINTS = {
     ('src/trusted_router/storage_gcp_counters.py', 'key_limit_mirror_rows'): "6b6ce28598f6101740c081d57350b0253df69eb4e0963f56a93f95b6438c605c",
     ('src/trusted_router/storage_key_usage.py', 'api_key_usage_snapshot'): "4683ac05c272a0173e6130b0d375e609e238bfa8ed38495620fc3fef3011a542",
     ('src/trusted_router/storage_gcp_authorize.py', 'key_window_limit_decision'): "f53e6c86d4f78f815b7caf7d2f5fa87a2d11f3b1def5b846f5a6fc3e2c45cdeb",
-    ('src/trusted_router/storage_gcp.py', 'SpannerStore.typed_key_usage'): "532ba62a4fdfcd1ce6b0b30adcdcb8701dcfe2865b90df6bf8b366ca3b01911a",
+    ('src/trusted_router/storage_gcp.py', 'SpannerStore.typed_key_usage'): "45e11d62d520825775e1444f1f3dca41529ed727b4bf506a7bc729bc502ef098",
     ('scripts/fastpath/authorize_vectors.py', 'build_world'): "02bae8644493a3797807596564153ccab72c192ff19e8f0553286b40d8d30484",
     ('scripts/fastpath/key_cap_vectors.py', '_scratch_table'): "4ba4859868f1230fe662e28d5efe2d487bcd3fa8d7139d06143c9cd008b2d5dc",
     ('scripts/fastpath/key_window_vectors.py', '_Snapshot.execute_sql'): "2147f0aeee09c61d52aa69bd1663ba11eabed6f548320f961aa40fd0b0f127bb",
     ('scripts/stress_credit_shards.py', 'run_stress'): "7bd0e15ab3a45a4e9601fac8b804d76cb52fc1ed50ef01187dac8f76a3c50017",
-    ('fastpath/schema/fastpath.sql', '<file>'): "44b55ed0c2796987eae6076cf49530a65e3ec7aad09aa2e07b3d197c9646a5dd",
-    ('fastpath/internal/store/keyusage.go', '<file>'): "88134960329cdbc3fa0e292e9f5178e8834d515dbb626a396c90d082dec73a2f",
+    ('fastpath/schema/fastpath.sql', '<file>'): "f5faf42c2252851e73d034ba6fa70224606350bfa9a02b04376de293c11538a0",
+    ('fastpath/internal/store/keyusage.go', '<file>'): "a4990068d0c7436e3278591cb9ec71332d711698d2d2b2112f678b9cc02b1d7f",
     ('fastpath/testdata/key_usage_v1.json', '<file>'): "d6fa73287df29f99730039e2c17a57ddec64febada31ae7d4a0c053abb519c15",
     ('fastpath/testdata/leased_rows_v1.json', '<file>'): "5c9f6658fb6e5c1c87cc8db1e077b734416381c0177240f3d7e4f7bd974433f1",
     ('scripts/deploy/migrate_typed_counters.sh', '<file>'): "68e7c24363d16b529e3392d154b277b8eb2b4385dd317b38214bb29de40c9809",
@@ -385,6 +385,9 @@ KEY_LIMIT_WRITERS: dict[tuple[str, str, str], str] = {
     ),
     ("key_limit.text", "fastpath/internal/store/keywindows.go", "<file>"): (
         "the edge's read of a key's window rows (ReadWithOptions)"
+    ),
+    ("key_limit.text", "fastpath/internal/store/followup.go", "<file>"): (
+        "the settle writer's read of the totals it has just booked, for the follow-ups it queues (ReadWithOptions)"
     ),
     ("key_limit.text", "fastpath/internal/store/keycap.go", "<file>"): (
         "the edge's read of a capped key's rows for its cap check (ReadWithOptions); it writes nothing"

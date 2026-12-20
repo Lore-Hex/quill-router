@@ -512,7 +512,10 @@ class Store(Protocol):
         key_hash: str,
         *,
         allow_stale: bool = ...,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """The key's usage in all and in each of its windows, with the starts of
+        the windows that it was summed for: no clock read later tells those."""
+        ...
     def get_key_by_lookup_hash(self, lookup_hash: str) -> ApiKey | None: ...
 
     def upsert_federated_api_key(self, record: dict[str, Any]) -> ApiKey:

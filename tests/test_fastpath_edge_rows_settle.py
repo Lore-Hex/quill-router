@@ -354,6 +354,7 @@ def _settings(case: dict[str, Any]) -> Settings:
         fastpath_settle_mark_percent=policy.get("fastpath_settle_mark_percent", 0),
         fastpath_full_record=any(name.startswith("fastpath_settle_mark_") for name in policy),
         fastpath_marked_settles=any(name.startswith("fastpath_settle_mark_") for name in policy),
+        fastpath_settle_followups=any(name.startswith("fastpath_settle_mark_") for name in policy),
     )
 
 

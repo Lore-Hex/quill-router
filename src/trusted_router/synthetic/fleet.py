@@ -76,6 +76,12 @@ BUILTIN_HEARTBEAT_TARGETS = frozenset(
 )
 
 
+# Of the settle follow-ups' drain, which runs on the control plane alone and only
+# where fastpath_settle_followups is on: every process with that setting
+# registers it (main.py), but for the settle outbox's drain, which reads none.
+SETTLE_FOLLOWUPS_HEARTBEAT = "scheduler:settle-followups"
+
+
 def parse_fleet_peers(raw: str | None) -> list[tuple[str, str]]:
     """Parse a ``synthetic_fleet_peers`` STRING ("name=base_url,...") into pairs.
 
@@ -236,11 +242,16 @@ HEARTBEAT_BUCKET_SECONDS = 5 * 60
 # the deterministic id is what keeps concurrent replicas to one row.
 _HEARTBEAT_MARKS: dict[str, int] = {}
 _REGISTERED_HEARTBEAT_TARGETS: set[str] = set()
+# (job name -> when THIS process began to expect it), for a job that is stale
+# also if it never beat.
+_EXPECTED_HEARTBEATS: dict[str, str] = {}
 _HEARTBEAT_LOCK = threading.RLock()
 
 
-def register_heartbeat_target(name: str) -> None:
-    """Register a heartbeat name for indexed fleet reads.
+def register_heartbeat_target(name: str, *, expected: bool = False) -> None:
+    """Register a heartbeat name for indexed fleet reads. With expected the job
+    has a row though it has no sample, and is stale once it has had the time of a
+    stale one to make its first since now.
 
     Product heartbeat names belong in ``BUILTIN_HEARTBEAT_TARGETS``. This
     registry preserves the helper's usefulness for local jobs and tests
@@ -249,6 +260,8 @@ def register_heartbeat_target(name: str) -> None:
     if name:
         with _HEARTBEAT_LOCK:
             _REGISTERED_HEARTBEAT_TARGETS.add(name)
+            if expected:
+                _EXPECTED_HEARTBEATS.setdefault(name, utcnow().isoformat())
 
 
 def _heartbeat_bucket_start(bucket: int) -> str:
@@ -302,6 +315,7 @@ def reset_for_tests() -> None:
     with _HEARTBEAT_LOCK:
         _HEARTBEAT_MARKS.clear()
         _REGISTERED_HEARTBEAT_TARGETS.clear()
+        _EXPECTED_HEARTBEATS.clear()
 
 
 def _age_seconds(created_at: str) -> float | None:
@@ -325,6 +339,7 @@ def _heartbeat_rows() -> list[dict[str, Any]]:
     with _HEARTBEAT_LOCK:
         targets = BUILTIN_HEARTBEAT_TARGETS | _REGISTERED_HEARTBEAT_TARGETS
         local_marks = dict(_HEARTBEAT_MARKS)
+        expected = dict(_EXPECTED_HEARTBEATS)
     # One small read per target, all at once: a slow analytics answer costs
     # this table one read, not one read per scheduler.
     names = sorted(targets)
@@ -347,12 +362,12 @@ def _heartbeat_rows() -> list[dict[str, Any]]:
             latest[name] = local_created_at
 
     rows = []
-    for name, created_at in sorted(latest.items()):
-        age = _age_seconds(created_at)
+    for name, since in sorted((expected | latest).items()):
+        age = _age_seconds(since)
         rows.append(
             {
                 "name": name,
-                "last_beat_at": created_at,
+                "last_beat_at": latest.get(name),
                 "age_seconds": round(age) if age is not None else None,
                 "stale": age is None or age > HEARTBEAT_STALE_SECONDS,
             }

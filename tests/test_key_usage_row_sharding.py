@@ -9,7 +9,9 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from tests.fakes.spanner import make_fake_store
+from trusted_router import spend_windows, storage_keys
 from trusted_router.spend_windows import utcnow, window_floors
+from trusted_router.storage import InMemoryStore
 from trusted_router.storage_gcp_authorize import (
     AuthorizeOutcome,
     SettleOutcome,
@@ -458,9 +460,12 @@ def test_idempotent_replay_keeps_original_key_shard() -> None:
     assert database.reservations[first["reservation_id"]]["key_shard"] == 3
 
 
-def test_typed_key_usage_sums_shards_and_current_windows() -> None:
+def test_typed_key_usage_sums_shards_and_current_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """And says which windows those were."""
     store, database, key = _seed(key_shards=4)
-    floors = window_floors(utcnow())
+    now = [dt.datetime(2026, 12, 19, 23, 59, 59, tzinfo=dt.UTC)]
+    monkeypatch.setattr(spend_windows, "utcnow", lambda: now[0])
+    floors = window_floors(now[0])
     rows = database.typed[KEY_LIMIT_TABLE]
     for shard in range(4):
         row = rows[(key.hash, shard)]
@@ -481,7 +486,27 @@ def test_typed_key_usage_sums_shards_and_current_windows() -> None:
         "byok_usage": 14,
         "reserved": 6,
         "windows": {"daily": 18, "weekly": 22, "monthly": 26},
+        "window_starts": floors,
     }
+    now[0] += dt.timedelta(seconds=1)
+    usage = store.typed_key_usage(key.hash)
+    assert usage is not None and usage["windows"] == {"daily": 0, "weekly": 22, "monthly": 26}
+    assert usage["window_starts"] == {**floors, "daily": now[0]}
+
+
+def test_a_memory_stores_usage_is_of_the_windows_that_it_says(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One reading of the clock tells both, also when a day ends between two."""
+    store = InMemoryStore()
+    workspace = store.create_workspace(owner_user_id="owner-usage", name="usage")
+    _raw, key = store.create_api_key(workspace_id=workspace.id, name="usage", creator_user_id="owner-usage")
+    last = dt.datetime(2026, 12, 19, 23, 59, 59, tzinfo=dt.UTC)
+    monkeypatch.setattr(spend_windows, "utcnow", lambda: last)
+    monkeypatch.setattr(storage_keys, "utcnow", lambda: last)
+    store.api_keys.add_usage(key.hash, 5, is_byok=False)
+    monkeypatch.setattr(storage_keys, "utcnow", lambda: last + dt.timedelta(seconds=1))
+    usage = store.typed_key_usage(key.hash)
+    assert usage is not None and usage["windows"] == {"daily": 5, "weekly": 5, "monthly": 5}
+    assert usage["window_starts"] == window_floors(last)
 
 
 def test_typed_key_usage_fails_closed_on_missing_configured_shard() -> None:

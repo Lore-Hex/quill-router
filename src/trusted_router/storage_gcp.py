@@ -7729,6 +7729,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 "weekly": current_window_usage(6, 7, "weekly"),
                 "monthly": current_window_usage(8, 9, "monthly"),
             },
+            "window_starts": floors,
         }
 
     def typed_credit_snapshot(self, workspace_id: str) -> tuple[int, int, int] | None:

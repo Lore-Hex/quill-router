@@ -561,6 +561,58 @@ CREATE TABLE tr_lease_quarantine (
   quarantined_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true),
 ) PRIMARY KEY (authorization_id);
 
+-- The checks that follow the settles the auditor wrote (section 4.5), for the
+-- control plane's drain to make (services/settle_followup_drain.py in
+-- src/trusted_router). Each batch that asks for a row's checks adds one to its
+-- generation.
+--
+-- A workspace has one row, with key_hash and spend_window empty and window_start
+-- the epoch. It asks for a milestone while called_at is set: to the latest
+-- settle's time, with its model and provider; and for a refill check while
+-- refill_generation is: to the generation of the last batch with a settle that
+-- charged. It is never deleted, so no generation comes again.
+--
+-- A key has a row for each window instance its usage was booked in, for its
+-- budget check: total is the most it was found to have used there until alerted,
+-- which says that its owner was told, by the check or by the settle path, with
+-- what the one that told last had read. It outlives the instance, so that
+-- no one is told twice, and goes forty days after the instance began, though not
+-- while its check is still to be made.
+--
+-- due_at is when a worker may next take the row, NULL once there is nothing to
+-- check, and pending_since when that was first asked for. A claim writes
+-- claim_id, new each time, and when it runs out (claimed_until). The index has
+-- the pending rows alone.
+CREATE TABLE tr_settle_followup (
+  workspace_id STRING(64) NOT NULL,
+  key_hash STRING(64) NOT NULL,
+  spend_window STRING(8) NOT NULL,
+  window_start TIMESTAMP NOT NULL,
+  generation INT64 NOT NULL,
+  due_at TIMESTAMP,
+  pending_since TIMESTAMP,
+  claim_id STRING(32),
+  claimed_until TIMESTAMP,
+  refill_generation INT64,
+  model STRING(200),
+  provider STRING(100),
+  called_at TIMESTAMP,
+  total INT64,
+  alerted BOOL NOT NULL DEFAULT (FALSE),
+  expires_at TIMESTAMP AS (
+    IF(key_hash = '' OR due_at IS NOT NULL OR window_start >= TIMESTAMP '9999-01-01 00:00:00+00', NULL,
+      TIMESTAMP_ADD(window_start, INTERVAL 40 DAY))
+  ) STORED,
+  due_shard INT64 NOT NULL AS (
+    MOD(MOD(FARM_FINGERPRINT(CONCAT(workspace_id, '#', key_hash)), 16) + 16, 16)
+  ) STORED,
+  CONSTRAINT tr_settle_followup_kind CHECK ((key_hash = '') = (spend_window = '')
+    AND spend_window IN ('', 'daily', 'weekly', 'monthly') AND (key_hash = '') = (total IS NULL)),
+) PRIMARY KEY (workspace_id, key_hash, spend_window, window_start),
+  ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY));
+
+CREATE NULL_FILTERED INDEX tr_settle_followup_by_due ON tr_settle_followup (due_shard, due_at) STORING (claimed_until);
+
 -- The workspaces the fast path may grant leases for: the production
 -- rollout's switch (docs/design/fast-admission-production-rollout.md, W1).
 -- A workspace with no row, or not enabled, is granted none. Disabling one

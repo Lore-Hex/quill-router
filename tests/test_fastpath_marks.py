@@ -45,7 +45,8 @@ STREAMED: dict[str, Any] = {"stage_d_reason": "ok", "stage_d_prompt_tokens": 8, 
 
 def _settings(**changes: Any) -> Settings:
     options: dict[str, Any] = {
-        "environment": "test", "fastpath_full_record": True, "fastpath_marked_settles": True, "fastpath_pilot_enabled": True,
+        "environment": "test", "fastpath_full_record": True, "fastpath_marked_settles": True,
+        "fastpath_settle_followups": True, "fastpath_pilot_enabled": True,
         "fastpath_pilot_workspaces": f"{WORKSPACE},{OTHER}", "fastpath_settle_mark_workspaces": WORKSPACE,
         "fastpath_settle_mark_percent": 0,
     }
@@ -127,6 +128,9 @@ def test_the_percent_only_grows_who_is_marked() -> None:
     ({"fastpath_full_record": False, "fastpath_settle_mark_workspaces": ""}, "require fastpath_full_record"),
     ({"fastpath_marked_settles": False, "fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 1},
      "require fastpath_marked_settles"),
+    ({"fastpath_settle_followups": False}, "require fastpath_settle_followups"),
+    ({"fastpath_settle_followups": False, "fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 1},
+     "require fastpath_settle_followups"),
     ({"fastpath_settle_mark_workspaces": "ws-elsewhere"}, "one the pilot covers"),
     ({"client_events_synthetic_workspace_ids": [WORKSPACE]}, "covers no probe's workspace"),
     ({"async_settle_shadow_workspaces": WORKSPACE}, "not one async settle shadows"),

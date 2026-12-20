@@ -1692,6 +1692,12 @@ class Settings(BaseSettings):
     # was admitted with, so every node first runs the release that takes that: an
     # older front door refuses a member it does not know, and no call is answered.
     fastpath_marked_settles: bool = False
+    # The control plane makes the checks that follow the settles a lease's
+    # auditor wrote: refills, budget emails and milestones
+    # (services/settle_followup_drain.py). On before the first mark, and off only
+    # once no marked row is open and tr_settle_followup has no row with a
+    # pending_since: due, claimed or put off.
+    fastpath_settle_followups: bool = False
     # Whose settles the lease's auditor records, in place of this service
     # (docs/design/fast-admission-terminals.md section 4.1,
     # services/fastpath_marks): the workspaces named, and a percent of all
@@ -2265,6 +2271,8 @@ class Settings(BaseSettings):
         if marked or self.fastpath_settle_mark_percent:
             if not self.fastpath_marked_settles:
                 raise ValueError("fast path settle marks require fastpath_marked_settles")
+            if not self.fastpath_settle_followups:
+                raise ValueError("fast path settle marks require fastpath_settle_followups")
             # A percent marks the settles of whoever the pilot leases. The probes
             # wait for a row that this service settles (section 5.2), so the pilot
             # leases none of theirs, and, where it names its workspaces, none on
@@ -3202,6 +3210,16 @@ class Settings(BaseSettings):
                 missing.append("TR_AWS_SECRET_ACCESS_KEY")
             if surface in email_surfaces and not self.ses_from_email:
                 missing.append("TR_SES_FROM_EMAIL")
+        if self.fastpath_settle_followups and surface in account_surfaces and not (
+            self.storage_backend == "spanner-clickhouse" and all(
+                (value or "").strip() for value in (
+                    self.stripe_secret_key, self.aws_access_key_id, self.aws_secret_access_key,
+                    self.ses_from_email, self.ses_alert_from_email, self.ses_alert_configuration_set))
+        ):
+            # A process that takes a check must be able to read it, to charge, and
+            # to mail as the sender of the budget alerts.
+            missing.append(
+                "Spanner, the Stripe key and SES with its alert sender, for TR_FASTPATH_SETTLE_FOLLOWUPS")
 
         for field_name, owners in SERVICE_SURFACE_SECRET_OWNERS.items():
             configured_value = getattr(self, field_name)

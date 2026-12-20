@@ -154,8 +154,9 @@ def booking_evidence(
 ) -> str:
     """Whether a settle's charge is booked on the credit rows, so an
     auto-refill check after it sees the balance the charge left: BOOKED,
-    DROP (it ended with no charge), WAIT (not yet), or UNANSWERED (a leased
-    one whose disposition no front door answered, which waits too).
+    DROP (there is none to make here: it ended with no charge, or it is marked,
+    and its lease's auditor asks for its check), WAIT (not yet), or UNANSWERED (a
+    leased one whose disposition no front door answered, which waits too).
 
     A settle that is not leased books its charge in the commit that settles
     it. A leased one reads settled once the lease's owner has decided the
@@ -172,7 +173,13 @@ def booked_outcome(
     """booking_evidence's answer, and with BOOKED what was booked: the
     authorization's finalization outcome, or for a leased one its
     disposition's (settled, or reaped_snapshot for a reap that charged its
-    stream's snapshot); "" otherwise."""
+    stream's snapshot); "" otherwise.
+
+    DROP for a marked one, whatever the settings say now: its lease's auditor asks
+    for what follows its settle (services/settle_followup_drain.py), under a key of
+    its own, and a second check here could pay a second time."""
+    if authorization.lease_mark is not None:
+        return DROP, ""
     if not authorization.settled:
         return WAIT, ""
     if settled_without_charge(authorization):
