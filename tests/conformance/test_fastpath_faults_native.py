@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextvars
 import datetime as dt
 import json
+import sys
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -21,13 +22,20 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from google.cloud import spanner
-from google.cloud.spanner_v1 import KeySet
 from google.cloud.spanner_v1 import param_types as pt
 
 import trusted_router.billing_snapshot as billing
 from tests.conformance.fastpath_nodes import FastpathNodes, build_serve_binary
-from tests.conformance.spanner_emulator import emulator_store
-from trusted_router import storage_gcp, storage_gcp_io
+from tests.conformance.spanner_emulator import emulator_resources, emulator_store
+from tests.fixture_routes import drop_routes, serve_on_fixture_route
+from trusted_router import (
+    storage_gcp,
+    storage_gcp_async_settle,
+    storage_gcp_io,
+    storage_gcp_settle_outbox,
+)
+from trusted_router.catalog import MODELS
+from trusted_router.catalog_data import Model, PriceTier
 from trusted_router.config import Settings
 from trusted_router.gateway_boot import GatewayBoot, boot_auth_digest
 from trusted_router.main import create_app
@@ -35,10 +43,13 @@ from trusted_router.receipt_keys import b64url_encode
 from trusted_router.routes import settlements
 from trusted_router.routes.internal import gateway
 from trusted_router.services import (
+    async_settle,
+    async_settle_handler,
     budget_alerts,
     fastpath_marked,
     fastpath_marks,
     settle_followup_drain,
+    settle_outbox_apply,
     settle_outbox_drain,
 )
 from trusted_router.services import fastpath_frontdoor as fd
@@ -78,6 +89,10 @@ LEASE_WINDOW_SECONDS = 24 * 3600
 OWNER_REAP_ADVANCE_SECONDS = 3 * 3600
 HANDOFF_DRAIN_ADVANCE_SECONDS = LEASE_WINDOW_SECONDS + 3 * 60
 KILLED_CLOSE_ADVANCE_SECONDS = LEASE_WINDOW_SECONDS + 2 * 3600 + 25 * 60
+# auditor.Runtime.closeAt stamps endSince when a draining lease empties and
+# requires a subsequent tick at least Skew (2s) later. Advancing past Skew
+# closes the lease without waiting for elapsed wall time.
+CLOSE_SKEW_ADVANCE_SECONDS = 3
 
 
 @dataclass(frozen=True)
@@ -90,25 +105,6 @@ class Tenant:
 @pytest.fixture(scope="session")
 def serve_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return build_serve_binary(tmp_path_factory.mktemp("fastpath-serve"))
-
-
-@pytest.fixture(scope="session")
-def fastpath_node_slot(
-    native_emulator_resources: tuple[Any, str],
-    serve_binary: Path,
-) -> Iterator[list[FastpathNodes | None]]:
-    """Hold one reusable Go server across tests that keep clocks at real time.
-
-    Any test that advances clocks closes the server in teardown so the next test
-    starts fresh with clocks aligned to Spanner commit timestamps.
-    """
-    slot: list[FastpathNodes | None] = [None]
-    try:
-        yield slot
-    finally:
-        if slot[0] is not None:
-            slot[0].close()
-            slot[0] = None
 
 
 class _LongFailAfterAnyio:
@@ -185,6 +181,166 @@ def _patch_long_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(storage_gcp, "configure_spanner_rpc_deadlines", long_configure_deadlines)
     monkeypatch.setattr(storage_gcp_io, "configure_spanner_rpc_deadlines", long_configure_deadlines)
 
+    orig_run_txn = storage_gcp_io.run_in_transaction_with_retry
+
+    def long_run_txn(
+        database: Any,
+        func: Any,
+        *,
+        total_budget_seconds: float = LONG_WAIT_SECONDS,
+        **kwargs: Any,
+    ) -> Any:
+        return orig_run_txn(
+            database,
+            func,
+            total_budget_seconds=max(float(total_budget_seconds), LONG_WAIT_SECONDS),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(storage_gcp_io, "TXN_BUDGET_SECONDS", LONG_WAIT_SECONDS)
+    monkeypatch.setattr(storage_gcp_io, "run_in_transaction_with_retry", long_run_txn)
+    for module_name, module in list(sys.modules.items()):
+        if (
+            module is not None
+            and module_name.split(".")[0] == "trusted_router"
+            and vars(module).get("run_in_transaction_with_retry") is orig_run_txn
+        ):
+            monkeypatch.setattr(module, "run_in_transaction_with_retry", long_run_txn)
+
+    monkeypatch.setattr(settle_followup_drain, "PASS_SECONDS", int(LONG_WAIT_SECONDS))
+    monkeypatch.setattr(async_settle, "CACHE_SECONDS", LONG_WAIT_SECONDS)
+
+
+class _ControlledClock:
+    """One controllable UTC wall clock shared across modules patched to read it."""
+
+    def __init__(self, initial: dt.datetime | None = None) -> None:
+        base = initial or dt.datetime.now(dt.UTC)
+        if base.tzinfo is None:
+            base = base.replace(tzinfo=dt.UTC)
+        self._now = base.astimezone(dt.UTC).replace(microsecond=0)
+
+    def now(self, tz: dt.tzinfo | None = None) -> dt.datetime:
+        if tz is None:
+            return self._now.replace(tzinfo=None)
+        return self._now.astimezone(tz)
+
+    def timestamp(self) -> float:
+        return self._now.timestamp()
+
+    def iso_now(self) -> str:
+        return self._now.isoformat().replace("+00:00", "Z")
+
+    def set(self, at: dt.datetime) -> None:
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=dt.UTC)
+        subsecond = at.microsecond or getattr(at, "nanosecond", 0)
+        target = dt.datetime(
+            at.year, at.month, at.day, at.hour, at.minute, at.second, tzinfo=at.tzinfo,
+        ).astimezone(dt.UTC)
+        if subsecond:
+            target = target + dt.timedelta(seconds=1)
+        if target > self._now:
+            self._now = target
+
+    def advance(self, seconds: float) -> None:
+        if seconds > 0:
+            self._now = self._now + dt.timedelta(seconds=seconds)
+
+
+class _ControlledTime:
+    """Delegate time calls while replacing time.time() with a controlled clock."""
+
+    def __init__(self, clock: _ControlledClock) -> None:
+        self._clock = clock
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+    def time(self) -> float:
+        return self._clock.timestamp()
+
+
+def _controlled_dt_module(clock: _ControlledClock) -> Any:
+    real_dt = dt
+
+    class _ControlledDatetime(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            return clock.now(tz)
+
+    class _Module:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_dt, name)
+
+        UTC = real_dt.UTC
+        datetime = _ControlledDatetime
+        timedelta = real_dt.timedelta
+
+    return _Module()
+
+
+def _patch_clocks(monkeypatch: pytest.MonkeyPatch) -> tuple[_ControlledClock, _ControlledClock]:
+    """Pin ticket issuance/verification and outbox/drain clocks to controlled
+    wall clocks so elapsed real time cannot expire tickets or split queue and
+    drain clocks."""
+    ticket_clock = _ControlledClock()
+    ticket_time = _ControlledTime(ticket_clock)
+    monkeypatch.setattr(async_settle, "time", ticket_time)
+    monkeypatch.setattr(async_settle_handler, "time", ticket_time)
+
+    queue_clock = _ControlledClock()
+    queue_dt = _controlled_dt_module(queue_clock)
+    monkeypatch.setattr(storage_gcp_settle_outbox, "_iso_now", queue_clock.iso_now)
+    monkeypatch.setattr(storage_gcp_async_settle, "_iso_now", queue_clock.iso_now)
+    monkeypatch.setattr(settle_outbox_drain, "dt", queue_dt)
+    monkeypatch.setattr(settle_outbox_drain, "time", _ControlledTime(queue_clock))
+    monkeypatch.setattr(settle_outbox_apply, "dt", queue_dt)
+    return ticket_clock, queue_clock
+
+
+def _freeze_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin MODEL and its single route to fixed prices so catalog data refreshes
+    cannot change routing or charges in this suite."""
+    tier = PriceTier(
+        max_prompt_tokens=None,
+        prompt_price_microdollars_per_million_tokens=1_055_000,
+        completion_price_microdollars_per_million_tokens=5_275_000,
+        prompt_cached_price_microdollars_per_million_tokens=105_500,
+    )
+    frozen_model = Model(
+        id=MODEL,
+        name="Claude Haiku 4.5 (Fault Suite Fixture)",
+        provider="anthropic",
+        context_length=200_000,
+        prepaid_available=True,
+        byok_available=True,
+        prompt_price_microdollars_per_million_tokens=1_055_000,
+        completion_price_microdollars_per_million_tokens=5_275_000,
+        published_prompt_price_microdollars_per_million_tokens=1_055_000,
+        published_completion_price_microdollars_per_million_tokens=5_275_000,
+        price_tiers=(tier,),
+        published_price_tiers=(tier,),
+    )
+    drop_routes(monkeypatch, MODEL)
+    monkeypatch.delitem(MODELS, MODEL, raising=False)
+    serve_on_fixture_route(
+        monkeypatch,
+        MODEL,
+        "anthropic",
+        author="anthropic",
+        usage_type="Credits",
+        upstream_id="claude-haiku-4-5-20251001",
+        model=frozen_model,
+        prompt_price_microdollars_per_million_tokens=1_055_000,
+        completion_price_microdollars_per_million_tokens=5_275_000,
+        published_prompt_price_microdollars_per_million_tokens=1_055_000,
+        published_completion_price_microdollars_per_million_tokens=5_275_000,
+        price_tiers=(tier,),
+        published_price_tiers=(tier,),
+        supported_parameters=("tools", "max_tokens", "reasoning", "include_reasoning", "structured_outputs"),
+    )
+
 
 @pytest.fixture(scope="session")
 def ticket_key_file(tmp_path_factory: pytest.TempPathFactory) -> Path:
@@ -233,12 +389,16 @@ class Harness:
         store: Any,
         nodes: FastpathNodes,
         ticket_key_path: Path,
+        ticket_clock: _ControlledClock,
+        queue_clock: _ControlledClock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         self.database = database
         self.store = store
         self.nodes = nodes
         self.ticket_key_path = ticket_key_path
+        self.ticket_clock = ticket_clock
+        self.queue_clock = queue_clock
         self.monkeypatch = monkeypatch
 
         self.boot_private = Ed25519PrivateKey.generate()
@@ -326,6 +486,9 @@ class Harness:
             configure_store_arg=False,
             init_observability=False,
         )
+        runtime = getattr(app.state, "async_settle", None)
+        if runtime is not None and runtime.admission is not None:
+            runtime.admission.wall_clock = self.ticket_clock.timestamp
         return settings, app
 
     def _seed_tenant(self, label: str) -> Tenant:
@@ -358,7 +521,7 @@ class Harness:
         return Tenant(workspace_id=ws.id, raw_key=raw_key, api_key=api_key)
 
     def _seed_drain_health(self) -> None:
-        now = time.time()
+        now = self.ticket_clock.timestamp()
         body = json.dumps(
             {
                 "v": 1,
@@ -824,69 +987,49 @@ class Harness:
             rows = list(snap.execute_sql(sql, params=params, param_types=types))
         return [dict(zip(columns, row, strict=True)) for row in rows]
 
-    def disable_workspaces(self) -> None:
-        """Disable this test's workspaces so finished leases close and stop renewing."""
-        ws_ids = [self.marked.workspace_id, self.unmarked.workspace_id]
-
-        def disable(tx: Any) -> None:
-            tx.execute_update(
-                "UPDATE tr_fastpath_workspace SET enabled = FALSE, changed_at = PENDING_COMMIT_TIMESTAMP() "
-                "WHERE workspace_id IN UNNEST(@ws)",
-                params={"ws": ws_ids},
-                param_types={"ws": pt.Array(pt.STRING)},
-            )
-
-        self.database.run_in_transaction(disable)
-
-
 @pytest.fixture(params=["spanner-emulator"])
 def harness(
     request: pytest.FixtureRequest,
-    native_emulator_resources: tuple[Any, str],
     serve_binary: Path,
-    fastpath_node_slot: list[FastpathNodes | None],
     ticket_key_file: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[Harness]:
-    database, instance_id = native_emulator_resources
-    if fastpath_node_slot[0] is None:
-        fastpath_node_slot[0] = FastpathNodes(serve_binary, database_path=database.name)
-    fastpath_nodes = fastpath_node_slot[0]
-    fastpath_nodes.ensure_all_running()
+    _freeze_route(monkeypatch)
     _patch_long_waits(monkeypatch)
+    ticket_clock, queue_clock = _patch_clocks(monkeypatch)
     monkeypatch.setattr(fastpath_marks, "held_back", lambda *_args: False)
-    with emulator_store(instance_id) as store:
-        store.request_record_write_mode = "typed"
-        store._generation_records_enabled = True
-        store.generation_store._generation_records_enabled = True
-        store.settle_outbox._async_fence = True
-        configure_store(store)
-        prev_client = gateway._fastpath_client
-        gateway._fastpath_client = None
-        built = Harness(
-            database=database,
-            store=store,
-            nodes=fastpath_nodes,
-            ticket_key_path=ticket_key_file,
-            monkeypatch=monkeypatch,
-        )
+    with emulator_resources() as (database, instance_id):
+        fastpath_nodes = FastpathNodes(serve_binary, database_path=database.name)
         try:
-            yield built
+            with emulator_store(instance_id) as store:
+                store.request_record_write_mode = "typed"
+                store._generation_records_enabled = True
+                store.generation_store._generation_records_enabled = True
+                store.settle_outbox._async_fence = True
+                configure_store(store)
+                prev_client = gateway._fastpath_client
+                gateway._fastpath_client = None
+                built = Harness(
+                    database=database,
+                    store=store,
+                    nodes=fastpath_nodes,
+                    ticket_key_path=ticket_key_file,
+                    ticket_clock=ticket_clock,
+                    queue_clock=queue_clock,
+                    monkeypatch=monkeypatch,
+                )
+                try:
+                    yield built
+                finally:
+                    built.client.close()
+                    client = gateway._fastpath_client
+                    gateway._fastpath_client = prev_client
+                    if client is not None:
+                        client.close()
+                    configure_store(InMemoryStore())
         finally:
-            built.client.close()
-            built.disable_workspaces()
-            if fastpath_nodes.clock_advanced:
-                # Clocks moved ahead of Spanner commit timestamps cannot be
-                # turned back on a running server; start a fresh server next.
-                fastpath_nodes.close()
-                fastpath_node_slot[0] = None
-            else:
-                fastpath_nodes.ensure_all_running()
-            client = gateway._fastpath_client
-            gateway._fastpath_client = prev_client
-            if client is not None:
-                client.close()
-            configure_store(InMemoryStore())
+            fastpath_nodes.close()
+            _TABLE_COLUMNS.clear()
 
 
 def _benchmark_id(generation_id: str) -> str:
@@ -1085,6 +1228,8 @@ def _wait_lease_closed_and_written(
         books = h.nodes.leases(h.marked.workspace_id)
         lease = next((item for item in books["leases"] if item["lease_id"] == lease_id), None)
         if lease is None or lease["state"] != "closed" or lease["pending_packs"] != 0:
+            if lease is not None and lease["state"] == "draining" and lease["open_holds"] == 0:
+                h.nodes.advance(CLOSE_SKEW_ADVANCE_SECONDS)
             return None
         return books
 
@@ -1154,7 +1299,6 @@ def _assert_workspace_whole(
 def test_marked_stream_matches_python_rows_and_followups(harness: Harness, wire: str) -> None:
     """A marked stream settles through the lease and the Go auditor writes the
     same rows column-for-column as Python writes for an unmarked stream."""
-    harness.database.run_in_transaction(lambda tx: tx.delete("tr_settle_followup", KeySet(all_=True)))
     started_ms = int(time.time() * 1000)
 
     # 1. Marked workspace: authorize, two heartbeats, settle.
@@ -1205,8 +1349,8 @@ def test_marked_stream_matches_python_rows_and_followups(harness: Harness, wire:
         detail=lambda: (
             f"row={harness.store.get_gateway_authorization(auth_id_m)!r}, "
             f"books={harness.nodes.leases(harness.marked.workspace_id)!r}, "
-            f"quarantine={harness.read_rows('tr_lease_quarantine', 'authorization_id = @id', {'id': auth_id_m}, {'id': pt.STRING})!r}, "
-            f"staged={harness.read_rows('tr_lease_staged', 'authorization_id = @id', {'id': auth_id_m}, {'id': pt.STRING})!r}, "
+            f"quarantine={harness.read_rows('tr_lease_quarantine', 'authorization_id = @id', {'id': env_m['a']}, {'id': pt.STRING})!r}, "
+            f"staged={harness.read_rows('tr_lease_staged', 'authorization_id = @id', {'id': env_m['a']}, {'id': pt.STRING})!r}, "
             f"alerts={harness.nodes.alerts()!r}"
         ),
     )
@@ -1287,7 +1431,10 @@ def test_marked_stream_matches_python_rows_and_followups(harness: Harness, wire:
         "get_email_service",
         lambda _settings: MagicMock(send=lambda *_a, **_kw: True, can_receive_product_email=lambda _to: True),
     )
-    ended = drain_settle_followups(harness.settings, queue=settle_followups())
+    followup_now = max(dt.datetime.now(dt.UTC), *(r["due_at"] for r in due_followups))
+    followup_queue = settle_followups()
+    followup_queue.clock = lambda: followup_now
+    ended = drain_settle_followups(harness.settings, queue=followup_queue)
     assert ended.get("finished", 0) >= 4
     assert any(ws == harness.marked.workspace_id for ws, _key in refill_calls)
     assert not harness.read_rows(
@@ -1392,11 +1539,27 @@ def test_marked_stream_refund_before_first_heartbeat(harness: Harness) -> None:
     assert open_row is not None and open_row.lease_mark == "settle" and open_row.fastpath_envelope is not None
     lease_auth_id = harness.nodes.open_envelope(open_row.fastpath_envelope)["a"]
 
-    harness.refund_older_final(auth, streamed=True)
+    refund_data = harness.refund_older_final(auth, streamed=True)
+    assert refund_data["disposition"] in {"finalized", "already_finalized", "intent_durable"}, refund_data
     row = harness.store.get_gateway_authorization(auth_id)
-    if row is not None and not row.settled:
-        drain_settle_outbox(10, settings=harness.settings)
-        row = harness.store.get_gateway_authorization(auth_id)
+    if refund_data["disposition"] == "intent_durable" or (row is not None and not row.settled):
+        def refund_settled() -> Any:
+            current = harness.store.get_gateway_authorization(auth_id)
+            if current is not None and current.settled:
+                return current
+            intents = harness.read_rows(
+                "tr_settle_outbox",
+                "authorization_id = @id AND intent_kind = 'refund'",
+                {"id": auth_id},
+                {"id": pt.STRING},
+            )
+            if intents and intents[0]["next_attempt_at"] is not None:
+                harness.queue_clock.set(intents[0]["next_attempt_at"])
+            drain_settle_outbox(10, settings=harness.settings)
+            current = harness.store.get_gateway_authorization(auth_id)
+            return current if (current is not None and current.settled) else None
+
+        row = wait_until(refund_settled, what=f"refund outbox drain for {auth_id}", interval=0.2)
     assert row is not None and row.settled
     assert row.finalization_outcome == "refunded"
     assert row.finalized_cost_microdollars == 0
@@ -1912,6 +2075,13 @@ def test_abandoned_gateway_reaps_and_reconciles(harness: Harness, owner_state: s
                 or w_hb is None
                 or not w_hb["work_done"]
             ):
+                if (
+                    lease is not None
+                    and lease["state"] == "draining"
+                    and lease["open_holds"] == 0
+                    and w_hb is not None
+                ):
+                    harness.nodes.advance(CLOSE_SKEW_ADVANCE_SECONDS)
                 return None
             return b
 
@@ -1936,29 +2106,36 @@ def test_abandoned_gateway_reaps_and_reconciles(harness: Harness, owner_state: s
 
     # Run Python's production leased-row reaper through the settle-outbox drain
     # route, which schedules reconcile_expired_leases (reconcile_each asking the
-    # lease), shifting the reaper's clock past the two-hour reservation expiry.
-    real_dt = dt
-    shift = dt.timedelta(seconds=OWNER_REAP_ADVANCE_SECONDS)
-
-    class _ShiftedDatetime(dt.datetime):
-        @classmethod
-        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
-            return real_dt.datetime.now(tz) + shift
-
-    class _ShiftedDtModule:
-        UTC = real_dt.UTC
-        datetime = _ShiftedDatetime
-        timedelta = real_dt.timedelta
-
-    harness.monkeypatch.setattr(settle_outbox_drain, "dt", _ShiftedDtModule)
+    # lease), moving the shared queue and drain clock past reservation expiry.
+    harness.queue_clock.set(dt.datetime.now(dt.UTC) + dt.timedelta(seconds=OWNER_REAP_ADVANCE_SECONDS))
+    target_ids = (id_hb, id_no_hb, id_plain)
 
     def run_drain() -> dict[str, Any] | None:
+        open_res_ids = []
+        for aid in target_ids:
+            current = harness.store.get_gateway_authorization(aid)
+            if current is not None and not current.settled and current.credit_reservation_id is not None:
+                open_res_ids.append(current.credit_reservation_id)
+        if open_res_ids:
+            res_rows = harness.read_rows(
+                "tr_reservation",
+                "reservation_id IN UNNEST(@ids)",
+                {"ids": open_res_ids},
+                {"ids": pt.Array(pt.STRING)},
+            )
+            expiries = [r["expires_at"] for r in res_rows if r["expires_at"] is not None]
+            if expiries:
+                harness.queue_clock.set(max(expiries) + dt.timedelta(seconds=1))
         resp = harness.post_raw("/internal/gateway/settle-outbox/drain", b"", signed=False)
         if resp.status_code == 503:
             assert "Retry-After" in resp.headers, resp.headers
             return None
         assert resp.status_code == 200, resp.text
-        return dict(resp.json())
+        data = dict(resp.json())
+        assert data["reaped"] == 0, data
+        if all((r := harness.store.get_gateway_authorization(aid)) is not None and r.settled for aid in target_ids):
+            return data
+        return None
 
     drain_data = wait_until(run_drain, what="production settle-outbox drain and leased reconcile")
     assert drain_data["reaped"] == 0

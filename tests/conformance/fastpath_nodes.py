@@ -12,15 +12,78 @@ import hashlib
 import hmac
 import json
 import os
+import select
 import shutil
 import subprocess
 import tempfile
+import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import IO, Any
 
 ROOT = Path(__file__).resolve().parents[2]
 FASTPATH_DIR = ROOT / "fastpath"
 DEFAULT_ENVELOPE_KEY = b"k" * 32
+REPLY_HANG_GUARD_SECONDS = 300.0
+
+FAULT_TEST_CLASSNAME = "tests.conformance.test_fastpath_faults_native"
+REQUIRED_FAULT_CASES: tuple[str, ...] = (
+    "test_marked_stream_matches_python_rows_and_followups[spanner-emulator-older]",
+    "test_marked_stream_matches_python_rows_and_followups[spanner-emulator-async-v1]",
+    "test_non_stream_request_is_unmarked_and_written_by_python[spanner-emulator]",
+    "test_marked_stream_refund_before_first_heartbeat[spanner-emulator]",
+    "test_duplicate_and_competing_settle_keeps_first_winner[spanner-emulator-older]",
+    "test_duplicate_and_competing_settle_keeps_first_winner[spanner-emulator-async-v1]",
+    "test_late_settle_after_owner_reap_answers_reap_winner[spanner-emulator-older]",
+    "test_late_settle_after_owner_reap_answers_reap_winner[spanner-emulator-async-v1]",
+    "test_graceful_owner_stop_hands_off_and_drains_without_alert[spanner-emulator]",
+    "test_killed_owner_drains_live_settles_and_closes_by_time[spanner-emulator]",
+    "test_unreachable_front_doors_retry_then_settle_on_restart[spanner-emulator]",
+    "test_abandoned_gateway_reaps_and_reconciles[spanner-emulator-serving]",
+    "test_abandoned_gateway_reaps_and_reconciles[spanner-emulator-killed]",
+    "test_authority_epoch_and_journal_region_change[spanner-emulator-epoch]",
+    "test_authority_epoch_and_journal_region_change[spanner-emulator-journal_region]",
+)
+
+
+def verify_fault_junit(xml_path: str | Path) -> list[str]:
+    """Verify a fastpath-faults JUnit report ran exactly REQUIRED_FAULT_CASES
+    with no skips, failures, or errors."""
+    root = ET.parse(xml_path).getroot()  # noqa: S314 - parses pytest's own local JUnit output.
+    suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+    if not suites:
+        raise AssertionError(f"no testsuite elements in {xml_path}")
+    for suite in suites:
+        for attr in ("skipped", "failures", "errors"):
+            if int(suite.get(attr, "0")) != 0:
+                raise AssertionError(f"fault testsuite reported {attr}={suite.get(attr)}")
+    cases = [case for suite in suites for case in suite.findall("testcase")]
+    bad = [
+        case.get("name", "")
+        for case in cases
+        if case.find("skipped") is not None
+        or case.find("failure") is not None
+        or case.find("error") is not None
+    ]
+    if bad:
+        raise AssertionError(f"fault tests did not all pass: {bad}")
+    wrong_class = [
+        (case.get("classname"), case.get("name"))
+        for case in cases
+        if case.get("classname") != FAULT_TEST_CLASSNAME
+    ]
+    if wrong_class:
+        raise AssertionError(f"unexpected fault test classnames: {wrong_class}")
+    seen = [case.get("name", "") for case in cases]
+    expected = list(REQUIRED_FAULT_CASES)
+    if sorted(seen) != sorted(expected) or len(seen) != len(expected):
+        missing = sorted(set(expected) - set(seen))
+        extra = sorted(set(seen) - set(expected))
+        raise AssertionError(
+            f"fault test matrix mismatch: count={len(seen)} expected={len(expected)} "
+            f"missing={missing} extra={extra}"
+        )
+    return seen
 
 
 def build_serve_binary(output_dir: Path) -> Path:
@@ -30,9 +93,9 @@ def build_serve_binary(output_dir: Path) -> Path:
         raise RuntimeError("go toolchain not found")
     binary = output_dir / "service.test"
     env = dict(os.environ)
-    env.setdefault("GOPROXY", "off")
-    env.setdefault("GOSUMDB", "off")
-    env.setdefault("GOTOOLCHAIN", "local")
+    env["GOPROXY"] = "off"
+    env["GOSUMDB"] = "off"
+    env["GOTOOLCHAIN"] = "local"
     subprocess.run(  # noqa: S603 - compiles the repo's own Go test binary with fixed arguments.
         [go_bin, "test", "-c", "-o", str(binary), "./internal/service"],
         cwd=FASTPATH_DIR,
@@ -58,8 +121,12 @@ class FastpathNodes:
         *,
         database_path: str,
         envelope_key: bytes = DEFAULT_ENVELOPE_KEY,
+        reply_timeout: float = REPLY_HANG_GUARD_SECONDS,
     ) -> None:
         self.envelope_key = envelope_key
+        self._reply_timeout = float(reply_timeout)
+        self._stdout_buf = bytearray()
+        self._timed_out = False
         env = dict(os.environ)
         # Leave FASTPATH_SPANNER_EMULATOR unset so service_test.go's TestMain
         # neither creates nor deletes an emulator instance or database.
@@ -77,11 +144,9 @@ class FastpathNodes:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=self._stderr,
-            text=True,
-            bufsize=1,
         )
         try:
-            ready = self._read_json()
+            ready = self._read_json(waiting_for="server startup")
         except Exception:
             self.close(ignore_exit=True)
             raise
@@ -98,24 +163,84 @@ class FastpathNodes:
         self._stderr.seek(0)
         return self._stderr.read().decode("utf-8", errors="replace")
 
-    def _read_json(self) -> dict[str, Any]:
+    def _kill_on_timeout(self) -> None:
+        self._timed_out = True
+        if self._proc.poll() is None:
+            self._proc.kill()
+            try:
+                self._proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def _read_line(self, *, waiting_for: str) -> str:
         assert self._proc.stdout is not None
-        line = self._proc.stdout.readline()
+        fd = self._proc.stdout.fileno()
+        deadline = time.monotonic() + self._reply_timeout
+        while True:
+            nl = self._stdout_buf.find(b"\n")
+            if nl != -1:
+                raw = bytes(self._stdout_buf[: nl + 1])
+                del self._stdout_buf[: nl + 1]
+                return raw.decode("utf-8")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._kill_on_timeout()
+                raise TimeoutError(
+                    f"fastpath server did not reply within {self._reply_timeout:.0f}s "
+                    f"while waiting for {waiting_for}; stderr:\n{self._stderr_text()}"
+                )
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                if self._stdout_buf:
+                    raw = bytes(self._stdout_buf)
+                    self._stdout_buf.clear()
+                    return raw.decode("utf-8")
+                return ""
+            self._stdout_buf.extend(chunk)
+
+    def _read_json(self, *, waiting_for: str) -> dict[str, Any]:
+        line = self._read_line(waiting_for=waiting_for)
         if not line:
-            code = self._proc.poll()
+            try:
+                code: int | None = self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                code = self._proc.poll()
             raise RuntimeError(
-                f"fastpath server closed stdout (exit={code}); stderr:\n{self._stderr_text()}"
+                f"fastpath server closed stdout while waiting for {waiting_for} "
+                f"(exit={code}); stderr:\n{self._stderr_text()}"
             )
-        decoded = json.loads(line)
+        try:
+            decoded = json.loads(line)
+        except json.JSONDecodeError as exc:
+            try:
+                code = self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                code = self._proc.poll()
+            rest = ""
+            if code is not None and self._proc.stdout is not None:
+                rest = (bytes(self._stdout_buf) + self._proc.stdout.read()).decode("utf-8", errors="replace")
+                self._stdout_buf.clear()
+            raise RuntimeError(
+                f"fastpath server wrote non-JSON while waiting for {waiting_for} "
+                f"(exit={code}):\n{line}{rest}\nstderr:\n{self._stderr_text()}"
+            ) from exc
         if not isinstance(decoded, dict):
             raise RuntimeError(f"fastpath server wrote non-object JSON: {line!r}")
         return decoded
 
     def _send(self, payload: dict[str, Any]) -> dict[str, Any]:
         assert self._proc.stdin is not None
-        self._proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
-        self._proc.stdin.flush()
-        answer = self._read_json()
+        waiting_for = f"command {payload!r}"
+        encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            self._proc.stdin.write(encoded)
+            self._proc.stdin.flush()
+        except BrokenPipeError:
+            pass
+        answer = self._read_json(waiting_for=waiting_for)
         if not answer.get("ok"):
             raise RuntimeError(
                 f"fastpath server refused {payload!r}: {answer!r}; stderr:\n{self._stderr_text()}"
@@ -177,22 +302,28 @@ class FastpathNodes:
 
     def close(self, *, ignore_exit: bool = False) -> None:
         """End the server by closing stdin and wait for clean shutdown."""
+        ignore = ignore_exit or self._timed_out
         try:
             if self._proc.stdin is not None and not self._proc.stdin.closed:
-                self._proc.stdin.close()
+                try:
+                    self._proc.stdin.close()
+                except OSError:
+                    pass
             try:
                 code = self._proc.wait(timeout=300)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
                 self._proc.wait(timeout=10)
-                if not ignore_exit:
+                if not ignore:
                     raise RuntimeError(
                         f"fastpath server did not exit on EOF; stderr:\n{self._stderr_text()}"
                     ) from None
                 return
-            if code != 0 and not ignore_exit:
+            if code != 0 and not ignore:
                 raise RuntimeError(
                     f"fastpath server exited with {code}; stderr:\n{self._stderr_text()}"
                 )
         finally:
+            if self._proc.stdout is not None and not self._proc.stdout.closed:
+                self._proc.stdout.close()
             self._stderr.close()

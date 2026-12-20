@@ -350,12 +350,20 @@ def test_native_spanner_job_runs_both_focused_server_gates() -> None:
     assert all("continue-on-error" not in step for step in job["steps"])
 
 
-def test_the_fault_tests_run_in_a_job_that_has_go_and_nowhere_else() -> None:
+def test_the_fault_tests_run_in_a_job_that_has_go_and_nowhere_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """tests/conformance/test_fastpath_faults_native.py builds two fast path
     nodes, so it runs where Go is set up, with the emulator the conformance
-    job has, and that job leaves it out. A test of it that skipped would have
-    run nowhere, so the job fails on one."""
+    job has, and that job leaves it out. A test of it that skipped or dropped
+    a matrix variant would have run nowhere, so the job checks the exact case
+    names."""
+    import contextlib
+    import io
     import shlex
+    import xml.etree.ElementTree as ET
+
+    from tests.conformance import fastpath_nodes
 
     faults = "tests/conformance/test_fastpath_faults_native.py"
     assert (ROOT / faults).is_file()
@@ -376,13 +384,95 @@ def test_the_fault_tests_run_in_a_job_that_has_go_and_nowhere_else() -> None:
     fetch = next(i for i, step in enumerate(job["steps"]) if step.get("run") == "go mod download")
     assert job["steps"][fetch]["working-directory"] == "fastpath"
     nodes = (ROOT / "tests/conformance/fastpath_nodes.py").read_text()
-    assert 'env.setdefault("GOPROXY", "off")' in nodes and 'env.setdefault("GOTOOLCHAIN", "local")' in nodes
+    assert 'env["GOPROXY"] = "off"' in nodes
+    assert 'env["GOSUMDB"] = "off"' in nodes
+    assert 'env["GOTOOLCHAIN"] = "local"' in nodes
+
+    # Offline build settings must override inherited environment variables.
+    captured_env: dict[str, str] = {}
+
+    def fake_run(_cmd: Any, *, env: dict[str, str], **_kwargs: Any) -> Any:
+        captured_env.update(env)
+
+    with monkeypatch.context() as mp:
+        mp.setenv("GOPROXY", "https://proxy.example.invalid")
+        mp.setenv("GOSUMDB", "sum.example.invalid")
+        mp.setenv("GOTOOLCHAIN", "auto")
+        mp.setattr(fastpath_nodes.shutil, "which", lambda _name: "/usr/bin/go")
+        mp.setattr(fastpath_nodes.subprocess, "run", fake_run)
+        fastpath_nodes.build_serve_binary(tmp_path)
+    assert captured_env["GOPROXY"] == "off"
+    assert captured_env["GOSUMDB"] == "off"
+    assert captured_env["GOTOOLCHAIN"] == "local"
+
     tests = [i for i, run in enumerate(runs) if "uv run pytest" in run]
     assert len(tests) == 1 and fetch < tests[0]
     assert shlex.split(runs[tests[0]]) == [
         "uv", "run", "pytest", "-q", "-rsx", faults, "-k", "spanner-emulator", "--junitxml=fastpath-faults.xml"]
     after = runs[tests[0] + 1]
-    assert 'ET.parse("fastpath-faults.xml")' in after and "skipped == 0" in after and "ran >= 15" in after
+    assert "from tests.conformance.fastpath_nodes import verify_fault_junit" in after
+    assert 'verify_fault_junit("fastpath-faults.xml")' in after
+
+    # The shared manifest matches the exact cases pytest collects for the job.
+    required = fastpath_nodes.REQUIRED_FAULT_CASES
+    assert len(required) == 15 and len(set(required)) == 15
+    collected: list[str] = []
+
+    class _Collector:
+        def pytest_collection_finish(self, session: pytest.Session) -> None:
+            collected.extend(item.name for item in session.items)
+
+    buf = io.StringIO()
+    with monkeypatch.context() as mp:
+        mp.chdir(ROOT)
+        mp.delenv("PYTEST_ADDOPTS", raising=False)
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = pytest.main(
+                [
+                    "--collect-only", "-q", "--assert=plain", f"--rootdir={ROOT}",
+                    "-c", str(ROOT / "pyproject.toml"),
+                    "-p", "no:cacheprovider", "-p", "no:cov", "-p", "no:xdist",
+                    "-p", "no:split", "-p", "no:asyncio",
+                    faults, "-k", "spanner-emulator",
+                ],
+                plugins=[_Collector()],
+            )
+    assert rc == pytest.ExitCode.OK, buf.getvalue()
+    assert collected == list(required)
+
+    def write_junit(path: Path, names: list[str], *, skip_index: int | None = None) -> Path:
+        root_el = ET.Element("testsuites")
+        suite = ET.SubElement(
+            root_el,
+            "testsuite",
+            tests=str(len(names)),
+            skipped="1" if skip_index is not None else "0",
+            failures="0",
+            errors="0",
+        )
+        for idx, case_name in enumerate(names):
+            tc = ET.SubElement(suite, "testcase", classname=fastpath_nodes.FAULT_TEST_CLASSNAME, name=case_name)
+            if idx == skip_index:
+                ET.SubElement(tc, "skipped")
+        ET.ElementTree(root_el).write(path, encoding="utf-8", xml_declaration=True)
+        return path
+
+    assert fastpath_nodes.verify_fault_junit(write_junit(tmp_path / "ok.xml", list(required))) == list(required)
+    swapped = [
+        "test_abandoned_gateway_reaps_and_reconciles[spanner-emulator-serving0]"
+        if name == "test_abandoned_gateway_reaps_and_reconciles[spanner-emulator-serving]"
+        else "test_abandoned_gateway_reaps_and_reconciles[spanner-emulator-serving1]"
+        if name == "test_abandoned_gateway_reaps_and_reconciles[spanner-emulator-killed]"
+        else name
+        for name in required
+    ]
+    with pytest.raises(AssertionError, match="matrix mismatch"):
+        fastpath_nodes.verify_fault_junit(write_junit(tmp_path / "swapped.xml", swapped))
+    with pytest.raises(AssertionError, match="skipped"):
+        fastpath_nodes.verify_fault_junit(write_junit(tmp_path / "skipped.xml", list(required), skip_index=0))
+    with pytest.raises(AssertionError, match="matrix mismatch"):
+        fastpath_nodes.verify_fault_junit(write_junit(tmp_path / "extra.xml", [*required, "test_extra[spanner-emulator]"]))
+
     # Every other job that could collect the file leaves it out or cannot reach
     # the emulator that its tests need.
     conformance = [run for run in (step.get("run", "") for step in native["steps"]) if "tests/conformance -k" in run]

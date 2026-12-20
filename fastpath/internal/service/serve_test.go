@@ -91,51 +91,258 @@ type serveStatus struct {
 	Staged          int64 `json:"staged"`
 }
 
+type serveRun struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	err    error
+}
+
+func startRun(cfg Config, clients Clients) *serveRun {
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &serveRun{cancel: cancel, done: make(chan struct{})}
+	go func() {
+		r.err = Run(ctx, cfg, clients)
+		close(r.done)
+	}()
+	return r
+}
+
+type heldListener struct {
+	base   net.Listener
+	mu     sync.Mutex
+	active *sessionListener
+	closed bool
+	done   chan struct{}
+}
+
+type sessionListener struct {
+	held   *heldListener
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newHeldListener(base net.Listener) *heldListener {
+	h := &heldListener{base: base, done: make(chan struct{})}
+	go h.acceptLoop()
+	return h
+}
+
+func resetConn(conn net.Conn) {
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetLinger(0)
+	}
+	_ = conn.Close()
+}
+
+func (h *heldListener) acceptLoop() {
+	defer close(h.done)
+	for {
+		conn, err := h.base.Accept()
+		if err != nil {
+			return
+		}
+		h.mu.Lock()
+		s := h.active
+		h.mu.Unlock()
+		if s == nil {
+			resetConn(conn)
+			continue
+		}
+		select {
+		case s.conns <- conn:
+		case <-s.closed:
+			resetConn(conn)
+		}
+	}
+}
+
+func (h *heldListener) acquire() net.Listener {
+	s := &sessionListener{
+		held:   h,
+		conns:  make(chan net.Conn),
+		closed: make(chan struct{}),
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		close(s.closed)
+		return s
+	}
+	h.active = s
+	h.mu.Unlock()
+	return s
+}
+
+func (h *heldListener) close() error {
+	h.mu.Lock()
+	h.closed = true
+	s := h.active
+	h.active = nil
+	h.mu.Unlock()
+	if s != nil {
+		_ = s.Close()
+	}
+	err := h.base.Close()
+	<-h.done
+	return err
+}
+
+func (s *sessionListener) Accept() (net.Conn, error) {
+	select {
+	case <-s.closed:
+		return nil, net.ErrClosed
+	default:
+	}
+	select {
+	case conn := <-s.conns:
+		return conn, nil
+	case <-s.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (s *sessionListener) Close() error {
+	s.once.Do(func() {
+		s.held.mu.Lock()
+		if s.held.active == s {
+			s.held.active = nil
+		}
+		s.held.mu.Unlock()
+		close(s.closed)
+	})
+	return nil
+}
+
+func (s *sessionListener) Addr() net.Addr {
+	return s.held.base.Addr()
+}
+
 type observedMembership struct {
 	ring.Membership
-	onMembers func([]store.Member)
+	beforeMembers func()
+	afterMembers  func([]store.Member)
 }
 
 func (m observedMembership) Members(ctx context.Context) ([]store.Member, time.Time, error) {
+	if m.beforeMembers != nil {
+		m.beforeMembers()
+	}
 	got, at, err := m.Membership.Members(ctx)
-	if err == nil && m.onMembers != nil {
-		m.onMembers(got)
+	if err == nil && m.afterMembers != nil {
+		m.afterMembers(got)
 	}
 	return got, at, err
 }
 
 type serveNode struct {
-	address string
-	mu      sync.Mutex
-	running bool
-	ln      net.Listener
-	cancel  context.CancelFunc
-	done    chan error
-	epoch   int64
-	seen    map[string]bool
+	address     string
+	held        *heldListener
+	mu          sync.Mutex
+	running     bool
+	ln          net.Listener
+	run         *serveRun
+	epoch       int64
+	memberCalls int
+	initial     map[string]int64
+	pending     map[string]int64
+	installed   map[string]int64
 }
 
-func (n *serveNode) recordMembers(members []store.Member) {
-	seen := make(map[string]bool, len(members))
+func servingLiveEpochs(members []store.Member) map[string]int64 {
+	seen := make(map[string]int64, len(members))
 	for _, m := range members {
 		if m.State == store.Serving && m.Live {
-			seen[m.Address] = true
+			seen[m.Address] = m.Epoch
 		}
 	}
+	return seen
+}
+
+func (n *serveNode) beforeMembers() {
+	// ring.Watcher calls Members sequentially in one goroutine, installing the
+	// returned view before the next tick calls Members again. Promoting the
+	// previous result here guarantees it has already been installed.
 	n.mu.Lock()
-	n.seen = seen
+	if n.pending != nil {
+		n.installed = n.pending
+		n.pending = nil
+	}
 	n.mu.Unlock()
 }
 
-func (n *serveNode) seesAll(addresses ...string) bool {
+func (n *serveNode) afterMembers(members []store.Member) {
+	view := servingLiveEpochs(members)
+	n.mu.Lock()
+	n.memberCalls++
+	if n.memberCalls == 1 {
+		n.initial = view
+	}
+	n.pending = view
+	n.mu.Unlock()
+}
+
+func (n *serveNode) markInitialInstalled() {
+	// ring.Watch completes and installs its first read before the HTTP server
+	// starts answering /owner/ping.
+	n.mu.Lock()
+	if n.installed == nil && n.initial != nil {
+		n.installed = n.initial
+	}
+	n.mu.Unlock()
+}
+
+func (n *serveNode) installedSees(want map[string]int64) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	for _, addr := range addresses {
-		if !n.seen[addr] {
+	for addr, minEpoch := range want {
+		if n.installed[addr] < minEpoch {
 			return false
 		}
 	}
 	return true
+}
+
+func waitInstalledViews(nodes ...*serveNode) error {
+	want := make(map[string]int64, len(nodes))
+	running := make([]*serveNode, 0, len(nodes))
+	for _, n := range nodes {
+		n.mu.Lock()
+		if n.running {
+			want[n.address] = n.epoch
+			running = append(running, n)
+		}
+		n.mu.Unlock()
+	}
+	if len(running) == 0 {
+		return nil
+	}
+	deadline := time.Now().Add(serveHangGuard)
+	for {
+		ready := true
+		for _, n := range running {
+			n.mu.Lock()
+			run := n.run
+			n.mu.Unlock()
+			if run != nil {
+				select {
+				case <-run.done:
+					return fmt.Errorf("node %s exited while waiting for ring views: %v", n.address, run.err)
+				default:
+				}
+			}
+			if !n.installedSees(want) {
+				ready = false
+			}
+		}
+		if ready {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("admission nodes did not install ring views for %v within %v", want, serveHangGuard)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func serveConfig(ln net.Listener) Config {
@@ -156,10 +363,10 @@ func serveConfig(ln net.Listener) Config {
 	cfg.Store.LiveFor = time.Hour
 	cfg.Owner.TopUps.IdleAfter = 24 * time.Hour
 	cfg.Owner.TopUps.MaxLife = 24 * time.Hour
-	// Store.Skew stays at Defaults()'s 2s because auditor.Runtime.closeAt stamps
-	// endSince when a draining lease empties and then waits Skew before CloseLease.
-	// A short Skew can only add up to 2s to close; on a slow machine ticks simply
-	// arrive after Skew and still close the lease.
+	// Store.Skew stays at Defaults()'s 2s; auditor.Runtime.closeAt stamps
+	// endSince when a draining lease empties and requires a subsequent tick at
+	// least Skew later. Tests advance the injected clock past Skew once open
+	// holds reach zero so closing needs no elapsed wall time.
 	cfg.SettleHedge = 0
 	cfg.SwitchAttempt = 0
 	// Retirement checks closed_at, which Spanner stamps at wall time, against
@@ -202,8 +409,7 @@ func serveConfig(ln net.Listener) Config {
 
 func (n *serveNode) start(
 	ctx context.Context,
-	ln net.Listener,
-	s *store.Store,
+	s ring.Membership,
 	clients Clients,
 	envelopeKey []byte,
 	ownerClock func() time.Time,
@@ -215,26 +421,26 @@ func (n *serveNode) start(
 		return fmt.Errorf("node %s is already running", n.address)
 	}
 	prevEpoch := n.epoch
-	n.seen = nil
+	n.memberCalls = 0
+	n.initial = nil
+	n.pending = nil
+	n.installed = nil
+	held := n.held
 	n.mu.Unlock()
 
-	if ln == nil {
-		var err error
-		ln, err = net.Listen("tcp", n.address)
-		if err != nil {
-			return fmt.Errorf("listen %s: %w", n.address, err)
-		}
-	}
+	ln := held.acquire()
 	cfg := serveConfig(ln)
 	cfg.Auditor = false
 	cfg.Key = envelopeKey
 	cfg.ownerClock = ownerClock
-	cfg.ringStore = observedMembership{Membership: s, onMembers: n.recordMembers}
+	cfg.ringStore = observedMembership{
+		Membership:    s,
+		beforeMembers: n.beforeMembers,
+		afterMembers:  n.afterMembers,
+	}
 	cfg.Alert = onAlert
 
-	runCtx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- Run(runCtx, cfg, clients) }()
+	run := startRun(cfg, clients)
 
 	httpClient := &http.Client{Timeout: time.Minute}
 	deadline := time.Now().Add(serveHangGuard)
@@ -242,8 +448,8 @@ func (n *serveNode) start(
 	var startErr error
 	for {
 		select {
-		case err := <-done:
-			startErr = fmt.Errorf("node %s exited before serving: %v", n.address, err)
+		case <-run.done:
+			startErr = fmt.Errorf("node %s exited before serving: %v", n.address, run.err)
 		default:
 		}
 		if startErr != nil {
@@ -274,19 +480,20 @@ func (n *serveNode) start(
 		time.Sleep(50 * time.Millisecond)
 	}
 	if startErr != nil {
-		cancel()
+		run.cancel()
 		select {
-		case <-done:
+		case <-run.done:
 		case <-time.After(serveHangGuard):
+			_ = ln.Close()
 		}
 		return startErr
 	}
 
+	n.markInitialInstalled()
 	n.mu.Lock()
 	n.running = true
 	n.ln = ln
-	n.cancel = cancel
-	n.done = done
+	n.run = run
 	n.epoch = epoch
 	n.mu.Unlock()
 	return nil
@@ -298,28 +505,28 @@ func (n *serveNode) stop(kill bool) error {
 		n.mu.Unlock()
 		return nil
 	}
-	ln, cancel, done := n.ln, n.cancel, n.done
+	ln, run := n.ln, n.run
 	n.running = false
 	n.ln = nil
-	n.cancel = nil
-	n.done = nil
+	n.run = nil
 	n.mu.Unlock()
 
-	// Closing the listener triggers p.fail in Run, bypassing p.leave and o.Handoff as a kill does.
+	// Closing the session listener triggers p.fail in Run, bypassing p.leave
+	// and o.Handoff as a kill does, while keeping the underlying port bound.
 	if kill {
 		_ = ln.Close()
 	} else {
-		cancel()
+		run.cancel()
 	}
 	select {
-	case err := <-done:
-		cancel()
-		if kill && errors.Is(err, net.ErrClosed) {
+	case <-run.done:
+		run.cancel()
+		if kill && errors.Is(run.err, net.ErrClosed) {
 			return nil
 		}
-		return err
+		return run.err
 	case <-time.After(serveHangGuard):
-		cancel()
+		run.cancel()
 		return fmt.Errorf("node %s did not stop within %v", n.address, serveHangGuard)
 	}
 }
@@ -516,50 +723,28 @@ func TestServeForPython(t *testing.T) {
 	var ahead atomic.Int64
 	clock := func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
 
-	lnA, lnB := listen(t), listen(t)
-	storeCfg := serveConfig(lnA).Store
+	baseA, baseB := listen(t), listen(t)
+	heldA, heldB := newHeldListener(baseA), newHeldListener(baseB)
+	t.Cleanup(func() {
+		_ = heldA.close()
+		_ = heldB.close()
+	})
+
+	storeCfg := serveConfig(baseA).Store
 	s, err := store.New(db, storeCfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	nodeA := &serveNode{address: lnA.Addr().String()}
-	nodeB := &serveNode{address: lnB.Addr().String()}
+	nodeA := &serveNode{address: baseA.Addr().String(), held: heldA}
+	nodeB := &serveNode{address: baseB.Addr().String(), held: heldB}
 	nodes := map[string]*serveNode{
 		nodeA.address: nodeA,
 		nodeB.address: nodeB,
 	}
 	memberAddr := storetest.UniqueID("auditor")
 
-	// Mark this server's members leaving and close any leftover leases after
-	// every goroutine stops so a restarted server on the same database sees no
-	// stale serving front doors or draining leases from this run.
-	t.Cleanup(func() {
-		for _, addr := range []string{nodeA.address, nodeB.address, memberAddr} {
-			if _, err := s.Leave(ctx, addr); err != nil {
-				t.Errorf("marking %s leaving: %v", addr, err)
-			}
-		}
-		_, err := db.ReadWriteTransaction(ctx, func(ctx context.Context, txn *spanner.ReadWriteTransaction) error {
-			_, err := txn.Update(ctx, spanner.Statement{
-				SQL: `UPDATE tr_lease
-				         SET state = 'closed',
-				             fence_time = COALESCE(fence_time, expiry),
-				             drained_by = COALESCE(drained_by, 'owner'),
-				             closed_at = CURRENT_TIMESTAMP(),
-				             close_kind = 'operator',
-				             retire_at = CURRENT_TIMESTAMP()
-				       WHERE owner_node IN (@a, @b) AND state != 'closed'`,
-				Params: map[string]any{"a": nodeA.address, "b": nodeB.address},
-			})
-			return err
-		})
-		if err != nil {
-			t.Errorf("closing leftover leases: %v", err)
-		}
-	})
-
-	member := serveConfig(lnA)
+	member := serveConfig(baseA)
 	member.Admission = false
 	member.Auditor = true
 	member.Address = memberAddr
@@ -569,23 +754,21 @@ func TestServeForPython(t *testing.T) {
 	member.Ring = 5 * time.Minute
 	member.auditorClock = clock
 	member.Alert = onAlert
-	auditorCtx, stopAuditor := context.WithCancel(context.Background())
-	auditorDone := make(chan error, 1)
-	go func() { auditorDone <- Run(auditorCtx, member, clients) }()
+	auditorRun := startRun(member, clients)
 	t.Cleanup(func() {
-		stopAuditor()
+		auditorRun.cancel()
 		select {
-		case err := <-auditorDone:
-			if err != nil {
-				t.Errorf("stopping auditor %s: %v", member.Address, err)
+		case <-auditorRun.done:
+			if auditorRun.err != nil {
+				t.Errorf("stopping auditor %s: %v", member.Address, auditorRun.err)
 			}
 		case <-time.After(serveHangGuard):
 			t.Errorf("auditor %s did not stop within %v", member.Address, serveHangGuard)
 		}
 	})
 
-	// Registered after auditor cleanup so LIFO order stops admission nodes
-	// first, then the auditor, then runs the database cleanup above.
+	// Registered after auditor and listener cleanups so LIFO order stops
+	// admission nodes first, then the auditor, then closes the held listeners.
 	t.Cleanup(func() {
 		for _, n := range []*serveNode{nodeA, nodeB} {
 			if err := n.stop(false); err != nil {
@@ -594,28 +777,24 @@ func TestServeForPython(t *testing.T) {
 		}
 	})
 
-	if err := nodeA.start(ctx, lnA, s, clients, envelopeKey, clock, onAlert); err != nil {
+	if err := nodeA.start(ctx, s, clients, envelopeKey, clock, onAlert); err != nil {
 		t.Fatal(err)
 	}
-	if err := nodeB.start(ctx, lnB, s, clients, envelopeKey, clock, onAlert); err != nil {
+	if err := nodeB.start(ctx, s, clients, envelopeKey, clock, onAlert); err != nil {
 		t.Fatal(err)
 	}
 
-	// Wait until both admission nodes' ring watchers hold both serving front
-	// doors so neither node can grant a split-view lease for the same shard.
-	viewDeadline := time.Now().Add(serveHangGuard)
-	for !(nodeA.seesAll(nodeA.address, nodeB.address) && nodeB.seesAll(nodeA.address, nodeB.address)) {
-		if time.Now().After(viewDeadline) {
-			t.Fatalf("admission nodes did not both observe both front doors within %v", serveHangGuard)
-		}
-		time.Sleep(50 * time.Millisecond)
+	// Wait until both admission nodes' ring watchers have installed views
+	// containing both serving front doors so neither grants a split-view lease.
+	if err := waitInstalledViews(nodeA, nodeB); err != nil {
+		t.Fatal(err)
 	}
 
 	auditorDeadline := time.Now().Add(serveHangGuard)
 	for {
 		select {
-		case err := <-auditorDone:
-			t.Fatalf("auditor %s exited before serving: %v", member.Address, err)
+		case <-auditorRun.done:
+			t.Fatalf("auditor %s exited before serving: %v", member.Address, auditorRun.err)
 		default:
 		}
 		members, _, err := s.Members(ctx)
@@ -691,7 +870,11 @@ func TestServeForPython(t *testing.T) {
 				writeJSON(map[string]any{"ok": false, "error": fmt.Sprintf("unknown node %q", req.Node)})
 				continue
 			}
-			if err := n.start(ctx, nil, s, clients, envelopeKey, clock, onAlert); err != nil {
+			if err := n.start(ctx, s, clients, envelopeKey, clock, onAlert); err != nil {
+				writeJSON(map[string]any{"ok": false, "error": err.Error()})
+				continue
+			}
+			if err := waitInstalledViews(nodeA, nodeB); err != nil {
 				writeJSON(map[string]any{"ok": false, "error": err.Error()})
 				continue
 			}
@@ -726,5 +909,132 @@ func TestServeForPython(t *testing.T) {
 	}
 	if err := scanner.Err(); err != nil {
 		t.Fatalf("read stdin: %v", err)
+	}
+}
+
+type emptyMembership struct{}
+
+func (emptyMembership) Join(context.Context, string, []string) (int64, time.Time, error) {
+	return 0, time.Time{}, errors.New("unused")
+}
+
+func (emptyMembership) Heartbeat(context.Context, string, int64, string) (bool, time.Time, error) {
+	return false, time.Time{}, errors.New("unused")
+}
+
+func (emptyMembership) Members(context.Context) ([]store.Member, time.Time, error) {
+	return nil, time.Time{}, nil
+}
+
+func TestServeStartFailureReturnsWithoutWaiting(t *testing.T) {
+	base := listen(t)
+	held := newHeldListener(base)
+	t.Cleanup(func() { _ = held.close() })
+
+	node := &serveNode{address: base.Addr().String(), held: held}
+	done := make(chan error, 1)
+	go func() {
+		// Passing a short key makes Run fail validation immediately.
+		done <- node.start(context.Background(), emptyMembership{}, Clients{}, []byte("short"), time.Now, nil)
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected start to fail on invalid configuration")
+		}
+		if !strings.Contains(err.Error(), "exited before serving") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("start blocked after Run exited during startup")
+	}
+}
+
+func TestServeObservedMembershipInstallsBeforeBarrier(t *testing.T) {
+	node := &serveNode{address: "127.0.0.1:10001"}
+	first := []store.Member{
+		{Address: "127.0.0.1:10001", State: store.Serving, Live: true, Epoch: 1},
+	}
+	both := []store.Member{
+		{Address: "127.0.0.1:10001", State: store.Serving, Live: true, Epoch: 1},
+		{Address: "127.0.0.1:10002", State: store.Serving, Live: true, Epoch: 2},
+	}
+	wantBoth := map[string]int64{"127.0.0.1:10001": 1, "127.0.0.1:10002": 2}
+
+	node.beforeMembers()
+	node.afterMembers(first)
+	// Before /owner/ping or a second tick, nothing is marked installed.
+	if node.installedSees(map[string]int64{"127.0.0.1:10001": 1}) {
+		t.Fatal("view reported installed before ring.Watch completed")
+	}
+	node.markInitialInstalled()
+	if !node.installedSees(map[string]int64{"127.0.0.1:10001": 1}) {
+		t.Fatal("initial view not installed after markInitialInstalled")
+	}
+
+	// Second read sees both nodes, but ring.Watcher may not have installed it yet.
+	node.beforeMembers()
+	node.afterMembers(both)
+	if node.installedSees(wantBoth) {
+		t.Fatal("second view reported installed before next watcher cycle")
+	}
+	// Calling markInitialInstalled again must not prematurely promote the second read.
+	node.markInitialInstalled()
+	if node.installedSees(wantBoth) {
+		t.Fatal("markInitialInstalled prematurely promoted a later read")
+	}
+
+	// Entering the next Members call proves the previous read finished installing.
+	node.beforeMembers()
+	if !node.installedSees(wantBoth) {
+		t.Fatal("second view not installed after next watcher cycle began")
+	}
+}
+
+func TestServeHeldListenerKeepsPortAcrossKillAndRestart(t *testing.T) {
+	base := listen(t)
+	addr := base.Addr().String()
+	held := newHeldListener(base)
+	t.Cleanup(func() { _ = held.close() })
+
+	first := held.acquire()
+	if err := first.Close(); err != nil {
+		t.Fatalf("close first session listener: %v", err)
+	}
+
+	// While the node is killed, no competing listener can claim its port.
+	if competing, err := net.Listen("tcp", addr); err == nil {
+		_ = competing.Close()
+		t.Fatalf("competing listener bound released address %s", addr)
+	}
+
+	// Requests while killed fail right away instead of stalling on the backlog.
+	client := &http.Client{Timeout: 10 * time.Second}
+	if resp, err := client.Get("http://" + addr + "/owner/ping"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected request to killed heldListener to fail")
+	}
+
+	// Restarting on a new session serves HTTP on the same address.
+	second := held.acquire()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /owner/ping", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	srv := &http.Server{Handler: mux}
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(second) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-served
+	})
+
+	resp, err := client.Get("http://" + addr + "/owner/ping")
+	if err != nil {
+		t.Fatalf("GET after restart failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("got status %d, want 204", resp.StatusCode)
 	}
 }

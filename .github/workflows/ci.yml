@@ -1349,16 +1349,12 @@ jobs:
           exit 1
       - name: The faults through Python's routes and two nodes
         run: uv run pytest -q -rsx tests/conformance/test_fastpath_faults_native.py -k spanner-emulator --junitxml=fastpath-faults.xml
-      # A test that skipped here ran nowhere: no other job runs this file.
+      # Every required case must run by name with no skips: no other job runs this file.
       - name: Every fault test ran
         run: |
           python3 - <<'PY'
-          import xml.etree.ElementTree as ET
-          root = ET.parse("fastpath-faults.xml").getroot()
-          suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
-          ran = sum(int(suite.get("tests", "0")) for suite in suites)
-          skipped = sum(int(suite.get("skipped", "0")) for suite in suites)
-          assert ran >= 15 and skipped == 0, (ran, skipped)
+          from tests.conformance.fastpath_nodes import verify_fault_junit
+          verify_fault_junit("fastpath-faults.xml")
           PY
 
   # The walks (walk_test.go, debt_walk_test.go) drive the store through
