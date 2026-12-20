@@ -272,6 +272,48 @@ func TestOpenRowKeepsClosedLeaseFromRetiringUntilSettledAndPacksDone(t *testing.
 	}
 }
 
+// TestOpenLeaseCannotBeRetired checks that neither RetireLease nor MarkPackDone
+// sets retire_at on an open lease even when no pending pack or open
+// authorization row remains.
+func TestOpenLeaseCannotBeRetired(t *testing.T) {
+	t.Run("RetireLease", func(t *testing.T) {
+		s := spikeStore(t)
+		ctx := context.Background()
+		ref := grantLease(t, s, 10, 100)
+		res, err := s.RetireLease(ctx, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if at := leaseRetireAt(t, shared, ref); at.Valid {
+			t.Fatalf("open lease was retired by RetireLease: retire_at=%v", at.Time)
+		}
+		if res.Outcome != RetireNotEligible {
+			t.Fatalf("RetireLease on open lease: %+v, want not_eligible", res)
+		}
+	})
+
+	t.Run("MarkPackDone", func(t *testing.T) {
+		s := spikeStore(t)
+		ctx := context.Background()
+		ref := grantLease(t, s, 10, 100)
+		got := commitOne(t, s, CommitRequest{
+			Ref:        ref,
+			AppliedSeq: 1,
+			Winners:    []Winner{{AuthorizationID: "a1", Kind: "refund", RecordID: "o1"}},
+		})
+		if got.Refused != "" {
+			t.Fatalf("commit open pack: %+v", got)
+		}
+		ok, err := s.MarkPackDone(ctx, ref, got.NewVersion)
+		if err != nil || !ok {
+			t.Fatalf("MarkPackDone on open lease: ok=%v err=%v", ok, err)
+		}
+		if at := leaseRetireAt(t, shared, ref); at.Valid {
+			t.Fatalf("open lease was retired by MarkPackDone: retire_at=%v", at.Time)
+		}
+	})
+}
+
 // TestNullLeaseAndSettledRowsKeepNothing verifies that rows with NULL lease_id,
 // settled rows naming the lease, and open rows naming another lease never keep
 // a lease from retiring via CloseLease, MarkPackDone, or RetireLease.

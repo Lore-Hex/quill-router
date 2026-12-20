@@ -12,14 +12,17 @@ Each HTTP request runs in its own Python handler invocation with local variables
 action = "DrainTake"
 text = '''/\ pc["drain"] = "idle"'''
 file = "src/trusted_router/storage_gcp_settle_outbox.py"
-old = [
-'''                "AND status='pending' AND (leased_until IS NULL OR leased_until < @now)",''',
-'''        "AND (leased_until IS NULL OR leased_until < @now) "''',
-]
-new = [
-'''                "AND status='pending'",''',
-'''        ""''',
-]
+old = '''        "AND (leased_until IS NULL OR leased_until < @now) "'''
+new = '''        ""'''
+test = "tests/conformance/test_async_settle_native.py::test_native_claim_skips_actively_leased_row"
+emulator = true
+
+[[place]]
+action = "DrainTake"
+text = '''/\ pc["drain"] = "idle"'''
+file = "src/trusted_router/storage_gcp_settle_outbox.py"
+old = '''                "AND status='pending' AND (leased_until IS NULL OR leased_until < @now)",'''
+new = '''                "AND status='pending'",'''
 test = "tests/conformance/test_async_settle_native.py::test_native_claim_skips_actively_leased_row"
 emulator = true
 
@@ -27,16 +30,26 @@ emulator = true
 action = "DrainTake"
 text = '''/\ intent = "pending"'''
 file = "src/trusted_router/storage_gcp_settle_outbox.py"
-old = [
-'''                    "AND status='pending' AND next_attempt_at <= @now "''',
-'''                "AND status='pending' AND (leased_until IS NULL OR leased_until < @now)",''',
-'''        "AND next_attempt_at IS NOT NULL AND status='pending' AND next_attempt_at <= @now "''',
-]
-new = [
-'''                    "AND next_attempt_at <= @now "''',
-'''                "AND (leased_until IS NULL OR leased_until < @now)",''',
-'''        "AND next_attempt_at IS NOT NULL AND next_attempt_at <= @now "''',
-]
+old = '''                    "AND status='pending' AND next_attempt_at <= @now "'''
+new = '''                    "AND next_attempt_at <= @now "'''
+test = "tests/conformance/test_async_settle_native.py::test_native_claim_takes_pending_rows_only"
+emulator = true
+
+[[place]]
+action = "DrainTake"
+text = '''/\ intent = "pending"'''
+file = "src/trusted_router/storage_gcp_settle_outbox.py"
+old = '''        "AND next_attempt_at IS NOT NULL AND status='pending' AND next_attempt_at <= @now "'''
+new = '''        "AND next_attempt_at IS NOT NULL AND next_attempt_at <= @now "'''
+test = "tests/conformance/test_async_settle_native.py::test_native_claim_takes_pending_rows_only"
+emulator = true
+
+[[place]]
+action = "DrainTake"
+text = '''/\ intent = "pending"'''
+file = "src/trusted_router/storage_gcp_settle_outbox.py"
+old = '''                "AND status='pending' AND (leased_until IS NULL OR leased_until < @now)",'''
+new = '''                "AND (leased_until IS NULL OR leased_until < @now)",'''
 test = "tests/conformance/test_async_settle_native.py::test_native_claim_takes_pending_rows_only"
 emulator = true
 
@@ -69,12 +82,36 @@ new = '''        if False:
             logger.info("fastpath leased reap already running; skipping")'''
 test = "tests/test_fastpath_streams_terminals.py::test_second_leased_pass_returns_at_once_while_first_runs"
 
+# Lease.terminal runs only inside an incoming Settle or Refund call from
+# frontdoor.Local.Terminal. Below are our local checks that keep read-only
+# Decided queries from deciding an open hold.
 [[place]]
 action = "Decide"
 text = '''/\ pc[p] = "ask"'''
-outside = '''
-An owner decides a terminal only inside Lease.terminal when serving an incoming Settle or Refund call from frontdoor.Local.Terminal; read-only Decided calls never decide.
-'''
+file = "fastpath/internal/owner/requests.go"
+old = '''	d := l.decided[auth]
+	if d == nil {
+		l.mu.Unlock()
+		return Outcome{}, false
+	}'''
+new = '''	d := l.decided[auth]
+	if d == nil {
+		if _, err := l.decide(auth, terminalOf{kind: record.Refund}); err != nil {
+			l.mu.Unlock()
+			return Outcome{}, false
+		}
+		d = l.decided[auth]
+	}'''
+test = "fastpath/internal/owner TestAskingWhatWasDecidedDecidesNothing"
+
+[[place]]
+action = "Decide"
+text = '''/\ pc[p] = "ask"'''
+file = "fastpath/internal/frontdoor/local.go"
+old = '''	out, decided := lease.Decided(ctx, req.Auth)'''
+new = '''	out, err := lease.Refund(ctx, req.Auth)
+	decided := err == nil'''
+test = "fastpath/internal/frontdoor TestAnOwnerTellsWhatItDecided"
 
 [[place]]
 action = "Decide"
@@ -334,15 +371,41 @@ test = "tests/test_fastpath_marked_settle.py::test_a_refund_whose_settle_won_is_
 action = "DrainLeave"
 text = '''/\ ans["drain"] \notin Decisions'''
 file = "src/trusted_router/services/fastpath_settle.py"
-old = [
-'''    if terminal.status == frontdoor.WON:''',
-'''    elif terminal.status == frontdoor.SETTLED:''',
-]
-new = [
-'''    if False:''',
-'''    elif False:''',
-]
-test = "tests/test_fastpath_pilot_route.py::test_the_drain_finishes_a_leased_intent_the_front_door_decides_later"
+old = '''    if terminal.status == frontdoor.WON:'''
+new = '''    if False:'''
+test = "tests/test_fastpath_marked_settle.py::test_the_drain_writes_a_marked_rows_refund"
+
+[[place]]
+action = "DrainLeave"
+text = '''/\ ans["drain"] \notin Decisions'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''        if terminal.kind == "reap":'''
+new = '''        if False:'''
+test = "tests/test_fastpath_marked_settle.py::test_the_drain_writes_a_marked_rows_refund_decision[won_reap]"
+
+[[place]]
+action = "DrainLeave"
+text = '''/\ ans["drain"] \notin Decisions'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''        if terminal.kind in {"refund", "release"} and kind != terminal.kind:'''
+new = '''        if False:'''
+test = "tests/test_fastpath_marked_settle.py::test_the_drain_writes_a_marked_rows_refund_decision[won_release]"
+
+[[place]]
+action = "DrainLeave"
+text = '''/\ ans["drain"] \notin Decisions'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''    elif terminal.status == frontdoor.SETTLED:'''
+new = '''    elif False:'''
+test = "tests/test_fastpath_marked_settle.py::test_the_drain_writes_a_marked_rows_refund_decision[closed_refund]"
+
+[[place]]
+action = "DrainLeave"
+text = '''/\ ans["drain"] \notin Decisions'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''        elif terminal.outcome in REFUNDED_OUTCOMES:'''
+new = '''        elif False:'''
+test = "tests/test_fastpath_marked_settle.py::test_the_drain_writes_a_marked_rows_refund_decision[closed_refund]"
 
 [[place]]
 action = "GiveUp"
@@ -350,13 +413,26 @@ text = '''/\ intent = "pending"'''
 file = "src/trusted_router/storage_gcp_settle_outbox.py"
 old = [
 '''                if live is None or live.status != "pending":''',
+'''                "AND intent_kind=@kind AND status='pending' "''',
+]
+new = [
+'''                if live is None:''',
+'''                "AND intent_kind=@kind "''',
+]
+test = "tests/conformance/test_async_settle_native.py::test_native_mark_failure_updates_pending_rows_only"
+emulator = true
+
+[[place]]
+action = "GiveUp"
+text = '''/\ intent = "pending"'''
+file = "src/trusted_router/storage_gcp_settle_outbox.py"
+old = [
 '''                    transaction.execute_sql(
                         "SELECT attempts, lease_owner, reservation_id FROM tr_settle_outbox "
                         "WHERE authorization_id=@aid AND intent_kind=@kind AND status='pending'",''',
 '''                "AND intent_kind=@kind AND status='pending' "''',
 ]
 new = [
-'''                if live is None:''',
 '''                    transaction.execute_sql(
                         "SELECT attempts, lease_owner, reservation_id FROM tr_settle_outbox "
                         "WHERE authorization_id=@aid AND intent_kind=@kind",''',
@@ -395,7 +471,23 @@ text = '''/\ ans["reaper"] \notin Ended'''
 file = "src/trusted_router/services/fastpath_settle.py"
 old = '''    if answer is not None and answer.status == frontdoor.SETTLED:'''
 new = '''    if answer is not None and False:'''
-test = "tests/test_fastpath_streams_terminals.py::test_a_records_commit_that_lost_to_a_settle_is_skipped_not_an_error"
+test = "tests/test_fastpath_marked_settle.py::test_the_reaper_records_a_marked_rows_ended_disposition"
+
+[[place]]
+action = "ReaperLeave"
+text = '''/\ ans["reaper"] \notin Ended'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''        if answer.outcome == REAPED_SNAPSHOT:'''
+new = '''        if False:'''
+test = "tests/test_fastpath_marked_settle.py::test_the_reaper_records_a_marked_rows_ended_disposition[reaped_snapshot]"
+
+[[place]]
+action = "ReaperLeave"
+text = '''/\ ans["reaper"] \notin Ended'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''        elif answer.outcome in REFUNDED_OUTCOMES:'''
+new = '''        elif False:'''
+test = "tests/test_fastpath_marked_settle.py::test_the_reaper_records_a_marked_rows_ended_disposition[refunded]"
 
 [[place]]
 action = "AuditorWrite"
@@ -431,24 +523,10 @@ emulator = true
 [[place]]
 action = "OwnerEnds"
 text = '''/\ seen = "empty"'''
-file = "fastpath/internal/owner/adopt.go"
-old = '''	return !l.let && !l.unadopted && l.withinCutoff(l.o.cfg.Clock())'''
-new = '''	return !l.let && l.withinCutoff(l.o.cfg.Clock())'''
-test = "fastpath/internal/owner TestTheReaperSkipsALeaseThatDecidesNothing"
-emulator = true
-
-[[place]]
-action = "TakeRow"
-text = '''/\ decided = "none"'''
-file = "fastpath/internal/owner/adopt.go"
-old = '''	if l.holds[row.AuthorizationID] == nil {
-		return nil
-	}'''
-new = '''	if false {
-		return nil
-	}'''
-test = "fastpath/internal/owner TestARenewalAdoptsTheFirstRow"
-emulator = true
+file = "fastpath/internal/owner/requests.go"
+old = '''	if l.unadopted && t.drain == "" {'''
+new = '''	if false && l.unadopted && t.drain == "" {'''
+test = "fastpath/internal/owner TestAReapUnderWayWhenAdoptionIsLeftDecidesNothing"
 
 [[place]]
 action = "TakeRow"

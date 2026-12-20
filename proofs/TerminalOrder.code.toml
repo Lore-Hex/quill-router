@@ -77,12 +77,35 @@ new = [
 ]
 test = "fastpath/internal/owner TestALetLeaseAnswersAsPastItsCutoff"
 
+# Assumption A4 (the enclave sends a refund only when it gave up having
+# delivered nothing) is outside this repository and stays on EnclaveDeliver
+# and EnclaveGiveUp. Below are our local checks that keep a settle or
+# non-refund terminal from reaching the owner as a refund.
 [[place]]
 action = "OwnerRefund"
 text = '''/\ Refunds(a)'''
-outside = '''
-Assumption A4: the enclave (quill-cloud-proxy) sends a refund only when it gave up having delivered nothing, checked in quill-cloud-proxy (BeforeTerminal, documented in docs/design/fast-admission-and-batched-settlement.md section 4.5).
-'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''    try:
+        if success:'''
+new = '''    try:
+        if False:'''
+test = "tests/test_fastpath_pilot_route.py::test_the_settle_of_a_leased_request_goes_to_the_front_door_and_leaves_records"
+
+[[place]]
+action = "OwnerRefund"
+text = '''/\ Refunds(a)'''
+file = "fastpath/internal/frontdoor/frontdoor.go"
+old = '''	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Settle, Charge: s.Charge, Digest: digest[:],'''
+new = '''	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Refund, Charge: s.Charge, Digest: digest[:],'''
+test = "fastpath/internal/frontdoor TestASettlesFullRecordIsPublishedFirst"
+
+[[place]]
+action = "OwnerRefund"
+text = '''/\ Refunds(a)'''
+file = "fastpath/internal/frontdoor/local.go"
+old = '''	case req.Kind == record.Refund && origin.Zero():'''
+new = '''	case origin.Zero():'''
+test = "fastpath/internal/frontdoor TestLocalTerminalRefundsOnlyRefundKind"
 
 [[place]]
 action = "OwnerRefund"
@@ -199,7 +222,7 @@ file = "fastpath/internal/owner/requests.go"
 old = '''	delete(l.holds, auth)
 	heap.Remove(&l.ends, h.endIndex)'''
 new = ''''''
-test = "fastpath/internal/owner TestAHoldWithNoTerminalIsReleasedAtItsEndOfLife"
+test = "fastpath/internal/owner TestADecidedDeclaredStreamIsNotReleasedAtItsAllowance"
 
 # --- OwnerAdopt
 
@@ -319,8 +342,8 @@ action = "Answer"
 text = '''/\ HbAcked(a)'''
 file = "fastpath/internal/owner/requests.go"
 old = '''	case !acked || !before || unadopted:'''
-new = '''	case ((!acked || !before) && false) || unadopted:'''
-test = "fastpath/internal/owner TestAHeartbeatWithNoAnswerKeepsItsCounts"
+new = '''	case (acked && !before) || unadopted:'''
+test = "fastpath/internal/owner TestAFirstHeartbeatAnswersOnlyOnceAcknowledged"
 
 # --- AllowanceElapse
 
@@ -374,12 +397,55 @@ old = '''	case got.Refused != "":'''
 new = '''	case got.Refused != "" && false:'''
 test = "fastpath/internal/frontdoor TestAClosedLeasesTerminalIsAnsweredFromItsDisposition"
 
+# Assumption A4 (the enclave sends a settle only after delivering something
+# and a refund only after giving up with nothing delivered) is outside this
+# repository and stays on EnclaveDeliver and EnclaveGiveUp. Below are our
+# local checks that forward each terminal faithfully to the drain log and
+# refuse non-terminal drain-log kinds.
 [[place]]
 action = "FrontDoorAppend"
 text = '''/\ Settles(a) \/ Refunds(a)'''
-outside = '''
-Assumption A4: the enclave (quill-cloud-proxy) sends a settle only after delivering something and a refund only after giving up with nothing delivered, checked in quill-cloud-proxy.
-'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''    try:
+        if success:'''
+new = '''    try:
+        if False:'''
+test = "tests/test_fastpath_pilot_route.py::test_forward_terminal_preserves_terminal_kind[settle]"
+
+[[place]]
+action = "FrontDoorAppend"
+text = '''/\ Settles(a) \/ Refunds(a)'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''    try:
+        if success:'''
+new = '''    try:
+        if True:'''
+test = "tests/test_fastpath_pilot_route.py::test_forward_terminal_preserves_terminal_kind[refund]"
+
+[[place]]
+action = "FrontDoorAppend"
+text = '''/\ Settles(a) \/ Refunds(a)'''
+file = "fastpath/internal/frontdoor/frontdoor.go"
+old = '''	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Settle, Charge: s.Charge, Digest: digest[:],'''
+new = '''	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Refund, Charge: s.Charge, Digest: digest[:],'''
+test = "fastpath/internal/frontdoor TestATerminalTheOwnerDoesNotTakeGoesToTheDrainLog"
+
+[[place]]
+action = "FrontDoorAppend"
+text = '''/\ Settles(a) \/ Refunds(a)'''
+file = "fastpath/internal/frontdoor/frontdoor.go"
+old = '''	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Refund}'''
+new = '''	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Settle}'''
+test = "fastpath/internal/frontdoor TestARefundGoesToTheDrainLogWithoutAFullRecord"
+
+[[place]]
+action = "FrontDoorAppend"
+text = '''/\ Settles(a) \/ Refunds(a)'''
+file = "fastpath/internal/store/drain.go"
+old = '''(t.Kind != "settle" && t.Kind != "refund") ||'''
+new = '''false ||'''
+test = "fastpath/internal/store TestAppendRejectsNonTerminalKind"
+emulator = true
 
 # --- MarkDraining
 
@@ -524,6 +590,16 @@ new = '''		for i := from; i < len(h.pending); i++ {'''
 test = "fastpath/internal/auditor TestAGapStopsBeforeAFenceTick"
 
 # --- RebuildStoreS
+# Reduced correspondence: this repository has no archive-rebuild implementation
+# yet, and neither test below performs an archive rebuild. The first row checks
+# only the shared Store.Commit guard that keeps boundary_seq and
+# boundary_publish_time immutable once stored, via direct commits. The second
+# row checks only the live auditor's applyTick guard (!l.sKnown) against a
+# later fence tick moving S (StoreS's own S = NoS guard breaks nothing in the
+# model, so this row keeps that check planted). Reading the settle-log archive,
+# proving archive completeness through a fence tick, checking whether S is
+# already set during a rebuild, replaying archived records without re-deciding
+# stored winners, and committing a rebuild remain unexercised.
 
 [[place]]
 action = "RebuildStoreS"

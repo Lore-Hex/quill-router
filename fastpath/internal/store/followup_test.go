@@ -184,23 +184,42 @@ func TestWriteSettlesTellsEachKeyItsOwnTotal(t *testing.T) {
 // send late-clock bookings to the new window once a shard has turned.
 func TestWriteSettlesAsksForEachWindowItBooksIn(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		turn time.Time
+		name      string
+		turn      time.Time
+		oldFloors [3]time.Time
+		newFloors [3]time.Time
+		turned    [3]bool
 	}{
 		// Wednesday to Thursday: only the day turns.
-		{"day", time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)},
+		{
+			name:      "day",
+			turn:      utcDay(2026, 12, 17),
+			oldFloors: [3]time.Time{utcDay(2026, 12, 16), utcDay(2026, 12, 14), utcDay(2026, 12, 1)},
+			newFloors: [3]time.Time{utcDay(2026, 12, 17), utcDay(2026, 12, 14), utcDay(2026, 12, 1)},
+			turned:    [3]bool{true, false, false},
+		},
 		// Sunday to Monday mid-month: the day and the week turn; the month stays.
-		{"week", time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)},
+		{
+			name:      "week",
+			turn:      utcDay(2026, 12, 21),
+			oldFloors: [3]time.Time{utcDay(2026, 12, 20), utcDay(2026, 12, 14), utcDay(2026, 12, 1)},
+			newFloors: [3]time.Time{utcDay(2026, 12, 21), utcDay(2026, 12, 21), utcDay(2026, 12, 1)},
+			turned:    [3]bool{true, true, false},
+		},
 		// Monday Nov 30 to Tuesday Dec 1: the day and the month turn; the week stays.
-		{"month", time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
+		{
+			name:      "month",
+			turn:      utcDay(2026, 12, 1),
+			oldFloors: [3]time.Time{utcDay(2026, 11, 30), utcDay(2026, 11, 30), utcDay(2026, 11, 1)},
+			newFloors: [3]time.Time{utcDay(2026, 12, 1), utcDay(2026, 11, 30), utcDay(2026, 12, 1)},
+			turned:    [3]bool{true, false, true},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			settles := pythonSettles(t)[:3]
 			s, db := settleDB(t, settles)
-			oldDay, oldWeek, oldMonth := keywindow.Floors(tc.turn.Add(-time.Second))
-			newDay, newWeek, newMonth := keywindow.Floors(tc.turn)
-			oldFloors := [3]time.Time{oldDay, oldWeek, oldMonth}
-			newFloors := [3]time.Time{newDay, newWeek, newMonth}
+			oldFloors := tc.oldFloors
+			newFloors := tc.newFloors
 			apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{}, nil), keyRow("key-vec-1", 1, spanner.NullTime{}, nil))
 			won := []WonSettle{settles[0].won(t), settles[1].won(t), settles[2].won(t)}
 			won[0].Rows.Shard, won[1].Rows.Shard, won[2].Rows.Shard = 0, 1, 0
@@ -236,7 +255,7 @@ func TestWriteSettlesAsksForEachWindowItBooksIn(t *testing.T) {
 					switch {
 					case shard == 1:
 						want = charge[1]
-					case !oldFloors[i].Equal(newFloors[i]):
+					case tc.turned[i]:
 						want = charge[2]
 					default:
 						want = charge[0] + charge[2]
@@ -251,7 +270,7 @@ func TestWriteSettlesAsksForEachWindowItBooksIn(t *testing.T) {
 			got := checks(t, db, false)
 			wantChecks := map[followUpKey]int64{}
 			for i, w := range keywindow.Windows {
-				if !oldFloors[i].Equal(newFloors[i]) {
+				if tc.turned[i] {
 					wantChecks[followUpKey{ws, "key-vec-1", w, oldFloors[i]}] = charge[0] + charge[1]
 					wantChecks[followUpKey{ws, "key-vec-1", w, newFloors[i]}] = charge[2]
 				} else {
@@ -284,7 +303,7 @@ func TestWriteSettlesAsksForEachWindowItBooksIn(t *testing.T) {
 				got = checks(t, db, false)
 				total += late.Winner.Charge
 				for i, w := range keywindow.Windows {
-					if oldFloors[i].Equal(newFloors[i]) {
+					if !tc.turned[i] {
 						continue
 					}
 					oldKey := followUpKey{ws, "key-vec-1", w, oldFloors[i]}

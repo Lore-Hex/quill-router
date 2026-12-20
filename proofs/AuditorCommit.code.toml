@@ -20,6 +20,9 @@ old = ['''	if d := l.decided[auth]; d != nil {''', '''	l.pending += freed
 new = ['''	if d := l.decided[auth]; d != nil && false {''', '''	l.pending += freed''']
 test = "fastpath/internal/owner TestTheFirstTerminalWins"
 
+# Looser than the model: store.Append refuses closed leases (state != "closed")
+# and intentionally accepts appends to open leases for owner adoption
+# (drain_test.go). Refusing closed leases is the part that upholds NoChargeLost.
 [[place]]
 action = "FrontDoorAppend"
 text = '''/\ st = "draining"'''
@@ -42,9 +45,21 @@ test = "fastpath/internal/auditor TestS1OfflineOpenToDrainingAndPausedEdgeCases"
 [[place]]
 action = "ApplyRecord"
 text = '''/\ mem[m].loaded'''
-outside = '''
-A member applies an owner record only through a Lease constructed by Load (fastpath/internal/auditor/member.go and runtime.go replay), and has no Lease before loading.
-'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''		if h.lease == nil {
+			if !rt.load(ctx, h) {
+				return
+			}
+			from = 0
+		}'''
+new = '''		if h.lease == nil {
+			if h.ref.Workspace == "" {
+				h.ref, _ = rt.cfg.Store.FindLease(ctx, h.id)
+			}
+			h.lease, _ = Load(h.ref, store.Loaded{}, rt.cfg.Skew)
+			from = 0
+		}'''
+test = "fastpath/internal/auditor TestReplayLoadsBeforeApplying/owner_record"
 
 [[place]]
 action = "ApplyRecord"
@@ -145,9 +160,21 @@ test = "fastpath/internal/auditor TestStaleGapStopRefusalRereadsLease"
 [[place]]
 action = "ApplyTick"
 text = '''/\ mem[m].loaded'''
-outside = '''
-A member applies a tick only through a Lease constructed by Load (fastpath/internal/auditor/member.go and runtime.go replay), and has no Lease before loading.
-'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''		if h.lease == nil {
+			if !rt.load(ctx, h) {
+				return
+			}
+			from = 0
+		}'''
+new = '''		if h.lease == nil {
+			if h.ref.Workspace == "" {
+				h.ref, _ = rt.cfg.Store.FindLease(ctx, h.id)
+			}
+			h.lease, _ = Load(h.ref, store.Loaded{}, rt.cfg.Skew)
+			from = 0
+		}'''
+test = "fastpath/internal/auditor TestReplayLoadsBeforeApplying/fence_tick"
 
 [[place]]
 action = "ApplyTick"

@@ -826,6 +826,33 @@ func TestSettleWriterTakesNoOtherRequestsRowForItsOwn(t *testing.T) {
 	}
 }
 
+// An unmarked row whose envelope was sealed for another authorization is not
+// left to Python: the ownership check quarantines it before python() runs.
+func TestSettleWriterQuarantinesOtherRequestsUnmarkedRow(t *testing.T) {
+	b := newSettleBench(t)
+	rec := b.seed(t, "lease-1", loadFullRecordVectors(t)[0].Record)
+	b.unmark(t, rec.AuthorizationID)
+	b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) {
+		r.Payload.StringVal = edited(t, r.Payload.StringVal, func(p map[string]any) {
+			p["fastpath_envelope"] = sealFor("lease-2", b.store.packs[0].Ref)
+		})
+	})
+	if err := b.write(b.winners()); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.store.sent) != 1 || len(b.store.sent[0]) != 1 {
+		t.Fatalf("another request's unmarked row was not quarantined: sent=%d tally=%+v", len(b.store.sent), b.writer.take())
+	}
+	got := b.store.sent[0][0]
+	if got.Row != "" || got.Envelope != "" || got.Rows != nil || got.Unwritable != store.QuarantineNotItsRow {
+		t.Fatalf("another request's unmarked row: given %+v", got)
+	}
+	want := AlertSettleQuarantined + ": lease-1 reason=record_not_its_rows diff=authorization.payload.fastpath_envelope"
+	if !slices.Equal(b.alerts, []string{want}) {
+		t.Fatalf("told %q, want %q", b.alerts, want)
+	}
+}
+
 // An id longer than any row's is asked of no table.
 func TestSettleWriterAsksForNoIDPastEveryRows(t *testing.T) {
 	for _, n := range []int{maxKeyLength, maxKeyLength + 1} {

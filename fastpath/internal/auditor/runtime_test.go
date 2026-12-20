@@ -9987,3 +9987,60 @@ func TestBehindManifestSeesClosedLease(t *testing.T) {
 		t.Fatalf("manifest on closed lease: done=%v ack=%d loadWinners=%d", doneHeld(rt, r.LeaseID), dm.acked(), lw)
 	}
 }
+
+// TestReplayLoadsBeforeApplying checks that replay loads persisted lease state
+// before applying an owner record or a fence tick on takeover.
+func TestReplayLoadsBeforeApplying(t *testing.T) {
+	t.Run("owner_record", func(t *testing.T) {
+		ms := newMemStore()
+		r := store.LeaseRef{Workspace: "ws-load", LeaseID: "L-load-rec"}
+		ms.addLease(store.Lease{Ref: r, State: "open", Allocation: 1000, Granted: 1000, AppliedSeq: 1, CommitVersion: 1})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ms.onStopForGap = func(context.Context, store.LeaseRef, int64, int64) (bool, time.Time, error, bool) {
+			cancel()
+			return false, time.Time{}, nil, false
+		}
+		rt, _, _ := newOfflineRuntime(t, ms, &fakeClock{t: start})
+		r2 := settle(2, "a2", 10, 0)
+		r2.Lease = r.LeaseID
+		d2 := on(t, r, r2)
+		rt.handle(ctx, d2)
+		if calls := ms.getStopForGapCalls(); calls != 0 {
+			t.Fatalf("false gap reported on takeover without loading lease: stopForGapCalls=%d", calls)
+		}
+		round(rt)
+		finalLease, _, _, _ := ms.snapshot(r)
+		if finalLease.AppliedSeq != 2 || finalLease.CommitVersion != 2 || d2.acked() != 1 {
+			t.Fatalf("after takeover owner record: lease=%+v ack=%d", finalLease, d2.acked())
+		}
+	})
+
+	t.Run("fence_tick", func(t *testing.T) {
+		ms := newMemStore()
+		r := store.LeaseRef{Workspace: "ws-load", LeaseID: "L-load-tick"}
+		ms.addLease(store.Lease{
+			Ref:                 r,
+			State:               "draining",
+			Allocation:          1000,
+			Granted:             1000,
+			Expiry:              fence,
+			AppliedSeq:          1,
+			CommitVersion:       1,
+			FenceTime:           spanner.NullTime{Time: fence, Valid: true},
+			BoundarySeq:         spanner.NullInt64{Int64: 1, Valid: true},
+			BoundaryPublishTime: spanner.NullTime{Time: fence, Valid: true},
+		})
+		rt, _, _ := newOfflineRuntime(t, ms, &fakeClock{t: fence.Add(3 * time.Second)})
+		rec := tick(2, fence.Add(3*time.Second))
+		rec.Lease = r.LeaseID
+		handleAll(rt, on(t, r, rec))
+		h := rt.held(r.LeaseID)
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.lease == nil || h.lease.s != 1 || !h.lease.sStored || h.lease.boundary != nil {
+			t.Fatalf("fence tick on takeover ignored existing boundary S=1: s=%d sStored=%v boundary=%+v",
+				h.lease.s, h.lease.sStored, h.lease.boundary)
+		}
+	})
+}

@@ -180,6 +180,9 @@ type Config struct {
 	// auditor's, its ticker's too (time.Now otherwise): a test's, which makes
 	// a stream's reap or a lease's end come when the test says.
 	ownerClock, auditorClock func() time.Time
+	// ownerTransport, when set, wraps the front door's HTTP transport to
+	// other nodes' owners and peers, for a test.
+	ownerTransport func(http.RoundTripper) http.RoundTripper
 }
 
 // Defaults is the spike's configuration, but for what a deployment names:
@@ -1218,7 +1221,11 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	p.stop(local.calls.wait)
 
 	transport := &http.Transport{MaxIdleConnsPerHost: 256, IdleConnTimeout: 90 * time.Second}
-	client := &http.Client{Transport: transport}
+	var rt http.RoundTripper = transport
+	if cfg.ownerTransport != nil {
+		rt = cfg.ownerTransport(transport)
+	}
+	client := &http.Client{Transport: rt}
 	// Once every caller has stopped, its idle connections close.
 	p.stop(transport.CloseIdleConnections)
 	fc := cfg.FrontDoor

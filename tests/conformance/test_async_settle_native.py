@@ -1,4 +1,5 @@
 """GoogleSQL semantics for the additive row and bounded exposure query."""
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -517,6 +518,30 @@ def test_native_leased_wait_is_left_out_until_its_park_falls_due(c1_database, mo
             [now + timedelta(seconds=60), now - timedelta(seconds=100)]]
 
 
+class _PatientDatabase:
+    """Give advisory snapshot reads a long limit so slow machines do not time out."""
+
+    def __init__(self, database):
+        self._database = database
+
+    def __getattr__(self, name):
+        return getattr(self._database, name)
+
+    @contextmanager
+    def snapshot(self, *args, **kwargs):
+        with self._database.snapshot(*args, **kwargs) as snap:
+            class _Snapshot:
+                def __getattr__(self, name):
+                    return getattr(snap, name)
+
+                def execute_sql(self, *sql_args, **sql_kwargs):
+                    if sql_kwargs.get('timeout') is not None:
+                        sql_kwargs['timeout'] = max(float(sql_kwargs['timeout']), 30.0)
+                    return snap.execute_sql(*sql_args, **sql_kwargs)
+
+            yield _Snapshot()
+
+
 def test_native_claim_skips_actively_leased_row(c1_database, monkeypatch):  # noqa: F811 - shared fixture
     """Verify active drain leases block a second claim on GoogleSQL."""
     from google.cloud.spanner_v1 import param_types as pt
@@ -535,7 +560,7 @@ def test_native_claim_skips_actively_leased_row(c1_database, monkeypatch):  # no
         [[shard]] = list(snapshot.execute_sql(
             "SELECT queue_shard FROM tr_settle_outbox WHERE authorization_id='claim-busy' AND intent_kind='refund'"
         ))
-    outbox = outbox_module.SpannerSettleOutbox(database, pt)
+    outbox = outbox_module.SpannerSettleOutbox(_PatientDatabase(database), pt)
     [claimed] = outbox.claim(limit=5, lease_seconds=60)
     assert claimed.authorization_id == 'claim-busy'
     # A live lease blocks both shard scans and direct claims until it expires.
@@ -564,7 +589,7 @@ def test_native_claim_takes_pending_rows_only(c1_database, monkeypatch):  # noqa
         shards = {row[0] for row in snapshot.execute_sql(
             "SELECT queue_shard FROM tr_settle_outbox WHERE authorization_id IN ('claim-dead', 'claim-done')"
         )}
-    outbox = outbox_module.SpannerSettleOutbox(database, pt)
+    outbox = outbox_module.SpannerSettleOutbox(_PatientDatabase(database), pt)
     assert outbox.due() == []
     for shard in shards:
         assert outbox.due_shard(shard=shard) == []

@@ -1794,3 +1794,74 @@ def test_the_drain_writes_a_marked_rows_refund(lease: Lease) -> None:
     lease.instead_refund = None
     assert _drain(marked) == "done"
     assert marked.row().settled and marked.row().finalization_outcome == "refunded"
+
+
+@pytest.mark.parametrize(("answer", "want_outcome", "want_cost"), [
+    ({"Status": "settled", "Outcome": "refunded", "Cost": 0, "CostKnown": True}, "refunded", 0),
+    ({"Status": "won", "Kind": "release", "Charge": 0}, "refunded", 0),
+    (
+        {
+            "Status": "won", "Kind": "reap", "Charge": 77, "SnapshotSeq": 3,
+            "Snapshot": {"counts": USAGE, "endpoint": None, "charge": 77},
+        },
+        "reaped_snapshot", 77,
+    ),
+    (
+        {
+            "Status": "settled", "Outcome": "reaped_snapshot", "Cost": 77, "CostKnown": True, "SnapshotSeq": 3,
+            "Snapshot": {"counts": USAGE, "endpoint": None, "charge": 77},
+        },
+        "reaped_snapshot", 77,
+    ),
+], ids=["closed_refund", "won_release", "won_reap", "closed_reap"])
+def test_the_drain_writes_a_marked_rows_refund_decision(
+    lease: Lease, answer: dict[str, Any], want_outcome: str, want_cost: int,
+) -> None:
+    """The drain finishes a marked refund intent for each decided non-settle answer."""
+    marked = Marked()
+    lease.instead_refund = {"Status": "recorded"}
+    assert _refund(marked)["disposition"] == "intent_durable"
+    decided = copy.deepcopy(answer)
+    if "Snapshot" in decided:
+        decided["Snapshot"]["endpoint"] = marked.authorized["endpoint_id"]
+    lease.instead_refund = decided
+    assert _drain(marked) == "done"
+    row = marked.row()
+    assert row.settled and row.finalization_outcome == want_outcome
+    assert row.finalized_cost_microdollars == want_cost
+
+
+@pytest.mark.parametrize(("disposition", "want_outcome", "want_finalization", "want_cost", "zero_reap"), [
+    (
+        {"Status": "settled", "Outcome": "refunded", "Cost": 0, "CostKnown": True},
+        fastpath_settle.RECONCILED_REFUND, "refunded", 0, False,
+    ),
+    (
+        {"Status": "settled", "Outcome": "reaped_snapshot", "Cost": 0, "CostKnown": True, "SnapshotSeq": 0},
+        fastpath_settle.RECONCILED_REFUND, "refunded", 0, True,
+    ),
+    (
+        {
+            "Status": "settled", "Outcome": "reaped_snapshot", "Cost": 77, "CostKnown": True, "SnapshotSeq": 3,
+            "Snapshot": {"counts": USAGE, "endpoint": None, "charge": 77},
+        },
+        fastpath_settle.RECONCILED_REAP, "reaped_snapshot", 77, False,
+    ),
+], ids=["refunded", "zero_reap", "reaped_snapshot"])
+def test_the_reaper_records_a_marked_rows_ended_disposition(
+    lease: Lease, disposition: dict[str, Any], want_outcome: str, want_finalization: str, want_cost: int,
+    zero_reap: bool,
+) -> None:
+    """The reaper records a marked row for each ended lease disposition."""
+    marked = Marked()
+    answer = copy.deepcopy(disposition)
+    if "Snapshot" in answer:
+        answer["Snapshot"]["endpoint"] = marked.authorized["endpoint_id"]
+    lease.winner = answer
+    told = fastpath_settle.reconcile_reaped(
+        gateway._fastpath_client, marked.store, marked.id, now=dt.datetime(2100, 1, 1, tzinfo=dt.UTC), grace_seconds=1)
+    row = marked.row()
+    assert told == want_outcome
+    assert row.settled and row.finalization_outcome == want_finalization
+    assert row.finalized_cost_microdollars == want_cost
+    assert (row.zero_reap_at is not None) is zero_reap

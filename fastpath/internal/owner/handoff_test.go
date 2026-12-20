@@ -163,6 +163,32 @@ func TestAStreamWithNoHeartbeatIsReleased(t *testing.T) {
 	}
 }
 
+// TestADecidedDeclaredStreamIsNotReleasedAtItsAllowance checks that a declared
+// stream whose hold already has a terminal is not released once its
+// first-heartbeat allowance and grace elapse.
+func TestADecidedDeclaredStreamIsNotReleasedAtItsAllowance(t *testing.T) {
+	f, _ := releaseFixture(t)
+	ctx := context.Background()
+	decided, err := f.lease.Admit(Admission{Estimate: 40, Stream: true, Boot: boot, OpenHeartbeat: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep a second hold open so held room stays non-negative if decide runs again.
+	f.admit(t, 40, false)
+	if _, err := f.lease.Refund(ctx, decided.Auth); err != nil {
+		t.Fatal(err)
+	}
+	before := f.lease.Books()
+	f.clock.advance(70 * time.Second)
+	reapPass(t, f)
+	if ts := terminals(t, f); len(ts) != 1 || ts[0].Kind != record.Refund || ts[0].Auth != decided.Auth {
+		t.Fatalf("terminals after allowance passed for decided stream: %+v", ts)
+	}
+	if b := f.lease.Books(); b != before {
+		t.Fatalf("books changed after allowance passed for decided stream: %+v, before %+v", b, before)
+	}
+}
+
 // TestAHoldWithNoTerminalIsReleasedAtItsEndOfLife: a hold with no heartbeat
 // record issued, of a request that does not stream or of a stream whose boot
 // declares nothing, is released uncharged once its end of life plus the
