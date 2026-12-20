@@ -6,8 +6,9 @@ before anything is decided, and one as it ends, which says what it came to.
 Both give the request's number in this process's count, from 1. So a number
 with one of the two lines, or with none while a later one has its own, is a
 request that was not compared, and counts by what they came to would not show it.
-A line that could not be written shows so too, and stops no request. They are
-written where they are said, as every line of the app's is.
+A line that could not be written stops no request, and is counted
+(`owner_rules.line_lost`). They are written where they are said, as every line of
+the app's is.
 
     fastpath.comparison_arrived of=heartbeat process=<hex> number=<n>
     fastpath.comparison_ended of=heartbeat process=<hex> number=<n> arrived_ms=<epoch>
@@ -20,9 +21,11 @@ import itertools
 import logging
 import secrets
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+
+from trusted_router.services import shape_counts
 
 logger = logging.getLogger(__name__)
 
@@ -40,9 +43,12 @@ class Compared:
     end: str = "failed"
 
 
-def _say(line: str, *args: object) -> None:
-    with suppress(Exception):
-        logger.info(line, *args)
+def say(write: Callable[..., None], line: str, *args: object) -> None:
+    """Write a line about a heartbeat's comparison, by a logger's method."""
+    try:
+        write(line, *args)
+    except Exception:  # noqa: BLE001 - what a comparison has to say stops no heartbeat
+        shape_counts.comparison_line_lost()
 
 
 @contextmanager
@@ -54,11 +60,12 @@ def heartbeat(*, on: bool, seq: int) -> Iterator[Compared]:
         yield one
         return
     number, arrived_ms = next(_heartbeats), time.time_ns() // 1_000_000
-    _say("fastpath.comparison_arrived of=heartbeat process=%s number=%d", PROCESS, number)
+    say(logger.info, "fastpath.comparison_arrived of=heartbeat process=%s number=%d", PROCESS, number)
     try:
         yield one
     finally:
-        _say(
+        say(
+            logger.info,
             "fastpath.comparison_ended of=heartbeat process=%s number=%d arrived_ms=%d "
             "authorization_id=%s seq=%d end=%s",
             PROCESS, number, arrived_ms, one.authorization_id, one.seq, one.end,

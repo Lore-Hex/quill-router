@@ -74,7 +74,7 @@ VERDICT = re.compile(
     r"|stale_seq|endpoint_mismatch|usage_regression|usage_exceeds_cap)"
     r"|refused\.owner\.(other|already_terminal|out_of_cohort|stale_seq|endpoint_mismatch|usage_regression)"
     r"|not_taken\.(other|disabled|bad_started_at|bad_usage)"
-    r"|owner_rules\.(other|no_verdict|decided|other_sequence|same|differs)"
+    r"|owner_rules\.(other|line_lost|no_verdict|decided|other_sequence|same|differs)"
 )
 
 
@@ -4927,10 +4927,12 @@ def test_owner_rules_verdicts_are_counted_and_validated() -> None:
     for word in sorted(shape_counts.OWNER_RULE_VERDICTS):
         shape_counts.heartbeat_owner_rules(word)
     shape_counts.heartbeat_owner_rules("gwa-4d2e9a17")
+    shape_counts.comparison_line_lost()
     pending = shape_counts.HEARTBEATS.pending()
     assert pending == {
         **{f"owner_rules.{word}": 1 for word in shape_counts.OWNER_RULE_VERDICTS},
         "owner_rules.other": 1,
+        "owner_rules.line_lost": 1,
     }
     assert all(VERDICT.fullmatch(name) for name in pending)
     assert shape_counts.HEARTBEATS.names is not None

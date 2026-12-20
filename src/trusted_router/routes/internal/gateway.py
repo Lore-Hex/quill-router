@@ -891,7 +891,8 @@ def _check_leased_heartbeat(
             selected_endpoint_id=body.selected_endpoint_id,
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning(
+        comparison_lines.say(
+            logger.warning,
             "fastpath heartbeat check failed authorization_id=%s seq=%d error=%s",
             _log_value(authorization.id), int(body.seq), type(exc).__name__,
         )
@@ -6145,9 +6146,10 @@ def _fastpath_front_door(settings: Settings) -> _fastpath.FrontDoorClient | None
 
 
 def _fastpath_checks(settings: Settings) -> _fastpath.FrontDoorClient | None:
-    """A client for the questions of a comparison, which no customer's request
-    waits for the answer of. What they find of a front door, and the workers and
-    connections that they take, are then nothing to the calls of the other one."""
+    """A client for the questions of a comparison. A refusal waits for the answer
+    to its own, and no other request for any: what they find of a front door, and
+    the workers and connections that they take, are nothing to the calls of the
+    other one."""
     global _fastpath_check_client  # noqa: PLW0603 - one client per process
     with _fastpath_check_client_lock:
         if _fastpath_check_client is None:

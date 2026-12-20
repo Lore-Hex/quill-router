@@ -222,7 +222,8 @@ the initial internal gateway credential check (`gateway.py`).
 Not counted (in no line): requests rejected by `GatewayHeartbeatRequest`
 body validation (400), requests that fail the initial internal gateway
 credential check (`require_internal_gateway`, 401/403), and requests
-that abort on a storage or unexpected error before a verdict is reached.
+that abort on a storage or unexpected error before a verdict is reached
+(but those have their two lines, while the comparison is on, and end `failed`).
 Gateway boot-auth failures on an existing authorization row happen after
 the initial credential check and are counted as
 `refused.python.boot_not_accepted`.
@@ -248,7 +249,9 @@ to the row's (`docs/design/fast-admission-terminals.md` sections 5.2 and 8, step
 | `decided` | the hold had its terminal already |
 | `no_verdict` | no owner answered, or one that answered `retry` or that its deadline passed |
 
-The last three are no differences. While the setting is on, each heartbeat also
+The last three are no differences. `owner_rules.line_lost` is no heartbeat but a
+line of those below, or the error line above, that could not be written: a day of
+the comparison needs none. While the setting is on, each heartbeat also
 has two lines of its own (`src/trusted_router/services/comparison_lines.py`),
 which step 12's gate reads:
 

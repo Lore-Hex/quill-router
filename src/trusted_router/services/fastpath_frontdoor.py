@@ -614,9 +614,10 @@ class FrontDoorClient:
         row: Mapping[str, Any] | None = None,
     ) -> HeartbeatAnswer:
         """What the owner would say of a heartbeat by its own rules: it logs and
-        keeps nothing of it. Sent once, within one call's budget, and by a client
-        that no customer's call goes by (gateway._fastpath_checks). Raises
-        FrontDoorUnavailable as heartbeat does."""
+        keeps nothing of it. One call within its budget, which tries another front
+        door when one does not answer, and is not made again for an owner's
+        `retry`; by a client that no customer's call goes by
+        (gateway._fastpath_checks). Raises FrontDoorUnavailable as heartbeat does."""
         body = _heartbeat_body(envelope, seq, digest, usage, 0, None, counts, endpoint, row)
         body["Check"] = True
         answer = self._call("/v1/heartbeat", body, permits=self._heartbeat_permits)

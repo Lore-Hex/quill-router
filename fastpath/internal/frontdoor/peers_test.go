@@ -729,13 +729,20 @@ func TestACheckIsNoEvidence(t *testing.T) {
 
 	// Nor does one that a peer relays, answered or not.
 	f = newPeers(t)
-	relay := func(owner string) {
-		f.door.RelayHeartbeat(ctx, owner, OwnerHeartbeat{Lease: "l-" + owner, Auth: "gwa-" + owner, GatewaySeq: 2,
-			Hash: digestOf([]byte("h2")), Check: true})
+	relay := func(owner string, reached bool) {
+		t.Helper()
+		seq, here, at := f.door.seq, len(f.door.here), len(f.door.reachedAt)
+		if _, err := f.door.RelayHeartbeat(ctx, owner, OwnerHeartbeat{Lease: "l-" + owner, Auth: "gwa-" + owner, GatewaySeq: 2,
+			Hash: digestOf([]byte("h2")), Check: true}); (err == nil) != reached {
+			t.Fatalf("a check relayed to %s: %v, want reached %v", owner, err, reached)
+		}
+		if f.door.seq != seq || len(f.door.here) != here || len(f.door.reachedAt) != at {
+			t.Errorf("a check relayed to %s, reached %v, was kept: here %v, reached %v", owner, reached, f.door.here, f.door.reachedAt)
+		}
 	}
 	for _, owner := range []string{"node-b", "node-c"} {
 		f.owners.unreachable[owner] = true
-		relay(owner)
+		relay(owner, false)
 	}
 	if f.door.Withdrawn() || len(f.door.failing) != 0 {
 		t.Errorf("relayed checks are held against %v", f.door.failing)
@@ -744,7 +751,7 @@ func TestACheckIsNoEvidence(t *testing.T) {
 	f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
 	send(f, "node-b", false)
 	f.owners.unreachable["node-b"] = false
-	relay("node-b")
+	relay("node-b", true)
 	f.owners.unreachable["node-b"] = true
 	f.advance(10 * time.Second)
 	send(f, "node-b", false)

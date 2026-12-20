@@ -22,8 +22,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from trusted_router.services import comparison_lines, shape_counts
 from trusted_router.services import fastpath_frontdoor as frontdoor
-from trusted_router.services import shape_counts
 from trusted_router.services.fastpath_settle import row_of
 from trusted_router.stage_d import billing_pricing_snapshot, parse_pricing_snapshot
 from trusted_router.storage_models import GatewayAuthorization
@@ -277,7 +277,8 @@ def record_owner_rules(
     shape_counts.heartbeat_owner_rules(word)
     if word == "differs" and answer is not None:
         hold = answer.hold
-        logger.error(
+        comparison_lines.say(
+            logger.error,
             "fastpath.heartbeat_rules_differ authorization_id=%s seq=%d "
             "row_before=%s owner_before=%s row=%s owner=%s",
             authorization_id,

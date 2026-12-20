@@ -1,6 +1,7 @@
 package owner
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"reflect"
@@ -440,6 +441,8 @@ func TestHeartbeatCheckChangesNothingAndAnswersLikeHeartbeat(t *testing.T) {
 	booksBefore := f.lease.Books()
 	f.lease.mu.Lock()
 	holdBefore := *f.lease.holds[s]
+	holdBefore.hash, holdBefore.boot = bytes.Clone(holdBefore.hash), bytes.Clone(holdBefore.boot)
+	holdBefore.basis, holdBefore.counts = bytes.Clone(holdBefore.basis), holdBefore.counts.Clone()
 	f.lease.mu.Unlock()
 	// Later than the heartbeat, so that a deadline granted anew would show.
 	f.clock.advance(time.Second)

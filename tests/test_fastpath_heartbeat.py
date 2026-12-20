@@ -16,6 +16,7 @@ import hashlib
 import inspect
 import itertools
 import json
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -1903,20 +1904,61 @@ def test_heartbeats_are_numbered_by_their_arrival_and_none_is_while_the_rules_ar
     ]
 
 
-@pytest.mark.parametrize("accepted", [True, False])
-def test_lines_that_cannot_be_written_change_no_answer(monkeypatch: pytest.MonkeyPatch, accepted: bool) -> None:
-    def full(*_args: Any, **_kwargs: Any) -> None:
-        raise OSError("no room for a line")
+@pytest.mark.parametrize("seq, status, end", [(1, 200, "differs"), (2, 409, "no_verdict")])
+@pytest.mark.parametrize("least, lost", [("WARNING", 1), ("INFO", 3)])
+def test_lines_that_cannot_be_written_change_no_answer(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, seq: int, status: int, end: str, least: str, lost: int,
+) -> None:
+    """An owner that says nothing of what it holds is told of by an error line, and a
+    check that fails by a warning. Each is lost here, and then the two lines too."""
+    class Full(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if "heartbeat_rules_differ" in record.msg or "check failed" in record.msg or "comparison_" in record.msg:
+                raise ValueError("I/O operation on closed file")
 
-    monkeypatch.setattr(comparison_lines.logger, "info", full)
+    def broken(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("a defect")
+
     _, private, boot = _store(leased=True)
-    _use(monkeypatch, _client(_Door(ACCEPT)) if accepted else None)
-    if accepted:
-        assert _route(private, boot, _raw(1), _rules_settings(rules=True, fields=True))["expires_at_ms"] == DEADLINE_MS
-        return
-    with pytest.raises(HTTPException) as refused:
-        _route(private, boot, _raw(1), _rules_settings(rules=True, fields=True))
-    assert refused.value.status_code == 503
+    _use(monkeypatch, _client(_Door(ACCEPT)))
+    monkeypatch.setattr(fd.FrontDoorClient, "check_heartbeat", broken)
+    full = Full(least)
+    root = logging.getLogger()
+    with caplog.at_level("INFO", logger="trusted_router"):
+        root.addHandler(full)
+        try:
+            answer = _route(private, boot, _raw(seq), _rules_settings(rules=True, fields=True))
+            said = 200, answer["expires_at_ms"]
+        except HTTPException as refused:
+            said = refused.status_code, None
+        finally:
+            root.removeHandler(full)
+    assert said == (status, DEADLINE_MS if status == 200 else None)
+    assert shape_counts.HEARTBEATS.pending()["owner_rules.line_lost"] == lost
+    if least == "WARNING":
+        assert [m.split()[-1] for m in caplog.messages if "comparison_ended" in m] == [f"end={end}"]
+
+
+def test_a_heartbeat_that_the_owner_missed_is_compared_again_after_its_replay(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, private, boot = _store(leased=True)
+    first, second = ({**_COUNTS_10, "output_tokens": n} for n in (10, 20))
+    door = _Door(
+        RETRY, RETRY,
+        {**ACCEPT, "Hold": {"Before": 0, "Counts": first, "Endpoint": "anthropic/test"}},
+        {**ACCEPT, "Hold": {"Before": 1, "Counts": second, "Endpoint": "anthropic/test"}},
+    )
+    _use(monkeypatch, _client(door))
+    on = _rules_settings(rules=True, fields=True)
+    with caplog.at_level("INFO", logger="trusted_router"):
+        with pytest.raises(HTTPException):
+            _route(private, boot, _raw(1), on)
+        _route(private, boot, _raw(1), on)
+        _route(private, boot, _raw(2, output_tokens=20), on)
+    assert [m.split()[-2:] for m in caplog.messages if "comparison_ended" in m] == [
+        ["seq=1", "end=no_verdict"], ["seq=1", "end=other_sequence"], ["seq=2", "end=same"],
+    ]
 
 
 def test_the_two_clients_are_made_apart(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1924,15 +1966,16 @@ def test_the_two_clients_are_made_apart(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(gateway, "_fastpath_client", None)
     monkeypatch.setattr(gateway, "_fastpath_check_client", None)
     settings = _rules_settings(rules=True, fields=True)
-    waits: list[bool] = []
+    held: list[tuple[bool, bool]] = []
 
     def new(_settings: Settings) -> Any:
-        waits.append(gateway._fastpath_client_lock.locked())
-        return "checks"
+        held.append((gateway._fastpath_client_lock.locked(), gateway._fastpath_check_client_lock.locked()))
+        return f"client {len(held)}"
 
     monkeypatch.setattr(gateway, "_new_front_door", new)
-    assert gateway._fastpath_checks(settings) == "checks"
-    assert waits == [False]
+    assert [gateway._fastpath_checks(settings) for _ in range(2)] == ["client 1"] * 2
+    assert [gateway._fastpath_front_door(settings) for _ in range(2)] == ["client 2"] * 2
+    assert held == [(False, True), (True, False)]
 
 
 def test_checks_that_fail_stop_no_heartbeat(monkeypatch: pytest.MonkeyPatch) -> None:

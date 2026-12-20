@@ -169,6 +169,8 @@ OWNER_REASONS = frozenset({
 })
 # How the lease owner's heartbeat rule verdict compared with the row's.
 OWNER_RULE_VERDICTS = frozenset({"no_verdict", "decided", "other_sequence", "same", "differs"})
+# A line about a comparison that could not be written.
+LINE_LOST = "line_lost"
 # A heartbeat the route answered and never gave to the row's transaction.
 HEARTBEAT_NOT_TAKEN = frozenset({"disabled", "bad_started_at", "bad_usage"})
 
@@ -630,6 +632,14 @@ def heartbeat_owner_rules(verdict: str) -> None:
         pass
 
 
+def comparison_line_lost() -> None:
+    """A line about a heartbeat's comparison could not be written."""
+    try:
+        HEARTBEATS.add("owner_rules." + LINE_LOST)
+    except Exception:  # noqa: BLE001, S110 - a count never fails a heartbeat
+        pass
+
+
 # Every name a tally can hold, as a validator made from what makes the names:
 # the lists above, the wires' own schemas, and what each wire enforces before
 # a settle is counted. A test holds each function to its tally's validator,
@@ -844,7 +854,7 @@ def heartbeat_names() -> Callable[[str], bool]:
         + "|refused\\.python\\." + _words((OTHER, *HEARTBEAT_REASONS))
         + "|refused\\.owner\\." + _words((OTHER, *OWNER_REASONS))
         + "|not_taken\\." + _words((OTHER, *HEARTBEAT_NOT_TAKEN))
-        + "|owner_rules\\." + _words((OTHER, *OWNER_RULE_VERDICTS))
+        + "|owner_rules\\." + _words((OTHER, LINE_LOST, *OWNER_RULE_VERDICTS))
     ))
 
 

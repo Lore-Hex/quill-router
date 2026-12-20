@@ -1829,8 +1829,8 @@ difference:
   and then asks the owner. A heartbeat the row refused by one of those
   rules is put to the owner as a check, which it answers and neither logs
   nor keeps. The row's transaction returns the gateway's sequence the row
-  held before it, and every answer of the owner's, to a heartbeat or a
-  check, says the one the owner held (step 9 adds all three). A pair is
+  held before it, and the owner's verdict on an open hold, for a heartbeat
+  or a check, says the one the owner held (step 9 adds all three). A pair is
   compared when the owner gave a verdict on an open hold and the two held
   one sequence before: both accept, and the owner's snapshot after has the
   row's counts and endpoint at that sequence, or both refuse by the same
@@ -2167,6 +2167,8 @@ day is twenty-four hours in a row, and it counts when:
   kinds and cannot stand in. For each process every number up to its last
   has both lines, once each: one without is a comparison missing, which is
   a difference, and totals alone would hide it behind one written twice.
+  A line that could not be written is counted, and the day needs none, since
+  the last number of a process is known by its lines alone.
   The last ten minutes' are in before the day is called. The lease's books
   stay the check of what was recorded (§9);
 - there was traffic of the right kind. At a gate, the comparison compared

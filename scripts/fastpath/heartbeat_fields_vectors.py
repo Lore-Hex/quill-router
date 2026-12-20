@@ -145,10 +145,10 @@ def _case(
     }
     if rules:
         owner["Check" if refused else "Tell"] = True
-    if seq == 1:
+    if seq == 1 and not refused:
         basis = fastpath_heartbeat.basis(AUTHORIZATION, selected_endpoint_id=endpoint)
         owner["Basis"] = base64.b64encode(basis).decode("ascii")
-    else:
+    if seq > 1:
         owner["EchoGranted"] = True
     if send:
         owner |= {"Counts": counts, "Endpoint": endpoint}
