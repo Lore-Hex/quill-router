@@ -25,6 +25,11 @@ Verifies that:
   fresh STOPPED_AT after writer verification in order, shared retired leases
   and the reverse-link stated limit are documented, and no em or en dashes
   appear.
+
+No test here is decided by how long anything took. The stand-in for timeout
+lets a limit pass when the stubbed command says that it hangs, and the tests
+read what became of each such call: which signal ended it, or that nothing
+would have. The one real limit, HANG_GUARD_SECONDS, only ends a hang.
 """
 
 from __future__ import annotations
@@ -38,7 +43,6 @@ import stat
 import subprocess
 import sys
 import textwrap
-import time
 from pathlib import Path
 
 import pytest
@@ -48,6 +52,9 @@ DEPLOY_RUNBOOK = ROOT / "docs" / "runbooks" / "fastpath-deploy.md"
 ROTATION_RUNBOOK = ROOT / "docs" / "runbooks" / "fastpath-key-rotation.md"
 FRONTDOOR_KEYS_GO = ROOT / "fastpath" / "internal" / "frontdoor" / "keys.go"
 SECTION_HEADING = "## Backfilling `lease_id` and running the lease census"
+# The limit of every script that these tests run. None comes near it: it only
+# ends a hang, and no test's result depends on how long a script took.
+HANG_GUARD_SECONDS = 300
 
 
 def _pinned_secret_version_re() -> re.Pattern[str]:
@@ -128,64 +135,74 @@ def _head_commit() -> str:
     ).stdout.strip()
 
 
-def _install_timeout_wrapper(
-    bin_dir: Path, log_path: Path, short_seconds: str = "2", kill_seconds: str = "0.5"
-) -> None:
-    real_timeout = shutil.which("timeout") or shutil.which("gtimeout")
-    if real_timeout:
-        _write_exec(
-            bin_dir / "timeout",
-            textwrap.dedent(
-                f"""\
-                #!{_bash()}
-                set -eu
-                printf '%s\\n' "$*" >> {str(log_path)!r}
-                if [ "${{1:-}}" = "-k" ] && [ "${{2:-}}" = "10" ] && [ "${{3:-}}" = "60" ]; then
-                  shift 3
-                  exec {real_timeout!r} -k {kill_seconds!r} {short_seconds!r} "$@"
-                fi
-                exec {real_timeout!r} "$@"
-                """
-            ),
-        )
-        return
+def _install_timeout_wrapper(bin_dir: Path, log_path: Path, ends_path: Path) -> None:
+    """A stand-in for timeout(1) whose limit passes when the command says that
+    it hangs, and never by the clock.
+
+    It logs its arguments, runs the command in a process group of its own with
+    the writing end of a pipe (TIMEOUT_FD), and reads the pipe. A stub that is
+    about to hang writes `hung` there: the limit has passed, and the group gets
+    TERM, as timeout(1) sends it. If that ends the command the exit is 124. A
+    command that goes on after TERM writes `termed`: with -k the group then
+    gets KILL and the exit is 137. Without -k timeout(1) would wait for such a
+    command for good: the stand-in says so and ends it, so that the test fails
+    by what it reads and not by its guard. A command that ends by itself closes
+    the pipe, and its own status is passed on. Each limit that passed is a line
+    in ends_path: TERM, KILL when TERM was not enough and -k was given, STUCK
+    when it was not given.
+    """
     _write_exec(
         bin_dir / "timeout",
         textwrap.dedent(
             f"""\
             #!{sys.executable}
             import os, signal, subprocess, sys
+
             args = sys.argv[1:]
             with open({str(log_path)!r}, "a", encoding="utf-8") as fh:
                 fh.write(" ".join(args) + "\\n")
-            kill_after = None
-            if args[:3] == ["-k", "10", "60"]:
-                kill_after = {float(kill_seconds)!r}
-                limit = {float(short_seconds)!r}
-                cmd = args[3:]
-            elif len(args) >= 4 and args[0] == "-k":
-                kill_after = float(args[1])
-                limit = float(args[2])
-                cmd = args[3:]
-            else:
-                limit = float(args[0])
-                cmd = args[1:]
-            proc = subprocess.Popen(cmd, start_new_session=True)
-            try:
-                sys.exit(proc.wait(timeout=limit))
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGTERM)
-                if kill_after is None:
-                    sys.exit(proc.wait())
-                try:
-                    proc.wait(timeout=kill_after)
-                except subprocess.TimeoutExpired:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.wait()
+            kills = args[:1] == ["-k"]
+            cmd = args[3:] if kills else args[1:]
+            reading, writing = os.pipe()
+            proc = subprocess.Popen(
+                cmd, start_new_session=True, pass_fds=(writing,), env={{**os.environ, "TIMEOUT_FD": str(writing)}}
+            )
+            os.close(writing)
+            said = os.fdopen(reading, encoding="utf-8")
+
+
+            def ended(how):
+                with open({str(ends_path)!r}, "a", encoding="utf-8") as fh:
+                    fh.write(how + "\\n")
+
+
+            def status():
+                code = proc.wait()
+                return code if code >= 0 else 128 - code
+
+
+            if said.readline() != "hung\\n":
+                sys.exit(status())
+            os.killpg(proc.pid, signal.SIGTERM)
+            if said.readline() != "termed\\n":
+                proc.wait()
+                ended("TERM")
                 sys.exit(124)
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            ended("KILL" if kills else "STUCK")
+            sys.exit(137)
             """
         ),
     )
+
+
+def _timeout_ends(env: dict[str, str]) -> list[str]:
+    """What became of each call that hung, in order: TERM or KILL where its
+    limit ended it, STUCK where TERM was not enough and nothing more was sent,
+    UNBOUNDED where it ran under no limit at all."""
+    ends = Path(env["STATE_DIR"]) / "timeout.ends"
+    return ends.read_text(encoding="utf-8").splitlines() if ends.exists() else []
 
 
 def _install_monitoring_stubs(
@@ -196,8 +213,6 @@ def _install_monitoring_stubs(
     curl_exit: int = 0,
     curl_interval_mode: str = "valid",
     include_timeout: bool = True,
-    short_seconds: str = "2",
-    kill_seconds: str = "0.5",
 ) -> tuple[dict[str, str], Path, Path, Path, Path]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -214,7 +229,7 @@ def _install_monitoring_stubs(
             os.symlink(found, bin_dir / tool)
 
     if include_timeout:
-        _install_timeout_wrapper(bin_dir, timeout_log, short_seconds=short_seconds, kill_seconds=kill_seconds)
+        _install_timeout_wrapper(bin_dir, timeout_log, state_dir / "timeout.ends")
 
     _write_exec(
         bin_dir / "gcloud",
@@ -234,19 +249,46 @@ def _install_monitoring_stubs(
               printf '%s' "$n"
             }}
 
-            hang() {{
+            # Writes down that this call hangs. Under no stand-in for timeout
+            # nothing would ever end it: that is written down too, and the call
+            # gives up before it has started anything, so that the test fails
+            # by what it reads and not by its guard.
+            hangs() {{
               printf '%s\\n' "$1" >> {str(hung_log)!r}
-              # Spawn a child sleep inheriting stdout to ensure timeout kills the group.
-              sleep 30
+              if [ -z "${{TIMEOUT_FD:-}}" ]; then
+                echo UNBOUNDED >> "$state_dir/timeout.ends"
+                exit 1
+              fi
+            }}
+
+            # Hangs: only a signal ends it. The sleep is a child that inherits
+            # stdout, so a caller that reads this command's output waits until
+            # the whole group is gone. It is started before the stand-in is
+            # told that the limit has passed, and nothing is started after: a
+            # signal to the group can miss a child that is being made just
+            # then. The sleep outlasts any test's guard, and then ends by
+            # itself, so that a run that failed leaves nothing behind for good.
+            hang() {{
+              hangs "$1"
+              sleep {HANG_GUARD_SECONDS * 4} &
+              printf 'hung\\n' >&"$TIMEOUT_FD"
+              wait
               exit 0
             }}
 
+            # Goes on after TERM, and says that it did: only KILL ends it. Its
+            # child is started with TERM ignored, so the wait still has it
+            # after the group got TERM.
             hang_ignore_term() {{
+              hangs "$1"
               trap '' TERM
-              printf '%s\\n' "$1" >> {str(hung_log)!r}
-              while true; do
-                sleep 30 || true
+              sleep {HANG_GUARD_SECONDS * 4} &
+              trap 'printf "termed\\n" >&"$TIMEOUT_FD"' TERM
+              printf 'hung\\n' >&"$TIMEOUT_FD"
+              while kill -0 "$!" 2>/dev/null; do
+                wait "$!" || true
               done
+              exit 0
             }}
 
             if [ "${{1:-}}" = "compute" ] && [ "${{2:-}}" = "instances" ] && [ "${{3:-}}" = "list" ]; then
@@ -538,7 +580,7 @@ def test_backfill_dry_run_and_apply_blocks_pass_matching_key_args(tmp_path: Path
     def run_snippet(snippet: str) -> list[list[str]]:
         log_path.unlink(missing_ok=True)
         res = subprocess.run(  # noqa: S603 - runbook snippet with stubbed PATH
-            [_bash()], input=snippet, text=True, capture_output=True, env=env, timeout=10
+            [_bash()], input=snippet, text=True, capture_output=True, env=env, timeout=HANG_GUARD_SECONDS
         )
         assert res.returncode == 0, (res.stdout, res.stderr)
         return [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
@@ -637,7 +679,7 @@ def test_monitoring_script_happy_path_bounds_every_gcloud_call(tmp_path: Path) -
     env.update({"WRITER_COMMIT": commit, "STOPPED_AT": stopped_at})
 
     res = subprocess.run(  # noqa: S603 - runbook Monitoring script with stubbed binaries
-        [_bash()], cwd=ROOT, input=_monitoring_script(), text=True, capture_output=True, env=env, timeout=15
+        [_bash()], cwd=ROOT, input=_monitoring_script(), text=True, capture_output=True, env=env, timeout=HANG_GUARD_SECONDS
     )
     assert res.returncode == 0, (res.stdout, res.stderr)
     assert "CHECKED_AT=" in res.stdout, res.stdout
@@ -656,7 +698,7 @@ def test_recovery_script_happy_path_bounds_every_gcloud_call(tmp_path: Path) -> 
     env["WRITER_COMMIT"] = commit
 
     res = subprocess.run(  # noqa: S603 - runbook recovery script with stubbed binaries
-        [_bash()], cwd=ROOT, input=_recovery_rev_script(), text=True, capture_output=True, env=env, timeout=15
+        [_bash()], cwd=ROOT, input=_recovery_rev_script(), text=True, capture_output=True, env=env, timeout=HANG_GUARD_SECONDS
     )
     assert res.returncode == 0, (res.stdout, res.stderr)
     gcloud_calls = gcloud_log.read_text(encoding="utf-8").splitlines()
@@ -677,7 +719,7 @@ def test_monitoring_and_recovery_scripts_refuse_without_timeout(tmp_path: Path) 
         )
         env.update({"WRITER_COMMIT": commit, "STOPPED_AT": stopped_at})
         res = subprocess.run(  # noqa: S603 - runbook script without timeout on PATH
-            [_bash()], cwd=ROOT, input=script, text=True, capture_output=True, env=env, timeout=10
+            [_bash()], cwd=ROOT, input=script, text=True, capture_output=True, env=env, timeout=HANG_GUARD_SECONDS
         )
         assert res.returncode != 0, (label, res.stdout, res.stderr)
         assert "timeout" in res.stderr.lower(), (label, res.stderr)
@@ -707,15 +749,13 @@ def test_monitoring_script_bounds_hangs_and_suppresses_checked_at(
     commit = _head_commit()
     stopped_at = (dt.datetime.now(dt.UTC) - dt.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     env, _timeout_log, _gcloud_log, curl_log, hung_log = _install_monitoring_stubs(
-        tmp_path, commit=commit, gcloud_mode=gcloud_mode, short_seconds="1", kill_seconds="0.6"
+        tmp_path, commit=commit, gcloud_mode=gcloud_mode
     )
     env.update({"WRITER_COMMIT": commit, "STOPPED_AT": stopped_at})
 
-    began = time.monotonic()
     res = subprocess.run(  # noqa: S603 - runbook Monitoring script with hanging stub
-        [_bash()], cwd=ROOT, input=_monitoring_script(), text=True, capture_output=True, env=env, timeout=15
+        [_bash()], cwd=ROOT, input=_monitoring_script(), text=True, capture_output=True, env=env, timeout=HANG_GUARD_SECONDS
     )
-    elapsed = time.monotonic() - began
     assert res.returncode != 0, (gcloud_mode, res.stdout, res.stderr)
     assert "CHECKED_AT=" not in res.stdout, (gcloud_mode, res.stdout)
     assert curl_log.exists() is expect_curl, (gcloud_mode, curl_log.exists(), res.stderr)
@@ -724,26 +764,27 @@ def test_monitoring_script_bounds_hangs_and_suppresses_checked_at(
             gcloud_mode,
             res.stderr,
         )
-    if gcloud_mode.endswith("_ignore_term"):
-        assert elapsed >= 1.3, (gcloud_mode, elapsed)
-    assert elapsed < 10.0, (gcloud_mode, elapsed)
+    # The one call that hung was ended by its limit, by KILL where TERM was not
+    # enough, and the script made no other call that had to be ended.
+    expected: list[str] = []
+    if gcloud_mode.startswith("hang_"):
+        expected = ["KILL" if gcloud_mode.endswith("_ignore_term") else "TERM"]
+    assert _timeout_ends(env) == expected, (gcloud_mode, res.stderr)
 
 
 def test_recovery_script_kills_term_ignoring_gcloud(tmp_path: Path) -> None:
     commit = _head_commit()
     env, _timeout_log, _gcloud_log, _curl_log, hung_log = _install_monitoring_stubs(
-        tmp_path, commit=commit, gcloud_mode="hang_before_service_ignore_term", short_seconds="1", kill_seconds="0.6"
+        tmp_path, commit=commit, gcloud_mode="hang_before_service_ignore_term"
     )
     env["WRITER_COMMIT"] = commit
 
-    began = time.monotonic()
     res = subprocess.run(  # noqa: S603 - runbook recovery script with TERM-ignoring stub
-        [_bash()], cwd=ROOT, input=_recovery_rev_script(), text=True, capture_output=True, env=env, timeout=15
+        [_bash()], cwd=ROOT, input=_recovery_rev_script(), text=True, capture_output=True, env=env, timeout=HANG_GUARD_SECONDS
     )
-    elapsed = time.monotonic() - began
     assert res.returncode != 0, (res.stdout, res.stderr)
     assert hung_log.exists() and hung_log.read_text(encoding="utf-8").strip() == "hang_before_service_ignore_term"
-    assert 1.3 <= elapsed < 10.0, elapsed
+    assert _timeout_ends(env) == ["KILL"], res.stderr
 
 
 @pytest.mark.parametrize(
@@ -764,7 +805,7 @@ def test_monitoring_script_requires_utc_z_stopped_at(tmp_path: Path, bad_stopped
     env.update({"WRITER_COMMIT": commit, "STOPPED_AT": bad_stopped_at})
 
     res = subprocess.run(  # noqa: S603 - runbook Monitoring script with bad timestamp
-        [_bash()], cwd=ROOT, input=_monitoring_script(), text=True, capture_output=True, env=env, timeout=15
+        [_bash()], cwd=ROOT, input=_monitoring_script(), text=True, capture_output=True, env=env, timeout=HANG_GUARD_SECONDS
     )
     assert res.returncode != 0, (bad_stopped_at, res.stdout)
     assert "CHECKED_AT=" not in res.stdout, bad_stopped_at
@@ -795,7 +836,7 @@ def test_monitoring_script_rejects_empty_or_malformed_point_intervals(
     env.update({"WRITER_COMMIT": commit, "STOPPED_AT": stopped_at})
 
     res = subprocess.run(  # noqa: S603 - runbook Monitoring script with bad interval
-        [_bash()], cwd=ROOT, input=_monitoring_script(), text=True, capture_output=True, env=env, timeout=15
+        [_bash()], cwd=ROOT, input=_monitoring_script(), text=True, capture_output=True, env=env, timeout=HANG_GUARD_SECONDS
     )
     assert res.returncode != 0, (interval_mode, res.stdout)
     assert "CHECKED_AT=" not in res.stdout, interval_mode
@@ -812,7 +853,7 @@ def test_monitoring_script_accepts_valid_offsets_and_contiguous_split(tmp_path: 
     env.update({"WRITER_COMMIT": commit, "STOPPED_AT": stopped_at})
 
     res = subprocess.run(  # noqa: S603 - runbook Monitoring script with valid interval
-        [_bash()], cwd=ROOT, input=_monitoring_script(), text=True, capture_output=True, env=env, timeout=15
+        [_bash()], cwd=ROOT, input=_monitoring_script(), text=True, capture_output=True, env=env, timeout=HANG_GUARD_SECONDS
     )
     assert res.returncode == 0, (interval_mode, res.stdout, res.stderr)
     assert "CHECKED_AT=" in res.stdout, (interval_mode, res.stdout)
@@ -827,7 +868,7 @@ def test_monitoring_script_suppresses_checked_at_on_curl_failure(tmp_path: Path)
     env.update({"WRITER_COMMIT": commit, "STOPPED_AT": stopped_at})
 
     res = subprocess.run(  # noqa: S603 - runbook Monitoring script with failing curl
-        [_bash()], cwd=ROOT, input=_monitoring_script(), text=True, capture_output=True, env=env, timeout=15
+        [_bash()], cwd=ROOT, input=_monitoring_script(), text=True, capture_output=True, env=env, timeout=HANG_GUARD_SECONDS
     )
     assert res.returncode != 0
     assert "CHECKED_AT=" not in res.stdout
@@ -851,7 +892,7 @@ def test_ancillary_blocks_stop_on_first_failure_and_instance_list_has_deadline(t
     ok_dir = tmp_path / "inst-ok"
     ok_dir.mkdir()
     env, timeout_log, gcloud_log, _curl_log, _hung_log = _install_monitoring_stubs(ok_dir, commit=commit)
-    res = subprocess.run([_bash()], input=inst_block, text=True, capture_output=True, env=env, timeout=10)  # noqa: S603
+    res = subprocess.run([_bash()], input=inst_block, text=True, capture_output=True, env=env, timeout=HANG_GUARD_SECONDS)  # noqa: S603
     assert res.returncode == 0, (res.stdout, res.stderr)
     gcalls = gcloud_log.read_text(encoding="utf-8").splitlines()
     tcalls = timeout_log.read_text(encoding="utf-8").splitlines()
@@ -866,7 +907,7 @@ def test_ancillary_blocks_stop_on_first_failure_and_instance_list_has_deadline(t
         text=True,
         capture_output=True,
         env=env,
-        timeout=10,
+        timeout=HANG_GUARD_SECONDS,
     )
     assert res.returncode == 0 and "AFTER:1" in res.stdout and "STILL_ALIVE" in res.stdout, res.stdout
     assert "timeout" in res.stderr.lower() and not gcloud_log.exists(), res.stderr
@@ -874,15 +915,11 @@ def test_ancillary_blocks_stop_on_first_failure_and_instance_list_has_deadline(t
     hang_dir = tmp_path / "inst-hang"
     hang_dir.mkdir()
     env, _tlog, _glog, _clog, hung_log = _install_monitoring_stubs(
-        hang_dir, commit=commit, gcloud_mode="hang_instances_ignore_term", short_seconds="1", kill_seconds="0.6"
+        hang_dir, commit=commit, gcloud_mode="hang_instances_ignore_term"
     )
-    began = time.monotonic()
-    res = subprocess.run([_bash()], input=inst_block, text=True, capture_output=True, env=env, timeout=15)  # noqa: S603
-    elapsed = time.monotonic() - began
-    assert res.returncode != 0 and hung_log.read_text(encoding="utf-8").strip() == "hang_instances_ignore_term"
-    if shutil.which("timeout") or shutil.which("gtimeout"):
-        assert res.returncode == 137, (res.returncode, res.stderr)
-    assert 1.3 <= elapsed < 10.0, elapsed
+    res = subprocess.run([_bash()], input=inst_block, text=True, capture_output=True, env=env, timeout=HANG_GUARD_SECONDS)  # noqa: S603
+    assert hung_log.read_text(encoding="utf-8").strip() == "hang_instances_ignore_term"
+    assert res.returncode == 137 and _timeout_ends(env) == ["KILL"], (res.returncode, res.stderr)
 
     # 2. Release + sha256sum block stops on failed cat, failed systemctl, or any non-positive-integer MainPID.
     rel_bin = tmp_path / "rel-bin"
@@ -914,7 +951,7 @@ def test_ancillary_blocks_stop_on_first_failure_and_instance_list_has_deadline(t
             text=True,
             capture_output=True,
             env={**rel_env, **extra},
-            timeout=10,
+            timeout=HANG_GUARD_SECONDS,
         )
         assert res.returncode == 0 and "STILL_ALIVE" in res.stdout and "AFTER:0" not in res.stdout, (extra, res.stdout)
         assert not sudo_log.exists(), (extra, sudo_log.read_text(encoding="utf-8") if sudo_log.exists() else "")
@@ -926,13 +963,13 @@ def test_ancillary_blocks_stop_on_first_failure_and_instance_list_has_deadline(t
         text=True,
         capture_output=True,
         env={**rel_env, "SC_PID": ""},
-        timeout=10,
+        timeout=HANG_GUARD_SECONDS,
     )
     assert res.returncode == 0 and "AFTER:0" not in res.stdout and not sudo_log.exists(), (res.stdout, res.stderr)
     for pid_env, want_pid in (({}, "4242"), ({"SC_PID": "1"}, "1"), ({"SC_PID": "4194304"}, "4194304")):
         sudo_log.unlink(missing_ok=True)
         res = subprocess.run(  # noqa: S603 - runbook snippet with stubbed PATH
-            [_bash()], input=rel_block, text=True, capture_output=True, env={**rel_env, **pid_env}, timeout=10
+            [_bash()], input=rel_block, text=True, capture_output=True, env={**rel_env, **pid_env}, timeout=HANG_GUARD_SECONDS
         )
         assert res.returncode == 0 and sudo_log.read_text(encoding="utf-8").strip() == (
             f"sha256sum /proc/{want_pid}/exe /opt/fastpath/fastpath"
@@ -961,7 +998,7 @@ def test_ancillary_blocks_stop_on_first_failure_and_instance_list_has_deadline(t
             text=True,
             capture_output=True,
             env={**cmd_env, **extra},
-            timeout=10,
+            timeout=HANG_GUARD_SECONDS,
         )
         assert res.returncode != 0 and res.stdout == "", (extra, res.returncode, res.stdout, res.stderr)
         assert not tr_log.exists(), (extra, "tr ran for invalid MainPID")
@@ -972,7 +1009,7 @@ def test_ancillary_blocks_stop_on_first_failure_and_instance_list_has_deadline(t
         text=True,
         capture_output=True,
         env={**cmd_env, "SC_PID": ""},
-        timeout=10,
+        timeout=HANG_GUARD_SECONDS,
     )
     assert res.returncode == 0 and "AFTER:0" not in res.stdout and not tr_log.exists(), (res.stdout, res.stderr)
     for extra in ({"SC_PID": "9999"}, {"TR_RC": "1"}):
@@ -982,11 +1019,11 @@ def test_ancillary_blocks_stop_on_first_failure_and_instance_list_has_deadline(t
             text=True,
             capture_output=True,
             env={**cmd_env, **extra},
-            timeout=10,
+            timeout=HANG_GUARD_SECONDS,
         )
         assert res.returncode != 0 and res.stdout == "", (extra, res.returncode, res.stdout, res.stderr)
     tr_log.unlink(missing_ok=True)
-    res = subprocess.run([_bash()], input=rewritten_cmd, text=True, capture_output=True, env=cmd_env, timeout=10)  # noqa: S603
+    res = subprocess.run([_bash()], input=rewritten_cmd, text=True, capture_output=True, env=cmd_env, timeout=HANG_GUARD_SECONDS)  # noqa: S603
     assert res.returncode == 0 and "cmd-ok" in res.stdout and tr_log.exists(), (res.stdout, res.stderr)
 
     # 4. STOPPED_AT block fails without masking, clears stale values, keeps caller alive, and sets variable on success.
@@ -1004,7 +1041,7 @@ def test_ancillary_blocks_stop_on_first_failure_and_instance_list_has_deadline(t
             text=True,
             capture_output=True,
             env={**stop_env, **extra},
-            timeout=10,
+            timeout=HANG_GUARD_SECONDS,
         )
         assert res.returncode == 0 and "STILL_ALIVE" in res.stdout and "AFTER:0" not in res.stdout, (extra, res.stdout)
         assert "STOPPED_AT=" not in res.stdout and "VAL:UNSET" in res.stdout, (extra, res.stdout)
@@ -1014,7 +1051,7 @@ def test_ancillary_blocks_stop_on_first_failure_and_instance_list_has_deadline(t
         text=True,
         capture_output=True,
         env={**stop_env, "DATE_OUT": "2026-12-15T12:34:56Z\n"},
-        timeout=10,
+        timeout=HANG_GUARD_SECONDS,
     )
     assert res.returncode == 0
     assert res.stdout.splitlines() == ["STOPPED_AT=2026-12-15T12:34:56Z", "VAL:2026-12-15T12:34:56Z"], res.stdout
