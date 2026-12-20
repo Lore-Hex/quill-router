@@ -5,16 +5,15 @@
 {% block body %}
 <section class="marketing-split" aria-label="Abliterated DeepSeek API">
   <div class="marketing-copy">
-    <h2>Which uncensored DeepSeek model should I use?</h2>
-    <p>For a new project, start with the <a href="/models/deepseek/deepseek-v4-1-flash-uncensored#first-request">undated V4.1 Flash Uncensored listing</a>. If you are reproducing a run that used <strong>1017</strong>, match the full <a href="/models/deepseek/deepseek-v4-1-flash-1017-uncensored#first-request">dated model ID</a> in your request logs. The publisher prefix matters too.</p>
-    <p>For confidential inference through Maple, choose <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">dealignai’s modified checkpoint</a>. The example below requires a Verified route and disables provider fallback.</p>
-    <p><a class="btn primary" href="#seo-evidence-heading">Compare providers and prices</a> <a class="btn" href="#maple-api">Copy the Maple request</a></p>
+    <h2>What is abliterated DeepSeek?</h2>
+    <p>Abliterated DeepSeek is a version of DeepSeek whose weights have been modified to change when it refuses a request. For the V4.1 Flash 1017 release, dealignai uses both <strong>abliterated</strong> and <strong>uncensored</strong> for the same checkpoint. Other publishers can use those words for different weights.</p>
+    <p><a class="btn primary" href="#seo-evidence-heading">Compare live token prices</a> <a class="btn" href="#sdk-examples">Python and JavaScript examples</a></p>
   </div>
   <div class="panel">
-    <div class="panel-head"><h2>How to compare the versions</h2></div>
+    <div class="panel-head"><h2>Which API ID should I use?</h2></div>
     <div class="panel-body">
-      <p>Try the same task on each model. For example, give each one a support conversation and ask for the customer’s issue, requested outcome and unresolved questions. Check each claim against the conversation.</p>
-      <p>Record the full model ID, provider, input and output tokens, and cost per usable answer. For confidential work, check the selected provider’s privacy policy before sending data.</p>
+      <p><strong>Using Maple?</strong> Start with <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">dealignai’s 1017 listing</a>. The <a href="#maple-api">Maple request</a> requires confidential compute and disables fallback.</p>
+      <p><strong>Reproducing a run?</strong> Match the full ID in your logs, including the publisher. Compare the <a href="/models/deepseek/deepseek-v4-1-flash-1017-uncensored#first-request">dated 1017</a> and <a href="/models/deepseek/deepseek-v4-1-flash-uncensored#first-request">undated Flash</a> listings.</p>
     </div>
   </div>
 </section>
@@ -26,12 +25,12 @@
     <p>Fewer refusals are not a guarantee of accuracy. The checkpoint's model card and a hosted API's supported features are different things. Use the route contract below for your integration, and the <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">live model page</a> for availability, context, prices and provider measurements.</p>
   </div>
 </section>
-<section class="panel" aria-label="Abliterated and uncensored DeepSeek explained">
-  <div class="panel-head"><h2>Abliterated vs. uncensored DeepSeek: two names for this checkpoint</h2></div>
+<section class="panel" aria-label="DeepSeek API billing">
+  <div class="panel-head"><h2>Is there a free uncensored DeepSeek API?</h2></div>
   <div class="panel-body">
-    <p>Searching for an <strong>uncensored DeepSeek API</strong>? This is the same dealignai release promoted here as abliterated DeepSeek. The publisher provides both UNCENSORED and ABLITERATED names. “Abliterated” describes the weight-level modification to refusal behavior; “uncensored” is the broader discovery term.</p>
-    <p>For a security team, the useful question is whether the model can discuss the attack behavior in your evidence and produce a defensible analysis. Compare its answers with stock DeepSeek on your own cases: track unnecessary refusals, unsupported claims, missed indicators and analyst review time.</p>
-    <p><a href="#cyberdefense-prompts">Try the cyberdefense prompt examples</a> or <a href="#maple-api">integrate the text API</a>.</p>
+    <p>Starter credit pays for requests at the displayed rates. An FP8 label identifies weight precision. It says nothing about price. Copy the model ID from the listing without adding <code>:free</code>.</p>
+    <p>For 1,000 requests with 800 uncached input tokens and 200 output tokens each, multiply the input rate per million by 0.8 and the output rate by 0.2. Add the two amounts for the base cost. Use both rates from the same provider.</p>
+    <p>For the original model, see the <a href="/models/deepseek/deepseek-v4.1-flash">DeepSeek chat API</a>. Check <a href="/deepseek-api-privacy">provider retention and confidential compute</a> separately from the model name.</p>
   </div>
 </section>
 <section class="panel" aria-label="DeepSeek versions and API setup"><div class="panel-head"><h2>Uncensored DeepSeek, DeepSeek R1 or DeepSeek V3?</h2></div><div class="panel-body">
