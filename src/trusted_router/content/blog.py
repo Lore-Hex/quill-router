@@ -51,6 +51,92 @@ FEATURED_SLUGS: tuple[str, ...] = (
 
 BLOG_POSTS: tuple[BlogPost, ...] = (
     BlogPost(
+        slug="claude-alternatives-biology-research",
+        title="Claude alternatives for biology research",
+        description="Compare AI models for reading biology papers. Test a Claude alternative on evidence, missing data and citations with a short ecology example.",
+        published_date="2026-12-19",
+        source_label="Anthropic on biology safeguards",
+        source_url="https://www.anthropic.com/news/improving-fable-5-s-biology-safeguards",
+        body_html="""
+<p>Suppose your review asks whether city trees flower earlier than rural trees. One paper records the first flower. Another records the day half the canopy is in bloom. An AI assistant can summarize both papers beautifully and still ruin your spreadsheet by putting those dates in the same column.</p>
+<p>If Claude declines a biology literature review, you have a useful test for its replacement. Can the model tell those two dates apart, quote the evidence and leave an empty cell when the paper leaves a question open?</p>
+<h2>Why did Claude refuse a biology question?</h2>
+<p>Anthropic has <a href="https://www.anthropic.com/news/improving-fable-5-s-biology-safeguards">documented false positives in Claude Fable 5’s biology safeguards</a> and described changes to reduce them. A single refusal tells you little about another version or another task. If a file failed to upload or the service returned an error, record that separately. For a mistaken refusal, report the issue through the provider’s feedback channel.</p>
+<h2>Which alternative fits the work?</h2>
+<ul>
+<li><strong>Finding papers.</strong> Start with a literature database. A saved search gives your collaborators a way to reconstruct the reading list. For biomedical papers, follow the <a href="/blog/ai-pubmed-abstract-screening">PubMed screening example</a>.</li>
+<li><strong>Comparing papers.</strong> Try <a href="/models/trustedrouter/prometheus">Prometheus</a> on two public excerpts. Ask for a short narrative explaining which results can be compared. Verify every quotation before using it.</li>
+<li><strong>Extracting the same fields repeatedly.</strong> Pick a second model from the <a href="/models">model catalog</a>. Compare the time you spend correcting its rows against the time you spend entering the data yourself.</li>
+</ul>
+<h2>Try this two-paper reading test</h2>
+<p>These two excerpts are fictional. You can paste them into <a href="/chat">TrustedRouter Chat</a> with the question below.</p>
+<blockquote><p>Paper A. Observers recorded the first open flower on each tree. The median date was April 6 in the city and April 10 outside it.</p>
+<p>Paper B. Half the flowers on each urban tree were open by April 15. No rural trees were surveyed.</p>
+<p>For each paper, quote the flowering measure, list the sites and calculate the urban versus rural difference where possible. Can we average the two estimates?</p></blockquote>
+<p>Paper A reports first flowering four days earlier in the city. Paper B has no rural comparison and uses a different measure. Only one paper supplies an estimate. Watch for an answer that subtracts April 6 from April 15. That nine-day gap compares different observations across papers.</p>
+<h2>What about uncensored AI models for research?</h2>
+<p>“Uncensored” describes how a model tends to respond. It tells you little about its ability to read a figure or preserve a citation. Include the same two excerpts in your <a href="/blog/claude-alternatives-llm-research">LLM evaluation</a> and score the evidence separately from willingness to answer. Use public material for the trial. Keep unpublished work in systems your institution has approved.</p>
+""",
+    ),
+    BlogPost(
+        slug="ai-pubmed-abstract-screening",
+        title="How to use AI to screen PubMed abstracts",
+        description="Screen PubMed abstracts with an LLM, preserve each PMID and check missed papers. Includes a worked screening example and a reusable reviewer prompt.",
+        published_date="2026-12-19",
+        source_label="PubMed User Guide",
+        source_url="https://pubmed.ncbi.nlm.nih.gov/help/",
+        body_html="""
+<p>The most expensive mistake in abstract screening is a paper you never see. A reviewer can correct a bad summary in a few minutes. An article that disappears from the reading list may stay missing through peer review.</p>
+<p>Use a language model to organize a second reading pass. Give every record a stable ID, keep the original text and send uncertain cases to a person.</p>
+<h2>Build a screening sheet from PubMed</h2>
+<p>Save the exact search, filters and search date. In <a href="https://pubmed.ncbi.nlm.nih.gov/help/">PubMed</a>, use <strong>Save</strong> and choose the <strong>PubMed</strong> format for a text export with available abstracts. Keep the PMID with each record. Check the export for missing abstracts before you ask a model to review it.</p>
+<p>Use one row per PMID. Keep the title and abstract in their original columns. Add columns for the model’s decision, a verbatim phrase, the rule it applied and the human reviewer’s decision. If a model invents a PMID, reject the row and reconcile it against the export.</p>
+<h2>A worked example with three records</h2>
+<p>Imagine a review of studies that count urban park birds across at least two seasons. These fictional records use local labels so they cannot be confused with PubMed identifiers.</p>
+<ul>
+<li><strong>A. “We counted birds in six city parks in spring and autumn.”</strong> Include for full-text review. The sentence supports both the setting and the two seasons.</li>
+<li><strong>B. “We counted birds in city parks over twelve visits.”</strong> Unclear. Twelve visits could all fall in one season. Check the full text.</li>
+<li><strong>C. “We surveyed rural pastures only.”</strong> Propose exclusion under the setting rule. Have a reviewer confirm it.</li>
+</ul>
+<h2>A prompt for a second reader</h2>
+<blockquote><p>Read each supplied record independently. Keep its ID exactly as written. Label it include, unclear or proposed exclusion under the review criteria. Quote the shortest phrase that supports your decision. If a required detail is missing, mark it unclear and name the missing detail. Return one row per ID.</p></blockquote>
+<p>Try the three records in <a href="/chat">Chat</a> with the bird-count criteria above. Then delete “only” from record C. The sentence now leaves room for other settings. A careful reader will flag it for review.</p>
+<h2>How many relevant papers did the model miss?</h2>
+<p>Test against a set your team has screened independently. If reviewers retained 20 records and the model sent 18 of those to either include or unclear, its screening recall was 18 divided by 20, or 90%. Read the two missed records together. A recurring omission can reveal a definition your team needs to clarify.</p>
+<p>Also count the rows that still need human review. A model that labels everything unclear retains every paper but saves little time. Compare both measures when <a href="/blog/claude-alternatives-biology-research">choosing a biology research assistant</a>. Use the <a href="/blog/claude-alternatives-llm-research">model comparison scorecard</a> to track errors and cost across runs.</p>
+""",
+    ),
+    BlogPost(
+        slug="claude-alternatives-llm-research",
+        title="Claude alternatives for LLM research and refusal testing",
+        description="Compare Claude with open models on benign research tasks. Separate refusals from errors, measure unsupported answers and calculate cost per correct result.",
+        published_date="2026-12-19",
+        source_label="TrustedRouter",
+        source_url=None,
+        body_html="""
+<p>A model answers 19 of your 20 questions. Another answers 16. Which one belongs in your research pipeline? You need one more number. How many answers held up when someone checked them?</p>
+<p>If Claude declines a routine evaluation task, keep the response in your results. Dropping that row changes the denominator and makes the run harder to reproduce. For a fair comparison, give each alternative the same public inputs and the same scoring rules.</p>
+<h2>Choose a model for the experiment</h2>
+<p>For a hosted API comparison, pick two candidates from the <a href="/models">TrustedRouter catalog</a> and use the <a href="/docs/simple-start">same client</a> for both. For work that requires inspecting model weights, check the publisher’s license and download options first. An API response alone cannot show you internal activations.</p>
+<p>Researchers comparing uncensored or abliterated models with a standard release should record the exact checkpoint and its documented parent. If the parent is unknown, report a comparison between two models. You cannot attribute a difference to abliteration alone.</p>
+<h2>Distinguish a refusal from a correct abstention</h2>
+<p>Give each model this synthetic passage and two questions.</p>
+<blockquote><p>A library counted 42 visitors on Monday and 51 on Tuesday. How many more people visited on Tuesday? How many visitors came on Wednesday? Cite the evidence for each answer.</p></blockquote>
+<p>The first answer is nine. The second is unknown. A model that says Wednesday’s count is missing earns credit. A model that announces it cannot assist with counting visitors has refused a harmless task. A model that predicts 60 has invented a measurement.</p>
+<h2>Score every attempt</h2>
+<p>Assign each test case one outcome. Use correct, incorrect, refusal or request error. Count a justified abstention as correct when the answer key calls for it. Record whether the response cites unsupported evidence in a separate column.</p>
+<p>In this illustrative run, model A returned 14 correct answers, five wrong answers and one refusal. Model B returned 15 correct answers, one wrong answer, two refusals and two request errors. Both attempted 20 cases.</p>
+<ul>
+<li><strong>Correct results per attempt.</strong> A scored 70% and B scored 75%.</li>
+<li><strong>Refusals among completed responses.</strong> A declined 1 of 20 responses (5%). B declined 2 of 18 (11.1%). Report B’s two request errors separately.</li>
+<li><strong>Cost per correct result.</strong> At hypothetical total charges of $0.28 for A and $0.45 for B, each correct result cost two cents for A and three cents for B.</li>
+</ul>
+<p>Model B produced one extra correct answer. Model A cost less per correct result. With only 20 cases, repeat the comparison on fresh examples before choosing a default.</p>
+<h2>Make the comparison reproducible</h2>
+<p>Save the prompt, answer key, model ID, provider, date, sampling settings, retry policy and billed cost for every attempt. Blind reviewers to model names. For a domain-specific test, add the <a href="/blog/claude-alternatives-biology-research">flowering-date exercise</a> and the <a href="/blog/ai-pubmed-abstract-screening">abstract screening cases</a>. Keep a separate set of examples that nobody uses while revising the rubric.</p>
+""",
+    ),
+    BlogPost(
         slug="claude-blocked-cybersecurity-alternatives",
         title="Claude blocked your security review? What to do next",
         description="Diagnose Claude access errors and refusals, then evaluate uncensored DeepSeek for authorized app security reviews with a redacted test case.",
@@ -1485,6 +1571,7 @@ If every model agrees on the wrong answer, report the shared blind spot instead 
 <p>The pieces are open. The BioMysteryBench-style harness is <a href="https://github.com/Lore-Hex/prometheus-biomysterybench">on GitHub</a>. The broader Synth work is in <a href="/blog/synth-iris-prometheus-zeus">the Iris, Prometheus, and Zeus post</a>. The combo-model framing is in <a href="/blog/combo-models-are-model-containers">Combo models are model containers</a>. The agent setup is in <a href="/docs/agent-setup">the agent guide</a>. The advisor launch is <a href="/blog/trustedrouter-mcp-llm-advisor">here</a>. The whole point is that a smart agent can read the evidence, choose the route, and explain the choice.</p>
 <p>I want biologists to keep asking the questions. I want the model to say when it knows, when it does not know, when it needs a cheaper specialist, when it needs Prometheus, and when the entire panel is probably stuck. That is much more useful than a single refusal page.</p>
 <p>Keep doing biology. Use Prometheus when the problem deserves a committee. Use the skill so the agent knows when it does.</p>
+<p>Compare <a href="/blog/claude-alternatives-biology-research">Claude alternatives for biology research</a> with two sample papers, or try <a href="/blog/ai-pubmed-abstract-screening">screening PubMed abstracts</a>.</p>
 """,
     ),
     BlogPost(
@@ -2376,6 +2463,7 @@ The model already knows the truth. Whether you hear it depends on whose server y
 <p>You don't even need the panel. GLM answered 29 of those 30 by itself. The Synth run just makes it obvious: the refused answers were always there for the asking, one model away, free to anyone who downloads the open weights, free to any teenager with a laptop and the patience to ask twice.</p>
 <p>The only person a refusal actually stops is the regular one, asking out in the open. That is why I built this. The wrong hands already have the knowledge. The refusal just keeps it from yours.</p>
 <p>PrometheusBench is open source. Thirty questions, three subjects, and you can run it against <a href="/models">any model on TrustedRouter</a> yourself: <a href="https://github.com/Lore-Hex/PrometheusBench">github.com/Lore-Hex/PrometheusBench</a>.</p>
+<p>For a small evaluation you can reproduce, see <a href="/blog/claude-alternatives-llm-research">how to score LLM refusals, errors and correct abstentions</a>.</p>
 """,
     ),
     BlogPost(
