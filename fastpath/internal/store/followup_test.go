@@ -163,8 +163,8 @@ func TestWriteSettlesTellsEachKeyItsOwnTotal(t *testing.T) {
 		won[i] = p.won(t)
 		key := fmt.Sprintf("key-%d", i/2)
 		won[i].Rows.KeyHash, won[i].Rows.Shard = key, int64(i%2)
-		apply(t, db, keyRow(key, int64(i%2), at(now), starts),
-			spanner.UpdateMap("tr_gateway_authorization", map[string]any{"authorization_id": won[i].Row, "key_hash": key}))
+		apply(t, db, keyRow(key, int64(i%2), at(now), starts))
+		rewrite(t, db, won[i].Row, map[string]any{"key_hash": key})
 	}
 	writeSettles(t, s, won...)
 	got, ws := checks(t, db, true), won[0].Ref.Workspace
@@ -240,36 +240,68 @@ func TestWriteSettlesAsksForEachWindowItBooksIn(t *testing.T) {
 // that is far ahead.
 func TestUsageIsBookedInNoWindowThatARowHasLeft(t *testing.T) {
 	midnight := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
-	now := midnight.Add(-time.Second)
-	day, week, month := keywindow.Floors(now)
+	day, week, month := keywindow.Floors(midnight.Add(-1))
 	row := func(day, week, month time.Time) keyCounter {
 		return keyCounter{start: [3]spanner.NullTime{at(day), at(week), at(month)}}
 	}
-	old := row(day, week, month)
+	old, new := row(day, week, month), map[string]time.Time{"key": midnight}
 	for _, tc := range []struct {
-		name string
-		rows map[keyShard]keyCounter
-		want map[string]time.Time
+		name   string
+		before time.Duration
+		rows   map[keyShard]keyCounter
+		want   map[string]time.Time
 	}{
-		{"none", nil, nil},
-		{"not turned", map[keyShard]keyCounter{{"key", 0}: old, {"key", 1}: {}}, nil},
-		{"at the turn", map[keyShard]keyCounter{{"key", 0}: row(now, week, month)}, nil},
-		{"one turned", map[keyShard]keyCounter{{"key", 0}: old, {"key", 1}: row(midnight, week, midnight)},
-			map[string]time.Time{"key": midnight}},
-		{"only its month turned", map[keyShard]keyCounter{{"key", 0}: row(day, week, midnight), {"key", 1}: old},
-			map[string]time.Time{"key": midnight}},
-		{"another key's", map[keyShard]keyCounter{{"key", 0}: old, {"other", 0}: row(midnight, week, midnight)},
+		{"none", 1, nil, nil},
+		{"not turned", 1, map[keyShard]keyCounter{{"key", 0}: old, {"key", 1}: {}}, nil},
+		{"at the turn", 0, map[keyShard]keyCounter{{"key", 0}: row(midnight, week, midnight)}, nil},
+		{"one turned", 1, map[keyShard]keyCounter{{"key", 0}: old, {"key", 1}: row(midnight, week, midnight)}, new},
+		{"only its month turned", 1, map[keyShard]keyCounter{{"key", 0}: row(day, week, midnight), {"key", 1}: old}, new},
+		{"another key's", 1, map[keyShard]keyCounter{{"key", 0}: old, {"other", 0}: row(midnight, week, midnight)},
 			map[string]time.Time{"other": midnight}},
-		{"far ahead", map[keyShard]keyCounter{{"key", 0}: row(now.Add(clocksApart), week, month)}, nil},
-		{"just short of that", map[keyShard]keyCounter{{"key", 0}: row(now.Add(clocksApart-1), week, month),
-			{"key", 1}: row(midnight, week, midnight), {"key", 2}: row(now.Add(clocksApart), week, month)},
-			map[string]time.Time{"key": now.Add(clocksApart - 1)}},
-		{"the latest, though it is not the last", map[keyShard]keyCounter{{"key", 0}: row(now.Add(clocksApart-1), week, midnight)},
-			map[string]time.Time{"key": now.Add(clocksApart - 1)}},
+		{"far ahead", clocksApart, map[keyShard]keyCounter{{"key", 0}: row(midnight, week, midnight)}, nil},
+		{"just short of that", clocksApart - 1, map[keyShard]keyCounter{{"key", 0}: row(midnight, week, midnight)}, new},
+		// The new year is a Friday, and a week begins on no other day than a Monday.
+		{"not where its window begins", 1, map[keyShard]keyCounter{{"key", 0}: row(day, midnight, month),
+			{"key", 1}: row(midnight.Add(1), week, midnight.Add(time.Microsecond)), {"key", 2}: row(midnight.Add(time.Second), week, month)}, nil},
+		{"beside one that is", 1, map[keyShard]keyCounter{{"key", 0}: row(midnight.Add(1), midnight, midnight)}, new},
 	} {
-		if got := turned(now, tc.rows); !maps.Equal(got, tc.want) {
+		if got := turned(midnight.Add(-tc.before), tc.rows); !maps.Equal(got, tc.want) {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// What a key has used in a window is all that its rows have in it, also a row whose
+// start is not where the window begins: the row of its usage is one, and its total is
+// what the key's limit is held to.
+func TestAKeysUsageIsSummedByWindow(t *testing.T) {
+	at := time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
+	day, week, month := keywindow.Floors(at)
+	counter := func(day, week, month time.Time, usage int64) keyCounter {
+		c := keyCounter{start: [3]spanner.NullTime{{Time: day, Valid: true}, {Time: week, Valid: true}, {Time: month, Valid: true}}}
+		for i := range c.usage {
+			c.usage[i] = spanner.NullInt64{Int64: usage, Valid: true}
+		}
+		return c
+	}
+	first, second := keyShard{"key", 0}, keyShard{"key", 1}
+	before := map[keyShard]keyCounter{first: counter(day, week, month, 10), second: counter(at, at, at, 100)}
+	after := maps.Clone(before)
+	after[first] = counter(day, week, month, 13)
+	want := map[keywindow.Window]windowUsage{}
+	for i, start := range []time.Time{day, week, month} {
+		w := keywindow.Windows[i]
+		want[w] = windowUsage{"key", w, start, 3, 113}
+	}
+	got := map[keywindow.Window]windowUsage{}
+	for _, u := range usageIn(before, after) {
+		if _, twice := got[u.window]; twice {
+			t.Errorf("the %s window twice", u.window)
+		}
+		got[u.window] = u
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("%+v, want %+v", got, want)
 	}
 }
 
