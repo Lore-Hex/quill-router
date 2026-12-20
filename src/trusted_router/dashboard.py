@@ -1890,7 +1890,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("How do I use TrustedRouter in Claude Desktop?",
              "Turn on Developer mode, open Developer, Configure Third-Party Inference, and choose Gateway. "
              "Set the gateway base URL to https://api.trustedrouter.com without /v1, paste a TrustedRouter key, "
-             "use the bearer auth scheme with a static API key, then choose Apply Changes."),
+             "use the bearer auth scheme with a static API key, then choose Apply Changes and Save & Restart."),
             ("Which models work in Claude Desktop through TrustedRouter?",
              "Claude models only, such as anthropic/claude-sonnet-5.5. Claude Desktop's gateway mode speaks the "
              "Anthropic Messages API, and its model picker lists only Claude model IDs."),

@@ -61,7 +61,18 @@ def test_recipe_guide_uses_the_public_api_base_url(client: TestClient, path: str
 
 
 def test_claude_desktop_guide_uses_the_messages_base_url(client: TestClient) -> None:
-    text = BeautifulSoup(client.get("/docs/claude-desktop").text, "html.parser").get_text()
+    response = client.get("/docs/claude-desktop")
+    assert response.status_code == 200
+    soup = BeautifulSoup(response.text, "html.parser")
+    text = soup.get_text()
+    for label in ("Configure Third-Party Inference", "Gateway base URL", "bearer", "Static API key"):
+        assert label in text
+    table_ids = [code.get_text() for code in soup.select(".content-document table code")]
+    assert table_ids and all(model_id.startswith("anthropic/claude-") for model_id in table_ids)
+    setup = BeautifulSoup(client.get("/docs/agent-setup").text, "html.parser")
+    row = setup.find("a", href="/docs/claude-desktop").find_parent("tr")
+    assert "https://api.trustedrouter.com" in row.get_text()
+    assert "/v1" not in row.get_text()
     assert "https://api.trustedrouter.com" in text
     assert "https://api.trustedrouter.com/v1" not in text
     assert "sk-tr-" not in text
