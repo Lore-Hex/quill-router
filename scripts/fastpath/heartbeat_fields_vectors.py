@@ -111,7 +111,8 @@ def _case(
     client = fastpath_frontdoor.FrontDoorClient(
         lambda _budget: ("10.0.0.1:8080",), timeout_seconds=120.0, clock=lambda: 0.0, transport=httpx.MockTransport(answer),
     )
-    with mock.patch.multiple(
+    # How its answer compares is nothing to the request.
+    with mock.patch.object(fastpath_heartbeat, "record_owner_rules", return_value="same"), mock.patch.multiple(
         gateway,
         STORE=store,
         typed_billing_store=lambda _store: store,
@@ -130,7 +131,7 @@ def _case(
                     heartbeat_grace_seconds=30, fastpath_heartbeat_fields=send, fastpath_heartbeat_rules=rules,
                 ),
                 b"",
-                comparison_lines.Compared(),
+                comparison_lines.Compared(seq=seq),
             )
     client.close()
     [body] = sent

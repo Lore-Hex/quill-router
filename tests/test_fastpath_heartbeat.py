@@ -250,7 +250,7 @@ def _raw(seq: int = 1, *, output_tokens: int = 10, input_tokens: int | None = No
 def _beat(private: Any, boot: Any, raw: bytes, settings: Settings | None = None) -> dict[str, Any]:
     body = GatewayHeartbeatRequest.model_validate_json(raw)
     settings = settings or Settings(environment="test")
-    with comparison_lines.heartbeat(on=settings.fastpath_heartbeat_rules) as compared:
+    with comparison_lines.heartbeat(on=settings.fastpath_heartbeat_rules, seq=0) as compared:
         return gateway._heartbeat_gateway_sync(
             _request(_boot_auth_header(private, boot, raw)), body, settings, raw, compared,
         )
@@ -1824,32 +1824,51 @@ def _route(private: Any, boot: Any, raw: bytes, settings: Settings) -> dict[str,
     ("an unknown authorization", "not_taken"),
     ("another boot", "not_taken"),
     ("the kill switch", "not_taken"),
+    ("a store that keeps no typed rows", "not_taken"),
+    ("a start that is no time", "not_taken"),
+    ("a count too great", "not_taken"),
     ("a row that cannot be read", "failed"),
+    ("a defect in the read of the row", "failed"),
+    ("a defect in the read of the boot", "failed"),
     ("a defect in the transaction", "failed"),
+    ("a defect in the transaction of one with no lease", "not_leased"),
+    ("another boot and no lease", "not_leased"),
 ])
 def test_each_heartbeat_has_a_line_as_it_arrives_and_one_as_it_ends(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str, end: str,
 ) -> None:
     on = _rules_settings(rules=True, fields=True)
-    db, private, boot = _store(leased=case != "no lease")
+    db, private, boot = _store(leased="no lease" not in case)
     kept = {"Before": 0, "Counts": _COUNTS_10, "Endpoint": "anthropic/test"}
     _use(monkeypatch, None if case == "no owner" else _client(_Door({"Status": "accepted", "Deadline": DEADLINE, "Hold": kept})))
     raw, signer = _raw(1), private
     known = AUTH_ID
+
+    def broken(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("a defect")
+
     if case == "the token budget":
         raw = _raw(1, output_tokens=101)
     elif case == "an unknown authorization":
         raw, known = json.dumps(json.loads(raw) | {"authorization_id": "gwa-none"}).encode(), "-"
-    elif case == "another boot":
+    elif case.startswith("another boot"):
         signer = _boot("boot-b", "sha256:" + "bb" * 32)[0]
     elif case == "the kill switch":
         on, known = on.model_copy(update={"stage_d_heartbeat_enabled": False}), "-"
+    elif case == "a store that keeps no typed rows":
+        monkeypatch.setattr(gateway.STORE.target, "request_record_write_mode", "legacy")
+    elif case == "a start that is no time":
+        raw = json.dumps(json.loads(raw) | {"started_at_ms": 10**17}).encode()
+    elif case == "a count too great":
+        raw = _raw(1, output_tokens=1 << 63)
     elif case == "a row that cannot be read":
-        db.gateway_authorizations[AUTH_ID]["lease_mark"], known = "settle", "-"
-    elif case == "a defect in the transaction":
-        def broken(*_args: Any, **_kwargs: Any) -> Any:
-            raise RuntimeError("a defect")
-
+        db.gateway_authorizations[AUTH_ID]["lease_mark"] = "settle"
+    elif case == "a defect in the read of the row":
+        monkeypatch.setattr(gateway.STORE.target, "get_gateway_authorization", broken)
+        known = "-"
+    elif case == "a defect in the read of the boot":
+        monkeypatch.setattr(gateway.STORE.target, "get_gateway_boot", broken)
+    elif case.startswith("a defect in the transaction"):
         monkeypatch.setattr("trusted_router.storage_gcp_stage_d.heartbeat_gateway_atomic", broken)
 
     monkeypatch.setattr(comparison_lines, "_heartbeats", itertools.count(7))
@@ -1857,12 +1876,11 @@ def test_each_heartbeat_has_a_line_as_it_arrives_and_one_as_it_ends(
     with caplog.at_level("INFO", logger="trusted_router"), contextlib.suppress(HTTPException, RuntimeError):
         _route(signer, boot, raw, on)
 
-    seq = 0 if case in {"the kill switch", "a row that cannot be read"} else 1
     of = f"of=heartbeat process={comparison_lines.PROCESS} number=7"
     said = [m for m in (rec.getMessage() for rec in caplog.records) if m.startswith("fastpath.comparison_")]
     assert said == [
         f"fastpath.comparison_arrived {of}",
-        f"fastpath.comparison_ended {of} arrived_ms=1788307200123 authorization_id={known} seq={seq} end={end}",
+        f"fastpath.comparison_ended {of} arrived_ms=1788307200123 authorization_id={known} seq=1 end={end}",
     ]
     for private_word in ("anthropic/test", "workspace", "output_tokens"):
         assert private_word not in "".join(said)
@@ -1872,8 +1890,8 @@ def test_heartbeats_are_numbered_by_their_arrival_and_none_is_while_the_rules_ar
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     with caplog.at_level("INFO", logger="trusted_router"):
-        with comparison_lines.heartbeat(on=True) as first, comparison_lines.heartbeat(on=False) as off:
-            with comparison_lines.heartbeat(on=True) as second:
+        with comparison_lines.heartbeat(on=True, seq=1) as first, comparison_lines.heartbeat(on=False, seq=2) as off:
+            with comparison_lines.heartbeat(on=True, seq=3) as second:
                 first.end, off.end, second.end = "one", "off", "two"
     said = [tuple(rec.getMessage().split()[i] for i in (0, 3, -1)) for rec in caplog.records]
     n = int(said[0][1].removeprefix("number="))
@@ -1883,6 +1901,38 @@ def test_heartbeats_are_numbered_by_their_arrival_and_none_is_while_the_rules_ar
         ("fastpath.comparison_ended", f"number={n + 1}", "end=two"),
         ("fastpath.comparison_ended", f"number={n}", "end=one"),
     ]
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_lines_that_cannot_be_written_change_no_answer(monkeypatch: pytest.MonkeyPatch, accepted: bool) -> None:
+    def full(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("no room for a line")
+
+    monkeypatch.setattr(comparison_lines.logger, "info", full)
+    _, private, boot = _store(leased=True)
+    _use(monkeypatch, _client(_Door(ACCEPT)) if accepted else None)
+    if accepted:
+        assert _route(private, boot, _raw(1), _rules_settings(rules=True, fields=True))["expires_at_ms"] == DEADLINE_MS
+        return
+    with pytest.raises(HTTPException) as refused:
+        _route(private, boot, _raw(1), _rules_settings(rules=True, fields=True))
+    assert refused.value.status_code == 503
+
+
+def test_the_two_clients_are_made_apart(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The making of the client for checks holds up no heartbeat's."""
+    monkeypatch.setattr(gateway, "_fastpath_client", None)
+    monkeypatch.setattr(gateway, "_fastpath_check_client", None)
+    settings = _rules_settings(rules=True, fields=True)
+    waits: list[bool] = []
+
+    def new(_settings: Settings) -> Any:
+        waits.append(gateway._fastpath_client_lock.locked())
+        return "checks"
+
+    monkeypatch.setattr(gateway, "_new_front_door", new)
+    assert gateway._fastpath_checks(settings) == "checks"
+    assert waits == [False]
 
 
 def test_checks_that_fail_stop_no_heartbeat(monkeypatch: pytest.MonkeyPatch) -> None:

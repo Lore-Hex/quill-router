@@ -438,6 +438,9 @@ func TestHeartbeatCheckChangesNothingAndAnswersLikeHeartbeat(t *testing.T) {
 	_ = f.owner.TakeTally()
 	recsBefore := len(f.log.records(t, "lease-1"))
 	booksBefore := f.lease.Books()
+	f.lease.mu.Lock()
+	holdBefore := *f.lease.holds[s]
+	f.lease.mu.Unlock()
 	// Later than the heartbeat, so that a deadline granted anew would show.
 	f.clock.advance(time.Second)
 	c2 := record.Counts{InputTokens: 20, OutputTokens: 30}
@@ -471,10 +474,13 @@ func TestHeartbeatCheckChangesNothingAndAnswersLikeHeartbeat(t *testing.T) {
 	}
 	gc, ge = holdPair(f.lease, s)
 	checkPair(t, "check left counts intact", gc, ge, &c1, "ep-1")
+	// The whole hold, with the running charge, the snapshot and the deadlines
+	// that a reap of it goes by.
 	f.lease.mu.Lock()
-	if f.lease.holds[s].gatewaySeq != 1 || !f.lease.holds[s].deadline.Equal(res1.Deadline) {
+	if got := *f.lease.holds[s]; !reflect.DeepEqual(got, holdBefore) || got.running != 10 || got.gatewaySeq != 1 ||
+		!got.deadline.Equal(res1.Deadline) {
 		f.lease.mu.Unlock()
-		t.Fatalf("check mutated seq or deadline: %+v", f.lease.holds[s])
+		t.Fatalf("a check changed the hold: %+v, was %+v", got, holdBefore)
 	}
 	f.lease.mu.Unlock()
 

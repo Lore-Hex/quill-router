@@ -727,6 +727,31 @@ func TestACheckIsNoEvidence(t *testing.T) {
 		t.Errorf("checks are held against %v and %v", f.door.failing, f.door.unreached)
 	}
 
+	// Nor does one that a peer relays, answered or not.
+	f = newPeers(t)
+	relay := func(owner string) {
+		f.door.RelayHeartbeat(ctx, owner, OwnerHeartbeat{Lease: "l-" + owner, Auth: "gwa-" + owner, GatewaySeq: 2,
+			Hash: digestOf([]byte("h2")), Check: true})
+	}
+	for _, owner := range []string{"node-b", "node-c"} {
+		f.owners.unreachable[owner] = true
+		relay(owner)
+	}
+	if f.door.Withdrawn() || len(f.door.failing) != 0 {
+		t.Errorf("relayed checks are held against %v", f.door.failing)
+	}
+	f = newPeers(t)
+	f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
+	send(f, "node-b", false)
+	f.owners.unreachable["node-b"] = false
+	relay("node-b")
+	f.owners.unreachable["node-b"] = true
+	f.advance(10 * time.Second)
+	send(f, "node-b", false)
+	if !slices.Contains(f.ev.all(), "revoke l-node-b") {
+		t.Errorf("a relayed check's answer made the lease's owner reached: %q", f.ev.all())
+	}
+
 	// What a heartbeat found stands after a check is answered.
 	f = newPeers(t)
 	f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true

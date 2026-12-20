@@ -6,6 +6,8 @@ before anything is decided, and one as it ends, which says what it came to.
 Both give the request's number in this process's count, from 1. So a number
 with one of the two lines, or with none while a later one has its own, is a
 request that was not compared, and counts by what they came to would not show it.
+A line that could not be written shows so too, and stops no request. They are
+written where they are said, as every line of the app's is.
 
     fastpath.comparison_arrived of=heartbeat process=<hex> number=<n>
     fastpath.comparison_ended of=heartbeat process=<hex> number=<n> arrived_ms=<epoch>
@@ -19,7 +21,7 @@ import logging
 import secrets
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -38,19 +40,25 @@ class Compared:
     end: str = "failed"
 
 
+def _say(line: str, *args: object) -> None:
+    with suppress(Exception):
+        logger.info(line, *args)
+
+
 @contextmanager
-def heartbeat(*, on: bool) -> Iterator[Compared]:
-    """The lines of one heartbeat, or none of them unless its comparison is `on`."""
-    one = Compared()
+def heartbeat(*, on: bool, seq: int) -> Iterator[Compared]:
+    """The lines of the heartbeat `seq` of a stream, or none of them unless its
+    comparison is `on`."""
+    one = Compared(seq=seq)
     if not on:
         yield one
         return
     number, arrived_ms = next(_heartbeats), time.time_ns() // 1_000_000
-    logger.info("fastpath.comparison_arrived of=heartbeat process=%s number=%d", PROCESS, number)
+    _say("fastpath.comparison_arrived of=heartbeat process=%s number=%d", PROCESS, number)
     try:
         yield one
     finally:
-        logger.info(
+        _say(
             "fastpath.comparison_ended of=heartbeat process=%s number=%d arrived_ms=%d "
             "authorization_id=%s seq=%d end=%s",
             PROCESS, number, arrived_ms, one.authorization_id, one.seq, one.end,

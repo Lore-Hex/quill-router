@@ -741,7 +741,7 @@ async def heartbeat_gateway(
     settings: Settings,
 ) -> dict[str, Any]:
     require_internal_gateway(request, settings)
-    with comparison_lines.heartbeat(on=settings.fastpath_heartbeat_rules) as compared:
+    with comparison_lines.heartbeat(on=settings.fastpath_heartbeat_rules, seq=int(body.seq)) as compared:
         if not settings.stage_d_heartbeat_enabled:
             compared.end = "not_taken"
             shape_counts.heartbeat_not_taken("disabled")
@@ -764,6 +764,7 @@ async def heartbeat_gateway(
                 compared,
             )
         except AuthorizationDataError as broken:
+            compared.authorization_id = broken.authorization_id or "-"
             raise unreadable(broken) from broken
 
 
@@ -777,13 +778,21 @@ def _heartbeat_gateway_sync(
 ) -> dict[str, Any]:
     require_internal_gateway(request, settings)
     authorization = STORE.get_gateway_authorization(body.authorization_id)
-    # What is refused before the row's transaction is not compared.
-    compared.end, compared.seq = "not_taken", int(body.seq)
+
+    def not_taken(refusal: Exception) -> Exception:
+        """The refusal of a heartbeat before its row's transaction: not compared."""
+        if compared.end == "failed":
+            compared.end = "not_taken"
+        return refusal
+
     if authorization is None:
-        raise _heartbeat_rejection("unknown_authorization")
+        raise not_taken(_heartbeat_rejection("unknown_authorization"))
     compared.authorization_id = authorization.id
+    if authorization.fastpath_envelope is None:
+        # No owner has it, so whatever becomes of it is nothing to compare.
+        compared.end = "not_leased"
     if not _gateway_boot_auth_accepted(request, authorization, raw_body):
-        raise _heartbeat_rejection("boot_not_accepted")
+        raise not_taken(_heartbeat_rejection("boot_not_accepted"))
     typed_store = typed_billing_store(STORE)
     heartbeat = getattr(typed_store, "heartbeat_gateway_typed", None)
     if (
@@ -791,22 +800,21 @@ def _heartbeat_gateway_sync(
         or getattr(typed_store, "request_record_write_mode", "legacy") != "typed"
         or not callable(heartbeat)
     ):
-        raise _heartbeat_rejection("out_of_cohort")
+        raise not_taken(_heartbeat_rejection("out_of_cohort"))
     try:
         started_at = dt.datetime.fromtimestamp(body.started_at_ms / 1000, tz=dt.UTC)
     except (OverflowError, OSError, ValueError) as exc:
         shape_counts.heartbeat_not_taken("bad_started_at")
-        raise api_error(400, "started_at_ms is invalid", ErrorType.BAD_REQUEST) from exc
+        raise not_taken(api_error(400, "started_at_ms is invalid", ErrorType.BAD_REQUEST)) from exc
     counts = body.usage.canonical_counts()
     if authorization.fastpath_envelope is not None and not _fastpath.counts_fit(counts):
         shape_counts.heartbeat_not_taken("bad_usage")
-        raise api_error(400, "usage is too large", ErrorType.BAD_REQUEST)
+        raise not_taken(api_error(400, "usage is too large", ErrorType.BAD_REQUEST))
     canonical_body = json.dumps(
         body.model_dump(exclude_none=True),
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
-    compared.end = "not_leased" if authorization.fastpath_envelope is None else "failed"
     result = heartbeat(
         authorization_id=body.authorization_id,
         seq=body.seq,
@@ -6120,6 +6128,7 @@ def _record_user_model_gateway_outcome_safely(
 _fastpath_client: _fastpath.FrontDoorClient | None = None
 _fastpath_check_client: _fastpath.FrontDoorClient | None = None
 _fastpath_client_lock = threading.Lock()
+_fastpath_check_client_lock = threading.Lock()
 
 
 def _fastpath_front_door(settings: Settings) -> _fastpath.FrontDoorClient | None:
@@ -6140,7 +6149,7 @@ def _fastpath_checks(settings: Settings) -> _fastpath.FrontDoorClient | None:
     waits for the answer of. What they find of a front door, and the workers and
     connections that they take, are then nothing to the calls of the other one."""
     global _fastpath_check_client  # noqa: PLW0603 - one client per process
-    with _fastpath_client_lock:
+    with _fastpath_check_client_lock:
         if _fastpath_check_client is None:
             _fastpath_check_client = _new_front_door(settings)
     return _fastpath_check_client

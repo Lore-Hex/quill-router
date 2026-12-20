@@ -1457,10 +1457,10 @@ the row refused by one of those rules.
    `fastpath.heartbeat_rules_differ` line. That day is no gate. Step 12's
    asks, beside it, that every heartbeat of its day has both its lines and none
    ended `failed`; that at least a thousand were compared; and that each stream
-   with one that ended `no_verdict`, `decided` or `other_sequence` ended in its
-   lease's books in time
-   (`docs/design/fast-admission-terminals.md` section 8, step 12's gate, and
-   8.1).
+   with one that ended `no_verdict`, `decided`, `other_sequence` or `not_asked`
+   ended in its lease's books in time. That gate and what a day needs to count
+   are in `docs/design/fast-admission-terminals.md`, section 8 (step 12) and 8.1,
+   and nothing here replaces them.
 
 Before any node goes back to a release before that one, set it to false, and wait
 for that deploy in every region.

@@ -259,9 +259,10 @@ fastpath.comparison_ended of=heartbeat process=<hex> number=<n> arrived_ms=<epoc
 
 `number` counts the heartbeats of one process from 1, so one with no second
 line, or a number that is nowhere, was not compared. `end` is one of the words
-above, or `not_taken` (refused before the row's transaction), `not_leased`,
-`not_asked` (refused by the row alone, by a rule that stays Python's) or
-`failed`.
+above, or `not_leased` (no owner has the stream, whatever became of the
+heartbeat), `not_taken` (refused before the row's transaction), `not_asked`
+(refused by the row alone, by a rule that stays Python's) or `failed` (ended
+before any of these was known: a read or a transaction that broke).
 
 ### `leased_wire`
 

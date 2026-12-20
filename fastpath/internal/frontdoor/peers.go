@@ -150,12 +150,15 @@ func (f *FrontDoor) peer(env Envelope) (string, bool) {
 }
 
 // RelayHeartbeat sends a heartbeat to its owner for a peer that cannot
-// reach it.
+// reach it. No front door has a check relayed (checkAt), and one that were
+// is no evidence here either.
 func (f *FrontDoor) RelayHeartbeat(ctx context.Context, owner string, req OwnerHeartbeat) (HeartbeatAnswer, error) {
 	octx, cancel := context.WithTimeout(ctx, f.cfg.OwnerWait)
 	defer cancel()
 	got, err := f.cfg.Owners.Heartbeat(octx, owner, req)
-	f.relayed(ctx, owner, err)
+	if !req.Check {
+		f.relayed(ctx, owner, err)
+	}
 	return got, err
 }
 
