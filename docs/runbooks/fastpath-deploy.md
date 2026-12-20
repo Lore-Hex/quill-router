@@ -874,7 +874,9 @@ marked or not, and do not show them: each is read of the marked ones.
    ```
 
    It seeks the marks' index, which has nothing but marked rows, each until 30
-   days after it ended, and reads how each ended by its key. Should that not
+   days after it ended, and reads how each ended by its key. The sizes are
+   the step's first days, so the index has some tens of thousands of rows
+   when this is read. Should that not
    end in time at the last size, leave `finalization_outcome` out, which the
    index answers by itself and which counts a refund's and a reap's end too,
    and take from the difference the comparer's `refunds` and `reaps` of the
@@ -890,7 +892,10 @@ marked or not, and do not show them: each is read of the marked ones.
    `over_2m` and `untimed` are 0 in each. A pack is done only once its marked
    settles' rows are written, so one written late is in `over_30s`. So is any
    other late settle with a full record: the sum holds the marked ones to the
-   99% that the design asks of them, and may fail a size for the others'.
+   99% that the design asks of them, and may fail a size for the others'. A
+   marked settle whose record came short is not among those taken away for
+   being short, since the auditor writes none from a short record: it is
+   `settle_quarantined`, which pages.
 4. *The hundredth had ten.* The routers counted ten settles of rows that the
    step would have marked but for their ids, in the minute's counts
    (`fastpath-terminal-counts.md`, `leased_wire`), and by 2 each was compared:
