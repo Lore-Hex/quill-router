@@ -1717,6 +1717,28 @@ func TestServiceFinalSettleDrainFitsInsideFailStop(t *testing.T) {
 	if bound := settleDrainBound(600*time.Millisecond, 300*time.Millisecond); bound != 100*time.Millisecond {
 		t.Fatalf("short settleDrainBound = %v, want 100ms", bound)
 	}
+	// Each of its rules: the defaults for what is not given, a third of what
+	// is left after Stopping, never more than the default's third, and none
+	// where Stopping leaves nothing.
+	third := (FailStop - defaultStopping) / 3
+	for _, c := range []struct {
+		name               string
+		failStop, stopping time.Duration
+		want               time.Duration
+	}{
+		{"both defaults", 0, 0, third},
+		{"the default stop", FailStop, 0, third},
+		{"the default fail stop", 0, 10 * time.Second, third},
+		{"a long fail stop has the default's third", 10 * time.Minute, defaultStopping, third},
+		{"a third of what is left", 31 * time.Second, defaultStopping, 2 * time.Second},
+		{"a stop as long as the fail stop", FailStop, FailStop, 0},
+		{"a stop past the fail stop", FailStop, FailStop + time.Second, 0},
+		{"a short stop past a short fail stop", 600 * time.Millisecond, 700 * time.Millisecond, 0},
+	} {
+		if got := settleDrainBound(c.failStop, c.stopping); got != c.want {
+			t.Errorf("%s: settleDrainBound(%v, %v) = %v, want %v", c.name, c.failStop, c.stopping, got, c.want)
+		}
+	}
 
 	fx := loadServiceSettleFixture(t)
 	const totalPrefix = "fastpath edge settles total: metric=edge_settles "

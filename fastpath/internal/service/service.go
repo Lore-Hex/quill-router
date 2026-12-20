@@ -1001,9 +1001,11 @@ func settleDrainBound(failStop, stopping time.Duration) time.Duration {
 	if failStop <= 0 {
 		failStop = FailStop
 	}
-	if stopping <= 0 || stopping >= failStop {
+	if stopping <= 0 {
 		stopping = defaultStopping
 	}
+	// A Stopping as long as the process has to stop in leaves the retry no
+	// time: it is given none, and the totals line is still written.
 	rem := failStop - stopping
 	if rem <= 0 {
 		return 0

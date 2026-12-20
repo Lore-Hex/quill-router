@@ -341,6 +341,10 @@ def test_served_option_is_required_and_validated(tmp_path: Path) -> None:
     ):
         with pytest.raises(ValueError):
             comparison_day.read_served(bad)
+    # A line whose first column is empty names no instance, whatever follows:
+    # its second word is not taken for one.
+    with pytest.raises(ValueError, match="served line 1: missing instance"):
+        comparison_day.read_served([" inst-a 2026-12-23T04:26:40Z\n"])
 
     bad_file = tmp_path / "bad_served"
     bad_file.write_text("inst-a 2026-12-23T04:26:40\n", encoding="utf-8")

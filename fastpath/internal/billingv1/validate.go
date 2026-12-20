@@ -178,7 +178,7 @@ func parseModelCounted(raw []byte, target any, code string, counts *decodeCounts
 	}
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.UseNumber()
-	err := decodeValue(d, reflect.ValueOf(target).Elem(), "", "", 0, counts)
+	err := decodeValue(d, reflect.ValueOf(target).Elem(), "", "", counts)
 	if err != nil {
 		if e, ok := err.(*Error); ok {
 			return &Error{Code: code, Field: e.Field, Kind: e.Kind}
@@ -214,25 +214,25 @@ func structFieldIndex(typ reflect.Type, name string) int {
 	return -1
 }
 
-func decodeValue(d *json.Decoder, dst reflect.Value, tag reflect.StructTag, path string, depth int, counts *decodeCounts) error {
-	if depth > 64 {
-		return fmt.Errorf("JSON nesting limit")
-	}
+// decodeValue reads one value of dst's type. It needs no nesting limit of its
+// own: it goes only as deep as the type does, and a value deeper than its
+// type fails where the type has a number, a string or a boolean.
+func decodeValue(d *json.Decoder, dst reflect.Value, tag reflect.StructTag, path string, counts *decodeCounts) error {
 	tok, err := d.Token()
 	if err != nil {
 		return err
 	}
-	return decodeToken(d, tok, dst, tag, path, depth, counts)
+	return decodeToken(d, tok, dst, tag, path, counts)
 }
 
-func decodeToken(d *json.Decoder, tok json.Token, dst reflect.Value, tag reflect.StructTag, path string, depth int, counts *decodeCounts) error {
+func decodeToken(d *json.Decoder, tok json.Token, dst reflect.Value, tag reflect.StructTag, path string, counts *decodeCounts) error {
 	if dst.Kind() == reflect.Pointer {
 		if tok == nil {
 			dst.SetZero()
 			return nil
 		}
 		dst.Set(reflect.New(dst.Type().Elem()))
-		return decodeToken(d, tok, dst.Elem(), tag, path, depth, counts)
+		return decodeToken(d, tok, dst.Elem(), tag, path, counts)
 	}
 	if tag.Get("check") == "null" {
 		if tok != nil {
@@ -261,7 +261,7 @@ func decodeToken(d *json.Decoder, tok json.Token, dst reflect.Value, tag reflect
 				counts.sliceElements++
 			}
 			elem := reflect.New(dst.Type().Elem()).Elem()
-			if err := decodeValue(d, elem, "", fmt.Sprintf("%s[%d]", path, items.Len()), depth+1, counts); err != nil {
+			if err := decodeValue(d, elem, "", fmt.Sprintf("%s[%d]", path, items.Len()), counts); err != nil {
 				return err
 			}
 			items = reflect.Append(items, elem)
@@ -304,7 +304,7 @@ func decodeToken(d *json.Decoder, tok json.Token, dst reflect.Value, tag reflect
 				counts.objectFields++
 			}
 			field := typ.Field(idx)
-			if err := decodeValue(d, dst.Field(idx), field.Tag, joinPath(path, key), depth+1, counts); err != nil {
+			if err := decodeValue(d, dst.Field(idx), field.Tag, joinPath(path, key), counts); err != nil {
 				return err
 			}
 		}
@@ -327,7 +327,7 @@ func decodeToken(d *json.Decoder, tok json.Token, dst reflect.Value, tag reflect
 			}
 			dd := json.NewDecoder(strings.NewReader(def))
 			dd.UseNumber()
-			if err := decodeValue(dd, dst.Field(i), field.Tag, joinPath(path, name), depth+1, nil); err != nil {
+			if err := decodeValue(dd, dst.Field(i), field.Tag, joinPath(path, name), nil); err != nil {
 				return err
 			}
 		}

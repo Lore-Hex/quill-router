@@ -3,6 +3,7 @@ package billingv1
 import (
 	"bytes"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -107,5 +108,22 @@ func TestCanonicalAllC0Controls(t *testing.T) {
 	want := `"usage_type":"Credits\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\t\n\u000b\f\r\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f"`
 	if err != nil || !bytes.Contains(raw, []byte(want)) {
 		t.Fatalf("canonical C0: %s (%v)", raw, err)
+	}
+}
+
+// TestDecodeJSONNestingLimit: a document is read to sixty-five values deep,
+// each inside the one before, and one of sixty-six is refused before it is
+// built, whether the values are arrays or objects.
+func TestDecodeJSONNestingLimit(t *testing.T) {
+	arrays := func(n int) string { return strings.Repeat("[", n) + strings.Repeat("]", n) }
+	objects := func(n int) string { return strings.Repeat(`{"a":`, n-1) + "{}" + strings.Repeat("}", n-1) }
+	for name, of := range map[string]func(int) string{"arrays": arrays, "objects": objects} {
+		if _, err := decodeJSON([]byte(of(65))); err != nil {
+			t.Errorf("%s: sixty-five deep: %v", name, err)
+		}
+		_, err := decodeJSON([]byte(of(66)))
+		if err == nil || !strings.Contains(err.Error(), "JSON nesting limit") {
+			t.Errorf("%s: sixty-six deep: got %v, want the nesting limit", name, err)
+		}
 	}
 }
