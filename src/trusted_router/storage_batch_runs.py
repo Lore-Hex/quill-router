@@ -55,6 +55,7 @@ _T = TypeVar("_T")
 _Sample = Callable[[], int]
 _in_transition = ContextVar("batch_run_transition", default=False)
 _MAX_SEQUENCE = (1 << 64) - 1
+_ZERO_DIGEST = "0" * 64
 _PRICE = re.compile(r"(?:0\.(?:0[1-9]|[1-9][0-9]?)|[1-9][0-9]{0,3}(?:\.[0-9]{1,2})?|10000(?:\.00?)?)%")
 
 
@@ -72,6 +73,16 @@ def _integer(value: int, low: int, high: int) -> None:
 def _boot(boot_id: str) -> None:
     if type(boot_id) is not str or not re.fullmatch("[a-f0-9]{32}", boot_id):
         raise RunRefused("invalid boot")
+
+
+def _digest(value: str) -> None:
+    if type(value) is not str or not re.fullmatch("[a-f0-9]{64}", value) or value == _ZERO_DIGEST:
+        raise RunRefused("invalid record digest")
+
+
+def _managed_work(job: Job, shape: Shape) -> None:
+    if type(job) is not Job or type(shape) is not Shape or job.kind != "managed":
+        raise RunRefused("invalid pinned work")
 
 
 @dataclass(frozen=True, repr=False)
@@ -193,6 +204,19 @@ class Admission:
 
 
 @dataclass(frozen=True, repr=False)
+class PinnedAdmission(Admission):
+    """Managed admission bound to the full recorded plaintext digest."""
+
+    record_digest: str
+
+    def __post_init__(self) -> None:
+        if type(self.reservation) is not Reservation or type(self.shape) is not Shape:
+            raise RunRefused("invalid pinned admission")
+        _managed_work(self.reservation.job, self.shape)
+        _digest(self.record_digest)
+
+
+@dataclass(frozen=True, repr=False)
 class History:
     """Original accounting state for cleanup. Never conveys dispatch permission."""
 
@@ -232,6 +256,7 @@ _KINDS = {
     RunState: "batch_run",
     Slot: "batch_run_slot",
     Admission: "batch_run_admission",
+    PinnedAdmission: "batch_run_admission",
     Permission: "batch_run_permission",
 }
 _NESTED: dict[type[Any], dict[str, type[Any]]] = {
@@ -241,6 +266,7 @@ _NESTED: dict[type[Any], dict[str, type[Any]]] = {
     RunState: {"binding": Binding, "limits": Limits},
     Slot: {"binding": Binding, "shape": Shape},
     Admission: {"reservation": Reservation, "shape": Shape},
+    PinnedAdmission: {"reservation": Reservation, "shape": Shape},
     Reservation: {"job": Job},
     Job: {"binding": Binding},
     Permission: {"binding": Binding},
@@ -254,6 +280,14 @@ def _decode(cls: type[_T], data: Any) -> _T:
     for name, child in _NESTED.get(cls, {}).items():
         values[name] = _decode(child, data[name])
     return cls(**values)
+
+
+class _AdmissionRecord:
+    """Version 2 requires the pin. Older readers refuse it before decoding."""
+
+    def __init__(self, *, v: int, value: dict[str, Any]) -> None:
+        _integer(v, 1, 2)
+        self.admission = _decode(Admission if v == 1 else PinnedAdmission, value)
 
 
 def _scope(binding: Binding) -> str:
@@ -309,7 +343,8 @@ class BatchRuns:
         return result
 
     def _save(self, tx: Any, key: str, value: Run | Slot | Admission | Permission) -> None:
-        self._store._write_entity_tx(tx, _KINDS[type(value)], key, {"v": 1, "value": asdict(value)})
+        version = 2 if type(value) is PinnedAdmission else 1
+        self._store._write_entity_tx(tx, _KINDS[type(value)], key, {"v": version, "value": asdict(value)})
 
     def _owned(self, tx: Any, binding: Binding) -> RunState:
         if (self._workspace, self._owner) != (binding.workspace_id, binding.api_key_lookup_hash):
@@ -413,6 +448,20 @@ class BatchRuns:
             raise RunRefused("invalid batch")
         return self._owner + ":" + batch_id
 
+    def _read_admission(self, tx: Any, batch_id: str) -> Admission | None:
+        key = self._batch(batch_id)
+        try:
+            row = self._store._read_entity_tx(tx, _KINDS[Admission], key, _AdmissionRecord)
+            return None if row is None else row.admission
+        except (TypeError, AttributeError, KeyError):
+            raise RunRefused("invalid run record") from None
+
+    def _require_admission(self, tx: Any, batch_id: str) -> Admission:
+        result = self._read_admission(tx, batch_id)
+        if result is None:
+            raise RunRefused("missing run record")
+        return result
+
     def _match(
         self, tx: Any, run: Run, job: Job, shape: Shape, saved: Admission | None
     ) -> Slot:
@@ -426,16 +475,35 @@ class BatchRuns:
             raise RunRefused("different approved work")
         return slot
 
-    def reserve(self, job: Job, shape: Shape) -> Admission:
+    @staticmethod
+    def _check(
+        saved: Admission, job: Job, shape: Shape, *, record_digest: str | None,
+    ) -> None:
+        if saved.reservation.job != job or saved.shape != shape:
+            raise RunRefused("different work")
+        if record_digest is not None:
+            _digest(record_digest)
+            if type(saved) is not PinnedAdmission or saved.record_digest != record_digest:
+                raise RunRefused("different work pin")
+        elif type(saved) is not Admission:
+            raise RunRefused("unexpected work pin")
+
+    def _reserve(self, job: Job, shape: Shape, *, record_digest: str | None) -> Admission:
         def claim(tx: Any, sample: _Sample) -> Admission:
             run, _ = self._current(tx)
-            saved = self._read(tx, Admission, self._batch(job.batch_id))
+            saved = self._read_admission(tx, job.batch_id)
             slot = self._match(tx, run, job, shape, saved)
+            if saved is not None:
+                self._check(saved, job, shape, record_digest=record_digest)
             updated, reservation = run.reserve(job, saved.reservation if saved else None, sample())
-            if saved:
+            if saved is not None:
                 return saved
             prefix = _scope(run.binding)
-            result = Admission(reservation, shape)
+            result: Admission = (
+                Admission(reservation, shape)
+                if record_digest is None
+                else PinnedAdmission(reservation, shape, record_digest)
+            )
             self._save(tx, prefix, updated)
             self._save(tx, prefix + ":" + shape.job, replace(slot, batch_id=job.batch_id))
             self._save(tx, self._batch(job.batch_id), result)
@@ -443,8 +511,24 @@ class BatchRuns:
 
         return self._transact(claim)
 
+    def reserve(self, job: Job, shape: Shape) -> Admission:
+        return self._reserve(job, shape, record_digest=None)
+
+    def reserve_pinned(self, job: Job, shape: Shape, *, record_digest: str) -> PinnedAdmission:
+        """Only for an authenticated creator with the exact RecordedRestricted frame.
+
+        Use the digest returned by RecordJob before storage. Never pin a digest
+        supplied by storage or reconstruct a missing pin during recovery.
+        """
+        _managed_work(job, shape)
+        _digest(record_digest)
+        result = self._reserve(job, shape, record_digest=record_digest)
+        if not isinstance(result, PinnedAdmission):
+            raise RunRefused("missing work pin")
+        return result
+
     def _find(self, tx: Any, run: Run, batch_id: str) -> Admission:
-        saved = self._require(tx, Admission, self._batch(batch_id))
+        saved = self._require_admission(tx, batch_id)
         job = saved.reservation.job
         if job.batch_id != batch_id:
             raise RunRefused("different batch")
@@ -468,6 +552,21 @@ class BatchRuns:
         def read(tx: Any, sample: _Sample) -> Admission:
             run, _ = self._current(tx)
             return self._open(tx, run, batch_id, sample)
+
+        return self._transact(read)
+
+    def recover_pinned(self, job: Job, shape: Shape) -> PinnedAdmission:
+        """Read durable pin provenance without granting dispatch authority."""
+        _managed_work(job, shape)
+
+        def read(tx: Any, sample: _Sample) -> PinnedAdmission:
+            run, _ = self._current(tx)
+            saved = self._open(tx, run, job.batch_id, sample)
+            if not isinstance(saved, PinnedAdmission):
+                raise RunRefused("missing work pin")
+            if saved.reservation.job != job or saved.shape != shape:
+                raise RunRefused("different work")
+            return saved
 
         return self._transact(read)
 
@@ -508,14 +607,17 @@ class BatchRuns:
 
     def authorize(
         self, job: Job, shape: Shape, *, boot_id: str, sequence: int, lease_until: int,
-        record_grant: Callable[[Any, int], bool],
+        record_grant: Callable[[Any, int], bool], record_digest: str | None = None,
     ) -> int:
         """Stage the corresponding grant, capped by the exclusive dispatch end."""
+        if record_digest is not None:
+            _managed_work(job, shape)
+            _digest(record_digest)
+
         def grant(tx: Any, sample: _Sample) -> int:
             run, policy = self._current(tx)
             saved = self._open(tx, run, job.batch_id, sample)
-            if saved.reservation.job != job or saved.shape != shape:
-                raise RunRefused("different work")
+            self._check(saved, job, shape, record_digest=record_digest)
             permit = self._permission(tx, run, policy, boot_id)
             _integer(sequence, 1, _MAX_SEQUENCE)
             _integer(lease_until, 1, 253_402_300_799)
@@ -540,12 +642,12 @@ class BatchRuns:
         """Release capacity once, atomically with authoritative completion."""
         def finish(tx: Any, _: _Sample) -> Admission:
             run = self._owned(tx, job.binding)
-            saved = self._require(tx, Admission, self._batch(job.batch_id))
+            saved = self._require_admission(tx, job.batch_id)
             self._match(tx, run, job, shape, saved)
             updated, closed = run.close(job, saved.reservation)
             if saved.reservation.closed:
                 return saved
-            result = Admission(closed, shape)
+            result = replace(saved, reservation=closed)
             key = _scope(job.binding)
             if record_completion(tx) is not True:
                 raise RunRefused("completion incomplete")
