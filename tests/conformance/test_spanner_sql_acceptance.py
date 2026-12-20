@@ -10,9 +10,12 @@ import json
 import re
 import sys
 from contextlib import contextmanager
+from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from google.cloud.spanner_v1 import param_types as pt
 
 from tests.conformance.spanner_emulator import (
     NULL_FILTERED_HINT,
@@ -21,7 +24,7 @@ from tests.conformance.spanner_emulator import (
     names_null_filtered_index,
     sql_code,
 )
-from tests.conformance.spanner_sql_builders import SQLCase, builder_cases
+from tests.conformance.spanner_sql_builders import Capture, SQLCase, builder_cases
 from tests.conformance.spanner_sql_inventory import (
     assert_complete,
     builders,
@@ -31,12 +34,50 @@ from tests.conformance.spanner_sql_inventory import (
     parameter_types,
     typed_parameters,
 )
+from trusted_router import sealed_budget
 
 pytestmark = pytest.mark.xdist_group("conformance-spanner-emulator")
+
+_BUDGET = sealed_budget.Budget("a" * 64, "b" * 64, "c" * 64, "batch_" + "d" * 32, 2, 7)
+
+
+def _budget_parent(held=0):
+    return (
+        "INSERT INTO tr_sealed_budget "
+        "(run_id, authority, owner, limit_micro, per_item_maximum, held_micro, enabled, opens, expires) "
+        "VALUES (@run_id, @authority, @owner, 14, @maximum, @held, TRUE, "
+        "TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 DAY), "
+        "TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL 1 DAY))",
+        {"run_id": _BUDGET.run_id, "authority": _BUDGET.authority, "owner": _BUDGET.owner,
+         "maximum": _BUDGET.per_item_maximum, "held": held},
+        {"run_id": pt.STRING, "authority": pt.STRING, "owner": pt.STRING,
+         "maximum": pt.INT64, "held": pt.INT64},
+    )
+
+
+def _sealed_cases():
+    class CaptureReservation(Capture):
+        def execute_update(self, sql, *, params, param_types):
+            super().execute_update(sql, params=params, param_types=param_types)
+            return 1  # Capture the dependent exposure INSERT as well.
+
+    capture = CaptureReservation()
+    sealed_budget.reserve(capture, pt, _BUDGET)
+    sealed_budget.covered(capture, pt, _BUDGET, active=False)
+    sealed_budget.covered(capture, pt, _BUDGET, active=True)
+    update, insert, historical, active = capture.statements
+    assert active[0] != historical[0]
+    return {
+        "reserve": (update, [_budget_parent()], [1]),
+        "exposure": (insert, [_budget_parent(14)], [1]),
+        "historical": (historical, [_budget_parent(14), insert], None),
+        "active": (active, [_budget_parent(14), insert], None),
+    }
 
 
 def literal_cases():
     sources = discover()
+    sealed = _sealed_cases()
     for key, registration in load_manifest()["expressions"].items():
         if key not in sources:
             continue  # completeness guard reports stale registrations separately
@@ -46,6 +87,16 @@ def literal_cases():
                 sql = scenario["wrapper"].format(sql=sql)
             params, types = typed_parameters(scenario["types"])
             params.update(scenario.get("values", {}))
+            if key.startswith("sealed_budget:"):
+                # The active query extends the discovered literal. Capture
+                # the full emitted SQL in both modes without copying its tail.
+                variant = scenario["sealed_case"]
+                statement, seed, counts = sealed.pop(variant)
+                emitted, _, emitted_types = statement
+                assert emitted.startswith(sql.strip()) if variant == "active" else emitted == sql.strip()
+                assert emitted_types == types
+                yield SQLCase(f"{key}/{index}", [statement], seed=seed, expected_counts=counts)
+                continue
             seed = []
             for entity in scenario.get("entities", []):
                 values = {"kind": entity["kind"], "id": entity["id"],
@@ -69,6 +120,7 @@ def literal_cases():
                 ))
             yield SQLCase(f"{key}/{index}", [(sql, params, types)], seed=seed or None,
                           expected_rows=scenario.get("expected_rows"))
+    assert not sealed, f"Missing sealed SQL scenarios: {sorted(sealed)}"
 
 
 def all_cases():
@@ -184,7 +236,16 @@ def test_registered_builders_are_actually_called():
 
 @pytest.fixture(scope="session")
 def sql_database(native_emulator_resources):
-    return native_emulator_resources[0]
+    # Only the disposable loopback emulator gets this draft schema. It is
+    # deliberately outside the production migration and schema manifests.
+    database = native_emulator_resources[0]
+    draft = Path(__file__).resolve().parents[2] / "docs/design/sealed-budget.sql"
+    statements = [part.strip() for part in draft.read_text().split(";") if part.strip()]
+    assert [sql.split(" (", 1)[0] for sql in statements] == [
+        "CREATE TABLE tr_sealed_budget", "CREATE TABLE tr_sealed_exposure",
+    ]
+    database.update_ddl(statements).result(timeout=120)
+    return database
 
 
 @contextmanager
@@ -268,7 +329,40 @@ def test_production_batch_dml_acceptance(sql_database, case):
     # DML the adapter currently executes sequentially is checked in batch form
     # too: promotion to a batch must not introduce an untested SQL dialect path.
     with rolled_back(sql_database) as transaction:
+        if case.name.startswith("sealed_budget:"):
+            # The exposure references the parent even in batch DML.
+            assert execute_dml(transaction, case.seed, batch=False) == [1]
         execute_dml(transaction, case.statements, batch=True)
+
+
+def test_sealed_budget_native_rollback(sql_database):
+    another = replace(_BUDGET, batch="batch_" + "e" * 32)
+    run = {"params": {"run_id": _BUDGET.run_id}, "param_types": {"run_id": pt.STRING}}
+    held = "SELECT held_micro FROM tr_sealed_budget WHERE run_id=@run_id"
+    with rolled_back(sql_database) as transaction:
+        assert execute_dml(transaction, [_budget_parent()], batch=False) == [1]
+        assert not sealed_budget.covered(transaction, pt, _BUDGET, active=False)
+        sealed_budget.reserve(transaction, pt, _BUDGET)
+        assert list(transaction.execute_sql(held, **run)) == [[14]]
+        assert sealed_budget.covered(transaction, pt, _BUDGET, active=True)
+        assert sealed_budget.covered(transaction, pt, _BUDGET, active=False)
+        assert not sealed_budget.covered(transaction, pt, another, active=False)
+        with pytest.raises(sealed_budget.BudgetError, match="budget reservation rejected"):
+            sealed_budget.reserve(transaction, pt, another)
+
+    # Re-open after rollback to prove neither the parent nor exposure survived.
+    with rolled_back(sql_database) as transaction:
+        assert not list(transaction.execute_sql(held, **run))
+        assert not list(transaction.execute_sql(
+            "SELECT batch FROM tr_sealed_exposure WHERE run_id=@run_id", **run,
+        ))
+        assert execute_dml(transaction, [_budget_parent()], batch=False) == [1]
+        sealed_budget.reserve(transaction, pt, _BUDGET)
+        assert transaction.execute_update(
+            "UPDATE tr_sealed_budget SET enabled=FALSE WHERE run_id=@run_id", **run,
+        ) == 1
+        assert not sealed_budget.covered(transaction, pt, _BUDGET, active=True)
+        assert sealed_budget.covered(transaction, pt, _BUDGET, active=False)
 
 
 def function_limit_sql(count):
