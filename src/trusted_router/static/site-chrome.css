@@ -115,9 +115,13 @@ html {
    the search box would drop under 160px, so on phones the lockup is the
    mark (and name) alone and the menu carries the byline (.nav-parent). The
    footer carries it at every width. */
+/* The lockup may shrink, but only the byline gives way (with an ellipsis):
+   in the house font everything fits, and if a wider fallback font renders
+   instead, the search box keeps its minimum and the header never overflows. */
 .trnav .brand-lockup {
   display: flex;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   align-items: baseline;
   gap: 10px;
 }
@@ -129,7 +133,10 @@ html {
 
 .trnav .brand-parent {
   display: none;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--tr-color-text-tertiary);
   /* Padding gives a 25px tap target without moving the text off the
      name's baseline. */
@@ -381,6 +388,12 @@ html.signed-in .trnav [data-header-signin] { display: none; }
   }
 
   .trnav .search kbd { display: none; }
+}
+
+/* Wherever the byline shows, the search box holds 160px and the byline
+   gives way first (see .brand-lockup). */
+@media (min-width: 768px) {
+  .trnav .search { min-width: 160px; }
 }
 
 @media (min-width: 881px) and (max-width: 1200px) and (pointer: fine) {
