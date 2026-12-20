@@ -6780,7 +6780,9 @@ def _llms_make_one_call(domain: str) -> list[str]:
             "https://api.trustedrouter.com/v1 and swap OPENROUTER_API_KEY for "
             "TRUSTEDROUTER_API_KEY. HTTP-Referer and X-Title work the same way (app "
             f"attribution). Check model IDs in the [model catalog](https://{domain}/models) "
-            f"and the [OpenRouter migration guide](https://{domain}/docs/migrate-from-openrouter)."
+            f"and the [OpenRouter migration guide](https://{domain}/docs/migrate-from-openrouter#model-ids): "
+            "many IDs carry over unchanged, but some differ in punctuation, author prefix "
+            "or version suffix, and some OpenRouter models are not offered."
         ),
         (
             "- OpenCode: built-in provider. Set TRUSTEDROUTER_API_KEY and run "
