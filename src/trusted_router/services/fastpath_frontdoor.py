@@ -47,7 +47,7 @@ logger = logging.getLogger("trusted_router.fastpath")
 # reaches inside the VPC.
 FAST_PATH_FRONT_DOORS = (
     "/* fastpath_front_doors */ SELECT address FROM tr_fastpath_member "
-    "WHERE state = 'serving' ORDER BY address"
+    "WHERE state = 'serving' AND 'frontdoor' IN UNNEST(roles) ORDER BY address"
 )
 FRONT_DOORS_TTL_SECONDS = 30.0
 # Consecutive failures before a front door is skipped, and for how long.
