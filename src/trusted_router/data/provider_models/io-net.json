@@ -1340,7 +1340,7 @@
     }
   ],
   "source": "https://api.intelligence.io.solutions/api/v1/models",
-  "generated_at": "2026-12-20T23:08:05Z",
+  "generated_at": "2026-12-20T23:47:07Z",
   "price_scale": "microdollars_per_million",
   "model_count": 48
 }
