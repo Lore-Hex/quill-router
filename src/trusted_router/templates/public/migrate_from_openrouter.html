@@ -45,6 +45,33 @@ client = OpenAI(
   </div>
 </section>
 
+<section class="marketing-split" id="model-ids">
+  <div class="marketing-copy">
+    <h2>Check your model IDs before you switch.</h2>
+    <p>Model IDs use the same <span class="mono">author/model</span> form as OpenRouter, and many carry over unchanged. Not every OpenRouter ID exists here, so look yours up in the <a href="/models">public catalog</a> first. It needs no API key.</p>
+    <p>When an ID is missing, the model may be listed under a slightly different one:</p>
+    <ul class="check-list">
+      <li>Punctuation in the name, such as <span class="mono">black-forest-labs/flux-2-pro</span> where OpenRouter writes <span class="mono">flux.2-pro</span></li>
+      <li>The author prefix, such as <span class="mono">voyage/voyage-4</span> where OpenRouter writes <span class="mono">mongodb/voyage-4</span></li>
+      <li>A version or preview suffix, such as <span class="mono">google/gemini-3.1-flash-lite</span> where OpenRouter adds <span class="mono">-preview</span></li>
+    </ul>
+    <p>OpenRouter-only names such as <span class="mono">openrouter/auto</span> and the <span class="mono">~author/model-latest</span> aliases have no direct match. Use <span class="mono">trustedrouter/auto</span> or a named model. Some models OpenRouter lists are not offered here.</p>
+    <p>A few OpenRouter spellings are accepted as aliases, such as <span class="mono">deepseek/deepseek-chat</span> and <span class="mono">qwen/qwen3-coder</span>. They work in requests, and the catalog lists them under the model&#39;s <span class="mono">trustedrouter.aliases</span> instead of as their own rows, so the lookup checks both.</p>
+  </div>
+  <div class="copy-terminal">
+    <div class="code-head"><span>Look up a model</span><span>no key needed</span></div>
+    <pre><code># Is my ID listed, as a model or as an alias?
+curl -fsS {{ api_base_url }}/models |
+  jq -r --arg id "deepseek/deepseek-chat" \
+    &#39;.data[] | select(.id == $id or
+      ((.trustedrouter.aliases // []) | index($id))) | .id&#39;
+
+# Otherwise search by name
+curl -fsS {{ api_base_url }}/models |
+  jq -r &#39;.data[].id | select(test("flux"))&#39;</code></pre>
+  </div>
+</section>
+
 <section class="marketing-split" id="lenient-mode">
   <div class="marketing-copy">
     <span class="eyebrow">Lenient mode</span>

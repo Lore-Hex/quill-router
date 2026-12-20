@@ -2,7 +2,7 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-12-20T04:45:33Z",
+  "generated_at": "2026-12-20T09:12:56Z",
   "price_scale": "microdollars_per_million",
   "model_count": 33,
   "models": [
@@ -627,7 +627,12 @@
       ],
       "input_token_price_per_m": 60000,
       "output_token_price_per_m": 1500000,
-      "cached_input_token_price_per_m": 30000
+      "cached_input_token_price_per_m": 30000,
+      "unserved_prior_routable": true,
+      "routable": false,
+      "routable_reason": "provider-route-unserved",
+      "unserved_held_at": "2026-12-20T09:12:57Z",
+      "unserved_hold_count": 1
     },
     {
       "display_name": "coder3101/gemma-4-31B-it-heretic",

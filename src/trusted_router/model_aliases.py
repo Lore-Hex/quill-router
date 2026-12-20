@@ -11,6 +11,7 @@ _OPENROUTER_MODEL_ID_ALIASES = {
 }
 
 _ROUTER_MODEL_ID_ALIASES = {
+    "stealth/red-dolphin": "stealth/eliza-quark",
     # Reviewed OpenRouter request slugs. Match checkpoint identity, never a
     # nearest name, a moving "~" alias, or the base of a billing/privacy variant.
     "amazon/ergo-1.0": "amazon/ergo",
