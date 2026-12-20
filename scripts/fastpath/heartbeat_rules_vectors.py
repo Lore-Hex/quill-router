@@ -50,7 +50,7 @@ STREAMS: dict[str, list[dict[str, Any]]] = {
     "one before the last, and the last again": [_beat(1), _beat(3), _beat(2), _beat(1), _beat(3)],
     "a first that is not the first": [_beat(2), _beat(7), _beat(1), _beat(2)],
     "another endpoint, refused and then left": [_beat(1), _beat(2, endpoint=OTHER), _beat(2, "e"), _beat(3, endpoint=OTHER)],
-    "another endpoint with the sequence and the digest of the last": [_beat(1), _beat(2, "e", endpoint=OTHER)],
+    "another endpoint": [_beat(1), _beat(2, "e", endpoint=OTHER)],
     "another endpoint and fewer tokens": [_beat(1), _beat(2, endpoint=OTHER, output_tokens=1)],
     "an older one with another endpoint and fewer tokens": [_beat(1), _beat(2), _beat(1, "e", endpoint=OTHER, output_tokens=1)],
     **{

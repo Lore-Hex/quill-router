@@ -44,6 +44,7 @@ class HeartbeatResult:
     running_micro: int | None = None
     replay: bool = False
     held_seq: int | None = None
+    held_endpoint: str | None = None
     owner_rule: bool = False
 
 
@@ -138,6 +139,7 @@ def heartbeat_gateway_atomic(
                 ),
                 replay=True,
                 held_seq=stored_seq,
+                held_endpoint=selected_endpoint_id,
             )
 
         # First, so that a row that cannot be read is a retry, which the gateway
@@ -226,6 +228,9 @@ def heartbeat_gateway_atomic(
             cap_micro=cap_micro,
             running_micro=running_micro,
             held_seq=stored_seq,
+            held_endpoint=(
+                selected_endpoint_id if authorization.selected_endpoint_id is None else authorization.selected_endpoint_id
+            ),
         )
 
     try:

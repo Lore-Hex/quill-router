@@ -30,7 +30,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from trusted_router.routes.internal import gateway  # noqa: E402
 from trusted_router.schemas import GatewayHeartbeatRequest  # noqa: E402
-from trusted_router.services import fastpath_frontdoor, fastpath_heartbeat  # noqa: E402
+from trusted_router.services import comparison_lines, fastpath_frontdoor, fastpath_heartbeat  # noqa: E402
 from trusted_router.storage_models import GatewayAuthorization  # noqa: E402
 from trusted_router.types import UsageType  # noqa: E402
 
@@ -107,8 +107,9 @@ def _case(
         get_gateway_authorization=lambda _id: AUTHORIZATION,
         heartbeat_gateway_typed=lambda **_: accepted,
     )
+    # Its clock stands, so the limit only ends a hang.
     client = fastpath_frontdoor.FrontDoorClient(
-        lambda _budget: ("10.0.0.1:8080",), timeout_seconds=5.0, transport=httpx.MockTransport(answer),
+        lambda _budget: ("10.0.0.1:8080",), timeout_seconds=120.0, clock=lambda: 0.0, transport=httpx.MockTransport(answer),
     )
     with mock.patch.multiple(
         gateway,
@@ -118,6 +119,7 @@ def _case(
         _gateway_boot_auth_accepted=lambda *_: True,
         _cloud_trace_id=lambda _request: "-",
         _fastpath_front_door=lambda _settings: client,
+        _fastpath_checks=lambda _settings: client,
         shape_counts=mock.MagicMock(),
     ):
         with contextlib.suppress(HTTPException):
@@ -128,6 +130,7 @@ def _case(
                     heartbeat_grace_seconds=30, fastpath_heartbeat_fields=send, fastpath_heartbeat_rules=rules,
                 ),
                 b"",
+                comparison_lines.Compared(),
             )
     client.close()
     [body] = sent

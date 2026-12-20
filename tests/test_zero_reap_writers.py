@@ -63,6 +63,7 @@ from trusted_router.services import (
     settle_outbox_apply,
     settle_outbox_drain,
 )
+from trusted_router.services.comparison_lines import Compared
 from trusted_router.stage_d import parse_pricing_snapshot
 from trusted_router.storage import InMemoryStore, configure_store
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE
@@ -531,7 +532,7 @@ def _send_heartbeat(
     }
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     body = GatewayHeartbeatRequest.model_validate_json(raw)
-    return gateway._heartbeat_gateway_sync(_request(), body, settings, raw)
+    return gateway._heartbeat_gateway_sync(_request(), body, settings, raw, Compared())
 
 
 def _authorize_leased_stream(fleet: _Fleet, *, settings: Any) -> tuple[Any, Any, Any, dict[str, Any]]:  # noqa: F811

@@ -112,10 +112,10 @@ of `docs/design/fast-admission-terminals.md`):
   leased settles by wire, age, and heartbeat class, and authorize ticket
   outcomes. Output loss, short writes, backlog, or exit with pending counts
   can bias those shares, particularly under overload or long backlogs.
-- **Later production comparison gates**: require their own independent
-  per-process arrival counts and per-request reconciliation lines (added in
-  steps 9, 10, and 13). Step 1's aggregate counts by kind cannot stand in
-  for those arrival counts or per-request reconciliation checks.
+- **Later production comparison gates**: require two lines of their own for
+  each request, as it arrives and as it ends, numbered in its process's count
+  (added in steps 9, 10, and 13). Step 1's aggregate counts by kind cannot
+  stand in for them.
 
 Each of the following is a limit on the evidence, and a reader watches for
 it:
@@ -248,8 +248,20 @@ to the row's (`docs/design/fast-admission-terminals.md` sections 5.2 and 8, step
 | `decided` | the hold had its terminal already |
 | `no_verdict` | no owner answered, or one that answered `retry` or that its deadline passed |
 
-The last three are no differences; a line `fastpath heartbeat apart` names each
-heartbeat counted so.
+The last three are no differences. While the setting is on, each heartbeat also
+has two lines of its own (`src/trusted_router/services/comparison_lines.py`),
+which step 12's gate reads:
+
+```text
+fastpath.comparison_arrived of=heartbeat process=<hex> number=<n>
+fastpath.comparison_ended of=heartbeat process=<hex> number=<n> arrived_ms=<epoch> authorization_id=<id> seq=<n> end=<word>
+```
+
+`number` counts the heartbeats of one process from 1, so one with no second
+line, or a number that is nowhere, was not compared. `end` is one of the words
+above, or `not_taken` (refused before the row's transaction), `not_leased`,
+`not_asked` (refused by the row alone, by a rule that stays Python's) or
+`failed`.
 
 ### `leased_wire`
 

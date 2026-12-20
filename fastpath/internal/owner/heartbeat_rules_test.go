@@ -438,14 +438,27 @@ func TestHeartbeatCheckChangesNothingAndAnswersLikeHeartbeat(t *testing.T) {
 	_ = f.owner.TakeTally()
 	recsBefore := len(f.log.records(t, "lease-1"))
 	booksBefore := f.lease.Books()
+	// Later than the heartbeat, so that a deadline granted anew would show.
+	f.clock.advance(time.Second)
 	c2 := record.Counts{InputTokens: 20, OutputTokens: 30}
-	if res, err := f.lease.HeartbeatWith(ctx, s, HeartbeatOf{
-		GatewaySeq: 2, Hash: sum("s2"), Usage: 50, Running: 0,
-		Counts: c2.Clone(), Endpoint: "ep-1", Check: true,
-	}); err != nil || !res.Deadline.IsZero() {
-		t.Fatalf("check seq 2: %+v %v", res, err)
-	} else {
-		checkHold(t, "check seq 2", res.Hold, &HeartbeatHold{Before: 1})
+	for _, c := range []struct {
+		name string
+		hb   HeartbeatOf
+		err  error
+		rule string
+	}{
+		{"the next", HeartbeatOf{GatewaySeq: 2, Hash: sum("s2"), Usage: 50, Counts: c2.Clone(), Endpoint: "ep-1"}, nil, ""},
+		{"a replay", HeartbeatOf{GatewaySeq: 1, Hash: sum("s1"), Usage: 11, Counts: c1.Clone(), Endpoint: "ep-1"}, nil, ""},
+		{"a stale one", HeartbeatOf{GatewaySeq: 1, Hash: sum("other"), Usage: 11, Counts: c1.Clone(), Endpoint: "ep-1"}, ErrStale, RuleStaleSeq},
+		{"another endpoint", HeartbeatOf{GatewaySeq: 2, Hash: sum("s2"), Usage: 50, Counts: c2.Clone(), Endpoint: "ep-2"}, ErrEndpointMismatch, RuleEndpointMismatch},
+		{"fewer tokens", HeartbeatOf{GatewaySeq: 2, Hash: sum("s2"), Usage: 1, Counts: c2.Clone(), Endpoint: "ep-1"}, ErrUsageRegression, RuleUsageRegression},
+	} {
+		c.hb.Check = true
+		res, err := f.lease.HeartbeatWith(ctx, s, c.hb)
+		if !errors.Is(err, c.err) || !res.Deadline.IsZero() {
+			t.Fatalf("check of %s: %+v %v, want %v", c.name, res, err, c.err)
+		}
+		checkHold(t, "check of "+c.name, res.Hold, &HeartbeatHold{Before: 1, Rule: c.rule})
 	}
 	if got := f.owner.TakeTally().Heartbeats; got != 0 {
 		t.Fatalf("check incremented heartbeat tally to %d", got)

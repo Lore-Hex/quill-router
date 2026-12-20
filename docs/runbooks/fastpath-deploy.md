@@ -1454,7 +1454,13 @@ the row refused by one of those rules.
 2. Then set `TR_FASTPATH_HEARTBEAT_RULES=true` in `scripts/deploy/rollout.sh`.
 3. Read the counts of `owner_rules.` for a day
    (`docs/runbooks/fastpath-terminal-counts.md`): no `differs`, and no
-   `fastpath.heartbeat_rules_differ` line.
+   `fastpath.heartbeat_rules_differ` line. That day is no gate. Step 12's
+   asks, beside it, that every heartbeat of its day has both its lines and none
+   ended `failed`; that at least a thousand were compared; and that each stream
+   with one that ended `no_verdict`, `decided` or `other_sequence` ended in its
+   lease's books in time
+   (`docs/design/fast-admission-terminals.md` section 8, step 12's gate, and
+   8.1).
 
 Before any node goes back to a release before that one, set it to false, and wait
 for that deploy in every region.

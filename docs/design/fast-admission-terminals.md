@@ -2130,21 +2130,20 @@ day is twenty-four hours in a row, and it counts when:
   (steps 10 and 13, step 12's gate, and the hundredths of 11, 12 and 14)
   have no such list: an accepted replay writes no owner record, a check
   writes none, and a heartbeat Python refuses is never sent on. So the
-  edge or Python's route, whichever compares, counts each request in the
-  comparison's scope as it arrives, before anything is decided, in its
-  minute's counts, and writes each one's end on a line of its own: its
-  number in that process's count, the row's authorization id, the
-  sequence of a heartbeat, when it arrived, and whether it was compared,
-  counted apart by a reason the gate names, or failed. It is counted
-  before anything can pass it by, and what is out of the comparison's
-  scope is a reason like any other. A replay is a request of its own.
-  Steps 9, 10 and 13 each add the count and the line with their
-  comparison; step 1's counts are of kinds and cannot stand in. For each process the
-  day's lines are no fewer than what it counted arriving, each request
-  once: fewer is a comparison missing, which is a difference, and totals
-  alone would hide it behind one written twice. The last ten minutes'
-  are in before the day is called. The lease's books stay the check of
-  what was recorded (§9);
+  edge or Python's route, whichever compares, writes a line for each
+  request in the comparison's scope as it arrives, before anything is
+  decided, and one as it ends. Both give its number in that process's
+  count, from 1. The last gives the row's authorization id, the sequence
+  of a heartbeat, when it arrived, and whether it was compared, counted
+  apart by a reason the gate names, or failed. It has the first before
+  anything can pass it by, and what is out of the comparison's scope is a
+  reason like any other. A replay is a request of its own. Steps 9, 10 and
+  13 each add the two lines with their comparison; step 1's counts are of
+  kinds and cannot stand in. For each process every number up to its last
+  has both lines, once each: one without is a comparison missing, which is
+  a difference, and totals alone would hide it behind one written twice.
+  The last ten minutes' are in before the day is called. The lease's books
+  stay the check of what was recorded (§9);
 - there was traffic of the right kind. At a gate, the comparison compared
   at least a thousand requests, and, once it has run a day, at least half
   what it did on the mean day of those it has run, up to seven. At a

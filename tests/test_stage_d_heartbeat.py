@@ -41,6 +41,7 @@ from trusted_router.receipt_keys import b64url_encode
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewayHeartbeatRequest
 from trusted_router.services import settle_outbox_drain
+from trusted_router.services.comparison_lines import Compared
 from trusted_router.stage_d import endpoint_cost_microdollars_from_document
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp import SpannerStore
@@ -911,18 +912,18 @@ def test_heartbeat_boot_auth_uses_exact_literal_bytes(
     # absent and must not be consulted for an in-flight request.
     settings = Settings(environment="test")
 
-    accepted = gateway._heartbeat_gateway_sync(_request(header), body, settings, raw)
+    accepted = gateway._heartbeat_gateway_sync(_request(header), body, settings, raw, Compared())
     assert accepted == _json("heartbeat_response_accepted.json")
 
     wrong_kid_header = f"kid=other-boot,sig={b64url_encode(signature)}"
     with pytest.raises(HTTPException) as wrong_kid:
         gateway._heartbeat_gateway_sync(
-            _request(wrong_kid_header), body, settings, raw
+            _request(wrong_kid_header), body, settings, raw, Compared()
         )
     assert wrong_kid.value.detail == _json("rejection_boot_not_accepted.json")
 
     with pytest.raises(HTTPException) as raised:
-        gateway._heartbeat_gateway_sync(_request(header), body, settings, raw + b" ")
+        gateway._heartbeat_gateway_sync(_request(header), body, settings, raw + b" ", Compared())
     assert raised.value.detail == _json("rejection_boot_not_accepted.json")
 
 
@@ -940,7 +941,7 @@ def test_heartbeat_rejects_valid_current_boot_when_persisted_kid_differs() -> No
 
     with pytest.raises(HTTPException) as raised:
         gateway._heartbeat_gateway_sync(
-            _request(_boot_auth_header(private_b, boot_b, raw)), body, settings, raw
+            _request(_boot_auth_header(private_b, boot_b, raw)), body, settings, raw, Compared()
         )
 
     assert raised.value.detail == _json("rejection_boot_not_accepted.json")
@@ -959,7 +960,7 @@ def test_heartbeat_rejects_pre_stage_d_authorization_without_boot_kid() -> None:
 
     with pytest.raises(HTTPException) as raised:
         gateway._heartbeat_gateway_sync(
-            _request(_boot_auth_header(private_a, boot_a, raw)), body, settings, raw
+            _request(_boot_auth_header(private_a, boot_a, raw)), body, settings, raw, Compared()
         )
 
     assert raised.value.detail == _json("rejection_boot_not_accepted.json")
@@ -979,7 +980,7 @@ def test_heartbeat_accepts_persisted_boot_kid_after_live_set_rotates() -> None:
     assert boot_a.image_digest not in settings.stage_d_accepted_gcp_digests
 
     response = gateway._heartbeat_gateway_sync(
-        _request(_boot_auth_header(private_a, boot_a, raw)), body, settings, raw
+        _request(_boot_auth_header(private_a, boot_a, raw)), body, settings, raw, Compared()
     )
 
     assert response["accepted"] is True

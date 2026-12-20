@@ -88,7 +88,8 @@ def test_an_owners_word_by_its_rules_is_the_rows() -> None:
     for row, said in zip(rows, owners, strict=True):
         for beat, wire in zip(row["beats"], said["beats"], strict=True):
             result = HeartbeatResult(
-                accepted=not beat["rule"], reason=beat["rule"] or None, held_seq=beat["before"], owner_rule=bool(beat["rule"]),
+                accepted=not beat["rule"], reason=beat["rule"] or None, held_seq=beat["before"],
+                held_endpoint=beat["endpoint"], owner_rule=bool(beat["rule"]),
             )
             sent: dict[str, Any] = {
                 "envelope": "sealed", "seq": beat["seq"], "digest": bytes.fromhex(beat["digest"]), "usage": 1,
@@ -100,6 +101,6 @@ def test_an_owners_word_by_its_rules_is_the_rows() -> None:
                 raw = wire["check"].encode()
                 answers.append(client.check_heartbeat(**sent))
             for answer in answers:
-                word = compare_owner_rules(result, answer, counts=beat["counts"], endpoint=beat["endpoint"])
+                word = compare_owner_rules(result, answer, counts=beat["counts"])
                 assert word == "same", (row["name"], beat, answer)
     client.close()

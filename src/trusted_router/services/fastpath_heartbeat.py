@@ -240,7 +240,6 @@ def compare_owner_rules(
     answer: frontdoor.HeartbeatAnswer | None,
     *,
     counts: Mapping[str, int],
-    endpoint: str,
 ) -> str:
     """How the owner's word on a heartbeat is to the row's, one of
     shape_counts.OWNER_RULE_VERDICTS (docs/design/fast-admission-terminals.md
@@ -258,7 +257,7 @@ def compare_owner_rules(
     if hold.before != result.held_seq:
         return "other_sequence"
     if result.accepted:
-        same = answer.status == frontdoor.ACCEPTED and hold.counts == counts and hold.endpoint == endpoint
+        same = answer.status == frontdoor.ACCEPTED and hold.counts == counts and hold.endpoint == result.held_endpoint
     else:
         same = hold.rule == result.reason
     return "same" if same else "differs"
@@ -271,11 +270,10 @@ def record_owner_rules(
     result: HeartbeatResult,
     answer: frontdoor.HeartbeatAnswer | None,
     counts: Mapping[str, int],
-    endpoint: str,
-) -> None:
-    """Count how the owner's word was to the row's, and log it unless it is the
-    same."""
-    word = compare_owner_rules(result, answer, counts=counts, endpoint=endpoint)
+) -> str:
+    """Count how the owner's word was to the row's, log what differs, and say which
+    it was."""
+    word = compare_owner_rules(result, answer, counts=counts)
     shape_counts.heartbeat_owner_rules(word)
     if word == "differs" and answer is not None:
         hold = answer.hold
@@ -289,5 +287,4 @@ def record_owner_rules(
             "accepted" if result.accepted else result.reason,
             hold.rule if hold is not None and hold.rule is not None else answer.status,
         )
-    elif word != "same":
-        logger.warning("fastpath heartbeat apart authorization_id=%s seq=%d why=%s", authorization_id, seq, word)
+    return word

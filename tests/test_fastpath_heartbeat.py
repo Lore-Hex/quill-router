@@ -11,8 +11,10 @@ wire is checked as bytes.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import inspect
+import itertools
 import json
 import threading
 import time
@@ -32,9 +34,9 @@ from trusted_router.config import Settings
 from trusted_router.errors import ExpectedHTTPException
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewayHeartbeatRequest
+from trusted_router.services import comparison_lines, shape_counts
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services import fastpath_heartbeat as fh
-from trusted_router.services import shape_counts
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp_authorize import reap_expired_reservations_result
 from trusted_router.storage_gcp_counter_dml import insert_reservation
@@ -247,9 +249,11 @@ def _raw(seq: int = 1, *, output_tokens: int = 10, input_tokens: int | None = No
 
 def _beat(private: Any, boot: Any, raw: bytes, settings: Settings | None = None) -> dict[str, Any]:
     body = GatewayHeartbeatRequest.model_validate_json(raw)
-    return gateway._heartbeat_gateway_sync(
-        _request(_boot_auth_header(private, boot, raw)), body, settings or Settings(environment="test"), raw,
-    )
+    settings = settings or Settings(environment="test")
+    with comparison_lines.heartbeat(on=settings.fastpath_heartbeat_rules) as compared:
+        return gateway._heartbeat_gateway_sync(
+            _request(_boot_auth_header(private, boot, raw)), body, settings, raw, compared,
+        )
 
 
 def _canonical(raw: bytes) -> bytes:
@@ -258,7 +262,18 @@ def _canonical(raw: bytes) -> bytes:
 
 
 def _use(monkeypatch: pytest.MonkeyPatch, client: fd.FrontDoorClient | None) -> None:
+    """One client for both, so that a door sees a heartbeat and a check in order."""
     monkeypatch.setattr(gateway, "_fastpath_front_door", lambda _settings: client)
+    monkeypatch.setattr(gateway, "_fastpath_checks", lambda _settings: client)
+
+
+def _ends(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """What each heartbeat's comparison came to, by its last line."""
+    return [
+        said.split("end=")[1]
+        for said in (record.getMessage() for record in caplog.records)
+        if said.startswith("fastpath.comparison_ended ")
+    ]
 
 
 ACCEPT = {"Status": "accepted", "Deadline": DEADLINE}
@@ -523,7 +538,9 @@ def _beat_traced(private: Any, boot: Any, raw: bytes) -> dict[str, Any]:
             ],
         }
     )
-    return gateway._heartbeat_gateway_sync(request, body, Settings(environment="test"), raw)
+    return gateway._heartbeat_gateway_sync(
+        request, body, Settings(environment="test"), raw, comparison_lines.Compared(),
+    )
 
 
 def test_an_owner_retry_503_is_marked_under_its_trace(
@@ -1304,9 +1321,13 @@ def test_forward_with_tell_carries_hold_and_owner_rule_reasons() -> None:
 
 
 def test_compare_owner_rules_at_every_edge() -> None:
-    accepted_row = HeartbeatResult(accepted=True, seq=2, expires_at_ms=1, cap_micro=300, running_micro=120, held_seq=1)
+    accepted_row = HeartbeatResult(
+        accepted=True, seq=2, expires_at_ms=1, cap_micro=300, running_micro=120, held_seq=1,
+        held_endpoint="anthropic/test",
+    )
     replay_row = HeartbeatResult(
         accepted=True, seq=1, expires_at_ms=1, cap_micro=300, running_micro=120, replay=True, held_seq=1,
+        held_endpoint="anthropic/test",
     )
     refused_stale = HeartbeatResult(accepted=False, reason="stale_seq", held_seq=2, owner_rule=True)
     refused_ep = HeartbeatResult(accepted=False, reason="endpoint_mismatch", held_seq=1, owner_rule=True)
@@ -1322,12 +1343,12 @@ def test_compare_owner_rules_at_every_edge() -> None:
             fd.HeartbeatAnswer(status="busy", deadline=None),
             fd.HeartbeatAnswer(status="", deadline=None),
         ):
-            assert fh.compare_owner_rules(row, ans, counts=_COUNTS_10, endpoint="anthropic/test") == "no_verdict"
+            assert fh.compare_owner_rules(row, ans, counts=_COUNTS_10) == "no_verdict"
 
     # decided: the hold is gone.
     for row in (accepted_row, refused_reg):
         ans = fd.HeartbeatAnswer(status="decided", deadline=None)
-        assert fh.compare_owner_rules(row, ans, counts=_COUNTS_10, endpoint="anthropic/test") == "decided"
+        assert fh.compare_owner_rules(row, ans, counts=_COUNTS_10) == "decided"
 
     # other_sequence: Hold exists and its Before does not match row's held_seq,
     # even when both verdicts would otherwise agree.
@@ -1335,19 +1356,16 @@ def test_compare_owner_rules_at_every_edge() -> None:
         accepted_row,
         fd.HeartbeatAnswer(status="accepted", deadline=dt, hold=fd.HeldHold(before=0, counts=_COUNTS_10, endpoint="anthropic/test")),
         counts=_COUNTS_10,
-        endpoint="anthropic/test",
     ) == "other_sequence"
     assert fh.compare_owner_rules(
         refused_stale,
         fd.HeartbeatAnswer(status="stale", deadline=None, hold=fd.HeldHold(before=1, rule="stale_seq")),
         counts=_COUNTS_10,
-        endpoint="anthropic/test",
     ) == "other_sequence"
     assert fh.compare_owner_rules(
         HeartbeatResult(accepted=True, held_seq=None),
         fd.HeartbeatAnswer(status="accepted", deadline=dt, hold=fd.HeldHold(before=0, counts=_COUNTS_10, endpoint="anthropic/test")),
         counts=_COUNTS_10,
-        endpoint="anthropic/test",
     ) == "other_sequence"
 
     # same: both accept with identical counts and endpoint (fresh or replay),
@@ -1357,25 +1375,21 @@ def test_compare_owner_rules_at_every_edge() -> None:
             row,
             fd.HeartbeatAnswer(status="accepted", deadline=dt, hold=fd.HeldHold(before=1, counts=_COUNTS_10, endpoint="anthropic/test")),
             counts=_COUNTS_10,
-            endpoint="anthropic/test",
         ) == "same"
     assert fh.compare_owner_rules(
         refused_stale,
         fd.HeartbeatAnswer(status="stale", deadline=None, hold=fd.HeldHold(before=2, rule="stale_seq")),
         counts=_COUNTS_10,
-        endpoint="anthropic/test",
     ) == "same"
     assert fh.compare_owner_rules(
         refused_ep,
         fd.HeartbeatAnswer(status="rejected", deadline=None, hold=fd.HeldHold(before=1, rule="endpoint_mismatch")),
         counts=_COUNTS_10,
-        endpoint="anthropic/test",
     ) == "same"
     assert fh.compare_owner_rules(
         refused_reg,
         fd.HeartbeatAnswer(status="rejected", deadline=None, hold=fd.HeldHold(before=1, rule="usage_regression")),
         counts=_COUNTS_10,
-        endpoint="anthropic/test",
     ) == "same"
 
     # differs: anything else.
@@ -1399,7 +1413,7 @@ def test_compare_owner_rules_at_every_edge() -> None:
         (refused_reg, fd.HeartbeatAnswer(status="rejected", deadline=None, hold=None)),
         (refused_reg, fd.HeartbeatAnswer(status="invalid", deadline=None, hold=None)),
     ):
-        assert fh.compare_owner_rules(row, ans, counts=_COUNTS_10, endpoint="anthropic/test") == "differs", (row, ans)
+        assert fh.compare_owner_rules(row, ans, counts=_COUNTS_10) == "differs", (row, ans)
 
 
 def test_route_with_rules_off_sends_exact_same_bytes_and_counts_nothing_new(
@@ -1502,7 +1516,7 @@ def test_route_with_rules_on_sends_tell_counts_and_logs_verdicts(
             f"row_before=0 owner_before=0 row=accepted owner={rule}"
         ]
 
-    # Apart verdicts: no_verdict, decided, other_sequence each log warning with no sensitive fields.
+    # Apart verdicts: no_verdict, decided and other_sequence are counted and are no differences.
     for answer, expected_why, expected_status in (
         (RETRY, "no_verdict", 503),
         ({"Status": "deadline_passed"}, "no_verdict", 409),
@@ -1514,7 +1528,7 @@ def test_route_with_rules_on_sends_tell_counts_and_logs_verdicts(
         _use(monkeypatch, _client(_Door(answer)))
         shape_counts.HEARTBEATS.clear()
         caplog.clear()
-        with caplog.at_level("WARNING", logger="trusted_router.fastpath"):
+        with caplog.at_level("INFO", logger="trusted_router"):
             if expected_status == 200:
                 assert _beat(private, boot, _raw(1), on)["accepted"] is True
             else:
@@ -1522,11 +1536,7 @@ def test_route_with_rules_on_sends_tell_counts_and_logs_verdicts(
                     _beat(private, boot, _raw(1), on)
                 assert raised.value.status_code == expected_status
         assert shape_counts.HEARTBEATS.pending()[f"owner_rules.{expected_why}"] == 1
-        apart = [rec for rec in caplog.records if "fastpath heartbeat apart" in rec.getMessage()]
-        assert len(apart) == 1 and apart[0].levelname == "WARNING"
-        assert apart[0].getMessage() == f"fastpath heartbeat apart authorization_id={AUTH_ID} seq=1 why={expected_why}"
-        for forbidden in ("anthropic/test", "output_tokens", "workspace", "key"):
-            assert forbidden not in apart[0].getMessage()
+        assert _ends(caplog) == [expected_why] and "heartbeat_rules_differ" not in caplog.text
 
 
 def test_route_with_rules_on_sends_one_check_for_each_owner_rule_refusal(
@@ -1635,7 +1645,7 @@ def test_route_check_raises_todays_refusal_when_client_fails_answers_nonsense_or
         def broken_lookup(_settings: Settings) -> fd.FrontDoorClient:
             raise RuntimeError("front door lookup failed")
 
-        monkeypatch.setattr(gateway, "_fastpath_front_door", broken_lookup)
+        monkeypatch.setattr(gateway, "_fastpath_checks", broken_lookup)
     elif case == "client_raises":
         class _RaisingClient:
             names_every_row = False
@@ -1670,16 +1680,18 @@ def test_route_check_raises_todays_refusal_when_client_fails_answers_nonsense_or
 
     shape_counts.HEARTBEATS.clear()
     caplog.clear()
-    with caplog.at_level("WARNING", logger="trusted_router.fastpath"), pytest.raises(HTTPException) as raised:
+    with caplog.at_level("INFO", logger="trusted_router"), pytest.raises(HTTPException) as raised:
         _beat(private, boot, _raw(2, output_tokens=10), on)
     assert raised.value.status_code == 409
     assert raised.value.detail == _json("rejection_usage_regression.json")
     word = "differs" if case == "malformed_hold" else "no_verdict"
     assert shape_counts.HEARTBEATS.pending() == {f"owner_rules.{word}": 1, "refused.python.usage_regression": 1}
-    said = [m for m in (rec.getMessage() for rec in caplog.records) if "apart" in m or "differ" in m]
-    assert said == [f"fastpath heartbeat apart authorization_id={AUTH_ID} seq=2 why=no_verdict" if word == "no_verdict" else
-                    f"fastpath.heartbeat_rules_differ authorization_id={AUTH_ID} seq=2 "
-                    "row_before=1 owner_before=unsaid row=usage_regression owner=rejected"]
+    assert _ends(caplog) == [word]
+    said = [m for m in (rec.getMessage() for rec in caplog.records) if "heartbeat_rules_differ" in m]
+    assert said == ([] if word == "no_verdict" else [
+        f"fastpath.heartbeat_rules_differ authorization_id={AUTH_ID} seq=2 "
+        "row_before=1 owner_before=unsaid row=usage_regression owner=rejected"
+    ])
     if case not in {"missing_client", "lookup_raises"}:
         assert check_calls[0] == 1
 
@@ -1744,7 +1756,9 @@ def test_route_with_rules_on_asks_nobody_for_an_unleased_stream(
     assert shape_counts.HEARTBEATS.pending() == {"accepted": 1, "refused.python.usage_regression": 1}
 
 
-def test_route_with_rules_on_adds_no_spanner_read(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_route_with_rules_on_reads_no_row_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A check's client reads the membership, as the other one does, once in
+    FRONT_DOORS_TTL_SECONDS; that read is stood in for here."""
     counts_20 = {**_COUNTS_10, "output_tokens": 20}
 
     def measure(on: bool) -> tuple[int, int]:
@@ -1787,3 +1801,132 @@ def test_route_with_rules_on_adds_no_spanner_read(monkeypatch: pytest.MonkeyPatc
         return (accepted_reads, sql_calls[0])
 
     assert measure(True) == measure(False)
+
+
+def _route(private: Any, boot: Any, raw: bytes, settings: Settings) -> dict[str, Any]:
+    """The whole route, as the gateway's request reaches it."""
+    import asyncio
+
+    request = _request(_boot_auth_header(private, boot, raw))
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    request._receive = receive
+    return asyncio.run(gateway.heartbeat_gateway(request, GatewayHeartbeatRequest.model_validate_json(raw), settings))
+
+
+@pytest.mark.parametrize("case, end", [
+    ("same", "same"),
+    ("no owner", "no_verdict"),
+    ("the token budget", "not_asked"),
+    ("no lease", "not_leased"),
+    ("an unknown authorization", "not_taken"),
+    ("another boot", "not_taken"),
+    ("the kill switch", "not_taken"),
+    ("a row that cannot be read", "failed"),
+    ("a defect in the transaction", "failed"),
+])
+def test_each_heartbeat_has_a_line_as_it_arrives_and_one_as_it_ends(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str, end: str,
+) -> None:
+    on = _rules_settings(rules=True, fields=True)
+    db, private, boot = _store(leased=case != "no lease")
+    kept = {"Before": 0, "Counts": _COUNTS_10, "Endpoint": "anthropic/test"}
+    _use(monkeypatch, None if case == "no owner" else _client(_Door({"Status": "accepted", "Deadline": DEADLINE, "Hold": kept})))
+    raw, signer = _raw(1), private
+    known = AUTH_ID
+    if case == "the token budget":
+        raw = _raw(1, output_tokens=101)
+    elif case == "an unknown authorization":
+        raw, known = json.dumps(json.loads(raw) | {"authorization_id": "gwa-none"}).encode(), "-"
+    elif case == "another boot":
+        signer = _boot("boot-b", "sha256:" + "bb" * 32)[0]
+    elif case == "the kill switch":
+        on, known = on.model_copy(update={"stage_d_heartbeat_enabled": False}), "-"
+    elif case == "a row that cannot be read":
+        db.gateway_authorizations[AUTH_ID]["lease_mark"], known = "settle", "-"
+    elif case == "a defect in the transaction":
+        def broken(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("a defect")
+
+        monkeypatch.setattr("trusted_router.storage_gcp_stage_d.heartbeat_gateway_atomic", broken)
+
+    monkeypatch.setattr(comparison_lines, "_heartbeats", itertools.count(7))
+    monkeypatch.setattr(comparison_lines, "time", SimpleNamespace(time_ns=lambda: 1_788_307_200_123_456_789))
+    with caplog.at_level("INFO", logger="trusted_router"), contextlib.suppress(HTTPException, RuntimeError):
+        _route(signer, boot, raw, on)
+
+    seq = 0 if case in {"the kill switch", "a row that cannot be read"} else 1
+    of = f"of=heartbeat process={comparison_lines.PROCESS} number=7"
+    said = [m for m in (rec.getMessage() for rec in caplog.records) if m.startswith("fastpath.comparison_")]
+    assert said == [
+        f"fastpath.comparison_arrived {of}",
+        f"fastpath.comparison_ended {of} arrived_ms=1788307200123 authorization_id={known} seq={seq} end={end}",
+    ]
+    for private_word in ("anthropic/test", "workspace", "output_tokens"):
+        assert private_word not in "".join(said)
+
+
+def test_heartbeats_are_numbered_by_their_arrival_and_none_is_while_the_rules_are_off(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("INFO", logger="trusted_router"):
+        with comparison_lines.heartbeat(on=True) as first, comparison_lines.heartbeat(on=False) as off:
+            with comparison_lines.heartbeat(on=True) as second:
+                first.end, off.end, second.end = "one", "off", "two"
+    said = [tuple(rec.getMessage().split()[i] for i in (0, 3, -1)) for rec in caplog.records]
+    n = int(said[0][1].removeprefix("number="))
+    assert said == [
+        ("fastpath.comparison_arrived", f"number={n}", f"number={n}"),
+        ("fastpath.comparison_arrived", f"number={n + 1}", f"number={n + 1}"),
+        ("fastpath.comparison_ended", f"number={n + 1}", "end=two"),
+        ("fastpath.comparison_ended", f"number={n}", "end=one"),
+    ]
+
+
+def test_checks_that_fail_stop_no_heartbeat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A front door that fails every check is asked the next heartbeat all the same:
+    what a check finds is not held against it."""
+    counts_20 = {**_COUNTS_10, "output_tokens": 20}
+    sent: list[bool] = []
+
+    def door(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sent.append("Check" in body)
+        if sent[-1]:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"Status": "accepted", "Deadline": DEADLINE, "Hold": {
+            "Before": body["GatewaySeq"] - 1, "Counts": counts_20, "Endpoint": "anthropic/test",
+        }})
+
+    monkeypatch.setattr(gateway, "_fastpath_client", None)
+    monkeypatch.setattr(gateway, "_fastpath_check_client", None)
+    monkeypatch.setattr(gateway, "_new_front_door", lambda _settings: fd.FrontDoorClient(
+        lambda _budget: (DOOR,), timeout_seconds=HANG_GUARD_SECONDS, clock=lambda: STARTED, transport=httpx.MockTransport(door),
+    ))
+    on = _rules_settings(rules=True, fields=True)
+    _db, private, boot = _store(leased=True)
+    _beat(private, boot, _raw(1, output_tokens=20), on)
+    for _ in range(fd.BREAKER_THRESHOLD + 1):
+        with pytest.raises(HTTPException) as raised:
+            _beat(private, boot, _raw(2, output_tokens=10), on)
+        assert raised.value.status_code == 409
+    assert _beat(private, boot, _raw(2, output_tokens=20), on)["accepted"] is True
+    assert sent == [False, *[True] * fd.BREAKER_THRESHOLD, False]
+
+
+def test_an_endpoint_that_the_row_had_before_its_first_heartbeat_is_what_is_compared(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """No admission leaves a row so. Its transaction keeps the endpoint it has, and
+    an owner that keeps the heartbeat's holds another."""
+    db, private, boot = _store(leased=True)
+    db.gateway_authorizations[AUTH_ID]["selected_endpoint_id"] = "anthropic/other"
+    _use(monkeypatch, _client(_Door({"Status": "accepted", "Deadline": DEADLINE, "Hold": {
+        "Before": 0, "Counts": _COUNTS_10, "Endpoint": "anthropic/test",
+    }})))
+    with caplog.at_level("INFO", logger="trusted_router"):
+        assert _beat(private, boot, _raw(1), _rules_settings(rules=True, fields=True))["accepted"] is True
+    assert db.gateway_authorizations[AUTH_ID]["selected_endpoint_id"] == "anthropic/other"
+    assert _ends(caplog) == ["differs"]

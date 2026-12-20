@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -83,16 +84,28 @@ func TestHeartbeatHoldAnswersAcrossAllPaths(t *testing.T) {
 				mesh.handlers["door-a"] = Handler(door, nil)
 				gw := Gateway{Client: client, Base: "http://door-a"}
 
-				call := func(hb HeartbeatOf) HeartbeatAnswer {
+				ask := func(gw Gateway, hb HeartbeatOf) HeartbeatAnswer {
 					t.Helper()
-					if path == "in_process" {
-						return door.Heartbeat(ctx, hb)
-					}
 					ans, err := gw.Heartbeat(ctx, hb)
 					if err != nil {
 						t.Fatalf("gateway heartbeat: %v", err)
 					}
 					return ans
+				}
+				call := func(hb HeartbeatOf) HeartbeatAnswer {
+					t.Helper()
+					switch {
+					case path == "in_process":
+						return door.Heartbeat(ctx, hb)
+					case path == "peer_relay" && hb.Check:
+						// A check goes to the owner alone, so one put to the front
+						// door that cannot reach it is unanswered.
+						if ans := ask(gw, hb); ans.Status != Invalid && !reflect.DeepEqual(ans, HeartbeatAnswer{Status: Retry}) {
+							t.Fatalf("a check whose owner is not reached: %+v", ans)
+						}
+						return ask(Gateway{Client: client, Base: "http://peer-a"}, hb)
+					}
+					return ask(gw, hb)
 				}
 				admit := func(stream bool) (string, Envelope) {
 					t.Helper()
@@ -368,23 +381,59 @@ func TestHeartbeatHoldAnswersAcrossAllPaths(t *testing.T) {
 	}
 }
 
+// A heartbeat's request to a front door and to an owner, and its answer, as they
+// were before Tell, Check and Hold.
+type (
+	heartbeatOfBefore struct {
+		Envelope    string
+		Row         *RowOf `json:",omitempty"`
+		GatewaySeq  int64
+		Hash        []byte
+		Usage       int64
+		Running     int64
+		Echoed      time.Time
+		EchoGranted bool `json:",omitempty"`
+		Basis       []byte
+		Counts      *record.Counts `json:",omitempty"`
+		Endpoint    string         `json:",omitempty"`
+	}
+	ownerHeartbeatBefore struct {
+		Lease, Auth string
+		GatewaySeq  int64
+		Hash        []byte
+		Usage       int64
+		Running     int64
+		Echoed      time.Time
+		EchoGranted bool `json:",omitempty"`
+		Basis       []byte
+		Counts      *record.Counts `json:",omitempty"`
+		Endpoint    string         `json:",omitempty"`
+	}
+	heartbeatAnswerBefore struct {
+		Status   Status
+		Deadline time.Time
+	}
+)
+
+// wantBytesBefore holds that raw is to the letter what a release from before
+// those members writes of what it reads there.
+func wantBytesBefore(t *testing.T, raw string, into any) {
+	t.Helper()
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(into); err != nil {
+		t.Fatalf("%s as %T: %v", raw, into, err)
+	}
+	if want := mustJSON(t, into); strings.TrimSpace(raw) != string(want) {
+		t.Fatalf("%T is sent as\n%s\nand was\n%s", into, raw, want)
+	}
+}
+
 // TestHeartbeatWireUnchangedWithoutTellOrCheck verifies that requests and
 // answers without Tell or Check emit exact legacy bytes, and that older nodes
 // accept them and refuse requests carrying Tell or Check.
 func TestHeartbeatWireUnchangedWithoutTellOrCheck(t *testing.T) {
 	ctx := context.Background()
-
-	// Marshaling without Tell or Check omits both members and Hold.
-	for _, v := range []any{HeartbeatOf{GatewaySeq: 1}, OwnerHeartbeat{GatewaySeq: 1}} {
-		b, err := json.Marshal(v)
-		if err != nil || bytes.Contains(b, []byte("Tell")) || bytes.Contains(b, []byte("Check")) {
-			t.Fatalf("%T without Tell/Check: %s %v", v, b, err)
-		}
-	}
-	ansBytes, err := json.Marshal(HeartbeatAnswer{Status: Accepted, Deadline: start})
-	if err != nil || bytes.Contains(ansBytes, []byte("Hold")) {
-		t.Fatalf("HeartbeatAnswer without Hold: %s %v", ansBytes, err)
-	}
 
 	// Older front door and owner (without Tell or Check in their schemas) accept
 	// requests with neither set and refuse requests with either set.
@@ -402,31 +451,8 @@ func TestHeartbeatWireUnchangedWithoutTellOrCheck(t *testing.T) {
 		t.Cleanup(srv.Close)
 		return srv
 	}
-	var oldDoorReq struct {
-		Envelope    string
-		Row         *RowOf
-		GatewaySeq  int64
-		Hash        []byte
-		Usage       int64
-		Running     int64
-		Echoed      time.Time
-		EchoGranted bool
-		Basis       []byte
-		Counts      *record.Counts
-		Endpoint    string
-	}
-	var oldOwnerReq struct {
-		Lease, Auth string
-		GatewaySeq  int64
-		Hash        []byte
-		Usage       int64
-		Running     int64
-		Echoed      time.Time
-		EchoGranted bool
-		Basis       []byte
-		Counts      *record.Counts
-		Endpoint    string
-	}
+	var oldDoorReq heartbeatOfBefore
+	var oldOwnerReq ownerHeartbeatBefore
 	doorSrv := before(&oldDoorReq, HeartbeatAnswer{Status: Accepted, Deadline: start})
 	ownerSrv := before(&oldOwnerReq, HeartbeatAnswer{Status: Accepted, Deadline: start})
 	gw := Gateway{Client: doorSrv.Client(), Base: doorSrv.URL}
@@ -479,7 +505,7 @@ func TestHeartbeatWireUnchangedWithoutTellOrCheck(t *testing.T) {
 		sealed := sealedAt(t, "node-a", e.Lease, e.Auth)
 		c1 := sampleCounts()
 
-		// Without Tell or Check: neither request nor response has Tell, Check or Hold.
+		// Without Tell or Check, every request and answer is what it was before them.
 		mesh.take()
 		if ans, err := gw.Heartbeat(ctx, HeartbeatOf{
 			Envelope: sealed, GatewaySeq: 2, Hash: digestOf([]byte("b2")), Usage: 7, Running: 12,
@@ -499,13 +525,17 @@ func TestHeartbeatWireUnchangedWithoutTellOrCheck(t *testing.T) {
 		}); err != nil || ans.Status != Stale {
 			t.Fatalf("plain stale: %+v %v", ans, err)
 		}
-		for _, rec := range mesh.take() {
-			if bytes.Contains([]byte(rec.Request), []byte("Tell")) || bytes.Contains([]byte(rec.Request), []byte("Check")) {
-				t.Fatalf("plain %s request leaked Tell/Check: %s", rec.Path, rec.Request)
+		sent := mesh.take()
+		if len(sent) != 6 {
+			t.Fatalf("three heartbeats made %d calls", len(sent))
+		}
+		for _, rec := range sent {
+			if rec.Path == "/v1/heartbeat" {
+				wantBytesBefore(t, rec.Request, &heartbeatOfBefore{})
+			} else {
+				wantBytesBefore(t, rec.Request, &ownerHeartbeatBefore{})
 			}
-			if bytes.Contains([]byte(rec.Response), []byte("Hold")) {
-				t.Fatalf("plain %s response leaked Hold: %s", rec.Path, rec.Response)
-			}
+			wantBytesBefore(t, rec.Response, &heartbeatAnswerBefore{})
 		}
 
 		// With Tell on seq 1 of a fresh hold: Before:0 is present with Counts and Endpoint.

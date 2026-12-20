@@ -56,6 +56,16 @@ func (f *FrontDoor) heartbeatAt(ctx, hops context.Context, env Envelope, req Own
 	return HeartbeatAnswer{}, false
 }
 
+// checkAt asks an owner what it would say of a heartbeat. No stream waits for
+// the answer, so nothing that becomes of it, as of decidedAt, is evidence about
+// the owner, its leases or this front door, and no peer is asked.
+func (f *FrontDoor) checkAt(_, hops context.Context, env Envelope, req OwnerHeartbeat) (HeartbeatAnswer, bool) {
+	octx, cancel, _ := hop(hops, f.cfg.OwnerWait)
+	defer cancel()
+	got, err := f.cfg.Owners.Heartbeat(octx, env.Owner, req)
+	return got, err == nil
+}
+
 // terminalAt sends a terminal to its owner, and if this front door cannot
 // reach it, through a peer within PeerWait; one this node owns goes through
 // none (peer). Both calls end with hops, as a heartbeat's do (heartbeatAt).
