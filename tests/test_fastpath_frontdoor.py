@@ -750,6 +750,29 @@ def test_a_failed_membership_read_is_not_made_again_when_its_warning_is_lost(
     assert doors(1.5) == () and db.reads == 1
 
 
+def test_a_membership_read_is_as_old_as_itself_not_as_its_wait() -> None:
+    """One that waited for another's read to end counts its own from its start, so
+    the next does not read again."""
+    db = _Database()
+    clock = [31.0]
+
+    class Held:
+        """The lock, held by another for 31 seconds."""
+
+        def __enter__(self) -> None:
+            clock[0] += 31.0
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    doors = fd.SpannerFrontDoors(db, clock=lambda: clock[0])
+    free, doors._lock = doors._lock, Held()  # type: ignore[assignment]
+    doors(1.5)
+    doors._lock = free
+    doors(1.5)
+    assert db.reads == 1
+
+
 def test_a_membership_read_that_fails_keeps_the_last_front_doors() -> None:
     db = _Database()
     db.rows = [("10.0.0.1:8080",)]
