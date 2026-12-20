@@ -270,8 +270,8 @@ func rewrite(t *testing.T, db *spanner.Client, id string, columns map[string]any
 func asEnded(t *testing.T, db *spanner.Client, w WonSettle) {
 	t.Helper()
 	rowEnded(t, db, w)
-	run(t, db, spanner.Statement{SQL: `UPDATE tr_reservation SET settled = true, actual_micro = 0, settled_usage_type = @type
-		WHERE authorization_id = @id`, Params: map[string]any{"id": w.Row, "type": w.usageType(t)}})
+	run(t, db, spanner.Statement{SQL: `UPDATE tr_reservation SET settled = true, actual_micro = 0, settled_usage_type = @type,
+		terminal_at = CURRENT_TIMESTAMP() WHERE authorization_id = @id`, Params: map[string]any{"id": w.Row, "type": w.usageType(t)}})
 }
 
 // rowEnded has the row alone so.
@@ -279,7 +279,7 @@ func rowEnded(t *testing.T, db *spanner.Client, w WonSettle) {
 	t.Helper()
 	run(t, db, spanner.Statement{SQL: `UPDATE tr_gateway_authorization AS a SET settled = true, finalization_outcome = 'settled',
 		finalized_cost_microdollars = @cost, gateway_request_id = JSON_VALUE(@payload, '$.gateway_request_id'),
-		settle_origins = ['async_v1'], payload = (SELECT ` + settledPayloadSQL("PARSE_JSON") + ` FROM UNNEST(@rows) AS r)
+		settle_origins = ['async_v1'], terminal_at = CURRENT_TIMESTAMP(), payload = (SELECT ` + settledPayloadSQL("PARSE_JSON") + ` FROM UNNEST(@rows) AS r)
 		WHERE a.authorization_id = @id`, Params: map[string]any{"id": w.Row, "cost": w.Winner.Charge, "payload": w.Payload,
 		"rows": []settledRow{{ID: w.Row, Payload: w.Payload}}}})
 }
@@ -715,9 +715,9 @@ func TestWriteSettlesSaysWhatBecameOfEach(t *testing.T) {
 	if len(kept) != 46 {
 		t.Errorf("%d quarantined, want 46", len(kept))
 	}
-	for i, seq := range map[int]any{22: nil, 0: json.Number("0")} {
+	for _, i := range []int{22, 0} {
 		inPayload(t, db, id(i), func(p map[string]any) {
-			if p["settled"] != true || p["heartbeat_seq"] != seq || p["heartbeat_hash"] != nil {
+			if p["settled"] != true || p["heartbeat_seq"] != json.Number("0") || p["heartbeat_hash"] != nil {
 				t.Errorf("%d: settled with a heartbeat that its columns do not have: %v", i, p)
 			}
 		})
@@ -1270,8 +1270,8 @@ func TestWriteSettlesOfKeysThatChangeUnderIt(t *testing.T) {
 	}
 }
 
-// listening is a store of the database's that tells of each stream's request before it
-// is sent, in the order they are.
+// listening is a store of the database's that tells of each request before it is sent,
+// in the order they are.
 func listening(t *testing.T, db *spanner.Client, hears func(request any)) *Store {
 	t.Helper()
 	name := db.DatabaseName()
@@ -1279,7 +1279,11 @@ func listening(t *testing.T, db *spanner.Client, hears func(request any)) *Store
 		grpc.WithChainStreamInterceptor(storetest.FaultStreamInterceptor(func(_ context.Context, _ string, request any) error {
 			hears(request)
 			return nil
-		}))))
+		}))), option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, request, reply any, conn *grpc.ClientConn,
+		call grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		hears(request)
+		return call(ctx, method, request, reply, conn, opts...)
+	})))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1315,9 +1319,12 @@ func TestWriteSettlesBooksInTheWindowsOfItsTime(t *testing.T) {
 	}
 	// It asks for the time once the claims and the key's rows are its own, and before
 	// it reads what the key has then.
-	claims := slices.IndexFunc(asked, func(sql string) bool { return strings.Contains(sql, " UPDATE tr_gateway_authorization ") })
+	at := func(what string) int {
+		return slices.IndexFunc(asked, func(sql string) bool { return strings.Contains(sql, what) })
+	}
+	claim, reservation := at(" UPDATE tr_gateway_authorization "), at(" UPDATE tr_reservation ")
 	clock, counters := slices.Index(asked, "SELECT CURRENT_TIMESTAMP()"), slices.Index(asked, "read tr_key_limit")
-	if claims < 0 || counters < claims || clock < counters || slices.Index(asked[clock:], "read tr_key_limit") < 0 {
+	if claim < 0 || reservation < claim || counters < reservation || clock < counters || slices.Index(asked[clock:], "read tr_key_limit") < 0 {
 		t.Errorf("it asked, in this order:\n%s", strings.Join(asked, "\n"))
 	}
 	charge := won.Winner.Charge

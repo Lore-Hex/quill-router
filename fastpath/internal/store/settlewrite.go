@@ -158,10 +158,11 @@ type SettleWrites struct {
 // heartbeat writes after the row was admitted
 // (_AUTHORIZATION_HEARTBEAT_FIELDS in
 // src/trusted_router/storage_gcp_request_records.py), each with the column that
-// it wrote it in, as the payload says it. A settle keeps the row's. The 0 of a row
-// that had none is its authorize's, which writes it in the payload too.
+// it wrote it in, as the payload says it. A settle keeps the row's. One that had none
+// has 0 for its sequence if its payload has any, as its authorize wrote it: Python
+// reads no marked row whose payload says another than its column.
 var heartbeatMembers = []heartbeatMember{
-	{"heartbeat_seq", "COALESCE(a.heartbeat_seq, IF(JSON_VALUE(a.payload, '$.heartbeat_seq') = '0', 0, NULL))"},
+	{"heartbeat_seq", "COALESCE(a.heartbeat_seq, IF(JSON_QUERY(a.payload, '$.heartbeat_seq') IS NULL, NULL, 0))"},
 	{"heartbeat_at", timeText("a.heartbeat_at")},
 	{"heartbeat_hash", "a.heartbeat_hash"}, {"started_at", timeText("a.started_at")},
 	{"selected_endpoint_id", "a.selected_endpoint_id"}, {"delivered_usage", "a.delivered_usage"},
@@ -293,7 +294,8 @@ type reservationRow struct {
 // payload, with its request id in its column too, the winner's origin first, if the
 // lease knew one, nothing that only a zero reap writes, and a settled reservation,
 // but for one that its retention has deleted. What admission wrote in its other
-// columns is not compared again. It seeks by authorization_id and reservation_id.
+// columns is not compared again, nor when the two rows are deleted, which the end of an
+// intent changes. It seeks by authorization_id and reservation_id.
 var readSettledSQL = `SELECT a.authorization_id, a.lease_mark IS NOT NULL, a.settled, a.finalization_outcome,
        a.finalized_cost_microdollars, a.workspace_id, a.key_hash, a.lease_id, ` + asWrittenSQL + `,
        JSON_VALUE(a.payload, '$.fastpath_envelope'),
