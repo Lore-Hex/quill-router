@@ -727,6 +727,15 @@ def _requested(snapshot: RoutingSnapshotV3, raws: list[str]) -> Any:
     return (ids, overrides) if ids else 400
 
 
+def test_sponsored_pricing_is_resolved_by_the_control_plane(live) -> None:
+    snapshot, _inputs = live
+    model = "stealth/eliza-quark"
+    entry = next(row for row in snapshot.requested_models if row.id == model)
+    assert entry.expands_to == (model,)
+    assert not entry.private_proxy and entry.refused_status is None
+    assert _requested(snapshot, [model]) == ([model], {})
+
+
 def test_each_requested_model_means_what_routing_says(live, settings) -> None:
     snapshot, _inputs = live
     from trusted_router.catalog_energy import renewable_provider_slugs

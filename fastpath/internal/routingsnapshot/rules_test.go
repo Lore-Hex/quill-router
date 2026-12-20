@@ -24,6 +24,24 @@ func baseRequest() Request {
 	}
 }
 
+// The publisher lists sponsored models with identity expansion. The edge
+// must delegate before it can issue a zero-cap streaming authorization.
+func TestIdentityExpansionPassesStreamsToPython(t *testing.T) {
+	s := goldenSnapshot(t)
+	req := baseRequest()
+	req.Stream = ptr(true)
+	if got := s.Evaluate(req); got.Outcome != Answered {
+		t.Fatalf("unlisted model: %+v", got)
+	}
+	s.RequestedModels = append(s.RequestedModels, RequestedModel{ID: req.Model, ExpandsTo: []string{req.Model}})
+	if err := s.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Evaluate(req); got.Outcome != PassToPython || !strings.HasPrefix(got.Reason, "requested model ") {
+		t.Fatalf("identity expansion: %+v", got)
+	}
+}
+
 // TestThePassRules: each rule that sends a request to Python, beside a
 // positive control that differs only in the fact the rule is about and is
 // answered or refused by Go.
