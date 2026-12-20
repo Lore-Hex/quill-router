@@ -85,9 +85,21 @@ def compare(checkout: str) -> tuple[str, str, list[str]]:
     return ours, mains, changed
 
 
-def newest_change() -> str:
-    """The command that names main's newest commit that changed PATHS, in a clone that has main's history."""
-    return f"git log -1 --format=%H origin/main -- {' '.join(PATHS)}"
+def source(repository: str) -> str:
+    """Where GitHub has the repository, for a fetch: by its address, and by no remote of a clone's."""
+    return f"https://github.com/{repository}.git"
+
+
+def newest_change(of: str) -> str:
+    """The command that names main's newest commit that changed PATHS. It asks the fetch that it
+    made itself, and no branch of the clone, which a fetch need not move; it names the paths from
+    the clone's top, wherever in the clone it is run; and in a clone that lacks a part of the
+    history, where another commit would look the newest, it prints nothing."""
+    paths = " ".join(f":/{path}" for path in PATHS)
+    return (
+        'test "$(git rev-parse --is-shallow-repository)" = false && '
+        f"git fetch --no-tags {of} {REF} && git log -1 --format=%H FETCH_HEAD -- {paths}"
+    )
 
 
 def its_run(repository: str) -> str:
@@ -105,15 +117,18 @@ def what_now(repository: str) -> str:
     return (
         "This plan is not applied, and this run starts no other.\n"
         "What main has at these paths is applied by main's own run: the run of this workflow that the push of "
-        "main's newest commit that changed them started. That commit, in a clone that has main's history "
-        "(git fetch origin main):\n"
-        f"  {newest_change()}\n"
+        "main's newest commit that changed them started. That commit, by a command that prints nothing in a "
+        "clone that lacks a part of main's history:\n"
+        f"  {newest_change(source(repository))}\n"
         "Its run, and how it ended:\n"
         f"  {its_run(repository)}\n"
-        "If that run ended in success, nothing is left to do. If it has not ended, look again when it has. "
-        "If it ended otherwise, start it again, which restricts it as that commit's title did:\n"
+        "If that run ended in success, nothing is left to do. If it has not ended, or none is listed, look "
+        "again later, from the first command on. If it ended otherwise, name the commit once more, by the first "
+        "command, and only if it is the same commit still, start that run again, which restricts it as that "
+        "commit's title did:\n"
         f"  {again(repository)}\n"
-        "Start no other run again for this. If that commit has no run, infra/README.md says what applies main."
+        "Start no other run again for this, and none in the place of a run that is not listed: infra/README.md "
+        "says when a push made no run, and what applies main then."
     )
 
 
