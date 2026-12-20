@@ -75,6 +75,7 @@ from trusted_router.provider_contracts import (
     PHALA_QWEN_EMBED,
     PHALA_QWEN_NATIVE,
     PREPAID_PROVIDER_HOLD_REASONS,
+    STEALTH_ELIZA_QUARK,
     STEALTH_RED_DOLPHIN,
     SYSTEM_ONE_ROUTES,
     baseten_systemone_model_reviewed,
@@ -970,7 +971,7 @@ def _ingested_models_and_endpoints(
             continue
         # Neither a stale snapshot nor a third-party listing can publish
         # preview identities. Only the checked native manifest below can.
-        if model_id.startswith("onton/") or model_id == STEALTH_RED_DOLPHIN:
+        if model_id.startswith("onton/") or model_id in {STEALTH_ELIZA_QUARK, STEALTH_RED_DOLPHIN}:
             continue
         raw_endpoints = [e for e in (raw_model.get("endpoints") or []) if isinstance(e, dict)]
         if not raw_endpoints:
@@ -1469,7 +1470,9 @@ def _supplemental_provider_models_and_endpoints(
                 or raw_model.get("routable") is not True or manifest_supported_parameters(raw_model) != ("max_tokens",)
             ):
                 continue
-            if feed != "onton" and (model_id.startswith("onton/") or model_id == STEALTH_RED_DOLPHIN):
+            if feed != "onton" and (
+                model_id.startswith("onton/") or model_id in {STEALTH_ELIZA_QUARK, STEALTH_RED_DOLPHIN}
+            ):
                 continue
             if feed == "onton" and (
                 provider_model_operator_held(feed, model_id, upstream_id)
@@ -1486,8 +1489,8 @@ def _supplemental_provider_models_and_endpoints(
             if feed == "onton":
                 # Do not carry native IDs, display names or release links into
                 # endpoints, authorization metadata or public model pages.
-                model_id = upstream_id = STEALTH_RED_DOLPHIN
-                raw_model = {**raw_model, "display_name": "Red Dolphin", "documentation": None}
+                model_id = upstream_id = STEALTH_ELIZA_QUARK
+                raw_model = {**raw_model, "display_name": "Eliza Quark", "documentation": None}
             if feed == "cohere" and (upstream_id not in COHERE_COMMAND_NATIVE
                                      or model_id != "cohere/" + upstream_id
                                      or raw_model.get("endpoints") != ["chat/completions"]

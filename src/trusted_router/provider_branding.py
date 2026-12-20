@@ -131,8 +131,8 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
                    ("Terms of service", "https://www.lyber.ai/terms/")),
     ),
     "stealth": ProviderBrand(
-        "https://trustedrouter.com/models/stealth/red-dolphin",
-        description="Red Dolphin is an Open preview for text chat and streaming. The upstream provider is undisclosed.",
+        "https://trustedrouter.com/models/stealth/eliza-quark",
+        description="Eliza Quark is a provider-sponsored Open preview. Text chat and streaming are free.",
     ),
     "negbeta": ProviderBrand(
         "https://negbeta.com/",
