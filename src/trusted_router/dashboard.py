@@ -370,6 +370,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/docs/freefall",
     "/docs/open-multi-agent",
     "/docs/capy",
+    "/docs/claude-desktop",
     "/docs/cut-llm-api-costs",
     "/llm-gateway-pricing",
     "/terms",
@@ -1880,6 +1881,23 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Does Capy charge for tokens served through TrustedRouter?",
              "No. Capy doesn't charge for tokens served by your own connection; TrustedRouter "
              "bills them. Cloud threads still need a Capy plan or credits for machine time."),
+        ),
+    ),
+    "docs/claude-desktop": PublicPage(
+        template="public/claude_desktop_docs.html",
+        title="Claude Desktop with TrustedRouter: gateway setup",
+        description="Point Claude Desktop's Chat, Cowork and Code sessions at TrustedRouter as an LLM gateway, with per-key spend limits and one bill.",
+        faq_items=(
+            ("How do I use TrustedRouter in Claude Desktop?",
+             "Turn on Developer mode, open Developer, Configure Third-Party Inference, and choose Gateway. "
+             "Set the gateway base URL to https://api.trustedrouter.com without /v1, paste a TrustedRouter key, "
+             "use the bearer auth scheme with a static API key, then choose Apply Changes and Save & Restart."),
+            ("Which models work in Claude Desktop through TrustedRouter?",
+             "Claude models only, such as anthropic/claude-sonnet-5.5. Claude Desktop's gateway mode speaks the "
+             "Anthropic Messages API, and its model picker lists only Claude model IDs."),
+            ("Is this the same as the Claude Code setup?",
+             "No. Claude Code in a terminal reads ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN. Claude Desktop "
+             "takes the same base URL and key in its third-party inference settings."),
         ),
     ),
     "llm-gateway-pricing": PublicPage(
@@ -6765,7 +6783,9 @@ def _llms_make_one_call(domain: str) -> list[str]:
             "https://api.trustedrouter.com/v1 and swap OPENROUTER_API_KEY for "
             "TRUSTEDROUTER_API_KEY. HTTP-Referer and X-Title work the same way (app "
             f"attribution). Check model IDs in the [model catalog](https://{domain}/models) "
-            f"and the [OpenRouter migration guide](https://{domain}/docs/migrate-from-openrouter)."
+            f"and the [OpenRouter migration guide](https://{domain}/docs/migrate-from-openrouter#model-ids): "
+            "many IDs carry over unchanged, but some differ in punctuation, author prefix "
+            "or version suffix, and some OpenRouter models are not offered."
         ),
         (
             "- OpenCode: built-in provider. Set TRUSTEDROUTER_API_KEY and run "
@@ -7107,8 +7127,14 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         "provider openai with a baseURL, per-agent models and an egress allowlist.",
         f"- [Capy with TrustedRouter](https://{domain}/docs/capy): "
         "custom endpoint setup for the hosted agent platform, adding models by ID, and privacy pools.",
+        f"- [Claude Desktop with TrustedRouter](https://{domain}/docs/claude-desktop): "
+        "gateway setup for Chat, Cowork and Code sessions, Claude models and the 1M context window.",
         f"- [Cut LLM API costs](https://{domain}/docs/cut-llm-api-costs): "
         "cheaper models, fallback, quality escalation, prompt caching, and Batch examples.",
+        f"- [Upfront reservation and 402 errors](https://{domain}/docs#upfront-reservation): "
+        "each request holds credit for its estimated input plus its output-token "
+        "limit (up to 16,384 tokens) before it runs and releases the unused part afterwards. An agent that "
+        "sends a large max_tokens on a low balance gets 402; lower the limit or add credits.",
         "",
     ]
 

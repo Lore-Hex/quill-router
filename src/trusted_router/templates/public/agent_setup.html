@@ -31,6 +31,7 @@
             <tr><td><a href="/docs/capy">Capy</a></td><td><code>{{ api_base_url }}</code></td><td>Add a custom endpoint in Settings → Models, choose Test, then add unlisted models by ID.</td></tr>
             <tr><td>OpenAI compatible</td><td><span class="mono">{{ api_base_url }}</span></td><td>Chat Completions, Responses, models, and most agents</td></tr>
             <tr><td><a href="/docs/claude-code">Claude Code</a></td><td><span class="mono">https://api.trustedrouter.com</span></td><td>Set <span class="mono">ANTHROPIC_BASE_URL</span> to this URL and <span class="mono">ANTHROPIC_AUTH_TOKEN</span> to your TrustedRouter key.</td></tr>
+            <tr><td><a href="/docs/claude-desktop">Claude Desktop</a></td><td><span class="mono">https://api.trustedrouter.com</span></td><td>Turn on Developer mode, configure a Gateway in Third-Party Inference, and paste your TrustedRouter key.</td></tr>
             <tr><td>Anthropic compatible</td><td><span class="mono">https://api.trustedrouter.com</span></td><td>Anthropic SDK Messages calls</td></tr>
             <tr><td>EU regional</td><td><span class="mono">https://api-europe-west4.quillrouter.com/v1</span></td><td>Europe-focused gateway and routing</td></tr>
             <tr><td>Permanent alias</td><td><span class="mono">https://api.quillrouter.com/v1</span></td><td>Existing integrations using the original hostname</td></tr>
@@ -62,9 +63,10 @@ export ANTHROPIC_BASE_URL="https://api.trustedrouter.com"</code></pre>
   -d '{
     "model": "trustedrouter/zdr",
     "messages": [{"role": "user", "content": "Reply with PONG only."}],
-    "max_tokens": 4
+    "max_tokens": 512
   }'</code></pre>
       <p>A <span class="mono">PONG</span> response confirms your key and a successful Chat Completions request. Next, validate your agent’s streaming and tool-call workflow with your chosen model.</p>
+      <p id="smoke-test-tokens">Leave the output limit generous in a smoke test. A routing pool can pick a reasoning model, which spends output tokens thinking before it answers, so a limit of a few tokens can return an empty reply with <span class="mono">finish_reason: "length"</span>. You pay for the tokens used, not the limit. To test with a tight limit, name a model that does not reason.</p>
       <p class="muted">After PONG, compare current routes on the <a href="/leaderboard">live leaderboard</a> and verify longer-term behavior in the <a href="/benchmarks/reports">monthly benchmark reports</a>.</p>
     </div>
   </div>
