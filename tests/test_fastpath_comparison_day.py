@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -193,3 +194,11 @@ def test_it_reads_the_lines_that_the_router_writes(monkeypatch: pytest.MonkeyPat
     totals.flush()
     (process, (line,)), = comparison_day.read(said, "heartbeat")[0].items()
     assert process == shape_counts.PROCESS and line.totals == {"arrived": 2, "same": 1} and line.open == 1 and not line.last
+
+
+def test_the_edges_ends_that_have_a_line_are_the_ones_it_asks_for() -> None:
+    source = (SCRIPT.parents[2] / "fastpath" / "internal" / "edge" / "settle.go").read_text(encoding="utf-8")
+    body = source.split("func settleApart(", 1)[1].split("\n}\n", 1)[0]
+    (cases,) = re.findall(r"case (.+):", body)
+    assert tuple(re.findall(r'"(\w+)"', cases)) == comparison_day.APART["settle"]
+    assert f"metric={comparison_day.METRIC['settle']} " in source and comparison_day.APART_LINE["settle"] + " process=" in source

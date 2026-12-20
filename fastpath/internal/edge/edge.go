@@ -623,9 +623,9 @@ func (b *endAtLength) Read(p []byte) (int, error) {
 }
 
 // Run polls the routing snapshot and the edge policy and runs the shadow
-// comparator, the decide shadow and the decide path (their decide copies
-// and counts), each on its own goroutine, until ctx ends; with none
-// configured it returns at once. ServeHTTP never waits for any.
+// comparator, the decide shadow, the decide path (their decide copies and
+// counts) and the settles' counts, each on its own goroutine, until ctx ends;
+// with none configured it returns at once. ServeHTTP never waits for any.
 func (e *Edge) Run(ctx context.Context) {
 	var runs []func(context.Context)
 	if e.poller != nil {

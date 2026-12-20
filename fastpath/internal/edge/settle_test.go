@@ -1703,7 +1703,7 @@ type failingReader struct{}
 func (failingReader) Read([]byte) (int, error) { return 0, errors.New("read broke") }
 func (failingReader) Close() error             { return nil }
 
-func TestSettleTwoLinesInEveryWayARequestEnds(t *testing.T) {
+func TestSettleHasOneEndInEveryWayARequestEnds(t *testing.T) {
 	base := settleVectorNamed(t, "chat_stream_minimal")
 
 	t.Run("unreadable body returns 400 and logs failed.body", func(t *testing.T) {
@@ -2256,6 +2256,21 @@ func TestSettleTotalsAreWholeInEachLine(t *testing.T) {
 		}
 		h.assertPairs(t)
 	})
+}
+
+// TestSettleEndsThatHaveALine: one that was not compared though it was in the
+// comparison's scope is looked up by its authorization, so it has a line. One that
+// was compared, that the edge answered, or that is out of scope has its count alone.
+func TestSettleEndsThatHaveALine(t *testing.T) {
+	for word, want := range map[string]bool{
+		"undecided": true, "unanswered": true, "lost": true, "expired": true, "no_verdict": true,
+		"gap.not_let_in": true, "gap.other": true, "failed.busy": true, "failed.panic": true,
+		"same": false, "differs": false, "answered": false, "asked.retry": false, "passed.not_marked": false, "": false,
+	} {
+		if got := settleApart(word); got != want {
+			t.Errorf("%q has a line: %v, want %v", word, got, want)
+		}
+	}
 }
 
 // TestSettleTotalsKeepTheirLineShort: however many words there are, a line has

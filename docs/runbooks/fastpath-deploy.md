@@ -568,49 +568,21 @@ After deploying:
 - Confirm clean policy polls on the nodes (`fastpath_journal` has no policy
   parse errors) and no open `TR Fast path` alert.
 
-### 3. New nodes for updated stop timeouts
+### 3. Every node stops after its requests
 
-Running nodes ignore changes to `metadata_startup_script`
-(`ignore_changes = [metadata_startup_script]` in `infra/fastpath.tf`). Once
-`infra/fastpath_node_startup.sh.tftpl` raises `TimeoutStopSec` past the live
-window, `HandOff`, `Stopping`, and the drain, and
-`infra/fastpath_edge_backend.tf` raises `connection_draining_timeout_sec` to
-match, replace the nodes under new names in `infra/fastpath.tf`.
+A settle may take 24 s, so a node that stops waits longer than that for its requests
+(`Stopping`), its unit for longer than that (`TimeoutStopSec`), and the balancer
+drains it for as long. A running node keeps the startup script it was made with
+(`ignore_changes = [metadata_startup_script]` in `infra/fastpath.tf`), so the unit's
+part came with the nodes made for step 8 (19 and 20). Confirm it on each node that
+serves, and replace one that says less, as 17 and 18 were:
 
-Before replacing:
+```bash
+systemctl show fastpath -p TimeoutStopUSec
+gcloud compute backend-services describe tr-fastpath-edge-backend --global --project=quill-cloud-proxy --format='value(connectionDraining.drainingTimeoutSec)'
+```
 
-- Inspect the running nodes' startup script and note any pilot watch or audit
-  scripts running from `/var/tmp` (`scripts/fastpath/pilot/`):
-
-  ```bash
-  gcloud compute instances describe NODE --zone=ZONE --project=quill-cloud-proxy \
-    --format='value(metadata.startup-script)' | grep -E 'TimeoutStopSec='
-  ```
-
-Procedure and checks after each sub-step:
-
-1. Add the new nodes in `infra/fastpath.tf` and raise
-   `connection_draining_timeout_sec` in `infra/fastpath_edge_backend.tf`;
-   merge and let `.github/workflows/infra-apply.yml` apply (run a second
-   apply if the instance group membership needs it, as in "Turning the edge
-   on").
-2. Verify each new node shows the updated `TimeoutStopSec`, runs the pinned
-   binary, answers `fastpathctl -database ... node ADDRESS` with
-   `"State": "serving"` and `"Live": true`, and reports `HEALTHY` in
-   `gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy`.
-3. Move any pilot watches and `pilot-audit-hourly.sh` to a new node as in
-   "Turning the edge on".
-4. Drain each old node one at a time: send `sudo systemctl kill -s USR1 fastpath`,
-   wait for `fastpathctl -database ... node OLD_ADDRESS` to exit `0`, wait for
-   `tr-fastpath-edge-backend` to report it `UNHEALTHY`, and wait 24 s more
-   (the authorize and settle route timeout).
-5. List the drained old nodes in `local.fastpath_edge_retiring`
-   (`infra/fastpath_edge_backend.tf`) and apply so they leave the backend
-   service.
-6. Remove the old nodes from `infra/fastpath.tf` and `local.fastpath_edge_retiring`
-   with a second hand `terraform apply` (the automated `infra-apply.yml`
-   workflow refuses deletes). Confirm only the new nodes remain `HEALTHY` in
-   `tr-fastpath-edge-backend`.
+Both are a minute (`1min`, `60`).
 
 ### 4. The watchdog, the URL map script, alerts, and the zero-weight route
 
