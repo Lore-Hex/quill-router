@@ -6780,7 +6780,9 @@ def _llms_make_one_call(domain: str) -> list[str]:
             "https://api.trustedrouter.com/v1 and swap OPENROUTER_API_KEY for "
             "TRUSTEDROUTER_API_KEY. HTTP-Referer and X-Title work the same way (app "
             f"attribution). Check model IDs in the [model catalog](https://{domain}/models) "
-            f"and the [OpenRouter migration guide](https://{domain}/docs/migrate-from-openrouter)."
+            f"and the [OpenRouter migration guide](https://{domain}/docs/migrate-from-openrouter#model-ids): "
+            "many IDs carry over unchanged, but some differ in punctuation, author prefix "
+            "or version suffix, and some OpenRouter models are not offered."
         ),
         (
             "- OpenCode: built-in provider. Set TRUSTEDROUTER_API_KEY and run "
@@ -7126,6 +7128,10 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         "gateway setup for Chat, Cowork and Code sessions, Claude models and the 1M context window.",
         f"- [Cut LLM API costs](https://{domain}/docs/cut-llm-api-costs): "
         "cheaper models, fallback, quality escalation, prompt caching, and Batch examples.",
+        f"- [Upfront reservation and 402 errors](https://{domain}/docs#upfront-reservation): "
+        "each request holds credit for its estimated input plus its output-token "
+        "limit (up to 16,384 tokens) before it runs and releases the unused part afterwards. An agent that "
+        "sends a large max_tokens on a low balance gets 402; lower the limit or add credits.",
         "",
     ]
 
