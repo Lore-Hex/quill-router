@@ -119,13 +119,32 @@ def test_a_day_is_summed_by_each_windows_last_complete_line() -> None:
     # A node that took the key read a window again: it counts once, by the later
     # line, wherever in the read that line is. And the windows on to the
     # close-off's read: the next day's settles.
-    closed = _day(_window(20, settles=13, written=900), _window(1440, settles=7), _window(1450, settles=9), through=1455)
+    closed = _day(
+        _window(20, settles=10, harmless=2, written=900),
+        _window(1440, settles=7),
+        _window(1450, settles=9),
+        through=1455,
+    )
     assert closed["windows"] == 146 and closed["missing"] == [] and closed["faults"] == []
     assert closed["from"] == "2026-12-19T10:30:00Z" and closed["through"] == "2026-12-20T10:40:00Z"
-    assert closed["sums"]["settles"] == 1443 + 16
+    assert closed["sums"]["settles"] == 1440 + 16
+    assert closed["sums"]["harmless"] == 2 and closed["sums"]["equal"] == 1440 + 16 - 2
     # What there is, is of the twenty-four hours' windows alone.
-    assert closed["in_day"] == {"settles": 1443, "compared": 1443, "timed": 1443, "short_timed": 0}
-    assert closed["of"] == 1443 and closed["late"] == 0
+    assert closed["in_day"] == {"settles": 1440, "compared": 1440, "timed": 1440, "short_timed": 0}
+    assert closed["of"] == 1440 and closed["late"] == 0
+    # Input order does not change which complete line is chosen.
+    reordered = close_off.close_windows(
+        close_off.read_windows([
+            _window(20, settles=10, harmless=2, written=900),
+            *(_window(minutes, settles=10) for minutes in range(0, 1440, 10)),
+            _window(1440, settles=7),
+            _window(1450, settles=9),
+        ]),
+        start=DAY,
+        through=_at(1455),
+        day_end=_at(1440),
+    )
+    assert reordered == closed
 
 
 def test_a_day_is_twenty_four_hours_of_whole_windows_and_has_a_thousand_compared() -> None:
@@ -400,6 +419,225 @@ def test_two_lines_of_one_window_and_one_time_are_one_or_refused() -> None:
             close_off.read_windows([_window(0, entry=at), other])
 
 
+def test_contradictory_readings_of_one_window_are_refused() -> None:
+    """Two complete lines for one window cannot disagree on pack-derived or
+    short-record counts, and an incomplete line cannot exceed what a complete
+    line allows."""
+    # Reviewer Finding 1: an earlier failing reading and a later clean reading.
+    slow = _window(0, settles=1010, over_30s=11, p99_ms=31_000, max_ms=31_000, written=10)
+    fast = _window(0, settles=1010, over_30s=0, p99_ms=10, max_ms=10, written=700)
+    assert _close([slow], through=5, of=1000)["faults"] == [
+        "11 of 1000 were ready after 30 seconds: more than a hundredth"
+    ]
+    with pytest.raises(close_off.Refused, match="complete lines disagree"):
+        close_off.read_windows([slow, fast])
+    # Reversed timestamps are refused just the same.
+    fast_first = _window(0, settles=1010, over_30s=0, p99_ms=10, max_ms=10, written=10)
+    slow_second = _window(0, settles=1010, over_30s=11, p99_ms=31_000, max_ms=31_000, written=700)
+    with pytest.raises(close_off.Refused, match="complete lines disagree"):
+        close_off.read_windows([fast_first, slow_second])
+
+    # Direct close_windows calls also refuse contradictions without read_windows.
+    first_parsed = close_off.read_windows([slow])[DAY][0]
+    second_parsed = close_off.read_windows([fast])[DAY][0]
+    with pytest.raises(close_off.Refused, match="complete lines disagree"):
+        close_off.close_windows({DAY: [first_parsed, second_parsed]}, start=DAY, through=_at(5), of=1000)
+
+    # Disagreement on every other immutable field between two complete lines is refused.
+    for first_line, second_line in (
+        (_window(0, settles=10, written=10), _window(0, settles=13, written=700)),
+        (_window(0, reaps=1, written=10), _window(0, reaps=0, written=700)),
+        (_window(0, refunds=1, written=10), _window(0, refunds=0, written=700)),
+        (_window(0, releases=1, written=10), _window(0, releases=0, written=700)),
+        (_window(0, untimed=1, written=10), _window(0, untimed=0, written=700)),
+        (_window(0, settles=1010, over_30s=1, over_2m=1, p99_ms=10, max_ms=120_001, written=10),
+         _window(0, settles=1010, over_30s=1, over_2m=0, p99_ms=10, max_ms=120_000, written=700)),
+        (_window(0, settles=1010, p99_ms=10, max_ms=20, written=10),
+         _window(0, settles=1010, p99_ms=20, max_ms=20, written=700)),
+        (_window(0, settles=1010, p99_ms=10, max_ms=10, written=10),
+         _window(0, settles=1010, p99_ms=10, max_ms=20, written=700)),
+        # Reclassifying late full settles as load-generator shorts cannot erase a latency fault.
+        (_window(0, settles=1010, over_30s=11, p99_ms=31_000, max_ms=31_000, written=10),
+         _window(0, settles=1010, over_30s=11, short=11, short_load=11, short_timed=11, short_over_30s=11,
+                 p99_ms=31_000, max_ms=31_000, written=700)),
+        (_window(0, settles=20, short=2, short_load=2, short_timed=2, written=10),
+         _window(0, settles=20, short=2, short_load=1, short_timed=2, written=700)),
+        (_window(0, settles=20, untimed=2, short=2, short_load=2, short_timed=0, written=10),
+         _window(0, settles=20, untimed=2, short=2, short_load=2, short_timed=1, written=700)),
+    ):
+        with pytest.raises(close_off.Refused, match="complete lines disagree"):
+            close_off.read_windows([first_line, second_line])
+
+    # Fields that depend on Python's rows or per-node alert rate limiting may differ between complete lines.
+    assert _close(
+        [_window(0, settles=20, harmless=3, written=10), _window(0, settles=20, harmless=0, written=700)],
+        through=5, of=10,
+    )["faults"] == []
+    row_settled = _close(
+        [_window(0, settles=20, row_missing=2, written=10), _window(0, settles=20, written=700)],
+        through=5, of=10,
+    )
+    assert row_settled["explain"] == [{"window": "2026-12-19T10:30:00Z", "field": "row_missing", "most": 2}]
+    rate_limited = _close(
+        [
+            _window(0, settles=20, over_30s=1, over_2m=1, untold=1, written=10),
+            _window(0, settles=20, over_30s=1, over_2m=1, untold=0, written=700),
+        ],
+        through=5, of=10,
+    )
+    assert "over_2m=1" in rate_limited["faults"]
+
+    # An incomplete line whose observed counts exceed what the complete line permits is refused.
+    for inc_line, full_line in (
+        (_window(0, complete=False, settles=1010, over_30s=11, p99_ms=31_000, max_ms=31_000, written=1), fast),
+        (_window(0, complete=False, settles=25, written=1), _window(0, settles=20, written=700)),
+        (_window(0, complete=False, settles=10, reaps=2, written=1), _window(0, settles=20, reaps=1, written=700)),
+        (_window(0, complete=False, settles=10, refunds=2, written=1), _window(0, settles=20, refunds=1, written=700)),
+        (_window(0, complete=False, settles=10, releases=2, written=1), _window(0, settles=20, releases=1, written=700)),
+        (_window(0, complete=False, settles=10, untimed=2, written=1), _window(0, settles=20, untimed=1, written=700)),
+        (_window(0, complete=False, settles=10, max_ms=50, p99_ms=50, written=1),
+         _window(0, settles=20, max_ms=40, p99_ms=40, written=700)),
+        (_window(0, complete=False, settles=10, short=3, short_load=3, short_timed=3, written=1),
+         _window(0, settles=20, short=2, short_load=2, short_timed=2, written=700)),
+        # More on-time settles in the incomplete reading than in the complete reading.
+        (_window(0, complete=False, settles=10, over_30s=0, written=1),
+         _window(0, settles=15, over_30s=6, p99_ms=30_000, max_ms=30_000, written=700)),
+        # More 30s-to-2m settles in the incomplete reading than in the complete reading.
+        (_window(0, complete=False, settles=10, over_30s=5, over_2m=0, p99_ms=30_000, max_ms=30_000, written=1),
+         _window(0, settles=20, over_30s=6, over_2m=2, p99_ms=120_001, max_ms=120_001, written=700)),
+        # More Python short settles, untimed short settles, or on-time short settles.
+        (_window(0, complete=False, settles=10, short=2, short_load=0, short_timed=2, written=1),
+         _window(0, settles=20, short=3, short_load=2, short_timed=3, written=700)),
+        (_window(0, complete=False, settles=10, untimed=2, short=2, short_load=2, short_timed=0, written=1),
+         _window(0, settles=20, untimed=2, short=3, short_load=3, short_timed=2, written=700)),
+        (_window(0, complete=False, settles=10, over_30s=0, short=2, short_load=2, short_timed=2, short_over_30s=0, written=1),
+         _window(0, settles=20, over_30s=3, short=3, short_load=3, short_timed=3, short_over_30s=2, written=700)),
+        # More non-short settles counted in the incomplete reading than the complete reading permits.
+        (_window(0, complete=False, settles=1010, compared=1010, equal=1010, over_30s=11,
+                 p99_ms=31_000, max_ms=31_000, written=1),
+         _window(0, settles=1010, over_30s=11, short=11, short_load=11, short_timed=11, short_over_30s=11,
+                 p99_ms=31_000, max_ms=31_000, written=700)),
+        # All timed settles seen in incomplete reading, yet p99_ms disagrees.
+        (_window(0, complete=False, settles=1010, compared=500, equal=500, p99_ms=20, max_ms=20, written=1),
+         _window(0, settles=1010, p99_ms=10, max_ms=20, written=700)),
+        # Incomplete p99_ms requires more high samples than the complete p99_ms allows.
+        (_window(0, complete=False, settles=500, p99_ms=20_000, max_ms=20_000, written=1),
+         _window(0, settles=550, p99_ms=10, max_ms=20_000, written=700)),
+        # Incomplete p99_ms requires more low samples than the complete p99_ms allows.
+        (_window(0, complete=False, settles=999, p99_ms=10, max_ms=10, written=1),
+         _window(0, settles=1000, over_30s=11, p99_ms=30_000, max_ms=30_000, written=700)),
+    ):
+        with pytest.raises(close_off.Refused, match="incomplete line"):
+            close_off.read_windows([inc_line, full_line])
+
+    # Valid incomplete readings that the real producer can write are accepted:
+    # 1. Fewer settles and late settles before the complete reading.
+    assert _close(
+        [
+            _window(0, complete=False, settles=500, over_30s=5, p99_ms=30_000, max_ms=30_000, written=1),
+            _window(0, settles=1010, over_30s=10, p99_ms=30_000, max_ms=30_000, written=700),
+        ],
+        through=5, of=1000,
+    )["faults"] == []
+    # 2. A smaller prefix of slow settles can legitimately have a higher p99_ms than the full window.
+    assert _close(
+        [
+            _window(0, complete=False, settles=10, over_30s=10, p99_ms=40_000, max_ms=40_000, written=1),
+            _window(0, settles=1010, over_30s=10, p99_ms=10, max_ms=40_000, written=700),
+        ],
+        through=5, of=1000,
+    )["faults"] == []
+    # 3. settlesOf times a page before compare/count classifies its short records.
+    assert _close(
+        [
+            _window(0, complete=False, settles=10, compared=0, equal=0, over_30s=10, p99_ms=30_000, max_ms=30_000, written=1),
+            _window(0, settles=1020, over_30s=10, short=10, short_load=10, short_timed=10, short_over_30s=10,
+                    p99_ms=10, max_ms=30_000, written=700),
+        ],
+        through=5, of=1000,
+    )["faults"] == []
+    # 4. A later interrupted reread during lookback after a complete reading.
+    assert _close(
+        [
+            _window(0, settles=1010, p99_ms=10, max_ms=20, written=10),
+            _window(0, complete=False, settles=200, p99_ms=10, max_ms=20, written=700),
+        ],
+        through=5, of=1000,
+    )["faults"] == []
+
+
+def test_p99_bucket_endpoints_match_the_go_histogram_and_refuse_other_values() -> None:
+    """When p99_ms is less than max_ms it must be one of the Go histogram's
+    bucket upper endpoints, parsed directly from compare.go."""
+    source = (ROOT / "fastpath" / "internal" / "auditor" / "compare.go").read_text(encoding="utf-8")
+    buckets_match = re.search(r"buckets\s+\[([0-9]+)\]int64", source)
+    assert buckets_match
+    num_buckets = int(buckets_match.group(1))
+    p99_source = source[source.index("func (h *timingHist) p99Ms() int64"):]
+    switch_match = re.search(r"switch\s*\{(.*?)\n\t\t\}\n\t\treturn min\(upper, maxV\)", p99_source, re.DOTALL)
+    assert switch_match
+    arms = re.findall(r"(case [^:]+|default):\s*\n\s*([^\n]+)", switch_match.group(1))
+    assert arms and arms[-1] == ("default", "return maxV")
+    # Every case line in the switch must be parsed so a new tier in Go fails here.
+    assert len(arms) == len(re.findall(r"\b(?:case|default)\b", switch_match.group(1)))
+    rules: list[tuple[int, int, int, int]] = []
+    for cond, stmt in arms[:-1]:
+        if cond == "case i == 0":
+            zero = re.fullmatch(r"upper = ([0-9]+)", stmt)
+            assert zero
+            rules.append((0, int(zero.group(1)), 0, 0))
+        else:
+            bound = re.fullmatch(r"case i <= ([0-9]+)", cond)
+            expr = re.fullmatch(r"upper = (?:([0-9]+) \+ )?int64\(i(?:-([0-9]+))?\)\s*\*\s*([0-9]+)", stmt)
+            assert bound and expr, (cond, stmt)
+            rules.append((int(bound.group(1)), int(expr.group(1) or 0), int(expr.group(2) or 0), int(expr.group(3))))
+    go_uppers: list[int] = []
+    for i in range(num_buckets):
+        for limit, base, offset, step in rules:
+            if i <= limit:
+                go_uppers.append(base + (i - offset) * step)
+                break
+    assert tuple(go_uppers) == close_off.P99_BUCKET_UPPERS
+
+    # Reviewer Finding 6: p99_ms=1 with max_ms=10 is impossible for Go's histogram.
+    with pytest.raises(close_off.Refused, match="bucket endpoint"):
+        close_off.read_windows([_window(0, settles=1010, p99_ms=1, max_ms=10)])
+    # With max_ms=10, 0 and 10 are valid; with max_ms=5, p99_ms=5 equals max_ms and is valid.
+    assert _close([_window(0, settles=1010, p99_ms=0, max_ms=10)], through=5, of=1000)["faults"] == []
+    assert _close([_window(0, settles=1010, p99_ms=10, max_ms=10)], through=5, of=1000)["faults"] == []
+    assert _close([_window(0, settles=1010, p99_ms=5, max_ms=5)], through=5, of=1000)["faults"] == []
+
+    # Invalid non-endpoints across each step regime and above the top finite bucket.
+    for bad_p99, max_ms, over_30s, over_2m in (
+        (1, 10, 0, 0),
+        (15, 100, 0, 0),
+        (1_010, 1_100, 0, 0),
+        (10_500, 11_000, 0, 0),
+        (185_000, 190_000, 20, 20),
+        (3_610_000, 3_700_000, 20, 20),
+    ):
+        with pytest.raises(close_off.Refused, match="bucket endpoint"):
+            close_off.read_windows([
+                _window(0, settles=1010, over_30s=over_30s, over_2m=over_2m, p99_ms=bad_p99, max_ms=max_ms)
+            ])
+
+    # Valid bucket endpoints across every tier, plus bucket 703 returning max_ms.
+    for ok_p99, max_ms, over_30s, over_2m in (
+        (0, 10, 0, 0),
+        (10, 20, 0, 0),
+        (1_000, 1_100, 0, 0),
+        (1_100, 1_200, 0, 0),
+        (10_000, 11_000, 0, 0),
+        (11_000, 12_000, 0, 0),
+        (180_000, 190_000, 20, 20),
+        (3_600_000, 3_700_000, 20, 20),
+        (3_700_000, 3_700_000, 20, 20),
+    ):
+        assert close_off.read_windows([
+            _window(0, settles=1010, over_30s=over_30s, over_2m=over_2m, p99_ms=ok_p99, max_ms=max_ms)
+        ])
+
+
 def test_the_ends_of_a_close_off_are_checked() -> None:
     windows = close_off.read_windows([_window(0)])
     ends: dict[str, Any] = {"start": DAY, "through": _at(5)}
@@ -621,6 +859,40 @@ def test_equal_millisecond_evictions_are_ordered_by_valid_transition() -> None:
         close_off.read_held_back([_totals(A, 5, {1: 1, 2: 1}), _totals(A, 5, {1: 1, 3: 1})])
 
 
+def test_process_history_after_last_line_is_refused() -> None:
+    """last=1 is set only once after a process drains and never resets or counts again."""
+    # Reviewer Finding 8: 9 settles with last=1, followed a minute later by 10 with last=0.
+    with pytest.raises(close_off.Refused, match="last=0 after last=1"):
+        close_off.read_held_back([_totals(A, 10, {1: 9}, last=True), _totals(A, 11, {1: 10}, last=False)])
+    # Flipping last back to 0 even with unchanged totals is refused.
+    with pytest.raises(close_off.Refused, match="last=0 after last=1"):
+        close_off.read_held_back([_totals(A, 10, {1: 9}, last=True), _totals(A, 11, {1: 9}, last=False)])
+    # Growing totals after last=1 is refused, even if last stays 1.
+    with pytest.raises(close_off.Refused, match="after last=1"):
+        close_off.read_held_back([_totals(A, 10, {1: 9}, last=True), _totals(A, 11, {1: 10}, last=True)])
+    # Evicting an hour after last=1 is refused too.
+    full_before = {hour: 1 for hour in range(-45, 3)}
+    full_after = {hour: 1 for hour in range(-44, 4)}
+    with pytest.raises(close_off.Refused, match="after last=1"):
+        close_off.read_held_back([_totals(A, 10, full_before, last=True), _totals(A, 11, full_after, last=True)])
+    # Same-millisecond contradictions with last=1.
+    with pytest.raises(close_off.Refused, match="fall"):
+        close_off.read_held_back([_totals(A, 10, {1: 9}, last=True), _totals(A, 10, {1: 10}, last=False)])
+    with pytest.raises(close_off.Refused, match="after last=1"):
+        close_off.read_held_back([_totals(A, 10, {1: 9}, last=True), _totals(A, 10, {1: 10}, last=True)])
+
+    # Valid histories: last=0 to last=1 in the same millisecond (either order), repeated identical last=1,
+    # and independent processes.
+    for order in (
+        [_totals(A, 10, {1: 9}, last=False), _totals(A, 10, {1: 10}, last=True)],
+        [_totals(A, 10, {1: 10}, last=True), _totals(A, 10, {1: 9}, last=False)],
+    ):
+        assert _held(order)["held_back_at_least"] == 10
+    assert _held([_totals(A, 10, {1: 9}, last=False), _totals(A, 10, {1: 9}, last=True)])["held_back_at_least"] == 9
+    assert _held([_totals(A, 10, {1: 10}, last=True), _totals(A, 11, {1: 10}, last=True)])["held_back_at_least"] == 10
+    assert _held([_totals(A, 10, {1: 9}, last=True), _totals(B, 11, {1: 1}, last=False)])["held_back_at_least"] == 10
+
+
 def test_a_process_keeps_the_hours_that_a_size_reads_and_its_line_stays_small(monkeypatch: pytest.MonkeyPatch) -> None:
     """The totals are by the hour, so a process that lives long would write a
     line that grows. It keeps its last two days of hours, which is more than a
@@ -758,6 +1030,35 @@ def test_an_answer_of_the_store_that_is_not_whole_refuses_the_read(answer: str) 
         close_off.read_store(answer, "the read")
 
 
+def test_waiting_refuses_wrong_column_types() -> None:
+    """The waiting reader validates Spanner column type codes as well as names."""
+    # Reviewer Finding 11: last read declares commit_version as BYTES with zero rows.
+    first = _read(_waits("lease-1", 7))
+    bad_fields = [
+        {"name": name, "type": {"code": "BYTES" if name == "commit_version" else "STRING"}}
+        for name in close_off.READ_FIELDS
+    ]
+    bad_last = _read(metadata={"rowType": {"fields": bad_fields}, "transaction": {}, "undeclaredParameters": {}})
+    with pytest.raises(close_off.Refused, match="columns and types"):
+        _waiting(first, bad_last)
+
+    for bad_col_fields in (
+        [{"name": name, "type": {"code": "STRING"}} for name in close_off.READ_FIELDS],
+        [{"name": name, "type": {"code": "INT64" if name == "what" else ("INT64" if name == "commit_version" else "STRING")}}
+         for name in close_off.READ_FIELDS],
+        [{"name": name, "type": {"code": "BYTES" if name == "workspace_id" else ("INT64" if name == "commit_version" else "STRING")}}
+         for name in close_off.READ_FIELDS],
+        [{"name": name} for name in close_off.READ_FIELDS],
+        [{"name": name, "type": None} for name in close_off.READ_FIELDS],
+        [{"name": name, "type": "INT64" if name == "commit_version" else "STRING"} for name in close_off.READ_FIELDS],
+        [{"name": name, "type": {"code": "INT64", "arrayElementType": {"code": "INT64"}} if name == "commit_version" else {"code": "STRING"}}
+         for name in close_off.READ_FIELDS],
+    ):
+        bad = _read(metadata={"rowType": {"fields": bad_col_fields}})
+        with pytest.raises(close_off.Refused, match="columns and types"):
+            close_off.read_store(bad, "the read")
+
+
 def _ages(*samples: tuple[int, int | str], project: str = close_off.AGE_PROJECT, **changes: Any) -> dict[str, Any]:
     """Cloud Monitoring's answer for the auditor's oldest unacked message's age: one
     sample of (minutes after the end, seconds) each."""
@@ -793,7 +1094,8 @@ def test_age_checks_project_and_keeps_fractional_sample_time() -> None:
     end = dt.datetime(2026, 12, 19, 12, 0, tzinfo=dt.UTC)
     stage_answer = _ages(
         project="stage",
-        points=[{"interval": {"endTime": "2026-12-19T12:01:00Z"}, "value": {"int64Value": "0"}}],
+        points=[{"interval": {"startTime": "2026-12-19T12:01:00Z", "endTime": "2026-12-19T12:01:00Z"},
+                 "value": {"int64Value": "0"}}],
     )
     with pytest.raises(close_off.Refused, match=close_off.AGE_PROJECT):
         close_off.close_age(stage_answer, end=end)
@@ -803,7 +1105,8 @@ def test_age_checks_project_and_keeps_fractional_sample_time() -> None:
 
     # E at 12:00:00 and sample at 12:01:00.500 with age 60 satisfies 60 < 60.5.
     half_second = _ages(
-        points=[{"interval": {"endTime": "2026-12-19T12:01:00.500Z"}, "value": {"int64Value": "60"}}],
+        points=[{"interval": {"startTime": "2026-12-19T12:01:00.500Z", "endTime": "2026-12-19T12:01:00.500Z"},
+                 "value": {"int64Value": "60"}}],
     )
     assert close_off.close_age(half_second, end=end) == {
         "end": "2026-12-19T12:00:00Z",
@@ -816,13 +1119,16 @@ def test_age_checks_project_and_keeps_fractional_sample_time() -> None:
     # Exact nanosecond precision and ordering within one second.
     nano = _ages(
         points=[
-            {"interval": {"endTime": "2026-12-19T12:01:00.500Z"}, "value": {"int64Value": "60"}},
-            {"interval": {"endTime": "2026-12-19T12:01:00.000000001Z"}, "value": {"int64Value": "60"}},
+            {"interval": {"startTime": "2026-12-19T12:01:00.500Z", "endTime": "2026-12-19T12:01:00.500Z"},
+             "value": {"int64Value": "60"}},
+            {"interval": {"startTime": "2026-12-19T12:01:00.000000001Z", "endTime": "2026-12-19T12:01:00.000000001Z"},
+             "value": {"int64Value": "60"}},
         ],
     )
     assert close_off.close_age(nano, end=end)["at"] == "2026-12-19T12:01:00.000000001Z"
     assert close_off.close_age(
-        _ages(points=[{"interval": {"endTime": "2026-12-19T12:00:00.500Z"}, "value": {"int64Value": "0"}}]),
+        _ages(points=[{"interval": {"startTime": "2026-12-19T12:00:00.500Z", "endTime": "2026-12-19T12:00:00.500Z"},
+                       "value": {"int64Value": "0"}}]),
         end=end,
     )["faults"] == []
     for ts, age in (
@@ -831,9 +1137,162 @@ def test_age_checks_project_and_keeps_fractional_sample_time() -> None:
         ("2026-12-19T11:59:59.500Z", "0"),
     ):
         assert close_off.close_age(
-            _ages(points=[{"interval": {"endTime": ts}, "value": {"int64Value": age}}]),
+            _ages(points=[{"interval": {"startTime": ts, "endTime": ts}, "value": {"int64Value": age}}]),
             end=end,
         )["faults"] == ["no sample after the end is less than the time since it"]
+
+
+def test_age_refuses_contradictory_samples_and_non_gauge_intervals() -> None:
+    """Contradictory samples at one normalized instant, non-gauge series, and
+    non-instant gauge intervals are refused."""
+    # Reviewer Finding 10 (case 1): two points at E+60s with ages 90 and 0.
+    with pytest.raises(close_off.Refused, match="different ages"):
+        close_off.close_age(_ages((1, 90), (1, 0)), end=E)
+    # Same normalized instant written with different fractional precision.
+    same_instant = _ages(
+        points=[
+            {"interval": {"startTime": _z(E + dt.timedelta(minutes=1)), "endTime": _z(E + dt.timedelta(minutes=1))},
+             "value": {"int64Value": "90"}},
+            {"interval": {"startTime": "2026-12-19T22:31:00.000Z", "endTime": "2026-12-19T22:31:00.000Z"},
+             "value": {"int64Value": "0"}},
+        ],
+    )
+    with pytest.raises(close_off.Refused, match="different ages"):
+        close_off.close_age(same_instant, end=E)
+    # Conflicting samples before E still refuse the answer even with a good sample after E.
+    with pytest.raises(close_off.Refused, match="different ages"):
+        close_off.close_age(_ages((-1, 90), (-1, 0), (1, 0)), end=E)
+    # Identical value at the same normalized instant is accepted.
+    same_value = _ages(
+        points=[
+            {"interval": {"startTime": "2026-12-19T22:31:00Z", "endTime": "2026-12-19T22:31:00.000Z"},
+             "value": {"int64Value": "0"}},
+            {"interval": {"startTime": "2026-12-19T22:31:00.000000Z", "endTime": "2026-12-19T22:31:00Z"},
+             "value": {"int64Value": "0"}},
+        ],
+    )
+    assert close_off.close_age(same_value, end=E)["faults"] == []
+
+    # Reviewer Finding 10 (case 2): DELTA series with interval E-60s to E+60s and value 0.
+    delta_series = _ages(
+        metricKind="DELTA",
+        points=[{
+            "interval": {
+                "startTime": _z(E - dt.timedelta(minutes=1)),
+                "endTime": _z(E + dt.timedelta(minutes=1)),
+            },
+            "value": {"int64Value": "0"},
+        }],
+    )
+    with pytest.raises(close_off.Refused, match="not a gauge"):
+        close_off.close_age(delta_series, end=E)
+    # Non-instant interval even when metricKind is GAUGE.
+    wide_gauge = _ages(
+        points=[{
+            "interval": {
+                "startTime": _z(E - dt.timedelta(minutes=1)),
+                "endTime": _z(E + dt.timedelta(minutes=1)),
+            },
+            "value": {"int64Value": "0"},
+        }],
+    )
+    with pytest.raises(close_off.Refused, match="start time is not its end time"):
+        close_off.close_age(wide_gauge, end=E)
+    # One nanosecond between startTime and endTime is refused.
+    one_ns = _ages(
+        points=[{
+            "interval": {"startTime": "2026-12-19T22:31:00.000000000Z", "endTime": "2026-12-19T22:31:00.000000001Z"},
+            "value": {"int64Value": "0"},
+        }],
+    )
+    with pytest.raises(close_off.Refused, match="start time is not its end time"):
+        close_off.close_age(one_ns, end=E)
+    # Missing startTime, wrong or missing metricKind / valueType, and extra value fields are refused.
+    no_kind = _ages((1, 0))
+    del no_kind["timeSeries"][0]["metricKind"]
+    no_type = _ages((1, 0))
+    del no_type["timeSeries"][0]["valueType"]
+    for bad in (
+        _ages(points=[{"interval": {"endTime": "2026-12-19T22:31:00Z"}, "value": {"int64Value": "0"}}]),
+        _ages(points=[{"interval": {"startTime": None, "endTime": "2026-12-19T22:31:00Z"}, "value": {"int64Value": "0"}}]),
+        _ages((1, 0), metricKind="CUMULATIVE"),
+        no_kind,
+        _ages((1, 0), valueType="DOUBLE"),
+        no_type,
+        _ages(points=[{
+            "interval": {"startTime": "2026-12-19T22:31:00Z", "endTime": "2026-12-19T22:31:00Z"},
+            "value": {"int64Value": "0", "doubleValue": 99.0},
+        }]),
+    ):
+        with pytest.raises(close_off.Refused):
+            close_off.close_age(bad, end=E)
+
+
+def test_non_ascii_digits_are_refused_in_every_wire_grammar(tmp_path: Path) -> None:
+    """Every number and timestamp in every wire grammar requires ASCII digits."""
+    # Reviewer Finding 9 (case 1): full-width digits in held-back admission year.
+    fullwidth_hour = f"{HEAD}process={A} last=0 at_ms={int(_at(700).timestamp() * 1000)} " + 'totals={"step=8 admitted=\uff12\uff10\uff12\uff15-01-01T00":10}'
+    with pytest.raises(close_off.Refused, match="hour of admission"):
+        close_off.read_held_back([fullwidth_hour])
+    # Direct close_held_back call also refuses non-ASCII admission hours.
+    with pytest.raises(close_off.Refused, match="hour of admission"):
+        close_off.close_held_back(
+            {A: [(int(_at(700).timestamp() * 1000), {"step=8 admitted=\uff12\uff10\uff12\uff15-01-01T00": 10})]},
+            start=S, end=E,
+        )
+    # Non-ASCII digits in held-back at_ms, leading zero in at_ms, and Arabic-Indic hour digits.
+    good_held = _totals(A, 700, {1: 10})
+    with pytest.raises(close_off.Refused):
+        close_off.read_held_back([good_held.replace("at_ms=1", "at_ms=\uff11", 1)])
+    with pytest.raises(close_off.Refused):
+        close_off.read_held_back([good_held.replace("at_ms=", "at_ms=0", 1)])
+    with pytest.raises(close_off.Refused):
+        close_off.read_held_back([good_held.replace("T11", "T\u0661\u0661")])
+
+    # Reviewer Finding 9 (case 2): non-ASCII digits in waiting commit_version.
+    for bad_version in ("1\uff12", "\uff17", "1\u0662"):
+        with pytest.raises(close_off.Refused, match="canonical INT64"):
+            close_off.read_store(_read(["waiting", "workspace-1", "lease-1", None, bad_version]), "the read")
+
+    # Non-ASCII digits and leading zeros in windows lines and instant().
+    good_window = _window(0)
+    for bad_window in (
+        good_window.replace("window_start=2026", "window_start=\uff12\uff10\uff12\uff16"),
+        good_window.replace("window_end=2026", "window_end=\uff12\uff10\uff12\uff16"),
+        "\uff12" + good_window[1:],
+        good_window.replace(".500000Z\t", ".\uff1500000Z\t"),
+        good_window.replace("settles=20", "settles=\uff12\uff10"),
+        good_window.replace("settles=20", "settles=020"),
+        _window(0, differing=12, diff_fields="record.charge=1\uff12"),
+    ):
+        with pytest.raises(close_off.Refused):
+            close_off.read_windows([bad_window])
+    with pytest.raises(close_off.Refused):
+        close_off.instant("\uff12\uff10\uff12\uff16-12-19T10:30:00Z")
+
+    # Non-ASCII digits in age timestamps and int64Value.
+    for bad_age in (
+        _ages((1, "1\uff12")),
+        _ages((1, "\uff10")),
+        _ages(points=[{
+            "interval": {"startTime": "\uff12\uff10\uff12\uff16-12-19T22:31:00Z", "endTime": "\uff12\uff10\uff12\uff16-12-19T22:31:00Z"},
+            "value": {"int64Value": "0"},
+        }]),
+        _ages(points=[{
+            "interval": {"startTime": "2026-12-19T22:31:00.\uff15Z", "endTime": "2026-12-19T22:31:00.\uff15Z"},
+            "value": {"int64Value": "0"},
+        }]),
+    ):
+        with pytest.raises(close_off.Refused):
+            close_off.close_age(bad_age, end=E)
+
+    # Non-ASCII digits in CLI count flags are rejected by argparse.
+    dummy = tmp_path / "dummy.txt"
+    dummy.write_text("", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        close_off.main(["windows", "--from", _z(DAY), "--through", _z(_at(15)), "--of", "\uff11\uff10\uff10\uff10", str(dummy)])
+    with pytest.raises(SystemExit):
+        close_off.main(["held-back", "--from", _z(S), "--to", _z(E), "--short", "\uff12", str(dummy)])
 
 
 @pytest.mark.parametrize("answer", [
@@ -854,8 +1313,8 @@ def test_age_checks_project_and_keeps_fractional_sample_time() -> None:
     _ages((1, "1.5")),
     _ages((1, "-1")),
     _ages((1, "01")),
-    _ages((1, 0), points=[{"interval": {"endTime": "soon"}, "value": {"int64Value": "0"}}]),
-    _ages((1, 0), points=[{"interval": {"endTime": "2026-12-19T22:31:00Z"}, "value": {"doubleValue": 0.0}}]),
+    _ages((1, 0), points=[{"interval": {"startTime": "soon", "endTime": "soon"}, "value": {"int64Value": "0"}}]),
+    _ages((1, 0), points=[{"interval": {"startTime": "2026-12-19T22:31:00Z", "endTime": "2026-12-19T22:31:00Z"}, "value": {"doubleValue": 0.0}}]),
     _ages((1, 0), points=[{"value": {"int64Value": "0"}}]),
 ], ids=["a list", "nothing", "no series", "another page", "an error", "unreachable", "two series", "another metric",
         "another subscription", "another project", "no project", "another resource", "no resource", "no points",

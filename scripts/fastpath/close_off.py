@@ -57,6 +57,7 @@ import datetime as dt
 import json
 import re
 import sys
+from bisect import bisect_left
 from collections.abc import Iterable, Sequence
 from typing import Any
 
@@ -69,13 +70,51 @@ COUNTS = (
     "over_30s", "over_2m", "p99_ms", "max_ms", "short_timed", "short_over_30s", "short_load", "untold",
 )  # fmt: skip
 WORDS = ("diff_fields", "harmless_names")
-INSTANT = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"
+INSTANT = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
 WINDOW_LINE = re.compile(
     rf"fastpath record compare: window_start=(?P<window_start>{INSTANT}) window_end=(?P<window_end>{INSTANT}) "
-    + " ".join(rf"{name}=(?P<{name}>\S+)" if name in WORDS else rf"{name}=(?P<{name}>\d+)" for name in COUNTS)
+    + " ".join(rf"{name}=(?P<{name}>\S+)" if name in WORDS else rf"{name}=(?P<{name}>0|[1-9][0-9]*)" for name in COUNTS)
     + r" complete=(?P<complete>true|false)"
 )
-ENTRY_TIME = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z")
+ENTRY_TIME = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z")
+# fastpath/internal/auditor/compare.go, timingHist.p99Ms: upper endpoints of
+# buckets 0..702 in ms. Bucket 703 (> 3,600,000 ms) returns max_ms, and any
+# other bucket returns min(upper, max_ms), so p99_ms < max_ms is always one of
+# these values.
+P99_BUCKET_UPPERS: tuple[int, ...] = (
+    0,
+    *range(10, 1_001, 10),
+    *range(1_100, 10_001, 100),
+    *range(11_000, 180_001, 1_000),
+    *range(190_000, 3_600_001, 10_000),
+)
+_P99_BUCKET_SET = frozenset(P99_BUCKET_UPPERS)
+# Fields that cannot change between two complete readings of one window:
+# - settles, reaps, refunds, releases, timed, untimed, over_30s, over_2m,
+#   p99_ms, max_ms come only from tr_lease_winners (compare.go, settlesOf and
+#   time). Each pack is inserted once (store/commit.go), work_done_at is set
+#   once under work_done_at IS NULL (store/close.go), DonePacks is a strong
+#   read after a ten-minute delay (store/compare.go, service.go), and tr_lease
+#   keeps packs for seven days after retire_at (fastpath.sql).
+# - short, short_load, short_timed, short_over_30s come only from that pack
+#   and tr_lease_record (compare_record.go, readFullRecord; compare.go, count).
+#   Pending.Do writes tr_lease_record before MarkPackDone sets work_done_at
+#   (pending.go), the body is pinned to the pack's SHA-256 digest, and
+#   tr_lease_record has no deletion policy (fastpath.sql).
+# Fields that may differ between complete readings of one window:
+# - compared, equal, harmless, harmless_names, differing, diff_fields,
+#   row_missing come from Python's mutable tables (tr_gateway_authorization,
+#   tr_reservation, tr_generation), which may finish settling between reads.
+# - record_missing may drop if a missing record is repaired; ANY_LINE still
+#   records any nonzero reading in explain.
+# - untold depends on the comparer node's per-30-second alert rate limit
+#   across windows (compare.go, alert).
+WINDOW_IMMUTABLE = (
+    "settles", "reaps", "refunds", "releases",
+    "timed", "untimed", "over_30s", "over_2m", "p99_ms", "max_ms",
+    "short", "short_load", "short_timed", "short_over_30s",
+)
+WINDOW_INCOMPLETE_MONOTONIC = tuple(name for name in WINDOW_IMMUTABLE if name != "p99_ms")
 # A count that is a part of another, in every line.
 PARTS = (
     ("short_load", "short"), ("short_timed", "short"), ("short_timed", "timed"),
@@ -98,10 +137,10 @@ HELD_BACK_MARK = "metric=settle_held_back"
 # src/trusted_router/services/shape_counts.py, RunningTotals.flush.
 HELD_BACK_LINE = re.compile(
     r"INFO trusted_router\.services\.shape_counts metric=settle_held_back process=(?P<process>[0-9a-f]{16}) "
-    r"last=(?P<last>[01]) at_ms=(?P<at_ms>\d{1,15}) totals=(?P<totals>\{.*\})"
+    r"last=(?P<last>[01]) at_ms=(?P<at_ms>0|[1-9][0-9]{0,14}) totals=(?P<totals>\{.*\})"
 )
 # src/trusted_router/services/leased_wire.py, settled: the hour of admission.
-HELD_BACK_NAME = re.compile(r"step=8 admitted=(\d{4}-\d{2}-\d{2}T\d{2})")
+HELD_BACK_NAME = re.compile(r"step=8 admitted=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2})")
 # src/trusted_router/services/shape_counts.py, HELD_BACK (keep=HELD_BACK_HOURS).
 HELD_BACK_KEEP = 48
 # How far a router's clock may be from the store's, and more.
@@ -114,8 +153,16 @@ NOT_WHOLE = ("nextPageToken", "executionErrors", "unreachable")
 AGE_METRIC = "pubsub.googleapis.com/subscription/oldest_unacked_message_age"
 # docs/runbooks/fastpath-deploy.md: production project in the monitoring URL.
 AGE_PROJECT = "quill-cloud-proxy"
-# The close-off's read of the store: its columns, and what a row says.
-READ_FIELDS = ("what", "workspace_id", "lease_id", "authorization_id", "commit_version")
+# The close-off's read of the store: its columns, their Spanner type codes, and
+# what a row says (docs/runbooks/fastpath-deploy.md, step 2).
+READ_COLUMNS = (
+    ("what", "STRING"),
+    ("workspace_id", "STRING"),
+    ("lease_id", "STRING"),
+    ("authorization_id", "STRING"),
+    ("commit_version", "INT64"),
+)
+READ_FIELDS = tuple(name for name, _ in READ_COLUMNS)
 READ_KINDS = ("undecided", "waiting")
 # google.spanner.v1.ResultSet for a NORMAL read-only SELECT has metadata and
 # optional rows. stats belongs to PLAN, PROFILE, WITH_STATS, or DML; values,
@@ -245,6 +292,8 @@ def read_windows(lines: Iterable[str]) -> dict[dt.datetime, list[tuple[str, dict
         if (over_2m > 0) != (max_ms > 120_000):
             raise Refused(f"line {number}: over_2m and max_ms contradict each other")
         if timed > 0:
+            if p99_ms < max_ms and p99_ms not in _P99_BUCKET_SET:
+                raise Refused(f"line {number}: p99_ms is not a histogram bucket endpoint")
             target = (timed * 99 + 99) // 100
             if target == timed and p99_ms != max_ms:
                 raise Refused(f"line {number}: p99_ms must equal max_ms when timed is under 100")
@@ -267,7 +316,7 @@ def read_windows(lines: Iterable[str]) -> dict[dt.datetime, list[tuple[str, dict
                     not eq
                     or name == "none"
                     or not DIFF_FIELD_NAME.fullmatch(name)
-                    or not re.fullmatch(r"[1-9]\d*", raw_count)
+                    or not re.fullmatch(r"[1-9][0-9]*", raw_count)
                     or name <= prev_name
                 ):
                     raise Refused(f"line {number}: malformed diff_fields")
@@ -286,7 +335,58 @@ def read_windows(lines: Iterable[str]) -> dict[dt.datetime, list[tuple[str, dict
             raise Refused(f"line {number}: two lines of one window and one time that differ")
         if not same:
             lines_of.append((at, fields))
+    for window_start, lines_of in windows.items():
+        _check_window_lines(window_start, lines_of)
     return windows
+
+
+def _check_window_lines(window_start: dt.datetime, lines: Sequence[tuple[str, dict[str, Any]]]) -> None:
+    """Hold every reading of one window to its immutable pack and short counts."""
+    complete = [fields for _, fields in lines if fields["complete"]]
+    if not complete:
+        return
+    first = complete[0]
+    stamp = _stamp(window_start)
+    for other in complete[1:]:
+        for name in WINDOW_IMMUTABLE:
+            if other[name] != first[name]:
+                raise Refused(f"window {stamp}: complete lines disagree on {name}")
+    # An incomplete reading stops partway through DonePacks (for pack counts)
+    # and partway through compare/count (for short counts), so every disjoint
+    # count it saw is at most the complete reading's.
+    full_timed = first["timed"]
+    full_target = (full_timed * 99 + 99) // 100 if full_timed else 0
+    full_bucket = bisect_left(P99_BUCKET_UPPERS, first["p99_ms"])
+    for _, inc in lines:
+        if inc["complete"]:
+            continue
+        for name in WINDOW_INCOMPLETE_MONOTONIC:
+            if inc[name] > first[name]:
+                raise Refused(f"window {stamp}: incomplete line exceeds complete line on {name}")
+        if inc["timed"] - inc["over_30s"] > full_timed - first["over_30s"]:
+            raise Refused(f"window {stamp}: incomplete line has more on-time settles than complete line")
+        if inc["over_30s"] - inc["over_2m"] > first["over_30s"] - first["over_2m"]:
+            raise Refused(f"window {stamp}: incomplete line has more 30s-to-2m settles than complete line")
+        if inc["short"] - inc["short_load"] > first["short"] - first["short_load"]:
+            raise Refused(f"window {stamp}: incomplete line has more Python short settles than complete line")
+        if inc["short"] - inc["short_timed"] > first["short"] - first["short_timed"]:
+            raise Refused(f"window {stamp}: incomplete line has more untimed short settles than complete line")
+        if inc["short_timed"] - inc["short_over_30s"] > first["short_timed"] - first["short_over_30s"]:
+            raise Refused(f"window {stamp}: incomplete line has more on-time short settles than complete line")
+        if inc["compared"] + inc["row_missing"] > first["settles"] - first["short"]:
+            raise Refused(f"window {stamp}: incomplete line has more full settles than complete line allows")
+        inc_timed = inc["timed"]
+        if inc_timed == full_timed:
+            for name in ("over_30s", "over_2m", "p99_ms", "max_ms"):
+                if inc[name] != first[name]:
+                    raise Refused(f"window {stamp}: incomplete line with all timed settles disagrees on {name}")
+        elif inc_timed > 0:
+            inc_target = (inc_timed * 99 + 99) // 100
+            inc_bucket = bisect_left(P99_BUCKET_UPPERS, inc["p99_ms"])
+            if inc_bucket > full_bucket and inc_timed - inc_target + 1 > full_timed - full_target:
+                raise Refused(f"window {stamp}: incomplete line p99_ms exceeds what complete line allows")
+            if inc_bucket < full_bucket and inc_target >= full_target:
+                raise Refused(f"window {stamp}: incomplete line p99_ms is lower than complete line allows")
 
 
 def close_windows(
@@ -322,6 +422,7 @@ def close_windows(
     while at <= last:
         counted += 1
         lines = sorted(windows.get(at, []), key=lambda line: line[0])
+        _check_window_lines(at, lines)
         complete = [fields for _, fields in lines if fields["complete"]]
         for name in ANY_LINE:
             most = max((fields[name] for _, fields in lines), default=0)
@@ -378,9 +479,17 @@ def close_windows(
     }
 
 
+def _held_back_hour(name: str, where: str = "") -> dt.datetime:
+    hour = HELD_BACK_NAME.fullmatch(name)
+    if not hour:
+        prefix = f"{where}: " if where else ""
+        raise Refused(f"{prefix}a name that is not a step's hour of admission: {name!r}")
+    return instant(hour[1] + ":00:00Z")
+
+
 def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, dict[str, int]]]]:
     """Each process's lines, as (its time, its totals by the hour of admission), by time."""
-    processes: dict[str, set[tuple[int, str]]] = {}
+    processes: dict[str, set[tuple[int, bool, str]]] = {}
     for number, raw in enumerate(lines, 1):
         line = raw.rstrip("\n")
         if HELD_BACK_MARK not in line:
@@ -398,24 +507,30 @@ def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, dict[str, 
         if len(totals) > HELD_BACK_KEEP:
             raise Refused(f"line {number}: more than {HELD_BACK_KEEP} hours in totals")
         for name in totals:
-            hour = HELD_BACK_NAME.fullmatch(name)
-            if not hour:
-                raise Refused(f"line {number}: a name that is not a step's hour of admission: {name!r}")
-            instant(hour[1] + ":00:00Z")
+            _held_back_hour(name, f"line {number}")
         # As text, so that the same line read twice is one.
-        processes.setdefault(found["process"], set()).add((int(found["at_ms"]), json.dumps(totals, sort_keys=True)))
+        processes.setdefault(found["process"], set()).add(
+            (int(found["at_ms"]), found["last"] == "1", json.dumps(totals, sort_keys=True))
+        )
     out: dict[str, list[tuple[int, dict[str, int]]]] = {}
     for process, seen in processes.items():
         # RunningTotals(keep=HELD_BACK_KEEP) only grows each kept count and
-        # evicts strictly older names once full at HELD_BACK_KEEP. For any valid
-        # transition between distinct snapshots, (len, sorted keys, sum) strictly
-        # increases, so sorting by it places same-millisecond lines in their
-        # unique valid order when one exists.
+        # evicts strictly older names once full at HELD_BACK_KEEP. last_lines
+        # sets last=True only once after the server drains and never resets it
+        # (shape_counts.py, last_lines; serve.py, _drain_completed). For any
+        # valid transition between distinct snapshots, (last, len, sorted keys,
+        # sum) strictly increases, so sorting by it places same-millisecond
+        # lines in their unique valid order when one exists.
         ordered = sorted(
-            ((at, json.loads(text)) for at, text in seen),
-            key=lambda line: (line[0], len(line[1]), sorted(line[1]), sum(line[1].values())),
+            ((at, is_last, json.loads(text)) for at, is_last, text in seen),
+            key=lambda line: (line[0], line[1], len(line[2]), sorted(line[2]), sum(line[2].values())),
         )
-        for (_, before), (_, after) in zip(ordered, ordered[1:], strict=False):
+        for (_, before_last, before), (_, after_last, after) in zip(ordered, ordered[1:], strict=False):
+            if before_last:
+                if not after_last:
+                    raise Refused(f"process {process}: a line with last=0 after last=1")
+                if after != before:
+                    raise Refused(f"process {process}: totals change after last=1")
             # A process keeps HELD_BACK_KEEP latest hours (shape_counts.HELD_BACK):
             # an hour may leave only when after has all HELD_BACK_KEEP hours and
             # every one of them is later than it; once gone it cannot return.
@@ -428,7 +543,7 @@ def read_held_back(lines: Iterable[str]) -> dict[str, list[tuple[int, dict[str, 
                     raise Refused(
                         f"process {process}: totals that fall or drop an hour before {HELD_BACK_KEEP} later ones"
                     )
-        out[process] = ordered
+        out[process] = [(at, totals) for at, _, totals in ordered]
     return out
 
 
@@ -449,7 +564,7 @@ def close_held_back(
     # The first hour that began a clock's error or more after the size did.
     guarded = int((start + dt.timedelta(seconds=CLOCK_SECONDS)).timestamp())
     first = dt.datetime.fromtimestamp(guarded + -guarded % 3600, tz=dt.UTC)
-    first_name, last_ms = f"step=8 admitted={first:%Y-%m-%dT%H}", int(end.timestamp() * 1000)
+    last_ms = int(end.timestamp() * 1000)
     held = counted = 0
     for lines in processes.values():
         # A line's time is cut to the millisecond, so one of the end's own
@@ -457,11 +572,11 @@ def close_held_back(
         before = [totals for at, totals in lines if at < last_ms]
         if before:
             counted += 1
-            # A name's text orders it by its hour. No request was admitted in an
-            # hour that began at the end or after it, by a clock that is right.
+            # Compare parsed admission hours as instants: no request was
+            # admitted in an hour that began at the end or after it.
             held += sum(
                 count for name, count in before[-1].items()
-                if name >= first_name and instant(name.rpartition("=")[2] + ":00:00Z") < end
+                if first <= _held_back_hour(name) < end
             )
     compared = held - short
     faults = [] if compared >= need else [f"{compared} held back and compared at least, of {need} needed"]
@@ -494,9 +609,10 @@ def read_store(text: str, what: str) -> Waiting:
     row_type = metadata.get("rowType") if isinstance(metadata, dict) else None
     fields = row_type.get("fields") if isinstance(row_type, dict) else None
     if not isinstance(fields, list) or [
-        field.get("name") if isinstance(field, dict) else None for field in fields
-    ] != list(READ_FIELDS):
-        raise Refused(f"{what}: not an answer of the close-off's read, with its five columns")
+        (field.get("name"), field.get("type")) if isinstance(field, dict) else None
+        for field in fields
+    ] != [(name, {"code": code}) for name, code in READ_COLUMNS]:
+        raise Refused(f"{what}: not an answer of the close-off's read, with its five columns and types")
     rows = data.get("rows", [])
     if not isinstance(rows, list):
         raise Refused(f"{what}: rows that are not a list")
@@ -515,7 +631,7 @@ def read_store(text: str, what: str) -> Waiting:
         elif (
             authorization is not None
             or not isinstance(version, str)
-            or not re.fullmatch(r"0|[1-9]\d{0,18}", version)
+            or not re.fullmatch(r"0|[1-9][0-9]{0,18}", version)
             or int(version) >= 1 << 63
         ):
             raise Refused(f"{what}: a pack that waits without its canonical INT64 version")
@@ -552,6 +668,15 @@ def close_waiting(first: Waiting, last: Waiting) -> dict[str, Any]:
     }
 
 
+def _moment(raw: Any) -> tuple[dt.datetime, int]:
+    """An RFC 3339 UTC timestamp with up to nine ASCII fractional digits, as
+    (whole second, nanoseconds)."""
+    found = ENTRY_TIME.fullmatch(raw) if isinstance(raw, str) else None
+    if not found:
+        raise Refused("a point without its time or its age in whole seconds")
+    return instant(found[1] + "Z"), int(f"{found[2] or '':0<9}")
+
+
 def close_age(data: Any, *, end: dt.datetime, project: str = AGE_PROJECT) -> dict[str, Any]:
     """The first sample after the end that is less than the time since it."""
     if not project:
@@ -577,21 +702,38 @@ def close_age(data: Any, *, end: dt.datetime, project: str = AGE_PROJECT) -> dic
         raise Refused("the time series is not of the auditor's subscription")
     if labels.get("project_id") != project:
         raise Refused(f"the time series is not of project {project!r}")
+    # Cloud Monitoring declares metricKind "GAUGE" and valueType "INT64" for
+    # pubsub.googleapis.com/subscription/oldest_unacked_message_age, and each
+    # gauge point has startTime equal to endTime.
+    if series[0].get("metricKind") != "GAUGE":
+        raise Refused("the time series is not a gauge")
+    if series[0].get("valueType") != "INT64":
+        raise Refused("the time series is not of INT64 values")
     points = series[0].get("points")
     if not isinstance(points, list) or not points:
         raise Refused("the time series has no points")
-    samples: list[tuple[dt.datetime, int, int]] = []
+    by_moment: dict[tuple[dt.datetime, int], int] = {}
     for point in points:
         interval = point.get("interval") if isinstance(point, dict) else None
         value = point.get("value") if isinstance(point, dict) else None
-        taken = interval.get("endTime") if isinstance(interval, dict) else None
-        age = value.get("int64Value") if isinstance(value, dict) else None
-        found = ENTRY_TIME.fullmatch(taken) if isinstance(taken, str) else None
-        if not found or not isinstance(age, str) or not re.fullmatch(r"0|[1-9]\d{0,11}", age):
+        if not isinstance(interval, dict) or not isinstance(value, dict):
             raise Refused("a point without its time or its age in whole seconds")
-        # Keep the fractional second in nanoseconds (Cloud Monitoring RFC 3339
-        # timestamps carry up to nine fractional digits) for an exact comparison.
-        samples.append((instant(found[1] + "Z"), int(f"{found[2] or '':0<9}"), int(age)))
+        started = _moment(interval.get("startTime"))
+        ended = _moment(interval.get("endTime"))
+        if started != ended:
+            raise Refused("a gauge point whose start time is not its end time")
+        age_text = value.get("int64Value")
+        if (
+            set(value) != {"int64Value"}
+            or not isinstance(age_text, str)
+            or not re.fullmatch(r"0|[1-9][0-9]{0,11}", age_text)
+        ):
+            raise Refused("a point without its time or its age in whole seconds")
+        age = int(age_text)
+        if ended in by_moment and by_moment[ended] != age:
+            raise Refused("two points of one time with different ages")
+        by_moment[ended] = age
+    samples = [(second, nanos, age) for (second, nanos), age in by_moment.items()]
     # One taken at the end or before it cannot pass: no age is less than nothing.
     passing: list[tuple[dt.datetime, int, int, int]] = []
     for second, nanos, age in samples:
@@ -614,7 +756,7 @@ def close_age(data: Any, *, end: dt.datetime, project: str = AGE_PROJECT) -> dic
 
 
 def _count(text: str) -> int:
-    if not re.fullmatch(r"\d{1,12}", text):
+    if not re.fullmatch(r"[0-9]{1,12}", text):
         raise argparse.ArgumentTypeError(f"not a count: {text!r}")
     return int(text)
 
