@@ -19,7 +19,11 @@
   <p>Looking for Qwen4 35B A3B? See <a href="/models/qwen/qwen4-35b-a3b">Qwen4 35B A3B pricing, providers and API details</a>.</p>
   {% endif %}
   {% if left.id == 'abliteration/abliterated-model' and right.id == 'moonshotai/kimi-k3.1-pro' %}
-  <p>Looking for “Kimi K3.1 Pro abliterated”? These are two separate API models. Choose <a href="/models/{{ right.id }}">Kimi K3.1 Pro</a> for MoonshotAI’s release or <a href="/models/{{ left.id }}">Abliterated Model</a> for Abliteration’s listing. For a documented weight-modified DeepSeek checkpoint, see the <a href="/abliterated-deepseek">uncensored DeepSeek guide</a>.</p>
+  <p><strong>Is Kimi K3.1 Pro abliterated?</strong> The <a href="/models/{{ right.id }}">MoonshotAI listing</a> here is the standard release. <a href="/models/{{ left.id }}">Abliterated Model</a> is a separate listing by Abliteration. Its name does not establish Kimi as its base. Check the publisher and the two API IDs below before comparing results.</p>
+  <p>For a documented example of a modified checkpoint, see <a href="/abliterated-deepseek">abliterated DeepSeek</a>. For Kimi costs, see <a href="/models/{{ right.id }}/pricing">Kimi K3.1 Pro pricing</a>.</p>
+  {% elif left.id == 'deepseek/deepseek-v4.1-flash' and right.id == 'qwen/qwen4-35b-a3b' %}
+  <p><strong>DeepSeek Flash or Qwen4 for a document assistant?</strong> Start with the longest document you need to fit. Then compare the input column for long documents and the output column for long answers. The equal-token total below gives both rates the same weight. A 10,000-token document with a 500-token summary weights input twenty times as heavily.</p>
+  <p>Use the same document and check the quoted evidence against the source. Compare <a href="/models/{{ left.id }}#providers">DeepSeek hosts</a> and <a href="/models/{{ right.id }}#providers">Qwen hosts</a> for the routes that meet your privacy requirements.</p>
   {% endif %}
 </section>
 {% endblock %}

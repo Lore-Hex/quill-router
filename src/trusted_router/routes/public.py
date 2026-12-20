@@ -52,6 +52,7 @@ from trusted_router.catalog import (
     MODELS,
     PROVIDERS,
     endpoints_for_model,
+    is_publicly_listed,
     provider_to_openrouter_shape,
     providers_for_display,
 )
@@ -62,6 +63,7 @@ from trusted_router.dashboard import (
     MODEL_SEO_SECTIONS,
     OPENROUTER_PAID_LANDING_VARIANTS,
     STATIC_DIR,
+    _model_section_indexable,
     assigned_openrouter_landing_path,
     canonical_model_comparison_path,
     dashboard_html,
@@ -2759,7 +2761,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         methods=["GET", "HEAD"],
         response_class=HTMLResponse,
     )
-    def model_detail(model_id: str) -> Response:
+    def model_detail(model_id: str, request: Request) -> Response:
         cleaned = model_id.strip()
         maybe_base_model_id, separator, maybe_section = cleaned.rpartition("/")
         legacy_model_id = (
@@ -2770,6 +2772,17 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         legacy_target = LEGACY_MODEL_PAGE_REDIRECTS.get(legacy_model_id)
         if legacy_target:
             return RedirectResponse(url=legacy_target, status_code=301)
+        # The NVIDIA listing has disappeared and returned between refreshes.
+        # Keep this a temporary HTML-only handoff, never an inference alias.
+        if legacy_model_id == "stepfun-ai/step-5-preview" and legacy_model_id not in MODELS:
+            preview = MODELS.get("stepfun/step-5-preview")
+            if preview is not None and is_publicly_listed(preview):
+                target = f"/models/{preview.id}"
+                if maybe_section in {"providers", "pricing"} and _model_section_indexable(preview, maybe_section, []):
+                    target += f"/{maybe_section}"
+                if request.url.query:
+                    target += f"?{request.url.query}"
+                return RedirectResponse(url=target, status_code=302, headers={"Cache-Control": "no-store"})
         canonical_model_id = _canonical_public_model_id(legacy_model_id)
         section_redirect = LEGACY_MODEL_SECTION_REDIRECTS.get((canonical_model_id, maybe_section))
         if section_redirect and canonical_model_id in MODELS:

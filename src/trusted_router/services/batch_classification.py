@@ -107,27 +107,44 @@ class Pin:
         _check(type(self.kid) is str and is_canonical_receipt_kid(self.kid))
 
 
-def verify_query(
-    body: bytes, query: Query, auth: BootAuthHeader, boot: GatewayBoot | None,
-    pins: tuple[Pin, ...], accepted_images: frozenset[str], lookup_hash: str,
+def _verify_pinned_query(
+    *, path: str, body: bytes, boot_id: str, signed_lookup_hash: str, expires_at: int,
+    auth: BootAuthHeader, boot: GatewayBoot | None, pins: tuple[Pin, ...],
+    accepted_images: frozenset[str], lookup_hash: str,
 ) -> None:
+    _check(type(path) is str and bool(path))
+    _text("[a-f0-9]{32}", boot_id)
+    _text("[a-f0-9]{64}", signed_lookup_hash)
+    _time(expires_at)
     _check(type(pins) is tuple and all(type(p) is Pin for p in pins))
     _check(type(accepted_images) is frozenset)
     table = {p.boot_id: p for p in pins}
     _check(len(table) == len(pins) == len({p.kid for p in pins}))
-    pin = table.get(query.boot_id)
+    pin = table.get(boot_id)
     if boot is None or pin is None or auth.kid != pin.kid:
         raise RunRefused("unknown batch caller")
-    _check(pin.valid_until >= query.expires_at and pin.image_digest == boot.image_digest)
+    _check(pin.valid_until >= expires_at and pin.image_digest == boot.image_digest)
     _check(boot.attestation_kind == GCP_ATTESTATION_KIND and boot.verified is True)
     # Unpadded base64url of 64 bytes has four zero bits in its final symbol.
     _text("[A-Za-z0-9_-]{85}[AQgw]", auth.signature)
     _check(verify_boot_auth(
-        boot=boot, auth=auth, method="POST", path=PATH, exact_body_bytes=body,
-        signed_lookup_hash=query.api_key_lookup_hash, resolved_lookup_hash=lookup_hash,
+        boot=boot, auth=auth, method="POST", path=path, exact_body_bytes=body,
+        signed_lookup_hash=signed_lookup_hash, resolved_lookup_hash=lookup_hash,
         accepted_image_digests=accepted_images,
     ))
     _check(receipt_kid(boot.jwk) == pin.kid)
+
+
+def verify_query(
+    body: bytes, query: Query, auth: BootAuthHeader, boot: GatewayBoot | None,
+    pins: tuple[Pin, ...], accepted_images: frozenset[str], lookup_hash: str,
+) -> None:
+    _verify_pinned_query(
+        path=PATH, body=body, boot_id=query.boot_id,
+        signed_lookup_hash=query.api_key_lookup_hash, expires_at=query.expires_at,
+        auth=auth, boot=boot, pins=pins, accepted_images=accepted_images,
+        lookup_hash=lookup_hash,
+    )
 
 
 def check_identity(
