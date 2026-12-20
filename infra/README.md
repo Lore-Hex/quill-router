@@ -97,10 +97,18 @@ later change's own run may never apply what main has: it may be a restricted
 release (`[...-only]` in its title), whose check refuses a plan that has the
 earlier change in it as well, or it may have lost the one waiting place of
 the workflow's concurrency group to a later run. The run that is asked for is
-a dispatch, and so restricted by no title: a restricted release that is merged
-while an earlier change of these paths is not yet applied is applied with it,
-unrestricted, as it is by the next ordinary push when its own run refuses. Its
-restriction is checked only if it is merged when nothing waits to be applied.
+a dispatch, and so restricted by no title: it applies everything that main has
+and that is not yet applied. A restricted release is held to its restriction
+by its own run alone. One that is merged while an earlier change of these
+paths is not yet applied is applied with it, unrestricted. One that its own
+check refused is not applied only until the next run that applies main: the
+next ordinary push, a dispatch, or the run that this check asks for. The check
+asks whenever a run of an earlier commit is started again, also one whose own
+change was applied long ago, so starting an old run again puts into
+production a restricted release that was refused and left on main. A
+restricted release that its check refused is therefore reverted on main, or
+mended there, before any other change of these paths is merged and before any
+earlier run is started again.
 Updates still need review of the
 whole plan. A pull request that changes
 one line therefore also reverts every live-only edit made to anything declared

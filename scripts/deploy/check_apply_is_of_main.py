@@ -20,6 +20,12 @@ more in it than its change, or it may have lost the one waiting place of the
 workflow's concurrency group to a run that came after it. The run that is
 asked for is of main as it is then, and is restricted by no title: a dispatch
 never is (infra/tools/release_scope.py).
+
+The check does not know why a run is of an earlier commit, and asks the same
+of one that somebody started again long after its own change was applied. The
+run that is asked for applies whatever main has then, a restricted release
+that its own check refused and that was left on main as well (infra/README.md
+says what is done with such a release first).
 """
 
 from __future__ import annotations
@@ -120,9 +126,11 @@ def main(argv: list[str] | None = None) -> int:
         why = ask_for_main(repository)
         again = " ".join(dispatch(repository))
         if why:
+            # Nothing more is known than that: gh may have failed after the
+            # run was taken, and main may be applied already by another run.
             print(
-                f"This plan is not applied, and a run of this workflow on main could not be asked for: {why}.\n"
-                f"Nothing applies what main has until one is started: {again}",
+                f"This plan is not applied, and it is not known that a run of this workflow on main was asked for: {why}.\n"
+                f"See whether a run of main as it is now has applied or waits. If none has, start one: {again}",
                 file=sys.stderr,
             )
         else:

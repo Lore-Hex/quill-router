@@ -195,8 +195,10 @@ def test_a_later_change_of_a_path_refuses_the_run(
     pytest.param(None, "gh did not answer (FileNotFoundError)", id="no-gh"),
 ])
 def test_a_run_that_cannot_be_asked_for_is_said_so(repositories: Repositories, gh_exits: int | None, why: str) -> None:
-    """The refusal stands whatever gh answers, and it does not say that another
-    run will apply what main has when none was asked for."""
+    """The refusal stands whatever gh answers. It does not say that another
+    run will apply what main has when none is known to have been asked for,
+    nor that none will: gh can fail after the run was taken, and main can be
+    applied already."""
     work = repositories.checkout()
     later = repositories.commit({"infra/nodes.tf": "nodes = [18]\n"})
     refused = _run(work, gh_exits=gh_exits)
@@ -204,8 +206,8 @@ def test_a_run_that_cannot_be_asked_for_is_said_so(repositories: Repositories, g
     assert refused.stderr == (
         f"Refusing automated Terraform apply: this run is of {repositories.first}, and main, at {later}, "
         "has since changed infra.\n"
-        f"This plan is not applied, and a run of this workflow on main could not be asked for: {why}.\n"
-        f"Nothing applies what main has until one is started: {AGAIN}\n"
+        f"This plan is not applied, and it is not known that a run of this workflow on main was asked for: {why}.\n"
+        f"See whether a run of main as it is now has applied or waits. If none has, start one: {AGAIN}\n"
     )
     assert refused.asked == ([] if gh_exits is None else [ASKED])
 
@@ -429,3 +431,32 @@ def test_the_run_that_is_asked_for_is_restricted_by_no_title() -> None:
     for token in release_scope.TOKENS:
         assert release_scope.scope("push", f"[{token}] a title")[release_scope.TOKENS[token]] is True
         assert not any(release_scope.scope("workflow_dispatch", f"[{token}] a title").values())
+
+
+def test_the_readme_says_what_starting_an_old_run_again_applies() -> None:
+    """The run that is asked for applies whatever main has, and the check asks
+    for it of any run of an earlier commit: also of one that was applied long
+    ago and that somebody starts again. A restricted release that its own
+    check refused is then applied with nothing to restrict it, so the
+    operating instructions say that it is not left on main."""
+    readme = " ".join((ROOT / "infra" / "README.md").read_text(encoding="utf-8").split())
+    for sentence in (
+        "The run that is asked for is a dispatch, and so restricted by no title: it applies everything that main "
+        "has and that is not yet applied.",
+        "A restricted release is held to its restriction by its own run alone.",
+        "One that is merged while an earlier change of these paths is not yet applied is applied with it, "
+        "unrestricted.",
+        "One that its own check refused is not applied only until the next run that applies main: the next "
+        "ordinary push, a dispatch, or the run that this check asks for.",
+        "The check asks whenever a run of an earlier commit is started again, also one whose own change was "
+        "applied long ago, so starting an old run again puts into production a restricted release that was "
+        "refused and left on main.",
+        "A restricted release that its check refused is therefore reverted on main, or mended there, before any "
+        "other change of these paths is merged and before any earlier run is started again.",
+    ):
+        assert readme.count(sentence) == 1, sentence
+    # Nothing is left that says a restriction holds for a release merged with nothing waiting.
+    assert "checked only if it is merged when nothing waits" not in readme
+    # The script asks of every run that it refuses for this, whatever number its attempt has.
+    source = (ROOT / "scripts" / "deploy" / "check_apply_is_of_main.py").read_text(encoding="utf-8")
+    assert "RUN_ATTEMPT" not in source and source.count("why = ask_for_main(repository)") == 1
