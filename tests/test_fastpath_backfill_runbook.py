@@ -52,8 +52,8 @@ DEPLOY_RUNBOOK = ROOT / "docs" / "runbooks" / "fastpath-deploy.md"
 ROTATION_RUNBOOK = ROOT / "docs" / "runbooks" / "fastpath-key-rotation.md"
 FRONTDOOR_KEYS_GO = ROOT / "fastpath" / "internal" / "frontdoor" / "keys.go"
 SECTION_HEADING = "## Backfilling `lease_id` and running the lease census"
-# The limit of every script that these tests run. None comes near it: it only
-# ends a hang, and no test's result depends on how long a script took.
+# The limit of every command that these tests run. None comes near it: it only
+# ends a hang, and no test's result depends on how long a command took.
 HANG_GUARD_SECONDS = 300
 
 
@@ -131,7 +131,7 @@ def _head_commit() -> str:
     git = shutil.which("git")
     assert git, "git is required"
     return subprocess.run(  # noqa: S603 - read-only git rev-parse on repository HEAD
-        [git, "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True
+        [git, "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True, timeout=HANG_GUARD_SECONDS
     ).stdout.strip()
 
 
@@ -139,59 +139,124 @@ def _install_timeout_wrapper(bin_dir: Path, log_path: Path, ends_path: Path) -> 
     """A stand-in for timeout(1) whose limit passes when the command says that
     it hangs, and never by the clock.
 
-    It logs its arguments, runs the command in a process group of its own with
-    the writing end of a pipe (TIMEOUT_FD), and reads the pipe. A stub that is
-    about to hang writes `hung` there: the limit has passed, and the group gets
-    TERM, as timeout(1) sends it. If that ends the command the exit is 124. A
-    command that goes on after TERM writes `termed`: with -k the group then
-    gets KILL and the exit is 137. Without -k timeout(1) would wait for such a
-    command for good: the stand-in says so and ends it, so that the test fails
-    by what it reads and not by its guard. A command that ends by itself closes
-    the pipe, and its own status is passed on. Each limit that passed is a line
-    in ends_path: TERM, KILL when TERM was not enough and -k was given, STUCK
-    when it was not given.
+    It takes what timeout(1) takes here, `[-k DURATION] DURATION COMMAND...`,
+    each a word of its own, and refuses anything else with 125, as timeout(1)
+    does. It logs its arguments, runs the command in a process group of its own
+    with the writing end of a pipe (TIMEOUT_FD), and reads the pipe. A command
+    that is about to hang writes `hung` there (bin/hang, below): the limit has
+    passed, and the group gets TERM. One that goes on after TERM writes
+    `termed`, and the group gets KILL. With -k that is timeout(1)'s own. With
+    none, timeout(1) would wait for good: the stand-in ends the command only so
+    that the test goes on and fails by what it reads. What became of each
+    command whose limit passed is a line in ends_path, taken from the status
+    that the command ended with: TERM (exit 124); KILL, or STUCK where no -k
+    was given (exit 137); and EXITED for one that the signal did not end. A
+    command that never says `hung` ends by itself, and its status is passed on.
     """
     _write_exec(
         bin_dir / "timeout",
         textwrap.dedent(
             f"""\
             #!{sys.executable}
-            import os, signal, subprocess, sys
+            import json, os, re, signal, subprocess, sys
 
             args = sys.argv[1:]
-            with open({str(log_path)!r}, "a", encoding="utf-8") as fh:
-                fh.write(" ".join(args) + "\\n")
+            duration = re.compile(r"[0-9]+(\\.[0-9]+)?[smhd]?")
             kills = args[:1] == ["-k"]
-            cmd = args[3:] if kills else args[1:]
+            limits, cmd = (args[1:3], args[3:]) if kills else (args[:1], args[1:])
+            valid = len(limits) == (2 if kills else 1) and all(duration.fullmatch(word) for word in limits) and bool(cmd)
+            with open({str(log_path)!r}, "a", encoding="utf-8") as fh:
+                fh.write((" ".join(args) if valid else "INVALID " + json.dumps(args)) + "\\n")
+            if not valid:
+                sys.exit(125)
             reading, writing = os.pipe()
-            proc = subprocess.Popen(
-                cmd, start_new_session=True, pass_fds=(writing,), env={{**os.environ, "TIMEOUT_FD": str(writing)}}
-            )
+            try:
+                proc = subprocess.Popen(
+                    cmd, start_new_session=True, pass_fds=(writing,), env={{**os.environ, "TIMEOUT_FD": str(writing)}}
+                )
+            except OSError:
+                sys.exit(127)
             os.close(writing)
             said = os.fdopen(reading, encoding="utf-8")
 
 
-            def ended(how):
+            def signal_group(number):
+                try:
+                    os.killpg(proc.pid, number)
+                except ProcessLookupError:
+                    pass  # all of it has gone already, and its status says how
+
+
+            def ended(code, number, how, status):
+                # Called so only if this signal is what ended the command.
+                if code != -number:
+                    how, status = "EXITED", code if code >= 0 else 128 - code
                 with open({str(ends_path)!r}, "a", encoding="utf-8") as fh:
                     fh.write(how + "\\n")
-
-
-            def status():
-                code = proc.wait()
-                return code if code >= 0 else 128 - code
+                sys.exit(status)
 
 
             if said.readline() != "hung\\n":
-                sys.exit(status())
-            os.killpg(proc.pid, signal.SIGTERM)
+                code = proc.wait()
+                sys.exit(code if code >= 0 else 128 - code)
+            signal_group(signal.SIGTERM)
             if said.readline() != "termed\\n":
-                proc.wait()
-                ended("TERM")
-                sys.exit(124)
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-            ended("KILL" if kills else "STUCK")
-            sys.exit(137)
+                ended(proc.wait(), signal.SIGTERM, "TERM", 124)
+            signal_group(signal.SIGKILL)
+            ended(proc.wait(), signal.SIGKILL, "KILL" if kills else "STUCK", 137)
+            """
+        ),
+    )
+
+
+def _install_hang(bin_dir: Path, hung_log: Path, ends_path: Path) -> None:
+    """What the stubbed gcloud becomes when a test has it hang: a call that
+    never answers.
+
+    It tells the stand-in for timeout, whose limit passes then. It takes TERM
+    in turn and not as an interruption, so nothing depends on when the signal
+    arrives: an ordinary hang leaves TERM to end it; one that ignores TERM
+    holds it back, waits for it, says that it went on, and is left for KILL.
+    Whatever the test's own process was started with, TERM ignored or held
+    back, is undone first. Its child holds the caller's stdout, so a caller
+    that reads the command's output waits until the whole group is gone, and it
+    is there before the limit passes: a signal to a group can miss a child that
+    is being made just then.
+
+    Under no stand-in nothing would ever end the call: that is written down as
+    UNBOUNDED, and the call gives up before it has started anything, so that
+    the test fails by what it reads and not by its guard. The child's sleep
+    outlasts any test's guard and then ends by itself, so that a run that
+    failed leaves nothing behind for good.
+    """
+    _write_exec(
+        bin_dir / "hang",
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import os, signal, sys, time
+
+            mode, ignores = sys.argv[1], sys.argv[2:] == ["ignore-term"]
+            with open({str(hung_log)!r}, "a", encoding="utf-8") as fh:
+                fh.write(mode + "\\n")
+            if not os.environ.get("TIMEOUT_FD"):
+                with open({str(ends_path)!r}, "a", encoding="utf-8") as fh:
+                    fh.write("UNBOUNDED\\n")
+                sys.exit(1)
+            says = int(os.environ["TIMEOUT_FD"])
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            signal.pthread_sigmask(signal.SIG_BLOCK if ignores else signal.SIG_UNBLOCK, [signal.SIGTERM])
+            child = os.fork()
+            if child == 0:
+                if ignores:
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                time.sleep({HANG_GUARD_SECONDS * 4})
+                os._exit(0)
+            os.write(says, b"hung\\n")
+            if ignores:
+                signal.sigwait([signal.SIGTERM])
+                os.write(says, b"termed\\n")
+            os.waitpid(child, 0)
             """
         ),
     )
@@ -199,8 +264,9 @@ def _install_timeout_wrapper(bin_dir: Path, log_path: Path, ends_path: Path) -> 
 
 def _timeout_ends(env: dict[str, str]) -> list[str]:
     """What became of each call that hung, in order: TERM or KILL where its
-    limit ended it, STUCK where TERM was not enough and nothing more was sent,
-    UNBOUNDED where it ran under no limit at all."""
+    limit ended it; STUCK where TERM was not enough and no -k asked for more;
+    EXITED where the signal sent is not what ended it; UNBOUNDED where it ran
+    under no limit at all."""
     ends = Path(env["STATE_DIR"]) / "timeout.ends"
     return ends.read_text(encoding="utf-8").splitlines() if ends.exists() else []
 
@@ -230,6 +296,7 @@ def _install_monitoring_stubs(
 
     if include_timeout:
         _install_timeout_wrapper(bin_dir, timeout_log, state_dir / "timeout.ends")
+    _install_hang(bin_dir, hung_log, state_dir / "timeout.ends")
 
     _write_exec(
         bin_dir / "gcloud",
@@ -249,47 +316,9 @@ def _install_monitoring_stubs(
               printf '%s' "$n"
             }}
 
-            # Writes down that this call hangs. Under no stand-in for timeout
-            # nothing would ever end it: that is written down too, and the call
-            # gives up before it has started anything, so that the test fails
-            # by what it reads and not by its guard.
-            hangs() {{
-              printf '%s\\n' "$1" >> {str(hung_log)!r}
-              if [ -z "${{TIMEOUT_FD:-}}" ]; then
-                echo UNBOUNDED >> "$state_dir/timeout.ends"
-                exit 1
-              fi
-            }}
-
-            # Hangs: only a signal ends it. The sleep is a child that inherits
-            # stdout, so a caller that reads this command's output waits until
-            # the whole group is gone. It is started before the stand-in is
-            # told that the limit has passed, and nothing is started after: a
-            # signal to the group can miss a child that is being made just
-            # then. The sleep outlasts any test's guard, and then ends by
-            # itself, so that a run that failed leaves nothing behind for good.
-            hang() {{
-              hangs "$1"
-              sleep {HANG_GUARD_SECONDS * 4} &
-              printf 'hung\\n' >&"$TIMEOUT_FD"
-              wait
-              exit 0
-            }}
-
-            # Goes on after TERM, and says that it did: only KILL ends it. Its
-            # child is started with TERM ignored, so the wait still has it
-            # after the group got TERM.
-            hang_ignore_term() {{
-              hangs "$1"
-              trap '' TERM
-              sleep {HANG_GUARD_SECONDS * 4} &
-              trap 'printf "termed\\n" >&"$TIMEOUT_FD"' TERM
-              printf 'hung\\n' >&"$TIMEOUT_FD"
-              while kill -0 "$!" 2>/dev/null; do
-                wait "$!" || true
-              done
-              exit 0
-            }}
+            # A call that never answers, and one that ignores TERM too.
+            hang() {{ exec {str(bin_dir / "hang")!r} "$1"; }}
+            hang_ignore_term() {{ exec {str(bin_dir / "hang")!r} "$1" ignore-term; }}
 
             if [ "${{1:-}}" = "compute" ] && [ "${{2:-}}" = "instances" ] && [ "${{3:-}}" = "list" ]; then
               case "$mode" in
@@ -432,9 +461,9 @@ def test_all_backfill_and_rotation_bash_blocks_parse_and_have_no_wide_dashes() -
         blocks = _bash_blocks(text)
         assert blocks, label
         for block in blocks:
-            subprocess.run([_bash(), "-n"], input=block, text=True, check=True)  # noqa: S603
+            subprocess.run([_bash(), "-n"], input=block, text=True, check=True, timeout=HANG_GUARD_SECONDS)  # noqa: S603
         for script in _heredoc_scripts(blocks):
-            subprocess.run([_bash(), "-n"], input=script, text=True, check=True)  # noqa: S603
+            subprocess.run([_bash(), "-n"], input=script, text=True, check=True, timeout=HANG_GUARD_SECONDS)  # noqa: S603
     assert not any(
         "fastpathctl" in block or "SPANNER_EMULATOR_HOST" in block
         for block in _bash_blocks(rotation)
@@ -485,6 +514,7 @@ def test_emulator_guard_stops_every_production_fastpathctl_block(tmp_path: Path)
             text=True,
             capture_output=True,
             env={**base_env, "SPANNER_EMULATOR_HOST": "localhost:9010"},
+            timeout=HANG_GUARD_SECONDS,
         )
         assert guarded.returncode != 0, (idx, guarded.stdout, guarded.stderr)
         assert not log_path.exists(), (idx, "stub ran despite SPANNER_EMULATOR_HOST")
@@ -498,6 +528,7 @@ def test_emulator_guard_stops_every_production_fastpathctl_block(tmp_path: Path)
             text=True,
             capture_output=True,
             env={**base_env, "SPANNER_EMULATOR_HOST": "localhost:9010"},
+            timeout=HANG_GUARD_SECONDS,
         )
         assert caller.returncode == 0, (idx, caller.stdout, caller.stderr)
         assert "AFTER:1" in caller.stdout and "STILL_ALIVE" in caller.stdout, (idx, caller.stdout)
@@ -511,6 +542,7 @@ def test_emulator_guard_stops_every_production_fastpathctl_block(tmp_path: Path)
             text=True,
             capture_output=True,
             env=base_env,
+            timeout=HANG_GUARD_SECONDS,
         )
         assert allowed.returncode == 0, (idx, allowed.stdout, allowed.stderr)
         assert log_path.exists() and log_path.read_text(encoding="utf-8").splitlines(), idx
@@ -652,7 +684,7 @@ def test_census_block_applies_only_after_dry_run_exits_zero(tmp_path: Path) -> N
     }
 
     ok = subprocess.run(  # noqa: S603 - runbook snippet with stubbed PATH
-        [_bash()], input=rewritten, text=True, capture_output=True, env={**base_env, "DRY_RC": "0"}
+        [_bash()], input=rewritten, text=True, capture_output=True, env={**base_env, "DRY_RC": "0"}, timeout=HANG_GUARD_SECONDS
     )
     assert ok.returncode == 0, ok.stderr
     calls = log_path.read_text(encoding="utf-8").splitlines()
@@ -666,10 +698,70 @@ def test_census_block_applies_only_after_dry_run_exits_zero(tmp_path: Path) -> N
             text=True,
             capture_output=True,
             env={**base_env, "DRY_RC": str(dry_rc)},
+            timeout=HANG_GUARD_SECONDS,
         )
         assert res.returncode == dry_rc, (dry_rc, res.returncode, res.stderr)
         calls = log_path.read_text(encoding="utf-8").splitlines()
         assert len(calls) == 1 and "-yes" not in calls[0], (dry_rc, calls)
+
+
+def test_the_timeout_stand_in_says_what_became_of_a_command(tmp_path: Path) -> None:
+    """The hang tests read the stand-in's word for what ended a call. It is held
+    to that word here: taken from the status the command ended with, and never
+    said of a command that something else ended."""
+    env, timeout_log, _gcloud_log, _curl_log, hung_log = _install_monitoring_stubs(tmp_path, commit="0" * 40)
+    stand_in, hang = str(tmp_path / "bin" / "timeout"), str(tmp_path / "bin" / "hang")
+    ends = Path(env["STATE_DIR"]) / "timeout.ends"
+
+    def became(*args: str, limit: bool = True) -> tuple[int, list[str]]:
+        ends.unlink(missing_ok=True)
+        res = subprocess.run(  # noqa: S603 - the tests' own stand-in and stubs
+            [stand_in, *args] if limit else list(args),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=HANG_GUARD_SECONDS,
+        )
+        return res.returncode, _timeout_ends(env)
+
+    assert became("-k", "10", "60", hang, "a") == (124, ["TERM"])
+    assert became("-k", "10", "60", hang, "b", "ignore-term") == (137, ["KILL"])
+    assert became("60", hang, "c") == (124, ["TERM"])
+    # TERM is not enough and no -k asks for more: timeout(1) would wait for good.
+    assert became("60", hang, "d", "ignore-term") == (137, ["STUCK"])
+    # Under no limit at all nothing ends a hang.
+    assert became(hang, "e", limit=False) == (1, ["UNBOUNDED"])
+    assert hung_log.read_text(encoding="utf-8").split() == ["a", "b", "c", "d", "e"]
+
+    # A command that ends by itself passes its status on, and nothing is said of it.
+    assert became("-k", "10", "60", _bash(), "-c", "exit 7") == (7, [])
+    # One that says it hangs, takes TERM and then ends by itself was not ended
+    # by TERM: its own status, and EXITED.
+    leaves = tmp_path / "leaves.py"
+    leaves.write_text(
+        textwrap.dedent(
+            """\
+            import os, signal, sys
+
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM])
+            os.write(int(os.environ["TIMEOUT_FD"]), b"hung\\n")
+            signal.sigwait([signal.SIGTERM])
+            sys.exit(3)
+            """
+        ),
+        encoding="utf-8",
+    )
+    assert became("-k", "10", "60", sys.executable, str(leaves)) == (3, ["EXITED"])
+
+    # What timeout(1) refuses is refused: options and durations are words of
+    # their own, and there is a command.
+    timeout_log.unlink()
+    for bad in (["-k 10 60", hang, "f"], ["-k", "10", hang, "f"], ["-k", "10", "60"], ["soon", hang, "f"], []):
+        assert became(*bad) == (125, []), bad
+    assert [line.split(" ", 1)[0] for line in timeout_log.read_text(encoding="utf-8").splitlines()] == ["INVALID"] * 5
+    assert became("-k", "10", "60", str(tmp_path / "bin" / "no-such-command")) == (127, [])
+    assert hung_log.read_text(encoding="utf-8").split() == ["a", "b", "c", "d", "e"]
 
 
 def test_monitoring_script_happy_path_bounds_every_gcloud_call(tmp_path: Path) -> None:
