@@ -923,7 +923,7 @@ that.
    count, its `late` is no more than a hundredth of N, and `over_2m` and
    `untimed` are 0 in each. A window's part of `late` is the most full records
    that any one of its lines shows for certain to have been ready after 30
-   seconds, a line that is not complete too: `over_30s` less `short_over_30s`,
+   seconds or more, a line that is not complete too: `over_30s` less `short_over_30s`,
    and less the settles that a reading which stopped had timed and had not yet
    said of whether their record is short (`settles` less `compared`,
    `record_missing`, `row_missing` and `short`), each of which is taken for a
@@ -945,8 +945,9 @@ that.
    gcloud logging read 'resource.type="cloud_run_revision"
      AND textPayload:"metric=settle_held_back"
      AND timestamp>="2026-12-21T00:10:00Z" AND timestamp<="2026-12-21T12:00:00Z"' \
-     --project=quill-cloud-proxy --limit=200000 --format='value(textPayload)' > held.txt
-   python3 scripts/fastpath/close_off.py held-back --from 2026-12-21T00:10:00Z \
+     --project=quill-cloud-proxy --limit=200000 --format='value(textPayload)' > held.txt \
+     && test "$(wc -l < held.txt)" -lt 200000 \
+     && python3 scripts/fastpath/close_off.py held-back --from 2026-12-21T00:10:00Z \
      --to 2026-12-21T12:00:00Z --short 0 held.txt
    ```
 
@@ -954,7 +955,10 @@ that.
    and in place of the 0 of `--short` the `python_short` that the `windows`
    command printed: a record that Python sent short is not compared, and no
    line says whose it was, so each is taken off. It exits 0 with
-   `compared_at_least` ten or more.
+   `compared_at_least` ten or more. The reader of these lines runs only if
+   their read exited 0 and gave fewer lines than its limit, as the windows'
+   does in "Closing off a day, or a size"; for a read that its limit cut off,
+   read again with a higher `--limit`, and the same number in the `test`.
 
    The command takes each process's last line before E, and of it the hours
    that began ten minutes or more after S (`hours_from`). A lease lets a settle
@@ -963,8 +967,12 @@ that.
    written; one that was admitted before S may have been compared before it,
    and is left out though it was written in the size. The ten minutes are for a
    router's clock, which is held far closer than that to the store's. The
-   command refuses lines that are not whole, and a line that the read lost only
-   lowers the number, so it is never too large. A size that has fewer waits for
+   command refuses lines that are not whole, and a process whose total is lower
+   in a later line than in an earlier one: a total only rises. The read gives
+   the newest lines first, so one that failed, or that its limit cut off, can
+   have lost the earlier line that shows a total to have fallen, and the reader
+   does not run after such a read. With every line there the number is never
+   too large. A size that has fewer waits for
    more: E is chosen again, later, and everything that is read of E is read
    again.
 
@@ -1075,7 +1083,7 @@ with S the start and E the end:
    a day, the settles compared and those timed, over the windows before E
    alone. It exits 0, or says what does not hold: a window with no complete
    line, a settle that differed, missed its record or its row, was untimed or
-   took two minutes, a difference in any line of a window, which is one to
+   took more than two minutes, a difference in any line of a window, which is one to
    explain though a later line has it no more, more than a hundredth late, a
    day with fewer than a thousand compared, and a size with fewer compared
    than N and the hundredth's ten. It refuses a line that is not whole or
@@ -1167,6 +1175,14 @@ and in this order:
 2. An hour after T, run the census with that T until it exits 0 with `-yes`
    ("Running the lease census"). Its floors refuse an insert that a paused
    process could still make. No ticket of a marked row is left by then either.
+   Where it goes on exiting 3 for a row that does not finish, the row may be a
+   marked one whose settle the auditor kept: an entry of `tr_lease_quarantine`
+   whose authorization is open (`reservation_not_open`, say) is tried by
+   nothing again, so the census says the same until a person mends it. Read
+   the table by the read of 7, mend each entry whose authorization is open as
+   its `settle_quarantined` says (`fastpath-alerts.md`), and run the whole
+   guarded census again with the same T. The two reads of the table in 7 are
+   made all the same.
 3. Wait until no marked row is open (the count above is 0). That count is of
    authorizations, and it is not the quarantine's. A settle that the auditor
    kept in `tr_lease_quarantine` holds the count above 0 only while its
@@ -1175,8 +1191,11 @@ and in this order:
    its authorization settled, and only its key's usage is not booked. One kept
    as `row_missing` has no authorization, and one kept as
    `row_settled_otherwise` has a settled one. None of those is in the count,
-   or in 4's, and the close-off of 7 passes with them there: 7 reads the table
-   itself.
+   and the close-off of 7 passes with them there: 7 reads the table itself.
+   4's count is of follow-ups and has nothing of the table either: a settle
+   kept as `usage_unbooked` had its workspace's follow-up written with its
+   rows, which waits in 4's count as any settle's does and is made whatever
+   becomes of the entry, and the other two have none.
 4. Wait until no follow-up waits:
 
    ```bash
@@ -3307,7 +3326,9 @@ Exit codes and what each means:
   and only rise, so no paused admission older than the cutoff can land under
   those leases afterward. Wait for the open rows to finish (minutes for an
   ordinary hold, up to a hold's life of 2 hours 20 minutes plus grace; inspect
-  any row that remains open longer), then rerun the complete guarded
+  any row that remains open longer: a marked one whose settle the auditor kept
+  in `tr_lease_quarantine` stays open until a person mends it, as "Stopping,
+  and going back" says in its step 2), then rerun the complete guarded
   `lease-census` block above with the same `T` (do not skip the dry run by
   running `-yes` alone) so the dry run is re-checked and any lease granted
   since the previous listing is also checked and floored.

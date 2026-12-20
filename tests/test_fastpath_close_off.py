@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import re
+import subprocess
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -220,12 +223,12 @@ def test_the_share_ready_in_time_is_of_full_records_and_fails_past_a_hundredth()
     # One more, in a window past the day's end, counts against the day.
     late = _day(_window(1440, settles=50, over_30s=1), **first)
     assert (late["late"], late["of"]) == (16, 1525)
-    assert late["faults"] == ["16 of 1525 were ready after 30 seconds: more than a hundredth"]
+    assert late["faults"] == ["16 of 1525 were ready after 30 seconds or more: more than a hundredth"]
     # A size's whole is given: the marked rows that the store counted.
     lines = [_window(0, settles=100), _window(10, settles=100, over_30s=1)]
     assert _close(lines, through=15, of=100)["faults"] == []
     assert _close(lines, through=15, of=99)["faults"] == [
-        "1 of 99 were ready after 30 seconds: more than a hundredth"
+        "1 of 99 were ready after 30 seconds or more: more than a hundredth"
     ]
     assert _close(lines, through=15, of=0)["faults"] == ["nothing to take the share that was ready in time of"]
 
@@ -290,7 +293,7 @@ def test_a_summary_that_cannot_be_is_refused_before_anything_is_summed() -> None
         close_off.read_windows([line])
     # As the comparer writes it, the eleven are late, of a thousand: too many.
     assert _close([_window(0, settles=1010, over_30s=11)], through=5, of=1000)["faults"] == [
-        "11 of 1000 were ready after 30 seconds: more than a hundredth"]
+        "11 of 1000 were ready after 30 seconds or more: more than a hundredth"]
 
 
 def test_contradictory_timing_and_short_summaries_are_refused() -> None:
@@ -313,7 +316,7 @@ def test_contradictory_timing_and_short_summaries_are_refused() -> None:
         _day(_window(1440, settles=0), each=0, **bad_day_first)
     # With short_timed corrected to 1,000, the day fails at 11 late of 1,000 full settles.
     fixed_day = _day(_window(1440, settles=0), each=0, **{**bad_day_first, "short_timed": 1000})
-    assert fixed_day["faults"] == ["11 of 1000 were ready after 30 seconds: more than a hundredth"]
+    assert fixed_day["faults"] == ["11 of 1000 were ready after 30 seconds or more: more than a hundredth"]
 
     # Full late settles cannot exceed full timed settles: over_30s - short_over_30s <= timed - short_timed.
     with pytest.raises(close_off.Refused, match="full late"):
@@ -427,7 +430,7 @@ def test_a_window_counts_by_the_worst_that_any_of_its_lines_shows() -> None:
     stopped = _window(0, complete=False, written=1, settles=1000, over_30s=11, p99_ms=31_000, max_ms=31_000)
     short = dict(short=11, short_load=11, short_timed=11, short_over_30s=11)
     whole = _window(0, settles=1021, compared=1010, equal=1010, over_30s=11, p99_ms=31_000, max_ms=31_000, **short)
-    late = "11 of 1000 were ready after 30 seconds: more than a hundredth"
+    late = "11 of 1000 were ready after 30 seconds or more: more than a hundredth"
     assert _close([whole], through=5, of=1000)["faults"] == []
     for lines in ([stopped, whole], [whole, stopped]):
         said = _close(lines, through=5, of=1000)
@@ -436,7 +439,7 @@ def test_a_window_counts_by_the_worst_that_any_of_its_lines_shows() -> None:
     rest = [_window(10 * n, settles=0) for n in range(1, 145)]
     day = close_off.close_windows(
         close_off.read_windows([stopped, whole, *rest]), start=DAY, through=_at(1445), day_end=_at(1440))
-    assert day["late"] == 11 and day["faults"] == ["11 of 1010 were ready after 30 seconds: more than a hundredth"]
+    assert day["late"] == 11 and day["faults"] == ["11 of 1010 were ready after 30 seconds or more: more than a hundredth"]
     assert close_off.close_windows(
         close_off.read_windows([whole, *rest]), start=DAY, through=_at(1445), day_end=_at(1440))["faults"] == []
     # A reading times a page before it says of any of the page's settles what
@@ -500,7 +503,7 @@ def test_contradictory_readings_of_one_window_are_refused() -> None:
     slow = _window(0, settles=1010, over_30s=11, p99_ms=31_000, max_ms=31_000, written=10)
     fast = _window(0, settles=1010, over_30s=0, p99_ms=10, max_ms=10, written=700)
     assert _close([slow], through=5, of=1000)["faults"] == [
-        "11 of 1000 were ready after 30 seconds: more than a hundredth"
+        "11 of 1000 were ready after 30 seconds or more: more than a hundredth"
     ]
     with pytest.raises(close_off.Refused, match="complete lines disagree"):
         close_off.read_windows([slow, fast])
@@ -1196,6 +1199,27 @@ def test_an_age_is_read_only_of_an_answer_that_says_seconds() -> None:
         close_off.close_age(without, end=E)
 
 
+def test_an_age_is_read_only_of_points_as_the_query_gives_them() -> None:
+    """A point of the runbook's query is an interval and a value, and its
+    interval a start and an end. One with a member more is of an answer to
+    another question (a partial one, say), and is read as no age whatever it
+    says: a sample of two seconds a minute after the end would pass
+    otherwise."""
+    assert close_off.close_age(_ages((1, 2)), end=E)["faults"] == []
+    refusal = "a point that is not as the runbook's query gives it"
+    for where in ("point", "interval"):
+        answer = _ages((1, 2))
+        point = answer["timeSeries"][0]["points"][0]
+        (point if where == "point" else point["interval"])["partial"] = True
+        with pytest.raises(close_off.Refused, match=refusal):
+            close_off.close_age(answer, end=E)
+    # A gauge's point of this metric has its start written, equal to its end.
+    answer = _ages((1, 2))
+    del answer["timeSeries"][0]["points"][0]["interval"]["startTime"]
+    with pytest.raises(close_off.Refused, match=refusal):
+        close_off.close_age(answer, end=E)
+
+
 def test_age_checks_project_and_keeps_fractional_sample_time() -> None:
     """Another project's auditor series is refused, and a fractional sample
     time is compared whole without discarding sub-seconds."""
@@ -1541,31 +1565,73 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
     assert forms == [(False, True), (True, False)]
 
 
-def test_the_windows_are_read_whole_or_the_reader_does_not_run(tmp_path: Path) -> None:
-    """The windows' lines come newest first, so a read that its limit cut off
-    has lost the oldest, and a read that failed has what it had. Either can
-    leave a window with its last line alone, which may say less than an
-    earlier one did. So the runbook's command runs the reader only after a
-    read that exited 0 with fewer lines than its limit: run here as it is
-    written, with a read and a reader that stand in for the real ones."""
-    import os
-    import subprocess
+def as_the_shell_reads(block: str) -> list[str]:
+    """A command block's lines, for holding to what was reviewed, once
+    nothing of its whitespace can change what the shell runs: a blank line
+    ends a command that a backslash was to continue, and so does a space
+    after the backslash. The spaces before a line are the document's."""
+    lines = block.split("\n")
+    assert lines[-1].strip() == "", lines[-1]
+    lines = lines[:-1]
+    assert lines and all(line.strip() for line in lines), "a blank line within the command"
+    assert all(line == line.rstrip() for line in lines), "a line that ends in a space"
+    checked = subprocess.run(  # noqa: S603 - the shell reads the block and runs nothing
+        ["bash", "-n"], input=textwrap.dedent("\n".join(lines)) + "\n", capture_output=True, text=True, check=False)  # noqa: S607
+    assert checked.returncode == 0, checked.stderr
+    return [line.strip() for line in lines]
 
+
+READ_WHOLE = {
+    "windows": ("windows.txt", [
+        "gcloud logging read 'logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"",
+        'AND jsonPayload.MESSAGE:"fastpath record compare: window_start="',
+        "AND timestamp>=\"2026-12-20T12:00:00Z\"' \\",
+        "--project=quill-cloud-proxy --limit=5000 \\",
+        "--format='value(timestamp,jsonPayload.MESSAGE)' > windows.txt \\",
+        '&& test "$(wc -l < windows.txt)" -lt 5000 \\',
+        "&& python3 scripts/fastpath/close_off.py windows --from 2026-12-20T12:00:00Z \\",
+        "--through 2026-12-21T12:31:00Z --day-end 2026-12-21T12:00:00Z windows.txt",
+    ]),
+    "held-back": ("held.txt", [
+        "gcloud logging read 'resource.type=\"cloud_run_revision\"",
+        'AND textPayload:"metric=settle_held_back"',
+        'AND timestamp>="2026-12-21T00:10:00Z" AND timestamp<="2026-12-21T12:00:00Z"\' \\',
+        "--project=quill-cloud-proxy --limit=200000 --format='value(textPayload)' > held.txt \\",
+        '&& test "$(wc -l < held.txt)" -lt 200000 \\',
+        "&& python3 scripts/fastpath/close_off.py held-back --from 2026-12-21T00:10:00Z \\",
+        "--to 2026-12-21T12:00:00Z --short 0 held.txt",
+    ]),
+}
+
+
+@pytest.mark.parametrize("reader", sorted(READ_WHOLE))
+def test_lines_are_read_whole_or_their_reader_does_not_run(tmp_path: Path, reader: str) -> None:
+    """Lines of a log come newest first, so a read that its limit cut off has
+    lost the oldest, and a read that failed has what it had. Either can leave
+    a window with its last line alone, which may say less than an earlier one
+    did, or a process without the earlier line that shows its total to have
+    fallen. So each of the runbook's two commands that read lines runs its
+    reader only after a read that exited 0 with fewer lines than its limit:
+    run here as it is written, with a read and a reader that stand in for the
+    real ones. And each is what was reviewed, its filter and what it prints
+    of an entry too: a filter that left lines out would leave no trace."""
+    file, reviewed = READ_WHOLE[reader]
     runbook = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
     blocks = [
-        block for block in re.findall(r"```bash\n(.*?)```", runbook, re.DOTALL)
-        if "fastpath record compare: window_start=" in block and "close_off.py windows" in block
+        block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", runbook, re.MULTILINE | re.DOTALL)
+        if "gcloud logging read " in block and f"close_off.py {reader} " in block
     ]
     assert len(blocks) == 1
-    block = blocks[0]
+    block = textwrap.dedent(blocks[0])
+    assert as_the_shell_reads(blocks[0]) == reviewed
     limits = re.findall(r"--limit=(\d+)", block)
-    held = re.findall(r'&& test "\$\(wc -l < windows\.txt\)" -lt (\d+) \\\n', block)
+    held = re.findall(rf'&& test "\$\(wc -l < {re.escape(file)}\)" -lt (\d+) \\\n', block)
     assert len(limits) == 1 and held == limits, (limits, held)
     limit = int(limits[0])
     # The read, then the count of its lines, then the reader: each only after the one before.
     order = [block.index(part) for part in (
-        "gcloud logging read ", "> windows.txt \\\n", '&& test "$(wc -l < windows.txt)"',
-        "&& python3 scripts/fastpath/close_off.py windows ")]
+        "gcloud logging read ", f"> {file} \\\n", f'&& test "$(wc -l < {file})"',
+        f"&& python3 scripts/fastpath/close_off.py {reader} ")]
     assert order == sorted(order) and ";" not in block and "||" not in block
     stubs = tmp_path / "bin"
     stubs.mkdir()
@@ -1584,16 +1650,26 @@ def test_the_windows_are_read_whole_or_the_reader_does_not_run(tmp_path: Path) -
         assert ran.exists() is runs, (lines, code, done.stderr)
         assert (done.returncode == 0) is runs, (lines, code, done.returncode)
         if runs:
-            assert ran.read_text(encoding="utf-8").split()[:2] == ["scripts/fastpath/close_off.py", "windows"]
-            assert ran.read_text(encoding="utf-8").split()[-1] == "windows.txt"
+            assert ran.read_text(encoding="utf-8").split()[:2] == ["scripts/fastpath/close_off.py", reader]
+            assert ran.read_text(encoding="utf-8").split()[-1] == file
     flat = " ".join(runbook.split())
     for sentence in (
         "The reader runs only if the read exited 0 and gave fewer lines than its limit.",
         "The read gives the newest lines first, so one that its limit cut off has lost the oldest, and with them "
         "an earlier line of a window, which can say what a later one no longer does: read again with a higher "
         "`--limit`, and the same number in the `test`.",
+        "The reader of these lines runs only if their read exited 0 and gave fewer lines than its limit, as the "
+        "windows' does in \"Closing off a day, or a size\"; for a read that its limit cut off, read again with a "
+        "higher `--limit`, and the same number in the `test`.",
+        "The command refuses lines that are not whole, and a process whose total is lower in a later line than "
+        "in an earlier one: a total only rises.",
+        "The read gives the newest lines first, so one that failed, or that its limit cut off, can have lost the "
+        "earlier line that shows a total to have fallen, and the reader does not run after such a read. With "
+        "every line there the number is never too large.",
     ):
-        assert sentence in flat, sentence
+        assert flat.count(sentence) == 1, sentence
+    # The old words took a lost line for one that only lowers the number.
+    assert "a line that the read lost only lowers the number" not in flat
 
 
 def test_the_runbook_says_what_the_reader_does_not_read() -> None:
@@ -1714,8 +1790,17 @@ def test_going_back_accounts_for_every_settle_that_was_kept() -> None:
         "One kept as `usage_unbooked` has its rows written and its authorization settled, and only its key's "
         "usage is not booked. One kept as `row_missing` has no authorization, and one kept as "
         "`row_settled_otherwise` has a settled one.",
-        "None of those is in the count, or in 4's, and the close-off of 7 passes with them there: 7 reads the "
-        "table itself.",
+        "None of those is in the count, and the close-off of 7 passes with them there: 7 reads the table itself.",
+        "4's count is of follow-ups and has nothing of the table either: a settle kept as `usage_unbooked` had "
+        "its workspace's follow-up written with its rows, which waits in 4's count as any settle's does and is "
+        "made whatever becomes of the entry, and the other two have none.",
+        # A census that goes on failing for a kept settle is mended before the count is waited for.
+        "Where it goes on exiting 3 for a row that does not finish, the row may be a marked one whose settle the "
+        "auditor kept: an entry of `tr_lease_quarantine` whose authorization is open (`reservation_not_open`, "
+        "say) is tried by nothing again, so the census says the same until a person mends it.",
+        "Read the table by the read of 7, mend each entry whose authorization is open as its "
+        "`settle_quarantined` says (`fastpath-alerts.md`), and run the whole guarded census again with the same "
+        "T. The two reads of the table in 7 are made all the same.",
         "Every settle that was kept is accounted for before the nodes change. After R, read "
         "`tr_lease_quarantine` whole, a page at a time by its key, with `\"\"` for AFTER and then the last id of "
         "the page before, until a page has fewer than a hundred rows:",
@@ -1729,13 +1814,19 @@ def test_going_back_accounts_for_every_settle_that_was_kept() -> None:
         "what was kept in between, and has no entry that is not written down.",
     ):
         assert sentence in flat, sentence
+    # And the census's own words for a row that stays open point there.
+    assert " ".join(whole.split()).count(
+        "inspect any row that remains open longer: a marked one whose settle the auditor kept in "
+        "`tr_lease_quarantine` stays open until a person mends it, as \"Stopping, and going back\" says in its "
+        "step 2), then rerun the complete guarded `lease-census` block above with the same `T`") == 1
+    assert "None of those is in the count, or in 4's" not in flat
     # The old sentence took the count for the table's.
     assert "stays open until it is written" not in flat
     # The read is one statement, by the table's key from the last id on, a hundred at a time:
     # a page is a seek, and no statement reads the table from its beginning to its end.
     reads = [block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", section, re.MULTILINE | re.DOTALL)
              if "tr_lease_quarantine" in block]
-    assert [[line.strip() for line in block.splitlines() if line.strip()] for block in reads] == [[
+    assert [as_the_shell_reads(block) for block in reads] == [[
         'AFTER=""',
         "gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \\",
         "--project=quill-cloud-proxy --priority=low --timeout=10s \\",
@@ -1769,14 +1860,23 @@ def test_the_runbook_says_the_latency_gate_as_the_command_has_it() -> None:
         "3. *They were written in time.* By the same command, over the windows that count, its `late` is no "
         "more than a hundredth of N, and `over_2m` and `untimed` are 0 in each.",
         "A window's part of `late` is the most full records that any one of its lines shows for certain to have "
-        "been ready after 30 seconds, a line that is not complete too: `over_30s` less `short_over_30s`, and "
+        "been ready after 30 seconds or more, a line that is not complete too: `over_30s` less "
+        "`short_over_30s`, and "
         "less the settles that a reading which stopped had timed and had not yet said of whether their record "
         "is short (`settles` less `compared`, `record_missing`, `row_missing` and `short`), each of which is "
         "taken for a late short one. A later line that shows fewer takes nothing back.",
         "Each window counts once: its late records by the line that shows the most of them for certain, as 3 "
         "says, and everything else by the last of its lines that say `complete=true`;",
+        "a settle that differed, missed its record or its row, was untimed or took more than two minutes,",
     ):
         assert whole.count(sentence) == 1, sentence
+    # The two bounds are the comparer's, each on its own side: a lag of 30 s is late, and one of
+    # two minutes is not yet over two.
+    compare = (ROOT / "fastpath" / "internal" / "auditor" / "compare.go").read_text(encoding="utf-8")
+    assert "\tlateWarn       = 30 * time.Second\n" in compare and "\tlatePage       = 2 * time.Minute\n" in compare
+    assert compare.count("\tif lag >= lateWarn {\n\t\th.over30s++\n") == 1
+    assert compare.count("\tif lag > latePage {\n\t\th.over2m++\n") == 1
+    assert "ready after 30 seconds, a line" not in whole and "untimed or took two minutes" not in whole
     assert "the sum of `over_30s` less `short_over_30s`" not in whole
     assert "Each window counts once, by the last of its lines" not in whole
     # What the sentences say is what the command does: the regression case of the window whose
@@ -1823,7 +1923,7 @@ def test_the_runbooks_reads_are_each_of_a_time_that_can_be_said() -> None:
             "had no `undecided` row") in flat
     assert 'interval.startTime=$E' in ages[0] and '--end "$E" age.json' in ages[0]
     # The query is held whole: what an answer left out before it summed or chose is not in the answer.
-    assert [line.strip() for line in ages[0].splitlines() if line.strip()] == [
+    assert as_the_shell_reads(ages[0]) == [
         "E=2026-12-21T12:00:00Z",
         'curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \\',
         f"https://monitoring.googleapis.com/v3/projects/{close_off.AGE_PROJECT}/timeSeries \\",

@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 
 from scripts.fastpath import instances_left
+from tests.test_fastpath_close_off import as_the_shell_reads
 
 START = dt.datetime(2026, 12, 21, 12, 0, tzinfo=dt.UTC)
 END = START + dt.timedelta(minutes=10)
@@ -345,6 +346,34 @@ def test_an_answer_that_counts_a_part_of_the_instances_is_refused(
     assert "not of project ''" in capsys.readouterr().err
 
 
+def test_a_point_with_a_member_more_is_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A point of the runbook's query is an interval and a value, and its
+    interval an end and, written or not, a start. With a member more (a
+    partial answer's, say) the answer is of another question: five serving
+    revisions with ten minutes of such points would pass as nothing left."""
+    assert _run(tmp_path, _response()) == 0
+    capsys.readouterr()
+    for where in ("point", "interval"):
+        answer = _response()
+        point = answer["timeSeries"][0]["points"][0]
+        (point if where == "point" else point["interval"])["partial"] = True
+        assert _run(tmp_path, answer) == 2
+        said = capsys.readouterr()
+        assert said.out == "" and "has a point that is not as the runbook's query gives it" in said.err
+    # A start that is not written is the end, as before.
+    answer = _response()
+    for entry in answer["timeSeries"]:
+        for point in entry["points"]:
+            del point["interval"]["startTime"]
+    assert _run(tmp_path, answer) == 0
+    capsys.readouterr()
+    # And a point without its end is not this query's.
+    answer = _response()
+    del answer["timeSeries"][0]["points"][0]["interval"]["endTime"]
+    assert _run(tmp_path, answer) == 2
+    assert "has a point that is not as the runbook's query gives it" in capsys.readouterr().err
+
+
 def test_a_point_with_a_fraction_of_a_second_is_read(tmp_path: Path) -> None:
     response = _response()
     # Trailing zero fractional digits still name the exact aligned minute.
@@ -452,7 +481,7 @@ def test_the_runbook_asks_for_what_this_reads() -> None:
     blocks = [block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", step, re.MULTILINE | re.DOTALL)
               if "instances_left.py" in block]
     assert len(blocks) == 1
-    lines = [line.strip() for line in blocks[0].splitlines() if line.strip()]
+    lines = as_the_shell_reads(blocks[0])
     assert re.fullmatch(r"DEPLOYED=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", lines[0])
     assert lines[1] == (
         "read -r START END < <(python3 -c 'import datetime as d; now = d.datetime.now(d.timezone.utc); "

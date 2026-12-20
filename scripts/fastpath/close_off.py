@@ -417,7 +417,8 @@ def _check_window_lines(window_start: dt.datetime, lines: Sequence[tuple[str, di
 
 def established_late(fields: Mapping[str, Any]) -> int:
     """The full records that a line shows for certain to have been ready after
-    30 seconds, whether the reading was complete or not. A reading times every
+    30 seconds or more (the comparer counts a lag of 30 s as late, and one of
+    more than two minutes as `over_2m`), whether the reading was complete or not. A reading times every
     settle of a page before it says of any whether its record is short
     (compare.go, read), so one that stopped can have timed settles that it has
     not said that of: each of those is taken for a late short one, and what is
@@ -500,7 +501,7 @@ def close_windows(
     if whole <= 0:
         faults.append("nothing to take the share that was ready in time of")
     elif late * 100 > whole:
-        faults.append(f"{late} of {whole} were ready after 30 seconds: more than a hundredth")
+        faults.append(f"{late} of {whole} were ready after 30 seconds or more: more than a hundredth")
     if of is None and in_day["compared"] < DAY_NEED:
         faults.append(f"{in_day['compared']} were compared in the day, of {DAY_NEED} needed")
     if of is not None and sums["compared"] < of + HELD_BACK_NEED:
@@ -783,6 +784,10 @@ def close_age(data: Any, *, end: dt.datetime, project: str = AGE_PROJECT) -> dic
         value = point.get("value") if isinstance(point, dict) else None
         if not isinstance(interval, dict) or not isinstance(value, dict):
             raise Refused("a point without its time or its age in whole seconds")
+        # A point of this query is an interval and a value, and its interval a
+        # start and an end. A member more is of an answer to another question.
+        if set(point) != {"interval", "value"} or set(interval) != {"startTime", "endTime"}:
+            raise Refused("a point that is not as the runbook's query gives it: it answers another question")
         started = _moment(interval.get("startTime"))
         ended = _moment(interval.get("endTime"))
         if started != ended:

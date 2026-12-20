@@ -67,10 +67,16 @@ WRITING_UNIT = (
 )
 
 
+ROW_FIELD = r'^\tRow\s+\*RowOf `json:",omitempty"`$'
+
+
 def _requests_with_a_row(source: str) -> set[str]:
-    """The request types of the front door that carry the row they are of."""
+    """The request types of the front door that carry the row they are of, by
+    the field as it is declared: the router sends a member named `Row`, the
+    decoder refuses a member that no field takes, and a field whose tag named
+    another member, or none (`json:"-"`), would take none."""
     types = re.findall(r"^type (\w+) struct \{\n(.*?)^\}", source, re.MULTILINE | re.DOTALL)
-    return {name for name, body in types if re.search(r"^\tRow\s+\*RowOf\b", body, re.MULTILINE)}
+    return {name for name, body in types if re.search(ROW_FIELD, body, re.MULTILINE)}
 
 
 def _routers_name_rows(rollout: str) -> bool:
@@ -433,8 +439,14 @@ def test_the_runbook_forbids_listing_rollback_nodes_as_writing() -> None:
 def test_the_pinned_release_takes_a_row_in_every_request_that_names_one() -> None:
     if not _asked():
         return
-    now = _requests_with_a_row((ROOT / FRONT_DOOR).read_text(encoding="utf-8"))
+    head = (ROOT / FRONT_DOOR).read_text(encoding="utf-8")
+    now = _requests_with_a_row(head)
     assert len(now) >= 4, sorted(now)
+    # Every field that is a row's is declared so: none of another tag is left out of the question.
+    assert len(re.findall(r"^\tRow\s+\*RowOf\b", head, re.MULTILINE)) == len(re.findall(ROW_FIELD, head, re.MULTILINE)) == len(now)
+    assert _requests_with_a_row('type A struct {\n\tRow *RowOf `json:",omitempty"`\n}\n'
+                                'type B struct {\n\tRow *RowOf `json:"-"`\n}\n'
+                                'type C struct {\n\tRow *RowOf\n}\n') == {"A"}
     tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
     pinned = re.findall(r'^\s*fastpath_release\s*=\s*"([0-9a-f]{40})"$', tf, re.MULTILINE)
     assert len(pinned) == 1, pinned

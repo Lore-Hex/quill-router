@@ -216,6 +216,11 @@ def read_response(
             value = point.get("value") if isinstance(point, dict) else None
             if not isinstance(interval, dict) or not isinstance(value, dict):
                 raise Refused(f"{'/'.join(key)} has a point without its interval or value")
+            # A point of this query is an interval and a value, and its interval
+            # an end and, written or not, a start. A member more is of an answer
+            # to another question.
+            if set(point) != {"interval", "value"} or not {"endTime"} <= set(interval) <= {"startTime", "endTime"}:
+                raise Refused(f"{'/'.join(key)} has a point that is not as the runbook's query gives it")
             ends = _point_time(interval.get("endTime"))
             begins = _point_time(interval.get("startTime", interval.get("endTime")))
             if ends not in expected:
