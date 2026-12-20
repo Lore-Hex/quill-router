@@ -667,6 +667,53 @@ func testATerminalTheOwnerDoesNotTakeGoesToTheDrainLog(t *testing.T) {
 	}
 }
 
+// TestASettleAskedOfItsOwnerAloneIsNeverInTheDrainLog: SettleByOwner publishes
+// the full record and asks the owner as Settle does, and gives the same answers.
+// Where Settle would write the drain log, it writes nothing, and answers Failed
+// and why.
+func TestASettleAskedOfItsOwnerAloneIsNeverInTheDrainLog(t *testing.T) {
+	ctx := context.Background()
+	_, sealed := envelope(t)
+	s := settle(sealed)
+	won := OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
+	for name, c := range map[string]struct {
+		owner       OwnerTerminalAnswer
+		unreachable bool
+		want        TerminalAnswer
+		cause       string
+	}{
+		"its win":            {owner: won, want: TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}},
+		"another's win":      {owner: OwnerTerminalAnswer{Status: Won, Kind: record.Refund}, want: TerminalAnswer{Status: Won, Kind: record.Refund}},
+		"recorded":           {owner: OwnerTerminalAnswer{Status: Recorded}, want: TerminalAnswer{Status: Recorded}},
+		"failed":             {owner: OwnerTerminalAnswer{Status: Failed}, want: TerminalAnswer{Status: Failed}},
+		"past its cutoff":    {owner: OwnerTerminalAnswer{Status: PastCutoff}, want: TerminalAnswer{Status: Failed}, cause: "past_cutoff"},
+		"an owner not there": {unreachable: true, want: TerminalAnswer{Status: Failed}, cause: "unreachable"},
+	} {
+		f := newDoor(t, 1)
+		f.owners.terminal, f.owners.unreachable["node-b"] = c.owner, c.unreachable
+		got, cause := f.door.SettleByOwner(ctx, s)
+		if !reflect.DeepEqual(got, c.want) || cause != c.cause {
+			t.Errorf("%s: %+v because %q, want %+v because %q", name, got, cause, c.want, c.cause)
+		}
+		checkEvents(t, f.ev, "publish gwa-1 "+settlelog.FullRecord, "owner node-b settle")
+		if len(f.store.appended) != 0 {
+			t.Errorf("%s: the drain log has %+v", name, f.store.appended)
+		}
+	}
+
+	f := newDoor(t, 1)
+	f.records.fail = true
+	if got, cause := f.door.SettleByOwner(ctx, s); got.Status != Failed || cause != "" {
+		t.Errorf("a full record not published: %+v because %q", got, cause)
+	}
+	checkEvents(t, f.ev, "publish gwa-1 "+settlelog.FullRecord)
+	f = newDoor(t, 1)
+	if got, cause := f.door.SettleByOwner(ctx, SettleOf{Envelope: sealed, Charge: 1, Full: s.Full}); got.Status != Invalid || cause != "" {
+		t.Errorf("a settle without its money: %+v because %q", got, cause)
+	}
+	checkEvents(t, f.ev)
+}
+
 // TestARefundGoesToTheDrainLogWithoutAFullRecord: a refund publishes no full
 // record, and its row is named for its kind.
 func TestARefundGoesToTheDrainLogWithoutAFullRecord(t *testing.T) {
