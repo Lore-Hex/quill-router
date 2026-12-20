@@ -5305,6 +5305,28 @@
         }
       ]
     },
+    "sealed_pending:constants:1": {
+      "fingerprint": "4e984715a238c38b798c8aedad1f3e8c49a5427c9b4ff111c4b40d178f4dbf39",
+      "scenarios": [
+        {
+          "bindings": {},
+          "types": {
+            "authority": "STRING",
+            "batch": "STRING",
+            "count": "INT64",
+            "expires_at": "TIMESTAMP",
+            "generation": "INT64",
+            "index": "INT64",
+            "maximum": "INT64",
+            "model_id": "STRING",
+            "owner": "STRING",
+            "provider": "STRING",
+            "run_id": "STRING",
+            "workspace": "STRING"
+          }
+        }
+      ]
+    },
     "sealed_start:constants:1": {
       "fingerprint": "26ad91efa19775c77d9855704938cd7f758582d32e7433f6fac67b6cf49483ab",
       "scenarios": [
@@ -5534,6 +5556,7 @@
     "storage_gcp_settle_followups:SpannerSettleFollowups.due": "9e3c9630ac662c66b8681cdc4576ea8b2cffba49332c24b07f6bdbd3799ffe94",
     "sealed_budget:reserve": "fec596868e8590436e2712eff819a5cf2d1567e3d4e30e981beeb0e3b65cef43",
     "sealed_budget:covered": "24a3dc2da0bc08548423b96969880bd141eae60598228b2404b8b7396d873886",
+    "sealed_pending:read_pending": "a16b51e82d52b6727ad86d4b0cfe5238c9a29c561ad0cf534ada36f053fd03cf",
     "sealed_start:start_held": "cabecd3e4e9e942670bebec9fbda0987eec883d4d826aaad6253237591de9602",
     "services.batch_dispatch:signed_dispatch.record_grant": "b5538dc21640c650ea26a871190e0a0ef17ec59459e4c98ef10ab48ab39257b7"
   },
