@@ -676,7 +676,8 @@ locals {
   #   already, so neither is reset or its startup script run before 19 and 20
   #   have served, and the hash of what its process runs says which it is
   #   (docs/runbooks/fastpath-deploy.md, "Taking a pinned release", 3). Either way
-  #   tr_lease_quarantine is read once the nodes that go have stopped ("A flag the
+  #   the pair that stays serves before the other is touched, and
+  #   tr_lease_quarantine is read once the pair that goes has stopped ("A flag the
   #   unit passes" there). The script of 19 and 20 passes a flag that no release
   #   before c37953bf9 takes. Once anybody was marked, the way back is that of
   #   section 4.2 of that design.

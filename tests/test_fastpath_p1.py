@@ -382,6 +382,10 @@ def test_the_unit_passes_only_flags_the_pinned_release_takes() -> None:
     assert pinned
     passed = _unit_flags(script)
     assert {"roles", "address", "database", "topics", "write-settles", "subscriptions"} <= passed
+    # The writer is an auditor's, and the service refuses it of a node that is none.
+    assert [line.strip() for line in script.splitlines() if line.lstrip().startswith("-roles ")] == [
+        "-roles admission,auditor \\"
+    ]
     # A line of its own, with no value that would turn it off.
     assert [line.strip() for line in script.splitlines() if "-write-settles" in line] == ["-write-settles \\"]
     taken = _command_flags(_source_at(pinned.group(1), "fastpath/cmd/fastpath/main.go"))
