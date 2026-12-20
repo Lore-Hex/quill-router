@@ -778,7 +778,22 @@ def test_held_booking_matches_accounting_before_start(monkeypatch):
         "example", "fixture", 250,
     )
     until = _utc(query.expires_at)
-    tx = _FakeTx()
+
+    class PositionTx(_FakeTx):
+        matched = False
+        lookups = 0
+
+        def execute_sql(self, sql, *, params, param_types):
+            self.lookups += 1
+            assert not self.calls
+            assert "tr_sealed_position" in sql
+            assert params.keys() == param_types.keys()
+            assert until in params.values()
+            assert booking.index in params.values()
+            assert booking.claim_generation in params.values()
+            return [[True]] if self.matched else []
+
+    tx = PositionTx()
 
     def attempt(saved=hold, end=until, *, revision="edition-1"):
         return consume_held(
@@ -796,7 +811,13 @@ def test_held_booking_matches_accounting_before_start(monkeypatch):
         assert not attempt(replace(hold, **{field: other}))
     assert not attempt(end=_utc(query.expires_at - 1))
     assert not tx.calls
+    assert tx.lookups == 0
+    assert not attempt()
+    assert tx.lookups == 1
+    assert not tx.calls
+    tx.matched = True
     assert attempt()
+    assert tx.lookups == 2
     assert len(tx.calls) == 1
     assert tx.calls[0][1]["commitment"] == hold.commitment != query.permit_sha256
     assert all(call == (tx, _FakeParamTypes, booking.budget, True) for call in calls)
