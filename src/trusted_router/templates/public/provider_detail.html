@@ -22,7 +22,7 @@
       <h1 id="pd-title">{{ heading }}</h1>
     </div>
     {% if provider.id == 'byteplus' %}
-    <p class="pd-lead">Compare BytePlus ModelArk API prices by model. Check the billing unit first. Text rates are per million tokens, while media rates can be per image or second. <a href="#byteplus-models">Browse the price table</a>.</p>
+    <p class="pd-lead">BytePlus ModelArk pricing depends on the model and billing unit. Compare text rates per million tokens and media rates per image or second. <a href="#byteplus-models">Browse the price table</a>.</p>
     {% else %}
     <p class="pd-lead">{{ hero_pitch }}</p>
     {% endif %}
@@ -49,10 +49,14 @@
       <span class="eyebrow">Provider models</span>
       <h2>Models served by {{ provider.name }}.</h2>
     </div>
+    {% if provider.id == 'byteplus' %}
+    <p>For a text job with 2 million uncached input tokens and 500,000 output tokens, double the input rate and add half the output rate. For a batch of 100 images, multiply the per-image rate by 100. Open a model to check its API ID and other providers.</p>
+    {% else %}
     <p>Each row links to pricing, provider, benchmark, and API pages for the model.</p>
+    {% endif %}
   </div>
   <div class="model-table-wrap">
-    <table>
+    <table{% if provider.id == 'byteplus' %} data-reference-table{% endif %}>
       <thead>
         <tr>
           <th>Model</th>
@@ -108,7 +112,7 @@
     <p>These privacy labels describe {{ provider.name }}, the upstream model provider. Verified requires all three: verified provider compute, end-to-end encryption and explicit zero data retention. Account and billing metadata are outside the content-retention claim.</p>
     {% if provider.trusted_provider %}<p><a href="/docs#trusted-tier">Trusted</a> adds TrustedRouter's assessment of the operator's physical-security posture and reliability history. Only qualifying confidential routes receive this designation.{% if provider.id == "maple" %} For Maple, this covers only the TR-managed DeepSeek V4.1 Flash Uncensored route, not other models or customer keys.{% endif %}</p>{% endif %}
     {% endif %}
-    <table>
+    <table{% if provider.id == 'byteplus' %} data-reference-table class="byteplus-facts"{% endif %}>
       <tbody>
         <tr><th>Provider</th><td>{{ provider.name }}</td></tr>
         {% if provider.geography %}

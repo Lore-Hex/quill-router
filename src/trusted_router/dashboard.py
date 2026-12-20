@@ -1004,10 +1004,10 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     ),
     "abliterated-deepseek": PublicPage(
         template="public/seo_abliterated_deepseek.html",
-        title="Abliterated DeepSeek API | Uncensored Models & Prices",
+        title="Abliterated DeepSeek | Uncensored V4.1 Flash API & Prices",
         description=(
-            "Compare uncensored DeepSeek V4.1 Flash models by API ID, provider, token price and privacy. "
-            "Copy a Python or JavaScript request for Maple’s Confidential API."
+            "Compare abliterated DeepSeek V4.1 Flash model IDs, providers and token prices. "
+            "Choose the 1017 or undated release and copy a Python or JavaScript API request."
         ),
         faq_items=(
             ("Are abliterated DeepSeek and uncensored DeepSeek the same model?",
@@ -1030,8 +1030,8 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         template="public/seo_deepseek_api_privacy.html",
         title="DeepSeek API Privacy & Zero Data Retention",
         description=(
-            "Run DeepSeek V4 Pro and V4 Flash through an attested OpenAI-compatible "
-            "gateway. No prompt or output logging, with enforceable ZDR route filters."
+            "Who sees your DeepSeek API prompts? Compare provider retention and confidential compute, "
+            "then set a minimum privacy level for each request in Python."
         ),
         faq_items=(
             (
@@ -1402,12 +1402,12 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     ),
     "aws-bedrock-alternative": PublicPage(
         template="public/seo_aws_bedrock_alternative.html",
-        title="AWS Bedrock Alternatives for LLM Inference",
-        description="Compare Vertex AI, Azure OpenAI, direct model APIs and TrustedRouter for LLM inference. Choose by model availability, cloud identity, quotas and routing.",
+        title="4 AWS Bedrock Alternatives for LLM Inference",
+        description="Compare Vertex AI, Azure OpenAI, direct APIs and TrustedRouter by price, authentication and quota. See how to migrate an Amazon Bedrock Converse request.",
         faq_items=(
             (
                 "Does TrustedRouter run the same Claude models as AWS Bedrock?",
-                "Yes. TrustedRouter routes Claude alongside GPT, Gemini, DeepSeek, Kimi, Qwen, GLM, MiniMax, Llama, Mistral, and more: [[catalog-models]] across 100+ providers behind one OpenAI-compatible API. When a provider is down, traffic rolls over automatically, and meta-routes such as trustedrouter/auto select the best-fit route for each request.",
+                "Check the exact Claude version in the model catalog before switching. Match its context limit, tool support and provider availability to the Bedrock model or inference profile you use. Test a saved request before moving production traffic.",
             ),
             (
                 "Is TrustedRouter HIPAA compliant like Bedrock's HIPAA-eligible services?",
@@ -1419,7 +1419,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "What does TrustedRouter cost compared to Bedrock?",
-                "TrustedRouter publishes transparent per-model pricing with a thin markup over provider list prices; check the pricing page for current numbers. You can pay with prepaid credits via Stripe, bring your own provider keys, or pay per request with x402 crypto and a MetaMask wallet sign-in. Note that TrustedRouter spend does not draw down an AWS EDP commitment, unlike Bedrock usage.",
+                "Compare the same model and region using your actual input, output and cached token counts. Include credit purchase fees, negotiated AWS discounts and any unused AWS commitment. Check current route prices before estimating monthly spend.",
             ),
         ),
     ),
@@ -3151,13 +3151,16 @@ def _model_page(
     elif route_count == 1:
         route = endpoints[0]
         reach = f"{route['provider']} serves this model through TrustedRouter."
-        if model.id == "stepfun-ai/step-5-preview":
+        if model.id in {"stepfun-ai/step-5-preview", "stepfun/step-5-preview"}:
             reach = (
                 f"{route['provider']} serves Step 5 Preview through TrustedRouter "
                 f"at {route['prompt_price']} input and {route['completion_price']} output tokens."
             )
     else:
         reach = "Bring your own provider key and route it with every other model in the catalog."
+    if model.id == "stepfun/step-5-preview" and route_count > 1:
+        hosts = _join_phrases(list(dict.fromkeys(str(route["provider"]) for route in endpoints)))
+        reach = f"Current Step 5 Preview inference providers on TrustedRouter include {hosts}."
     funded = route_count > 0 or bool(view["is_meta"] and view["prepaid"])
     llms_url = f"https://{settings.trusted_domain}/llms.txt"
     agent_prompt_lines = (
@@ -3497,6 +3500,8 @@ def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[s
 
 
 def _seo_comparison_title(left: Model, right: Model, comparison: Mapping[str, object]) -> str:
+    if (left.id, right.id) == ("abliteration/abliterated-model", "moonshotai/kimi-k3.1-pro"):
+        return "Kimi K3.1 Pro vs Abliterated Model | API IDs and Pricing"
     left_name, right_name = _comparison_heading_names(left, right)
     base = " ".join(f"{left_name} vs {right_name}".split())
     if (left.id, right.id) in _CONTEXT_TITLE_PAIRS and left.context_length and right.context_length:
@@ -5819,7 +5824,10 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
         .render(
             api_base_url=settings.api_base_url,
             site_url=f"https://{settings.trusted_domain}/providers/{provider_page_slug(provider.slug)}",
-            title=f"{provider.name} Models, Pricing & Privacy | TrustedRouter",
+            title=(
+                "BytePlus ModelArk Pricing | API Rates by Model and Unit"
+                if provider_slug == "byteplus" else f"{provider.name} Models, Pricing & Privacy | TrustedRouter"
+            ),
             heading=provider.name,
             hero_label=hero_label,
             hero_pitch=hero_pitch,
@@ -6032,6 +6040,38 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
     if search_aliases and "uncensored" not in seo_name.casefold():
         snippet_name = f"{seo_name} (uncensored)"
     description = _model_detail_description(snippet_name, kind=str(model_view["kind"]))
+    if model.id == FETCH_MODEL_ID:
+        title = "DeepSeek Fetch API for Web Pages | Pricing and Examples"
+        description = (
+            "Fetch a public URL as Markdown with the DeepSeek Fetch API. See the per-request price, "
+            "a working example and where to find the DeepSeek chat API."
+        )
+    elif model.id == "deepseek/deepseek-v4.1-flash":
+        title = "DeepSeek API for Chat | V4.1 Flash Pricing and Setup"
+        description = (
+            "Call DeepSeek V4.1 Flash with the OpenAI SDK. Compare prices per million tokens, "
+            "provider privacy and response times, then copy a Python or curl request."
+        )
+    elif model.id == "dealignai/deepseek-v4.1-flash-1017-uncensored":
+        title = "DeepSeek V4.1 Flash 1017 Uncensored | dealignai API"
+        description = (
+            "Find dealignai’s abliterated DeepSeek V4.1 Flash 1017 Uncensored API ID. "
+            "Check current token prices and how starter credit differs from a free route."
+        )
+    elif model.id == "deepseek/deepseek-v4-1-flash-1017-uncensored":
+        title = "DeepSeek V4.1 Flash 1017 Uncensored API | Price and ID"
+    elif model.id == "stepfun/step-5-preview":
+        title = "StepFun Step 5 Preview API | Providers and Token Prices"
+        description = (
+            "Which inference providers offer StepFun Step 5 Preview? Compare current routes, "
+            "input and output prices, and privacy before choosing a provider."
+        )
+    elif model.id == "meta-models/muse-spark-open-spot":
+        title = "Muse Spark Open Spot on Fireworks | API and Routing"
+        description = (
+            "Call Muse Spark Open Spot through TrustedRouter. Check Fireworks AI pricing, "
+            "select a provider and switch between Muse Spark and closed models in one client."
+        )
     offer = launch_offer_facts() if model.id == LAUNCH_OFFER_MODEL_ID else None
     # Passed only when set: the base template's `default` filter keeps None.
     social_card: dict[str, str] = {}
@@ -6447,6 +6487,11 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
         performance_by_model=by_model,
     )
     hero_label, hero_pitch = _model_hero(model, model_view)
+    if section == "providers" and model.id == "stepfun/step-5-preview" and model_view["endpoints"]:
+        hosts = _join_phrases(list(dict.fromkeys(
+            str(route["provider"]) for route in cast(list[dict[str, object]], model_view["endpoints"])
+        )))
+        hero_pitch = f"StepFun Step 5 Preview is available through {hosts}. Compare token rates and provider policies below."
     if section == "pricing" and (example := _pricing_example(model)):
         hero_pitch = example
     return (

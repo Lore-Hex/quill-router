@@ -131,9 +131,12 @@
       </div>
     </div>
     {% elif section == "providers" %}
+    {% if model.id == 'stepfun/step-5-preview' %}
+    <p>For Step 5 Preview, use <a href="/models/{{ model.id }}">the preview API ID</a> and check the current hosts below. For the production release, see <a href="/models/stepfun/step-5">Step 5</a>. Provider availability can differ between releases.</p>
+    {% endif %}
     <p class="muted-copy">Credits provider routes currently serving this model through TrustedRouter.</p>
     {% if model.endpoints %}
-    <table>
+    <table{% if model.id == 'stepfun/step-5-preview' %} data-reference-table{% endif %}>
       <thead>
         <tr>
           <th>Provider</th>

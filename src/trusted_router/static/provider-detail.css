@@ -150,3 +150,9 @@
     text-align: center;
   }
 }
+
+/* Keep long API identifiers inside the BytePlus catalog on phones. */
+#byteplus-models,
+#byteplus-models .model-table-wrap { min-width: 0; max-width: 100%; }
+#byteplus-models code { white-space: normal; overflow-wrap: anywhere; }
+.byteplus-facts :is(a, code, td) { overflow-wrap: anywhere; white-space: normal; }
