@@ -481,11 +481,16 @@ func TestTheOwnersAnswersToAHeartbeat(t *testing.T) {
 		f := newLocal(t)
 		ctx := context.Background()
 		_, e := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot")})
-		first := OwnerHeartbeat{Lease: e.Lease, Auth: e.Auth, GatewaySeq: 2, Hash: hash("h2"), Usage: 5, Running: 10,
+		first := OwnerHeartbeat{Lease: e.Lease, Auth: e.Auth, GatewaySeq: 1, Hash: hash("h1"), Usage: 4, Running: 8,
 			Basis: []byte("terms")}
 		got := f.local.Heartbeat(ctx, first)
 		if got.Status != Accepted || !got.Deadline.Equal(start.Add(30*time.Second)) {
 			t.Fatalf("a first heartbeat: %+v", got)
+		}
+		second := OwnerHeartbeat{Lease: e.Lease, Auth: e.Auth, GatewaySeq: 2, Hash: hash("h2"), Usage: 5, Running: 10,
+			Echoed: got.Deadline}
+		if got = f.local.Heartbeat(ctx, second); got.Status != Accepted || !got.Deadline.Equal(start.Add(30*time.Second)) {
+			t.Fatalf("a second heartbeat: %+v", got)
 		}
 		for _, c := range []struct {
 			name string

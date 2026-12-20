@@ -47,7 +47,7 @@ logger = logging.getLogger("trusted_router.fastpath")
 # reaches inside the VPC.
 FAST_PATH_FRONT_DOORS = (
     "/* fastpath_front_doors */ SELECT address FROM tr_fastpath_member "
-    "WHERE state = 'serving' ORDER BY address"
+    "WHERE state = 'serving' AND 'frontdoor' IN UNNEST(roles) ORDER BY address"
 )
 FRONT_DOORS_TTL_SECONDS = 30.0
 # Consecutive failures before a front door is skipped, and for how long.
@@ -94,6 +94,9 @@ STALE = "stale"
 REJECTED = "rejected"
 DEADLINE_PASSED = "deadline_passed"
 DECIDED = "decided"
+# The rules of its own that an owner refuses a stream's heartbeat by, each a
+# reason of the enclave's closed set too.
+HOLD_RULES = frozenset({"stale_seq", "endpoint_mismatch", "usage_regression"})
 # A disposition's answers besides settled (the stored outcome): pending, none
 # found yet; and unserved, the client's own for a front door from before the
 # path (a 404).
@@ -151,14 +154,28 @@ class Terminal:
 
 
 @dataclass(frozen=True)
+class HeldHold:
+    """What the owner held of a stream as it judged a heartbeat: the sequence
+    held `before` it (0 for none), the `rule` that refused it, if one did, and
+    the counts and endpoint that the hold keeps once it is accepted."""
+
+    before: int
+    rule: str | None = None
+    counts: dict[str, int] | None = None
+    endpoint: str | None = None
+
+
+@dataclass(frozen=True)
 class HeartbeatAnswer:
     """A heartbeat's answer: its status, and for `accepted` the deadline the
-    owner granted (None for any other status); `resent` when it is the answer
-    to the resend of a first send answered `retry`."""
+    owner granted (None for any other status, and for a check); `resent` when
+    it is the answer to the resend of a first send answered `retry`; `hold`
+    when it was asked for, and the owner said it in a form that can be read."""
 
     status: str
     deadline: datetime | None
     resent: bool = False
+    hold: HeldHold | None = None
 
 
 @dataclass(frozen=True)
@@ -232,8 +249,8 @@ class SpannerFrontDoors:
     def __call__(self, timeout_seconds: float | None = None) -> tuple[str, ...]:
         """The addresses, read within `timeout_seconds` when the cache is
         stale: the read is part of the caller's budget."""
-        now = self._clock()
         with self._lock:
+            now = self._clock()
             if now - self._read_at < FRONT_DOORS_TTL_SECONDS:
                 return self._addresses
             try:
@@ -245,8 +262,8 @@ class SpannerFrontDoors:
                     )
                     found = tuple(str(row[0]) for row in rows)
             except Exception:  # noqa: BLE001 - a membership read is advisory; the request goes on
-                logger.warning("fastpath front doors: membership read failed; keeping %d", len(self._addresses))
                 self._read_at = now
+                logger.warning("fastpath front doors: membership read failed; keeping %d", len(self._addresses))
                 return self._addresses
             self._addresses = found
             self._read_at = now
@@ -536,7 +553,8 @@ class FrontDoorClient:
         basis: bytes | None,
         counts: Mapping[str, int] | None = None,
         endpoint: str | None = None,
-        row: Mapping[str, str] | None = None,
+        row: Mapping[str, Any] | None = None,
+        tell: bool = False,
     ) -> HeartbeatAnswer:
         """A leased stream's heartbeat (docs/design/fast-admission-streams.md
         section 4.2), on the heartbeat permits. `digest` is the 32 bytes of
@@ -544,6 +562,8 @@ class FrontDoorClient:
         heartbeat. `counts` and `endpoint` are the request's token counts so
         far (counts_fit) and the endpoint serving it, both or neither: a front
         door refuses one alone. `row` is the stream's (fastpath_settle.row_of).
+        `tell` asks for the answer's `hold` too, for a comparison alone: one that
+        is missing or cannot be read changes nothing else of the answer.
         No echoed deadline is sent: Python keeps none,
         so every
         heartbeat after a hold's first carries EchoGranted, which has the owner
@@ -557,24 +577,9 @@ class FrontDoorClient:
         the whole call, both sends and the wait between them, never takes
         longer than one call did. Raises FrontDoorUnavailable when no front
         door answered, or the answer does not parse."""
-        if (counts is None) != (endpoint is None):
-            raise ValueError("a heartbeat has counts and an endpoint, or neither")
-        body: dict[str, Any] = {
-            "Envelope": envelope,
-            "GatewaySeq": int(seq),
-            "Hash": _bytes(digest),
-            "Usage": int(usage),
-            "Running": int(running),
-        }
-        if basis is not None:
-            body["Basis"] = _bytes(basis)
-        if seq > 1:
-            body["EchoGranted"] = True
-        if counts is not None:
-            body["Counts"] = dict(counts)
-            body["Endpoint"] = endpoint
-        if row is not None:
-            body["Row"] = dict(row)
+        body = _heartbeat_body(envelope, seq, digest, usage, running, basis, counts, endpoint, row)
+        if tell:
+            body["Tell"] = True
         began = self._clock()
         deadline = began + self._budget
         answer = self._call("/v1/heartbeat", body, permits=self._heartbeat_permits, deadline=deadline)
@@ -589,15 +594,36 @@ class FrontDoorClient:
                 resent = True
         if answer is None:
             raise FrontDoorUnavailable("/v1/heartbeat: resent" if resent else "/v1/heartbeat")
-        status = answer.get("Status")
-        if not isinstance(status, str) or not status:
-            raise FrontDoorUnavailable("/v1/heartbeat: malformed answer")
+        status, hold = _heartbeat_status(answer), _read_hold(answer) if tell else None
         if status != ACCEPTED:
-            return HeartbeatAnswer(status=status, deadline=None, resent=resent)
+            return HeartbeatAnswer(status=status, deadline=None, resent=resent, hold=hold)
         granted = _parse_time(answer.get("Deadline"))
         if granted is None:
             raise FrontDoorUnavailable("/v1/heartbeat: accepted without a deadline")
-        return HeartbeatAnswer(status=status, deadline=granted, resent=resent)
+        return HeartbeatAnswer(status=status, deadline=granted, resent=resent, hold=hold)
+
+    def check_heartbeat(
+        self,
+        *,
+        envelope: str,
+        seq: int,
+        digest: bytes,
+        usage: int,
+        counts: Mapping[str, int] | None = None,
+        endpoint: str | None = None,
+        row: Mapping[str, Any] | None = None,
+    ) -> HeartbeatAnswer:
+        """What the owner would say of a heartbeat by its own rules: it logs and
+        keeps nothing of it. One call within its budget, which tries another front
+        door when one does not answer, and is not made again for an owner's
+        `retry`; by a client that no customer's call goes by
+        (gateway._fastpath_checks). Raises FrontDoorUnavailable as heartbeat does."""
+        body = _heartbeat_body(envelope, seq, digest, usage, 0, None, counts, endpoint, row)
+        body["Check"] = True
+        answer = self._call("/v1/heartbeat", body, permits=self._heartbeat_permits)
+        if answer is None:
+            raise FrontDoorUnavailable("/v1/heartbeat: check")
+        return HeartbeatAnswer(status=_heartbeat_status(answer), deadline=None, hold=_read_hold(answer))
 
     # -- disposition ------------------------------------------------------
 
@@ -897,20 +923,86 @@ def _text(value: Any) -> str:
     return value
 
 
-def _reap_snapshot(value: Any) -> ReapSnapshot:
-    if type(value) is not dict or value.keys() != {"counts", "endpoint", "charge"}:
-        raise ValueError("a snapshot's keys")
-    counts, endpoint = value["counts"], _text(value["endpoint"])
-    if type(counts) is not dict or counts.keys() != _COUNT_KEYS:
+def _counts(value: Any) -> dict[str, int]:
+    if type(value) is not dict or value.keys() != _COUNT_KEYS:
         raise ValueError("a snapshot's counts")
+    return {key: _uint63(count) for key, count in value.items()}
+
+
+def _endpoint(value: Any) -> str:
+    endpoint = _text(value)
     if not 1 <= len(endpoint) <= 128 or endpoint[0] in _SPACES or endpoint[-1] in _SPACES:
         raise ValueError("a snapshot's endpoint")
     endpoint.encode("utf-8")  # a UnicodeEncodeError, so a ValueError, for a lone surrogate
+    return endpoint
+
+
+def _reap_snapshot(value: Any) -> ReapSnapshot:
+    if type(value) is not dict or value.keys() != {"counts", "endpoint", "charge"}:
+        raise ValueError("a snapshot's keys")
     return ReapSnapshot(
-        counts={key: _uint63(count) for key, count in counts.items()},
-        endpoint=endpoint,
-        charge=_uint63(value["charge"]),
+        counts=_counts(value["counts"]), endpoint=_endpoint(value["endpoint"]), charge=_uint63(value["charge"]),
     )
+
+
+def _heartbeat_body(
+    envelope: str,
+    seq: int,
+    digest: bytes,
+    usage: int,
+    running: int,
+    basis: bytes | None,
+    counts: Mapping[str, int] | None,
+    endpoint: str | None,
+    row: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    if (counts is None) != (endpoint is None):
+        raise ValueError("a heartbeat has counts and an endpoint, or neither")
+    body: dict[str, Any] = {
+        "Envelope": envelope,
+        "GatewaySeq": int(seq),
+        "Hash": _bytes(digest),
+        "Usage": int(usage),
+        "Running": int(running),
+    }
+    if basis is not None:
+        body["Basis"] = _bytes(basis)
+    if seq > 1:
+        body["EchoGranted"] = True
+    if counts is not None:
+        body["Counts"] = dict(counts)
+        body["Endpoint"] = endpoint
+    if row is not None:
+        body["Row"] = dict(row)
+    return body
+
+
+def _heartbeat_status(answer: dict[str, Any]) -> str:
+    status = answer.get("Status")
+    if not isinstance(status, str) or not status:
+        raise FrontDoorUnavailable("/v1/heartbeat: malformed answer")
+    return status
+
+
+def _read_hold(answer: dict[str, Any]) -> HeldHold | None:
+    """The Hold of a heartbeat's answer, or None when it has none or one that is
+    not as the owner says it: what is told for a comparison ends no stream."""
+    status, value = answer["Status"], answer.get("Hold")
+    if type(value) is not dict or status not in {ACCEPTED, STALE, REJECTED}:
+        return None
+    try:
+        rule = _text(value["Rule"]) if "Rule" in value else None
+        if (rule == "stale_seq") != (status == STALE) or rule is not None and (status == ACCEPTED or rule not in HOLD_RULES):
+            raise ValueError("a hold's rule")
+        kept = "Counts" in value or "Endpoint" in value
+        return HeldHold(
+            before=_uint63(value["Before"]),
+            rule=rule,
+            counts=_counts(value["Counts"]) if kept else None,
+            endpoint=_endpoint(value["Endpoint"]) if kept else None,
+        )
+    except (KeyError, ValueError):
+        return None
 
 
 def _read_answer(answer: dict[str, Any], *, disposition: bool) -> Terminal:

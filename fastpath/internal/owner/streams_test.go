@@ -929,7 +929,8 @@ func TestRecordFullHeartbeatDefaultAndDarkModeBaseline(t *testing.T) {
 	}
 	c1 := record.Counts{CacheCreationInputTokens: 1, CacheReadInputTokens: 2, InputTokens: 3, OutputTokens: 4,
 		PriceTierInputTokens: 5, ReasoningTokens: 6}
-	c2 := record.Counts{InputTokens: 10, OutputTokens: 20, ReasoningTokens: 3}
+	c2 := record.Counts{CacheCreationInputTokens: 1, CacheReadInputTokens: 2, InputTokens: 10, OutputTokens: 20,
+		PriceTierInputTokens: 5, ReasoningTokens: 6}
 	cZero := record.Counts{}
 
 	runCase := func(recordFull, supplyPair, floor, ceilingOn bool, ceiling, running2 int64) runResult {
@@ -996,13 +997,13 @@ func TestRecordFullHeartbeatDefaultAndDarkModeBaseline(t *testing.T) {
 		checkHoldClearedWhenOff(f.lease, a1, "a1_hb1_replay")
 		deadlines["a1_hb1_replay"] = d1r.UTC().Format(time.RFC3339Nano)
 		f.clock.advance(5 * time.Second)
-		d2, err := f.lease.Heartbeat(ctx, a1, withPair(HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 30, Running: running2, Echoed: d1}, &c2, "ep-2"))
+		d2, err := f.lease.Heartbeat(ctx, a1, withPair(HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 30, Running: running2, Echoed: d1}, &c2, "ep-1"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		checkHoldClearedWhenOff(f.lease, a1, "a1_hb2")
 		deadlines["a1_hb2"] = d2.UTC().Format(time.RFC3339Nano)
-		d2r, err := f.lease.Heartbeat(ctx, a1, withPair(HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 30, Running: running2, Echoed: d1}, &c2, "ep-2"))
+		d2r, err := f.lease.Heartbeat(ctx, a1, withPair(HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 30, Running: running2, Echoed: d1}, &c2, "ep-1"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1097,7 +1098,7 @@ func TestRecordFullHeartbeatDefaultAndDarkModeBaseline(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkHoldClearedWhenOff(l, b1, "b1_hb1")
-		if _, err := l.Heartbeat(ctx, b1, withPair(HeartbeatOf{GatewaySeq: 2, Hash: sum("bh2"), Usage: 9, Running: running2, Echoed: bd1}, &c2, "ep-b2")); err != nil {
+		if _, err := l.Heartbeat(ctx, b1, withPair(HeartbeatOf{GatewaySeq: 2, Hash: sum("bh2"), Usage: 9, Running: running2, Echoed: bd1}, &c2, "ep-b1")); err != nil {
 			t.Fatal(err)
 		}
 		checkHoldClearedWhenOff(l, b1, "b1_hb2")
@@ -1211,9 +1212,9 @@ func TestRecordFullHeartbeatDefaultAndDarkModeBaseline(t *testing.T) {
 				t.Fatalf("zero-count full record counts = %s (err=%v), want 6 keys", zFields["counts"], err)
 			}
 			assertReapOutcome(t, "on/full a1_reap_settle", fullOn.outcomes["a1_reap_settle"], nil, sp.running2, false,
-				ptrInt64(2), &record.ReapSnapshot{Counts: c2, Endpoint: "ep-2", Charge: sp.running2})
+				ptrInt64(2), &record.ReapSnapshot{Counts: c2, Endpoint: "ep-1", Charge: sp.running2})
 			assertReapOutcome(t, "on/full a1_reap_refund", fullOn.outcomes["a1_reap_refund"], nil, sp.running2, false,
-				ptrInt64(2), &record.ReapSnapshot{Counts: c2, Endpoint: "ep-2", Charge: sp.running2})
+				ptrInt64(2), &record.ReapSnapshot{Counts: c2, Endpoint: "ep-1", Charge: sp.running2})
 			assertReapOutcome(t, "on/full a4_reap_settle", fullOn.outcomes["a4_reap_settle"], nil, 0, false,
 				ptrInt64(7), &record.ReapSnapshot{Counts: cZero, Endpoint: "ep-zero", Charge: 0})
 			assertReapOutcome(t, "on/full a4_reap_refund", fullOn.outcomes["a4_reap_refund"], nil, 0, false,
@@ -1400,7 +1401,8 @@ func TestInvalidCountsAreRefusedBeforeTheLock(t *testing.T) {
 		gc, ge := holdPair(f.lease, a)
 		checkPair(t, "valid "+tc.name, gc, ge, &tc.c, tc.ep)
 	}
-	// A count may fall, the endpoint may change, and the usage need not be the counts' sum.
+	// A changed endpoint and a lower count are refused, while usage need not
+	// equal the counts' sum.
 	a := f.admit(t, 100, true)
 	d1, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
 		GatewaySeq: 1, Hash: sum("m1"), Usage: 100, Running: 10, Basis: []byte("terms"),
@@ -1412,8 +1414,21 @@ func TestInvalidCountsAreRefusedBeforeTheLock(t *testing.T) {
 	if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
 		GatewaySeq: 2, Hash: sum("m2"), Usage: 100, Running: 10, Echoed: d1,
 		Counts: c2.Clone(), Endpoint: "ep-2",
+	}); !errors.Is(err, ErrEndpointMismatch) {
+		t.Fatalf("a heartbeat with another endpoint: got %v, want ErrEndpointMismatch", err)
+	}
+	if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
+		GatewaySeq: 2, Hash: sum("m2"), Usage: 100, Running: 10, Echoed: d1,
+		Counts: c2.Clone(), Endpoint: "ep-1",
+	}); !errors.Is(err, ErrUsageRegression) {
+		t.Fatalf("a heartbeat with a lower count: got %v, want ErrUsageRegression", err)
+	}
+	cUp := record.Counts{InputTokens: 10, OutputTokens: 99, ReasoningTokens: 7}
+	if _, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
+		GatewaySeq: 2, Hash: sum("m2"), Usage: 100, Running: 10, Echoed: d1,
+		Counts: cUp.Clone(), Endpoint: "ep-1",
 	}); err != nil {
-		t.Fatalf("a heartbeat with lower counts and another endpoint: %v", err)
+		t.Fatalf("a heartbeat whose usage is not the counts' sum: %v", err)
 	}
 }
 
@@ -1439,8 +1454,9 @@ func TestAHeartbeatReplacesOrClearsTheCounts(t *testing.T) {
 	}
 	for _, tr := range []transition{
 		{"r1_to_r2", nil, "", &c2, "ep-2", &c2, "ep-2", true},
-		{"r2_to_r2", &c1, "ep-1", &c2, "ep-2", &c2, "ep-2", true},
-		{"r2_to_zero", &c1, "ep-1", &cZero, "ep-0", &cZero, "ep-0", true},
+		{"r2_to_r2", &c1, "ep-1", &c2, "ep-1", &c2, "ep-1", true},
+		{"r1_to_zero", nil, "", &cZero, "ep-0", &cZero, "ep-0", true},
+		{"zero_to_zero", &cZero, "ep-0", &cZero, "ep-0", &cZero, "ep-0", true},
 		{"r2_to_r1_clear", &c1, "ep-1", nil, "", nil, "", false},
 	} {
 		t.Run(tr.name, func(t *testing.T) {
@@ -1547,8 +1563,15 @@ func TestAHeartbeatReplacesOrClearsTheCounts(t *testing.T) {
 			if startFull {
 				initC, initE = &c1, "ep-1"
 			}
+			d0, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
+				GatewaySeq: 1, Hash: sum("h1"), Usage: 5, Running: 10, Basis: []byte("terms"),
+				Counts: initC.Clone(), Endpoint: initE,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
 			d1, err := f.lease.Heartbeat(ctx, a, HeartbeatOf{
-				GatewaySeq: 2, Hash: sum("h2"), Usage: 10, Running: 20, Basis: []byte("terms"),
+				GatewaySeq: 2, Hash: sum("h2"), Usage: 10, Running: 20, Echoed: d0,
 				Counts: initC.Clone(), Endpoint: initE,
 			})
 			if err != nil {
@@ -1714,8 +1737,8 @@ func TestAHeartbeatWithNoAnswerKeepsItsCounts(t *testing.T) {
 			var wantC *record.Counts
 			var wantE string
 			if !clear {
-				hb2.Counts, hb2.Endpoint = c2.Clone(), "ep-2"
-				wantC, wantE = &c2, "ep-2"
+				hb2.Counts, hb2.Endpoint = c2.Clone(), "ep-1"
+				wantC, wantE = &c2, "ep-1"
 			}
 			f.log.hold()
 			if _, err := f.lease.Heartbeat(ctx, a, hb2); !errors.Is(err, ErrRetry) {
@@ -1748,13 +1771,13 @@ func TestAHeartbeatWithNoAnswerKeepsItsCounts(t *testing.T) {
 		}
 		f.clock.advance(5 * time.Second)
 		wantD2 := start.Add(35 * time.Second)
-		hb2 := HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 25, Echoed: d1, Counts: c2.Clone(), Endpoint: "ep-2"}
+		hb2 := HeartbeatOf{GatewaySeq: 2, Hash: sum("h2"), Usage: 2, Running: 25, Echoed: d1, Counts: c2.Clone(), Endpoint: "ep-1"}
 		f.log.hold()
 		if _, err := f.lease.Heartbeat(ctx, a, hb2); !errors.Is(err, ErrRetry) {
 			t.Fatalf("first HB2 timeout: got %v, want ErrRetry", err)
 		}
 		gc, ge := holdPair(f.lease, a)
-		checkPair(t, "hold before ack", gc, ge, &c2, "ep-2")
+		checkPair(t, "hold before ack", gc, ge, &c2, "ep-1")
 		f.lease.mu.Lock()
 		s := f.lease.holds[a].sent
 		f.lease.mu.Unlock()
@@ -1773,7 +1796,7 @@ func TestAHeartbeatWithNoAnswerKeepsItsCounts(t *testing.T) {
 			t.Fatalf("replay published again: %d records, want 2", n)
 		}
 		gc, ge = holdPair(f.lease, a)
-		checkPair(t, "hold after replay", gc, ge, &c2, "ep-2")
+		checkPair(t, "hold after replay", gc, ge, &c2, "ep-1")
 
 		// The reap charges at the second heartbeat.
 		f.clock.advance(5 * time.Minute)
@@ -1786,10 +1809,10 @@ func TestAHeartbeatWithNoAnswerKeepsItsCounts(t *testing.T) {
 		if err := json.Unmarshal(fulls[0], &full); err != nil {
 			t.Fatal(err)
 		}
-		checkPair(t, "dueReap", full.Counts, full.Endpoint, &c2, "ep-2")
+		checkPair(t, "dueReap", full.Counts, full.Endpoint, &c2, "ep-1")
 		out, err := f.lease.Settle(ctx, a, 99, sum("late"))
 		assertReapOutcome(t, "outcome", out, err, 25, false, ptrInt64(2),
-			&record.ReapSnapshot{Counts: c2, Endpoint: "ep-2", Charge: 25})
+			&record.ReapSnapshot{Counts: c2, Endpoint: "ep-1", Charge: 25})
 	})
 }
 
