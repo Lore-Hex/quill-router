@@ -191,6 +191,7 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
                           ("/docs/freefall", "freefall_docs"),
                           ("/docs/open-multi-agent", "open_multi_agent_docs"),
                           ("/docs/capy", "capy_docs"),
+                          ("/docs/claude-desktop", "claude_desktop_docs"),
                           ("/docs/cut-llm-api-costs", "cut_llm_api_costs_docs"),
                           ("/llm-gateway-pricing", "llm_gateway_pricing"),
                           ("/api/docs", "legacy_api_reference"),
@@ -810,6 +811,7 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
         "    @app.on_event('startup')\n"
         "    async def _start_shape_counts() -> None:\n"
         "        from trusted_router.services import shape_counts\n"
+        "        shape_counts.HEARTBEAT_RULES.on = settings.fastpath_heartbeat_rules\n"
         "        shape_counts.start()\n").body[0])
     node.body.remove(shape_counts_start)
     # And New York Token Exchange's 404 relay, on the public surfaces only.

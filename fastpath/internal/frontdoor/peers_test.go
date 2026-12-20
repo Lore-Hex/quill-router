@@ -689,6 +689,98 @@ func TestALeaseWhoseOwnerNoOneReachesIsRevoked(t *testing.T) {
 	}
 }
 
+// TestACheckIsNoEvidence: whatever becomes of a check, on whose answer no
+// stream's life depends, the front door holds nothing against an owner, its leases
+// or itself, and nothing is forgotten of what it held. No peer is asked.
+func TestACheckIsNoEvidence(t *testing.T) { bubble.Test(t, testACheckIsNoEvidence) }
+
+func testACheckIsNoEvidence(t *testing.T) {
+	ctx := context.Background()
+	send := func(f *peersFixture, owner string, check bool) HeartbeatAnswer {
+		t.Helper()
+		got := f.door.Heartbeat(ctx, HeartbeatOf{Envelope: sealedAt(t, owner, "l-"+owner, "gwa-"+owner), GatewaySeq: 2,
+			Hash: digestOf([]byte("h2")), Check: check})
+		f.door.write(ctx)
+		return got
+	}
+
+	// Two owners out of reach here and not at the peer, and a lease whose owner
+	// no one reaches for longer than it takes to revoke one.
+	f := newPeers(t)
+	for _, owner := range []string{"node-b", "node-c"} {
+		f.owners.unreachable[owner] = true
+		for range 3 {
+			if got := send(f, owner, true); got.Status != Retry || got.Hold != nil {
+				t.Fatalf("a check whose owner is not reached: %+v", got)
+			}
+		}
+	}
+	f.peers.unreachable["node-b"] = true
+	for range 3 {
+		f.advance(10 * time.Second)
+		send(f, "node-b", true)
+	}
+	for _, e := range f.ev.all() {
+		if !strings.HasPrefix(e, "owner node-") {
+			t.Errorf("a check did %q", e)
+		}
+	}
+	if f.door.Withdrawn() || len(f.door.failing) != 0 || len(f.door.unreached) != 0 || f.door.TakeTally() != (Tally{}) ||
+		f.door.seq != 0 || len(f.door.here) != 0 || len(f.door.reachedAt) != 0 {
+		t.Errorf("checks are held against %v and %v", f.door.failing, f.door.unreached)
+	}
+
+	// Nor does one that a peer relays, answered or not.
+	f = newPeers(t)
+	relay := func(owner string, reached bool) {
+		t.Helper()
+		f.owners.heartbeat = HeartbeatAnswer{Status: Rejected, Hold: &HeartbeatHold{Before: 7, Rule: "usage_regression"}}
+		seq, here, at := f.door.seq, len(f.door.here), len(f.door.reachedAt)
+		req := OwnerHeartbeat{Lease: "l-" + owner, Auth: "gwa-" + owner, GatewaySeq: 2, Hash: digestOf([]byte("h2")), Check: true}
+		got, err := f.door.RelayHeartbeat(ctx, owner, req)
+		if (err == nil) != reached || reached && !reflect.DeepEqual(got, f.owners.heartbeat) {
+			t.Fatalf("a check relayed to %s: %+v %v, want reached %v", owner, got, err, reached)
+		}
+		if sent := f.owners.heartbeats[len(f.owners.heartbeats)-1]; !reflect.DeepEqual(sent, req) {
+			t.Errorf("a check was relayed as %+v", sent)
+		}
+		if f.door.seq != seq || len(f.door.here) != here || len(f.door.reachedAt) != at {
+			t.Errorf("a check relayed to %s, reached %v, was kept: here %v, reached %v", owner, reached, f.door.here, f.door.reachedAt)
+		}
+	}
+	for _, owner := range []string{"node-b", "node-c"} {
+		f.owners.unreachable[owner] = true
+		relay(owner, false)
+	}
+	if f.door.Withdrawn() || len(f.door.failing) != 0 {
+		t.Errorf("relayed checks are held against %v", f.door.failing)
+	}
+	f = newPeers(t)
+	f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
+	send(f, "node-b", false)
+	f.owners.unreachable["node-b"] = false
+	relay("node-b", true)
+	f.owners.unreachable["node-b"] = true
+	f.advance(10 * time.Second)
+	send(f, "node-b", false)
+	if !slices.Contains(f.ev.all(), "revoke l-node-b") {
+		t.Errorf("a relayed check's answer made the lease's owner reached: %q", f.ev.all())
+	}
+
+	// What a heartbeat found stands after a check is answered.
+	f = newPeers(t)
+	f.owners.unreachable["node-b"], f.peers.unreachable["node-b"] = true, true
+	send(f, "node-b", false)
+	f.owners.unreachable["node-b"] = false
+	send(f, "node-b", true)
+	f.owners.unreachable["node-b"] = true
+	f.advance(10 * time.Second)
+	send(f, "node-b", false)
+	if !slices.Contains(f.ev.all(), "revoke l-node-b") {
+		t.Errorf("a check's answer made the lease's owner reached: %q", f.ev.all())
+	}
+}
+
 // TestPeersInTheProcess: a front door that cannot reach an owner has its
 // peer in the process relay the terminal to it, and the owner's winner is
 // the answer.

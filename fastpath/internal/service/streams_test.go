@@ -281,7 +281,7 @@ func TestAReapAnswersWithTheHeartbeatItChargedAt(t *testing.T) {
 			return x
 		}
 		first := frontdoor.HeartbeatOf{Envelope: x.sealed, GatewaySeq: 1, Hash: make([]byte, sha256.Size),
-			Basis: []byte("basis"), Counts: &record.Counts{}, Endpoint: "another endpoint"}
+			Basis: []byte("basis"), Counts: &record.Counts{}, Endpoint: last.Endpoint}
 		second := frontdoor.HeartbeatOf{Envelope: x.sealed, GatewaySeq: 2, Hash: make([]byte, sha256.Size),
 			Usage: last.Counts.InputTokens + last.Counts.OutputTokens, Running: last.Charge, EchoGranted: true,
 			Counts: &last.Counts, Endpoint: last.Endpoint}

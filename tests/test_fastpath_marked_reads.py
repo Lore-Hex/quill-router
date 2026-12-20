@@ -257,7 +257,7 @@ def test_a_row_that_cannot_be_read_is_a_retry_at_each_route_that_reads_one(env: 
 
     def beat() -> Any:
         raw: Any = SimpleNamespace(body=lambda: asyncio.sleep(0, b""))
-        body: Any = SimpleNamespace(authorization_id="auth-v1")
+        body: Any = SimpleNamespace(authorization_id="auth-v1", seq=1)
         return asyncio.run(gateway.heartbeat_gateway(raw, body, held.settings))
 
     def evidence() -> Any:
