@@ -62,9 +62,10 @@ export ANTHROPIC_BASE_URL="https://api.trustedrouter.com"</code></pre>
   -d '{
     "model": "trustedrouter/zdr",
     "messages": [{"role": "user", "content": "Reply with PONG only."}],
-    "max_tokens": 4
+    "max_tokens": 256
   }'</code></pre>
       <p>A <span class="mono">PONG</span> response confirms your key and a successful Chat Completions request. Next, validate your agent’s streaming and tool-call workflow with your chosen model.</p>
+      <p id="smoke-test-tokens">Leave the output limit generous in a smoke test. A routing pool can pick a reasoning model, which spends output tokens thinking before it answers, so a limit of a few tokens can return an empty reply with <span class="mono">finish_reason: "length"</span>. You pay for the tokens used, not the limit. To test with a tight limit, name a model that does not reason.</p>
       <p class="muted">After PONG, compare current routes on the <a href="/leaderboard">live leaderboard</a> and verify longer-term behavior in the <a href="/benchmarks/reports">monthly benchmark reports</a>.</p>
     </div>
   </div>
