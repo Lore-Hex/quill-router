@@ -2258,6 +2258,31 @@ func TestSettleTotalsAreWholeInEachLine(t *testing.T) {
 	})
 }
 
+// TestSettleTotalsHaveTheirTimeUnderTheCountsLock: a day's end falls between two
+// lines, so a settle counted after a line's time and in its totals would be taken out
+// of the day that it is of.
+func TestSettleTotalsHaveTheirTimeUnderTheCountsLock(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	bubble.Test(t, func(t *testing.T) {
+		h := newSettleHarness(t, base, nil, nil, nil)
+		s := h.edge.settles
+		at, held := time.UnixMilli(1_788_307_200_123), []bool{}
+		s.clock = func() time.Time {
+			free := s.mu.TryLock()
+			if free {
+				s.mu.Unlock()
+			}
+			held = append(held, !free)
+			return at
+		}
+		s.flush(false)
+		lines := h.linesWith(settlesTotalPrefix)
+		if f := logFields(lines[len(lines)-1]); !slices.Equal(held, []bool{true}) || f["at_ms"] != "1788307200123" {
+			t.Fatalf("the clock was read with the lock held: %v; the line: %v", held, f)
+		}
+	})
+}
+
 // TestSettleEndsThatHaveALine: one that was not compared though it was in the
 // comparison's scope is looked up by its authorization, so it has a line. One that
 // was compared, that the edge answered, or that is out of scope has its count alone.

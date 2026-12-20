@@ -265,9 +265,12 @@ func (e *Edge) WaitSettles() {
 // flush writes the period's counts, which start again, and the totals, which are
 // whole in every line: the next has what a lost one had.
 func (s *settles) flush(last bool) {
+	// The time and the totals under the lock that a count takes: none comes between
+	// the two, so a line has exactly what was counted by its time.
 	s.mu.Lock()
 	p := s.period
 	s.period = newSettleTally()
+	at := s.clock().UnixMilli()
 	totals := jsonOf(s.totals)
 	s.mu.Unlock()
 	s.logf("fastpath edge settles: arrived=%d answered=%d wires=%s ends=%s reasons=%s",
@@ -277,7 +280,7 @@ func (s *settles) flush(last bool) {
 		ended = 1
 	}
 	s.logf(settlesTotalPrefix+"process=%s last=%d at_ms=%d totals=%s",
-		s.process, ended, s.clock().UnixMilli(), totals)
+		s.process, ended, at, totals)
 }
 
 func settleWire(h http.Header) string {

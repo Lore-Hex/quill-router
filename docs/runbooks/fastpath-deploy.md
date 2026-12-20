@@ -1684,7 +1684,10 @@ the row refused by one of those rules.
 3. Read the totals of `heartbeat_rules` for a day
    (`docs/runbooks/fastpath-terminal-counts.md`): no `differs`, and no
    `fastpath.heartbeat_rules_differ` line. Each line has everything since its
-   process started, so take the difference of two, not their sum. That day is no gate. Step 12's
+   process started, so take the difference of two, not their sum; a process that
+   started within the day is counted from nothing, also one that has its last line
+   alone. `scripts/fastpath/comparison_day.py --of heartbeat` reads a day so. That
+   day is no gate. Step 12's
    asks, beside it, that every heartbeat that arrived in its day has its end, and
    none ended `failed`; that at least a thousand were compared; and that each stream
    with one that ended `no_verdict`, `decided`, `other_sequence` or `not_asked`

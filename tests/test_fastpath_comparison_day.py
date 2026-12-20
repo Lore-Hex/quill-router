@@ -136,6 +136,19 @@ def test_a_process_ended_by_force_is_asked_after() -> None:
     assert not _day(lines, explained=("b2",))["whole"]
 
 
+def test_a_process_of_the_day_is_counted_from_nothing() -> None:
+    """One that started within the day, and one that has its last line alone: what
+    its first line has is the day's, and none of it counts towards the thousand."""
+    lines = _served()
+    for late in (
+        [_line(START + 3 * MINUTE, "b2", same=40, failed=1), _line(START + 4 * MINUTE, "b2", last=1, same=41, failed=1)],
+        [_line(START + 3 * MINUTE, "b2", last=1, same=40, failed=1)],
+    ):
+        found = _day([*lines, *late])
+        assert found["whole"] and found["wrong"] == {"failed": 1} and not found["counts"]
+        assert found["compared"] == 1198 + (len(late) - 1)
+
+
 def test_no_more_than_five_may_be_ended_by_force() -> None:
     names = [f"b{i}" for i in range(6)]
     lines = [*_served(), *(_line(START + MINUTE, name, same=3) for name in names)]
