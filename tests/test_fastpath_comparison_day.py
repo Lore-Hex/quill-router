@@ -143,8 +143,8 @@ def test_no_more_than_five_may_be_ended_by_force() -> None:
 
 
 def test_totals_that_go_down_are_found() -> None:
-    lines = [*_served(), _line(START + 15 * MINUTE, same=4)]
-    assert f"process a1 counts less at {START + 15 * MINUTE} than at {START + 10 * MINUTE}" in _day(lines)["first_of_them"]
+    lines = [*_served(), _line(START + 12 * MINUTE, same=4)]
+    assert f"process a1 counts less at {START + 12 * MINUTE} than at {START + 10 * MINUTE}" in _day(lines)["first_of_them"]
 
 
 @pytest.mark.parametrize("end, counts", [("differs", False), ("failed", False), ("not_leased", True)])
