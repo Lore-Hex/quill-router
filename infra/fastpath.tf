@@ -670,10 +670,14 @@ locals {
   #   No policy member, permission or startup attribute is new, and the table that
   #   it writes, tr_settle_followup, is in production. The nodes take it as 19
   #   and 20 take the places of 17 and 18; then the load generator. The way back,
-  #   while nobody was marked, is 17 and 18, which stay on f09be9f6d until 19 and
-  #   20 have served: the script of 19 and 20 passes a flag that no release
-  #   before c37953bf9 takes. Once anybody was, it is that of
-  #   section 4.2 of that design.
+  #   while nobody was marked and no router names rows
+  #   (TR_FASTPATH_MARKED_SETTLES, in any region), is 17 and 18, which run
+  #   f09be9f6d until somebody restarts them: their metadata names this release
+  #   already, so neither is reset or its startup script run before 19 and 20
+  #   have served, and the hash of what its process runs says which it is
+  #   (docs/runbooks/fastpath-deploy.md, "Taking a pinned release", 3). The script
+  #   of 19 and 20 passes a flag that no release before c37953bf9 takes. Once
+  #   anybody was marked, the way back is that of section 4.2 of that design.
   fastpath_release        = "81138674348a755ae0f6403ad1f63314c2302e9d"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"

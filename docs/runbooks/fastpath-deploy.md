@@ -691,6 +691,25 @@ same refusal. So a new flag lands with or after the pin of a release that
 takes it, never before: `tests/test_fastpath_p1.py` holds the unit's flags
 to the command of the release `infra/fastpath.tf` pins.
 
+A node keeps the startup script that it was made with, so a new flag reaches the
+fleet by new nodes alone.
+
+**`-write-settles`, from 19 and 20 on.** A node without it finishes a pack as it
+always did, and knows nothing of `tr_lease_quarantine`. If a node with it kept a
+settle there and stopped before it told of it, and one without it then finished
+the pack, no alert says so. So once the last node without it has left (`fastpathctl
+node ADDRESS` exits 0), read that table, in pages on its primary key, from `""` on,
+until one has fewer than a hundred rows:
+
+```sql
+SELECT authorization_id, reason, quarantined_at FROM tr_lease_quarantine
+WHERE authorization_id > @after ORDER BY authorization_id LIMIT 100
+```
+
+Nothing writes the table before the first node with the flag, so every row is of
+this time. Do with each what its `settle_quarantined` would have said
+(`fastpath-alerts.md`). The replacement is complete, and 17 and 18 can go, only then.
+
 ## Turning the record comparer on
 
 The record comparer (`docs/design/fast-admission-terminals.md` section 8, step
