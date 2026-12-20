@@ -5,7 +5,7 @@
 <p><a href="https://claude.com/download">Claude Desktop</a> can send its Chat, Cowork and Code sessions to a gateway of your choice instead of a claude.ai account. TrustedRouter works as that gateway because it serves the Anthropic Messages API at <code>https://api.trustedrouter.com</code>. You paste the base URL and a TrustedRouter key into Claude Desktop's third-party inference settings, and the model picker fills with the Claude models TrustedRouter lists. Menu names follow Anthropic's <a href="https://claude.com/docs/third-party/claude-desktop/gateway">gateway documentation</a> and the app as of <time datetime="2026-12-20">December 20, 2026</time>. Using Claude Code in a terminal instead? See <a href="/docs/claude-code">Claude Code with TrustedRouter</a>.</p>
 <section class="content-section" id="why"><h2>Why run Claude Desktop on TrustedRouter</h2>
 <p>You pay per token on one TrustedRouter bill instead of a seat, and each key carries <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a>, which helps when Cowork runs long tasks unattended. Every request shows on the <a href="/console/activity">Observability</a> page with its model, tokens and cost. The same key also works in your other agents and scripts.</p>
-<p>Claude Desktop's gateway mode runs Claude models only. TrustedRouter's Messages API serves the models Anthropic hosts, and the app's picker only lists model IDs it recognizes as Claude. To use other models from the <a href="/models">catalog</a>, use an agent that speaks the OpenAI-compatible API; <a href="/docs/agent-setup">Agent setup</a> lists them.</p>
+<p>Claude Desktop's gateway mode runs Claude models only. TrustedRouter's Messages API serves Claude models, and the app's picker only lists model IDs it recognizes as Claude. To use other models from the <a href="/models">catalog</a>, use an agent that speaks the OpenAI-compatible API; <a href="/docs/agent-setup">Agent setup</a> lists them.</p>
 </section>
 <section class="content-section" id="config"><h2>Set it up</h2>
 <ol>
@@ -21,8 +21,8 @@
 <tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Field</span><strong>Credential kind</strong></td><td><span class="reference-cell-label" aria-hidden="true">Value</span>Static API key</td></tr>
 </tbody></table></div>
 <ol start="5">
-<li>Choose <strong>Apply Changes</strong>. Claude Desktop relaunches into the new configuration. If it doesn't, quit it fully and open it again.</li>
-<li>On the start screen, choose <strong>Continue with Gateway</strong>, then pick a model.</li>
+<li>Choose <strong>Apply Changes</strong>, then <strong>Save &amp; Restart</strong>. If the app doesn't relaunch, quit it fully and open it again.</li>
+<li>The sign-in screen now offers to start with the gateway configuration you entered. Choose it, then pick a model.</li>
 </ol>
 </section>
 <section class="content-section" id="models"><h2>Choose models</h2>
@@ -38,14 +38,15 @@
 <p>Start a short chat and send one message. The request appears on the TrustedRouter <a href="/console/activity">Observability</a> page within a few seconds, with the model you picked and its cost. Cowork and Code sessions resend the same tools and context every turn, so after the first turn most of their input should show as cached tokens, which cost less.</p>
 </section>
 <section class="content-section" id="switch-back"><h2>Switch back to your Claude account</h2>
-<p>Open <strong>Developer → Configure Third-Party Inference…</strong> again and clear the configuration, or turn Developer mode back on first with <strong>Help → Troubleshooting → Enable Developer Mode</strong> if the <strong>Developer</strong> menu is gone. Claude Desktop then relaunches to the usual sign-in screen.</p>
+<p>The configuration stays in Claude Desktop's local config file and doesn't touch your Claude account. To use your account again, choose the Anthropic sign-in option on the sign-in screen instead of the gateway. To change the key or base URL later, open <strong>Developer → Configure Third-Party Inference…</strong>. If the <strong>Developer</strong> menu is gone after a relaunch, turn it back on with <strong>Help → Troubleshooting → Enable Developer Mode</strong>.</p>
 </section>
 <section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
 <ul>
 <li><strong>401 or "invalid key":</strong> the key is wrong or disabled, or the auth scheme isn't <span class="mono">bearer</span>. Check the key in <a href="/console/api-keys">Console → API Keys</a>.</li>
 <li><strong>404 on every request:</strong> the base URL ends in <span class="mono">/v1</span>. Remove it.</li>
+<li><strong>The app still shows the usual claude.ai sign-in:</strong> the configuration wasn't read. Quit Claude Desktop fully and reopen it. <strong>Help → Troubleshooting → Generate Diagnostic Report</strong> shows whether the provider settings are valid.</li>
 <li><strong>The model picker is empty:</strong> Claude Desktop couldn't read the model list. Check the base URL, or list the model IDs above under <strong>Models</strong> in the configuration window.</li>
-<li><strong>Requests fail with 402:</strong> the account is out of credits or the key hit its spend limit. Add credits or raise the limit in the console.</li>
+<li><strong>Requests fail with a credits or limit error:</strong> the account is out of credits, or the key hit its spend limit. Add credits or raise the limit in the console.</li>
 <li><strong>A web fetch in a Cowork or Code session is blocked:</strong> the session's sandbox only reaches allowed hosts. Add the host under <strong>Allowed egress hosts</strong> in the configuration window's workspace restrictions.</li>
 </ul>
 </section>
