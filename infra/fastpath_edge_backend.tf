@@ -124,7 +124,7 @@ resource "google_compute_backend_service" "fastpath_edge" {
   # from its group, not when its health check fails or a whole group is
   # detached: a node marked leaving answers 503 and finishes its own
   # requests within the unit's stop timeout, which this does not extend.
-  connection_draining_timeout_sec = 30
+  connection_draining_timeout_sec = 60
 
   # Groups leave the backend one apply before their nodes are removed:
   # GCP refuses to delete a group a backend service still names, and
