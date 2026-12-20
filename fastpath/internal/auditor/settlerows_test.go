@@ -1445,7 +1445,14 @@ func TestWhatWaitsBeforeItKeepsNoSettleFromBeingFound(t *testing.T) {
 	} {
 		// What is read together with it fails, and what is read without it does not.
 		for with, always := range map[string]bool{"by itself": true, "with another": false} {
-			b := newPackBench(t, 3)
+			b := newPackBench(t, 4)
+			// One is finished before any read fails.
+			staged := maps.Clone(b.pending.staged)
+			maps.DeleteFunc(b.pending.staged, func(id string, _ store.StagedRecord) bool { return id != "lease-003" })
+			if b.do(t, false); !b.under().done["lease-003"] {
+				t.Fatalf("%s, %s: nothing is finished", name, with)
+			}
+			b.pending.staged = staged
 			c.waits(b)
 			c.unread(b, func(ids []string) error {
 				if (always || len(ids) > 1) && slices.ContainsFunc(ids, func(id string) bool { return strings.HasSuffix(id, "-001") }) {
@@ -1453,7 +1460,7 @@ func TestWhatWaitsBeforeItKeepsNoSettleFromBeingFound(t *testing.T) {
 				}
 				return nil
 			})
-			want := c.rows
+			want := c.rows + 1
 			if !always {
 				want++
 			}
