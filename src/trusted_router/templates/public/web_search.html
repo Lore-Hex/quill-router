@@ -67,9 +67,24 @@ print(response.output_text)</code></pre>
 <section style="margin-top:48px" aria-label="Nimbleway search pricing">
   <h2 id="nimbleway" style="scroll-margin-top:16px">Choose Nimbleway</h2>
   <p>For links and snippets from Nimble Search Lite, use this tool in Chat Completions or Responses on the Google Cloud gateway at <code style="overflow-wrap:anywhere">https://api.trustedrouter.com/v1</code>:</p>
-  <pre><code>{"type": "web_search", "engine": "nimbleway"}</code></pre>
+  <pre><code>{
+  "type": "web_search",
+  "engine": "nimbleway"
+}</code></pre>
   <p>Each successful search costs <strong>$0.001161</strong>, plus model usage. Set <code>max_tool_calls</code> to 1 on the request to limit it to one search. Check <code>web_search_engine</code> and <code>web_search_cost_microdollars</code> in provider usage.</p>
   <p>For <code>openrouter:web_search</code>, put <code>engine</code> inside <code>parameters</code> and leave <code>mode</code> at <code>auto</code>. Domain filters accept up to 50 domains. Full-page extraction is off. If Nimbleway is unavailable, the request fails without switching engines. Omit <code>engine</code> to use Exa.</p>
+</section>
+
+<section style="margin-top:48px" aria-label="WebRouter search pricing">
+  <h2 id="webrouter" style="scroll-margin-top:16px">Choose WebRouter</h2>
+  <p>Use <a href="https://docs.nimbleway.com/nimble-sdk/web-router/search">Nimbleway WebRouter</a> to let Nimble choose the search provider. Add this tool to Chat Completions or Responses at <code style="overflow-wrap:anywhere">https://api.trustedrouter.com/v1</code> on Google Cloud:</p>
+  <pre><code>{
+  "type": "web_search",
+  "engine": "webrouter"
+}</code></pre>
+  <p>WebRouter returns links and snippets. Nimble may try another provider if the first fails or finds nothing. TrustedRouter does not switch engines. For direct Nimble Search Lite, use <a href="#nimbleway"><code>nimbleway</code></a> instead.</p>
+  <p>Each successful search costs <strong>$0.001161</strong> plus model usage. That includes the 5.5% fee on the $0.0011 Lite rate, rounded up to a microdollar. Set <code>max_tool_calls</code> to 1 to cap the request at one search. Provider usage reports <code>web_search_engine</code> and <code>web_search_cost_microdollars</code>.</p>
+  <p>Our Nimble account has zero data retention (ZDR) for WebRouter. Nimble can send the generated query and filters to other search providers. This account setting alone does not qualify a request for a ZDR route.</p>
 </section>
 
 <section style="margin-top:48px" aria-label="context.dev search pricing">
@@ -147,7 +162,7 @@ print(response.output_text)</code></pre>
 <script nonce="{{ csp_nonce() }}">
 (() => {
   const fragment = location.hash;
-  if (!["#context-dev", "#nimbleway"].includes(fragment)) return;
+  if (!["#context-dev", "#nimbleway", "#webrouter"].includes(fragment)) return;
   let interrupted = false;
   const stop = () => { interrupted = true; };
   const events = ["wheel", "pointerdown", "keydown", "touchstart"];
