@@ -1816,6 +1816,44 @@ func TestAHeartbeatWithNoAnswerKeepsItsCounts(t *testing.T) {
 	})
 }
 
+// TestAFirstHeartbeatAnswersOnlyOnceAcknowledged checks that a stream's first
+// heartbeat is refused while its record awaits acknowledgement, and returns its
+// granted deadline once acknowledged before the cutoff.
+func TestAFirstHeartbeatAnswersOnlyOnceAcknowledged(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		f := newFixture(t, 1000, nil)
+		a := f.admit(t, 100, true)
+		hb1 := HeartbeatOf{GatewaySeq: 1, Hash: sum("h1"), Usage: 1, Running: 1, Basis: []byte("terms")}
+		wantDeadline := start.Add(30 * time.Second)
+
+		f.log.hold()
+		letGo := sync.OnceFunc(f.log.letGo)
+		defer letGo()
+
+		if d, err := f.lease.Heartbeat(ctx, a, hb1); !errors.Is(err, ErrRetry) {
+			t.Fatalf("unacknowledged first heartbeat answered (%v, %v), want ErrRetry", d, err)
+		}
+		if d, err := f.lease.Heartbeat(ctx, a, hb1); !errors.Is(err, ErrRetry) {
+			t.Fatalf("unacknowledged first heartbeat replay answered (%v, %v), want ErrRetry", d, err)
+		}
+		if n := len(f.log.records(t, "lease-1")); n != 1 {
+			t.Fatalf("published %d records for first heartbeat and replay, want 1", n)
+		}
+		f.lease.mu.Lock()
+		s := f.lease.holds[a].sent
+		f.lease.mu.Unlock()
+
+		letGo()
+		<-s.done
+		synctest.Wait()
+
+		if d, err := f.lease.Heartbeat(ctx, a, hb1); err != nil || !d.Equal(wantDeadline) {
+			t.Fatalf("acknowledged first heartbeat replay answered (%v, %v), want (%v, nil)", d, err, wantDeadline)
+		}
+	})
+}
+
 // The lease shares neither the counts a caller gave it nor those an Outcome
 // returns.
 func TestHeartbeatSnapshotCloning(t *testing.T) {

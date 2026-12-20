@@ -6,14 +6,18 @@ or a real one (test_settle_followup_drain, conformance/test_settle_followups_nat
 from __future__ import annotations
 
 import datetime as dt
+import json
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from google.cloud.spanner_v1 import KeySet, param_types
 
 from trusted_router import storage_gcp_settle_followups as followups
+from trusted_router.spend_windows import window_floors
 from trusted_router.storage_gcp_settle_followups import (
     Checked,
     Claim,
@@ -33,6 +37,59 @@ _NONE = [None] * len(_WORK)
 _NOTHING = dict.fromkeys(_COLUMNS) | {"alerted": False}
 MONTH = TODAY.replace(day=1)
 LATER = dt.timedelta(minutes=5)
+_BURST_FIXTURE = (
+    Path(__file__).resolve().parents[1] / "fastpath" / "testdata" / "burst_settle_followups_v1.json"
+)
+
+
+def load_burst_fixture() -> dict[str, Any]:
+    """Load the follow-up rows written by Go's burst store test."""
+    data: dict[str, Any] = json.loads(_BURST_FIXTURE.read_text())
+    return data
+
+
+def parse_fixture_timestamp(value: str | None) -> dt.datetime | None:
+    if value is None:
+        return None
+    return dt.datetime.fromisoformat(value)
+
+
+def apply_burst_fixture_rows(
+    table: Table,
+    rows: list[dict[str, Any]],
+    *,
+    fixture_workspace: str,
+    fixture_key: str,
+) -> None:
+    """Write one burst's fixture rows into table, rebinding workspace and key."""
+    values = []
+    for raw in rows:
+        assert set(raw) == set(_COLUMNS)
+        assert raw["workspace_id"] == fixture_workspace
+        assert raw["key_hash"] in {"", fixture_key}
+        mapped: dict[str, Any] = {
+            "workspace_id": table.workspace,
+            "key_hash": table.key if raw["key_hash"] else "",
+            "spend_window": raw["spend_window"],
+            "window_start": parse_fixture_timestamp(raw["window_start"]),
+            "generation": raw["generation"],
+            "due_at": parse_fixture_timestamp(raw["due_at"]),
+            "pending_since": parse_fixture_timestamp(raw["pending_since"]),
+            "claim_id": raw["claim_id"],
+            "claimed_until": parse_fixture_timestamp(raw["claimed_until"]),
+            "refill_generation": raw["refill_generation"],
+            "model": raw["model"],
+            "provider": raw["provider"],
+            "called_at": parse_fixture_timestamp(raw["called_at"]),
+            "total": raw["total"],
+            "alerted": raw["alerted"],
+        }
+        values.append([mapped[name] for name in _COLUMNS])
+
+    def txn(transaction: Any) -> None:
+        transaction.insert_or_update("tr_settle_followup", _COLUMNS, values)
+
+    table.database.run_in_transaction(txn)
 
 
 class Rows:
@@ -382,13 +439,23 @@ def a_batch_at_no_cost_asks_for_no_refill(table: Table) -> None:
 
 
 def batches_on_both_sides_of_midnight_are_two_rows(table: Table) -> None:
-    month = TODAY.replace(day=1)
-    table.batch(windows={("daily", TODAY): 1_200, ("monthly", month): 1_200}, workspace=False)
-    table.now = TOMORROW + dt.timedelta(seconds=1)
-    table.batch(windows={("daily", TOMORROW): 3, ("monthly", month): 1_203}, workspace=False)
-    claims = [table.queue.claim(row.key) for row in table.queue.due(limit=50)]
-    assert {(claim.row.window, claim.row.window_start): claim.row.total for claim in claims if claim} == {
-        ("daily", TODAY): 1_200, ("daily", TOMORROW): 3, ("monthly", month): 1_203}
+    """Nor do two on both sides of a week's or a month's turn share one; what does not
+    turn with them is one."""
+    key = table.key
+    for n, turn in enumerate((dt.datetime(2026, 12, 20, tzinfo=dt.UTC), dt.datetime(2026, 12, 21, tzinfo=dt.UTC),
+                              dt.datetime(2027, 1, 1, tzinfo=dt.UTC))):
+        table.key, table.now = f"{key}-{n}", turn - dt.timedelta(seconds=1)
+        ended, began = window_floors(table.now), window_floors(turn)
+        assert sum(ended[window] != began[window] for window in began) == (1, 2, 2)[n]
+        table.batch(windows={each: 1_200 for each in ended.items()}, workspace=False)
+        table.now = turn + dt.timedelta(seconds=1)
+        table.batch(windows={each: 1_203 if each in ended.items() else 3 for each in began.items()}, workspace=False)
+        claims = [claim for row in table.queue.due(limit=50) if (claim := table.queue.claim(row.key))]
+        assert {(claim.row.window, claim.row.window_start): claim.row.total for claim in claims} == {
+            **{each: 1_200 for each in ended.items()},
+            **{each: 1_203 if each in ended.items() else 3 for each in began.items()}}
+        assert {table.queue.finish(claim, MADE) for claim in claims} == {"finished"}
+    table.key = key
 
 
 def a_check_of_a_window_that_is_no_clocks_ends_too(table: Table) -> None:
@@ -442,6 +509,104 @@ def a_stalled_claim_ends_nothing_that_was_asked_for_since(table: Table) -> None:
             assert claim.row.total == 9 and table.queue.finish(claim, Checked()) == "finished"
 
 
+def burst_followups_across_turned_days_drain_cleanly(table: Table) -> None:
+    """Rows produced by Go's burst writer for two bursts of one key across a day
+    and ISO-week turn drain cleanly on each burst, leave nothing pending, and
+    check each workspace and window row the exact number of times expected."""
+    fixture = load_burst_fixture()
+    bursts = fixture["bursts"]
+    assert len(bursts) == 2
+    fixture_ws, fixture_key = fixture["workspace_id"], fixture["key_hash"]
+
+    day1_at = dt.datetime(2026, 11, 29, 12, 0, tzinfo=dt.UTC)
+    day2_at = dt.datetime(2026, 11, 30, 12, 0, tzinfo=dt.UTC)
+    day1_floor = dt.datetime(2026, 11, 29, tzinfo=dt.UTC)
+    week1_floor = dt.datetime(2026, 11, 23, tzinfo=dt.UTC)
+    month1_floor = dt.datetime(2026, 11, 1, tzinfo=dt.UTC)
+    day2_floor = dt.datetime(2026, 11, 30, tzinfo=dt.UTC)
+    week2_floor = dt.datetime(2026, 11, 30, tzinfo=dt.UTC)
+
+    expected_bursts = [
+        (
+            day1_at,
+            4,
+            {
+                ("", EPOCH): Followup(
+                    table.workspace, "", "", EPOCH, 2, day1_at, day1_at,
+                    refill_generation=2, model="fixture-lab/model-v1", provider="fixture-provider",
+                    called_at=dt.datetime(2026, 11, 29, 12, 0, 3, tzinfo=dt.UTC), total=0,
+                ),
+                ("daily", day1_floor): Followup(
+                    table.workspace, table.key, "daily", day1_floor, 2, day1_at, day1_at, total=1500,
+                ),
+                ("weekly", week1_floor): Followup(
+                    table.workspace, table.key, "weekly", week1_floor, 2, day1_at, day1_at, total=1500,
+                ),
+                ("monthly", month1_floor): Followup(
+                    table.workspace, table.key, "monthly", month1_floor, 2, day1_at, day1_at, total=1500,
+                ),
+            },
+        ),
+        (
+            day2_at,
+            6,
+            {
+                ("", EPOCH): Followup(
+                    table.workspace, "", "", EPOCH, 4, day2_at, day2_at,
+                    refill_generation=4, model="fixture-lab/model-v1", provider="fixture-provider",
+                    called_at=dt.datetime(2026, 11, 30, 12, 0, 3, tzinfo=dt.UTC), total=0,
+                ),
+                ("daily", day2_floor): Followup(
+                    table.workspace, table.key, "daily", day2_floor, 2, day2_at, day2_at, total=1700,
+                ),
+                ("weekly", week2_floor): Followup(
+                    table.workspace, table.key, "weekly", week2_floor, 2, day2_at, day2_at, total=1700,
+                ),
+                ("monthly", month1_floor): Followup(
+                    table.workspace, table.key, "monthly", month1_floor, 4, day2_at, day2_at, total=3200,
+                ),
+            },
+        ),
+    ]
+
+    checked_counts: Counter[tuple[str, dt.datetime]] = Counter()
+    for burst, (expected_at, expected_total_rows, expected_claimed) in zip(bursts, expected_bursts, strict=True):
+        burst_at = parse_fixture_timestamp(burst["at"])
+        assert burst_at == expected_at
+        table.now = burst_at
+        apply_burst_fixture_rows(table, burst["rows"], fixture_workspace=fixture_ws, fixture_key=fixture_key)
+
+        claimed_this_burst: dict[tuple[str, dt.datetime], Followup] = {}
+        while due := table.queue.due(limit=50):
+            for item in due:
+                claim = table.queue.claim(item.key)
+                assert claim is not None
+                assert table.queue.holds(claim)
+                pair = (claim.row.window, claim.row.window_start)
+                assert pair not in claimed_this_burst
+                claimed_this_burst[pair] = claim.row
+                checked_counts[pair] += 1
+                end = MADE if not claim.row.key_hash else Checked()
+                assert table.queue.finish(claim, end) == "finished"
+                assert not table.queue.holds(claim)
+
+        assert claimed_this_burst == expected_claimed
+        assert not table.queue.due(limit=50)
+        persisted = table.rows()
+        assert len(persisted) == expected_total_rows
+        for row in persisted.values():
+            assert [row[name] for name in _WORK] == _NONE and not row["alerted"]
+
+    assert dict(checked_counts) == {
+        ("", EPOCH): 2,
+        ("daily", day1_floor): 1,
+        ("daily", day2_floor): 1,
+        ("weekly", week1_floor): 1,
+        ("weekly", week2_floor): 1,
+        ("monthly", month1_floor): 2,
+    }
+
+
 CASES = (
     a_claim_takes_what_has_waited_longest, a_claim_holds_its_row_until_it_runs_out,
     a_claim_has_no_other_row_of_its_key,
@@ -453,4 +618,5 @@ CASES = (
     a_batch_at_no_cost_asks_for_no_refill, batches_on_both_sides_of_midnight_are_two_rows, a_check_of_a_window_that_is_no_clocks_ends_too, two_that_look_at_once_do_not_both_claim,
     a_row_that_is_gone_is_nobodys,
     a_stalled_claim_ends_nothing_that_was_asked_for_since,
+    burst_followups_across_turned_days_drain_cleanly,
 )

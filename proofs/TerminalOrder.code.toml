@@ -1,0 +1,769 @@
+# Where the code has each guard of TerminalOrder that a claim rests on, and the test
+# that fails without it (proofs/code_guards.py).
+
+# --- OwnerHeartbeat
+
+[[place]]
+action = "OwnerHeartbeat"
+text = '''/\ OwnerActive'''
+file = "fastpath/internal/owner/requests.go"
+old = [
+'''	if !l.withinCutoff(now) || l.failed {''',
+'''	if !l.withinCutoff(l.o.cfg.Clock()) || l.handedOff {''',
+]
+new = [
+'''	if l.failed {''',
+'''	if l.handedOff {''',
+]
+test = "fastpath/internal/owner TestALetLeaseAnswersAsPastItsCutoff"
+
+[[place]]
+action = "OwnerHeartbeat"
+text = '''/\ ownerWinner[a] = 0'''
+file = "fastpath/internal/owner/requests.go"
+old = '''	delete(l.holds, auth)
+	heap.Remove(&l.ends, h.endIndex)'''
+new = ''''''
+test = "fastpath/internal/owner TestHeartbeatValidity"
+
+# --- OwnerSettle
+
+[[place]]
+action = "OwnerSettle"
+text = '''/\ OwnerActive'''
+file = "fastpath/internal/owner/requests.go"
+old = [
+'''	if !l.withinCutoff(l.o.cfg.Clock()) {
+		return nil, ErrPastCutoff
+	}''',
+'''	if !l.withinCutoff(l.o.cfg.Clock()) || l.handedOff {''',
+]
+new = [
+'''''',
+'''	if l.handedOff {''',
+]
+test = "fastpath/internal/owner TestAHandOverPastTheCutoffIsRefused"
+
+[[place]]
+action = "OwnerSettle"
+text = '''/\ ownerWinner[a] = 0'''
+file = "fastpath/internal/owner/requests.go"
+old = [
+'''	if d := l.decided[auth]; d != nil {''',
+'''	delete(l.holds, auth)
+	heap.Remove(&l.ends, h.endIndex)''',
+]
+new = [
+'''	if d := l.decided[auth]; d != nil && kind != record.Settle {''',
+'''''',
+]
+test = "fastpath/internal/owner TestTheFirstTerminalWins"
+
+# --- OwnerRefund
+
+[[place]]
+action = "OwnerRefund"
+text = '''/\ OwnerActive'''
+file = "fastpath/internal/owner/requests.go"
+old = [
+'''	if !l.withinCutoff(l.o.cfg.Clock()) {
+		return nil, ErrPastCutoff
+	}''',
+'''	if !l.withinCutoff(l.o.cfg.Clock()) || l.handedOff {''',
+]
+new = [
+'''''',
+'''	if l.handedOff {''',
+]
+test = "fastpath/internal/owner TestALetLeaseAnswersAsPastItsCutoff"
+
+# Assumption A4 (the enclave sends a refund only when it gave up having
+# delivered nothing) is outside this repository and stays on EnclaveDeliver
+# and EnclaveGiveUp. Below are our local checks that keep a settle or
+# non-refund terminal from reaching the owner as a refund.
+[[place]]
+action = "OwnerRefund"
+text = '''/\ Refunds(a)'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''    try:
+        if success:'''
+new = '''    try:
+        if False:'''
+test = "tests/test_fastpath_pilot_route.py::test_the_settle_of_a_leased_request_goes_to_the_front_door_and_leaves_records"
+
+[[place]]
+action = "OwnerRefund"
+text = '''/\ Refunds(a)'''
+file = "fastpath/internal/frontdoor/frontdoor.go"
+old = '''	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Settle, Charge: s.Charge, Digest: digest[:],'''
+new = '''	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Refund, Charge: s.Charge, Digest: digest[:],'''
+test = "fastpath/internal/frontdoor TestASettlesFullRecordIsPublishedFirst"
+
+[[place]]
+action = "OwnerRefund"
+text = '''/\ Refunds(a)'''
+file = "fastpath/internal/frontdoor/local.go"
+old = '''	case req.Kind == record.Refund && origin.Zero():'''
+new = '''	case origin.Zero():'''
+test = "fastpath/internal/frontdoor TestLocalTerminalRefundsOnlyRefundKind"
+
+[[place]]
+action = "OwnerRefund"
+text = '''/\ ownerWinner[a] = 0'''
+file = "fastpath/internal/owner/requests.go"
+old = [
+'''	if d := l.decided[auth]; d != nil {''',
+'''	delete(l.holds, auth)
+	heap.Remove(&l.ends, h.endIndex)''',
+]
+new = [
+'''	if d := l.decided[auth]; d != nil && kind != record.Refund {''',
+'''''',
+]
+test = "fastpath/internal/owner TestTheFirstTerminalWins"
+
+# --- OwnerReap
+
+[[place]]
+action = "OwnerReap"
+text = '''/\ OwnerActive'''
+file = "fastpath/internal/owner/adopt.go"
+old = '''	return !l.let && !l.unadopted && l.withinCutoff(l.o.cfg.Clock())'''
+new = '''	return !l.unadopted'''
+test = "fastpath/internal/owner TestTheReaperSkipsALeaseThatDecidesNothing"
+
+[[place]]
+action = "OwnerReap"
+text = '''/\ OwnerActive'''
+file = "fastpath/internal/owner/requests.go"
+old = [
+'''	if !l.withinCutoff(l.o.cfg.Clock()) {
+		return nil, ErrPastCutoff
+	}''',
+'''	if !l.withinCutoff(l.o.cfg.Clock()) || l.handedOff {''',
+]
+new = [
+'''''',
+'''	if l.handedOff {''',
+]
+test = "fastpath/internal/owner TestAReapPastTheCutoffDecidesNothing"
+
+[[place]]
+action = "OwnerReap"
+text = '''/\ ownerWinner[a] = 0'''
+file = "fastpath/internal/owner/requests.go"
+old = '''	delete(l.holds, auth)
+	heap.Remove(&l.ends, h.endIndex)'''
+new = ''''''
+test = "fastpath/internal/owner TestADecidedHoldIsNotReaped"
+
+# --- OwnerRelease
+
+[[place]]
+action = "OwnerRelease"
+text = '''/\ OwnerActive'''
+file = "fastpath/internal/owner/requests.go"
+old = [
+'''	if !l.withinCutoff(l.o.cfg.Clock()) {
+		return nil, ErrPastCutoff
+	}''',
+'''	if !l.withinCutoff(l.o.cfg.Clock()) || l.handedOff {''',
+]
+new = [
+'''''',
+'''	if l.handedOff {''',
+]
+test = "fastpath/internal/owner TestAReleasePastTheCutoffDecidesNothing"
+
+[[place]]
+action = "OwnerRelease"
+text = '''/\ a \in Declared'''
+file = "fastpath/internal/owner/adopt.go"
+old = '''	return h.openHeartbeat && !h.heartbeat && !now.Before(h.admitted.Add(after))'''
+new = '''	return !h.heartbeat && !now.Before(h.admitted.Add(after))'''
+test = "fastpath/internal/owner TestAStreamWithNoHeartbeatIsReleased"
+
+[[place]]
+action = "OwnerRelease"
+text = '''/\ a \in Declared'''
+file = "fastpath/internal/owner/requests.go"
+old = '''		openHeartbeat: a.Stream && a.OpenHeartbeat, ceiling: max(a.Ceiling, a.Estimate)}'''
+new = '''		openHeartbeat: true, ceiling: max(a.Ceiling, a.Estimate)}'''
+test = "fastpath/internal/owner TestAStreamWithNoHeartbeatIsReleased"
+
+[[place]]
+action = "OwnerRelease"
+text = '''/\ allowance[a]'''
+file = "fastpath/internal/owner/adopt.go"
+old = '''	return h.openHeartbeat && !h.heartbeat && !now.Before(h.admitted.Add(after))'''
+new = '''	return h.openHeartbeat && !h.heartbeat'''
+test = "fastpath/internal/owner TestAStreamWithNoHeartbeatIsReleased"
+
+[[place]]
+action = "OwnerRelease"
+text = '''/\ ~HbIssued(a)'''
+file = "fastpath/internal/owner/adopt.go"
+old = '''	return h.openHeartbeat && !h.heartbeat && !now.Before(h.admitted.Add(after))'''
+new = '''	return h.openHeartbeat && !now.Before(h.admitted.Add(after))'''
+test = "fastpath/internal/owner TestAStreamWithNoHeartbeatIsReleased"
+
+[[place]]
+action = "OwnerRelease"
+text = '''/\ ~HbIssued(a)'''
+file = "fastpath/internal/owner/adopt.go"
+old = '''	return !h.heartbeat && !now.Before(h.endOfLife.Add(grace))'''
+new = '''	return !now.Before(h.endOfLife.Add(grace))'''
+test = "fastpath/internal/owner TestAHoldWithNoTerminalIsReleasedAtItsEndOfLife"
+
+[[place]]
+action = "OwnerRelease"
+text = '''/\ ownerWinner[a] = 0'''
+file = "fastpath/internal/owner/requests.go"
+old = '''	delete(l.holds, auth)
+	heap.Remove(&l.ends, h.endIndex)'''
+new = ''''''
+test = "fastpath/internal/owner TestADecidedDeclaredStreamIsNotReleasedAtItsAllowance"
+
+# --- OwnerAdopt
+
+[[place]]
+action = "OwnerAdopt"
+text = '''/\ OwnerActive'''
+file = "fastpath/internal/owner/adopt.go"
+old = '''	return !l.let && l.withinCutoff(l.o.cfg.Clock())'''
+new = '''	return true'''
+test = "fastpath/internal/owner TestAdoptionSkipsALeasePastTheCutoff"
+
+[[place]]
+action = "OwnerAdopt"
+text = '''/\ OwnerActive'''
+file = "fastpath/internal/owner/requests.go"
+old = [
+'''	if !l.withinCutoff(l.o.cfg.Clock()) {
+		return nil, ErrPastCutoff
+	}''',
+'''	if !l.withinCutoff(l.o.cfg.Clock()) || l.handedOff {''',
+]
+new = [
+'''''',
+'''	if l.handedOff {''',
+]
+test = "fastpath/internal/owner TestAdoptionSkipsALeasePastTheCutoff"
+
+[[place]]
+action = "OwnerAdopt"
+text = '''/\ ownerWinner[a] = 0'''
+file = "fastpath/internal/owner/requests.go"
+old = '''	delete(l.holds, auth)
+	heap.Remove(&l.ends, h.endIndex)'''
+new = ''''''
+test = "fastpath/internal/owner TestARowOfADecidedHoldIsNotAdopted"
+
+# --- Deliver
+
+[[place]]
+action = "Deliver"
+text = '''/\ delivered < Len(outbox)'''
+outside = '''
+Pub/Sub stores only messages published to the settle log topic, checked by settlelog's publish and receive tests.
+'''
+
+# --- Ack
+
+[[place]]
+action = "Ack"
+text = '''/\ ~(deadlinePassed /\ IssuedBeforeCutoff(acked + 1))'''
+file = "fastpath/internal/settlelog/settlelog.go"
+old = '''	if !l.clock().Before(deadline) {
+		return nil, ErrDeadline
+	}'''
+new = ''''''
+test = "fastpath/internal/settlelog TestTheDeadlineRunsFromHandOver"
+
+[[place]]
+action = "Ack"
+text = '''/\ ~(deadlinePassed /\ IssuedBeforeCutoff(acked + 1))'''
+file = "fastpath/internal/settlelog/settlelog.go"
+old = '''	ctx, cancel := context.WithDeadline(context.Background(), deadline)'''
+new = '''	ctx, cancel := context.WithDeadline(context.Background(), deadline.Add(time.Second))'''
+test = "fastpath/internal/settlelog TestTheDeadlineCoversTheClientsRetries"
+
+[[place]]
+action = "Ack"
+text = '''/\ ~(deadlinePassed /\ IssuedBeforeCutoff(acked + 1))'''
+file = "fastpath/internal/owner/flush.go"
+old = [
+'''		within := l.withinCutoff(now)''',
+'''	if len(l.inflight) == 0 || !l.withinCutoff(l.o.cfg.Clock()) {''',
+'''		if l.live == len(l.inflight) || !l.withinCutoff(l.o.cfg.Clock()) {''',
+]
+new = [
+'''		within := true''',
+'''	if len(l.inflight) == 0 {''',
+'''		if l.live == len(l.inflight) {''',
+]
+test = "fastpath/internal/owner TestEachRepublishIsBeforeTheCutoff"
+
+[[place]]
+action = "Ack"
+text = '''/\ ~(deadlinePassed /\ IssuedBeforeCutoff(acked + 1))'''
+file = "fastpath/internal/owner/flush.go"
+old = '''			s.acked, s.ackedAt, s.beforeCutoff = true, now, l.withinCutoff(now)'''
+new = '''			s.acked, s.ackedAt, s.beforeCutoff = true, now, true'''
+test = "fastpath/internal/owner TestAnAnswerAfterTheCutoffIsRecorded"
+
+[[place]]
+action = "Ack"
+text = '''/\ ~(deadlinePassed /\ IssuedBeforeCutoff(acked + 1))'''
+file = "fastpath/internal/owner/requests.go"
+old = '''		out.Recorded = !before'''
+new = '''		out.Recorded = !before && false'''
+test = "fastpath/internal/owner TestAnAnswerAfterTheCutoffIsRecorded"
+
+[[place]]
+action = "Ack"
+text = '''/\ ~(deadlinePassed /\ IssuedBeforeCutoff(acked + 1))'''
+file = "fastpath/internal/owner/requests.go"
+old = '''	case !acked || !before || unadopted:'''
+new = '''	case !acked || (!before && false) || unadopted:'''
+test = "fastpath/internal/owner TestAHeartbeatAckedAfterTheCutoffIsRetried"
+
+# --- Answer
+
+[[place]]
+action = "Answer"
+text = '''/\ enc[a] = "open"'''
+outside = '''
+The enclave (quill-cloud-proxy) leaves its pre-delivery state once and never returns to permitted after delivering or giving up, checked in quill-cloud-proxy.
+'''
+
+[[place]]
+action = "Answer"
+text = '''/\ HbAcked(a)'''
+file = "fastpath/internal/owner/requests.go"
+old = '''	case !acked || !before || unadopted:'''
+new = '''	case (acked && !before) || unadopted:'''
+test = "fastpath/internal/owner TestAFirstHeartbeatAnswersOnlyOnceAcknowledged"
+
+# --- AllowanceElapse
+
+[[place]]
+action = "AllowanceElapse"
+text = '''/\ a \in Declared => (enc[a] # "open" \/ HbIssued(a))'''
+outside = '''
+Assumption A3: a declared boot in quill-cloud-proxy sends its stream-open heartbeat or gives up within its 5-second retry budget before FirstHeartbeat plus Grace elapses, checked in quill-cloud-proxy and service.Defaults.
+'''
+
+# --- EnclaveDeliver
+
+[[place]]
+action = "EnclaveDeliver"
+text = '''/\ enc[a] = IF a \in Streams THEN "permitted" ELSE "open"'''
+outside = '''
+Assumption A4: the enclave (quill-cloud-proxy) sends no byte of a stream to the client before its first heartbeat is answered accepted, checked in quill-cloud-proxy.
+'''
+
+# --- EnclaveGiveUp
+
+[[place]]
+action = "EnclaveGiveUp"
+text = '''/\ enc[a] \in {"open", "permitted"}'''
+outside = '''
+Assumption A4: the enclave (quill-cloud-proxy) gives up with nothing delivered only before delivering any byte, never after, checked in quill-cloud-proxy.
+'''
+
+# --- FrontDoorAppend
+
+[[place]]
+action = "FrontDoorAppend"
+text = '''/\ lease # "closed"'''
+file = "fastpath/internal/store/drain.go"
+old = [
+'''	return state == "closed", nil''',
+'''				       WHERE workspace_id = @w AND lease_id = @l AND state != 'closed'`''',
+]
+new = [
+'''	return false && state == "closed", nil''',
+'''				       WHERE workspace_id = @w AND lease_id = @l`''',
+]
+test = "fastpath/internal/store TestAnAppendToAClosedLeaseIsRefused"
+emulator = true
+
+[[place]]
+action = "FrontDoorAppend"
+text = '''/\ lease # "closed"'''
+file = "fastpath/internal/frontdoor/frontdoor.go"
+old = '''	case got.Refused != "":'''
+new = '''	case got.Refused != "" && false:'''
+test = "fastpath/internal/frontdoor TestAClosedLeasesTerminalIsAnsweredFromItsDisposition"
+
+# Assumption A4 (the enclave sends a settle only after delivering something
+# and a refund only after giving up with nothing delivered) is outside this
+# repository and stays on EnclaveDeliver and EnclaveGiveUp. Below are our
+# local checks that forward each terminal faithfully to the drain log and
+# refuse non-terminal drain-log kinds.
+[[place]]
+action = "FrontDoorAppend"
+text = '''/\ Settles(a) \/ Refunds(a)'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''    try:
+        if success:'''
+new = '''    try:
+        if False:'''
+test = "tests/test_fastpath_pilot_route.py::test_forward_terminal_preserves_terminal_kind[settle]"
+
+[[place]]
+action = "FrontDoorAppend"
+text = '''/\ Settles(a) \/ Refunds(a)'''
+file = "src/trusted_router/services/fastpath_settle.py"
+old = '''    try:
+        if success:'''
+new = '''    try:
+        if True:'''
+test = "tests/test_fastpath_pilot_route.py::test_forward_terminal_preserves_terminal_kind[refund]"
+
+[[place]]
+action = "FrontDoorAppend"
+text = '''/\ Settles(a) \/ Refunds(a)'''
+file = "fastpath/internal/frontdoor/frontdoor.go"
+old = '''	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Settle, Charge: s.Charge, Digest: digest[:],'''
+new = '''	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Refund, Charge: s.Charge, Digest: digest[:],'''
+test = "fastpath/internal/frontdoor TestATerminalTheOwnerDoesNotTakeGoesToTheDrainLog"
+
+[[place]]
+action = "FrontDoorAppend"
+text = '''/\ Settles(a) \/ Refunds(a)'''
+file = "fastpath/internal/frontdoor/frontdoor.go"
+old = '''	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Refund}'''
+new = '''	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Settle}'''
+test = "fastpath/internal/frontdoor TestARefundGoesToTheDrainLogWithoutAFullRecord"
+
+[[place]]
+action = "FrontDoorAppend"
+text = '''/\ Settles(a) \/ Refunds(a)'''
+file = "fastpath/internal/store/drain.go"
+old = '''(t.Kind != "settle" && t.Kind != "refund") ||'''
+new = '''false ||'''
+test = "fastpath/internal/store TestAppendRejectsNonTerminalKind"
+emulator = true
+
+# --- MarkDraining
+
+[[place]]
+action = "MarkDraining"
+text = '''/\ lease = "open"'''
+file = "fastpath/internal/store/lease.go"
+old = '''		       WHERE workspace_id = @w AND lease_id = @l AND state = 'open' AND owner_node = @node AND owner_epoch = @epoch'''
+new = '''		       WHERE workspace_id = @w AND lease_id = @l AND owner_node = @node AND owner_epoch = @epoch'''
+test = "fastpath/internal/store TestTheDrainingWritesStoreTheFence"
+emulator = true
+
+[[place]]
+action = "MarkDraining"
+text = '''/\ lease = "open"'''
+file = "fastpath/internal/store/lease.go"
+old = '''		       WHERE workspace_id = @w AND lease_id = @l AND state = 'open' AND expiry = @read'''
+new = '''		       WHERE workspace_id = @w AND lease_id = @l AND expiry = @read'''
+test = "fastpath/internal/store TestTheDrainingWritesStoreTheFence"
+emulator = true
+
+[[place]]
+action = "MarkDraining"
+text = '''/\ lease = "open"'''
+file = "fastpath/internal/store/lease.go"
+old = '''		       WHERE state = 'open' AND expiry <= @cutoff ORDER BY expiry LIMIT @limit'''
+new = '''		       WHERE expiry <= @cutoff ORDER BY expiry LIMIT @limit'''
+test = "fastpath/internal/store TestTheDrainingWritesStoreTheFence"
+emulator = true
+
+# --- AuditorApplyOwner
+
+[[place]]
+action = "AuditorApplyOwner"
+text = '''/\ S = NoS'''
+file = "fastpath/internal/auditor/member.go"
+old = '''	case l.sKnown || r.Seq <= l.applied:'''
+new = '''	case r.Seq <= l.applied:'''
+test = "fastpath/internal/auditor TestTheFenceTickStoresS"
+
+[[place]]
+action = "AuditorApplyOwner"
+text = '''/\ S = NoS'''
+file = "fastpath/internal/store/commit.go"
+old = [
+'''			case l.BoundarySeq.Valid && l.BoundarySeq.Int64 != r.AppliedSeq:
+				out[i].Refused = RefusedBoundary''',
+'''		         AND gap_seq IS NULL AND (boundary_seq IS NULL OR boundary_seq = @applied)''',
+]
+new = [
+'''''',
+'''		         AND gap_seq IS NULL''',
+]
+test = "fastpath/internal/store TestSIsStoredOnceWithItsProgress"
+emulator = true
+
+[[place]]
+action = "AuditorApplyOwner"
+text = '''/\ ownerApplied < tickAt'''
+file = "fastpath/internal/auditor/member.go"
+old = '''		l.s, l.sKnown, l.dirty = l.applied, true, true'''
+new = '''		l.s, l.sKnown, l.dirty = l.applied, false, true'''
+test = "fastpath/internal/auditor TestTheFenceTickStoresS"
+
+[[place]]
+action = "AuditorApplyOwner"
+text = '''/\ ownerApplied < tickAt'''
+file = "fastpath/internal/settlelog/settlelog.go"
+old = '''	p := newPending(&pubsubpb.PubsubMessage{Data: data, Attributes: attrs, OrderingKey: lease}, l.clock().Add(l.deadline))'''
+new = '''	p := newPending(&pubsubpb.PubsubMessage{Data: data, Attributes: attrs}, l.clock().Add(l.deadline))'''
+test = "fastpath/internal/settlelog TestEachLeaseIsDeliveredInOrder"
+
+# --- PublishTick
+
+[[place]]
+action = "PublishTick"
+text = '''/\ deadlinePassed'''
+file = "fastpath/internal/store/lease.go"
+old = '''	return (s.cfg.Skew + s.cfg.PublishDeadline).Microseconds()'''
+new = '''	return s.cfg.Skew.Microseconds()'''
+test = "fastpath/internal/store TestTheDrainingWritesStoreTheFence"
+emulator = true
+
+[[place]]
+action = "PublishTick"
+text = '''/\ deadlinePassed'''
+file = "fastpath/internal/auditor/member.go"
+old = '''	if !l.sKnown && !r.TickAt.Before(l.fence.Add(l.skew)) {'''
+new = '''	if !l.sKnown {'''
+test = "fastpath/internal/auditor TestTheFenceTickStoresS"
+
+[[place]]
+action = "PublishTick"
+text = '''/\ deadlinePassed'''
+file = "fastpath/internal/auditor/member.go"
+old = '''		if l.fence.IsZero() {
+			return Behind, nil
+		}'''
+new = ''''''
+test = "fastpath/internal/auditor TestAMemberBehindReadsTheLease"
+
+# --- StoreS
+
+[[place]]
+action = "StoreS"
+text = '''/\ ownerApplied = tickAt'''
+file = "fastpath/internal/store/commit.go"
+old = '''	if r.Boundary != nil && r.Boundary.S != r.AppliedSeq {'''
+new = '''	if false && r.Boundary != nil && r.Boundary.S != r.AppliedSeq {'''
+test = "fastpath/internal/store TestSIsStoredOnceWithItsProgress"
+emulator = true
+
+[[place]]
+action = "StoreS"
+text = '''/\ ownerApplied = tickAt'''
+file = "fastpath/internal/auditor/member.go"
+old = '''	case r.Seq > l.applied+1:
+		return Gap, nil'''
+new = ''''''
+test = "fastpath/internal/auditor TestRedeliveriesAndGaps"
+
+[[place]]
+action = "StoreS"
+text = '''/\ ownerApplied = tickAt'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''			if out == Full {
+				h.applied = i
+				h.setPaused(true, h.drainPaused)
+				return
+			}'''
+new = '''			if out == Full {
+				continue
+			}'''
+test = "fastpath/internal/auditor TestS1SplitBudgetsAndWithheldItemsOffline"
+
+[[place]]
+action = "StoreS"
+text = '''/\ ownerApplied = tickAt'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''		for i := from; i < len(h.pending) && gap < 0; i++ {'''
+new = '''		for i := from; i < len(h.pending); i++ {'''
+test = "fastpath/internal/auditor TestAGapStopsBeforeAFenceTick"
+
+# --- RebuildStoreS
+# Reduced correspondence: this repository has no archive-rebuild implementation
+# yet, and neither test below performs an archive rebuild. The first row checks
+# only the shared Store.Commit guard that keeps boundary_seq and
+# boundary_publish_time immutable once stored, via direct commits. The second
+# row checks only the live auditor's applyTick guard (!l.sKnown) against a
+# later fence tick moving S (StoreS's own S = NoS guard breaks nothing in the
+# model, so this row keeps that check planted). Reading the settle-log archive,
+# proving archive completeness through a fence tick, checking whether S is
+# already set during a rebuild, replaying archived records without re-deciding
+# stored winners, and committing a rebuild remain unexercised.
+
+[[place]]
+action = "RebuildStoreS"
+text = '''/\ S = NoS'''
+file = "fastpath/internal/store/commit.go"
+old = [
+'''			case l.BoundarySeq.Valid && l.BoundarySeq.Int64 != r.AppliedSeq:
+				out[i].Refused = RefusedBoundary''',
+'''		             boundary_seq = COALESCE(boundary_seq, @s),
+		             boundary_publish_time = COALESCE(boundary_publish_time, @t),''',
+'''		         AND gap_seq IS NULL AND (boundary_seq IS NULL OR boundary_seq = @applied)''',
+]
+new = [
+'''''',
+'''		             boundary_seq = COALESCE(@s, boundary_seq),
+		             boundary_publish_time = COALESCE(@t, boundary_publish_time),''',
+'''		         AND gap_seq IS NULL''',
+]
+test = "fastpath/internal/store TestSIsStoredOnceWithItsProgress"
+emulator = true
+
+[[place]]
+action = "RebuildStoreS"
+text = '''/\ S = NoS'''
+file = "fastpath/internal/auditor/member.go"
+old = '''	if !l.sKnown && !r.TickAt.Before(l.fence.Add(l.skew)) {'''
+new = '''	if !r.TickAt.Before(l.fence.Add(l.skew)) {'''
+test = "fastpath/internal/auditor TestTheFenceTickStoresS"
+
+# --- ApplyDrain
+
+[[place]]
+action = "ApplyDrain"
+text = '''/\ S # NoS'''
+file = "fastpath/internal/auditor/member.go"
+old = '''	if !l.draining || !l.sStored || !l.winnersLoaded {'''
+new = '''	if !l.draining || !l.winnersLoaded {'''
+test = "fastpath/internal/auditor TestDrainRowsAfterS"
+
+[[place]]
+action = "ApplyDrain"
+text = '''/\ S # NoS'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''	if !l.sStored {
+		return
+	}'''
+new = ''''''
+test = "fastpath/internal/auditor TestS1OfflineOpenToDrainingAndPausedEdgeCases"
+
+[[place]]
+action = "ApplyDrain"
+text = '''/\ S # NoS'''
+file = "fastpath/internal/store/commit.go"
+old = '''				if w.FromDrain && !l.BoundarySeq.Valid {'''
+new = '''				if false && w.FromDrain && !l.BoundarySeq.Valid {'''
+test = "fastpath/internal/store TestSIsStoredOnceWithItsProgress"
+emulator = true
+
+# --- Listed
+
+[[place]]
+action = "Listed"
+text = '''/\ lease # "closed"'''
+file = "fastpath/internal/store/commit.go"
+old = [
+'''			case l.State == "closed":
+				out[i].Refused = RefusedClosed''',
+'''		       WHERE workspace_id = @w AND lease_id = @l AND commit_version = @read AND state != 'closed'
+		         AND gap_seq IS NULL''',
+]
+new = [
+'''''',
+'''		       WHERE workspace_id = @w AND lease_id = @l AND commit_version = @read
+		         AND gap_seq IS NULL''',
+]
+test = "fastpath/internal/store TestAClosedLeaseIsRefusedAndTheBatchCommits"
+emulator = true
+
+[[place]]
+action = "Listed"
+text = '''/\ lease # "closed"'''
+file = "fastpath/internal/auditor/member.go"
+old = '''	if l.Lease.State == "closed" {
+		return nil, errors.New("auditor: the lease is closed")
+	}'''
+new = ''''''
+test = "fastpath/internal/auditor TestAClosedLeaseIsNotLoaded"
+
+[[place]]
+action = "Listed"
+text = '''/\ lease # "closed"'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''			if lease.State == "closed" || lease.GapSeq.Valid {'''
+new = '''			if lease.GapSeq.Valid {'''
+test = "fastpath/internal/auditor TestBehindManifestSeesClosedLease"
+
+# --- Close
+
+[[place]]
+action = "Close"
+text = '''/\ S # NoS'''
+file = "fastpath/internal/store/close.go"
+old = '''		case !l.BoundarySeq.Valid:
+			out.Refused = RefusedNoBoundary'''
+new = ''''''
+test = "fastpath/internal/store TestCloseRefusesWhatTheDesignRefuses"
+emulator = true
+
+[[place]]
+action = "Close"
+text = '''/\ S # NoS'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''	if !l.sStored {
+		return
+	}'''
+new = ''''''
+test = "fastpath/internal/auditor TestDrainWaitsForStoredBoundary"
+
+[[place]]
+action = "Close"
+text = '''/\ drainApplied = Len(drain)'''
+file = "fastpath/internal/store/close.go"
+old = '''		case beyond > 0:
+			out.Refused = RefusedRowsBeyond'''
+new = ''''''
+test = "fastpath/internal/store TestCloseRefusesWhatTheDesignRefuses"
+emulator = true
+
+[[place]]
+action = "Close"
+text = '''/\ drainApplied = Len(drain)'''
+file = "fastpath/internal/store/close.go"
+old = '''		if undecided, err := undecidedRows(ctx, txn, ref); err != nil || undecided {
+			if undecided {
+				out.Refused = RefusedUndecided
+			}
+			return err
+		}'''
+new = ''''''
+test = "fastpath/internal/store TestNoCloseWithAnUndecidedDrainRow"
+emulator = true
+
+[[place]]
+action = "Close"
+text = '''/\ drainApplied = Len(drain)'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''	if len(l.holds) > 0 || l.Dirty() || (!l.listed && now.Before(l.expiry.Add(rt.cfg.MaxLife+rt.cfg.Grace))) {'''
+new = '''	if len(l.holds) > 0 || (!l.listed && now.Before(l.expiry.Add(rt.cfg.MaxLife+rt.cfg.Grace))) {'''
+test = "fastpath/internal/auditor TestCloseAtWaitsForOpenHoldsAndCommit"
+
+[[place]]
+action = "Close"
+text = '''/\ \A a \in Auths : Known(a) => winner[a] # NoWinner'''
+file = "fastpath/internal/store/close.go"
+old = '''		case holds > 0:
+			out.Refused = RefusedHoldsOpen'''
+new = ''''''
+test = "fastpath/internal/store TestCloseRefusesWhatTheDesignRefuses"
+emulator = true
+
+[[place]]
+action = "Close"
+text = '''/\ \A a \in Auths : Known(a) => winner[a] # NoWinner'''
+file = "fastpath/internal/auditor/runtime.go"
+old = '''	if len(l.holds) > 0 || l.Dirty() || (!l.listed && now.Before(l.expiry.Add(rt.cfg.MaxLife+rt.cfg.Grace))) {'''
+new = '''	if l.Dirty() || (!l.listed && now.Before(l.expiry.Add(rt.cfg.MaxLife+rt.cfg.Grace))) {'''
+test = "fastpath/internal/auditor TestCloseAtWaitsForOpenHoldsAndCommit"

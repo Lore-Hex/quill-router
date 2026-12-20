@@ -180,6 +180,14 @@ type Config struct {
 	// auditor's, its ticker's too (time.Now otherwise): a test's, which makes
 	// a stream's reap or a lease's end come when the test says.
 	ownerClock, auditorClock func() time.Time
+	// ownerTransport, when set, wraps the front door's HTTP transport to
+	// other nodes' owners and peers, for a test.
+	ownerTransport func(http.RoundTripper) http.RoundTripper
+	// frontDoorClock, when set, is the front door's clock (time.Now otherwise).
+	frontDoorClock func() time.Time
+	// booksAt, when set, overrides the time whose windows WriteSettles uses for
+	// key usage (Spanner's current time otherwise).
+	booksAt func(now time.Time) time.Time
 }
 
 // Defaults is the spike's configuration, but for what a deployment names:
@@ -599,6 +607,9 @@ func Run(ctx context.Context, cfg Config, c Clients) error {
 	s, err := store.New(c.Spanner, cfg.Store)
 	if err != nil {
 		return err
+	}
+	if cfg.booksAt != nil {
+		s.SetBooksAt(cfg.booksAt)
 	}
 	settle, err := settlelog.OpenLog(c.PubSub, cfg.SettleTopic, cfg.settle())
 	if err != nil {
@@ -1218,7 +1229,11 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 	p.stop(local.calls.wait)
 
 	transport := &http.Transport{MaxIdleConnsPerHost: 256, IdleConnTimeout: 90 * time.Second}
-	client := &http.Client{Transport: transport}
+	var rt http.RoundTripper = transport
+	if cfg.ownerTransport != nil {
+		rt = cfg.ownerTransport(transport)
+	}
+	client := &http.Client{Transport: rt}
 	// Once every caller has stopped, its idle connections close.
 	p.stop(transport.CloseIdleConnections)
 	fc := cfg.FrontDoor
@@ -1228,7 +1243,7 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 		cfg.AcceptKeys
 	fc.Shards = func(string) int64 { return cfg.Shards }
 	fc.Self, fc.Peers, fc.Node = cfg.Address, frontdoor.HTTPPeers{Client: client, Scheme: "http"}, node
-	fc.Clock = time.Now
+	fc.Clock = orNow(cfg.frontDoorClock)
 	door, err := frontdoor.New(fc)
 	if err != nil {
 		return err
