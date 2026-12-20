@@ -735,7 +735,13 @@ def _assert_non_regenerable_invariants(
     for obs in replay_bundle.observations:
         case = cases[obs.case_index]
         req = case.authorization_requirement
-        expected_auth_id = req.authorization_id or f"gwa-corpus-{obs.case_index:06d}"
+        if case.tag.startswith("observed:"):
+            obs_digest = hashlib.sha256(obs.declared_signature.encode("utf-8")).hexdigest()[:16]
+            expected_id_suffix = f"obs-{obs_digest}"
+            expected_auth_id = req.authorization_id or f"gwa-corpus-{expected_id_suffix}"
+        else:
+            expected_id_suffix = str(obs.case_index)
+            expected_auth_id = req.authorization_id or f"gwa-corpus-{obs.case_index:06d}"
         expected_workspace_id = older_replay.DEFAULT_WORKSPACE_ID
         expected_key_hash = older_replay.DEFAULT_KEY_HASH
         expected_gen_id = f"gen-{uuid.uuid5(uuid.NAMESPACE_URL, f'trustedrouter:{expected_auth_id}').hex}"
@@ -985,7 +991,7 @@ def _assert_non_regenerable_invariants(
                 expected_frozen_usage = req.finalized_usage_type or obs.authorization_usage_type
                 expected_frozen_model = req.finalized_model_id or obs.authorization_model_id
                 expected_frozen_region = req.finalized_region or older_replay.DEFAULT_REGION
-                assert obs.response_generation_id == f"gen-prior-{obs.case_index}", (
+                assert obs.response_generation_id == f"gen-prior-{expected_id_suffix}", (
                     obs.tag, obs.response_generation_id,
                 )
                 assert obs.charge_microdollars == expected_frozen_cost, (

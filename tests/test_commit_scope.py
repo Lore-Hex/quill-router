@@ -807,12 +807,15 @@ def test_observed_corpus_files_start_the_corpus_jobs() -> None:
     corpus_tests = sorted(p.relative_to(ROOT).as_posix() for p in ROOT.glob("tests/test_terminal_corpus_*.py"))
     assert "tests/test_terminal_corpus_observed.py" in corpus_tests
     assert "tests/test_terminal_corpus_older.py" in corpus_tests
+    assert "tests/test_terminal_corpus_async_v1_answers.py" in corpus_tests
     # The mandatory `test` job runs every corpus test file because none is moved to HEAVY_TESTS.
     assert not (set(corpus_tests) & set(HEAVY_TESTS))
 
     for path in (
         "tests/terminal_corpus/observed_kinds.txt",
         "tests/terminal_corpus/observed.py",
+        "tests/terminal_corpus/older_golden.json",
+        "tests/terminal_corpus/async_v1_answers.jsonl",
     ):
         record = raw(path)
         assert not classify([record]), path
@@ -826,6 +829,20 @@ def test_observed_corpus_files_start_the_corpus_jobs() -> None:
         assert flags_["run_post_cutover"], path
         # Empty `selected` runs the whole post-cutover suite; otherwise every corpus test file must be selected.
         assert selected == () or set(corpus_tests) <= set(selected), (path, selected)
+
+    # Editing the observed test file itself runs post-cutover selecting it (or the whole suite).
+    obs_test = "tests/test_terminal_corpus_observed.py"
+    record = raw(obs_test)
+    assert not classify([record])
+    flags_, _, selected = scope_jobs(
+        [record],
+        root=ROOT,
+        event="pull_request",
+        lines=patch(obs_test, "+ordinary line"),
+        now=datetime.now(UTC),
+    )
+    assert flags_["run_post_cutover"]
+    assert selected == () or obs_test in selected
 
 
 def test_the_oracle_closure_reaches_what_its_tests_import() -> None:

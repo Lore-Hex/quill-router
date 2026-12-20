@@ -7,6 +7,8 @@ import dataclasses
 import json
 import re
 import time
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -221,6 +223,23 @@ def test_every_counted_case_matches_real_handler_and_settle_names(
     assert has_non_accepted
 
 
+def _assert_corpus_size_and_acceptance_bounds(
+    cases: Sequence[async_v1.AsyncV1Case],
+    *,
+    expected_observed: int,
+) -> None:
+    """Enforce the original size and acceptance bounds on non-observed cases only."""
+    non_observed = [c for c in cases if not c.tag.startswith("observed:")]
+    observed_cases = [c for c in cases if c.tag.startswith("observed:")]
+    assert len(observed_cases) == expected_observed
+    assert len(non_observed) + len(observed_cases) == len(cases)
+    for case in observed_cases:
+        assert case.counted, case.tag
+        assert isinstance(case.expected, async_v1.ExpectedAnswer), case.tag
+    assert 400 <= len(non_observed) <= 800
+    assert 250 <= sum(1 for c in non_observed if c.accepted) <= 500
+
+
 def test_generator_is_deterministic_and_within_size_bounds(
     corpus: tuple[async_v1.AsyncV1Case, ...],
 ) -> None:
@@ -234,9 +253,58 @@ def test_generator_is_deterministic_and_within_size_bounds(
     expected_observed = sum(
         1 for kind in observed.read_kinds() if observed.wire_of(kind) == "async-v1" and kind not in base)
     assert expected_observed >= 1_104
-    assert sum(1 for c in corpus if c.tag.startswith("observed:")) == expected_observed
-    assert 400 + expected_observed <= len(corpus) <= 800 + expected_observed
-    assert 250 + expected_observed <= sum(1 for c in corpus if c.accepted) <= 500 + expected_observed
+    _assert_corpus_size_and_acceptance_bounds(corpus, expected_observed=expected_observed)
+
+
+def test_observed_counted_refusals_satisfy_corpus_bounds(
+    corpus: tuple[async_v1.AsyncV1Case, ...],
+    tmp_path: Path,
+) -> None:
+    """Counted-refusal observed kinds satisfy the bounds and cannot mask non-observed drift."""
+    refusal_sigs = sorted({
+        _make_async_signature(
+            mode=mode,
+            candidates=cand,
+            route=route,
+            stream=stream,
+            raw=f"l{out_cls}000",
+            usage=f"ll{out_cls}000",
+            charge=charge_cls,
+            observed_overrides={"route_type": "p", "streamed": stream, "tool_cost": "t"},
+        )
+        for mode in ("async", "sync")
+        for cand in ("1", "s")
+        for route in ("chat.completions", "responses")
+        for stream in ("f", "t")
+        for out_cls in ("0", "1", "s", "m", "l")
+        for charge_cls in ("0", "1", "s", "m")
+    })[:200]
+    assert len(refusal_sigs) == 200
+    kinds_file = tmp_path / "refusal_kinds.txt"
+    kinds_file.write_text("\n".join(refusal_sigs) + "\n", encoding="utf-8")
+
+    refusal_cases = observed.async_v1_cases(path=kinds_file)
+    assert len(refusal_cases) == 200
+    assert all(case.counted and not case.accepted for case in refusal_cases)
+
+    existing_observed = sum(1 for c in corpus if c.tag.startswith("observed:"))
+    combined = (*corpus, *refusal_cases)
+    total_observed = existing_observed + len(refusal_cases)
+    assert sum(1 for c in combined if c.accepted) < 250 + total_observed
+    _assert_corpus_size_and_acceptance_bounds(combined, expected_observed=total_observed)
+
+    # An excess of non-observed accepted cases still fails even beside refused observed cases.
+    non_observed = [c for c in corpus if not c.tag.startswith("observed:")]
+    accepted_sample = next(c for c in non_observed if c.accepted)
+    excess = 501 - sum(1 for c in non_observed if c.accepted)
+    over_accepted = (
+        *non_observed,
+        *(dataclasses.replace(accepted_sample, tag=f"extra:acc:{i}") for i in range(excess)),
+        *refusal_cases,
+    )
+    assert sum(1 for c in over_accepted if c.accepted) <= 500 + len(refusal_cases)
+    with pytest.raises(AssertionError):
+        _assert_corpus_size_and_acceptance_bounds(over_accepted, expected_observed=len(refusal_cases))
 
 
 # -- representatives and pinned pricing-unaccepted table ---------------------
