@@ -67,6 +67,8 @@ def test_webrouter_is_distinct_from_direct_nimble_search(client: TestClient) -> 
     }
     assert "$0.001161" in section.get_text()
     assert "zero data retention (ZDR) for WebRouter" in section.get_text()
+    assert "web_search_providers" in section.get_text()
+    assert "nimble_selection" in section.get_text()
     assert section.select_one('a[href="#nimbleway"]')
     for path in ("/docs", "/docs/llms.txt", "/docs/llms-full.txt"):
         assert "/docs/web-search#webrouter" in client.get(path).text

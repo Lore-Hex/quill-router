@@ -112,7 +112,7 @@ SYSTEM_SUBPROCESSORS: tuple[dict[str, str], ...] = (
     {
         "name": "Nimbleway (Nimble)",
         "purpose": "Optional hosted web search for Chat Completions and Responses requests that explicitly select Nimble Search Lite or WebRouter.",
-        "data_access": "A model-generated search query, optional domain and country filters, and search metadata. Queries can reflect prompt content. Our Nimble account has zero data retention (ZDR) for WebRouter. WebRouter can pass queries and filters to downstream search providers and retry with another provider. TrustedRouter does not claim ZDR for direct Nimble Search Lite or for individual downstream providers. Both engines are blocked on ZDR, E2E/confidential, and EU privacy routes.",
+        "data_access": "A model-generated search query, optional domain and country filters, and search metadata. Queries can reflect prompt content. Our Nimble account has zero data retention (ZDR) for WebRouter. WebRouter can pass queries and filters to downstream search providers, including Parallel, Exa and Context.dev, and retry with another provider. TrustedRouter does not claim ZDR for direct Nimble Search Lite or for individual downstream providers. Both engines are blocked on ZDR, E2E/confidential, and EU privacy routes.",
         "policy_url": "https://www.nimbleway.com/privacy-policy",
     },
     {

@@ -82,7 +82,8 @@ print(response.output_text)</code></pre>
   "type": "web_search",
   "engine": "webrouter"
 }</code></pre>
-  <p>WebRouter returns links and snippets. Nimble may try another provider if the first fails or finds nothing. TrustedRouter does not switch engines. For direct Nimble Search Lite, use <a href="#nimbleway"><code>nimbleway</code></a> instead.</p>
+  <p>WebRouter returns links and snippets. Nimble tries providers linked to our account first and may try another provider if the first fails or finds nothing. TrustedRouter does not switch engines. For direct Nimble Search Lite, use <a href="#nimbleway"><code>nimbleway</code></a> instead.</p>
+  <p>Check <code>web_search_providers</code> in provider usage for each search, in order. <code>parallel</code>, <code>exa</code> or <code>context.dev</code> means WebRouter used a provider key linked to our account. <code>nimble_selection</code> means Nimble used its own credentials. Do not include API keys in the tool.</p>
   <p>Each successful search costs <strong>$0.001161</strong> plus model usage. That includes the 5.5% fee on the $0.0011 Lite rate, rounded up to a microdollar. Set <code>max_tool_calls</code> to 1 to cap the request at one search. Provider usage reports <code>web_search_engine</code> and <code>web_search_cost_microdollars</code>.</p>
   <p>Our Nimble account has zero data retention (ZDR) for WebRouter. Nimble can send the generated query and filters to other search providers. This account setting alone does not qualify a request for a ZDR route.</p>
 </section>
