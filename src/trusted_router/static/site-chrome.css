@@ -270,8 +270,7 @@ html {
 /* Outlined "Sign in" beside "Sign up": same size, shown from 1000px up (the
    links fold into the menu below 1200px, which leaves it room). Below 1000px
    "Sign in" is the first menu item
-   (.nav-signin, a button that opens the same dialog) wherever the menu button
-   shows. The negative margin closes the header gap to 10px so the two read as
+   (.nav-signin, a button that opens the same dialog). The negative margin closes the header gap to 10px so the two read as
    a pair. Its colours come from the shared secondary button rules. The
    .button in the selectors outranks the shared display rule below. */
 .trnav .button.signin-alt {

@@ -1,6 +1,6 @@
 const { expect, test } = require("@playwright/test");
 
-for (const width of [1440, 1280, 1201, 1200, 1199, 1024, 999, 881, 880, 768, 767, 601, 600, 390, 320]) {
+for (const width of [1440, 1280, 1201, 1200, 1199, 1024, 1000, 999, 881, 880, 768, 767, 601, 600, 390, 320]) {
   test(`header controls remain reachable after scrolling at ${width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 844 });
     await page.route("**/v1/models/picker", route => route.fulfill({ json: { data: [] } }));
@@ -145,7 +145,7 @@ for (const width of [600, 390, 320]) {
   });
 }
 
-for (const width of [1440, 1280, 1200, 1024]) {
+for (const width of [1440, 1280, 1200, 1024, 1000]) {
   test(`header pairs an outlined Sign in with Sign up at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
     for (const path of ["/", "/models", "/pricing"]) {
@@ -206,7 +206,7 @@ for (const width of [767, 601]) {
   });
 }
 
-for (const width of [1199, 768]) {
+for (const width of [1199, 1000, 999, 768]) {
   test(`menu does not repeat the header byline at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 });
     await page.goto("/");
@@ -214,6 +214,8 @@ for (const width of [1199, 768]) {
     await expect(page.locator("#homepage-nav")).toBeVisible();
     await expect(page.locator("#homepage-nav .nav-parent")).toBeHidden();
     await expect(page.locator(".trnav .brand-parent")).toBeVisible();
+    // From 1000px Sign in is in the bar, so the menu does not repeat it.
+    await expect(page.locator("#homepage-nav .nav-signin")).toBeVisible({ visible: width < 1000 });
   });
 }
 
