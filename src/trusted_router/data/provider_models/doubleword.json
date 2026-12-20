@@ -528,7 +528,7 @@
     }
   ],
   "source": "https://api.doubleword.ai/v1/models?include=pricing",
-  "generated_at": "2026-12-20T13:19:00Z",
+  "generated_at": "2026-12-20T16:03:04Z",
   "price_scale": "microdollars_per_million",
   "model_count": 22
 }
