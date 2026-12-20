@@ -310,12 +310,12 @@ def test_ci_runs_the_suite_again_past_every_scheduled_cutover() -> None:
     """
     workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     jobs = yaml.safe_load(workflow)["jobs"]
-    # The native emulator and proof-oracle jobs run focused tests. Keep the
-    # duplicate-full-pass guard for other jobs, including future additions,
-    # and verify both focused exceptions separately below.
+    # The native emulator, fault and proof-oracle jobs run focused tests. Keep
+    # the duplicate-full-pass guard for other jobs, including future additions,
+    # and verify the focused exceptions separately below.
     commands = "\n".join(
         step.get("run", "")
-        for name, job in jobs.items() if name not in {"spanner-emulator", "proof-oracle"}
+        for name, job in jobs.items() if name not in {"spanner-emulator", "proof-oracle", "fastpath-faults"}
         for step in job.get("steps", [])
     )
 
@@ -348,6 +348,50 @@ def test_native_spanner_job_runs_both_focused_server_gates() -> None:
     assert steps[1]["if"] == "${{ !cancelled() }}"
     assert "continue-on-error" not in job
     assert all("continue-on-error" not in step for step in job["steps"])
+
+
+def test_the_fault_tests_run_in_a_job_that_has_go_and_nowhere_else() -> None:
+    """tests/conformance/test_fastpath_faults_native.py builds two fast path
+    nodes, so it runs where Go is set up, with the emulator the conformance
+    job has, and that job leaves it out. A test of it that skipped would have
+    run nowhere, so the job fails on one."""
+    import shlex
+
+    faults = "tests/conformance/test_fastpath_faults_native.py"
+    assert (ROOT / faults).is_file()
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+    job, native, go = jobs["fastpath-faults"], jobs["spanner-emulator"], jobs["fastpath-spanner"]
+    assert job["needs"] == "scope" and job["if"] == "needs.scope.outputs.data_only != 'true'"
+    assert job["services"] == native["services"]
+    assert job["env"] == {
+        "GOTOOLCHAIN": "local", "SPANNER_EMULATOR_HOST": native["env"]["SPANNER_EMULATOR_HOST"],
+        "TR_CONFORMANCE_EMULATOR_SCHEMA": "1"}
+    assert "continue-on-error" not in job and all("continue-on-error" not in step for step in job["steps"])
+    assert all("if" not in step for step in job["steps"])
+    # The Go that the module's own jobs use, and its modules fetched before the
+    # build, which reaches no network (tests/conformance/fastpath_nodes.py).
+    set_up = [step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/setup-go@")]
+    assert set_up == [step for step in go["steps"] if str(step.get("uses", "")).startswith("actions/setup-go@")]
+    runs = [step.get("run", "") for step in job["steps"]]
+    fetch = next(i for i, step in enumerate(job["steps"]) if step.get("run") == "go mod download")
+    assert job["steps"][fetch]["working-directory"] == "fastpath"
+    nodes = (ROOT / "tests/conformance/fastpath_nodes.py").read_text()
+    assert 'env.setdefault("GOPROXY", "off")' in nodes and 'env.setdefault("GOTOOLCHAIN", "local")' in nodes
+    tests = [i for i, run in enumerate(runs) if "uv run pytest" in run]
+    assert len(tests) == 1 and fetch < tests[0]
+    assert shlex.split(runs[tests[0]]) == [
+        "uv", "run", "pytest", "-q", "-rsx", faults, "-k", "spanner-emulator", "--junitxml=fastpath-faults.xml"]
+    after = runs[tests[0] + 1]
+    assert 'ET.parse("fastpath-faults.xml")' in after and "skipped == 0" in after and "ran >= 15" in after
+    # Every other job that could collect the file leaves it out or cannot reach
+    # the emulator that its tests need.
+    conformance = [run for run in (step.get("run", "") for step in native["steps"]) if "tests/conformance -k" in run]
+    assert len(conformance) == 1 and f"--ignore={faults}" in shlex.split(conformance[0])
+    for name, other in jobs.items():
+        if name in ("fastpath-faults", "spanner-emulator"):
+            continue
+        assert "SPANNER_EMULATOR_HOST" not in other.get("env", {}) or "uv run pytest" not in "\n".join(
+            step.get("run", "") for step in other.get("steps", [])), name
 
 
 def test_p5_object_budgets_run_in_a_fresh_package_only_session() -> None:

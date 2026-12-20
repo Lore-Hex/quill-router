@@ -25,8 +25,7 @@ DEFAULT_ENVELOPE_KEY = b"k" * 32
 
 def build_serve_binary(output_dir: Path) -> Path:
     """Compile the fastpath/internal/service test binary once into output_dir."""
-    local = ROOT / ".goroot" / "bin" / "go"
-    go_bin = str(local) if local.is_file() else shutil.which("go")
+    go_bin = shutil.which("go")
     if go_bin is None:
         raise RuntimeError("go toolchain not found")
     binary = output_dir / "service.test"

@@ -391,7 +391,9 @@ jobs:
       # transactions. Each conformance test provisions disposable resources;
       # SQL acceptance shares its own database and always rolls back DML.
       - name: Native GoogleSQL conformance
-        run: uv run pytest -q -rsx tests/conformance -k spanner-emulator
+        # The fault tests need Go to build two nodes: the fastpath-faults job
+        # runs that file.
+        run: uv run pytest -q -rsx tests/conformance -k spanner-emulator --ignore=tests/conformance/test_fastpath_faults_native.py
       - name: Production SQL acceptance and schema drift
         if: ${{ !cancelled() }}
         run: >-
@@ -1302,6 +1304,63 @@ jobs:
       - name: The watch against the emulator
         run: go test -race -count=1 -p 1 ./internal/watch/... ./cmd/fastpathwatch/...
 
+  # The fault tests of docs/design/fast-admission-terminals.md, section 8.1,
+  # that go through Python's own routes: two fast path nodes built from this
+  # tree and Python's handlers in front of them, on one emulator. They need Go,
+  # which the spanner-emulator job has not, so that job leaves the file out
+  # and it runs here. A change to Python's routes can fail them as well as one
+  # to the Go module, so the job is not scoped to the module's paths.
+  fastpath-faults:
+    needs: scope
+    if: needs.scope.outputs.data_only != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GOTOOLCHAIN: local
+      SPANNER_EMULATOR_HOST: 127.0.0.1:9010
+      TR_CONFORMANCE_EMULATOR_SCHEMA: "1"
+    services:
+      spanner:
+        image: gcr.io/cloud-spanner-emulator/emulator@sha256:c6f3402f2599684f295a0fdefb6fbbbfb18a0e43e309ff5456ccb452a4570a79
+        ports:
+          - 9010:9010
+          - 9020:9020
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.26.10"
+          cache-dependency-path: fastpath/go.sum
+      # The tests build the nodes with the module proxy off
+      # (tests/conformance/fastpath_nodes.py), from what is fetched here.
+      - name: Fetch the Go modules
+        working-directory: fastpath
+        run: go mod download
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - name: Sync
+        run: uv sync --frozen
+      - name: Wait for the Spanner emulator (fail if unavailable)
+        run: |
+          for _ in $(seq 1 120); do
+            (exec 3<>/dev/tcp/127.0.0.1/9010) 2>/dev/null && (exec 3<>/dev/tcp/127.0.0.1/9020) 2>/dev/null && exit 0
+            sleep 0.5
+          done
+          echo "the Spanner emulator did not start"
+          exit 1
+      - name: The faults through Python's routes and two nodes
+        run: uv run pytest -q -rsx tests/conformance/test_fastpath_faults_native.py -k spanner-emulator --junitxml=fastpath-faults.xml
+      # A test that skipped here ran nowhere: no other job runs this file.
+      - name: Every fault test ran
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse("fastpath-faults.xml").getroot()
+          suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+          ran = sum(int(suite.get("tests", "0")) for suite in suites)
+          skipped = sum(int(suite.get("skipped", "0")) for suite in suites)
+          assert ran >= 15 and skipped == 0, (ran, skipped)
+          PY
+
   # The walks (walk_test.go, debt_walk_test.go) drive the store through
   # thousands of transactions: about two hours for the debt walk, past Go's default
   # ten minutes and past the store job's time. They say `//go:build !race`,
@@ -1422,6 +1481,7 @@ jobs:
       - byok-format-ordering
       - fastpath
       - fastpath-spanner
+      - fastpath-faults
       - fastpath-walks
       - proofs
     if: ${{ !cancelled() }}
