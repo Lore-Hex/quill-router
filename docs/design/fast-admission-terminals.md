@@ -890,10 +890,10 @@ reaper, starts it in its own transaction (step 4 for the reaper).
   whose record is late. The same page names the pack, and a line of the auditor's
   names the settle. A sweep has only so many groups of a pack refused, and ends at a
   failure that is no refusal, which the next would most likely have too. After a read
-  that failed so, which says nothing of a settle, half as many are read at a time,
-  down to one, which then waits for its turn, and twice as many again after each group
-  that something was finished of. A sweep that no such read ended has the next read as
-  many as ever.
+  of several that failed so, which says nothing of a settle, half as many are read at a
+  time, down to one, which then waits for its turn, and twice as many again after each
+  group that was read and something was finished of. After any other failure, and at the
+  end of a sweep, it is as many as ever.
 - Only the envelope sealed on a row says whose winner it is. A record names its
   row by an id that its writer chose, and the row's workspace, lease, outcome and
   cost can all be another request's with the same. So nothing is settled, found
