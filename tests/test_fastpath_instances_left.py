@@ -96,6 +96,10 @@ def test_only_the_serving_revisions_have_instances(tmp_path: Path, capsys: pytes
         now=odd_end + dt.timedelta(minutes=5),
     ) == 0
     assert json.loads(capsys.readouterr().out) == {"faults": [], "left": [], "serving": 5}
+    # The members that say an answer is not whole may be there and empty: the answer is whole, and read as before.
+    whole = {**_response(), **{name: empty for name, empty in zip(instances_left.NOT_WHOLE, ("", [], []), strict=True)}}
+    assert _run(tmp_path, whole) == 0
+    assert json.loads(capsys.readouterr().out) == {"faults": [], "left": [], "serving": 5}
 
 
 def test_an_instance_of_a_revision_before_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

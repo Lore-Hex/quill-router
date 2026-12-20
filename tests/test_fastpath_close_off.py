@@ -1173,6 +1173,9 @@ def test_age_checks_project_and_keeps_fractional_sample_time() -> None:
     with pytest.raises(close_off.Refused, match=close_off.AGE_PROJECT):
         close_off.close_age(stage_answer, end=end)
     assert close_off.close_age(stage_answer, end=end, project="stage")["faults"] == []
+    # The members that say an answer is not whole may be there and empty: the answer is whole, and read as before.
+    whole = {**stage_answer, **{name: empty for name, empty in zip(close_off.NOT_WHOLE, ("", [], []), strict=True)}}
+    assert close_off.close_age(whole, end=end, project="stage") == close_off.close_age(stage_answer, end=end, project="stage")
     with pytest.raises(close_off.Refused, match="empty"):
         close_off.close_age(stage_answer, end=end, project="")
 
