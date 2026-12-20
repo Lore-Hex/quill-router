@@ -327,6 +327,7 @@ from trusted_router.workspace_origin_policy import POLICIES, eligible_candidates
 
 if TYPE_CHECKING:
     from trusted_router.services.async_settle_handler import UnavailableReason
+    from trusted_router.storage_gcp_stage_d import HeartbeatResult
 
 logger = logging.getLogger(__name__)
 
@@ -808,6 +809,8 @@ def _heartbeat_gateway_sync(
         grace_seconds=settings.heartbeat_grace_seconds,
     )
     if not result.accepted:
+        if settings.fastpath_heartbeat_rules and result.owner_rule and authorization.fastpath_envelope is not None:
+            _check_leased_heartbeat(authorization, body, settings, result, canonical_body=canonical_body, counts=counts)
         raise _heartbeat_rejection(str(result.reason))
     expires_at_ms = int(result.expires_at_ms)
     if authorization.fastpath_envelope is not None:
@@ -818,7 +821,9 @@ def _heartbeat_gateway_sync(
             authorization,
             body,
             settings,
+            result,
             canonical_body=canonical_body,
+            counts=counts,
             # The owner refuses a running charge above the hold's ceiling,
             # the cap (fastpath owner runningBound), and reaps at most the
             # cap. The row's transaction lets a prompt above its estimate
@@ -841,12 +846,49 @@ def _heartbeat_gateway_sync(
     }
 
 
+def _check_leased_heartbeat(
+    authorization: GatewayAuthorization,
+    body: GatewayHeartbeatRequest,
+    settings: Settings,
+    result: HeartbeatResult,
+    *,
+    canonical_body: bytes,
+    counts: dict[str, int],
+) -> None:
+    """Ask the lease's owner what it would say of a heartbeat that the row has
+    refused by a rule that is the owner's too, and count how that compares. The
+    row's refusal is the answer, whatever becomes of this."""
+    from trusted_router.services import fastpath_heartbeat
+
+    answer: _fastpath.HeartbeatAnswer | None = None
+    try:
+        answer = fastpath_heartbeat.check(
+            _fastpath_front_door(settings),
+            authorization,
+            seq=int(body.seq),
+            digest=fastpath_heartbeat.heartbeat_digest(canonical_body),
+            counts=counts,
+            selected_endpoint_id=body.selected_endpoint_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "fastpath heartbeat check failed authorization_id=%s seq=%d error=%s",
+            _log_value(authorization.id), int(body.seq), type(exc).__name__,
+        )
+    fastpath_heartbeat.record_owner_rules(
+        authorization.id, seq=int(body.seq), result=result, answer=answer, counts=counts,
+        endpoint=body.selected_endpoint_id,
+    )
+
+
 def _forward_leased_heartbeat(
     authorization: GatewayAuthorization,
     body: GatewayHeartbeatRequest,
     settings: Settings,
+    result: HeartbeatResult,
     *,
     canonical_body: bytes,
+    counts: dict[str, int],
     running: int,
     trace_id: str = "-",
 ) -> int:
@@ -864,11 +906,17 @@ def _forward_leased_heartbeat(
         authorization,
         seq=int(body.seq),
         digest=fastpath_heartbeat.heartbeat_digest(canonical_body),
-        counts=body.usage.canonical_counts(),
+        counts=counts,
         running=running,
         selected_endpoint_id=body.selected_endpoint_id,
         send_fields=settings.fastpath_heartbeat_fields,
+        tell=settings.fastpath_heartbeat_rules,
     )
+    if settings.fastpath_heartbeat_rules:
+        fastpath_heartbeat.record_owner_rules(
+            authorization.id, seq=int(body.seq), result=result, answer=forwarded.answer, counts=counts,
+            endpoint=body.selected_endpoint_id,
+        )
     if forwarded.deadline is not None:
         return fastpath_heartbeat.epoch_millis(forwarded.deadline)
     if forwarded.reason is not None:

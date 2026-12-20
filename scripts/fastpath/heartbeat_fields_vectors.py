@@ -117,7 +117,7 @@ def _case(
         gateway._heartbeat_gateway_sync(
             mock.MagicMock(),
             GatewayHeartbeatRequest.model_validate(request),
-            SimpleNamespace(heartbeat_grace_seconds=30, fastpath_heartbeat_fields=send),  # type: ignore[arg-type]
+            SimpleNamespace(heartbeat_grace_seconds=30, fastpath_heartbeat_fields=send, fastpath_heartbeat_rules=False),  # type: ignore[arg-type]
             b"",
         )
     client.close()

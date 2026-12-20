@@ -1241,3 +1241,292 @@ def test_frontdoor_client_exposes_and_refuses_digest() -> None:
             fd._read_answer(fd._strict_json(bad), disposition=False)
         with pytest.raises(fd.FrontDoorUnavailable):
             _answered(bad).settle(envelope="sealed", charge=55, full=b"{}", money={})
+
+
+_HB_DEADLINE = "2026-10-14T05:00:30.123456789Z"
+_HB_DEADLINE_DT = datetime(2026, 10, 14, 5, 0, 30, 123456, tzinfo=UTC)
+_HB_COUNTS = {
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 2,
+    "input_tokens": 100,
+    "output_tokens": 10,
+    "price_tier_input_tokens": 0,
+    "reasoning_tokens": 3,
+}
+
+
+def test_heartbeat_without_tell_sends_unchanged_bytes_and_ignores_hold() -> None:
+    """With neither Tell nor Check, the request omits both members and any Hold
+    in the answer is ignored even when malformed."""
+    raw_seen: list[bytes] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        raw_seen.append(request.content)
+        return httpx.Response(200, json={
+            "Status": "accepted",
+            "Deadline": _HB_DEADLINE,
+            "Hold": "malformed-but-ignored",
+        })
+
+    client = fd.FrontDoorClient(
+        lambda _budget: ("10.0.0.1:8080",),
+        timeout_seconds=HANG_GUARD_SECONDS,
+        clock=lambda: 0.0,
+        transport=httpx.MockTransport(handle),
+    )
+    digest = b"\x02" * 32
+    got = client.heartbeat(
+        envelope="sealed",
+        seq=1,
+        digest=digest,
+        usage=110,
+        running=120,
+        basis=b"{}",
+        counts=_HB_COUNTS,
+        endpoint="anthropic/test",
+    )
+    assert got == fd.HeartbeatAnswer(status="accepted", deadline=_HB_DEADLINE_DT, resent=False, hold=None)
+    expected = json.dumps({
+        "Envelope": "sealed",
+        "GatewaySeq": 1,
+        "Hash": base64.b64encode(digest).decode("ascii"),
+        "Usage": 110,
+        "Running": 120,
+        "Basis": base64.b64encode(b"{}").decode("ascii"),
+        "Counts": _HB_COUNTS,
+        "Endpoint": "anthropic/test",
+    }, separators=(",", ":")).encode("utf-8")
+    assert raw_seen == [expected]
+
+    stale = _answered(json.dumps({"Status": "stale", "Hold": {"Before": -1}}).encode()).heartbeat(
+        envelope="sealed", seq=2, digest=digest, usage=110, running=120, basis=None,
+    )
+    assert stale == fd.HeartbeatAnswer(status="stale", deadline=None, resent=False, hold=None)
+
+
+def test_heartbeat_with_tell_sends_tell_and_parses_hold() -> None:
+    door = _Door({"/v1/heartbeat": {
+        "Status": "accepted",
+        "Deadline": _HB_DEADLINE,
+        "Hold": {"Before": 1, "Counts": _HB_COUNTS, "Endpoint": "anthropic/test"},
+    }})
+    got = _client({"10.0.0.1:8080": door}).heartbeat(
+        envelope="sealed",
+        seq=2,
+        digest=b"\x03" * 32,
+        usage=110,
+        running=120,
+        basis=None,
+        counts=_HB_COUNTS,
+        endpoint="anthropic/test",
+        tell=True,
+    )
+    assert got == fd.HeartbeatAnswer(
+        status="accepted",
+        deadline=_HB_DEADLINE_DT,
+        resent=False,
+        hold=fd.HeldHold(before=1, rule=None, counts=_HB_COUNTS, endpoint="anthropic/test"),
+    )
+    [(_path, sent)] = door.seen
+    assert sent["Tell"] is True and "Check" not in sent
+
+    no_kept = _answered(json.dumps({
+        "Status": "accepted", "Deadline": _HB_DEADLINE, "Hold": {"Before": 0},
+    }).encode()).heartbeat(
+        envelope="sealed", seq=1, digest=b"\x03" * 32, usage=0, running=0, basis=b"{}", tell=True,
+    )
+    assert no_kept.hold == fd.HeldHold(before=0)
+
+    for raw_answer, expected_hold in (
+        ({"Status": "stale", "Deadline": "0001-01-01T00:00:00Z", "Hold": {"Before": 3, "Rule": "stale_seq"}},
+         fd.HeldHold(before=3, rule="stale_seq")),
+        ({"Status": "rejected", "Hold": {"Before": 2, "Rule": "endpoint_mismatch"}},
+         fd.HeldHold(before=2, rule="endpoint_mismatch")),
+        ({"Status": "rejected", "Hold": {"Before": 2, "Rule": "usage_regression"}},
+         fd.HeldHold(before=2, rule="usage_regression")),
+        ({"Status": "rejected", "Hold": {"Before": 2}}, fd.HeldHold(before=2)),
+        ({"Status": "rejected"}, None),
+        ({"Status": "decided", "Deadline": "0001-01-01T00:00:00Z"}, None),
+        ({"Status": "deadline_passed"}, None),
+        ({"Status": "invalid"}, None),
+    ):
+        ans = _answered(json.dumps(raw_answer).encode()).heartbeat(
+            envelope="sealed", seq=2, digest=b"\x03" * 32, usage=1, running=1, basis=None, tell=True,
+        )
+        assert ans == fd.HeartbeatAnswer(status=raw_answer["Status"], deadline=None, hold=expected_hold)
+
+    # A retry with tell=True resends with Tell intact and parses Hold on the resend.
+    seen_retry: list[dict[str, Any]] = []
+    answers = [
+        {"Status": "retry"},
+        {"Status": "accepted", "Deadline": _HB_DEADLINE, "Hold": {"Before": 0, "Counts": _HB_COUNTS, "Endpoint": "anthropic/test"}},
+    ]
+
+    def handle_retry(request: httpx.Request) -> httpx.Response:
+        seen_retry.append(json.loads(request.content))
+        return httpx.Response(200, json=answers[len(seen_retry) - 1])
+
+    clock = [0.0]
+    retry_client = fd.FrontDoorClient(
+        lambda _budget: ("10.0.0.1:8080",),
+        timeout_seconds=HANG_GUARD_SECONDS,
+        clock=lambda: clock[0],
+        sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        transport=httpx.MockTransport(handle_retry),
+    )
+    resent = retry_client.heartbeat(
+        envelope="sealed", seq=1, digest=b"\x03" * 32, usage=110, running=120, basis=b"{}", tell=True,
+    )
+    assert resent.resent is True and resent.hold == fd.HeldHold(before=0, counts=_HB_COUNTS, endpoint="anthropic/test")
+    assert len(seen_retry) == 2 and seen_retry[0] == seen_retry[1] and seen_retry[0]["Tell"] is True
+
+
+def test_check_heartbeat_sends_check_once_without_resend_basis_or_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    door = _Door({"/v1/heartbeat": {
+        "Status": "rejected",
+        "Deadline": "0001-01-01T00:00:00Z",
+        "Hold": {"Before": 4, "Rule": "usage_regression"},
+    }})
+    client = _client({"10.0.0.1:8080": door})
+    digest = b"\x04" * 32
+    got = client.check_heartbeat(
+        envelope="sealed",
+        seq=5,
+        digest=digest,
+        usage=110,
+        counts=_HB_COUNTS,
+        endpoint="anthropic/test",
+        row={"Admission": "adm", "Unmarked": True},
+    )
+    assert got == fd.HeartbeatAnswer(
+        status="rejected",
+        deadline=None,
+        resent=False,
+        hold=fd.HeldHold(before=4, rule="usage_regression"),
+    )
+    assert door.seen == [("/v1/heartbeat", {
+        "Envelope": "sealed",
+        "GatewaySeq": 5,
+        "Hash": base64.b64encode(digest).decode("ascii"),
+        "Usage": 110,
+        "Running": 0,
+        "Check": True,
+        "EchoGranted": True,
+        "Counts": _HB_COUNTS,
+        "Endpoint": "anthropic/test",
+        "Row": {"Admission": "adm", "Unmarked": True},
+    })]
+
+    # Seq 1 omits EchoGranted, and an accepted check carries no deadline (omitted or Go zero time).
+    for answer in (
+        {"Status": "accepted", "Hold": {"Before": 0}},
+        {"Status": "accepted", "Deadline": "0001-01-01T00:00:00Z", "Hold": {"Before": 0}},
+    ):
+        seq1_door = _Door({"/v1/heartbeat": answer})
+        got1 = _client({"10.0.0.1:8080": seq1_door}).check_heartbeat(
+            envelope="sealed", seq=1, digest=digest, usage=0,
+        )
+        assert got1 == fd.HeartbeatAnswer(status="accepted", deadline=None, hold=fd.HeldHold(before=0))
+        assert "EchoGranted" not in seq1_door.seen[0][1] and "Basis" not in seq1_door.seen[0][1]
+
+    # Retry on a check is never resent.
+    retry_door = _Door({"/v1/heartbeat": {"Status": "retry"}})
+    retry_got = _client({"10.0.0.1:8080": retry_door}).check_heartbeat(
+        envelope="sealed", seq=2, digest=digest, usage=0,
+    )
+    assert retry_got == fd.HeartbeatAnswer(status="retry", deadline=None, resent=False, hold=None)
+    assert len(retry_door.seen) == 1
+
+    # Unpaired counts or endpoint raises ValueError without sending.
+    for counts, endpoint in ((_HB_COUNTS, None), (None, "anthropic/test")):
+        with pytest.raises(ValueError, match="or neither"):
+            client.check_heartbeat(
+                envelope="sealed", seq=2, digest=digest, usage=0, counts=counts, endpoint=endpoint,
+            )
+
+    # Uses heartbeat permits (not authorize permits) and enforces the budget.
+    for _ in range(fd.WORKERS):
+        assert client._permits.acquire(blocking=False)
+    try:
+        assert client.check_heartbeat(envelope="sealed", seq=2, digest=digest, usage=0).status == "rejected"
+    finally:
+        for _ in range(fd.WORKERS):
+            client._permits.release()
+    for _ in range(fd.HEARTBEAT_WORKERS):
+        assert client._heartbeat_permits.acquire(blocking=False)
+    before = len(door.seen)
+    try:
+        with pytest.raises(fd.FrontDoorUnavailable):
+            client.check_heartbeat(envelope="sealed", seq=2, digest=digest, usage=0)
+        assert len(door.seen) == before
+    finally:
+        for _ in range(fd.HEARTBEAT_WORKERS):
+            client._heartbeat_permits.release()
+
+    entered, release = threading.Event(), threading.Event()
+
+    def stalled(_request: httpx.Request) -> httpx.Response:
+        entered.set()
+        assert release.wait(HANG_GUARD_SECONDS)
+        return httpx.Response(200, json={"Status": "accepted", "Hold": {"Before": 1}})
+
+    budgets = _gives_up_once(monkeypatch, entered)
+    slow_client = fd.FrontDoorClient(
+        lambda _budget: ("10.0.0.1:8080",),
+        timeout_seconds=0.75,
+        clock=lambda: 0.0,
+        transport=httpx.MockTransport(stalled),
+    )
+    try:
+        with pytest.raises(fd.FrontDoorUnavailable):
+            slow_client.check_heartbeat(envelope="sealed", seq=2, digest=digest, usage=0)
+        assert budgets == [pytest.approx(0.75)]
+    finally:
+        release.set()
+        for _ in range(fd.HEARTBEAT_WORKERS):
+            assert slow_client._heartbeat_permits.acquire(timeout=HANG_GUARD_SECONDS)
+        for _ in range(fd.HEARTBEAT_WORKERS):
+            slow_client._heartbeat_permits.release()
+
+
+@pytest.mark.parametrize(("status", "hold"), [
+    *(("rejected", hold) for hold in (
+        None, "wrong", 12, [], True, {}, {"Rule": "usage_regression"},
+        {"Before": -1}, {"Before": True}, {"Before": "1"}, {"Before": 1.0}, {"Before": None}, {"Before": 1 << 63},
+        {"Before": 1, "Rule": "unknown"}, {"Before": 1, "Rule": ""}, {"Before": 1, "Rule": "usage_exceeds_cap"},
+        {"Before": 1, "Rule": None}, {"Before": 1, "Rule": 7}, {"Before": 1, "Rule": "stale_seq"},
+    )),
+    ("stale", {"Before": 1}),
+    ("stale", {"Before": 1, "Rule": "endpoint_mismatch"}),
+    ("accepted", {"Before": 1, "Rule": "stale_seq"}),
+    ("accepted", {"Before": 1, "Rule": "usage_regression"}),
+    *((status, {"Before": 1}) for status in ("decided", "deadline_passed", "invalid", "busy")),
+    *(("accepted", {"Before": 1, **kept}) for kept in (
+        {"Counts": {k: v for k, v in _HB_COUNTS.items() if k != "reasoning_tokens"}, "Endpoint": "anthropic/test"},
+        {"Counts": {**_HB_COUNTS, "extra": 0}, "Endpoint": "anthropic/test"},
+        {"Counts": {**_HB_COUNTS, "input_tokens": -1}, "Endpoint": "anthropic/test"},
+        {"Counts": {**_HB_COUNTS, "input_tokens": True}, "Endpoint": "anthropic/test"},
+        {"Counts": _HB_COUNTS},
+        {"Endpoint": "anthropic/test"},
+        {"Counts": _HB_COUNTS, "Endpoint": " anthropic/test"},
+        {"Counts": _HB_COUNTS, "Endpoint": ""},
+        {"Counts": _HB_COUNTS, "Endpoint": 1},
+        {"Counts": None, "Endpoint": None},
+    )),
+])
+def test_a_hold_that_cannot_be_read_changes_nothing_else_of_the_answer(status: str, hold: Any) -> None:
+    raw = json.dumps({"Status": status, "Deadline": _HB_DEADLINE, "Hold": hold}).encode()
+    got = _answered(raw).heartbeat(
+        envelope="sealed", seq=2, digest=b"\x05" * 32, usage=1, running=1, basis=None, tell=True,
+    )
+    assert got == fd.HeartbeatAnswer(status=status, deadline=_HB_DEADLINE_DT if status == "accepted" else None)
+    checked = _answered(raw).check_heartbeat(envelope="sealed", seq=2, digest=b"\x05" * 32, usage=1)
+    assert checked == fd.HeartbeatAnswer(status=status, deadline=None)
+
+
+def test_an_answer_to_a_check_that_says_no_status_is_none() -> None:
+    for raw in (b"not json", b"[]", b"{}", b'{"Status":""}', b'{"Status":7,"Hold":{"Before":1}}'):
+        with pytest.raises(fd.FrontDoorUnavailable):
+            _answered(raw).check_heartbeat(envelope="sealed", seq=2, digest=b"\x05" * 32, usage=1)

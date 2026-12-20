@@ -486,7 +486,7 @@ def test_exact_duplicate_replay_is_read_only_and_returns_same_response() -> None
 
     replay = _heartbeat(db)
 
-    assert replay == replace(first, replay=True)
+    assert replay == replace(first, replay=True, held_seq=1)
     assert db.transaction_execute_update_calls == update_calls
     assert versions == (
         db.gateway_authorization_versions["gwa-stage-d-fixture"],
@@ -647,6 +647,147 @@ def test_every_usage_component_is_monotone(component: str) -> None:
     )
 
     assert result.reason == "usage_regression"
+
+
+def test_heartbeat_result_held_seq_and_owner_rule() -> None:
+    """held_seq is set after the row is read open and in cohort; owner_rule is
+    true only for the three owner rules, never for pricing, budget or SQL guards."""
+    missing = _heartbeat(FakeSpannerDatabase(now=NOW))
+    assert (missing.accepted, missing.reason, missing.held_seq, missing.owner_rule) == (
+        False, "unknown_authorization", None, False,
+    )
+
+    db_no_res, _auth = _seed()
+    db_no_res.reservations.clear()
+    no_res = _heartbeat(db_no_res)
+    assert (no_res.accepted, no_res.reason, no_res.held_seq, no_res.owner_rule) == (
+        False, "unknown_authorization", None, False,
+    )
+
+    settled = _heartbeat(_seed(settled=True)[0])
+    assert (settled.accepted, settled.reason, settled.held_seq, settled.owner_rule) == (
+        False, "already_terminal", None, False,
+    )
+
+    no_cohort = _heartbeat(_seed(cohort=False)[0])
+    assert (no_cohort.accepted, no_cohort.reason, no_cohort.held_seq, no_cohort.owner_rule) == (
+        False, "out_of_cohort", None, False,
+    )
+
+    non_stream = heartbeat_gateway_atomic(
+        _seed()[0],
+        _ParamTypes,
+        authorization_id="gwa-stage-d-fixture",
+        seq=1,
+        started_at=NOW,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(),
+        heartbeat_hash="a" * 64,
+        stream=False,
+        grace_seconds=300,
+        now=NOW,
+    )
+    assert (non_stream.accepted, non_stream.reason, non_stream.held_seq, non_stream.owner_rule) == (
+        False, "out_of_cohort", None, False,
+    )
+
+    db, _auth = _seed()
+    first = _heartbeat(db, seq=1)
+    assert (first.accepted, first.replay, first.held_seq, first.owner_rule) == (True, False, 0, False)
+
+    replay = _heartbeat(db, seq=1)
+    assert (replay.accepted, replay.replay, replay.held_seq, replay.owner_rule) == (True, True, 1, False)
+
+    second = _heartbeat(db, seq=2, usage=_usage(output_tokens=20), payload_hash="b" * 64)
+    assert (second.accepted, second.replay, second.held_seq, second.owner_rule) == (True, False, 1, False)
+
+    # Rule 1: stale_seq from a lower sequence or the same sequence with another hash.
+    lower = _heartbeat(db, seq=1)
+    assert (lower.accepted, lower.reason, lower.held_seq, lower.owner_rule) == (False, "stale_seq", 2, True)
+
+    other_hash = _heartbeat(db, seq=2, usage=_usage(output_tokens=20), payload_hash="c" * 64)
+    assert (other_hash.accepted, other_hash.reason, other_hash.held_seq, other_hash.owner_rule) == (
+        False, "stale_seq", 2, True,
+    )
+
+    zero_seq = _heartbeat(_seed()[0], seq=0)
+    assert (zero_seq.accepted, zero_seq.reason, zero_seq.held_seq, zero_seq.owner_rule) == (
+        False, "stale_seq", 0, True,
+    )
+    zero_same_hash = _heartbeat(_seed(heartbeat_seq=0, heartbeat_hash="a" * 64)[0], seq=0, payload_hash="a" * 64)
+    assert (
+        zero_same_hash.accepted, zero_same_hash.reason, zero_same_hash.held_seq, zero_same_hash.owner_rule,
+    ) == (False, "stale_seq", 0, True)
+
+    # Rule 2: endpoint_mismatch on first heartbeat != 1 or a later different endpoint.
+    not_one = _heartbeat(_seed()[0], seq=2)
+    assert (not_one.accepted, not_one.reason, not_one.held_seq, not_one.owner_rule) == (
+        False, "endpoint_mismatch", 0, True,
+    )
+
+    other_ep = _heartbeat(db, seq=3, endpoint_id="anthropic/other", usage=_usage(output_tokens=20), payload_hash="d" * 64)
+    assert (other_ep.accepted, other_ep.reason, other_ep.held_seq, other_ep.owner_rule) == (
+        False, "endpoint_mismatch", 2, True,
+    )
+
+    # Rule 3: usage_regression when any count drops below the held count.
+    regressed = _heartbeat(db, seq=3, usage=_usage(output_tokens=19), payload_hash="e" * 64)
+    assert (regressed.accepted, regressed.reason, regressed.held_seq, regressed.owner_rule) == (
+        False, "usage_regression", 2, True,
+    )
+
+    # Non-owner refusals after the row is read open and in cohort keep held_seq with owner_rule=False.
+    pricing_ep = _heartbeat(_seed()[0], seq=1, endpoint_id="anthropic/unpriced")
+    assert (pricing_ep.accepted, pricing_ep.reason, pricing_ep.held_seq, pricing_ep.owner_rule) == (
+        False, "endpoint_mismatch", 0, False,
+    )
+
+    token_cap = _heartbeat(_seed()[0], seq=1, usage=_usage(output_tokens=101))
+    assert (token_cap.accepted, token_cap.reason, token_cap.held_seq, token_cap.owner_rule) == (
+        False, "usage_exceeds_cap", 0, False,
+    )
+
+    db_low_cap, _auth = _seed(estimated_microdollars=10)
+    money_cap = _heartbeat(db_low_cap, seq=1, usage=_usage(output_tokens=10))
+    assert (money_cap.accepted, money_cap.reason, money_cap.held_seq, money_cap.owner_rule) == (
+        False, "usage_exceeds_cap", 0, False,
+    )
+
+    # Lost SQL update guards are not owner rules.
+    db_lost_auth, _auth = _seed(heartbeat_seq=1, heartbeat_hash="a" * 64, delivered_usage=_usage())
+    real_run = db_lost_auth.run_in_transaction
+
+    class _ZeroAuthUpdate:
+        def __init__(self, inner: Any, target: str) -> None:
+            self._inner = inner
+            self._target = target
+
+        def execute_sql(self, *args: Any, **kwargs: Any) -> Any:
+            return self._inner.execute_sql(*args, **kwargs)
+
+        def execute_update(self, sql: str, *args: Any, **kwargs: Any) -> int:
+            if self._target in sql:
+                return 0
+            return int(self._inner.execute_update(sql, *args, **kwargs))
+
+    def wrap_target(target: str) -> Any:
+        def run_wrapped(fn: Any, *args: Any, **kwargs: Any) -> Any:
+            return real_run(lambda txn: fn(_ZeroAuthUpdate(txn, target)), *args, **kwargs)
+        return run_wrapped
+
+    db_lost_auth.run_in_transaction = wrap_target("UPDATE tr_gateway_authorization")  # type: ignore[method-assign]
+    lost_auth = _heartbeat(db_lost_auth, seq=2, usage=_usage(output_tokens=20), payload_hash="b" * 64)
+    assert (lost_auth.accepted, lost_auth.reason, lost_auth.held_seq, lost_auth.owner_rule) == (
+        False, "stale_seq", 1, False,
+    )
+
+    db_lost_res, _auth = _seed(heartbeat_seq=1, heartbeat_hash="a" * 64, delivered_usage=_usage())
+    real_run = db_lost_res.run_in_transaction
+    db_lost_res.run_in_transaction = wrap_target("UPDATE tr_reservation")  # type: ignore[method-assign]
+    lost_res = _heartbeat(db_lost_res, seq=2, usage=_usage(output_tokens=20), payload_hash="b" * 64)
+    assert (lost_res.accepted, lost_res.reason, lost_res.held_seq, lost_res.owner_rule) == (
+        False, "already_terminal", 1, False,
+    )
 
 
 def _request(

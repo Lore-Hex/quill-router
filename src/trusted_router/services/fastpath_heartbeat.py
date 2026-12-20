@@ -17,14 +17,19 @@ import base64
 import hashlib
 import json
 import logging
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from trusted_router.services import fastpath_frontdoor as frontdoor
+from trusted_router.services import shape_counts
 from trusted_router.services.fastpath_settle import row_of
 from trusted_router.stage_d import billing_pricing_snapshot, parse_pricing_snapshot
 from trusted_router.storage_models import GatewayAuthorization
+
+if TYPE_CHECKING:
+    from trusted_router.storage_gcp_stage_d import HeartbeatResult
 
 logger = logging.getLogger("trusted_router.fastpath")
 
@@ -44,6 +49,8 @@ REJECTION_REASONS = {
     frontdoor.REJECTED: "out_of_cohort",
     frontdoor.INVALID: "out_of_cohort",
 }
+# Why an owner's refusal ends a stream: by a rule of its own, or by its status.
+OWNER_REASONS = frozenset(REJECTION_REASONS.values()) | frontdoor.HOLD_RULES
 DIVERGENCES = frozenset({frontdoor.REJECTED, frontdoor.INVALID})
 
 
@@ -61,11 +68,14 @@ class Forwarded:
     request's content. A `retry` with no resend (a budget too short for
     one, which a revision's own setting can cause) leaves it unset, as does
     every other 503: no front door client, no answer in the budget, a basis
-    that failed, an unknown status."""
+    that failed, an unknown status.
+
+    answer is the owner's, if one came (compare_owner_rules)."""
 
     deadline: datetime | None = None
     reason: str | None = None
     owner_retry: bool = False
+    answer: frontdoor.HeartbeatAnswer | None = field(default=None, compare=False)
 
     @property
     def accepted(self) -> bool:
@@ -139,6 +149,7 @@ def forward(
     running: int,
     selected_endpoint_id: str,
     send_fields: bool = False,
+    tell: bool = False,
 ) -> Forwarded:
     """Send an accepted heartbeat (a replay too: the owner may not have its
     first attempt) and read the answer. No client, no answer in the budget,
@@ -146,7 +157,8 @@ def forward(
     more within the same budget, which the owner takes as a replay
     (FrontDoorClient.heartbeat); an answer to that resend is logged, so the
     streams it kept are counted beside those it did not. `send_fields` sends
-    the counts and the endpoint too (Settings.fastpath_heartbeat_fields)."""
+    the counts and the endpoint too (Settings.fastpath_heartbeat_fields).
+    `tell` asks the owner what it holds too (Settings.fastpath_heartbeat_rules)."""
     if client is None:
         logger.warning("fastpath heartbeat without a front door authorization_id=%s", authorization.id)
         return Forwarded()
@@ -166,6 +178,7 @@ def forward(
             counts=counts if send_fields else None,
             endpoint=selected_endpoint_id if send_fields else None,
             row=row_of(authorization, every=client.names_every_row),
+            tell=tell,
         )
     except frontdoor.FrontDoorUnavailable as exc:
         logger.warning(
@@ -177,8 +190,9 @@ def forward(
             "fastpath heartbeat resent authorization_id=%s seq=%d status=%s", authorization.id, seq, answer.status,
         )
     if answer.status == frontdoor.ACCEPTED and answer.deadline is not None:
-        return Forwarded(deadline=answer.deadline)
-    reason = REJECTION_REASONS.get(answer.status)
+        return Forwarded(deadline=answer.deadline, answer=answer)
+    rule = answer.hold.rule if answer.hold is not None else None
+    reason = rule or REJECTION_REASONS.get(answer.status)
     if answer.status in DIVERGENCES:
         logger.error(
             "fastpath.heartbeat_divergence authorization_id=%s seq=%d status=%s",
@@ -190,4 +204,90 @@ def forward(
         logger.warning(
             "fastpath heartbeat %s authorization_id=%s seq=%d", answer.status, authorization.id, seq,
         )
-    return Forwarded(reason=reason, owner_retry=answer.status == frontdoor.RETRY and answer.resent)
+    return Forwarded(
+        reason=reason,
+        owner_retry=answer.status == frontdoor.RETRY and answer.resent,
+        answer=answer,
+    )
+
+
+def check(
+    client: frontdoor.FrontDoorClient | None,
+    authorization: GatewayAuthorization,
+    *,
+    seq: int,
+    digest: bytes,
+    counts: dict[str, int],
+    selected_endpoint_id: str,
+) -> frontdoor.HeartbeatAnswer | None:
+    """What the lease's owner would say of a heartbeat that the row refused, or
+    None when there is no front door to ask by."""
+    if client is None:
+        return None
+    return client.check_heartbeat(
+        envelope=str(authorization.fastpath_envelope),
+        seq=seq,
+        digest=digest,
+        usage=usage_total(counts),
+        counts=counts,
+        endpoint=selected_endpoint_id,
+        row=row_of(authorization, every=client.names_every_row),
+    )
+
+
+def compare_owner_rules(
+    result: HeartbeatResult,
+    answer: frontdoor.HeartbeatAnswer | None,
+    *,
+    counts: Mapping[str, int],
+    endpoint: str,
+) -> str:
+    """How the owner's word on a heartbeat is to the row's, one of
+    shape_counts.OWNER_RULE_VERDICTS (docs/design/fast-admission-terminals.md
+    section 8.1). Only for one that the row accepted, or refused by a rule that
+    is the owner's too."""
+    if answer is None or answer.status not in {
+        frontdoor.ACCEPTED, frontdoor.STALE, frontdoor.REJECTED, frontdoor.INVALID, frontdoor.DECIDED,
+    }:
+        return "no_verdict"
+    if answer.status == frontdoor.DECIDED:
+        return "decided"
+    hold = answer.hold
+    if hold is None:
+        return "differs"
+    if hold.before != result.held_seq:
+        return "other_sequence"
+    if result.accepted:
+        same = answer.status == frontdoor.ACCEPTED and hold.counts == counts and hold.endpoint == endpoint
+    else:
+        same = hold.rule == result.reason
+    return "same" if same else "differs"
+
+
+def record_owner_rules(
+    authorization_id: str,
+    *,
+    seq: int,
+    result: HeartbeatResult,
+    answer: frontdoor.HeartbeatAnswer | None,
+    counts: Mapping[str, int],
+    endpoint: str,
+) -> None:
+    """Count how the owner's word was to the row's, and log it unless it is the
+    same."""
+    word = compare_owner_rules(result, answer, counts=counts, endpoint=endpoint)
+    shape_counts.heartbeat_owner_rules(word)
+    if word == "differs" and answer is not None:
+        hold = answer.hold
+        logger.error(
+            "fastpath.heartbeat_rules_differ authorization_id=%s seq=%d "
+            "row_before=%s owner_before=%s row=%s owner=%s",
+            authorization_id,
+            seq,
+            result.held_seq,
+            hold.before if hold is not None else "unsaid",
+            "accepted" if result.accepted else result.reason,
+            hold.rule if hold is not None and hold.rule is not None else answer.status,
+        )
+    elif word != "same":
+        logger.warning("fastpath heartbeat apart authorization_id=%s seq=%d why=%s", authorization_id, seq, word)

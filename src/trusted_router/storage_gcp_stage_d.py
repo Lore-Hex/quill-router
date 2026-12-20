@@ -43,6 +43,8 @@ class HeartbeatResult:
     cap_micro: int | None = None
     running_micro: int | None = None
     replay: bool = False
+    held_seq: int | None = None
+    owner_rule: bool = False
 
 
 class _RollbackHeartbeat(Exception):
@@ -70,8 +72,18 @@ def heartbeat_gateway_atomic(
     requested_renewal = heartbeat_at + timedelta(seconds=int(grace_seconds))
     delivered_usage = json.dumps(usage, sort_keys=True, separators=(",", ":"))
 
-    def reject(reason: HeartbeatReason) -> HeartbeatResult:
-        return HeartbeatResult(accepted=False, reason=reason)
+    def reject(
+        reason: HeartbeatReason,
+        *,
+        held_seq: int | None = None,
+        owner_rule: bool = False,
+    ) -> HeartbeatResult:
+        return HeartbeatResult(
+            accepted=False,
+            reason=reason,
+            held_seq=held_seq,
+            owner_rule=owner_rule,
+        )
 
     def txn(transaction: Any) -> HeartbeatResult:
         authorization = read_gateway_authorization(
@@ -99,12 +111,12 @@ def heartbeat_gateway_atomic(
 
         stored_seq = int(authorization.heartbeat_seq or 0)
         if seq < stored_seq:
-            return reject("stale_seq")
+            return reject("stale_seq", held_seq=stored_seq, owner_rule=True)
         if seq == stored_seq:
             if authorization.heartbeat_hash != heartbeat_hash:
-                return reject("stale_seq")
+                return reject("stale_seq", held_seq=stored_seq, owner_rule=True)
             if stored_seq == 0:
-                return reject("stale_seq")
+                return reject("stale_seq", held_seq=stored_seq, owner_rule=True)
             if (authorization.delivered_usage, authorization.selected_endpoint_id) != (
                     delivered_usage, selected_endpoint_id):
                 # The hash is of both. What is forwarded is this heartbeat's, and its
@@ -125,17 +137,18 @@ def heartbeat_gateway_atomic(
                     usage,
                 ),
                 replay=True,
+                held_seq=stored_seq,
             )
 
         # First, so that a row that cannot be read is a retry, which the gateway
         # makes while it has time to, and not an end.
         stored_usage = _kept_usage(authorization, stored_seq, usage)
         if seq > 1 and selected_endpoint_id != authorization.selected_endpoint_id:
-            return reject("endpoint_mismatch")
+            return reject("endpoint_mismatch", held_seq=stored_seq, owner_rule=True)
         if any(int(usage[name]) < stored_usage[name] for name in usage):
-            return reject("usage_regression")
+            return reject("usage_regression", held_seq=stored_seq, owner_rule=True)
         if _usage_exceeds_authorized_tokens(authorization, usage, selected_endpoint_id):
-            return reject("usage_exceeds_cap")
+            return reject("usage_exceeds_cap", held_seq=stored_seq)
 
         document = parse_pricing_snapshot(authorization.pricing_snapshot)
         selected_provider = _selected_provider(authorization, selected_endpoint_id)
@@ -157,10 +170,10 @@ def heartbeat_gateway_atomic(
                 usage,
             )
         except ValueError:
-            return reject("endpoint_mismatch")
+            return reject("endpoint_mismatch", held_seq=stored_seq)
         cap_micro = _cap_micro(authorization)
         if running_micro > ceiling_micro:
-            return reject("usage_exceeds_cap")
+            return reject("usage_exceeds_cap", held_seq=stored_seq)
         updated = transaction.execute_update(
             "UPDATE tr_gateway_authorization SET heartbeat_seq=@seq, "
             "heartbeat_at=@heartbeat_at, heartbeat_hash=@heartbeat_hash, "
@@ -190,7 +203,7 @@ def heartbeat_gateway_atomic(
             },
         )
         if int(updated) != 1:
-            raise _RollbackHeartbeat(reject("stale_seq"))
+            raise _RollbackHeartbeat(reject("stale_seq", held_seq=stored_seq))
         renewed = transaction.execute_update(
             "UPDATE tr_reservation SET expires_at=GREATEST(expires_at,@renewed_expires_at) "
             "WHERE reservation_id=@rid AND settled=false",
@@ -204,7 +217,7 @@ def heartbeat_gateway_atomic(
             },
         )
         if int(renewed) != 1:
-            raise _RollbackHeartbeat(reject("already_terminal"))
+            raise _RollbackHeartbeat(reject("already_terminal", held_seq=stored_seq))
         effective_expiry = max(_utc_datetime(expires_at), requested_renewal)
         return HeartbeatResult(
             accepted=True,
@@ -212,6 +225,7 @@ def heartbeat_gateway_atomic(
             expires_at_ms=_epoch_millis(effective_expiry),
             cap_micro=cap_micro,
             running_micro=running_micro,
+            held_seq=stored_seq,
         )
 
     try:

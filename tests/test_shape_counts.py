@@ -72,8 +72,9 @@ VERDICT = re.compile(
     r"accepted|replay|leased\.accepted|leased\.replay|leased\.owner_unavailable"
     r"|refused\.python\.(other|unknown_authorization|boot_not_accepted|already_terminal|out_of_cohort"
     r"|stale_seq|endpoint_mismatch|usage_regression|usage_exceeds_cap)"
-    r"|refused\.owner\.(other|already_terminal|out_of_cohort|stale_seq)"
+    r"|refused\.owner\.(other|already_terminal|out_of_cohort|stale_seq|endpoint_mismatch|usage_regression)"
     r"|not_taken\.(other|disabled|bad_started_at|bad_usage)"
+    r"|owner_rules\.(other|no_verdict|decided|other_sequence|same|differs)"
 )
 
 
@@ -4907,16 +4908,35 @@ def test_a_models_pattern_holds_what_its_fields_say_whatever_is_sent() -> None:
 def test_the_owners_reasons_are_the_ones_the_forward_gives() -> None:
     from trusted_router.services import fastpath_heartbeat
 
-    assert set(fastpath_heartbeat.REJECTION_REASONS.values()) == shape_counts.OWNER_REASONS
+    assert fastpath_heartbeat.OWNER_REASONS == shape_counts.OWNER_REASONS
     assert shape_counts.OWNER_REASONS <= shape_counts.HEARTBEAT_REASONS
     assert shape_counts.HEARTBEATS.names is not None
     beats = shape_counts.HEARTBEATS.names()
-    assert beats("refused.owner.stale_seq") is True and beats("refused.python.usage_regression") is True
+    assert beats("refused.owner.stale_seq") is True
+    assert beats("refused.owner.endpoint_mismatch") is True
+    assert beats("refused.owner.usage_regression") is True
+    assert beats("refused.python.usage_exceeds_cap") is True
     # A reason only Python gives is not the owner's, in the count or the validator.
-    assert beats("refused.owner.usage_regression") is False
-    shape_counts.heartbeat_refused("usage_regression", by="owner")
-    shape_counts.heartbeat_refused("usage_regression", by="python")
-    assert shape_counts.HEARTBEATS.pending() == {"refused.owner.other": 1, "refused.python.usage_regression": 1}
+    assert beats("refused.owner.usage_exceeds_cap") is False
+    shape_counts.heartbeat_refused("usage_exceeds_cap", by="owner")
+    shape_counts.heartbeat_refused("usage_exceeds_cap", by="python")
+    assert shape_counts.HEARTBEATS.pending() == {"refused.owner.other": 1, "refused.python.usage_exceeds_cap": 1}
+
+
+def test_owner_rules_verdicts_are_counted_and_validated() -> None:
+    for word in sorted(shape_counts.OWNER_RULE_VERDICTS):
+        shape_counts.heartbeat_owner_rules(word)
+    shape_counts.heartbeat_owner_rules("gwa-4d2e9a17")
+    pending = shape_counts.HEARTBEATS.pending()
+    assert pending == {
+        **{f"owner_rules.{word}": 1 for word in shape_counts.OWNER_RULE_VERDICTS},
+        "owner_rules.other": 1,
+    }
+    assert all(VERDICT.fullmatch(name) for name in pending)
+    assert shape_counts.HEARTBEATS.names is not None
+    beats = shape_counts.HEARTBEATS.names()
+    assert all(beats(name) is True for name in pending)
+    assert beats("owner_rules.gwa-4d2e9a17") is False
 
 
 def test_a_count_line_never_reaches_a_logger_or_the_drain_workers_filter(
