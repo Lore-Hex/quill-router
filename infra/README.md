@@ -90,7 +90,17 @@ deployment has no override for this guard. A run applies the commit it was
 started for, so `scripts/deploy/check_apply_is_of_main.py` also refuses, after
 each plan is made, a run whose `infra/**` or `markets.json` is no longer what
 main has: a run of an earlier commit that waited, or that somebody started
-again, applies nothing, and the later change's own run applies what main has.
+again, does not apply its plan. Before it ends it asks for a run of the
+workflow on main (`gh workflow run infra-apply.yml --ref main -f
+operation=terraform`, which anybody with access can also start), because the
+later change's own run may never apply what main has: it may be a restricted
+release (`[...-only]` in its title), whose check refuses a plan that has the
+earlier change in it as well, or it may have lost the one waiting place of
+the workflow's concurrency group to a later run. The run that is asked for is
+a dispatch, and so restricted by no title: a restricted release that is merged
+while an earlier change of these paths is not yet applied is applied with it,
+unrestricted, as it is by the next ordinary push when its own run refuses. Its
+restriction is checked only if it is merged when nothing waits to be applied.
 Updates still need review of the
 whole plan. A pull request that changes
 one line therefore also reverts every live-only edit made to anything declared

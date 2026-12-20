@@ -12,8 +12,14 @@ changes none of them moves main without making a run refuse, so a run is not
 refused for a change that no apply would follow. Two commits whose PATHS are
 the same objects make the same plan: a run of either applies what main has.
 
-A run that is refused applies nothing, and it need not be started again: the
-change of main that it was refused for started a run of its own.
+A run that is refused for this does not apply its plan, and before it ends it
+asks for a run of the workflow on main (ask_for_main). The change of main that
+it was refused for started a run of its own, but that run may never apply what
+main has: it may be a restricted release, whose own check refuses a plan with
+more in it than its change, or it may have lost the one waiting place of the
+workflow's concurrency group to a run that came after it. The run that is
+asked for is of main as it is then, and is restricted by no title: a dispatch
+never is (infra/tools/release_scope.py).
 """
 
 from __future__ import annotations
@@ -27,6 +33,11 @@ import sys
 PATHS = ("infra", "sites/token-exchange/markets.json")
 REF = "refs/heads/main"
 OBJECT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# The workflow that this script is a guard of, and its operation that plans
+# and applies.
+WORKFLOW = "infra-apply.yml"
+OPERATION = "operation=terraform"
+REPOSITORY = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*/[A-Za-z0-9_.][A-Za-z0-9_.-]*")
 
 
 class Unread(Exception):
@@ -66,23 +77,60 @@ def compare(checkout: str) -> tuple[str, str, list[str]]:
     return ours, mains, differing
 
 
+def dispatch(repository: str) -> list[str]:
+    """The command that asks for a run of the workflow on main."""
+    return ["gh", "workflow", "run", WORKFLOW, "--repo", repository, "--ref", "main", "-f", OPERATION]
+
+
+def ask_for_main(repository: str) -> str:
+    """Ask for a run of the workflow on main. Returns why it could not be asked for, or ""."""
+    try:
+        subprocess.run(  # noqa: S603 - fixed arguments, and a repository name of a checked form
+            dispatch(repository),  # noqa: S607
+            check=True, capture_output=True, text=True, timeout=120,
+        )
+    except subprocess.CalledProcessError as exc:
+        return f"gh exited {exc.returncode}"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"gh did not answer ({type(exc).__name__})"
+    return ""
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if len(args) != 1:
-        print("usage: check_apply_is_of_main.py CHECKOUT", file=sys.stderr)
+    if len(args) != 2 or not REPOSITORY.fullmatch(args[1]):
+        print("usage: check_apply_is_of_main.py CHECKOUT OWNER/REPOSITORY", file=sys.stderr)
         return 1
+    checkout, repository = args
     try:
-        ours, mains, differing = compare(args[0])
+        ours, mains, differing = compare(checkout)
     except Unread as exc:
-        print(f"Refusing automated Terraform apply: main could not be compared with this run: {exc}.", file=sys.stderr)
+        print(
+            f"Refusing automated Terraform apply: main could not be compared with this run: {exc}.\n"
+            "This plan is not applied, and no other run was asked for.",
+            file=sys.stderr,
+        )
         return 1
     if differing:
         print(
             f"Refusing automated Terraform apply: this run is of {ours}, and main, at {mains}, "
-            f"has since changed {', '.join(differing)}.\n"
-            "Nothing is applied. The change of main started a run of its own, which applies what main has.",
+            f"has since changed {', '.join(differing)}.",
             file=sys.stderr,
         )
+        why = ask_for_main(repository)
+        again = " ".join(dispatch(repository))
+        if why:
+            print(
+                f"This plan is not applied, and a run of this workflow on main could not be asked for: {why}.\n"
+                f"Nothing applies what main has until one is started: {again}",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "This plan is not applied. A run of this workflow on main was asked for, to apply what main has.\n"
+                f"If that run is cancelled before it starts, start another: {again}",
+                file=sys.stderr,
+            )
         return 1
     print(f"This run, of {ours}, applies what main has at {mains}.")
     return 0

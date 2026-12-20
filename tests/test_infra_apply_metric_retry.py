@@ -214,7 +214,7 @@ def log(*entry):
 if args == ["src/infra/tools/check_metric_propagation_failure.py"]:
     log("classify")
     os.execv(sys.executable, [sys.executable, *args])
-if args == ["src/scripts/deploy/check_apply_is_of_main.py", "src"]:
+if args == ["src/scripts/deploy/check_apply_is_of_main.py", "src", "example-owner/example-repository"]:
     # The one guard that reads no plan: it asks the checkout. The plan it
     # stands before is the last that was made.
     guard = args[0]
@@ -297,6 +297,8 @@ def run_apply_step(
             "WEBFONTS_ONLY": flag,
             "NYTE_404_ONLY": flag,
             "GH_TOKEN": "unused",
+            # GitHub sets it for every step; the guard of main is given it.
+            "GITHUB_REPOSITORY": "example-owner/example-repository",
         },
     )
     calls_file = state / "calls.jsonl"

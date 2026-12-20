@@ -5,16 +5,21 @@ that waited behind another or was started again, has what a later change took
 out, and its plan would put that back. scripts/deploy/check_apply_is_of_main.py
 refuses it, after each plan is made and before that plan is applied, by the
 files that the plan is made from: a later commit that changes none of them
-refuses nothing.
+refuses nothing. A run that it refuses asks for a run of the workflow on main,
+since the later change's own run may never apply what main has.
 
 The repositories here are real ones, in a temporary folder: an origin, an
 author who pushes main to it, and a shallow checkout below a working folder,
-as the job has it."""
+as the job has it. `gh` is never GitHub's here: every run of the script finds
+first a stand-in that writes down what it was asked and answers as the test
+says."""
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -22,12 +27,23 @@ from pathlib import Path
 import pytest
 import yaml
 
+from infra.tools import release_scope
 from scripts.deploy import check_apply_is_of_main as check
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "deploy" / "check_apply_is_of_main.py"
 WORKFLOW = ROOT / ".github" / "workflows" / "infra-apply.yml"
-CALL = "python3 src/scripts/deploy/check_apply_is_of_main.py src"
+CALL = 'python3 src/scripts/deploy/check_apply_is_of_main.py src "$GITHUB_REPOSITORY"'
+REPOSITORY = "example-owner/example-repository"
+ASKED = ["workflow", "run", "infra-apply.yml", "--repo", REPOSITORY, "--ref", "main", "-f", "operation=terraform"]
+AGAIN = "gh " + " ".join(ASKED)
+FAKE_GH = """import json, os, sys
+with open(os.environ["FAKE_GH_ASKED"], "a", encoding="utf-8") as asked:
+    asked.write(json.dumps(sys.argv[1:]) + "\\n")
+sys.stdout.write("a line of gh's\\n")
+sys.stderr.write("a complaint of gh's\\n")
+sys.exit(int(os.environ["FAKE_GH_EXIT"]))
+"""
 MARKETS = "sites/token-exchange/markets.json"
 GIT_ENV = {
     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
@@ -83,11 +99,34 @@ class Repositories:
         return work
 
 
-def _run(work: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603 - the repository's script on a temporary repository
-        [sys.executable, str(SCRIPT), *(args or ("src",))], cwd=work, capture_output=True, text=True,
-        env={**os.environ, **GIT_ENV},
+class Ran:
+    """One run of the script: how it ended, and what it asked gh for."""
+
+    def __init__(self, done: subprocess.CompletedProcess[str], asked: list[list[str]]) -> None:
+        self.returncode, self.stdout, self.stderr, self.asked = done.returncode, done.stdout, done.stderr, asked
+
+
+def _run(work: Path, *args: str, gh_exits: int | None = 0) -> Ran:
+    """Run the script as the job does. gh is a stand-in that exits as told, or,
+    for None, is not there at all."""
+    bin_dir = work / f"bin-{len(list(work.iterdir()))}"
+    bin_dir.mkdir()
+    git = shutil.which("git")
+    assert git, "the script asks git"
+    (bin_dir / "git").symlink_to(git)
+    asked_file = bin_dir / "asked.jsonl"
+    if gh_exits is not None:
+        (bin_dir / "fake_gh.py").write_text(FAKE_GH, encoding="utf-8")
+        gh = bin_dir / "gh"
+        gh.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{bin_dir / "fake_gh.py"}" "$@"\n', encoding="utf-8")
+        gh.chmod(0o700)
+    done = subprocess.run(  # noqa: S603 - the repository's script on a temporary repository
+        [sys.executable, str(SCRIPT), *(args or ("src", REPOSITORY))], cwd=work, capture_output=True, text=True,
+        # Nothing of the machine's own path: only this git, and this gh or none.
+        env={**GIT_ENV, "PATH": str(bin_dir), "FAKE_GH_ASKED": str(asked_file), "FAKE_GH_EXIT": str(gh_exits or 0)},
     )
+    asked = [json.loads(line) for line in asked_file.read_text(encoding="utf-8").splitlines()] if asked_file.exists() else []
+    return Ran(done, asked)
 
 
 @pytest.fixture
@@ -102,6 +141,7 @@ def test_a_run_of_mains_commit_applies(repositories: Repositories) -> None:
     first = repositories.first
     assert passed.stdout == f"This run, of {first}, applies what main has at {first}.\n"
     assert passed.stderr == ""
+    assert passed.asked == []
 
 
 def test_a_later_commit_that_changes_none_of_the_paths_refuses_nothing(repositories: Repositories) -> None:
@@ -117,6 +157,7 @@ def test_a_later_commit_that_changes_none_of_the_paths_refuses_nothing(repositor
     passed = _run(work)
     assert passed.returncode == 0, passed.stderr
     assert passed.stdout == f"This run, of {repositories.first}, applies what main has at {later}.\n"
+    assert passed.asked == []
 
 
 @pytest.mark.parametrize(("files", "path"), [
@@ -135,10 +176,49 @@ def test_a_later_change_of_a_path_refuses_the_run(
     refused = _run(work)
     assert refused.returncode == 1
     assert refused.stdout == ""
-    assert f"this run is of {repositories.first}, and main, at {later}, has since changed {path}.\n" in refused.stderr
-    assert "Nothing is applied." in refused.stderr
-    # A run of main's commit, started after it, is not refused.
-    assert _run(repositories.checkout("later")).returncode == 0
+    assert refused.stderr == (
+        f"Refusing automated Terraform apply: this run is of {repositories.first}, and main, at {later}, "
+        f"has since changed {path}.\n"
+        "This plan is not applied. A run of this workflow on main was asked for, to apply what main has.\n"
+        f"If that run is cancelled before it starts, start another: {AGAIN}\n"
+    )
+    # It asked once, for the workflow's operation that plans and applies, on main.
+    assert refused.asked == [ASKED]
+    # A run of main's commit, started after it, is not refused, and asks for nothing.
+    after = _run(repositories.checkout("later"))
+    assert after.returncode == 0 and after.asked == []
+
+
+@pytest.mark.parametrize(("gh_exits", "why"), [
+    pytest.param(1, "gh exited 1", id="gh-refuses"),
+    pytest.param(4, "gh exited 4", id="gh-is-not-allowed"),
+    pytest.param(None, "gh did not answer (FileNotFoundError)", id="no-gh"),
+])
+def test_a_run_that_cannot_be_asked_for_is_said_so(repositories: Repositories, gh_exits: int | None, why: str) -> None:
+    """The refusal stands whatever gh answers, and it does not say that another
+    run will apply what main has when none was asked for."""
+    work = repositories.checkout()
+    later = repositories.commit({"infra/nodes.tf": "nodes = [18]\n"})
+    refused = _run(work, gh_exits=gh_exits)
+    assert refused.returncode == 1 and refused.stdout == ""
+    assert refused.stderr == (
+        f"Refusing automated Terraform apply: this run is of {repositories.first}, and main, at {later}, "
+        "has since changed infra.\n"
+        f"This plan is not applied, and a run of this workflow on main could not be asked for: {why}.\n"
+        f"Nothing applies what main has until one is started: {AGAIN}\n"
+    )
+    assert refused.asked == ([] if gh_exits is None else [ASKED])
+
+
+def test_the_plan_of_a_retry_is_all_that_a_refusal_speaks_of(repositories: Repositories) -> None:
+    """The workflow's one retry plans again after a first apply that wrote a
+    part. A refusal of that second plan says nothing of what the first apply
+    did: only that this plan is not applied."""
+    work = repositories.checkout()
+    repositories.commit({"infra/nodes.tf": "nodes = [18]\n"})
+    for refused in (_run(work), _run(work, gh_exits=1)):
+        assert "This plan is not applied" in refused.stderr
+        assert "Nothing is applied" not in refused.stderr and "applies nothing" not in refused.stderr
 
 
 def test_both_paths_changed_are_both_named(repositories: Repositories) -> None:
@@ -146,11 +226,14 @@ def test_both_paths_changed_are_both_named(repositories: Repositories) -> None:
     repositories.commit({"infra/nodes.tf": "nodes = [18]\n", MARKETS: "[1]\n"})
     refused = _run(work)
     assert refused.returncode == 1 and f"has since changed infra, {MARKETS}.\n" in refused.stderr
+    assert refused.asked == [ASKED]
 
 
 def test_a_file_made_executable_is_a_change(repositories: Repositories) -> None:
-    """The paths are compared as the objects that git has for them, which hold
-    each file's mode as well as its bytes."""
+    """The root is compared as the tree that git has for it, which holds the
+    mode of each file below it as well as its bytes. The one file outside the
+    root is compared as its bytes alone: its own mode is in no object of its
+    own, and Terraform reads only its text."""
     work = repositories.checkout()
     (repositories.author / "infra" / "tools" / "mask.py").chmod(0o755)
     later = repositories.commit({})
@@ -158,6 +241,12 @@ def test_a_file_made_executable_is_a_change(repositories: Repositories) -> None:
         "mode change 100644 => 100755 infra/tools/mask.py"
     )
     assert _run(work).returncode == 1
+    outside = repositories.checkout("outside")
+    (repositories.author / MARKETS).chmod(0o755)
+    last = repositories.commit({})
+    assert _git(repositories.author, "diff", "--summary", later, last) == f"mode change 100644 => 100755 {MARKETS}"
+    passed = _run(outside)
+    assert passed.returncode == 0 and passed.asked == []
 
 
 def test_main_put_back_as_the_run_has_it_is_what_the_run_applies(repositories: Repositories) -> None:
@@ -192,31 +281,46 @@ def test_a_main_that_cannot_be_read_refuses(repositories: Repositories, tmp_path
     lacking = _run(work)
     assert lacking.returncode == 1 and lacking.stdout == ""
     assert "main could not be compared with this run: git rev-parse did not answer" in lacking.stderr
+    # What main has is not known, so no run is asked for, and the text says so.
+    assert lacking.stderr.endswith("This plan is not applied, and no other run was asked for.\n")
+    assert lacking.asked == []
     # The repository has no main.
     _git(repositories.origin, "branch", "--quiet", "-m", "main", "trunk")
     gone = _run(work)
-    assert gone.returncode == 1 and gone.stdout == ""
+    assert gone.returncode == 1 and gone.stdout == "" and gone.asked == []
     assert "main could not be compared with this run: git fetch did not answer" in gone.stderr
     # The repository does not answer.
     repositories.origin.rename(tmp_path / "moved.git")
     unreachable = _run(work)
     assert unreachable.returncode == 1 and "git fetch did not answer" in unreachable.stderr
+    assert unreachable.asked == []
 
 
 def test_a_folder_that_is_no_checkout_refuses(tmp_path: Path) -> None:
     (tmp_path / "src").mkdir()
     refused = _run(tmp_path)
-    assert refused.returncode == 1 and refused.stdout == ""
+    assert refused.returncode == 1 and refused.stdout == "" and refused.asked == []
     assert "main could not be compared with this run: git rev-parse did not answer" in refused.stderr
 
 
-@pytest.mark.parametrize("args", [("src", "more"), ("--help",), ("",)])
-def test_it_takes_the_checkout_and_nothing_else(tmp_path: Path, args: tuple[str, ...]) -> None:
-    refused = _run(tmp_path, *args)
-    assert refused.returncode == 1 and refused.stdout == ""
-    if len(args) != 1:
-        assert "usage" in refused.stderr
+@pytest.mark.parametrize("args", [
+    ("src",), ("src", REPOSITORY, "more"), ("--help",), ("",),
+    # The second is a repository's name and nothing that gh could read as an option or as another host's.
+    ("src", ""), ("src", "repository"), ("src", "-R/x"), ("src", "--repo=a/b"), ("src", "a/b/c"), ("src", "a/"),
+    ("src", "/b"), ("src", "a b/c"), ("src", "a/b\n"), ("src", "host.example/a/b"), ("src", "a/-b"),
+])
+def test_it_takes_the_checkout_and_the_repository_and_nothing_else(
+    repositories: Repositories, args: tuple[str, ...],
+) -> None:
+    """Whatever else it is given, it compares nothing and asks for nothing: also
+    when main has moved, where a run with the right arguments would ask."""
+    work = repositories.checkout()
+    repositories.commit({"infra/nodes.tf": "nodes = [18]\n"})
+    refused = _run(work, *args)
+    assert refused.returncode == 1 and refused.stdout == "" and refused.asked == []
+    assert refused.stderr == "usage: check_apply_is_of_main.py CHECKOUT OWNER/REPOSITORY\n"
     assert check.main([]) == 1
+    assert check.REPOSITORY.fullmatch("Lore-Hex/quill-router")
 
 
 @pytest.mark.parametrize("answer", ["", "main", "1" * 39, "1" * 41, "A" * 40, "１" * 40, "1" * 40 + "\n" + "2" * 40])
@@ -232,10 +336,9 @@ def _workflow() -> dict[object, object]:
 
 
 def test_the_paths_compared_are_those_that_start_the_workflow() -> None:
-    """A run is started by a change of these paths and of no other, so main can
-    differ from a run in them only where a later run exists to apply it. And
-    they are what a plan is made from: the root, and each file outside it that
-    the root reads."""
+    """A run is started by a change of these paths and of no other. And they
+    are what a plan is made from: the root, and each file outside it that the
+    root reads."""
     workflow = _workflow()
     # YAML 1.1 reads the key `on` as true.
     triggers = workflow.get("on", workflow.get(True))
@@ -288,3 +391,41 @@ def test_the_workflow_asks_after_each_plan_and_before_each_apply() -> None:
     # no step names another, and it keeps the credentials that a fetch needs.
     checkout = steps[0]
     assert checkout["uses"].startswith("actions/checkout@") and checkout["with"] == {"path": "src"}
+
+
+def test_the_run_that_is_asked_for_is_one_that_plans_and_applies_main() -> None:
+    """What the script asks gh for is this workflow, by its file's name, on
+    main, with the operation that the apply job runs for. The job may ask: it
+    has the permission that a dispatch needs, and the step has the token."""
+    assert check.dispatch(REPOSITORY) == ["gh", *ASKED]
+    assert check.WORKFLOW == WORKFLOW.name
+    workflow = _workflow()
+    triggers = workflow.get("on", workflow.get(True))
+    assert isinstance(triggers, dict)
+    operation = triggers["workflow_dispatch"]["inputs"]["operation"]
+    name, _, value = check.OPERATION.partition("=")
+    assert name == "operation" and value in operation["options"] and operation["default"] == value
+    # Nothing else must be said for a dispatch to be taken.
+    assert all(not spec.get("required") for other, spec in triggers["workflow_dispatch"]["inputs"].items() if other != name)
+    jobs = workflow["jobs"]
+    assert isinstance(jobs, dict)
+    apply = jobs["apply"]
+    assert apply["if"] == (
+        "${{ github.repository == 'Lore-Hex/quill-router' && github.ref == 'refs/heads/main' && "
+        "(github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.operation == 'terraform')) }}"
+    )
+    assert apply["permissions"] == {"contents": "read", "id-token": "write", "actions": "write"}
+    step = next(s for s in apply["steps"] if s.get("name") == "Apply reviewed plan")
+    assert step["env"] == {"GH_TOKEN": "${{ github.token }}"}
+    # The run that is asked for waits its turn with every other apply, and cancels none that runs.
+    assert workflow["concurrency"]["cancel-in-progress"] is False
+
+
+def test_the_run_that_is_asked_for_is_restricted_by_no_title() -> None:
+    """A dispatch applies whatever main has: no release token of a commit's
+    title restricts it (infra/tools/release_scope.py). So it applies a change
+    that a restricted release's own run could not: one that waits beside the
+    release's."""
+    for token in release_scope.TOKENS:
+        assert release_scope.scope("push", f"[{token}] a title")[release_scope.TOKENS[token]] is True
+        assert not any(release_scope.scope("workflow_dispatch", f"[{token}] a title").values())

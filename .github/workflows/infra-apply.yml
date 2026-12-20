@@ -73,6 +73,10 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      # For the one dispatch of this workflow that the guard of "Apply
+      # reviewed plan" makes when it refuses a plan that is no longer main's
+      # (scripts/deploy/check_apply_is_of_main.py).
+      actions: write
     steps:
       # Keep the repository below the workspace root, so src/ remains a clean
       # work tree. (gcp-auth writes its credential file to RUNNER_TEMP.)
@@ -129,8 +133,9 @@ jobs:
       - name: Apply reviewed plan
         shell: bash
         env:
-          # Read only: the gateway repository's public workflow runs, for the
-          # autoscaler guard below.
+          # Reads the gateway repository's public workflow runs, for the
+          # autoscaler guard below. Its one write is the dispatch of this
+          # workflow on main by check_apply_is_of_main.py, when that refuses.
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -154,8 +159,13 @@ jobs:
             # change took out. Asked after the plan is made, so every plan
             # that is made after main changed is refused. A commit that
             # changes none of the paths that start this workflow refuses
-            # nothing (scripts/deploy/check_apply_is_of_main.py).
-            python3 src/scripts/deploy/check_apply_is_of_main.py src
+            # nothing. A run that is refused for it asks for a run of this
+            # workflow on main before it ends: the run that the change of
+            # main started may be a restricted release, which refuses a plan
+            # with more in it than its own change, or may have lost the
+            # group's one waiting place to a later run
+            # (scripts/deploy/check_apply_is_of_main.py).
+            python3 src/scripts/deploy/check_apply_is_of_main.py src "$GITHUB_REPOSITORY"
             # No autoscaler change while a GCP gateway rollout runs
             # (docs/design/gateway-load-balancer.md, step 5). Last, so the read
             # of the deploy journal is as close to the apply as it can be.
