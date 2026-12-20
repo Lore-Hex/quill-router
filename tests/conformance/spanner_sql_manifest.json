@@ -5240,6 +5240,70 @@
           }
         }
       ]
+    },
+    "sealed_budget:constants:1": {
+      "fingerprint": "985ca479dff026a8838c5e30f43293edc52ae6fc75e9a4062a065823b7fc826f",
+      "scenarios": [
+        {
+          "bindings": {},
+          "sealed_case": "reserve",
+          "types": {
+            "authority": "STRING",
+            "exposure": "INT64",
+            "owner": "STRING",
+            "per_item_maximum": "INT64",
+            "run_id": "STRING"
+          }
+        }
+      ]
+    },
+    "sealed_budget:constants:2": {
+      "fingerprint": "a8ce6533c727e6ed7a501e45ccc3366c65168ea259b361bd8f9efd3947eb7e09",
+      "scenarios": [
+        {
+          "bindings": {},
+          "sealed_case": "exposure",
+          "types": {
+            "authority": "STRING",
+            "batch": "STRING",
+            "count": "INT64",
+            "owner": "STRING",
+            "per_item_maximum": "INT64",
+            "run_id": "STRING"
+          }
+        }
+      ]
+    },
+    "sealed_budget:constants:3": {
+      "fingerprint": "c7216678e289f8916c674206879ea706a10714bdb33b403444dd5b0a0542dbc6",
+      "scenarios": [
+        {
+          "bindings": {},
+          "sealed_case": "historical",
+          "types": {
+            "authority": "STRING",
+            "batch": "STRING",
+            "count": "INT64",
+            "exposure": "INT64",
+            "owner": "STRING",
+            "per_item_maximum": "INT64",
+            "run_id": "STRING"
+          }
+        },
+        {
+          "bindings": {},
+          "sealed_case": "active",
+          "types": {
+            "authority": "STRING",
+            "batch": "STRING",
+            "count": "INT64",
+            "exposure": "INT64",
+            "owner": "STRING",
+            "per_item_maximum": "INT64",
+            "run_id": "STRING"
+          }
+        }
+      ]
     }
   },
   "sinks": {
@@ -5445,7 +5509,9 @@
     "storage_gcp_counter_dml:key_limit_any_shard_exists": "ababcecd96f7c70c001098060fffbe290f8ea89ded6b5968121f027e310d133c",
     "storage_gcp_key_limit_mirror:_limits_may_not_appear": "d2bbe61232c3ed11c05d35ae33f513b4efdb56484b590a831f7e380872bf4952",
     "storage_gcp_authorize:expired_leased_authorizations": "3f366ed664dc43b29fdb9a058dc48b2c4f45cd180de0923406d01ac217ee0075",
-    "storage_gcp_settle_followups:SpannerSettleFollowups.due": "9e3c9630ac662c66b8681cdc4576ea8b2cffba49332c24b07f6bdbd3799ffe94"
+    "storage_gcp_settle_followups:SpannerSettleFollowups.due": "9e3c9630ac662c66b8681cdc4576ea8b2cffba49332c24b07f6bdbd3799ffe94",
+    "sealed_budget:reserve": "fec596868e8590436e2712eff819a5cf2d1567e3d4e30e981beeb0e3b65cef43",
+    "sealed_budget:covered": "52f251376a46d684262ccc72262aff409356713aede83d77e18197ecf45427aa"
   },
   "non_google_sql": {
     "analytics_sink:_post_rows:1": {

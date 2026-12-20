@@ -470,6 +470,21 @@ class SealedBudgetTest(unittest.TestCase):
         self.assertEqual(self.db.held_micro(self.run3), 200)
         self.assertTrue(self.db.read(lambda r: covered(r, PT, b_run3_other_owner, active=True)))
 
+    def test_run_terms_require_an_exact_match_before_reserving(self) -> None:
+        self.db.provision(
+            run_id=self.run1, authority=self.auth1, owner=self.owner1,
+            limit_micro=200, per_item_maximum=50, opens=self.opens, expires=self.expires,
+        )
+        for other in (
+            Budget(self.run1, self.auth2, self.owner1, self.batch1, 1, 50),
+            Budget(self.run1, self.auth1, self.owner2, self.batch1, 1, 50),
+            Budget(self.run1, self.auth1, self.owner1, self.batch1, 1, 49),
+        ):
+            with self.subTest(other=other), self.assertRaises(BudgetError):
+                self.db.run_in_transaction(lambda tx, other=other: reserve(tx, PT, other))
+            self.assertEqual(self.db.held_micro(self.run1), 0)
+            self.assertEqual(self.db.exposure_count(), 0)
+
     def test_mixed_jobs_and_field_matching(self) -> None:
         self.db.provision(
             run_id=self.run1,

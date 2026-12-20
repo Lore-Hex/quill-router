@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
@@ -35,24 +34,6 @@ class BudgetError(Exception):
 class ParamTypes(Protocol):
     INT64: Any
     STRING: Any
-
-
-class WriteTransaction(Protocol):
-    def execute_update(
-        self,
-        dml: str,
-        params: dict[str, Any] | None = None,
-        param_types: dict[str, Any] | None = None,
-    ) -> int: ...
-
-
-class ReadSnapshot(Protocol):
-    def execute_sql(
-        self,
-        sql: str,
-        params: dict[str, Any] | None = None,
-        param_types: dict[str, Any] | None = None,
-    ) -> Iterable[Any]: ...
 
 
 def _is_hex64(value: object) -> bool:
@@ -92,7 +73,7 @@ def _parse_timestamp(value: object) -> datetime | None:
 
 @dataclass(frozen=True, slots=True)
 class Budget:
-    """Batch exposure claim; per_item_maximum is a trusted all-in maximum."""
+    """Batch exposure claim. per_item_maximum is a trusted all-in maximum."""
 
     run_id: str
     authority: str
@@ -199,7 +180,7 @@ _COVERED_ACTIVE_SQL = (
 )
 
 
-def reserve(transaction: WriteTransaction, pt: ParamTypes, budget: Budget) -> None:
+def reserve(transaction: Any, pt: ParamTypes, budget: Budget) -> None:
     """Charge batch exposure and insert an immutable exposure record.
 
     Must run inside a caller-owned read-write transaction. Caller must roll back
@@ -252,7 +233,7 @@ def reserve(transaction: WriteTransaction, pt: ParamTypes, budget: Budget) -> No
         raise BudgetError("exposure insert rejected")
 
 
-def covered(reader: ReadSnapshot, pt: ParamTypes, budget: Budget, *, active: bool) -> bool:
+def covered(reader: Any, pt: ParamTypes, budget: Budget, *, active: bool) -> bool:
     """Verify in a single consistent read that a batch exposure is covered.
 
     Trusted callers must still establish worst-case item exposure independently.
@@ -313,7 +294,7 @@ def covered(reader: ReadSnapshot, pt: ParamTypes, budget: Budget, *, active: boo
     expires_dt = _parse_timestamp(b_expires)
     if enabled is None or opens_dt is None or expires_dt is None:
         return False
-    if (opens_dt.utcoffset() is None) != (expires_dt.utcoffset() is None):
+    if opens_dt.utcoffset() is None or expires_dt.utcoffset() is None:
         return False
     if not (opens_dt < expires_dt):
         return False
