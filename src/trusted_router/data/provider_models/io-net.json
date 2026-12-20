@@ -23,9 +23,9 @@
         "reasoning"
       ],
       "routable": true,
-      "input_token_price_per_m": 642750,
-      "output_token_price_per_m": 2310250,
-      "cached_input_token_price_per_m": 321375
+      "input_token_price_per_m": 594200,
+      "output_token_price_per_m": 2192200,
+      "cached_input_token_price_per_m": 297100
     },
     {
       "display_name": "DeepSeek: DeepSeek V3.2",
@@ -106,9 +106,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 101600,
-      "output_token_price_per_m": 224800,
-      "cached_input_token_price_per_m": 50800
+      "input_token_price_per_m": 110000,
+      "output_token_price_per_m": 216000,
+      "cached_input_token_price_per_m": 55000
     },
     {
       "display_name": "DeepSeek: DeepSeek V4 Pro",
@@ -134,9 +134,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 1318246,
-      "output_token_price_per_m": 2565640,
-      "cached_input_token_price_per_m": 659123
+      "input_token_price_per_m": 1440246,
+      "output_token_price_per_m": 2811640,
+      "cached_input_token_price_per_m": 720123
     },
     {
       "display_name": "Google: Gemma 4 26B A4B",
@@ -162,9 +162,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 87250,
-      "output_token_price_per_m": 265750,
-      "cached_input_token_price_per_m": 43625
+      "input_token_price_per_m": 77250,
+      "output_token_price_per_m": 253750,
+      "cached_input_token_price_per_m": 38625
     },
     {
       "display_name": "Intel: Qwen3 Coder 480B A35B Instruct INT4 Mixed AR",
@@ -430,9 +430,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 792500,
-      "output_token_price_per_m": 3664000,
-      "cached_input_token_price_per_m": 396250
+      "input_token_price_per_m": 752500,
+      "output_token_price_per_m": 3564000,
+      "cached_input_token_price_per_m": 376250
     },
     {
       "display_name": "MoonshotAI: Kimi K2.7 Code",
@@ -486,9 +486,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 3098400,
-      "output_token_price_per_m": 18480000,
-      "cached_input_token_price_per_m": 1549200,
+      "input_token_price_per_m": 2996000,
+      "output_token_price_per_m": 16950000,
+      "cached_input_token_price_per_m": 1498000,
       "max_output_tokens": 131072
     },
     {
@@ -514,9 +514,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 216000,
-      "output_token_price_per_m": 632000,
-      "cached_input_token_price_per_m": 108000
+      "input_token_price_per_m": 196800,
+      "output_token_price_per_m": 566000,
+      "cached_input_token_price_per_m": 98400
     },
     {
       "display_name": "OpenAI: gpt-oss-20b",
@@ -623,9 +623,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 141400,
-      "output_token_price_per_m": 1188600,
-      "cached_input_token_price_per_m": 70700
+      "input_token_price_per_m": 133400,
+      "output_token_price_per_m": 1088800,
+      "cached_input_token_price_per_m": 66700
     },
     {
       "display_name": "Qwen: Qwen3.8 27B",
@@ -736,9 +736,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 550000,
-      "output_token_price_per_m": 2100000,
-      "cached_input_token_price_per_m": 275000
+      "input_token_price_per_m": 450000,
+      "output_token_price_per_m": 1800000,
+      "cached_input_token_price_per_m": 225000
     },
     {
       "display_name": "Z.ai: GLM 4.7",
@@ -763,9 +763,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 440000,
-      "output_token_price_per_m": 1783333,
-      "cached_input_token_price_per_m": 220000
+      "input_token_price_per_m": 360000,
+      "output_token_price_per_m": 1575000,
+      "cached_input_token_price_per_m": 180000
     },
     {
       "display_name": "Z.ai: GLM 4.7 Flash",
@@ -817,9 +817,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 850000,
-      "output_token_price_per_m": 2622000,
-      "cached_input_token_price_per_m": 425000
+      "input_token_price_per_m": 812500,
+      "output_token_price_per_m": 2477500,
+      "cached_input_token_price_per_m": 406250
     },
     {
       "display_name": "Z.ai: GLM 5.1",
@@ -845,9 +845,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 1165200,
-      "output_token_price_per_m": 3661200,
-      "cached_input_token_price_per_m": 582600
+      "input_token_price_per_m": 1106500,
+      "output_token_price_per_m": 3476500,
+      "cached_input_token_price_per_m": 553250
     },
     {
       "display_name": "Z.ai: GLM 5.2",
@@ -959,9 +959,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 337000,
-      "output_token_price_per_m": 1378000,
-      "cached_input_token_price_per_m": 168500
+      "input_token_price_per_m": 315000,
+      "output_token_price_per_m": 1260000,
+      "cached_input_token_price_per_m": 157500
     },
     {
       "display_name": "Google: Gemma 4 31B Instruct",
@@ -1044,9 +1044,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 1388000,
-      "output_token_price_per_m": 4204000,
-      "cached_input_token_price_per_m": 694000
+      "input_token_price_per_m": 1268000,
+      "output_token_price_per_m": 4492000,
+      "cached_input_token_price_per_m": 634000
     },
     {
       "display_name": "Xiaomi: MiMo-V2.6-Flash",
@@ -1073,9 +1073,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 220000,
-      "output_token_price_per_m": 410000,
-      "cached_input_token_price_per_m": 110000
+      "input_token_price_per_m": 204000,
+      "output_token_price_per_m": 384000,
+      "cached_input_token_price_per_m": 102000
     },
     {
       "display_name": "NVIDIA: Nemotron 3.5 Super VL",
@@ -1103,9 +1103,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 190000,
-      "output_token_price_per_m": 574000,
-      "cached_input_token_price_per_m": 95000
+      "input_token_price_per_m": 170000,
+      "output_token_price_per_m": 560000,
+      "cached_input_token_price_per_m": 85000
     },
     {
       "display_name": "Reflection: Beam 1.0",
@@ -1190,9 +1190,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 94500,
-      "output_token_price_per_m": 358000,
-      "cached_input_token_price_per_m": 47250
+      "input_token_price_per_m": 82500,
+      "output_token_price_per_m": 310000,
+      "cached_input_token_price_per_m": 41250
     },
     {
       "display_name": "MoonshotAI: Kimi K3.1 Pro",
@@ -1247,9 +1247,9 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 960000,
-      "output_token_price_per_m": 3260000,
-      "cached_input_token_price_per_m": 480000
+      "input_token_price_per_m": 892000,
+      "output_token_price_per_m": 2866000,
+      "cached_input_token_price_per_m": 446000
     },
     {
       "display_name": "Qwen: Qwen4 35B A3B",
@@ -1277,7 +1277,7 @@
       ],
       "routable": true,
       "input_token_price_per_m": 72000,
-      "output_token_price_per_m": 430000,
+      "output_token_price_per_m": 428000,
       "cached_input_token_price_per_m": 36000
     },
     {
@@ -1305,13 +1305,13 @@
         "prompt_cache"
       ],
       "routable": true,
-      "input_token_price_per_m": 455000,
-      "output_token_price_per_m": 1820000,
-      "cached_input_token_price_per_m": 227500
+      "input_token_price_per_m": 675000,
+      "output_token_price_per_m": 2720000,
+      "cached_input_token_price_per_m": 337500
     }
   ],
   "source": "https://api.intelligence.io.solutions/api/v1/models",
-  "generated_at": "2026-12-19T23:47:18Z",
+  "generated_at": "2026-12-20T00:53:03Z",
   "price_scale": "microdollars_per_million",
   "model_count": 47
 }
