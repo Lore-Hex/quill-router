@@ -1537,6 +1537,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def capy_docs() -> str:
         return public_page_html(settings, "docs/capy")
 
+    @public_html_route("/docs/claude-desktop")
+    def claude_desktop_docs() -> str:
+        return public_page_html(settings, "docs/claude-desktop")
+
     @public_html_route("/docs/cut-llm-api-costs")
     def cut_llm_api_costs_docs() -> str:
         return public_page_html(settings, "docs/cut-llm-api-costs")
