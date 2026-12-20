@@ -403,6 +403,10 @@ func TestSettleRowsPickTheKeysShard(t *testing.T) {
 // asWon settles the row of a settle as its lease has it.
 func (b *settleBench) asWon(t *testing.T, rec vectorRecord) {
 	b.ended(t, rec, text("settled"), spanner.NullInt64{Int64: rec.Charge, Valid: true})
+	b.row(rec.AuthorizationID, func(r *store.CompareAuthRow) { r.GatewayRequestID = nullable(rec.Authorization.GatewayRequestID) })
+	res := b.store.res[*rec.ReservationID]
+	res.SettledUsageType = text(rec.UsageType)
+	b.store.res[*rec.ReservationID] = res
 }
 
 // ended has a row that ended so, as its columns and its payload both say.
@@ -1440,7 +1444,9 @@ func TestWhatWaitsBeforeItKeepsNoSettleFromBeingFound(t *testing.T) {
 			func(b *packBench, f func([]string) error) { b.pending.unread = f }, 1},
 		"late, its row": {func(b *packBench) { delete(b.pending.staged, "lease-000") },
 			func(b *packBench, f func([]string) error) { b.store.unread = f }, 1},
-		"not published, its record": {func(b *packBench) { b.pending.failWrite, b.pending.writes = errStopped, 0 },
+		"not written, its record": {func(b *packBench) { b.pending.failWrite, b.pending.writes = errStopped, 0 },
+			func(b *packBench, f func([]string) error) { b.pending.unread = f }, 2},
+		"not published, its record": {func(b *packBench) { b.topic.failAuth = map[string]bool{"lease-000": true} },
 			func(b *packBench, f func([]string) error) { b.pending.unread = f }, 2},
 	} {
 		// What is read together with it fails, and what is read without it does not.
@@ -1473,6 +1479,34 @@ func TestWhatWaitsBeforeItKeepsNoSettleFromBeingFound(t *testing.T) {
 				t.Errorf("%s, %s: finished with %v", name, with, rows)
 			}
 		}
+	}
+}
+
+// Nor are those that only wait for their records read one by one for longer than a
+// sweep after a read that failed, though nothing is finished of any.
+func TestWinnersThatWaitAreReadTogetherAgain(t *testing.T) {
+	b := newPackBench(t, 4)
+	b.pending.staged = nil
+	bad := status.Error(codes.Unavailable, "")
+	b.pending.unread = func(ids []string) error {
+		if len(ids) > 1 {
+			return bad
+		}
+		return nil
+	}
+	for _, want := range []error{bad, bad, nil} {
+		if done, err := b.p.Do(context.Background(), b.ref, b.pack); done || !errors.Is(err, want) {
+			t.Fatalf("done %v, %v, want %v", done, err, want)
+		}
+	}
+	b.pending.unread = nil
+	b.do(t, false)
+	var sizes []int
+	for _, ids := range b.pending.read {
+		sizes = append(sizes, len(ids))
+	}
+	if !slices.Equal(sizes, []int{4, 2, 1, 1, 1, 1, 4}) {
+		t.Errorf("read %v", sizes)
 	}
 }
 
@@ -1602,6 +1636,32 @@ func TestAGroupsRowsWaitForNoOthersRecords(t *testing.T) {
 		if b.do(t, true); len(b.store.sent) != 3 || len(b.pending.wroteOf()) != 3 {
 			t.Errorf("%s: sent %v, wrote %v", name, b.sizes(), b.pending.wroteOf())
 		}
+	}
+}
+
+// Nor is one read again by itself whose rows a refused group had finished with, when
+// its records could not be written then either.
+func TestARefusedGroupReadsNoRecordForRecordsThatWait(t *testing.T) {
+	defer func(was int) { groupBytes = was }(groupBytes)
+	b := newPackBench(t, 6)
+	groupBytes = 3 * b.evenly()
+	b.unmark(t, "gwa-003")
+	b.unmark(t, "gwa-004")
+	b.topic.failAuth = map[string]bool{"lease-000": true}
+	group := 0
+	b.store.reading = func() {
+		b.store.keyErr = nil
+		if group++; group == 2 {
+			b.store.keyErr = status.Error(codes.InvalidArgument, "")
+		}
+	}
+	done, err := b.p.Do(context.Background(), b.ref, b.pack)
+	if want := [][]string{{"lease-000", "lease-001", "lease-002", "lease-003", "lease-004", "lease-005"},
+		{"lease-003", "lease-004", "lease-005"}, {"lease-005"}}; done || err == nil || !reflect.DeepEqual(b.pending.read, want) {
+		t.Errorf("done %v, %v, read %v", done, err, b.pending.read)
+	}
+	if len(b.under().rows) != 6 || !slices.Equal(b.sizes(), []int{3, 1}) {
+		t.Errorf("finished with %v, sent %v", b.under().rows, b.sizes())
 	}
 }
 

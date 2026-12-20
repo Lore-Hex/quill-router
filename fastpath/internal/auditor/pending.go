@@ -601,7 +601,8 @@ type packWork struct {
 	// most is how many are read at a time: half as many as were in a read that
 	// failed, and twice as many again after each group that some rows or records were
 	// finished of. So one whose read always fails is found, though others that wait
-	// for their records are read before it each time.
+	// for their records are read before it each time. After a sweep that no such read
+	// ended it is as many as ever.
 	most int
 	// unread is when its winners whose work cannot be read were last told of.
 	unread time.Time
@@ -717,6 +718,10 @@ func (p *Pending) workEach(ctx context.Context, ref store.LeaseRef, winners []wi
 			}
 			if refusals++; len(failed) > 1 {
 				for _, w := range failed {
+					// What has its rows is not read again only for records that are not written.
+					if unrecorded != nil && !work.needsRows(w) {
+						continue
+					}
 					// It is read again, so its record is not kept until then.
 					w.body, w.origins, w.found = nil, nil, false
 					queue = append(queue, w)
@@ -740,6 +745,7 @@ func (p *Pending) workEach(ctx context.Context, ref store.LeaseRef, winners []wi
 			work.most = min(2*work.most, store.MaxSettleWinners)
 		}
 	}
+	work.most = store.MaxSettleWinners
 	return !slices.ContainsFunc(winners, func(w winnerWork) bool { return !work.done[w.AuthorizationID] }), unrecorded
 }
 
