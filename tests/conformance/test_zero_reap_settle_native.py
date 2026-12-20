@@ -21,6 +21,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from google.api_core.exceptions import Aborted
+from google.cloud.spanner_v1 import KeySet
 from google.cloud.spanner_v1 import param_types as pt
 
 from tests.conformance.spanner_emulator import emulator_store
@@ -577,6 +578,34 @@ def test_native_zero_reap_guards_and_trace_preservation(
             bench_id = _benchmark_id(store, auth, gen)
             assert store.typed_record_zero_reap_settle(auth.id, generation=gen, now=FIXED_NOW) is None
             assert _table_counts(database, generation_id_for_authorization(auth.id), bench_id) == (0, 0, 0)
+
+        # Deleting a zero-reaped authorization row removes its zero-reap mark
+        # from tr_gateway_authorization_by_zero_reap and makes later zero-reap
+        # settle writes a no-op.
+        deleted_auth, deleted_rid = _seed_leased_row(database, suffix="del-" + uuid4().hex[:8])
+        _mark_zero_reap(database, deleted_auth, deleted_rid, mark=True)
+        index_sql = (
+            "SELECT authorization_id "
+            "FROM tr_gateway_authorization@{FORCE_INDEX=tr_gateway_authorization_by_zero_reap} "
+            "WHERE zero_reap_at IS NOT NULL AND authorization_id=@aid"
+        )
+        with database.snapshot() as snap:
+            indexed = list(
+                snap.execute_sql(index_sql, params={"aid": deleted_auth.id}, param_types={"aid": pt.STRING})
+            )
+        assert indexed == [[deleted_auth.id]]
+        with database.batch() as batch:
+            batch.delete("tr_gateway_authorization", KeySet(keys=[[deleted_auth.id]]))
+            batch.delete("tr_reservation", KeySet(keys=[[deleted_rid]]))
+        with database.snapshot() as snap:
+            indexed_after = list(
+                snap.execute_sql(index_sql, params={"aid": deleted_auth.id}, param_types={"aid": pt.STRING})
+            )
+        assert indexed_after == []
+        del_gen = _sample_generation(deleted_auth)
+        del_bench_id = _benchmark_id(store, deleted_auth, del_gen)
+        assert store.typed_record_zero_reap_settle(deleted_auth.id, generation=del_gen, now=FIXED_NOW) is None
+        assert _table_counts(database, generation_id_for_authorization(deleted_auth.id), del_bench_id) == (0, 0, 0)
 
         # Existing authorize-time gateway_request_id is preserved by COALESCE.
         traced, traced_rid = _seed_leased_row(

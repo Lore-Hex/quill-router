@@ -10,14 +10,14 @@ driven to the bad schedule. It is written before the code it describes.
 |---|---|---|
 | `AutoRefillHandoff` | Settlement handing auto-refill to a credentialed drain, across a surface split and rollback | implemented |
 | `SurfaceCutover` | The routed multi-region Cloud Run rollout, with a crash between any two steps | implemented |
-| `TerminalOrder` | One lease's records: which terminal wins, and why the live auditor and a rebuild agree (fast admission §4.5, §4.8) | planned |
+| `TerminalOrder` | One lease's records: which terminal wins, and why the live auditor and a rebuild agree (fast admission §4.5, §4.8) | `TerminalOrder.code.toml` |
 | `LeaseLifecycle` | One lease over time: renewals and their answers, the owner's cutoff, its last record and its draining write, draining and close under clock skew (fast admission §4.2, §4.3, §4.8) | planned |
 | `CreditDebt` | Money across leases and credit shards: grants under the trust allowance, a settle above its hold and the shortfall its owner, a front door or the auditor reserves, returns, covering, the debt mark and payments (fast admission §4.2, §4.7) | implemented |
-| `AuditorCommit` | The auditor's per-lease commit: what a member stores so another can carry on, under redelivery, takeover, a member that stalled, records stored twice or out of order, raises between a load and a commit, reaps, the drain log and the checkpoint audit (fast admission §4.8) | planned |
+| `AuditorCommit` | The auditor's per-lease commit: what a member stores so another can carry on, under redelivery, takeover, a member that stalled, records stored twice or out of order, raises between a load and a commit, reaps, the drain log and the checkpoint audit (fast admission §4.8) | `AuditorCommit.code.toml` |
 | `KeyCapFence` | Adding a cap to a key while leases may hold its requests: the key-status version a grant carries, the owners' caches, the checkpoint that shows none of the key's holds open, and the condition on which Python enables the cap (fast admission §4.6) | planned |
-| `RecordHandover` | Who records one leased request whose settle's records the auditor writes: a settle that writes no intent, two bodies of one settle, a refund's intent and its drain, reaps, the reaper, a zero reap with a settle before or after it, the owner's adoption of the drain log, the auditor's write, and a crash at each step. The owner's read of the drain log is a step of its own, so a row logged after it loses to the ending, and the no-cost records are guarded by the authorization's `finalized_generation_id`, which retention does not delete. A variant tracks two heartbeats, so a reap records the lease's snapshot and not a newer one the row shows (`docs/design/fast-admission-terminals.md` §4.1 to §4.4) | planned |
+| `RecordHandover` | Who records one leased request whose settle's records the auditor writes: a settle that writes no intent, two bodies of one settle, a refund's intent and its drain, reaps, the reaper, a zero reap with a settle before or after it, the owner's adoption of the drain log, the auditor's write, and a crash at each step. The owner's read of the drain log is a step of its own, so a row logged after it loses to the ending, and the no-cost records are guarded by the authorization's `finalized_generation_id`, which retention does not delete. A variant tracks two heartbeats, so a reap records the lease's snapshot and not a newer one the row shows (`docs/design/fast-admission-terminals.md` §4.1 to §4.4) | `RecordHandover.code.toml` |
 | `SettleAnswers` | What the gateway is told about that request: §4.2's table from Python and from the edge, a finished answer only for the lease's winner and with the winner's facts once its rows are written or its record is staged and matches its row, only a refund told it is kept, and the gateway's copy held until a final answer, retried, and parked and replayed when its wire refuses the settle for good, even in a call that has not yet asked the lease, with no retry or passed-through request on that wire asking the lease, and a 404 once retention deleted the rows (§4.2, step 5) | planned |
-| `WinnerRepair` | How a won settle comes to be written: the stager, a record its subscription drops and a person publishes again, the auditor's batch on two nodes, which waits for the record and quarantines a bad one for a person, and the sweep of §4.1, which retires a lease only once its packs are done and no open row names it, checked again in the retiring transaction, with the edge's late insert fenced by the lease's retirement; a variant starts the row without its lease's id, for step 4's backfill; and a winner whose rows retention deleted before a pack worked again reached them, quarantined for a person, as is one whose record does not match its row (§4.1, §4.3, §4.4) | planned |
+| `WinnerRepair` | How a won settle comes to be written: the stager, a record its subscription drops and a person publishes again, the auditor's batch on two nodes, which waits for the record and quarantines a bad one for a person, and the sweep of §4.1, which retires a lease only once its packs are done and no open row names it, checked again in the retiring transaction, with the edge's late insert fenced by the lease's retirement; a variant starts the row without its lease's id, for step 4's backfill; and a winner whose rows retention deleted before a pack worked again reached them, quarantined for a person, as is one whose record does not match its row (§4.1, §4.3, §4.4) | `WinnerRepair.code.toml` |
 
 `docs/design/fast-admission-and-batched-settlement.md` §5.1 has the plan for
 the fast-admission specs.
@@ -30,6 +30,8 @@ python3 proofs/check_mutants.py --only TerminalOrder  # one spec's manifest
 python3 proofs/guard_sweep.py TerminalOrder           # sweep its guards again
 python3 proofs/guard_sweep.py --verify TerminalOrder  # check its guard table, as the
                                                       # `Proofs guard tables` workflow does
+python3 proofs/code_guards.py                         # check where the code has the guards
+python3 proofs/code_guards.py --plant TerminalOrder   # take each out of a copy of the code
 ```
 
 `TLC_WORKERS=4` lowers the worker count on a machine that is doing other
@@ -38,6 +40,11 @@ work.
 It needs a JVM (17 or later) and Python 3.11 or later. The model checker,
 `proofs/tla2tools.jar`, is in the repository, pinned by its sha256; the top of
 `check.sh` says how to move to another build.
+
+`code_guards.py --plant` runs the code's own tests, in a copy of the repository:
+it needs git, rsync, the Go of `fastpath/go.mod`, the project's Python with its
+test packages (`uv run python proofs/code_guards.py ...`), and a Spanner emulator
+whose address is in `SPANNER_EMULATOR_HOST`, for the places that say `emulator`.
 
 ## What every spec has
 
@@ -203,6 +210,26 @@ pair needs one of, the other 50 removed all together break nothing. That
 covers every claim in `two`, `lying` and `ahead`; in `again` and the main
 configuration, at 95 and 69 million states, the liveness claims were not
 checked. `KeyCapFence`'s 6 break nothing even when all are removed together. Before `RecordHandover` modeled the owner's read of the drain log, the staged record, the refused wire and heartbeats, 41 of its 43 did too, the claims' own fences being the guards that break one alone, removed together in a copy of its main configuration with one handler (34 million states), and all 43 together broke nothing in `three`; its guards since then, and those of `SettleAnswers` and `WinnerRepair`, which were split from it, have each been swept alone, not removed together. With the main configuration's two handlers that run passed 34 million states without finishing, and the properties that something happens at last, in `live` and `backfill`, were not checked with the guards removed together. Each of the other two broke a claim beside one more removed with it: `GiveUp`'s check that its intent is pending, with its check that the drain is asking, let the drain give up on an intent nobody wrote (`OnlySent`), and `Close`'s check that the owner is gone, with its check that the drain log is empty, let a lease whose owner is up close and end the request over a row it has not adopted (`AdoptsBeforeEnding`).
+
+## Where the code has them
+
+A guard that a claim rests on has to stand in the code, where the action does.
+`<Spec>.code.toml` has one or more `[[place]]` for each of a spec's guards whose
+row in the guard table names a claim: the file, the code that is the guard
+(`old`), the same without it (`new`), and the `test` that fails without it. A
+guard that no code of ours can break says what holds it (`outside`). A spec has
+such a table once its step is written.
+
+- `code_guards.py` checks, in seconds and on every pull request
+  (`tests/test_code_guards.py`), that each such guard has a place, that its code is
+  there exactly once, and that its test exists. So a change that moves a guard
+  moves its place with it.
+- `code_guards.py --plant` takes each out of a copy of the code and sees its test
+  fail, by name. The `Proofs code guards` workflow does that when a file that a
+  table names changes.
+- When a planted guard goes unnoticed, either no test covers it, and one is
+  written, or something else in the code holds it too: then both are one place,
+  taken out together.
 
 ## Ways a check proves nothing
 

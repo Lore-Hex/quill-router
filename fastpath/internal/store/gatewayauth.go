@@ -318,7 +318,11 @@ func (s *Store) InsertLeasedAuthorization(ctx context.Context, a gwauth.Authoriz
 	if checkLeasedRows(a, r) != nil {
 		return Failed, codes.InvalidArgument
 	}
-	deadline, stop := withTimeout(context.Background(), InsertDeadline)
+	limit := InsertDeadline
+	if s.insertDeadline > 0 {
+		limit = s.insertDeadline
+	}
+	deadline, stop := withTimeout(context.Background(), limit)
 	defer stop()
 	mutations := leasedMutations(a, r)
 	// The transaction's context ends when its goroutine is done with it, or
@@ -539,7 +543,11 @@ const (
 // NULL told from an empty string: a 200 is answered only for a row whose
 // content is ours.
 func (s *Store) readOurRow(a gwauth.AuthorizationRow) (rowUnderOurID, error) {
-	readCtx, cancel := withTimeout(context.Background(), ReadBackDeadline)
+	limit := ReadBackDeadline
+	if s.insertDeadline > 0 {
+		limit = s.insertDeadline
+	}
+	readCtx, cancel := withTimeout(context.Background(), limit)
 	defer cancel()
 	row, err := s.client.Single().ReadRowWithOptions(readCtx, "tr_gateway_authorization",
 		spanner.Key{a.AuthorizationID}, storedAuthorizationColumns, &spanner.ReadOptions{RequestTag: LeasedEdgeTag})

@@ -248,6 +248,22 @@ func TestTheFenceTickStoresS(t *testing.T) {
 		req.LastTick != 2 {
 		t.Fatalf("the commit with S: %+v", req)
 	}
+	// A later fence tick leaves the stored boundary unchanged, before and after commit.
+	if got, err := l.Apply(tick(3, fence.Add(3*time.Second)), published.Add(time.Second)); err != nil || got != Applied {
+		t.Fatalf("a later fence tick before commit: %v %v", got, err)
+	}
+	if req := l.Request(); req.Boundary == nil || *req.Boundary != (store.Boundary{S: 2, T: published}) {
+		t.Fatalf("a later fence tick moved S before commit: %+v", req)
+	}
+	if err := l.Committed(store.CommitResult{Ref: ref, NewVersion: 4, State: "draining"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := l.Apply(tick(4, fence.Add(4*time.Second)), published.Add(2*time.Second)); err != nil || got != Applied {
+		t.Fatalf("a later fence tick after commit: %v %v", got, err)
+	}
+	if req := l.Request(); l.Dirty() || req.Boundary != nil {
+		t.Fatalf("a later fence tick after commit set a new boundary: dirty=%v boundary=%+v", l.Dirty(), req.Boundary)
+	}
 }
 
 // TestAMemberBehindReadsTheLease: a tick for a lease the member loaded open
@@ -3253,4 +3269,69 @@ func TestLegacyToWrappedTransitionAndCapacity(t *testing.T) {
 	if got := runBatch(splitCap, false); got != 1 {
 		t.Fatalf("control: legacy commitAll at splitCap = %d commits, want 1", got)
 	}
+}
+
+// TestApplyRowRequiresLoadedWinners checks that a member refuses drain-log rows
+// until its stored winners are loaded, even after S is stored.
+func TestApplyRowRequiresLoadedWinners(t *testing.T) {
+	l := load(t, "open")
+	lease := loaded("draining").Lease
+	if err := l.Drained(lease); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := l.Apply(tick(1, fence.Add(time.Hour)), start); err != nil || got != Applied {
+		t.Fatalf("fence tick: %v %v", got, err)
+	}
+	if err := l.Committed(store.CommitResult{Ref: ref, NewVersion: 4, State: "draining"}); err != nil {
+		t.Fatal(err)
+	}
+	row := store.DrainRow{
+		AuthorizationID: "a", RecordID: "d1", Kind: "settle", Charge: 5, Estimate: 10,
+		Digest: sum("full d1"), Money: []byte(`{"m":1}`), Cause: "past_cutoff",
+	}
+	if err := l.ApplyRow(row); err == nil {
+		t.Fatal("ApplyRow succeeded before stored winners were loaded")
+	}
+	packs := []store.Pack{{CommitVersion: 1, Winners: []store.Winner{{AuthorizationID: "a", Kind: "refund", RecordID: "o1"}}}}
+	if err := l.LoadWinners(lease, packs); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.ApplyRow(row); err != nil {
+		t.Fatalf("ApplyRow after LoadWinners: %v", err)
+	}
+	if got := l.Request().Winners; len(got) != 0 {
+		t.Fatalf("drain row overwrote stored winner: %+v", got)
+	}
+}
+
+// TestDecidedHoldLeavesOpenHolds checks that deciding a hold removes it from
+// openHolds so it is not reaped later.
+func TestDecidedHoldLeavesOpenHolds(t *testing.T) {
+	t.Run("owner_terminal", func(t *testing.T) {
+		l := load(t, "open")
+		apply(t, l, Applied, hb(1, "a", 1, 10), settle(2, "a", 40, 0))
+		if holds := l.openHolds(); len(holds) != 0 {
+			t.Fatalf("open holds after owner settle: %+v", holds)
+		}
+	})
+	t.Run("drain_row", func(t *testing.T) {
+		l := load(t, "draining")
+		apply(t, l, Applied, hb(1, "a", 1, 10))
+		if got, err := l.Apply(tick(1, fence.Add(time.Hour)), start); err != nil || got != Applied {
+			t.Fatalf("fence tick: %v %v", got, err)
+		}
+		if err := l.Committed(store.CommitResult{Ref: ref, NewVersion: 4, State: "draining"}); err != nil {
+			t.Fatal(err)
+		}
+		row := store.DrainRow{
+			AuthorizationID: "a", RecordID: "d1", Kind: "settle", Charge: 5, Estimate: 10,
+			Digest: sum("full d1"), Money: []byte(`{"m":1}`), Cause: "past_cutoff",
+		}
+		if err := l.ApplyRow(row); err != nil {
+			t.Fatalf("ApplyRow: %v", err)
+		}
+		if holds := l.openHolds(); len(holds) != 0 {
+			t.Fatalf("open holds after drain settle: %+v", holds)
+		}
+	})
 }

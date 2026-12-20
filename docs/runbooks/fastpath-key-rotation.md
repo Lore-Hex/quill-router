@@ -96,6 +96,23 @@ when that key last sealed.
    that deploy has replaced every node, disable its version. Destroy a version
    only when no deploy would name it again.
 
+## The key that signs settle tickets
+
+A router signs the ticket of each `async-v1` settle with a key of its own
+(`TR_ASYNC_SETTLE_TICKET_PRIVATE_KEY_FILE`, `_KID`, `_ISSUER`), and verifies a ticket
+by that key and by those that `TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS` lists, as
+`{"<kid>":"<issuer>~<base64url key>"}`, the same text as the gateway's setting of that
+name (`docs/design/fast-admission-terminals.md`, section 5.1). To rotate it:
+
+1. List the next key in that setting of every gateway and every router, and wait
+   until each runs with it.
+2. Have the routers sign by the next key, and in the same change list the one it
+   replaces. Note the UTC time when the last router that signs by the old key stopped.
+3. Take the old key out of both lists, not sooner than 55 hours after that time.
+
+Nothing in the code keeps the 55 hours: a router takes a key for as long as it is
+listed, and refuses its tickets with a 401 from then on.
+
 ## Rolling back
 
 A rollback keeps the rules. Its nodes accept every key that has not yet met

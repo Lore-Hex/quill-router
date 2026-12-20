@@ -410,6 +410,27 @@ func TestTheOwnersAnswersToATerminal(t *testing.T) {
 	})
 }
 
+// TestLocalTerminalRefundsOnlyRefundKind checks that Local.Terminal decides a
+// refund only for a refund terminal, leaving open holds untouched on other
+// kinds or malformed settles.
+func TestLocalTerminalRefundsOnlyRefundKind(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		f := newLocal(t)
+		ctx := context.Background()
+		_, open := f.admit(t, OwnerAuthorize{Workspace: "ws-1", Estimate: 40, Boot: []byte("boot")})
+		if got := f.local.Terminal(ctx, OwnerTerminal{Lease: open.Lease, Auth: open.Auth, Kind: record.Settle, Charge: 1,
+			Digest: []byte("short")}); got.Status != Invalid {
+			t.Fatalf("malformed settle on open hold answered %+v, want Invalid", got)
+		}
+		if got := f.local.Terminal(ctx, OwnerTerminal{Lease: open.Lease, Auth: open.Auth, Kind: record.Reap}); got.Status != Invalid {
+			t.Fatalf("reap terminal on open hold answered %+v, want Invalid", got)
+		}
+		if got := f.local.Decided(ctx, OwnerDecided{Lease: open.Lease, Auth: open.Auth}); got.Status != Pending {
+			t.Fatalf("open hold was decided after non-refund terminals: %+v", got)
+		}
+	})
+}
+
 // TestAWinnerAcknowledgedPastTheCutoffIsRecorded: a terminal whose record
 // the log acknowledges after the owner's cutoff is Recorded, and the
 // lease's order decides it (§4.5).

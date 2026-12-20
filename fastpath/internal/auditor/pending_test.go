@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -684,6 +685,36 @@ func TestAPacksWorkIsDoneInItsOrder(t *testing.T) {
 	pack.WorkDoneAt = spanner.NullTime{Time: start, Valid: true}
 	if done, events, _, _, _ := run(func(*fakePending, *fakeTopic) {}); !done || len(events) != 0 {
 		t.Fatalf("a pack done already: %v %v", done, events)
+	}
+}
+
+// TestPendingDoSkipsACompletedPack checks that Pending.Do refuses to work a
+// pack whose work_done_at is already set even when its winners are valid.
+func TestPendingDoSkipsACompletedPack(t *testing.T) {
+	ctx := context.Background()
+	pack := store.Pack{
+		CommitVersion: 4,
+		WorkDoneAt:    spanner.NullTime{Time: start, Valid: true},
+		Winners: []store.Winner{
+			{AuthorizationID: "a", Kind: "settle", Charge: 40, Work: encoded(Work{V: 1, Digest: sum("a")})},
+		},
+	}
+	var events []string
+	s := &fakePending{events: &events, staged: true}
+	topic := &fakeTopic{events: &events, failAuth: map[string]bool{}}
+	p, err := NewPending(PendingConfig{
+		Store: s, Records: topic, Every: time.Hour, Limit: 1, Wait: time.Second,
+		Alert: func(auth, what string) { t.Errorf("unexpected alert %s: %s", auth, what) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, err := p.Do(ctx, store.LeaseRef{Workspace: "ws", LeaseID: "l"}, pack)
+	if len(events) != 0 {
+		t.Fatalf("completed pack was worked again: %v", events)
+	}
+	if !done || err != nil {
+		t.Fatalf("completed pack: done=%v err=%v", done, err)
 	}
 }
 
@@ -1507,6 +1538,160 @@ func TestASweepWorksLeasesAtOnceEachInItsOrder(t *testing.T) {
 		if !slices.Equal(failing.marked, failing.rows[:4]) {
 			t.Fatalf("the second page's read failed: %v worked, want the first page's, %v", failing.marked, failing.rows[:4])
 		}
+	})
+}
+
+// busyPackStore holds the first worker on target inside MarkPackDone until
+// releaseFirst closes, and records whether a second worker enters for target
+// while the first is still running.
+type busyPackStore struct {
+	PendingStore
+	pages        [][]store.PendingPack
+	target       store.LeaseRef
+	firstEntered chan struct{}
+	releaseFirst chan struct{}
+	enteredOnce  sync.Once
+
+	mu       sync.Mutex
+	pageIdx  int
+	inFlight int
+	overlap  bool
+}
+
+func (s *busyPackStore) PendingPacks(_ context.Context, after store.PendingPack, _ int) ([]store.PendingPack, error) {
+	if after != (store.PendingPack{}) {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := min(s.pageIdx, len(s.pages)-1)
+	s.pageIdx++
+	return s.pages[idx], nil
+}
+
+func (s *busyPackStore) LoadWinners(_ context.Context, ref store.LeaseRef) ([]store.Pack, time.Time, error) {
+	var packs []store.Pack
+	for _, v := range []int64{1, 2} {
+		packs = append(packs, store.Pack{
+			CommitVersion: v,
+			Winners: []store.Winner{
+				{AuthorizationID: fmt.Sprintf("%s/%d", ref.LeaseID, v), Kind: "refund", Work: encoded(Work{V: 1, Boot: boot})},
+			},
+		})
+	}
+	return packs, time.Time{}, nil
+}
+
+func (s *busyPackStore) WriteRecords(context.Context, []store.LeaseRecord) error { return nil }
+func (s *busyPackStore) DropStaged(context.Context, ...store.StagedKey) error    { return nil }
+
+func (s *busyPackStore) MarkPackDone(_ context.Context, ref store.LeaseRef, _ int64) (bool, error) {
+	if ref != s.target {
+		return true, nil
+	}
+	s.mu.Lock()
+	s.inFlight++
+	first := s.inFlight == 1
+	if s.inFlight > 1 {
+		s.overlap = true
+	}
+	s.mu.Unlock()
+	if first {
+		s.enteredOnce.Do(func() { close(s.firstEntered) })
+		<-s.releaseFirst
+	}
+	s.mu.Lock()
+	s.inFlight--
+	s.mu.Unlock()
+	return true, nil
+}
+
+// TestSweepDoesNotTakeBusyPackTwice checks that one node never works a busy
+// lease concurrently, either when the same lease appears twice in one sweep or
+// when a second sweep runs before an earlier sweep's worker finishes.
+func TestSweepDoesNotTakeBusyPackTwice(t *testing.T) {
+	l1 := store.LeaseRef{Workspace: "ws", LeaseID: "l1"}
+	l2 := store.LeaseRef{Workspace: "ws", LeaseID: "l2"}
+
+	t.Run("within_sweep", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			s := &busyPackStore{
+				pages:        [][]store.PendingPack{{{Ref: l1, CommitVersion: 1}, {Ref: l2, CommitVersion: 1}, {Ref: l1, CommitVersion: 2}}},
+				target:       l1,
+				firstEntered: make(chan struct{}),
+				releaseFirst: make(chan struct{}),
+			}
+			p, err := NewPending(PendingConfig{
+				Store: s, Records: &fakeTopic{}, Every: time.Hour, Limit: 10, Wait: time.Second, Workers: 3,
+				Alert: func(auth, what string) { t.Errorf("unexpected alert %s: %s", auth, what) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sweepDone := make(chan struct{})
+			go func() {
+				defer close(sweepDone)
+				p.sweepPacks(context.Background())
+			}()
+			<-s.firstEntered
+			synctest.Wait()
+			close(s.releaseFirst)
+			<-sweepDone
+			s.mu.Lock()
+			overlap := s.overlap
+			s.mu.Unlock()
+			if overlap {
+				t.Fatal("busy lease was taken by a second worker within the same sweep")
+			}
+		})
+	})
+
+	t.Run("across_sweeps", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			s := &busyPackStore{
+				pages:        [][]store.PendingPack{{{Ref: l1, CommitVersion: 1}}},
+				target:       l1,
+				firstEntered: make(chan struct{}),
+				releaseFirst: make(chan struct{}),
+			}
+			p, err := NewPending(PendingConfig{
+				Store: s, Records: &fakeTopic{}, Every: time.Hour, Limit: 10, Wait: time.Second, Workers: 2,
+				Alert: func(auth, what string) { t.Errorf("unexpected alert %s: %s", auth, what) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sweep1Done := make(chan struct{})
+			go func() {
+				defer close(sweep1Done)
+				p.sweepPacks(context.Background())
+			}()
+			<-s.firstEntered
+			synctest.Wait()
+			var sweep2Done chan struct{}
+			select {
+			case <-sweep1Done:
+				sweep2Done = make(chan struct{})
+				go func() {
+					defer close(sweep2Done)
+					p.sweepPacks(context.Background())
+				}()
+				synctest.Wait()
+			default:
+			}
+			close(s.releaseFirst)
+			<-sweep1Done
+			if sweep2Done != nil {
+				<-sweep2Done
+			}
+			synctest.Wait()
+			s.mu.Lock()
+			overlap := s.overlap
+			s.mu.Unlock()
+			if overlap {
+				t.Fatal("busy pack was taken by a second sweep before the earlier worker finished")
+			}
+		})
 	})
 }
 
