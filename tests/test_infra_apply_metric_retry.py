@@ -9,8 +9,8 @@ again, runs every guard on the new plan and applies once more.
 The classifier is run on outputs shaped like Terraform's, with colour and
 without, whole and cut short. The apply step is run verbatim, with a fake
 terraform, a fake sleep and a fake python3 that records each guard and the
-plan it read (the classifier itself runs for real), and once with a tee that
-fails partway.
+plan that it stands before (the classifier itself runs for real), and once
+with a tee that fails partway.
 """
 
 from __future__ import annotations
@@ -213,7 +213,7 @@ def log(*entry):
 
 if args == ["src/infra/tools/check_metric_propagation_failure.py"]:
     log("classify")
-    os.execv(sys.executable, [sys.executable, *args])
+    os.execv(sys.executable, [sys.executable, "-B", *args])
 if args == ["src/scripts/deploy/check_apply_is_of_main.py", "src", "example-owner/example-repository"]:
     # The one guard that reads no plan: it asks the checkout. The plan it
     # stands before is the last that was made.
@@ -278,7 +278,8 @@ def run_apply_step(
     for name, source in fakes:
         (tmp_path / f"fake_{name}.py").write_text(source, encoding="utf-8")
         wrapper = bin_dir / name
-        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{tmp_path / f"fake_{name}.py"}" "$@"\n')
+        # No bytecode beside an interpreter's own files, from a stand-in or from what it starts.
+        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B "{tmp_path / f"fake_{name}.py"}" "$@"\n')
         wrapper.chmod(0o700)
     script = tmp_path / "apply.sh"
     script.write_text(str(step["run"]), encoding="utf-8")

@@ -92,45 +92,54 @@ each plan is made, a run whose `infra/**` or `markets.json` is not then what
 main has: a run of an earlier commit that waited, or that somebody started
 again, does not apply its plan. It is the first check of a plan, before the
 one against deletions and those of a restricted release (`[...-only]` in the
-title of the pushed commit), which can refuse such a plan as well and look
-for nothing.
+title of the pushed commit).
 
-A run that this check refuses starts no new run. The later change's push
-started a run of its own, main's own run: the newest run of the workflow that
-a push to main started, where that run's commit has at these paths what main
-has. Before it ends, the refused run looks for that run, because it may never
-apply what main has: it may have lost the one waiting place of the workflow's
-concurrency group to a later run, or have ended at a lock. If main's own run
-has ended otherwise than in success, the refused run starts it again (`gh run
-rerun`). If it has not ended, it comes to this check itself, and if it ended
-in success it has applied what main has: nothing is started. A run that is
-started again is of the commit that it was of and by the push that it was by,
-so a restricted release's own run is restricted again, by its title, however
-often it is started: this check starts nothing that a title does not restrict
-as before.
+A run that this check refuses starts no other run, and neither does one that
+could not read main: each ends as failed, and says what a person does. What
+main has at these paths is applied by main's own run, the run of this
+workflow that the push of main's newest commit that changed them started. In
+a clone that has main's history (`git fetch origin main`), that commit is
 
-Where no run of what main has is listed, nothing is started and the refusal
-says so. GitHub lists a run some time after its push, and a push can make
-none (`[skip ci]` in its message). What main has is applied then as it was
-before this check: by the push's own run once it is there, or by the next
-push or a dispatch by hand (`gh workflow run infra-apply.yml --ref main -f
-operation=terraform`), neither of which the title of an earlier push
-restricts.
+    git log -1 --format=%H origin/main -- infra sites/token-exchange/markets.json
+
+and its run, with how it ended, is
+
+    gh run list --repo Lore-Hex/quill-router --workflow infra-apply.yml --event push --commit COMMIT
+
+A run that ended in success has applied what main has. One that has not ended
+may still: look again when it has, since a run that waits can lose the one
+waiting place of the workflow's concurrency group to a later run, and one
+that runs can end at a lock. One that ended otherwise is started again, by its
+id (`gh run rerun ID --repo Lore-Hex/quill-router`, or "Re-run all jobs" on
+its page). A run that is started again is of the commit that it was of and by
+the push that it was by, so a restricted release's own run is restricted
+again, by its title, however often it is started.
+
+No other run is started again for this. The run of an earlier push is of an
+earlier commit, whose title restricts other changes or none, also where its
+files at these paths are the same as main's now: main can come back to what
+an earlier commit had. And a run of a commit from before this check does not
+ask it. Main's newest commit that changed these paths has the check, since
+the change that added the check changed them.
+
+Where that commit has no run, since GitHub lists a run some time after its
+push and a push can make none (`[skip ci]` in its message), what main has is
+applied as it was before this check: by that push's run once it is there, or
+by the next push or a dispatch by hand (`gh workflow run infra-apply.yml
+--ref main -f operation=terraform`), neither of which the title of an earlier
+push restricts.
 
 A restricted release is merged once what was merged before it at these paths
-is applied. A run of an earlier change that comes to this check after the
-release is merged is refused, the earlier change is then in the release's
-plan, and the release's own check can refuse that plan: nothing is applied
-until a later push or a dispatch by hand applies main, as when a restricted
-release's check refuses for any other reason.
+is applied. While an earlier change is not applied, a run of it that comes to
+this check after the release is merged is refused, that change is in the
+release's plan, and the release's own check can refuse the plan: nothing is
+applied until a later push or a dispatch by hand applies main, as when a
+restricted release's check refuses for any other reason.
 
-A run can also end with nothing applied and nothing looked for: before its
-plan is made, because another apply holds the state's lock or a provider
-fails, or at this check, because main could not be read. When what stopped it
+A run can also end with nothing applied before its plan is made, because
+another apply holds the state's lock or a provider fails. When what stopped it
 is over, see whether a run of main as it is now has applied or waits. If none
-has, start main's own run again, by its id (`gh run rerun ID --repo
-Lore-Hex/quill-router`, or "Re-run all jobs" on its page): it is restricted
-as it was.
+has, start main's own run again, as above.
 
 Updates still need review of the
 whole plan. A pull request that changes
