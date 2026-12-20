@@ -824,12 +824,14 @@ with, so no setting changes one that is open. Whom new marks go to is
    value):
 
    ```bash
-   sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\0' '\n' | awk 'BEGIN { split("-roles -address -region -database -project -key-secret -topics", want, " ") } NR % 2 == 0 && NR <= 14 && $0 != want[NR / 2] { bad = 1 } /write-settles/ { print; n++; at = NR; ok = ($0 == "-write-settles") } END { exit !(n == 1 && ok && at == 16 && !bad) }'
+   sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\n\0' '\r\n' | awk 'BEGIN { split("-roles -address -region -database -project -key-secret -topics", want, " ") } NR % 2 == 0 && NR <= 14 && $0 != want[NR / 2] { bad = 1 } /write-settles/ { print; n++; at = NR; ok = ($0 == "-write-settles") } END { exit !(n == 1 && ok && at == 16 && !bad) }'
    ```
 
    A flag that takes a value takes the next argument whatever that is, so a
    `-write-settles` in another place can be a value that some flag took, and
-   writes nothing. `tests/test_fastpath_marked_settles_fleet.py` holds the
+   writes nothing. An argument ends at its NUL, so a line's end within one is
+   made a carriage return before the NULs are made lines' ends: it begins no
+   argument of its own. `tests/test_fastpath_marked_settles_fleet.py` holds the
    unit to the same lines, and the pinned release to reading them so.
 
 3. The routers of every region roll out with `TR_FASTPATH_MARKED_SETTLES` and
@@ -918,8 +920,14 @@ that.
    close-off's last read was made: a row that the auditor wrote before E is in
    the window in which its pack was done, which may be a later one.
 3. *They were written in time.* By the same command, over the windows that
-   count, the sum of `over_30s` less `short_over_30s` (its `late`) is no more
-   than a hundredth of N, and `over_2m` and `untimed` are 0 in each.
+   count, its `late` is no more than a hundredth of N, and `over_2m` and
+   `untimed` are 0 in each. A window's part of `late` is the most full records
+   that any one of its lines shows for certain to have been ready after 30
+   seconds, a line that is not complete too: `over_30s` less `short_over_30s`,
+   and less the settles that a reading which stopped had timed and had not yet
+   said of whether their record is short (`settles` less `compared`,
+   `record_missing`, `row_missing` and `short`), each of which is taken for a
+   late short one. A later line that shows fewer takes nothing back.
    A pack is done only once its marked settles' rows are written, so one written
    late is in `over_30s`. So is any other late settle with a full record, and
    one of the time after E: the sum holds the marked ones to the 99% that the
@@ -1061,8 +1069,9 @@ with S the start and E the end:
      --through 2026-12-21T12:31:00Z --of 1000 windows.txt
    ```
 
-   Each window counts once, by the last of its lines that say
-   `complete=true`; what is wrong is summed over them all, and what there is of
+   Each window counts once: its late records by the line that shows the most
+   of them for certain, as 3 says, and everything else by the last of its
+   lines that say `complete=true`; what is wrong is summed over them all, and what there is of
    a day, the settles compared and those timed, over the windows before E
    alone. It exits 0, or says what does not hold: a window with no complete
    line, a settle that differed, missed its record or its row, was untimed or
@@ -1158,9 +1167,16 @@ and in this order:
 2. An hour after T, run the census with that T until it exits 0 with `-yes`
    ("Running the lease census"). Its floors refuse an insert that a paused
    process could still make. No ticket of a marked row is left by then either.
-3. Wait until no marked row is open (the count above is 0). A row in
-   `tr_lease_quarantine` stays open until it is written: mend it first
-   (`fastpath-alerts.md`, `settle_quarantined`).
+3. Wait until no marked row is open (the count above is 0). That count is of
+   authorizations, and it is not the quarantine's. A settle that the auditor
+   kept in `tr_lease_quarantine` holds the count above 0 only while its
+   authorization is open and marked: mend that one first (`fastpath-alerts.md`,
+   `settle_quarantined`). One kept as `usage_unbooked` has its rows written and
+   its authorization settled, and only its key's usage is not booked. One kept
+   as `row_missing` has no authorization, and one kept as
+   `row_settled_otherwise` has a settled one. None of those is in the count,
+   or in 4's, and the close-off of 7 passes with them there: 7 reads the table
+   itself.
 4. Wait until no follow-up waits:
 
    ```bash
@@ -1266,6 +1282,29 @@ and in this order:
    tests that hold the unit's flags change with the unit. The unit goes back
    and the binary does not: the nodes are made anew from the startup script
    without the flag, with the pin as it is.
+
+   Every settle that was kept is accounted for before the nodes change. After
+   R, read `tr_lease_quarantine` whole, a page at a time by its key, with `""`
+   for AFTER and then the last id of the page before, until a page has fewer
+   than a hundred rows:
+
+   ```bash
+   AFTER=""
+   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \
+     --project=quill-cloud-proxy --priority=low --timeout=10s \
+     --sql="SELECT authorization_id, reason, quarantined_at FROM tr_lease_quarantine WHERE authorization_id > '$AFTER' ORDER BY authorization_id LIMIT 100"
+   ```
+
+   The table holds nothing while all is well. Every pack that waited when the
+   count read 0 had its work done by R, so what that work kept is in this
+   read. Each entry is taken as its `settle_quarantined` says
+   (`fastpath-alerts.md`), one at a time, and written down with its reason and
+   what was done, before a node without the flag is made: such a node knows
+   nothing of the table, so nothing tells of an entry again, and none goes by
+   itself. An entry that a person mended can stay in the table; one that is
+   not written down so cannot. The table is read the same way once more, ten
+   minutes after the last node with the flag is off, for what was kept in
+   between, and has no entry that is not written down.
 
    No node and no load generator is given a release from before the mark by
    this runbook, at any time after the first mark. Such a release opens no

@@ -158,9 +158,14 @@ DAY_NEED = 1000
 HELD_BACK_NEED = 10
 # Cloud Monitoring: a whole answer says nothing under these.
 NOT_WHOLE = ("nextPageToken", "executionErrors", "unreachable")
+# What each of them is in an answer that is whole and has it all the same: empty, and of its kind.
+NOT_WHOLE_EMPTY: tuple[Any, ...] = ("", [], [])
 # The members of a time series of an answer.
 SERIES_MEMBERS = frozenset({"metric", "metricKind", "points", "resource", "valueType"})
 AGE_METRIC = "pubsub.googleapis.com/subscription/oldest_unacked_message_age"
+# What Cloud Monitoring says the values of that metric's answer are: seconds.
+# An answer of series whose units differ, or that have none, says another.
+AGE_UNIT = "s"
 # docs/runbooks/fastpath-deploy.md: production project in the monitoring URL.
 AGE_PROJECT = "quill-cloud-proxy"
 # The close-off's read of the store: its columns, their Spanner type codes, and
@@ -650,6 +655,12 @@ def read_store(text: str, what: str) -> Waiting:
     for name in STORE_NOT_WHOLE:
         if name in data:
             raise Refused(f"{what}: not a whole result: it has {name}")
+    # The command's answer for the read has its metadata, and its rows if it
+    # has any. Anything else beside them, whatever it is called, is of an
+    # answer that is not the whole result of that read.
+    extra = sorted(set(data) - {"metadata", "rows"})
+    if extra:
+        raise Refused(f"{what}: not a whole result: it has {extra[0]}, which the read's answer has not")
     metadata = data.get("metadata")
     row_type = metadata.get("rowType") if isinstance(metadata, dict) else None
     fields = row_type.get("fields") if isinstance(row_type, dict) else None
@@ -728,12 +739,17 @@ def close_age(data: Any, *, end: dt.datetime, project: str = AGE_PROJECT) -> dic
         raise Refused("the project name is empty")
     if not isinstance(data, dict):
         raise Refused("the answer is not a JSON object")
-    for name in NOT_WHOLE:
-        if data.get(name):
+    for name, empty in zip(NOT_WHOLE, NOT_WHOLE_EMPTY, strict=True):
+        # Empty and of its kind, or not there: a 0 or a null in its place is no answer of the query's.
+        if name in data and (type(data[name]) is not type(empty) or data[name] != empty):
             raise Refused(f"the answer is not whole: it has {name}")
     extra = sorted(set(data) - {"timeSeries", "unit", *NOT_WHOLE})
     if extra:
         raise Refused(f"the answer has {extra[0]}, which a whole answer of the query has not")
+    # An age is compared with a time in seconds, so the answer has to say that
+    # its values are seconds: two of another unit are not two seconds.
+    if data.get("unit") != AGE_UNIT:
+        raise Refused(f"the answer does not say that its ages are seconds: its unit is not {AGE_UNIT!r}")
     series = data.get("timeSeries")
     if not isinstance(series, list) or len(series) != 1 or not isinstance(series[0], dict):
         raise Refused("the answer is not one time series")

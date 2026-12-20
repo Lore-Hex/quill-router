@@ -90,11 +90,16 @@ def _nodes(tf: str) -> list[str]:
     instance's map, quoted or bare, with nothing after its closing brace but a
     comment."""
     opens, closes = "\n  for_each = {\n", "\n  }\n"
+    # A block comment can hold a brace, a line's end, a map, or the instance itself, and what
+    # it holds is no Terraform: the file has none, wherever one would be.
+    assert "/*" not in tf and "*/" not in tf, "a block comment in the Terraform of the nodes"
     heads = list(re.finditer(r'^resource "google_compute_instance" "fastpath_node" \{\n', tf, re.MULTILINE))
     assert len(heads) == 1, "no unique instance of the nodes"
     resource = tf[heads[0].start() :]
     resource = resource[: resource.index("\n}\n") + 1]
     assert resource.count(opens) == 1 and closes in resource[resource.index(opens) :], "no map of nodes"
+    # The map that is read is the instance's only for_each, however another were written.
+    assert len(re.findall(r"^[ \t]*for_each\b", resource, re.MULTILINE)) == 1, "the instance has not one for_each"
     block = resource[resource.index(opens) + len(opens) - 1 :]
     block = block[: block.index(closes)]
     # A block comment can hold a brace and a line's end: none is read here.
@@ -122,10 +127,17 @@ def _assert_command_takes_the_units_flags(source: str) -> None:
     """In the command's main.go each flag that the unit passes before
     -write-settles takes a value, and -write-settles is a bool, off unless it
     is passed."""
+    # A declaration in a comment declares nothing, and a flag that is declared twice is the
+    # second's. So the source has no block comment, each flag's name is in it once, and
+    # that once is a statement of its own: nothing but the line's tab is before it.
+    assert "/*" not in source and "*/" not in source, "a block comment in the command's source"
     for name in VALUE_FLAGS:
-        declared = re.findall(rf'\bflag\.String(?:Var)?\((?:&[\w.]+, )?"{re.escape(name)}",', source)
+        assert source.count(f'"{name}"') == 1, f'"{name}" is not in the command\'s source once'
+        declared = re.findall(
+            rf'^\t(?:\w+ := )?flag\.String(?:Var)?\((?:&[\w.]+, )?"{re.escape(name)}",', source, re.MULTILINE)
         assert len(declared) == 1, f"-{name} is not declared once as a flag that takes a value"
-    assert source.count('flag.BoolVar(&cfg.WriteSettles, "write-settles", false,') == 1, (
+    assert source.count('"write-settles"') == 1, '"write-settles" is not in the command\'s source once'
+    assert len(re.findall(r'^\tflag\.BoolVar\(&cfg\.WriteSettles, "write-settles", false,$', source, re.MULTILINE)) == 1, (
         "-write-settles is not declared once as a bool that is off by default"
     )
 
@@ -160,6 +172,19 @@ def test_the_nodes_are_read_as_terraform_has_them() -> None:
     quoted = '    "tr-fastpath-19" = { zone = "us-central1-a" } # primary\n'
     bare = '    tr-fastpath-18 = { zone = "us-central1-b" } // secondary\n'
     assert _nodes(head + quoted + "    # A note.\n" + bare + tail) == ["tr-fastpath-19", "tr-fastpath-18"]
+    # The reviewed map in a block comment, and the instance made of another.
+    other = '  for_each = tomap({\n    "tr-fastpath-17" = { zone = "us-central1-a" }\n  })\n'
+    hidden = 'resource "google_compute_instance" "fastpath_node" {\n  /*\n  for_each = {\n' + quoted + "  }\n  */\n"
+    for wrong in (
+        hidden + other + "\n  name = each.key\n}\n",
+        # The same with no block comment: two for_each in the instance.
+        head + quoted + "  }\n" + other + "\n  name = each.key\n}\n",
+        # A block comment before the instance, or after it.
+        "/* a note */\n" + head + quoted + tail,
+        head + quoted + tail + "/*\n" + head + quoted + tail + "*/\n",
+    ):
+        with pytest.raises(AssertionError):
+            _nodes(wrong)
     for wrong in (
         head + tail,
         head + quoted + '    "tr-other-1" = { zone = "us-central1-a" }\n' + tail,
@@ -235,6 +260,21 @@ def test_the_commands_flags_are_read_as_main_declares_them() -> None:
         main.replace('flag.BoolVar(&cfg.WriteSettles, "write-settles", false,', 'flag.BoolVar(&cfg.WriteSettles, "write-settles", true,', 1),
         main.replace('flag.BoolVar(&cfg.WriteSettles, "write-settles", false,', 'flag.StringVar(&cfg.WriteSettles, "write-settles", "",', 1),
         main.replace('topics := flag.String("topics",', 'topics := flag.String("topic",', 1),
+        # The reviewed declaration in a comment, and the flag given to nothing that the service reads.
+        main.replace('\tflag.BoolVar(&cfg.WriteSettles, "write-settles", false,',
+                     '\t// flag.BoolVar(&cfg.WriteSettles, "write-settles", false,\n'
+                     '\tflag.BoolVar(new(bool), "write-settles", false,', 1),
+        main.replace('\tflag.BoolVar(&cfg.WriteSettles, "write-settles", false,',
+                     '\t/*\n\tflag.BoolVar(&cfg.WriteSettles, "write-settles", false,\n\t*/\n'
+                     '\tflag.BoolVar(new(bool), "write-settles", false,', 1),
+        main.replace('\tflag.BoolVar(&cfg.WriteSettles, "write-settles", false,',
+                     '\tflag.BoolVar(new(bool), "write-settles", false, "")\n'
+                     '\tflag.BoolVar(&cfg.WriteSettles, "write-settles", false,', 1),
+        main.replace('\tflag.BoolVar(&cfg.WriteSettles, "write-settles", false,',
+                     '\tif false { flag.BoolVar(&cfg.WriteSettles, "write-settles", false,', 1),
+        # One of the seven, the same way: a bool where the unit gives a value.
+        main.replace('\tflag.StringVar(&cfg.Region, "region",',
+                     '\t// flag.StringVar(&cfg.Region, "region",\n\tflag.BoolVar(new(bool), "region", false, "") //', 1),
     ):
         assert wrong != main
         with pytest.raises(AssertionError):
@@ -289,6 +329,10 @@ def test_the_runbooks_live_flag_check_reads_the_flag_in_its_place(tmp_path: Path
     assert len(blocks) == 1, blocks
     command = blocks[0]
     assert "\n" not in command and command.startswith(f"{_LIVE_CMDLINE_PREFIX} | "), command
+    # Arguments end at their NULs, and a line's end within one is made a carriage return
+    # before the NULs are made lines' ends, so it ends no line of awk's.
+    assert command.startswith(f"{_LIVE_CMDLINE_PREFIX} | tr '\\n\\0' '\\r\\n' | awk '"), command
+    assert command.count(" | ") == 2
     # The check's flags and place are the unit's.
     assert f'split("{" ".join("-" + name for name in VALUE_FLAGS)}", want, " ")' in command
     assert f"NR <= {2 * len(VALUE_FLAGS)} " in command and f"at == {2 * len(VALUE_FLAGS) + 2} " in command
@@ -329,16 +373,26 @@ def test_the_runbooks_live_flag_check_reads_the_flag_in_its_place(tmp_path: Path
          [flag, "auditor,write-settles"]),
         ("no flag", [*head, *tail], False, []),
         ("empty", [], False, []),
+        # A line's end within an argument ends no argument: the value of -topics is one, to its NUL.
+        ("the name after a line's end in a value", [*head[:14], "settle-log,records\n-write-settles", "-topics",
+                                                     "settle-log,records", *tail], False,
+         ["settle-log,records\r-write-settles"]),
+        ("the flag with a line's end after it", [*head, "-write-settles\n", *tail], False, ["-write-settles\r"]),
+        ("a line's end in a value before it", [*head[:4], "us-central1\nx", *head[5:], flag, *tail], True, [flag]),
+        ("a line's end and a flag's name in a value before it",
+         [*head[:2], "admission\n-address", *head[3:], flag, *tail], True, [flag]),
     ]
     for label, argv, passes, expected_lines in cases:
         cmdline = tmp_path / f"{len(list(tmp_path.iterdir()))}.cmdline"
         cmdline.write_bytes(b"".join(arg.encode("utf-8") + b"\0" for arg in argv))
+        # Its output is read as the bytes that it wrote: read as text, a carriage return is a line's end.
         ran = subprocess.run(  # noqa: S603 - the runbook's own one-line live check on a temp cmdline
-            ["bash", "-c", check_command], capture_output=True, text=True, check=False,  # noqa: S607
+            ["bash", "-c", check_command], capture_output=True, check=False,  # noqa: S607
             env={"PATH": os.environ["PATH"], "CMDLINE": str(cmdline)},
         )
-        assert (ran.returncode == 0) is passes, (label, ran.returncode, ran.stdout, ran.stderr)
-        assert ran.stdout.splitlines() == expected_lines, (label, ran.stdout)
+        printed = ran.stdout.decode("utf-8")
+        assert (ran.returncode == 0) is passes, (label, ran.returncode, printed, ran.stderr)
+        assert printed == "".join(line + "\n" for line in expected_lines), (label, printed)
 
     missing = tmp_path / "missing.cmdline"
     ran = subprocess.run(  # noqa: S603 - the runbook's own one-line live check when /proc/PID/cmdline cannot be read
@@ -352,6 +406,8 @@ def test_the_runbooks_live_flag_check_reads_the_flag_in_its_place(tmp_path: Path
         "it prints every argument of the running command that has `write-settles` in it, and exits nonzero "
         "unless there is one, the bare `-write-settles`, in the place that the unit gives it: after the seven "
         "flags that the unit passes before it, each with its value",
+        "An argument ends at its NUL, so a line's end within one is made a carriage return before the NULs are "
+        "made lines' ends: it begins no argument of its own.",
         "A flag that takes a value takes the next argument whatever that is, so a `-write-settles` in another "
         "place can be a value that some flag took, and writes nothing.",
     ):

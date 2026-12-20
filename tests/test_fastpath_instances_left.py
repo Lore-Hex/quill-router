@@ -100,6 +100,14 @@ def test_only_the_serving_revisions_have_instances(tmp_path: Path, capsys: pytes
     whole = {**_response(), **{name: empty for name, empty in zip(instances_left.NOT_WHOLE, ("", [], []), strict=True)}}
     assert _run(tmp_path, whole) == 0
     assert json.loads(capsys.readouterr().out) == {"faults": [], "left": [], "serving": 5}
+    assert instances_left.NOT_WHOLE_EMPTY == ("", [], [])
+    # Empty, and of its kind: anything else in its place is refused, a nothing of another kind too.
+    for name, wrongs in zip(instances_left.NOT_WHOLE, ((0, None, False, [], {}, "t"), (0, None, False, "", {}, [{}]),
+                                                        (0, None, False, "", {}, ["r"])), strict=True):
+        for wrong in wrongs:
+            assert _run(tmp_path, {**_response(), name: wrong}) == 2
+            said = capsys.readouterr()
+            assert said.out == "" and f"not whole: it has {name}" in said.err
 
 
 def test_an_instance_of_a_revision_before_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -263,6 +271,11 @@ def _spoiled(change: Any) -> dict[str, Any]:
     # A member named twice: which of the two a reader takes is the reader's choice.
     json.dumps(_response())[:-1] + ', "timeSeries": []}',
     json.dumps(_response()).replace('"int64Value": "2"', '"int64Value": "0", "int64Value": "2"', 1),
+    # The answer says what its values are: counts, as production's does.
+    {**_response(), "unit": "s"},
+    {name: value for name, value in _response().items() if name != "unit"},
+    {**_response(), "unit": "{not_a_unit}"},
+    {**_response(), "unit": 1},
 ], ids=["page", "errors", "unreachable", "empty", "no series", "series not object", "twice", "no revision",
         "no labels", "no points", "two points of one time", "two points of one time fractional", "no interval",
         "no count", "two value members", "number", "negative", "after", "before interval", "at start",
@@ -273,13 +286,27 @@ def _spoiled(change: Any) -> dict[str, Any]:
         "no valueType", "an error beside samples", "another member", "a state's instances", "metric labels",
         "another resource label", "another resource member", "another series member", "no project",
         "another project", "a full-width count", "a zero before a count", "ten digits", "a full-width time",
-        "list", "not json", "two lists", "two counts"])
+        "list", "not json", "two lists", "two counts", "seconds", "no unit", "not a unit", "unit a number"])
 def test_an_answer_that_is_not_whole_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], response: Any,
 ) -> None:
     assert _run(tmp_path, response) == 2
     said = capsys.readouterr()
     assert said.out == "" and said.err.startswith("refused: ")
+
+
+def test_the_answer_says_that_its_values_are_counts(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Cloud Monitoring says what the values of an answer are, and says of
+    series whose units differ that there is none. A count of instances is a
+    bare number: an answer that says seconds, or nothing, is of something else."""
+    assert _response()["unit"] == instances_left.UNIT == "1"
+    assert _run(tmp_path, _response()) == 0
+    capsys.readouterr()
+    without = {name: value for name, value in _response().items() if name != "unit"}
+    for response in (without, *({**_response(), "unit": unit} for unit in ("s", "{not_a_unit}", "", "1 ", "By", None, 1))):
+        assert _run(tmp_path, response) == 2
+        said = capsys.readouterr()
+        assert said.out == "" and "does not say that its values are counts" in said.err
 
 
 def test_an_answer_that_counts_a_part_of_the_instances_is_refused(
@@ -419,6 +446,35 @@ def test_the_runbook_asks_for_what_this_reads() -> None:
     assert 'interval.startTime=$START' in step and 'interval.endTime=$END' in step
     assert 'scripts/fastpath/instances_left.py --serving serving.txt --after "$DEPLOYED" --start "$START" --end "$END"' in step
     assert "jq" not in step
+    # The query is held whole. A predicate more in its filter (of the instances' state, or
+    # against a revision) leaves series out before they are summed, and the answer has the
+    # same members as one that left none out: nothing in it shows what was not counted.
+    blocks = [block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", step, re.MULTILINE | re.DOTALL)
+              if "instances_left.py" in block]
+    assert len(blocks) == 1
+    lines = [line.strip() for line in blocks[0].splitlines() if line.strip()]
+    assert re.fullmatch(r"DEPLOYED=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", lines[0])
+    assert lines[1] == (
+        "read -r START END < <(python3 -c 'import datetime as d; now = d.datetime.now(d.timezone.utc); "
+        'print(*((now - d.timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ") for m in (15, 5)))\')')
+    assert lines[2:] == [
+        'curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \\',
+        f"https://monitoring.googleapis.com/v3/projects/{instances_left.PROJECT}/timeSeries \\",
+        f"--data-urlencode 'filter=metric.type=\"{instances_left.METRIC}\" AND "
+        "resource.labels.service_name=one_of(\"trusted-router\",\"trusted-router-settle-drain\")' \\",
+        '--data-urlencode "interval.startTime=$START" \\',
+        '--data-urlencode "interval.endTime=$END" \\',
+        "--data-urlencode 'aggregation.alignmentPeriod=60s' \\",
+        "--data-urlencode 'aggregation.perSeriesAligner=ALIGN_MAX' \\",
+        "--data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \\",
+        "--data-urlencode 'aggregation.groupByFields=resource.labels.service_name' \\",
+        "--data-urlencode 'aggregation.groupByFields=resource.labels.location' \\",
+        "--data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \\",
+        '| python3 scripts/fastpath/instances_left.py --serving serving.txt --after "$DEPLOYED" --start "$START" '
+        '--end "$END"',
+    ]
+    # The services of the filter are the ones whose revisions the loop prints.
+    assert {service for service, _ in PLACES} == {"trusted-router", "trusted-router-settle-drain"}
     # The two ends are of one reading of the clock, ten minutes apart: read
     # twice, they could be a second less.
     assert step.count("datetime.now") == 1 and "for m in (15, 5)" in step

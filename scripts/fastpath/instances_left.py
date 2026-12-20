@@ -42,6 +42,8 @@ from typing import Any, TextIO
 INSTANT = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
 POINT_TIME = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z")
 METRIC = "run.googleapis.com/container/instance_count"
+# What Cloud Monitoring says the values of that metric's answer are: a count.
+UNIT = "1"
 # docs/runbooks/fastpath-deploy.md: production's project in the monitoring URL.
 PROJECT = "quill-cloud-proxy"
 RESOURCE = "cloud_run_revision"
@@ -50,6 +52,8 @@ NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 # failed, or a scoped location could not be queried. A whole response leaves
 # all three absent or empty.
 NOT_WHOLE = ("nextPageToken", "executionErrors", "unreachable")
+# What each of them is in an answer that is whole and has it all the same: empty, and of its kind.
+NOT_WHOLE_EMPTY: tuple[Any, ...] = ("", [], [])
 # The members of a time series of an answer, and the labels that the runbook's
 # query sums by. Cloud Monitoring adds the project's.
 SERIES_MEMBERS = frozenset({"metric", "metricKind", "points", "resource", "valueType"})
@@ -139,12 +143,18 @@ def read_response(
     expected = _interval_minutes(start, end)
     if not isinstance(data, dict):
         raise Refused("the response is not a JSON object")
-    for name in NOT_WHOLE:
-        if data.get(name):
+    for name, empty in zip(NOT_WHOLE, NOT_WHOLE_EMPTY, strict=True):
+        # Empty and of its kind, or not there: a 0 or a null in its place is no answer of the query's.
+        if name in data and (type(data[name]) is not type(empty) or data[name] != empty):
             raise Refused(f"the response is not whole: it has {name}")
     extra = sorted(set(data) - {"timeSeries", "unit", *NOT_WHOLE})
     if extra:
         raise Refused(f"the response has {extra[0]}, which a whole answer of the query has not")
+    # Cloud Monitoring says what the values of an answer are. A count of
+    # instances is a bare number; series of other or of differing units are
+    # another answer.
+    if data.get("unit") != UNIT:
+        raise Refused(f"the response does not say that its values are counts: its unit is not {UNIT!r}")
     series = data.get("timeSeries")
     if not isinstance(series, list) or not series:
         raise Refused("the response has no time series: nothing was read")

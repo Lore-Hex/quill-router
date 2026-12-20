@@ -1093,14 +1093,32 @@ def test_the_packs_of_the_first_read_have_all_been_done_by_the_last() -> None:
     _read(["undecided", "workspace-1", "lease-1", "gwa-1", "7"]),
     _read(_waits("lease-1", 7), _waits("lease-1", 7)),
     _read(_waits("lease-1", 7))[:-1] + ', "rows": []}',                   # a member named twice
+    _read(partial=True),                                                  # a member that the read's answer has not
+    _read(errors=[{"code": 4}]),
+    _read(Rows=[_undecided("lease-1")]),
+    _read(_waits("lease-1", 7), warnings=[]),
 ], ids=["empty", "cut", "a list", "no columns", "null metadata", "null rowType", "four columns", "another order",
         "queryPlan stats", "queryStats", "empty stats", "top queryPlan", "values", "chunkedValue", "resumeToken",
         "last", "nextPageToken", "error", "rows", "short row", "another kind", "no workspace", "no lease",
         "no version", "waiting with auth", "a number", "leading zero", "double zero", "plus sign", "negative",
-        "int64 overflow", "no authorization", "undecided with version", "twice", "two rows members"])
+        "int64 overflow", "no authorization", "undecided with version", "twice", "two rows members",
+        "partial", "errors", "rows by another name", "another member"])
 def test_an_answer_of_the_store_that_is_not_whole_refuses_the_read(answer: str) -> None:
     with pytest.raises(close_off.Refused):
         close_off.read_store(answer, "the read")
+
+
+def test_the_reads_answer_has_its_metadata_and_its_rows_and_nothing_else() -> None:
+    """gcloud prints the read's answer with its metadata, and its rows if it
+    has any. An answer with nothing waiting has no rows at all, so one that
+    says under another name that it is a part, or failed, or has its rows
+    elsewhere, would read as nothing waiting."""
+    assert close_off.read_store(_read(), "the read") == (0, set())
+    assert close_off.read_store(_read(_waits("lease-1", 7)), "the read") == (0, {("workspace-1", "lease-1", 7)})
+    for name, value in (("partial", True), ("errors", [{"code": 4}]), ("Rows", [_undecided("lease-1")]),
+                        ("warnings", []), ("truncated", False), ("", None)):
+        with pytest.raises(close_off.Refused, match="which the read's answer has not"):
+            close_off.read_store(_read(**{name: value}), "the read")
 
 
 def test_waiting_refuses_wrong_column_types() -> None:
@@ -1161,6 +1179,23 @@ def test_the_auditor_has_taken_what_there_was_at_the_end() -> None:
     assert late["faults"] == ["no sample after the end is less than the time since it"] and "at" not in late
 
 
+def test_an_age_is_read_only_of_an_answer_that_says_seconds() -> None:
+    """Cloud Monitoring says what the values of an answer are. A sample of 2 a
+    minute after the end passes as two seconds. Of an answer in minutes it is
+    two minutes, which is more than the minute since the end and shows
+    nothing; and an answer that says no unit says nothing of its values."""
+    answer = _ages((1, 2))
+    assert answer["unit"] == close_off.AGE_UNIT == "s"
+    read = close_off.close_age(answer, end=E)
+    assert read["faults"] == [] and read["age_seconds"] == 2
+    for unit in ("min", "ms", "{not_a_unit}", "S", "", " s", "1", None, 1, ["s"]):
+        with pytest.raises(close_off.Refused, match="does not say that its ages are seconds"):
+            close_off.close_age({**answer, "unit": unit}, end=E)
+    without = {name: value for name, value in answer.items() if name != "unit"}
+    with pytest.raises(close_off.Refused, match="does not say that its ages are seconds"):
+        close_off.close_age(without, end=E)
+
+
 def test_age_checks_project_and_keeps_fractional_sample_time() -> None:
     """Another project's auditor series is refused, and a fractional sample
     time is compared whole without discarding sub-seconds."""
@@ -1176,6 +1211,13 @@ def test_age_checks_project_and_keeps_fractional_sample_time() -> None:
     # The members that say an answer is not whole may be there and empty: the answer is whole, and read as before.
     whole = {**stage_answer, **{name: empty for name, empty in zip(close_off.NOT_WHOLE, ("", [], []), strict=True)}}
     assert close_off.close_age(whole, end=end, project="stage") == close_off.close_age(stage_answer, end=end, project="stage")
+    assert close_off.NOT_WHOLE_EMPTY == ("", [], [])
+    # Empty, and of its kind: anything else in its place is refused, a nothing of another kind too.
+    for name, wrongs in zip(close_off.NOT_WHOLE, ((0, None, False, [], {}, "t"), (0, None, False, "", {}, [{}]),
+                                                   (0, None, False, "", {}, ["r"])), strict=True):
+        for wrong in wrongs:
+            with pytest.raises(close_off.Refused, match=f"not whole: it has {name}"):
+                close_off.close_age({**stage_answer, name: wrong}, end=end, project="stage")
     with pytest.raises(close_off.Refused, match="empty"):
         close_off.close_age(stage_answer, end=end, project="")
 
@@ -1655,6 +1697,101 @@ def test_the_runbook_says_what_the_reader_does_not_read() -> None:
     assert "answer = client.disposition(envelope=str(envelope), row=" in refills
 
 
+def test_going_back_accounts_for_every_settle_that_was_kept() -> None:
+    """The count of open marked rows is of authorizations. A settle that the
+    auditor kept has an authorization that is open, settled or missing, by its
+    reason, and only an open marked one is in that count: a key whose usage
+    was not booked has its rows written. So going back reads the table
+    itself, by its key, before a node without the flag is made."""
+    whole = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
+    section = whole[whole.index("### Stopping, and going back") : whole.index("## Turning the fleet audit on")]
+    flat = " ".join(section.split())
+    for sentence in (
+        "3. Wait until no marked row is open (the count above is 0). That count is of authorizations, and it is "
+        "not the quarantine's.",
+        "A settle that the auditor kept in `tr_lease_quarantine` holds the count above 0 only while its "
+        "authorization is open and marked: mend that one first (`fastpath-alerts.md`, `settle_quarantined`).",
+        "One kept as `usage_unbooked` has its rows written and its authorization settled, and only its key's "
+        "usage is not booked. One kept as `row_missing` has no authorization, and one kept as "
+        "`row_settled_otherwise` has a settled one.",
+        "None of those is in the count, or in 4's, and the close-off of 7 passes with them there: 7 reads the "
+        "table itself.",
+        "Every settle that was kept is accounted for before the nodes change. After R, read "
+        "`tr_lease_quarantine` whole, a page at a time by its key, with `\"\"` for AFTER and then the last id of "
+        "the page before, until a page has fewer than a hundred rows:",
+        "The table holds nothing while all is well. Every pack that waited when the count read 0 had its work "
+        "done by R, so what that work kept is in this read.",
+        "Each entry is taken as its `settle_quarantined` says (`fastpath-alerts.md`), one at a time, and written "
+        "down with its reason and what was done, before a node without the flag is made: such a node knows "
+        "nothing of the table, so nothing tells of an entry again, and none goes by itself.",
+        "An entry that a person mended can stay in the table; one that is not written down so cannot.",
+        "The table is read the same way once more, ten minutes after the last node with the flag is off, for "
+        "what was kept in between, and has no entry that is not written down.",
+    ):
+        assert sentence in flat, sentence
+    # The old sentence took the count for the table's.
+    assert "stays open until it is written" not in flat
+    # The read is one statement, by the table's key from the last id on, a hundred at a time:
+    # a page is a seek, and no statement reads the table from its beginning to its end.
+    reads = [block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", section, re.MULTILINE | re.DOTALL)
+             if "tr_lease_quarantine" in block]
+    assert [[line.strip() for line in block.splitlines() if line.strip()] for block in reads] == [[
+        'AFTER=""',
+        "gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \\",
+        "--project=quill-cloud-proxy --priority=low --timeout=10s \\",
+        '--sql="SELECT authorization_id, reason, quarantined_at FROM tr_lease_quarantine '
+        "WHERE authorization_id > '$AFTER' ORDER BY authorization_id LIMIT 100\"",
+    ]]
+    schema = (ROOT / "fastpath" / "schema" / "fastpath.sql").read_text(encoding="utf-8")
+    table = schema[schema.index("CREATE TABLE tr_lease_quarantine (") :]
+    table = table[: table.index(";") + 1]
+    assert table.endswith(") PRIMARY KEY (authorization_id);")
+    for column in ("  authorization_id STRING(64) NOT NULL,\n", "  reason STRING(32) NOT NULL,\n",
+                   "  quarantined_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true),\n"):
+        assert column in table, column
+    # The reasons are the writer's, and the alerts' text is where each is taken up.
+    writer = (ROOT / "fastpath" / "internal" / "store" / "settlewrite.go").read_text(encoding="utf-8")
+    alerts = (ROOT / "docs" / "runbooks" / "fastpath-alerts.md").read_text(encoding="utf-8")
+    for reason in ("usage_unbooked", "row_missing", "row_settled_otherwise"):
+        assert f'= "{reason}"\n' in writer and f"`{reason}`" in alerts and f"`{reason}`" in flat
+    assert "read the table a page at a time by its key, which holds nothing while all is well" in alerts
+    # A key whose usage was not booked is written with its rows, in one commit: its authorization is settled.
+    assert "An entry goes by itself only when a later pass finds its settle written" in alerts
+
+
+def test_the_runbook_says_the_latency_gate_as_the_command_has_it() -> None:
+    """A window's late records are the most that any one of its lines shows
+    for certain, a line that is not complete too, with what a reading that
+    stopped had not yet said of taken for late short ones. The runbook said
+    the sum of the last complete lines, which the command no longer takes."""
+    whole = " ".join((ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8").split())
+    for sentence in (
+        "3. *They were written in time.* By the same command, over the windows that count, its `late` is no "
+        "more than a hundredth of N, and `over_2m` and `untimed` are 0 in each.",
+        "A window's part of `late` is the most full records that any one of its lines shows for certain to have "
+        "been ready after 30 seconds, a line that is not complete too: `over_30s` less `short_over_30s`, and "
+        "less the settles that a reading which stopped had timed and had not yet said of whether their record "
+        "is short (`settles` less `compared`, `record_missing`, `row_missing` and `short`), each of which is "
+        "taken for a late short one. A later line that shows fewer takes nothing back.",
+        "Each window counts once: its late records by the line that shows the most of them for certain, as 3 "
+        "says, and everything else by the last of its lines that say `complete=true`;",
+    ):
+        assert whole.count(sentence) == 1, sentence
+    assert "the sum of `over_30s` less `short_over_30s`" not in whole
+    assert "Each window counts once, by the last of its lines" not in whole
+    # What the sentences say is what the command does: the regression case of the window whose
+    # incomplete line shows eleven late and whose complete line calls them short.
+    fields = dict.fromkeys(close_off.COUNTS, 0)
+    line = {**fields, "settles": 20, "compared": 20, "over_30s": 11, "short_over_30s": 0}
+    assert close_off.established_late(line) == 11
+    # A reading that stopped: eleven timed late, and nine not yet said of, each taken for a late short one.
+    assert close_off.established_late({**line, "compared": 11}) == 2
+    assert close_off.established_late({**line, "compared": 9}) == 0
+    # Those said of count as said: missing a record or a row, or short.
+    assert close_off.established_late({**line, "compared": 11, "short": 5, "record_missing": 3, "row_missing": 1}) == 11
+    assert close_off.established_late({**line, "short_over_30s": 4}) == 7
+
+
 def test_the_runbooks_reads_are_each_of_a_time_that_can_be_said() -> None:
     """What a size or a day is closed off by is read at times that the runbook
     states, and kept: a count read "now" is of rows written after the size's
@@ -1685,6 +1822,20 @@ def test_the_runbooks_reads_are_each_of_a_time_that_can_be_said() -> None:
             "list's, so nothing later could be held to it. The first list is the first read that was whole and "
             "had no `undecided` row") in flat
     assert 'interval.startTime=$E' in ages[0] and '--end "$E" age.json' in ages[0]
+    # The query is held whole: what an answer left out before it summed or chose is not in the answer.
+    assert [line.strip() for line in ages[0].splitlines() if line.strip()] == [
+        "E=2026-12-21T12:00:00Z",
+        'curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \\',
+        f"https://monitoring.googleapis.com/v3/projects/{close_off.AGE_PROJECT}/timeSeries \\",
+        "--data-urlencode 'filter=resource.type = \"pubsub_subscription\" AND "
+        f'metric.type = "{close_off.AGE_METRIC}" AND resource.labels.project_id = "{close_off.AGE_PROJECT}" AND '
+        "resource.labels.subscription_id = \"auditor\"' \\",
+        '--data-urlencode "interval.startTime=$E" \\',
+        "--data-urlencode \"interval.endTime=$(python3 -c 'import datetime as d; "
+        "print(d.datetime.now(d.timezone.utc).strftime(\"%Y-%m-%dT%H:%M:%SZ\"))')\" \\",
+        "> age.json",
+        'python3 scripts/fastpath/close_off.py age --end "$E" age.json',
+    ]
     # The routers' totals are read by times of their own, not by how fresh a line is.
     held = [block for block in blocks if "close_off.py held-back" in block]
     assert len(held) == 1 and 'timestamp>="' in held[0] and 'timestamp<="' in held[0]
