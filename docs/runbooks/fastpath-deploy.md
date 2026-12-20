@@ -1147,10 +1147,12 @@ Python's again two minutes after the last of them. Nothing else moves: what is
 marked stays marked, and its auditor writes it. This is enough for a fault in the
 new path, and it is all that is done in a hurry.
 
-**No release or setting below goes back while a marked row is open or could still
-be inserted.** A front door or a router from before reads a marked row's envelope
-or the row itself as broken, or answers its settle from an intent that a crash
-loses. So, only if one has to go back, and in this order:
+**Neither setting below goes off, and the nodes' unit does not go back, while a
+marked row is open or could still be inserted.** A router without the setting
+answers a marked row's settle as it does any other's, from an intent that a
+crash loses, and an auditor whose unit lacks `-write-settles` writes no marked
+settle. No node's release goes back at all (7). So, only if one has to go back,
+and in this order:
 
 1. Stop, as above, and let T be two minutes after the last region's deploy.
 2. An hour after T, run the census with that T until it exits 0 with `-yes`
@@ -1203,9 +1205,11 @@ loses. So, only if one has to go back, and in this order:
    intent, and a router from before them would call it not found.
 6. **Gate: no instance with the setting on is left.** The loop reads where
    requests go. A revision that gets none can still have an instance that
-   finishes what it began, and the settle drain's works without requests. One
-   with the setting on names its row to a front door, and an older front door
-   refuses that. So, for each service and region, the only revision with an
+   finishes what it began, and the settle drain's works without requests.
+   While a router has the setting on, every node writes settles: the fleet's
+   tests hold that of the repository, and this gate holds it of what runs,
+   before 7 takes the flag from the nodes. So, for each service and region,
+   the only revision with an
    instance in ten minutes that began after the last deploy ended is the one
    that the loop printed. The metric is some minutes behind, so the ten minutes
    end five minutes ago or more:

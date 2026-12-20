@@ -1619,6 +1619,17 @@ def test_the_runbook_says_what_the_reader_does_not_read() -> None:
         "shows that nothing names such an envelope.",
     ):
         assert sentence in back, sentence
+    # What the order is for, with no older release of a node in it.
+    stopping = runbook[runbook.index("### Stopping, and going back") : runbook.index("## Turning the fleet audit on")]
+    for sentence in (
+        "**Neither setting below goes off, and the nodes' unit does not go back, while a marked row is open or "
+        "could still be inserted.**",
+        "an auditor whose unit lacks `-write-settles` writes no marked settle. No node's release goes back at all (7).",
+        "While a router has the setting on, every node writes settles: the fleet's tests hold that of the "
+        "repository, and this gate holds it of what runs, before 7 takes the flag from the nodes.",
+    ):
+        assert sentence in stopping, sentence
+    assert "older front door refuses" not in stopping
     # No wait is counted for an older release's comparer: none takes over.
     assert "two hours" not in back[: back.index("## Turning the fleet audit on")]
     assert "older pin" not in back[: back.index("## Turning the fleet audit on")]
