@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
 from pathlib import Path
 
 import pytest
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
+from PIL import Image
 from pydantic import ValidationError
 
 from tests.fakes.production_storage import PRODUCTION_SPANNER_STORAGE
@@ -594,6 +596,16 @@ def test_favicon_assets_are_served(client: TestClient) -> None:
     assert favicon.headers["content-type"] == "image/x-icon"
     assert favicon.headers["cache-control"] == "max-age=86400, public"
     assert favicon.content.startswith(b"\x00\x00\x01\x00")
+    # The icon is a rounded square. Its corners must be transparent, or Chrome
+    # draws white corner artifacts on the dark tab strip.
+    with Image.open(io.BytesIO(favicon.content)) as ico:
+        sizes = ico.info["sizes"]
+        assert {(16, 16), (32, 32), (48, 48)} <= sizes
+        for size in sizes:
+            frame = ico.ico.getimage(size).convert("RGBA")  # type: ignore[attr-defined]
+            width, height = frame.size
+            for corner in ((0, 0), (width - 1, 0), (0, height - 1), (width - 1, height - 1)):
+                assert frame.getpixel(corner)[3] == 0, (size, corner)
 
     favicon_head = client.head("/favicon.ico")
     assert favicon_head.status_code == 200
