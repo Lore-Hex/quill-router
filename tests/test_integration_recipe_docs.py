@@ -1,5 +1,6 @@
 """Setup guides for apps that reach TrustedRouter through their generic
-OpenAI-compatible provider (term-llm, Freefall, open-multi-agent, Capy)."""
+OpenAI-compatible provider (term-llm, Freefall, open-multi-agent, Capy), plus
+Claude Desktop, which reaches the Anthropic Messages API through its gateway mode."""
 
 from __future__ import annotations
 
@@ -16,7 +17,9 @@ CHECKED_ON = {
     "/docs/freefall": "2026-12-16",
     "/docs/open-multi-agent": "2026-12-16",
     "/docs/capy": "2026-12-19",
+    "/docs/claude-desktop": "2026-12-20",
 }
+OPENAI_COMPATIBLE_PATHS = tuple(path for path in CHECKED_ON if path != "/docs/claude-desktop")
 PATHS = tuple(CHECKED_ON)
 
 
@@ -50,8 +53,15 @@ def test_recipe_guide_names_only_live_models(client: TestClient, path: str) -> N
     assert "trustedrouter/free" not in soup.get_text()
 
 
-@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("path", OPENAI_COMPATIBLE_PATHS)
 def test_recipe_guide_uses_the_public_api_base_url(client: TestClient, path: str) -> None:
     text = BeautifulSoup(client.get(path).text, "html.parser").get_text()
     assert "https://api.trustedrouter.com/v1" in text
+    assert "sk-tr-" not in text
+
+
+def test_claude_desktop_guide_uses_the_messages_base_url(client: TestClient) -> None:
+    text = BeautifulSoup(client.get("/docs/claude-desktop").text, "html.parser").get_text()
+    assert "https://api.trustedrouter.com" in text
+    assert "https://api.trustedrouter.com/v1" not in text
     assert "sk-tr-" not in text

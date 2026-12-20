@@ -1,0 +1,53 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+<div class="content-document" data-content-toc>
+<p><a href="https://claude.com/download">Claude Desktop</a> can send its Chat, Cowork and Code sessions to a gateway of your choice instead of a claude.ai account. TrustedRouter works as that gateway because it serves the Anthropic Messages API at <code>https://api.trustedrouter.com</code>. You paste the base URL and a TrustedRouter key into Claude Desktop's third-party inference settings, and the model picker fills with the Claude models TrustedRouter lists. Menu names follow Anthropic's <a href="https://claude.com/docs/third-party/claude-desktop/gateway">gateway documentation</a> and the app as of <time datetime="2026-12-20">December 20, 2026</time>. Using Claude Code in a terminal instead? See <a href="/docs/claude-code">Claude Code with TrustedRouter</a>.</p>
+<section class="content-section" id="why"><h2>Why run Claude Desktop on TrustedRouter</h2>
+<p>You pay per token on one TrustedRouter bill instead of a seat, and each key carries <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a>, which helps when Cowork runs long tasks unattended. Every request shows on the <a href="/console/activity">Observability</a> page with its model, tokens and cost. The same key also works in your other agents and scripts.</p>
+<p>Claude Desktop's gateway mode runs Claude models only. TrustedRouter's Messages API serves the models Anthropic hosts, and the app's picker only lists model IDs it recognizes as Claude. To use other models from the <a href="/models">catalog</a>, use an agent that speaks the OpenAI-compatible API; <a href="/docs/agent-setup">Agent setup</a> lists them.</p>
+</section>
+<section class="content-section" id="config"><h2>Set it up</h2>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a>. A dedicated key with a spend limit makes Claude Desktop's usage easy to find and cap.</li>
+<li>In Claude Desktop, turn on Developer mode: on a Mac, open <strong>Help → Troubleshooting → Enable Developer Mode</strong> from the menu bar. On Windows, the same item is under the ☰ menu at the top left.</li>
+<li>Open <strong>Developer → Configure Third-Party Inference…</strong> and set the connection to <strong>Gateway</strong>.</li>
+<li>Fill in the connection fields, and leave the identity provider (OIDC) fields empty.</li>
+</ol>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Field</th><th scope="col">Value</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Field</span><strong>Gateway base URL</strong></td><td><span class="reference-cell-label" aria-hidden="true">Value</span><span class="mono">https://api.trustedrouter.com</span>, without <span class="mono">/v1</span>. The app adds <span class="mono">/v1/messages</span> itself.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Field</span><strong>Gateway API key</strong></td><td><span class="reference-cell-label" aria-hidden="true">Value</span>Your TrustedRouter key.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Field</span><strong>Gateway auth scheme</strong></td><td><span class="reference-cell-label" aria-hidden="true">Value</span><span class="mono">bearer</span></td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Field</span><strong>Credential kind</strong></td><td><span class="reference-cell-label" aria-hidden="true">Value</span>Static API key</td></tr>
+</tbody></table></div>
+<ol start="5">
+<li>Choose <strong>Apply Changes</strong>. Claude Desktop relaunches into the new configuration. If it doesn't, quit it fully and open it again.</li>
+<li>On the start screen, choose <strong>Continue with Gateway</strong>, then pick a model.</li>
+</ol>
+</section>
+<section class="content-section" id="models"><h2>Choose models</h2>
+<p>Claude Desktop reads TrustedRouter's <span class="mono">/v1/models</span> list and shows the Claude models in it. The IDs carry the <code>anthropic/</code> prefix that TrustedRouter uses everywhere.</p>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>anthropic/claude-sonnet-5.5</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>A strong default for chat, Cowork tasks and coding.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>anthropic/claude-opus-5.5</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>For the hardest tasks, at a higher price per token.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>anthropic/claude-haiku-5.5</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Fast and low-cost, for short tasks and quick checks.</td></tr>
+</tbody></table></div>
+<p>Claude Desktop assumes a 200K-token context window for models it reaches through a gateway, and compacts long sessions to fit. TrustedRouter serves these models with a 1M-token window. To use it, add the model under <strong>Models</strong> in the configuration window with <strong>1M context window</strong> turned on, then pick its <strong>1M context window</strong> entry in the picker.</p>
+</section>
+<section class="content-section" id="check"><h2>Check that requests use TrustedRouter</h2>
+<p>Start a short chat and send one message. The request appears on the TrustedRouter <a href="/console/activity">Observability</a> page within a few seconds, with the model you picked and its cost. Cowork and Code sessions resend the same tools and context every turn, so after the first turn most of their input should show as cached tokens, which cost less.</p>
+</section>
+<section class="content-section" id="switch-back"><h2>Switch back to your Claude account</h2>
+<p>Open <strong>Developer → Configure Third-Party Inference…</strong> again and clear the configuration, or turn Developer mode back on first with <strong>Help → Troubleshooting → Enable Developer Mode</strong> if the <strong>Developer</strong> menu is gone. Claude Desktop then relaunches to the usual sign-in screen.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>401 or "invalid key":</strong> the key is wrong or disabled, or the auth scheme isn't <span class="mono">bearer</span>. Check the key in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li><strong>404 on every request:</strong> the base URL ends in <span class="mono">/v1</span>. Remove it.</li>
+<li><strong>The model picker is empty:</strong> Claude Desktop couldn't read the model list. Check the base URL, or list the model IDs above under <strong>Models</strong> in the configuration window.</li>
+<li><strong>Requests fail with 402:</strong> the account is out of credits or the key hit its spend limit. Add credits or raise the limit in the console.</li>
+<li><strong>A web fetch in a Cowork or Code session is blocked:</strong> the session's sandbox only reaches allowed hosts. Add the host under <strong>Allowed egress hosts</strong> in the configuration window's workspace restrictions.</li>
+</ul>
+</section>
+</div>
+{% endblock %}
