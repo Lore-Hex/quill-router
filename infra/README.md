@@ -91,23 +91,25 @@ started for, so `scripts/deploy/check_apply_is_of_main.py` also refuses, after
 each plan is made, a run whose `infra/**` or `markets.json` is no longer what
 main has: a run of an earlier commit that waited, or that somebody started
 again, does not apply its plan. It is the first check of a plan, before the
-one against deletions and those of a restricted release, which refuse such a
-plan as well and ask for nothing. Before it ends it asks for a run of the
+one against deletions and those of a restricted release, which can refuse
+such a plan as well and ask for nothing. Before it ends it asks for a run of the
 workflow on main (`gh workflow run infra-apply.yml --ref main -f
 operation=terraform`, which anybody with access can also start), because the
 later change's own run may never apply what main has: it may be a restricted
 release (`[...-only]` in its title), whose check refuses a plan that has the
 earlier change in it as well, or it may have lost the one waiting place of
 the workflow's concurrency group to a later run. The run that is asked for is
-a dispatch, and so restricted by no title: it applies everything that main has
-and that is not yet applied. A restricted release is held to its restriction
+a dispatch, and so restricted by no title: its plan is of everything that
+main has and that is not yet applied, and it applies that plan if the other
+checks let it through. A restricted release is held to its restriction
 by its own run alone. One that is merged while an earlier change of these
 paths is not yet applied is applied with it, unrestricted. One that its own
 check refused is not applied only until the next run that applies main: the
 next ordinary push, a dispatch, or the run that this check asks for. The check
-asks whenever a run of an earlier commit is started again and comes to it,
-also one whose own change was applied long ago, so starting an old run again
-puts into production a restricted release that was refused and left on main.
+asks whenever a run of a commit whose `infra/**` or `markets.json` main has
+changed since is started again and comes to it, also one whose own change was
+applied long ago, so starting an old run again can put into production a
+restricted release that was refused and left on main.
 A restricted release that its check refused is therefore reverted on main, or
 mended there, before any other change of these paths is merged, before any
 earlier run is started again, and before a run of main is started by hand.
@@ -130,6 +132,11 @@ treated as one that its check refused: it is reverted on main, or mended
 there, before anything else. The commit that reverts it has a title of its
 own, with no `[...-only]` in it: the title that git writes for a revert
 quotes the release's, and its run would be restricted as the release's was.
+A revert takes out, in the one change, every restricted release that no run
+has applied: a release that was to mend another goes together with the one
+that it was to mend. A revert of the mend alone puts the first release back
+as it was, and the revert's run, which no title restricts, would apply what
+that release's check refused.
 Updates still need review of the
 whole plan. A pull request that changes
 one line therefore also reverts every live-only edit made to anything declared

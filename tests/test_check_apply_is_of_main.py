@@ -140,7 +140,7 @@ def test_a_run_of_mains_commit_applies(repositories: Repositories) -> None:
     passed = _run(work)
     assert passed.returncode == 0, passed.stderr
     first = repositories.first
-    assert passed.stdout == f"This run, of {first}, applies what main has at {first}.\n"
+    assert passed.stdout == f"This run, of {first}, has at these paths what main has at {first}.\n"
     assert passed.stderr == ""
     assert passed.asked == []
 
@@ -157,7 +157,7 @@ def test_a_later_commit_that_changes_none_of_the_paths_refuses_nothing(repositor
     })
     passed = _run(work)
     assert passed.returncode == 0, passed.stderr
-    assert passed.stdout == f"This run, of {repositories.first}, applies what main has at {later}.\n"
+    assert passed.stdout == f"This run, of {repositories.first}, has at these paths what main has at {later}.\n"
     assert passed.asked == []
 
 
@@ -263,7 +263,7 @@ def test_main_put_back_as_the_run_has_it_is_what_the_run_applies(repositories: R
     back = repositories.commit({"infra/nodes.tf": "nodes = [17, 18]\n"})
     passed = _run(work)
     assert passed.returncode == 0, passed.stderr
-    assert passed.stdout == f"This run, of {repositories.first}, applies what main has at {back}.\n"
+    assert passed.stdout == f"This run, of {repositories.first}, has at these paths what main has at {back}.\n"
 
 
 def test_the_commits_are_compared_and_not_the_work_tree(repositories: Repositories) -> None:
@@ -454,23 +454,23 @@ def test_the_readme_says_what_starting_an_old_run_again_applies() -> None:
     operating instructions say that it is not left on main."""
     readme = " ".join((ROOT / "infra" / "README.md").read_text(encoding="utf-8").split())
     for sentence in (
-        "The run that is asked for is a dispatch, and so restricted by no title: it applies everything that main "
-        "has and that is not yet applied.",
+        "The run that is asked for is a dispatch, and so restricted by no title: its plan is of everything that "
+        "main has and that is not yet applied, and it applies that plan if the other checks let it through.",
         "A restricted release is held to its restriction by its own run alone.",
         "One that is merged while an earlier change of these paths is not yet applied is applied with it, "
         "unrestricted.",
         "One that its own check refused is not applied only until the next run that applies main: the next "
         "ordinary push, a dispatch, or the run that this check asks for.",
-        "The check asks whenever a run of an earlier commit is started again and comes to it, also one whose own "
-        "change was applied long ago, so starting an old run again puts into production a restricted release "
-        "that was refused and left on main.",
+        "The check asks whenever a run of a commit whose `infra/**` or `markets.json` main has changed since is "
+        "started again and comes to it, also one whose own change was applied long ago, so starting an old run "
+        "again can put into production a restricted release that was refused and left on main.",
         "A restricted release that its check refused is therefore reverted on main, or mended there, before any "
         "other change of these paths is merged, before any earlier run is started again, and before a run of "
         "main is started by hand.",
         "That holds also when a message of this check says to start one: the message was written for main as it "
         "was then, and says so.",
         "It is the first check of a plan, before the one against deletions and those of a restricted release, "
-        "which refuse such a plan as well and ask for nothing.",
+        "which can refuse such a plan as well and ask for nothing.",
         # A run that ended with nothing applied and nothing asked for, wherever it ended: before its plan,
         # or at this check, which a plan comes to before any check of a restricted release.
         "A run can also end with nothing applied and nothing asked for: before its plan is made, because "
@@ -489,6 +489,11 @@ def test_the_readme_says_what_starting_an_old_run_again_applies() -> None:
         "anything else.",
         "The commit that reverts it has a title of its own, with no `[...-only]` in it: the title that git "
         "writes for a revert quotes the release's, and its run would be restricted as the release's was.",
+        # What a revert takes out: all of it, the mend with what it was to mend.
+        "A revert takes out, in the one change, every restricted release that no run has applied: a release "
+        "that was to mend another goes together with the one that it was to mend.",
+        "A revert of the mend alone puts the first release back as it was, and the revert's run, which no title "
+        "restricts, would apply what that release's check refused.",
     ):
         assert readme.count(sentence) == 1, sentence
     assert "and if none has, start one." not in readme
@@ -524,9 +529,10 @@ def test_the_readme_says_what_starting_an_old_run_again_applies() -> None:
     assert sorted(set(re.findall(r'os\.environ\.get\("(\w+)"', scope_source))) == ["EVENT_NAME", "HEAD_COMMIT_MESSAGE"]
     # Both messages that say to start a run say what is done first, and name these instructions.
     assert check.FIRST == (
-        "A run that is started so applies everything that main has when it starts. If main has a restricted "
-        "release that no run has applied, for whatever reason its own run did not, revert that release on main, "
-        "or mend it there, before starting one, and do not start that release's own run again (infra/README.md)."
+        "A run that is started so is restricted by no title: its plan is of everything that main has when it "
+        "starts. If main has a restricted release that no run has applied, for whatever reason its own run did "
+        "not, revert on main every such release, in one change, or mend it there, before starting one, and do "
+        "not start such a release's own run again (infra/README.md)."
     )
     # Nothing is left that says a restriction holds for a release merged with nothing waiting.
     assert "checked only if it is merged when nothing waits" not in readme
@@ -535,3 +541,52 @@ def test_the_readme_says_what_starting_an_old_run_again_applies() -> None:
     assert "RUN_ATTEMPT" not in source and source.count("why = ask_for_main(repository)") == 1
     assert source.count('f"{FIRST}",') == 2 and source.count("start one: {again}") == 1
     assert source.count("start another: {again}") == 1
+
+
+def test_a_revert_of_a_mend_alone_would_apply_what_the_releases_check_refused() -> None:
+    """A restricted release that has more in it than its restriction allows is
+    refused by its own check and by no other: the guard against deletions,
+    which every run has, passes its plan. A release that mends it takes the
+    rest out. A revert of that mend alone puts the first release back, and
+    under a title of its own its run asks the release's check of nothing: it
+    would apply what that check refused. So the instructions have a revert
+    take out the mend together with what it was to mend."""
+    matchers = [{"name": "exchange-new-york"}, {"name": "exchange-global"}]
+    policy = {
+        "error_service": "projects/quill-cloud-proxy/global/backendServices/token-exchange-not-found",
+        "error_response_rule": [{"match_response_codes": ["404"], "path": "/token-exchange/new-york-not-found",
+                                 "override_response_code": 404}],
+    }
+    reviewed = dict(matchers[0], default_custom_error_response_policy=[policy])
+
+    def plan(after: list[dict[str, object]]) -> str:
+        return json.dumps({"format_version": "1.2", "resource_changes": [{
+            "address": "google_compute_url_map.control", "change": {
+                "actions": ["update"], "before": {"path_matcher": matchers, "fingerprint": "old"},
+                "after": {"path_matcher": after}, "after_unknown": {"fingerprint": True}}}]})
+
+    def asked(script: str, of: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603 -- repository script with fixture input
+            [sys.executable, str(ROOT / script)], input=of, text=True, capture_output=True,
+        )
+
+    # The release: the reviewed policy, and a route beside it that nobody reviewed for this release.
+    release = plan([reviewed, dict(matchers[1], default_service="another")])
+    # With its mend: the policy alone.
+    mended = plan([reviewed, dict(matchers[1])])
+    refused = asked("infra/tools/check_nyte_404_plan.py", release)
+    assert refused.returncode != 0 and "URL map change outside the New York error policy" in refused.stderr
+    assert asked("infra/tools/check_nyte_404_plan.py", mended).returncode == 0
+    # The guard that every run has passes both: neither deletes.
+    assert asked("scripts/deploy/check_terraform_plan.py", release).returncode == 0
+    assert asked("scripts/deploy/check_terraform_plan.py", mended).returncode == 0
+    # And the release's check is asked only of a run that its title restricts, which a revert under a
+    # title of its own is not: main with the mend alone reverted has the release as it was.
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    assert workflow.count(
+        '            if [[ "$NYTE_404_ONLY" == true ]]; then\n'
+        "              terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_nyte_404_plan.py\n"
+        "            fi\n") == 1
+    assert workflow.count("check_nyte_404_plan.py") == 1
+    assert not any(release_scope.scope("push", "Take the mend of #2 out again\n\nIt was [nyte-404-only].").values())
+    assert release_scope.scope("push", "A release [nyte-404-only] (#1)")["NYTE_404_ONLY"] is True

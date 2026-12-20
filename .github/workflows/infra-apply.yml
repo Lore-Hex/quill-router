@@ -156,8 +156,8 @@ jobs:
             # group's one waiting place to a later run. The first of the
             # guards, so that a run of an earlier commit is refused for that,
             # and asks, whatever else its plan would be refused for: a plan
-            # of what main no longer has is one that the guards below refuse
-            # as well, and none of them asks for anything
+            # of what main no longer has can be one that the guards below
+            # refuse as well, and none of them asks for anything
             # (scripts/deploy/check_apply_is_of_main.py).
             python3 src/scripts/deploy/check_apply_is_of_main.py src "$GITHUB_REPOSITORY"
             terraform -chdir=src/infra show -json tfplan | python3 src/scripts/deploy/check_terraform_plan.py

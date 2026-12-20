@@ -10,7 +10,8 @@ from are on main as they are in the run's checkout.
 Those files are PATHS, the paths that start the workflow. A commit that
 changes none of them moves main without making a run refuse, so a run is not
 refused for a change that no apply would follow. Two commits whose PATHS are
-the same objects make the same plan: a run of either applies what main has.
+the same objects are planned from the same files: a run of either plans what
+main has.
 
 A run that is refused for this does not apply its plan, and before it ends it
 asks for a run of the workflow on main (ask_for_main). The change of main that
@@ -30,7 +31,7 @@ starts because a message of this check says to, and main may have changed
 since the message was written: both messages say what is done first (FIRST).
 
 The workflow asks this before its other guards. A plan of what main no longer
-has is one that they refuse as well, a deletion or more than a restricted
+has can be one that they refuse as well, a deletion or more than a restricted
 release's own change, and none of them asks for a run of main. A run that
 ends before its plan is made never comes to this check, and one that cannot
 read main ends at it: neither asks for anything. If such a run was a
@@ -59,9 +60,10 @@ REPOSITORY = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]*/[A-Za-z0-9_.][A-Za-z0-9_.
 # read later than it is written, and main may have a release then that it had
 # not.
 FIRST = (
-    "A run that is started so applies everything that main has when it starts. If main has a restricted "
-    "release that no run has applied, for whatever reason its own run did not, revert that release on main, "
-    "or mend it there, before starting one, and do not start that release's own run again (infra/README.md)."
+    "A run that is started so is restricted by no title: its plan is of everything that main has when it "
+    "starts. If main has a restricted release that no run has applied, for whatever reason its own run did "
+    "not, revert on main every such release, in one change, or mend it there, before starting one, and do "
+    "not start such a release's own run again (infra/README.md)."
 )
 
 
@@ -161,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
         return 1
-    print(f"This run, of {ours}, applies what main has at {mains}.")
+    print(f"This run, of {ours}, has at these paths what main has at {mains}.")
     return 0
 
 
