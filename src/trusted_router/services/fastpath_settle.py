@@ -643,7 +643,7 @@ def forward_terminal(
             charge,
         )
     else:
-        if terminal.status == frontdoor.INVALID and row is not None:
+        if terminal.status == frontdoor.INVALID and authorization.lease_mark is not None:
             logger.error("fastpath marked row's envelope is not its own authorization_id=%s", authorization.id)
         raise Undecided(
             f"{kind}: {terminal.status}",

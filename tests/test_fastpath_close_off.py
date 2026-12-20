@@ -1044,13 +1044,26 @@ def test_the_runbook_says_what_the_reader_does_not_read() -> None:
         "The fleet's tests (`tests/test_fastpath_marked_settles_fleet.py`) ask what they ask only while the "
         "setting is on, so this change and 7's leave them as they are, and turning the setting on again asks it "
         "all again.",
-        "7. Only then, and no sooner than two hours after the count of 3 first read 0 with no "
-        "`pending_work_overdue` since, do nodes whose unit has no `-write-settles` take over",
+        "7. Only then, and no sooner than two hours after R, do nodes whose unit has no `-write-settles` take "
+        "over",
+        "R is of the time at which the count of 3 first read 0, closed off as a day's end is: steps 1 and 2 of "
+        "\"Closing off a day, or a size\" with that time as E, until the command of step 2, given the first list "
+        "and the last read, exits 0. R is when that last read returned.",
+        "The comparer takes a pack by when its work was done, and a pack with a marked settle can wait for "
+        "another winner's record after its own row was written.",
+        "The count of 3 does not see that, and `pending_work_overdue` says it of a pack once an hour at most, so "
+        "an hour without it does not show that the pack is done.",
+        "R does: every pack that waited when the count read 0 had its work done by R, and no marked settle is "
+        "written after that, so two hours after R no marked pack is in a window that such a node reads.",
         "a release from before the mark reads a marked row's envelope as broken, for the admission in it that it "
         "does not know: a `fastpath_envelope` difference, and `record_compare_diff` for a settle that was right.",
-        "so after two hours no marked pack is in a window that such a node reads.",
     ):
         assert sentence in back, sentence
+    # The wait does not begin at a count or at an hour without a page: neither shows a pack done.
+    assert "first read 0 with no `pending_work_overdue` since" not in back
+    # What "once an hour at most" stands on: the reminder of a pack that waits.
+    pending = (ROOT / "fastpath" / "internal" / "auditor" / "pending.go").read_text(encoding="utf-8")
+    assert re.findall(r"^const overdueAgain = (.+)$", pending, re.MULTILINE) == ["time.Hour"], "see the runbook's step 7"
     # What the two hours stand on: how far back a node that takes the key reads.
     service = (ROOT / "fastpath" / "internal" / "service" / "service.go").read_text(encoding="utf-8")
     assert re.findall(r"\bLookback:\s*([^,]+),", service) == ["time.Hour"], "the comparer's lookback is no longer an hour"

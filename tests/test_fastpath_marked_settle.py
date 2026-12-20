@@ -682,6 +682,9 @@ def test_an_unmarked_row_with_a_marked_ones_envelope_is_never_settled_or_refunde
             caplog.clear()
             data = terminal(unmarked)
             assert data["disposition"] == "intent_durable" and not unmarked.row().settled
+            # And it is not told of as a marked row's, which it is not: an unmarked row's
+            # terminal that the lease calls invalid stays as it was before marks.
+            assert not [each for each in caplog.records if "marked row's envelope" in each.getMessage()]
             assert _drain(unmarked) == "pending" and lease.winner is None
             assert not _beat(unmarked).accepted
             assert not unmarked.database.generation_records

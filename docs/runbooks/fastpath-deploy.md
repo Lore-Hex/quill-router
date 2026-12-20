@@ -1234,20 +1234,28 @@ loses. So, only if one has to go back, and in this order:
    went by while the gate was read serves another revision than the one the
    gate was held to: the gate is made again from 5's check, with the new
    lines.
-7. Only then, and no sooner than two hours after the count of 3 first read 0
-   with no `pending_work_overdue` since, do nodes whose unit has no
+7. Only then, and no sooner than two hours after R, do nodes whose unit has no
    `-write-settles` take over, on a release
    that does not write settles, and the load generator with them ("A flag the
-   unit passes" has the order, which is the same in both directions). The two
+   unit passes" has the order, which is the same in both directions). R is of
+   the time at which the count of 3 first read 0, closed off as a day's end
+   is: steps 1 and 2 of "Closing off a day, or a size" with that time as E,
+   until the command of step 2, given the first list and the last read,
+   exits 0. R is when that last read returned. The two
    hours are for the older release's comparer. A node that takes the key
    reads the hour before the newest window that is ready, which with the ten
    minutes that a window waits and the windows' own twenty is an hour and a
    half back, and a release from before the mark reads a marked row's envelope
    as broken, for the admission in it that it does not know: a
    `fastpath_envelope` difference, and `record_compare_diff` for a settle that
-   was right. A marked settle's pack has its work done within ten minutes of
-   its row, or `pending_work_overdue` says that it has not, so after two hours
-   no marked pack is in a window that such a node reads. The tests that hold
+   was right. The comparer takes a pack by when its work was done, and a pack
+   with a marked settle can wait for another winner's record after its own
+   row was written. The count of 3 does not see that, and
+   `pending_work_overdue` says it of a pack once an hour at most, so an hour
+   without it does not show that the pack is done. R does: every pack that
+   waited when the count read 0 had its work done by R, and no marked settle
+   is written after that, so two hours after R no marked pack is in a window
+   that such a node reads. The tests that hold
    the unit's flags and the pin change with the unit and the pin. A release
    from before the flag does not start with it, so no node that has the flag is
    given such a release in place ("Taking a pinned release"): the unit and the
