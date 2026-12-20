@@ -738,18 +738,19 @@ is the whole of 4 for such a machine, here and wherever 3 sends it there again:
 nothing is restarted. 17 and 18 write no row of the table, and a new node that
 stays while the other goes back serves on beside them: a row that it writes
 after this read is read when it goes back too, or by 4 when the hand-over comes
-to it. The machine stays off, and nobody starts it. It is not removed, and the pin, the script and its entry stay as they are:
-no change of Terraform is made in a hurry, and this text deletes no machine but
-17 and 18, in 5. While a new node is off so, no other is made, and the hand-over
-below does not begin. What follows is a change of its own, reviewed as one: a
-release pinned that mends the fault, which a node made anew takes ("For each
-node replaced"), or the removal of the node that is off. Whoever begins it asks
-the machine first what 5 asks of one that went: it says `TERMINATED`, by the
-`describe` of 3.2, `fastpathctl closed ADDRESS` exits 0 for it, and `fastpathctl
-node ADDRESS` says the epoch that 3.3 wrote down. One that does not was started
-since, and goes through 3 and this read again. A machine whose making ended in
-an error goes back the same way, and it holds up more: Terraform would make it
-again in its place, so every apply's plan deletes it and is refused
+to it. The machine stays off, and nobody starts it. It is not removed, and the
+pin, the script and its entry stay as they are: no change of Terraform is made
+in a hurry, and this text deletes no machine but 17 and 18, in 5. While a new
+node is off so, no other is made, and the hand-over below does not begin. What
+follows is a change of its own, reviewed as one: a release pinned that mends the
+fault, which a node made anew takes ("For each node replaced"), or the removal
+of the node that is off. Whoever begins it asks the machine first what 5 asks of
+one that went: it says `TERMINATED`, by the `describe` of 3.2, `fastpathctl
+closed ADDRESS` exits 0 for it, and `fastpathctl node ADDRESS` says the epoch
+that 3.3 wrote down. One that does not was started since, and goes through 3 and
+this read again. A machine whose making ended in an error goes back the same
+way, and it holds up more: Terraform would make it again in its place, so every
+apply's plan deletes it and is refused
 (`scripts/deploy/check_terraform_plan.py`) until that change of its own has
 removed it.
 
@@ -1025,10 +1026,10 @@ under `infra/` is merged.
 
    One of the two that the state lacks, or a group that Compute lacks, is a
    state that no step here names (2). The change that names machines as retiring
-   changes with it the one line of `tests/test_fastpath_p1.py` that holds that
-   list, which is `[]` while no machine retires, and each removal's change takes
-   its machine's name out of both again. A change that puts a node into the map
-   or takes one out changes with it the two inventories of
+   changes with it the one line of `tests/test_fastpath_hand_over.py` that holds
+   that list, which is `[]` while no machine retires, and each removal's change
+   takes its machine's name out of both again. A change that puts a node into
+   the map or takes one out changes with it the two inventories of
    `tests/test_fastpath_edge_decide_cache_wait.py`, of each node's wait and of
    its zone and size, which name every node of the map. After the first change's
    apply the backend's own list, by the `describe` of 3.1, has no group of the

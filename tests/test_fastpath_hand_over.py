@@ -626,3 +626,47 @@ def test_a_new_node_goes_back_by_being_taken_out_of_service() -> None:
     guard = (ROOT / "scripts" / "deploy" / "check_terraform_plan.py").read_text(encoding="utf-8")
     assert '            if "delete" in actions:\n                deletions.append(resource["address"])\n' in guard
     assert "        if deletions:\n" in guard and guard.count("            return 1\n") == 1
+
+
+def test_the_pairs_groups_leave_the_backend_by_the_retiring_list() -> None:
+    """5's first change takes the groups of the pair that went out of the
+    backend by naming its machines in `local.fastpath_edge_retiring`: the
+    backend has the group of every node of the map but of those. No machine
+    is named there before that change. A node named there would serve its
+    members and never the edge, with every check of its row passing, so the
+    list is held here, and the change that names machines changes this line
+    with it."""
+    flat = " ".join(_section().split())
+    backend = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
+    # Every node of the map has a group, whose name is the machine's with `-edge`.
+    group = backend[backend.index('resource "google_compute_instance_group" "fastpath_edge" {\n'):]
+    group = group[: group.index("\n}\n")]
+    assert re.findall(r"^  (for_each|name|zone|instances)\s*=\s*(.+)$", group, re.MULTILINE) == [
+        ("for_each", "google_compute_instance.fastpath_node"), ("name", '"${each.key}-edge"'),
+        ("zone", "each.value.zone"), ("instances", "[each.value.self_link]")]
+    # The backend has each group but those of the machines that the list names.
+    service = backend[backend.index('resource "google_compute_backend_service" "fastpath_edge" {\n'):]
+    service = service[: service.index("\n}\n")]
+    assert re.findall(r"^  name\s*=\s*(.+)$", service, re.MULTILINE) == ['"tr-fastpath-edge-backend"']
+    assert re.findall(r"^\s*for_each = \{\n((?:.*\n)*?)\s*\}$", service, re.MULTILINE) == [
+        "      for name, group in google_compute_instance_group.fastpath_edge : name => group\n"
+        "      if !contains(local.fastpath_edge_retiring, name)\n"]
+    assert re.findall(r"^\s*group\s*=\s*(.+)$", service, re.MULTILINE) == ["backend.value.self_link"]
+    # And none retires now. The change that names machines as retiring changes this line with it,
+    # and each removal's change takes its machine's name out again: the runbook says so.
+    assert re.findall(r"^\s*fastpath_edge_retiring\s*=\s*(.+)$", backend, re.MULTILINE) == ["[]"]
+    for sentence in (
+        "5. Remove the pair that went: first its groups from the backend, in one change "
+        "(`local.fastpath_edge_retiring`), then its instances, one at a time, each by a change of its own and by "
+        "hand, as \"For each node replaced\" does.",
+        "The change that names machines as retiring changes with it the one line of "
+        "`tests/test_fastpath_hand_over.py` that holds that list, which is `[]` while no machine retires, and each "
+        "removal's change takes its machine's name out of both again.",
+        "After the first change's apply the backend's own list, by the `describe` of 3.1, has no group of the "
+        "pair (a group's name is its machine's with `-edge`), before any instance is removed.",
+    ):
+        assert flat.count(sentence) == 1, sentence
+    # The list that 3.1 reads is of that backend, by its name.
+    assert _fenced(_section(), "backend-services describe") == [[
+        "gcloud compute backend-services describe tr-fastpath-edge-backend --global \\",
+        "--project=quill-cloud-proxy --format='value(backends[].group)'"]]
