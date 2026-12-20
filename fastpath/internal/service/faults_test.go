@@ -8,11 +8,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -41,8 +46,10 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/keywindow"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/owner"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
@@ -77,23 +84,20 @@ func startFaultCluster(t *testing.T, db *spanner.Client, ps *pubsub.Client,
 		alertMu.Unlock()
 	}
 	stops := map[net.Listener]func(){}
-	var bStoreCfg store.Config
-	startNode := func(ln net.Listener) {
+	startNode := func(ln net.Listener) Config {
 		cfg := config(ln)
 		cfg.Auditor = false
 		cfg.Alert = onAlert
 		if setNode != nil {
 			setNode(ln == b, &cfg)
 		}
-		if ln == b {
-			bStoreCfg = cfg.Store
-		}
 		stops[ln] = start(t, cfg, Clients{Spanner: db, PubSub: ps})
+		return cfg
 	}
 	// Start owner b and wait for its ring row before starting a so a's first
 	// ring read already sees b and never grants a stray lease for b's shard.
-	startNode(b)
-	ringReader, err := store.New(db, bStoreCfg)
+	bCfg := startNode(b)
+	ringReader, err := store.New(db, bCfg.Store)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2014,82 +2018,804 @@ func TestAuditorStoppedThenStarted(t *testing.T) {
 	})
 }
 
-// abortFirstCommitInterceptor answers the first Spanner Commit of each
-// transaction tag with Aborted (and rolls back the emulator transaction without
-// forwarding Commit) when injectAbort is true, and passes all later commits on.
-// It also records every transaction tag committed, including untagged commits.
+const fastpathModulePrefix = "github.com/Lore-Hex/quill-router/fastpath/"
+
+type txTrace struct {
+	prevTxID string
+	writes   []string
+	markPack string
+}
+
+type abortedCommit struct {
+	txID    string
+	opKey   string
+	tag     string
+	callID  uintptr
+	retried bool
+	later   []string
+}
+
+type leaseGate struct {
+	ref     store.LeaseRef
+	release chan struct{}
+}
+
+// abortFirstCommitInterceptor tracks Spanner read-write transactions across
+// unary and streaming RPCs by calling store function (not by transaction tag
+// alone). When injectAbort is true, it answers the first mutating Commit at
+// each commit site with Aborted (rolling back the emulator transaction without
+// forwarding Commit) and verifies that a retry of the same transaction chain
+// commits the same logical operation.
 type abortFirstCommitInterceptor struct {
 	injectAbort bool
 
-	mu        sync.Mutex
-	aborted   map[string]int
-	committed map[string]int
-	untagged  int
-	rollbacks int
+	mu                  sync.Mutex
+	txs                 map[string]*txTrace
+	aborted             map[string]*abortedCommit
+	committed           map[string]int
+	mutatingCommitted   map[string]int
+	untagged            int
+	legalRollbacks      []string
+	unexpectedRollbacks []string
+	closedPackCommitted map[string]bool
+	commitGate          *leaseGate
+	markDoneGate        *leaseGate
 }
 
 func newAbortFirstCommitInterceptor(injectAbort bool) *abortFirstCommitInterceptor {
 	return &abortFirstCommitInterceptor{
-		injectAbort: injectAbort,
-		aborted:     map[string]int{},
-		committed:   map[string]int{},
+		injectAbort:         injectAbort,
+		txs:                 map[string]*txTrace{},
+		aborted:             map[string]*abortedCommit{},
+		committed:           map[string]int{},
+		mutatingCommitted:   map[string]int{},
+		closedPackCommitted: map[string]bool{},
 	}
+}
+
+func (a *abortFirstCommitInterceptor) holdCommit(ref store.LeaseRef) {
+	a.mu.Lock()
+	a.commitGate = &leaseGate{ref: ref, release: make(chan struct{})}
+	a.mu.Unlock()
+}
+
+func (a *abortFirstCommitInterceptor) releaseCommit() {
+	a.mu.Lock()
+	g := a.commitGate
+	a.commitGate = nil
+	a.mu.Unlock()
+	if g != nil {
+		close(g.release)
+	}
+}
+
+func (a *abortFirstCommitInterceptor) holdMarkPackDone(ref store.LeaseRef) {
+	a.mu.Lock()
+	a.markDoneGate = &leaseGate{ref: ref, release: make(chan struct{})}
+	a.mu.Unlock()
+}
+
+func (a *abortFirstCommitInterceptor) releaseMarkPackDone() {
+	a.mu.Lock()
+	g := a.markDoneGate
+	a.markDoneGate = nil
+	a.mu.Unlock()
+	if g != nil {
+		close(g.release)
+	}
+}
+
+func (a *abortFirstCommitInterceptor) txLocked(id string) *txTrace {
+	tr := a.txs[id]
+	if tr == nil {
+		tr = &txTrace{}
+		a.txs[id] = tr
+	}
+	return tr
+}
+
+func (a *abortFirstCommitInterceptor) recordTxStart(txID, prevTxID string) {
+	if txID == "" {
+		return
+	}
+	a.mu.Lock()
+	tr := a.txLocked(txID)
+	if prevTxID != "" && tr.prevTxID == "" {
+		tr.prevTxID = prevTxID
+	}
+	a.mu.Unlock()
+}
+
+func (a *abortFirstCommitInterceptor) recordTxWrite(txID, op, markPack string) {
+	if txID == "" || op == "" {
+		return
+	}
+	a.mu.Lock()
+	tr := a.txLocked(txID)
+	tr.writes = append(tr.writes, op)
+	if markPack != "" {
+		tr.markPack = markPack
+	}
+	a.mu.Unlock()
+}
+
+func (a *abortFirstCommitInterceptor) isRetryOfLocked(txID, wantAbortedTxID string) bool {
+	cur := txID
+	for range 32 {
+		tr := a.txs[cur]
+		if tr == nil || tr.prevTxID == "" {
+			return false
+		}
+		if tr.prevTxID == wantAbortedTxID {
+			return true
+		}
+		cur = tr.prevTxID
+	}
+	return false
+}
+
+func (a *abortFirstCommitInterceptor) dialOptions() []option.ClientOption {
+	return []option.ClientOption{
+		option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(a.unary)),
+		option.WithGRPCDialOption(grpc.WithChainStreamInterceptor(a.stream)),
+	}
+}
+
+func commitSiteFromStack() string {
+	var pcs [48]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		fr, more := frames.Next()
+		if strings.HasPrefix(fr.Function, fastpathModulePrefix) {
+			rest := strings.TrimPrefix(fr.Function, fastpathModulePrefix)
+			slash := strings.LastIndex(rest, "/")
+			dot := strings.Index(rest[slash+1:], ".")
+			if dot >= 0 {
+				pkg := rest[:slash+1+dot]
+				fn := rest[slash+1+dot+1:]
+				if idx := strings.Index(fn, ".func"); idx >= 0 {
+					fn = fn[:idx]
+				}
+				site := pkg + ":" + fn
+				switch site {
+				case "internal/service:(*abortFirstCommitInterceptor).unary",
+					"internal/service:(*abortFirstCommitInterceptor).stream",
+					"internal/service:commitSiteFromStack",
+					"internal/store:(*Store).conditional",
+					"internal/store:(*Store).holdTxn":
+				default:
+					return site
+				}
+			}
+		}
+		if !more {
+			break
+		}
+	}
+	return "unknown"
+}
+
+func txSelectorPrevID(sel *sppb.TransactionSelector) string {
+	if sel == nil {
+		return ""
+	}
+	if b := sel.GetBegin(); b != nil {
+		if rw := b.GetReadWrite(); rw != nil && len(rw.GetMultiplexedSessionPreviousTransactionId()) > 0 {
+			return hex.EncodeToString(rw.GetMultiplexedSessionPreviousTransactionId())
+		}
+	}
+	return ""
+}
+
+// dmlFirstCommitSites are the commit sites whose transaction begins with its
+// first statement, a DML one. The client's retry of such a transaction names no
+// earlier one (spanner v1.88.0), so its retry is known by its call's context
+// (callContextID). Every other site's names the one that was aborted.
+var dmlFirstCommitSites = map[string]bool{
+	"internal/store:(*Store).Heartbeat":           true,
+	"internal/store:(*Store).Renew":               true,
+	"internal/store:(*Store).Revoke":              true,
+	"internal/store:(*Store).OwnerMarkDraining":   true,
+	"internal/store:(*Store).AuditorMarkDraining": true,
+	"internal/store:(*Store).StopForGap":          true,
+	"internal/store:(*Store).markOpenPack":        true,
+}
+
+// callContextID tells one store call from another: the address of the context that
+// the client made for it, which is under the metadata and the hour that gax gives a
+// commit. The retries within a call share it, and a call made later, after the first
+// was given up, has another. A deadline would not do: Renew has none of its own.
+func callContextID(ctx context.Context) uintptr {
+	if ctx == nil {
+		return 0
+	}
+	v := reflect.ValueOf(ctx)
+	for range 16 {
+		if !v.IsValid() {
+			return 0
+		}
+		if v.Kind() == reflect.Interface {
+			v = v.Elem()
+			continue
+		}
+		if v.Kind() != reflect.Pointer || v.IsNil() {
+			return 0
+		}
+		name := v.Type().Elem().Name()
+		if name == "cancelCtx" {
+			return v.Pointer()
+		}
+		elem := v.Elem()
+		if name == "timerCtx" {
+			if d, ok := ctx.Deadline(); ok && time.Until(d) <= 30*time.Minute {
+				return v.Pointer()
+			}
+			if cc := elem.FieldByName("cancelCtx"); cc.IsValid() {
+				v = cc.FieldByName("Context")
+				continue
+			}
+			return v.Pointer()
+		}
+		parent := elem.FieldByName("Context")
+		if !parent.IsValid() {
+			return v.Pointer()
+		}
+		v = parent
+	}
+	return 0
+}
+
+func formatProtoValue(v *structpb.Value) string {
+	if v == nil {
+		return "NULL"
+	}
+	switch k := v.GetKind().(type) {
+	case *structpb.Value_NullValue:
+		return "NULL"
+	case *structpb.Value_StringValue:
+		return k.StringValue
+	case *structpb.Value_NumberValue:
+		return strconv.FormatFloat(k.NumberValue, 'g', -1, 64)
+	case *structpb.Value_BoolValue:
+		return strconv.FormatBool(k.BoolValue)
+	case *structpb.Value_ListValue:
+		parts := make([]string, len(k.ListValue.GetValues()))
+		for i, item := range k.ListValue.GetValues() {
+			parts[i] = formatProtoValue(item)
+		}
+		return "[" + strings.Join(parts, ",") + "]"
+	case *structpb.Value_StructValue:
+		keys := make([]string, 0, len(k.StructValue.GetFields()))
+		for key := range k.StructValue.GetFields() {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, key := range keys {
+			parts = append(parts, key+"="+formatProtoValue(k.StructValue.GetFields()[key]))
+		}
+		return "{" + strings.Join(parts, ",") + "}"
+	default:
+		return ""
+	}
+}
+
+var stableDMLParamKeys = map[string]bool{
+	"a": true, "address": true, "amount": true, "charge": true, "day": true,
+	"epoch": true, "estimate": true, "ids": true, "key": true, "kind": true,
+	"l": true, "micro": true, "month": true, "node": true, "r": true,
+	"raise": true, "read": true, "region": true, "released": true, "retire": true,
+	"rise": true, "s": true, "seq": true, "shard": true, "state": true,
+	"stored": true, "total": true, "v": true, "w": true, "week": true,
+	"window": true, "wshard": true,
+}
+
+func dmlWriteOp(sql string, params *structpb.Struct) (op string, markPack string, isWrite bool) {
+	s := strings.TrimSpace(sql)
+	for strings.HasPrefix(s, "@{") {
+		end := strings.Index(s, "}")
+		if end < 0 {
+			break
+		}
+		s = strings.TrimSpace(s[end+1:])
+	}
+	fields := strings.Fields(s)
+	if len(fields) < 2 {
+		return "", "", false
+	}
+	verb := strings.ToUpper(fields[0])
+	var table string
+	switch verb {
+	case "INSERT":
+		if len(fields) >= 3 && strings.ToUpper(fields[1]) == "INTO" {
+			table = fields[2]
+		} else {
+			table = fields[1]
+		}
+	case "UPDATE":
+		table = fields[1]
+	case "DELETE":
+		if len(fields) >= 3 && strings.ToUpper(fields[1]) == "FROM" {
+			table = fields[2]
+		} else {
+			table = fields[1]
+		}
+	default:
+		return "", "", false
+	}
+	if idx := strings.IndexAny(table, "(@"); idx >= 0 {
+		table = table[:idx]
+	}
+	var kv []string
+	if params != nil {
+		keys := make([]string, 0, len(params.GetFields()))
+		for k := range params.GetFields() {
+			if stableDMLParamKeys[k] {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			kv = append(kv, k+"="+formatProtoValue(params.GetFields()[k]))
+		}
+		if verb == "UPDATE" && table == "tr_lease_winners" {
+			f := params.GetFields()
+			if f["w"] != nil && f["l"] != nil && f["v"] != nil {
+				markPack = formatProtoValue(f["w"]) + "|" + formatProtoValue(f["l"]) + "|" + formatProtoValue(f["v"])
+			}
+		}
+	}
+	return fmt.Sprintf("dml:%s:%s:%s", verb, table, strings.Join(kv, ",")), markPack, true
+}
+
+var stableMutationCols = map[string]map[string]bool{
+	"tr_fastpath_member":              {"address": true, "epoch": true, "state": true},
+	"tr_lease":                        {"workspace_id": true, "lease_id": true},
+	"tr_lease_donor":                  {"workspace_id": true, "lease_id": true, "credit_shard": true, "allocation": true},
+	"tr_lease_hold":                   {"workspace_id": true, "lease_id": true, "authorization_id": true},
+	"tr_lease_handoff":                {"workspace_id": true, "lease_id": true, "chunk_seq": true},
+	"tr_lease_winners":                {"workspace_id": true, "lease_id": true, "commit_version": true, "winner_count": true},
+	"tr_lease_staged":                 {"authorization_id": true, "record_digest": true, "workspace_id": true, "lease_id": true},
+	"tr_lease_record":                 {"authorization_id": true, "kind": true, "workspace_id": true, "lease_id": true, "outcome": true, "cost": true},
+	"tr_lease_quarantine":             {"authorization_id": true, "reason": true},
+	"tr_reservation":                  {"reservation_id": true, "authorization_id": true, "workspace_id": true},
+	"tr_gateway_authorization":        {"authorization_id": true, "workspace_id": true, "lease_id": true},
+	"tr_generation":                   {"generation_id": true, "workspace_id": true, "key_hash": true},
+	"tr_operational_analytics_outbox": {"shard": true, "event_kind": true, "event_id": true},
+	"tr_analytics_outbox":             {"shard": true, "event_id": true},
+	"tr_settle_followup":              {"workspace_id": true, "key_hash": true, "spend_window": true, "window_start": true, "generation": true, "total": true},
+}
+
+var volatileMutationCols = map[string]bool{
+	"due_at": true, "pending_since": true, "terminal_at": true,
+	"commit_ts": true, "quarantined_at": true, "updated_at": true,
+}
+
+func mutationWriteOps(mutations []*sppb.Mutation) []string {
+	var ops []string
+	formatWrite := func(kind string, w *sppb.Mutation_Write) {
+		tbl := w.GetTable()
+		cols := w.GetColumns()
+		keep := stableMutationCols[tbl]
+		for _, row := range w.GetValues() {
+			var parts []string
+			for i, col := range cols {
+				if i >= len(row.GetValues()) {
+					break
+				}
+				if keep != nil {
+					if !keep[col] {
+						continue
+					}
+				} else if volatileMutationCols[col] {
+					continue
+				}
+				parts = append(parts, col+"="+formatProtoValue(row.GetValues()[i]))
+			}
+			sort.Strings(parts)
+			ops = append(ops, fmt.Sprintf("mut:%s:%s:%s", kind, tbl, strings.Join(parts, ",")))
+		}
+	}
+	for _, m := range mutations {
+		switch op := m.GetOperation().(type) {
+		case *sppb.Mutation_Insert:
+			formatWrite("insert", op.Insert)
+		case *sppb.Mutation_Update:
+			formatWrite("update", op.Update)
+		case *sppb.Mutation_InsertOrUpdate:
+			formatWrite("upsert", op.InsertOrUpdate)
+		case *sppb.Mutation_Replace:
+			formatWrite("replace", op.Replace)
+		case *sppb.Mutation_Delete_:
+			d := op.Delete
+			var keys []string
+			for _, k := range d.GetKeySet().GetKeys() {
+				keys = append(keys, formatProtoValue(structpb.NewListValue(k)))
+			}
+			for _, r := range d.GetKeySet().GetRanges() {
+				keys = append(keys, "range:"+formatProtoValue(structpb.NewListValue(r.GetStartClosed()))+".."+
+					formatProtoValue(structpb.NewListValue(r.GetEndClosed())))
+			}
+			sort.Strings(keys)
+			ops = append(ops, fmt.Sprintf("mut:delete:%s:%s", d.GetTable(), strings.Join(keys, ",")))
+		}
+	}
+	return ops
+}
+
+func keySetMatchesLease(ks *sppb.KeySet, ref store.LeaseRef) bool {
+	if ks == nil {
+		return false
+	}
+	for _, k := range ks.GetKeys() {
+		vals := k.GetValues()
+		if len(vals) >= 2 && vals[0].GetStringValue() == ref.Workspace && vals[1].GetStringValue() == ref.LeaseID {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *abortFirstCommitInterceptor) unary(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn,
 	invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-	if _, ok := req.(*sppb.RollbackRequest); ok {
+	switch r := req.(type) {
+	case *sppb.BeginTransactionRequest:
+		err := invoker(ctx, method, req, reply, cc, opts...)
+		if err == nil {
+			if tx, ok := reply.(*sppb.Transaction); ok && len(tx.GetId()) > 0 {
+				var prev string
+				if rw := r.GetOptions().GetReadWrite(); rw != nil && len(rw.GetMultiplexedSessionPreviousTransactionId()) > 0 {
+					prev = hex.EncodeToString(rw.GetMultiplexedSessionPreviousTransactionId())
+				}
+				a.recordTxStart(hex.EncodeToString(tx.GetId()), prev)
+			}
+		}
+		return err
+
+	case *sppb.ExecuteSqlRequest:
+		txID := hex.EncodeToString(r.GetTransaction().GetId())
+		prev := txSelectorPrevID(r.GetTransaction())
+		err := invoker(ctx, method, req, reply, cc, opts...)
+		if err == nil {
+			if rs, ok := reply.(*sppb.ResultSet); ok {
+				if id := rs.GetMetadata().GetTransaction().GetId(); len(id) > 0 {
+					txID = hex.EncodeToString(id)
+				}
+				a.recordTxStart(txID, prev)
+				if op, markPack, isWrite := dmlWriteOp(r.GetSql(), r.GetParams()); isWrite &&
+					rs.GetStats().GetRowCountExact() > 0 {
+					a.recordTxWrite(txID, op, markPack)
+				}
+			}
+		}
+		return err
+
+	case *sppb.ExecuteBatchDmlRequest:
+		txID := hex.EncodeToString(r.GetTransaction().GetId())
+		prev := txSelectorPrevID(r.GetTransaction())
+		err := invoker(ctx, method, req, reply, cc, opts...)
+		if err == nil {
+			if resp, ok := reply.(*sppb.ExecuteBatchDmlResponse); ok {
+				for _, rs := range resp.GetResultSets() {
+					if id := rs.GetMetadata().GetTransaction().GetId(); len(id) > 0 {
+						txID = hex.EncodeToString(id)
+						break
+					}
+				}
+				a.recordTxStart(txID, prev)
+				for i, stmt := range r.GetStatements() {
+					if i < len(resp.GetResultSets()) && resp.GetResultSets()[i].GetStats().GetRowCountExact() > 0 {
+						if op, markPack, isWrite := dmlWriteOp(stmt.GetSql(), stmt.GetParams()); isWrite {
+							a.recordTxWrite(txID, op, markPack)
+						}
+					}
+				}
+			}
+		}
+		return err
+
+	case *sppb.RollbackRequest:
+		site := commitSiteFromStack()
+		txID := hex.EncodeToString(r.GetTransactionId())
 		a.mu.Lock()
-		a.rollbacks++
+		tr := a.txs[txID]
+		if site == "internal/store:(*Store).markOpenPack" && tr != nil && tr.markPack != "" {
+			a.legalRollbacks = append(a.legalRollbacks, tr.markPack)
+		} else {
+			a.unexpectedRollbacks = append(a.unexpectedRollbacks, fmt.Sprintf("%s (tx=%s)", site, txID))
+		}
 		a.mu.Unlock()
 		return invoker(ctx, method, req, reply, cc, opts...)
-	}
-	cr, ok := req.(*sppb.CommitRequest)
-	if !ok {
-		return invoker(ctx, method, req, reply, cc, opts...)
-	}
-	txTag := cr.GetRequestOptions().GetTransactionTag()
-	if txTag == "" {
+
+	case *sppb.CommitRequest:
+		site := commitSiteFromStack()
+		txTag := r.GetRequestOptions().GetTransactionTag()
+		if txTag == "" {
+			a.mu.Lock()
+			a.untagged++
+			a.mu.Unlock()
+			return invoker(ctx, method, req, reply, cc, opts...)
+		}
+		txID := hex.EncodeToString(r.GetTransactionId())
+		mutOps := mutationWriteOps(r.GetMutations())
 		a.mu.Lock()
-		a.untagged++
-		a.mu.Unlock()
-		return invoker(ctx, method, req, reply, cc, opts...)
-	}
-	shouldAbort := false
-	if a.injectAbort {
-		a.mu.Lock()
-		if a.aborted[txTag] == 0 {
-			a.aborted[txTag] = 1
+		tr := a.txs[txID]
+		var allOps []string
+		var markPack string
+		if tr != nil {
+			allOps = append(allOps, tr.writes...)
+			markPack = tr.markPack
+		}
+		allOps = append(allOps, mutOps...)
+		sort.Strings(allOps)
+		mutating := len(allOps) > 0
+		opKey := strings.Join(allOps, "; ")
+
+		callID := callContextID(ctx)
+
+		shouldAbort := false
+		if a.injectAbort && mutating && a.aborted[site] == nil {
+			a.aborted[site] = &abortedCommit{
+				txID:   txID,
+				opKey:  opKey,
+				tag:    txTag,
+				callID: callID,
+			}
 			shouldAbort = true
 		}
 		a.mu.Unlock()
-	}
-	if shouldAbort {
-		// Release the Spanner emulator's single RW transaction lock without
-		// committing so the client's immediate retry does not block.
-		if len(cr.GetTransactionId()) > 0 {
-			_ = invoker(ctx, "/google.spanner.v1.Spanner/Rollback", &sppb.RollbackRequest{
-				Session:       cr.GetSession(),
-				TransactionId: cr.GetTransactionId(),
-			}, new(emptypb.Empty), cc)
+
+		if shouldAbort {
+			// Release the emulator's single RW transaction lock without committing
+			// so the client's retry does not block.
+			if len(r.GetTransactionId()) > 0 {
+				_ = invoker(ctx, "/google.spanner.v1.Spanner/Rollback", &sppb.RollbackRequest{
+					Session:       r.GetSession(),
+					TransactionId: r.GetTransactionId(),
+				}, new(emptypb.Empty), cc)
+			}
+			st, err := status.New(codes.Aborted, "injected abort for "+site).WithDetails(&errdetails.RetryInfo{
+				RetryDelay: durationpb.New(0),
+			})
+			if err != nil {
+				return status.Error(codes.Aborted, "injected abort for "+site)
+			}
+			return st.Err()
 		}
-		st, err := status.New(codes.Aborted, "injected abort for "+txTag).WithDetails(&errdetails.RetryInfo{
-			RetryDelay: durationpb.New(0),
-		})
+
+		err := invoker(ctx, method, req, reply, cc, opts...)
+		if err == nil {
+			if resp, ok := reply.(*sppb.CommitResponse); ok && resp.GetMultiplexedSessionRetry() == nil {
+				a.mu.Lock()
+				a.committed[site]++
+				if mutating {
+					a.mutatingCommitted[site]++
+				}
+				if site == "internal/store:(*Store).markClosedPack" && markPack != "" {
+					a.closedPackCommitted[markPack] = true
+				}
+				if ab := a.aborted[site]; ab != nil && !ab.retried && mutating {
+					sameCall := a.isRetryOfLocked(txID, ab.txID)
+					if !sameCall && dmlFirstCommitSites[site] && ab.callID != 0 && callID == ab.callID {
+						sameCall = true
+					}
+					if sameCall && opKey == ab.opKey {
+						ab.retried = true
+					} else {
+						prev := ""
+						if tr != nil {
+							prev = tr.prevTxID
+						}
+						ab.later = append(ab.later, fmt.Sprintf("tx=%s prev=%s sameCall=%v op=%s", txID, prev, sameCall, opKey))
+					}
+				}
+				a.mu.Unlock()
+			}
+		}
+		return err
+	}
+	return invoker(ctx, method, req, reply, cc, opts...)
+}
+
+type interceptedStream struct {
+	grpc.ClientStream
+	ctx             context.Context
+	ic              *abortFirstCommitInterceptor
+	txID            string
+	prevTxID        string
+	pendingWriteOp  string
+	pendingMarkPack string
+	pendingIsWrite  bool
+	recordedWrite   bool
+}
+
+func (s *interceptedStream) SendMsg(m any) error {
+	switch r := m.(type) {
+	case *sppb.ReadRequest:
+		tag := r.GetRequestOptions().GetRequestTag()
+		if r.GetTable() == "tr_lease" {
+			var waitCh <-chan struct{}
+			s.ic.mu.Lock()
+			if tag == "fastpath-commit" && s.ic.commitGate != nil && keySetMatchesLease(r.GetKeySet(), s.ic.commitGate.ref) {
+				waitCh = s.ic.commitGate.release
+			} else if tag == "fastpath-mark-pack-done" && s.ic.markDoneGate != nil &&
+				r.GetTransaction().GetSingleUse() != nil && keySetMatchesLease(r.GetKeySet(), s.ic.markDoneGate.ref) {
+				waitCh = s.ic.markDoneGate.release
+			}
+			s.ic.mu.Unlock()
+			if waitCh != nil {
+				select {
+				case <-waitCh:
+				case <-s.ctx.Done():
+					return s.ctx.Err()
+				}
+			}
+		}
+		if id := r.GetTransaction().GetId(); len(id) > 0 {
+			s.txID = hex.EncodeToString(id)
+		}
+		s.prevTxID = txSelectorPrevID(r.GetTransaction())
+
+	case *sppb.ExecuteSqlRequest:
+		if id := r.GetTransaction().GetId(); len(id) > 0 {
+			s.txID = hex.EncodeToString(id)
+		}
+		s.prevTxID = txSelectorPrevID(r.GetTransaction())
+		s.pendingWriteOp, s.pendingMarkPack, s.pendingIsWrite = dmlWriteOp(r.GetSql(), r.GetParams())
+	}
+	return s.ClientStream.SendMsg(m)
+}
+
+func (s *interceptedStream) RecvMsg(m any) error {
+	err := s.ClientStream.RecvMsg(m)
+	if err != nil {
+		return err
+	}
+	if prs, ok := m.(*sppb.PartialResultSet); ok {
+		if id := prs.GetMetadata().GetTransaction().GetId(); len(id) > 0 {
+			s.txID = hex.EncodeToString(id)
+			s.ic.recordTxStart(s.txID, s.prevTxID)
+		}
+		if s.pendingIsWrite && !s.recordedWrite && s.txID != "" {
+			if len(prs.GetValues()) > 0 || prs.GetStats().GetRowCountExact() > 0 {
+				s.ic.recordTxWrite(s.txID, s.pendingWriteOp, s.pendingMarkPack)
+				s.recordedWrite = true
+			}
+		}
+	}
+	return nil
+}
+
+func (a *abortFirstCommitInterceptor) stream(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn,
+	method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	cs, err := streamer(ctx, desc, cc, method, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &interceptedStream{ClientStream: cs, ctx: ctx, ic: a}, nil
+}
+
+// checkCommitSiteInventory scans every non-test Go source file under fastpath/
+// for Spanner transaction commit sites and fails if any site is missing from
+// requestSites or operatorSites, or if either list names a site that no longer
+// exists.
+func checkCommitSiteInventory(t *testing.T, requestSites, operatorSites map[string]bool) {
+	t.Helper()
+	root := filepath.Join("..", "..")
+	fset := token.NewFileSet()
+	found := map[string]bool{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return status.Error(codes.Aborted, "injected abort for "+txTag)
+			return err
 		}
-		return st.Err()
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			switch rel {
+			case ".git", "vendor", "testdata", "internal/store/storetest":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(rel, ".go") || strings.HasSuffix(rel, "_test.go") {
+			return nil
+		}
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", rel, err)
+		}
+		importsSpanner := false
+		for _, imp := range file.Imports {
+			if strings.Trim(imp.Path.Value, `"`) == "cloud.google.com/go/spanner" {
+				importsSpanner = true
+				break
+			}
+		}
+		if !importsSpanner {
+			return nil
+		}
+		pkg := filepath.ToSlash(filepath.Dir(rel))
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			name := fn.Name.Name
+			if fn.Recv != nil && len(fn.Recv.List) > 0 {
+				recvType := fn.Recv.List[0].Type
+				if star, ok := recvType.(*ast.StarExpr); ok {
+					if ident, ok := star.X.(*ast.Ident); ok {
+						name = "(*" + ident.Name + ")." + name
+					}
+				} else if ident, ok := recvType.(*ast.Ident); ok {
+					name = "(" + ident.Name + ")." + name
+				}
+			}
+			site := pkg + ":" + name
+			if site == "internal/store:(*Store).conditional" || site == "internal/store:(*Store).holdTxn" {
+				continue
+			}
+			var scan func(node ast.Node, inTxn int)
+			scan = func(node ast.Node, inTxn int) {
+				if node == nil {
+					return
+				}
+				if call, ok := node.(*ast.CallExpr); ok {
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+						switch sel.Sel.Name {
+						case "ReadWriteTransaction", "ReadWriteTransactionWithOptions":
+							found[site] = true
+							for _, arg := range call.Args {
+								scan(arg, inTxn+1)
+							}
+							return
+						case "BatchWrite", "PartitionedUpdate", "PartitionedUpdateWithOptions",
+							"conditional", "holdTxn":
+							found[site] = true
+						case "Apply", "ApplyAtLeastOnce":
+							if inTxn == 0 {
+								found[site] = true
+							}
+						}
+					}
+				}
+				ast.Inspect(node, func(child ast.Node) bool {
+					if child == nil || child == node {
+						return true
+					}
+					if _, isCall := child.(*ast.CallExpr); isCall {
+						scan(child, inTxn)
+						return false
+					}
+					return true
+				})
+			}
+			scan(fn.Body, 0)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("scan fastpath commit sites: %v", err)
 	}
-	err := invoker(ctx, method, req, reply, cc, opts...)
-	if err == nil {
-		if resp, ok := reply.(*sppb.CommitResponse); ok && resp.GetMultiplexedSessionRetry() == nil {
-			a.mu.Lock()
-			a.committed[txTag]++
-			a.mu.Unlock()
+	for site := range found {
+		if !requestSites[site] && !operatorSites[site] {
+			t.Fatalf("unlisted Spanner commit site %s; add it to the abort test inventory", site)
 		}
 	}
-	return err
+	for site := range requestSites {
+		if !found[site] {
+			t.Fatalf("listed request commit site %s was not found in fastpath/", site)
+		}
+	}
+	for site := range operatorSites {
+		if !found[site] {
+			t.Fatalf("listed operator commit site %s was not found in fastpath/", site)
+		}
+	}
 }
 
 // goldenFullVector is one entry from fastpath/testdata/full_records_v1.json.
@@ -2248,7 +2974,7 @@ type tableSnapshot struct {
 }
 
 func snapshotDatabase(t *testing.T, ctx context.Context, db *spanner.Client, s *store.Store,
-	ref store.LeaseRef, replacements [][2]string, digestLabels map[string]string) tableSnapshot {
+	refs []store.LeaseRef, replacements [][2]string, digestLabels map[string]string) tableSnapshot {
 	t.Helper()
 
 	// Discover every table in the schema so no table can be omitted silently.
@@ -2289,7 +3015,31 @@ func snapshotDatabase(t *testing.T, ctx context.Context, db *spanner.Client, s *
 			"boundary_seq":     true,
 		},
 		"tr_lease_drain": {
-			"record_id": true,
+			"record_id":          true,
+			"snapshot_owner_seq": true,
+		},
+	}
+
+	// Deterministic window and fixture timestamps stay literal so wrong window
+	// assignment is never masked by a placeholder.
+	exactTSCols := map[string]map[string]bool{
+		"tr_key_limit": {
+			"day_start":   true,
+			"week_start":  true,
+			"month_start": true,
+		},
+		"tr_settle_followup": {
+			"window_start": true,
+			"called_at":    true,
+		},
+		"tr_generation": {
+			"created_at": true,
+		},
+		"tr_gateway_authorization": {
+			"created_at": true,
+		},
+		"tr_reservation": {
+			"expires_at": true,
 		},
 	}
 
@@ -2298,34 +3048,36 @@ func snapshotDatabase(t *testing.T, ctx context.Context, db *spanner.Client, s *
 		if tbl == "tr_lease_winners" {
 			// Flatten winners across packs because commit batching and empty
 			// tick packs vary in commit_version between runs.
-			packs, _, err := s.LoadWinners(ctx, ref)
-			if err != nil {
-				t.Fatalf("load winners for snapshot: %v", err)
-			}
-			for _, p := range packs {
-				if !p.WorkDoneAt.Valid {
-					t.Fatalf("pack %d of %v is not marked done", p.CommitVersion, ref)
+			for _, ref := range refs {
+				packs, _, err := s.LoadWinners(ctx, ref)
+				if err != nil {
+					t.Fatalf("load winners for snapshot of %v: %v", ref, err)
 				}
-				for _, w := range p.Winners {
-					digest, est, origin, err := store.SettleWork(w.Work)
-					if err != nil && w.Kind == "settle" {
-						t.Fatalf("decode settle work of %s: %v", w.AuthorizationID, err)
+				for _, p := range packs {
+					if !p.WorkDoneAt.Valid {
+						t.Fatalf("pack %d of %v is not marked done", p.CommitVersion, ref)
 					}
-					dLabel := ""
-					if len(digest) > 0 {
-						dLabel = digestLabels[hex.EncodeToString(digest)]
-						if dLabel == "" {
-							dLabel = hex.EncodeToString(digest)
+					for _, w := range p.Winners {
+						digest, est, origin, err := store.SettleWork(w.Work)
+						if err != nil && w.Kind == "settle" {
+							t.Fatalf("decode settle work of %s: %v", w.AuthorizationID, err)
 						}
+						dLabel := ""
+						if len(digest) > 0 {
+							dLabel = digestLabels[hex.EncodeToString(digest)]
+							if dLabel == "" {
+								dLabel = hex.EncodeToString(digest)
+							}
+						}
+						snap.winners = append(snap.winners, normalizedWinner{
+							Auth:     replace(w.AuthorizationID),
+							Kind:     w.Kind,
+							Charge:   w.Charge,
+							Estimate: est,
+							Origin:   origin.Origin,
+							Digest:   dLabel,
+						})
 					}
-					snap.winners = append(snap.winners, normalizedWinner{
-						Auth:     replace(w.AuthorizationID),
-						Kind:     w.Kind,
-						Charge:   w.Charge,
-						Estimate: est,
-						Origin:   origin.Origin,
-						Digest:   dLabel,
-					})
 				}
 			}
 			sort.Slice(snap.winners, func(i, j int) bool {
@@ -2355,8 +3107,16 @@ func snapshotDatabase(t *testing.T, ctx context.Context, db *spanner.Client, s *
 				case isNull:
 					val = "NULL"
 				case gv.Type.GetCode() == sppb.TypeCode_TIMESTAMP:
-					// Keep NULL vs non-NULL so missing timestamps still fail.
-					val = "<ts>"
+					if exactTSCols[tbl][col] {
+						ts, err := time.Parse(time.RFC3339Nano, gv.Value.GetStringValue())
+						if err != nil {
+							return fmt.Errorf("parse %s.%s timestamp %q: %w", tbl, col, gv.Value.GetStringValue(), err)
+						}
+						val = ts.UTC().Format(time.RFC3339Nano)
+					} else {
+						// Keep NULL vs non-NULL so missing timestamps still fail.
+						val = "<ts>"
+					}
 				case gv.Type.GetCode() == sppb.TypeCode_BYTES:
 					raw, err := base64.StdEncoding.DecodeString(gv.Value.GetStringValue())
 					if err != nil {
@@ -2393,50 +3153,891 @@ func snapshotDatabase(t *testing.T, ctx context.Context, db *spanner.Client, s *
 	return snap
 }
 
-// TestAbortedCommitAtEachCommitSite answers the first Spanner Commit of every
-// store transaction tag on the request lifecycle with Aborted (without sending
-// Commit on) and verifies that every listed commit site is reached, no unlisted
-// commit site runs on this path, every retry commits, and every table's rows
-// match a clean run without the fault.
+type expectedVectorRows struct {
+	AuthorizationID string `json:"authorization_id"`
+	ReservationID   string `json:"reservation_id"`
+	KeyHash         string `json:"key_hash"`
+	Charge          int64  `json:"charge"`
+	Generation      struct {
+		ID          string `json:"generation_id"`
+		WorkspaceID string `json:"workspace_id"`
+		KeyHash     string `json:"key_hash"`
+		CreatedAt   string `json:"created_at"`
+		Payload     string `json:"payload"`
+	} `json:"generation"`
+	Activity struct {
+		Shard     int64  `json:"shard"`
+		EventID   string `json:"event_id"`
+		EventKind string `json:"event_kind"`
+		Payload   string `json:"payload"`
+	} `json:"activity"`
+	Benchmark struct {
+		Shard   int64  `json:"shard"`
+		EventID string `json:"event_id"`
+		Payload string `json:"payload"`
+	} `json:"benchmark"`
+}
+
+func expectedSettledPayload(t *testing.T, payload string, createdAt time.Time) string {
+	t.Helper()
+	tree, err := pyjson.Decode([]byte(payload))
+	if err != nil {
+		t.Fatalf("decode vector payload: %v", err)
+	}
+	members, ok := tree.(pyjson.Object)
+	if !ok {
+		t.Fatalf("vector payload is not a JSON object")
+	}
+	idx := slices.IndexFunc(members, func(m pyjson.Member) bool { return m.Key == "created_at" })
+	if idx < 0 {
+		t.Fatalf("vector payload missing created_at")
+	}
+	members[idx].Value = pyjson.ISOFormat(createdAt.UTC().Truncate(time.Microsecond))
+	out, err := pyjson.Canonical(members)
+	if err != nil {
+		t.Fatalf("encode canonical payload: %v", err)
+	}
+	return string(out)
+}
+
+func decodeExpectedVectorRows(t *testing.T, v goldenFullVector) expectedVectorRows {
+	t.Helper()
+	var out expectedVectorRows
+	if err := json.Unmarshal([]byte(v.Record), &out); err != nil {
+		t.Fatalf("decode expected rows of %s: %v", v.Name, err)
+	}
+	return out
+}
+
+type abortBooksExpectation struct {
+	label        string
+	wsMain       string
+	wsRevoke     string
+	keyHash      string
+	refMain      store.LeaseRef
+	refRevoke    store.LeaseRef
+	bookAt       time.Time
+	envLive      frontdoor.Envelope
+	envDrain     frontdoor.Envelope
+	envRefund    frontdoor.Envelope
+	envStream    frontdoor.Envelope
+	envShortfall frontdoor.Envelope
+	envRev1      frontdoor.Envelope
+	envRev2      frontdoor.Envelope
+	fullLive     []byte
+	fullDrain    []byte
+	fullShort    []byte
+	streamHash   [32]byte
+	streamBasis  []byte
+	vecLive      expectedVectorRows
+	vecDrain     expectedVectorRows
+	auth3ID      string
+	res3ID       string
+}
+
+// verifyAbortBooks checks every accounting table by typed column reads against
+// expected numbers independently for one run. It returns the stream reap body
+// and its SHA-256 digest so snapshot comparison can normalize the tick time.
+func verifyAbortBooks(t *testing.T, ctx context.Context, db *spanner.Client, s *store.Store,
+	exp abortBooksExpectation) (reapBody []byte, reapDigest [32]byte) {
+	t.Helper()
+	const (
+		mainTotalUsage int64 = 850
+		mainGranted    int64 = 2500
+		mainShortfall  int64 = 40
+		mainReturned   int64 = 1690
+		keyUsageTotal  int64 = 400
+	)
+	wantDay, wantWeek, wantMonth := keywindow.Floors(exp.bookAt)
+
+	// Check credit balance rows by typed columns.
+	type creditRow struct {
+		credits, usage, reserved int64
+		inDebt                   bool
+	}
+	gotCredits := map[string]creditRow{}
+	if err := db.Single().Query(ctx, spanner.Statement{
+		SQL: "SELECT workspace_id, shard, total_credits, total_usage, reserved, COALESCE(in_debt, FALSE) FROM tr_credit_balance",
+	}).Do(func(row *spanner.Row) error {
+		var ws string
+		var shard int64
+		var c creditRow
+		if err := row.Columns(&ws, &shard, &c.credits, &c.usage, &c.reserved, &c.inDebt); err != nil {
+			return err
+		}
+		if shard != 0 {
+			return fmt.Errorf("%s: unexpected credit shard %d for %s", exp.label, shard, ws)
+		}
+		gotCredits[ws] = c
+		return nil
+	}); err != nil {
+		t.Fatalf("%s: read tr_credit_balance: %v", exp.label, err)
+	}
+	wantCredits := map[string]creditRow{
+		exp.wsMain:   {credits: 100_000, usage: mainTotalUsage, reserved: 0, inDebt: false},
+		exp.wsRevoke: {credits: 10_000, usage: 0, reserved: 0, inDebt: false},
+	}
+	if !reflect.DeepEqual(gotCredits, wantCredits) {
+		t.Fatalf("%s: tr_credit_balance = %+v, want %+v", exp.label, gotCredits, wantCredits)
+	}
+
+	// Check key counter rows and exact UTC window starts by typed columns.
+	keyRows := 0
+	if err := db.Single().Query(ctx, spanner.Statement{
+		SQL: `SELECT key_hash, shard, usage, byok_usage, reserved,
+		             day_usage, day_start, week_usage, week_start, month_usage, month_start
+		        FROM tr_key_limit`,
+	}).Do(func(row *spanner.Row) error {
+		keyRows++
+		var kh string
+		var shard, usage, byok, reserved, dayU, weekU, monthU int64
+		var dayS, weekS, monthS spanner.NullTime
+		if err := row.Columns(&kh, &shard, &usage, &byok, &reserved, &dayU, &dayS, &weekU, &weekS, &monthU, &monthS); err != nil {
+			return err
+		}
+		if kh != exp.keyHash || shard != 0 {
+			return fmt.Errorf("unexpected key row (%s, %d)", kh, shard)
+		}
+		if usage != keyUsageTotal || byok != 0 || reserved != 0 {
+			return fmt.Errorf("key lifetime counters = (usage=%d byok=%d reserved=%d), want (%d, 0, 0)",
+				usage, byok, reserved, keyUsageTotal)
+		}
+		if dayU != keyUsageTotal || weekU != keyUsageTotal || monthU != keyUsageTotal {
+			return fmt.Errorf("key window usage = (day=%d week=%d month=%d), want all %d",
+				dayU, weekU, monthU, keyUsageTotal)
+		}
+		if !dayS.Valid || !dayS.Time.UTC().Equal(wantDay) ||
+			!weekS.Valid || !weekS.Time.UTC().Equal(wantWeek) ||
+			!monthS.Valid || !monthS.Time.UTC().Equal(wantMonth) {
+			return fmt.Errorf("key window starts = (day=%v week=%v month=%v), want (%v, %v, %v)",
+				dayS, weekS, monthS, wantDay, wantWeek, wantMonth)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("%s: read tr_key_limit: %v", exp.label, err)
+	}
+	if keyRows != 1 {
+		t.Fatalf("%s: tr_key_limit row count = %d, want 1", exp.label, keyRows)
+	}
+
+	// Run store book-integrity checks and booked totals on both workspaces.
+	for _, wsCheck := range []struct {
+		ws     string
+		booked int64
+	}{
+		{exp.wsMain, mainTotalUsage},
+		{exp.wsRevoke, 0},
+	} {
+		for _, chk := range []struct {
+			name string
+			fn   func(context.Context, string) ([]string, error)
+		}{
+			{"CheckIdentity", s.CheckIdentity},
+			{"CheckBookedUsage", s.CheckBookedUsage},
+			{"CheckWinners", s.CheckWinners},
+			{"CheckHolds", s.CheckHolds},
+		} {
+			problems, err := chk.fn(ctx, wsCheck.ws)
+			if err != nil {
+				t.Fatalf("%s: %s(%s): %v", exp.label, chk.name, wsCheck.ws, err)
+			}
+			if len(problems) > 0 {
+				t.Fatalf("%s: %s(%s) reported problems: %v", exp.label, chk.name, wsCheck.ws, problems)
+			}
+		}
+		booked, err := s.Booked(ctx, wsCheck.ws)
+		if err != nil {
+			t.Fatalf("%s: Booked(%s): %v", exp.label, wsCheck.ws, err)
+		}
+		if booked != wsCheck.booked {
+			t.Fatalf("%s: Booked(%s) = %d, want %d", exp.label, wsCheck.ws, booked, wsCheck.booked)
+		}
+	}
+
+	// Verify open holds, staged records, and quarantine are all empty.
+	for _, emptyTable := range []string{"tr_lease_hold", "tr_lease_staged", "tr_lease_quarantine"} {
+		var n int64
+		if err := db.Single().Query(ctx, spanner.Statement{
+			SQL: "SELECT COUNT(*) FROM " + emptyTable,
+		}).Do(func(row *spanner.Row) error { return row.Column(0, &n) }); err != nil {
+			t.Fatalf("%s: count %s: %v", exp.label, emptyTable, err)
+		}
+		if n != 0 {
+			t.Fatalf("%s: %s row count = %d, want 0", exp.label, emptyTable, n)
+		}
+	}
+
+	// Verify both lease rows by typed columns.
+	type leaseCheckRow struct {
+		state, closeKind, drainedBy string
+		revoked                     bool
+		granted, alloc, consumed    int64
+		returned, shortfall, raised int64
+		faultUsage                  int64
+		auditFault, gap             spanner.NullInt64
+		retireAt                    spanner.NullTime
+	}
+	gotLeases := map[store.LeaseRef]leaseCheckRow{}
+	if err := db.Single().Query(ctx, spanner.Statement{
+		SQL: `SELECT workspace_id, lease_id, state, COALESCE(close_kind, ''), COALESCE(drained_by, ''), revoked,
+		             granted, allocation, consumed, returned, shortfall_total, door_raised, fault_usage,
+		             audit_fault_seq, gap_seq, retire_at
+		        FROM tr_lease`,
+	}).Do(func(row *spanner.Row) error {
+		var ref store.LeaseRef
+		var l leaseCheckRow
+		if err := row.Columns(&ref.Workspace, &ref.LeaseID, &l.state, &l.closeKind, &l.drainedBy, &l.revoked,
+			&l.granted, &l.alloc, &l.consumed, &l.returned, &l.shortfall, &l.raised, &l.faultUsage,
+			&l.auditFault, &l.gap, &l.retireAt); err != nil {
+			return err
+		}
+		gotLeases[ref] = l
+		return nil
+	}); err != nil {
+		t.Fatalf("%s: read tr_lease: %v", exp.label, err)
+	}
+	if len(gotLeases) != 2 {
+		t.Fatalf("%s: tr_lease count = %d, want 2", exp.label, len(gotLeases))
+	}
+	lm, ok := gotLeases[exp.refMain]
+	if !ok {
+		t.Fatalf("%s: main lease %v missing", exp.label, exp.refMain)
+	}
+	if lm.state != "closed" || lm.closeKind != "auditor" || lm.drainedBy != "owner" || lm.revoked ||
+		lm.granted != mainGranted || lm.shortfall != mainShortfall || lm.raised != 0 ||
+		lm.consumed != mainTotalUsage || lm.alloc != mainTotalUsage || lm.returned != mainReturned ||
+		lm.faultUsage != 0 || lm.auditFault.Valid || lm.gap.Valid || !lm.retireAt.Valid {
+		t.Fatalf("%s: main lease row = %+v, want closed/retired with consumed=%d shortfall=%d returned=%d",
+			exp.label, lm, mainTotalUsage, mainShortfall, mainReturned)
+	}
+	lr, ok := gotLeases[exp.refRevoke]
+	if !ok {
+		t.Fatalf("%s: revoke lease %v missing", exp.label, exp.refRevoke)
+	}
+	if lr.state != "closed" || lr.closeKind != "auditor" || lr.drainedBy != "auditor" || !lr.revoked ||
+		lr.consumed != 0 || lr.alloc != 0 || lr.returned != lr.granted || lr.shortfall != 0 || lr.raised != 0 ||
+		lr.faultUsage != 0 || lr.auditFault.Valid || lr.gap.Valid || !lr.retireAt.Valid {
+		t.Fatalf("%s: revoke lease row = %+v, want closed/retired/revoked with consumed=0", exp.label, lr)
+	}
+
+	// Read and verify the stream reap record and drain row so we know its digest.
+	type leaseRecordRow struct {
+		ref     store.LeaseRef
+		outcome string
+		cost    spanner.NullInt64
+		digest  []byte
+		boot    []byte
+		body    []byte
+	}
+	gotLeaseRecs := map[string]map[string]leaseRecordRow{}
+	totalLeaseRecs := 0
+	if err := db.Single().Query(ctx, spanner.Statement{
+		SQL: "SELECT authorization_id, kind, workspace_id, lease_id, outcome, cost, winner_digest, boot_binding, body FROM tr_lease_record",
+	}).Do(func(row *spanner.Row) error {
+		var auth, kind string
+		var r leaseRecordRow
+		if err := row.Columns(&auth, &kind, &r.ref.Workspace, &r.ref.LeaseID, &r.outcome, &r.cost, &r.digest, &r.boot, &r.body); err != nil {
+			return err
+		}
+		totalLeaseRecs++
+		if gotLeaseRecs[auth] == nil {
+			gotLeaseRecs[auth] = map[string]leaseRecordRow{}
+		}
+		gotLeaseRecs[auth][kind] = r
+		return nil
+	}); err != nil {
+		t.Fatalf("%s: read tr_lease_record: %v", exp.label, err)
+	}
+	if totalLeaseRecs != 11 {
+		t.Fatalf("%s: tr_lease_record count = %d, want 11", exp.label, totalLeaseRecs)
+	}
+
+	dLive := sha256.Sum256(exp.fullLive)
+	dDrain := sha256.Sum256(exp.fullDrain)
+	dShort := sha256.Sum256(exp.fullShort)
+	bootBytes := []byte("boot-vec-1")
+
+	checkStagedPair := func(auth string, ref store.LeaseRef, outcome string, cost int64, wantDigest []byte, wantBody []byte) {
+		t.Helper()
+		kinds := gotLeaseRecs[auth]
+		if len(kinds) != 2 {
+			t.Fatalf("%s: tr_lease_record for %s has %d kinds, want 2", exp.label, auth, len(kinds))
+		}
+		for _, kind := range []string{"generation", "activity"} {
+			r, ok := kinds[kind]
+			if !ok {
+				t.Fatalf("%s: tr_lease_record missing (%s, %s)", exp.label, auth, kind)
+			}
+			if r.ref != ref || r.outcome != outcome || !r.cost.Valid || r.cost.Int64 != cost ||
+				!bytes.Equal(r.digest, wantDigest) || !bytes.Equal(r.boot, bootBytes) || !bytes.Equal(r.body, wantBody) {
+				t.Fatalf("%s: tr_lease_record (%s, %s) mismatch: outcome=%s cost=%v digest=%x boot=%q",
+					exp.label, auth, kind, r.outcome, r.cost, r.digest, string(r.boot))
+			}
+		}
+	}
+	checkStagedPair(exp.envLive.Auth, exp.refMain, "settled", 200, dLive[:], exp.fullLive)
+	checkStagedPair(exp.envDrain.Auth, exp.refMain, "settled", 200, dDrain[:], exp.fullDrain)
+	checkStagedPair(exp.envShortfall.Auth, exp.refMain, "settled", 300, dShort[:], exp.fullShort)
+
+	// Verify stream reap generation and activity records and parse the reap JSON.
+	reapKinds := gotLeaseRecs[exp.envStream.Auth]
+	if len(reapKinds) != 2 {
+		t.Fatalf("%s: tr_lease_record for stream %s has %d kinds, want 2", exp.label, exp.envStream.Auth, len(reapKinds))
+	}
+	reapGen, ok := reapKinds["generation"]
+	if !ok {
+		t.Fatalf("%s: missing generation record for reaped stream %s", exp.label, exp.envStream.Auth)
+	}
+	reapBody = reapGen.body
+	reapDigest = sha256.Sum256(reapBody)
+	checkStagedPair(exp.envStream.Auth, exp.refMain, "reaped_snapshot", 150, reapDigest[:], reapBody)
+	var parsedReap struct {
+		V          int       `json:"v"`
+		Lease      string    `json:"lease"`
+		Auth       string    `json:"a"`
+		Estimate   int64     `json:"est"`
+		Charge     int64     `json:"charge"`
+		At         time.Time `json:"at"`
+		GatewaySeq int64     `json:"gseq"`
+		Hash       []byte    `json:"hash"`
+		OwnerSeq   int64     `json:"snap"`
+		Basis      []byte    `json:"basis"`
+		Boot       []byte    `json:"boot"`
+	}
+	if err := json.Unmarshal(reapBody, &parsedReap); err != nil {
+		t.Fatalf("%s: decode reap record body: %v", exp.label, err)
+	}
+	if parsedReap.V != 1 || parsedReap.Lease != exp.refMain.LeaseID || parsedReap.Auth != exp.envStream.Auth ||
+		parsedReap.Estimate != 200 || parsedReap.Charge != 150 || parsedReap.At.IsZero() ||
+		parsedReap.GatewaySeq != 1 || !bytes.Equal(parsedReap.Hash, exp.streamHash[:]) ||
+		parsedReap.OwnerSeq < 1 || !bytes.Equal(parsedReap.Basis, exp.streamBasis) ||
+		!bytes.Equal(parsedReap.Boot, bootBytes) {
+		t.Fatalf("%s: reap record body mismatch: %+v", exp.label, parsedReap)
+	}
+
+	// Verify drain row snapshot_owner_seq agrees with reap record OwnerSeq.
+	var drainSnapSeq spanner.NullInt64
+	if err := db.Single().Query(ctx, spanner.Statement{
+		SQL: `SELECT snapshot_owner_seq FROM tr_lease_drain
+		       WHERE workspace_id = @w AND lease_id = @l AND authorization_id = @a AND kind = 'reap'`,
+		Params: map[string]any{"w": exp.refMain.Workspace, "l": exp.refMain.LeaseID, "a": exp.envStream.Auth},
+	}).Do(func(row *spanner.Row) error {
+		return row.Column(0, &drainSnapSeq)
+	}); err != nil {
+		t.Fatalf("%s: read reap drain row: %v", exp.label, err)
+	}
+	if !drainSnapSeq.Valid || drainSnapSeq.Int64 != parsedReap.OwnerSeq {
+		t.Fatalf("%s: reap drain snapshot_owner_seq = %+v, want %d", exp.label, drainSnapSeq, parsedReap.OwnerSeq)
+	}
+
+	// Verify disposition records for all three refunds.
+	for _, rf := range []struct {
+		auth string
+		ref  store.LeaseRef
+	}{
+		{exp.envRefund.Auth, exp.refMain},
+		{exp.envRev1.Auth, exp.refRevoke},
+		{exp.envRev2.Auth, exp.refRevoke},
+	} {
+		kinds := gotLeaseRecs[rf.auth]
+		if len(kinds) != 1 {
+			t.Fatalf("%s: refund %s has %d record kinds, want 1", exp.label, rf.auth, len(kinds))
+		}
+		r, ok := kinds["disposition"]
+		if !ok || r.ref != rf.ref || r.outcome != "refunded" || !r.cost.Valid || r.cost.Int64 != 0 ||
+			len(r.digest) != 0 || !bytes.Equal(r.boot, bootBytes) {
+			t.Fatalf("%s: refund disposition record for %s mismatch: %+v", exp.label, rf.auth, r)
+		}
+		var disp auditor.DispositionRecord
+		if err := json.Unmarshal(r.body, &disp); err != nil {
+			t.Fatalf("%s: decode disposition body for %s: %v", exp.label, rf.auth, err)
+		}
+		if disp.V != 1 || disp.Auth != rf.auth || disp.Outcome != "refunded" || !bytes.Equal(disp.Boot, bootBytes) {
+			t.Fatalf("%s: disposition JSON for %s = %+v", exp.label, rf.auth, disp)
+		}
+	}
+
+	// Verify exact winners and dispositions across both leases.
+	type wantWinner struct {
+		ref      store.LeaseRef
+		kind     string
+		outcome  string
+		charge   int64
+		estimate int64
+		origin   string
+		digest   []byte
+		snapSeq  int64
+	}
+	wantWinners := map[string]wantWinner{
+		exp.envLive.Auth:      {ref: exp.refMain, kind: "settle", outcome: "settled", charge: 200, estimate: 1000, origin: "older", digest: dLive[:]},
+		exp.envDrain.Auth:     {ref: exp.refMain, kind: "settle", outcome: "settled", charge: 200, estimate: 1000, origin: "async_v1", digest: dDrain[:]},
+		exp.envRefund.Auth:    {ref: exp.refMain, kind: "refund", outcome: "refunded", charge: 0},
+		exp.envStream.Auth:    {ref: exp.refMain, kind: "reap", outcome: "reaped_snapshot", charge: 150, digest: reapDigest[:], snapSeq: parsedReap.OwnerSeq},
+		exp.envShortfall.Auth: {ref: exp.refMain, kind: "settle", outcome: "settled", charge: 300, estimate: 100, digest: dShort[:]},
+		exp.envRev1.Auth:      {ref: exp.refRevoke, kind: "refund", outcome: "refunded", charge: 0},
+		exp.envRev2.Auth:      {ref: exp.refRevoke, kind: "refund", outcome: "refunded", charge: 0},
+	}
+	seenWinners := map[string]int{}
+	for _, ref := range []store.LeaseRef{exp.refMain, exp.refRevoke} {
+		packs, _, err := s.LoadWinners(ctx, ref)
+		if err != nil {
+			t.Fatalf("%s: LoadWinners(%v): %v", exp.label, ref, err)
+		}
+		for _, p := range packs {
+			if !p.WorkDoneAt.Valid {
+				t.Fatalf("%s: pack %d of %v is not marked done", exp.label, p.CommitVersion, ref)
+			}
+			for _, w := range p.Winners {
+				seenWinners[w.AuthorizationID]++
+				want, ok := wantWinners[w.AuthorizationID]
+				if !ok || want.ref != ref {
+					t.Fatalf("%s: unexpected winner %+v on %v", exp.label, w, ref)
+				}
+				if w.Kind != want.kind || w.Charge != want.charge {
+					t.Fatalf("%s: winner %s = (%s, %d), want (%s, %d)",
+						exp.label, w.AuthorizationID, w.Kind, w.Charge, want.kind, want.charge)
+				}
+				digest, est, origin, err := store.SettleWork(w.Work)
+				if w.Kind == "settle" {
+					if err != nil || !bytes.Equal(digest, want.digest) || est != want.estimate || origin.Origin != want.origin {
+						t.Fatalf("%s: settle winner %s work = (est=%d origin=%q err=%v), want (est=%d origin=%q)",
+							exp.label, w.AuthorizationID, est, origin.Origin, err, want.estimate, want.origin)
+					}
+				} else if w.Kind == "reap" && !bytes.Equal(digest, want.digest) {
+					t.Fatalf("%s: reap winner %s digest = %x, want %x", exp.label, w.AuthorizationID, digest, want.digest)
+				}
+			}
+		}
+	}
+	if len(seenWinners) != len(wantWinners) {
+		t.Fatalf("%s: winner count = %d, want %d: %v", exp.label, len(seenWinners), len(wantWinners), seenWinners)
+	}
+	for auth, n := range seenWinners {
+		if n != 1 {
+			t.Fatalf("%s: authorization %s won %d times, want 1", exp.label, auth, n)
+		}
+		want := wantWinners[auth]
+		d, err := s.Disposition(ctx, auth)
+		if err != nil {
+			t.Fatalf("%s: Disposition(%s): %v", exp.label, auth, err)
+		}
+		if d.Outcome != want.outcome || !d.Cost.Valid || d.Cost.Int64 != want.charge || !bytes.Equal(d.Digest, want.digest) {
+			t.Fatalf("%s: Disposition(%s) = %+v, want outcome=%s cost=%d digest=%x",
+				exp.label, auth, d, want.outcome, want.charge, want.digest)
+		}
+		if want.snapSeq > 0 && (!d.SnapshotSeq.Valid || d.SnapshotSeq.Int64 != want.snapSeq) {
+			t.Fatalf("%s: Disposition(%s) snapshot_seq = %+v, want %d", exp.label, auth, d.SnapshotSeq, want.snapSeq)
+		}
+	}
+
+	// Verify tr_gateway_authorization and tr_reservation rows by typed columns.
+	type authCheck struct {
+		outcome string
+		cost    int64
+		mark    spanner.NullString
+		origins []string
+	}
+	wantAuths := map[string]authCheck{
+		exp.vecLive.AuthorizationID:  {outcome: "settled", cost: 200, mark: spanner.NullString{StringVal: marks.Settles, Valid: true}, origins: []string{"older"}},
+		exp.vecDrain.AuthorizationID: {outcome: "settled", cost: 200, mark: spanner.NullString{StringVal: marks.Settles, Valid: true}, origins: []string{"async_v1"}},
+		exp.auth3ID:                  {outcome: "refunded", cost: 0},
+	}
+	gotAuthCount := 0
+	if err := db.Single().Query(ctx, spanner.Statement{
+		SQL: `SELECT authorization_id, settled, finalization_outcome, finalized_cost_microdollars,
+		             lease_id, lease_mark, settle_origins, terminal_at
+		        FROM tr_gateway_authorization`,
+	}).Do(func(row *spanner.Row) error {
+		gotAuthCount++
+		var id, outcome, leaseID string
+		var settled bool
+		var cost int64
+		var mark spanner.NullString
+		var origins []spanner.NullString
+		var termAt spanner.NullTime
+		if err := row.Columns(&id, &settled, &outcome, &cost, &leaseID, &mark, &origins, &termAt); err != nil {
+			return err
+		}
+		want, ok := wantAuths[id]
+		if !ok {
+			return fmt.Errorf("unexpected tr_gateway_authorization %s", id)
+		}
+		var gotOrigins []string
+		for _, o := range origins {
+			if o.Valid {
+				gotOrigins = append(gotOrigins, o.StringVal)
+			}
+		}
+		if !settled || outcome != want.outcome || cost != want.cost || leaseID != exp.refMain.LeaseID ||
+			mark != want.mark || !slices.Equal(gotOrigins, want.origins) || !termAt.Valid {
+			return fmt.Errorf("tr_gateway_authorization %s = (settled=%v outcome=%s cost=%d mark=%v origins=%v term=%v)",
+				id, settled, outcome, cost, mark, gotOrigins, termAt.Valid)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("%s: read tr_gateway_authorization: %v", exp.label, err)
+	}
+	if gotAuthCount != len(wantAuths) {
+		t.Fatalf("%s: tr_gateway_authorization count = %d, want %d", exp.label, gotAuthCount, len(wantAuths))
+	}
+
+	wantRes := map[string]spanner.NullString{
+		exp.vecLive.ReservationID:  {StringVal: "Credits", Valid: true},
+		exp.vecDrain.ReservationID: {StringVal: "Credits", Valid: true},
+		exp.res3ID:                 {},
+	}
+	gotResCount := 0
+	if err := db.Single().Query(ctx, spanner.Statement{
+		SQL: "SELECT reservation_id, settled, actual_micro, settled_usage_type, terminal_at FROM tr_reservation",
+	}).Do(func(row *spanner.Row) error {
+		gotResCount++
+		var id string
+		var settled bool
+		var actual spanner.NullInt64
+		var usageType spanner.NullString
+		var termAt spanner.NullTime
+		if err := row.Columns(&id, &settled, &actual, &usageType, &termAt); err != nil {
+			return err
+		}
+		wantType, ok := wantRes[id]
+		if !ok || !settled || !actual.Valid || actual.Int64 != 0 || usageType != wantType || !termAt.Valid {
+			return fmt.Errorf("tr_reservation %s = (settled=%v actual=%v type=%v term=%v)",
+				id, settled, actual, usageType, termAt.Valid)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("%s: read tr_reservation: %v", exp.label, err)
+	}
+	if gotResCount != len(wantRes) {
+		t.Fatalf("%s: tr_reservation count = %d, want %d", exp.label, gotResCount, len(wantRes))
+	}
+
+	// Verify tr_generation rows with exact payloads.
+	wantAuthCreated := time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
+	wantGens := map[string]expectedVectorRows{
+		exp.vecLive.Generation.ID:  exp.vecLive,
+		exp.vecDrain.Generation.ID: exp.vecDrain,
+	}
+	gotGenCount := 0
+	if err := db.Single().Query(ctx, spanner.Statement{
+		SQL: "SELECT generation_id, workspace_id, key_hash, created_at, terminal_at, payload FROM tr_generation",
+	}).Do(func(row *spanner.Row) error {
+		gotGenCount++
+		var id, ws, kh, payload string
+		var createdAt, termAt time.Time
+		if err := row.Columns(&id, &ws, &kh, &createdAt, &termAt, &payload); err != nil {
+			return err
+		}
+		want, ok := wantGens[id]
+		if !ok {
+			return fmt.Errorf("unexpected tr_generation %s", id)
+		}
+		wantPayload := expectedSettledPayload(t, want.Generation.Payload, wantAuthCreated)
+		if ws != want.Generation.WorkspaceID || kh != want.Generation.KeyHash ||
+			!createdAt.UTC().Equal(wantAuthCreated) || termAt.IsZero() || payload != wantPayload {
+			return fmt.Errorf("tr_generation %s mismatch: ws=%s kh=%s created=%v", id, ws, kh, createdAt)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("%s: read tr_generation: %v", exp.label, err)
+	}
+	if gotGenCount != len(wantGens) {
+		t.Fatalf("%s: tr_generation count = %d, want %d", exp.label, gotGenCount, len(wantGens))
+	}
+
+	// Verify tr_operational_analytics_outbox activity rows with exact payloads.
+	wantAct := map[string]expectedVectorRows{
+		exp.vecLive.Activity.EventID:  exp.vecLive,
+		exp.vecDrain.Activity.EventID: exp.vecDrain,
+	}
+	gotActCount := 0
+	if err := db.Single().Query(ctx, spanner.Statement{
+		SQL: "SELECT shard, commit_ts, event_kind, event_id, payload FROM tr_operational_analytics_outbox",
+	}).Do(func(row *spanner.Row) error {
+		gotActCount++
+		var shard int64
+		var commitTS time.Time
+		var kind, id, payload string
+		if err := row.Columns(&shard, &commitTS, &kind, &id, &payload); err != nil {
+			return err
+		}
+		want, ok := wantAct[id]
+		if !ok || shard != want.Activity.Shard || kind != want.Activity.EventKind ||
+			commitTS.IsZero() || payload != expectedSettledPayload(t, want.Activity.Payload, wantAuthCreated) {
+			return fmt.Errorf("tr_operational_analytics_outbox %s mismatch: shard=%d kind=%q", id, shard, kind)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("%s: read tr_operational_analytics_outbox: %v", exp.label, err)
+	}
+	if gotActCount != len(wantAct) {
+		t.Fatalf("%s: tr_operational_analytics_outbox count = %d, want %d", exp.label, gotActCount, len(wantAct))
+	}
+
+	// Verify tr_analytics_outbox benchmark rows with exact payloads.
+	wantBench := map[string]expectedVectorRows{
+		exp.vecLive.Benchmark.EventID:  exp.vecLive,
+		exp.vecDrain.Benchmark.EventID: exp.vecDrain,
+	}
+	gotBenchCount := 0
+	if err := db.Single().Query(ctx, spanner.Statement{
+		SQL: "SELECT shard, commit_ts, event_id, payload FROM tr_analytics_outbox",
+	}).Do(func(row *spanner.Row) error {
+		gotBenchCount++
+		var shard int64
+		var commitTS time.Time
+		var id, payload string
+		if err := row.Columns(&shard, &commitTS, &id, &payload); err != nil {
+			return err
+		}
+		want, ok := wantBench[id]
+		if !ok || shard != want.Benchmark.Shard || commitTS.IsZero() ||
+			payload != expectedSettledPayload(t, want.Benchmark.Payload, wantAuthCreated) {
+			return fmt.Errorf("tr_analytics_outbox %s mismatch: shard=%d", id, shard)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("%s: read tr_analytics_outbox: %v", exp.label, err)
+	}
+	if gotBenchCount != len(wantBench) {
+		t.Fatalf("%s: tr_analytics_outbox count = %d, want %d", exp.label, gotBenchCount, len(wantBench))
+	}
+
+	// Verify tr_settle_followup rows with exact window_start timestamps and totals.
+	type followUpKey struct {
+		ws, keyHash, window string
+		start               time.Time
+	}
+	type followUpVal struct {
+		gen       int64
+		dueAt     spanner.NullTime
+		pendingAt spanner.NullTime
+		refill    spanner.NullInt64
+		model     spanner.NullString
+		provider  spanner.NullString
+		calledAt  spanner.NullTime
+		total     spanner.NullInt64
+		alerted   bool
+	}
+	gotFollowUps := map[followUpKey]followUpVal{}
+	if err := db.Single().Query(ctx, spanner.Statement{
+		SQL: `SELECT workspace_id, key_hash, spend_window, window_start, generation, due_at, pending_since,
+		             refill_generation, model, provider, called_at, total, alerted
+		        FROM tr_settle_followup`,
+	}).Do(func(row *spanner.Row) error {
+		var k followUpKey
+		var v followUpVal
+		if err := row.Columns(&k.ws, &k.keyHash, &k.window, &k.start, &v.gen, &v.dueAt, &v.pendingAt,
+			&v.refill, &v.model, &v.provider, &v.calledAt, &v.total, &v.alerted); err != nil {
+			return err
+		}
+		k.start = k.start.UTC()
+		gotFollowUps[k] = v
+		return nil
+	}); err != nil {
+		t.Fatalf("%s: read tr_settle_followup: %v", exp.label, err)
+	}
+	if len(gotFollowUps) != 4 {
+		t.Fatalf("%s: tr_settle_followup count = %d, want 4: %+v", exp.label, len(gotFollowUps), gotFollowUps)
+	}
+	wsFollow, ok := gotFollowUps[followUpKey{ws: exp.wsMain, start: time.Unix(0, 0).UTC()}]
+	if !ok || wsFollow.gen != 2 || !wsFollow.refill.Valid || wsFollow.refill.Int64 != 2 ||
+		wsFollow.model.StringVal != "fixture-lab/model-v1" || wsFollow.provider.StringVal != "fixture-provider" ||
+		!wsFollow.calledAt.Valid || !wsFollow.calledAt.Time.UTC().Equal(wantAuthCreated) ||
+		wsFollow.total.Valid || wsFollow.alerted || !wsFollow.dueAt.Valid || !wsFollow.pendingAt.Valid {
+		t.Fatalf("%s: workspace follow-up row mismatch: %+v", exp.label, wsFollow)
+	}
+	for _, wk := range []struct {
+		window string
+		start  time.Time
+	}{
+		{string(keywindow.Daily), wantDay},
+		{string(keywindow.Weekly), wantWeek},
+		{string(keywindow.Monthly), wantMonth},
+	} {
+		v, ok := gotFollowUps[followUpKey{ws: exp.wsMain, keyHash: exp.keyHash, window: wk.window, start: wk.start}]
+		if !ok || v.gen != 2 || !v.total.Valid || v.total.Int64 != keyUsageTotal ||
+			v.alerted || !v.dueAt.Valid || !v.pendingAt.Valid {
+			t.Fatalf("%s: key follow-up (%s, %v) mismatch: found=%v val=%+v", exp.label, wk.window, wk.start, ok, v)
+		}
+	}
+
+	return reapBody, reapDigest
+}
+
+// runStopForGap exercises Store.StopForGap through a real auditor member over
+// the same abort interceptor so the gap-stop commit site is covered without
+// polluting the clean-book lifecycle with an expected AlertGap.
+func runStopForGap(t *testing.T, ic *abortFirstCommitInterceptor, cfgTemplate Config) {
+	t.Helper()
+	ctx := context.Background()
+	dbName := storetest.UniqueID("abgap")[:20]
+	adminDB, err := emulator.Database(ctx, dbName, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(adminDB.Close)
+	svcDB, err := emulator.Client(ctx, dbName, ic.dialOptions()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svcDB.Close)
+
+	const (
+		ws      = "ws-gap-1"
+		leaseID = "L-gap-1"
+	)
+	now := time.Now().UTC()
+	if _, err := adminDB.Apply(ctx, []*spanner.Mutation{
+		storetest.Enabled(ws),
+		spanner.InsertMap("tr_credit_balance", map[string]any{
+			"workspace_id": ws, "shard": int64(0), "total_credits": int64(10_000), "reserved": int64(1000), "trust_tier": int64(3),
+		}),
+		storetest.Member("gap-owner", 1),
+		spanner.InsertMap("tr_lease", map[string]any{
+			"workspace_id": ws, "lease_id": leaseID, "region": "us-central1",
+			"workspace_shard": int64(0), "owner_node": "gap-owner", "owner_epoch": int64(1),
+			"state": "open", "granted": int64(1000), "allocation": int64(1000),
+			"expiry": now.Add(5 * time.Minute), "key_status_version": int64(1),
+		}),
+		spanner.InsertMap("tr_lease_donor", map[string]any{
+			"workspace_id": ws, "lease_id": leaseID, "credit_shard": int64(0), "allocation": int64(1000),
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ps, _ := fakePubSub(t)
+	var alertMu sync.Mutex
+	var alerts []string
+	member := cfgTemplate
+	member.Admission, member.Auditor = false, true
+	member.Address, member.Listener = storetest.UniqueID("gapaud"), nil
+	fixedGapClock := func() time.Time { return now }
+	member.auditorClock = fixedGapClock
+	member.Pending.Clock = fixedGapClock
+	member.Alert = func(subject, what string) {
+		alertMu.Lock()
+		alerts = append(alerts, what+": "+subject)
+		alertMu.Unlock()
+	}
+	stopAud := start(t, member, Clients{Spanner: svcDB, PubSub: ps})
+
+	logPub, err := settlelog.OpenLog(ps, faultSettleTopic, settlelog.Settings{Deadline: 2 * time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logPub.Stop()
+	// Publish sequence 2 without sequence 1 so the auditor detects a gap and calls StopForGap.
+	data, err := record.Encode(record.Record{
+		Version: record.Version, Lease: leaseID, Epoch: 1, Seq: 2, Kind: record.Checkpoint,
+		Checkpoint: &record.CheckpointOf{KeyStatus: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := logPub.Publish(leaseID, data, nil).Wait(ctx); err != nil {
+		t.Fatalf("publish gap record: %v", err)
+	}
+
+	eventually(t, 2*time.Minute, "gap lease stopped at sequence 2", func() (bool, error) {
+		row, err := adminDB.Single().ReadRow(ctx, "tr_lease",
+			spanner.Key{ws, leaseID}, []string{"gap_seq", "state", "commit_version"})
+		if err != nil {
+			return false, err
+		}
+		var gap spanner.NullInt64
+		var state string
+		var ver int64
+		if err := row.Columns(&gap, &state, &ver); err != nil {
+			return false, err
+		}
+		if !gap.Valid {
+			return false, nil
+		}
+		if gap.Int64 != 2 || state != "open" || ver != 0 {
+			return false, fmt.Errorf("unexpected gap lease state: gap=%d state=%s ver=%d", gap.Int64, state, ver)
+		}
+		alertMu.Lock()
+		defer alertMu.Unlock()
+		return slices.Contains(alerts, auditor.AlertGap+": "+leaseID), nil
+	})
+	stopAud()
+}
+
+// TestAbortedCommitAtEachCommitSite verifies that every Spanner commit site in
+// fastpath/ is accounted for, injects Aborted on the first mutating Commit at
+// every request-lifecycle commit site (identified by calling function, not by
+// transaction tag alone), confirms the retry of the exact same transaction and
+// logical rows commits, and checks all accounting tables independently for both
+// clean and fault runs as well as comparing them.
 func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 	if emulator == nil {
 		t.Skip(skipped)
 	}
-	endsWithinAMinute(t)
+	guard := time.AfterFunc(5*time.Minute, func() { panic(t.Name() + " did not finish within 5 minutes") })
+	t.Cleanup(func() { guard.Stop() })
 
-	// Every store commit site on the way of a request from node join and lease
-	// grant to its rows, records, marked settle rows, pack end, drain, close,
-	// and lease retirement.
-	commitSites := []struct {
-		tag  string
-		site string
-	}{
-		{"fastpath-join", "store.Store.Join (membership.go)"},
-		{"fastpath-heartbeat", "store.Store.Heartbeat (membership.go)"},
-		{"fastpath-grant", "store.Store.Grant (grant.go)"},
-		{store.LeasedEdgeTag, "store.Store.InsertLeasedAuthorization (gatewayauth.go)"},
-		{"fastpath-renew", "store.Store.Renew (lease.go)"},
-		{"fastpath-staging", "store.Store.StageRecords and DropStaged (records.go)"},
-		{"fastpath-commit-v2", "store.Store.Commit (commit.go)"},
-		{"fastpath-write-settles", "store.Store.WriteSettles (settlewrite.go)"},
-		{"fastpath-write-records", "store.Store.WriteRecords (records.go)"},
-		{"fastpath-mark-pack-done", "store.Store.MarkPackDone (close.go)"},
-		{"fastpath-owner-mark-draining", "store.Store.OwnerMarkDraining (lease.go)"},
-		{"fastpath-append", "store.Store.Append (drain.go)"},
-		{"fastpath-close", "store.Store.CloseLease (close.go)"},
-		{"fastpath-retire", "store.Store.RetireLease (retire.go)"},
+	// Every Spanner commit site in fastpath/ that runs during a request or its aftermath.
+	requestCommitSites := map[string]bool{
+		"internal/store:(*Store).Join":                      true,
+		"internal/store:(*Store).Heartbeat":                 true,
+		"internal/store:(*Store).Grant":                     true,
+		"internal/store:(*Store).InsertLeasedAuthorization": true,
+		"internal/store:(*Store).Renew":                     true,
+		"internal/store:(*Store).ShortfallWrite":            true,
+		"internal/store:(*Store).OwnerMarkDraining":         true,
+		"internal/store:(*Store).Revoke":                    true,
+		"internal/store:(*Store).AuditorMarkDraining":       true,
+		"internal/store:(*Store).Append":                    true,
+		"internal/store:(*Store).Reap":                      true,
+		"internal/store:(*Store).Commit":                    true,
+		"internal/store:(*Store).StopForGap":                true,
+		"internal/store:(*Store).StageRecords":              true,
+		"internal/store:(*Store).DropStaged":                true,
+		"internal/store:(*Store).WriteRecords":              true,
+		"internal/store:(*Store).writeSettles":              true,
+		"internal/store:(*Store).CloseLease":                true,
+		"internal/store:(*Store).markOpenPack":              true,
+		"internal/store:(*Store).markClosedPack":            true,
+		"internal/store:(*Store).RetireLease":               true,
 	}
-	listedTags := map[string]bool{}
-	for _, site := range commitSites {
-		listedTags[site.tag] = true
+
+	// Operator and CLI commit sites that never run on the request path.
+	operatorCommitSites := map[string]bool{
+		"internal/store:(*Store).Leave":                  true,
+		"internal/store:(*Store).SetWorkspace":           true,
+		"internal/store:(*Store).DisableAll":             true,
+		"internal/store:(*Store).Release":                true,
+		"internal/store:(*Store).ReleaseAll":             true,
+		"internal/store:(*Store).Pause":                  true,
+		"internal/store:(*Store).Resume":                 true,
+		"internal/store:(*Store).Arm":                    true,
+		"internal/store:(*Store).HoldBackfill":           true,
+		"internal/store:(*Store).ReleaseStamped":         true,
+		"internal/store:(*Store).SetDecide":              true,
+		"internal/store:(*Store).DecideOffAll":           true,
+		"internal/store:(*Store).DecideRestore":          true,
+		"internal/store:(*Store).DeleteDecide":           true,
+		"internal/store:(*Store).applyBackfillCandidate": true,
+		"internal/store:(*Store).applyCensusLease":       true,
 	}
+
+	// Fail immediately if a new Spanner commit site in fastpath/ is unlisted.
+	checkCommitSiteInventory(t, requestCommitSites, operatorCommitSites)
 
 	vecLive := loadGoldenVector(t, "older_wire_basic")
 	vecDrain := loadGoldenVector(t, "async_v1_wire")
+	expLive := decodeExpectedVectorRows(t, vecLive)
+	expDrain := decodeExpectedVectorRows(t, vecDrain)
 	estLive, admLive := admissionForVector(t, vecLive)
 	estDrain, admDrain := admissionForVector(t, vecDrain)
 
-	runLifecycle := func(t *testing.T, injectAbort bool) (tableSnapshot, *abortFirstCommitInterceptor) {
+	// Pin WriteSettles key window booking to one UTC instant so UTC midnight,
+	// week, or month boundaries never split the two settles or the two runs.
+	fixedBookAt := time.Date(2026, 10, 14, 15, 30, 0, 0, time.UTC)
+
+	runLifecycle := func(t *testing.T, label string, injectAbort bool) (tableSnapshot, *abortFirstCommitInterceptor) {
 		t.Helper()
 		ctx := context.Background()
 		dbName := storetest.UniqueID("abrt")[:20]
@@ -2447,22 +4048,49 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 		t.Cleanup(adminDB.Close)
 
 		ic := newAbortFirstCommitInterceptor(injectAbort)
-		svcDB, err := emulator.Client(ctx, dbName, option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(ic.unary)))
+		t.Cleanup(ic.releaseCommit)
+		t.Cleanup(ic.releaseMarkPackDone)
+		svcDB, err := emulator.Client(ctx, dbName, ic.dialOptions()...)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(svcDB.Close)
 
+		a, b, c := listen(t), listen(t), listen(t)
 		const (
 			ws      = "ws-vec-1"
 			keyHash = "key-vec-1"
 		)
-		// Seed workspace, credit balance, and key counter on adminDB so test
-		// setup writes do not go through the service interceptor.
+		// Order listeners so b owns ws-vec-1 among {a, b, c}.
+		lns := []net.Listener{a, b, c}
+		sort.Slice(lns, func(i, j int) bool {
+			return ring.Score(lns[i].Addr().String(), ring.ShardKey(ws, 0)) <
+				ring.Score(lns[j].Addr().String(), ring.ShardKey(ws, 0))
+		})
+		a, c, b = lns[0], lns[1], lns[2]
+
+		// Pick a second workspace name owned by c among {a, b, c} for Revoke and AuditorMarkDraining.
+		wsRevoke := ""
+		for i := 0; ; i++ {
+			cand := fmt.Sprintf("ws-rev-%d", i)
+			sk := ring.ShardKey(cand, 0)
+			if ring.Score(c.Addr().String(), sk) > ring.Score(a.Addr().String(), sk) &&
+				ring.Score(c.Addr().String(), sk) > ring.Score(b.Addr().String(), sk) {
+				wsRevoke = cand
+				break
+			}
+		}
+
+		// Seed workspaces, credit balances, and key counter on adminDB so setup
+		// writes do not pass through the service interceptor.
 		if _, err := adminDB.Apply(ctx, []*spanner.Mutation{
 			storetest.Enabled(ws),
+			storetest.Enabled(wsRevoke),
 			spanner.InsertMap("tr_credit_balance", map[string]any{
 				"workspace_id": ws, "shard": int64(0), "total_credits": int64(100_000), "trust_tier": int64(3),
+			}),
+			spanner.InsertMap("tr_credit_balance", map[string]any{
+				"workspace_id": wsRevoke, "shard": int64(0), "total_credits": int64(10_000), "trust_tier": int64(3),
 			}),
 			spanner.InsertMap("tr_key_limit", map[string]any{
 				"key_hash": keyHash, "shard": int64(0), "usage": int64(0), "byok_usage": int64(0),
@@ -2473,112 +4101,198 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		a, b := listen(t), listen(t)
-		// Order listeners so b owns ws-vec-1's shard by rendezvous hashing.
-		if ring.Score(a.Addr().String(), ring.ShardKey(ws, 0)) > ring.Score(b.Addr().String(), ring.ShardKey(ws, 0)) {
-			a, b = b, a
+		ps, _ := fakePubSub(t)
+		var ownerAhead, auditorAhead, frontDoorAhead atomic.Int64
+		ownerClock := func() time.Time { return time.Now().Add(time.Duration(ownerAhead.Load())) }
+		auditorClock := func() time.Time { return time.Now().Add(time.Duration(auditorAhead.Load())) }
+		frontDoorClock := func() time.Time { return time.Now().Add(time.Duration(frontDoorAhead.Load())) }
+
+		// Lengthen every production timeout to minutes so real wall-clock latency
+		// cannot flip answers; only injected clocks drive expiry, reap, revoke, and close.
+		tune := func(cfg *Config) {
+			cfg.SettleHedge = 2 * time.Minute
+			cfg.Store.LiveFor = 10 * time.Minute
+			cfg.Store.Window = 5 * time.Minute
+			cfg.Store.Skew = 2 * time.Second
+			cfg.Store.PublishDeadline = 2 * time.Minute
+			cfg.Store.Grace = 5 * time.Minute
+			cfg.Store.MaxLife = 10 * time.Minute
+			cfg.Switch = 5 * time.Minute
+			cfg.SwitchAttempt = 0
+			cfg.Ring = 5 * time.Minute
+			cfg.Owner.AnswerWait = 2 * time.Minute
+			cfg.Owner.HeartbeatEvery = 2 * time.Minute
+			cfg.Owner.FirstHeartbeat = 5 * time.Minute
+			cfg.Owner.RenewEvery = 500 * time.Millisecond
+			cfg.Owner.StreamReap = owner.StreamReap{AfterAdmission: 5 * time.Minute, AfterHeartbeat: 5 * time.Minute}
+			// Size top-ups to 2500 with LowWater 0 so one lease holds all 5 main
+			// requests and req5's live overrun triggers ShortfallWrite.
+			cfg.Owner.TopUps.LowWater = 0
+			cfg.Owner.TopUps.Min = 2500
+			cfg.Owner.TopUps.Max = 2500
+			cfg.FrontDoor.OwnerWait = 2 * time.Minute
+			cfg.FrontDoor.PublishWait = 2 * time.Minute
+			cfg.FrontDoor.PublishMax = 2 * time.Minute
+			cfg.FrontDoor.PeerWait = 2 * time.Minute
+			cfg.FrontDoor.AppendWithin = 2 * time.Minute
+			cfg.FrontDoor.AnswerWithin = 10 * time.Minute
+			cfg.FrontDoor.WithdrawWithin = 5 * time.Minute
+			cfg.FrontDoor.ProbeEvery = 5 * time.Minute
+			cfg.FrontDoor.RevokeAfter = 5 * time.Minute
+			cfg.FrontDoor.RevokeEvery = 100 * time.Millisecond
+			cfg.Runtime.CommitEvery = 100 * time.Millisecond
+			cfg.Runtime.RetireEvery = 250 * time.Millisecond
+			cfg.Runtime.Retry = 100 * time.Millisecond
+			cfg.Runtime.Wait = 2 * time.Minute
+			cfg.Runtime.ForgetAfter = 24 * time.Hour
+			cfg.Runtime.DrainOverdue = 0
+			cfg.Ticker.Every = 300 * time.Millisecond
+			cfg.Ticker.Wait = 2 * time.Minute
+			cfg.Pending.Every = 250 * time.Millisecond
+			cfg.Pending.DropEvery = 250 * time.Millisecond
+			cfg.Pending.Wait = 2 * time.Minute
+			cfg.Pending.Overdue = 0
+			cfg.Pending.Clock = auditorClock
+			cfg.Stopping = 2 * time.Minute
+			cfg.HandOff = 2 * time.Minute
+			cfg.startDeadline = 2 * time.Minute
+			cfg.startStall = 5 * time.Minute
+			cfg.warmStall = 5 * time.Minute
+			cfg.failStop = 2 * time.Minute
+			cfg.ownerClock = ownerClock
+			cfg.auditorClock = auditorClock
+			cfg.frontDoorClock = frontDoorClock
+			cfg.booksAt = func(time.Time) time.Time { return fixedBookAt }
 		}
 
-		ps, _ := fakePubSub(t)
-		var auditorAhead atomic.Int64
-		auditorClock := func() time.Time { return time.Now().Add(time.Duration(auditorAhead.Load())) }
-		tune := func(cfg *Config) {
-			cfg.Ring = 200 * time.Millisecond
-			cfg.Owner.RenewEvery = 200 * time.Millisecond
-			cfg.HandOff = 10 * time.Second
-			cfg.Runtime.CommitEvery = 200 * time.Millisecond
-			cfg.Runtime.RetireEvery = 200 * time.Millisecond
-			cfg.Ticker.Every = 200 * time.Millisecond
-			cfg.Pending.Every = 200 * time.Millisecond
-			cfg.Pending.DropEvery = 200 * time.Millisecond
-			cfg.auditorClock = auditorClock
+		// Start owner c with HandOff 0 before startFaultCluster so a's initial ring
+		// read sees both b and c, and stopping c leaves its lease open for Revoke
+		// and AuditorMarkDraining.
+		cCfg := config(c)
+		cCfg.Auditor = false
+		tune(&cCfg)
+		cCfg.HandOff = 0
+		stopC := start(t, cCfg, Clients{Spanner: svcDB, PubSub: ps})
+
+		adminStore, err := store.New(adminDB, cCfg.Store)
+		if err != nil {
+			t.Fatal(err)
 		}
+		eventually(t, 2*time.Minute, "owner c joined ring", func() (bool, error) {
+			members, _, err := adminStore.Members(ctx)
+			if err != nil {
+				return false, err
+			}
+			for _, m := range members {
+				if m.Address == c.Addr().String() && m.Live {
+					return true, nil
+				}
+			}
+			return false, nil
+		})
+
 		cluster := startFaultCluster(t, svcDB, ps, a, b,
 			func(_ bool, cfg *Config) { tune(cfg) },
 			func(cfg *Config) {
 				tune(cfg)
 				cfg.WriteSettles = true
 			})
+		cluster.gw.Client.Timeout = 2 * time.Minute
 
-		adminStore, err := store.New(adminDB, config(a).Store)
+		svcStore, err := store.New(svcDB, cCfg.Store)
 		if err != nil {
 			t.Fatal(err)
 		}
-		svcStore, err := store.New(svcDB, config(a).Store)
-		if err != nil {
-			t.Fatal(err)
-		}
+		svcStore.SetInsertDeadline(2 * time.Minute)
 
-		// Wait until ring heartbeats commit for both nodes so fastpath-join
-		// and fastpath-heartbeat are reached deterministically.
-		eventually(t, 20*time.Second, "ring heartbeats committed", func() (bool, error) {
-			members, _, err := adminStore.Members(ctx)
-			if err != nil {
-				return false, err
-			}
-			heartbeated := 0
-			for _, m := range members {
-				if (m.Address == a.Addr().String() || m.Address == b.Addr().String()) &&
-					m.HeartbeatAt.After(m.StartedAt) {
-					heartbeated++
-				}
-			}
-			return heartbeated == 2, nil
-		})
-
-		admit := func(request string, estimate int64, admission string) (frontdoor.Authorized, frontdoor.Envelope) {
+		admitOn := func(targetWS string, ownerLn net.Listener, req frontdoor.AuthorizeOf) (frontdoor.Authorized, frontdoor.Envelope) {
 			t.Helper()
+			req.Workspace = targetWS
+			req.Boot = []byte("boot-vec-1")
 			var got frontdoor.Authorized
 			var env frontdoor.Envelope
-			eventually(t, 20*time.Second, "admission of "+request, func() (bool, error) {
+			eventually(t, 2*time.Minute, "admission of "+req.Request, func() (bool, error) {
 				var err error
-				got, err = cluster.gw.Authorize(ctx, frontdoor.AuthorizeOf{
-					Workspace: ws, Request: request, Estimate: estimate,
-					Boot: []byte("boot-vec-1"), Admission: admission,
-				})
+				got, err = cluster.gw.Authorize(ctx, req)
 				if err != nil || got.Status != frontdoor.Admitted {
 					return false, nil
 				}
 				env, err = frontdoor.Open(key, got.Envelope)
-				return err == nil && env.Owner == b.Addr().String(), err
+				return err == nil && env.Owner == ownerLn.Addr().String(), err
 			})
 			return got, env
 		}
 
-		// Request 1: marked settle on the live owner path.
-		got1, env1 := admit("req-live", estLive, admLive)
+		// Admit all five requests on ws-vec-1 under one lease of allocation 2500.
+		got1, env1 := admitOn(ws, b, frontdoor.AuthorizeOf{Request: "req-live", Estimate: estLive, Admission: admLive})
 		ref := store.LeaseRef{Workspace: ws, LeaseID: env1.Lease}
 
-		// Wait for one lease renewal so fastpath-renew is reached.
+		got2, env2 := admitOn(ws, b, frontdoor.AuthorizeOf{Request: "req-drain", Estimate: estDrain, Admission: admDrain})
+		if env2.Lease != ref.LeaseID {
+			t.Fatalf("%s: req-drain lease %s, want %s", label, env2.Lease, ref.LeaseID)
+		}
+		got3, env3 := admitOn(ws, b, frontdoor.AuthorizeOf{Request: "req-refund", Estimate: 40})
+		if env3.Lease != ref.LeaseID {
+			t.Fatalf("%s: req-refund lease %s, want %s", label, env3.Lease, ref.LeaseID)
+		}
+		got4, env4 := admitOn(ws, b, frontdoor.AuthorizeOf{Request: "req-stream", Estimate: 200, Stream: true})
+		if env4.Lease != ref.LeaseID {
+			t.Fatalf("%s: req-stream lease %s, want %s", label, env4.Lease, ref.LeaseID)
+		}
+		got5, env5 := admitOn(ws, b, frontdoor.AuthorizeOf{Request: "req-shortfall", Estimate: 100})
+		if env5.Lease != ref.LeaseID {
+			t.Fatalf("%s: req-shortfall lease %s, want %s", label, env5.Lease, ref.LeaseID)
+		}
+
+		// Admit two requests on wsRevoke owned by c for Revoke and AuditorMarkDraining.
+		gotRev1, envRev1 := admitOn(wsRevoke, c, frontdoor.AuthorizeOf{Request: "rev-1", Estimate: 40})
+		refRevoke := store.LeaseRef{Workspace: wsRevoke, LeaseID: envRev1.Lease}
+		gotRev2, envRev2 := admitOn(wsRevoke, c, frontdoor.AuthorizeOf{Request: "rev-2", Estimate: 40})
+		if envRev2.Lease != refRevoke.LeaseID {
+			t.Fatalf("%s: rev-2 lease %s, want %s", label, envRev2.Lease, refRevoke.LeaseID)
+		}
+
+		// Send a heartbeat on the open stream req4 and wait until it is stored in tr_lease_hold.
+		streamHash := sha256.Sum256([]byte("req-stream/1"))
+		streamBasis := []byte(`{"request":"req-stream","boot":"boot-vec-1"}`)
+		hbAns, err := cluster.gw.Heartbeat(ctx, frontdoor.HeartbeatOf{
+			Envelope: got4.Envelope, GatewaySeq: 1, Hash: streamHash[:],
+			Usage: 10, Running: 150, Basis: streamBasis,
+		})
+		if err != nil || hbAns.Status != frontdoor.Accepted {
+			t.Fatalf("%s: heartbeat req-stream: %+v %v", label, hbAns, err)
+		}
+		eventually(t, 2*time.Minute, "stream heartbeat persisted in tr_lease_hold", func() (bool, error) {
+			loaded, err := adminStore.Load(ctx, ref)
+			if err != nil {
+				return false, err
+			}
+			for _, h := range loaded.Holds {
+				if h.AuthorizationID == env4.Auth && h.RunningCharge.Valid && h.RunningCharge.Int64 == 150 {
+					return true, nil
+				}
+			}
+			return false, nil
+		})
+
+		// Wait for one lease renewal so Store.Renew is exercised and retried.
 		firstLease, _, err := adminStore.ReadLease(ctx, ref)
 		if err != nil {
 			t.Fatal(err)
 		}
-		eventually(t, 20*time.Second, "lease renewed once", func() (bool, error) {
+		eventually(t, 2*time.Minute, "lease renewed once", func() (bool, error) {
 			cur, _, err := adminStore.ReadLease(ctx, ref)
 			return err == nil && cur.Expiry.After(firstLease.Expiry), err
 		})
 
+		// Insert leased authorization and reservation rows through svcStore.
 		auth1, res1, full1 := prepareMarkedVector(t, vecLive, ref.LeaseID, got1.Envelope, got1.EndOfLife)
 		if out, code := svcStore.InsertLeasedAuthorization(ctx, auth1, res1); out != store.Inserted && out != store.Landed {
-			t.Fatalf("InsertLeasedAuthorization req 1: outcome=%s code=%s", out, code)
-		}
-
-		// Request 2: marked settle that will go through the drain log after b stops.
-		got2, env2 := admit("req-drain", estDrain, admDrain)
-		if env2.Lease != ref.LeaseID {
-			t.Fatalf("req 2 lease %s, want %s", env2.Lease, ref.LeaseID)
+			t.Fatalf("%s: InsertLeasedAuthorization req 1: outcome=%s code=%s", label, out, code)
 		}
 		auth2, res2, full2 := prepareMarkedVector(t, vecDrain, ref.LeaseID, got2.Envelope, got2.EndOfLife)
 		if out, code := svcStore.InsertLeasedAuthorization(ctx, auth2, res2); out != store.Inserted && out != store.Landed {
-			t.Fatalf("InsertLeasedAuthorization req 2: outcome=%s code=%s", out, code)
-		}
-
-		// Request 3: unmarked open authorization refunded later so CloseLease
-		// and MarkPackDone leave retire_at NULL and RetireLease retires it.
-		got3, env3 := admit("req-refund", 40, "")
-		if env3.Lease != ref.LeaseID {
-			t.Fatalf("req 3 lease %s, want %s", env3.Lease, ref.LeaseID)
+			t.Fatalf("%s: InsertLeasedAuthorization req 2: outcome=%s code=%s", label, out, code)
 		}
 		const (
 			auth3ID = "gwa-fault-refund"
@@ -2610,19 +4324,36 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 			IdempotencyFingerprint: strings.Repeat("a", 64), ExpiresAt: created3.Add(2 * time.Hour),
 		}
 		if out, code := svcStore.InsertLeasedAuthorization(ctx, auth3, res3); out != store.Inserted && out != store.Landed {
-			t.Fatalf("InsertLeasedAuthorization req 3: outcome=%s code=%s", out, code)
+			t.Fatalf("%s: InsertLeasedAuthorization req 3: outcome=%s code=%s", label, out, code)
 		}
 
-		// Settle Request 1 live and wait for its marked rows and pack to finish
-		// before stopping owner b so batch 1 and batch 2 stay deterministic.
+		// Settle req5 live for 300 while 2240 remains held on the 2500 lease so
+		// ShortfallWrite raises shortfall_total by 40. Gate auditor Commit on ref
+		// until ShortfallWrite commits so Commit cannot preempt it.
+		full5 := []byte(`{"request":"req-shortfall","boot":"Ym9vdC12ZWMtMQ==","charge":300}`)
+		ic.holdCommit(ref)
+		ans5, err := cluster.gw.Settle(ctx, frontdoor.SettleOf{
+			Envelope: got5.Envelope, Charge: 300, Full: full5, Money: []byte(`{"cost":300}`),
+		})
+		if err != nil || ans5.Status != frontdoor.Won || ans5.Charge != 300 {
+			t.Fatalf("%s: settle req-shortfall: %+v %v", label, ans5, err)
+		}
+		eventually(t, 2*time.Minute, "shortfall written to tr_lease", func() (bool, error) {
+			cur, _, err := adminStore.ReadLease(ctx, ref)
+			return err == nil && cur.ShortfallTotal == 40, err
+		})
+		ic.releaseCommit()
+
+		// Settle req1 live while the lease is open so WriteSettles, WriteRecords,
+		// markOpenPack, and DropStaged all run while the stream req4 stays open.
 		ans1, err := cluster.gw.Settle(ctx, frontdoor.SettleOf{
 			Envelope: got1.Envelope, Charge: vecLive.Charge, Full: full1,
 			Money: []byte(fmt.Sprintf(`{"cost":%d}`, vecLive.Charge)), Origin: vecLive.Origin,
 		})
 		if err != nil || ans1.Status != frontdoor.Won || ans1.Charge != vecLive.Charge {
-			t.Fatalf("settle req 1: %+v %v", ans1, err)
+			t.Fatalf("%s: settle req-live: %+v %v", label, ans1, err)
 		}
-		eventually(t, 30*time.Second, "req 1 marked settle written and pack done", func() (bool, error) {
+		eventually(t, 2*time.Minute, "live settles written, packs marked open, and staged dropped", func() (bool, error) {
 			row, err := adminDB.Single().ReadRow(ctx, "tr_gateway_authorization",
 				spanner.Key{auth1.AuthorizationID}, []string{"settled"})
 			if err != nil {
@@ -2636,48 +4367,120 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 			if err != nil {
 				return false, err
 			}
+			done := 0
 			for _, p := range packs {
 				for _, w := range p.Winners {
-					if w.AuthorizationID == env1.Auth {
-						return p.WorkDoneAt.Valid, nil
+					if (w.AuthorizationID == env1.Auth || w.AuthorizationID == env5.Auth) && p.WorkDoneAt.Valid {
+						done++
 					}
 				}
 			}
-			return false, nil
+			if done < 2 {
+				return false, nil
+			}
+			var staged int64
+			err = adminDB.Single().Query(ctx, spanner.Statement{
+				SQL: "SELECT COUNT(*) FROM tr_lease_staged",
+			}).Do(func(row *spanner.Row) error { return row.Column(0, &staged) })
+			return err == nil && staged == 0, err
 		})
 
-		// Stop owner b so it sets state leaving, hands off holds, and calls
-		// OwnerMarkDraining.
+		// Stop c without handoff (calls Heartbeat leaving; refRevoke stays open),
+		// send two refunds spanning RevokeAfter on frontDoorClock, and wait for Revoke.
+		stopC()
+		refundMoney := []byte(`{"cost":0,"boot":"Ym9vdC12ZWMtMQ=="}`)
+		revAns1, err := cluster.gw.Refund(ctx, frontdoor.RefundOf{Envelope: gotRev1.Envelope, Money: refundMoney})
+		if err != nil || revAns1.Status != frontdoor.Recorded {
+			t.Fatalf("%s: drain refund rev-1: %+v %v", label, revAns1, err)
+		}
+		frontDoorAhead.Add(int64(6 * time.Minute))
+		revAns2, err := cluster.gw.Refund(ctx, frontdoor.RefundOf{Envelope: gotRev2.Envelope, Money: refundMoney})
+		if err != nil || revAns2.Status != frontdoor.Recorded {
+			t.Fatalf("%s: drain refund rev-2: %+v %v", label, revAns2, err)
+		}
+		eventually(t, 2*time.Minute, "refRevoke revoked by front door", func() (bool, error) {
+			cur, _, err := adminStore.ReadLease(ctx, refRevoke)
+			return err == nil && cur.Revoked && cur.State == "open", err
+		})
+
+		// Hold MarkPackDone's preliminary read on ref until CloseLease closes ref
+		// so the drained pack deterministically takes the markClosedPack path.
+		ic.holdMarkPackDone(ref)
+
+		// Stop owner b so it hands off the open stream hold req4 and calls OwnerMarkDraining.
 		cluster.stops[b]()
 
-		// Settle Request 2 and refund Request 3 through node a to the drain log.
+		// Settle req2 and refund req3 through node a into the drain log.
 		ans2, err := cluster.gw.Settle(ctx, frontdoor.SettleOf{
 			Envelope: got2.Envelope, Charge: vecDrain.Charge, Full: full2,
 			Money: []byte(fmt.Sprintf(`{"cost":%d}`, vecDrain.Charge)), Origin: vecDrain.Origin,
 		})
 		if err != nil || ans2.Status != frontdoor.Recorded {
-			t.Fatalf("drain settle req 2: %+v %v", ans2, err)
+			t.Fatalf("%s: drain settle req-drain: %+v %v", label, ans2, err)
 		}
-		ans3, err := cluster.gw.Refund(ctx, frontdoor.RefundOf{
-			Envelope: got3.Envelope, Money: []byte(`{"cost":0}`),
-		})
+		ans3, err := cluster.gw.Refund(ctx, frontdoor.RefundOf{Envelope: got3.Envelope, Money: refundMoney})
 		if err != nil || ans3.Status != frontdoor.Recorded {
-			t.Fatalf("drain refund req 3: %+v %v", ans3, err)
+			t.Fatalf("%s: drain refund req-refund: %+v %v", label, ans3, err)
 		}
 
-		// Move the auditor clock past the lease fence so the ticker's next tick
-		// sets the boundary, drains tr_lease_drain, and closes the lease.
-		auditorAhead.Store(int64(time.Minute))
+		// Advance auditorClock past expiry+Skew (AuditorMarkDraining on refRevoke),
+		// past fence+Skew, past req4's deadline+Grace (Reap), and past expiry+MaxLife+Grace.
+		auditorAhead.Add(int64(30 * time.Minute))
 
-		eventually(t, 30*time.Second, "lease closed, req 2 written, and all packs done", func() (bool, error) {
-			leaseRow, err := adminDB.Single().ReadRow(ctx, "tr_lease",
-				spanner.Key{ref.Workspace, ref.LeaseID}, []string{"state", "retire_at"})
+		eventually(t, 2*time.Minute, "drain rows and stream reap committed on both leases", func() (bool, error) {
+			loaded, err := adminStore.Load(ctx, ref)
+			if err != nil || len(loaded.Holds) != 0 {
+				return false, err
+			}
+			packs, _, err := adminStore.LoadWinners(ctx, ref)
 			if err != nil {
 				return false, err
 			}
-			var state string
+			winners := 0
+			for _, p := range packs {
+				winners += len(p.Winners)
+			}
+			if winners != 5 {
+				return false, nil
+			}
+			rLease, _, err := adminStore.ReadLease(ctx, refRevoke)
+			if err != nil || rLease.State == "open" {
+				return false, err
+			}
+			rPacks, _, err := adminStore.LoadWinners(ctx, refRevoke)
+			if err != nil {
+				return false, err
+			}
+			rWinners := 0
+			for _, p := range rPacks {
+				rWinners += len(p.Winners)
+			}
+			return rWinners == 2, nil
+		})
+
+		// Advance auditorClock past Skew so closeAt closes both draining leases.
+		auditorAhead.Add(int64(1 * time.Minute))
+
+		eventually(t, 2*time.Minute, "both leases closed by auditor", func() (bool, error) {
+			lMain, _, err := adminStore.ReadLease(ctx, ref)
+			if err != nil || lMain.State != "closed" {
+				return false, err
+			}
+			lRev, _, err := adminStore.ReadLease(ctx, refRevoke)
+			return err == nil && lRev.State == "closed", err
+		})
+
+		// Release MarkPackDone on ref now that ref is closed so markClosedPack runs.
+		ic.releaseMarkPackDone()
+
+		eventually(t, 2*time.Minute, "drained marked settle written and all packs marked done", func() (bool, error) {
+			leaseRow, err := adminDB.Single().ReadRow(ctx, "tr_lease",
+				spanner.Key{ref.Workspace, ref.LeaseID}, []string{"retire_at"})
+			if err != nil {
+				return false, err
+			}
 			var retireAt spanner.NullTime
-			if err := leaseRow.Columns(&state, &retireAt); err != nil || state != "closed" {
+			if err := leaseRow.Column(0, &retireAt); err != nil {
 				return false, err
 			}
 			if retireAt.Valid {
@@ -2692,22 +4495,22 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 			if err := row.Column(0, &settled); err != nil || !settled {
 				return false, err
 			}
-			packs, _, err := adminStore.LoadWinners(ctx, ref)
-			if err != nil {
-				return false, err
-			}
-			winners := 0
-			for _, p := range packs {
-				if !p.WorkDoneAt.Valid {
-					return false, nil
+			for _, r := range []store.LeaseRef{ref, refRevoke} {
+				packs, _, err := adminStore.LoadWinners(ctx, r)
+				if err != nil {
+					return false, err
 				}
-				winners += len(p.Winners)
+				for _, p := range packs {
+					if !p.WorkDoneAt.Valid {
+						return false, nil
+					}
+				}
 			}
-			return winners == 3, nil
+			return true, nil
 		})
 
-		// Settle Request 3's unmarked rows as Python would, unblocking
-		// RetireLease on the auditor's retirement sweep.
+		// Settle req3's unmarked rows as Python would, unblocking RetireLease's
+		// mutating commit on the next retirement sweep.
 		nowUTC := time.Now().UTC()
 		if _, err := adminDB.Apply(ctx, []*spanner.Mutation{
 			spanner.UpdateMap("tr_gateway_authorization", map[string]any{
@@ -2727,112 +4530,172 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		eventually(t, 30*time.Second, "lease retired and staged records dropped", func() (bool, error) {
-			leaseRow, err := adminDB.Single().ReadRow(ctx, "tr_lease",
-				spanner.Key{ref.Workspace, ref.LeaseID}, []string{"retire_at"})
-			if err != nil {
-				return false, err
-			}
-			var retireAt spanner.NullTime
-			if err := leaseRow.Column(0, &retireAt); err != nil || !retireAt.Valid {
-				return false, err
+		eventually(t, 2*time.Minute, "both leases retired and staged records dropped", func() (bool, error) {
+			for _, r := range []store.LeaseRef{ref, refRevoke} {
+				leaseRow, err := adminDB.Single().ReadRow(ctx, "tr_lease",
+					spanner.Key{r.Workspace, r.LeaseID}, []string{"retire_at"})
+				if err != nil {
+					return false, err
+				}
+				var retireAt spanner.NullTime
+				if err := leaseRow.Column(0, &retireAt); err != nil || !retireAt.Valid {
+					return false, err
+				}
 			}
 			var staged int64
-			err = adminDB.Single().Query(ctx, spanner.Statement{
+			err := adminDB.Single().Query(ctx, spanner.Statement{
 				SQL: "SELECT COUNT(*) FROM tr_lease_staged",
 			}).Do(func(row *spanner.Row) error { return row.Column(0, &staged) })
 			return err == nil && staged == 0, err
 		})
 
-		// Stop remaining processes before snapshotting so background heartbeats
-		// do not race the read.
+		// Stop remaining processes before checking books and snapshotting.
 		cluster.stops[a]()
 		cluster.stopAuditor()
 
 		if got := cluster.alerts(); len(got) != 0 {
-			t.Fatalf("injectAbort=%v: expected zero auditor alerts, got %v", injectAbort, got)
+			t.Fatalf("%s: expected zero auditor alerts, got %v", label, got)
 		}
+
+		reapBody, reapDigest := verifyAbortBooks(t, ctx, adminDB, adminStore, abortBooksExpectation{
+			label: label, wsMain: ws, wsRevoke: wsRevoke, keyHash: keyHash,
+			refMain: ref, refRevoke: refRevoke, bookAt: fixedBookAt,
+			envLive: env1, envDrain: env2, envRefund: env3, envStream: env4, envShortfall: env5,
+			envRev1: envRev1, envRev2: envRev2,
+			fullLive: full1, fullDrain: full2, fullShort: full5,
+			streamHash: streamHash, streamBasis: streamBasis,
+			vecLive: expLive, vecDrain: expDrain, auth3ID: auth3ID, res3ID: res3ID,
+		})
+
+		// Cover StopForGap over the same interceptor in a separate database so the
+		// expected AlertGap stays isolated from the clean-book lifecycle.
+		runStopForGap(t, ic, cCfg)
 
 		d1 := sha256.Sum256(full1)
 		d2 := sha256.Sum256(full2)
+		d5 := sha256.Sum256(full5)
 		digestLabels := map[string]string{
-			hex.EncodeToString(d1[:]): "<digest-1>",
-			hex.EncodeToString(d2[:]): "<digest-2>",
+			hex.EncodeToString(d1[:]):         "<digest-1>",
+			hex.EncodeToString(d2[:]):         "<digest-2>",
+			hex.EncodeToString(d5[:]):         "<digest-5>",
+			hex.EncodeToString(reapDigest[:]): "<digest-reap>",
 		}
 		replacements := [][2]string{
+			{string(reapBody), "<reap-body>"},
 			{got1.Envelope, "<env-1>"},
 			{got2.Envelope, "<env-2>"},
 			{got3.Envelope, "<env-3>"},
+			{got4.Envelope, "<env-4>"},
+			{got5.Envelope, "<env-5>"},
+			{gotRev1.Envelope, "<env-rev-1>"},
+			{gotRev2.Envelope, "<env-rev-2>"},
 			{gwauth.EndOfLifeText(got1.EndOfLife), "<eol-1>"},
 			{gwauth.EndOfLifeText(got2.EndOfLife), "<eol-2>"},
 			{gwauth.EndOfLifeText(got3.EndOfLife), "<eol-3>"},
+			{gwauth.EndOfLifeText(got4.EndOfLife), "<eol-4>"},
+			{gwauth.EndOfLifeText(got5.EndOfLife), "<eol-5>"},
 			{env1.Auth, "<auth-1>"},
 			{env2.Auth, "<auth-2>"},
 			{env3.Auth, "<auth-3>"},
-			{ref.LeaseID, "<lease>"},
+			{env4.Auth, "<auth-4>"},
+			{env5.Auth, "<auth-5>"},
+			{envRev1.Auth, "<auth-rev-1>"},
+			{envRev2.Auth, "<auth-rev-2>"},
+			{ref.LeaseID, "<lease-main>"},
+			{refRevoke.LeaseID, "<lease-revoke>"},
+			{wsRevoke, "<ws-revoke>"},
 			{a.Addr().String(), "<node-a>"},
 			{b.Addr().String(), "<node-b>"},
+			{c.Addr().String(), "<node-c>"},
 			{cluster.auditorAddr, "<auditor>"},
 		}
-		return snapshotDatabase(t, ctx, adminDB, adminStore, ref, replacements, digestLabels), ic
+		return snapshotDatabase(t, ctx, adminDB, adminStore, []store.LeaseRef{ref, refRevoke}, replacements, digestLabels), ic
 	}
 
-	cleanSnap, cleanIC := runLifecycle(t, false)
-	faultSnap, faultIC := runLifecycle(t, true)
+	cleanSnap, cleanIC := runLifecycle(t, "clean", false)
+	faultSnap, faultIC := runLifecycle(t, "fault", true)
 
-	// Fail if any untagged commit occurred, if any listed tag was not aborted
-	// and retried to commit, or if any unlisted tag committed on this path.
-	for label, ic := range map[string]*abortFirstCommitInterceptor{"clean": cleanIC, "fault": faultIC} {
+	// Verify every request commit site ran, no unlisted or untagged site committed,
+	// no unexpected rollback occurred, every legal markOpenPack rollback was
+	// followed by markClosedPack committing that same pack, and in the fault run
+	// every site had its first mutating commit aborted and retried for the same rows.
+	for _, run := range []struct {
+		label string
+		ic    *abortFirstCommitInterceptor
+		fault bool
+	}{
+		{"clean", cleanIC, false},
+		{"fault", faultIC, true},
+	} {
+		ic := run.ic
 		ic.mu.Lock()
 		untagged := ic.untagged
-		rollbacks := ic.rollbacks
+		unexpected := slices.Clone(ic.unexpectedRollbacks)
+		legal := slices.Clone(ic.legalRollbacks)
+		closedPacks := map[string]bool{}
+		for k, v := range ic.closedPackCommitted {
+			closedPacks[k] = v
+		}
 		committed := map[string]int{}
 		for k, v := range ic.committed {
 			committed[k] = v
 		}
-		aborted := map[string]int{}
+		mutating := map[string]int{}
+		for k, v := range ic.mutatingCommitted {
+			mutating[k] = v
+		}
+		aborted := map[string]abortedCommit{}
 		for k, v := range ic.aborted {
-			aborted[k] = v
+			aborted[k] = *v
 		}
 		ic.mu.Unlock()
 
 		if untagged != 0 {
-			t.Fatalf("%s run saw %d untagged Spanner commits", label, untagged)
+			t.Fatalf("%s run saw %d untagged Spanner commits", run.label, untagged)
 		}
-		if rollbacks != 0 {
-			t.Fatalf("%s run saw %d rolled-back Spanner transactions (a retry failed instead of committing)", label, rollbacks)
+		if len(unexpected) != 0 {
+			t.Fatalf("%s run saw unexpected Spanner rollbacks: %v", run.label, unexpected)
 		}
-		for tag := range committed {
-			if !listedTags[tag] {
-				t.Fatalf("%s run committed tag %q which is missing from the commit-site table", label, tag)
+		for _, pack := range legal {
+			if !closedPacks[pack] {
+				t.Fatalf("%s run saw markOpenPack rollback for %s without a markClosedPack commit", run.label, pack)
 			}
 		}
-		for tag := range aborted {
-			if !listedTags[tag] {
-				t.Fatalf("%s run aborted tag %q which is missing from the commit-site table", label, tag)
+		for site := range committed {
+			if !requestCommitSites[site] {
+				t.Fatalf("%s run committed unlisted site %s", run.label, site)
 			}
 		}
-		for _, site := range commitSites {
-			if committed[site.tag] == 0 {
-				t.Fatalf("%s run never committed %s (%s)", label, site.tag, site.site)
+		for site := range aborted {
+			if !requestCommitSites[site] {
+				t.Fatalf("%s run aborted unlisted site %s", run.label, site)
 			}
-			if label == "fault" && aborted[site.tag] != 1 {
-				t.Fatalf("fault run aborted %s (%s) %d times, want 1", site.tag, site.site, aborted[site.tag])
+		}
+		sites := make([]string, 0, len(requestCommitSites))
+		for site := range requestCommitSites {
+			sites = append(sites, site)
+		}
+		sort.Strings(sites)
+		for _, site := range sites {
+			if mutating[site] == 0 {
+				t.Fatalf("%s run never executed a mutating commit at %s", run.label, site)
+			}
+			if run.fault {
+				ab, ok := aborted[site]
+				if !ok {
+					t.Fatalf("fault run never aborted %s", site)
+				}
+				if !ab.retried {
+					t.Errorf("fault run aborted %s (tx=%s op=%s) without matching retry; later commits: %v",
+						site, ab.txID, ab.opKey, ab.later)
+				}
 			}
 		}
 	}
 
-	// Verify nothing was quarantined and compare every table between clean and
-	// fault runs.
-	if len(cleanSnap.rows["tr_lease_quarantine"]) != 0 || len(faultSnap.rows["tr_lease_quarantine"]) != 0 {
-		t.Fatalf("quarantine not empty: clean=%v fault=%v",
-			cleanSnap.rows["tr_lease_quarantine"], faultSnap.rows["tr_lease_quarantine"])
-	}
+	// Compare normalized snapshots across every schema table between clean and fault runs.
 	if !reflect.DeepEqual(faultSnap.winners, cleanSnap.winners) {
 		t.Fatalf("tr_lease_winners mismatch:\nfault: %+v\nclean: %+v", faultSnap.winners, cleanSnap.winners)
-	}
-	if len(faultSnap.winners) != 3 {
-		t.Fatalf("winner count = %d, want 3: %+v", len(faultSnap.winners), faultSnap.winners)
 	}
 	if len(faultSnap.rows) != len(cleanSnap.rows) {
 		t.Fatalf("table count mismatch: fault=%d clean=%d", len(faultSnap.rows), len(cleanSnap.rows))
@@ -2847,23 +4710,5 @@ func TestAbortedCommitAtEachCommitSite(t *testing.T) {
 			t.Fatalf("table %s differs between fault and clean runs:\nfault:\n%s\nclean:\n%s",
 				tbl, strings.Join(faultSnap.rows[tbl], "\n"), strings.Join(cleanSnap.rows[tbl], "\n"))
 		}
-	}
-	if len(faultSnap.rows["tr_lease"]) != 1 {
-		t.Fatalf("tr_lease count = %d, want 1", len(faultSnap.rows["tr_lease"]))
-	}
-	if len(faultSnap.rows["tr_generation"]) != 2 {
-		t.Fatalf("tr_generation count = %d, want 2 (both marked settles written by auditor)", len(faultSnap.rows["tr_generation"]))
-	}
-	if len(faultSnap.rows["tr_settle_followup"]) != 4 {
-		t.Fatalf("tr_settle_followup count = %d, want 4 (workspace + daily/weekly/monthly)", len(faultSnap.rows["tr_settle_followup"]))
-	}
-	if len(faultSnap.rows["tr_credit_balance"]) != 1 ||
-		!strings.Contains(faultSnap.rows["tr_credit_balance"][0], "total_usage=400") ||
-		!strings.Contains(faultSnap.rows["tr_credit_balance"][0], "reserved=0") {
-		t.Fatalf("tr_credit_balance = %v, want total_usage=400 and reserved=0", faultSnap.rows["tr_credit_balance"])
-	}
-	if len(faultSnap.rows["tr_key_limit"]) != 1 ||
-		!strings.Contains(faultSnap.rows["tr_key_limit"][0], "usage=400") {
-		t.Fatalf("tr_key_limit = %v, want usage=400", faultSnap.rows["tr_key_limit"])
 	}
 }

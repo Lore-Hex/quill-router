@@ -95,6 +95,9 @@ type Store struct {
 	// booksAt, nil but in a test, changes the time whose windows WriteSettles
 	// books a batch's key usage in (keyusage.go).
 	booksAt func(now time.Time) time.Time
+	// insertDeadline, 0 in production (using InsertDeadline), overrides the
+	// transaction deadline of InsertLeasedAuthorization in a test.
+	insertDeadline time.Duration
 	// usageMoved, nil but in a test, is called once WriteSettles has read where
 	// the usage of shards that take none goes, before it tries again.
 	usageMoved func()
@@ -154,6 +157,14 @@ func New(client *spanner.Client, cfg Config) (*Store, error) {
 	}
 	return &Store{client: client, cfg: cfg}, nil
 }
+
+// SetBooksAt sets the clock hook WriteSettles uses to pick key usage windows.
+// Passing nil restores Spanner's current time.
+func (s *Store) SetBooksAt(f func(now time.Time) time.Time) { s.booksAt = f }
+
+// SetInsertDeadline overrides InsertDeadline and ReadBackDeadline for
+// InsertLeasedAuthorization. A non-positive duration restores the defaults.
+func (s *Store) SetInsertDeadline(d time.Duration) { s.insertDeadline = d }
 
 // readTimestamp is a read-only transaction's timestamp in UTC, as every
 // time the store returns is, those it reads from rows included.
