@@ -213,20 +213,11 @@ func (s *Store) StageRecords(ctx context.Context, rs []StagedRecord) (errs []err
 // the winner's: the join is never by authorization alone (§4.9). It reports
 // whether there is one.
 func (s *Store) ReadStaged(ctx context.Context, authorization string, digest []byte) (StagedRecord, bool, error) {
-	row, err := s.client.Single().ReadRowWithOptions(ctx, "tr_lease_staged", spanner.Key{authorization, digest},
-		[]string{"workspace_id", "lease_id", "body", "message_id", "publish_time"},
-		&spanner.ReadOptions{RequestTag: stagingTag})
-	if errors.Is(err, spanner.ErrRowNotFound) {
-		return StagedRecord{}, false, nil
-	}
-	if err != nil {
+	records, err := s.ReadStagedBatch(ctx, StagedKey{authorization, digest})
+	if err != nil || len(records) == 0 {
 		return StagedRecord{}, false, err
 	}
-	r := StagedRecord{AuthorizationID: authorization, Digest: digest}
-	if err := row.Columns(&r.Ref.Workspace, &r.Ref.LeaseID, &r.Body, &r.MessageID, &r.PublishTime); err != nil {
-		return StagedRecord{}, false, err
-	}
-	return r, true, nil
+	return records[0], true, nil
 }
 
 // StagedKey names a staged record: its authorization and digest.
@@ -253,9 +244,9 @@ func (s *Store) ReadStagedBatch(ctx context.Context, keys ...StagedKey) ([]Stage
 // errEnough ends a read that has as much as its caller takes.
 var errEnough = errors.New("store: enough is read")
 
-// ReadStagedUpTo is ReadStagedBatch, but for that it stops once the records it has
-// are size bytes or more. It reports whether it did: then a key with no answer can
-// have a record all the same.
+// ReadStagedUpTo is ReadStagedBatch, but for that it stops at the record that would
+// make them more than size bytes, unless it is the first. It reports whether it did:
+// then a key with no answer can have a record all the same.
 func (s *Store) ReadStagedUpTo(ctx context.Context, size int, keys ...StagedKey) ([]StagedRecord, bool, error) {
 	if len(keys) > MaxReadStaged {
 		return nil, false, fmt.Errorf("store: %d staged records read at once, past %d", len(keys), MaxReadStaged)
@@ -278,15 +269,14 @@ func (s *Store) ReadStagedUpTo(ctx context.Context, size int, keys ...StagedKey)
 			return err
 		}
 		r.Origins = given(origins)
-		out = append(out, r)
-		if size -= len(r.Body); size <= 0 {
+		if size -= len(r.Body); size < 0 && len(out) > 0 {
 			return errEnough
 		}
+		out = append(out, r)
 		return nil
 	})
 	if errors.Is(err, errEnough) {
-		// Every key can have been answered: a read of none of them is the end.
-		return out, len(out) < len(set), nil
+		return out, true, nil
 	}
 	if err != nil {
 		return nil, false, err

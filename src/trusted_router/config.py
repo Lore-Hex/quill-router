@@ -1464,6 +1464,12 @@ class Settings(BaseSettings):
     # Independently mounted purpose key. Empty by default; rollout.sh NEVER
     # inherits this path from a previous revision (like the image break-glass).
     async_settle_ticket_private_key_file: str = ""
+    # The public keys whose tickets are taken, beside the signer's own: the key
+    # that comes next, and one that is retired, for 55 hours after it last
+    # signed (docs/design/fast-admission-terminals.md section 5.1). The same text
+    # as the gateway's setting of this name, {"kid":"issuer~base64url_key"}.
+    async_settle_ticket_public_keys: str = ""
+    _async_settle_ticket_public_keys: dict[str, tuple[str, str]] = PrivateAttr(default_factory=dict)
     async_settle_pilot_cap_micro: int = Field(default=0, ge=0)
     async_settle_ticket_ttl_seconds: int = Field(default=300, ge=1, le=300)
     # Operator-owned local settlement epoch, NOT the billing pause epoch or
@@ -1675,14 +1681,30 @@ class Settings(BaseSettings):
     # runs the release that takes the origin, since an older front door refuses
     # a field it does not know.
     fastpath_full_record: bool = False
+    # An async settle reads its authorization, and a marked one's is asked of its
+    # lease (services/fastpath_marked.py). The older wire reads it already. On in
+    # every router before the first mark, and off only once none is open, none can
+    # still be inserted (the lease census) and no ticket of one is left
+    # (docs/design/fast-admission-terminals.md section 8): a router that does not
+    # read the mark answers such a settle from its own intent, in memory, which a
+    # crash loses. It needs fastpath_full_record, whose record the auditor writes
+    # the settle from. With it on, the calls of every leased row say what the row
+    # was admitted with, so every node first runs the release that takes that: an
+    # older front door refuses a member it does not know, and no call is answered.
+    fastpath_marked_settles: bool = False
+    # The control plane makes the checks that follow the settles a lease's
+    # auditor wrote: refills, budget emails and milestones
+    # (services/settle_followup_drain.py). On before the first mark, and off only
+    # once no marked row is open and tr_settle_followup has no row with a
+    # pending_since: due, claimed or put off.
+    fastpath_settle_followups: bool = False
     # Whose settles the lease's auditor records, in place of this service
     # (docs/design/fast-admission-terminals.md section 4.1,
     # services/fastpath_marks): the workspaces named, and a percent of all
     # workspaces, by a hash of the id. Read at admission only, by this
     # process and, through the edge policy, by the Go edge: a row keeps the
     # mark it was admitted with. Each workspace named is one the pilot covers,
-    # and neither moves without fastpath_full_record, which is what the auditor
-    # writes from. They move only once every node runs the release that reads
+    # and neither moves without fastpath_marked_settles. They move only once every node runs the release that reads
     # the policy's members, since an older one refuses the whole policy, and
     # every auditor the one that writes settles, with its switch on.
     fastpath_settle_mark_workspaces: str = ""
@@ -2244,9 +2266,13 @@ class Settings(BaseSettings):
             raise ValueError("a fast path settle mark workspace is one the pilot covers")
         if marked.intersection(self._async_settle_shadow_workspace_ids):
             raise ValueError("a fast path settle mark workspace is not one async settle shadows")
+        if self.fastpath_marked_settles and not self.fastpath_full_record:
+            raise ValueError("fast path marked settles require fastpath_full_record")
         if marked or self.fastpath_settle_mark_percent:
-            if not self.fastpath_full_record:
-                raise ValueError("fast path settle marks require fastpath_full_record")
+            if not self.fastpath_marked_settles:
+                raise ValueError("fast path settle marks require fastpath_marked_settles")
+            if not self.fastpath_settle_followups:
+                raise ValueError("fast path settle marks require fastpath_settle_followups")
             # A percent marks the settles of whoever the pilot leases. The probes
             # wait for a row that this service settles (section 5.2), so the pilot
             # leases none of theirs, and, where it names its workspaces, none on
@@ -2275,8 +2301,8 @@ class Settings(BaseSettings):
 
     def fastpath_marks_settles_of(self, workspace_id: str) -> bool:
         """Whether a leased settle of the workspace is to be marked
-        (services/fastpath_marks), as the edge's EdgePolicy.MarksSettles."""
-        from trusted_router.services.fastpath_marks import marks_settles_of
+        (services/fastpath_shares), as the edge's EdgePolicy.MarksSettles."""
+        from trusted_router.services.fastpath_shares import marks_settles_of
 
         return marks_settles_of(
             workspace_id, workspaces=self._fastpath_settle_mark_workspace_ids,
@@ -2337,6 +2363,36 @@ class Settings(BaseSettings):
             and ("*" in self._fastpath_edge_async_ticket_workspace_ids
                  or workspace_id in self._fastpath_edge_async_ticket_workspace_ids)
         )
+
+    @model_validator(mode="after")
+    def parse_async_settle_ticket_public_keys(self) -> Settings:
+        """By kid, the issuer and the key, as the gateway reads them
+        (qcp:enclave-go/internal/trustedrouter/async_settlement.go,
+        parseAsyncPublicKeys). One bad entry refuses the whole setting."""
+        from trusted_router.detached_jws import b64decode
+
+        def once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            if len(dict(pairs)) != len(pairs):
+                raise ValueError("duplicate kid")
+            return dict(pairs)
+
+        keys: dict[str, tuple[str, str]] = {}
+        if self.async_settle_ticket_public_keys:
+            identity = re.compile(r"[A-Za-z0-9_./:@+\-]{1,512}")
+            try:
+                for kid, entry in json.loads(self.async_settle_ticket_public_keys, object_pairs_hook=once).items():
+                    issuer, _, key = entry.partition("~")
+                    if not (identity.fullmatch(kid) and identity.fullmatch(issuer) and len(b64decode(key)) == 32):
+                        raise ValueError("entry")
+                    keys[kid] = (issuer, key)
+            except (ValueError, AttributeError) as exc:
+                raise ValueError("invalid async settle ticket public keys") from exc
+        self._async_settle_ticket_public_keys = keys
+        return self
+
+    @property
+    def async_settle_ticket_public_keys_by_kid(self) -> dict[str, tuple[str, str]]:
+        return self._async_settle_ticket_public_keys
 
     @model_validator(mode="after")
     def parse_fastpath_overlap_workspaces(self) -> Settings:
@@ -2499,7 +2555,9 @@ class Settings(BaseSettings):
         fastpath_edge_async_ticket_allows. The settle's acceptance has only
         the ticket's claims and checks the workspace, and a ticketed leased
         authorization (the overlap list's, or one the edge got a ticket for)
-        finishes through its lease in the drain."""
+        finishes through its lease in the drain. A marked one does not wait for
+        it: with fastpath_marked_settles the acceptance reads the authorization
+        and asks the lease itself, and a settle that won leaves no intent."""
         if leased and workspace_id not in self._async_settle_fastpath_overlap_workspace_ids:
             return False
         return self.async_settle_pilot_allows(workspace_id)
@@ -3152,6 +3210,16 @@ class Settings(BaseSettings):
                 missing.append("TR_AWS_SECRET_ACCESS_KEY")
             if surface in email_surfaces and not self.ses_from_email:
                 missing.append("TR_SES_FROM_EMAIL")
+        if self.fastpath_settle_followups and surface in account_surfaces and not (
+            self.storage_backend == "spanner-clickhouse" and all(
+                (value or "").strip() for value in (
+                    self.stripe_secret_key, self.aws_access_key_id, self.aws_secret_access_key,
+                    self.ses_from_email, self.ses_alert_from_email, self.ses_alert_configuration_set))
+        ):
+            # A process that takes a check must be able to read it, to charge, and
+            # to mail as the sender of the budget alerts.
+            missing.append(
+                "Spanner, the Stripe key and SES with its alert sender, for TR_FASTPATH_SETTLE_FOLLOWUPS")
 
         for field_name, owners in SERVICE_SURFACE_SECRET_OWNERS.items():
             configured_value = getattr(self, field_name)

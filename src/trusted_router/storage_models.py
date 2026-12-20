@@ -80,13 +80,13 @@ def _is_byok(usage_type: str | UsageType) -> bool:
 SYNTHETIC_APP_NAME = "TrustedRouter Synthetic"
 
 
-def _is_synthetic_metadata(metadata: Any) -> bool:
-    return isinstance(metadata, dict) and str(metadata.get("trustedrouter_synthetic")).lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+def is_synthetic_metadata(metadata: Any) -> bool:
+    """Whether a request's metadata says that it is monitor traffic. The one
+    reading of it: what a settle freezes for its repair goes by it too, so a
+    repaired settle's generation is the one that the route writes."""
+    if not isinstance(metadata, dict):
+        return False
+    return str(metadata.get("trustedrouter_synthetic")).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def resolve_synthetic(*, metadata: Any = None, app: Any = None) -> bool:
@@ -104,7 +104,7 @@ def resolve_synthetic(*, metadata: Any = None, app: Any = None) -> bool:
     * the reserved app name, which the gateway stamps on synthetic
       settlements and which survives when metadata does not.
     """
-    return _is_synthetic_metadata(metadata) or app == SYNTHETIC_APP_NAME
+    return is_synthetic_metadata(metadata) or app == SYNTHETIC_APP_NAME
 
 
 def _coerce_tool_calls(value: Any) -> list[dict[str, Any]] | None:
@@ -1422,10 +1422,12 @@ class GatewayAuthorization:
     # records an auditor zero reap's refund (docs/design/fast-admission-terminals.md
     # section 4.4). Always read from the typed column, never stored in payload.
     zero_reap_at: str | None = None
-    # The marks the row was admitted with (the typed lease_mark column,
-    # services/fastpath_marks): whose its terminals' records are. Written with
-    # the row and never after, read from the typed column, never in payload.
+    # The marks the row was admitted with (services/fastpath_marks): whose its
+    # terminals' records are. Written with the row and never after, in the typed
+    # lease_mark column and in the payload, and a row where the two differ is not
+    # read. A marked row has its lease's id too, from its typed column alone.
     lease_mark: str | None = None
+    lease_id: str | None = None
 
     def __post_init__(self) -> None:
         # JSON round-trip stores usage_type as a string; coerce so the field

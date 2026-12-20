@@ -190,6 +190,7 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
                           ("/docs/term-llm", "term_llm_docs"),
                           ("/docs/freefall", "freefall_docs"),
                           ("/docs/open-multi-agent", "open_multi_agent_docs"),
+                          ("/docs/capy", "capy_docs"),
                           ("/docs/cut-llm-api-costs", "cut_llm_api_costs_docs"),
                           ("/llm-gateway-pricing", "llm_gateway_pricing"),
                           ("/api/docs", "legacy_api_reference"),
@@ -780,6 +781,23 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
     assert [ast.unparse(d) for d in settle_started.decorator_list] == ["app.on_event('startup')"]
     assert not settle_follow_ups.orelse
     node.body.remove(settle_follow_ups)
+    # And the drain of the checks an auditor asked for (services/settle_followup_drain),
+    # started only where they are made and only while it is switched on, and whose
+    # heartbeat every process with the switch reads.
+    heartbeat, = [s for s in node.body if isinstance(s, ast.If)
+                  and ast.unparse(s.test) == "settings.fastpath_settle_followups"]
+    assert [ast.unparse(s) for s in heartbeat.body] == [
+        "from trusted_router.synthetic.fleet import SETTLE_FOLLOWUPS_HEARTBEAT, register_heartbeat_target",
+        "register_heartbeat_target(SETTLE_FOLLOWUPS_HEARTBEAT, expected=True)"]
+    assert not heartbeat.orelse
+    node.body.remove(heartbeat)
+    drain, = [s for s in node.body if isinstance(s, ast.If) and ast.unparse(s.test)
+              == "surface in {'combined', 'control'} and settings.fastpath_settle_followups"]
+    drain_started, = drain.body
+    assert isinstance(drain_started, ast.AsyncFunctionDef) and drain_started.name == "_start_settle_followup_drain"
+    assert [ast.unparse(d) for d in drain_started.decorator_list] == ["app.on_event('startup')"]
+    assert not drain.orelse
+    node.body.remove(drain)
     # And the minute shape counts flusher (services/shape_counts), started in
     # the serving lifecycle on counting surfaces only.
     shape_counts_start, = [s for s in node.body if isinstance(s, ast.If)

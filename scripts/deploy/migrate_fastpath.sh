@@ -28,8 +28,8 @@
 # Each statement is its own schema update, as in the other migrations: the
 # conformance extractor (tests/conformance/spanner_schema_source.py) reads
 # one statement per dispatch. So on a database that has none of them each
-# index is added to a table made by an earlier update: twenty-seven updates,
-# each waited on, and seven of them index builds, which add schema versions
+# index is added to a table made by an earlier update: twenty-nine updates,
+# each waited on, and eight of them index builds, which add schema versions
 # Spanner keeps and throttles on, and whose version changes can abort a
 # transaction in flight, which its client retries. On a database whose
 # tables are in use, an index added since (tr_lease_by_retirement) is built
@@ -59,8 +59,8 @@ SCHEMA_PRESENCE=""
 if [ "${TR_BATCH_SCHEMA_CHECKS:-}" = true ]; then
   SCHEMA_PRESENCE="$(python3 "$(dirname "${BASH_SOURCE[0]}")/schema_presence.py" \
     "$DATABASE" "$INSTANCE" "${GCP_PROJECT_ID:-}" tr_lease tr_lease_donor tr_lease_hold tr_lease_handoff tr_lease_winners \
-  tr_lease_drain tr_lease_record tr_lease_staged tr_lease_quarantine tr_fastpath_workspace tr_fastpath_member \
-    tr_fastpath_edge_decide tr_fastpath_workspace_hold tr_fastpath_kill)" || SCHEMA_PRESENCE=""
+  tr_lease_drain tr_lease_record tr_lease_staged tr_lease_quarantine tr_settle_followup tr_fastpath_workspace \
+    tr_fastpath_member tr_fastpath_edge_decide tr_fastpath_workspace_hold tr_fastpath_kill)" || SCHEMA_PRESENCE=""
 fi
 
 table_exists() {
@@ -326,8 +326,8 @@ fi
 
 # docs/design/fast-admission-terminals.md, section 4.3: where a settle came
 # from, and when its full record was published: from when the front door began
-# to when Pub/Sub acknowledged it, which bounds the archive files a repair
-# reads. They go beside the record's digest, as on the owner's terminal. No
+# to when Pub/Sub acknowledged it, which bounds the archive files it can be
+# in. They go beside the record's digest, as on the owner's terminal. No
 # index stores them: a row's few readers take them from the row.
 if column_exists tr_lease_drain origin; then
   log "tr_lease_drain.origin: already present"
@@ -409,9 +409,10 @@ else
 fi
 wait_index_read_write tr_lease_staged_by_lease
 
-# Section 4.4: the winners the auditor could not write to their rows, for the
-# repair worker or a person. Not a child of the lease, so it does not expire
-# with it, and no policy deletes a row: what settles the authorization does.
+# Section 4.4: the winners the auditor could not write to their rows, for a
+# person. Not a child of the lease, so it does not expire with it, and no
+# policy deletes a row: what settles the authorization does. searched_to is
+# not used.
 if table_exists tr_lease_quarantine; then
   log "tr_lease_quarantine: already present"
 else
@@ -427,6 +428,50 @@ else
     ) PRIMARY KEY (authorization_id)"
   log "tr_lease_quarantine: created"
 fi
+
+# Section 4.5: the checks that follow the settles the auditor wrote, for the
+# control plane's drain: a workspace's refill check and milestone, and each
+# key's budget check. Only the rows still to be checked are in the index.
+if table_exists tr_settle_followup; then
+  log "tr_settle_followup: already present"
+else
+  apply_ddl "CREATE TABLE tr_settle_followup (
+    workspace_id STRING(64) NOT NULL,
+    key_hash STRING(64) NOT NULL,
+    spend_window STRING(8) NOT NULL,
+    window_start TIMESTAMP NOT NULL,
+    generation INT64 NOT NULL,
+    due_at TIMESTAMP,
+    pending_since TIMESTAMP,
+    claim_id STRING(32),
+    claimed_until TIMESTAMP,
+    refill_generation INT64,
+    model STRING(200),
+    provider STRING(100),
+    called_at TIMESTAMP,
+    total INT64,
+    alerted BOOL NOT NULL DEFAULT (FALSE),
+    expires_at TIMESTAMP AS (
+      IF(key_hash = '' OR due_at IS NOT NULL OR window_start >= TIMESTAMP '9999-01-01 00:00:00+00', NULL,
+        TIMESTAMP_ADD(window_start, INTERVAL 40 DAY))
+    ) STORED,
+    due_shard INT64 NOT NULL AS (
+      MOD(MOD(FARM_FINGERPRINT(CONCAT(workspace_id, '#', key_hash)), 16) + 16, 16)
+    ) STORED,
+    CONSTRAINT tr_settle_followup_kind CHECK ((key_hash = '') = (spend_window = '')
+      AND spend_window IN ('', 'daily', 'weekly', 'monthly') AND (key_hash = '') = (total IS NULL)),
+    ) PRIMARY KEY (workspace_id, key_hash, spend_window, window_start),
+    ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY))"
+  log "tr_settle_followup: created"
+fi
+
+if index_exists tr_settle_followup_by_due; then
+  log "tr_settle_followup_by_due: already present"
+else
+  apply_ddl "CREATE NULL_FILTERED INDEX tr_settle_followup_by_due ON tr_settle_followup (due_shard, due_at) STORING (claimed_until)"
+  log "tr_settle_followup_by_due: created"
+fi
+wait_index_read_write tr_settle_followup_by_due
 
 if table_exists tr_fastpath_workspace; then
   log "tr_fastpath_workspace: already present"

@@ -161,8 +161,7 @@ func TestANodeServesItsGatewaysOverTheNetwork(t *testing.T) {
 func TestAGatewaysAuthorizeCrossesTheNetworkWhole(t *testing.T) {
 	f := newDoor(t, 1)
 	f.door.cfg.OwnerWait = time.Minute
-	_, sealed := envelope(t)
-	f.owners.admitted[0] = OwnerAdmitted{Status: Admitted, Envelope: sealed, EndOfLife: start.Add(time.Hour)}
+	e, _ := envelope(t)
 	srv := httptest.NewServer(Handler(f.door, nil))
 	t.Cleanup(srv.Close)
 	gw := Gateway{Client: &http.Client{Timeout: time.Minute}, Base: srv.URL}
@@ -170,7 +169,14 @@ func TestAGatewaysAuthorizeCrossesTheNetworkWhole(t *testing.T) {
 		{Workspace: "ws-1", Request: "r", Estimate: 40, Stream: true, Boot: []byte("boot"), OpenHeartbeat: true},
 		{Workspace: "ws-1", Request: "r", Estimate: 40, Stream: true, Boot: []byte("boot")},
 		{Workspace: "ws-1", Request: "r", Estimate: 40, Stream: true, Boot: []byte("boot"), Ceiling: 90},
+		{Workspace: "ws-1", Request: "r", Estimate: 40, Stream: true, Boot: []byte("boot"), Admission: strings.Repeat("a1", 32)},
 	} {
+		e.Admission = a.Admission
+		sealed, err := Seal(key, e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.owners.admitted[0] = OwnerAdmitted{Status: Admitted, Envelope: sealed, EndOfLife: start.Add(time.Hour)}
 		got, err := gw.Authorize(context.Background(), a)
 		if err != nil || got.Status != Admitted {
 			t.Fatalf("the authorize: %+v %v", got, err)
@@ -180,10 +186,17 @@ func TestAGatewaysAuthorizeCrossesTheNetworkWhole(t *testing.T) {
 		Stream: true, Boot: []byte("boot"), Ceiling: -1}); err != nil || got.Status != Invalid {
 		t.Fatalf("a negative ceiling: %+v %v", got, err)
 	}
+	for _, bad := range []string{"a1", strings.Repeat("A1", 32), strings.Repeat("g", 64), strings.Repeat("a1", 33)} {
+		if got, err := gw.Authorize(context.Background(), AuthorizeOf{Workspace: "ws-1", Request: "r", Estimate: 40,
+			Stream: true, Boot: []byte("boot"), Admission: bad}); err != nil || got.Status != Invalid {
+			t.Fatalf("an admission of %s: %+v %v", bad, got, err)
+		}
+	}
 	want := []OwnerAuthorize{
 		{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot"), OpenHeartbeat: true},
 		{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot")},
 		{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot"), Ceiling: 90},
+		{Workspace: "ws-1", Estimate: 40, Stream: true, Boot: []byte("boot"), Admission: strings.Repeat("a1", 32)},
 	}
 	if !reflect.DeepEqual(f.owners.authorizes, want) {
 		t.Fatalf("the owner was sent %+v, want %+v", f.owners.authorizes, want)

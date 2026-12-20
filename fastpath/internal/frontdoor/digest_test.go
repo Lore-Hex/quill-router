@@ -235,18 +235,6 @@ func TestAnswerDigestOverHTTPAndPeer(t *testing.T) {
 
 func TestAnswerDigestOffMatchesTodayBytes(t *testing.T) {
 	ctx := context.Background()
-	post := func(t *testing.T, h http.Handler, path, body string) string {
-		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("POST %s: status %d body %q", path, rec.Code, rec.Body.String())
-		}
-		return rec.Body.String()
-	}
-
 	// 1. /owner/terminal: off with Handler(doorOff, local) and Handler(nil, local); on control.
 	bubble.Test(t, func(t *testing.T) {
 		lf := newLocal(t)
@@ -259,14 +247,14 @@ func TestAnswerDigestOffMatchesTodayBytes(t *testing.T) {
 		doorOn.cfg.AnswerDigest = true
 		reqBody := `{"Lease":"` + env.Lease + `","Auth":"` + env.Auth + `","Kind":"settle","Charge":55,"Digest":"` + testDigestSettleB64 + `"}`
 		const wantOff = `{"Status":"won","Kind":"settle","Charge":55}`
-		if got := post(t, Handler(doorOff, lf.local), "/owner/terminal", reqBody); got != wantOff {
+		if got := posted(t, Handler(doorOff, lf.local), "/owner/terminal", reqBody); got != wantOff {
 			t.Errorf("/owner/terminal off: got %s, want %s", got, wantOff)
 		}
-		if got := post(t, Handler(nil, lf.local), "/owner/terminal", reqBody); got != wantOff {
+		if got := posted(t, Handler(nil, lf.local), "/owner/terminal", reqBody); got != wantOff {
 			t.Errorf("/owner/terminal nil fd: got %s, want %s", got, wantOff)
 		}
 		const wantOn = `{"Status":"won","Kind":"settle","Charge":55,"Digest":"` + testDigestSettleB64 + `"}`
-		if got := post(t, Handler(doorOn, lf.local), "/owner/terminal", reqBody); got != wantOn {
+		if got := posted(t, Handler(doorOn, lf.local), "/owner/terminal", reqBody); got != wantOn {
 			t.Errorf("/owner/terminal on: got %s, want %s", got, wantOn)
 		}
 	})
@@ -296,34 +284,34 @@ func TestAnswerDigestOffMatchesTodayBytes(t *testing.T) {
 	dispReq := `{"Envelope":"` + sealed + `"}`
 
 	stub.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55, Digest: testDigestStd}
-	if got := post(t, hOff, "/peer/terminal", relayReq); got != `{"Status":"won","Kind":"settle","Charge":55}` {
+	if got := posted(t, hOff, "/peer/terminal", relayReq); got != `{"Status":"won","Kind":"settle","Charge":55}` {
 		t.Errorf("/peer/terminal settle off: %s", got)
 	}
-	if got := post(t, hOn, "/peer/terminal", relayReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Digest":"`+testDigestStdB64+`"}` {
+	if got := posted(t, hOn, "/peer/terminal", relayReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Digest":"`+testDigestStdB64+`"}` {
 		t.Errorf("/peer/terminal settle on: %s", got)
 	}
-	if got := post(t, hOff, "/v1/settle", settleReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Outcome":"","Cost":0,"CostKnown":false}` {
+	if got := posted(t, hOff, "/v1/settle", settleReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Outcome":"","Cost":0,"CostKnown":false}` {
 		t.Errorf("/v1/settle won settle off: %s", got)
 	}
-	if got := post(t, hOn, "/v1/settle", settleReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Outcome":"","Cost":0,"CostKnown":false,"Digest":"`+testDigestStdB64+`"}` {
+	if got := posted(t, hOn, "/v1/settle", settleReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Outcome":"","Cost":0,"CostKnown":false,"Digest":"`+testDigestStdB64+`"}` {
 		t.Errorf("/v1/settle won settle on: %s", got)
 	}
-	if got := post(t, hOff, "/v1/refund", refundReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Outcome":"","Cost":0,"CostKnown":false}` {
+	if got := posted(t, hOff, "/v1/refund", refundReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Outcome":"","Cost":0,"CostKnown":false}` {
 		t.Errorf("/v1/refund won settle off: %s", got)
 	}
-	if got := post(t, hOn, "/v1/refund", refundReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Outcome":"","Cost":0,"CostKnown":false,"Digest":"`+testDigestStdB64+`"}` {
+	if got := posted(t, hOn, "/v1/refund", refundReq); got != `{"Status":"won","Kind":"settle","Charge":55,"Outcome":"","Cost":0,"CostKnown":false,"Digest":"`+testDigestStdB64+`"}` {
 		t.Errorf("/v1/refund won settle on: %s", got)
 	}
 
 	stub.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Reap, Charge: 31, Digest: testDigestStd}
-	if got := post(t, hOff, "/peer/terminal", relayReq); got != `{"Status":"won","Kind":"reap","Charge":31}` {
+	if got := posted(t, hOff, "/peer/terminal", relayReq); got != `{"Status":"won","Kind":"reap","Charge":31}` {
 		t.Errorf("/peer/terminal reap off: %s", got)
 	}
-	if got := post(t, hOff, "/v1/settle", settleReq); got != `{"Status":"won","Kind":"reap","Charge":31,"Outcome":"","Cost":0,"CostKnown":false}` {
+	if got := posted(t, hOff, "/v1/settle", settleReq); got != `{"Status":"won","Kind":"reap","Charge":31,"Outcome":"","Cost":0,"CostKnown":false}` {
 		t.Errorf("/v1/settle won reap off: %s", got)
 	}
 	stub.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Refund}
-	if got := post(t, hOff, "/v1/refund", refundReq); got != `{"Status":"won","Kind":"refund","Charge":0,"Outcome":"","Cost":0,"CostKnown":false}` {
+	if got := posted(t, hOff, "/v1/refund", refundReq); got != `{"Status":"won","Kind":"refund","Charge":0,"Outcome":"","Cost":0,"CostKnown":false}` {
 		t.Errorf("/v1/refund won refund off: %s", got)
 	}
 
@@ -371,19 +359,19 @@ func TestAnswerDigestOffMatchesTodayBytes(t *testing.T) {
 		},
 	} {
 		st.disposition = tc.disp
-		if got := post(t, hOff, "/v1/disposition", dispReq); got != tc.wantDisp {
+		if got := posted(t, hOff, "/v1/disposition", dispReq); got != tc.wantDisp {
 			t.Errorf("/v1/disposition %s off: got %s, want %s", tc.name, got, tc.wantDisp)
 		}
 		if tc.wantSettle != "" {
-			if got := post(t, hOff, "/v1/settle", settleReq); got != tc.wantSettle {
+			if got := posted(t, hOff, "/v1/settle", settleReq); got != tc.wantSettle {
 				t.Errorf("/v1/settle refused %s off: got %s, want %s", tc.name, got, tc.wantSettle)
 			}
 		}
 		if tc.wantDispOn != "" {
-			if got := post(t, hOn, "/v1/disposition", dispReq); got != tc.wantDispOn {
+			if got := posted(t, hOn, "/v1/disposition", dispReq); got != tc.wantDispOn {
 				t.Errorf("/v1/disposition %s on: got %s, want %s", tc.name, got, tc.wantDispOn)
 			}
-			if got := post(t, hOn, "/v1/settle", settleReq); got != tc.wantSettleOn {
+			if got := posted(t, hOn, "/v1/settle", settleReq); got != tc.wantSettleOn {
 				t.Errorf("/v1/settle refused %s on: got %s, want %s", tc.name, got, tc.wantSettleOn)
 			}
 		}
@@ -438,6 +426,12 @@ func testOwnerAndFrontDoorDigestRefusals(t *testing.T) {
 		`{"Status":"won","Kind":"settle","Charge":55,"Digest":"` + testDigestStdB64 + `","\u0044igest":"` + testDigestStdB64 + `"}`,
 		`{"Status":"won","Kind":"refund","Charge":0,"Digest":"` + testDigestStdB64 + `"}`,
 		`{"Status":"won","Kind":"release","Charge":0,"Digest":"` + testDigestStdB64 + `"}`,
+		// An end that charges nothing and tells an amount.
+		`{"Status":"won","Kind":"refund","Charge":1}`,
+		`{"Status":"won","Kind":"release","Charge":1}`,
+		// A winner's kind or charge, with none named.
+		`{"Status":"past_cutoff","Kind":"settle","Charge":0}`,
+		`{"Status":"recorded","Kind":"","Charge":1}`,
 		`{"Status":"won","Kind":"","Charge":0,"Digest":"` + testDigestStdB64 + `"}`,
 		`{"Status":"won","Kind":"other","Charge":0,"Digest":"` + testDigestStdB64 + `"}`,
 		`{"Status":"recorded","Digest":"` + testDigestStdB64 + `"}`,
@@ -555,4 +549,17 @@ func testOwnerAndFrontDoorDigestRefusals(t *testing.T) {
 			t.Errorf("FrontDoor.Disposition %s stub digest: %+v", outcome, got)
 		}
 	}
+}
+
+// posted is what a handler answers a request's body with.
+func posted(t *testing.T, h http.Handler, path, body string) string {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST %s: status %d body %q", path, rec.Code, rec.Body.String())
+	}
+	return rec.Body.String()
 }

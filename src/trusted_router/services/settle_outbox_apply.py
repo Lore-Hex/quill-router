@@ -347,18 +347,17 @@ def frozen_generation_for_row(
     return rebuilt.generation if rebuilt is not None else None
 
 
-def _invalid_or_superseded(row: SettleOutboxRow) -> str:
-    """Before dead-lettering a candidate that failed parsing or frozen-input
-    validation, read the live intent's inputs; if they changed since the
-    advisory candidate was read, treat it as superseded so the drain releases
-    the claim instead of marking a valid replacement dead."""
-    failed = frozen_intent_inputs(row)
+def _superseded(row: SettleOutboxRow, *, held: bool = False) -> str | None:
+    """What a claimed candidate is when the live intent's inputs or wire are others,
+    or cannot be read; None when they are as the advisory scan before the claim read
+    them. The claim keeps any refresh of them away. With `held`, it is superseded
+    too once the claim is another's, or the intent is finished with."""
     if row.lease_owner is None:
-        return InvalidRowOutcome(failed)
+        return None
     database = getattr(STORE, "_database", None)
     param_types = getattr(STORE, "_param_types", None)
     if database is None or param_types is None:
-        return InvalidRowOutcome(failed)
+        return None
     try:
         live = SpannerSettleOutbox(database, param_types).get(
             row.authorization_id,
@@ -368,13 +367,24 @@ def _invalid_or_superseded(row: SettleOutboxRow) -> str:
         if row.settle_origin == "typed":
             return ApplyOutcome.PARK_TYPED_UNAVAILABLE
         return ApplyOutcome.ERROR
+    if held and (live is None or (live.status, live.lease_owner) != ("pending", row.lease_owner)):
+        return ApplyOutcome.CANDIDATE_SUPERSEDED
     if (
         live is not None
         and live.status == "pending"
-        and frozen_intent_inputs(live) != failed
+        and (live.workspace_id, live.async_version, *frozen_intent_inputs(live))
+        != (row.workspace_id, row.async_version, *frozen_intent_inputs(row))
     ):
         return ApplyOutcome.CANDIDATE_SUPERSEDED
-    return InvalidRowOutcome(failed)
+    return None
+
+
+def _invalid_or_superseded(row: SettleOutboxRow) -> str:
+    """Before dead-lettering a candidate that failed parsing or frozen-input
+    validation, read the live intent's inputs; if they changed since the
+    advisory candidate was read, treat it as superseded so the drain releases
+    the claim instead of marking a valid replacement dead."""
+    return _superseded(row) or InvalidRowOutcome(frozen_intent_inputs(row))
 
 
 @frozen_apply
@@ -409,11 +419,22 @@ def apply_frozen_settle(row: SettleOutboxRow) -> str:
     # generation even though money is fixed.
     if auth.settled and auth.finalization_outcome == "reaped_snapshot":
         return ApplyOutcome.REAPED_SNAPSHOT
+    # A marked row's lease is asked by what the intent says now, not by what it
+    # said before it was claimed, and only by the worker that has it.
+    if auth.lease_mark is not None and (stale := _superseded(row, held=True)) is not None:
+        return stale
 
     # Do not short-circuit auth.settled here. The claim/finalize layer is the
     # authority; this pre-read is only for body construction and is TOCTOU-prone.
-    rebuilt = _reconstruct_frozen_settle(auth, row, parsed=parsed)
-    if rebuilt is None:
+    try:
+        rebuilt = _reconstruct_frozen_settle(auth, row, parsed=parsed)
+    except OverflowError:  # a time that has no whole number of milliseconds
+        if auth.lease_mark is None:
+            raise
+        # An older process left it: it waits for a person, and keeps its attempts.
+        logger.error("settle intent makes no generation that can be kept authorization_id=%s", auth.id)
+        return ApplyOutcome.PARK_TYPED_UNAVAILABLE
+    if rebuilt is None or _not_let_in(auth, row):
         # MF3: deterministic-bad frozen rows dead-letter cleanly. Inline would
         # 500 at request time where the enclave retries; the drain must classify.
         return _invalid_or_superseded(row)
@@ -456,6 +477,17 @@ def apply_frozen_settle(row: SettleOutboxRow) -> str:
     return outcome
 
 
+def _not_let_in(auth: GatewayAuthorization, row: SettleOutboxRow) -> bool:
+    """Whether a marked row's terminal, which an older process kept, is at what the
+    row never let in: its records are made of the intent, at no cost too."""
+    from trusted_router.services.fastpath_settle import let_in
+
+    if auth.lease_mark is None or let_in(auth, row):
+        return False
+    logger.error("fastpath marked row's intent names what its row did not let in authorization_id=%s", auth.id)
+    return True
+
+
 def _release_user_model_slot_safely(auth: GatewayAuthorization) -> None:
     model_id = auth.user_provided_model_id
     if not model_id:
@@ -474,7 +506,7 @@ def _release_user_model_slot_safely(auth: GatewayAuthorization) -> None:
 def _parse_settle_body(raw: str | None) -> dict[str, Any] | None:
     try:
         parsed = json.loads(raw) if raw is not None else None
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # also a number of more digits than Python reads
         return None
     return parsed if isinstance(parsed, dict) else None
 
@@ -725,7 +757,10 @@ def _apply_leased(
     the route could not get decided is asked of the front door again, with
     the frozen charge; decided, its records are written and the row is the
     drain's to mark done; undecided, the row stays pending for a later
-    pass."""
+    pass. A marked row's settle that won has its records written by the
+    lease's auditor (services/fastpath_marked.py), so the row of its refund, or
+    a settle's that a process which reads no mark left, is done with nothing
+    written here."""
     from trusted_router.config import get_settings
     from trusted_router.routes.internal.gateway import _fastpath_front_door
     from trusted_router.services import fastpath_settle, leased_wire
@@ -734,6 +769,7 @@ def _apply_leased(
         return _leased_ended_already(auth, success=success)
     charge = fastpath_settle.charge_for(success=success, actual_cost=row.actual_cost_micro, selected_usage_type=usage_type)
     settings = get_settings()
+    marked = auth.lease_mark is not None
     try:
         decision = fastpath_settle.forward_terminal(
             _fastpath_front_door(settings),
@@ -742,14 +778,24 @@ def _apply_leased(
             charge=charge,
             generation=generation,
             full=(
-                fastpath_settle.record_or_short(auth.id, lambda: fastpath_settle.full_record_v1(
+                fastpath_settle.marked_record(auth, generation=generation, charge=charge)
+                if success and marked
+                else fastpath_settle.record_or_short(auth.id, lambda: fastpath_settle.full_record_v1(
                     auth, generation=generation, charge=charge, usage_type=usage_type))
-                if settings.fastpath_full_record and success
+                if success and settings.fastpath_full_record
                 else None
             ),
             origin=SETTLE_ORIGIN.get(),
         )
+        if marked and decision.success and decision.outcome is None:
+            return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
     except fastpath_settle.Undecided as undecided:
+        if marked and isinstance(undecided, fastpath_settle.SettleWon):
+            # As its row says once the auditor has written it (_leased_ended_already).
+            return ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE if undecided.charge else ApplyOutcome.ALREADY_RELEASED_FREE
+        if isinstance(undecided, fastpath_settle.Unrecordable):
+            # It waits for a person, however old it is, and keeps its attempts.
+            return ApplyOutcome.PARK_TYPED_UNAVAILABLE
         age = _row_age_seconds(row)
         logger.warning(
             "settle outbox leased intent undecided authorization_id=%s intent_kind=%s why=%s age_seconds=%s",
@@ -912,7 +958,7 @@ def _apply_zero_reap_settle(
         except ZeroReapIntentSuperseded as exc:
             refreshed_row = exc.intent
             refreshed_gen = frozen_generation_for_row(auth, refreshed_row)
-            if refreshed_gen is None:
+            if refreshed_gen is None or _not_let_in(auth, refreshed_row):
                 return _invalid_or_superseded(refreshed_row)
             current_row = (
                 refreshed_row

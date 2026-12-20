@@ -115,6 +115,7 @@ from trusted_router.storage import (
     normalize_provider_access_slug,
 )
 from trusted_router.storage_auth_context import build_session_auth_context
+from trusted_router.storage_codec import fits_a_row
 from trusted_router.storage_design_jobs import spanner_design_jobs
 from trusted_router.storage_errors import (
     CreditHeadroomRaced,
@@ -494,6 +495,11 @@ def _iso_timestamp(value: dt.datetime) -> str:
 
 # Per-page RPC deadline for the deploy-time receipt-key projection backfill.
 RECEIPT_KEY_BACKFILL_PAGE_TIMEOUT_SECONDS = 30.0
+
+
+def _unkept_generation(authorization_id: str) -> StoreUnavailable:
+    log.error("zero-reap settle makes no generation that can be kept authorization_id=%s", authorization_id)
+    return StoreUnavailable("Zero-reap settle's generation has a number that no row can hold")
 
 
 class SpannerStore(OperationalAnalyticsReads):
@@ -5882,6 +5888,7 @@ class SpannerStore(OperationalAnalyticsReads):
         fastpath_end_of_life: str | None,
         fastpath_lease_id: str | None = None,
         fastpath_mark: Callable[[GatewayAuthorization], str | None] | None = None,
+        fastpath_reservation_id: str | None = None,
         created_at: dt.datetime | None,
         window_decision: Any,
     ) -> tuple[Any, GatewayAuthorization | None]:
@@ -5967,13 +5974,15 @@ class SpannerStore(OperationalAnalyticsReads):
         if replayed is not None:
             return replayed
         when = created_at if created_at is not None else dt.datetime.now(dt.UTC)
-        reservation_id = str(uuid.uuid4())
+        # Made for this attempt too, where its caller told the lease of it.
+        reservation_id = fastpath_reservation_id or str(uuid.uuid4())
         authorization = build_authorization(authorization_id, reservation_id)
         authorization.fastpath_envelope = fastpath_envelope
         authorization.fastpath_end_of_life = fastpath_end_of_life
         authorization.created_at = when.isoformat().replace("+00:00", "Z")
         if fastpath_mark is not None and fastpath_lease_id is not None:
             authorization.lease_mark = fastpath_mark(authorization)
+            authorization.lease_id = fastpath_lease_id if authorization.lease_mark is not None else None
         # Whether a run of the callback has finished its statements. The
         # client sends a commit only after a run returns, so until one has,
         # nothing of ours can have applied and a failure is the request's
@@ -6488,6 +6497,7 @@ class SpannerStore(OperationalAnalyticsReads):
         scope row claim and key usage. Returns None and writes nothing when the
         guard does not match.
         """
+        from trusted_router.services.fastpath_settle import let_in
         from trusted_router.services.settle_outbox_apply import frozen_generation_for_row
         from trusted_router.storage_errors import (
             ZeroReapAsyncIntentPresent,
@@ -6536,6 +6546,16 @@ class SpannerStore(OperationalAnalyticsReads):
             existing_intent = read_settle_outbox_row(
                 transaction, pt, authorization_id=authorization_id, intent_kind="settle",
             )
+            if (
+                existing_intent is not None
+                and expected_lease_owner is None
+                and live.lease_mark is not None
+                and existing_intent.status != "release_approved"
+                and (not let_in(live, existing_intent) or existing_intent.status != "pending")
+            ):
+                # An older process's, at what its row never let in, or with nothing
+                # more to do for it: a marked row's settle writes its own records.
+                existing_intent = None
             if existing_intent is None:
                 if expected_lease_owner is not None:
                     raise ZeroReapIntentLeaseLost()
@@ -6569,7 +6589,7 @@ class SpannerStore(OperationalAnalyticsReads):
                     if (
                         expected_intent_inputs is not None
                         and frozen_intent_inputs(existing_intent) != expected_intent_inputs
-                    ):
+                    ) or (live.lease_mark is not None and not let_in(live, existing_intent)):
                         raise ZeroReapIntentSuperseded(existing_intent)
                 elif intent_payload_hash is not None:
                     if (
@@ -6599,12 +6619,20 @@ class SpannerStore(OperationalAnalyticsReads):
                         and existing_intent.lease_owner is None
                     )
                 if existing_intent.status == "pending":
-                    rebuilt = frozen_generation_for_row(live, existing_intent)
+                    try:
+                        rebuilt = frozen_generation_for_row(live, existing_intent)
+                    except OverflowError as unkept:  # a time that has no whole number of milliseconds
+                        if live.lease_mark is None:
+                            raise
+                        raise _unkept_generation(authorization_id) from unkept
                     if rebuilt is None:
                         raise StoreUnavailable(
                             "Pending settlement intent body is invalid"
                         )
                     effective_recorded = self._zero_reap_generation(authorization_id, rebuilt)
+            if live.lease_mark is not None and not fits_a_row(vars(effective_recorded)):
+                # Whichever settle it is made of: this one, or the one before it.
+                raise _unkept_generation(authorization_id)
             statements = self._zero_reap_settle_record_statements(
                 effective_recorded,
                 terminal_at=timestamp,
@@ -6883,6 +6911,7 @@ class SpannerStore(OperationalAnalyticsReads):
         fastpath_end_of_life: str | None = None,
         fastpath_lease_id: str | None = None,
         fastpath_mark: Callable[[GatewayAuthorization], str | None] | None = None,
+        fastpath_reservation_id: str | None = None,
         lease_headroom_503: bool = False,
         lease_headroom_floor: int = 0,
     ) -> tuple[str, GatewayAuthorization | None]:
@@ -7088,6 +7117,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 fastpath_end_of_life=fastpath_end_of_life,
                 fastpath_lease_id=fastpath_lease_id,
                 fastpath_mark=fastpath_mark,
+                fastpath_reservation_id=fastpath_reservation_id,
                 created_at=created_at,
                 window_decision=window_decision,
             )
@@ -7699,6 +7729,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 "weekly": current_window_usage(6, 7, "weekly"),
                 "monthly": current_window_usage(8, 9, "monthly"),
             },
+            "window_starts": floors,
         }
 
     def typed_credit_snapshot(self, workspace_id: str) -> tuple[int, int, int] | None:

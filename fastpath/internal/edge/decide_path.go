@@ -611,7 +611,7 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 	// for it, a stream's as a stream, with its Ceiling when it has one; the
 	// rows and the 200 keep the estimate.
 	got := admitter.Authorize(admitCtx, frontdoor.AuthorizeOf{Workspace: d.Workspace, Request: d.Input.AuthorizationID,
-		Estimate: d.Reservation, Stream: d.Stream, Boot: []byte(d.Kid), Ceiling: d.Ceiling})
+		Estimate: d.Reservation, Stream: d.Stream, Boot: []byte(d.Kid), Ceiling: d.Ceiling, Admission: d.Input.Admission()})
 	spent := admitCtx.Err() != nil
 	cancel()
 	switch {

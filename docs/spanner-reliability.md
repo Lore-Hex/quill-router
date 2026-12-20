@@ -144,6 +144,11 @@ policy:
   no row yet: the gateway's retry resolves it or a later enqueue makes one).
   `trustedrouter_gateway_settle_unavailable_503` counts it and
   `trustedrouter_gateway_settle_unavailable_surge_503` leaves it out.
+  `lease_undecided` is the same answer for a marked settle
+  (`docs/design/fast-admission-terminals.md` section 4.2) that its lease has
+  neither decided nor recorded, such as when the front door answered `failed` or
+  could not be reached, or when another body won and its record is not written
+  yet. Nothing is kept here, and both counters count it.
   `finish_unconfirmed` means synchronous `finish` left the terminal
   unsettled for any other reason, such as the front door answering `failed` or
   `invalid`, no front door reachable, losing to the sibling terminal kind, an
@@ -152,7 +157,8 @@ policy:
   the surge alert. The deploy gate (`scripts/deploy/assert_no_billing_5xx.sh`)
   excuses a settle 503 only when paired by trace and request lifetime with
   `billing.settle_frontdoor_failed` (written at the route boundary only when
-  the fast-path front door answered `failed` to a leased snapshot settle),
+  the fast-path front door answered `failed` to a leased snapshot settle, or to
+  a settle of a row with a `lease_mark` on any wire),
   capped at three per region per rollout
   (`TR_BILLING_5XX_SETTLE_UNAVAILABLE_ALLOWANCE`). An unmarked settle 503 gets
   the mark-ingestion retries before failing; refund 503s and other settle 5xx

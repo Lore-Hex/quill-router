@@ -38,7 +38,10 @@ from trusted_router.services import shape_counts
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp_authorize import reap_expired_reservations_result
 from trusted_router.storage_gcp_counter_dml import insert_reservation
-from trusted_router.storage_gcp_request_records import insert_gateway_authorization
+from trusted_router.storage_gcp_request_records import (
+    AuthorizationDataError,
+    insert_gateway_authorization,
+)
 from trusted_router.storage_gcp_stage_d import HeartbeatResult
 from trusted_router.storage_models import GatewayAuthorization
 from trusted_router.types import UsageType
@@ -224,7 +227,9 @@ def _store(*, leased: bool) -> tuple[FakeSpannerDatabase, Any, Any]:
             idempotency_fingerprint=None,
             expires_at=NOW + timedelta(seconds=30),
         )
-        insert_gateway_authorization(transaction, _ParamTypes, authorization, created_at=NOW)
+        insert_gateway_authorization(
+            transaction, _ParamTypes, authorization, created_at=NOW, lease_id="lease-a" if leased else None,
+        )
 
     db.run_in_transaction(seed)
     store.observe_gateway_boot(boot)
@@ -385,6 +390,64 @@ def test_a_replay_is_forwarded_again_with_the_same_bytes(monkeypatch: pytest.Mon
 # answered 503 though the record was acknowledged moments later. The client
 # now sends a heartbeat answered retry once more, the same bytes, within the
 # same budget; the owner answers it as a replay of the first.
+
+
+@pytest.mark.parametrize("damage", [
+    {"delivered_usage": '{"input_tokens":1}'}, {"delivered_usage": None}, {"delivered_usage": "{"},
+    {"delivered_usage": "[]"}, {"delivered_usage": "{}"}, {"delivered_usage": '{"input_tokens":null}'}, {"delivered_usage": '{"input_tokens":1e400}'},
+    {"delivered_usage": '{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":100,'
+                        '"output_tokens":10.8,"price_tier_input_tokens":0,"reasoning_tokens":0}'},
+    {"delivered_usage": '{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":100,'
+                        '"output_tokens":-1,"price_tier_input_tokens":0,"reasoning_tokens":0}'},
+    {"selected_endpoint_id": "another/endpoint"}, {"selected_endpoint_id": None},
+    {"heartbeat_seq": None}, {"heartbeat_seq": 0}, {"heartbeat_seq": -1},
+    {"heartbeat_seq": None, "selected_endpoint_id": None}, {"heartbeat_seq": 0, "selected_endpoint_id": None},
+], ids=str)
+@pytest.mark.parametrize("leased", [True, False])
+def test_a_replay_that_its_row_does_not_bear_out_is_a_retry(
+    monkeypatch: pytest.MonkeyPatch, damage: dict[str, Any], leased: bool,
+) -> None:
+    """The row has the replay's hash, and what it says of the usage, or of what
+    served it, is another's: its charge would be too."""
+    db, private, boot = _store(leased=leased)
+    door = _Door(ACCEPT)
+    _use(monkeypatch, _client(door))
+    _beat(private, boot, _raw())
+    sent = len(door.seen)
+    stored = db.gateway_authorizations[AUTH_ID]
+    kept = {name: stored[name] for name in damage}
+    stored.update(damage)
+    with pytest.raises(AuthorizationDataError) as broken:
+        _beat(private, boot, _raw())
+    assert (broken.value.owner, broken.value.authorization_id) == (("workspace", "key"), AUTH_ID)
+    assert "input_tokens" not in str(broken.value) and len(door.seen) == sent
+    if set(damage) != {"selected_endpoint_id"}:
+        # Nor can the next be held to what it is to be more than.
+        with pytest.raises(AuthorizationDataError):
+            _beat(private, boot, _raw(2, output_tokens=20))
+    stored.update(kept)
+    assert _beat(private, boot, _raw())["accepted"] is True
+
+
+@pytest.mark.parametrize("leased", [True, False])
+@pytest.mark.parametrize(("seq", "after"), [(-1, 0), ("0", 0), ("1", 1)], ids=str)
+def test_the_count_of_an_unmarked_row_is_read_as_before(
+    monkeypatch: pytest.MonkeyPatch, seq: Any, after: int, leased: bool,
+) -> None:
+    """One that nothing writes, in its column or as a text in its payload alone,
+    ends no stream."""
+    db, private, boot = _store(leased=leased)
+    _use(monkeypatch, _client(_Door(ACCEPT)))
+    if after:
+        _beat(private, boot, _raw())
+    stored = db.gateway_authorizations[AUTH_ID]
+    if isinstance(seq, int):
+        stored["heartbeat_seq"] = seq
+    else:
+        stored["heartbeat_seq"] = None
+        stored["payload"] = json.dumps({**json.loads(stored["payload"]), "heartbeat_seq": seq})
+    assert _beat(private, boot, _raw(after + 1, output_tokens=20))["accepted"] is True
+    assert db.gateway_authorizations[AUTH_ID]["heartbeat_seq"] == after + 1
 
 
 def test_a_retry_then_an_accepted_resend_answers_the_heartbeat(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1077,12 +1140,16 @@ def test_a_held_heartbeat_permit_comes_back_when_its_call_ends(
 # -- the reaper --------------------------------------------------------------
 
 
-def test_the_reaper_never_books_a_leased_stream() -> None:
+@pytest.mark.parametrize("named", [True, False])
+def test_the_reaper_never_books_a_leased_stream(named: bool) -> None:
     """A leased stream whose row has heartbeated is the lease's to reap at
     its snapshot: the reaper books nothing for it, even with snapshot
     booking on, and decides nothing, leaving it to the reconcile that reads
-    the lease's disposition (design section 6.4; increment 3)."""
+    the lease's disposition (design section 6.4; increment 3). Its scan leaves
+    out a row that names its lease; one written without is come to, and left."""
     db, private, boot = _store(leased=True)
+    if not named:
+        db.gateway_authorizations[AUTH_ID]["lease_id"] = None
     client = _client(_Door(ACCEPT), timeout=60.0)
     original = gateway._fastpath_front_door
     gateway._fastpath_front_door = lambda _settings: client  # type: ignore[assignment]
@@ -1096,7 +1163,7 @@ def test_the_reaper_never_books_a_leased_stream() -> None:
         db, _ParamTypes, now=datetime.now(UTC) + timedelta(seconds=301), snapshot_booking_enabled=True,
     )
 
-    assert result.count == 0 and result.leased == 1
+    assert result.count == 0 and result.leased == (not named)
     assert result.snapshot_bookings == 0
     assert not db.reservations["reservation"]["settled"]
     assert not db.reservations["reservation"].get("actual_micro")
@@ -1143,6 +1210,10 @@ def test_a_client_is_never_given_counts_or_an_endpoint_alone(
     ({"reasoning_tokens": 1 << 63}, False),
     ({"input_tokens": 1 << 62, "output_tokens": (1 << 62) - 1}, True),
     ({"input_tokens": 1 << 62, "output_tokens": 1 << 62}, False),
+    # The prompt of a generation that a reap makes of them.
+    ({"input_tokens": 1, "cache_read_input_tokens": (1 << 63) - 2}, True),
+    ({"input_tokens": 1, "cache_read_input_tokens": (1 << 63) - 1}, False),
+    ({"cache_creation_input_tokens": 1 << 62, "cache_read_input_tokens": 1 << 62}, False),
 ])
 def test_counts_an_owner_could_not_keep_are_refused_before_the_row_is_written(
     monkeypatch: pytest.MonkeyPatch, on: bool, leased: bool, usage: dict[str, int], fits: bool,

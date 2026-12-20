@@ -872,7 +872,7 @@ def test_the_typed_counter_migration_only_defines_tr_key_limit(tmp_path: Path, b
 # --- a leased settle's key usage, in Go --------------------------------------
 
 
-@pytest.mark.parametrize("name", ["key_usage_v1", "leased_rows_v1"])
+@pytest.mark.parametrize("name", ["key_usage_v1", "leased_rows_v1", "marked_settle_v1"])
 def test_the_leased_settle_vectors_book_usage_only(name: str) -> None:
     """What Python sent for a settle, which Go's settle writer is tested by."""
     sent: list[str] = []

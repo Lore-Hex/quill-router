@@ -149,6 +149,7 @@ def test_no_workspace_that_is_left_out_can_have_its_settles_marked(workspace: st
     deployed: dict[str, Any] = {
         "environment": "test", "storage_backend": "spanner-clickhouse", "fastpath_pilot_all": True,
         "fastpath_pilot_exclude": _assignments()["TR_FASTPATH_PILOT_EXCLUDE"], "fastpath_full_record": True,
+        "fastpath_marked_settles": True, "fastpath_settle_followups": True,
         "fastpath_pilot_workspaces": "", "fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 0}
     covered = _assignments()["TR_FASTPATH_ENABLER_INCLUDE"].split(",")[0]
 

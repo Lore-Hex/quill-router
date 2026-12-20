@@ -448,6 +448,8 @@ def record_successful_api_call(
     milestones = ["first_successful_api_call"]
     if _age_seconds(record.signup_at, made_at) >= RETENTION_MILESTONE_SECONDS:
         milestones.append("retained_api_usage_7d")
+    if record.milestones.keys() >= set(milestones):
+        return record
     record, claimed = STORE.claim_acquisition_milestones(
         workspace_id,
         milestones,

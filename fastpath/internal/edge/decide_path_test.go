@@ -362,10 +362,11 @@ func TestEveryGoldenCaseThroughTheDecidePath(t *testing.T) {
 				// the policy's fastpath_stream_ceiling).
 				want := frontdoor.AuthorizeOf{Workspace: c.Facts.Key.WorkspaceID, Request: c.IDs.AuthorizationID,
 					Estimate: c.Expect.Reservation, Stream: bodyStreams(t, c.body()), Boot: []byte(c.Boot.Kid),
-					Ceiling: c.Expect.Ceiling}
+					Ceiling: c.Expect.Ceiling, Admission: c.Expect.Admission}
 				if len(asked) != 1 || asked[0].Workspace != want.Workspace || asked[0].Request != want.Request ||
 					asked[0].Estimate != want.Estimate || string(asked[0].Boot) != string(want.Boot) ||
 					asked[0].Stream != want.Stream || asked[0].Ceiling != want.Ceiling ||
+					asked[0].Admission != want.Admission ||
 					asked[0].OpenHeartbeat {
 					t.Errorf("%s: the admit %+v, want %+v", c.Name, asked, want)
 				}

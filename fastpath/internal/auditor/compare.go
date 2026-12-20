@@ -150,14 +150,16 @@ type CompareConfig struct {
 // SealedHold is what a front door sealed an envelope for: the lease's
 // authorization and its lease, which tie a record and a row to the winner they
 // are compared with, what the lease holds, which can be less than the request's
-// own estimate and is never more, whether the request streams, and when the hold
-// ends.
+// own estimate and is never more, whether the request streams, when the hold
+// ends, and what the request's row was admitted with (marks.Admission), which only
+// one from a workspace whose settles are marked has.
 type SealedHold struct {
 	Auth      string
 	Lease     store.LeaseRef
 	Estimate  int64
 	Stream    bool
 	EndOfLife time.Time
+	Admission string
 }
 
 // Comparer walks aligned UTC windows of tr_lease_winners.work_done_at in order

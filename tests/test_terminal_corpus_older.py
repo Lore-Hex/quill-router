@@ -1855,7 +1855,7 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("gateway._settled_replay_response", gateway._settled_replay_response, _GW, "_settled_replay_response", "0edb404ae71a64c1"),
     ("gateway._settle_body_with_safe_attribution", gateway._settle_body_with_safe_attribution, _GW, "_settle_body_with_safe_attribution", "d59e9e08900de0f0"),
     ("gateway._settle_body_with_safe_client_context", gateway._settle_body_with_safe_client_context, _GW, "_settle_body_with_safe_client_context", "cdd361d5497a7184"),
-    ("gateway._settle_repair_metadata", gateway._settle_repair_metadata, _GW, "_settle_repair_metadata", "0079ef3accbed81c"),
+    ("gateway._settle_repair_metadata", gateway._settle_repair_metadata, _GW, "_settle_repair_metadata", "8aa4ac1a16a1d47d"),
     ("gateway._refund_benchmark_sample_safely", gateway._refund_benchmark_sample_safely, _GW, "_refund_benchmark_sample_safely", "3c6f31e91d81990d"),
     ("catalog.effective_endpoint", catalog.effective_endpoint, "src/trusted_router/catalog.py", "effective_endpoint", "ff873214d154645c"),
     ("authorize_candidates.endpoint_cost_microdollars", authorize_candidates.endpoint_cost_microdollars, _AC, "endpoint_cost_microdollars", "0c4a78e55a92144c"),
@@ -1864,7 +1864,7 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
     ("stage_d.endpoint_cost_microdollars_from_document", stage_d.endpoint_cost_microdollars_from_document, _SD, "endpoint_cost_microdollars_from_document", "e36ddd9a1234df22"),
     ("stage_d.pricing_candidate_for_endpoint", stage_d.pricing_candidate_for_endpoint, _SD, "pricing_candidate_for_endpoint", "7413574654d58964"),
     ("stage_d.endpoint_cost_microdollars_from_candidate", stage_d.endpoint_cost_microdollars_from_candidate, _SD, "endpoint_cost_microdollars_from_candidate", "e85ad191b3dc6c97"),
-    ("stage_d.billing_pricing_snapshot", stage_d.billing_pricing_snapshot, _SD, "billing_pricing_snapshot", "9c39d8ebe4fde0e2"),
+    ("stage_d.billing_pricing_snapshot", stage_d.billing_pricing_snapshot, _SD, "billing_pricing_snapshot", "cdc735daf34d8234"),
     ("openai_service_tiers._customer_priority_pricing", openai_service_tiers._customer_priority_pricing, _OST, "_customer_priority_pricing", "457e64c24a71ba02"),
     ("openai_service_tiers.openai_priority_pricing", openai_service_tiers.openai_priority_pricing, _OST, "openai_priority_pricing", "1e9d4ddc58ad4749"),
     ("openai_service_tiers.openai_priority_cost_microdollars", openai_service_tiers.openai_priority_cost_microdollars, _OST, "openai_priority_cost_microdollars", "09465c62b1086de5"),
@@ -1880,10 +1880,10 @@ _PINNED_FUNCTION_FINGERPRINTS: tuple[tuple[str, Any, str, str, str], ...] = (
 
 _PINNED_GATEWAY_REGION_FINGERPRINTS: tuple[tuple[str, str, str, str], ...] = (
     ("gateway.replay_tags_and_attribution", "zero_reap_pending = authorization.settled", "settle_body.pop(APP_MARKUP_APP_ID_SETTLE_FIELD, None)", "be0eef96ea097007"),
-    ("gateway.selection_polyphemus_and_usage", "user_model_pair = _authorized_user_model_pair(authoriza", "price_tier_input_tokens = _provider_price_tier_input_to", "7f8c678d6af8e896"),
+    ("gateway.selection_polyphemus_and_usage", "user_model_pair = _authorized_user_model_pair(authoriza", "price_tier_input_tokens = _provider_price_tier_input_to", "f60e26e76a8c7deb"),
     ("gateway.video_and_base_pricing", "video_cost = None", "actual_cost = video_cost if video_cost is not None else", "0ffe320d86674aaa"),
     ("gateway.caps_guards_and_surcharges", "app_markup_micro = 0", "if not zero_reap_pending and success and (selected_usage_type == UsageType.CREDITS)", "3db2d3a7a0156fb4"),
-    ("gateway.records_payouts_benchmark_and_leased", "generation_model_id = PARASAIL_LIBERTY_2_0_MODEL_ID if ", "if authorization.fastpath_envelope is not None and _typ", "536bbe3b87abe429"),
+    ("gateway.records_payouts_benchmark_and_leased", "generation_model_id = PARASAIL_LIBERTY_2_0_MODEL_ID if ", "if authorization.fastpath_envelope is not None and _typ", "a8805088fd240e24"),
     ("gateway.routing_observation", "if success and (not held_route) and (body.route_type in ", "if success and (not held_route) and (body.route_type in ", "3b347d976349adbf"),
 )
 

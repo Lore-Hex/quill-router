@@ -113,10 +113,7 @@ def billing_pricing_snapshot(authorization: GatewayAuthorization) -> dict[str, A
                     values.append(maximum)
                 rates.append(tier["rates"])
             for rate in rates:
-                values.extend(rate[key] for key in (
-                    "input_micro_per_million", "output_micro_per_million",
-                    "cached_input_micro_per_million", "cache_creation_micro_per_million",
-                ))
+                values.extend(rate[key] for key in _RATES)
             if any(type(value) is not int or not 0 <= value <= 2**63 - 1 for value in values):
                 return None
     except (ValueError, TypeError, KeyError, AttributeError):
@@ -178,6 +175,28 @@ def endpoint_pricing_document(endpoints: Iterable[Any]) -> dict[str, Any]:
 
 def canonical_pricing_snapshot(document: Mapping[str, Any]) -> str:
     return json.dumps(document, sort_keys=True, separators=(",", ":"))
+
+
+_RATES = ("input_micro_per_million", "output_micro_per_million", "cached_input_micro_per_million",
+          "cache_creation_micro_per_million")
+
+
+def frozen_pricing_text(document: Mapping[str, Any]) -> str:
+    """The text of the prices in a document that billing_pricing_snapshot takes,
+    as an authorize writes it: what it has beside them is left out
+    (gwauth.FrozenEndpoints)."""
+
+    def rates(of: Mapping[str, Any]) -> dict[str, Any]:
+        return {name: of["rates"][name] for name in _RATES}
+
+    return canonical_pricing_snapshot({
+        "v": PRICING_DOCUMENT_VERSION, "kind": "endpoint", "candidates": [{
+            "endpoint_id": candidate["endpoint_id"], "price_history_version": PRICE_HISTORY_VERSION,
+            "request_fee_micro": candidate["request_fee_micro"], "rounding": PRICING_ROUNDING,
+            "rates": rates(candidate),
+            "tiers": [{"max_prompt_tokens": tier["max_prompt_tokens"], "rates": rates(tier)} for tier in candidate["tiers"]],
+        } for candidate in document["candidates"]],
+    })
 
 
 def parse_pricing_snapshot(snapshot: str) -> dict[str, Any]:

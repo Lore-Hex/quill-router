@@ -5,14 +5,17 @@ from __future__ import annotations
 import base64
 import json
 import re
+import threading
 from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
+from tests.loop_clock import HANG_GUARD_SECONDS
 from trusted_router.config import Settings
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.storage_models import ApiKey
@@ -50,13 +53,37 @@ def _client(doors: dict[str, _Door], *, down: AbstractSet[str] = frozenset(), cl
     ticks = clock if clock is not None else [0.0]
     return fd.FrontDoorClient(
         lambda _budget: tuple(doors),
-        timeout_seconds=1.5,
+        # A worker's budget is real time, and no answer here takes any.
+        timeout_seconds=HANG_GUARD_SECONDS,
         clock=lambda: ticks[0],
         transport=_transport(doors, down=down),
     )
 
 
 ADMIT = {"Status": "admitted", "Envelope": "sealed", "EndOfLife": "2026-10-14T05:00:00.123456789Z"}
+
+
+def _gives_up_once(monkeypatch: pytest.MonkeyPatch, entered: threading.Event) -> list[float | None]:
+    """Have each caller's budget end once its worker has entered, and what each
+    would have waited for."""
+    budgets: list[float | None] = []
+
+    class GivesUp(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            budgets.append(timeout)
+            assert entered.wait(HANG_GUARD_SECONDS)
+            return False
+
+    monkeypatch.setattr(fd, "threading", SimpleNamespace(**{**vars(threading), "Event": GivesUp}))
+    return budgets
+
+
+def _every_permit_comes_back(client: fd.FrontDoorClient) -> None:
+    """As each worker ends."""
+    for _ in range(fd.WORKERS):
+        assert client._permits.acquire(timeout=HANG_GUARD_SECONDS)
+    for _ in range(fd.WORKERS):
+        client._permits.release()
 
 
 def test_an_admitted_authorize_carries_the_envelope_and_the_end_of_life() -> None:
@@ -134,7 +161,7 @@ def test_a_front_door_that_is_down_is_passed_over_for_the_next() -> None:
 
 
 def test_no_front_door_at_all_is_todays_path() -> None:
-    client = fd.FrontDoorClient(lambda _budget: (), timeout_seconds=1.5, transport=_transport({}))
+    client = _client({})
     assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
 
 
@@ -180,47 +207,92 @@ def test_one_call_tries_at_most_two_front_doors(monkeypatch: pytest.MonkeyPatch)
 def test_one_call_stays_within_its_budget_whatever_the_doors_do() -> None:
     """Each door's request is given only what is left of the call's budget,
     and a door reached after the budget is spent is not tried at all."""
-    clock = [0.0]
+    # The worker's budget, which is real time, is a hang guard's.
+    clock, budget = [0.0], HANG_GUARD_SECONDS + 30.0
     seen_timeouts: list[float] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
         seen_timeouts.append(request.extensions["timeout"]["read"])
-        clock[0] += 1.0  # the door answered slowly
+        clock[0] += 100.0  # the door answered slowly
         raise httpx.ReadTimeout("slow", request=request)
 
     client = fd.FrontDoorClient(
-        lambda _budget: ("10.0.0.1:8080", "10.0.0.2:8080"), timeout_seconds=1.5, clock=lambda: clock[0],
+        lambda _budget: ("10.0.0.1:8080", "10.0.0.2:8080"), timeout_seconds=budget, clock=lambda: clock[0],
         transport=httpx.MockTransport(handle),
     )
     assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
-    assert [round(t, 2) for t in seen_timeouts] == [1.5, 0.5]
+    assert seen_timeouts == [budget, budget - 100.0]
     clock[0] = 0.0
     seen_timeouts.clear()
 
     def slower(request: httpx.Request) -> httpx.Response:
         seen_timeouts.append(request.extensions["timeout"]["read"])
-        clock[0] += 2.0
+        clock[0] += 200.0
         raise httpx.ReadTimeout("slower", request=request)
 
     client = fd.FrontDoorClient(
-        lambda _budget: ("10.0.0.1:8080", "10.0.0.2:8080"), timeout_seconds=1.5, clock=lambda: clock[0],
+        lambda _budget: ("10.0.0.1:8080", "10.0.0.2:8080"), timeout_seconds=budget, clock=lambda: clock[0],
         transport=httpx.MockTransport(slower),
     )
     assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
-    assert [round(t, 2) for t in seen_timeouts] == [1.5]
+    assert seen_timeouts == [budget]
 
 
-def test_a_slow_membership_read_cannot_hold_the_caller_past_the_budget() -> None:
-    import time as real_time
+def test_a_slow_membership_read_cannot_hold_the_caller_past_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The caller leaves while the read still runs, and what it finds is not sent to."""
+    entered, gate, clock = threading.Event(), threading.Event(), [0.0]
+    door = _Door({"/v1/authorize": ADMIT})
 
     def slow_doors(_budget: float) -> tuple[str, ...]:
-        real_time.sleep(2.0)
+        entered.set()
+        assert gate.wait(HANG_GUARD_SECONDS)
         return ("10.0.0.1:8080",)
 
-    client = fd.FrontDoorClient(slow_doors, timeout_seconds=0.2, transport=_transport({"10.0.0.1:8080": _Door({"/v1/authorize": ADMIT})}))
-    started = real_time.monotonic()
-    assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
-    assert real_time.monotonic() - started < 1.0
+    client = fd.FrontDoorClient(
+        slow_doors, timeout_seconds=0.2, clock=lambda: clock[0], transport=_transport({"10.0.0.1:8080": door}))
+    budgets = _gives_up_once(monkeypatch, entered)
+    try:
+        assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
+        assert budgets == [0.2] and not gate.is_set()
+        clock[0] = 0.2
+    finally:
+        gate.set()
+    _every_permit_comes_back(client)
+    assert door.seen == []
+
+
+@pytest.mark.parametrize(("took", "left"), [(0.15, 0.05), (0.2, 0.0), (9.0, 0.0)])
+def test_a_worker_that_is_long_to_start_takes_of_its_callers_budget(
+    monkeypatch: pytest.MonkeyPatch, took: float, left: float,
+) -> None:
+    clock, waits, gate = [0.0], [], threading.Event()
+
+    class Late(threading.Thread):
+        def start(self) -> None:
+            super().start()
+            clock[0] = took
+
+    class Asked(threading.Event):
+        def wait(self, timeout: float | None = None) -> bool:
+            waits.append(timeout)
+            return self.is_set()
+
+    def doors(_budget: float) -> tuple[str, ...]:
+        # Its worker has not finished when its caller's wait is over.
+        assert gate.wait(HANG_GUARD_SECONDS)
+        return ("10.0.0.1:8080",)
+
+    door = _Door({"/v1/authorize": ADMIT})
+    client = fd.FrontDoorClient(
+        doors, timeout_seconds=0.2, clock=lambda: clock[0], transport=_transport({"10.0.0.1:8080": door}))
+    with monkeypatch.context() as late:
+        late.setattr(fd, "threading", SimpleNamespace(**{**vars(threading), "Event": Asked, "Thread": Late}))
+        try:
+            assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
+        finally:
+            gate.set()
+    assert waits == [pytest.approx(left)]
+    _every_permit_comes_back(client)
 
 
 def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_later(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -234,9 +306,9 @@ def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_
         sent.append((request.url.path, json.loads(request.content)["Request"]))
         return httpx.Response(200, json=ADMIT)
 
-    # A budget no scheduler outlasts, so the call that is let through below
-    # cannot time out on a worker held off the CPU.
-    client = fd.FrontDoorClient(lambda _b: ("10.0.0.1:8080",), timeout_seconds=30.0, transport=httpx.MockTransport(handle))
+    client = fd.FrontDoorClient(
+        lambda _b: ("10.0.0.1:8080",), timeout_seconds=HANG_GUARD_SECONDS, clock=lambda: 0.0,
+        transport=httpx.MockTransport(handle))
     permits = client._permits
     for _ in range(fd.WORKERS):
         assert permits.acquire(blocking=False)
@@ -265,14 +337,10 @@ def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_
     monkeypatch.setattr(client, "_permits", Spy())
     monkeypatch.setattr(fd.threading, "Thread", counted)
     monkeypatch.setattr(fd.time, "sleep", slept.append)
-    began = fd.time.monotonic()
     assert client.authorize(workspace_id="ws", request="late", estimate=1, stream=False, boot=b"b") is None
-    took = fd.time.monotonic() - began
     assert asked == [((), {"blocking": False}, False)], "asked once, without waiting, and refused"
     assert started == [] and sent == [], "nothing started, nothing sent"
     assert slept == [], "no backoff"
-    # A loose bound on the rest, far under the budget a waiting call spends.
-    assert took < 1.0
     monkeypatch.undo()
     # Freed, the permits leave nothing behind that sends the call later, and
     # a call now takes a worker and is sent: the refusal was the permits'.
@@ -285,21 +353,15 @@ def test_with_every_worker_busy_a_call_is_todays_path_at_once_and_is_never_sent_
     assert sent == [("/v1/authorize", "next")]
 
 
-def test_a_worker_keeps_its_permit_until_its_call_ends_even_after_its_caller_left() -> None:
+def test_a_worker_keeps_its_permit_until_its_call_ends_even_after_its_caller_left(monkeypatch: pytest.MonkeyPatch) -> None:
     """A worker holds its permit for as long as its request runs, past its
     caller's budget: the permits bound the requests in flight, not the
-    callers waiting. The client's clock stands still, so the worker always
-    sends whatever the scheduler does; the door holds the request until the
-    test lets it go."""
-    import threading as real_threading
-    import time as real_time
-
-    gate = real_threading.Event()
-    entered = real_threading.Event()
+    callers waiting. The door holds the request until the test lets it go."""
+    gate, entered = threading.Event(), threading.Event()
 
     def handle(request: httpx.Request) -> httpx.Response:
         entered.set()
-        gate.wait(30.0)
+        assert gate.wait(HANG_GUARD_SECONDS)
         return httpx.Response(200, json=ADMIT)
 
     client = fd.FrontDoorClient(
@@ -316,17 +378,15 @@ def test_a_worker_keeps_its_permit_until_its_call_ends_even_after_its_caller_lef
         return taken
 
     assert free() == fd.WORKERS
+    budgets = _gives_up_once(monkeypatch, entered)
     try:
         # The caller gives up at its budget; its worker is still at the door.
         assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
-        assert entered.wait(10.0), "the worker reached the door"
+        assert budgets == [0.05] and entered.is_set() and not gate.is_set()
         assert free() == fd.WORKERS - 1, "the worker still holds its permit"
     finally:
         gate.set()
-    deadline = real_time.monotonic() + 10.0
-    while free() < fd.WORKERS and real_time.monotonic() < deadline:
-        real_time.sleep(0.01)
-    assert free() == fd.WORKERS, "the permit comes back when the call ends"
+    _every_permit_comes_back(client)
     client.close()
 
 
@@ -385,7 +445,9 @@ def test_a_call_whose_thread_cannot_start_is_never_sent(monkeypatch: pytest.Monk
         sent.append(request.url.path)
         return httpx.Response(200, json=ADMIT)
 
-    client = fd.FrontDoorClient(lambda _b: ("10.0.0.1:8080",), timeout_seconds=0.5, transport=httpx.MockTransport(records))
+    client = fd.FrontDoorClient(
+        lambda _b: ("10.0.0.1:8080",), timeout_seconds=HANG_GUARD_SECONDS, clock=lambda: 0.0,
+        transport=httpx.MockTransport(records))
 
     def cannot_start(self: Any) -> None:
         raise RuntimeError("can't start new thread")
@@ -408,7 +470,7 @@ def test_corpus_sync_client_matches_front_door_client_for_immediate_budget_and_p
         "/v1/refund": {"Status": "won", "Kind": "refund", "Charge": 0, "Outcome": "", "Cost": 0, "CostKnown": False},
     }
 
-    def _build(cls: type[fd.FrontDoorClient], *, timeout: float = 1.5, clock_now: float = 0.0) -> tuple[fd.FrontDoorClient, _Door, list[int]]:
+    def _build(cls: type[fd.FrontDoorClient], *, timeout: float = HANG_GUARD_SECONDS, clock_now: float = 0.0) -> tuple[fd.FrontDoorClient, _Door, list[int]]:
         door = _Door(answers)
         fd_calls = [0]
 
@@ -478,16 +540,119 @@ def test_corpus_sync_client_matches_front_door_client_for_immediate_budget_and_p
     assert permit_results[0] == permit_results[1] == (None, True, True, [], 0)
 
 
+class _CallersBudget:
+    """Notes when it is stopped and started, and has time left as often as `left` says."""
+
+    def __init__(self, done: list[str], left: int = 9) -> None:
+        self.done, self.left = done, left
+
+    def ask(self) -> bool:
+        self.left -= 1
+        if self.left >= 0:
+            self.done.append("stopped")
+        return self.left >= 0
+
+    def asked(self) -> None:
+        self.done.append("started")
+
+
+@pytest.mark.parametrize(("left", "sent"), [(9, 2), (1, 1), (0, 0)])
+def test_a_settles_caller_has_its_own_time_until_each_send_and_from_its_answer(
+    monkeypatch: pytest.MonkeyPatch, left: int, sent: int,
+) -> None:
+    """Finding the front doors, spelling the settle out and reading the answer are
+    its caller's work, and nothing is sent once its time is spent."""
+    done: list[str] = []
+
+    class Spelling:
+        JSONDecodeError = json.JSONDecodeError
+
+        def dumps(self, *args: Any, **kwargs: Any) -> str:
+            done.append("spelled")
+            return json.dumps(*args, **kwargs)
+
+        def loads(self, *args: Any, **kwargs: Any) -> Any:
+            done.append("read")
+            return json.loads(*args, **kwargs)
+
+    def answers(request: httpx.Request) -> httpx.Response:
+        done.append("sent")
+        if done.count("sent") == 1:
+            raise httpx.ConnectError("down", request=request)
+        return httpx.Response(200, json={"Status": "recorded"})
+
+    def front_doors(_budget: float) -> tuple[str, ...]:
+        done.append("found")
+        return ("10.0.0.1:8080", "10.0.0.2:8080")
+
+    client = fd.FrontDoorClient(front_doors, timeout_seconds=60.0, clock=lambda: 0.0, transport=httpx.MockTransport(answers))
+    budget = _CallersBudget(done, left)
+    monkeypatch.setattr(fd, "json", Spelling())
+    if sent == 2:
+        assert client.settle(envelope="sealed", charge=1, full=b"{}", money={}, budget=budget).status == "recorded"
+    else:
+        with pytest.raises(fd.FrontDoorUnavailable):
+            client.settle(envelope="sealed", charge=1, full=b"{}", money={}, budget=budget)
+    before = done[:len(done) - 3 * sent - (sent == 2)]
+    assert set(before) == {"spelled", "found"}
+    assert done[len(before):] == ["stopped", "sent", "started"] * sent + ["read"] * (sent == 2)
+
+
+def test_a_failures_telling_is_its_callers_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the send itself is not: a log that is slow would keep a caller past its budget."""
+    done: list[str] = []
+
+    def fails(request: httpx.Request) -> httpx.Response:
+        done.append("sent")
+        raise httpx.ConnectError("down", request=request)
+
+    client = fd.FrontDoorClient(
+        lambda _b: ("10.0.0.1:8080",), timeout_seconds=60.0, clock=lambda: 0.0, transport=httpx.MockTransport(fails))
+    failed = client._failed
+    monkeypatch.setattr(client, "_failed", lambda *args: (done.append("told"), failed(*args)))
+    with pytest.raises(fd.FrontDoorUnavailable):
+        client.settle(envelope="sealed", charge=1, full=b"{}", money={}, budget=_CallersBudget(done))
+    assert done == ["stopped", "sent", "started", "told"]
+
+
+def test_a_settle_that_its_caller_waits_for_no_more_is_its_callers_time_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The worker is still at the front door, and what it does there moves nothing."""
+    from trusted_router.services.fastpath_marked import Budget
+
+    entered, gate, now = threading.Event(), threading.Event(), [10.0]
+
+    def held(_request: httpx.Request) -> httpx.Response:
+        now[0] += 5.0
+        entered.set()
+        assert gate.wait(HANG_GUARD_SECONDS)
+        return httpx.Response(200, json={"Status": "recorded"})
+
+    client = fd.FrontDoorClient(
+        lambda _b: ("10.0.0.1:8080",), timeout_seconds=60.0, clock=lambda: 0.0, transport=httpx.MockTransport(held))
+    budget = Budget(12.0, lambda: now[0])
+    _gives_up_once(monkeypatch, entered)
+    try:
+        with pytest.raises(fd.FrontDoorUnavailable):
+            client.settle(envelope="sealed", charge=1, full=b"{}", money={}, budget=budget)
+        assert budget.deadline == 17.0 and not budget.spent()
+        now[0] = 17.0
+        assert budget.spent()
+    finally:
+        gate.set()
+    _every_permit_comes_back(client)
+    assert budget.deadline == 17.0
+
+
 def test_a_body_that_is_not_json_counts_as_a_failure() -> None:
     client = _client({"10.0.0.1:8080": _Door(raw=b"<html>")})
     assert client.authorize(workspace_id="ws", request="r", estimate=1, stream=False, boot=b"b") is None
 
 
 def test_a_settle_carries_the_charge_and_the_full_record_and_reads_the_owners_decision() -> None:
-    door = _Door({"/v1/settle": {"Status": "won", "Kind": "settle", "Charge": 7, "Outcome": "settle", "Cost": 7, "CostKnown": True}})
+    door = _Door({"/v1/settle": {"Status": "won", "Kind": "settle", "Charge": 7}})
     client = _client({"10.0.0.1:8080": door})
     got = client.settle(envelope="sealed", charge=7, full=b'{"record":1}', money={"estimate": 9, "charge": 7})
-    assert got == fd.Terminal(status="won", kind="settle", charge=7, outcome="settle", cost=7, cost_known=True)
+    assert got == fd.Terminal(status="won", kind="settle", charge=7, outcome="", cost=0, cost_known=False)
     sent = door.seen[0][1]
     assert sent == {
         "Envelope": "sealed",
@@ -1043,6 +1208,22 @@ def test_read_answer_refuses_bad_digest_value(bad_digest: Any, disposition: bool
 def test_read_answer_refuses_digest_on_disallowed_context(answer: dict[str, Any], disposition: bool) -> None:
     with pytest.raises(ValueError):
         fd._read_answer(answer | {"Digest": _DIGEST_STD_B64}, disposition=disposition)
+
+
+@pytest.mark.parametrize(("answer", "disposition"), [
+    ({"Status": "won", "Kind": "refund", "Charge": 3}, False),
+    ({"Status": "won", "Kind": "release", "Charge": 3}, False),
+    ({"Status": "won", "Kind": "refund", "Charge": 0, "Cost": 3}, False),
+    *(({"Status": "settled", "Outcome": outcome, "Cost": 3, "CostKnown": True}, disposition)
+      for outcome in ("refunded", "released") for disposition in (False, True)),
+])
+def test_read_answer_refuses_an_amount_for_an_uncharged_end(answer: dict[str, Any], disposition: bool) -> None:
+    with pytest.raises(ValueError):
+        fd._read_answer(answer, disposition=disposition)
+    for name in ("Charge", "Cost"):
+        if name in answer:
+            answer = {**answer, name: 0}
+    assert fd._read_answer(answer, disposition=disposition).charge == 0
 
 
 def test_frontdoor_client_exposes_and_refuses_digest() -> None:

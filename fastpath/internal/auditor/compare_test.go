@@ -22,6 +22,7 @@ import (
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
@@ -237,9 +238,14 @@ const heldTest = 90
 // sealFor and openTest are the envelopes of these tests, which name what they
 // were sealed for in the clear, but for what was held and the end of life: every
 // record of these tests has that one, cut to what Python's time holds. One for a
-// request that streams ends in streamsToo.
+// request that streams ends in streamsToo, after what it was admitted with, if
+// its row is marked (sealedRow).
 func sealFor(leaseAuth string, lease store.LeaseRef) string {
 	return strings.Join([]string{"SEALED", leaseAuth, lease.Workspace, lease.LeaseID}, "|")
+}
+
+func sealedRow(leaseAuth string, rec vectorRecord) string {
+	return sealFor(leaseAuth, store.LeaseRef{Workspace: rec.WorkspaceID, LeaseID: "l-1"}) + "|" + rec.admission()
 }
 
 const streamsToo = "|streams"
@@ -247,10 +253,11 @@ const streamsToo = "|streams"
 func openTest(sealed string) (SealedHold, bool) {
 	sealed, stream := strings.CutSuffix(sealed, streamsToo)
 	parts := strings.Split(sealed, "|")
-	if len(parts) != 4 || parts[0] != "SEALED" {
+	if len(parts) < 4 || len(parts) > 5 || parts[0] != "SEALED" {
 		return SealedHold{}, false
 	}
-	return SealedHold{Auth: parts[1], Lease: store.LeaseRef{Workspace: parts[2], LeaseID: parts[3]},
+	return SealedHold{Admission: strings.Join(parts[4:], ""),
+		Auth: parts[1], Lease: store.LeaseRef{Workspace: parts[2], LeaseID: parts[3]},
 		Estimate: heldTest, Stream: stream, EndOfLife: time.Date(2026, 10, 14, 14, 0, 0, 999, time.UTC)}, true
 }
 
@@ -405,6 +412,16 @@ func parseVector(t *testing.T, raw string) vectorRecord {
 		t.Fatal(err)
 	}
 	return rec
+}
+
+// admission is what the settle's row was admitted with, by its payload.
+func (r vectorRecord) admission() string {
+	var a admitted
+	if err := json.Unmarshal([]byte(r.Authorization.Payload), &a); err != nil || a.IdempotencyKey == nil || a.Fingerprint == nil {
+		return ""
+	}
+	return marks.Admission(r.AuthorizationID, *r.ReservationID, gwauth.ScopeOf(r.WorkspaceID, r.KeyHash, *a.IdempotencyKey),
+		*a.Fingerprint, a.Estimate)
 }
 
 func nullable(p *string) spanner.NullString {
@@ -924,12 +941,12 @@ func TestCompareReportsEachFieldOfARow(t *testing.T) {
 			})).wantDiffs(t, "gwa-vec-estimated-usage lease_auth=lease-1", "authorization."+column)
 		})
 	}
-	// Nothing settles with the generation's id in its column before step 8.
+	// Its own too.
 	t.Run("auth_column_finalized_generation_id", func(t *testing.T) {
 		onlySettle(t, older, auth(func(r *store.CompareAuthRow) {
 			p, _ := decodePayload(r.Payload.StringVal)
 			r.FinalizedGenerationID = text(p["finalized_generation_id"].(string))
-		})).want(t, one(counted{compared: 1, equal: 1}))
+		})).wantDiffs(t, subject, "authorization.finalized_generation_id")
 	})
 	// A settle that left them out of its record and of Python's payload.
 	t.Run("auth_columns_the_payloads_lost", func(t *testing.T) {
@@ -2310,6 +2327,7 @@ func TestCompareHoldsAStreamToStageD(t *testing.T) {
 	})].Record).Authorization.Payload)
 	prices := *streamed.Pricing
 	const first, second = "fixture-lab/model-v1@fixture-provider/prepaid", "fixture-lab/model-v1@other/prepaid"
+	const atModel = "fixture-lab/model-v1@x@other/prepaid"
 	candidate := strings.TrimSuffix(strings.TrimPrefix(prices, `{"candidates":[`), `],"kind":"endpoint","v":1}`)
 	if !strings.Contains(candidate, first) {
 		t.Fatalf("the vector's prices are %s", prices)
@@ -2359,6 +2377,11 @@ func TestCompareHoldsAStreamToStageD(t *testing.T) {
 		{"a_stream_with_empty_prices_of_a_video", true, with(ok(prices), "video_pricing_snapshot", ""), []string{"video_pricing_snapshot"}},
 		{"a_stream_served_by_its_second", true, with(twoCandidates(two(candidate, other)), "finalized_provider", "other"), nil},
 		{"a_stream_served_elsewhere", true, with(ok(prices), "finalized_provider", "other"), []string{"candidate_endpoint_ids"}},
+		// The endpoint is the second's and the model the first's, and no candidate is
+		// of both.
+		{"a_stream_served_by_one_of_another_model", true, with(with(with(ok(two(candidate, strings.Replace(candidate, first, atModel, 1))),
+			"candidate_endpoint_ids", []any{first, atModel}), "candidate_model_ids", []any{"fixture-lab/model-v1", "fixture-lab/model-v1@x"}),
+			"finalized_provider", "x@other"), []string{"candidate_endpoint_ids"}},
 		{"a_stream_with_a_receipt_served_elsewhere", true,
 			with(with(ok(prices), "finalized_provider", "other"), "receipt_fee_basis_points", receiptFee), nil},
 		{"no_stream", false, members{"stage_d_reason": "not_streaming"}, nil},
@@ -2948,6 +2971,54 @@ func TestCompareHoldsTheOriginToTheRecord(t *testing.T) {
 	}
 	for _, origin := range []string{"async_v1", "older", "drain"} {
 		run(load, origin, compareBegan).wantDiffs(t, "lease-1", "winner.origin")
+	}
+}
+
+// What a row was admitted with is in its envelope where settles are marked, and the
+// row is held to it, though every copy agrees. A marked row's always says it.
+func TestCompareHoldsWhatARowWasAdmittedWithToTheEnvelope(t *testing.T) {
+	older := loadFullRecordVectors(t)[0].Record
+	rec := parseVector(t, older)
+	admitted := admission(t, rec.Authorization.Payload)
+	scope := gwauth.ScopeOf(rec.WorkspaceID, rec.KeyHash, *admitted.IdempotencyKey)
+	of := func(id, reservation, scope, fingerprint string, estimate int64) string {
+		return "|" + marks.Admission(id, reservation, scope, fingerprint, estimate)
+	}
+	id, reservation, fingerprint, estimate := rec.AuthorizationID, *rec.ReservationID, *admitted.Fingerprint, admitted.Estimate
+	for name, tc := range map[string]struct {
+		sealed string
+		marked bool
+		ok     bool
+	}{
+		"its own":             {of(id, reservation, scope, fingerprint, estimate), false, true},
+		"its own, marked":     {of(id, reservation, scope, fingerprint, estimate), true, true},
+		"none":                {"", false, true},
+		"none, marked":        {"", true, false},
+		"another id":          {of("gwa-x", reservation, scope, fingerprint, estimate), false, false},
+		"another reservation": {of(id, "x", scope, fingerprint, estimate), false, false},
+		"another key":         {of(id, reservation, gwauth.ScopeOf(rec.WorkspaceID, rec.KeyHash, "x"), fingerprint, estimate), false, false},
+		"another fingerprint": {of(id, reservation, scope, "x", estimate), false, false},
+		"another estimate":    {of(id, reservation, scope, fingerprint, estimate-1), false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sealed := sealFor("lease-1", store.LeaseRef{Workspace: rec.WorkspaceID, LeaseID: "l-1"}) + tc.sealed
+			raw := strings.ReplaceAll(older, "ENVELOPE", sealed)
+			if tc.marked {
+				raw = marked(raw)
+			}
+			f := onlySettle(t, raw, func(f *compareFixture, _ vectorRecord) {
+				row := f.store.auths[id]
+				if tc.marked {
+					row.LeaseMark = text("settle")
+				}
+				f.store.auths[id] = row
+			})
+			if tc.ok {
+				f.want(t, one(counted{compared: 1, equal: 1}))
+			} else {
+				f.wantDiffs(t, id+" lease_auth=lease-1", "record.authorization.payload.fastpath_envelope")
+			}
+		})
 	}
 }
 
@@ -3942,7 +4013,9 @@ type vectorDB struct {
 // vectorDone is when the pack's work is done, where a test says so.
 var vectorDone = time.Date(2026, 10, 14, 12, 2, 0, 0, time.UTC)
 
-func newVectorDB(t *testing.T) *vectorDB {
+// newVectorDB has the vectors' rows as Python admits them, each marked in its
+// payload and its record if mark says so of its place among the winners.
+func newVectorDB(t *testing.T, mark func(i int) bool) *vectorDB {
 	t.Helper()
 	if emulator == nil {
 		t.Skip(skipped)
@@ -3985,15 +4058,23 @@ func newVectorDB(t *testing.T) *vectorDB {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sealed := sealFor(leaseAuth, v.ref)
-		body := []byte(strings.ReplaceAll(vc.Record, "ENVELOPE", sealed))
+		sealed := sealFor(leaseAuth, v.ref) + "|" + rec.admission()
+		markedToo := func(text string) string { return text }
+		if mark(len(v.winners)) {
+			markedToo = marked
+		}
+		body := []byte(markedToo(strings.ReplaceAll(vc.Record, "ENVELOPE", sealed)))
 		v.bodies = append(v.bodies, body)
 		v.winners = append(v.winners, store.Winner{
 			AuthorizationID: leaseAuth, Kind: "settle", Charge: rec.Charge,
 			RecordID: fmt.Sprintf("o%d", i+1), Work: wonWork(body, vectorDone.Add(-5*time.Second), vc.Origin),
 		})
 		for _, stmt := range rows.Authorize {
-			admit = append(admit, stmt.statement(t, sealed, lease))
+			of := stmt.statement(t, sealed, lease)
+			if payload, has := of.Params["payload"].(spanner.NullString); has {
+				of.Params["payload"] = text(markedToo(payload.StringVal))
+			}
+			admit = append(admit, of)
 		}
 		var settle []spanner.Statement
 		for _, stmt := range rows.Settle {
@@ -4080,7 +4161,7 @@ func vectorsAlike() string {
 // Python's own statements write the rows here, so a rule of the comparer's
 // that Python does not keep shows as a difference.
 func TestCompareFindsPythonsOwnRowsEqualOnEmulator(t *testing.T) {
-	v := newVectorDB(t)
+	v := newVectorDB(t, func(int) bool { return false })
 	var records []store.LeaseRecord
 	for i, w := range v.winners {
 		digest := sha256.Sum256(v.bodies[i])

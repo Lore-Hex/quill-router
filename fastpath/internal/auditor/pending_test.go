@@ -912,7 +912,8 @@ func TestTheStagerStagesFullRecords(t *testing.T) {
 
 // TestAPackPendingTooLongIsTold: a pack whose work is still not done
 // longer than Overdue after the sweep first saw it is told of once, at the
-// first sweep past that; once its work is done, it is forgotten.
+// first sweep past that, and again an hour after; once its work is done, it is
+// forgotten.
 func TestAPackPendingTooLongIsTold(t *testing.T) {
 	if emulator == nil {
 		t.Skip(skipped)
@@ -955,6 +956,16 @@ func TestAPackPendingTooLongIsTold(t *testing.T) {
 	if want := []string{key + ": " + AlertPendingWorkOverdue}; !slices.Equal(alerts, want) {
 		t.Fatalf("told %v, want %v once", alerts, want)
 	}
+	for _, c := range []struct {
+		after time.Duration
+		told  int
+	}{{time.Hour - time.Second, 1}, {time.Hour, 2}, {2*time.Hour - time.Second, 2}, {2 * time.Hour, 3}} {
+		clock = start.Add(10*time.Minute + time.Second + c.after)
+		p.sweep(ctx)
+		if len(alerts) != c.told || alerts[c.told-1] != alerts[0] {
+			t.Fatalf("%v after it was told: told %v, want %d", c.after, alerts, c.told)
+		}
+	}
 	stager, err := NewStager(f.s, func(string, string) {})
 	if err != nil {
 		t.Fatal(err)
@@ -962,7 +973,7 @@ func TestAPackPendingTooLongIsTold(t *testing.T) {
 	stager.Handle(ctx, &fakeStaged{auth: a, kind: settlelog.FullRecord, data: body})
 	p.sweep(ctx) // the work done
 	p.sweep(ctx) // the pack gone from the pending ones: forgotten
-	if len(p.firstSaw) != 0 || len(p.told) != 0 || len(alerts) != 1 {
+	if len(p.firstSaw) != 0 || len(p.told) != 0 || len(alerts) != 3 {
 		t.Fatalf("after the work was done: first saw %v, told %v, alerts %v", p.firstSaw, p.told, alerts)
 	}
 }
@@ -1130,15 +1141,19 @@ func TestARefundsBootBinding(t *testing.T) {
 	if !do() || !slices.Equal(alerts, told) {
 		t.Fatalf("told %v, want %v once", alerts, told)
 	}
-	// A pack whose winners all state a boot is not kept.
+	// A pack that is done is not kept.
 	bound := store.Pack{CommitVersion: 5, Winners: []store.Winner{pack.Winners[0], pack.Winners[1]}}
 	if done, _ := p.Do(context.Background(), store.LeaseRef{Workspace: "ws", LeaseID: "l"}, bound); !done {
 		t.Fatal("a bound pack not done")
 	}
-	if _, kept := p.unbound.Load(packKey(store.LeaseRef{Workspace: "ws", LeaseID: "l"}, 5)); kept {
-		t.Fatal("a pack with no unbound winner is kept")
+	if _, kept := p.under.Load(packKey(store.LeaseRef{Workspace: "ws", LeaseID: "l"}, 5)); kept {
+		t.Fatal("a pack that is done is kept")
 	}
 	// A sweep forgets the packs it no longer finds, and only those.
+	if s.failMark = true; do() {
+		t.Fatal("done with a mark that failed")
+	}
+	alerts = slices.Clone(told)
 	for _, found := range []bool{true, false} {
 		s.found = nil
 		if found {
@@ -1149,9 +1164,12 @@ func TestARefundsBootBinding(t *testing.T) {
 		if !found {
 			want = slices.Concat(told, told)
 		}
-		if !do() || !slices.Equal(alerts, want) {
+		if do() || !slices.Equal(alerts, want) {
 			t.Fatalf("a sweep that found the pack %v: told %v, want %v", found, alerts, want)
 		}
+	}
+	if s.failMark = false; !do() {
+		t.Fatal("not done")
 	}
 	if len(topic.data) != len(pack.Winners) || len(s.written) != 1 || len(s.written[0]) != len(pack.Winners) {
 		t.Fatalf("published %d, wrote %d batches", len(topic.data), len(s.written))

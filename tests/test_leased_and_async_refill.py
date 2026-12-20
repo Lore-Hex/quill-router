@@ -71,6 +71,7 @@ from trusted_router.services.refill_followups import (
 from trusted_router.services.settle_outbox_apply import ApplyOutcome
 from trusted_router.storage import STORE, InMemoryStore
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
+from trusted_router.storage_gcp_request_records import AuthorizationDataError
 from trusted_router.storage_gcp_settle_outbox import ENQ_LEASED, SpannerSettleOutbox
 from trusted_router.storage_models import CreditAccount, GatewayAuthorization, SettleOutboxRow
 from trusted_router.typed_balance import refill_balance
@@ -137,7 +138,7 @@ class World:
     def __init__(self) -> None:
         self.clock = 1_000.0
         self.accounts: dict[str, CreditAccount] = {WORKSPACE: _account()}
-        self.authorizations: dict[str, GatewayAuthorization] = {}
+        self.authorizations: dict[str, GatewayAuthorization | AuthorizationDataError] = {}
         # A leased authorization's disposition by envelope (pending when
         # absent); an exception is raised.
         self.dispositions: dict[str, Any] = {}
@@ -168,9 +169,15 @@ class World:
             self.during_read()
         if "authorization" in self.failing:
             raise RuntimeError("store unavailable")
-        return self.authorizations.get(authorization_id)
+        found = self.authorizations.get(authorization_id)
+        if isinstance(found, AuthorizationDataError):
+            raise found
+        return found
 
-    def disposition(self, *, envelope: str) -> frontdoor.Disposition:
+    names_every_row = False
+
+    def disposition(self, *, envelope: str, row: Any = None) -> frontdoor.Disposition:
+        assert row is None, "no row here is marked"
         self.reads.append(("disposition", envelope))
         answer = self.dispositions.get(envelope, PENDING)
         if isinstance(answer, Exception):
@@ -1972,6 +1979,22 @@ def test_the_refill_drain_checks_a_settle_only_once_its_charge_is_booked(
     assert {name: row.get(name) for name in resolved} == resolved
     asked = answer is not None
     assert world.count("disposition", "env-auth-refill") == asked
+
+
+def test_one_settle_that_cannot_be_read_keeps_no_other_from_its_refill(
+    world: World, refill_drain: _RefillOutbox, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Its own check waits, and spends no attempt, until the row is mended."""
+    broken = SimpleNamespace(authorization_id="auth-broken", workspace_id="ws-another", lease_owner="drain-a")
+    monkeypatch.setattr(refill_drain, "claim_auto_refills", lambda limit: [broken, refill_drain.row])
+    world.authorizations.update({"auth-broken": AuthorizationDataError("disagrees"), "auth-refill": _charged()})
+    result = auto_refill_drain.drain_auto_refill_outbox(Settings(environment="test", service_surface="control"))
+    assert result["outcomes"] == {"authorization_unreadable": 1, "charged": 1} and world.keys() == [_key("auth-refill")]
+    waits, checked = refill_drain.resolved
+    assert waits == {"authorization_id": "auth-broken", "lease_owner": "drain-a", "done": False, "count_attempt": False,
+                     "error": "authorization_unreadable", "retry_after_seconds": auto_refill_drain.RETRY_AFTER_SECONDS}
+    assert checked["authorization_id"] == "auth-refill" and checked["done"] is True
+    assert "unreadable authorization_id=auth-broken" in caplog.text
 
 
 def test_the_refill_drain_with_no_front_door_reads_again(world: World, refill_drain: _RefillOutbox) -> None:

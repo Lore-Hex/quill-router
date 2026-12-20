@@ -164,6 +164,14 @@ def test_vertex_published_cache_write_tariff_holds_the_model() -> None:
     assert {"google/gemini-4-argon", "google/gemini-4-carbon"} <= prices.keys()
 
 
+def test_vertex_recognizes_unversioned_helium_but_holds_cache_write_price() -> None:
+    html = _gemini4_cache_write_page().replace("Gemini 4 Hydrogen", "Gemini Helium")
+    assert vertex._CHAT_ID.fullmatch("gemini-helium")
+    assert not vertex._CHAT_ID.fullmatch("gemini-4-helium")
+    assert "google/gemini-helium" in vertex_prices.cache_write_held(html)
+    assert "google/gemini-helium" not in vertex_prices.parse(html)
+
+
 def test_vertex_misplaced_cache_write_column_fails_closed() -> None:
     # Swap the standard table's cache read/write headers: positions are part
     # of the contract, so a moved write column must not be read as cache hits.

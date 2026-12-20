@@ -512,7 +512,10 @@ class Store(Protocol):
         key_hash: str,
         *,
         allow_stale: bool = ...,
-    ) -> dict[str, Any] | None: ...
+    ) -> dict[str, Any] | None:
+        """The key's usage in all and in each of its windows, with the starts of
+        the windows that it was summed for: no clock read later tells those."""
+        ...
     def get_key_by_lookup_hash(self, lookup_hash: str) -> ApiKey | None: ...
 
     def upsert_federated_api_key(self, record: dict[str, Any]) -> ApiKey:
@@ -1599,6 +1602,7 @@ class TypedBillingStore(Protocol):
         fastpath_end_of_life: str | None = ...,
         fastpath_lease_id: str | None = ...,
         fastpath_mark: Callable[[GatewayAuthorization], str | None] | None = ...,
+        fastpath_reservation_id: str | None = ...,
         lease_headroom_503: bool = ...,
         lease_headroom_floor: int = ...,
     ) -> tuple[str, GatewayAuthorization | None]: ...

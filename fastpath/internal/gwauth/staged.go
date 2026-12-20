@@ -120,6 +120,15 @@ type streamPricing struct {
 // Input is what Stage was given, its instant as Python holds it.
 func (s Staged) Input() ComposeInput { return s.in }
 
+// Admission is what the lease is told that the authorization is admitted with
+// (marks.Admission): "" for a workspace whose settles are not marked.
+func (in ComposeInput) Admission() string {
+	if !in.MarksSettles {
+		return ""
+	}
+	return marks.Admission(in.AuthorizationID, in.ReservationID, in.IdempotencyScope, in.IdempotencyFingerprint, in.Estimate)
+}
+
 // Async is the async-v1 additions Stage spliced into the 200: AsyncNone
 // for an input without them.
 func (s Staged) Async() Async { return s.async }
@@ -144,14 +153,6 @@ func (s Staged) Finish(envelope string, endOfLife time.Time) (Composed, error) {
 	if _, offset := endOfLife.Zone(); offset%60 != 0 {
 		return Composed{}, composeErr("the end of life's UTC offset has seconds")
 	}
-	payload := append(slices.Clone(s.payload),
-		pyjson.Member{Key: "fastpath_envelope", Value: envelope},
-		pyjson.Member{Key: "fastpath_end_of_life", Value: EndOfLifeText(endOfLife)},
-	)
-	encoded, err := pyjson.Canonical(payload)
-	if err != nil {
-		return Composed{}, composeErr("the payload: %v", err)
-	}
 	in := s.in
 	// A stream's row carries its pricing snapshot and heartbeat_seq 0
 	// (storage_gcp.py: heartbeat_seq is 0 when pricing_snapshot is set).
@@ -167,6 +168,17 @@ func (s Staged) Finish(envelope string, endOfLife time.Time) (Composed, error) {
 	mark := ""
 	if in.MarksSettles && pricing != nil && !marks.HeldBack(in.AuthorizationID, marks.StepSettles) {
 		mark = marks.Settles
+	}
+	payload := append(slices.Clone(s.payload),
+		pyjson.Member{Key: "fastpath_envelope", Value: envelope},
+		pyjson.Member{Key: "fastpath_end_of_life", Value: EndOfLifeText(endOfLife)},
+	)
+	if mark != "" {
+		payload = append(payload, pyjson.Member{Key: "lease_mark", Value: mark})
+	}
+	encoded, err := pyjson.Canonical(payload)
+	if err != nil {
+		return Composed{}, composeErr("the payload: %v", err)
 	}
 	return Composed{
 		GenerationID: s.generationID,

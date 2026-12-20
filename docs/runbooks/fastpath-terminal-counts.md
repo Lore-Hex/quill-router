@@ -241,7 +241,10 @@ authorize async=<ticket|ticket_ineligible|not_admitted|false_only|replay|no_head
 ```
 
 `settle` is counted once for each leased settle the lease let win, where
-its records are written: by the request, or by the drain.
+its records are written: by the request, or by the drain. A marked row's
+(`docs/design/fast-admission-terminals.md` section 4.2) has its records written
+by the lease's auditor, so it is counted each time the request is told that it
+won: a retry that comes before the auditor has written them is counted again.
 `settle_already_decided` is a settle whose answer was the authorization's
 disposition, with a booking, and not a win of its own. Most often an earlier
 try of the same settle won. It is no part of the share the edge could

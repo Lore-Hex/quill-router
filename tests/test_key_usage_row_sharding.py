@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 from typing import Any
 
 import pytest
+from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 from hypothesis import given
 from hypothesis import strategies as st
 
 from tests.fakes.spanner import make_fake_store
+from trusted_router import spend_windows, storage_keys
 from trusted_router.spend_windows import utcnow, window_floors
+from trusted_router.storage import InMemoryStore
 from trusted_router.storage_gcp_authorize import (
     AuthorizeOutcome,
     SettleOutcome,
@@ -458,9 +462,12 @@ def test_idempotent_replay_keeps_original_key_shard() -> None:
     assert database.reservations[first["reservation_id"]]["key_shard"] == 3
 
 
-def test_typed_key_usage_sums_shards_and_current_windows() -> None:
+def test_typed_key_usage_sums_shards_and_current_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """And says which windows those were."""
     store, database, key = _seed(key_shards=4)
-    floors = window_floors(utcnow())
+    now = [dt.datetime(2026, 12, 19, 23, 59, 59, tzinfo=dt.UTC)]
+    monkeypatch.setattr(spend_windows, "utcnow", lambda: now[0])
+    floors = window_floors(now[0])
     rows = database.typed[KEY_LIMIT_TABLE]
     for shard in range(4):
         row = rows[(key.hash, shard)]
@@ -481,7 +488,27 @@ def test_typed_key_usage_sums_shards_and_current_windows() -> None:
         "byok_usage": 14,
         "reserved": 6,
         "windows": {"daily": 18, "weekly": 22, "monthly": 26},
+        "window_starts": floors,
     }
+    now[0] += dt.timedelta(seconds=1)
+    usage = store.typed_key_usage(key.hash)
+    assert usage is not None and usage["windows"] == {"daily": 0, "weekly": 22, "monthly": 26}
+    assert usage["window_starts"] == {**floors, "daily": now[0]}
+
+
+def test_a_memory_stores_usage_is_of_the_windows_that_it_says(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One reading of the clock tells both, also when a day ends between two."""
+    store = InMemoryStore()
+    workspace = store.create_workspace(owner_user_id="owner-usage", name="usage")
+    _raw, key = store.create_api_key(workspace_id=workspace.id, name="usage", creator_user_id="owner-usage")
+    last = dt.datetime(2026, 12, 19, 23, 59, 59, tzinfo=dt.UTC)
+    monkeypatch.setattr(spend_windows, "utcnow", lambda: last)
+    monkeypatch.setattr(storage_keys, "utcnow", lambda: last)
+    store.api_keys.add_usage(key.hash, 5, is_byok=False)
+    monkeypatch.setattr(storage_keys, "utcnow", lambda: last + dt.timedelta(seconds=1))
+    usage = store.typed_key_usage(key.hash)
+    assert usage is not None and usage["windows"] == {"daily": 5, "weekly": 5, "monthly": 5}
+    assert usage["window_starts"] == window_floors(last)
 
 
 def test_typed_key_usage_fails_closed_on_missing_configured_shard() -> None:
@@ -850,6 +877,73 @@ def test_online_key_split_keeps_history_and_windows_on_existing_shard() -> None:
     assert [row["day_usage"] for row in rows] == [19, 0, 0, 0]
     assert [row["week_usage"] for row in rows] == [23, 0, 0, 0]
     assert [row["month_usage"] for row in rows] == [29, 0, 0, 0]
+
+
+@pytest.mark.parametrize("preserve_open_holds", [True, False])
+def test_key_reshard_keeps_a_window_that_turned_after_its_clock_was_read(
+    monkeypatch: pytest.MonkeyPatch, preserve_open_holds: bool
+) -> None:
+    store, database, key = _seed(key_shards=2)
+    # A Monday, the first of its month: all three windows turn.
+    before = dt.datetime(2026, 5, 31, 23, 59, 59, tzinfo=dt.UTC)
+    after = dt.datetime(2026, 6, 1, tzinfo=dt.UTC)
+    for shard, start, used in ((0, after, 110), (1, before, 7)):
+        floors = window_floors(start)
+        database.typed[KEY_LIMIT_TABLE][(key.hash, shard)].update(
+            usage=1_000, day_usage=used, day_start=floors["daily"], week_usage=used,
+            week_start=floors["weekly"], month_usage=used, month_start=floors["monthly"],
+        )
+    monkeypatch.setattr("trusted_router.storage_gcp_key_shard_admin.utcnow", lambda: before)
+
+    split = reshard_key_usage(store, key.hash, 4, apply=True, preserve_open_holds=preserve_open_holds)
+
+    assert split.ready and split.applied
+    rows = [database.typed[KEY_LIMIT_TABLE][(key.hash, shard)] for shard in range(4)]
+    assert sum(row["usage"] for row in rows) == 2_000
+    for window in ("day", "week", "month"):
+        assert {row[f"{window}_start"] for row in rows} == {after}
+        assert sum(row[f"{window}_usage"] for row in rows) == 110
+
+
+@pytest.mark.parametrize("window", ["day", "week", "month"])
+@pytest.mark.parametrize(
+    ("before_it", "start", "refused"),
+    [
+        (59, dt.datetime(2026, 6, 1, tzinfo=dt.UTC), False),
+        (60, dt.datetime(2026, 6, 1, tzinfo=dt.UTC), True),
+        # A month's first day and a Monday, and so no window's beginning but by its hour.
+        (-43_200, dt.datetime(2026, 6, 1, 0, 0, 1, tzinfo=dt.UTC), True),
+        (-43_200, dt.datetime(2026, 5, 31, 23, 59, 59, tzinfo=dt.UTC), True),
+        (59, dt.datetime(2026, 6, 1, 0, 0, 0, 1, tzinfo=dt.UTC), True),
+        (59, DatetimeWithNanoseconds(2026, 6, 1, nanosecond=1, tzinfo=dt.UTC), True),
+    ],
+)
+def test_key_reshard_follows_no_start_that_no_clock_wrote(
+    monkeypatch: pytest.MonkeyPatch, window: str, before_it: int, start: dt.datetime, refused: bool
+) -> None:
+    store, database, key = _seed(key_shards=2)
+    now = start - dt.timedelta(seconds=before_it)
+    floors = dict(zip(("day", "week", "month"), window_floors(now).values(), strict=True))
+    for shard in range(2):
+        database.typed[KEY_LIMIT_TABLE][(key.hash, shard)].update(
+            {f"{name}_{what}": value for name, floor in floors.items()
+             for what, value in (("usage", 50), ("start", floor))})
+    database.typed[KEY_LIMIT_TABLE][(key.hash, 1)][f"{window}_start"] = start
+    before = copy.deepcopy(database.typed[KEY_LIMIT_TABLE])
+    monkeypatch.setattr("trusted_router.storage_gcp_key_shard_admin.utcnow", lambda: now)
+
+    split = reshard_key_usage(store, key.hash, 4, apply=True, preserve_open_holds=True)
+
+    assert split.applied is not refused
+    if refused:
+        assert split.reasons == ["a usage window of the key starts where none does; mend its row first"]
+        assert database.typed[KEY_LIMIT_TABLE] == before
+        return
+    rows = [database.typed[KEY_LIMIT_TABLE][(key.hash, shard)] for shard in range(4)]
+    for name, floor in floors.items():
+        # The one row that turned is the window's now, and what it has is all there is.
+        assert sum(row[f"{name}_usage"] for row in rows) == (50 if name == window else 100)
+        assert {row[f"{name}_start"] for row in rows} == {start if name == window else floor}
 
 
 def test_key_reshard_derives_window_floors_inside_transaction(

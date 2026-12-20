@@ -488,7 +488,7 @@ CREATE TABLE tr_lease_drain (
 
 -- Where a settle came from, its route and wire, the drain or the edge, and
 -- when its full record was published: from when the front door began to when
--- Pub/Sub acknowledged it, which bounds the archive files a repair reads
+-- Pub/Sub acknowledged it, which bounds the archive files it can be in
 -- (docs/design/fast-admission-terminals.md, section 4.3). A settle's alone,
 -- and NULL on one appended without a full record. No index stores them: a
 -- row's few readers take them from the row. Added to the table after it was
@@ -539,17 +539,16 @@ ALTER TABLE tr_lease_staged ADD COLUMN origins ARRAY<STRING(32)>;
 CREATE INDEX tr_lease_staged_by_lease ON tr_lease_staged (workspace_id, lease_id);
 
 -- The winners the auditor could not write to their rows (section 4.4): a
--- record that never came, cannot be read or is not its row's, a row that is
--- missing or settled otherwise, or rows that Spanner refuses; and those it wrote
--- but for the usage of a key with no counters. authorization_id is the lease's id for it,
--- which the pack has, and not its row's. winner is the pack's entry, with its
--- digest, origin and publish interval; record is the staged record, if there
--- was one. searched_to is the last archive file the repair worker has read,
--- so it resumes after it. Not a child of the lease, so it does not expire
--- with it, and no policy deletes a row: the transaction that settles the
--- authorization from here does, or a person. Empty while all is well, and
--- as large as what went wrong otherwise, so it is read a page at a time, by
--- key.
+-- record that cannot be read or is not its row's, or a row that is missing, not
+-- as it was written, or settled otherwise; and those it wrote but for the usage
+-- of a key with no counters. One whose rows Spanner refuses is not here: it waits
+-- in its pack. authorization_id is the lease's id for it, which the pack has, and
+-- not its row's. winner is the pack's entry, with its digest, origin and publish
+-- interval, and record the staged record, which every entry has. searched_to is
+-- not used. Not a child of the lease, so it does not expire with it, and no policy
+-- deletes a row: the transaction that settles the authorization does, or a
+-- person. Empty while all is well, and as large as what went wrong otherwise, so
+-- it is read a page at a time, by key.
 CREATE TABLE tr_lease_quarantine (
   authorization_id STRING(64) NOT NULL,
   workspace_id STRING(64) NOT NULL,
@@ -560,6 +559,58 @@ CREATE TABLE tr_lease_quarantine (
   searched_to STRING(1024),
   quarantined_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true),
 ) PRIMARY KEY (authorization_id);
+
+-- The checks that follow the settles the auditor wrote (section 4.5), for the
+-- control plane's drain to make (services/settle_followup_drain.py in
+-- src/trusted_router). Each batch that asks for a row's checks adds one to its
+-- generation.
+--
+-- A workspace has one row, with key_hash and spend_window empty and window_start
+-- the epoch. It asks for a milestone while called_at is set: to the latest
+-- settle's time, with its model and provider; and for a refill check while
+-- refill_generation is: to the generation of the last batch with a settle that
+-- charged. It is never deleted, so no generation comes again.
+--
+-- A key has a row for each window instance its usage was booked in, for its
+-- budget check: total is the most it was found to have used there until alerted,
+-- which says that its owner was told, by the check or by the settle path, with
+-- what the one that told last had read. It outlives the instance, so that
+-- no one is told twice, and goes forty days after the instance began, though not
+-- while its check is still to be made.
+--
+-- due_at is when a worker may next take the row, NULL once there is nothing to
+-- check, and pending_since when that was first asked for. A claim writes
+-- claim_id, new each time, and when it runs out (claimed_until). The index has
+-- the pending rows alone.
+CREATE TABLE tr_settle_followup (
+  workspace_id STRING(64) NOT NULL,
+  key_hash STRING(64) NOT NULL,
+  spend_window STRING(8) NOT NULL,
+  window_start TIMESTAMP NOT NULL,
+  generation INT64 NOT NULL,
+  due_at TIMESTAMP,
+  pending_since TIMESTAMP,
+  claim_id STRING(32),
+  claimed_until TIMESTAMP,
+  refill_generation INT64,
+  model STRING(200),
+  provider STRING(100),
+  called_at TIMESTAMP,
+  total INT64,
+  alerted BOOL NOT NULL DEFAULT (FALSE),
+  expires_at TIMESTAMP AS (
+    IF(key_hash = '' OR due_at IS NOT NULL OR window_start >= TIMESTAMP '9999-01-01 00:00:00+00', NULL,
+      TIMESTAMP_ADD(window_start, INTERVAL 40 DAY))
+  ) STORED,
+  due_shard INT64 NOT NULL AS (
+    MOD(MOD(FARM_FINGERPRINT(CONCAT(workspace_id, '#', key_hash)), 16) + 16, 16)
+  ) STORED,
+  CONSTRAINT tr_settle_followup_kind CHECK ((key_hash = '') = (spend_window = '')
+    AND spend_window IN ('', 'daily', 'weekly', 'monthly') AND (key_hash = '') = (total IS NULL)),
+) PRIMARY KEY (workspace_id, key_hash, spend_window, window_start),
+  ROW DELETION POLICY (OLDER_THAN(expires_at, INTERVAL 0 DAY));
+
+CREATE NULL_FILTERED INDEX tr_settle_followup_by_due ON tr_settle_followup (due_shard, due_at) STORING (claimed_until);
 
 -- The workspaces the fast path may grant leases for: the production
 -- rollout's switch (docs/design/fast-admission-production-rollout.md, W1).

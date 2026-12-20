@@ -55,6 +55,9 @@ ALLOWED = {
     "storage_gcp_shadow_observation.py",
     "storage_gcp_shadow_attachments.py",
     "storage_gcp_settle_outbox.py",
+    # The same store's table of the checks that follow a marked settle; a read by
+    # key needs the SDK's KeySet.
+    "storage_gcp_settle_followups.py",
     # Native Spanner implementation of the isolated, optional ShadowStore port.
     "storage_gcp_speculation_shadow.py",
     # The two explicit cloud ports. Both import lazily so a non-GCP deployment

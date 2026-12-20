@@ -455,16 +455,16 @@ func without(keys ...string) func(pyjson.Object) pyjson.Object {
 // TestOnlyTheEdgeUsesTheRequestSide: the request side is the edge's decide
 // pipeline's (G10, behind -edge-decide-shadow). A file outside the package
 // and the edge may use only the row types of rows.go, which the store (G9)
-// inserts. The record comparer, which is to hold a row to what wrote it, may
-// also use those that say how a reservation's scope, an end of life, a stream's
-// reason and its prices are written, and no more: it makes no row.
+// inserts. The auditor, which holds a row to what wrote it, may also use those
+// that say how a reservation's scope, an end of life, a stream's reason and its
+// prices are written, and no more: it makes no row.
 func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 	const self = "github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	rows := map[string]bool{"AuthorizationRow": true, "ReservationRow": true}
 	written := map[string]bool{"ScopeOf": true, "EndOfLifeText": true, "StageDOK": true, "FrozenEndpoints": true}
 	root := filepath.Join("..", "..")
 	edgeDir := filepath.Join(root, "internal", "edge")
-	comparer := filepath.Join(root, "internal", "auditor", "compare_")
+	auditorDir := filepath.Join(root, "internal", "auditor")
 	files, edgeUses := 0, 0
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") {
@@ -480,7 +480,7 @@ func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 			return nil
 		}
 		for _, name := range uses {
-			if !rows[name] && !(written[name] && strings.HasPrefix(path, comparer)) {
+			if !rows[name] && !(written[name] && filepath.Dir(path) == auditorDir) {
 				t.Errorf("%s uses gwauth.%s", path, name)
 			}
 		}

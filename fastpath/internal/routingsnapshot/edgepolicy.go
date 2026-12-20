@@ -192,7 +192,7 @@ func (p *EdgePolicy) StreamCeiling() bool {
 }
 
 // MarksSettles is whether the workspace's leased authorizations are to be
-// marked, Python's marks_settles_of (src/trusted_router/services/fastpath_marks.py).
+// marked, Python's marks_settles_of (src/trusted_router/services/fastpath_shares.py).
 // False when the publisher carries neither member.
 func (p *EdgePolicy) MarksSettles(workspace string) bool {
 	if named := p.FastpathSettleMarkWorkspaces; named != nil && slices.Contains(*named, workspace) {

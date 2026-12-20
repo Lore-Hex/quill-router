@@ -187,13 +187,19 @@ def settle_pricing_statements() -> list[Statement]:
 # assigned names, the conditions, and the start of the assigned expression.
 COVERED: list[tuple[Statement, str]] = [
     (Statement(("user_model_pair",), (), "_authorized_user_model_pair(authorization)"), "user_model"),
-    (Statement(("selected_endpoint",), (), "_select_authorized_endpoint(authorization, body)"), PLAIN),
+    # A row whose settle the lease's auditor records (services/fastpath_marked.py):
+    # its endpoint is one the row froze, and so is its price, on either wire. The
+    # statement reads no price, as a held route's below.
+    (Statement(("selected_endpoint",), ("marked_row", "marked_endpoint_id is not None"),
+               "_marked_settlement_endpoint(authorization, marked_endpoint_id)"), PLAIN),
+    (Statement(("selected_endpoint",), ("marked_row", "otherwise"), "None"), PLAIN),
+    (Statement(("selected_endpoint",), ("not (marked_row)",), "_select_authorized_endpoint(authorization, body)"), PLAIN),
     # A route held after authorize. The statement picks which endpoint is booked,
     # never a new price: a settlement on it is charged only from the prices
     # frozen at authorize, and an async one is charged from its signed snapshot
     # of them without reading the catalog. No requested fact can name it, since
     # the hold comes after authorize. See test_a_held_route_is_charged_alike.
-    (Statement(("selected_endpoint",), ("selected_endpoint is None",),
+    (Statement(("selected_endpoint",), ("selected_endpoint is None", "not marked_row"),
                "_held_settlement_endpoint(authorization, body, missing_here, success=success)"), PLAIN),
     (Statement(("selected_endpoint",),
                ("selected_endpoint.model_id == POLYPHEMUS_MODEL_ID and body.input_count == 0 and "
@@ -307,7 +313,7 @@ AUTHORIZATION_READS: dict[str, str] = {
     "estimated_microdollars": PLAIN,
     "id": IDENTITY, "workspace_id": IDENTITY, "key_hash": IDENTITY, "region": IDENTITY, "tags": IDENTITY,
     "credit_reservation_id": IDENTITY, "settled": IDENTITY, "fastpath_envelope": IDENTITY,
-    "zero_reap_at": IDENTITY, "finalized_generation_id": IDENTITY,
+    "zero_reap_at": IDENTITY, "finalized_generation_id": IDENTITY, "lease_mark": IDENTITY,
 }
 # Likewise for the selected endpoint: its id and provider price it by the
 # plain formula; its model is read for the selector alone.

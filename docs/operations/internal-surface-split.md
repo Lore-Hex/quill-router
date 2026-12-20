@@ -238,6 +238,34 @@ heartbeat is `scheduler:auto-refill-outbox`. Five minutes tolerates a short depl
 or transient Stripe/control interruption but is far below the product timescale on
 which a customer expects the threshold refill to protect their remaining balance.
 
+While `TR_FASTPATH_SETTLE_FOLLOWUPS` is on, the same processes make the checks
+that follow the settles a lease's auditor wrote
+(`services/settle_followup_drain.py`), every five seconds, from the rows of
+`tr_settle_followup`. Its heartbeat is `scheduler:settle-followups`, which is also
+stale if no process has ever beaten it eleven minutes after the process that is
+asked began to expect it. So whoever turns the switch on looks that it has a
+`last_beat_at`: until its first beat ever, a monitor that keeps being replaced would
+not tell. Its last beat counts however old it is: where the switch went off for a
+while, it is stale from the moment that it is on again until the first pass,
+seconds later. Each of its alerts is raised once an hour over all processes, or
+more often while the store cannot keep that it was:
+
+- `settle-followups/late`: a row had been due for ten minutes when it was claimed,
+  five more than a stopped worker's claim holds it. Every process that should
+  run the drain has stopped or cannot keep up, or one after another has claimed the
+  row and stopped before it ended its checks; refills, budget emails and
+  milestones of marked settles wait meanwhile, and none is lost.
+- `settle-followups/held`: a row has had a check to make for half an hour, and one
+  was put off again. Its check is made again after five minutes, or after one where
+  the workspace's account was being changed, or at once where a settle has asked
+  for another, until it is made, and the alert comes again every hour. The reason
+  says what failed this time, which can be another thing than at first, or the
+  other of a workspace's two checks: for a refill, read the workspace's refill
+  status, as for `auto-refill-outbox/held`; `milestone` is a write of the
+  workspace's milestones; with a window it is an email that was not sent, and
+  `EmailAddressRejected` one that SES could not read an address of, the
+  owner's or that of our sender.
+
 On a token/authentication anomaly, roll back immediately with one command:
 
 ```bash

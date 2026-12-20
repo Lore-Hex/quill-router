@@ -35,7 +35,7 @@ from tests.test_settle_outbox_drain import (
 from trusted_router import billing_snapshot as billing
 from trusted_router.async_settle_ticket import verify_lookup_ticket, verify_ticket
 from trusted_router.errors import ExpectedHTTPException
-from trusted_router.routes.settlements import status
+from trusted_router.routes import settlements
 from trusted_router.services import async_settle_handler as handler
 from trusted_router.services import async_settle_memory as memory
 from trusted_router.services import settle_outbox_worker
@@ -63,6 +63,10 @@ def _drain_async(*, limit=10, start_shard=0, concurrency=4, budget=2):
     # may a stall spend the claim's 30 s lease.
     with injected_pass_time(pytest.MonkeyPatch()), injected_claim_time():
         return drain_pass(limit, start_shard=start_shard, settings=cfg)
+
+
+def status(settlement_id, principal):
+    return settlements.status(settlement_id, principal, settings())
 
 
 def _outbox(store):
@@ -102,9 +106,10 @@ def env(monkeypatch):
         yield built
 
 
-def prepare(env, case=None, kind='settle', authorize=None):
-    # authorize: extra authorize_gateway_typed arguments (a leased one's id
-    # and fast-path envelope).
+def prepare(env, case=None, kind='settle', authorize=None, context=None):
+    # authorize: more authorize_gateway_typed arguments (a leased one's id
+    # and fast-path envelope), or others than these. context: what the ticket
+    # says the request is, other than a chat completion that is not streamed.
     store, db, rt, cfg = env
     snapshot = billing.parse_snapshot(json.dumps(case['snapshot'] if case else WIRE['billing_snapshot']))
     first = snapshot.candidates[0]
@@ -116,13 +121,13 @@ def prepare(env, case=None, kind='settle', authorize=None):
         provider=first.provider, requested_model_id=first.model_id,
         candidate_model_ids=[c.model_id for c in snapshot.candidates], region='us-central1',
         endpoint_id=first.endpoint_id, candidate_endpoint_ids=[c.endpoint_id for c in snapshot.candidates],
-        idempotency_key=None, idempotency_fingerprint=None, expires_at='2099-01-01T00:00:00Z',
-        **(authorize or {}),
+        expires_at='2099-01-01T00:00:00Z',
+        **{'idempotency_key': None, 'idempotency_fingerprint': None, **(authorize or {})},
     )
     assert auth is not None
     # Authorize primitive does not create an invocation nonce itself.
     auth.invocation_nonce = 'nonce-v1'
-    context = billing.Eligibility(**(case['context'] if case else {}))
+    context = billing.Eligibility(**(case['context'] if case else context or {}))
     projection = snapshot_projection(authorization=auth, snapshot=snapshot, requested=context,
                                     runtime=rt, settings=cfg, now=NOW)
     body = copy.deepcopy(WIRE)
@@ -1730,6 +1735,40 @@ def test_lookup_ticket_rejects_other_audience(env):
     token = material + '.' + b64encode(signer.private.sign(material.encode('ascii')))
     with pytest.raises(ValueError, match='ticket lookup validity'):
         verify_lookup_ticket(token, [replace(signer.trusted, aud='another-purpose')], NOW)
+
+
+@pytest.mark.parametrize('synchronous', [False, True])
+def test_a_ticket_of_a_retired_key_is_taken_while_the_key_is_listed(env, synchronous):
+    """The router signs by another key now, and the gateway still replays a settle
+    whose ticket the last one signed."""
+    from dataclasses import replace
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from trusted_router.async_settle_ticket import TicketSigner
+    from trusted_router.detached_jws import b64encode
+
+    body, _, _ = prepare(env)
+    store, database, rt, cfg = env
+    retired = rt.signer.trusted
+    private = Ed25519PrivateKey.from_private_bytes(bytes([7]) * 32)
+    rt.signer = TicketSigner(private, replace(
+        retired, kid='key-now', iss='issuer-now', public_key_b64url=b64encode(private.public_key().public_bytes_raw())))
+    with pytest.raises(HTTPException) as refused:
+        call(env, body, synchronous=synchronous)
+    assert refused.value.status_code == 401 and not database.settle_outbox
+    # Not by another key of that name, nor for another issuer.
+    for other in (replace(retired, public_key_b64url=rt.signer.trusted.public_key_b64url),
+                  replace(retired, iss='issuer-now')):
+        rt.other_ticket_keys = (other,)
+        with pytest.raises(HTTPException) as refused:
+            call(env, body, synchronous=synchronous)
+        assert refused.value.status_code == 401 and not database.settle_outbox
+    rt.other_ticket_keys = (retired,)
+    assert call(env, body, synchronous=synchronous).status_code == (200 if synchronous else 202)
+    aid = body['terminal']['authorization_id']
+    assert store.get_gateway_authorization(aid).settled is synchronous
+    assert list(database.settle_outbox) == ([] if synchronous else [(aid, 'settle')])
 
 
 @pytest.mark.parametrize('admission,protection', [(False, False), (False, True), (True, False)])

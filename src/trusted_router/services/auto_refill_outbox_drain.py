@@ -18,6 +18,7 @@ from trusted_router.services.refill_followups import BOOKED, DROP, UNANSWERED, b
 from trusted_router.services.settle_outbox_drain import spanner_settle_outbox
 from trusted_router.storage import STORE
 from trusted_router.storage_errors import is_transient_store_error
+from trusted_router.storage_gcp_request_records import AuthorizationDataError
 from trusted_router.synthetic.alerts import alerts_once, ops_alert
 
 logger = logging.getLogger(__name__)
@@ -111,7 +112,23 @@ def drain_auto_refill_outbox(settings: Settings, *, limit: int = 100) -> dict[st
     rows = outbox.claim_auto_refills(limit=limit)
     outcomes: Counter[str] = Counter()
     for row in rows:
-        authorization = STORE.get_gateway_authorization(row.authorization_id)
+        try:
+            authorization = STORE.get_gateway_authorization(row.authorization_id)
+        except AuthorizationDataError as broken:
+            # It waits until the row is mended, which the held alert asks for, and
+            # keeps none of the others from theirs.
+            logger.error("auto-refill outbox authorization unreadable authorization_id=%s error=%s",
+                         row.authorization_id, broken)
+            outbox.resolve_auto_refill(
+                row.authorization_id,
+                lease_owner=str(row.lease_owner),
+                done=False,
+                error="authorization_unreadable",
+                retry_after_seconds=RETRY_AFTER_SECONDS,
+                count_attempt=False,
+            )
+            outcomes["authorization_unreadable"] += 1
+            continue
         if authorization is None or not authorization.settled:
             outbox.resolve_auto_refill(
                 row.authorization_id,

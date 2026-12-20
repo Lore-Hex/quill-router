@@ -166,6 +166,45 @@ def test_key_load_outside_request_and_no_secrets(tmp_path, caplog, config):
         assert rt.signer.sign(CLAIMS, CLAIMS['iat'])
 
 
+def _listed(seed: int, issuer: str = 'router-fixture') -> tuple[TicketSigner, str]:
+    """Another key, and its entry in the list of public keys."""
+    private = Ed25519PrivateKey.from_private_bytes(bytes([seed]) * 32)
+    public = b64encode(private.public_key().public_bytes_raw())
+    return (TicketSigner(private, TrustedKey(f'key-{seed}', PURPOSE, public, issuer, 'router-settlement')),
+            f'{issuer}~{public}')
+
+
+def test_the_runtime_takes_the_tickets_of_the_listed_keys_beside_its_own(tmp_path):
+    path = tmp_path / 'ticket.pem'
+    path.write_bytes(signer().private.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    (retired, entry), (_, other) = _listed(1, 'issuer-of-its-own'), _listed(2)
+    rt = load_runtime(settings(
+        async_settle_ticket_private_key_file=str(path), async_settle_ticket_kid='async-v1-fixture',
+        async_settle_ticket_issuer='router-fixture', async_settle_ticket_audience='router-settlement',
+        # The signer's kid is the signer's key, though the list has another for it.
+        async_settle_ticket_public_keys=json.dumps({'key-1': entry, 'async-v1-fixture': other})), None)
+    assert rt.ticket_keys == (signer().trusted, retired.trusted)
+    assert replace(rt, signer=None).ticket_keys == ()
+    assert load_runtime(settings(), None).other_ticket_keys == ()
+
+
+_ENTRY = _listed(1)[1]
+
+
+@pytest.mark.parametrize('text', [
+    '[]', '[["kid", "a~b"]]', '"kid"', '{', '{} {}', '{"kid": 1}', '{"kid": null}',
+    f'{{"kid": "{_ENTRY}", "kid": "{_ENTRY}"}}', f'{{"": "{_ENTRY}"}}', f'{{"a b": "{_ENTRY}"}}',
+    json.dumps({'kid': _ENTRY.partition('~')[2]}), json.dumps({'kid': '~' + _ENTRY.partition('~')[2]}),
+    json.dumps({'kid': _ENTRY + '='}), json.dumps({'kid': _ENTRY[:-4]}), json.dumps({'kid': 'router-fixture~'}),
+    json.dumps({'kid': _ENTRY, 'another': 'bad'}),
+])
+def test_a_list_of_keys_with_a_bad_entry_is_refused_at_the_start(text):
+    with pytest.raises(ValueError, match='invalid async settle ticket public keys'):
+        settings(async_settle_ticket_public_keys=text)
+    assert settings(async_settle_ticket_public_keys='{}').async_settle_ticket_public_keys_by_kid == {}
+
+
 def test_no_key_or_authority_never_invalidates_authorize():
     for rt in [None, Runtime(None, None, 'us-central1', 1), Runtime(signer(), None, '', 1),
                Runtime(signer(), None, 'us-central1', 0)]:

@@ -1557,8 +1557,9 @@ def _extract_authorization_row(
     ):
         assert col_name in auth_row, (auth_id, col_name)
         assert _strict_same(auth_row[col_name], payload.get(payload_key)), (auth_id, col_name, auth_row[col_name], payload.get(payload_key))
-    for typed_only in ("zero_reap_at", "lease_id", "lease_mark"):
+    for typed_only in ("zero_reap_at", "lease_id"):
         assert typed_only not in payload, (auth_id, f"{typed_only} must stay typed-only and absent from payload")
+    assert payload.get("lease_mark") == auth_row.get("lease_mark"), (auth_id, "lease_mark differs from its payload's")
     lease_id = auth_row.get("lease_id")
     if lease_id is not None:
         assert type(lease_id) is str and 1 <= len(lease_id) <= 32, (auth_id, "invalid lease_id", lease_id)
@@ -5701,6 +5702,7 @@ class _SyncFrontDoorClient(fastpath_frontdoor.FrontDoorClient):
         unserved_ok: bool = False,
         deadline: float | None = None,
         strict_json: bool = False,
+        budget: fastpath_frontdoor.CallersBudget | None = None,
     ) -> dict[str, Any] | None:
         pool = permits if permits is not None else self._permits
         if not pool.acquire(blocking=False):
@@ -5711,7 +5713,7 @@ class _SyncFrontDoorClient(fastpath_frontdoor.FrontDoorClient):
             if min(deadline - self._clock(), self._budget) <= 0:
                 return None
             try:
-                return self._call_within(path, body, deadline, unserved_ok, strict_json)
+                return self._call_within(path, body, deadline, unserved_ok, strict_json, budget)
             except Exception:  # noqa: BLE001 - matches FrontDoorClient._call boundary
                 fastpath_frontdoor.logger.exception("fastpath %s failed", path)
                 return None
