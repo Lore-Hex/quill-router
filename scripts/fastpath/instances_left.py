@@ -1,25 +1,27 @@
 """Says whether an instance of any revision but the one that serves is left
 (docs/runbooks/fastpath-deploy.md, "Stopping, and going back", step 6).
 
-    instances_left.py --serving FILE --after T --start S --end E [--expect 5] < RESPONSE
+    instances_left.py --serving FILE --after T --start S --end E [--expect 5] [--project P] < RESPONSE
 
 RESPONSE is Cloud Monitoring's answer for run.googleapis.com/container/instance_count
 over S to E, aligned in 60-second periods with ALIGN_MAX and summed by service,
 region and revision. FILE has the lines of the loop that reads where requests
 go, as it printed them: `service/region revision ...`. T is when the last
-deploy ended.
+deploy ended. The answer is of production's project unless P names another.
 
 The read is refused (exit 2), and shows nothing, when the answer is not whole
-(another page, an error of the query's, a place that could not be reached),
-when a series is of another metric or resource or does not declare metricKind
-GAUGE and valueType INT64, when a series has no points, two points of one
-minute, a point outside the interval's minutes, a point whose start is not its
-end, or a value that is not an int64Value count alone, when some minute of the
-interval has no point from any revision that serves, when the interval began
-before the last deploy ended, when it is shorter than ten minutes or not a
-whole number of minutes, and when it ends less than five minutes ago, whose
-samples may not have arrived: an instance that the answer left out is not one
-that is gone.
+(another page, an error of the query's, a place that could not be reached, a
+member that an answer of the query has not), when a series is of another
+metric, resource or project, is not summed as the query sums (it has a label
+of the metric's, as the instances' state, or another of the resource's), or
+does not declare metricKind GAUGE and valueType INT64, when a series has no
+points, two points of one minute, a point outside the interval's minutes, a
+point whose start is not its end, or a value that is not an int64Value count
+alone, when some minute of the interval has no point from any revision that
+serves, when the interval began before the last deploy ended, when it is
+shorter than ten minutes or not a whole number of minutes, and when it ends
+less than five minutes ago, whose samples may not have arrived: an instance
+that the answer left out is not one that is gone.
 
 Exit 1 is a read that was made and does not pass: an instance of another
 revision, an instance of a service or region that the loop did not print, or
@@ -37,15 +39,21 @@ import sys
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, TextIO
 
-INSTANT = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"
-POINT_TIME = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z")
+INSTANT = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
+POINT_TIME = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z")
 METRIC = "run.googleapis.com/container/instance_count"
+# docs/runbooks/fastpath-deploy.md: production's project in the monitoring URL.
+PROJECT = "quill-cloud-proxy"
 RESOURCE = "cloud_run_revision"
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 # Cloud Monitoring populates these when more pages remain, part of the query
 # failed, or a scoped location could not be queried. A whole response leaves
 # all three absent or empty.
 NOT_WHOLE = ("nextPageToken", "executionErrors", "unreachable")
+# The members of a time series of an answer, and the labels that the runbook's
+# query sums by. Cloud Monitoring adds the project's.
+SERIES_MEMBERS = frozenset({"metric", "metricKind", "points", "resource", "valueType"})
+SUMMED_BY = frozenset({"service_name", "location", "revision_name"})
 # Cloud Monitoring samples of the last minutes may not have arrived yet.
 SETTLED_SECONDS = 300
 # The query aligns into 60-second periods; at least ten whole minutes are needed
@@ -125,7 +133,7 @@ def read_serving(lines: Iterable[str], *, expect: int) -> dict[Key, str]:
 
 
 def read_response(
-    data: Any, *, start: dt.datetime, end: dt.datetime, serving: dict[Key, str],
+    data: Any, *, start: dt.datetime, end: dt.datetime, serving: dict[Key, str], project: str = PROJECT,
 ) -> dict[tuple[str, str, str], int]:
     """The most instances of each service, region and revision in the interval."""
     expected = _interval_minutes(start, end)
@@ -134,6 +142,9 @@ def read_response(
     for name in NOT_WHOLE:
         if data.get(name):
             raise Refused(f"the response is not whole: it has {name}")
+    extra = sorted(set(data) - {"timeSeries", "unit", *NOT_WHOLE})
+    if extra:
+        raise Refused(f"the response has {extra[0]}, which a whole answer of the query has not")
     series = data.get("timeSeries")
     if not isinstance(series, list) or not series:
         raise Refused("the response has no time series: nothing was read")
@@ -153,6 +164,19 @@ def read_response(
         # missing or differing on any of these came from another query.
         if not isinstance(metric, dict) or metric.get("type") != METRIC or resource.get("type") != RESOURCE:
             raise Refused("a time series that is not of a revision's instances")
+        # The query sums over everything but the service, the region and the
+        # revision. A series with a label of the metric's, or another of the
+        # resource's, is of a part of a revision's instances: of those in
+        # one state, say.
+        if (
+            set(entry) != SERIES_MEMBERS
+            or set(metric) != {"type"}
+            or set(resource) != {"type", "labels"}
+            or set(labels) != SUMMED_BY | {"project_id"}
+        ):
+            raise Refused("a time series that is not summed as the runbook's query sums: it answers another question")
+        if not project or labels["project_id"] != project:
+            raise Refused(f"a time series that is not of project {project!r}")
         if entry.get("metricKind") != "GAUGE":
             raise Refused("a time series that is not declared a gauge")
         if entry.get("valueType") != "INT64":
@@ -196,7 +220,7 @@ def read_response(
             if set(value) != {"int64Value"}:
                 raise Refused(f"{'/'.join(key)} has a point whose value is not int64Value alone")
             count = value["int64Value"]
-            if not isinstance(count, str) or not re.fullmatch(r"\d{1,9}", count):
+            if not isinstance(count, str) or not re.fullmatch(r"0|[1-9][0-9]{0,8}", count):
                 raise Refused(f"{'/'.join(key)} has a point without a count")
             peak = max(peak, int(count))
         most[key] = peak
@@ -245,6 +269,7 @@ def main(
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
     parser.add_argument("--expect", type=int, default=5)
+    parser.add_argument("--project", default=PROJECT)
     args = parser.parse_args(argv)
     try:
         after, start, end = instant(args.after), instant(args.start), instant(args.end)
@@ -259,7 +284,7 @@ def main(
             data = json.load(stdin if stdin is not None else sys.stdin, object_pairs_hook=_members)
         except ValueError as exc:
             raise Refused("the response is not JSON") from exc
-        result = close(serving, read_response(data, start=start, end=end, serving=serving))
+        result = close(serving, read_response(data, start=start, end=end, serving=serving, project=args.project))
     except (Refused, OSError, UnicodeDecodeError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2

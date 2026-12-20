@@ -817,13 +817,20 @@ with, so no setting changes one that is open. Whom new marks go to is
    a router's calls name their row, which an older front door refuses.
    **Gate:** on every node `/opt/fastpath/release` is the pin, the binary that
    runs is the installed one (step 3 of "Taking a pinned release"), and this
-   prints `-write-settles` once and exits 0 (it prints every occurrence of the
-   flag in the running command line and exits nonzero unless there is only the
-   bare `-write-settles`):
+   prints `-write-settles` once and exits 0 (it prints every argument of the
+   running command that has `write-settles` in it, and exits nonzero unless
+   there is one, the bare `-write-settles`, in the place that the unit gives
+   it: after the seven flags that the unit passes before it, each with its
+   value):
 
    ```bash
-   sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\0' '\n' | awk '/^-+write-settles(=|$)/ { print; n++; ok = ($0 == "-write-settles") } END { exit !(n == 1 && ok) }'
+   sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\0' '\n' | awk 'BEGIN { split("-roles -address -region -database -project -key-secret -topics", want, " ") } NR % 2 == 0 && NR <= 14 && $0 != want[NR / 2] { bad = 1 } /write-settles/ { print; n++; at = NR; ok = ($0 == "-write-settles") } END { exit !(n == 1 && ok && at == 16 && !bad) }'
    ```
+
+   A flag that takes a value takes the next argument whatever that is, so a
+   `-write-settles` in another place can be a value that some flag took, and
+   writes nothing. `tests/test_fastpath_marked_settles_fleet.py` holds the
+   unit to the same lines, and the pinned release to reading them so.
 
 3. The routers of every region roll out with `TR_FASTPATH_MARKED_SETTLES` and
    `TR_FASTPATH_SETTLE_FOLLOWUPS` true and nobody marked, and then the settle
@@ -1238,33 +1245,39 @@ loses. So, only if one has to go back, and in this order:
    went by while the gate was read serves another revision than the one the
    gate was held to: the gate is made again from 5's check, with the new
    lines.
-7. Only then, and no sooner than two hours after R, do nodes whose unit has no
-   `-write-settles` take over, on a release
-   that does not write settles, and the load generator with them ("A flag the
-   unit passes" has the order, which is the same in both directions). R is of
-   the time at which the count of 3 first read 0, closed off as a day's end
-   is: steps 1 and 2 of "Closing off a day, or a size" with that time as E,
-   until the command of step 2, given the first list and the last read,
-   exits 0. R is when that last read returned. The two
-   hours are for the older release's comparer. A node that takes the key
-   reads the hour before the newest window that is ready, which with the ten
-   minutes that a window waits and the windows' own twenty is an hour and a
-   half back, and a release from before the mark reads a marked row's envelope
-   as broken, for the admission in it that it does not know: a
-   `fastpath_envelope` difference, and `record_compare_diff` for a settle that
-   was right. The comparer takes a pack by when its work was done, and a pack
-   with a marked settle can wait for another winner's record after its own
-   row was written. The count of 3 does not see that, and
-   `pending_work_overdue` says it of a pack once an hour at most, so an hour
-   without it does not show that the pack is done. R does: every pack that
-   waited when the count read 0 had its work done by R, and no marked settle
-   is written after that, so two hours after R no marked pack is in a window
-   that such a node reads. The tests that hold
-   the unit's flags and the pin change with the unit and the pin. A release
-   from before the flag does not start with it, so no node that has the flag is
-   given such a release in place ("Taking a pinned release"): the unit and the
-   binary go back together, as nodes made anew from the startup script
-   without the flag and the older pin.
+7. Only then, and no sooner than R, do nodes whose unit has no
+   `-write-settles` take over, on the release that the nodes run or a later
+   one ("A flag the unit passes" has the order, which is the same in both
+   directions). R is of the time at which the count of 3 first read 0, closed
+   off as a day's end is: steps 1 and 2 of "Closing off a day, or a size" with
+   that time as E, until the command of step 2, given the first list and the
+   last read, exits 0. R is when that last read returned. A pack with a
+   marked settle can wait for another winner's record after its own row was
+   written, and its work is an auditor's that writes settles. The count of 3
+   does not see that, and `pending_work_overdue` says it of a pack once an
+   hour at most from each auditor that sees it, so an hour without it does
+   not show that the pack is done. R does: every pack that waited when the
+   count read 0 had its work done by R, and no marked settle is written after
+   that, so from R on no pack is left for an auditor that writes none. The
+   tests that hold the unit's flags change with the unit. The unit goes back
+   and the binary does not: the nodes are made anew from the startup script
+   without the flag, with the pin as it is.
+
+   No node and no load generator is given a release from before the mark by
+   this runbook, at any time after the first mark. Such a release opens no
+   envelope that has an admission (`fastpath/internal/frontdoor/envelope.go`),
+   and Python puts one into the envelope of every hold of a workspace whose
+   settles are marked, of its unmarked rows too. Those envelopes are named
+   long after their rows are settled. A refill that waits for its booking in
+   `tr_settle_outbox` asks `/v1/disposition` with its row's envelope each
+   time it is tried, for as long as it waits, and an older front door would
+   refuse it each time, with nothing to say that the refill is stuck. An older
+   comparer would read a marked row's envelope as broken: a
+   `fastpath_envelope` difference, and `record_compare_diff` for a settle
+   that was right. None of the counts above reads `tr_settle_outbox`, and
+   none needs to, while every node opens what Python sealed. Going further
+   back is not a step of this text: it is a change of its own, reviewed as
+   one, that first shows that nothing names such an envelope.
 
    A node made while the repository's unit does not pass `-write-settles` is
    never added to `WRITING_NODES` in

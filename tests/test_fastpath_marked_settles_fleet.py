@@ -18,9 +18,13 @@ passes").
 
 The fleet is asked this only while the setting is on. Going back sets it off
 first and deploys that ("Stopping, and going back", step 5), and only then
-gives nodes the older unit and pin (step 7): with the setting off no router
-names a row, so an older fleet is right, and these ask nothing of it. Turning
-the setting on again asks it all again.
+gives nodes the unit without the flag (step 7), with the pin as it is: with
+the setting off no router names a row, and these ask nothing of the fleet.
+Turning the setting on again asks it all again.
+
+The unit is held by its lines as they were reviewed, and not by reading its
+command as Go's flag package would: a flag that takes a value takes the next
+argument whatever that is, and a variable of the script's can hold anything.
 """
 
 from __future__ import annotations
@@ -32,7 +36,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_fastpath_p1 import _source_at, _unit_bool_flag
+from tests.test_fastpath_p1 import _source_at
 
 ROOT = Path(__file__).resolve().parents[1]
 FRONT_DOOR = "fastpath/internal/frontdoor/frontdoor.go"
@@ -43,6 +47,24 @@ RUNBOOK = ROOT / "docs" / "runbooks" / "fastpath-deploy.md"
 WRITING_NODES = frozenset({"tr-fastpath-19", "tr-fastpath-20"})
 _NODE_ENTRY = re.compile(r'^(?:"(tr-fastpath-\d+)"|(tr-fastpath-\d+))\s*=\s*\{[^{}]*\}(?:\s*(?:#|//).*)?$')
 _LIVE_CMDLINE_PREFIX = "sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline"
+# The flags that the unit passes before -write-settles, in its order. Each
+# takes a value (the pinned release's main.go is held to that), so the
+# argument after the seventh's value is read as a flag and not as a value.
+VALUE_FLAGS = ("roles", "address", "region", "database", "project", "key-secret", "topics")
+# The unit's command from its first line to the line after the flag, as it was
+# reviewed in infra/fastpath_node_startup.sh.tftpl.
+WRITING_UNIT = (
+    "ExecStart=/opt/fastpath/fastpath \\\n"
+    "  -roles admission,auditor \\\n"
+    "  -address $address \\\n"
+    "  -region ${region} \\\n"
+    "  -database ${database} \\\n"
+    "  -project ${project} \\\n"
+    "  -key-secret ${key_secret} \\\n"
+    "  -topics settle-log,records \\\n"
+    "  -write-settles \\\n"
+    "  -subscriptions auditor,stager "
+)
 
 
 def _requests_with_a_row(source: str) -> set[str]:
@@ -75,6 +97,8 @@ def _nodes(tf: str) -> list[str]:
     assert resource.count(opens) == 1 and closes in resource[resource.index(opens) :], "no map of nodes"
     block = resource[resource.index(opens) + len(opens) - 1 :]
     block = block[: block.index(closes)]
+    # A block comment can hold a brace and a line's end: none is read here.
+    assert "/*" not in block and "*/" not in block, "a block comment in the map of nodes"
     entries = [line.strip() for line in block.splitlines() if line.strip() and not line.strip().startswith("#")]
     matches = [_NODE_ENTRY.fullmatch(entry) for entry in entries]
     assert entries and all(matches), entries
@@ -84,17 +108,32 @@ def _nodes(tf: str) -> list[str]:
 
 
 def _assert_unit_writes_marked_settles(script: str) -> None:
-    """The unit's command passes -write-settles once, and Go's flag parser
-    ends with it on."""
-    enabled, occurrences = _unit_bool_flag(script, "write-settles")
-    assert enabled, "the unit does not leave -write-settles on"
-    assert occurrences == 1, f"the unit passes -write-settles {occurrences} times, not once"
+    """The script writes one unit, whose command is the reviewed one from its
+    first line to -write-settles, and names the flag nowhere else: no line
+    before it takes it for a value, and no variable after it turns it off."""
+    assert script.count("ExecStart=") == 1, "the script has not one ExecStart"
+    assert script.count(WRITING_UNIT) == 1, (
+        "the unit's command is not the reviewed one from its first line to -write-settles"
+    )
+    assert script.count("write-settles") == 1, "the script names write-settles elsewhere than on the unit's one line"
 
 
-def _assert_every_node_is_listed_as_writing(tf: str) -> None:
-    """Every node in Terraform's map is listed in WRITING_NODES as made with
-    the unit that passes -write-settles."""
-    unlisted = sorted(set(_nodes(tf)) - WRITING_NODES)
+def _assert_command_takes_the_units_flags(source: str) -> None:
+    """In the command's main.go each flag that the unit passes before
+    -write-settles takes a value, and -write-settles is a bool, off unless it
+    is passed."""
+    for name in VALUE_FLAGS:
+        declared = re.findall(rf'\bflag\.String(?:Var)?\((?:&[\w.]+, )?"{re.escape(name)}",', source)
+        assert len(declared) == 1, f"-{name} is not declared once as a flag that takes a value"
+    assert source.count('flag.BoolVar(&cfg.WriteSettles, "write-settles", false,') == 1, (
+        "-write-settles is not declared once as a bool that is off by default"
+    )
+
+
+def _assert_every_node_is_listed_as_writing(tf: str, writing: frozenset[str] = WRITING_NODES) -> None:
+    """Every node in Terraform's map is listed as made with the unit that
+    passes -write-settles."""
+    unlisted = sorted(set(_nodes(tf)) - writing)
     assert unlisted == [], (
         f"nodes {unlisted} are not in WRITING_NODES; a change that adds a node while the repository's unit "
         "passes -write-settles adds its name to WRITING_NODES in the same change, and a node made without "
@@ -133,86 +172,114 @@ def test_the_nodes_are_read_as_terraform_has_them() -> None:
         head + '    "tr-fastpath-19" = { zone = "us-central1-a", labels = { a = "b" } }\n' + tail,
         head + '    "tr-fastpath-19 = { zone = "us-central1-a" }\n' + tail,
         head + quoted + quoted + tail,
+        # A brace and a comment's mark in a block comment would hide the entry after them.
+        head + '    "tr-fastpath-19" = { zone = "" /* } # */ }, tr-fastpath-21 = { zone = "us-central1-a" }\n' + tail,
+        head + quoted + "    /* a note */\n" + tail,
     ):
         with pytest.raises(AssertionError):
             _nodes(wrong)
     assert _nodes((ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"))
 
 
-def test_the_unit_flag_check_reads_effective_value_and_rejects_overrides() -> None:
-    """The unit check needs -write-settles effectively on and passed once."""
-    for good in (
-        "-roles admission \\\n  -write-settles",
-        "-roles admission \\\n  -write-settles=true",
-        "-roles admission \\\n  --write-settles",
-        "-roles admission \\\n  -write-settles=1",
-    ):
-        _assert_unit_writes_marked_settles(f"[Service]\nExecStart=/opt/fastpath/fastpath \\\n  {good}\n")
-
-    for off_or_repeated in (
-        "-roles admission \\\n  -write-settles \\\n  -write-settles=false",
-        "-roles admission \\\n  -write-settles -write-settles=false",
-        "-roles admission \\\n  -write-settles=false",
-        "-roles admission \\\n  -write-settles=0",
-        "-roles admission \\\n  -write-settles=f",
-        "-roles admission \\\n  --write-settles=FALSE",
-        "-roles admission \\\n  -write-settles=false \\\n  -write-settles",
-        "-roles admission \\\n  -write-settles \\\n  -write-settles",
-        "-roles admission",
-    ):
-        with pytest.raises(AssertionError):
-            _assert_unit_writes_marked_settles(f"[Service]\nExecStart=/opt/fastpath/fastpath \\\n  {off_or_repeated}\n")
-
-    edge_override = (
-        'edge_flags="-edge-address $x:8081 -write-settles=false"\n'
-        "[Service]\nExecStart=/opt/fastpath/fastpath \\\n  -write-settles \\\n  -roles admission $edge_flags\n"
+def _script(unit: str = WRITING_UNIT, before: str = "") -> str:
+    """A startup script that writes the unit, as the template does."""
+    return (
+        "#!/bin/bash\n" + before + "cat > /etc/systemd/system/fastpath.service <<UNIT\n[Service]\n" + unit
+        + "$edge_flags $snapshot_flags\nKillSignal=SIGTERM\nUNIT\n"
     )
-    with pytest.raises(AssertionError):
-        _assert_unit_writes_marked_settles(edge_override)
 
-    for invalid in (
-        "-roles admission \\\n  -write-settles=yes",
-        "-roles admission \\\n  -write-settles=",
-        "-roles admission \\\n  ---write-settles",
-        "-roles admission \\\n  -write-settles false",
-        "-roles admission \\\n  -- -write-settles",
+
+def test_the_unit_is_held_by_its_reviewed_lines() -> None:
+    """The unit passes the check only as it was reviewed: -write-settles in its
+    place, bare, once, and named nowhere else in the script."""
+    _assert_unit_writes_marked_settles(_script())
+    flag = "  -write-settles \\\n"
+    assert WRITING_UNIT.count(flag) == 1
+    for wrong in (
+        # The unit that main has now: no flag.
+        _script(WRITING_UNIT.replace(flag, "")),
+        # A flag that takes a value takes the next argument, also one that begins with a dash.
+        _script(WRITING_UNIT.replace(
+            "  -roles admission,auditor \\\n", "  -roles -write-settles -roles admission,auditor \\\n").replace(flag, "")),
+        _script(WRITING_UNIT.replace("  -topics settle-log,records \\\n", "  -topics \\\n")),
+        _script(WRITING_UNIT.replace("  -address $address \\\n", "")),
+        # Off, or said in another way than the reviewed one.
+        _script(WRITING_UNIT.replace(flag, "  -write-settles=false \\\n")),
+        _script(WRITING_UNIT.replace(flag, "  -write-settles=true \\\n")),
+        _script(WRITING_UNIT.replace(flag, "  --write-settles \\\n")),
+        _script(WRITING_UNIT.replace(flag, "  -write-settles false \\\n")),
+        # Twice, in the unit or in a variable that the unit's last line expands.
+        _script(WRITING_UNIT.replace(flag, flag + flag)),
+        _script(WRITING_UNIT + "-write-settles=false "),
+        _script(before='edge_flags="-edge-address $x:8081 -write-settles=false"\n'),
+        _script(WRITING_UNIT.replace(flag, "  -write-settles $settle_flags \\\n"), before='settle_flags="-write-settles=false"\n'),
+        # A second unit, or a second command.
+        _script() + "ExecStart=/opt/fastpath/fastpath -roles admission\n",
+        _script() + _script(),
+        "",
     ):
-        with pytest.raises(ValueError):
-            _assert_unit_writes_marked_settles(f"[Service]\nExecStart=/opt/fastpath/fastpath \\\n  {invalid}\n")
+        assert wrong != _script()
+        with pytest.raises(AssertionError):
+            _assert_unit_writes_marked_settles(wrong)
+
+
+def test_the_commands_flags_are_read_as_main_declares_them() -> None:
+    """What the reviewed lines stand on: the seven flags before
+    -write-settles each take a value, so it is not one of theirs."""
+    main = (ROOT / "fastpath" / "cmd" / "fastpath" / "main.go").read_text(encoding="utf-8")
+    _assert_command_takes_the_units_flags(main)
+    assert [f"-{name}" for name in VALUE_FLAGS] == re.findall(r"^  (-[a-z-]+) \S+ \\$", WRITING_UNIT, re.MULTILINE)
+    for wrong in (
+        main.replace('roles := flag.String("roles",', 'roles := flag.Bool("roles",', 1),
+        main.replace('flag.StringVar(&cfg.Region, "region",', 'flag.BoolVar(&cfg.Region, "region",', 1),
+        main.replace('flag.BoolVar(&cfg.WriteSettles, "write-settles", false,', 'flag.BoolVar(&cfg.WriteSettles, "write-settles", true,', 1),
+        main.replace('flag.BoolVar(&cfg.WriteSettles, "write-settles", false,', 'flag.StringVar(&cfg.WriteSettles, "write-settles", "",', 1),
+        main.replace('topics := flag.String("topics",', 'topics := flag.String("topic",', 1),
+    ):
+        assert wrong != main
+        with pytest.raises(AssertionError):
+            _assert_command_takes_the_units_flags(wrong)
 
 
 def test_only_listed_writing_nodes_pass_the_fleet_check() -> None:
-    """Every node in Terraform's map must appear in WRITING_NODES, so nodes
-    created without the flag (including higher-numbered rollback nodes) fail."""
+    """Every node in Terraform's map must be listed as made with the flag, so
+    nodes made without it (also higher-numbered ones, made going back) fail."""
     head = 'resource "google_compute_instance" "fastpath_node" {\n  for_each = {\n'
     tail = "  }\n}\n"
+    # A list of this test's own: the file's changes with every node that is made.
+    listed = frozenset({"tr-fastpath-19", "tr-fastpath-20"})
 
     def tf_with(*names: str) -> str:
         lines = "".join(f'    "{name}" = {{ zone = "us-central1-a" }}\n' for name in names)
         return head + lines + tail
 
-    _assert_every_node_is_listed_as_writing(tf_with("tr-fastpath-19", "tr-fastpath-20"))
-    _assert_every_node_is_listed_as_writing(tf_with("tr-fastpath-19"))
+    _assert_every_node_is_listed_as_writing(tf_with("tr-fastpath-19", "tr-fastpath-20"), listed)
+    _assert_every_node_is_listed_as_writing(tf_with("tr-fastpath-19"), listed)
 
     with pytest.raises(AssertionError, match="tr-fastpath-17.*tr-fastpath-18"):
-        _assert_every_node_is_listed_as_writing(tf_with("tr-fastpath-17", "tr-fastpath-18"))
+        _assert_every_node_is_listed_as_writing(tf_with("tr-fastpath-17", "tr-fastpath-18"), listed)
 
-    # Rollback nodes numbered above 19 were made without -write-settles and are
-    # never added to WRITING_NODES, so re-enabling the setting still fails.
+    # Nodes made going back were made without -write-settles and are never
+    # listed, so turning the setting on again still fails.
     with pytest.raises(AssertionError) as rolled_back:
-        _assert_every_node_is_listed_as_writing(tf_with("tr-fastpath-21", "tr-fastpath-22"))
+        _assert_every_node_is_listed_as_writing(tf_with("tr-fastpath-21", "tr-fastpath-22"), listed)
     message = str(rolled_back.value)
     assert "tr-fastpath-21" in message and "tr-fastpath-22" in message
     assert "adds its name to WRITING_NODES in the same change" in message
 
     with pytest.raises(AssertionError, match="tr-fastpath-21"):
-        _assert_every_node_is_listed_as_writing(tf_with("tr-fastpath-19", "tr-fastpath-21"))
+        _assert_every_node_is_listed_as_writing(tf_with("tr-fastpath-19", "tr-fastpath-21"), listed)
+    # One made with the flag in an ordinary replacement, and listed, passes.
+    _assert_every_node_is_listed_as_writing(tf_with("tr-fastpath-20", "tr-fastpath-21"), listed | {"tr-fastpath-21"})
+    # The file's own list is what the fleet is held to.
+    assert _assert_every_node_is_listed_as_writing.__defaults__ == (WRITING_NODES,)
 
 
-def test_the_runbooks_live_flag_check_reads_every_occurrence(tmp_path: Path) -> None:
-    """The live check in 'Marking settles' prints every occurrence of the flag
-    in /proc/PID/cmdline and exits nonzero unless there is only the bare
-    -write-settles."""
+def test_the_runbooks_live_flag_check_reads_the_flag_in_its_place(tmp_path: Path) -> None:
+    """The live check in 'Marking settles' prints every argument of
+    /proc/PID/cmdline that has write-settles in it, and exits nonzero unless
+    there is one, the bare -write-settles, after the seven flags that the unit
+    passes before it and their values."""
     runbook = RUNBOOK.read_text(encoding="utf-8")
     section = runbook[runbook.index("## Marking settles") : runbook.index("### Stopping, and going back")]
     blocks = [
@@ -222,27 +289,49 @@ def test_the_runbooks_live_flag_check_reads_every_occurrence(tmp_path: Path) -> 
     assert len(blocks) == 1, blocks
     command = blocks[0]
     assert "\n" not in command and command.startswith(f"{_LIVE_CMDLINE_PREFIX} | "), command
+    # The check's flags and place are the unit's.
+    assert f'split("{" ".join("-" + name for name in VALUE_FLAGS)}", want, " ")' in command
+    assert f"NR <= {2 * len(VALUE_FLAGS)} " in command and f"at == {2 * len(VALUE_FLAGS) + 2} " in command
     check_command = command.replace(_LIVE_CMDLINE_PREFIX, 'cat "$CMDLINE"', 1)
 
+    values = ["admission,auditor", "10.0.0.2:8080", "us-central1", "projects/p/instances/i/databases/d", "p", "k",
+              "settle-log,records"]
+    head = ["/opt/fastpath/fastpath"]
+    for name, value in zip(VALUE_FLAGS, values, strict=True):
+        head += [f"-{name}", value]
+    tail = ["-subscriptions", "auditor,stager", "-edge-address", "10.0.0.2:8081"]
+    flag = "-write-settles"
+
+    def without(index: int) -> list[str]:
+        return head[:index] + head[index + 1 :]
+
     cases: list[tuple[str, list[str], bool, list[str]]] = [
-        ("bare", ["/opt/fastpath/fastpath", "-roles", "admission,auditor", "-write-settles"], True, ["-write-settles"]),
-        ("prefix-sibling", ["/opt/fastpath/fastpath", "-write-settles-other", "-write-settles"], True, ["-write-settles"]),
-        ("bare-then-false", ["/opt/fastpath/fastpath", "-write-settles", "-write-settles=false"], False,
-         ["-write-settles", "-write-settles=false"]),
-        ("false-then-bare", ["/opt/fastpath/fastpath", "-write-settles=false", "-write-settles"], False,
-         ["-write-settles=false", "-write-settles"]),
-        ("only-false", ["/opt/fastpath/fastpath", "-write-settles=false"], False, ["-write-settles=false"]),
-        ("no-flag", ["/opt/fastpath/fastpath", "-roles", "admission,auditor"], False, []),
-        ("repeated-bare", ["/opt/fastpath/fastpath", "-write-settles", "-write-settles"], False,
-         ["-write-settles", "-write-settles"]),
-        ("double-dash", ["/opt/fastpath/fastpath", "--write-settles"], False, ["--write-settles"]),
-        ("explicit-true", ["/opt/fastpath/fastpath", "-write-settles=true"], False, ["-write-settles=true"]),
-        ("double-dash-override", ["/opt/fastpath/fastpath", "-write-settles", "--write-settles=0"], False,
-         ["-write-settles", "--write-settles=0"]),
+        ("as the unit has it", [*head, flag, *tail], True, [flag]),
+        ("as the unit has it, and nothing after", [*head, flag], True, [flag]),
+        # A flag that takes a value takes the next argument, also one that begins with a dash.
+        ("a value of -roles", [head[0], "-roles", flag, *head[1:], *tail], False, [flag]),
+        ("a value of -topics", [*head[:-1], flag, *tail], False, [flag]),
+        ("a value of -subscriptions", [*head, "-subscriptions", flag, *tail[2:]], False, [flag]),
+        ("after the unit's other flags", [*head, *tail, flag], False, [flag]),
+        ("a value left out before it", [*without(4), flag, *tail], False, [flag]),
+        ("a flag left out before it", [*without(3), flag, *tail], False, [flag]),
+        ("another flag in a place of the seven", [*head[:13], "-topic", head[14], flag, *tail], False, [flag]),
+        ("two dashes on one of the seven", [head[0], "--roles", *head[2:], flag, *tail], False, [flag]),
+        ("bare, then off", [*head, flag, *tail, "-write-settles=false"], False, [flag, "-write-settles=false"]),
+        ("off, then bare", [*head, "-write-settles=false", flag, *tail], False, ["-write-settles=false", flag]),
+        ("off", [*head, "-write-settles=false", *tail], False, ["-write-settles=false"]),
+        ("on, said otherwise", [*head, "-write-settles=true", *tail], False, ["-write-settles=true"]),
+        ("two dashes", [*head, "--write-settles", *tail], False, ["--write-settles"]),
+        ("twice", [*head, flag, flag, *tail], False, [flag, flag]),
+        ("a value of -roles, and in its place too", [head[0], "-roles", flag, *head[3:], flag, *tail], False,
+         [flag, flag]),
+        ("in a value after it", [*head, flag, "-subscriptions", "auditor,write-settles"], False,
+         [flag, "auditor,write-settles"]),
+        ("no flag", [*head, *tail], False, []),
         ("empty", [], False, []),
     ]
     for label, argv, passes, expected_lines in cases:
-        cmdline = tmp_path / f"{label}.cmdline"
+        cmdline = tmp_path / f"{len(list(tmp_path.iterdir()))}.cmdline"
         cmdline.write_bytes(b"".join(arg.encode("utf-8") + b"\0" for arg in argv))
         ran = subprocess.run(  # noqa: S603 - the runbook's own one-line live check on a temp cmdline
             ["bash", "-c", check_command], capture_output=True, text=True, check=False,  # noqa: S607
@@ -257,6 +346,16 @@ def test_the_runbooks_live_flag_check_reads_every_occurrence(tmp_path: Path) -> 
         env={"PATH": os.environ["PATH"], "CMDLINE": str(missing)},
     )
     assert ran.returncode != 0 and ran.stdout == "", (ran.returncode, ran.stdout, ran.stderr)
+    # What the gate says of the check, beside the command.
+    flat = " ".join(section.split())
+    for sentence in (
+        "it prints every argument of the running command that has `write-settles` in it, and exits nonzero "
+        "unless there is one, the bare `-write-settles`, in the place that the unit gives it: after the seven "
+        "flags that the unit passes before it, each with its value",
+        "A flag that takes a value takes the next argument whatever that is, so a `-write-settles` in another "
+        "place can be a value that some flag took, and writes nothing.",
+    ):
+        assert sentence in flat, sentence
 
 
 def test_the_runbook_forbids_listing_rollback_nodes_as_writing() -> None:
@@ -297,3 +396,7 @@ def test_every_node_was_made_with_the_unit_that_writes_marked_settles() -> None:
     tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
     assert "ignore_changes = [metadata_startup_script]" in tf
     _assert_every_node_is_listed_as_writing(tf)
+    # The release that the nodes run reads the unit's flags as the lines were reviewed.
+    pinned = re.findall(r'^\s*fastpath_release\s*=\s*"([0-9a-f]{40})"$', tf, re.MULTILINE)
+    assert len(pinned) == 1, pinned
+    _assert_command_takes_the_units_flags(_source_at(pinned[0], "fastpath/cmd/fastpath/main.go"))

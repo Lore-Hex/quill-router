@@ -51,7 +51,8 @@ def _series(
         "metricKind": "GAUGE",
         "valueType": "INT64",
         "resource": {"type": "cloud_run_revision", "labels": {
-            "service_name": service, "location": region, "revision_name": revision}},
+            "project_id": instances_left.PROJECT, "service_name": service, "location": region,
+            "revision_name": revision}},
         "points": [_point(end - dt.timedelta(minutes=k), count) for k, count in enumerate(counts)],
     }
 
@@ -237,6 +238,22 @@ def _spoiled(change: Any) -> dict[str, Any]:
     _spoiled(lambda r: r["timeSeries"][0].pop("metricKind")),
     _spoiled(lambda r: r["timeSeries"][0].update(valueType="DOUBLE")),
     _spoiled(lambda r: r["timeSeries"][0].pop("valueType")),
+    # An answer of another question has series, labels and counts too.
+    _spoiled(lambda r: r.update(error={"code": 503})),
+    _spoiled(lambda r: r.update(summary={})),
+    _spoiled(lambda r: r["timeSeries"][0]["metric"].update(labels={"state": "active"})),
+    _spoiled(lambda r: r["timeSeries"][0]["metric"].update(labels={})),
+    _spoiled(lambda r: r["timeSeries"][0]["resource"]["labels"].update(configuration_name="trusted-router")),
+    _spoiled(lambda r: r["timeSeries"][0]["resource"].update(userLabels={})),
+    _spoiled(lambda r: r["timeSeries"][0].update(metadata={})),
+    _spoiled(lambda r: r["timeSeries"][0]["resource"]["labels"].pop("project_id")),
+    _spoiled(lambda r: r["timeSeries"][0]["resource"]["labels"].update(project_id="another-project")),
+    # A count is written in ASCII digits, with no zero before it.
+    _spoiled(lambda r: r["timeSeries"][0]["points"][0]["value"].update(int64Value="\uff10")),
+    _spoiled(lambda r: r["timeSeries"][0]["points"][0]["value"].update(int64Value="02")),
+    _spoiled(lambda r: r["timeSeries"][0]["points"][0]["value"].update(int64Value="1234567890")),
+    _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(
+        startTime="2026-12-21T12:1\uff10:00Z", endTime="2026-12-21T12:1\uff10:00Z")),
     [],
     "{",
     # A member named twice: which of the two a reader takes is the reader's choice.
@@ -249,13 +266,52 @@ def _spoiled(change: Any) -> dict[str, Any]:
         "start after end", "time", "a millisecond after", "a nanosecond before", "a nanosecond after",
         "a nanosecond off interior minute", "ends before it begins", "another metric", "no metric",
         "another resource", "no resource type", "not a gauge", "no metricKind", "double valueType",
-        "no valueType", "list", "not json", "two lists", "two counts"])
+        "no valueType", "an error beside samples", "another member", "a state's instances", "metric labels",
+        "another resource label", "another resource member", "another series member", "no project",
+        "another project", "a full-width count", "a zero before a count", "ten digits", "a full-width time",
+        "list", "not json", "two lists", "two counts"])
 def test_an_answer_that_is_not_whole_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], response: Any,
 ) -> None:
     assert _run(tmp_path, response) == 2
     said = capsys.readouterr()
     assert said.out == "" and said.err.startswith("refused: ")
+
+
+def test_an_answer_that_counts_a_part_of_the_instances_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The runbook's query sums over everything but service, region and
+    revision. An answer whose series keep the instances' state apart can be of
+    the active ones alone, and an earlier revision's idle instance is in none."""
+    active = _response()
+    for entry in active["timeSeries"]:
+        entry["metric"]["labels"] = {"state": "active"}
+    assert _run(tmp_path, active) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and "not summed as the runbook's query sums" in said.err
+    # A zero is 0: one written otherwise is no count, whichever revision's it is.
+    before = _series("trusted-router", "us-east4", _revision("trusted-router", 6), 0)
+    assert _run(tmp_path, _response(before)) == 0
+    capsys.readouterr()
+    before["points"][0]["value"]["int64Value"] = "\uff10"
+    assert _run(tmp_path, _response(before)) == 2
+    assert "has a point without a count" in capsys.readouterr().err
+    # The answer is of production's project unless another is named.
+    other = _response()
+    for entry in other["timeSeries"]:
+        entry["resource"]["labels"]["project_id"] = "another-project"
+    assert _run(tmp_path, other) == 2
+    assert f"not of project '{instances_left.PROJECT}'" in capsys.readouterr().err
+    assert _run(tmp_path, other, more=("--project", "another-project")) == 0
+    capsys.readouterr()
+    assert _run(tmp_path, _response(), more=("--project", "")) == 2
+    assert "not of project ''" in capsys.readouterr().err
+    # No name is no project, also for an answer that names none.
+    for entry in other["timeSeries"]:
+        entry["resource"]["labels"]["project_id"] = ""
+    assert _run(tmp_path, other, more=("--project", "")) == 2
+    assert "not of project ''" in capsys.readouterr().err
 
 
 def test_a_point_with_a_fraction_of_a_second_is_read(tmp_path: Path) -> None:
@@ -347,9 +403,12 @@ def test_the_runbook_asks_for_what_this_reads() -> None:
     runbook = (Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-deploy.md").read_text(
         encoding="utf-8")
     step = runbook[runbook.index("**Gate: no instance with the setting on is left.**"):]
-    step = step[:step.index("7. Only then, and no sooner than two hours")]
+    step = step[:step.index("7. Only then, and no sooner than R,")]
     for label in ("service_name", "location", "revision_name"):
         assert f"aggregation.groupByFields=resource.labels.{label}" in step
+    assert step.count("aggregation.groupByFields=") == len(instances_left.SUMMED_BY) == 3
+    assert f"https://monitoring.googleapis.com/v3/projects/{instances_left.PROJECT}/timeSeries" in step
+    assert f'filter=metric.type="{instances_left.METRIC}" AND ' in step
     assert "aggregation.alignmentPeriod=60s" in step
     assert "aggregation.alignmentPeriod=600s" not in step
     assert "aggregation.perSeriesAligner=ALIGN_MAX" in step and "aggregation.crossSeriesReducer=REDUCE_SUM" in step

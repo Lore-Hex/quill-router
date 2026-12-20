@@ -27,7 +27,10 @@ settles, each with the time of its log entry before a tab:
 
 S is the start of a window. Every window from it to the one R is in counts.
 Each counts once, by the last of its lines that say `complete=true`, and one
-with no such line is missing. What is wrong is summed over them all. A day
+with no such line is missing. What is wrong is summed over them all, and of
+each window the worst that any of its lines shows for certain is what counts:
+a later line takes nothing back. A line is of a read that the comparer could
+make: ten minutes after its window's end, and not before. A day
 (`--day-end`) is 24 hours from S to E, both the start of a window; what there
 is of it, the settles compared and those timed, is of its own windows alone,
 and it has a thousand compared. A size (`--of N`, the marked rows that the
@@ -58,10 +61,13 @@ import json
 import re
 import sys
 from bisect import bisect_left
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 WINDOW_SECONDS = 600
+# fastpath/internal/service/service.go, Compare: the comparer reads a window
+# this long after its end, and not before.
+COMPARE_DELAY_SECONDS = 600
 WINDOW_MARK = "fastpath record compare: window_start="
 # fastpath/internal/auditor/compare.go, CompareSummaryLine: its fields, in order.
 COUNTS = (
@@ -115,6 +121,8 @@ WINDOW_IMMUTABLE = (
     "short", "short_load", "short_timed", "short_over_30s",
 )
 WINDOW_INCOMPLETE_MONOTONIC = tuple(name for name in WINDOW_IMMUTABLE if name != "p99_ms")
+# What a reading says of the settles that it timed, and of no other table.
+WINDOW_TIMES = ("timed", "untimed", "over_30s", "over_2m", "p99_ms", "max_ms")
 # A count that is a part of another, in every line.
 PARTS = (
     ("short_load", "short"), ("short_timed", "short"), ("short_timed", "timed"),
@@ -150,6 +158,8 @@ DAY_NEED = 1000
 HELD_BACK_NEED = 10
 # Cloud Monitoring: a whole answer says nothing under these.
 NOT_WHOLE = ("nextPageToken", "executionErrors", "unreachable")
+# The members of a time series of an answer.
+SERIES_MEMBERS = frozenset({"metric", "metricKind", "points", "resource", "valueType"})
 AGE_METRIC = "pubsub.googleapis.com/subscription/oldest_unacked_message_age"
 # docs/runbooks/fastpath-deploy.md: production project in the monitoring URL.
 AGE_PROJECT = "quill-cloud-proxy"
@@ -243,6 +253,8 @@ def read_windows(lines: Iterable[str]) -> dict[dt.datetime, list[tuple[str, dict
         start, end = instant(found["window_start"]), instant(found["window_end"])
         if window_of(start) != start or (end - start).total_seconds() != WINDOW_SECONDS:
             raise Refused(f"line {number}: not a window of ten minutes from a tenth minute")
+        if instant(at[:19] + "Z") < end + dt.timedelta(seconds=COMPARE_DELAY_SECONDS):
+            raise Refused(f"line {number}: written before its window could be read")
         # Relations held by fastpath/internal/auditor/compare.go on every line,
         # complete or incomplete:
         # 1. settlesOf and time: timed + untimed == settles.
@@ -343,6 +355,18 @@ def read_windows(lines: Iterable[str]) -> dict[dt.datetime, list[tuple[str, dict
 def _check_window_lines(window_start: dt.datetime, lines: Sequence[tuple[str, dict[str, Any]]]) -> None:
     """Hold every reading of one window to its immutable pack and short counts."""
     complete = [fields for _, fields in lines if fields["complete"]]
+    # The packs of a window are read in one order (store/compare.go, DonePacks),
+    # so two readings that stopped at as many settles timed the same ones.
+    stopped: dict[int, dict[str, Any]] = {}
+    for _, inc in lines:
+        if inc["complete"]:
+            continue
+        same = stopped.setdefault(inc["settles"], inc)
+        for name in WINDOW_TIMES:
+            if inc[name] != same[name]:
+                raise Refused(
+                    f"window {_stamp(window_start)}: incomplete lines of {inc['settles']} settles disagree on {name}"
+                )
     if not complete:
         return
     first = complete[0]
@@ -375,6 +399,10 @@ def _check_window_lines(window_start: dt.datetime, lines: Sequence[tuple[str, di
             raise Refused(f"window {stamp}: incomplete line has more on-time short settles than complete line")
         if inc["compared"] + inc["row_missing"] > first["settles"] - first["short"]:
             raise Refused(f"window {stamp}: incomplete line has more full settles than complete line allows")
+        # A reading that has seen as many late settles as the window has, has
+        # seen them all, and the slowest of the window is one of them.
+        if inc["over_30s"] == first["over_30s"] > 0 and inc["max_ms"] != first["max_ms"]:
+            raise Refused(f"window {stamp}: incomplete line with every late settle disagrees on max_ms")
         inc_timed = inc["timed"]
         if inc_timed == full_timed:
             for name in ("over_30s", "over_2m", "p99_ms", "max_ms"):
@@ -387,6 +415,20 @@ def _check_window_lines(window_start: dt.datetime, lines: Sequence[tuple[str, di
                 raise Refused(f"window {stamp}: incomplete line p99_ms exceeds what complete line allows")
             if inc_bucket < full_bucket and inc_target >= full_target:
                 raise Refused(f"window {stamp}: incomplete line p99_ms is lower than complete line allows")
+
+
+def established_late(fields: Mapping[str, Any]) -> int:
+    """The full records that a line shows for certain to have been ready after
+    30 seconds, whether the reading was complete or not. A reading times every
+    settle of a page before it says of any whether its record is short
+    (compare.go, read), so one that stopped can have timed settles that it has
+    not said that of: each of those is taken for a late short one, and what is
+    left of the late ones are full records. The packs and their records do
+    not change, so the window has at least as many as any of its lines shows."""
+    unsaid = (
+        fields["settles"] - fields["compared"] - fields["record_missing"] - fields["row_missing"] - fields["short"]
+    )
+    return max(0, fields["over_30s"] - fields["short_over_30s"] - unsaid)
 
 
 def close_windows(
@@ -417,6 +459,7 @@ def close_windows(
     missing: list[str] = []
     explain: list[dict[str, Any]] = []
     counted = 0
+    late = 0
     at = window_of(start)
     last = window_of(through)
     while at <= last:
@@ -428,6 +471,9 @@ def close_windows(
             most = max((fields[name] for _, fields in lines), default=0)
             if most:
                 explain.append({"window": _stamp(at), "field": name, "most": most})
+        # The gate goes by the line of the window that shows the most late:
+        # a later reading that calls them short ones takes nothing back.
+        late += max((established_late(fields) for _, fields in lines), default=0)
         if not complete:
             missing.append(_stamp(at))
         else:
@@ -441,7 +487,6 @@ def close_windows(
                 for name in in_day:
                     in_day[name] += counts[name]
         at += dt.timedelta(seconds=WINDOW_SECONDS)
-    late = sums["over_30s"] - sums["short_over_30s"]
     python_short = sums["short"] - sums["short_load"]
     whole = of if of is not None else in_day["timed"] - in_day["short_timed"]
     faults = [f"{len(missing)} windows have no complete line"] if missing else []
@@ -686,6 +731,9 @@ def close_age(data: Any, *, end: dt.datetime, project: str = AGE_PROJECT) -> dic
     for name in NOT_WHOLE:
         if data.get(name):
             raise Refused(f"the answer is not whole: it has {name}")
+    extra = sorted(set(data) - {"timeSeries", "unit", *NOT_WHOLE})
+    if extra:
+        raise Refused(f"the answer has {extra[0]}, which a whole answer of the query has not")
     series = data.get("timeSeries")
     if not isinstance(series, list) or len(series) != 1 or not isinstance(series[0], dict):
         raise Refused("the answer is not one time series")
@@ -702,6 +750,15 @@ def close_age(data: Any, *, end: dt.datetime, project: str = AGE_PROJECT) -> dic
         raise Refused("the time series is not of the auditor's subscription")
     if labels.get("project_id") != project:
         raise Refused(f"the time series is not of project {project!r}")
+    # The query names one subscription and sums nothing, so its series has
+    # these members, a metric with no label, and the resource's two.
+    if (
+        set(series[0]) != SERIES_MEMBERS
+        or set(metric) != {"type"}
+        or set(resource) != {"type", "labels"}
+        or set(labels) != {"project_id", "subscription_id"}
+    ):
+        raise Refused("the time series is not as the runbook's query gives it: it answers another question")
     # Cloud Monitoring declares metricKind "GAUGE" and valueType "INT64" for
     # pubsub.googleapis.com/subscription/oldest_unacked_message_age, and each
     # gauge point has startTime equal to endTime.

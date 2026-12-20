@@ -328,107 +328,24 @@ def test_the_script_stops_when_the_agents_collector_is_not_running(
     assert all(call.split()[-1] == _COLLECTOR for call in calls if call.startswith("systemctl ")), case
 
 
-# Exact boolean spellings accepted by Go's strconv.ParseBool.
-_GO_BOOL_TRUE = frozenset({"1", "t", "T", "TRUE", "true", "True"})
-_GO_BOOL_FALSE = frozenset({"0", "f", "F", "FALSE", "false", "False"})
-_FLAGS_VAR = re.compile(r"^\$(?:\{[a-z][a-z0-9_]*_flags\}|[a-z][a-z0-9_]*_flags)$")
-
-
-def _unit_flag_entries(script: str) -> list[tuple[str, str | None, str | None]]:
-    """Every flag the unit's ExecStart (and edge_flags) passes, in order, as
-    (name, separator, value) under Go's flag syntax."""
-    import shlex
-
-    lines = script.splitlines()
-    starts = [i for i, line in enumerate(lines) if re.match(r"^ExecStart=/opt/fastpath/fastpath(?:\s|$)", line)]
-    assert len(starts) == 1, starts
-    i = starts[0]
-    parts = [lines[i].removeprefix("ExecStart=")]
-    while parts[-1].endswith("\\"):
-        parts[-1] = parts[-1][:-1]
-        i += 1
-        assert i < len(lines), "ExecStart line continuation reaches end of script"
-        parts.append(lines[i])
-    raw_tokens = shlex.split(" ".join(parts))
-    assert raw_tokens and raw_tokens[0] == "/opt/fastpath/fastpath", raw_tokens
-
-    # Flags the script adds from the instance's metadata (the edge's) are
-    # the unit's too, on a node given them.
-    edge_tokens: list[str] = []
-    for line in lines:
-        matched = re.match(r"^\s*edge_flags=(.+)$", line)
-        if not matched:
-            continue
-        rhs = " ".join(shlex.split(matched.group(1), comments=True))
-        edge_tokens.extend(tok for tok in shlex.split(rhs) if tok not in ("$edge_flags", "${edge_flags}"))
-
-    tokens: list[str] = []
-    expanded_edge = False
-    for tok in raw_tokens[1:]:
-        if tok in ("$edge_flags", "${edge_flags}"):
-            tokens.extend(edge_tokens)
-            expanded_edge = True
-        else:
-            tokens.append(tok)
-    if edge_tokens and not expanded_edge:
-        tokens.extend(edge_tokens)
-
-    entries: list[tuple[str, str | None, str | None]] = []
-    idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if _FLAGS_VAR.match(tok):
-            idx += 1
-            continue
-        if tok == "--":
-            if idx + 1 < len(tokens):
-                raise ValueError(f"arguments after '--' in ExecStart: {tokens[idx + 1:]!r}")
-            break
-        if len(tok) < 2 or tok[0] != "-":
-            raise ValueError(f"unexpected argument in ExecStart: {tok!r}")
-        body = tok[2:] if tok[1] == "-" else tok[1:]
-        if not body or body[0] in ("-", "="):
-            raise ValueError(f"bad flag syntax in ExecStart: {tok!r}")
-        if "=" in body:
-            name, value = body.split("=", 1)
-            entries.append((name, "=", value))
-            idx += 1
-            continue
-        name = body
-        if idx + 1 < len(tokens) and not tokens[idx + 1].startswith("-") and not _FLAGS_VAR.match(tokens[idx + 1]):
-            entries.append((name, " ", tokens[idx + 1]))
-            idx += 2
-        else:
-            entries.append((name, None, None))
-            idx += 1
-    return entries
-
-
 def _unit_flags(script: str) -> set[str]:
     """The flags the unit's ExecStart passes the command."""
-    return {name for name, _, _ in _unit_flag_entries(script)}
-
-
-def _unit_bool_flag(script: str, name: str, *, default: bool = False) -> tuple[bool, int]:
-    """The effective value Go's flag parser ends with for boolean flag `name`
-    in the unit's ExecStart, and how many times the flag occurs. Raises
-    ValueError for any syntax or boolean spelling Go's flag package refuses."""
-    values: list[bool] = []
-    for flag_name, sep, raw in _unit_flag_entries(script):
-        if flag_name != name:
-            continue
-        if sep is None:
-            values.append(True)
-        elif sep == "=":
-            if raw in _GO_BOOL_TRUE:
-                values.append(True)
-            elif raw in _GO_BOOL_FALSE:
-                values.append(False)
-            else:
-                raise ValueError(f"invalid boolean value {raw!r} for -{name}")
-        else:
-            raise ValueError(f"boolean flag -{name} cannot take separate argument {raw!r}")
-    return (values[-1] if values else default), len(values)
+    lines = script.splitlines()
+    starts = [i for i, line in enumerate(lines) if line.startswith("ExecStart=/opt/fastpath/fastpath")]
+    assert len(starts) == 1, starts
+    flags: set[str] = set()
+    i = starts[0]
+    while lines[i].endswith("\\"):
+        i += 1
+        found = re.match(r"^\s*-([a-z][a-z-]*)", lines[i])
+        assert found, lines[i]
+        flags.add(found.group(1))
+    # Flags the script adds from the instance's metadata (the edge's) are
+    # the unit's too, on a node given them.
+    for line in lines:
+        if re.match(r"^\s*edge_flags=\"-", line):
+            flags.update(re.findall(r"(?:^|\s)-([a-z][a-z-]*)", line.split("=", 1)[1].strip().strip('"')))
+    return flags
 
 
 def _command_flags(source: str) -> set[str]:
@@ -470,90 +387,6 @@ def test_the_unit_passes_only_flags_the_pinned_release_takes() -> None:
     deploy = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
     assert "## A flag the unit passes" in deploy
     assert "two releases, and no flag" in " ".join(deploy.split())  # wherever its lines break
-
-
-@pytest.mark.parametrize(("args", "expected"), [
-    # Absent flag returns its default and zero occurrences.
-    ("-roles admission", (False, 0)),
-    ("-roles admission --", (False, 0)),
-    ("-roles admission -Write-Settles", (False, 0)),
-    # Bare flag and every true spelling Go's strconv.ParseBool accepts.
-    ("-roles admission -write-settles", (True, 1)),
-    ("-roles admission --write-settles", (True, 1)),
-    ("-roles admission -write-settles --", (True, 1)),
-    ("-roles admission -write-settles $snapshot_flags", (True, 1)),
-    ("-roles admission -write-settles=1", (True, 1)),
-    ("-roles admission -write-settles=t", (True, 1)),
-    ("-roles admission -write-settles=T", (True, 1)),
-    ("-roles admission -write-settles=TRUE", (True, 1)),
-    ("-roles admission -write-settles=true", (True, 1)),
-    ("-roles admission -write-settles=True", (True, 1)),
-    ("-roles admission --write-settles=true", (True, 1)),
-    ("-roles admission --write-settles=1", (True, 1)),
-    # Every false spelling Go's strconv.ParseBool accepts.
-    ("-roles admission -write-settles=0", (False, 1)),
-    ("-roles admission -write-settles=f", (False, 1)),
-    ("-roles admission -write-settles=F", (False, 1)),
-    ("-roles admission -write-settles=FALSE", (False, 1)),
-    ("-roles admission -write-settles=false", (False, 1)),
-    ("-roles admission -write-settles=False", (False, 1)),
-    ("-roles admission --write-settles=false", (False, 1)),
-    ("-roles admission --write-settles=0", (False, 1)),
-    # Multiple occurrences: last one wins and every occurrence is counted.
-    ("-roles admission \\\n  -write-settles \\\n  -write-settles=false", (False, 2)),
-    ("-roles admission -write-settles -write-settles=false", (False, 2)),
-    ("-roles admission \\\n  -write-settles=false \\\n  -write-settles", (True, 2)),
-    ("-roles admission -write-settles -write-settles=0 --write-settles=T", (True, 3)),
-    ("-roles admission -write-settles -write-settles", (True, 2)),
-])
-def test_unit_bool_flag_follows_go_flag_rules(args: str, expected: tuple[bool, int]) -> None:
-    """Boolean flag parsing matches Go's flag package and strconv.ParseBool."""
-    unit = f"[Service]\nExecStart=/opt/fastpath/fastpath {args}\nKillSignal=SIGTERM\n"
-    assert _unit_bool_flag(unit, "write-settles") == expected
-
-
-def test_unit_bool_flag_reads_default_and_edge_overrides() -> None:
-    """Absent flags return the given default, and edge_flags overrides in place."""
-    unit = "[Service]\nExecStart=/opt/fastpath/fastpath \\\n  -roles admission\nKillSignal=SIGTERM\n"
-    assert _unit_bool_flag(unit, "compare-records", default=True) == (True, 0)
-    overridden = (
-        'edge_flags="-edge-address $x:8081 -write-settles=false"\n'
-        "[Service]\nExecStart=/opt/fastpath/fastpath \\\n  -write-settles \\\n  -roles admission $edge_flags\n"
-    )
-    assert _unit_bool_flag(overridden, "write-settles") == (False, 2)
-    assert _unit_flags(overridden) == {"write-settles", "roles", "edge-address"}
-    inline = "[Service]\nExecStart=/opt/fastpath/fastpath --roles=admission -allowance-tier2 10000000 -write-settles\n"
-    assert _unit_flags(inline) == {"roles", "allowance-tier2", "write-settles"}
-
-
-@pytest.mark.parametrize("args", [
-    "-roles admission -write-settles=",
-    "-roles admission -write-settles=yes",
-    "-roles admission -write-settles=no",
-    "-roles admission -write-settles=on",
-    "-roles admission -write-settles=off",
-    "-roles admission -write-settles=2",
-    "-roles admission -write-settles=tRuE",
-    "-roles admission -write-settles=fAlSe",
-    '-roles admission "-write-settles= true"',
-    "-roles admission -write-settles=true=false",
-    "-roles admission -write-settles=bogus -write-settles=true",
-    "-roles admission ---write-settles",
-    "-roles admission ---write-settles=true",
-    "-roles admission -=true",
-    "-roles admission --=true",
-    "-roles admission -write-settles false",
-    "-roles admission -write-settles true",
-    "-roles admission -- -write-settles",
-    "-roles admission -write-settles -- -write-settles=false",
-    "-roles admission - -write-settles",
-    "-roles admission extra -write-settles",
-])
-def test_unit_bool_flag_refuses_invalid_go_flag_syntax(args: str) -> None:
-    """Any spelling or flag syntax Go's flag package or fastpath refuses is a fault."""
-    unit = f"[Service]\nExecStart=/opt/fastpath/fastpath {args}\nKillSignal=SIGTERM\n"
-    with pytest.raises(ValueError):
-        _unit_bool_flag(unit, "write-settles")
 
 
 _SNAPSHOT_ATTRIBUTES = (
