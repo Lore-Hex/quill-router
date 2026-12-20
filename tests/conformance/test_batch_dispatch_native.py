@@ -24,7 +24,7 @@ from trusted_router.services.batch_booking import Booking, consume_held, route_d
 from trusted_router.services.batch_dispatch import DISPATCH_KIND, _dispatch_key
 from trusted_router.services.batch_runs import RunRefused
 from trusted_router.storage_codec import json_body
-from trusted_router.storage_gcp_counter_dml import insert_entity_dml
+from trusted_router.storage_gcp_counter_dml import insert_entity_dml_at
 
 pytestmark = pytest.mark.xdist_group("conformance-spanner-emulator")
 
@@ -107,7 +107,9 @@ def test_single_dispatch_across_native_sessions(isolated_draft, backend):
             resolve=lambda current, saved: (hold, until) if current is tx and saved is booking else None,
         ):
             return False
-        insert_entity_dml(tx, pt, *accounting, json_body({"nonce": item.nonce}))
+        insert_entity_dml_at(
+            tx, pt, *accounting, json_body({"nonce": item.nonce}), datetime.fromtimestamp(now, UTC),
+        )
         return True
 
     with emulator_store(isolated_draft) as first:
