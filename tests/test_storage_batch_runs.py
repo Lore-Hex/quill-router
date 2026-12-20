@@ -722,3 +722,352 @@ class TestRunTransactions(unittest.TestCase):
         self.assertRaises(RunRefused, self.close, record=partial)
         self.assertEqual(self.db.rows, before)
         self.assertEqual(self.check(), 18)
+
+    def check_pinned(
+        self,
+        job: Job | None = None,
+        shape: br.Shape = _MANAGED,
+        digest: str | None = "1" * 64,
+        boot: str = _BOOT,
+        seq: int = 1,
+        api: br.BatchRuns | None = None,
+        lease: int = 40,
+        record: Callable[[_Transaction, int], bool] = lambda tx, end: True,
+    ) -> int:
+        return (api or self.api).authorize(
+            job or self.job, shape, boot_id=boot, sequence=seq,
+            lease_until=lease, record_grant=record, record_digest=digest,
+        )
+
+    def test_pinned_reserve_restart_recovery_and_authorize(self) -> None:
+        digest = "1" * 64
+        self.assertTrue(issubclass(br.PinnedAdmission, br.Admission))
+        self.assertRaises(TypeError, br.PinnedAdmission, br.Reservation(self.job), _MANAGED)
+        for bad in ("", "0" * 64, "A" * 64, "1" * 63, "1" * 65, "g" * 64, None, 123, True):
+            with self.subTest(bad=bad):
+                self.assertRaises(
+                    RunRefused, br.PinnedAdmission, br.Reservation(self.job), _MANAGED, bad
+                )
+                self.assertRaises(
+                    RunRefused, self.api.reserve_pinned, self.job, _MANAGED, record_digest=bad
+                )
+        self.assertRaises(
+            RunRefused, br.PinnedAdmission, br.Reservation(self.pool), _POOL, digest
+        )
+
+        self.db.lose_response = True
+        self.assertRaises(
+            OSError, self.api.reserve_pinned, self.job, _MANAGED, record_digest=digest
+        )
+        self.assertEqual(self.counters(), (11, 1, self.job.body_bytes))
+        raw = json.loads(self.db.rows[_batch(self.job)])
+        self.assertEqual(raw["v"], 2)
+        self.assertRaises(RunRefused, br._Record, **raw)
+        self.assertEqual(raw["value"]["record_digest"], digest)
+        self.assertRaises(RunRefused, br._decode, br.Admission, raw["value"])
+
+        before = self.db.rows.copy()
+        fresh = br.BatchRuns(self.db, "example", _OWNER, lambda tx: self.now)
+        receipt = fresh.reserve_pinned(self.job, _MANAGED, record_digest=digest)
+        self.assertIs(type(receipt), br.PinnedAdmission)
+        self.assertEqual(receipt.reservation.job, self.job)
+        self.assertEqual(receipt.shape, _MANAGED)
+        self.assertEqual(receipt.record_digest, digest)
+        self.assertEqual(self.db.rows, before)
+        self.assertEqual(self.counters(), (11, 1, self.job.body_bytes))
+        self.assertNotIn(_OWNER, repr(receipt))
+        self.assertNotIn(digest, repr(receipt))
+
+        recovered = fresh.recover_pinned(self.job, _MANAGED)
+        self.assertEqual(recovered, receipt)
+        self.assertIs(type(recovered), br.PinnedAdmission)
+        self.assertEqual(self.db.rows, before)
+        self.assertEqual(fresh.lookup(self.job.batch_id), receipt)
+
+        self.now = 35
+        self.assertEqual(fresh.recover_pinned(self.job, _MANAGED), receipt)
+        self.assertRaises(
+            RunRefused, fresh.reserve_pinned, self.job, _MANAGED, record_digest=digest
+        )
+        self.now = 10
+
+        grant = ("grant", self.job.batch_id)
+
+        def stage(tx: _Transaction, end: int) -> bool:
+            tx.writes[grant] = str(end)
+            return True
+
+        self.assertRaises(RunRefused, self.check_pinned, digest=digest, record=stage)
+        self.assertNotIn(grant, self.db.rows)
+        self.api.issue(_BINDING, _BOOT, 1, 18)
+        self.assertEqual(self.check_pinned(digest=digest, api=fresh, record=stage), 18)
+        self.assertEqual(self.db.rows[grant], "18")
+
+        self.now = 40
+        self.assertRaises(RunRefused, fresh.recover_pinned, self.job, _MANAGED)
+        self.assertRaises(RunRefused, self.check_pinned, digest=digest, api=fresh)
+
+    def test_pinned_crossing_and_pool_refusal(self) -> None:
+        digest = "1" * 64
+        other_digest = "2" * 64
+        self.api.issue(_BINDING, _BOOT, 1, 18)
+
+        def refused(tx: _Transaction, end: int) -> bool:
+            self.fail("refused authorization reached grant callback")
+
+        unpinned = self.api.reserve(self.job, _MANAGED)
+        self.assertIs(type(unpinned), br.Admission)
+        raw = json.loads(self.db.rows[_batch(self.job)])
+        self.assertEqual(set(raw["value"]), {"reservation", "shape"})
+        self.assertRaises(
+            RunRefused, self.api.reserve_pinned, self.job, _MANAGED, record_digest=digest
+        )
+        self.assertRaises(RunRefused, self.api.recover_pinned, self.job, _MANAGED)
+        self.assertRaises(
+            RunRefused, self.check_pinned, self.job, _MANAGED, digest, record=refused
+        )
+        self.assertEqual(self.check(), 18)
+
+        shape2 = replace(_MANAGED, job="s2")
+        job2 = _job(shape2, suffix="2")
+        self.approve(job2, shape2)
+        pinned = self.api.reserve_pinned(job2, shape2, record_digest=digest)
+        self.assertIs(type(pinned), br.PinnedAdmission)
+        self.assertRaises(RunRefused, self.api.reserve, job2, shape2)
+        self.assertRaises(
+            RunRefused, self.api.reserve_pinned, job2, shape2, record_digest=other_digest
+        )
+        self.assertRaises(RunRefused, self.check, job2, shape2, record=refused)
+        self.assertRaises(
+            RunRefused, self.check_pinned, job2, shape2, None, record=refused
+        )
+        self.assertRaises(
+            RunRefused, self.check_pinned, job2, shape2, other_digest, record=refused
+        )
+        self.assertEqual(self.check_pinned(job2, shape2, digest), 18)
+        self.assertEqual(
+            self.counters(), (22, 2, self.job.body_bytes + job2.body_bytes)
+        )
+
+        self.assertRaises(
+            RunRefused, self.api.reserve_pinned, self.pool, _POOL, record_digest=digest
+        )
+        self.assertRaises(RunRefused, self.api.recover_pinned, self.pool, _POOL)
+        self.assertNotIn(_batch(self.pool), self.db.rows)
+        self.api.reserve(self.pool, _POOL)
+        self.assertRaises(
+            RunRefused, self.api.reserve_pinned, self.pool, _POOL, record_digest=digest
+        )
+        self.assertRaises(RunRefused, self.api.recover_pinned, self.pool, _POOL)
+        self.assertRaises(
+            RunRefused, self.check_pinned, self.pool, _POOL, digest, record=refused
+        )
+        self.assertEqual(self.check(self.pool, _POOL), 18)
+        self.assertEqual(
+            self.counters(),
+            (123, 3, self.job.body_bytes + job2.body_bytes + self.pool.body_bytes),
+        )
+
+    def test_pinned_changed_digest_race_and_wrong_work(self) -> None:
+        digest_a = "1" * 64
+        digest_b = "2" * 64
+        self.api.issue(_BINDING, _BOOT, 1, 18)
+
+        def refused(tx: _Transaction, end: int) -> bool:
+            self.fail("refused authorization reached grant callback")
+
+        self.db.interleave = lambda: self.api.reserve_pinned(
+            self.job, _MANAGED, record_digest=digest_a
+        )
+        self.assertRaises(
+            RunRefused, self.api.reserve_pinned, self.job, _MANAGED, record_digest=digest_b
+        )
+        self.assertEqual(self.db.conflicts, 1)
+        self.assertEqual(self.counters(), (11, 1, self.job.body_bytes))
+        self.assertEqual(self.api.recover_pinned(self.job, _MANAGED).record_digest, digest_a)
+
+        shape2 = replace(_MANAGED, job="s2")
+        job2 = _job(shape2, suffix="2")
+        self.approve(job2, shape2)
+        self.db.interleave = lambda: self.api.reserve_pinned(
+            job2, shape2, record_digest=digest_a
+        )
+        raced = self.api.reserve_pinned(job2, shape2, record_digest=digest_a)
+        self.assertEqual(self.db.conflicts, 2)
+        self.assertEqual(raced.record_digest, digest_a)
+        self.assertEqual(self.counters(), (22, 2, self.job.body_bytes + job2.body_bytes))
+
+        for wrong_job, wrong_shape in (
+            (replace(self.job, quantity=10), _MANAGED),
+            (_job(suffix="9"), _MANAGED),
+            (replace(self.job, binding=replace(_BINDING, generation=2)), _MANAGED),
+            (self.job, replace(_MANAGED, phase="cool")),
+            (self.job, shape2),
+            (self.job, _POOL),
+        ):
+            with self.subTest(job=wrong_job.batch_id, shape=wrong_shape.job):
+                self.assertRaises(RunRefused, self.api.recover_pinned, wrong_job, wrong_shape)
+                self.assertRaises(
+                    RunRefused, self.check_pinned, wrong_job, wrong_shape, digest_a,
+                    record=refused,
+                )
+
+        for other_api in (
+            br.BatchRuns(self.db, "different", _OWNER, lambda tx: self.now),
+            br.BatchRuns(self.db, "example", "e" * 64, lambda tx: self.now),
+        ):
+            self.assertRaises(RunRefused, other_api.recover_pinned, self.job, _MANAGED)
+            self.assertRaises(
+                RunRefused, self.check_pinned, self.job, _MANAGED, digest_a,
+                api=other_api, record=refused,
+            )
+
+        for bad in ("", "0" * 64, "A" * 64, "1" * 63, "1" * 65, 123, True):
+            with self.subTest(bad=bad):
+                self.assertRaises(
+                    RunRefused, self.check_pinned, self.job, _MANAGED, bad, record=refused
+                )
+
+    def test_pinned_malformed_saved_and_missing_pin(self) -> None:
+        digest = "1" * 64
+        self.api.reserve_pinned(self.job, _MANAGED, record_digest=digest)
+        self.api.reserve(self.pool, _POOL)
+        self.api.issue(_BINDING, _BOOT, 1, 18)
+
+        def refused_grant(tx: _Transaction, end: int) -> bool:
+            self.fail("malformed record reached grant callback")
+
+        def refused_close(tx: _Transaction) -> bool:
+            self.fail("malformed record reached completion callback")
+
+        saved_row = self.db.rows[_batch(self.job)]
+        cases: list[tuple[str, str]] = []
+
+        missing_pin = json.loads(saved_row)
+        del missing_pin["value"]["record_digest"]
+        cases.append(("missing_pin", json_body(missing_pin)))
+
+        for bad in (None, "", "0" * 64, "A" * 64, "1" * 63, "1" * 65, 123, True):
+            mutated = json.loads(saved_row)
+            mutated["value"]["record_digest"] = bad
+            cases.append((f"bad_digest_{bad!r}", json_body(mutated)))
+
+        extra = json.loads(saved_row)
+        extra["value"]["extra"] = 1
+        cases.append(("extra_field", json_body(extra)))
+
+        partial = json.loads(saved_row)
+        del partial["value"]["shape"]
+        cases.append(("missing_shape", json_body(partial)))
+
+        for version in (1, 3, True, 2.0):
+            wrong_v = json.loads(saved_row)
+            wrong_v["v"] = version
+            cases.append((f"wrong_v_{version!r}", json_body(wrong_v)))
+
+        for label, raw in cases:
+            with self.subTest(case=label):
+                self.db.rows[_batch(self.job)] = raw
+                self.assertRaises(RunRefused, self.api.recover_pinned, self.job, _MANAGED)
+                self.assertRaises(
+                    RunRefused, self.api.reserve_pinned, self.job, _MANAGED, record_digest=digest
+                )
+                self.assertRaises(
+                    RunRefused, self.check_pinned, self.job, _MANAGED, digest,
+                    record=refused_grant,
+                )
+                self.assertRaises(RunRefused, self.api.reserve, self.job, _MANAGED)
+                self.assertRaises(RunRefused, self.check, record=refused_grant)
+                self.assertRaises(RunRefused, self.api.lookup, self.job.batch_id)
+                self.assertRaises(RunRefused, self.api.reconcile, _BINDING, self.job.batch_id)
+                self.assertRaises(
+                    RunRefused, self.close, self.job, _MANAGED, record=refused_close
+                )
+                self.db.rows[_batch(self.job)] = saved_row
+
+        del self.db.rows[_batch(self.job)]
+        self.assertRaises(RunRefused, self.api.recover_pinned, self.job, _MANAGED)
+        self.assertRaises(
+            RunRefused, self.check_pinned, self.job, _MANAGED, digest, record=refused_grant
+        )
+        self.db.rows[_batch(self.job)] = saved_row
+
+        pool_saved = self.db.rows[_batch(self.pool)]
+        pool_pinned = json.loads(pool_saved)
+        pool_pinned["v"] = 2
+        pool_pinned["value"]["record_digest"] = digest
+        self.db.rows[_batch(self.pool)] = json_body(pool_pinned)
+        self.assertRaises(RunRefused, self.api.lookup, self.pool.batch_id)
+        self.assertRaises(RunRefused, self.api.reconcile, _BINDING, self.pool.batch_id)
+        self.assertRaises(RunRefused, self.check, self.pool, _POOL, record=refused_grant)
+        self.assertRaises(RunRefused, self.close, self.pool, _POOL, record=refused_close)
+        self.db.rows[_batch(self.pool)] = pool_saved
+        self.assertEqual(self.check_pinned(self.job, _MANAGED, digest), 18)
+
+    def test_pinned_close_preserves_pin_and_stopped_refusal(self) -> None:
+        digest = "1" * 64
+        other_digest = "2" * 64
+        shape2 = replace(_MANAGED, job="s2")
+        job2 = _job(shape2, suffix="2")
+        self.approve(job2, shape2)
+        self.api.reserve_pinned(self.job, _MANAGED, record_digest=digest)
+        self.api.reserve_pinned(job2, shape2, record_digest=other_digest)
+        self.api.issue(_BINDING, _BOOT, 1, 18)
+
+        def refused_grant(tx: _Transaction, end: int) -> bool:
+            self.fail("refused authorization reached grant callback")
+
+        def refused_close(tx: _Transaction) -> bool:
+            self.fail("replay closure invoked completion callback")
+
+        closed = self.close(self.job, _MANAGED)
+        self.assertIs(type(closed), br.PinnedAdmission)
+        self.assertTrue(closed.reservation.closed)
+        self.assertEqual(closed.record_digest, digest)
+        self.assertEqual(
+            json.loads(self.db.rows[_batch(self.job)])["value"]["record_digest"], digest
+        )
+        replayed = self.close(self.job, _MANAGED, record=refused_close)
+        self.assertEqual(replayed, closed)
+        self.assertIs(type(replayed), br.PinnedAdmission)
+        self.assertEqual(self.counters(), (22, 1, job2.body_bytes))
+        self.assertRaises(RunRefused, self.api.recover_pinned, self.job, _MANAGED)
+        self.assertRaises(
+            RunRefused, self.api.reserve_pinned, self.job, _MANAGED, record_digest=digest
+        )
+        self.assertRaises(
+            RunRefused, self.check_pinned, self.job, _MANAGED, digest, record=refused_grant
+        )
+        self.assertEqual(
+            self.api.reconcile(_BINDING, self.job.batch_id),
+            br.History(self.job, _MANAGED, True),
+        )
+
+        self.api.halt(_BINDING)
+        self.assertRaises(RunRefused, self.api.recover_pinned, job2, shape2)
+        self.assertRaises(
+            RunRefused, self.api.reserve_pinned, job2, shape2, record_digest=other_digest
+        )
+        self.assertRaises(
+            RunRefused, self.check_pinned, job2, shape2, other_digest, record=refused_grant
+        )
+        self.assertEqual(
+            self.api.reconcile(_BINDING, job2.batch_id),
+            br.History(job2, shape2, False),
+        )
+
+        del self.db.rows[_POLICY]
+        self.db.lose_response = True
+        self.assertRaises(OSError, self.close, job2, shape2)
+        raw2 = json.loads(self.db.rows[_batch(job2)])["value"]
+        self.assertIs(raw2["reservation"]["closed"], True)
+        self.assertEqual(raw2["record_digest"], other_digest)
+        self.assertEqual(self.counters(), (22, 0, 0))
+        replayed2 = self.close(job2, shape2, record=refused_close)
+        self.assertIs(type(replayed2), br.PinnedAdmission)
+        self.assertTrue(replayed2.reservation.closed)
+        self.assertEqual(replayed2.record_digest, other_digest)
+        self.assertEqual(
+            self.api.reconcile(_BINDING, job2.batch_id),
+            br.History(job2, shape2, True),
+        )
