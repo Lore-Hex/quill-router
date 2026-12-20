@@ -103,9 +103,11 @@ func (s *fakeSettles) WriteSettles(_ context.Context, won []store.WonSettle) (st
 	out := store.SettleWrites{Missed: s.missed}
 	for _, w := range won {
 		result := store.SettleResult{Done: store.SettleWritten}
+		// The row's says of a stream that had no heartbeat that it had 0.
+		unbeaten := func(payload string) string { return strings.Replace(payload, `"heartbeat_seq":0,`, "", 1) }
 		if row := s.auths[w.Row]; row.Settled && row.FinalizationOutcome == text("settled") &&
 			row.FinalizedCostMicrodollars.Int64 == w.Winner.Charge &&
-			(row.LeaseMark.Valid && row.Payload.StringVal == w.Payload || !row.LeaseMark.Valid && w.Unwritable != store.QuarantineNotItsRow) {
+			(row.LeaseMark.Valid && unbeaten(row.Payload.StringVal) == w.Payload || !row.LeaseMark.Valid && w.Unwritable != store.QuarantineNotItsRow) {
 			result = store.SettleResult{Done: store.SettleAlready}
 		} else if w.Rows == nil {
 			result = store.SettleResult{Done: store.SettleQuarantined, Reason: w.Unwritable}
