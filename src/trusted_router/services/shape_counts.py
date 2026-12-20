@@ -352,10 +352,12 @@ class RunningTotals:
     with `last=1` when the server has drained. A reader takes the difference of
     two lines, never their sum. One that arrived and has no end in a line was in
     flight then. A process whose lines stop without that last one has counts that
-    nothing tells of."""
+    nothing tells of. So one that compares (`on`) writes its line though it has
+    counted nothing yet: an idle one that drained is told from one that was ended."""
 
     def __init__(self, metric: str) -> None:
         self.metric = metric
+        self.on = False
         self.last = False
         self._lock = threading.Lock()
         self._totals: dict[str, int] = {}
@@ -371,11 +373,13 @@ class RunningTotals:
             return dict(self._totals)
 
     def flush(self) -> None:
-        """Write the one line, if there is anything to tell of. The flusher's to call."""
-        # The time before the totals: what they do not have came after it.
-        last, at_ms = self.last, time.time_ns() // 1_000_000
-        totals = self.totals()
-        if totals:
+        """Write the one line, if this process compares or has counted anything.
+        The flusher's to call."""
+        # The time and the totals under the lock that a count takes: none comes
+        # between the two, so a line has exactly what was counted by its time.
+        with self._lock:
+            last, at_ms, totals = self.last, time.time_ns() // 1_000_000, dict(self._totals)
+        if self.on or totals:
             emit(
                 f"{PREFIX}metric={self.metric} process={PROCESS} last={int(last)} "
                 f"at_ms={at_ms} totals={json.dumps(totals, separators=(',', ':'))}\n"
@@ -385,7 +389,7 @@ class RunningTotals:
         """Forget everything (a test's to call)."""
         with self._lock:
             self._totals = {}
-        self.last = False
+        self.on = self.last = False
 
 
 class _Passes:

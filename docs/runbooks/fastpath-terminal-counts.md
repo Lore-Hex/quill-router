@@ -223,7 +223,8 @@ Not counted (in no line): requests rejected by `GatewayHeartbeatRequest`
 body validation (400), requests that fail the initial internal gateway
 credential check (`require_internal_gateway`, 401/403), and requests
 that abort on a storage or unexpected error before a verdict is reached
-(`heartbeat_rules`, below, has those as `failed`).
+(`heartbeat_rules`, below, has those as `failed`, but for a stream that no owner
+has: its row was read, so it is `not_leased` there whatever came after).
 Gateway boot-auth failures on an existing authorization row happen after
 the initial credential check and are counted as
 `refused.python.boot_not_accepted`.
@@ -243,7 +244,8 @@ While the owner's rules are compared with the row's
 sections 5.2 and 8, step 12's gate), each process also writes, once a minute,
 what its heartbeats came to since it started. Unlike the lines above, this one is
 whole each time, so the next one has what a lost one had. It is no addition to the
-one before it.
+one before it. It is written though no heartbeat has come (`totals={}`): a process
+that says nothing was not serving, or was ended by force.
 
 ```text
 INFO trusted_router.services.shape_counts metric=heartbeat_rules process=<hex> last=<0|1> at_ms=<epoch> totals={"arrived":<n>,"<word>":<n>,...}

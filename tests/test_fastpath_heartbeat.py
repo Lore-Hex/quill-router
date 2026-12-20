@@ -1660,6 +1660,7 @@ def test_route_check_raises_todays_refusal_when_client_fails_answers_nonsense_or
     _beat(private, boot, _raw(1, output_tokens=20), on)
 
     check_calls = [0]
+    asked: list[dict[str, Any]] = []
     if case == "missing_client":
         _use(monkeypatch, None)
     elif case == "lookup_raises":
@@ -1679,8 +1680,7 @@ def test_route_check_raises_todays_refusal_when_client_fails_answers_nonsense_or
     else:
         def handle(request: httpx.Request) -> httpx.Response:
             check_calls[0] += 1
-            body = json.loads(request.content)
-            assert body["Check"] is True and body["Running"] == 0 and "Basis" not in body
+            asked.append(json.loads(request.content))
             if case == "bad_json":
                 return httpx.Response(200, content=b"not json")
             if case == "malformed_hold":
@@ -1715,6 +1715,10 @@ def test_route_check_raises_todays_refusal_when_client_fails_answers_nonsense_or
     ])
     if case not in {"missing_client", "lookup_raises"}:
         assert check_calls[0] == 1
+    # Here, and not where the client would take it for a failure of its own.
+    for body in asked:
+        assert body["Check"] is True and body["Running"] == 0 and "Basis" not in body
+    assert len(asked) == (0 if case in {"missing_client", "lookup_raises", "client_raises"} else 1)
 
 
 def test_route_with_rules_on_asks_nobody_on_pricing_or_budget_refusal(
@@ -1918,29 +1922,39 @@ def test_a_heartbeat_counts_once_and_not_while_the_rules_are_off(caplog: pytest.
     assert [m.split()[3:5] for m in _apart(caplog)] == [["number=1", "authorization_id=gwa-a"], ["number=2", "authorization_id=gwa-b"]]
 
 
-def test_a_heartbeat_whose_caller_goes_as_its_end_is_said_has_one_end(monkeypatch: pytest.MonkeyPatch) -> None:
+class _BothAtOnce:
+    """A lock that neither of two callers has before both have come for it."""
+
+    def __init__(self) -> None:
+        self._lock, self._both = threading.Lock(), threading.Barrier(2)
+
+    def __enter__(self) -> None:
+        self._both.wait(HANG_GUARD_SECONDS)
+        self._lock.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self._lock.release()
+
+
+def test_a_heartbeat_whose_caller_goes_as_its_end_is_said_has_one_end() -> None:
     """The route says `failed` of one whose caller has gone, while its thread may
-    be saying what it came to."""
-    saying, go_on = threading.Event(), threading.Event()
-    add = shape_counts.HEARTBEAT_RULES.add
-
-    def slowly(name: str) -> int:
-        if name == "same":
-            saying.set()
-            assert go_on.wait(HANG_GUARD_SECONDS)
-        return add(name)
-
-    monkeypatch.setattr(shape_counts.HEARTBEAT_RULES, "add", slowly)
+    be saying what it came to. Neither has looked whether it has an end by the
+    time that both are there to say one."""
     one = shape_counts.Compared(on=True)
-    worker = threading.Thread(target=one.came_to, args=("same",))
-    worker.start()
-    assert saying.wait(HANG_GUARD_SECONDS)
-    # The other cannot count it now: the first has it.
-    assert not one._lock.acquire(blocking=False)
-    go_on.set()
-    worker.join(HANG_GUARD_SECONDS)
-    assert one.came_to("failed") == 0 and one.end == "same"
-    assert shape_counts.HEARTBEAT_RULES.totals() == {"same": 1}
+    one._lock = _BothAtOnce()  # type: ignore[assignment]
+    numbers: dict[str, int] = {}
+
+    def say(word: str) -> None:
+        numbers[word] = one.came_to(word)
+
+    callers = [threading.Thread(target=say, args=(word,)) for word in ("same", "failed")]
+    for caller in callers:
+        caller.start()
+    for caller in callers:
+        caller.join(HANG_GUARD_SECONDS)
+        assert not caller.is_alive()
+    assert sorted(numbers.values()) == [0, 1] and numbers[one.end] == 1
+    assert shape_counts.HEARTBEAT_RULES.totals() == {one.end: 1}
 
 
 @pytest.mark.parametrize("seq, status, end", [(1, 200, "differs"), (2, 409, "no_verdict")])
