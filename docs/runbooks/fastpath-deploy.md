@@ -1209,7 +1209,7 @@ loses. So, only if one has to go back, and in this order:
      --data-urlencode 'filter=metric.type="run.googleapis.com/container/instance_count" AND resource.labels.service_name=one_of("trusted-router","trusted-router-settle-drain")' \
      --data-urlencode "interval.startTime=$START" \
      --data-urlencode "interval.endTime=$END" \
-     --data-urlencode 'aggregation.alignmentPeriod=600s' \
+     --data-urlencode 'aggregation.alignmentPeriod=60s' \
      --data-urlencode 'aggregation.perSeriesAligner=ALIGN_MAX' \
      --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
      --data-urlencode 'aggregation.groupByFields=resource.labels.service_name' \
@@ -1219,14 +1219,16 @@ loses. So, only if one has to go back, and in this order:
    ```
 
    with the time that the last deploy ended in place of the one here. The two
-   ends are of one reading of the clock, ten minutes apart, and the command
-   refuses a shorter time, an answer of another metric, and a point outside
-   it. It exits 0 and lists nothing `left`. An instance of a revision before is
-   named, and so is one of a service or region that the loop printed no line
-   for: wait, and read again. An answer that is not whole (another page, an
-   error of the query's, a place that it could not reach, a point without a
-   count) is refused, and shows nothing: an instance that it left out is not
-   one that is gone.
+   ends are of one reading of the clock, ten minutes apart. The answer has a
+   count for each minute. The command refuses an answer in which some minute of
+   the ten has no count of a revision that serves (it is an answer to another
+   question), as well as a shorter time, an answer of another metric, and a
+   point outside the ten minutes. It exits 0 and lists nothing `left`. An
+   instance of a revision before is named, and so is one of a service or region
+   that the loop printed no line for: wait, and read again. An answer that is
+   not whole (another page, an error of the query's, a place that it could not
+   reach, a point without a count) is refused, and shows nothing: an instance
+   that it left out is not one that is gone.
 
    Then run the loop of step 3 once more, into `serving-after.txt`, and
    compare: `cmp serving.txt serving-after.txt` says nothing, and every line

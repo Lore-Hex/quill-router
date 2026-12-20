@@ -38,20 +38,33 @@ def _revision(service: str, number: int = 7) -> str:
     return f"{service}-{number:05d}-abc"
 
 
-def _series(service: str, region: str, revision: str, *counts: int) -> dict[str, Any]:
+def _point(when: dt.datetime, count: int) -> dict[str, Any]:
+    stamp = _z(when)
+    return {"interval": {"startTime": stamp, "endTime": stamp}, "value": {"int64Value": str(count)}}
+
+
+def _series(
+    service: str, region: str, revision: str, *counts: int, end: dt.datetime = END,
+) -> dict[str, Any]:
     return {
         "metric": {"type": "run.googleapis.com/container/instance_count"},
+        "metricKind": "GAUGE",
+        "valueType": "INT64",
         "resource": {"type": "cloud_run_revision", "labels": {
             "service_name": service, "location": region, "revision_name": revision}},
-        "points": [
-            {"interval": {"startTime": _z(END), "endTime": _z(END)}, "value": {"int64Value": str(count)}}
-            for count in counts
-        ],
+        "points": [_point(end - dt.timedelta(minutes=k), count) for k, count in enumerate(counts)],
     }
 
 
-def _response(*more: dict[str, Any]) -> dict[str, Any]:
-    return {"timeSeries": [*(_series(service, region, _revision(service), 2) for service, region in PLACES), *more]}
+def _response(*more: dict[str, Any], minutes: int = 10, end: dt.datetime = END) -> dict[str, Any]:
+    counts = (2,) * minutes
+    return {
+        "timeSeries": [
+            *(_series(service, region, _revision(service), *counts, end=end) for service, region in PLACES),
+            *more,
+        ],
+        "unit": "1",
+    }
 
 
 SERVING = "".join(f"{service}/{region} {_revision(service)} ['false']\n" for service, region in PLACES)
@@ -74,14 +87,32 @@ def test_only_the_serving_revisions_have_instances(tmp_path: Path, capsys: pytes
     # A revision before that has none left is in the answer with 0, and is no fault.
     assert _run(tmp_path, _response(_series("trusted-router", "us-east4", _revision("trusted-router", 6), 0))) == 0
     assert json.loads(capsys.readouterr().out) == {"faults": [], "left": [], "serving": 5}
+    # A ten-minute interval on non-zero seconds expects end minus 0..9 minutes.
+    odd_start = dt.datetime(2026, 12, 21, 13, 26, 26, tzinfo=dt.UTC)
+    odd_end = odd_start + dt.timedelta(minutes=10)
+    assert _run(
+        tmp_path, _response(end=odd_end), after=odd_start, start=odd_start, end=odd_end,
+        now=odd_end + dt.timedelta(minutes=5),
+    ) == 0
+    assert json.loads(capsys.readouterr().out) == {"faults": [], "left": [], "serving": 5}
 
 
 def test_an_instance_of_a_revision_before_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     old = _revision("trusted-router-settle-drain", 6)
-    assert _run(tmp_path, _response(_series("trusted-router-settle-drain", "us-central1", old, 1))) == 1
+    # An older revision sampled in only one minute is still a fault and is named.
+    single_minute = _series(
+        "trusted-router-settle-drain", "us-central1", old, 1, end=END - dt.timedelta(minutes=7),
+    )
+    assert _run(tmp_path, _response(single_minute)) == 1
     out = json.loads(capsys.readouterr().out)
     assert out["left"] == [["trusted-router-settle-drain", "us-central1", old, 1]]
     assert out["faults"] == [f"trusted-router-settle-drain/us-central1: 1 of {old} left"]
+    # An older revision with zero in nine minutes and a positive count in one reports its peak.
+    ten_minutes = _series("trusted-router-settle-drain", "us-central1", old, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0)
+    assert _run(tmp_path, _response(ten_minutes)) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["left"] == [["trusted-router-settle-drain", "us-central1", old, 3]]
+    assert out["faults"] == [f"trusted-router-settle-drain/us-central1: 3 of {old} left"]
 
 
 def test_an_instance_where_the_loop_printed_no_line_fails(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -97,8 +128,52 @@ def test_no_instance_of_a_serving_revision_fails(tmp_path: Path, capsys: pytest.
     assert json.loads(capsys.readouterr().out)["faults"] == [
         "trusted-router/us-east4: no instance of the revision that serves, so this is not a read of now"]
     response = _response()
-    response["timeSeries"][1]["points"][0]["value"]["int64Value"] = "0"
+    for point in response["timeSeries"][1]["points"]:
+        point["value"]["int64Value"] = "0"
     assert _run(tmp_path, response) == 1
+
+
+def test_serving_coverage_across_regions_and_missing_minute(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A region without a minimum of instances can miss some minutes when another
+    # serving series covers them.
+    response = _response()
+    response["timeSeries"][3]["points"] = response["timeSeries"][3]["points"][:3]
+    assert _run(tmp_path, response) == 0
+    assert json.loads(capsys.readouterr().out) == {"faults": [], "left": [], "serving": 5}
+    # Coverage is checked across all serving revisions together, not per region.
+    split = _response()
+    split["timeSeries"][0]["points"] = split["timeSeries"][0]["points"][:5]
+    split["timeSeries"][1]["points"] = split["timeSeries"][1]["points"][5:]
+    for entry in split["timeSeries"][2:]:
+        entry["points"] = entry["points"][:1]
+    assert _run(tmp_path, split) == 0
+    capsys.readouterr()
+    # When no serving revision has a point for a minute, the answer is refused.
+    gap = _response()
+    for entry in gap["timeSeries"]:
+        del entry["points"][5]
+    assert _run(tmp_path, gap) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and said.err.startswith("refused: ")
+    # A non-serving revision covering that minute does not satisfy serving coverage.
+    old = _revision("trusted-router", 6)
+    gap["timeSeries"].append(_series("trusted-router", "us-central1", old, 0, end=END - dt.timedelta(minutes=5)))
+    assert _run(tmp_path, gap) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and said.err.startswith("refused: ")
+
+
+def test_reviewer_one_minute_response_is_refused(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # A one-minute ALIGN_MAX answer ending at END has one point per serving
+    # revision at END and no evidence for the earlier nine minutes.
+    one_minute = _response(minutes=1)
+    assert _run(tmp_path, one_minute) == 2
+    said = capsys.readouterr()
+    assert said.out == ""
+    assert said.err.startswith("refused: ")
+    assert "9 of 10 minutes missing" in said.err
 
 
 def _spoiled(change: Any) -> dict[str, Any]:
@@ -113,30 +188,44 @@ def _spoiled(change: Any) -> dict[str, Any]:
     _spoiled(lambda r: r.update(unreachable=["projects/x"])),
     _spoiled(lambda r: r.update(timeSeries=[])),
     _spoiled(lambda r: r.pop("timeSeries")),
+    _spoiled(lambda r: r["timeSeries"].__setitem__(0, "not-an-object")),
     _spoiled(lambda r: r["timeSeries"].append(r["timeSeries"][0])),
     _spoiled(lambda r: r["timeSeries"][0]["resource"]["labels"].pop("revision_name")),
     _spoiled(lambda r: r["timeSeries"][0]["resource"].pop("labels")),
     _spoiled(lambda r: r["timeSeries"][0].update(points=[])),
     _spoiled(lambda r: r["timeSeries"][0]["points"].append(copy.deepcopy(r["timeSeries"][0]["points"][0]))),
+    _spoiled(lambda r: r["timeSeries"][0]["points"].append({
+        "interval": {"startTime": "2026-12-21T12:10:00.000Z", "endTime": "2026-12-21T12:10:00.000Z"},
+        "value": {"int64Value": "2"},
+    })),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0].pop("interval")),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["value"].pop("int64Value")),
+    _spoiled(lambda r: r["timeSeries"][0]["points"][0]["value"].update(doubleValue=2.0)),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["value"].update(int64Value=2)),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["value"].update(int64Value="-1")),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(endTime=_z(END + dt.timedelta(seconds=1)))),
+    _spoiled(lambda r: r["timeSeries"][0]["points"][-1]["interval"].update(
+        startTime=_z(START - dt.timedelta(minutes=1)), endTime=_z(START - dt.timedelta(minutes=1)))),
+    _spoiled(lambda r: r["timeSeries"][0]["points"][-1]["interval"].update(
+        startTime=_z(START), endTime=_z(START))),
+    _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(
+        startTime=_z(END - dt.timedelta(seconds=30)), endTime=_z(END - dt.timedelta(seconds=30)))),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(
         startTime=_z(START - dt.timedelta(seconds=1)))),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(startTime=_z(START))),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(
-        startTime=_z(START + dt.timedelta(minutes=5)))),
+        startTime=_z(END - dt.timedelta(minutes=1)))),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(startTime=None)),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(startTime="2026-12-21T12:10:00.5Z")),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(endTime="soon")),
-    # A part of a second before or past the end is not the aligned endpoint.
+    # A part of a second before or past a minute boundary is not an aligned endpoint.
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(endTime="2026-12-21T12:10:00.001Z")),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(
         startTime="2026-12-21T12:09:59.999999999Z", endTime="2026-12-21T12:09:59.999999999Z")),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(
         startTime="2026-12-21T12:10:00.000000001Z", endTime="2026-12-21T12:10:00.000000001Z")),
+    _spoiled(lambda r: r["timeSeries"][0]["points"][5]["interval"].update(
+        startTime="2026-12-21T12:05:00.000000001Z", endTime="2026-12-21T12:05:00.000000001Z")),
     _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(
         startTime="2026-12-21T12:10:00.5Z", endTime="2026-12-21T12:10:00.25Z")),
     # An answer to another query has series, labels and counts too.
@@ -145,16 +234,22 @@ def _spoiled(change: Any) -> dict[str, Any]:
     _spoiled(lambda r: r["timeSeries"][0]["resource"].update(type="cloud_run_job")),
     _spoiled(lambda r: r["timeSeries"][0]["resource"].pop("type")),
     _spoiled(lambda r: r["timeSeries"][0].update(metricKind="DELTA")),
+    _spoiled(lambda r: r["timeSeries"][0].pop("metricKind")),
+    _spoiled(lambda r: r["timeSeries"][0].update(valueType="DOUBLE")),
+    _spoiled(lambda r: r["timeSeries"][0].pop("valueType")),
     [],
     "{",
     # A member named twice: which of the two a reader takes is the reader's choice.
     json.dumps(_response())[:-1] + ', "timeSeries": []}',
     json.dumps(_response()).replace('"int64Value": "2"', '"int64Value": "0", "int64Value": "2"', 1),
-], ids=["page", "errors", "unreachable", "empty", "no series", "twice", "no revision", "no labels", "no points",
-        "two points", "no interval", "no count", "number", "negative", "after", "before", "start not end",
-        "partial interval", "null start", "start after end", "time", "a millisecond after", "a nanosecond before",
-        "a nanosecond after", "ends before it begins", "another metric", "no metric", "another resource",
-        "no resource type", "not a gauge", "list", "not json", "two lists", "two counts"])
+], ids=["page", "errors", "unreachable", "empty", "no series", "series not object", "twice", "no revision",
+        "no labels", "no points", "two points of one time", "two points of one time fractional", "no interval",
+        "no count", "two value members", "number", "negative", "after", "before interval", "at start",
+        "half minute", "start before interval", "start not end", "one minute span", "null start",
+        "start after end", "time", "a millisecond after", "a nanosecond before", "a nanosecond after",
+        "a nanosecond off interior minute", "ends before it begins", "another metric", "no metric",
+        "another resource", "no resource type", "not a gauge", "no metricKind", "double valueType",
+        "no valueType", "list", "not json", "two lists", "two counts"])
 def test_an_answer_that_is_not_whole_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], response: Any,
 ) -> None:
@@ -165,20 +260,19 @@ def test_an_answer_that_is_not_whole_is_refused(
 
 def test_a_point_with_a_fraction_of_a_second_is_read(tmp_path: Path) -> None:
     response = _response()
-    # Trailing zero fractional digits still name the exact aligned endpoint.
+    # Trailing zero fractional digits still name the exact aligned minute.
     response["timeSeries"][0]["points"][0]["interval"] = {"startTime": "2026-12-21T12:10:00.000Z",
-                                                         "endTime": "2026-12-21T12:10:00.000000000Z"}
+                                                          "endTime": "2026-12-21T12:10:00.000000000Z"}
     assert _run(tmp_path, response) == 0
     # For a GAUGE metric, startTime is optional and defaults to endTime.
     response["timeSeries"][0]["points"][0]["interval"] = {"endTime": "2026-12-21T12:10:00.0Z"}
-    response["timeSeries"][0]["metricKind"] = "GAUGE"
     assert _run(tmp_path, response) == 0
-    # Points ending before END, even by a nanosecond, are not aligned to END.
+    # Points off a minute boundary, even by a nanosecond, are refused.
     response["timeSeries"][0]["points"][0]["interval"] = {"startTime": "2026-12-21T12:05:00.250Z",
-                                                         "endTime": "2026-12-21T12:05:00.250Z"}
+                                                          "endTime": "2026-12-21T12:05:00.250Z"}
     assert _run(tmp_path, response) == 2
     response["timeSeries"][0]["points"][0]["interval"] = {"startTime": "2026-12-21T12:09:59.9Z",
-                                                         "endTime": "2026-12-21T12:09:59.999999999Z"}
+                                                          "endTime": "2026-12-21T12:09:59.999999999Z"}
     assert _run(tmp_path, response) == 2
     assert instances_left._point_time("2026-12-21T12:09:59.5Z")[1] == 500_000_000
     assert instances_left._point_time("2026-12-21T12:09:59Z")[1] == 0
@@ -194,9 +288,15 @@ def test_a_shorter_or_unaligned_response_is_refused(tmp_path: Path, capsys: pyte
     assert _run(tmp_path, response) == 2
     said = capsys.readouterr()
     assert said.out == "" and said.err.startswith("refused: ")
-    # An answer with several points in a series was not aligned over one period.
-    old = _revision("trusted-router-settle-drain", 6)
-    assert _run(tmp_path, _response(_series("trusted-router-settle-drain", "us-central1", old, 0, 1, 0))) == 2
+    # Points at half minutes are not aligned to the interval's minutes.
+    half_minutes = _response(end=END - dt.timedelta(seconds=30))
+    assert _run(tmp_path, half_minutes) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and said.err.startswith("refused: ")
+    # A ten-minute response does not satisfy a fifteen-minute interval.
+    assert _run(
+        tmp_path, _response(minutes=10), after=START - dt.timedelta(hours=1), start=START - dt.timedelta(minutes=5),
+    ) == 2
     said = capsys.readouterr()
     assert said.out == "" and said.err.startswith("refused: ")
 
@@ -222,7 +322,16 @@ def test_the_interval_is_after_the_deploy_and_settled(tmp_path: Path, capsys: py
     assert _run(tmp_path, _response(), start=START + dt.timedelta(seconds=1)) == 2
     assert "shorter than ten minutes" in capsys.readouterr().err
     assert _run(tmp_path, _response(), start=END - dt.timedelta(seconds=1)) == 2
-    assert _run(tmp_path, _response(), after=START - dt.timedelta(hours=1), start=START - dt.timedelta(minutes=5)) == 0
+    capsys.readouterr()
+    # The interval must be a whole number of minutes for exact 60-second periods.
+    assert _run(
+        tmp_path, _response(), after=START - dt.timedelta(minutes=1), start=START - dt.timedelta(seconds=30),
+    ) == 2
+    assert "whole number of minutes" in capsys.readouterr().err
+    # Fifteen whole minutes pass when all fifteen minutes are covered.
+    assert _run(
+        tmp_path, _response(minutes=15), after=START - dt.timedelta(hours=1), start=START - dt.timedelta(minutes=5),
+    ) == 0
     capsys.readouterr()
     # Its last five minutes may have samples yet to come.
     assert _run(tmp_path, _response(), now=END + dt.timedelta(seconds=299)) == 2
@@ -234,14 +343,15 @@ def test_the_interval_is_after_the_deploy_and_settled(tmp_path: Path, capsys: py
 
 def test_the_runbook_asks_for_what_this_reads() -> None:
     """The command of the runbook's step sums by the three labels that this
-    reads, takes the most of the interval, and gives this the same interval."""
+    reads, takes the most of each minute, and gives this the same interval."""
     runbook = (Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-deploy.md").read_text(
         encoding="utf-8")
     step = runbook[runbook.index("**Gate: no instance with the setting on is left.**"):]
     step = step[:step.index("7. Only then, and no sooner than two hours")]
     for label in ("service_name", "location", "revision_name"):
         assert f"aggregation.groupByFields=resource.labels.{label}" in step
-    assert "aggregation.alignmentPeriod=600s" in step
+    assert "aggregation.alignmentPeriod=60s" in step
+    assert "aggregation.alignmentPeriod=600s" not in step
     assert "aggregation.perSeriesAligner=ALIGN_MAX" in step and "aggregation.crossSeriesReducer=REDUCE_SUM" in step
     assert 'interval.startTime=$START' in step and 'interval.endTime=$END' in step
     assert 'scripts/fastpath/instances_left.py --serving serving.txt --after "$DEPLOYED" --start "$START" --end "$END"' in step
