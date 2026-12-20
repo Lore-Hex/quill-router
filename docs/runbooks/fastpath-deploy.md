@@ -809,8 +809,10 @@ with, so no setting changes one that is open. Whom new marks go to is
 
 1. The table `tr_settle_followup` and its index are there
    (`scripts/deploy/migrate_fastpath.sh`, which says `already present`).
-2. The pin of a release that writes settles, whose unit passes `-write-settles`,
-   is taken by every node and the load generator ("Taking a pinned release").
+2. Every node is one whose unit passes `-write-settles`, on a release that
+   writes settles, and the load generator has that release. A node keeps the unit
+   that it was made with, so these are new nodes, and the old ones have stopped
+   ("A flag the unit passes" has the order).
    Until this is so on every one, no router has `TR_FASTPATH_MARKED_SETTLES` on: with it
    a router's calls name their row, which an older front door refuses.
    **Gate:** on every node `/opt/fastpath/release` is the pin, the binary that
@@ -831,7 +833,7 @@ with, so no setting changes one that is open. Whom new marks go to is
    none the drain has never run, which the page calls stale only once the process
    that serves it has waited for eleven minutes.
 4. Before the first mark, the rest of the gate of step 8 in the design: step 7's
-   day has counted, and the calendar's cases, the faults and the models' traces
+   day has counted, and the calendar's cases, the faults and the models' corpus
    have passed on the releases that run (section 8.1).
 
 **Then mark**, each size by a change of `scripts/deploy/fastpath_lists.sh` and
@@ -893,9 +895,9 @@ loses. So, only if one has to go back, and in this order:
    revision with it on serves. `TR_FASTPATH_SETTLE_FOLLOWUPS` may go off with it.
    The settlement status reads stay as they are: a settled marked row has no
    intent, and a router from before them would call it not found.
-6. Only then take a node back to a release that does not write settles, every
-   one of them and the load generator, with the unit's `-write-settles` gone from
-   the same pin.
+6. Only then do nodes whose unit has no `-write-settles` take over, on a release
+   that does not write settles, and the load generator with them ("A flag the
+   unit passes" has the order, which is the same in both directions).
 
 A router does not go back past the release that brought the marked settle while any
 marked row is left, open or settled: an older one writes a row without its mark,
