@@ -146,6 +146,9 @@ func (f *FrontDoor) RelayHeartbeat(ctx context.Context, owner string, req OwnerH
 	defer cancel()
 	got, err := f.cfg.Owners.Heartbeat(octx, owner, req)
 	f.relayed(ctx, owner, err)
+	if !req.Tell && !req.Check {
+		got.Hold = nil
+	}
 	return got, err
 }
 

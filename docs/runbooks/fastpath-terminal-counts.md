@@ -213,10 +213,11 @@ the initial internal gateway credential check (`gateway.py`).
 | `leased.accepted`, `leased.replay` | the same, and the lease's owner accepted it too (200) |
 | `leased.owner_unavailable` | the row took it and no owner answered: a 503 the gateway retries |
 | `refused.python.<reason>` | the route or the row's transaction refused it: `unknown_authorization` (404), `boot_not_accepted` (401, gateway boot authentication failed), `out_of_cohort` (409, typed storage unavailable or transaction rejected), or a transaction reason (`already_terminal`, `stale_seq`, `endpoint_mismatch`, `usage_regression`, `usage_exceeds_cap`, or `other`; 409) |
-| `refused.owner.<reason>` | the row took it and the lease's owner refused it (`stale_seq`, `already_terminal`, `out_of_cohort`, or `other`; 409) |
+| `refused.owner.<reason>` | the row took it and the lease's owner refused it (`stale_seq`, `already_terminal`, `out_of_cohort`, `endpoint_mismatch`, `usage_regression`, or `other`; 409) |
 | `not_taken.disabled` | heartbeats are off: a 503 before the row is read |
 | `not_taken.bad_started_at` | the heartbeat's start time is no time: a 400 after the row and boot-auth checks |
 | `not_taken.bad_usage` | a leased heartbeat has a count, or input plus output, above `2^63 - 1`, which the lease's owner could not keep: a 400 after the row and boot-auth checks |
+| `owner_rules.<word>` | beside the verdict and no answer of its own: how the owner's word on a leased heartbeat was to the row's (below) |
 
 Not counted (in no line): requests rejected by `GatewayHeartbeatRequest`
 body validation (400), requests that fail the initial internal gateway
@@ -228,9 +229,27 @@ the initial credential check and are counted as
 
 The reasons are the ones the gateway is told (`stale_seq`,
 `usage_regression` and the rest). An owner's refusal is counted by the
-reason Python maps it to, one of three (`stale_seq`, `already_terminal`,
+reason Python maps it to (`stale_seq`, `already_terminal`,
 `out_of_cohort`), so `already_terminal` covers both a decided hold and a
-deadline that passed.
+deadline that passed, or, once owners are asked by which rule
+(`TR_FASTPATH_HEARTBEAT_RULES`), by that rule: `stale_seq`,
+`endpoint_mismatch` or `usage_regression`.
+
+With that setting on, each leased heartbeat that the row took, or refused by
+one of those three rules, is counted once more by how the owner's word on it was
+to the row's (`docs/design/fast-admission-terminals.md` sections 5.2 and 8, step
+12's gate):
+
+| Word | Meaning |
+|---|---|
+| `same` | both held one sequence before, and both took it, the owner keeping the counts and the endpoint that the row did, or both refused it by one rule |
+| `differs` | both held one sequence before and that is not so, or the owner did not say what it holds in a form that can be read; an error line `fastpath.heartbeat_rules_differ` names the authorization, the sequence, and what each said |
+| `other_sequence` | the two held another sequence before, so nothing is compared |
+| `decided` | the hold had its terminal already |
+| `no_verdict` | no owner answered, or one that answered `retry` or that its deadline passed |
+
+The last three are no differences; a line `fastpath heartbeat apart` names each
+heartbeat counted so.
 
 ### `leased_wire`
 

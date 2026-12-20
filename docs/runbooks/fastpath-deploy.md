@@ -1438,6 +1438,27 @@ pinned release" does:
    that writes `lease_id` has run on any node, never pin any Go node below
    the retirement guard release (`6cca24c2e`) ("Taking a pinned release").
 
+### Comparing the owner's heartbeat rules with the row's
+
+From step 9 of `docs/design/fast-admission-terminals.md` a lease's owner holds a
+stream's heartbeat to the rules that the row's transaction has: its sequence, its
+endpoint, and no count lower than before. It does so on every node from the release
+that has them, with no switch: the row refuses the same heartbeats first, so none
+gets that far. To compare the two, the control plane asks an owner what it holds
+(`Tell`), and puts to it, to judge and not to keep (`Check`), each heartbeat that
+the row refused by one of those rules.
+
+1. Pin that release on every node and the load generator ("Taking a pinned
+   release"). A node from before it refuses a heartbeat with either member, and so
+   ends the stream.
+2. Then set `TR_FASTPATH_HEARTBEAT_RULES=true` in `scripts/deploy/rollout.sh`.
+3. Read the counts of `owner_rules.` for a day
+   (`docs/runbooks/fastpath-terminal-counts.md`): no `differs`, and no
+   `fastpath.heartbeat_rules_differ` line.
+
+Before any node goes back to a release before that one, set it to false, and wait
+for that deploy in every region.
+
 ## Holds: the backfill, the arm, the pause and rolling back below them
 
 `docs/design/fast-admission-widening.md` §5.6 (PR 4). The enabler (PR 6)

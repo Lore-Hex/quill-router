@@ -449,7 +449,9 @@ func pick(request string, k int64) int64 {
 // sends it (docs/design/fast-admission-streams.md section 4.6). Counts and
 // Endpoint, the request's token counts so far and the endpoint serving it,
 // are sent both or neither. A node from before them refuses them as well, so
-// they are taken, and then sent, in the same order. So is Row.
+// they are taken, and then sent, in the same order. So are Row, Tell and
+// Check: Tell asks for Hold in the answer, and Check judges the heartbeat
+// against the hold's rules without logging, keeping or changing anything.
 type HeartbeatOf struct {
 	Envelope    string
 	Row         *RowOf `json:",omitempty"`
@@ -462,6 +464,8 @@ type HeartbeatOf struct {
 	Basis       []byte
 	Counts      *record.Counts `json:",omitempty"`
 	Endpoint    string         `json:",omitempty"`
+	Tell        bool           `json:",omitempty"`
+	Check       bool           `json:",omitempty"`
 }
 
 // Heartbeat sends a heartbeat to the owner its envelope names, through a
@@ -476,9 +480,13 @@ func (f *FrontDoor) Heartbeat(ctx context.Context, hb HeartbeatOf) HeartbeatAnsw
 	defer cancel()
 	got, ok := f.heartbeatAt(ctx, hops, env, OwnerHeartbeat{Lease: env.Lease, Auth: env.Auth,
 		GatewaySeq: hb.GatewaySeq, Hash: hb.Hash, Usage: hb.Usage, Running: hb.Running, Echoed: hb.Echoed,
-		EchoGranted: hb.EchoGranted, Basis: hb.Basis, Counts: hb.Counts, Endpoint: hb.Endpoint})
+		EchoGranted: hb.EchoGranted, Basis: hb.Basis, Counts: hb.Counts, Endpoint: hb.Endpoint,
+		Tell: hb.Tell, Check: hb.Check})
 	if !ok {
 		return HeartbeatAnswer{Status: Retry}
+	}
+	if !hb.Tell && !hb.Check {
+		got.Hold = nil
 	}
 	return got
 }

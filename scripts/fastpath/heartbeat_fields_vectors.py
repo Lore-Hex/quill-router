@@ -13,6 +13,7 @@ posts each body to a front door, with ENVELOPE replaced by one it sealed, and
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import sys
@@ -22,6 +23,7 @@ from typing import Any
 from unittest import mock
 
 import httpx
+from fastapi import HTTPException
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -75,9 +77,12 @@ def _case(
     running: int = 120,
     cap: int = 300,
     send: bool = True,
+    rules: bool = False,
+    refused: bool = False,
 ) -> dict[str, Any]:
     """A heartbeat whose usage is `usage`, or else `counts`, which are the
-    counts its owner must receive."""
+    counts its owner must receive. With `rules` the owner's are compared with the
+    row's, which has `refused` it by one of them or not."""
     request = {
         "authorization_id": AUTHORIZATION.id,
         "elapsed_ms": 1000,
@@ -94,7 +99,8 @@ def _case(
         return httpx.Response(200, json={"Status": "accepted", "Deadline": "2026-10-08T12:01:00Z"})
 
     accepted = SimpleNamespace(
-        accepted=True, replay=False, seq=seq, expires_at_ms=1788307500000, cap_micro=cap, running_micro=running,
+        accepted=not refused, replay=False, seq=seq, expires_at_ms=1788307500000, cap_micro=cap, running_micro=running,
+        reason="usage_regression" if refused else None, held_seq=seq - 1, owner_rule=refused,
     )
     store = SimpleNamespace(
         request_record_write_mode="typed",
@@ -114,12 +120,15 @@ def _case(
         _fastpath_front_door=lambda _settings: client,
         shape_counts=mock.MagicMock(),
     ):
-        gateway._heartbeat_gateway_sync(
-            mock.MagicMock(),
-            GatewayHeartbeatRequest.model_validate(request),
-            SimpleNamespace(heartbeat_grace_seconds=30, fastpath_heartbeat_fields=send, fastpath_heartbeat_rules=False),  # type: ignore[arg-type]
-            b"",
-        )
+        with contextlib.suppress(HTTPException):
+            gateway._heartbeat_gateway_sync(
+                mock.MagicMock(),
+                GatewayHeartbeatRequest.model_validate(request),
+                SimpleNamespace(  # type: ignore[arg-type]
+                    heartbeat_grace_seconds=30, fastpath_heartbeat_fields=send, fastpath_heartbeat_rules=rules,
+                ),
+                b"",
+            )
     client.close()
     [body] = sent
 
@@ -128,8 +137,10 @@ def _case(
         "GatewaySeq": seq,
         "Hash": base64.b64encode(hashlib.sha256(canonical).digest()).decode("ascii"),
         "Usage": counts["input_tokens"] + counts["output_tokens"],
-        "Running": min(running, cap),
+        "Running": 0 if refused else min(running, cap),
     }
+    if rules:
+        owner["Check" if refused else "Tell"] = True
     if seq == 1:
         basis = fastpath_heartbeat.basis(AUTHORIZATION, selected_endpoint_id=endpoint)
         owner["Basis"] = base64.b64encode(basis).decode("ascii")
@@ -160,6 +171,9 @@ def cases() -> list[dict[str, Any]]:
         _case("an endpoint that Go would escape", SOME, endpoint="<" * 128),
         _case("a running charge above the cap", SOME, running=420),
         _case("the setting off", SOME, seq=1, send=False),
+        _case("a first heartbeat whose owner tells what it holds", SOME, seq=1, rules=True),
+        _case("a later heartbeat whose owner tells what it holds", SOME, rules=True),
+        _case("a heartbeat that the row refused, checked", SOME, rules=True, refused=True),
     ]
 
 
