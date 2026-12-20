@@ -852,7 +852,9 @@ refuses: it is tried again in its turn, and is written once the cause is mended.
    staged records or of the settles' rows, the write of either, or the mark that the
    pack is done), a publish that does (with `-write-settles`, `auditor: publishing a
    pack's outcomes failed:`; without it no line says so, and the `records` topic's
-   `pubsub.googleapis.com/topic/send_request_count` by `response_class` does), or a winner whose work cannot be read
+   `pubsub.googleapis.com/topic/send_request_count` by `response_class` shows the
+   requests that Pub/Sub refused, but none whose answer was lost or came too late: those
+   count there as a success), or a winner whose work cannot be read
    (`unreadable_pending_work`). With `-write-settles` it can also be rows that Spanner
    refuses (`refused` in the `settle rows:` line, and an `auditor: settle rows refused:`
    line with the settle and the class of Spanner's error), or a staged record that it
