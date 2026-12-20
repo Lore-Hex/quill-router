@@ -19,7 +19,7 @@ from tests.conformance.test_spanner_sql_acceptance import (
     execute_dml,
     rolled_back,
 )
-from trusted_router import sealed_budget, sealed_pending
+from trusted_router import sealed_assigned, sealed_budget, sealed_pending
 from trusted_router import storage_batch_runs as br
 from trusted_router.services.batch_booking import Booking, consume_held, route_digest
 from trusted_router.services.batch_dispatch import DISPATCH_KIND, _dispatch_key
@@ -260,3 +260,55 @@ def test_single_dispatch_across_native_sessions(isolated_draft, backend):
         _check_pending_rows(third._database, budget, hold, query)
         assert reconcile(historical) == observed
         assert read_pair(historical) == (recorded, payment, started)
+
+
+@pytest.mark.parametrize("backend", ["spanner-emulator"])
+def test_exact_position_required_before_start(isolated_draft, backend):
+    with emulator_store(isolated_draft) as store:
+        now = int(time.time())
+        case = _current_case(now)
+        job = case.job
+        owner = job.binding.api_key_lookup_hash
+        budget = sealed_budget.Budget(br._scope(job.binding), "b" * 64, owner, job.batch_id, job.quantity, 1)
+        _, _, hold, _ = _held_start_case(budget)
+        query = case.query(expires_at=now + 25)
+        sql, values, types = _booked_position(budget, hold, query, now)
+
+        def matches(tx):
+            return sealed_assigned.assigned(
+                tx, pt, budget=budget, hold=hold, index=query.index, generation=query.claim_generation,
+                until=datetime.fromtimestamp(query.expires_at, UTC),
+            )
+
+        # A well-formed hold is insufficient without exactly this booking.
+        with rolled_back(store._database) as tx:
+            assert matches(tx) is False
+            assert tx.execute_update(sql, params=values, param_types=types) == 1
+            assert matches(tx) is True
+
+        for change in (
+            {"owner": "d" * 64},
+            {"batch": "batch_" + "e" * 32},
+            {"idx": query.index + 1},
+            {"qty": job.quantity + 1},
+            {"ref": "7" * 64},
+            {"ws": "other"},
+            {"account": "other"},
+            {"authority": "c" * 64},
+            {"generation": query.claim_generation + 1},
+            {"auth": "other"},
+            {"rid": "sbc-" + "2" * 32},
+            {"at": now + 15},
+            {"end_at": query.expires_at - 1},
+        ):
+            with rolled_back(store._database) as tx:
+                assert tx.execute_update(sql, params=values | change, param_types=types) == 1
+                assert matches(tx) is False, change
+
+        with rolled_back(store._database) as tx:
+            assert tx.execute_update(sql, params=values, param_types=types) == 1
+            assert tx.execute_update(
+                "UPDATE tr_sealed_position SET restricted=FALSE WHERE position_ref=@ref",
+                params={"ref": hold.reference}, param_types={"ref": pt.STRING},
+            ) == 1
+            assert matches(tx) is False
