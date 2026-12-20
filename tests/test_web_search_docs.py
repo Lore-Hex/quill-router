@@ -65,8 +65,12 @@ def test_webrouter_is_distinct_from_direct_nimble_search(client: TestClient) -> 
         "type": "web_search",
         "engine": "webrouter",
     }
-    assert "$0.001161" in section.get_text()
+    assert "$0 per search" in section.get_text()
+    assert "$0.001161" not in section.get_text()
     assert "zero data retention (ZDR) for WebRouter" in section.get_text()
+    assert "downstream search providers and retries" in section.get_text()
+    assert "provider.zdr" in section.get_text()
+    assert "uses its own credentials" in section.get_text()
     assert "web_search_providers" in section.get_text()
     assert "nimble_selection" in section.get_text()
     assert section.select_one('a[href="#nimbleway"]')
