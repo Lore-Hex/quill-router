@@ -11,7 +11,7 @@ from trusted_router.provider_contract import PROVIDER_CATALOG_V2_EXAMPLE
 from trusted_router.provider_contracts import (
     ONTON_INTRO_MODELS,
     ONTON_NEURAL,
-    STEALTH_RED_DOLPHIN,
+    STEALTH_ELIZA_QUARK,
     provider_model_available_from_gateway_region,
     provider_model_operator_held,
 )
@@ -105,25 +105,25 @@ def test_neural_credits_only_open_route():
     assert not set(MODELS).intersection(ONTON_INTRO_MODELS)
     assert PROVIDERS["onton"].internal_only
     assert {ep.id for ep in MODEL_ENDPOINTS.values() if ep.provider in {"onton", "stealth"}} == {
-        "stealth/red-dolphin@stealth/prepaid"
+        "stealth/eliza-quark@stealth/prepaid"
     }
-    ep = MODEL_ENDPOINTS["stealth/red-dolphin@stealth/prepaid"]
-    model = MODELS[STEALTH_RED_DOLPHIN]
-    assert model.name == "Red Dolphin" and model.provider == "stealth"
+    ep = MODEL_ENDPOINTS["stealth/eliza-quark@stealth/prepaid"]
+    model = MODELS[STEALTH_ELIZA_QUARK]
+    assert model.name == "Eliza Quark" and model.provider == "stealth"
     assert "onton" not in repr((model, ep)).lower()
-    assert ep.usage_type == "Credits" and ep.upstream_id == model.upstream_id == STEALTH_RED_DOLPHIN
+    assert ep.usage_type == "Credits" and ep.upstream_id == model.upstream_id == STEALTH_ELIZA_QUARK
     assert ep.catalog_valid_until is not None
     assert ep.supported_parameters == ("max_tokens",)
     assert privacy.endpoint_privacy_tier(ep) == privacy.PRIVACY_TIER_STANDARD
     for floor in (privacy.PRIVACY_TIER_ZERO_RETENTION, privacy.PRIVACY_TIER_CONFIDENTIAL, privacy.PRIVACY_TIER_TRUSTED):
         assert not privacy.endpoint_meets_privacy_requirement(ep, floor)
     for region in ("us-central1", "us-east4", "europe-west4", "us-west1"):
-        assert provider_model_available_from_gateway_region("stealth", STEALTH_RED_DOLPHIN, region)
+        assert provider_model_available_from_gateway_region("stealth", STEALTH_ELIZA_QUARK, region)
     for region in ("", "eu-west-1", "eu-west-3", "uaenorth", "australiaeast"):
-        assert not provider_model_available_from_gateway_region("stealth", STEALTH_RED_DOLPHIN, region)
+        assert not provider_model_available_from_gateway_region("stealth", STEALTH_ELIZA_QUARK, region)
     assert provider_model_operator_held("onton", "onton/ontology", ONTON_NEURAL)
     assert provider_model_operator_held("onton", ONTON_NEURAL, "onton/ontology")
-    assert provider_model_operator_held("stealth", STEALTH_RED_DOLPHIN, ONTON_NEURAL)
+    assert provider_model_operator_held("stealth", STEALTH_ELIZA_QUARK, ONTON_NEURAL)
     provider = PROVIDERS["stealth"]
     assert not provider.internal_only
     assert not provider.supports_byok and not provider.provider_zero_data_retention
@@ -131,8 +131,8 @@ def test_neural_credits_only_open_route():
 
 
 def test_only_preview_is_public(client):
-    for path in ("/providers/stealth", "/models/stealth/red-dolphin",
-                 "/v1/models/stealth/red-dolphin/endpoints", "/v1/providers", "/v1/models"):
+    for path in ("/providers/stealth", "/models/stealth/eliza-quark",
+                 "/v1/models/stealth/eliza-quark/endpoints", "/v1/providers", "/v1/models"):
         response = client.get(path)
         assert response.status_code == 200, path
         assert "stealth" in response.text.lower(), path
@@ -144,6 +144,69 @@ def test_only_preview_is_public(client):
     # /endpoints returns an empty list for unknown models.
     assert client.get("/v1/models/onton/ontology-neural/endpoints").json() == {"data": []}
     assert client.get("/v1/models/changes", params={"model": ONTON_NEURAL}).json() == {"data": []}
+
+
+def test_sponsored_price_and_policy_are_visible(client):
+    from trusted_router.catalog import MODEL_ENDPOINTS
+    from trusted_router.seo_catalog import _endpoint_price_range
+
+    sponsored = MODEL_ENDPOINTS[STEALTH_ELIZA_QUARK + "@stealth/prepaid"]
+    for field in ("prompt_price_microdollars_per_million_tokens", "completion_price_microdollars_per_million_tokens"):
+        assert _endpoint_price_range([sponsored], field) == "$0/1M"
+    page = client.get("/providers/stealth").text
+    assert page.count("$0/1M") >= 2
+    assert "<dt>Input and output / 1M</dt><dd>$0</dd>" in page
+    assert ">Eliza Quark</a>" in page
+    assert "https://www.iubenda.com/privacy-policy/77537026/full-legal" in page
+    redirect = client.get("/models/stealth/red-dolphin", follow_redirects=False)
+    assert redirect.status_code == 301
+    for model in (STEALTH_ELIZA_QUARK, "stealth/red-dolphin"):
+        endpoint, = client.get(f"/v1/models/{model}/endpoints").json()["data"]
+        assert endpoint["endpoint_id"] == STEALTH_ELIZA_QUARK + "@stealth/prepaid"
+        assert endpoint["pricing"] == {"prompt": "0", "completion": "0"}
+
+
+@pytest.mark.parametrize("model", [STEALTH_ELIZA_QUARK, "stealth/red-dolphin"])
+def test_sponsored_request_does_not_debit_credits(client, inference_key, model):
+    from tests.test_settle_endpoint_missing_here import _terminal
+    from trusted_router.storage import STORE
+
+    key = STORE.get_key_by_raw(inference_key)
+    money = STORE.credit_money[key.workspace_id]
+    before = money.total_usage_microdollars, money.reserved_microdollars
+    authorization = client.post("/internal/gateway/authorize", json={
+        "api_key_lookup_hash": key.lookup_hash, "model": model, "region": "us-central1",
+        "provider": {"only": ["stealth"], "usage": "credits", "allow_fallbacks": False},
+        "estimated_input_tokens": 1_000, "max_output_tokens": 200, "idempotency_key": "sponsored",
+    })
+    assert authorization.status_code == 200, authorization.text
+    auth = authorization.json()["data"]
+    response = _terminal(
+        client, auth, model_id=STEALTH_ELIZA_QUARK,
+        endpoint_id=STEALTH_ELIZA_QUARK + "@stealth/prepaid",
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["cost_microdollars"] == 0
+    assert (money.total_usage_microdollars, money.reserved_microdollars) == before
+
+
+def test_red_dolphin_is_a_request_alias_but_prior_settlements_keep_their_price(client):
+    from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
+    from trusted_router.model_aliases import canonical_router_model_id
+    from trusted_router.routes.internal import gateway
+
+    old = "stealth/red-dolphin"
+    old_id = old + "@stealth/prepaid"
+    assert old not in MODELS and old_id not in MODEL_ENDPOINTS
+    assert canonical_router_model_id(old) == STEALTH_ELIZA_QUARK
+    assert client.get("/models/" + old).url.path == "/models/" + STEALTH_ELIZA_QUARK
+    endpoint = gateway._endpoint_for_id_compat(old_id)
+    assert endpoint.id == old_id and endpoint.upstream_id == endpoint.model_id == old
+    assert gateway._model_for_authorized_endpoint(endpoint).id == old
+    assert gateway._endpoint_cost_microdollars(
+        endpoint, 10_000, 2_000, effective_at=datetime.now(UTC), service_tier=None
+    ) == 120
+    assert gateway._endpoint_for_id_compat(old + "@stealth/byok") is None
 
 
 def test_neural_intro_does_not_accept_invalid_prices_or_extend_freshness():
@@ -167,7 +230,7 @@ def test_neural_intro_does_not_accept_invalid_prices_or_extend_freshness():
         assert provider_manifest_valid_until("onton", bad) == EXPIRED_PROVIDER_MANIFEST
 
 
-def test_refresh_and_customer_floor(monkeypatch, tmp_path):
+def test_refresh_and_provider_sponsored_rate(monkeypatch, tmp_path):
     from trusted_router import billing_snapshot, catalog_ingest
     from trusted_router.routes.internal import gateway
 
@@ -185,7 +248,7 @@ def test_refresh_and_customer_floor(monkeypatch, tmp_path):
 
     result = onton.fetch()
     assert not result.include_in_price_index
-    assert refresh._result_slug_for_provider("stealth", STEALTH_RED_DOLPHIN) == "onton"
+    assert refresh._result_slug_for_provider("stealth", STEALTH_ELIZA_QUARK) == "onton"
     assert refresh._result_slug_for_provider("onton", ONTON_NEURAL) == "onton"
     assert not result.include_in_price_index
     onton.write_provider_manifest(result)
@@ -196,7 +259,7 @@ def test_refresh_and_customer_floor(monkeypatch, tmp_path):
         "onton/ontology-neural": None,
     }
     monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
-    assert set(catalog_ingest._supplemental_provider_models_and_endpoints()[1]) == {"stealth/red-dolphin@stealth/prepaid"}
+    assert set(catalog_ingest._supplemental_provider_models_and_endpoints()[1]) == {"stealth/eliza-quark@stealth/prepaid"}
 
     for row in manifest["models"]:
         assert row["routable"] == (row["id"] == ONTON_NEURAL)
@@ -206,20 +269,20 @@ def test_refresh_and_customer_floor(monkeypatch, tmp_path):
     onton.MANIFEST_PATH.write_text(json.dumps(manifest))
     _, endpoints = catalog_ingest._supplemental_provider_models_and_endpoints()
     # Even an erroneous routable flag cannot turn the base ID into an alias.
-    assert set(endpoints) == {"stealth/red-dolphin@stealth/prepaid"}
+    assert set(endpoints) == {"stealth/eliza-quark@stealth/prepaid"}
     at = datetime.now(UTC)
     for ep in endpoints.values():
         assert ep.upstream_id == ep.model_id
         assert ep.input_modalities == ("text",)
         assert not {"tools", "tool_choice", "response_format", "structured_outputs"} & set(ep.supported_parameters)
-        assert ep.prompt_price_microdollars_per_million_tokens == 10_000
-        assert ep.completion_price_microdollars_per_million_tokens == 10_000
+        assert ep.prompt_price_microdollars_per_million_tokens == 0
+        assert ep.completion_price_microdollars_per_million_tokens == 0
         eligible = billing_snapshot.Eligibility()
         snapshot = billing_snapshot.build_snapshot([ep], eligible)
         usage = billing_snapshot.RawUsage(input_tokens=10_000, output_tokens=2_000)
         frozen = billing_snapshot.evaluate(snapshot, ep.id, usage, eligible)
         sync = gateway._endpoint_cost_microdollars(ep, 10_000, 2_000, effective_at=at, service_tier=None)
-        assert frozen.charge_micro == sync == 120
+        assert frozen.charge_micro == sync == 0
     neural = next(row for row in manifest["models"] if row["id"] == "onton/ontology-neural")
     for field, bad in (
         ("input_token_price_per_m", 1), ("output_token_price_per_m", 1),
