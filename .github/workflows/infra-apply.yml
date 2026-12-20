@@ -73,9 +73,9 @@ jobs:
     permissions:
       contents: read
       id-token: write
-      # For the one dispatch of this workflow that the guard of "Apply
-      # reviewed plan" makes when it refuses a plan that is no longer main's
-      # (scripts/deploy/check_apply_is_of_main.py).
+      # For the guard of "Apply reviewed plan" that refuses a plan that is
+      # no longer main's: it reads this workflow's list of runs and can
+      # start main's own run again (scripts/deploy/check_apply_is_of_main.py).
       actions: write
     steps:
       # Keep the repository below the workspace root, so src/ remains a clean
@@ -134,8 +134,10 @@ jobs:
         shell: bash
         env:
           # Reads the gateway repository's public workflow runs, for the
-          # autoscaler guard below. Its one write is the dispatch of this
-          # workflow on main by check_apply_is_of_main.py, when that refuses.
+          # autoscaler guard below, and this workflow's own for
+          # check_apply_is_of_main.py. Its one write is that check's: main's
+          # own run started again, when the check refuses and that run has
+          # ended otherwise than in success.
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -143,22 +145,24 @@ jobs:
           # a plain command: bash ignores set -e inside a function called as a
           # condition, so a guard's refusal would no longer stop the apply.
           guard_plan() {
-            # Nothing is applied that main no longer has. A run applies the
-            # commit that it was started for, and one of an earlier commit,
-            # that waited or was started again, would put back what a later
-            # change took out. Asked after the plan is made, so every plan
-            # that is made after main changed is refused. A commit that
-            # changes none of the paths that start this workflow refuses
-            # nothing. A run that is refused for it asks for a run of this
-            # workflow on main before it ends: the run that the change of
-            # main started may be a restricted release, which refuses a plan
-            # with more in it than its own change, or may have lost the
-            # group's one waiting place to a later run. The first of the
-            # guards, so that a run of an earlier commit is refused for that,
-            # and asks, whatever else its plan would be refused for: a plan
-            # of what main no longer has is one that the guards below refuse
-            # as well, and none of them asks for anything
-            # (scripts/deploy/check_apply_is_of_main.py).
+            # No plan is applied of what main no longer has when this is
+            # asked. A run applies the commit that it was started for, and
+            # one of an earlier commit, that waited or was started again,
+            # would put back what a later change took out. Asked after the
+            # plan is made, so a plan is refused whenever main's paths are
+            # then no longer the run's, and passed where main has them
+            # again as the run does. A commit that changes none of the
+            # paths that start this workflow refuses nothing. A run that is
+            # refused for it looks, before it ends, for the run that the
+            # change of main started, and starts that run again if it has
+            # ended otherwise than in success: it may have lost the group's
+            # one waiting place to a later run. It starts no run of another
+            # kind, so what it starts is restricted as that push was. The
+            # first of the guards, so that a run of an earlier commit is
+            # refused for that, and looks, whatever else its plan would be
+            # refused for: a plan of what main no longer has can be one that
+            # the guards below refuse as well, and none of them looks for
+            # anything (scripts/deploy/check_apply_is_of_main.py).
             python3 src/scripts/deploy/check_apply_is_of_main.py src "$GITHUB_REPOSITORY"
             terraform -chdir=src/infra show -json tfplan | python3 src/scripts/deploy/check_terraform_plan.py
             if [[ "${STANDBY_WIF_ONLY:-false}" == true ]]; then
