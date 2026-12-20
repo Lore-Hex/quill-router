@@ -226,5 +226,6 @@ var routerModelIDAliases = map[string]string{
 	"qwen/qwen3-coder":                         "qwen/qwen3-coder-480b-a35b-instruct",
 	"amazon-fmr/ergo":                          "amazon/ergo",
 	"minimax/minimax-m3-1-flash":               "minimax/minimax-m3.1-flash",
+	"stealth/red-dolphin":                      "stealth/eliza-quark",
 	"z-ai/glm-5.3-flash-uncensored":            "z-ai/glm-5-3-flash-uncensored",
 }
