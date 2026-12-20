@@ -1,5 +1,5 @@
 """The gateway reads a front door's answers, and sends it heartbeats, as the Go
-side does: both languages are held to the same two files in fastpath/testdata.
+side does: both languages are held to the same files in fastpath/testdata.
 """
 
 from __future__ import annotations
@@ -16,6 +16,8 @@ import pytest
 
 from tests.terminal_corpus.async_v1_answers import _SyncFrontDoorClient
 from trusted_router.services import fastpath_frontdoor as fd
+from trusted_router.services.fastpath_heartbeat import compare_owner_rules
+from trusted_router.storage_gcp_stage_d import HeartbeatResult
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = json.loads((ROOT / "fastpath" / "testdata" / "heartbeat_fields_answers_v1.json").read_text())["cases"]
@@ -52,13 +54,53 @@ def test_an_answer_is_read_as_go_reads_it(case: dict[str, Any]) -> None:
     client.close()
 
 
-def test_the_heartbeats_are_what_the_gateway_sends_now() -> None:
-    path = ROOT / "scripts" / "fastpath" / "heartbeat_fields_vectors.py"
-    spec = importlib.util.spec_from_file_location("heartbeat_fields_vectors", path)
+@pytest.mark.parametrize("name, file", [
+    ("heartbeat_fields_vectors", "heartbeat_fields_requests_v1.json"),
+    ("heartbeat_rules_vectors", "heartbeat_rules_v1.json"),
+])
+def test_the_heartbeats_are_what_the_gateway_sends_now(name: str, file: str) -> None:
+    path = ROOT / "scripts" / "fastpath" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec and spec.loader
     generator = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(generator)
     assert generator.OUTPUT.read_text() == generator.render(), (
-        "fastpath/testdata/heartbeat_fields_requests_v1.json is stale: run "
-        "`uv run python scripts/fastpath/heartbeat_fields_vectors.py` and check the front door against it"
+        f"fastpath/testdata/{file} is stale: run `uv run python scripts/fastpath/{name}.py` "
+        "and check the front door against it"
     )
+
+
+def test_an_owners_word_by_its_rules_is_the_rows() -> None:
+    """What the row says of each heartbeat, and what an owner said of it to Go's
+    front door, checked and sent: a router finds the same in both."""
+    rows, owners = (
+        json.loads((ROOT / "fastpath" / "testdata" / name).read_text())
+        for name in ("heartbeat_rules_v1.json", "heartbeat_rules_answers_v1.json")
+    )
+    assert [(row["name"], len(row["beats"])) for row in rows] == [(one["name"], len(one["beats"])) for one in owners]
+    raw = b""
+    client = _SyncFrontDoorClient(
+        lambda _budget: ("10.0.0.1:8080",),
+        timeout_seconds=1.5,
+        clock=lambda: 0.0,
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, content=raw)),
+    )
+    for row, said in zip(rows, owners, strict=True):
+        for beat, wire in zip(row["beats"], said["beats"], strict=True):
+            result = HeartbeatResult(
+                accepted=not beat["rule"], reason=beat["rule"] or None, held_seq=beat["before"],
+                held_endpoint=beat["endpoint"], owner_rule=bool(beat["rule"]),
+            )
+            sent: dict[str, Any] = {
+                "envelope": "sealed", "seq": beat["seq"], "digest": bytes.fromhex(beat["digest"]), "usage": 1,
+                "counts": beat["counts"], "endpoint": beat["endpoint"],
+            }
+            raw = wire["tell"].encode()
+            answers = [client.heartbeat(**sent, running=1, basis=None, tell=True)]
+            if beat["rule"]:
+                raw = wire["check"].encode()
+                answers.append(client.check_heartbeat(**sent))
+            for answer in answers:
+                word = compare_owner_rules(result, answer, counts=beat["counts"])
+                assert word == "same", (row["name"], beat, answer)
+    client.close()

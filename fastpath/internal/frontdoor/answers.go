@@ -92,19 +92,33 @@ type OwnerHeartbeat struct {
 	Usage      int64
 	Running    int64
 	Echoed     time.Time
-	// EchoGranted, Counts and Endpoint are the gateway's, sent only when
-	// set (HeartbeatOf).
+	// EchoGranted, Counts, Endpoint, Tell and Check are the gateway's, sent
+	// only when set (HeartbeatOf).
 	EchoGranted bool `json:",omitempty"`
 	Basis       []byte
 	Counts      *record.Counts `json:",omitempty"`
 	Endpoint    string         `json:",omitempty"`
+	Tell        bool           `json:",omitempty"`
+	Check       bool           `json:",omitempty"`
+}
+
+// HeartbeatHold is what an owner's open hold said to a heartbeat or a check,
+// returned only when Tell or Check was requested and the answer is accepted,
+// stale or rejected by an owner that found the open hold.
+type HeartbeatHold struct {
+	Before   int64          `json:"Before"`
+	Rule     string         `json:"Rule,omitempty"`
+	Counts   *record.Counts `json:"Counts,omitempty"`
+	Endpoint string         `json:"Endpoint,omitempty"`
 }
 
 // HeartbeatAnswer is a heartbeat's answer, the owner's and the front
-// door's: Accepted with the deadline it grants, or why not.
+// door's: Accepted with the deadline it grants (zero for a check), or why
+// not, and Hold when asked for by Tell or Check.
 type HeartbeatAnswer struct {
 	Status   Status
 	Deadline time.Time
+	Hold     *HeartbeatHold `json:",omitempty"`
 }
 
 // OwnerTerminal is a settle or a refund as a front door forwards it to the

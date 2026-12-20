@@ -1683,7 +1683,7 @@ it (step 5).
 | 7a | The prerequisites in §3: leased and `async-v1` settles check the refill once booked, lease-aware in the check and the claim; `async-v1` settles send budget emails and record milestones | router | revert |
 | | **Gate: match** | | |
 | 8 | **Stage A:** the auditor can write, on every node, with the envelope keys passed to it, its writes made per batch (§4.4), a winner's record waited for with its pack's other winners written (§4.3), and the follow-up rows (§4.5), whose DDL is run by hand before the change merges; the control plane drains the follow-ups, for the refill, the budget email and the milestone; the settlement status and recovery reads ask the owner, then the stored winner, then the row (§4.6); the older wire's marked settle is priced from the row's frozen facts (§4.2); the edge policy's mark list reaches every node before the router publishes it; Python verifies tickets with a key set that keeps a retired key 55 hours (§5.1); a test holds every workspace the enabler leaves out, the probes' and the rollout's among them, off every edge policy workspace list (§5.2). Then mark one workspace, then 10%, then all | DDL, then Go, then router | unmark (§4.1); the status reads stay |
-| 9 | The owner enforces what the row's heartbeat transaction does (§5.2, item 2), answers a check of a heartbeat without logging or keeping it, and says in each answer the sequence it held before, as the row's transaction now returns the row's (§8, step 12's gate) | Go, then router | revert |
+| 9 | The owner enforces what the row's heartbeat transaction does (§5.2, item 2), answers a check of a heartbeat without logging or keeping it, and says with its verdict on an open hold the sequence it held before, as the row's transaction now returns the row's (§8, step 12's gate) | Go, then router | revert |
 | 10 | Settles reach the edge, on replaced nodes, which prices beside Python; the policy publisher stops tying the route's decision to hosted decide; the billing 5xx alert reads the edge's answers, and the 5xx gate counts the edge's own 5xx, not every balancer log; the per-source request ceiling is checked for room | Go on every node, then router (the policy's fields), then infra: new nodes, then the old ones marked retiring and removed by a second hand apply (the automated one refuses a delete), then the watchdog and URL map script, then the route (§5.1) | the route, and the policy's settle workspaces emptied |
 | | **Gate: match** | | |
 | 11 | **Stage B:** Go answers settles, one workspace, then 10%, then all | router (the policy's workspaces) | the policy's workspaces, then the route |
@@ -1829,8 +1829,8 @@ difference:
   and then asks the owner. A heartbeat the row refused by one of those
   rules is put to the owner as a check, which it answers and neither logs
   nor keeps. The row's transaction returns the gateway's sequence the row
-  held before it, and every answer of the owner's, to a heartbeat or a
-  check, says the one the owner held (step 9 adds all three). A pair is
+  held before it, and the owner's verdict on an open hold, for a heartbeat
+  or a check, says the one the owner held (step 9 adds all three). A pair is
   compared when the owner gave a verdict on an open hold and the two held
   one sequence before: both accept, and the owner's snapshot after has the
   row's counts and endpoint at that sequence, or both refuse by the same
@@ -2156,20 +2156,28 @@ day is twenty-four hours in a row, and it counts when:
   have no such list: an accepted replay writes no owner record, a check
   writes none, and a heartbeat Python refuses is never sent on. So the
   edge or Python's route, whichever compares, counts each request in the
-  comparison's scope as it arrives, before anything is decided, in its
-  minute's counts, and writes each one's end on a line of its own: its
-  number in that process's count, the row's authorization id, the
-  sequence of a heartbeat, when it arrived, and whether it was compared,
-  counted apart by a reason the gate names, or failed. It is counted
-  before anything can pass it by, and what is out of the comparison's
-  scope is a reason like any other. A replay is a request of its own.
-  Steps 9, 10 and 13 each add the count and the line with their
-  comparison; step 1's counts are of kinds and cannot stand in. For each process the
-  day's lines are no fewer than what it counted arriving, each request
-  once: fewer is a comparison missing, which is a difference, and totals
-  alone would hide it behind one written twice. The last ten minutes'
-  are in before the day is called. The lease's books stay the check of
-  what was recorded (§9);
+  comparison's scope as it arrives, before anything is decided, and once
+  more, by one word, as it ends: as compared (the same, or not), as counted
+  apart by a reason the gate names, or as failed. It has the first before
+  anything can pass it by, and what is out of the comparison's scope is a
+  reason like any other. A replay is a request of its own. Each process
+  writes its totals since it started, whole, every minute, and a last time
+  once its last request has ended, so that a line that is lost costs
+  nothing. What arrived and has no end is a comparison missing, which is a
+  difference. The day's two ends fall between lines: what ended between the
+  lines on either side of one counts against the day if it differs or failed,
+  and not towards its thousand. A process whose totals stop without that last
+  line, or that has none, was ended by force, and what reached it after its
+  last is not known: the logs of requests keep only a sample. The day counts
+  with such a process only if the platform's log says what ended it and that is
+  nothing that a request compared did, and with no more than five of them.
+  What differs, and what is counted apart, has a line of its own besides, with
+  the row's authorization id and the sequence of a heartbeat; one counted apart
+  gives its number among its process's of that word too, so that one lost is
+  seen. Steps 9, 10 and 13 each add this with their comparison; step 1's
+  counts are of kinds, and each is written once.
+  The last ten minutes' are in before the day is called. The lease's books
+  stay the check of what was recorded (§9);
 - there was traffic of the right kind. At a gate, the comparison compared
   at least a thousand requests, and, once it has run a day, at least half
   what it did on the mean day of those it has run, up to seven. At a

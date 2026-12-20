@@ -15,6 +15,11 @@ a minute:
     INFO trusted_router.services.shape_counts metric=heartbeat_verdicts more=<0|1> counts={"<verdict>":<n>,...}
     INFO trusted_router.services.shape_counts metric=leased_wire more=<0|1> counts={"<kind>":<n>,...}
 
+and, while the lease's owner is compared with the row (RunningTotals, below), one
+of another form, which is written again whole each minute:
+
+    INFO trusted_router.services.shape_counts metric=heartbeat_rules process=<hex> last=<0|1> at_ms=<n> totals={...}
+
 Each line is one whole record under LINE_BYTES (3,500) encoded bytes,
 newline included. `more` describes the selected snapshot: `more=1` means
 entries from that snapshot did not fit on this line (a backlog); `more=0`
@@ -43,18 +48,18 @@ doubled.
 Fixed output budget per process:
 - Ordinary passes run at most once every INTERVAL_SECONDS (60 s), scheduled
   INTERVAL_SECONDS after the last pass finished so missed ticks do not
-  accumulate. Each pass writes at most one line per tally (at most 3 lines,
-  under PASS_BYTES = 10,500 bytes).
+  accumulate. Each pass writes at most one line per tally (at most 4 lines,
+  under PASS_BYTES = 14,000 bytes).
 - Shutdown asking (`Flusher.ask`) can add at most SHUTDOWN_PASSES (2) extra
-  passes in the life of a process (at most 6 lines, under SHUTDOWN_BYTES =
-  21,000 bytes), waiting at most SHUTDOWN_SECONDS (0.5 s) across waiting
+  passes in the life of a process (at most 8 lines, under SHUTDOWN_BYTES =
+  28,000 bytes), waiting at most SHUTDOWN_SECONDS (0.5 s) across waiting
   calls after a completed drain.
 
 Guarantee: counting does no output and starts no thread on a request's
 thread. The writer holds no lock a request takes while it validates, formats
-or writes. It adds under 10,500 bytes a minute a process to standard error,
+or writes. It adds under 14,000 bytes a minute a process to standard error,
 which every request's own log lines already write to synchronously, and at
-most 21,000 more at shutdown. That can add to the backpressure on request
+most 28,000 more at shutdown. That can add to the backpressure on request
 logging when the log's reader is behind; it is bounded traffic, not
 isolation.
 
@@ -63,7 +68,8 @@ Linux's 4,096-byte PIPE_BUF) is contiguous, though it can land between
 fragments of another writer's larger record. On other destinations (a file,
 a socket, a terminal, macOS pipes) delivery is best effort. A reader takes
 each valid line on its own, adds counts by name across lines and processes,
-and refuses a malformed or cut line whole.
+and refuses a malformed or cut line whole. The running totals are the exception:
+each of their lines has everything since its process started (`RunningTotals`).
 
 Evidence limits: a kind seen once in a valid line was sent. Silence proves
 nothing by itself: "other" (when distinct kinds exceed MAX_NAMES = 500),
@@ -71,8 +77,8 @@ nothing by itself: "other" (when distinct kinds exceed MAX_NAMES = 500),
 or forced) with counts pending are each a limit on the evidence. Even a
 completed drain adds at most two extra lines per tally, which cannot empty a
 full tally of 500 long names (about 23 healthy minutes at about 22 kinds a
-line). Output loss and backlog can bias leased-wire share estimates; later
-comparison gates use their own independent arrival and reconciliation lines.
+line). Output loss and backlog can bias leased-wire share estimates; a
+comparison's gate reads its running totals, of which a lost line loses nothing.
 
 A signature is a class, never a request. It is made of fixed words and of
 one character for each field of the wire's schema, in the schema's order:
@@ -99,11 +105,13 @@ import json
 import math
 import os
 import re
+import secrets
 import threading
 import time
 import types
 import typing
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 INTERVAL_SECONDS = 60.0
@@ -125,8 +133,9 @@ SHUTDOWN_SECONDS = 0.5
 # At most two extra passes from asking in the life of a process: pre-drain
 # and post-drain.
 SHUTDOWN_PASSES = 2
-# Three tallies, at most one line under LINE_BYTES each per pass.
-PASS_BYTES = 3 * LINE_BYTES
+# Three tallies and one RunningTotals, at most one line under LINE_BYTES each
+# per pass.
+PASS_BYTES = 4 * LINE_BYTES
 SHUTDOWN_BYTES = SHUTDOWN_PASSES * PASS_BYTES
 
 # The route types the gateway and the control plane send, by name. The field
@@ -161,9 +170,17 @@ HEARTBEAT_REASONS = frozenset({
     "unknown_authorization", "boot_not_accepted", "already_terminal", "out_of_cohort", "stale_seq",
     "endpoint_mismatch", "usage_regression", "usage_exceeds_cap",
 })
-# Why the lease's owner does (fastpath_heartbeat.REJECTION_REASONS' values;
-# a test holds the two equal).
-OWNER_REASONS = frozenset({"stale_seq", "already_terminal", "out_of_cohort"})
+# Why the lease's owner does (fastpath_heartbeat.OWNER_REASONS; a test holds
+# the two equal).
+OWNER_REASONS = frozenset({
+    "stale_seq", "already_terminal", "out_of_cohort",
+    "endpoint_mismatch", "usage_regression",
+})
+# How the owner's word on a heartbeat was to the row's
+# (fastpath_heartbeat.compare_owner_rules), and what else a heartbeat comes to
+# while they are compared.
+OWNER_RULE_VERDICTS = frozenset({"no_verdict", "decided", "other_sequence", "same", "differs"})
+HEARTBEAT_RULE_ENDS = OWNER_RULE_VERDICTS | {"not_leased", "not_taken", "not_asked", "failed"}
 # A heartbeat the route answered and never gave to the row's transaction.
 HEARTBEAT_NOT_TAKEN = frozenset({"disabled", "bad_started_at", "bad_usage"})
 
@@ -327,6 +344,50 @@ class MinuteCounts:
             self._counts = {}
 
 
+class RunningTotals:
+    """What the requests of a comparison came to, counted from the process's
+    start (docs/design/fast-admission-terminals.md section 8.1, "A day that
+    counts"): each as it arrives and, by one word, as it ends. The whole is
+    written each minute, so the next line has what a lost one had, and once more
+    with `last=1` when the server has drained. A reader takes the difference of
+    two lines, never their sum. One that arrived and has no end in a line was in
+    flight then. A process whose lines stop without that last one has counts that
+    nothing tells of."""
+
+    def __init__(self, metric: str) -> None:
+        self.metric = metric
+        self.last = False
+        self._lock = threading.Lock()
+        self._totals: dict[str, int] = {}
+
+    def add(self, name: str) -> int:
+        """Count one, and say how many of its name there are now."""
+        with self._lock:
+            self._totals[name] = number = self._totals.get(name, 0) + 1
+            return number
+
+    def totals(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._totals)
+
+    def flush(self) -> None:
+        """Write the one line, if there is anything to tell of. The flusher's to call."""
+        # The time before the totals: what they do not have came after it.
+        last, at_ms = self.last, time.time_ns() // 1_000_000
+        totals = self.totals()
+        if totals:
+            emit(
+                f"{PREFIX}metric={self.metric} process={PROCESS} last={int(last)} "
+                f"at_ms={at_ms} totals={json.dumps(totals, separators=(',', ':'))}\n"
+            )
+
+    def clear(self) -> None:
+        """Forget everything (a test's to call)."""
+        with self._lock:
+            self._totals = {}
+        self.last = False
+
+
 class _Passes:
     """One thread's passes over the tallies: how many were asked for, how
     many of those are done, and the one shutdown deadline shared by every
@@ -353,7 +414,7 @@ class Flusher:
 
     def __init__(
         self,
-        tallies: Callable[[], Iterable[MinuteCounts]],
+        tallies: Callable[[], Iterable[MinuteCounts | RunningTotals]],
         *,
         interval: float = INTERVAL_SECONDS,
         clock: Callable[[], float] = time.monotonic,
@@ -617,6 +678,40 @@ def heartbeat_not_taken(why: str) -> None:
         pass
 
 
+class Compared:
+    """A heartbeat while the owner's rules are compared with the row's, or, not
+    `on`, one that nothing is counted of."""
+
+    def __init__(self, *, on: bool = False) -> None:
+        self._on = on
+        self._lock = threading.Lock()
+        self.end = ""
+
+    def came_to(self, word: str) -> int:
+        """Count it by what it came to, and say how many of that word there are
+        now. It comes to one thing, the first that is said: by the route when its
+        caller has gone, or by the thread that still works for it. A word that is
+        none of them is a failure to say it."""
+        with self._lock:
+            if self.end:
+                return 0
+            self.end = word if word in HEARTBEAT_RULE_ENDS else "failed"
+            return HEARTBEAT_RULES.add(self.end) if self._on else 0
+
+
+@contextmanager
+def heartbeat_compared(*, on: bool) -> Iterator[Compared]:
+    """Count a heartbeat as it arrives, and as it ends: as `failed` if it was not
+    said what it came to."""
+    one = Compared(on=on)
+    if on:
+        HEARTBEAT_RULES.add("arrived")
+    try:
+        yield one
+    finally:
+        one.came_to("failed")
+
+
 # Every name a tally can hold, as a validator made from what makes the names:
 # the lists above, the wires' own schemas, and what each wire enforces before
 # a settle is counted. A test holds each function to its tally's validator,
@@ -856,8 +951,11 @@ def _once(make: Callable[[], Callable[[str], bool]]) -> Callable[[], Callable[[s
     return allowed
 
 
+# Names this process's running totals, among those of the others.
+PROCESS = secrets.token_hex(8)
+HEARTBEAT_RULES = RunningTotals("heartbeat_rules")
 ALL: tuple[MinuteCounts, ...] = ()
-FLUSHER = Flusher(lambda: ALL)
+FLUSHER = Flusher(lambda: (*ALL, HEARTBEAT_RULES))
 SETTLES = MinuteCounts("settle_shapes", names=_once(settle_names))
 HEARTBEATS = MinuteCounts("heartbeat_verdicts", names=_once(heartbeat_names))
 # services/leased_wire.py: a leased settle's wire, and its authorize's ticket.
@@ -903,4 +1001,5 @@ def ask_for_lines() -> None:
 def last_lines() -> None:
     """Have the flusher run a pass now, and wait SHUTDOWN_SECONDS at most
     after a completed server drain. Nothing is written on this thread."""
+    HEARTBEAT_RULES.last = True
     FLUSHER.ask(SHUTDOWN_SECONDS)

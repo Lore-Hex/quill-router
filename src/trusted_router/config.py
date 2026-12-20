@@ -1676,6 +1676,13 @@ class Settings(BaseSettings):
     # (docs/runbooks/fastpath-deploy.md). The one before it takes them and
     # drops them, and any older one refuses the heartbeat.
     fastpath_heartbeat_fields: bool = False
+    # A leased stream's heartbeat asks the lease's owner for its Hold verdict
+    # (Tell) and checks row rule refusals against the owner (Check). Off until
+    # every node runs the release that takes both members, since an older one
+    # refuses a heartbeat carrying a member it does not know. It needs
+    # fastpath_heartbeat_fields, so the owner keeps the counts and endpoint the
+    # rules check.
+    fastpath_heartbeat_rules: bool = False
     # A leased settle sends its versioned full record (the rows it would have
     # written) and the origin beside it to the front door. Off until every node
     # runs the release that takes the origin, since an older front door refuses
@@ -2277,6 +2284,8 @@ class Settings(BaseSettings):
             raise ValueError("a fast path settle mark workspace is one the pilot covers")
         if marked.intersection(self._async_settle_shadow_workspace_ids):
             raise ValueError("a fast path settle mark workspace is not one async settle shadows")
+        if self.fastpath_heartbeat_rules and not self.fastpath_heartbeat_fields:
+            raise ValueError("fast path heartbeat rules require fastpath_heartbeat_fields")
         if self.fastpath_marked_settles and not self.fastpath_full_record:
             raise ValueError("fast path marked settles require fastpath_full_record")
         if marked or self.fastpath_settle_mark_percent:
