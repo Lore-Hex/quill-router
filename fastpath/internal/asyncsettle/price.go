@@ -3,8 +3,6 @@ package asyncsettle
 import (
 	"bytes"
 	"crypto/ed25519"
-	"crypto/sha1" //nolint:gosec // uuid5 uses SHA-1 by RFC 9562 section 5.5; this is an id, not a trust digest.
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/billingv1"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 )
 
@@ -29,10 +28,6 @@ var (
 	nativeIdentityPattern = regexp.MustCompile(`^[A-Za-z0-9_./:@+\-]{1,64}$`)
 	noncePattern          = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	digestPattern         = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	namespaceURL          = [16]byte{
-		0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad, 0x11, 0xd1,
-		0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
-	}
 )
 
 // Key is one that signs tickets, as the edge policy has it.
@@ -46,29 +41,6 @@ type Rules struct {
 	// Decide is whether tickets of the decide route are taken.
 	Decide bool
 }
-
-// Reason names the check that caused Read to pass a settle on to Python.
-// Empty string means Read accepted and priced the settle.
-type Reason string
-
-const (
-	ReasonNone          Reason = ""
-	ReasonBody          Reason = "body"
-	ReasonTicketForm    Reason = "ticket_form"
-	ReasonTicketSig     Reason = "ticket_signature"
-	ReasonTicketClaims  Reason = "ticket_claims"
-	ReasonAudience      Reason = "ticket_audience"
-	ReasonRefund        Reason = "refund"
-	ReasonTicketBinding Reason = "ticket_binding"
-	ReasonSnapshotHash  Reason = "snapshot_hash"
-	ReasonExcluded      Reason = "excluded"
-	ReasonDecideOff     Reason = "decide_off"
-	ReasonPrice         Reason = "price"
-	ReasonUsage         Reason = "usage"
-	ReasonExpired       Reason = "ticket_expired"
-	ReasonEpoch         Reason = "ticket_epoch"
-	ReasonJournalRegion Reason = "journal_region"
-)
 
 // ticketClaims matches TicketClaims in src/trusted_router/async_settle_ticket.py.
 // Fields are in lexical JSON order so routingsnapshot.CanonicalJSON matches Python.
@@ -167,7 +139,7 @@ func Read(body []byte, rules Rules, now int64) (*Settle, Reason) {
 		return nil, ReasonAudience
 	}
 	if claims.Iat > now || claims.Exp <= claims.Iat || claims.Exp-claims.Iat > maxTicketTTLSeconds ||
-		claims.Epoch < 1 || claims.GenerationID != generationIDForAuthorization(claims.AuthorizationID) {
+		claims.Epoch < 1 || claims.GenerationID != gwauth.GenerationID(claims.AuthorizationID) {
 		return nil, ReasonTicketClaims
 	}
 
@@ -503,17 +475,4 @@ func selectedCandidate(s billingv1.Snapshot, endpoint string) (billingv1.Candida
 		}
 	}
 	return billingv1.Candidate{}, false
-}
-
-// generationIDForAuthorization matches storage_models.generation_id_for_authorization:
-// "gen-" + uuid5(NAMESPACE_URL, "trustedrouter:" + authorizationID).hex.
-func generationIDForAuthorization(authorizationID string) string {
-	h := sha1.New() //nolint:gosec // see import comment.
-	h.Write(namespaceURL[:])
-	h.Write([]byte("trustedrouter:" + authorizationID))
-	var u [16]byte
-	copy(u[:], h.Sum(nil))
-	u[6] = u[6]&0x0f | 0x50
-	u[8] = u[8]&0x3f | 0x80
-	return "gen-" + hex.EncodeToString(u[:])
 }

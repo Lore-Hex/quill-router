@@ -457,7 +457,9 @@ func without(keys ...string) func(pyjson.Object) pyjson.Object {
 // and the edge may use only the row types of rows.go, which the store (G9)
 // inserts. The auditor, which holds a row to what wrote it, may also use those
 // that say how a reservation's scope, an end of life, a stream's reason and its
-// prices are written, and no more: it makes no row.
+// prices are written, and no more: it makes no row. asyncsettle, which works out
+// what a marked row's lease is asked with, reads the row by the same, and names
+// its generation as the request side does.
 func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 	const self = "github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	rows := map[string]bool{"AuthorizationRow": true, "ReservationRow": true}
@@ -465,6 +467,7 @@ func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 	root := filepath.Join("..", "..")
 	edgeDir := filepath.Join(root, "internal", "edge")
 	auditorDir := filepath.Join(root, "internal", "auditor")
+	settleDir := filepath.Join(root, "internal", "asyncsettle")
 	files, edgeUses := 0, 0
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") {
@@ -480,7 +483,8 @@ func TestOnlyTheEdgeUsesTheRequestSide(t *testing.T) {
 			return nil
 		}
 		for _, name := range uses {
-			if !rows[name] && !(written[name] && filepath.Dir(path) == auditorDir) {
+			dir := filepath.Dir(path)
+			if !rows[name] && !(written[name] && (dir == auditorDir || dir == settleDir)) && !(name == "GenerationID" && dir == settleDir) {
 				t.Errorf("%s uses gwauth.%s", path, name)
 			}
 		}
