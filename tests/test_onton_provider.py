@@ -155,6 +155,8 @@ def test_sponsored_price_and_policy_are_visible(client):
         assert _endpoint_price_range([sponsored], field) == "$0/1M"
     page = client.get("/providers/stealth").text
     assert page.count("$0/1M") >= 2
+    assert "<dt>Input and output / 1M</dt><dd>$0</dd>" in page
+    assert ">Eliza Quark</a>" in page
     assert "https://www.iubenda.com/privacy-policy/77537026/full-legal" in page
     redirect = client.get("/models/stealth/red-dolphin", follow_redirects=False)
     assert redirect.status_code == 301

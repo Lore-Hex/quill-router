@@ -3263,6 +3263,8 @@ def _provider_hero_figures(
     ]
     if prices:
         figures.append(("Input / 1M from", _short_dollars(min(prices), digits=2)))
+    elif served_models and all(row.get("sponsored") for row in served_models):
+        figures.append(("Input and output / 1M", "$0"))
     if provider.slug != "trustedrouter":
         if view.get("zero_data_retention_scope_label") == "All routes":
             figures.append(("Zero retention", "All routes"))
@@ -9573,6 +9575,11 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
                 "id": model.id,
                 "name": model_display_name(model),
                 "media": media,
+                "sponsored": (provider_slug, model.id) in SPONSORED_PROVIDER_MODELS and all(
+                    endpoint.prompt_price_microdollars_per_million_tokens == 0
+                    and endpoint.completion_price_microdollars_per_million_tokens == 0
+                    for endpoint in endpoints
+                ),
                 "detail_href": f"/models/{model.id}",
                 "benchmarks_href": (
                     f"/models/{model.id}/benchmarks" if scores_for_model(model.id) else None
