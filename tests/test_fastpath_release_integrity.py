@@ -81,6 +81,15 @@ def _digest_entries(tf: str) -> list[tuple[str, str]]:
     return re.findall(r'^\s*"([^"]*)"\s*=\s*\{\n(.*?)^\s*\}$', tf[start:end], re.M | re.S)
 
 
+def _digest_keys(tf: str) -> list[str]:
+    """Every release that local.fastpath_release_digests names, in order and
+    however its entry is written: with a comment after its brace, or on one
+    line, Terraform takes it all the same, and takes the last of two."""
+    start = tf.index("  fastpath_release_digests = {\n")
+    end = tf.index("\n  }\n", start)
+    return re.findall(r'"([^"\n]*)"\s*[=:]\s*\{', tf[start:end])
+
+
 def _digests(tf: str) -> dict[str, dict[str, str]]:
     """local.fastpath_release_digests: each release's fastpath and
     sha256sums values, as written."""
@@ -96,7 +105,9 @@ def _digest_problems(tf: str) -> list[str]:
         return ["no fastpath_release pin"]
     digests = _digests(tf)
     problems = []
-    listed = [release for release, _ in _digest_entries(tf)]
+    listed = _digest_keys(tf)
+    if listed != [release for release, _ in _digest_entries(tf)]:
+        problems.append("an entry of digests is not written as the others are, a brace and then a value to a line")
     for release in sorted(set(listed)):
         if listed.count(release) != 1:
             problems.append(f"{release} has {listed.count(release)} entries of digests")
@@ -136,7 +147,7 @@ def _ways_back(tf: str) -> tuple[str, str]:
     whole = []
     for short in (*back, *runs):
         # Counted as they are written: a release that is listed twice is not one entry.
-        entries = [release for release, _ in _digest_entries(tf) if release.startswith(short)]
+        entries = [release for release in _digest_keys(tf) if release.startswith(short)]
         assert len(entries) == 1, (short, entries)
         whole.append(entries[0])
     pinned = PIN.findall(tf)
@@ -171,6 +182,18 @@ def test_the_releases_that_the_pin_goes_back_to_keep_their_digests() -> None:
         with pytest.raises(AssertionError):
             _ways_back(twice)
         assert _digest_problems(twice) == [f"{release} has 2 entries of digests"]
+        # However the second is written: with a comment after its brace, or on one line.
+        digest = _digests(tf)[release]
+        for other in (
+            entry.replace("= {\n", "= { # again\n", 1).replace(digest["fastpath"], "0" * 64),
+            f'    "{release}" = {{ fastpath = "{"0" * 64}", sha256sums = "{digest["sha256sums"]}" }}\n',
+        ):
+            also = tf.replace(entry, entry + other)
+            assert [listed for listed, _ in _digest_entries(also)].count(release) == 1
+            assert _digest_keys(also).count(release) == 2
+            with pytest.raises(AssertionError):
+                _ways_back(also)
+            assert f"{release} has 2 entries of digests" in _digest_problems(also)
 
 
 def test_a_pin_without_its_digests_is_found() -> None:

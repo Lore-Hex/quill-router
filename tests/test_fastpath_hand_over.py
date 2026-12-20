@@ -41,6 +41,36 @@ def test_the_hand_overs_ping_has_the_time_that_a_heartbeat_has() -> None:
         "curl -sS -o /dev/null --max-time 0.5 -w '%{http_code}\\n' http://ADDRESS/owner/ping; echo \"exit=$?\""]]
     assert "prints `204` and `exit=0`. The half second is what a front door waits for an owner (`OwnerWait`)" in runbook
     assert "in the quarter second that passing a call on is given (`PeerWait`)" in runbook
+    # With neither way the front door answers `retry`, which the router sends once more, and
+    # stops the stream for.
+    assert ("with neither way the heartbeat is answered `retry`: the router sends it once more where its "
+            "budget leaves the time, and a stream whose heartbeat is not accepted then is stopped.") in runbook
+    frontdoor = (ROOT / "fastpath" / "internal" / "frontdoor" / "frontdoor.go").read_text(encoding="utf-8")
+    assert frontdoor.count("\tif !ok {\n\t\treturn HeartbeatAnswer{Status: Retry}\n\t}\n") >= 1
+    router = (ROOT / "src" / "trusted_router" / "services" / "fastpath_frontdoor.py").read_text(encoding="utf-8")
+    assert "# with the deadline it grants, or why not. Retry stops the stream.\n" in router
+    assert "HEARTBEAT_RESEND_AFTER_SECONDS = 0.25\nHEARTBEAT_RESEND_FLOOR_SECONDS = 0.1\n" in router
+    # The half second is the whole of what a heartbeat's own call gives an owner, and the quarter
+    # second the whole of what it gives a peer: neither is a part of its wait.
+    peers = (ROOT / "fastpath" / "internal" / "frontdoor" / "peers.go").read_text(encoding="utf-8")
+    beat = peers[peers.index("func (f *FrontDoor) heartbeatAt("):]
+    beat = beat[: beat.index("\n}\n")]
+    assert beat.count("\toctx, cancel, full := hop(hops, f.cfg.OwnerWait)\n") == 1
+    assert beat.count("pctx, cancel, full := hop(hops, f.cfg.PeerWait)\n") == 1
+    assert not re.search(r"(OwnerWait|PeerWait)\s*[-+*/]", beat)
+    # Who pings whom, what each node is, and what is done where the gate does not hold.
+    for sentence in (
+        "On each of the two, of the other's address and of the address of each node of the pair that goes "
+        "which still runs:",
+        "Between the two that stay that is both directions, and not from a node that is about to go, which "
+        "will not be there to pass a call on between them.",
+        "So each of the two has its own way, and is not left to the other's.",
+        "`\"Roles\"` in `fastpathctl node` has `owner`, `frontdoor` and the auditor member, as \"For each node "
+        "replaced\", step 1, reads them of a new node.",
+        "If it does not hold, stop where the hand-over stands: retire and remove nothing further, leave serving "
+        "what serves, and leave off what is off.",
+    ):
+        assert runbook.count(sentence) == 1, sentence
     # A node of the pair that goes which answers neither of the two that stay
     # is not left with nothing to do: it is a forced exit, and the gate is made again.
     assert "If it fails from both, that node runs and answers nobody" in runbook
@@ -89,49 +119,51 @@ def test_a_machine_that_nobody_can_get_onto_is_switched_off_first() -> None:
         "WHERE authorization_id > @after ORDER BY authorization_id LIMIT 100"]]
     assert ("in pages on its primary key, from `\"\"` on, until one has fewer than a hundred rows:"
             in " ".join(section.split()))
-    # The nodes that stay write the table, and no wait shows that work which one
-    # of them loaded beside the pair is over: a process that started since holds none.
+    # The read is of what is there as its pages pass. The nodes that stay are not started anew for
+    # the row that can still come untold, and the table is read again at the end and before anybody
+    # is marked.
+    flat = " ".join(section.split())
     for sentence in (
-        "4. Ten minutes after the last of the pair said `TERMINATED`, and after the restarts "
-        "below, by when a write that a process left behind is over, read the table from its beginning,",
-        "The nodes that stay are the ones that write the table, and a process of theirs can "
-        "hold work that it loaded while the pair still ran: a sweep reads a lease's packs once and works them "
-        "in turn, each call under its deadline and the whole under none, and it says nothing when it ends. No "
-        "wait shows that such work is over.",
-        "So, once the last of the pair said `TERMINATED` and before the read, each node that "
-        "stays is started anew, one at a time, as step 4 of \"Taking a pinned release\" starts one onto its "
-        "binary: it is marked leaving; `fastpathctl node ADDRESS` is waited for until it exits 0; the balancer "
-        "is waited for until it says `UNHEALTHY` of that node, and 24 s more, as 3.1 waits; and only then "
-        "`sudo systemctl restart fastpath`.",
-        "A node that owns no lease exits 0 at once, before the balancer has asked its edge again, and a node "
-        "that is leaving still passes requests on.",
-        "A restart before `UNHEALTHY` would end those, and would leave the balancer saying of the new process "
-        "what it last heard of the old one.",
-        "From when it is marked leaving until it serves again the other serves alone, as one of a pair does "
-        "in every release that the pair takes.",
-        "A process that started after the pair stopped holds nothing that it loaded beside it, and the ten "
-        "minutes are counted from the last of these restarts as well.",
-        "The read at the end of 6 is the read alone where 6 found no such machine: no process of the pair "
-        "has run since.",
+        "4. Ten minutes after the last of the pair said `TERMINATED`, by when a write that a process left "
+        "behind is over, read the table from its beginning,",
+        "A read is of the rows that are there as its pages pass: one that is written while they are read can "
+        "be behind the key that a page has passed, and is not in it.",
+        "This read is made for the rows that nobody was told of, which a node with the flag kept and did not "
+        "say, where a node of the pair then finished the pack.",
+        "Once the pair is off no node finishes a pack so.",
+        "A node that stays tells of what it keeps, by its `settle_quarantined` or in the `untold` of its line, "
+        "and where its process ends between the commit and that, the pass that comes to the pack again tells "
+        "of it.",
+        "One row can still come unsaid, after this read or behind it.",
+        "A process that stays can hold work that it loaded while the pair still ran: a sweep reads a lease's "
+        "packs once and works them in turn, each call under its deadline and the whole under none, and it "
+        "says nothing when it ends.",
+        "Where a node of the pair finished such a pack, and the process that stays keeps a settle of it "
+        "afterwards and ends before it tells of it, nothing comes to that pack again.",
+        "No wait shows that such work is over, and the nodes that stay are not started anew to end it: each "
+        "such start would take a node that serves out and bring it back, for a row that changes nobody's "
+        "balance while nobody is marked.",
+        "The row stays in the table.",
+        "The table is read from its beginning again at the end of 6, and once more before the first workspace "
+        "is marked: nobody is marked before that read is made, whatever the text of the change that marks asks "
+        "besides.",
     ):
-        assert sentence in " ".join(section.split()), sentence
+        assert flat.count(sentence) == 1, sentence
+    # No step starts a node that stays anew, by any command.
+    assert "systemctl restart" not in section and "started anew, one at a time" not in flat
     # What that stands on: a lease's packs are read once for all their work, a sweep ends only
     # when its workers have, and its one line is of what a writer did, if it did anything.
     pending = (ROOT / "fastpath" / "internal" / "auditor" / "pending.go").read_text(encoding="utf-8")
     assert pending.count("\tpacks, _, err := p.cfg.Store.LoadWinners(ctx, lw.ref)\n") == 1
     assert pending.count("\tdefer w.wg.Wait()\n") == 1
     assert pending.count('\t\tif line := p.settles.take().line(); line != "" {\n') == 1
-    # And the steps that it names are the ones that restart a node and see it serve anew.
-    release = " ".join(whole[whole.index("For each node, one at a time, the other serving:"):
-                             whole.index("\n## A flag the unit passes\n")].split())
-    assert ("4. If the two differ, as they will while the unit starts at boot, mark it leaving again, wait "
-            "for `node` to exit 0, and restart it onto the installed binary, then compare again:") in release
-    assert ("5. Check from the other node that it serves (`fastpathctl node ADDRESS` says `\"State\": "
-            "\"serving\"` and `\"Live\": true` at a new epoch)") in release
+    # A settle that is kept is told of, by its alert or in the line's count of those held back.
+    rows = (ROOT / "fastpath" / "internal" / "auditor" / "settlerows.go").read_text(encoding="utf-8")
+    assert rows.count('\t\tif result.Reason != "" && !w.tell(s, result.Reason) {\n\t\t\tt.untold++\n\t\t}\n') == 1
+    assert rows.count("\tw.alert(subject, AlertSettleQuarantined)\n") == 1
     # The last reads are `closed`, which waits for every lease, before each change of 5 and after
     # each removal, and the table once more after the last: `node` in their place passes a machine
     # that started anew, and no last read passes what it wrote.
-    flat = " ".join(section.split())
     assert ("Just before each change is applied, the gate of 2 holds, each machine of the pair that is still "
             "there says `TERMINATED`, by the `describe` of 3, and `fastpathctl closed ADDRESS` exits 0 for it"
             ) in flat
@@ -139,8 +171,8 @@ def test_a_machine_that_nobody_can_get_onto_is_switched_off_first() -> None:
             "nothing, exits 0: its row is still leaving, and it owns no lease of any epoch") in flat
     assert ("and then `leave` and `closed` as in 3, until `closed` exits 0, before the other instance is "
             "removed.") in flat
-    assert ("Ten minutes after the last instance was removed, and after the last of such restarts, the table "
-            "again from its beginning, as in 4. Then the gate of 2 once more.") in flat
+    assert ("Ten minutes after the last instance was removed, the table again from its beginning, as in 4, "
+            "which is a read of what is there then, as every read of it is. Then the gate of 2 once more.") in flat
     hand_over = flat[flat.index("5. Remove the pair that went:"):]
     assert "fastpathctl node ADDRESS` exits 0" not in hand_over and "`node` exits 0 for it" not in hand_over
     # The waits that are not measured here are held as they are written: the route's 24 s after
@@ -157,82 +189,121 @@ def test_a_machine_that_nobody_can_get_onto_is_switched_off_first() -> None:
     # The gate sends a machine that answers nobody there, by either way.
     assert ("by the last paragraphs of 3.1 (its unit is stopped, and the balancer waited for; a machine that "
             "nobody can get onto is switched off first), then 3.2 and 3.3.") in runbook
+    # The commands that a person copies are held as they are written, each line a command of
+    # its own: the address is the members' port and no other, what runs and what is installed
+    # are two files, and the machine that is switched off is the one that is asked.
+    assert _fenced(section, "value(networkInterfaces[0].networkIP)") == [[
+        'echo "$(gcloud compute instances describe NODE --zone=ZONE --project=quill-cloud-proxy \\',
+        "--format='value(networkInterfaces[0].networkIP)'):8080\""]]
+    assert _fenced(section, "sha256sum") == [[
+        "sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe /opt/fastpath/fastpath",
+        "cat /opt/fastpath/release"]]
+    assert _fenced(section, "instances stop NODE") == [[
+        "gcloud compute instances stop NODE --zone=ZONE --project=quill-cloud-proxy",
+        "gcloud compute instances describe NODE --zone=ZONE --project=quill-cloud-proxy --format='value(status)'"]]
+    # And one node is finished before the next is come to.
+    assert flat.count("`closed` exits 0 once the node owns no lease open or draining, of any of its epochs. "
+                      "Until it does, the next node is not touched,") == 1
 
 
-def test_the_hand_overs_restarts_leave_the_gate_whole() -> None:
-    """The nodes that stay are started anew before the table is
-    read, which gives each a new epoch. The gate holds a node to an epoch, so
-    a restart writes the new one down, and it is over only when the whole gate
-    holds again: the edge that the balancer asks is another port than the one
-    that members ping, and a node that serves its members can still be no
-    backend. The second node is not touched before that."""
+def test_the_gate_holds_a_node_that_stays_to_the_epoch_written_down_for_it() -> None:
+    """No step of the hand-over starts a node that stays anew, so the gate
+    holds each of them to the epoch that 1 wrote down, to the end: another
+    epoch is a process that started, which no step asked for. Nothing is lost
+    by that while nobody is marked, which the text says first and the code
+    holds. A node that goes is watched the same way while it drains, since
+    its unit starts a process that failed again. And a command that could not
+    read decides nothing: only an answer that was read does."""
     whole = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
     section = whole[whole.index("\n## A flag the unit passes\n"):whole.index("\n## Turning the record comparer on\n")]
     flat = " ".join(section.split())
     for sentence in (
-        "A node that 4 starts anew has a new epoch, which 4 writes down in the place of that one: the gate "
-        "holds a node to the epoch that was written down for it last.",
-        "2. The gate: the pair that stays serves, both of it, and nothing of it was touched but by 4's own "
-        "restarts. Of each, `fastpathctl node ADDRESS` says `\"State\": \"serving\"` and `\"Live\": true` at "
-        "the epoch written down for it last, the balancer says `HEALTHY`, and what its process runs is the "
-        "release expected of it.",
-        "The gate is made before each node that goes, before and after each restart of 4, before each change "
-        "of 5, and once more at the end of 6.",
-        "The gate of 2 holds, whole, just before each of the two restarts.",
-        "A restart is over only when the gate holds again with one thing changed: the node that was started "
-        "says `serving` and `Live` at a new epoch.",
-        "That epoch is written down in the place of the one before, and it is what the gate holds that node "
-        "to from here on. The other node's is as it was.",
-        "Everything else of the gate is read as it is written, of both nodes: the balancer says `HEALTHY` of "
-        "the one that was started, whose edge answers on another port than the one that members ping, what "
-        "its process runs is the pin's, and the pings pass both ways.",
-        "The balancer said `UNHEALTHY` of that node before its restart, so its `HEALTHY` now is an answer of "
-        "the new process's edge.",
-        "So the second node is not marked leaving until the first is whole again.",
-        # A node that started anew while it was waited for is not restarted as it is.
-        "Just before that command the node is asked once more: `fastpathctl node ADDRESS` still exits 0, at "
-        "the epoch that the gate holds it to, and the balancer still says `UNHEALTHY` of it.",
-        "One that does not started anew while it was waited for: a process that ends in a failure is started "
-        "again by its unit five seconds later, and joins.",
-        "It is not restarted as it is. The gate no longer holds of it, and the hand-over stops as 2 says.",
-        "Where the gate does not hold, before a restart or after it, the hand-over stops as 2 says: the other "
-        "node is not touched, and it serves.",
-        # A stop between the restarts leaves no row unread.
-        "Where the hand-over stops so, the table is read all the same: ten minutes after the last of the pair "
-        "said `TERMINATED` and after the last restart that was begun, from its beginning as above, and each "
-        "row is dealt with.",
+        "**Nobody is marked until the hand-over has ended.** A node with the flag writes the rows of a settle "
+        "only where the authorization was marked when it was admitted, and a node without the flag would "
+        "finish a marked settle's pack with nothing written.",
+        "So no workspace is marked while a node without the flag is there: the two settings that mark "
+        "(`fastpath_settle_mark_workspaces` and `fastpath_settle_mark_percent`, `config.py`) move only once "
+        "every auditor writes settles, which is once 6 below has ended.",
+        "Until then no node settles a row, and all that a node with the flag writes that one without it does "
+        "not is in `tr_lease_quarantine`, which changes nobody's balance.",
+        "A node's epoch is new at every start of its process, so one that is the same later is of a process "
+        "that never stopped.",
+        "A command of `fastpathctl` exits 0 where what it asks is so, 3 where it read the store and it is not "
+        "so, and 1 where it could not read.",
+        "One that exits 1 has said nothing of the node: it is made again, and no step here is decided by it.",
+        "Wherever this text says that a command does not exit 0, or that a machine does not say what was "
+        "written down, that is of an answer that was read.",
+        "2. The gate: the pair that stays serves, both of it, and nothing of it was touched. Of each, "
+        "`fastpathctl node ADDRESS` says `\"State\": \"serving\"` and `\"Live\": true` at the epoch written "
+        "down for it, the balancer says `HEALTHY`, and what its process runs is the release expected of it.",
+        "The gate is made before each node that goes, before each change of 5, and once more at the end of 6.",
+        "Write down when it stopped: the table is read then as 4 says of a stop.",
+        "The hand-over goes on only from 1, once what failed is mended: what each node that serves says then "
+        "is written down anew, and the gate is made of that.",
+        # A node that goes is watched while it drains, and not only when the wait has ended.
+        "While it is waited for, what `fastpathctl node ADDRESS` says is read each time, and not only how it "
+        "exits: one that says `serving`, or another epoch than it was marked leaving at, started anew while it "
+        "drained (a process that ends in a failure is started again by its unit five seconds later, and "
+        "joins), and neither wait ends for it.",
+        "This step begins again for it at once, with the signal.",
+        "Then `fastpathctl node ADDRESS` still exits 0, at the epoch it was marked leaving at. One that says "
+        "`serving`, or has another epoch, started anew at the end of the wait: this step begins again for it.",
+        "(The balancer says `UNHEALTHY` of it for as long as the backend has its group, which is expected.)",
+        # A stop, in 3 as much as later, leaves no row unread.
+        "Wherever the hand-over stops, in 3 as much as later, the table is read all the same: ten minutes "
+        "after it stopped, from its beginning as above, and each row is dealt with.",
         "A row that was written before the stop is read by nobody otherwise: a process that wrote it and lost "
         "the answer raised no page for it, and the pack may be finished since.",
-        "That read is not the one that 4 ends with.",
-        "A node that stays and was not started anew can write a row after it, so the restarts that are left, "
-        "and the read after them, stay owed, and are made when the hand-over goes on.",
+        "That read is not the one that this step begins with.",
+        "While a node of the pair still serves, it can finish a pack after it, so the table is read again, the "
+        "same way, before whatever follows the stop begins, and this step's read and 6's stay owed, and are "
+        "made when the hand-over goes on.",
     ):
         assert flat.count(sentence) == 1, sentence
-    # The wait before a restart is the one that every stop of a node has, by the same words, and its
+    # Nothing still says that a node that stays is started, or held to an epoch that a start gave it.
+    for gone in ("systemctl restart", "4's own restarts", "written down for it last", "each restart of 4",
+                 "starts anew has a new epoch", "with both restarts", "with its restarts"):
+        assert gone not in flat, gone
+    # The order: who is marked, what is written down, the gate, the drain, the read and what a stop owes.
+    order = [flat.index(text) for text in (
+        "**Nobody is marked until the hand-over has ended.**",
+        "1. Write down for each node of the four",
+        "A command of `fastpathctl` exits 0 where what it asks is so",
+        "2. The gate: the pair that stays serves",
+        "Write down when it stopped",
+        "While it is waited for, what `fastpathctl node ADDRESS` says is read each time",
+        "4. Ten minutes after the last of the pair said `TERMINATED`",
+        "One row can still come unsaid",
+        "Wherever the hand-over stops, in 3 as much as later",
+        "5. Remove the pair that went:")]
+    assert order == sorted(order)
+    # The wait of a drain is the one that every stop of a node has, by the same words, and its
     # 24 s are the longest that the balancer gives a request on its way to the edge.
     assert whole.count("then the authorize route's timeout (24 s) more.") == 1
     assert flat.count("Mark it leaving and wait for its leases, for the balancer to say `UNHEALTHY` and for 24 s more") == 1
     url_map = (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
     assert {int(found) for found in re.findall(r"timeout \{\s*seconds = (\d+)", url_map)} == {24}
-    # Nothing still says that a node of the pair that stays is held to the epoch of its first checks alone.
-    assert "at the epoch written down, the balancer" not in flat
-    assert "nothing of it was touched. Of each" not in flat
-    # The restarts come before the read, and the gate's words about them before the count of ten minutes.
-    order = [flat.index(text) for text in (
-        "4. Ten minutes after the last of the pair said `TERMINATED`",
-        "So, once the last of the pair said `TERMINATED` and before the read",
-        "the balancer is waited for until it says `UNHEALTHY` of that node, and 24 s more",
-        "and only then `sudo systemctl restart fastpath`.",
-        "Just before that command the node is asked once more",
-        "The gate of 2 holds, whole, just before each of the two restarts.",
-        "So the second node is not marked leaving until the first is whole again.",
-        "Where the hand-over stops so, the table is read all the same",
-        "A process that started after the pair stopped holds nothing that it loaded beside it",
-        "5. Remove the pair that went:")]
-    assert order == sorted(order)
     # What that stands on. A start of the process is a join, and a join is the row's epoch and one more.
     membership = (ROOT / "fastpath" / "internal" / "store" / "membership.go").read_text(encoding="utf-8")
     assert membership.count("\t\t\tepoch = last + 1\n") == 1
+    # What `node` prints as the epoch is the row's own, and what `closed` waits for is every
+    # lease that is open or draining, where `node` waits for the open ones alone.
+    assert membership.count("row.Columns(&out.State, &out.Epoch, &out.Roles, &heartbeat)") == 1
+    assert len(re.findall(r'\[\]string\{"state", "epoch", "roles", "heartbeat_at"\}', membership)) == 1
+    assert membership.count("WHERE owner_node = @node AND state IN ('open', 'draining')\n") == 1
+    assert membership.count("WHERE owner_node = @node AND state = 'open'`") == 1
+    # The three ways that a command of fastpathctl ends: it could not read, it read and it is
+    # not so, and it is so.
+    ctl = (ROOT / "fastpath" / "cmd" / "fastpathctl" / "main.go").read_text(encoding="utf-8")
+    assert ctl.count("\nconst notDone = 3\n") == 1
+    asked = ctl[ctl.index('\tcase "node", "closed":\n'):]
+    asked = asked[: asked.index("\n\tcase ")]
+    assert asked.count("\t\tst, err := s.NodeStatus(ctx, workspace)\n\t\tif err != nil {\n\t\t\treturn 1, err\n\t\t}\n") == 1
+    assert asked.count("\t\tdone, why := st.Done()\n\t\tif command == \"closed\" {\n\t\t\tdone, why = st.Closed()\n\t\t}\n") == 1
+    assert asked.count("\t\tif !done {\n\t\t\tcode = notDone\n\t\t}") == 1
+    left = ctl[ctl.index('\tcase "leave":\n'):ctl.index('\tcase "node", "closed":\n')]
+    assert left.count("\t\tif err != nil {\n\t\t\treturn 1, err\n\t\t}\n") == 1
+    assert left.count("\t\tif !found {\n\t\t\tcode = notDone\n\t\t}\n") == 1
     # The balancer asks the edge's port, which is not the members'.
     backend = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
     check = backend[backend.index('resource "google_compute_health_check" "fastpath_edge"'):]
@@ -244,6 +315,30 @@ def test_the_hand_overs_restarts_leave_the_gate_whole() -> None:
     # And a process that ends in a failure is started again by its unit, five seconds later.
     script = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
     assert script.count("\nRestart=on-failure\nRestartSec=5\n") == 1
+    # Who is marked. A node with the flag settles only a row that is open and was marked when it
+    # was admitted, and says of one that was not that it is not its own to settle.
+    writer = (ROOT / "fastpath" / "internal" / "store" / "settlewrite.go").read_text(encoding="utf-8")
+    assert writer.count("WHERE a.authorization_id IN UNNEST(@ids) AND a.settled = false AND a.lease_mark IS NOT NULL") == 1
+    assert writer.count("\t\tcase !got.marked && w.Unwritable != QuarantineNotItsRow:\n\t\t\tresult.Done = SettleUnmarked\n") == 1
+    # What it writes besides is in the one table: no other is written where nothing is claimed.
+    written = set(re.findall(r'spanner\.(?:InsertMap|UpdateMap|Delete|InsertOrUpdateMap)\("(\w+)"', writer))
+    assert written == {"tr_lease_quarantine", "tr_generation", "tr_operational_analytics_outbox", "tr_analytics_outbox"}
+    rows = writer[writer.index("func (r *SettleRows) mutations(now time.Time) []*spanner.Mutation {\n"):]
+    rows = rows[: rows.index("\n}\n")]
+    assert set(re.findall(r'spanner\.\w+\("(\w+)"', rows)) == written - {"tr_lease_quarantine"}
+    # Nobody is marked by default, and the settings say when they move.
+    config = (ROOT / "src" / "trusted_router" / "config.py").read_text(encoding="utf-8")
+    assert config.count('    fastpath_settle_mark_workspaces: str = ""\n'
+                        "    fastpath_settle_mark_percent: int = Field(default=0, ge=0, le=100)\n") == 1
+    assert config.count("    fastpath_marked_settles: bool = False\n") == 1
+    comment = " ".join(line.strip().lstrip("#").strip() for line in config.splitlines() if line.strip().startswith("#"))
+    assert comment.count("and neither moves without fastpath_marked_settles. They move only once every node runs the "
+                         "release that reads the policy's members, since an older one refuses the whole policy, and "
+                         "every auditor the one that writes settles, with its switch on.") == 1
+    # No deploy script marks anybody: the change that marks is one of its own.
+    for deploy in sorted((ROOT / "scripts" / "deploy").glob("*.sh")):
+        text = deploy.read_text(encoding="utf-8")
+        assert "TR_FASTPATH_SETTLE_MARK" not in text and "TR_FASTPATH_MARKED_SETTLES" not in text, deploy.name
 
 
 def test_a_machine_that_ran_and_left_again_is_found_by_its_epoch() -> None:
@@ -251,7 +346,7 @@ def test_a_machine_that_ran_and_left_again_is_found_by_its_epoch() -> None:
     epoch: one that somebody started and that left again with nothing open is
     closed. It ran beside the nodes that stay all the same, so its last epoch
     is written down when it goes, and read again before each change and after
-    each removal. Another epoch sends the hand-over through 4 again."""
+    each removal. Another epoch has the table read again once it is closed."""
     whole = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
     section = whole[whole.index("\n## A flag the unit passes\n"):whole.index("\n## Turning the record comparer on\n")]
     flat = " ".join(section.split())
@@ -261,21 +356,21 @@ def test_a_machine_that_ran_and_left_again_is_found_by_its_epoch() -> None:
         "ran since, however it left.",
         "and `fastpathctl closed ADDRESS` exits 0 for it (an address that never had a row is as in 3), and "
         "`fastpathctl node ADDRESS` says of it the epoch that 3.3 wrote down last.",
-        "A machine that runs, or whose `closed` does not exit 0, or whose epoch is another, was started by "
+        "A machine that runs, or whose `closed` exits 3, or whose epoch is another, was started by "
         "somebody and joined anew, and nothing more is removed until it is closed.",
         "`closed` does not show it alone: a machine that was started and left again with nothing open is "
         "closed, at another epoch.",
         "so `leave` marks its row at whatever epoch that start gave it, `closed` is waited for, and that "
-        "epoch is written down. Either way 4 is made again after it, with its restarts.",
+        "epoch is written down. Either way the table is read again after it, as 4 says.",
         "`fastpathctl node ADDRESS`, which changes nothing either, then says the epoch that 3.3 wrote down "
         "last.",
-        "One that says another ran between the last check and its removal, whatever `closed` says of it, and "
-        "it ran beside the nodes that stay: those are started anew once more, as in 4 and held "
-        "to its gate, once the last instance is removed and each machine that went is closed.",
+        "One that exits 3 is a machine that joined again.",
+        "One that says another ran between the last check and its removal, whatever `closed` says of it, "
+        "beside the nodes that stay: the read that follows is of what it left as well.",
         "A machine of the pair that the gate of 2, or 5, or 6 finds to have run since (it runs, its `closed` "
-        "does not exit 0, or its row has another epoch than 3.3 wrote down) was once more a process beside "
-        "the nodes that stay: when it is closed again this step is made again from its beginning, with "
-        "both restarts, whatever of it was done before.",
+        "exits 3, or its row has another epoch than 3.3 wrote down) was once more a process beside the nodes "
+        "that stay: when it is closed again, this step's read is made again, ten minutes after it was last "
+        "seen to say `TERMINATED`.",
         # The gate asks it of every machine that is off, each time, and such a machine goes on through 3.
         "Another case goes on the same way.",
         "Everything holds of the two that stay, and a machine that 3 has switched off is not as 3 left it: it "
@@ -285,11 +380,11 @@ def test_a_machine_that_ran_and_left_again_is_found_by_its_epoch() -> None:
         "has removed is 6's to read.",
         "One that is not as 3 left it goes through 3 again, from 3.1 if it runs and from 3.3 if it is off, "
         "and then the gate is made again before anything else is touched.",
-        # Whatever sent a machine through 3.3 again, what was done of 4 is done again.
+        # Whatever sent a machine through 3.3 again, the table is read again after it.
         "Where 3.3 is made of a machine a second time, whatever sent it here again (the gate of 2, or 5, or "
         "6), a process of it ran after it was first off.",
-        "That process ran beside the nodes that stay, so what was done of 4 before counts for "
-        "nothing: once this machine is closed, 4 is made from its beginning, with both restarts and its read.",
+        "That process ran beside the nodes that stay: once this machine is closed, and ten minutes after it "
+        "was last seen to say `TERMINATED`, the table is read again as 4 reads it.",
     ):
         assert flat.count(sentence) == 1, sentence
     # Nothing still says that only 5 and 6 find such a machine.
@@ -334,8 +429,9 @@ def test_no_run_of_an_earlier_commit_undoes_a_removal_by_hand() -> None:
         "Each run asks, after each plan that it makes and before it applies that plan, whether main still has "
         "under `infra/` what its own commit has (`scripts/deploy/check_apply_is_of_main.py`), and does not "
         "apply that plan if not.",
-        "(It asks then for a run of the workflow on main. That run's plan, of main with the removal's change, "
-        "deletes until the removal is made and is refused for it, and changes nothing of the machine after.)",
+        "(A run that it refuses starts no other run, and says what a person does: `infra/README.md`. A later "
+        "plan of main, with the removal's change, deletes until the removal is made and is refused for it, and "
+        "changes nothing of the machine after.)",
         # What is removed is what the state has, and gone is seen of every removal.
         "Before a removal's change is merged, Terraform's state has its machine and its group: from a checkout "
         "of main, `terraform -chdir=infra state list` names `google_compute_instance.fastpath_node[\"NODE\"]` "
@@ -367,13 +463,12 @@ def test_no_run_of_an_earlier_commit_undoes_a_removal_by_hand() -> None:
         "at once.",
         # Which command of a run it was says what the run had done by then.
         "A run of the workflow takes the lock anew for each plan and each apply that it makes.",
-        "One that failed at its first plan made none, came to none of its checks, applied nothing and asked "
-        "for no other run.",
+        "One that failed at its first plan made none, came to none of its checks and applied nothing.",
         "One that failed later had a plan that its checks let through, and where it planned a second time it "
         "had applied a part of the first: what it applied was of main as main was then, and what it left is "
         "still to apply.",
         "Either way, once the removal has ended, see whether a run of main as it is now has applied or waits, "
-        "and if none has, start one, as `infra/README.md` says and after what it says is done first.",
+        "and if none has, start main's own run again, as `infra/README.md` says.",
         "A hand apply that failed so is made again, with a new plan, when the run that has the lock has ended.",
         "A lock that no apply holds any more is a state that no step here names (2), and it is not forced "
         "from this text.",
@@ -468,8 +563,8 @@ def test_no_run_of_an_earlier_commit_undoes_a_removal_by_hand() -> None:
     # In no other form either: a call that is not this one ends the run before any guard is asked.
     called = [line for line in workflow.splitlines() if not line.strip().startswith("#")]
     assert sum("check_apply_is_of_main" in line for line in called) == 1
-    # First, so that a run of an earlier commit is refused for that, and asks for a run of main,
-    # whatever else its plan would be refused for: the guard against deletions asks for nothing.
+    # First, so that a run of an earlier commit is refused for that, with its words for a person,
+    # whatever else its plan would be refused for.
     assert commands.index(of_main) == 0 and commands[1] == deletions
     order = re.findall(
         r"^ *(?:run: )?(guard_plan$|terraform -chdir=src/infra plan -out=tfplan$|terraform -chdir=src/infra apply tfplan\b)",
@@ -483,10 +578,14 @@ def test_no_run_of_an_earlier_commit_undoes_a_removal_by_hand() -> None:
     check = (ROOT / "scripts" / "deploy" / "check_apply_is_of_main.py").read_text(encoding="utf-8")
     assert 'PATHS = ("infra", "sites/token-exchange/markets.json")' in check
     assert (ROOT / "infra" / "fastpath.tf").is_file() and (ROOT / "infra" / "fastpath_edge_backend.tf").is_file()
-    # And the run that a refusal asks for is an ordinary one of main, which makes its own
-    # plan and passes the same guards.
-    assert 'WORKFLOW = "infra-apply.yml"' in check and 'OPERATION = "operation=terraform"' in check
-    assert '"--ref", "main"' in check
+    # And a refusal starts no run: all that the check runs is git, and what a person does is
+    # in the words that it prints, of this workflow.
+    assert 'WORKFLOW = "infra-apply.yml"' in check and check.count("subprocess.run(") == 1
+    assert '["git", "-C", checkout, *args]' in check
+    assert "workflow_dispatch" not in check and '"--ref"' not in check and '"gh"' not in check
+    # Every plan and apply of the workflow is of the one state that the removal's is of: none
+    # chooses another workspace of Terraform's.
+    assert "TF_WORKSPACE" not in workflow and not re.search(r"terraform\b.*\bworkspace\b", workflow)
     # Applies of main are one group that cancels nothing in progress, a change under infra/
     # starts one, and an apply is of main only.
     assert re.findall(r"^concurrency:\n  group: (.+)\n  cancel-in-progress: (\w+)$", workflow, re.MULTILINE) == [(
@@ -520,10 +619,12 @@ def test_a_removals_plan_is_read_with_the_state_locked() -> None:
     assert "-lock" not in workflow and "force-unlock" not in workflow
     readme = " ".join((ROOT / "infra" / "README.md").read_text(encoding="utf-8").split())
     for sentence in (
-        "When what stopped it is over, see whether a run of main as it is now has applied or waits",
-        "A restricted release that its check refused is therefore reverted on main, or mended there, before any "
-        "other change of these paths is merged, before any earlier run is started again, and before a run of "
-        "main is started by hand.",
+        "When what stopped it is over, see whether a run of main as it is now has applied or waits. If none "
+        "has, start main's own run again, as above.",
+        "A run that this check refuses starts no other run, and neither does one that could not read main: "
+        "each ends as failed, and says what a person does.",
+        "What main has at these paths is applied by main's own run, the run of this workflow that the push of "
+        "main's newest commit that changed them started.",
     ):
         assert readme.count(sentence) == 1, sentence
     # The two resources that a removal's plan names are the ones that the Terraform has.
@@ -551,8 +652,6 @@ def test_a_new_node_goes_back_by_being_taken_out_of_service() -> None:
         "drained, or is a forced exit, it is switched off, and what it left is read.",
         "No gate is waited for: 17 and 18 served before it and serve after it.",
         "Ten minutes after it said `TERMINATED` the table is read as 4 reads it, and each row is dealt with.",
-        "That is the whole of 4 for such a machine, here and wherever 3 sends it there again: nothing is "
-        "restarted.",
         "17 and 18 write no row of the table, and a new node that stays while the other goes back serves on "
         "beside them: a row that it writes after this read is read when it goes back too, or by 4 when the "
         "hand-over comes to it.",
@@ -561,6 +660,9 @@ def test_a_new_node_goes_back_by_being_taken_out_of_service() -> None:
         "Whoever begins it asks the machine first what 5 asks of one that went: it says `TERMINATED`, by the "
         "`describe` of 3.2, `fastpathctl closed ADDRESS` exits 0 for it, and `fastpathctl node ADDRESS` says the "
         "epoch that 3.3 wrote down.",
+        "A machine that never joined has no row to ask so: of it 3.3 wrote down that its address has none, "
+        "and in the place of those two the command of 1 still gives that address for it, and `fastpathctl node "
+        "ADDRESS` still says of that address what 3.3 says of one with no row.",
         "One that does not was started since, and goes through 3 and this read again.",
         "It is not removed, and the pin, the script and its entry stay as they are: no change of Terraform is "
         "made in a hurry, and this text deletes no machine but 17 and 18, in 5.",
@@ -618,7 +720,8 @@ def test_a_new_node_goes_back_by_being_taken_out_of_service() -> None:
     tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
     nodes = tf[tf.index('resource "google_compute_instance" "fastpath_node"'):]
     nodes = nodes[: nodes.index("\n}\n")]
-    assert re.search(r"ignore_changes\s*=\s*\[metadata_startup_script\]", nodes)
+    # As a line of its own that Terraform reads, and no comment.
+    assert len(re.findall(r"^\s*ignore_changes\s*=\s*\[metadata_startup_script\]$", nodes, re.MULTILINE)) == 1
     script = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
     assert script.count("  -write-settles \\\n") == 1
     assert "Nothing writes the table before the first node with the flag" in flat
@@ -652,6 +755,14 @@ def test_the_pairs_groups_leave_the_backend_by_the_retiring_list() -> None:
         "      for name, group in google_compute_instance_group.fastpath_edge : name => group\n"
         "      if !contains(local.fastpath_edge_retiring, name)\n"]
     assert re.findall(r"^\s*group\s*=\s*(.+)$", service, re.MULTILINE) == ["backend.value.self_link"]
+    # The port that the backend asks a group for by name is the edge's, which the balancer's
+    # check asks as well: a group that named the members' port would be healthy and serve nothing.
+    assert re.findall(r"^  named_port \{\n    name = (.+)\n    port = (.+)\n  \}$", group, re.MULTILINE) == [
+        ('"edge"', "local.fastpath_edge_port")]
+    assert re.findall(r"^  port_name\s*=\s*(.+)$", service, re.MULTILINE) == ['"edge"']
+    # And Terraform is not told to leave the backend's groups as they are: the change that names
+    # machines as retiring is what takes their groups out.
+    assert "lifecycle" not in service and "ignore_changes" not in service
     # And none retires now. The change that names machines as retiring changes this line with it,
     # and each removal's change takes its machine's name out again: the runbook says so.
     assert re.findall(r"^\s*fastpath_edge_retiring\s*=\s*(.+)$", backend, re.MULTILINE) == ["[]"]
