@@ -3500,8 +3500,6 @@ def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[s
 
 
 def _seo_comparison_title(left: Model, right: Model, comparison: Mapping[str, object]) -> str:
-    if (left.id, right.id) == ("abliteration/abliterated-model", "moonshotai/kimi-k3.1-pro"):
-        return "Kimi K3.1 Pro vs Abliterated Model | API IDs and Pricing"
     left_name, right_name = _comparison_heading_names(left, right)
     base = " ".join(f"{left_name} vs {right_name}".split())
     if (left.id, right.id) in _CONTEXT_TITLE_PAIRS and left.context_length and right.context_length:
