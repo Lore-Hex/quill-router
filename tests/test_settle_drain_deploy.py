@@ -104,6 +104,23 @@ def test_worker_plan_copies_each_optional_switch(name, raw_value, expected):
     assert getattr(cfg, name.removeprefix("TR_").lower()) is (expected == "true")
 
 
+def test_the_worker_has_all_three_on_as_the_routers_have_them_for_a_mark():
+    """What the routers of every region are given before the first mark
+    (scripts/deploy/rollout.sh): the worker's settings start with the three too."""
+    revision = router_revision()
+    revision["spec"]["containers"][0]["env"] += [{"name": name, "value": "true"} for name in COPIED_SWITCHES]
+    plan = worker_plan(revision)
+    assert {switch: plan["env"][switch] for switch in COPIED_SWITCHES} == dict.fromkeys(COPIED_SWITCHES, "true")
+    cfg = Settings(
+        sentry_dsn="https://public@example.com/1",
+        **{env.removeprefix("TR_").lower(): value for env, value in plan["env"].items()},
+    )
+    assert cfg.fastpath_full_record and cfg.fastpath_marked_settles and cfg.fastpath_settle_followups
+    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
+    for name in COPIED_SWITCHES:
+        assert f'  "{name}=true"\n' in rollout, name
+
+
 @pytest.mark.parametrize("name", COPIED_SWITCHES)
 def test_worker_plan_copies_the_setting_named_in_any_case(name):
     revision = router_revision()

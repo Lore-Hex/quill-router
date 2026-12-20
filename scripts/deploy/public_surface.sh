@@ -520,6 +520,11 @@ ENV_VARS=(
   # Pool's public pages are up exactly while the control plane runs Pool. This
   # service gets none of Pool's other settings.
   "TR_AUCTION_DOCS_ENABLED=$(revision_env "$LEGACY_REVISION_JSON" TR_AUCTION_ENABLED false)"
+  # The fleet page, which this service serves, lists the heartbeat of the settle
+  # follow-ups' drain exactly while the control plane runs that drain: a process
+  # reads the heartbeat only with this setting (main.py). This surface runs no
+  # drain and makes no check.
+  "TR_FASTPATH_SETTLE_FOLLOWUPS=$(revision_env "$LEGACY_REVISION_JSON" TR_FASTPATH_SETTLE_FOLLOWUPS false)"
   "TR_RELEASE=${PUBLIC_RELEASE}"
   # The public trust document still identifies the unchanged API release.
   # This separate deployment metadata identifies the website's own image.

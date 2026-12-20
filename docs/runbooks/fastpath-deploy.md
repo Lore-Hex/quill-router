@@ -828,28 +828,100 @@ with, so no setting changes one that is open. Whom new marks go to is
    drain is deployed, which copies both.
    **Gate:** the loop of "Turning the full record on", step 4, with each of the
    two names in place of `TR_FASTPATH_FULL_RECORD`, prints `['true']` for every
-   service, and the revisions before have drained away. The fleet page's
-   `scheduler:settle-followups` has a `last_beat_at`, of the last ten minutes: with
-   none the drain has never run, which the page calls stale only once the process
-   that serves it has waited for eleven minutes.
+   service, and no instance of a revision before is left ("Stopping, and going
+   back", step 6, has the read). Then the drain has run. The fleet page is the
+   public service's, which is deployed after the routers and takes
+   `TR_FASTPATH_SETTLE_FOLLOWUPS` from the revision of theirs that serves
+   (`scripts/deploy/public_surface.sh`): a process lists the drain's heartbeat
+   only with the setting. So, once that deploy has ended:
+
+   ```bash
+   curl -sS https://trustedrouter.com/fleet.json \
+     | jq '.data.heartbeats[] | select(.name == "scheduler:settle-followups")'
+   ```
+
+   It prints one row, whose `last_beat_at` is of the last ten minutes. No row
+   is a public service without the setting: its deploy has not ended, or it
+   read a router's revision from before. A row with no `last_beat_at` is a
+   drain that has never run, which the page calls stale only once the process
+   that serves it has waited for eleven minutes. The drain's own two alerts are
+   in `fastpath-alerts.md`, "The settle follow-ups' lines".
 4. Before the first mark, the rest of the gate of step 8 in the design: step 7's
    day has counted, and the calendar's cases, the faults and the models' corpus
    have passed on the releases that run (section 8.1).
 
 **Then mark**, each size by a change of `scripts/deploy/fastpath_lists.sh` and
-its deploy to every region: one workspace by name; from the time that its day
-has the numbers that section 8.1 asks for, a tenth (`10`); and the next day all
-(`100`). A hundredth of all authorizations stays with Python at every size, as
-the reference. A node takes the new list with its next edge policy, within two
-minutes of the last region's deploy.
+its deploy to every region: one workspace by name; a tenth (`10`), with the
+name kept; and all (`100`). A hundredth of what a size would mark stays with
+Python at every size, as the reference. A node takes the new list with its next
+edge policy, within two minutes of the last region's deploy: a size begins
+then, and the time is written down. The one workspace is one of some thousands
+of stream settles a day, since a thousand of them leave about ten to the
+hundredth, which needs ten.
+
+**A size has its numbers** (section 8.1 of the design) when all four are so of
+the time since it began. The comparer's shares are of every settle on a lease,
+marked or not, and do not show them: each is read of the marked ones.
+
+1. *The auditor wrote a thousand.* The marked rows that a settle ended, read
+   when the size begins and again at its end, are a thousand more. Before the
+   first mark there is none.
+
+   ```bash
+   gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \
+     --project=quill-cloud-proxy --priority=low --timeout=30s \
+     --sql="SELECT COUNT(*) AS written FROM tr_gateway_authorization@{FORCE_INDEX=tr_gateway_authorization_by_mark} WHERE lease_mark = 'settle' AND settled = TRUE AND finalization_outcome = 'settled'"
+   ```
+
+   It seeks the marks' index, which has nothing but marked rows, each until 30
+   days after it ended, and reads how each ended by its key. Should that not
+   end in time at the last size, leave `finalization_outcome` out, which the
+   index answers by itself and which counts a refund's and a reap's end too,
+   and take from the difference the comparer's `refunds` and `reaps` of the
+   size's windows: each of those may have been a marked row's.
+2. *Each was compared, and none differed.* Every window of the comparer's from
+   the size's first to its last has a line with `complete=true`, and
+   `differing`, `record_missing` and `row_missing` are 0 in each
+   (`fastpath-alerts.md`, "The record comparer"). The comparer reads every
+   settle that a lease says won, a marked row's with the rest, so a complete
+   window left none out.
+3. *They were written in time.* Over those windows, the sum of `over_30s` less
+   `short_over_30s` is no more than a hundredth of the number of 1, and
+   `over_2m` and `untimed` are 0 in each. A pack is done only once its marked
+   settles' rows are written, so one written late is in `over_30s`. So is any
+   other late settle with a full record: the sum holds the marked ones to the
+   99% that the design asks of them, and may fail a size for the others'.
+4. *The hundredth had ten.* The routers counted ten settles of rows that the
+   step would have marked but for their ids, in the minute's counts
+   (`fastpath-terminal-counts.md`, `leased_wire`), and by 2 each was compared:
+
+   ```bash
+   gcloud logging read 'resource.type="cloud_run_revision"
+     AND textPayload:"metric=leased_wire" AND textPayload:"settle_held_back step=8"
+     AND timestamp>="2026-12-21T00:00:00Z"' \
+     --project=quill-cloud-proxy --limit=10000 --format='value(textPayload)' \
+     | grep -oE '"settle_held_back step=8":[0-9]+' | cut -d: -f2 | paste -sd+ - | bc
+   ```
+
+   with the time that the size began in place of the one here. A process that
+   was killed loses its last minute's, so the sum is never too large.
+
+A day that counts has more to it (section 8.1): nothing that pages did, which is
+the list below, and every count was reported for every ten minutes.
+
+**The first two sizes share a day only if the one workspace has its numbers in
+the day's first twelve hours.** The tenth is marked then, with nothing paged
+and no difference so far, has the rest of the day, and has its own four
+numbers, of the time since it began, by the day's end. If the workspace is not
+there by the twelfth hour, the day is the workspace's alone: the tenth is
+marked when it ends and has the next day, and all the day after that.
 
 **While any row is marked**, all of these hold, and a day with one that does not
 is not a day that counts:
 
-- `settle_quarantined`, `pending_work_overdue`, `record_compare_diff` and the
-  follow-ups' page have not fired (`fastpath-alerts.md`).
-- 99% of records are written in 30 seconds, and none after two minutes, by the
-  comparer's `over_30s` and `over_2m`.
+- `settle_quarantined`, `pending_work_overdue`, `record_compare_diff`,
+  `record_compare_late` and the follow-ups' two alerts have not fired
+  (`fastpath-alerts.md`).
 - The number of open marked rows goes down as well as up. It is read by its
   index, and is small (those in flight, the few that the auditor has not
   reached, and those that wait for a record or for a person,
@@ -895,9 +967,40 @@ loses. So, only if one has to go back, and in this order:
    revision with it on serves. `TR_FASTPATH_SETTLE_FOLLOWUPS` may go off with it.
    The settlement status reads stay as they are: a settled marked row has no
    intent, and a router from before them would call it not found.
-6. Only then do nodes whose unit has no `-write-settles` take over, on a release
+6. **Gate: no instance with the setting on is left.** The loop reads where
+   requests go. A revision that gets none can still have an instance that
+   finishes what it began, and the settle drain's works without requests. One
+   with the setting on names its row to a front door, and an older front door
+   refuses that. So, for each service and region, the only revision with an
+   instance in the last ten minutes is the one that the loop printed:
+
+   ```bash
+   curl -sS -G -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+     https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+     --data-urlencode 'filter=metric.type="run.googleapis.com/container/instance_count" AND resource.labels.service_name=one_of("trusted-router","trusted-router-settle-drain")' \
+     --data-urlencode "interval.startTime=$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"))')" \
+     --data-urlencode "interval.endTime=$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" \
+     --data-urlencode 'aggregation.alignmentPeriod=600s' \
+     --data-urlencode 'aggregation.perSeriesAligner=ALIGN_MAX' \
+     --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
+     --data-urlencode 'aggregation.groupByFields=resource.labels.service_name' \
+     --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
+     --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
+     | jq -r '.timeSeries[]? | select((.points[0].value.int64Value // "0") != "0")
+         | [.resource.labels.service_name, .resource.labels.location, .resource.labels.revision_name, .points[0].value.int64Value] | @tsv'
+   ```
+
+   It prints five lines, one for each line of the loop and with its revision.
+   A sixth is an instance of a revision before: wait, and read again. The
+   metric is some minutes behind, so the read that counts begins ten minutes
+   or more after the last deploy ended.
+7. Only then do nodes whose unit has no `-write-settles` take over, on a release
    that does not write settles, and the load generator with them ("A flag the
-   unit passes" has the order, which is the same in both directions).
+   unit passes" has the order, which is the same in both directions). A release
+   from before the flag does not start with it, so no node that has the flag is
+   given such a release in place ("Taking a pinned release"): the unit and the
+   binary go back together, as nodes made anew from the startup script
+   without the flag and the older pin.
 
 A router does not go back past the release that brought the marked settle while any
 marked row is left, open or settled: an older one writes a row without its mark,

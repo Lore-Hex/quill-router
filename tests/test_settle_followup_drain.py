@@ -1461,6 +1461,8 @@ def heartbeats() -> Iterator[None]:
 
 @pytest.mark.parametrize(("surface", "on", "runs"), [
     ("combined", True, True), ("control", True, True), ("control", False, False), ("internal", True, False),
+    # The public service, whose page the fleet's is: it is given the setting to read the heartbeat.
+    ("public", True, False), ("public", False, False),
 ])
 @pytest.mark.usefixtures("heartbeats")
 def test_the_drain_runs_only_where_the_checks_are_made(surface: str, on: bool, runs: bool) -> None:

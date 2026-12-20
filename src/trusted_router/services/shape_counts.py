@@ -838,6 +838,7 @@ def leased_names() -> Callable[[str], bool]:
     return _pattern_check(re.compile(
         OTHER
         + "|settle(?:_already_decided)? wire=(?:async-v1|older) age=(?:live|expired|unknown) seq=(?:0|1|2-9|10\\+)"
+        + "|settle_held_back step=8"
         + "|authorize async=(?:ticket|ticket_ineligible|not_admitted|false_only|replay|no_header)"
     ))
 

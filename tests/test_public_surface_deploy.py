@@ -37,6 +37,7 @@ BASE_ENV = {
     "TR_SERVICE_SURFACE": "public",
     "TR_JUICE_DESIGNS_ENABLED": "0",
     "TR_AUCTION_DOCS_ENABLED": "false",
+    "TR_FASTPATH_SETTLE_FOLLOWUPS": "false",
     "TR_RELEASE": "cb16dcc",
     "TR_PUBLIC_SOURCE_COMMIT": "cb16dcc",
     "TR_TRUSTED_DOMAIN": "trustedrouter.com",
@@ -383,6 +384,47 @@ def test_pool_pages_are_up_exactly_while_the_control_plane_runs_pool(
         (env,) = [arg for arg in call if "TR_SERVICE_SURFACE=public" in arg]
         pool = [item for item in env.split("|") if item.startswith("TR_AUCTION_")]
         assert pool == [f"TR_AUCTION_DOCS_ENABLED={control_value}"]
+
+
+@pytest.mark.parametrize("control_value", ["true", "false"])
+def test_the_fleet_page_reads_the_follow_ups_heartbeat_exactly_while_the_control_plane_beats_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    control_value: str,
+) -> None:
+    """The page is this service's, and a process lists that heartbeat only with the
+    setting. It takes none of the fast path's others."""
+    original = SCRIPT_FIXTURES[SCRIPT]
+    responses: list[tuple[str, str]] = []
+    for pattern, response in original.responses:
+        if "revisions describe trusted-router-active" in pattern:
+            revision = json.loads(response)
+            revision["spec"]["containers"][0]["env"] += [
+                {"name": "TR_FASTPATH_SETTLE_FOLLOWUPS", "value": control_value},
+                {"name": "TR_FASTPATH_MARKED_SETTLES", "value": "true"},
+                {"name": "TR_FASTPATH_SETTLE_MARK_PERCENT", "value": "10"},
+            ]
+            response = json.dumps(revision, separators=(",", ":"))
+        responses.append((pattern, response))
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES, SCRIPT, replace(original, responses=tuple(responses))
+    )
+
+    run = DeployScriptHarness(tmp_path / "follow-ups").run(SCRIPT, args=("routed",))
+
+    assert run.returncode == 0, summarise(run)
+    deploys = _deploy_calls(run)
+    assert deploys
+    for call in deploys:
+        (env,) = [arg for arg in call if "TR_SERVICE_SURFACE=public" in arg]
+        fast = [item for item in env.split("|") if item.startswith("TR_FASTPATH_")]
+        assert fast == [f"TR_FASTPATH_SETTLE_FOLLOWUPS={control_value}"]
+        # The service starts with it: what a process that makes the checks must
+        # have (the Stripe key, the mail's sender) is asked of no public one.
+        settings = Settings(**_settings_kwargs(call))
+        assert settings.service_surface == "public"
+        assert settings.fastpath_settle_followups is (control_value == "true")
+        assert settings.stripe_secret_key is None and not settings.fastpath_marked_settles
 
 
 def _traffic_calls(run) -> list[list[str]]:

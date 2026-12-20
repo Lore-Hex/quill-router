@@ -237,6 +237,7 @@ deadline that passed.
 ```text
 settle wire=<async-v1|older> age=<live|expired|unknown> seq=<0|1|2-9|10+>
 settle_already_decided wire=<async-v1|older> age=<live|expired|unknown> seq=<0|1|2-9|10+>
+settle_held_back step=8
 authorize async=<ticket|ticket_ineligible|not_admitted|false_only|replay|no_header>
 ```
 
@@ -251,6 +252,16 @@ try of the same settle won. It is no part of the share the edge could
 answer. The lease may be closed or still draining. A zero reap
 met by a settle is recorded as a refund (not a successful settle) and is not
 counted here, nor is a snapshot reap.
+
+`settle_held_back step=8` is counted beside `settle`, for a settle of the
+hundredth that step 8 leaves with Python: a row of a workspace whose settles are
+marked, which would have been marked but for its id
+(`services/fastpath_marks.py`, `held_back_of`). One counted as
+`settle_already_decided` is not counted again. A size of step 8 needs ten of
+them (`fastpath-deploy.md`, "Marking settles"), and for that the count is a
+lower bound, never a share: whatever the limits below lose makes it smaller. A
+row admitted before its workspace was marked, and settled after, is counted too:
+Python wrote it the same.
 
 `age` is an estimate of whether a ticket would still have verified when the
 settle arrived. `leased_wire.py` compares the hold's elapsed time from the

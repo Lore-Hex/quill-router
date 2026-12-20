@@ -102,6 +102,22 @@ def test_one_whose_row_no_read_would_take_is_not_marked(changes: dict[str, Any])
     assert fastpath_marks.lease_mark(_settings(), _authorization(marked, **changes)) is None
 
 
+@pytest.mark.parametrize("marks", [True, False])
+@pytest.mark.parametrize("held", [True, False])
+@pytest.mark.parametrize("changes", [{}, {"stage_d_reason": "not_streaming"}, {"receipt_fee_basis_points": 1200}], ids=str)
+def test_the_hundredth_is_what_would_be_marked_but_for_its_id(marks: bool, held: bool, changes: dict[str, Any]) -> None:
+    """A size's gate counts its settles (leased_wire): each is one that the mark's
+    own rule leaves for its id alone, and no row is both."""
+    settings = _settings() if marks else _settings(fastpath_settle_mark_workspaces="")
+    row = _authorization(_first_of_share(zero=held), **changes)
+    mark = fastpath_marks.lease_mark(settings, row)
+    assert (mark == "settle") is (marks and not held and not changes)
+    assert fastpath_marks.held_back_of(settings, row) is (marks and held and not changes)
+    # A row keeps the mark that it was admitted with: one that has it is the auditor's,
+    # whatever its id is said to be by then.
+    assert not fastpath_marks.held_back_of(settings, dataclasses.replace(row, lease_mark="settle"))
+
+
 def test_a_share_is_a_hundredth_and_each_step_has_its_own() -> None:
     ids = [f"gwa-{n:032x}" for n in range(10_000)]
     settles = {i for i in ids if fastpath_shares.held_back(i, 8)}

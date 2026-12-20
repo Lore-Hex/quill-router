@@ -109,16 +109,24 @@ def test_each_list_is_one_the_settings_accept() -> None:
             Settings(_env_file=None, environment="test", **{**marks, FIELDS[name]: value})  # type: ignore[call-arg, arg-type]
 
 
+# Whom async settle shadows, which no marked workspace may be among.
+SHADOWED = "TR_ASYNC_SETTLE_SHADOW_WORKSPACES"
+
+
 def _every_region() -> dict[str, str]:
     """What rollout.sh gives every region's router for the fast path, with the
-    lists in it: the lines of their own alone, and each name once."""
+    lists in it, and whom async settle shadows: the lines of their own alone, and
+    each name once."""
     rollout = ROLLOUT.read_text(encoding="utf-8")
     [array] = re.findall(r"^ENV_VARS=\(\n(.*?)^\)$", rollout, re.M | re.S)
-    lines = re.findall(r'^ *"(TR_FASTPATH_[A-Z0-9_]+)=(.*)"$', array, re.M)
+    lines = re.findall(rf'^ *"(TR_FASTPATH_[A-Z0-9_]+|{SHADOWED})=(.*)"$', array, re.M)
     values = dict(lines)
     assert len(values) == len(lines)
     lists = _assignments()
-    return {name: lists[name] if value == f"${{{name}}}" else value for name, value in values.items()}
+    deployed = {name: lists[name] if value == f"${{{name}}}" else value for name, value in values.items()}
+    # A literal, or a list of fastpath_lists.sh, whole: nothing that a shell makes.
+    assert not [name for name, value in deployed.items() if "$" in value or "`" in value]
+    return deployed
 
 
 def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -127,9 +135,14 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     each workspace marked is one that the pilot covers and async settle does not
     shadow (docs/design/fast-admission-terminals.md section 4.1)."""
     for name in list(os.environ):
-        if name.upper().startswith("TR_FASTPATH_"):
+        if name.upper().startswith(("TR_FASTPATH_", "TR_ASYNC_SETTLE_")):
             monkeypatch.delenv(name)
     deployed = _every_region()
+    lists = _assignments()
+    # Each list reaches a router as it is written, and so does whom async settle shadows.
+    for name in ("TR_FASTPATH_SETTLE_MARK_WORKSPACES", "TR_FASTPATH_SETTLE_MARK_PERCENT"):
+        assert deployed[name] == lists[name], name
+    assert SHADOWED in deployed
     for name in ("TR_FASTPATH_FULL_RECORD", "TR_FASTPATH_MARKED_SETTLES", "TR_FASTPATH_SETTLE_FOLLOWUPS"):
         assert deployed[name] == "true", name
         # Set nowhere else in the script, in any case, for a region of its own.
@@ -138,7 +151,11 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
         monkeypatch.setenv(name, value)
     settings = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
     assert settings.fastpath_marked_settles and settings.fastpath_settle_followups
-    assert str(settings.fastpath_settle_mark_percent) == _assignments()["TR_FASTPATH_SETTLE_MARK_PERCENT"]
+    assert str(settings.fastpath_settle_mark_percent) == lists["TR_FASTPATH_SETTLE_MARK_PERCENT"]
+    assert settings.fastpath_settle_mark_workspace_ids == frozenset(
+        part.strip() for part in lists["TR_FASTPATH_SETTLE_MARK_WORKSPACES"].split(",") if part.strip())
+    assert settings.async_settle_shadow_workspace_ids == frozenset(
+        part.strip() for part in deployed[SHADOWED].split(",") if part.strip())
     for workspace in settings.fastpath_settle_mark_workspace_ids:
         assert settings.fastpath_covers(workspace)
 
