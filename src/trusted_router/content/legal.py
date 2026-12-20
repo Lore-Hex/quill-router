@@ -106,19 +106,19 @@ SYSTEM_SUBPROCESSORS: tuple[dict[str, str], ...] = (
     {
         "name": "Exa",
         "purpose": "Optional hosted web search for Responses API requests that explicitly enable the web_search tool.",
-        "data_access": "A model-generated search query, requested domain and country filters, and search metadata. Search runs only inside the attested gateway. Exa does not receive the original prompt or model output directly, but a generated query can reflect prompt content. Web search is blocked on ZDR, E2E/confidential, and EU privacy routes until a compatible contractual posture is approved.",
+        "data_access": "A model-generated search query, requested domain and country filters, and search metadata. Search runs only inside the attested gateway. Exa does not receive the original prompt or model output directly, but a generated query can reflect prompt content. Direct Exa search is blocked on ZDR, E2E/confidential, and EU privacy routes.",
         "policy_url": "https://exa.ai/privacy",
     },
     {
         "name": "Nimbleway (Nimble)",
-        "purpose": "Optional hosted web search for Chat Completions and Responses requests that explicitly select Nimbleway.",
-        "data_access": "A model-generated search query, optional domain and country filters, and search metadata. Queries can reflect prompt content. This integration does not claim ZDR. Web search is blocked on ZDR, E2E/confidential, and EU privacy routes.",
+        "purpose": "Optional hosted web search for Chat Completions and Responses requests that explicitly select Nimble Search Lite or WebRouter.",
+        "data_access": "A model-generated search query, optional domain and country filters, and search metadata. Queries can reflect prompt content. Our agreement with Nimble covers zero data retention (ZDR) for WebRouter, including downstream search providers and retries. Only explicitly selected WebRouter is available on ZDR routes. TrustedRouter does not claim ZDR for direct Nimble Search Lite. Both engines are blocked on E2E/confidential, Trusted and EU privacy routes.",
         "policy_url": "https://www.nimbleway.com/privacy-policy",
     },
     {
         "name": "context.dev",
         "purpose": "Optional hosted web search for Chat Completions and Responses requests that explicitly select the context engine.",
-        "data_access": "A model-generated search query, requested domain and country filters, and search metadata. Queries are sent from inside the attested gateway and can reflect prompt content. The standard provider policy permits retention and use for model training; this integration does not claim ZDR. Web search is blocked on ZDR, E2E/confidential, and EU privacy routes until a compatible contractual posture is approved.",
+        "data_access": "A model-generated search query, requested domain and country filters, and search metadata. Queries are sent from inside the attested gateway and can reflect prompt content. The standard provider policy permits retention and use for model training; this integration does not claim ZDR. Direct context.dev search is blocked on ZDR, E2E/confidential, and EU privacy routes.",
         "policy_url": "https://www.context.dev/privacy",
     },
     {
