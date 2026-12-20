@@ -687,7 +687,9 @@ def test_a_node_is_added_only_where_a_run_asks_first_whether_it_is_of_main() -> 
     for_each = re.search(r"^\s*for_each\s*=\s*\{\n(.*?)^\s*\}$", resource, re.M | re.S)
     assert for_each
     named = re.findall(r'^\s*"(tr-fastpath-\d+)"\s*=', for_each.group(1), re.M)
-    assert set(named) > {"tr-fastpath-17", "tr-fastpath-18"}, named
+    # A node beyond 17 and 18, whichever of those two the map still has: the hand-over takes
+    # them out, one at a time, and this holds of each tree on the way.
+    assert set(named) - {"tr-fastpath-17", "tr-fastpath-18"}, named
     workflow = (ROOT / ".github" / "workflows" / "infra-apply.yml").read_text(encoding="utf-8")
     asks = 'python3 src/scripts/deploy/check_apply_is_of_main.py src "$GITHUB_REPOSITORY"'
     guard = workflow[workflow.index("          guard_plan() {\n"):]
