@@ -33,6 +33,19 @@ class _Transaction:
     reads: set[_Address] = field(default_factory=set)
     writes: dict[_Address, str] = field(default_factory=dict)
 
+    def execute_update(self, sql: str, *, params: dict[str, str], param_types: dict[str, Any]) -> int:
+        from google.cloud.spanner_v1 import param_types as pt
+
+        from trusted_router.storage_gcp_counter_dml import entity_insert_statement
+
+        kind, name, body = params["kind"], params["id"], params["body"]
+        assert (sql, params, param_types) == entity_insert_statement(pt, kind, name, body)
+        assert kind == "batch_run_dispatch"
+        address = kind, name
+        assert address in self.reads and address not in self.before and address not in self.writes
+        self.writes[address] = body
+        return 1
+
 
 class _Store:
     def __init__(self) -> None:

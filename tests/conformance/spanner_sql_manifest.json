@@ -5304,6 +5304,28 @@
           }
         }
       ]
+    },
+    "sealed_start:constants:1": {
+      "fingerprint": "26ad91efa19775c77d9855704938cd7f758582d32e7433f6fac67b6cf49483ab",
+      "scenarios": [
+        {
+          "bindings": {},
+          "types": {
+            "account": "STRING",
+            "authorization": "STRING",
+            "commitment": "STRING",
+            "fingerprint": "STRING",
+            "maximum": "INT64",
+            "model_id": "STRING",
+            "provider": "STRING",
+            "reference": "STRING",
+            "reservation": "STRING",
+            "run_id": "STRING",
+            "until": "TIMESTAMP",
+            "workspace": "STRING"
+          }
+        }
+      ]
     }
   },
   "sinks": {
@@ -5511,7 +5533,9 @@
     "storage_gcp_authorize:expired_leased_authorizations": "3f366ed664dc43b29fdb9a058dc48b2c4f45cd180de0923406d01ac217ee0075",
     "storage_gcp_settle_followups:SpannerSettleFollowups.due": "9e3c9630ac662c66b8681cdc4576ea8b2cffba49332c24b07f6bdbd3799ffe94",
     "sealed_budget:reserve": "fec596868e8590436e2712eff819a5cf2d1567e3d4e30e981beeb0e3b65cef43",
-    "sealed_budget:covered": "24a3dc2da0bc08548423b96969880bd141eae60598228b2404b8b7396d873886"
+    "sealed_budget:covered": "24a3dc2da0bc08548423b96969880bd141eae60598228b2404b8b7396d873886",
+    "sealed_start:start_held": "cabecd3e4e9e942670bebec9fbda0987eec883d4d826aaad6253237591de9602",
+    "services.batch_dispatch:signed_dispatch.record_grant": "b5538dc21640c650ea26a871190e0a0ef17ec59459e4c98ef10ab48ab39257b7"
   },
   "non_google_sql": {
     "analytics_sink:_post_rows:1": {
