@@ -360,10 +360,12 @@ def _model_sample_count(rows: Sequence[Mapping[str, object]]) -> int:
 
 
 def _endpoint_price_range(endpoints: Sequence[ModelEndpoint], attr: str) -> str:
+    # Prices are integer microdollars. Zero is a published rate only for sponsored routes.
     values = [
-        int(value) for endpoint in endpoints
-        if (value := getattr(endpoint, attr)) > 0
-        or (value == 0 and (endpoint.provider, endpoint.model_id) in SPONSORED_PROVIDER_MODELS)
+        int(getattr(endpoint, attr)) for endpoint in endpoints
+        if getattr(endpoint, attr) >= (
+            0 if (endpoint.provider, endpoint.model_id) in SPONSORED_PROVIDER_MODELS else 1
+        )
     ]
     if not values:
         return "Selected route"

@@ -147,6 +147,12 @@ def test_only_preview_is_public(client):
 
 
 def test_sponsored_price_and_policy_are_visible(client):
+    from trusted_router.catalog import MODEL_ENDPOINTS
+    from trusted_router.seo_catalog import _endpoint_price_range
+
+    sponsored = MODEL_ENDPOINTS[STEALTH_ELIZA_QUARK + "@stealth/prepaid"]
+    for field in ("prompt_price_microdollars_per_million_tokens", "completion_price_microdollars_per_million_tokens"):
+        assert _endpoint_price_range([sponsored], field) == "$0/1M"
     page = client.get("/providers/stealth").text
     assert page.count("$0/1M") >= 2
     assert "https://www.iubenda.com/privacy-policy/77537026/full-legal" in page
