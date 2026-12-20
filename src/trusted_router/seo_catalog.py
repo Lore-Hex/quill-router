@@ -31,6 +31,7 @@ from trusted_router.catalog_aliases import is_listing_alias
 from trusted_router.measured import measured_snapshot
 from trusted_router.money import MICRODOLLARS_PER_DOLLAR
 from trusted_router.provider_branding import provider_logo_url
+from trusted_router.provider_contracts import SPONSORED_PROVIDER_MODELS
 from trusted_router.public_catalog_aliases import provider_page_slug
 
 _MAX_MODELS = 6
@@ -359,7 +360,13 @@ def _model_sample_count(rows: Sequence[Mapping[str, object]]) -> int:
 
 
 def _endpoint_price_range(endpoints: Sequence[ModelEndpoint], attr: str) -> str:
-    values = [int(getattr(endpoint, attr)) for endpoint in endpoints if getattr(endpoint, attr) > 0]
+    # Prices are integer microdollars. Zero is a published rate only for sponsored routes.
+    values = [
+        int(getattr(endpoint, attr)) for endpoint in endpoints
+        if getattr(endpoint, attr) >= (
+            0 if (endpoint.provider, endpoint.model_id) in SPONSORED_PROVIDER_MODELS else 1
+        )
+    ]
     if not values:
         return "Selected route"
     low = _format_price(min(values))

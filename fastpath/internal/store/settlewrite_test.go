@@ -1346,6 +1346,59 @@ func TestWriteSettlesBooksInTheWindowsOfItsTime(t *testing.T) {
 	}
 }
 
+// A settled row is eligible for deletion 30 days after its terminal_at. Once
+// Spanner deletes the authorization, reservation, and generation rows, a pack
+// worked again finds no row, writes nothing twice, and quarantines the winner.
+func TestWriteSettlesQuarantinesSettledRowDeletedByRetention(t *testing.T) {
+	settle := pythonSettles(t)[0]
+	s, db := settleDB(t, []pythonSettle{settle})
+	apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{}, nil))
+	won := settle.won(t)
+	if got := writeSettles(t, s, won); !reflect.DeepEqual(got.Winners, results(SettleWritten)) {
+		t.Fatalf("first write: %+v", got)
+	}
+	resID := settle.Settle[1].text("rid")
+	for table, key := range map[string]spanner.Key{
+		"tr_gateway_authorization": {won.Row},
+		"tr_reservation":           {resID},
+		"tr_generation":            {won.Rows.Generation.ID},
+	} {
+		row, err := db.Single().ReadRow(context.Background(), table, key, []string{"terminal_at"})
+		if err != nil {
+			t.Fatalf("%s terminal_at read: %v", table, err)
+		}
+		var terminalAt spanner.NullTime
+		if err := row.Columns(&terminalAt); err != nil || !terminalAt.Valid {
+			t.Fatalf("%s terminal_at = %v, %v; want set", table, terminalAt, err)
+		}
+	}
+
+	// Simulate Spanner's background row deletion policy removing the settled rows.
+	apply(t, db,
+		spanner.Delete("tr_gateway_authorization", spanner.Key{won.Row}),
+		spanner.Delete("tr_reservation", spanner.Key{resID}),
+		spanner.Delete("tr_generation", spanner.Key{won.Rows.Generation.ID}),
+	)
+	afterDelete := whole(t, db)
+
+	again := writeSettles(t, s, won)
+	want := []SettleResult{{Done: SettleQuarantined, Reason: QuarantineRowMissing}}
+	if !reflect.DeepEqual(again.Winners, want) || again.Missed != nil {
+		t.Fatalf("replay after deletion: %+v, want %+v", again, want)
+	}
+	kept := readQuarantine(t, db)
+	q, has := kept[won.Winner.AuthorizationID]
+	if len(kept) != 1 || !has || q.reason != QuarantineRowMissing || !bytes.Equal(q.record, won.Record) {
+		t.Fatalf("quarantine after deletion: %+v", kept)
+	}
+	nonQuarantine := func(rows []string) []string {
+		return slices.DeleteFunc(slices.Clone(rows), func(row string) bool {
+			return strings.HasPrefix(row, "tr_lease_quarantine ")
+		})
+	}
+	same(t, nonQuarantine(whole(t, db)), nonQuarantine(afterDelete))
+}
+
 // A settle that charges nothing leaves its key alone, as Python does: its
 // windows are not turned, and a deleted key is not told of.
 func TestWriteSettlesOfNoChargeLeavesTheKeyAlone(t *testing.T) {

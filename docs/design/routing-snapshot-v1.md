@@ -224,9 +224,11 @@ the first), else all of them together. Its `unsupported_parameters` list is
 in the error body but not compared: the shadow compares status, type, message
 and param.
 
-**requested_models[]**, sorted by id: each canonical id whose meaning is not
-"itself, with no overrides": meta models, privacy aliases, private proxies,
-the US-only and green models, the refused orchestration models. `expands_to`
+**requested_models[]**, sorted by id: canonical ids requiring Python's
+resolver. These include meta models, privacy aliases, private proxies,
+the US-only and green models, and refused orchestration models. Sponsored
+models expand to themselves with no overrides: the edge passes these to
+Python for the zero-tariff stream decision before authorization. `expands_to`
 (the model ids, in order), `refused_status` (non-null: the request fails with
 that status and Go passes it to Python), `private_proxy` (the response's
 `response_model` is the requested id), `overrides` (`usage`,

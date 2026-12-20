@@ -329,6 +329,29 @@ def test_the_refund_of_a_leased_request_goes_to_the_front_door_and_records_a_ref
     assert len(intents) == 1 and intents[0]["intent_kind"] == "refund" and intents[0]["auto_refill_workspace_id"] is None
 
 
+@pytest.mark.parametrize(("success", "want_path"), [(True, "/v1/settle"), (False, "/v1/refund")], ids=["settle", "refund"])
+def test_forward_terminal_preserves_terminal_kind(door: _Door, success: bool, want_path: str) -> None:
+    """Forwarding a terminal keeps the settle or refund kind on the drain-log path."""
+    from trusted_router.services import fastpath_settle
+
+    store, _database, key = _seed()
+    authorized = gateway._authorize_gateway_sync(_request(), _body(key.hash), _pilot())["data"]
+    authorization = store.get_gateway_authorization(authorized["authorization_id"])
+    assert authorization is not None
+    door.answers["/v1/settle"] = {"Status": "recorded"}
+    door.answers["/v1/refund"] = {"Status": "recorded"}
+    with pytest.raises(fastpath_settle.Undecided):
+        fastpath_settle.forward_terminal(
+            gateway._fastpath_client,
+            authorization,
+            success=success,
+            charge=306 if success else 0,
+            generation=None,
+        )
+    path, _sent = door.seen[-1]
+    assert path == want_path
+
+
 def test_a_front_door_that_cannot_take_the_terminal_leaves_it_durable_and_pending(
     door: _Door, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

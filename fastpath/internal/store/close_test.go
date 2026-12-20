@@ -339,6 +339,12 @@ func TestCloseRefusesWhatTheDesignRefuses(t *testing.T) {
 	if got, err := s.CloseLease(ctx, open, 0, future, future); err != nil || got.Refused != RefusedNotDraining {
 		t.Fatalf("a close of an open lease: %+v %v", got, err)
 	}
+	if ok, _, err := s.OwnerMarkDraining(ctx, owner, open); err != nil || !ok {
+		t.Fatalf("drain: %v %v", ok, err)
+	}
+	if got, err := s.CloseLease(ctx, open, 0, future, future); err != nil || got.Refused != RefusedNoBoundary {
+		t.Fatalf("a close before S is stored: %+v %v", got, err)
+	}
 }
 
 // TestCloseReleasesWhatTheLeaseHolds answers the mutant close-keeps-the-remainder.

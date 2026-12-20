@@ -178,60 +178,145 @@ func TestWriteSettlesTellsEachKeyItsOwnTotal(t *testing.T) {
 	}
 }
 
-// Batches on both sides of midnight leave a row for each day, and one for the
-// week and the month they share.
+// Batches on both sides of a daily, weekly, or monthly turn leave a row for
+// each instance of every window that turned, keep one shared row for every
+// window that stayed, turn stale key counters without summing old usage, and
+// send late-clock bookings to the new window once a shard has turned.
 func TestWriteSettlesAsksForEachWindowItBooksIn(t *testing.T) {
-	settles := pythonSettles(t)[:3]
-	s, db := settleDB(t, settles)
-	// A Wednesday, and no month's last day.
-	midnight := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
-	_, week, month := keywindow.Floors(midnight)
-	apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{}, nil), keyRow("key-vec-1", 1, spanner.NullTime{}, nil))
-	won := []WonSettle{settles[0].won(t), settles[1].won(t), settles[2].won(t)}
-	won[0].Rows.Shard, won[1].Rows.Shard, won[2].Rows.Shard = 0, 1, 0
-	charge := []int64{won[0].Winner.Charge, won[1].Winner.Charge, won[2].Winner.Charge}
-	s.booksAt = func(time.Time) time.Time { return midnight.Add(-time.Second) }
-	writeSettles(t, s, won[:2]...)
-	s.booksAt = func(time.Time) time.Time { return midnight }
-	writeSettles(t, s, won[2])
-	ws := won[0].Ref.Workspace
-	got := checks(t, db, false)
-	for k, want := range map[followUpKey]int64{
-		{ws, "key-vec-1", keywindow.Daily, midnight.AddDate(0, 0, -1)}: charge[0] + charge[1],
-		{ws, "key-vec-1", keywindow.Daily, midnight}:                   charge[2],
-		{ws, "key-vec-1", keywindow.Weekly, week}:                      charge[0] + charge[1] + charge[2],
-		{ws, "key-vec-1", keywindow.Monthly, month}:                    charge[0] + charge[1] + charge[2],
+	for _, tc := range []struct {
+		name      string
+		turn      time.Time
+		oldFloors [3]time.Time
+		newFloors [3]time.Time
+		turned    [3]bool
+	}{
+		// Wednesday to Thursday: only the day turns.
+		{
+			name:      "day",
+			turn:      utcDay(2026, 12, 17),
+			oldFloors: [3]time.Time{utcDay(2026, 12, 16), utcDay(2026, 12, 14), utcDay(2026, 12, 1)},
+			newFloors: [3]time.Time{utcDay(2026, 12, 17), utcDay(2026, 12, 14), utcDay(2026, 12, 1)},
+			turned:    [3]bool{true, false, false},
+		},
+		// Sunday to Monday mid-month: the day and the week turn; the month stays.
+		{
+			name:      "week",
+			turn:      utcDay(2026, 12, 21),
+			oldFloors: [3]time.Time{utcDay(2026, 12, 20), utcDay(2026, 12, 14), utcDay(2026, 12, 1)},
+			newFloors: [3]time.Time{utcDay(2026, 12, 21), utcDay(2026, 12, 21), utcDay(2026, 12, 1)},
+			turned:    [3]bool{true, true, false},
+		},
+		// Monday Nov 30 to Tuesday Dec 1: the day and the month turn; the week stays.
+		{
+			name:      "month",
+			turn:      utcDay(2026, 12, 1),
+			oldFloors: [3]time.Time{utcDay(2026, 11, 30), utcDay(2026, 11, 30), utcDay(2026, 11, 1)},
+			newFloors: [3]time.Time{utcDay(2026, 12, 1), utcDay(2026, 11, 30), utcDay(2026, 12, 1)},
+			turned:    [3]bool{true, false, true},
+		},
 	} {
-		if got[k].total != whole64(want) {
-			t.Errorf("%s from %v: %v, want %d", k.window, k.start, got[k].total, want)
-		}
-	}
-	if len(got) != 5 {
-		t.Errorf("%d rows: %+v", len(got), got)
-	}
+		t.Run(tc.name, func(t *testing.T) {
+			settles := pythonSettles(t)[:3]
+			s, db := settleDB(t, settles)
+			oldFloors := tc.oldFloors
+			newFloors := tc.newFloors
+			apply(t, db, keyRow("key-vec-1", 0, spanner.NullTime{}, nil), keyRow("key-vec-1", 1, spanner.NullTime{}, nil))
+			won := []WonSettle{settles[0].won(t), settles[1].won(t), settles[2].won(t)}
+			won[0].Rows.Shard, won[1].Rows.Shard, won[2].Rows.Shard = 0, 1, 0
+			for i, w := range won {
+				if !w.Rows.Generation.CreatedAt.Before(tc.turn) {
+					t.Fatalf("settle %d was admitted at %v, not before %v", i, w.Rows.Generation.CreatedAt, tc.turn)
+				}
+			}
+			charge := []int64{won[0].Winner.Charge, won[1].Winner.Charge, won[2].Winner.Charge}
+			s.booksAt = func(time.Time) time.Time { return tc.turn.Add(-time.Second) }
+			writeSettles(t, s, won[:2]...)
+			s.booksAt = func(time.Time) time.Time { return tc.turn }
+			writeSettles(t, s, won[2])
 
-	// Two more that are booked late, by a node whose time was read before
-	// midnight, on each of the key's shards: the one that has turned to the next
-	// day, and the one that has not. The day that ended is not whole any more, so
-	// both go to the next.
-	total, yesterday := charge[2], followUpKey{ws, "key-vec-1", keywindow.Daily, midnight.AddDate(0, 0, -1)}
-	for shard := range 2 {
-		more := pythonSettles(t)[0].as(t, fmt.Sprintf("late-%d", shard))
-		run(t, db, more.Authorize[0].with(t, nil), more.Authorize[1].with(t, nil), spanner.Statement{
-			SQL: `UPDATE tr_gateway_authorization SET lease_mark = 'settle' WHERE lease_mark IS NULL`})
-		late := more.won(t)
-		late.Rows.Shard = int64(shard)
-		before := checks(t, db, false)
-		s.booksAt = func(time.Time) time.Time { return midnight.Add(-time.Second) }
-		writeSettles(t, s, late)
-		got = checks(t, db, false)
-		if got[yesterday] != before[yesterday] {
-			t.Errorf("shard %d: the day before: %+v, was %+v", shard, got[yesterday], before[yesterday])
-		}
-		total += late.Winner.Charge
-		if today := got[followUpKey{ws, "key-vec-1", keywindow.Daily, midnight}]; today.generation != int64(shard+2) || today.total != whole64(total) {
-			t.Errorf("shard %d: the day: %+v, want %d", shard, today, total)
-		}
+			// Shard 0 turned its stale window counters without summing old usage;
+			// shard 1 kept its old window counters untouched.
+			for shard, wantStarts := range map[int64][3]time.Time{0: newFloors, 1: oldFloors} {
+				row, err := db.Single().ReadRow(context.Background(), "tr_key_limit", spanner.Key{"key-vec-1", shard},
+					[]string{"day_start", "week_start", "month_start"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var starts [3]time.Time
+				if err := row.Columns(&starts[0], &starts[1], &starts[2]); err != nil {
+					t.Fatal(err)
+				}
+				if starts != wantStarts {
+					t.Errorf("shard %d starts %v, want %v", shard, starts, wantStarts)
+				}
+				usage := keyUsage(t, db, "key-vec-1", shard)
+				for i := range 3 {
+					var want int64
+					switch {
+					case shard == 1:
+						want = charge[1]
+					case tc.turned[i]:
+						want = charge[2]
+					default:
+						want = charge[0] + charge[2]
+					}
+					if usage[2+i] != want {
+						t.Errorf("shard %d %s usage is %d, want %d", shard, keywindow.Windows[i], usage[2+i], want)
+					}
+				}
+			}
+
+			ws := won[0].Ref.Workspace
+			got := checks(t, db, false)
+			wantChecks := map[followUpKey]int64{}
+			for i, w := range keywindow.Windows {
+				if tc.turned[i] {
+					wantChecks[followUpKey{ws, "key-vec-1", w, oldFloors[i]}] = charge[0] + charge[1]
+					wantChecks[followUpKey{ws, "key-vec-1", w, newFloors[i]}] = charge[2]
+				} else {
+					wantChecks[followUpKey{ws, "key-vec-1", w, newFloors[i]}] = charge[0] + charge[1] + charge[2]
+				}
+			}
+			for k, want := range wantChecks {
+				if got[k].total != whole64(want) {
+					t.Errorf("%s from %v: %v, want %d", k.window, k.start, got[k].total, want)
+				}
+			}
+			if len(got) != 1+len(wantChecks) {
+				t.Errorf("%d rows: %+v", len(got), got)
+			}
+
+			// Two more that are booked late, by a node whose time was read before
+			// the turn, on each of the key's shards: the one that has turned to the
+			// next window, and the one that has not. The window that ended is not
+			// whole any more, so both go to the next.
+			total := charge[2]
+			for shard := range 2 {
+				more := pythonSettles(t)[0].as(t, fmt.Sprintf("late-%d", shard))
+				run(t, db, more.Authorize[0].with(t, nil), more.Authorize[1].with(t, nil), spanner.Statement{
+					SQL: `UPDATE tr_gateway_authorization SET lease_mark = 'settle' WHERE lease_mark IS NULL`})
+				late := more.won(t)
+				late.Rows.Shard = int64(shard)
+				before := checks(t, db, false)
+				s.booksAt = func(time.Time) time.Time { return tc.turn.Add(-time.Second) }
+				writeSettles(t, s, late)
+				got = checks(t, db, false)
+				total += late.Winner.Charge
+				for i, w := range keywindow.Windows {
+					if !tc.turned[i] {
+						continue
+					}
+					oldKey := followUpKey{ws, "key-vec-1", w, oldFloors[i]}
+					if got[oldKey] != before[oldKey] {
+						t.Errorf("shard %d: old %s: %+v, was %+v", shard, w, got[oldKey], before[oldKey])
+					}
+					newKey := followUpKey{ws, "key-vec-1", w, newFloors[i]}
+					if next := got[newKey]; next.generation != int64(shard+2) || next.total != whole64(total) {
+						t.Errorf("shard %d: new %s: %+v, want generation %d total %d", shard, w, next, shard+2, total)
+					}
+				}
+			}
+		})
 	}
 }
 

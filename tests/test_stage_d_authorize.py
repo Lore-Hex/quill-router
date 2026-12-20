@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -303,19 +304,22 @@ def test_app_markup_and_receipt_fee_remain_in_stage_d_cohort(
 
 
 @pytest.mark.parametrize(
-    ("require", "declares", "expected"),
+    ("require", "declares", "model", "expected"),
     [
         # Off, the setting changes nothing: today's cohort, whatever is stored.
-        (False, False, {"eligible": True, "reason": "ok"}),
-        (False, True, {"eligible": True, "reason": "ok"}),
-        (True, False, {"eligible": False, "reason": "heartbeat_undeclared"}),
-        (True, True, {"eligible": True, "reason": "ok"}),
+        (False, False, "anthropic/claude-haiku-4.5", {"eligible": True, "reason": "ok"}),
+        (False, True, "anthropic/claude-haiku-4.5", {"eligible": True, "reason": "ok"}),
+        (True, False, "anthropic/claude-haiku-4.5", {"eligible": False, "reason": "heartbeat_undeclared"}),
+        (True, True, "anthropic/claude-haiku-4.5", {"eligible": True, "reason": "ok"}),
+        (True, True, "stealth/eliza-quark", {"eligible": False, "reason": "pricing_kind"}),
+        (True, True, "stealth/red-dolphin", {"eligible": False, "reason": "pricing_kind"}),
     ],
 )
 def test_stage_d_cohort_reads_the_declaration_stored_on_the_boot(
     monkeypatch: pytest.MonkeyPatch,
     require: bool,
     declares: bool,
+    model: str,
     expected: dict[str, object],
 ) -> None:
     store, db = make_fake_store(request_record_write_mode="typed")
@@ -365,7 +369,10 @@ def test_stage_d_cohort_reads_the_declaration_stored_on_the_boot(
         GatewayAuthorizeRequest(
             api_key_hash=key.hash,
             idempotency_key="stage-d-declared",
-            model="anthropic/claude-haiku-4.5",
+            model=model,
+            region="us-central1",
+            provider={"only": ["stealth"], "allow_fallbacks": False, "usage": "credits"}
+            if model.startswith("stealth/") else None,
             estimated_input_tokens=100,
             max_output_tokens=100,
             stream=True,
@@ -380,6 +387,31 @@ def test_stage_d_cohort_reads_the_declaration_stored_on_the_boot(
     )["data"]
 
     assert response["stage_d"] == expected
+    if expected["reason"] == "pricing_kind":
+        assert response["estimated_cost_microdollars"] == 0
+        assert "cap_micro" not in response and "candidate_prices" not in response
+        stored = db.gateway_authorizations[response["authorization_id"]]
+        assert stored["estimated_microdollars"] == 0
+        assert stored["pricing_snapshot"] is None
+
+
+def test_sponsored_stream_excludes_only_the_single_fully_free_route() -> None:
+    ep = MODEL_ENDPOINTS["stealth/eliza-quark@stealth/prepaid"]
+
+    def reason(*endpoints: ModelEndpoint) -> str:
+        return _stage_d_eligibility_reason(
+            eligibility_enabled=True, boot_accepted=True, stream=True, route_type="responses",
+            endpoint_candidates=[(MODELS[e.model_id], e) for e in endpoints],
+            standard_endpoint_pricing=True, service_tier=None, settlement_backend=True,
+        )
+
+    assert reason(ep) == "pricing_kind"
+    assert reason(ep, _credit_candidate()[1]) == "ok"
+    assert reason(replace(ep, request_price_microdollars=1)) == "ok"
+    assert reason(replace(ep, completion_price_microdollars_per_million_tokens=1)) == "ok"
+    tier = replace(ep.price_tiers[0], prompt_cached_price_microdollars_per_million_tokens=1)
+    assert reason(replace(ep, price_tiers=(tier,))) == "ok"
+    assert reason(replace(ep, price_tiers=())) == "ok"
 
 
 def test_stage_d_eligibility_kill_switch_declares_nothing_eligible() -> None:

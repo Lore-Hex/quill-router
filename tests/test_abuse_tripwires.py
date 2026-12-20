@@ -17,6 +17,10 @@ import pytest
 
 from tests.test_payment_logging_never_interrupts import broken_log
 from trusted_router.config import Settings
+from trusted_router.money import (
+    DEFAULT_SIGNUP_CREDIT_MICRODOLLARS,
+    MAX_SIGNUP_CREDIT_EVER_MICRODOLLARS,
+)
 from trusted_router.services import abuse_tripwires as tw
 from trusted_router.storage import STORE
 from trusted_router.storage_models import iso_now
@@ -511,9 +515,11 @@ def test_a_funded_pair_alerts_at_two(
 
 
 @pytest.mark.parametrize(("extra", "alerted"), [(0, 0), (1, 1)])
-def test_the_ledger_limit_for_a_pair_is_the_free_credit(
+def test_the_ledger_limit_for_a_pair_is_the_largest_free_credit_granted(
     monkeypatch: pytest.MonkeyPatch, extra: int, alerted: int,
 ) -> None:
+    # Accounts opened before the grant was cut still hold the larger amount.
+    assert DEFAULT_SIGNUP_CREDIT_MICRODOLLARS <= MAX_SIGNUP_CREDIT_EVER_MICRODOLLARS
     alerts = _capture(monkeypatch)
     pair = [_workspace("e1@example.com"), _workspace("e2@example.com")]
     for workspace_id in pair:

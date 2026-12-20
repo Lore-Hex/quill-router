@@ -760,8 +760,17 @@ def _substitute_placeholders(
     return concrete
 
 
+OBSERVED_ID_PREFIX = "obs-"
+
+
+def observed_fixture_token(signature: str) -> str:
+    """Return a stable signature-derived id token disjoint from numeric case indices."""
+    digest = hashlib.sha256(signature.encode("utf-8")).hexdigest()[:16]
+    return f"{OBSERVED_ID_PREFIX}{digest}"
+
+
 def _again_finalization_kwargs(
-    case_index: int,
+    id_suffix: str | int,
     again: bool,
     usage_type_value: str,
     model_id: str,
@@ -797,7 +806,7 @@ def _again_finalization_kwargs(
     return {
         "finalization_outcome": outcome,
         "finalized_cost_microdollars": frozen_cost,
-        "finalized_generation_id": f"gen-prior-{case_index}",
+        "finalized_generation_id": f"gen-prior-{id_suffix}",
         "finalized_usage_type": frozen_usage,
         "finalized_model_id": frozen_model,
         "finalized_provider": frozen_provider,
@@ -815,7 +824,15 @@ def build_fixture(case: older.OlderCase, case_index: int) -> BuiltFixture:
     Never reads token counts, quotes, or receipts from `case.body`.
     """
     req = case.authorization_requirement
-    auth_id = req.authorization_id or f"gwa-corpus-{case_index:06d}"
+    obs_token = (
+        observed_fixture_token(older.signature_of(case))
+        if case.tag.startswith("observed:")
+        else None
+    )
+    id_suffix: str | int = obs_token if obs_token is not None else case_index
+    auth_id = req.authorization_id or (
+        f"gwa-corpus-{obs_token}" if obs_token is not None else f"gwa-corpus-{case_index:06d}"
+    )
     usage_type = UsageType.BYOK if req.usage_type == "BYOK" else UsageType.CREDITS
     additional_reservation = (
         design_billing.JUICE_V1.hold
@@ -856,7 +873,7 @@ def build_fixture(case: older.OlderCase, case_index: int) -> BuiltFixture:
             candidate_model_ids=[user_model_id],
             endpoint_id=sentinel_endpoint_id,
             candidate_endpoint_ids=[sentinel_endpoint_id],
-            idempotency_key=f"idem-user-{case_index}",
+            idempotency_key=f"idem-user-{id_suffix}",
             user_provided_model_id=user_model_id,
             user_provided_model_revision=1,
             user_model_prompt_price_microdollars_per_m=int(
@@ -866,7 +883,7 @@ def build_fixture(case: older.OlderCase, case_index: int) -> BuiltFixture:
                 DEFAULT_USER_MODEL_COMPLETION_PRICE if completion_price is None else completion_price
             ),
             user_model_owner_user_id=DEFAULT_USER_MODEL_OWNER_ID,
-            **_again_finalization_kwargs(case_index, case.again, "Credits", user_model_id, "trustedrouter", req),
+            **_again_finalization_kwargs(id_suffix, case.again, "Credits", user_model_id, "trustedrouter", req),
         )
         concrete_body = _substitute_placeholders(
             case.body,
@@ -906,13 +923,13 @@ def build_fixture(case: older.OlderCase, case_index: int) -> BuiltFixture:
         pricing_snapshot_str = stage_d.canonical_pricing_snapshot(doc)
 
     if req.partner_mode == "top_level":
-        requested_model_id, idempotency_key = req.requested_model_id, f"idem-partner-top-{case_index}"
+        requested_model_id, idempotency_key = req.requested_model_id, f"idem-partner-top-{id_suffix}"
     elif req.partner_mode == "internal":
-        requested_model_id, idempotency_key = ep1.model_id, f"{req.idempotency_key_prefix or ''}{case_index}"
+        requested_model_id, idempotency_key = ep1.model_id, f"{req.idempotency_key_prefix or ''}{id_suffix}"
     else:
         requested_model_id = req.requested_model_id or ep1.model_id
         idempotency_key = (
-            f"{req.idempotency_key_prefix}{case_index}" if req.idempotency_key_prefix else f"idem-corpus-{case_index}"
+            f"{req.idempotency_key_prefix}{id_suffix}" if req.idempotency_key_prefix else f"idem-corpus-{id_suffix}"
         )
 
     auth = GatewayAuthorization(
@@ -928,7 +945,7 @@ def build_fixture(case: older.OlderCase, case_index: int) -> BuiltFixture:
         video_pricing_snapshot=video_snapshot_str,
         pricing_snapshot=pricing_snapshot_str,
         stage_d_reason=stage_d_reason,
-        **_again_finalization_kwargs(case_index, case.again, usage_type.value, ep1.model_id, ep1.provider, req),
+        **_again_finalization_kwargs(id_suffix, case.again, usage_type.value, ep1.model_id, ep1.provider, req),
     )
 
     design_job: design_jobs.DesignJob | None = None
@@ -942,7 +959,7 @@ def build_fixture(case: older.OlderCase, case_index: int) -> BuiltFixture:
             held_microdollars=design_billing.JUICE_V1.hold,
             next_poll=0,
             status=req.design_job_status or "settle_due",
-            provider_id=f"gen_design_{case_index}",
+            provider_id=f"gen_design_{id_suffix}",
             prompt_tokens=int(getattr(req, "design_prompt_tokens", DEFAULT_DESIGN_PROMPT_TOKENS)),
             completion_tokens=int(getattr(req, "design_completion_tokens", DEFAULT_DESIGN_COMPLETION_TOKENS)),
             images_generated=1,
