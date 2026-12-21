@@ -70,11 +70,15 @@ class Forwarded:
     every other 503: no front door client, no answer in the budget, a basis
     that failed, an unknown status.
 
+    replay is set when the owner accepted the heartbeat and reported holding the
+    same sequence before it (`answer.hold.before == seq`).
+
     answer is the owner's, if one came (compare_owner_rules)."""
 
     deadline: datetime | None = None
     reason: str | None = None
     owner_retry: bool = False
+    replay: bool = False
     answer: frontdoor.HeartbeatAnswer | None = field(default=None, compare=False)
 
     @property
@@ -150,6 +154,7 @@ def forward(
     selected_endpoint_id: str,
     send_fields: bool = False,
     tell: bool = False,
+    owner_enforced: bool = False,
 ) -> Forwarded:
     """Send an accepted heartbeat (a replay too: the owner may not have its
     first attempt) and read the answer. No client, no answer in the budget,
@@ -158,7 +163,10 @@ def forward(
     (FrontDoorClient.heartbeat); an answer to that resend is logged, so the
     streams it kept are counted beside those it did not. `send_fields` sends
     the counts and the endpoint too (Settings.fastpath_heartbeat_fields).
-    `tell` asks the owner what it holds too (Settings.fastpath_heartbeat_rules)."""
+    `tell` asks the owner what it holds too (Settings.fastpath_heartbeat_rules).
+    `owner_enforced` marks a second-marked stream where the owner enforces the
+    hold rules directly, so a REJECTED answer carrying a hold rule is an
+    expected refusal rather than a divergence."""
     if client is None:
         logger.warning("fastpath heartbeat without a front door authorization_id=%s", authorization.id)
         return Forwarded()
@@ -190,10 +198,17 @@ def forward(
             "fastpath heartbeat resent authorization_id=%s seq=%d status=%s", authorization.id, seq, answer.status,
         )
     if answer.status == frontdoor.ACCEPTED and answer.deadline is not None:
-        return Forwarded(deadline=answer.deadline, answer=answer)
+        return Forwarded(
+            deadline=answer.deadline,
+            replay=answer.hold is not None and answer.hold.before == seq,
+            answer=answer,
+        )
     rule = answer.hold.rule if answer.hold is not None else None
     reason = rule or REJECTION_REASONS.get(answer.status)
-    if answer.status in DIVERGENCES:
+    expected_refusal = (
+        owner_enforced and answer.status == frontdoor.REJECTED and rule in frontdoor.HOLD_RULES
+    )
+    if answer.status in DIVERGENCES and not expected_refusal:
         logger.error(
             "fastpath.heartbeat_divergence authorization_id=%s seq=%d status=%s",
             authorization.id,

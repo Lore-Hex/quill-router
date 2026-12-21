@@ -86,6 +86,7 @@ WON = "won"
 RECORDED = "recorded"
 SETTLED = "settled"
 FAILED = "failed"
+ENDPOINT_MISMATCH = "endpoint_mismatch"
 # A heartbeat's answers (fastpath/internal/frontdoor/answers.go): accepted
 # with the deadline it grants, or why not. Retry stops the stream.
 ACCEPTED = "accepted"
@@ -506,13 +507,17 @@ class FrontDoorClient:
         origin: SettleOrigin | None = None,
         row: Mapping[str, Any] | None = None,
         budget: CallersBudget | None = None,
+        endpoint: str | None = None,
     ) -> Terminal:
         """The authorization's settle, with the charge Python priced and the
         full record the pending work needs. ``origin`` is sent as ``Origin``
         only when given, since an older front door refuses unknown fields, and
         so is ``row``, which the envelope was read off (fastpath_settle.row_of).
-        The settle is not sent once ``budget`` is spent. Raises
-        FrontDoorUnavailable when no front door answered."""
+        ``endpoint`` is sent as ``Endpoint`` only for a second-marked open row
+        whose settle names an endpoint the catalog no longer lists, so the
+        owner checks it against its hold's heartbeats. The settle is not sent
+        once ``budget`` is spent. Raises FrontDoorUnavailable when no front
+        door answered."""
         body: dict[str, Any] = {
             "Envelope": envelope,
             "Charge": int(charge),
@@ -521,6 +526,8 @@ class FrontDoorClient:
         }
         if origin is not None:
             body["Origin"] = origin
+        if endpoint is not None:
+            body["Endpoint"] = endpoint
         return self._terminal("/v1/settle", body, row, budget)
 
     def refund(self, *, envelope: str, money: dict[str, Any], row: Mapping[str, Any] | None = None) -> Terminal:

@@ -158,6 +158,7 @@ def _changed_members(good: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]
 
 
 def _named(good: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    yield "both marks", {"lease_mark": "settle,hb"}
     for called, request in {"a request id": "rlog_" + "0a" * 16, "a request id of no form": "rlog_x"}.items():
         yield called, {"gateway_request_id": request}
     for text in ("2026-10-14T14:00:00+00:00", "2026-10-14T14:00:00.000000Z", "2026-10-14T14:00:00.0Z",
