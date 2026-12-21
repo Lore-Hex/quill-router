@@ -1308,10 +1308,39 @@
       "input_token_price_per_m": 675000,
       "output_token_price_per_m": 2720000,
       "cached_input_token_price_per_m": 337500
+    },
+    {
+      "display_name": "Meta: Muse Glimmer 1.5",
+      "title": "meta-models/Muse-Glimmer-1.5-30B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "meta-models/muse-glimmer-1.5-30b",
+      "upstream_id": "meta-models/Muse-Glimmer-1.5-30B",
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "tools",
+        "reasoning",
+        "prompt_cache"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 1200000,
+      "cached_input_token_price_per_m": 40000
     }
   ],
   "source": "https://api.intelligence.io.solutions/api/v1/models",
-  "generated_at": "2026-12-20T17:48:14Z",
+  "generated_at": "2026-12-20T23:47:07Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 47
+  "model_count": 48
 }
