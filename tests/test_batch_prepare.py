@@ -605,6 +605,10 @@ def test_prepare_query_schema_canonical_bytes_and_private_repr() -> None:
         {**base, "operation": "create"},
         {**base, "operation": "resume"},
         {**base, "batch_id": "batch_pool_" + ("4" * 32)},
+        {**base, "nonce": "a" * 31},
+        {**base, "nonce": "g" * 32},
+        {**base, "nonce": "A" * 32},
+        {**base, "nonce": True},
         {**base, "record_digest": "0" * 64},
         {**base, "record_digest": "A" * 64},
         {**base, "run_generation": 0},
@@ -790,6 +794,7 @@ def test_signed_prepare_single_admit_and_confirm_after_lost_response(
         "boot_unverified",
         "verify_original_failed",
         "clock_regressed",
+        "clock_back_within_permit",
     ],
 )
 def test_retry_rechecks_and_withdrawal_aborts_without_writes(
@@ -817,11 +822,13 @@ def test_retry_rechecks_and_withdrawal_aborts_without_writes(
             )
         elif withdrawal == "verify_original_failed":
             env["state"]["verify_ok"] = False
+        elif withdrawal == "clock_back_within_permit":
+            env["state"]["tx_now"] = _CREATE_NOW
         elif withdrawal == "clock_regressed":
             env["state"]["tx_now"] = _CREATE_NOW - 1
 
     store.on_retry_abort = on_abort
-    if withdrawal == "clock_regressed":
+    if withdrawal in ("clock_regressed", "clock_back_within_permit"):
         env["state"]["tx_now"] = _CREATE_NOW + 1
         env["state"]["sign_now"] = _CREATE_NOW + 1
 
