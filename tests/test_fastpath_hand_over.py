@@ -7,9 +7,9 @@ the edge's backend, on the script that a new node starts by, on where Terraform 
 its state, on the apply workflow with its two checks, and on the row of the alerts'
 runbook that it sends a kept settle to. Each of those is held here as it was read, by
 its digest: a change to one of them fails here until the text has been read again
-against the change, and the new digest is written down with it. How long a router
-keeps the serving members' addresses is held by its value. Nothing here says what a
-release's binary does: that is for the release's own tests, at its commit.
+against the change, and the new digest is written down with it. Nothing here says
+what a release's binary does, or how a router reads the members: those are for the
+release's own tests, at its commit, and for the router's.
 
 When the hand-over has been made, its section goes, and this file with it.
 """
@@ -17,20 +17,14 @@ When the hand-over has been made, its section goes, and this file with it.
 from __future__ import annotations
 
 import hashlib
-import inspect
 import os
 import re
 import subprocess
-import time
-from functools import cache
 from pathlib import Path
-from types import SimpleNamespace
 
-import httpx
 import pytest
 
 from trusted_router.config import Settings
-from trusted_router.services import fastpath_frontdoor
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -53,7 +47,7 @@ GOES = {"tr-fastpath-17", "tr-fastpath-18"}
 
 # The sha256 of each thing that was read, as it was read.
 READ = {
-    "the hand-over's text": "5ec0c5b59d1728c08779de435a499abd30e2a3764af89ed07cdbd672fc9c744e",
+    "the hand-over's text": "a86041cc9f29be91c0be8f8ac8d87c10478273b968802aaf9400d4c59964b444",
     "the nodes' resource, after its map": "6d9c5b6e7a2abb212f988cc97b6f50d9d4c12a62b2aaca8ccbf2036d48c930db",
     "the edge's backend, with nothing retiring": "c9a4d4c134a38c072f45ec67afd7ffe78afdff45c234fe2be370fe4fa6134bab",
     "infra/backend.tf": "28c4888436be70854c4177610550709e3ca78e83fb7b33d3dd7e9e910087a45c",
@@ -107,29 +101,6 @@ def _row(kind: str) -> str:
     return rows[0]
 
 
-class _Members:
-    """A database whose one read answers the serving members' addresses that it has then, or fails."""
-
-    def __init__(self, *serving: str) -> None:
-        self.serving = list(serving)
-        self.fails = False
-
-    def snapshot(self) -> _Members:
-        return self
-
-    def __enter__(self) -> _Members:
-        return self
-
-    def __exit__(self, *raised: object) -> None:
-        return None
-
-    def execute_sql(self, sql: str, timeout: float | None = None) -> list[tuple[str]]:
-        assert sql == fastpath_frontdoor.FAST_PATH_FRONT_DOORS
-        if self.fails:
-            raise RuntimeError("the members were not read")
-        return [(address,) for address in self.serving]
-
-
 # The two sections that the hand-over's text sends its reader to, for a drain's wait and for a forced exit.
 SENT_TO = {
     "the section For each node replaced": ("## For each node replaced\n", "## For each auditor member replaced\n"),
@@ -181,17 +152,6 @@ def _nodes(tf: str) -> tuple[list[str], str]:
              if found]
     assert len(names) == len(entries) == len(set(names)), entries
     return names, block[closed:]
-
-
-def _named(sources: list[str], name: str = "SpannerFrontDoors") -> list[str]:
-    """Every line of those sources that has a name, the class of the router's doors unless another is
-    given, without the spaces around it."""
-    return [line.strip() for source in sources for line in source.splitlines() if name in line]
-
-
-def _is_the_reader(doors: object) -> bool:
-    """Whether what a client reads the members by is the reader itself, going by the default clock."""
-    return type(doors) is fastpath_frontdoor.SpannerFrontDoors and getattr(doors, "_clock", None) is time.monotonic
 
 
 def _root() -> str:
@@ -306,121 +266,26 @@ def test_the_text_is_the_one_that_was_reviewed() -> None:
         "Where the listing failed it prints nothing, which is no answer, and it is made again.",
     ):
         assert sentence in " ".join(hand_over.split()), sentence
-
-
-def test_a_router_whose_read_succeeds_chooses_a_member_that_left_for_half_a_minute() -> None:
-    """A router keeps the serving members' addresses for thirty seconds and
-    reads them again at its first call after that. Where that read succeeds,
-    a member whose row says that it left is chosen no longer. Where it
-    fails, the router keeps what it had for thirty seconds more, each time
-    that it fails, and can choose a member that left for as long: 3.2 of the
-    hand-over's text says so. The clock here is one that the test moves, and
-    the gateway's doors go by the default, which is held below."""
-    assert fastpath_frontdoor.FRONT_DOORS_TTL_SECONDS == 30.0
-    # The gateway makes its doors with no clock of its own, and the default is `time.monotonic`.
-    assert inspect.signature(fastpath_frontdoor.SpannerFrontDoors).parameters["clock"].default is time.monotonic
-    # The class is named on two lines of src/ and no more: where it is declared, and where the gateway
-    # makes its one. So nothing makes another under another name, or from a class of its own.
-    sources = [path.read_text(encoding="utf-8") for path in sorted((ROOT / "src").rglob("*.py"))]
-    only = ["_fastpath.SpannerFrontDoors(database),", "class SpannerFrontDoors:"]
-    assert _named(sources) == only, _named(sources)
-    for more in ("Doors = _fastpath.SpannerFrontDoors\n", "class Mine(SpannerFrontDoors):\n",
-                 "    doors = SpannerFrontDoors(database, clock=time.process_time)\n"):
-        assert _named([*sources, more]) == [*only, more.strip()]
-    stay = ("new-a.internal:8080", "new-b.internal:8080")
-    members = _Members("old-a.internal:8080", "old-b.internal:8080", *stay)
-    clock = [1000.0]
-    doors = fastpath_frontdoor.SpannerFrontDoors(members, clock=lambda: clock[0])
-    assert doors() == ("old-a.internal:8080", "old-b.internal:8080", *stay)
-    members.serving = list(stay)
-    clock[0] += 29.0
-    assert len(doors()) == 4
-    clock[0] += 1.0
-    assert doors() == stay
-    # And what that read found is what the calls after it are given, until the next read.
-    clock[0] += 29.0
-    assert doors() == stay
-    # A read that fails keeps what the router had, and the router does not read again for thirty
-    # seconds, though the members can be read again meanwhile: a member that left is still chosen.
-    members.serving = ["new-a.internal:8080"]
-    members.fails = True
-    clock[0] += 1.0
-    assert doors() == stay
-    members.fails = False
-    clock[0] += 29.0
-    assert doors() == stay
-    clock[0] += 1.0
-    assert doors() == ("new-a.internal:8080",)
-    # And as often as it fails: two reads that fail are a minute of what the router had.
-    members.serving, members.fails = [], True
-    for _ in range(2):
-        clock[0] += 30.0
-        assert doors() == ("new-a.internal:8080",)
-
-
-def test_the_gateways_own_doors_are_that_reader_and_nothing_before_it(monkeypatch: pytest.MonkeyPatch) -> None:
-    """What the test above shows of the reader is so of the gateway's calls: each client that the
-    gateway makes is given the reader itself, with the default clock and nothing kept in front of
-    it, and the client asks it at every call. A call of that client's own (`_call_within`), which a
-    transport of the test's answers, is sent to a member that left for half a minute of the test's
-    clock, and to none of them after it."""
-    from trusted_router.routes.internal import gateway
-
-    sources = [path.read_text(encoding="utf-8") for path in sorted((ROOT / "src").rglob("*.py"))]
-    # One function makes both of the gateway's clients, and a client is made nowhere else.
-    assert _named(sources, "FrontDoorClient(") == ["return _fastpath.FrontDoorClient("]
-    assert _named(sources, "_new_front_door(") == [
-        "_fastpath_client = _new_front_door(settings)", "_fastpath_check_client = _new_front_door(settings)",
-        "def _new_front_door(settings: Settings) -> _fastpath.FrontDoorClient | None:"]
-    # And a client asks what it was given, at each call, for the time that the call has.
-    assert _named(sources, "self._front_doors") == [
-        "self._front_doors = front_doors", "addresses = tuple(self._front_doors(self._budget))"]
-    stay = ("new-a.internal:8080", "new-b.internal:8080")
-    members = _Members("old-a.internal:8080", "old-b.internal:8080", *stay)
-    monkeypatch.setattr(gateway, "STORE", SimpleNamespace(_database=members))
-    client = gateway._new_front_door(
-        SimpleNamespace(fastpath_front_door_timeout_seconds=0.25, fastpath_marked_settles=False))
-    assert client is not None
-    clock = [1000.0]
-    sent: list[str] = []
-
-    def answers(request: httpx.Request) -> httpx.Response:
-        sent.append(f"{request.url.host}:{request.url.port}")
-        return httpx.Response(200, json={"Status": "made-up"})
-
-    def asked(calls: int) -> list[str]:
-        """Where that many of the client's calls were sent, each answered by the first that it tried."""
-        del sent[:]
-        for _ in range(calls):
-            assert client._call_within("/v1/disposition", {"Envelope": "made-up"}, clock[0] + 1.0) == {"Status": "made-up"}
-        return sorted(sent)
-
-    try:
-        doors = client._front_doors
-        assert _is_the_reader(doors) and doors._database is members
-        monkeypatch.setattr(doors, "_clock", lambda: clock[0])
-        monkeypatch.setattr(client, "_clock", lambda: clock[0])
-        client._client.close()
-        monkeypatch.setattr(client, "_client", httpx.Client(transport=httpx.MockTransport(answers)))
-        everyone = sorted(("old-a.internal:8080", "old-b.internal:8080", *stay))
-        # A call begins one member on from the call before it, so four calls reach all four.
-        assert asked(4) == everyone
-        members.serving = list(stay)
-        clock[0] += 29.0
-        assert asked(4) == everyone
-        clock[0] += 1.0
-        assert asked(4) == sorted(stay * 2)
-    finally:
-        client.close()
-    # One that keeps the first answer in front of the reader is not the reader, nor is one with a
-    # clock of its own, nor one of a class made from the reader's.
-    made = fastpath_frontdoor.SpannerFrontDoors
-
-    class Other(fastpath_frontdoor.SpannerFrontDoors):
-        pass
-
-    for other in (cache(made(members)), made(members, clock=time.process_time), Other(members)):
-        assert not _is_the_reader(other)
+    # What the gate of 2 asks of a process that stays shows every word of its command that names the
+    # writer's flag, so one line, the flag itself, is the flag given once and in no other way. The
+    # line is run as it is written, on a command of the test's in the place of the process's.
+    (asked,) = re.findall(r"^ +(sudo cat /proc/\$\(systemctl show fastpath -p MainPID --value\)/cmdline \| .+)$", hand_over, re.MULTILINE)
+    unit = "/opt/fastpath/fastpath\n-roles\nowner,frontdoor,auditor\n-subscriptions\nauditor,stager\n"
+    for words, fails, said in (
+        (unit + "-write-settles\n", "0", "-write-settles\n"), (unit, "0", ""),
+        (unit + "-write-settles=false\n", "0", "-write-settles=false\n"),
+        (unit + "--write-settles\n", "0", "--write-settles\n"),
+        ("-write-settles\n" + unit + "-write-settles\n", "0", "-write-settles\n-write-settles\n"),
+        (unit + "-write-settles\n-write-settles=false\n", "0", "-write-settles\n-write-settles=false\n"),
+        ("", "1", ""),
+    ):
+        ran = subprocess.run(  # noqa: S603 - the runbook's own line, on a command of the test's
+            ["bash", "-c", 'systemctl() { echo 4711; }; sudo() { [ "$*" = "cat /proc/4711/cmdline" ] || exit 9; '  # noqa: S607
+                           'printf "%s" "$WORDS" | tr "\\n" "\\0"; return "$FAILS"; }; ' + asked],
+            env={**os.environ, "WORDS": words, "FAILS": fails}, capture_output=True, text=True, check=False,
+        )
+        assert (ran.stdout, ran.returncode in (0, 1)) == (said, True), (words, fails, ran.stdout, ran.returncode)
+    assert "prints one line, `-write-settles`, and nothing else. Where it prints anything else, or nothing, the gate does not hold." in " ".join(hand_over.split())
 
 
 def test_no_router_is_given_a_setting_that_an_older_node_refuses(tmp_path: Path) -> None:

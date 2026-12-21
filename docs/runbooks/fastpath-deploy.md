@@ -734,22 +734,8 @@ here, that both defaults are off and that no file of the repository outside
 `docs/` and the tests names either setting, but `infra/fastpath.tf` in its
 comments.
 
-**The new nodes are made one at a time.** A router tries two of the serving
-members' addresses for a call, in turn (`DOORS_PER_CALL` in
-`services/fastpath_frontdoor.py`), and goes by their rows, not by whether they
-answer. Two new nodes that joined and then failed the same way would be both of
-those two for some calls, with 17 and 18 healthy beside them, and a heartbeat
-that met both would go unanswered. So 19 is made first and alone, and 20 by a
-change of its own, only once 19 has passed the checks of "For each node
-replaced", step 1, and has served for an hour with nothing paged. With one new
-node, one at least of every call's two addresses is of 17 or 18, whichever of
-the three the call begins at. That is another address to try, not another
-answer: the second is tried within what is left of the call's budget and by its
-breaker, so a node that takes a connection and then stalls can still use a call
-up, as a 17 or 18 that did so would today.
-
 **Going back is 17 and 18 as they run now, and only until one of them is
-touched.** Their metadata names the new release already, so a boot would install
+touched.** Their metadata names the new release already, so a boot can install
 it under the old unit, and nothing puts the old binary back. So neither is
 reset, stopped or marked leaving before 19 and 20 have served for as long as the
 change is watched. From the moment that 17 or 18 is marked leaving in 3, there
@@ -757,8 +743,8 @@ is no way back to them: a fault after that is mended forward, by a release
 pinned for 19 and 20, which is every later replacement's way too. And it is a
 way back only while what is installed on each is still the release that it runs,
 which is read on the node by the two commands of the gate of 2: a boot since the
-pin was applied has put the new binary under the old unit, where the process's
-next start would take it.
+pin was applied can have put the new binary under the old unit, where the
+process's next start would take it.
 
 A new node goes back by being taken out of service, and nothing else is undone.
 A 19 or 20 that fails, in its checks or after them, while 17 and 18 are
@@ -876,8 +862,8 @@ change to any of them until that is done.
    node, and compared with the `fastpath` digest that `fastpath_release_digests`
    in `infra/fastpath.tf` lists for that release (the pin for 19 and 20,
    `f09be9f6d` for 17 and 18). What the process runs and what is installed are
-   two things, since a boot installs the pin under a process that began from the
-   file before:
+   two things, since a boot can install the pin under a process that began from
+   the file before:
 
    ```bash
    sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe /opt/fastpath/fastpath
@@ -887,6 +873,18 @@ change to any of them until that is done.
    Both digests are that release's, and the file names it. A 17 or 18 whose
    installed file is the pin's is no way back: whatever its process is of now,
    which the first digest says, the next that its unit starts is of the pin.
+
+   And the process of each of the two that stay was started with the writer's
+   flag, once. A unit that was changed on its node can start the pin's binary
+   without the flag, and such a node finishes a pack as 17 and 18 do. On each
+   of the two:
+
+   ```bash
+   sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\0' '\n' | grep -e write-settles
+   ```
+
+   prints one line, `-write-settles`, and nothing else. Where it prints
+   anything else, or nothing, the gate does not hold.
 
    The two that stay reach each other and each node that is to go, in the
    time that a heartbeat has, and each has the roles of a node that goes. On
@@ -902,8 +900,8 @@ change to any of them until that is done.
    curl ends it with `exit=28`. Between the two that stay that is both
    directions, and not from a node that is about to go, which will not be there
    to pass a call on between them. A node that goes owns its streams' leases
-   until they end, and once the other of its pair has left and the routers have
-   read that, a heartbeat for one of them reaches it from the two that stay.
+   until they end, and once the other of its pair has left, a heartbeat for one
+   of them reaches it from the two that stay.
    One of those that cannot reach it in time has lost its own way to it, and
    has the other's left, in the quarter second that passing a call on is given
    (`PeerWait`); with neither way the heartbeat is answered `retry`. A later
@@ -941,11 +939,10 @@ change to any of them until that is done.
    twelve reached the node, nothing is forced: the gate does not hold, and the
    hand-over stops as above until the way to that node is mended. Where each
    of the twelve did not, while the two that stay still reach each other, that
-   node answers neither of them, and while its row says `serving` the routers
-   still choose it. It is come to now: 3 for that machine alone, from the
-   beginning of 3.1. It is drained as any other where its process takes the
-   signal and writes its row, and it is a forced exit only by what 3.1 says is
-   one. Then the gate is made again, which has no ping of it now, before
+   node answers neither of them. It is come to now: 3 for that machine alone,
+   from the beginning of 3.1. It is drained as any other where its process
+   takes the signal and writes its row, and it is a forced exit only by what
+   3.1 says is one. Then the gate is made again, which has no ping of it now, before
    anything else is touched.
 
    Another case goes on the same way. Everything holds of the two that stay,
@@ -1064,19 +1061,6 @@ change to any of them until that is done.
       it again: it stays off until it is removed in 5. (The balancer says
       `UNHEALTHY` of it for as long as the backend has its group, which is
       expected.)
-
-      A router reads the members' rows again at its first call thirty seconds
-      or more after it last read them, and one whose read fails then keeps the
-      addresses that it had, for thirty seconds more each time that it fails
-      (`SpannerFrontDoors`, `services/fastpath_frontdoor.py`). So a router
-      whose reads fail can go on choosing a machine that is off, and both
-      machines of the pair once both are: a call of its whose two addresses
-      are both of machines that are off is answered by no node, as one whose
-      two were of nodes that crashed. No wait of this step is for such a
-      router, and nothing is forced for it: it chooses the machine no more
-      once a read of its succeeds and finds the machine's row saying
-      `serving` no longer, which 3.3's `leave` sees to where the row still
-      says it.
    3. Only now, with nothing of it running, read what it left, and always as
       after a forced exit, whatever the checks before said. Its process may
       have started anew in its last moment, taken a lease, and handed it off as
