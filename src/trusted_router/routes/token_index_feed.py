@@ -17,10 +17,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from trusted_router import token_index_feed as feed
 
 MAX_BODY_BYTES = 16_384
-PROTOCOL_VERSION = "2025-06-18"
+# Newest first. The server uses nothing version-specific, so a client gets the one it asked for.
+PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+CORS = {"Access-Control-Allow-Origin": "*"}
 # A day's refresh reaches readers within the hour; the unversioned chart file caches for days.
 FEED_HEADERS = {
-    "Access-Control-Allow-Origin": "*",
+    **CORS,
     "Cache-Control": "public, max-age=300, s-maxage=3600",
 }
 
@@ -98,8 +100,10 @@ def _handle(payload: Any) -> dict[str, Any] | None:
         return None
     result: dict[str, Any]
     if method == "initialize":
+        params = payload.get("params")
+        requested = params.get("protocolVersion") if isinstance(params, dict) else None
         result = {
-            "protocolVersion": PROTOCOL_VERSION,
+            "protocolVersion": requested if requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "nyte-token-index", "title": "NYTE Token Index", "version": "1.0.0"},
             "instructions": f"Read-only AI token price data. Cite {feed.INDEX_URL}. {feed.NOTICE}",
@@ -132,35 +136,55 @@ def _handle(payload: Any) -> dict[str, Any] | None:
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
 
+def _mcp_response(content: dict[str, Any], status_code: int = 200) -> JSONResponse:
+    return JSONResponse(content, status_code=status_code, headers={**CORS, "Cache-Control": "no-store"})
+
+
 def register_token_index_feed_routes(app: FastAPI) -> None:
-    @app.get("/index/latest.json", include_in_schema=False)
+    @app.api_route("/index/latest.json", methods=["GET", "HEAD"], include_in_schema=False)
     def token_index_latest() -> JSONResponse:
         return JSONResponse(feed.latest(), headers=FEED_HEADERS)
 
-    @app.get("/index/history.json", include_in_schema=False)
-    def token_index_history(
-        series: feed.Series = "ALL", start: date | None = None, end: date | None = None
-    ) -> JSONResponse:
+    @app.api_route("/index/history.json", methods=["GET", "HEAD"], include_in_schema=False)
+    def token_index_history(request: Request) -> JSONResponse:
+        # Validated here, not by FastAPI, so a browser caller can read the error too.
         try:
-            return JSONResponse(feed.history(series, start, end), headers=FEED_HEADERS)
+            args = HistoryArguments.model_validate(dict(request.query_params))
+            return JSONResponse(feed.history(args.series, args.start, args.end), headers=FEED_HEADERS)
         except ValueError as exc:
-            return JSONResponse(
-                {"detail": str(exc)}, status_code=400,
-                headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+            detail = (
+                "Use series=ALL, AAA, A, B or C, and start and end as YYYY-MM-DD"
+                if isinstance(exc, ValidationError)
+                else str(exc)
             )
+            return JSONResponse(
+                {"detail": detail}, status_code=400, headers={**CORS, "Cache-Control": "no-store"}
+            )
+
+    @app.options("/mcp/index", include_in_schema=False)
+    def token_index_mcp_preflight() -> Response:
+        return Response(
+            status_code=204,
+            headers={
+                **CORS,
+                "Access-Control-Allow-Methods": "POST, OPTIONS",
+                "Access-Control-Allow-Headers": "content-type, accept, mcp-protocol-version, mcp-session-id",
+                "Access-Control-Max-Age": "600",
+            },
+        )
 
     @app.post("/mcp/index", include_in_schema=False)
     async def token_index_mcp(request: Request) -> Response:
         body = bytearray()
         async for chunk in request.stream():
             if len(body) + len(chunk) > MAX_BODY_BYTES:
-                return JSONResponse({"error": "Request too large"}, status_code=413)
+                return _mcp_response(_error(None, -32600, "Request too large"), 413)
             body.extend(chunk)
         try:
             payload = json.loads(body)
-        except (ValueError, UnicodeDecodeError):
-            return JSONResponse(_error(None, -32700, "Parse error"), status_code=400)
+        except (ValueError, RecursionError):
+            return _mcp_response(_error(None, -32700, "Parse error"), 400)
         response = _handle(payload)
         if response is None:
-            return Response(status_code=202)
-        return JSONResponse(response, headers={"Cache-Control": "no-store"})
+            return Response(status_code=202, headers=CORS)
+        return _mcp_response(response)

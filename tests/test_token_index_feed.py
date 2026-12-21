@@ -58,7 +58,18 @@ def test_history_range_is_inclusive_and_matches_the_chart_file(client):
 def test_history_rejects_bad_input(client):
     assert client.get("/index/history.json?start=2026-02-01&end=2026-01-01").status_code == 400
     for query in ("series=D", "start=yesterday"):
-        assert client.get(f"/index/history.json?{query}").status_code in {400, 422}
+        response = client.get(f"/index/history.json?{query}")
+        assert response.status_code == 400
+        assert response.headers["access-control-allow-origin"] == "*"
+
+
+@pytest.mark.parametrize("path", ["/index/latest.json", "/index/history.json"])
+def test_feed_sets_no_cookie_so_the_cdn_can_cache_it(client, path):
+    client.cookies.clear()
+    response = client.get(path, headers={"user-agent": "Mozilla/5.0"})
+    assert response.status_code == 200
+    assert "set-cookie" not in response.headers
+    assert client.head(path).status_code == 200
 
 
 def test_a_missed_refresh_is_flagged(client, monkeypatch):
@@ -109,6 +120,7 @@ def test_mcp_rejects_bad_calls_without_echo(client, name, arguments):
 
 def test_mcp_protocol_errors(client):
     assert client.post("/mcp/index", content=b"{").status_code == 400
+    assert client.post("/mcp/index", content=b"[" * 10_000).status_code == 400
     assert client.post("/mcp/index", content=b"x" * 20_000).status_code == 413
     assert client.post("/mcp/index", json=[]).json()["error"]["code"] == -32600
     assert rpc(client, "resources/list").json()["error"]["code"] == -32601
@@ -126,3 +138,19 @@ def test_setup_page_shows_the_endpoints_and_the_credit_link(client):
     assert page.find("a", href=BACKLINK) is not None
     assert "not for trading" in text.lower()
     assert "/docs/token-index" in client.get("/llms.txt").text
+
+
+@pytest.mark.parametrize(
+    "requested,answered",
+    [("2025-03-26", "2025-03-26"), ("1999-01-01", "2025-06-18"), ({}, "2025-06-18"), (None, "2025-06-18")],
+)
+def test_mcp_answers_in_a_version_the_client_knows(client, requested, answered):
+    result = rpc(client, "initialize", {"protocolVersion": requested}).json()["result"]
+    assert result["protocolVersion"] == answered
+
+
+def test_browser_mcp_clients_can_connect(client):
+    preflight = client.options("/mcp/index")
+    assert preflight.status_code == 204
+    assert "mcp-protocol-version" in preflight.headers["access-control-allow-headers"]
+    assert rpc(client, "ping").headers["access-control-allow-origin"] == "*"
