@@ -58,6 +58,31 @@ def test_nimbleway_search_is_opt_in_and_disclosed(client: TestClient) -> None:
     assert nimble["policy_url"] == "https://www.nimbleway.com/privacy-policy"
 
 
+def test_webrouter_is_distinct_from_direct_nimble_search(client: TestClient) -> None:
+    page = BeautifulSoup(client.get("/docs/web-search").text, "html.parser")
+    section = page.select_one("h2#webrouter").find_parent("section")
+    assert json.loads(section.select_one("pre code").get_text()) == {
+        "type": "web_search",
+        "engine": "webrouter",
+    }
+    assert "$0 per search" in section.get_text()
+    assert "$0.001161" not in section.get_text()
+    assert "zero data retention (ZDR) for WebRouter" in section.get_text()
+    assert "downstream search providers and retries" in section.get_text()
+    assert "provider.zdr" in section.get_text()
+    assert "uses its own credentials" in section.get_text()
+    assert "web_search_providers" in section.get_text()
+    assert "nimble_selection" in section.get_text()
+    assert section.select_one('a[href="#nimbleway"]')
+    for path in ("/docs", "/docs/llms.txt", "/docs/llms-full.txt"):
+        assert "/docs/web-search#webrouter" in client.get(path).text
+    vendors = client.get("/legal/subprocessors.json").json()["system_subprocessors"]
+    nimble = next(item for item in vendors if item["name"] == "Nimbleway (Nimble)")
+    assert "WebRouter" in nimble["purpose"]
+    assert "zero data retention (ZDR) for WebRouter" in nimble["data_access"]
+    assert "downstream search providers" in nimble["data_access"]
+
+
 def test_context_dev_docs_have_a_direct_link_and_canonical_engine(client: TestClient) -> None:
     soup = BeautifulSoup(client.get("/docs/web-search").text, "html.parser")
     headings = soup.select("h2#context-dev")

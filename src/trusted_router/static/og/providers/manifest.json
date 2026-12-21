@@ -145,10 +145,10 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 13,
+    "model_count": 14,
     "name": "Chutes",
     "privacy": "Verified",
-    "route_count": 26,
+    "route_count": 28,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
@@ -469,10 +469,10 @@
   },
   "io-net": {
     "card_version": 2,
-    "model_count": 41,
+    "model_count": 42,
     "name": "IO Intelligence",
     "privacy": "Policy documented",
-    "route_count": 41,
+    "route_count": 42,
     "route_mode": "Prepaid",
     "slug": "io-net"
   },
@@ -658,10 +658,10 @@
   },
   "nebius": {
     "card_version": 2,
-    "model_count": 24,
+    "model_count": 18,
     "name": "Nebius Token Factory",
     "privacy": "Zero retention",
-    "route_count": 46,
+    "route_count": 34,
     "route_mode": "Prepaid + BYOK",
     "slug": "nebius"
   },
@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 7,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -1081,10 +1081,10 @@
   },
   "wafer": {
     "card_version": 2,
-    "model_count": 12,
+    "model_count": 11,
     "name": "Wafer",
     "privacy": "Policy documented",
-    "route_count": 24,
+    "route_count": 22,
     "route_mode": "Prepaid + BYOK",
     "slug": "wafer"
   },

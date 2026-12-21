@@ -32,3 +32,6 @@ infra/.terraform.lock.hcl
 # Licensed webfonts are staged privately, never committed to this public repo.
 /sites/token-exchange/nyte-v2/assets/pelikan-v1/
 /src/trusted_router/static/fonts/pelikan-v1/
+
+# Lock file held by tests.terminal_corpus.observed --add beside observed_kinds.txt.
+/tests/terminal_corpus/observed_kinds.txt.lock

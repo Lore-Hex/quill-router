@@ -155,6 +155,7 @@ from trusted_router.pricing import (
 )
 from trusted_router.provider_compat import byok_storage_provider_candidates
 from trusted_router.provider_contracts import (
+    SPONSORED_PROVIDER_MODELS,
     provider_model_has_private_price_tier_basis,
     provider_model_uses_passthrough_retail_price,
 )
@@ -242,6 +243,7 @@ from trusted_router.stage_d import (
     TRANSCRIPTION_SNAPSHOT_REASON,
     billing_pricing_snapshot,
     canonical_pricing_snapshot,
+    endpoint_pricing_candidate,
     endpoint_pricing_document,
     parse_pricing_snapshot,
 )
@@ -1981,6 +1983,7 @@ def _authorize_gateway_sync_impl(
         stream=body.stream,
         route_type=body.route_type,
         endpoint_candidates=endpoint_candidates,
+        pricing_effective_at=pricing_effective_at,
         standard_endpoint_pricing=standard_endpoint_pricing,
         service_tier=service_tier,
         settlement_backend=(
@@ -3734,6 +3737,26 @@ def _gateway_authorize_response(
     }
 
 
+def _fully_sponsored_stream(
+    candidates: list[tuple[Model, ModelEndpoint]], at: dt.datetime | None,
+) -> bool:
+    # The enclave requires a positive spend ceiling before sending headers.
+    # Use synchronous settlement only for a sponsored tariff, never merely
+    # because a small paid request's estimate rounded down to zero.
+    if len(candidates) != 1:
+        return False
+    _, ep = candidates[0]
+    if (ep.provider, ep.model_id) not in SPONSORED_PROVIDER_MODELS or ep.id != f"{ep.model_id}@{ep.provider}/prepaid":
+        return False
+    price = endpoint_pricing_candidate(effective_endpoint(ep, at=at))
+    return (
+        price["request_fee_micro"] == 0
+        and all(v == 0 for v in price["rates"].values())
+        and bool(price["tiers"])
+        and all(v == 0 for tier in price["tiers"] for v in tier["rates"].values())
+    )
+
+
 def _stage_d_eligibility_reason(
     *,
     eligibility_enabled: bool = False,
@@ -3746,6 +3769,7 @@ def _stage_d_eligibility_reason(
     stream: bool | None,
     route_type: str | None,
     endpoint_candidates: list[tuple[Model, ModelEndpoint]],
+    pricing_effective_at: dt.datetime | None = None,
     standard_endpoint_pricing: bool,
     service_tier: str | None,
     settlement_backend: bool,
@@ -3774,7 +3798,7 @@ def _stage_d_eligibility_reason(
         for _candidate_model, candidate_endpoint in endpoint_candidates
     ):
         return "mixed_usage_type"
-    if not standard_endpoint_pricing:
+    if not standard_endpoint_pricing or _fully_sponsored_stream(endpoint_candidates, pricing_effective_at):
         return "pricing_kind"
     if service_tier in {"priority", "auto"}:
         return "service_tier"
