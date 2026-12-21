@@ -656,11 +656,18 @@ def test_a_run_asks_for_main_once_whatever_it_finds(repositories: Repositories, 
 
     work = repositories.checkout()
     assert fetched(work) == (0, [fetch])
+    # The control of the words: a run that was let through is not taken for one that refused.
+    with pytest.raises(AssertionError):
+        fetched(work, says=WHAT_UNREAD)
     # A run that main has gone on from, by a commit that left the paths alone, is let through too.
     repositories.commit({"src/app.py": "x = 1\n"})
     assert fetched(work) == (0, [fetch])
     newest = repositories.commit({"infra/nodes.tf": "nodes = [18]\n"})
     assert fetched(work, says=_what_now(newest)) == (1, [fetch])
+    # Nor is a refusal taken for another's, or for a run that was let through.
+    for other in (WHAT_NOT_MAINS, WHAT_UNREAD, ""):
+        with pytest.raises(AssertionError):
+            fetched(work, says=other)
     repositories.move_back(repositories.began)
     assert fetched(work, says=WHAT_NOT_MAINS) == (1, [fetch])
     # The control: the same call in a loop is one in the script's text, as its reader has it, and two here.
@@ -999,9 +1006,11 @@ def test_the_inventory_of_files_outside_the_root_refuses_what_it_cannot_read(tmp
     with pytest.raises(AssertionError):
         _outside_the_root(tmp_path / "linked-root")
     # An attribute that is named as a function is, with a comment after it, is no read, and the read
-    # after it is its own.
+    # after it is its own: the comment ends at its first end, and not at the end of a later one
+    # that stands before a parenthesis.
     (root / "more.tf").write_text(
-        'locals {\n  file /* input */ = file("${path.module}/inside.json")\n}\n', encoding="utf-8")
+        'locals {\n  file /* input */ = file("${path.module}/inside.json")\n  n = /* the size */ (1 + 2)\n}\n',
+        encoding="utf-8")
     assert _outside_the_root(root) == {"sites/x.json"}
     (root / "more.tf").unlink()
     for call in ('${file("../README.md")}', '${file ("../README.md")}', '${templatefile\t("x", {})}',
@@ -1296,6 +1305,12 @@ def test_the_check_starts_nothing_and_calls_no_api_of_githubs() -> None:
     }
 
 
+def _hides_nothing(text: str, ends: int) -> bool:
+    """Whether a page hides nothing of what it has down to a place: no markup of its own stands
+    above that place, and the page has no comment anywhere, opened or closed."""
+    return "<" not in text[:ends] and ">" not in text[:ends] and "<!--" not in text and "-->" not in text
+
+
 def test_the_readme_says_what_a_person_does_after_a_refusal() -> None:
     """The operating instructions say what the check refuses, that it starts
     nothing, which run applies what main has and that the refusal names its
@@ -1414,7 +1429,15 @@ def test_the_readme_says_what_a_person_does_after_a_refusal() -> None:
                       "before it") == 2 and part.count("where a push started it") == 2
     # And nothing in the part is hidden from the one who reads the page: neither it nor anything before
     # its end has markup of its own, and the file has no comment that a page does not show.
-    assert "<" not in text[:ends] and ">" not in text[:ends] and "<!--" not in text and "-->" not in text
+    assert _hides_nothing(text, ends)
+    # The controls, on a page of three parts: markup above the second part's end, in it, and a comment
+    # that opens or closes below it.
+    page = "# A\n\nabove\n\n## B\n\nthe part\n\n## C\n\nbelow <x>\n"
+    assert _hides_nothing(page, page.index("\n## C"))
+    for hidden in (page.replace("above", "<!-- above"), page.replace("above", "a > b"),
+                   page.replace("the part", "the <i part"), page.replace("below <x>", "below <!-- x"),
+                   page.replace("below <x>", "below --> x")):
+        assert hidden != page and not _hides_nothing(hidden, hidden.index("\n## C")), hidden
     # The part is held whole, since a sentence that is added says something too: a change of it fails
     # here until it is read against what this test says of it, and its digest written down.
     assert hashlib.sha256(part.encode("utf-8")).hexdigest() == (
