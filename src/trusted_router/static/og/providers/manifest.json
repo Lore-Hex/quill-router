@@ -145,10 +145,10 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 13,
+    "model_count": 14,
     "name": "Chutes",
     "privacy": "Verified",
-    "route_count": 26,
+    "route_count": 28,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
@@ -658,10 +658,10 @@
   },
   "nebius": {
     "card_version": 2,
-    "model_count": 24,
+    "model_count": 18,
     "name": "Nebius Token Factory",
     "privacy": "Zero retention",
-    "route_count": 46,
+    "route_count": 34,
     "route_mode": "Prepaid + BYOK",
     "slug": "nebius"
   },
@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 7,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 6,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },

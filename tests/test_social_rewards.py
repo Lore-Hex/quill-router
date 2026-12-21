@@ -219,6 +219,7 @@ def test_signup_enrollment_preserves_existing_exclusions():
         ("github", "oldgithub@gmail.com", "2020-01-01T00:00:00Z", 30_000),
         ("github", "newgithub@gmail.com", "2999-01-01T00:00:00Z", 0),
         ("google", "excluded@hotmail.com", None, 0),
+        ("google", "excluded@gmx.com", None, 0),
     ]:
         login = _persist_login(OAUTH_PROVIDERS[provider], settings, OAuthUserInfo(
             sub=email, email=email, email_verified=True, provider_account_created_at=created_at,
