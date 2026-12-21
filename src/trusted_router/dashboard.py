@@ -2056,6 +2056,14 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             "credits, docs, and safe test inference over MCP."
         ),
     ),
+    "docs/token-index": PublicPage(
+        template="public/token_index_feed.html",
+        title="NYTE Token Index API and MCP",
+        description=(
+            "Read the NYTE Token Index, the price of AI inference per billion tokens, "
+            "as JSON or over MCP. No account or API key."
+        ),
+    ),
     "docs/notify": PublicPage(
         template="public/notify.html",
         title="Notify API \u2014 Reach a Human From Your Agent",
@@ -4110,7 +4118,7 @@ def public_page_html(
             else _latency_ranking(settings) if page_key == "ultra-low-latency-llm-api"
             else {"performance_hrefs": _performance_hrefs(settings)}
             if page_key in {"uncensored-ai-models", "llm-provider-latency-benchmarks", "kimi-k2-api", "gemini-flash-alternative"}
-            else token_index_context() if page_key == "index"
+            else token_index_context() if page_key in {"index", "docs/token-index"}
             else company_signin_context(page_key) if page_key in COMPANY_SIGNIN_PAGES
             else {"hero_price_bars": _popular_price_bars(test_mode=settings.environment == "test"),
                   "asr_chart": transcription_chart()}
@@ -6974,6 +6982,7 @@ def llms_txt(settings: Settings) -> str:
         "- [Agent playbook source](https://github.com/Lore-Hex/LLM-advisor)",
         "- [Raw agent playbook](https://raw.githubusercontent.com/Lore-Hex/LLM-advisor/main/SKILL.md)",
         f"- [MCP server](https://{domain}/docs/mcp)",
+        f"- [NYTE Token Index API and MCP](https://{domain}/docs/token-index)",
         f"- [Evals guide](https://{domain}/docs/evals)",
         f"- [Provider conformance suite](https://{domain}/docs/provider-conformance)",
         f"- [Synth guide](https://{domain}/docs/synth)",

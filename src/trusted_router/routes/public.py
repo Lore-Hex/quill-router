@@ -1635,6 +1635,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def mcp_docs() -> str:
         return public_page_html(settings, "docs/mcp")
 
+    @public_html_route("/docs/token-index")
+    def token_index_feed_docs() -> str:
+        return public_page_html(settings, "docs/token-index")
+
     @public_html_route("/docs/notify")
     def notify_docs() -> str:
         return public_page_html(settings, "docs/notify")
