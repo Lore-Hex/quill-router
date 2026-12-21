@@ -26,7 +26,7 @@ from google.cloud.spanner_v1 import param_types as pt
 
 import trusted_router.billing_snapshot as billing
 from tests.conformance.fastpath_nodes import FastpathNodes, build_serve_binary
-from tests.conformance.spanner_emulator import emulator_resources, emulator_store
+from tests.conformance.spanner_emulator import emulator_resources, emulator_store, require_emulators
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
 from trusted_router import (
     storage_gcp,
@@ -103,6 +103,9 @@ class Tenant:
 
 @pytest.fixture(scope="session")
 def serve_binary(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    # Asked first: a job with no emulator skips every test here (emulator_resources), and builds no
+    # node for a test that will not run. Such a job need not have the Go that the nodes are built by.
+    require_emulators()
     return build_serve_binary(tmp_path_factory.mktemp("fastpath-serve"))
 
 
