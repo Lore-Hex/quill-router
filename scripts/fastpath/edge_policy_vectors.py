@@ -497,6 +497,7 @@ def edge_settles_cases() -> list[dict[str, object]]:
         })
 
     _REMOVE = object()
+    value: object
     for name, value in (
         ("null", None), ("false", False), ("true", True), ("int", 1), ("array", []), ("string", "on"),
         ("empty_object", {}),

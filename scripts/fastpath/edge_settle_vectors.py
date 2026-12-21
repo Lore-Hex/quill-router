@@ -42,9 +42,10 @@ from google.cloud.spanner_v1 import param_types
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from trusted_router import async_settle_timing as timing  # noqa: E402
-from trusted_router import billing_snapshot as billing  # noqa: E402
-from trusted_router import catalog, storage_gcp_io  # noqa: E402
+import trusted_router.async_settle_timing as timing  # noqa: E402
+import trusted_router.billing_snapshot as billing  # noqa: E402
+import trusted_router.catalog as catalog  # noqa: E402
+import trusted_router.storage_gcp_io as storage_gcp_io  # noqa: E402
 from trusted_router import config as tr_config  # noqa: E402
 from trusted_router.async_settle_ticket import PURPOSE, TicketSigner  # noqa: E402
 from trusted_router.catalog_data import Model, ModelEndpoint, Provider  # noqa: E402
@@ -1605,7 +1606,7 @@ def _refused_cases() -> list[dict[str, Any]]:
         success=True,
         actual_microdollars=200,
         selected_usage_type=UsageType.CREDITS,
-        generation=SimpleNamespace(  # type: ignore[arg-type]
+        generation=SimpleNamespace(
             id=generation_id_for_authorization(base.id),
             model=MODEL_ID,
             provider=PROVIDER_SLUG,
