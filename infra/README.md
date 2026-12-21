@@ -47,6 +47,9 @@ attestation quota (CreateChallenge and VerifyConfidentialSpace) in each
 gateway region. It is off until an owner has done three steps and a pull
 request turns it on; see "Gateway attestation quotas" below. Google decides
 how much of each request to approve.
+`tls_custody.tf` is one firewall rule: everything inbound is denied to the tag
+that the VM of a gateway release's custody check carries. That check reads the
+rule and makes none, so a release changes no firewall rule.
 
 This root also owns the SES sending subdomains `notices.trustedrouter.com`
 (`ses_notices.tf`) and `auth.trustedrouter.com` and `account.trustedrouter.com`

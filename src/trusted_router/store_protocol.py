@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from trusted_router.design_jobs import DesignJobs
 from trusted_router.gateway_boot import GatewayBoot
@@ -1106,6 +1106,7 @@ class Store(Protocol):
         *,
         customer_id: str,
         payment_method_id: str | None = ...,
+        reset_declines: Literal["", "keep_wait", "now"] = ...,
     ) -> CreditAccount | None: ...
     def clear_stripe_payment_method(self, workspace_id: str) -> CreditAccount | None: ...
     def claim_auto_refill(

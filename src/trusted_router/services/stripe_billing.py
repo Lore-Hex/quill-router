@@ -316,6 +316,7 @@ def create_payment_method_session(
         workspace_id,
         customer_id=mock_customer_id,
         payment_method_id=mock_payment_method_id,
+        reset_declines="now",
     )
     record_payment_method_saved(workspace_id, payment_method="stripe_card")
     return {
