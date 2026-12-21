@@ -99,16 +99,23 @@ could not read main: each ends as failed, and says what a person does. What
 main has at these paths is applied by main's own run, the run of this workflow
 that the push of main's newest commit that changed them started. (A change
 comes to main as one commit, by one push, whose run is of that commit.) That
-commit is named from what a fetch of GitHub's main gives, and from no branch of
-a clone, which a fetch need not move. The command is run anywhere in a clone
-that has all of main's history; in a shallow one, where another commit would
-look the newest, it prints nothing:
+commit is named from the commit that GitHub itself says main is at, and from
+that commit's own history, fetched by its id: from no branch of a clone, which
+a fetch need not move, and from nothing that a fetch leaves behind, which
+another fetch can replace. Where git reads GitHub's address as another
+repository's, that commit is still the one read: the fetch brings it, finds it
+in the clone already, or fails. Every command of `gh` here names GitHub's host,
+so none goes to another that a shell has set; `gh` is signed in to github.com
+for them, and where it cannot ask GitHub, the command names no commit. The
+command is for a shell such as `sh`, `bash` or `zsh`, anywhere in a clone that
+has all of main's history; in a shallow one, where another commit would look
+the newest, it prints nothing:
 
-    test "$(git rev-parse --is-shallow-repository)" = false && git fetch --no-tags https://github.com/Lore-Hex/quill-router.git refs/heads/main && git log -1 --format=%H FETCH_HEAD -- :/infra :/sites/token-exchange/markets.json
+    test "$(git rev-parse --is-shallow-repository)" = false && main=$(gh api --hostname github.com repos/Lore-Hex/quill-router/git/ref/heads/main --jq .object.sha) && git fetch --no-tags https://github.com/Lore-Hex/quill-router.git "$main" && git log -1 --format=%H "$main" -- :/infra :/sites/token-exchange/markets.json
 
 Its run, with how it ended, is
 
-    gh run list --repo Lore-Hex/quill-router --workflow infra-apply.yml --event push --commit COMMIT
+    gh run list --repo github.com/Lore-Hex/quill-router --workflow infra-apply.yml --event push --commit COMMIT
 
 A run that ended in success has applied what main has. One that has not ended
 may still, and may not: a run that waits can lose the one waiting place of the
@@ -116,12 +123,12 @@ workflow's concurrency group to a later run, and one that runs can end at a
 lock. Look again later, and begin then with the first command: a push since may
 have changed these paths, and main's own run is then that push's. One that
 ended otherwise is started again, by its id (`gh run rerun ID --repo
-Lore-Hex/quill-router`, or "Re-run all jobs" on its page), and only right after
-the first command has named its commit once more. Where that names another
-commit, the other's run is main's own, and this one is left as it ended. A run
-that is started again is of the commit that it was of and by the push that it
-was by, so a restricted release's own run is restricted again, by its title,
-however often it is started.
+github.com/Lore-Hex/quill-router`, or "Re-run all jobs" on its page), and only
+right after the first command has named its commit once more. Where that names
+another commit, the other's run is main's own, and this one is left as it
+ended. A run that is started again is of the commit that it was of and by the
+push that it was by, so a restricted release's own run is restricted again, by
+its title, however often it is started.
 
 No other run is started again for this. The run of an earlier push is of an
 earlier commit, whose title restricts other changes or none, also where its
@@ -138,16 +145,16 @@ GitHub documents for it; `git log -1 --format=%B COMMIT` prints the message),
 or where the list is still empty an hour after the push. What main has is
 applied then as it was before this check: by the next push that changes these
 paths, or by a dispatch by hand (`gh workflow run infra-apply.yml --repo
-Lore-Hex/quill-router --ref main -f operation=terraform`), neither of which the
-title of an earlier push restricts.
+github.com/Lore-Hex/quill-router --ref main -f operation=terraform`), neither
+of which the title of an earlier push restricts.
 
 A restricted release is merged once what was merged before it at these paths is
 applied. While an earlier change is not applied, a run of it that comes to this
 check after the release is merged is refused, and that change, unless the
-release takes it back, is in the release's plan, where the release's own check
-can refuse it: nothing is applied then until a later push that changes these
-paths, or a dispatch by hand, applies main, as when a restricted release's
-check refuses for any other reason.
+release takes it back, can be in the release's plan, where the release's own
+check can refuse it: nothing is applied then until a later push that changes
+these paths, or a dispatch by hand, applies main, as when a restricted
+release's check refuses for any other reason.
 
 A run can also end with nothing applied before its plan is made, because
 another apply holds the state's lock or a provider fails. When what stopped it

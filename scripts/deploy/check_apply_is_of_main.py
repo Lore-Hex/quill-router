@@ -41,6 +41,8 @@ import sys
 # that Terraform plans, and the one file outside it that the root reads.
 PATHS = ("infra", "sites/token-exchange/markets.json")
 REF = "refs/heads/main"
+# GitHub's own host. What a person is told to ask of GitHub names it: a shell can have another set.
+HOST = "github.com"
 OBJECT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # The workflow that this script is a guard of.
 WORKFLOW = "infra-apply.yml"
@@ -87,29 +89,39 @@ def compare(checkout: str) -> tuple[str, str, list[str]]:
 
 def source(repository: str) -> str:
     """Where GitHub has the repository, for a fetch: by its address, and by no remote of a clone's."""
-    return f"https://github.com/{repository}.git"
+    return f"https://{HOST}/{repository}.git"
 
 
-def newest_change(of: str) -> str:
-    """The command that names main's newest commit that changed PATHS. It asks the fetch that it
-    made itself, and no branch of the clone, which a fetch need not move; it names the paths from
-    the clone's top, wherever in the clone it is run; and in a clone that lacks a part of the
-    history, where another commit would look the newest, it prints nothing."""
+def mains_commit(repository: str) -> str:
+    """The command that prints the commit that GitHub has main at: asked of GitHub itself, by its
+    host's name, and of no clone."""
+    return f"gh api --hostname {HOST} repos/{repository}/git/ref/heads/main --jq .object.sha"
+
+
+def newest_change(of: str, mains: str) -> str:
+    """The command that names main's newest commit that changed PATHS. Main's commit is what
+    `mains` prints, GitHub's own answer, and its history is read by that commit's id: no branch
+    of the clone is asked, which a fetch need not move, and nothing that a fetch leaves behind,
+    which another fetch can replace. A fetch that git sends to another repository than `of`
+    brings that same commit, finds it in the clone already, or fails. Where GitHub cannot be
+    asked, no commit is named. The paths are named from the clone's top, wherever in the clone
+    the command is run; and in a clone that lacks a part of the history, where another commit
+    would look the newest, it prints nothing."""
     paths = " ".join(f":/{path}" for path in PATHS)
     return (
         'test "$(git rev-parse --is-shallow-repository)" = false && '
-        f"git fetch --no-tags {of} {REF} && git log -1 --format=%H FETCH_HEAD -- {paths}"
+        f'main=$({mains}) && git fetch --no-tags {of} "$main" && git log -1 --format=%H "$main" -- {paths}'
     )
 
 
 def its_run(repository: str) -> str:
     """The command that lists the run that the push of that commit started, and how it ended."""
-    return f"gh run list --repo {repository} --workflow {WORKFLOW} --event push --commit COMMIT"
+    return f"gh run list --repo {HOST}/{repository} --workflow {WORKFLOW} --event push --commit COMMIT"
 
 
 def again(repository: str) -> str:
     """The command that starts that run again: the same run, of the same commit, by the same push."""
-    return f"gh run rerun ID --repo {repository}"
+    return f"gh run rerun ID --repo {HOST}/{repository}"
 
 
 def what_now(repository: str) -> str:
@@ -119,7 +131,7 @@ def what_now(repository: str) -> str:
         "What main has at these paths is applied by main's own run: the run of this workflow that the push of "
         "main's newest commit that changed them started. That commit, by a command that prints nothing in a "
         "clone that lacks a part of main's history:\n"
-        f"  {newest_change(source(repository))}\n"
+        f"  {newest_change(source(repository), mains_commit(repository))}\n"
         "Its run, and how it ended:\n"
         f"  {its_run(repository)}\n"
         "If that run ended in success, nothing is left to do. If it has not ended, or none is listed, look "
