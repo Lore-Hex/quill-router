@@ -437,7 +437,7 @@ its numbers"). The comparer's windows are by when a lease's pack was done, and
 a settle's row may be written long after that, so the time at which a settle
 was counted says nothing of the window it was compared in. Its admission does:
 a lease lets a settle win only after it admitted the request, so one admitted
-after a size began was compared in a window of that size.
+after a size began is in a window of that size.
 `scripts/fastpath/close_off.py held-back` takes, for each process, its last
 line before the size's end, and of it the hours that began ten minutes or more
 after the size's start (the ten minutes are for a router's clock) and before
@@ -445,10 +445,12 @@ its end. It refuses the read if any line is not whole, if a name is not a
 step's and an hour's, or if a process's totals fall, but for the oldest hours,
 which a process drops. A settle admitted in the hour in which the size began
 is left out: with every line there the sum is of no more than were held back
-in that size, never a share. One of those that Python sent short was not
-compared, and no line says whose it was, so the count of those compared is
-the sum less every record that Python sent short (`--short`, the
-`python_short` of the `windows` command; left at 0 it takes none off). A
+in that size, never a share. A record that Python sent short was not
+compared, and no line says whose it was: it may be one of those, or a settle's
+that was not held back. So the sum less every record that Python sent short
+(`--short`, the `python_short` of the `windows` command; left at 0 it takes
+none off) is the least that were held back and compared, and no count of
+them. A
 read that lost a line can have
 lost the one that shows a total to have fallen, so the reader is run only
 after a read that is whole (`fastpath-deploy.md`).

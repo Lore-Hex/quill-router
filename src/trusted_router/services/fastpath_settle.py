@@ -494,10 +494,13 @@ def row_of(authorization: GatewayAuthorization, *, every: bool) -> dict[str, Any
     unmarked = authorization.lease_mark is None
     if unmarked and not every:
         return None
-    # A stored row whose columns are not what an admission wrote says no
-    # admission, and nothing here fails on it. An envelope that was sealed without
-    # one is taken as it was before any row was named, and one that has one is not
-    # this row's: the front door refuses it (frontdoor.go, open).
+    # A stored row with a column of another type than an admission writes says
+    # no admission, and nothing here fails on it. An envelope that was sealed
+    # without one is taken as it was before any row was named, and one that has
+    # one is not this row's: the front door refuses it (frontdoor.go, open). A
+    # column of the right type that holds something else than was admitted is not
+    # seen here: the admission is then of what the row says, and the front door
+    # finds that it is not the envelope's.
     texts = (authorization.id, authorization.workspace_id, authorization.key_hash)
     optional = (authorization.credit_reservation_id, authorization.idempotency_key, authorization.idempotency_fingerprint)
     admitted = ""

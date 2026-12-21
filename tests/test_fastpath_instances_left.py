@@ -520,7 +520,14 @@ def test_the_follow_ups_row_is_gone_only_of_an_answer_that_has_the_list() -> Non
     runbook = (Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-deploy.md").read_text(
         encoding="utf-8")
     step = runbook[runbook.index("### Stopping, and going back"):]
-    [program] = re.findall(r"curl -sS --fail https://trustedrouter\.com/fleet\.json \\\n\s*\| python3 -c '([^']*)'", step)
+    # The check is its block's two lines as the shell reads them: nothing that only looks like a
+    # space is before `curl` or before the pipe.
+    [block] = [block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", step, re.MULTILINE | re.DOTALL)
+               if "fleet.json" in block]
+    first, second = as_the_shell_reads(block)
+    assert first == "curl -sS --fail https://trustedrouter.com/fleet.json \\"
+    [program] = re.findall(r"\| python3 -c '([^']*)'", second)
+    assert second == f"| python3 -c '{program}'"
 
     def check(answer: str, *, flags: tuple[str, ...] = (), optimize_env: bool = False) -> tuple[int, str, str]:
         env = {**os.environ, "PYTHONOPTIMIZE": "1"} if optimize_env else None

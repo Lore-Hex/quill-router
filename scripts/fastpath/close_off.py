@@ -43,13 +43,14 @@ service named as too large: `--too-large` says how many were.
 process writes its totals whole each minute, by the hour in which each settle's
 request was admitted. Of each process the last line before E is taken, and of
 that the hours that began ten minutes or more after S: the lease let such a
-settle win after it admitted the request, so it was compared in a window of
-the size's, though a router's clock be minutes off. With every line there the
-sum is no more than were held back in the size. One of them that Python sent
-short was not compared, and no line says whose it was: `--short` is how many
-Python sent short (the `python_short` that `windows` prints), each is taken
-off, and what is left is the least that were held back and compared. Left at
-0, it takes none off. A read that lost
+settle win after it admitted the request, so it is in a window of the size's,
+though a router's clock be minutes off. With every line there the sum is no
+more than were held back in the size. A record that Python sent short was not
+compared, and no line says whose it was, a held-back settle's or another's:
+`--short` is how many Python sent short (the `python_short` that `windows`
+prints), each is taken off, and what is left is the least that were held back
+and compared, and no count of them. Left at 0, it takes none off. A read
+that lost
 a line can have lost the one that shows a process's total to have fallen,
 which refuses the read: the runbook runs this only after a read that is whole.
 

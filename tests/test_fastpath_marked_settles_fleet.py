@@ -120,8 +120,12 @@ def _taken(body: str) -> list[str]:
             continue
         found = re.fullmatch(r"\t(\w+) +([\w.*\[\]]+)(?: +`([^`]*)`)?(?: *//.*)?", line)
         assert found, line
-        tag = re.search(r'json:"([^",]*)', found.group(3) or "")
-        name = tag.group(1) if tag and tag.group(1) else found.group(1)
+        # A tag is read only as the one key that the decoder goes by, with a plain name: a tag
+        # with another key beside it, or a name that is written with an escape, is one that
+        # this would read otherwise than the decoder does, so it is refused.
+        tag = re.fullmatch(r'json:"([A-Za-z0-9_-]*)(?:,[a-z]+)*"', found.group(3) or 'json:""')
+        assert tag, f"a tag that is not read here: {line.strip()}"
+        name = tag.group(1) or found.group(1)
         if name != "-":
             names.append(name.lower())
     return names
@@ -190,8 +194,8 @@ def _assert_command_takes_the_units_flags(source: str) -> None:
     """In the command's main.go each flag that the unit passes before
     -write-settles takes a value, and -write-settles is a bool, off unless it
     is passed."""
-    # A declaration in a comment declares nothing, and a flag that is declared twice is the
-    # second's. So the source has no block comment, each flag's name is in it once, and
+    # A declaration in a comment declares nothing, and a flag that is declared twice stops the
+    # command as it starts. So the source has no block comment, each flag's name is in it once, and
     # that once is a statement of its own: nothing but the line's tab is before it.
     assert "/*" not in source and "*/" not in source, "a block comment in the command's source"
     for name in VALUE_FLAGS:
@@ -560,8 +564,15 @@ def test_one_field_and_no_other_takes_each_member_that_a_router_sends() -> None:
         _assert_one_field_takes_each(whole.replace("\tUnmarked bool", '\tLegacy int `json:"Unmarked"`\n\tUnmarked bool'), "made up")
     with pytest.raises(AssertionError, match="SettleOf has another field that takes Row"):
         _assert_one_field_takes_each(whole.replace("\tEnvelope string\n", '\tEnvelope string `json:"Row"`\n'), "made up")
-    # A field that takes nothing is no rival, whatever it is called.
-    _assert_one_field_takes_each(whole.replace("\tEnvelope string\n", '\tRows string `json:"-"`\n'), "made up")
+    # A field that takes nothing is no rival, though it is called as the member is.
+    _assert_one_field_takes_each(whole.replace("\tEnvelope string\n", '\tROW string `json:"-"`\n'), "made up")
+    with pytest.raises(AssertionError, match="SettleOf has another field that takes Row"):
+        _assert_one_field_takes_each(whole.replace("\tEnvelope string\n", "\tROW string\n"), "made up")
+    # A tag that would be read otherwise than the decoder reads it is refused: one with another key
+    # before the decoder's, whose name this would take, and a name that is written with an escape.
+    for tag in ('`myjson:"old" json:"Row"`', '`json:"R\\u006fw"`', '`json:"Row" yaml:"row"`', "`json:\"Row\" `"):
+        with pytest.raises(AssertionError, match="a tag that is not read here"):
+            _assert_one_field_takes_each(whole.replace("\tEnvelope string\n", f"\tLegacy int {tag}\n"), "made up")
 
 
 def test_every_node_was_made_with_the_unit_that_writes_marked_settles() -> None:
