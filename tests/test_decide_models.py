@@ -744,7 +744,7 @@ async def test_a_gateway_outside_gcp_skips_wandb_and_keeps_the_chain_order(
         payload = response.json().get("data", response.json())
         assert payload["provider"] == expected[0]
         candidates = [c["provider"] for c in payload.get("route_candidates", [])]
-        assert candidates in (expected, expected[1:])
+        assert candidates == expected
         assert "wandb" not in candidates
 
 # GLM 5.3 Fast's real upstream ids, so a provider_lifecycle retirement would
