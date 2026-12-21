@@ -525,6 +525,9 @@ async def _named_candidates(model_id: str, provider: dict[str, Any] | None) -> l
         "route_type": "decide",
         "estimated_input_tokens": 480,
         "max_output_tokens": 700,
+        # The attested gateway always names its region. A GCP one carries
+        # every chain host, including the GCP-only credentials (W&B's).
+        "region": "us-central1",
     }
     if provider is not None:
         body["provider"] = provider
