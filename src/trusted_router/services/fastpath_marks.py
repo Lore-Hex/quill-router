@@ -1,21 +1,24 @@
 """Which leased authorizations are marked at admission: those whose settles'
-records are the auditor's to write, in place of this process's
-(docs/design/fast-admission-terminals.md, section 4.1).
+records are the auditor's to write, in place of this process's, and those whose
+stream heartbeats also live in the lease
+(docs/design/fast-admission-terminals.md, sections 4.1 and 5.2).
 
-The Go edge marks by the same rule (fastpath/internal/marks, and
-EdgePolicy.MarksSettles); whose settles those are is fastpath_shares' to say. The
-mark is the row's column lease_mark. It is written once, with the row, and never
-changes: whoever reads it knows whose the records are, whatever the settings say
-by then.
+The Go edge marks by the same rule (fastpath/internal/marks,
+EdgePolicy.MarksSettles and EdgePolicy.MarksHeartbeats); whose settles and
+heartbeats those are is fastpath_shares' to say. The mark is the row's column
+lease_mark. It is written once, with the row, and never changes: whoever reads
+it knows whose the records and heartbeats are, whatever the settings say by
+then.
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import uuid
 from typing import TYPE_CHECKING
 
-from trusted_router.services.fastpath_shares import STEP_SETTLES, held_back
+from trusted_router.services.fastpath_shares import STEP_HEARTBEATS, STEP_SETTLES, held_back
 from trusted_router.storage_gcp_keys import _gateway_authorization_idempotency_index_id
 from trusted_router.storage_gcp_request_records import not_admitted_so
 
@@ -26,6 +29,45 @@ if TYPE_CHECKING:
 # The value of a row's lease_mark whose settle's records the auditor writes.
 # The value names every mark that a row has.
 SETTLES = "settle"
+# The value of a row's lease_mark whose settle's records the auditor writes and
+# whose stream heartbeats live in the lease (section 5.2, step 12).
+SETTLES_AND_HEARTBEATS = "settle,hb"
+# Margin added to a second-marked hold's end_of_life for its reservation row's
+# expires_at (Go: gwauth.heartbeatMarkExpiryMargin).
+HEARTBEAT_MARK_EXPIRY_MARGIN_SECONDS = 300
+
+
+def marks_heartbeats(mark: str | None) -> bool:
+    """Whether a row's lease_mark says its stream heartbeats live in the lease."""
+    return mark == SETTLES_AND_HEARTBEATS
+
+
+def reservation_expires_at(
+    authorization: GatewayAuthorization, *, default: dt.datetime,
+) -> dt.datetime:
+    """When a leased authorization's reservation row expires.
+
+    A second-marked stream takes no row heartbeats to push tr_reservation.expires_at
+    forward, so its reservation expires at end_of_life (UTC, cut to microseconds)
+    plus HEARTBEAT_MARK_EXPIRY_MARGIN_SECONDS from admission. Any other
+    authorization keeps the caller's default expiry.
+    """
+    if not marks_heartbeats(authorization.lease_mark):
+        return default
+    raw = authorization.fastpath_end_of_life
+    if not raw:
+        raise ValueError("a second-marked authorization requires fastpath_end_of_life")
+    text = raw.replace("Z", "+00:00")
+    if "." in text:
+        head, _, rest = text.partition(".")
+        i = 0
+        while i < len(rest) and rest[i].isdigit():
+            i += 1
+        text = f"{head}.{rest[:min(i, 6)]}{rest[i:]}"
+    parsed = dt.datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        raise ValueError("fastpath_end_of_life must include a timezone offset")
+    return parsed.astimezone(dt.UTC) + dt.timedelta(seconds=HEARTBEAT_MARK_EXPIRY_MARGIN_SECONDS)
 
 
 def new_reservation_id() -> str:
@@ -63,9 +105,16 @@ def lease_mark(settings: Settings, authorization: GatewayAuthorization) -> str |
     for other reasons, and one whose numbers no column holds. A tag that says the request is synthetic changes nothing: a
     customer may set it, and the record says what the settle makes of it. The
     monitor's key and the probes' workspaces are never leased.
+
+    A stream gets the second mark only beside the first, when its workspace is
+    marked for heartbeats and the authorization is not held back at step 12.
     """
     if not settings.fastpath_marks_settles_of(authorization.workspace_id):
         return None
     if held_back(authorization.id, STEP_SETTLES) or not_admitted_so(authorization):
         return None
+    if settings.fastpath_marks_heartbeats_of(authorization.workspace_id) and not held_back(
+        authorization.id, STEP_HEARTBEATS,
+    ):
+        return SETTLES_AND_HEARTBEATS
     return SETTLES

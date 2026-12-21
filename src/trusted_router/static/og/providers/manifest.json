@@ -55,10 +55,10 @@
   },
   "anthropic": {
     "card_version": 2,
-    "model_count": 14,
+    "model_count": 16,
     "name": "Anthropic",
     "privacy": "Policy documented",
-    "route_count": 28,
+    "route_count": 32,
     "route_mode": "Prepaid + BYOK",
     "slug": "anthropic"
   },
@@ -577,10 +577,10 @@
   },
   "mancer": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 7,
     "name": "Mancer",
     "privacy": "Policy documented",
-    "route_count": 8,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "mancer"
   },
@@ -721,10 +721,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 5,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 8,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },

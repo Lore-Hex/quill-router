@@ -1756,7 +1756,9 @@ func writeError(w io.Writer, line string) {
 // then the settle log's calls: the batches sent, so the hedges read as a
 // share of them, the hedges sent, the batches a hedge acknowledged, those
 // a hedge was withheld from by its size or budget, and of those, the ones
-// withheld for their size.
+// withheld for their size;
+// then winning settles decided by the owner, grouped by each hold's last
+// gateway heartbeat sequence class.
 func ownerTallyLine(t owner.Tally, c settlelog.Calls) string {
 	var avg time.Duration
 	if t.Acks > 0 {
@@ -1765,10 +1767,11 @@ func ownerTallyLine(t owner.Tally, c settlelog.Calls) string {
 	return fmt.Sprintf("fastpath owner: acks=%d ack_avg_ms=%d ack_max_ms=%d acks_slow=%d depth_max=%d "+
 		"publish_failures=%d heartbeats=%d heartbeat_max_ms=%d heartbeats_slow=%d terminals=%d "+
 		"terminal_max_ms=%d terminals_slow=%d publish_calls=%d publish_hedges=%d hedges_won=%d hedges_withheld=%d "+
-		"hedges_withheld_size=%d",
+		"hedges_withheld_size=%d settle_seq_0=%d settle_seq_1=%d settle_seq_2_9=%d settle_seq_10p=%d",
 		t.Acks, avg.Milliseconds(), t.AckMax.Milliseconds(), t.AcksSlow, t.DepthMax, t.PublishFailures, t.Heartbeats,
 		t.HeartbeatMax.Milliseconds(), t.HeartbeatsSlow, t.Terminals, t.TerminalMax.Milliseconds(), t.TerminalsSlow,
-		c.Batches, c.Hedges, c.Won, c.Withheld, c.WithheldSize)
+		c.Batches, c.Hedges, c.Won, c.Withheld, c.WithheldSize,
+		t.SettleSeq0, t.SettleSeq1, t.SettleSeq2To9, t.SettleSeq10Plus)
 }
 
 // openHold opens an envelope that any of the keys a process takes sealed, for
@@ -1807,11 +1810,11 @@ func newRealTimer(d time.Duration) (<-chan time.Time, func()) {
 	return t.C, func() { t.Stop() }
 }
 
-// runAuditorTally emits each aligned 1-minute auditor summary after
-// auditorTallyGrace (including quiet minutes) using the startedAt and
-// startupEnd captured synchronously before starting Runtime.Run. When ctx ends
-// or auditorDone closes, it waits for auditorDone before flushing any
-// remaining buckets via FlushTally.
+// runAuditorTally emits each aligned 1-minute auditor summary and its sibling
+// drain_settle_seq line after auditorTallyGrace (including quiet minutes) using
+// the startedAt and startupEnd captured synchronously before starting
+// Runtime.Run. When ctx ends or auditorDone closes, it waits for auditorDone
+// before flushing any remaining buckets via FlushTally.
 func runAuditorTally(ctx context.Context, rt *auditor.Runtime, startedAt, startupEnd time.Time,
 	auditorDone <-chan struct{}, now func() time.Time,
 	newTimer func(time.Duration) (<-chan time.Time, func()), emit func(string)) {
@@ -1819,6 +1822,7 @@ func runAuditorTally(ctx context.Context, rt *auditor.Runtime, startedAt, startu
 		<-auditorDone
 		for _, t := range rt.FlushTally(now().UTC(), startedAt) {
 			emit(auditorTallyLine(t))
+			emit(t.DrainSettleSeqLine())
 		}
 	}
 	nextEnd := startupEnd
@@ -1858,7 +1862,9 @@ func runAuditorTally(ctx context.Context, rt *auditor.Runtime, startedAt, startu
 			periodS = min(59, max(0, int64(startupEnd.Sub(startedAt).Seconds())))
 			first = false
 		}
-		emit(auditorTallyLine(rt.TakeTally(nextEnd, now().UTC(), periodS, periodS == 60)))
+		t := rt.TakeTally(nextEnd, now().UTC(), periodS, periodS == 60)
+		emit(auditorTallyLine(t))
+		emit(t.DrainSettleSeqLine())
 		nextEnd = nextEnd.Add(time.Minute)
 	}
 }

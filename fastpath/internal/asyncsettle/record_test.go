@@ -21,6 +21,7 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/billingv1"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -771,6 +772,45 @@ func TestComposeGoBoundaryRules(t *testing.T) {
 		}
 	})
 
+	t.Run("settle_and_heartbeats_lease_mark", func(t *testing.T) {
+		r := rewritePayloadField(t, baseRow, "lease_mark", marks.SettlesAndHeartbeats, false)
+		r.LeaseMark = spanner.NullString{StringVal: marks.SettlesAndHeartbeats, Valid: true}
+		s := baseSettle
+		ask, reason := Compose(&s, r, baseProvider)
+		if ask == nil || reason != "" {
+			t.Fatalf("got ask=%v reason=%q, want acceptance", ask, reason)
+		}
+		var full struct {
+			Authorization struct {
+				Payload string `json:"payload"`
+			} `json:"authorization"`
+		}
+		if err := json.Unmarshal(ask.Settle.Full, &full); err != nil {
+			t.Fatalf("decode full record: %v", err)
+		}
+		if !strings.Contains(full.Authorization.Payload, `"lease_mark":"settle,hb"`) {
+			t.Fatalf("settled payload did not carry second mark: %s", full.Authorization.Payload)
+		}
+	})
+
+	t.Run("lease_mark_column_payload_mismatch", func(t *testing.T) {
+		for _, pair := range []struct {
+			name    string
+			col     string
+			payload string
+		}{
+			{"settle_col_hb_payload", marks.Settles, marks.SettlesAndHeartbeats},
+			{"hb_col_settle_payload", marks.SettlesAndHeartbeats, marks.Settles},
+		} {
+			r := rewritePayloadField(t, baseRow, "lease_mark", pair.payload, false)
+			r.LeaseMark = spanner.NullString{StringVal: pair.col, Valid: true}
+			s := baseSettle
+			if ask, reason := Compose(&s, r, baseProvider); ask != nil || reason != ReasonNotAsWritten {
+				t.Errorf("%s: got ask=%v reason=%q, want %q", pair.name, ask, reason, ReasonNotAsWritten)
+			}
+		}
+	})
+
 	t.Run("ticket_id_and_generation_id_mismatch", func(t *testing.T) {
 		s := baseSettle
 		s.AuthorizationID = "gwa-other"
@@ -1286,7 +1326,7 @@ func TestComposeMarkedRowsV1Compatibility(t *testing.T) {
 	var accepted, notMarked, notTickets int
 	for _, c := range cases {
 		switch {
-		case c.Columns.Mark == nil || *c.Columns.Mark != "settle":
+		case c.Columns.Mark == nil || !marks.HasSettles(*c.Columns.Mark):
 			notMarked++
 		case c.Columns.Nonce == nil || *c.Columns.Nonce == "":
 			notTickets++
@@ -1351,7 +1391,7 @@ func TestComposeMarkedRowsV1Compatibility(t *testing.T) {
 
 			ask, reason := Compose(&s, row, "Fixture Provider")
 			switch {
-			case col.Mark == nil || *col.Mark != "settle":
+			case col.Mark == nil || !marks.HasSettles(*col.Mark):
 				if ask != nil || reason != ReasonNotMarked {
 					t.Fatalf("got ask=%v reason=%q, want %q", ask, reason, ReasonNotMarked)
 				}

@@ -13,8 +13,10 @@ const slowAnswer = 500 * time.Millisecond
 // Tally is what the owner's leases did over a period, for its log line: the
 // records acknowledged and how long each waited from its hand-over to its
 // acknowledgement, a republished one from its first hand-over; the most
-// records a lease awaited at once; the publishes that failed; and how long
-// heartbeats and terminals took to answer, from the call to its answer.
+// records a lease awaited at once; the publishes that failed; how long
+// heartbeats and terminals took to answer, from the call to its answer; and
+// winning settles decided by the owner, grouped by each hold's last gateway
+// heartbeat sequence class.
 // It says where an owner's answer spends its time (2026-11-02: an owner
 // node's answers passed OwnerWait while the edge answered streams, with the
 // store's transactions in milliseconds).
@@ -28,6 +30,8 @@ type Tally struct {
 	HeartbeatMax               time.Duration
 	Terminals, TerminalsSlow   int64
 	TerminalMax                time.Duration
+
+	SettleSeq0, SettleSeq1, SettleSeq2To9, SettleSeq10Plus int64
 }
 
 // tally is the owner's period tally, under its own lock: it is kept from
@@ -88,6 +92,21 @@ func (t *tally) terminal(took time.Duration) {
 	t.t.TerminalMax = max(t.t.TerminalMax, took)
 	if took > slowAnswer {
 		t.t.TerminalsSlow++
+	}
+}
+
+func (t *tally) settleSeq(seq int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch {
+	case seq <= 0:
+		t.t.SettleSeq0++
+	case seq == 1:
+		t.t.SettleSeq1++
+	case seq <= 9:
+		t.t.SettleSeq2To9++
+	default:
+		t.t.SettleSeq10Plus++
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -56,7 +57,11 @@ func TestSettleWriterWritesWhatPythonTakes(t *testing.T) {
 	// changed the row changed it.
 	admitted := newSettleBench(t)
 	reservation := *admitted.seed(t, "lease-1", cases[0].Record).ReservationID
+	secondMarked := 0
 	for _, c := range cases {
+		if c.Columns.Mark != nil && *c.Columns.Mark == marks.SettlesAndHeartbeats {
+			secondMarked++
+		}
 		t.Run(c.Name, func(t *testing.T) {
 			// seed would mark what Python did not.
 			if marked(c.Payload) != c.Payload || marked(c.Record) != c.Record {
@@ -85,5 +90,8 @@ func TestSettleWriterWritesWhatPythonTakes(t *testing.T) {
 				t.Errorf("refused, %s, told %q", got.Unwritable, b.alerts)
 			}
 		})
+	}
+	if secondMarked == 0 {
+		t.Fatal("no second-marked case in marked_rows_v1.json")
 	}
 }
