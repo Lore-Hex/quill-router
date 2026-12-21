@@ -15,10 +15,13 @@ When the hand-over has been made, its section goes, and this file with it.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from pathlib import Path
 
 import pytest
+
+from trusted_router.config import Settings
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -41,13 +44,15 @@ GOES = {"tr-fastpath-17", "tr-fastpath-18"}
 
 # The sha256 of each thing that was read, as it was read.
 READ = {
-    "the hand-over's text": "b367b2d3e8b04da3a8f1a29915d6f63045905a5b03e482e8bff8748496dbfe26",
+    "the hand-over's text": "c8b5936ac9eb7897dd0258ae74d27e09df02efb6bc06918cc660158bd058760c",
     "the nodes' resource, after its map": "6d9c5b6e7a2abb212f988cc97b6f50d9d4c12a62b2aaca8ccbf2036d48c930db",
     "the edge's backend, with nothing retiring": "c9a4d4c134a38c072f45ec67afd7ffe78afdff45c234fe2be370fe4fa6134bab",
     "infra/backend.tf": "28c4888436be70854c4177610550709e3ca78e83fb7b33d3dd7e9e910087a45c",
     ".github/workflows/infra-apply.yml": "04ef079eb7a6f9a5ba9568caaab3826d63e22d05f5927778d6f780ec551c2caf",
     "scripts/deploy/check_apply_is_of_main.py": "5b796565e20e34e5432093777534479a8c39304bb5d2d4d53b023fa496a8e808",
     "scripts/deploy/check_terraform_plan.py": "4cb97b38bcb8713b9e9948fccf55f1e1fc3a97e4961957f737e9261bd32caed2",
+    "the section For each node replaced": "b85c88d59446519767af2531e9dd3a8e45b41c8200202271d2e9c8bdacdaec40",
+    "the section A forced exit": "31a2216d004d1ad46cbca2e6914f18912681c2415606c708353aa6a808b7ddcc",
 }
 
 
@@ -66,11 +71,52 @@ def _file(*parts: str) -> str:
     return ROOT.joinpath(*parts).read_text(encoding="utf-8")
 
 
-def _section() -> str:
+def _part(first: str, after: str) -> str:
+    """A section of the runbook, from its heading to the heading that follows it."""
     runbook = _file("docs", "runbooks", "fastpath-deploy.md")
-    first, after = "## A flag the unit passes\n", "## Turning the record comparer on\n"
     assert runbook.count(first) == 1 and runbook.count(after) == 1
     return runbook[runbook.index(first) : runbook.index(after)]
+
+
+def _section() -> str:
+    return _part("## A flag the unit passes\n", "## Turning the record comparer on\n")
+
+
+# The two sections that the hand-over's text sends its reader to, for a drain's wait and for a forced exit.
+SENT_TO = {
+    "the section For each node replaced": ("## For each node replaced\n", "## For each auditor member replaced\n"),
+    "the section A forced exit": ("## A forced exit\n", "## A record field the auditors must read first\n"),
+}
+# The two settings of a router's that a node of the release that 17 and 18 run refuses, as the
+# environment names them, in either case.
+REFUSED_BY_OLDER = re.compile(rb"(?i)TR_FASTPATH_(?:MARKED_SETTLES|HEARTBEAT_RULES)")
+# Folders that hold nothing of the repository's own, wherever they are, and the top folders that deploy nothing.
+NOT_OURS = {".git", ".claude", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+            ".terraform"}
+DEPLOY_NOTHING = {"docs", "tests", "tests-e2e"}
+
+
+def _names_a_refused_setting(root: Path) -> dict[str, list[str]]:
+    """Each file of a tree, outside the folders that deploy nothing, that names one of the two
+    settings, with its lines that do. It asks nothing of how a file would set one."""
+    found: dict[str, list[str]] = {}
+    for folder, folders, files in os.walk(root):
+        top = Path(folder) == root
+        folders[:] = sorted(name for name in folders if name not in NOT_OURS and not (top and name in DEPLOY_NOTHING))
+        for name in sorted(files):
+            path = Path(folder, name)
+            if not path.is_file():
+                continue
+            lines = [line.decode("utf-8", "replace") for line in path.read_bytes().splitlines()
+                     if REFUSED_BY_OLDER.search(line)]
+            if lines:
+                found[path.relative_to(root).as_posix()] = lines
+    return found
+
+
+def _are_comments(lines: list[str]) -> bool:
+    """Whether each line of the Terraform's begins as a comment."""
+    return all(line.lstrip().startswith("#") for line in lines)
 
 
 def _nodes(tf: str) -> tuple[list[str], str]:
@@ -113,6 +159,61 @@ def test_the_text_is_the_one_that_was_reviewed() -> None:
     reviewed: the text is one that a person follows, and a word of it changed
     is a step changed."""
     _held("the hand-over's text", _section())
+    # And the two sections that it sends its reader to, with the commands that a drain waits by.
+    for what, (first, after) in SENT_TO.items():
+        _held(what, _part(first, after))
+    section = _section()
+    for sent in ('"For each node replaced"', '"A forced exit"'):
+        assert sent in section
+
+
+def test_no_router_is_given_a_setting_that_an_older_node_refuses(tmp_path: Path) -> None:
+    """While a node of the release that 17 and 18 run serves, no router names
+    a call's row or sends a heartbeat what the rules' setting adds: that
+    release refuses both. Both settings are off unless the environment sets
+    them, and for as long as the hand-over's text is here no file of the
+    repository that could set one names either: only the Terraform's
+    comments do, outside the documents and the tests."""
+    for name in ("fastpath_marked_settles", "fastpath_heartbeat_rules"):
+        assert Settings.model_fields[name].default is False, name
+    found = _names_a_refused_setting(ROOT)
+    assert sorted(found) == ["infra/fastpath.tf"], sorted(found)
+    assert _are_comments(found["infra/fastpath.tf"]), found["infra/fastpath.tf"]
+    assert _are_comments(["  # until TR_FASTPATH_HEARTBEAT_RULES is true", "#TR_FASTPATH_MARKED_SETTLES"])
+    assert not _are_comments(["  # a comment", '  planted = "TR_FASTPATH_MARKED_SETTLES=true"'])
+    assert not _are_comments(['  a = 1 # TR_FASTPATH_MARKED_SETTLES'])
+    section = _section()
+    for name in ("`TR_FASTPATH_MARKED_SETTLES`", "`TR_FASTPATH_HEARTBEAT_RULES`", "`--set-env-vars`"):
+        assert name in section, name
+    # What the reader finds, and what it leaves: a tree of its own, with every form of a setting.
+    tree = {
+        "scripts/deploy/rollout.sh": 'ENV_VARS=(\n  "TR_FASTPATH_FULL_RECORD=true"\n  "TR_FASTPATH_MARKED_SETTLES=true"\n)\n',
+        "Dockerfile": "FROM x\nENV tr_fastpath_heartbeat_rules=1\n",
+        ".github/workflows/deploy.yml": "env:\n  - name: TR_FASTPATH_HEARTBEAT_RULES\n    value: 'true'\n",
+        "ops/service.json": '{"TR_FASTPATH_MARKED_SETTLES": "true"}\n',
+        ".env": "TR_FASTPATH_MARKED_SETTLES=${MARKED}\n",
+        "infra/fastpath.tf": "locals {\n  # until TR_FASTPATH_HEARTBEAT_RULES is true\n  a = 1\n}\n",
+        "src/docs/notes.py": "# TR_FASTPATH_MARKED_SETTLES\n",
+        "scripts/other.sh": '"TR_FASTPATH_HEARTBEAT_FIELDS=true"\n"TR_FASTPATH_SETTLE_MARK_PERCENT=10"\n',
+        "docs/runbooks/x.md": "`TR_FASTPATH_MARKED_SETTLES`\n",
+        "tests/test_x.py": '"TR_FASTPATH_HEARTBEAT_RULES"\n',
+        "tests-e2e/x.js": "TR_FASTPATH_MARKED_SETTLES\n",
+        "node_modules/x/index.js": "TR_FASTPATH_MARKED_SETTLES=true\n",
+        ".claude/worktrees/other/scripts/deploy/rollout.sh": '"TR_FASTPATH_MARKED_SETTLES=true"\n',
+        "frontend/node_modules/y/z.js": "TR_FASTPATH_HEARTBEAT_RULES\n",
+    }
+    for name, text in tree.items():
+        tmp_path.joinpath(name).parent.mkdir(parents=True, exist_ok=True)
+        tmp_path.joinpath(name).write_text(text, encoding="utf-8")
+    assert _names_a_refused_setting(tmp_path) == {
+        ".env": ["TR_FASTPATH_MARKED_SETTLES=${MARKED}"],
+        ".github/workflows/deploy.yml": ["  - name: TR_FASTPATH_HEARTBEAT_RULES"],
+        "Dockerfile": ["ENV tr_fastpath_heartbeat_rules=1"],
+        "infra/fastpath.tf": ["  # until TR_FASTPATH_HEARTBEAT_RULES is true"],
+        "ops/service.json": ['{"TR_FASTPATH_MARKED_SETTLES": "true"}'],
+        "scripts/deploy/rollout.sh": ['  "TR_FASTPATH_MARKED_SETTLES=true"'],
+        "src/docs/notes.py": ["# TR_FASTPATH_MARKED_SETTLES"],
+    }
 
 
 def test_the_releases_are_the_two_that_the_text_is_of() -> None:
@@ -193,8 +294,8 @@ def test_the_readers_of_this_file_read_what_they_say() -> None:
         ([n17, n18, n19, n20], [n17, n17], False),
     ):
         assert _in_order(there, going) is in_order, (there, going)
-    # And a digest is of one text: none of the seven takes another text for the one that was read.
-    assert len(READ) == 7
+    # And a digest is of one text: none of the nine takes another text for the one that was read.
+    assert len(READ) == 9
     for what in READ:
         with pytest.raises(AssertionError, match=r"^.* is not as it was when the hand-over's text was reviewed"):
             _held(what, "another text")

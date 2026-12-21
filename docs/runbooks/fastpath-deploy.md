@@ -718,6 +718,22 @@ winner's is. Those are outcomes and records that a node without the flag
 writes too, later: a terminal that is sent again can find its disposition
 written sooner, and nobody's balance is in them.
 
+**Nor is a router given a setting that an older node refuses.** With
+`TR_FASTPATH_MARKED_SETTLES` the routers name a call's row to the front door,
+for a workspace that is not marked as much as for one that is, and with
+`TR_FASTPATH_HEARTBEAT_RULES` a heartbeat carries more than it does today. A
+node of `f09be9f6d` refuses both (`infra/fastpath.tf` says so at the entry of
+the release that takes each), so a call that met 17 and 18 would get no
+answer, with every gate here green. A deploy gives a router its whole
+environment from the list in `scripts/deploy/rollout.sh` (`--set-env-vars`),
+so no revision keeps a setting from one before it, and a setting that is not
+in the list has its default, which is off for both. Neither is in the list,
+and neither is put there, or anywhere else that could set one, before 6 has
+ended: `tests/test_fastpath_hand_over.py` holds, for as long as this text is
+here, that both defaults are off and that no file of the repository outside
+`docs/` and the tests names either setting, but `infra/fastpath.tf` in its
+comments.
+
 **The new nodes are made one at a time.** A router tries two of the serving
 members' addresses for a call, in turn (`DOORS_PER_CALL` in
 `services/fastpath_frontdoor.py`), and goes by their rows, not by whether they
@@ -782,7 +798,12 @@ under `infra/` is merged.
 
 What this text says of a node's process is of the release that the node runs:
 `f09be9f6d` on 17 and 18, and the pin, `0be5c34b0`, on 19 and 20. `fastpathctl`
-is the pin's, run on a node that stays. A pin of another release before 6 has
+is the pin's, run on a node that stays. Where no node has the pin's, as when
+the first new node goes back with nothing installed, it is the one that 17 and
+18 have: `node`, `leave` and `closed` are the same in both releases (the two
+files that hold those commands and their statements,
+`fastpath/cmd/fastpathctl/main.go` and `fastpath/internal/store/membership.go`,
+do not differ between the two commits). A pin of another release before 6 has
 ended is a change that this text was not written for: the text is read again
 against that release first. `tests/test_fastpath_hand_over.py` holds the pin,
 this text, and what it relies on of Terraform and of the apply workflow, each
@@ -796,8 +817,8 @@ as it was read, and fails for a change to any of them until that is done.
    that members are known by, 8080 (8081 is its edge's, which has no row):
 
    ```bash
-   echo "$(gcloud compute instances describe NODE --zone=ZONE --project=quill-cloud-proxy \
-     --format='value(networkInterfaces[0].networkIP)'):8080"
+   ip=$(gcloud compute instances describe NODE --zone=ZONE --project=quill-cloud-proxy \
+     --format='value(networkInterfaces[0].networkIP)') && echo "$ip:8080"
    ```
 
    A node's epoch is new at every join: a process writes its row, at a new
@@ -814,13 +835,20 @@ as it was read, and fails for a change to any of them until that is done.
    where something failed: a read, or the printing of what it read. One that
    exits 1 or 2 has said nothing of the node: the command is looked at and made
    again, and no step here is decided by it. An address is taken only where the
-   `echo` above printed a host before the port: `:8080` alone is of a `describe`
-   that failed, and names no machine. The same holds of every other command
+   command above printed a host before the port. It prints nothing where the
+   `describe` did not exit 0, and `:8080` alone where the `describe` gave no
+   address: neither names a machine. The same holds of every other command
    here. One of `gcloud` that did not exit 0, or that warned of a zone or a
    scope that it could not read, has said nothing, whatever it printed or did
-   not print, and is made again. Wherever this text says that a command does
-   not exit 0, that a machine does not say what was written down, or that a
-   list has not a name, that is of an answer that was read whole.
+   not print, and is made again. So what Compute has no more is asked by a
+   list, and never by a `describe`: a `describe` of what is not there does not
+   exit 0, and says nothing by this rule. A list that exits 0 and prints
+   nothing has said that nothing is there. It can warn then that its filter's
+   keys were in no resource, which is of a list that found nothing, and is not
+   a warning of a zone or a scope that it could not read, which says `Some
+   requests did not succeed`. Wherever this text says that a command does not
+   exit 0, that a machine does not say what was written down, or that a list
+   has not a name, that is of an answer that was read whole.
 
    Where the hand-over goes on after a stop (2), this step is made again of the
    machines that are there and serve, and of those alone: what each says then
@@ -893,16 +921,21 @@ as it was read, and fails for a change to any of them until that is done.
 
    One case goes on. Everything holds of the two that stay, their pings of
    each other too, and what fails is a ping of a node of the pair that goes.
-   If it fails from both, that node runs and answers nobody: its process is
-   wedged, or it is cut off. It cannot be drained, and while its row says
-   `serving` the routers still choose it. It is a forced exit: 3 for that
-   machine alone, by the last paragraphs of 3.1 (its unit is stopped, and the
-   balancer waited for; a machine that nobody can get onto is switched off
-   first), then 3.2 and 3.3. Then the gate is made again, which
-   has no ping of it now, before anything else is touched. If it fails from
-   one of the two only, the way between those two nodes is what failed: mend
-   it and make the gate again, and if it cannot be mended, that node is a
-   forced exit the same.
+   One ping that fails says little: a busy node can take longer than half a
+   second once. So it is made again from both of the two that stay, six times
+   from each, ten seconds apart. A ping reached the node where it printed
+   `204` and `exit=0`. It did not where it printed `000` and `exit=28` (no
+   answer in time) or `000` and `exit=7` (no connection). One that printed
+   anything else was not made as it is written: it is looked at and made
+   again, and counts for neither. Where any of the twelve reached the node,
+   nothing is forced: the gate does not hold, and the hand-over stops as above
+   until the way to that node is mended. Where none did, while the two that
+   stay still reach each other, that node answers neither of them, and while
+   its row says `serving` the routers still choose it. It is come to now: 3
+   for that machine alone, from the beginning of 3.1. It is drained as any
+   other where its process takes the signal and writes its row, and it is a
+   forced exit only by what 3.1 says is one. Then the gate is made again,
+   which has no ping of it now, before anything else is touched.
 
    Another case goes on the same way. Everything holds of the two that stay,
    and a machine that 3 has switched off is not as 3 left it: it does not say
@@ -913,14 +946,26 @@ as it was read, and fails for a change to any of them until that is done.
    is not as 3 left it goes through 3 again, from 3.1 if it runs and from 3.3
    if it is off, and then the gate is made again before anything else is
    touched.
-3. Each of the pair that goes, one at a time, once 2 holds, or once 2 says
-   that the machine is a forced exit (and a new node that goes back, alone and
-   with no gate, as said above):
+3. Each of the pair that goes, one at a time, once 2 holds, or once 2 sends
+   that machine here alone (and a new node that goes back, alone and with no
+   gate, as said above):
 
-   1. Mark it leaving and wait for its leases, for the balancer to say
-      `UNHEALTHY` and for 24 s more, as above. Just before the signal, read
-      `fastpathctl node ADDRESS` and write down the epoch: that is the epoch
-      that it is marked leaving at. The signal is sent once. The process takes
+   1. Mark it leaving, and wait for its leases, for the balancer to say
+      `UNHEALTHY` of it, and for 24 s more, which is the authorize route's
+      timeout. The signal is the first of these, on the node that goes; the
+      other two are what is waited by:
+
+      ```bash
+      sudo systemctl kill -s USR1 fastpath
+      fastpathctl -database projects/P/instances/I/databases/D node ADDRESS
+      gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy
+      ```
+
+      `node` exits 0 once the node is leaving and owns no open lease ("For each
+      node replaced", step 3, says how long that can take). Just before the
+      signal, read `fastpathctl node ADDRESS` and write down the epoch: that is
+      the epoch that it is marked leaving at. The signal is sent once. The
+      process takes
       it once: it retires its owner and writes its row as `leaving`, at once,
       and where that write fails, with each heartbeat after, one a second. A
       second signal does nothing more. `fastpathctl node` exiting 0 is not
@@ -930,11 +975,13 @@ as it was read, and fails for a change to any of them until that is done.
       one of three things:
 
       - `leaving`, at the epoch written down: it drains, and is waited for.
-      - `serving`, at the epoch written down: no write of the row has been
-        made since the signal. It is waited for, and not signalled again. One
-        that still says so a minute after the signal does not write its row,
-        and neither wait ends for it: it is a forced exit, by the last
-        paragraphs of this step.
+      - `serving` or `withdrawn`, at the epoch written down: the row has not
+        been written as leaving since the signal. (`withdrawn` is the row of
+        a node whose front door could not reach two owners that its peers
+        reached.) It is waited for, and not signalled
+        again. One that still says either a minute after the signal does not
+        write its row, and neither wait ends for it: it is a forced exit, by
+        the last paragraphs of this step.
       - Another epoch, whatever the state: a process has joined since the
         signal (one that ends in a failure is started again by its unit five
         seconds later, and joins), and neither wait ends for it. This step
@@ -961,9 +1008,9 @@ as it was read, and fails for a change to any of them until that is done.
       its check, which installed nothing and started no unit (its journal says
       `failed verification`, and `systemctl status fastpath` knows no unit),
       one whose process starts over and over, at a new epoch each time if
-      it gets as far as a row, and never takes the signal, one whose row still
-      says `serving` at the epoch written down a minute after the signal, and
-      one that 2 sent here, which runs and does not answer. Stop its unit if it
+      it gets as far as a row, and never takes the signal, and one whose row
+      still says `serving` or `withdrawn` at the epoch written down a minute
+      after the signal. Stop its unit if it
       has one (`sudo systemctl stop fastpath`, which ends its restarts too),
       wait for the balancer to say `UNHEALTHY` of it, or to have not its group,
       and for 24 s more, so that nothing is on its way to its edge, and go on.
@@ -1082,13 +1129,23 @@ as it was read, and fails for a change to any of them until that is done.
    removal's change is merged, Terraform's state has its machine and its group:
    from a checkout of main, `terraform -chdir=infra state list` names
    `google_compute_instance.fastpath_node["NODE"]` and
-   `google_compute_instance_group.fastpath_edge["NODE"]`. And Compute has the
-   group, whose name this prints:
+   `google_compute_instance_group.fastpath_edge["NODE"]`. And Compute has
+   both, which these two lists print, the machine with its state and the group
+   by its name:
 
    ```bash
-   gcloud compute instance-groups unmanaged describe NODE-edge --zone=ZONE \
-     --project=quill-cloud-proxy --format='value(name)'
+   gcloud compute instances list --project=quill-cloud-proxy --zones=ZONE \
+     --filter='name~^NODE$' --format='value(name,status)'
+   gcloud compute instance-groups unmanaged list --project=quill-cloud-proxy --zones=ZONE \
+     --filter='name~^NODE-edge$' --format='value(name)'
    ```
+
+   Here each prints one line: `NODE` with `TERMINATED`, and `NODE-edge`. They
+   are lists so that what is gone is an answer too (1), and the two commands
+   are kept as they were typed here, where they printed both: wherever a later
+   read finds the machine or its group gone, it is by the same two, unchanged,
+   so that a name or a zone typed wrongly is not taken for a machine that is
+   gone.
 
    One of the two that the state lacks, or a group that Compute lacks, is a
    state that no step here names (2). The change that names machines as retiring
@@ -1194,7 +1251,9 @@ as it was read, and fails for a change to any of them until that is done.
    that failed so is made again, with a new plan, when the run that has the lock
    has ended. A lock that no apply holds any more is a state that no step here
    names (2), and it is not forced from this text. With the plan shown, Compute
-   is asked once more for the machine's group, by the `describe` above, and the
+   is asked once more for the machine's group, by the second list above, which
+   prints its name, or nothing where an apply of this removal that failed has
+   deleted it already, and the
    machine is asked once more what this step asked just before the change: it
    says `TERMINATED`, `fastpathctl closed ADDRESS` exits 0 for it, and
    `fastpathctl node ADDRESS` says the epoch that 3.3 wrote down last. One that
@@ -1226,9 +1285,9 @@ as it was read, and fails for a change to any of them until that is done.
    that is still there.
 
    A removal's apply, one that ended with no error as much as one that failed,
-   has removed its instance or has not, which the same `describe` says (no such
-   instance, or `TERMINATED` still), and Compute says of its group, by the
-   `describe` above, that it was not found. For one that is gone, with its
+   has removed its instance or has not, which the first list above says
+   (nothing, or `NODE` with `TERMINATED` still), and the second says of its
+   group (nothing, where it is gone). For one that is gone, with its
    group, go on to 6. One that an apply that failed left is still to be removed:
    make this step's checks again before the change is applied again. A machine
    that is there still after an apply that ended with no error is a state that
