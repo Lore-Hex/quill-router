@@ -334,8 +334,8 @@ def test_a_setting_of_gits_for_reading_a_paths_name_changes_no_answer(
     else:
         assert (refused.returncode, refused.stdout, refused.stderr) == (1, "", UNLISTED)
     assert refused.asked == []
-    # The control: with the setting at nothing the same checkout is refused for the change.
-    _assert_refused(_run(work, env={setting: ""}), repositories.first, later, "infra")
+    # The control: without the setting the same checkout is refused for the change.
+    _assert_refused(_run(work), repositories.first, later, "infra")
 
 
 def test_both_paths_changed_are_both_named(repositories: Repositories) -> None:
