@@ -855,6 +855,13 @@ def test_the_workflow_asks_after_each_plan_and_before_each_apply() -> None:
     assert lines.count(CALL) == 1
     guards = lines[lines.index("guard_plan() {") + 1 : lines.index("}")]
     commands = [line for line in guards if line and not line.startswith("#")]
+    # What the workflow says of the check, above its call, is the check's own rule.
+    said = " ".join(line.lstrip("# ") for line in guards[: guards.index(CALL)])
+    assert ("Asked after the plan is made, so a plan is refused whenever a commit of main after the run's own has "
+            "by then changed the paths that start this workflow, also where a later commit put them back as the "
+            "run has them: that push started a run of its own. A commit that changes none of those paths refuses "
+            "nothing.") in said
+    assert "passed where main has them again" not in said
     deletions = "terraform -chdir=src/infra show -json tfplan | python3 src/scripts/deploy/check_terraform_plan.py"
     autoscaler = (
         "terraform -chdir=src/infra show -json tfplan | (cd src && python3 -m scripts.deploy.check_gateway_autoscaler_plan)"

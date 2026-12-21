@@ -142,10 +142,11 @@ jobs:
             # asked. A run applies the commit that it was started for, and
             # one of an earlier commit, that waited or was started again,
             # would put back what a later change took out. Asked after the
-            # plan is made, so a plan is refused whenever main's paths are
-            # then no longer the run's, and passed where main has them
-            # again as the run does. A commit that changes none of the
-            # paths that start this workflow refuses nothing. A run that is
+            # plan is made, so a plan is refused whenever a commit of main
+            # after the run's own has by then changed the paths that start
+            # this workflow, also where a later commit put them back as the
+            # run has them: that push started a run of its own. A commit
+            # that changes none of those paths refuses nothing. A run that is
             # refused for it starts no other run: it says what a person does,
             # as infra/README.md does. The first of the guards, so that a run
             # of an earlier commit is refused for that, with those words,
