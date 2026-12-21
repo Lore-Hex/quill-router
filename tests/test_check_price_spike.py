@@ -633,7 +633,16 @@ def test_provider_manifest_loader_covers_azure_chat_and_decision() -> None:
         for row in manifest["models"]
         if "cached_input_token_price_per_m" in row
     }
-    assert len(expected_cached_routes) == 4
+    assert expected_cached_routes == {
+        f"{model} [azure:azure:{native}] cached-input" for model, native in {
+            "moonshotai/kimi-k2.5": "kimi-k2-5",
+            "moonshotai/kimi-k2.6": "kimi-k2-6",
+            "moonshotai/kimi-k2.7-code": "kimi-k2-7-code",
+            "openai/gpt-5-mini": "gpt-5-mini",
+            "anthropic/claude-opus-5.6": "claude-opus-5-6",
+            "anthropic/claude-sonnet-5.6": "claude-sonnet-5-6",
+        }.items()
+    }
     assert expected_cached_routes <= loaded.keys()
 
 

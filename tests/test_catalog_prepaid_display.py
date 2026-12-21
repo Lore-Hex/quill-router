@@ -253,7 +253,7 @@ def test_gmi_only_credits_serves_allowlisted_models() -> None:
 
 @pytest.mark.parametrize("reseller", ["gmi", "lightning", "cloudflare-workers-ai"])
 def test_anthropic_models_credits_use_approved_hosts_only(reseller: str) -> None:
-    # Anthropic-direct, verified Vertex and exact Bedrock Runtime profiles
+    # Anthropic-direct, verified Vertex, exact Foundry and Bedrock Runtime profiles
     # are approved for Credits;
     # resellers are blocked for Credits and BYOK alike.
     built = catalog_vehicles.registry_endpoints()
@@ -262,7 +262,16 @@ def test_anthropic_models_credits_use_approved_hosts_only(reseller: str) -> None
         for e in built.values()
         if e.model_id.startswith("anthropic/") and e.usage_type == "Credits"
     }
-    assert credits_providers <= {"anthropic", "google-vertex", "amazon-bedrock"}
+    assert credits_providers <= {"anthropic", "google-vertex", "amazon-bedrock", "azure"}
+    assert {
+        e.model_id: e.upstream_id for e in built.values()
+        if e.model_id.startswith("anthropic/") and e.provider == "azure" and e.usage_type == "Credits"
+    } == {
+        model: native for model, native in {
+            "anthropic/claude-opus-5.6": "claude-opus-5-6",
+            "anthropic/claude-sonnet-5.6": "claude-sonnet-5-6",
+        }.items() if _listed_row("azure", model) is not None
+    }
     bedrock = {
         e.model_id: e.upstream_id for e in built.values()
         if e.model_id.startswith("anthropic/")
