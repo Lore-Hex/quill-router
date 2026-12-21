@@ -671,6 +671,11 @@ def test_the_unit_passes_only_flags_the_pinned_release_takes() -> None:
     assert "two releases, and no flag" in " ".join(deploy.split())  # wherever its lines break
 
 
+def _goes_in_order(named: set[str]) -> bool:
+    """Neither of 17 and 18 is gone from the map of nodes before 19 and 20 are both in it."""
+    return {"tr-fastpath-17", "tr-fastpath-18"} <= named or {"tr-fastpath-19", "tr-fastpath-20"} <= named
+
+
 def test_a_node_is_added_only_where_a_run_asks_first_whether_it_is_of_main() -> None:
     """Making a machine deletes nothing, so the guard against deletions does
     not refuse a run of an earlier commit that somebody starts again, and such
@@ -690,6 +695,12 @@ def test_a_node_is_added_only_where_a_run_asks_first_whether_it_is_of_main() -> 
     # A node beyond 17 and 18, whichever of those two the map still has: the hand-over takes
     # them out, one at a time, and this holds of each tree on the way.
     assert set(named) - {"tr-fastpath-17", "tr-fastpath-18"}, named
+    # And neither of the two goes before both of those that take their place are there.
+    assert _goes_in_order(set(named)), named
+    for nodes, in_order in ((("17", "18", "19"), True), (("17", "18", "19", "20"), True), (("17", "19", "20"), True),
+                            (("18", "19", "20"), True), (("19", "20"), True), (("17", "19"), False),
+                            (("18", "19"), False), (("18", "20"), False), (("19",), False), (("20",), False)):
+        assert _goes_in_order({f"tr-fastpath-{node}" for node in nodes}) is in_order, nodes
     workflow = (ROOT / ".github" / "workflows" / "infra-apply.yml").read_text(encoding="utf-8")
     asks = 'python3 src/scripts/deploy/check_apply_is_of_main.py src "$GITHUB_REPOSITORY"'
     guard = workflow[workflow.index("          guard_plan() {\n"):]

@@ -81,13 +81,33 @@ def _digest_entries(tf: str) -> list[tuple[str, str]]:
     return re.findall(r'^\s*"([^"]*)"\s*=\s*\{\n(.*?)^\s*\}$', tf[start:end], re.M | re.S)
 
 
+def _digest_lines(tf: str) -> str:
+    """The lines of local.fastpath_release_digests between its braces, without those that are a
+    comment: Terraform reads nothing of a comment, an entry that is commented out least of all."""
+    start = tf.index("  fastpath_release_digests = {\n") + len("  fastpath_release_digests = {\n")
+    end = tf.index("\n  }\n", start) + 1
+    return "".join(line for line in tf[start:end].splitlines(keepends=True)
+                   if not line.strip().startswith(("#", "//")))
+
+
 def _digest_keys(tf: str) -> list[str]:
-    """Every release that local.fastpath_release_digests names, in order and
-    however its entry is written: with a comment after its brace, or on one
-    line, Terraform takes it all the same, and takes the last of two."""
-    start = tf.index("  fastpath_release_digests = {\n")
-    end = tf.index("\n  }\n", start)
-    return re.findall(r'"([^"\n]*)"\s*[=:]\s*\{', tf[start:end])
+    """Every release that local.fastpath_release_digests names in quotes, in
+    order and however its entry is written: with a comment after its brace,
+    or on one line, Terraform takes it all the same, and takes the last of
+    two."""
+    return re.findall(r'"([^"\n]*)"\s*[=:]\s*\{', _digest_lines(tf))
+
+
+# One entry as every entry is written: its release in quotes, a brace, a value to a line, a brace.
+ENTRY = re.compile(r'^    "[^"\n]*" = \{\n      fastpath   = "[^"\n]*"\n      sha256sums = "[^"\n]*"\n    \}\n', re.M)
+
+
+def _digest_lines_unread(tf: str) -> list[str]:
+    """The lines of the map that are no part of an entry written as every
+    entry is. Terraform can read an entry in such a line that these readers
+    would not: a release without its quotes, a value in brackets, a comment
+    of another kind around what follows. So the map has none."""
+    return [line.strip() for line in ENTRY.sub("", _digest_lines(tf)).splitlines() if line.strip()]
 
 
 def _digests(tf: str) -> dict[str, dict[str, str]]:
@@ -108,6 +128,8 @@ def _digest_problems(tf: str) -> list[str]:
     listed = _digest_keys(tf)
     if listed != [release for release, _ in _digest_entries(tf)]:
         problems.append("an entry of digests is not written as the others are, a brace and then a value to a line")
+    problems.extend(f"the map of digests has a line that is no entry's as every entry is written: {line}"
+                    for line in _digest_lines_unread(tf))
     for release in sorted(set(listed)):
         if listed.count(release) != 1:
             problems.append(f"{release} has {listed.count(release)} entries of digests")
@@ -194,6 +216,23 @@ def test_the_releases_that_the_pin_goes_back_to_keep_their_digests() -> None:
             with pytest.raises(AssertionError):
                 _ways_back(also)
             assert f"{release} has 2 entries of digests" in _digest_problems(also)
+        # A second entry that no reader here counts, its release without quotes or in brackets, or its
+        # value in brackets, is found by how it is written: the map has a line that is no entry's.
+        values = f'      fastpath   = "{"0" * 64}"\n      sha256sums = "{digest["sha256sums"]}"\n'
+        for other in (
+            f"    {release} = {{\n{values}    }}\n",
+            f'    ("{release}") = {{\n{values}    }}\n',
+            f'    "{release}" = ({{\n{values}    }})\n',
+            f'    /* */ "{release}" = {{\n{values}    }}\n',
+        ):
+            also = tf.replace(entry, entry + other)
+            assert f"{release} has 2 entries of digests" not in _digest_problems(also) or "/*" in other
+            unread = [p for p in _digest_problems(also) if p.startswith("the map of digests has a line that is no entry's")]
+            assert unread and unread[0].endswith(other.splitlines()[0].strip()), (other, _digest_problems(also))
+        # And an entry that is commented out is none: Terraform reads nothing of it.
+        for sign in ("#", "//"):
+            out = tf.replace(entry, entry + "".join(f"    {sign} {line.strip()}\n" for line in entry.splitlines()))
+            assert out != tf and _digest_problems(out) == [] and _ways_back(out) == (back, runs)
 
 
 def test_a_pin_without_its_digests_is_found() -> None:

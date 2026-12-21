@@ -707,9 +707,16 @@ admitted, and a node without the flag would finish a marked settle's pack with
 nothing written. So no workspace is marked while a node without the flag is
 there: the two settings that mark (`fastpath_settle_mark_workspaces` and
 `fastpath_settle_mark_percent`, `config.py`) move only once every auditor writes
-settles, which is once 6 below has ended. Until then no node settles a row, and
-all that a node with the flag writes that one without it does not is in
-`tr_lease_quarantine`, which changes nobody's balance.
+settles, which is once 6 below has ended. Until then no node settles a row:
+with nobody marked, the settle writer of a node with the flag claims no
+authorization, and what it writes is in `tr_lease_quarantine`, which changes
+nobody's balance. That table is not all that such a node does otherwise. It
+works a pack winner by winner, so it publishes a winner's outcome and writes
+that winner's records (`tr_lease_record`) as soon as that winner's full record
+is staged, where a node without the flag does both for a pack only once every
+winner's is. Those are outcomes and records that a node without the flag
+writes too, later: a terminal that is sent again can find its disposition
+written sooner, and nobody's balance is in them.
 
 **The new nodes are made one at a time.** A router tries two of the serving
 members' addresses for a call, in turn (`DOORS_PER_CALL` in
@@ -773,25 +780,57 @@ it, on a fleet that nobody else touches: from 3 until 6 has ended nobody else
 starts, stops, resets or changes a machine of the four, and no other change
 under `infra/` is merged.
 
+What this text says of a node's process is of the release that the node runs:
+`f09be9f6d` on 17 and 18, and the pin, `0be5c34b0`, on 19 and 20. `fastpathctl`
+is the pin's, run on a node that stays. A pin of another release before 6 has
+ended is a change that this text was not written for: the text is read again
+against that release first. `tests/test_fastpath_hand_over.py` holds the pin,
+this text, and what it relies on of Terraform and of the apply workflow, each
+as it was read, and fails for a change to any of them until that is done.
+
 1. Write down for each node of the four its address and what `fastpathctl node
    ADDRESS` says of it now: `"Found"`, `"State"` and `"Epoch"`. That epoch is
-   the one that the gate of 2 holds the node to. Nothing that was written down
-   earlier is asked for: what a node runs is read from the node, by the gate.
-   The address is the machine's internal one with the port that members are
-   known by, 8080 (8081 is its edge's, which has no row):
+   the one that the gate of 2 holds the node to. Of a node that serves, nothing
+   that was written down earlier is asked for: what it runs is read from the
+   node, by the gate. The address is the machine's internal one with the port
+   that members are known by, 8080 (8081 is its edge's, which has no row):
 
    ```bash
    echo "$(gcloud compute instances describe NODE --zone=ZONE --project=quill-cloud-proxy \
      --format='value(networkInterfaces[0].networkIP)'):8080"
    ```
 
-   A node's epoch is new at every start of its process, so one that is the same
-   later is of a process that never stopped. A command of `fastpathctl` exits 0
-   where what it asks is so, 3 where it read the store and it is not so, and 1
-   where it could not read. One that exits 1 has said nothing of the node: it is
-   made again, and no step here is decided by it. Wherever this text says that a
-   command does not exit 0, or that a machine does not say what was written
-   down, that is of an answer that was read.
+   A node's epoch is new at every join: a process writes its row, at a new
+   epoch, only once it has reached Spanner and started its edge. So an epoch
+   that is the same later says that no process has joined at that address
+   since. It does not say that the process never stopped: one can end, and what
+   its unit starts in its place can fail before it joins, as often as it does,
+   and the row keeps the epoch. What a node's process is, is read on the node,
+   by the gate of 2.
+
+   A command of `fastpathctl` exits 0 where what it asks is so, and 3 where it
+   read the store and it is not so. Those two are answers. It exits 2 where the
+   command is not one that it takes, an address with no host among them, and 1
+   where something failed: a read, or the printing of what it read. One that
+   exits 1 or 2 has said nothing of the node: the command is looked at and made
+   again, and no step here is decided by it. An address is taken only where the
+   `echo` above printed a host before the port: `:8080` alone is of a `describe`
+   that failed, and names no machine. The same holds of every other command
+   here. One of `gcloud` that did not exit 0, or that warned of a zone or a
+   scope that it could not read, has said nothing, whatever it printed or did
+   not print, and is made again. Wherever this text says that a command does
+   not exit 0, that a machine does not say what was written down, or that a
+   list has not a name, that is of an answer that was read whole.
+
+   Where the hand-over goes on after a stop (2), this step is made again of the
+   machines that are there and serve, and of those alone: what each says then
+   is written down anew. What was written down of the others is kept, and is
+   what the later steps go by. Of a machine that 3 switched off, that is its
+   address, when it said `TERMINATED`, and the epoch that 3.3 wrote down last:
+   it is not started to be asked anything, and the gate asks of it what 2 says
+   of such a machine. Of a machine that 5 removed, that is its address, and
+   that 6's reads of it were made: Compute has no address to give for it any
+   more, and nothing more is asked of it.
 2. The gate: the pair that stays serves, both of it, and nothing of it was
    touched. Of each, `fastpathctl node ADDRESS` says `"State": "serving"` and
    `"Live": true` at the epoch written down for it, the balancer says `HEALTHY`,
@@ -825,29 +864,32 @@ under `infra/` is merged.
    curl ends it with `exit=28`. Between the two that stay that is both
    directions, and not from a node that is about to go, which will not be there
    to pass a call on between them. A node that goes owns its streams' leases
-   until they end, and once the other of its pair has left, a heartbeat for one
-   of them reaches it only from the two that stay. One of those that cannot
-   reach it in time has lost its own way to it, and has the other's left, in the
-   quarter second that passing a call on is given (`PeerWait`); with neither way
-   the heartbeat is answered `retry`: the router sends it once more where its
-   budget leaves the time, and a stream whose heartbeat is not accepted then is
+   until they end, and once the other of its pair has left and the routers have
+   read that, a heartbeat for one of them reaches it from the two that stay.
+   One of those that cannot reach it in time has lost its own way to it, and
+   has the other's left, in the quarter second that passing a call on is given
+   (`PeerWait`); with neither way the heartbeat is answered `retry`. A later
+   send can mend that, and a stream whose heartbeats stay unaccepted is
    stopped. So each of the two has its own way, and is not left to the other's.
    `"Roles"` in `fastpathctl node` has `owner`, `frontdoor` and the auditor
    member, as "For each node replaced", step 1, reads them of a new node. Two
    nodes that each reach Spanner and the balancer, and not each other, cannot
    pass on a heartbeat for a lease that the other owns.
 
-   The gate is made before each node that goes, before each change of 5, and
-   once more at the end of 6. If it does not hold, stop where the hand-over
-   stands: retire and remove nothing further, leave serving what serves, and
-   leave off what is off. One thing is finished first: a removal whose change is
-   on main already (5). Write down when it stopped: the table is read then as 4
-   says of a stop. The hand-over goes on only from 1, once what failed is
-   mended: what each node that serves says then is written down anew, and the
-   gate is made of that. And a state that no step here names, as a second fault
-   that comes while the first is mended can leave, is not mended from this text:
-   the hand-over stays stopped, what serves goes on serving, and what follows is
-   a change of its own, reviewed as one.
+   The gate is made before each node that goes, before each change of 5 is
+   merged, before each removal is applied, after the run that applies 5's first
+   change has ended, and once more at the end of 6. If it does not hold, stop
+   where the hand-over stands: retire and remove nothing further, leave serving
+   what serves, and leave off what is off. Two things are not held back by a
+   gate that fails, and are finished first: a removal whose change is on main
+   already, and the run of 5's first change once that change is merged (5 says
+   why of each). Write down when it stopped: the table is read then as 4 says of
+   a stop. The hand-over goes on only from 1, once what failed is mended: what
+   each node that serves says then is written down anew, as 1 says of going on,
+   and the gate is made of that. And a state that no step here names, as a
+   second fault that comes while the first is mended can leave, is not mended
+   from this text: the hand-over stays stopped, what serves goes on serving, and
+   what follows is a change of its own, reviewed as one.
 
    One case goes on. Everything holds of the two that stay, their pings of
    each other too, and what fails is a ping of a node of the pair that goes.
@@ -876,27 +918,42 @@ under `infra/` is merged.
    with no gate, as said above):
 
    1. Mark it leaving and wait for its leases, for the balancer to say
-      `UNHEALTHY` and for 24 s more, as above. `fastpathctl node` exiting 0 is
-      not enough: a node that is leaving still passes requests on, and finishes
+      `UNHEALTHY` and for 24 s more, as above. Just before the signal, read
+      `fastpathctl node ADDRESS` and write down the epoch: that is the epoch
+      that it is marked leaving at. The signal is sent once. The process takes
+      it once: it retires its owner and writes its row as `leaving`, at once,
+      and where that write fails, with each heartbeat after, one a second. A
+      second signal does nothing more. `fastpathctl node` exiting 0 is not
+      enough: a node that is leaving still passes requests on, and finishes
       packs until its process ends. While it is waited for, what `fastpathctl
-      node ADDRESS` says is read each time, and not only how it exits: one that
-      says `serving`, or another epoch than it was marked leaving at, started
-      anew while it drained (a process that ends in a failure is started again
-      by its unit five seconds later, and joins), and neither wait ends for it.
-      This step begins again for it at once, with the signal. Where the backend
-      has not its group (5 was begun, or, of a new node that goes back, an apply
-      was cut off before its group was made or given), the balancer says nothing
-      of it, and the backend's own list of its groups, without that one, stands
-      for `UNHEALTHY`:
+      node ADDRESS` says is read each time, and not only how it exits. It is
+      one of three things:
+
+      - `leaving`, at the epoch written down: it drains, and is waited for.
+      - `serving`, at the epoch written down: no write of the row has been
+        made since the signal. It is waited for, and not signalled again. One
+        that still says so a minute after the signal does not write its row,
+        and neither wait ends for it: it is a forced exit, by the last
+        paragraphs of this step.
+      - Another epoch, whatever the state: a process has joined since the
+        signal (one that ends in a failure is started again by its unit five
+        seconds later, and joins), and neither wait ends for it. This step
+        begins again for it at once, with the read and the signal.
+
+      Where the backend has not its group (5 was begun, or, of a new node that
+      goes back, an apply was cut off before its group was made or given), the
+      balancer says nothing of it, and the backend's own list of its groups,
+      without that one, stands for `UNHEALTHY`. That is a list which a
+      `describe` that exited 0 printed:
 
       ```bash
       gcloud compute backend-services describe tr-fastpath-edge-backend --global \
         --project=quill-cloud-proxy --format='value(backends[].group)'
       ```
 
-      Then `fastpathctl node ADDRESS` still exits 0, at the epoch it was marked
-      leaving at. One that says `serving`, or has another epoch, started anew at
-      the end of the wait: this step begins again for it.
+      Then `fastpathctl node ADDRESS` still exits 0, at the epoch written down.
+      One that has another epoch joined anew at the end of the wait: this step
+      begins again for it.
 
       A process that runs and has no row yet is waited for: it joins, and is
       drained as any other, or it fails and starts over. A machine that cannot
@@ -904,8 +961,9 @@ under `infra/` is merged.
       its check, which installed nothing and started no unit (its journal says
       `failed verification`, and `systemctl status fastpath` knows no unit),
       one whose process starts over and over, at a new epoch each time if
-      it gets as far as a row, and never takes the signal, and one that 2 sent
-      here, which runs and does not answer. Stop its unit if it
+      it gets as far as a row, and never takes the signal, one whose row still
+      says `serving` at the epoch written down a minute after the signal, and
+      one that 2 sent here, which runs and does not answer. Stop its unit if it
       has one (`sudo systemctl stop fastpath`, which ends its restarts too),
       wait for the balancer to say `UNHEALTHY` of it, or to have not its group,
       and for 24 s more, so that nothing is on its way to its edge, and go on.
@@ -979,26 +1037,29 @@ under `infra/` is merged.
 
    A read is of the rows that are there as its pages pass: one that is written
    while they are read can be behind the key that a page has passed, and is not
-   in it. This read is made for the rows that nobody was told of, which a node
-   with the flag kept and did not say, where a node of the pair then finished
-   the pack. Once the pair is off no node finishes a pack so. A node that stays
-   tells of what it keeps, by its `settle_quarantined` or in the `untold` of its
-   line, and where its process ends between the commit and that, the pass that
-   comes to the pack again tells of it.
+   in it. This read is made for the rows that nobody was told of. A node of the
+   pair that finished a pack after a node with the flag had kept a settle of it
+   left such a row, and once the pair is off no node finishes a pack so.
 
-   One row can still come unsaid, after this read or behind it. A process that
-   stays can hold work that it loaded while the pair still ran: a sweep reads a
-   lease's packs once and works them in turn, each call under its deadline and
-   the whole under none, and it says nothing when it ends. Where a node of the
-   pair finished such a pack, and the process that stays keeps a settle of it
-   afterwards and ends before it tells of it, nothing comes to that pack again.
-   No wait shows that such work is over, and the nodes that stay are not started
-   anew to end it: each such start would take a node that serves out and bring
-   it back, for a row that changes nobody's balance while nobody is marked. The
-   row stays in the table. The table is read from its beginning again at the end
-   of 6, and once more before the first workspace is marked: nobody is marked
-   before that read is made, whatever the text of the change that marks asks
-   besides.
+   Rows can still come unsaid, after this read or behind it, and with the pair
+   off as much as before. A node that stays tells of what it keeps by its
+   `settle_quarantined`, which is held back past a bound: what is held back is
+   counted in the process, and said as the `untold` of the line that its sweep
+   prints when it ends. Where an alert was held back, and the process finishes
+   the pack and ends before that line, nothing has said the row, and no pass
+   comes to a pack that is done. The same holds of work that a process which
+   stays had loaded while the pair still ran: a sweep reads a lease's packs once
+   and works them in turn, each call under its deadline and the whole under
+   none, and where a node of the pair finished such a pack, and the process
+   keeps a settle of it afterwards and ends before it tells of it, nothing comes
+   to that pack again. No wait shows that such work is over, and the nodes that
+   stay are not started anew to end it: each such start would take a node that
+   serves out and bring it back, for a row that changes nobody's balance while
+   nobody is marked. The row stays in the table, and what says that it is there
+   is a read of the table, and no alert. The table is read from its beginning
+   again at the end of 6, and once more before the first workspace is marked:
+   nobody is marked before that read is made, whatever the text of the change
+   that marks asks besides.
 
    Wherever the hand-over stops, in 3 as much as later, the table is read all
    the same: ten minutes after it stopped, from its beginning as above, and each
@@ -1031,28 +1092,53 @@ under `infra/` is merged.
 
    One of the two that the state lacks, or a group that Compute lacks, is a
    state that no step here names (2). The change that names machines as retiring
-   changes with it the one line of `tests/test_fastpath_hand_over.py` that holds
-   that list, which is `[]` while no machine retires, and each removal's change
-   takes its machine's name out of both again. A change that puts a node into
-   the map or takes one out changes with it the two inventories of
-   `tests/test_fastpath_edge_decide_cache_wait.py`, of each node's wait and of
-   its zone and size, which name every node of the map. After the first change's
-   apply the backend's own list, by the `describe` of 3.1, has no group of the
-   pair (a group's name is its machine's with `-edge`), before any instance is
-   removed. Just before each change is applied, the gate of 2 holds, each
-   machine of the pair that is still there says `TERMINATED`, by the `describe`
-   of 3, and `fastpathctl closed ADDRESS` exits 0 for it (an address that never
-   had a row is as in 3), and `fastpathctl node ADDRESS` says of it the epoch
-   that 3.3 wrote down last. A machine that runs, or whose `closed` exits 3, or
-   whose epoch is another, was started by somebody and joined anew, and nothing
-   more is removed until it is closed. `closed` does not show it alone: a
-   machine that was started and left again with nothing open is closed, at
-   another epoch. One that runs goes through 3 again from its beginning. One
-   that is off has no process to mark leaving and is not started for it: it
-   enters at 3.3, after seeing once more that it says `TERMINATED` and writing
-   down the time, so `leave` marks its row at whatever epoch that start gave it,
-   `closed` is waited for, and that epoch is written down. Either way the table
-   is read again after it, as 4 says.
+   names none but 17 and 18, which `tests/test_fastpath_hand_over.py` holds, and
+   each removal's change takes its machine's name out of the list again. A
+   change that puts a node into the map or takes one out changes with it the two
+   inventories of `tests/test_fastpath_edge_decide_cache_wait.py`, of each
+   node's wait and of its zone and size, which name every node of the map.
+
+   Each change's plan is read before the change is merged, and it is exact.
+   From a checkout of the change's branch with main merged into it, while no
+   run of the apply workflow runs or waits, `terraform -chdir=infra plan` ends
+   in `Plan: 0 to add, 1 to change, 0 to destroy.` for the first change. Its
+   one change is `google_compute_backend_service.fastpath_edge`, updated in
+   place, with the pair's two groups taken out of its backends and nothing else
+   of it changed. For a removal it ends in `Plan: 0 to add, 0 to change, 2 to
+   destroy.`, the machine and its group as named above. Nothing else is let
+   through as harmless: a change in place can stop a machine to make it
+   (`allow_stopping_for_update`), and one of a node that stays would take out a
+   node that serves. A change whose plan is otherwise is not merged: what
+   Terraform would do besides is a state that no step here names (2).
+
+   The first change is applied by the run that its merge starts, and nobody
+   approves that run's plan. So what a person decides is the merge: just before
+   it, the plan above is read, and the checks below are made. Once it is
+   merged, its run is not cancelled and waits for no gate: what it takes out of
+   the backend are the groups of machines that are off, which serve nothing,
+   whatever becomes of the nodes that stay meanwhile. When the run has ended,
+   three things are read: the plan in its log, which ends as the plan above
+   did; the backend's own list, by the `describe` of 3.1, which has no group of
+   the pair (a group's name is its machine's with `-edge`); and the gate of 2.
+   A run that failed is started again as `infra/README.md` says. One whose plan
+   was otherwise than was read before the merge has applied that plan: a state
+   that no step here names (2). No instance is removed before the three are as
+   said.
+
+   Just before each change is merged, and again just before a removal is
+   applied, the gate of 2 holds, each machine of the pair that is still there
+   says `TERMINATED`, by the `describe` of 3, and `fastpathctl closed ADDRESS`
+   exits 0 for it (an address that never had a row is as in 3), and `fastpathctl
+   node ADDRESS` says of it the epoch that 3.3 wrote down last. A machine that
+   runs, or whose `closed` exits 3, or whose epoch is another, was started by
+   somebody and joined anew, and nothing more is removed until it is closed.
+   `closed` does not show it alone: a machine that was started and left again
+   with nothing open is closed, at another epoch. One that runs goes through 3
+   again from its beginning. One that is off has no process to mark leaving and
+   is not started for it: it enters at 3.3, after seeing once more that it says
+   `TERMINATED` and writing down the time, so `leave` marks its row at whatever
+   epoch that start gave it, `closed` is waited for, and that epoch is written
+   down. Either way the table is read again after it, as 4 says.
 
    A removal is by hand because the apply workflow refuses a plan that deletes,
    and it is applied only once its change is on main. A run of that workflow
@@ -1061,9 +1147,10 @@ under `infra/` is merged.
    would make the machine again, and its group, and that machine would join and
    serve, at an address that 6 does not read. No such plan is applied, and no
    list of runs is read to see it. Each run asks, after each plan that it makes
-   and before it applies that plan, whether main still has under `infra/` what
-   its own commit has (`scripts/deploy/check_apply_is_of_main.py`), and does not
-   apply that plan if not. (A run that it refuses starts no other run, and says
+   and before it applies that plan, whether a commit of main after its own has
+   changed `infra/` (`scripts/deploy/check_apply_is_of_main.py`), and does not
+   apply that plan if one has, though a later commit put back what the run's
+   own has. (A run that it refuses starts no other run, and says
    what a person does: `infra/README.md`. A later plan of main, with the
    removal's change, deletes until the removal is made and is refused for it,
    and changes nothing of the machine after.) The removal's change is on main
@@ -1080,13 +1167,13 @@ under `infra/` is merged.
    removed only once later nodes serve in their place, and while a later node is
    there such a commit's plan deletes it and is refused.
 
-   Just before a removal is applied, the backend's own list, by the
-   `describe` of 3.1, has moreover no group of its machine: Terraform
-   deletes a group before it changes the backend, and Compute refuses to
-   delete a group that a backend has. A machine whose group the backend has
-   is not removed. Its removal's change, if that is on main, is reverted,
-   and its group leaves the backend first, by a change made as 5's first
-   is made, which the workflow applies.
+   Just before a removal is applied, the backend's own list, by the `describe`
+   of 3.1, which exited 0, has moreover no group of its machine: Terraform
+   deletes a group before it changes the backend, and Compute refuses to delete
+   a group that a backend has. A machine whose group the backend has is not
+   removed. Its removal's change, if that is on main, is reverted, and its group
+   leaves the backend first, by a change made as 5's first is made, which the
+   workflow applies.
 
    The removal is one `terraform apply`, from a checkout of main, and its plan
    is read before it is approved. From its plan until it ends that apply holds
@@ -1101,25 +1188,30 @@ under `infra/` is merged.
    planned a second time it had applied a part of the first: what it applied was
    of main as main was then, and what it left is still to apply. Either way,
    once the removal has ended, see whether a run of main as it is now has
-   applied or waits, and if none has, start main's own run again, as
-   `infra/README.md` says. A hand apply that failed so is made again, with a new
-   plan, when the run that has the lock has ended. A lock that no apply holds
-   any more is a state that no step here names (2), and it is not forced from
-   this text. With the plan shown, Compute is asked once more for the machine's
-   group, by the `describe` above, and the machine is asked once more what this
-   step asked just before the change: it says `TERMINATED`, `fastpathctl closed
-   ADDRESS` exits 0 for it, and `fastpathctl node ADDRESS` says the epoch that
-   3.3 wrote down last. One that does not was started since: its plan is not
-   approved, and it goes through 3 again, as above. The lock keeps other applies
-   out, and no start of the machine. One that is started after these reads is
-   deleted as it runs, which is a forced exit of it ("A forced exit"), and 6
-   reads what it left. The plan deletes the machine
-   (`google_compute_instance.fastpath_node["NODE"]`) and its group
-   (`google_compute_instance_group.fastpath_edge["NODE"]`), the group unless an
-   apply of this removal that failed has deleted it already, and it deletes or
-   replaces nothing else. A plan that is otherwise is not approved: the state is
-   not as this step read it before the merge, which is a state that no step here
-   names (2), and the removal's change is reverted on main as below.
+   applied or waits, and if none has, start the run that failed again, as
+   `infra/README.md` says: it comes to the check then, and where it is not
+   main's own run it is refused, and names the commit whose run is. A hand apply
+   that failed so is made again, with a new plan, when the run that has the lock
+   has ended. A lock that no apply holds any more is a state that no step here
+   names (2), and it is not forced from this text. With the plan shown, Compute
+   is asked once more for the machine's group, by the `describe` above, and the
+   machine is asked once more what this step asked just before the change: it
+   says `TERMINATED`, `fastpathctl closed ADDRESS` exits 0 for it, and
+   `fastpathctl node ADDRESS` says the epoch that 3.3 wrote down last. One that
+   does not was started since: its plan is not approved, and it goes through 3
+   again, as above. The lock keeps other applies out, and no start of the
+   machine. One that is started after these reads is deleted as it runs, which
+   is a forced exit of it ("A forced exit"), and 6 reads what it left. The plan
+   deletes the machine (`google_compute_instance.fastpath_node["NODE"]`) and its
+   group (`google_compute_instance_group.fastpath_edge["NODE"]`), the group
+   unless an apply of this removal that failed has deleted it already, and it is
+   that and nothing more. It ends in `Plan: 0 to add, 0 to change, 2 to
+   destroy.`, as the plan that was read before the merge did (`1 to destroy.`
+   where the group is gone already): it adds nothing, replaces nothing and
+   changes nothing in place, a node that stays least of all. A plan that is
+   otherwise is not approved: the state is not as this step read it before the
+   merge, which is a state that no step here names (2), and the removal's change
+   is reverted on main as below.
 
    One removal does not wait for the gate: that whose change is on main
    already when the gate fails. While main lacks the entry of a machine
@@ -1155,22 +1247,27 @@ under `infra/` is merged.
    closed ADDRESS`, which changes nothing, exits 0: its row is still leaving,
    and it owns no lease of any epoch (an address that never had a row is as in
    3). One that exits 3 is a machine that joined again. Its address is free to
-   be given to a machine made since, so first see that no machine has it, which
-   prints nothing:
+   be given to a machine made since, and `leave` marks a row by its address
+   alone, whatever machine has it now. So first see that no machine has it
+   (`IP` is the address without its port):
 
    ```bash
    gcloud compute instances list --project=quill-cloud-proxy \
      --filter='networkInterfaces[0].networkIP=IP' --format='value(name)'
    ```
 
-   and then `leave` and `closed` as in 3, until `closed` exits 0, before the
-   other instance is removed. `fastpathctl node ADDRESS`, which changes nothing
-   either, then says the epoch that 3.3 wrote down last. One that says another
-   ran between the last check and its removal, whatever `closed` says of it,
-   beside the nodes that stay: the read that follows is of what it left as well.
-   Ten minutes after the last instance was removed, the table again from its
-   beginning, as in 4, which is a read of what is there then, as every read of
-   it is. Then the gate of 2 once more.
+   That says so only where it exits 0, warns of no zone or scope that it could
+   not read, and prints nothing. One that failed or warned has said nothing: it
+   is made again, and `leave` is not made before one has said so. One that names
+   a machine stops the hand-over (2): the address is another machine's now, and
+   nothing here marks its row. Then `leave` and `closed` as in 3, until `closed`
+   exits 0, before the other instance is removed. `fastpathctl node ADDRESS`,
+   which changes nothing either, then says the epoch that 3.3 wrote down last.
+   One that says another ran between the last check and its removal, whatever
+   `closed` says of it, beside the nodes that stay: the read that follows is of
+   what it left as well. Ten minutes after the last instance was removed, the
+   table again from its beginning, as in 4, which is a read of what is there
+   then, as every read of it is. Then the gate of 2 once more.
 
 The replacement is complete only then.
 
