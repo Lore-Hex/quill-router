@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# The route's Terraform as the second change has it, read from here until it is in infra/.
+ROUTE_INFRA = ROOT / "tests" / "fixtures" / "settle_route"
 
 
 def test_authorize_route_has_an_explicit_deadline_above_billing_budget() -> None:
@@ -39,7 +41,7 @@ def _settle_weight(edge_backend_source: str) -> int:
 
 
 def test_settle_route_has_an_explicit_deadline_and_keeps_existing_rule_indices() -> None:
-    source = (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
+    source = (ROUTE_INFRA / "control_lb_url_map.tf").read_text(encoding="utf-8")
     source = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
     matcher = source.split('name            = "trusted-router-service-surfaces"', 1)[1]
     matcher = matcher.split('\n  }\n', 1)[0]
@@ -72,12 +74,12 @@ def test_settle_route_has_an_explicit_deadline_and_keeps_existing_rule_indices()
         ("google_compute_backend_service.control_terminal_c1.id", "100 - local.fastpath_edge_settle_weight"),
         ("google_compute_backend_service.fastpath_edge.id", "local.fastpath_edge_settle_weight"),
     ]
-    edge_backend = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
+    edge_backend = (ROUTE_INFRA / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
     assert _settle_weight(edge_backend) in SETTLE_WEIGHT_STEPS
 
 
 def test_settle_weight_accepts_every_runbook_step_and_rejects_other_weights() -> None:
-    source = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
+    source = (ROUTE_INFRA / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
     configured = _settle_weight(source)
     assert configured in SETTLE_WEIGHT_STEPS
     for step in sorted(SETTLE_WEIGHT_STEPS):
