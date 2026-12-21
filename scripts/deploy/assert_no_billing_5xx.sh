@@ -62,14 +62,17 @@
 # reads tr-fastpath-edge-backend and trusted-router-control-terminal-c1-backend
 # settle 5xx logs. Balancer-generated 5xx (jsonPayload.statusDetails other than
 # response_sent_by_backend) fail at once; an edge-sent 5xx is passed on only
-# when a by-trace Cloud Run settle read (of any status) finds exactly one Cloud
-# Run entry wholly inside the edge entry's window with the same status, and that
-# Cloud Run entry lies within no other load balancer entry of that trace that
-# the gate read (either backend included). Every read's evidence is kept across
-# attempts; every candidate-revision (or missing-revision) non-503 5xx fails at
-# once, and candidate 503s excusing an edge entry count regardless of start
-# time. When new evidence appears, the candidate revision's failures and
-# designed 503s are checked again so a late candidate failure cannot pass.
+# when pairing over the union of every Cloud Run entry that any read returned
+# (trace reads, candidate reads and overlap reads, over every attempt) finds
+# exactly one Cloud Run entry wholly inside the edge entry's window with the
+# same status, and that Cloud Run entry lies within no other load balancer
+# entry of that trace that the gate read (either backend included). Every
+# read's evidence is kept across attempts; every candidate-revision (or
+# missing-revision) non-503 5xx fails at once, every candidate 503 excusing an
+# edge entry counts regardless of start time, and every candidate 503 returned
+# by any read takes part in mark ambiguity. When new evidence appears, the
+# candidate revision's failures and designed 503s are checked again, and edge
+# entries are paired again over the final union of every Cloud Run read.
 set -euo pipefail
 
 REGION="${1:?usage: assert_no_billing_5xx.sh REGION SINCE_TIMESTAMP REVISION}"
@@ -206,12 +209,17 @@ trap 'rm -rf "${work}"' EXIT
 # term.
 line_filter='(textPayload:"INFO trusted_router.routes.internal.gateway billing.lease_headroom_unavailable " OR textPayload:"INFO trusted_router.routes.internal.gateway billing.credit_rebalance_busy " OR textPayload:"INFO trusted_router.routes.internal.gateway billing.strict_budget_busy " OR textPayload:"INFO trusted_router.routes.internal.gateway billing.credit_headroom_raced " OR textPayload:"INFO trusted_router.routes.internal.gateway billing.heartbeat_owner_retry " OR textPayload:"INFO trusted_router.routes.settlements billing.settle_frontdoor_failed ")'
 
+echo '[]' >"${work}/requests_read.json"
+echo '[]' >"${work}/edge_promoted.json"
 echo '[]' >"${work}/requests.json"
+echo '[]' >"${work}/overlap_read.json"
+echo '[]' >"${work}/edge_overlap_503s.json"
 echo '[]' >"${work}/overlap.json"
 echo '[]' >"${work}/marks.json"
 echo '[]' >"${work}/edge.json"
 echo '[]' >"${work}/edge_overlap.json"
 echo '[]' >"${work}/edge_cr.json"
+echo '[]' >"${work}/cr_union.json"
 
 # Add the read in $1.new.json to what earlier attempts read. A 503 seen once
 # counts for the rest of this call, even when a later read leaves it out. Mark
@@ -220,6 +228,13 @@ keep_seen() {
   python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --keep-seen \
     "${work}/$1.json" "${work}/$1.new.json" >"${work}/$1.seen.json" &&
     mv "${work}/$1.seen.json" "${work}/$1.json"
+}
+
+# Build the union of every Cloud Run entry that any read returned (by-trace
+# reads, candidate 503 reads and post-cutoff overlap reads).
+build_cr_union() {
+  python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --union-cloud-run \
+    "${REVISION}" "${work}/edge_cr.json" "${work}/requests_read.json" "${work}/overlap_read.json" >"${work}/cr_union.json"
 }
 
 # Count edge-originated and balancer-originated settle 5xx on
@@ -343,13 +358,22 @@ ${trace_clause}" \
         fi
       fi
     done <"${work}/edge_traces.txt"
+    if ! build_cr_union; then
+      echo "billing-path 5xx gate could not merge Cloud Run logs for ${REGION} after ${SINCE}; failing closed"
+      return 1
+    fi
     edge_status=0
-    edge_report="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --edge-5xx "${work}/edge.json" "${work}/edge_cr.json" "${REVISION}" "${work}/edge_overlap.json")" || edge_status=$?
+    edge_report="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --edge-5xx "${work}/edge.json" "${work}/cr_union.json" "${REVISION}" "${work}/edge_overlap.json")" || edge_status=$?
     if [ "${edge_status}" -le 1 ]; then
-      # Keep candidate settle 503 evidence from every read and pairing attempt,
-      # including post-cutoff candidate 503s that excused a pre-cutoff edge entry.
+      # Keep candidate 503 evidence from every read and pairing attempt:
+      # pre-cutoff and edge-excusing 503s must each be marked, and unpromoted
+      # post-cutoff 503s still take part in mark ambiguity.
       if ! python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --candidate-503s \
-        "${work}/edge_cr.json" "${REVISION}" "${CUTOFF}" "${work}/edge.json" "${work}/edge_overlap.json" >"${work}/requests.new.json" || ! keep_seen requests; then
+        "${work}/cr_union.json" "${REVISION}" "${CUTOFF}" "${work}/edge.json" "${work}/edge_overlap.json" >"${work}/edge_promoted.new.json" \
+        || ! keep_seen edge_promoted \
+        || ! python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --candidate-overlap-503s \
+        "${work}/cr_union.json" "${REVISION}" "${CUTOFF}" "${work}/edge.json" "${work}/edge_overlap.json" >"${work}/edge_overlap_503s.new.json" \
+        || ! keep_seen edge_overlap_503s; then
         echo "billing-path 5xx gate could not carry candidate settle 503s for ${REGION} revision ${REVISION}; failing closed"
         return 1
       fi
@@ -383,6 +407,37 @@ ${trace_clause}" \
   done
 }
 
+# Pair edge entries again over the final union of every Cloud Run read so any
+# entry discovered by a later candidate or overlap read takes part in its
+# trace's containment.
+recheck_edge_settle_5xx() {
+  local edge_report edge_status
+  if ! build_cr_union; then
+    echo "billing-path 5xx gate could not merge Cloud Run logs for ${REGION} after ${SINCE}; failing closed"
+    return 1
+  fi
+  edge_status=0
+  edge_report="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --edge-5xx "${work}/edge.json" "${work}/cr_union.json" "${REVISION}" "${work}/edge_overlap.json")" || edge_status=$?
+  if [ "${edge_status}" -eq 0 ]; then
+    return 0
+  fi
+  echo "${edge_report}"
+  if [ "${edge_status}" -eq 3 ]; then
+    echo "billing-path 5xx detected on settle load balancer in ${REGION} after ${SINCE}: balancer-generated settle 5xx"
+    return 1
+  fi
+  if [ "${edge_status}" -eq 4 ]; then
+    echo "billing-path 5xx detected in ${REGION} revision ${REVISION} after ${SINCE}: Cloud Run settle 5xx on candidate revision"
+    return 1
+  fi
+  if [ "${edge_status}" -eq 1 ]; then
+    echo "billing-path 5xx detected on tr-fastpath-edge-backend in ${REGION} after ${SINCE}: edge settle 5xx not matched by a Cloud Run request log"
+    return 1
+  fi
+  echo "billing-path 5xx gate could not evaluate settle load balancer 5xx in ${REGION} after ${SINCE} (helper exit ${edge_status}); failing closed"
+  return 1
+}
+
 CANDIDATE_503_COUNT=0
 check_candidate_designed_503s() {
   local attempt=0 confirmations=0 count report status attempt_line_cutoff line_query line_count latest_end overlap_count waiting
@@ -399,12 +454,14 @@ ${lease_503_shape}" \
       --project="${PROJECT_ID}" \
       --limit="${LEASE_503_LIMIT}" \
       --order=desc \
-      --format='json(insertId,timestamp,trace,httpRequest.requestUrl,httpRequest.status,httpRequest.latency)' >"${work}/requests.new.json"; then
+      --format='json(insertId,timestamp,trace,httpRequest.requestUrl,httpRequest.status,httpRequest.latency)' >"${work}/requests_read.new.json"; then
       echo "billing-path 5xx gate could not read 503 request logs in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
       return 1
     fi
 
-    if ! keep_seen requests || ! count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/requests.json")"; then
+    if ! keep_seen requests_read \
+      || ! python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --keep-seen "${work}/requests_read.json" "${work}/edge_promoted.json" >"${work}/requests.json" \
+      || ! count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/requests.json")"; then
       echo "billing-path 5xx gate could not read 503 request logs in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
       return 1
     fi
@@ -462,11 +519,11 @@ ${lease_503_shape}" \
         --project="${PROJECT_ID}" \
         --limit="${LEASE_503_LIMIT}" \
         --order=desc \
-        --format='json(insertId,timestamp,trace,httpRequest.requestUrl,httpRequest.status,httpRequest.latency)' >"${work}/overlap.new.json"; then
+        --format='json(insertId,timestamp,trace,httpRequest.requestUrl,httpRequest.status,httpRequest.latency)' >"${work}/overlap_read.new.json"; then
         echo "billing-path 5xx gate could not read overlapping 503 request logs in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
         return 1
       fi
-      if ! keep_seen overlap || ! overlap_count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/overlap.json")"; then
+      if ! keep_seen overlap_read || ! overlap_count="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --count "${work}/overlap_read.json")"; then
         echo "billing-path 5xx gate could not read overlapping 503 request logs in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
         return 1
       fi
@@ -474,6 +531,10 @@ ${lease_503_shape}" \
         echo "billing-path 5xx gate: ${overlap_count} overlapping 503s in ${REGION} revision ${REVISION} after ${SINCE} reach the read limit; cannot pair them all"
         return 1
       fi
+    fi
+    if ! python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --keep-seen "${work}/overlap_read.json" "${work}/edge_overlap_503s.json" >"${work}/overlap.json"; then
+      echo "billing-path 5xx gate could not merge overlapping 503 request logs in ${REGION} revision ${REVISION} after ${SINCE}; failing closed"
+      return 1
     fi
     status=0
     report="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" "${work}/requests.json" "${work}/lines.json" "${work}/overlap.json")" || status=$?
@@ -541,11 +602,15 @@ if ! check_edge_settle_5xx; then
 fi
 if [ "${EDGE_SAW_ENTRIES}" -ne 0 ]; then
   # New load balancer evidence came in; re-read the candidate revision's
-  # failures and designed 503s so a late candidate failure cannot pass.
+  # failures and designed 503s so a late candidate failure cannot pass, then
+  # pair edge entries again over the final union of every Cloud Run read.
   if ! check_candidate_immediate_5xx; then
     exit 1
   fi
   if ! check_candidate_designed_503s; then
+    exit 1
+  fi
+  if ! recheck_edge_settle_5xx; then
     exit 1
   fi
 fi

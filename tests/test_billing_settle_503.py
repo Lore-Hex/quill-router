@@ -798,6 +798,62 @@ def test_edge_5xx_pairing_separates_cloud_run_passthrough_from_edge_and_balancer
     )
     assert pairing.pair_edge_5xx([edge_503], [cr_503, cr_no_latency]) == ([], [edge_503], 0)
 
+    # Finding 3 / G6: an entry with missing or non-integer status, or missing or
+    # unparseable timing, invalidates its whole trace wherever the entry lies,
+    # without affecting other traces.
+    old_cr_502 = request_log(
+        502, "/internal/gateway/settle", trace=TRACE,
+        revision="trusted-router-01999-old",
+        timestamp="2026-11-13T13:04:15.210000Z", latency="0.080s",
+    )
+    outside_ts = "2026-11-13T13:04:16.500000Z"
+    for bad_status in (None, "502", True):
+        bad_cr = request_log(
+            200, "/internal/gateway/settle", trace=TRACE,
+            revision="trusted-router-01999-old",
+            timestamp=outside_ts, latency="0.050s",
+        )
+        if bad_status is None:
+            del bad_cr["httpRequest"]["status"]
+        else:
+            bad_cr["httpRequest"]["status"] = bad_status
+        assert pairing.pair_edge_5xx(
+            [edge_502, other_edge_503], [old_cr_502, bad_cr, other_cr_503],
+        ) == ([], [edge_502], 1), bad_status
+    for bad_ts, bad_lat in (
+        (None, "0.050s"),
+        ("not-a-timestamp", "0.050s"),
+        (outside_ts, None),
+        (outside_ts, "bad-latency"),
+    ):
+        bad_timing_cr = request_log(
+            200, "/internal/gateway/settle", trace=TRACE,
+            revision="trusted-router-01999-old",
+            timestamp=outside_ts, latency="0.050s",
+        )
+        if bad_ts is None:
+            del bad_timing_cr["timestamp"]
+        else:
+            bad_timing_cr["timestamp"] = bad_ts
+        if bad_lat is None:
+            del bad_timing_cr["httpRequest"]["latency"]
+        else:
+            bad_timing_cr["httpRequest"]["latency"] = bad_lat
+        assert pairing.pair_edge_5xx([edge_502], [old_cr_502, bad_timing_cr]) == (
+            [], [edge_502], 0,
+        ), (bad_ts, bad_lat)
+    c1_missing_status = _edge_lb_log(
+        502, trace=TRACE, details="response_sent_by_backend",
+        timestamp=outside_ts, latency="0.050s",
+        backend="trusted-router-control-terminal-c1-backend",
+    )
+    del c1_missing_status["httpRequest"]["status"]
+    assert pairing.pair_edge_5xx([edge_502], [old_cr_502]) == ([], [], 1)
+    assert pairing.pair_edge_5xx([edge_502, c1_missing_status], [old_cr_502]) == ([], [edge_502], 0)
+    assert pairing.pair_edge_5xx(
+        [edge_502], [old_cr_502], overlap_lb_entries=[c1_missing_status],
+    ) == ([], [edge_502], 0)
+
     # Missing statusDetails or balancer 503 fails as balancer failure.
     lb_503_no_backend = _edge_lb_log(503, trace=TRACE, details="failed_to_pick_backend")
     lb_missing_details = _edge_lb_log(502, trace=TRACE, details=None)
@@ -1148,8 +1204,13 @@ def test_concurrent_direct_c1_502_cannot_excuse_edge_generated_502(tmp_path: Pat
 
 
 def test_gate_chunks_edge_traces_and_fails_on_chunk_limit(tmp_path: Path) -> None:
-    """G1: Cloud Run trace reads run in chunks of traces and fail closed if a
-    chunk read reaches its limit."""
+    """G1 + T2: Cloud Run trace reads run in chunks of sorted traces, the fake
+    reader answers strictly by the traces named in each query, and a chunk read
+    reaching its limit fails closed."""
+    import os
+
+    from tests.test_billing_5xx_lease_headroom import BASH, GATE
+
     entries_edge = [
         _edge_lb_log(502, trace=tr, details="response_sent_by_backend",
                      timestamp="2026-11-13T13:04:15.200000Z", latency="0.100s")
@@ -1163,15 +1224,61 @@ def test_gate_chunks_edge_traces_and_fails_on_chunk_limit(tmp_path: Path) -> Non
     ]
     chunk_dir = tmp_path / "chunks"
     chunk_dir.mkdir()
-    ok, _calls = _run_gate(
-        chunk_dir,
-        edge=entries_edge,
-        edge_cr_attempts=[entries_cr[:2], entries_cr[2:]],
-        env={"TR_BILLING_5XX_EDGE_TRACE_CHUNK_SIZE": "2", "TR_BILLING_5XX_LINE_RETRIES": "0"},
+    stub = chunk_dir / "bin"
+    stub.mkdir()
+    (chunk_dir / "edge.json").write_text(json.dumps(entries_edge), encoding="utf-8")
+    (chunk_dir / "cr.json").write_text(json.dumps(entries_cr), encoding="utf-8")
+    trace_reader = r"""#!/usr/bin/env python3
+import json, os, re, sys
+from pathlib import Path
+
+query = sys.argv[3]
+stub_dir = Path(os.environ["STUB_DIR"])
+
+if "NOT (httpRequest.status=503" in query:
+    sys.exit(0)
+if 'resource.type="http_load_balancer"' in query:
+    if 'timestamp>"' in query:
+        print("[]")
+    else:
+        print((stub_dir / "edge.json").read_text(encoding="utf-8"))
+elif "billing.lease_headroom_unavailable" in query or "httpRequest.status=503" in query:
+    print("[]")
+elif 'resource.type="cloud_run_revision"' in query and 'trace="' in query:
+    queried = set(re.findall(r'trace="projects/[^/]+/traces/([0-9a-fA-F]{32})"', query))
+    with (stub_dir / "queried_traces.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(sorted(t.lower() for t in queried)) + "\n")
+    all_cr = json.loads((stub_dir / "cr.json").read_text(encoding="utf-8"))
+    matched = [
+        entry for entry in all_cr
+        if any(str(entry.get("trace") or "").lower().endswith(f"/traces/{t.lower()}") for t in queried)
+    ]
+    print(json.dumps(matched))
+else:
+    raise SystemExit(f"unexpected query: {query}")
+"""
+    (stub / "gcloud").write_text(trace_reader, encoding="utf-8")
+    (stub / "gcloud").chmod(0o755)
+    ok = subprocess.run(  # noqa: S603 - repo's own script with stubbed PATH
+        [BASH, str(GATE), "us-central1", "2026-11-13T13:00:00Z", "trusted-router-02000-new"],
+        capture_output=True, text=True, timeout=60,
+        env={
+            **os.environ,
+            "PATH": f"{stub}:{os.environ['PATH']}",
+            "STUB_DIR": str(chunk_dir),
+            "TR_BILLING_5XX_EDGE_TRACE_CHUNK_SIZE": "2",
+            "TR_BILLING_5XX_LOG_GRACE_SECONDS": "0",
+            "TR_BILLING_5XX_LINE_RETRIES": "0",
+            "TR_BILLING_5XX_LINE_RETRY_SECONDS": "0",
+        },
     )
     assert ok.returncode == 0, ok.stdout + ok.stderr
-    queries = [q.strip() for q in (chunk_dir / "edge_cr_queries.txt").read_text(encoding="utf-8").split("---") if q.strip()]
-    assert len(queries) == 2
+    queried_chunks = [
+        set(json.loads(line))
+        for line in (chunk_dir / "queried_traces.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert queried_chunks == [{OTHER_TRACE, THIRD_TRACE}, {TRACE}]
 
     # A chunk read returning LINE_LIMIT entries fails closed (may be cut short). With a limit
     # of 2 the edge read of one entry is whole, and a chunk's limit is twice that: four.
@@ -1317,6 +1424,8 @@ def _run_cutoff_relative_edge_gate(
     edge: list[tuple[int, dict[str, Any]]],
     edge_cr: list[tuple[int, dict[str, Any]]],
     edge_overlap: list[tuple[int, dict[str, Any]]] = (),
+    requests: list[tuple[int, dict[str, Any]]] = (),
+    later_requests: list[tuple[int, dict[str, Any]]] | None = None,
     lines: list[tuple[int, dict[str, Any]]] = (),
     overlap: list[tuple[int, dict[str, Any]]] = (),
     env: dict[str, str] | None = None,
@@ -1359,15 +1468,19 @@ def fmt_ns(ns: int) -> str:
 
 spec = json.loads((stub_dir / "spec.json").read_text(encoding="utf-8"))
 
-def emit(key: str, *, require_after_cutoff: bool = False) -> None:
+def emit_items(items: list[list[object]], *, require_after_cutoff: bool = False) -> None:
     out = []
-    for offset_ns, entry in spec[key]:
+    for offset_ns, entry in items:
+        assert isinstance(offset_ns, int) and isinstance(entry, dict)
         ts_ns = cutoff_ns + offset_ns
         if require_after_cutoff and ts_ns <= cutoff_ns:
             continue
         if ts_ns <= bound_ns:
             out.append({**entry, "timestamp": fmt_ns(ts_ns)})
     print(json.dumps(out))
+
+def emit(key: str, *, require_after_cutoff: bool = False) -> None:
+    emit_items(spec[key], require_after_cutoff=require_after_cutoff)
 
 if 'resource.type="http_load_balancer"' in query:
     if 'timestamp>"' in query:
@@ -1380,7 +1493,13 @@ elif "httpRequest.status=503" in query:
     if 'timestamp>"' in query:
         emit("overlap", require_after_cutoff=True)
     else:
-        print("[]")
+        counter = stub_dir / "req_calls"
+        n = int(counter.read_text(encoding="utf-8")) if counter.exists() else 0
+        counter.write_text(str(n + 1), encoding="utf-8")
+        if n > 0 and spec["later_requests"] is not None:
+            emit_items(spec["later_requests"])
+        else:
+            emit("requests")
 elif 'resource.type="cloud_run_revision"' in query and 'trace="' in query:
     emit("edge_cr")
 else:
@@ -1395,6 +1514,8 @@ else:
             "edge": edge,
             "edge_cr": edge_cr,
             "edge_overlap": list(edge_overlap),
+            "requests": list(requests),
+            "later_requests": list(later_requests) if later_requests is not None else None,
             "lines": list(lines),
             "overlap": list(overlap),
         }),
@@ -1477,3 +1598,213 @@ def test_post_cutoff_candidate_503_excusing_pre_cutoff_edge_entry_must_be_marked
     )
     assert post_c1.returncode == 1, post_c1.stdout + post_c1.stderr
     assert "edge own: 1" in post_c1.stdout
+
+
+def test_edge_pairing_sees_candidate_503s_from_candidate_and_overlap_reads(tmp_path: Path) -> None:
+    """Finding 1 / G4: edge pairing uses the union of every Cloud Run entry
+    returned by trace reads, candidate reads and overlap reads, and re-pairs
+    after the final candidate read."""
+    edge_502 = _edge_lb_log(
+        502, trace=TRACE, details="response_sent_by_backend",
+        timestamp="2026-11-13T13:04:15.200000Z", latency="0.100s",
+    )
+    old_cr_502 = request_log(
+        502, "/internal/gateway/settle", trace=TRACE,
+        revision="trusted-router-01999-old",
+        timestamp="2026-11-13T13:04:15.210000Z", latency="0.080s",
+    )
+    old_cr_502["insertId"] = "old-502"
+    cand_cr_503 = _settle_503(
+        TRACE, timestamp="2026-11-13T13:04:15.220000Z", latency="0.040s",
+    )
+    cand_cr_503["insertId"] = "cand-503"
+    cand_mark = _settle_frontdoor_failed_line_entry(
+        TRACE, timestamp="2026-11-13T13:04:15.240000Z",
+    )
+
+    # Exact Finding 1 reproducer: trace read sees only old_cr_502, final
+    # candidate read discovers marked cand_cr_503 inside edge_502's window.
+    final_cand_dir = tmp_path / "final_candidate_read"
+    final_cand_dir.mkdir()
+    final_cand, _calls = _run_gate(
+        final_cand_dir,
+        requests=[],
+        later_requests=[cand_cr_503],
+        lines=[cand_mark],
+        edge=[edge_502],
+        edge_cr=[old_cr_502],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert final_cand.returncode == 1, final_cand.stdout + final_cand.stderr
+    assert "edge own: 1" in final_cand.stdout
+
+    # Candidate 503 already seen on the first candidate read (omitted by trace
+    # read) also takes part in edge_502's containment.
+    first_cand_dir = tmp_path / "first_candidate_read"
+    first_cand_dir.mkdir()
+    first_cand, _calls = _run_gate(
+        first_cand_dir,
+        requests=[cand_cr_503],
+        lines=[cand_mark],
+        edge=[edge_502],
+        edge_cr=[old_cr_502],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert first_cand.returncode == 1, first_cand.stdout + first_cand.stderr
+    assert "edge own: 1" in first_cand.stdout
+
+    # Candidate 503 discovered only by the post-cutoff overlap read inside
+    # edge_502's window also takes part in containment.
+    overlap_dir = tmp_path / "overlap_candidate_read"
+    overlap_dir.mkdir()
+    edge_502_rel = _edge_lb_log(
+        502, trace=TRACE, details="response_sent_by_backend", latency="0.100s",
+    )
+    old_cr_502_rel = request_log(
+        502, "/internal/gateway/settle", trace=TRACE,
+        revision="trusted-router-01999-old", latency="0.050s",
+    )
+    old_cr_502_rel["insertId"] = "old-502-rel"
+    other_cand_503 = _settle_503(OTHER_TRACE, latency="0.100s")
+    other_cand_503["insertId"] = "other-cand-503"
+    post_cand_503 = _settle_503(TRACE, latency="0.040s")
+    post_cand_503["insertId"] = "post-cand-503"
+    overlap_res = _run_cutoff_relative_edge_gate(
+        overlap_dir,
+        edge=[(-10_000_000, edge_502_rel)],
+        edge_cr=[(10_000_000, old_cr_502_rel)],
+        requests=[],
+        later_requests=[(-5_000_000, other_cand_503)],
+        lines=[(-2_000_000, _settle_frontdoor_failed_line_entry(OTHER_TRACE))],
+        overlap=[(20_000_000, post_cand_503)],
+    )
+    assert overlap_res.returncode == 1, overlap_res.stdout + overlap_res.stderr
+    assert "edge own: 1" in overlap_res.stdout
+
+    # Control: when the same candidate 503 appears with resource in edge_cr and
+    # without resource in requests, union_cloud_run deduplicates it and passes.
+    dedup_dir = tmp_path / "dedup_candidate"
+    dedup_dir.mkdir()
+    edge_503 = _edge_lb_log(
+        503, trace=TRACE, details="response_sent_by_backend",
+        timestamp="2026-11-13T13:04:15.200000Z", latency="0.100s",
+    )
+    cand_cr_with_res = request_log(
+        503, "/internal/gateway/settle", trace=TRACE,
+        revision="trusted-router-02000-new",
+        timestamp="2026-11-13T13:04:15.220000Z", latency="0.040s",
+    )
+    cand_cr_with_res["insertId"] = "cand-503"
+    dedup_ok, _calls = _run_gate(
+        dedup_dir,
+        requests=[cand_cr_503],
+        lines=[cand_mark],
+        edge=[edge_503],
+        edge_cr=[cand_cr_with_res],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert dedup_ok.returncode == 0, dedup_ok.stdout + dedup_ok.stderr
+
+    # Finding 3 / G6 end-to-end: an unreadable status on a second same-trace
+    # Cloud Run entry outside the edge window fails the gate.
+    bad_status_dir = tmp_path / "unreadable_status"
+    bad_status_dir.mkdir()
+    outside_missing_status = request_log(
+        200, "/internal/gateway/settle", trace=TRACE,
+        revision="trusted-router-01999-old",
+        timestamp="2026-11-13T13:04:16.500000Z", latency="0.050s",
+    )
+    del outside_missing_status["httpRequest"]["status"]
+    bad_status_res, _calls = _run_gate(
+        bad_status_dir,
+        edge=[edge_502],
+        edge_cr=[old_cr_502, outside_missing_status],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert bad_status_res.returncode == 1, bad_status_res.stdout + bad_status_res.stderr
+    assert "edge own: 1" in bad_status_res.stdout
+
+
+def test_unpromoted_post_cutoff_503_from_trace_read_keeps_mark_ambiguous(tmp_path: Path) -> None:
+    """Finding 2 / G5: a post-cutoff candidate 503 observed in the trace read
+    that does not qualify for promotion still takes part in mark ambiguity even
+    when subsequent overlap reads omit it."""
+    edge_503 = _edge_lb_log(
+        503, trace=TRACE, details="response_sent_by_backend", latency="0.100s",
+    )
+    cand_a = request_log(
+        503, "/internal/gateway/settle", trace=TRACE,
+        revision="trusted-router-02000-new", latency="0.050s",
+    )
+    cand_a["insertId"] = "cand-a"
+    cand_b = request_log(
+        503, "/internal/gateway/settle", trace=TRACE,
+        revision="trusted-router-02000-new", latency="0.130s",
+    )
+    cand_b["insertId"] = "cand-b"
+
+    # Exact Finding 2 reproducer: edge_503 spans -10..+90 ms, cand_a spans
+    # +10..+60 ms (promoted), cand_b spans +20..+150 ms (not promoted), overlap
+    # read omits cand_b, and cand_b's mark at +30 ms cannot excuse unmarked cand_a.
+    ambig_dir = tmp_path / "ambiguous_omitted_overlap"
+    ambig_dir.mkdir()
+    ambig = _run_cutoff_relative_edge_gate(
+        ambig_dir,
+        edge=[(-10_000_000, edge_503)],
+        edge_cr=[(10_000_000, cand_a), (20_000_000, cand_b)],
+        overlap=[],
+        lines=[(30_000_000, _settle_frontdoor_failed_line_entry(TRACE))],
+    )
+    assert ambig.returncode == 1, ambig.stdout + ambig.stderr
+    assert "unpaired: 1" in ambig.stdout
+
+    # Missing-revision post-cutoff 503 from trace read could belong to the
+    # candidate and also keeps the +30 ms mark ambiguous when overlap omits it.
+    no_rev_b = {k: v for k, v in cand_b.items() if k != "resource"}
+    no_rev_dir = tmp_path / "ambiguous_missing_rev"
+    no_rev_dir.mkdir()
+    no_rev = _run_cutoff_relative_edge_gate(
+        no_rev_dir,
+        edge=[(-10_000_000, edge_503)],
+        edge_cr=[(10_000_000, cand_a), (20_000_000, no_rev_b)],
+        overlap=[],
+        lines=[(30_000_000, _settle_frontdoor_failed_line_entry(TRACE))],
+    )
+    assert no_rev.returncode == 1, no_rev.stdout + no_rev.stderr
+    assert "unpaired: 1" in no_rev.stdout
+
+    # Control 1: when cand_a has its own unambiguous mark at +15 ms (before
+    # cand_b starts at +20 ms), cand_a is excused and the gate passes.
+    sole_mark_dir = tmp_path / "unambiguous_mark_for_a"
+    sole_mark_dir.mkdir()
+    sole_mark = _run_cutoff_relative_edge_gate(
+        sole_mark_dir,
+        edge=[(-10_000_000, edge_503)],
+        edge_cr=[(10_000_000, cand_a), (20_000_000, cand_b)],
+        overlap=[],
+        lines=[
+            (15_000_000, _settle_frontdoor_failed_line_entry(TRACE)),
+            (30_000_000, _settle_frontdoor_failed_line_entry(TRACE)),
+        ],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "1"},
+    )
+    assert sole_mark.returncode == 0, sole_mark.stdout + sole_mark.stderr
+
+    # Control 2: an older revision's post-cutoff 503 cannot own a candidate
+    # mark, so cand_a's mark at +30 ms still excuses cand_a.
+    old_b = request_log(
+        503, "/internal/gateway/settle", trace=TRACE,
+        revision="trusted-router-01999-old", latency="0.130s",
+    )
+    old_b["insertId"] = "old-b"
+    old_rev_dir = tmp_path / "older_revision_not_ambiguous"
+    old_rev_dir.mkdir()
+    old_rev = _run_cutoff_relative_edge_gate(
+        old_rev_dir,
+        edge=[(-10_000_000, edge_503)],
+        edge_cr=[(10_000_000, cand_a), (20_000_000, old_b)],
+        overlap=[],
+        lines=[(30_000_000, _settle_frontdoor_failed_line_entry(TRACE))],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "1"},
+    )
+    assert old_rev.returncode == 0, old_rev.stdout + old_rev.stderr

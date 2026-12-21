@@ -118,7 +118,7 @@ def _served_for(lines: Sequence[str], of: str = "heartbeat") -> dict[str, list[i
     records: dict[str, list[int]] = defaultdict(list)
     for said in parsed.totals.values():
         for line in said:
-            if START <= line.at <= END:
+            if START <= line.at < END:
                 records[line.instance].append(line.at)
     return dict(records)
 
@@ -197,12 +197,12 @@ def test_what_ends_across_the_days_turn_counts_only_against_it(at: int) -> None:
     assert _day(lines)["compared"] == 1000 and _day(lines)["counts"]
     assert not _day(_served(got=1001))["counts"]
     if at < START:
-        lines = [lines[0], *(line.replace('"same"', '"differs":1,"same"').replace('"arrived":', '"arrived":1') for line in lines[1:])]
-        lines = [line if '"differs"' not in line else _bumped(line) for line in lines]
+        lines = [lines[0], *(line.replace('"same"', '"failed":1,"same"').replace('"arrived":', '"arrived":1') for line in lines[1:])]
+        lines = [line if '"failed"' not in line else _bumped(line) for line in lines]
     else:
-        lines[-1] = _line(at, same=1002, differs=1)
+        lines[-1] = _line(at, same=1002, failed=1)
     found = _day(lines)
-    assert found["wrong"] == {"differs": 1} and not found["counts"]
+    assert found["wrong"] == {"failed": 1} and not found["counts"]
 
 
 def _bumped(line: str) -> str:
@@ -256,7 +256,14 @@ def test_totals_that_go_down_are_found() -> None:
 
 @pytest.mark.parametrize("end, counts", [("differs", False), ("failed", False), ("not_leased", True)])
 def test_what_a_day_may_hold(end: str, counts: bool) -> None:
-    found = _day(_served(**{end: 1}))
+    lines = _served(**{end: 1})
+    if end == "differs":
+        # Under C7, a differs counted in totals without its differs line is a lost-line fault.
+        lost = _day(lines)
+        assert not lost["whole"] and not lost["counts"]
+        assert any("differs within the day" in fault for fault in lost["first_of_them"])
+        lines = [*lines, _diff("gwa-1", "heartbeat", instance="inst-a1")]
+    found = _day(lines)
     assert found["whole"] and found["counts"] is counts and found["ends"][end] == 1
 
 
@@ -700,6 +707,101 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     assert found_ts_first["wrong"] == {"differs": 1}
     assert any("has no instance" in fault for fault in found_ts_first["first_of_them"])
 
+    # Finding 4 / C7: a 23:59 differs line that first appears in totals at 00:01
+    # counts ONCE (by its own line), never twice.
+    late_diff_lines = [*base[:-1], _line(END + MINUTE, "a1", of=of, same=1002, differs=1), _diff("gwa-2359", of, instance="inst-a1", at=END - MINUTE)]
+    found_2359 = _day(late_diff_lines, of, served=_served_for(base, of))
+    assert found_2359["whole"] and not found_2359["counts"]
+    assert found_2359["wrong"] == {"differs": 1} and found_2359["ends"]["differs"] == 1
+
+    # C7: a pre-day 23:59 differs that first appears in today's first totals line
+    # (00:01) does not spoil today or raise a lost-line fault.
+    carry_in = [
+        _line(START - MINUTE, "a1", of=of, same=0),
+        _line(START + MINUTE, "a1", of=of, same=1, differs=1),
+        *(_line(at, "a1", of=of, same=1001, differs=1) for at in range(START + 5 * MINUTE, END, 5 * MINUTE)),
+        _line(END + MINUTE, "a1", of=of, same=1002, differs=1),
+        _diff("gwa-prev-2359", of, instance="inst-a1", at=START - MINUTE),
+    ]
+    found_carry = _day(carry_in, of, served=_served_for(carry_in, of))
+    assert found_carry["whole"] and found_carry["counts"] and found_carry["wrong"] == {}
+
+    # C7: sum across processes on one instance of (last - first) within-day
+    # differs exceeding timestamped within-day differs lines is a fault.
+    p1 = _served("a1", of, got=1002, instance="inst-two", differs=1)
+    p2 = [
+        _line(START + 2 * MINUTE, "b2", of=of, instance="inst-two", same=1),
+        _line(START + 3 * MINUTE, "b2", last=1, of=of, instance="inst-two", same=2, differs=1),
+    ]
+    only_one_line = _day([*p1, *p2, _diff("gwa-only-1", of, instance="inst-two")], of, served=_served_for(p1, of))
+    assert not only_one_line["whole"] and not only_one_line["counts"]
+    assert only_one_line["wrong"] == {"differs": 1}
+    assert any("totals report 2 differs within the day" in fault for fault in only_one_line["first_of_them"])
+    both_lines = _day(
+        [*p1, *p2, _diff("gwa-only-1", of, instance="inst-two"), _diff("gwa-only-2", of, instance="inst-two")],
+        of,
+        served=_served_for(p1, of),
+    )
+    assert both_lines["whole"] and not both_lines["counts"]
+    assert both_lines["wrong"] == {"differs": 2}
+
+
+@pytest.mark.parametrize("of", ["settle", "heartbeat"])
+def test_day_boundaries_are_half_open_start_inclusive_end_exclusive(of: str) -> None:
+    """Finding 5 / C8: every in-day test is start <= t < end with millisecond
+    flooring, so an event 500 us after midnight belongs only to the next day."""
+    next_start, next_end = END, END + DAY
+    # Two consecutive clean days for one process.
+    day1_lines = _served("a1", of, got=1002)
+    day2_lines = [
+        _line(next_start - MINUTE, "a1", of=of, same=1001),
+        _line(next_start + MINUTE, "a1", of=of, same=1002),
+        *(_line(at, "a1", of=of, same=2002) for at in range(next_start + 5 * MINUTE, next_end, 5 * MINUTE)),
+        _line(next_end + MINUTE, "a1", of=of, same=2003),
+    ]
+    # Exact Finding 5 reproducer: 500 microseconds after midnight (END + 0.5 ms),
+    # floored to END. Must NOT spoil Day 1, and MUST spoil Day 2.
+    end_plus_500us = (
+        dt.datetime.fromtimestamp(END / 1000, tz=dt.UTC).strftime("%Y-%m-%dT%H:%M:%S") + ".000500Z"
+    )
+    assert comparison_day.milliseconds(end_plus_500us) == END
+    diff_name = comparison_day.DIFF_LINE[of]
+    diff_after_midnight = f"inst-a1 {end_plus_500us} {diff_name} authorization_id=gwa-500us\n"
+    d1, _ = comparison_day.day([*day1_lines, diff_after_midnight], of, START, END, _served_for(day1_lines, of))
+    assert d1["whole"] and d1["counts"] and d1["wrong"] == {}
+    d2_served = {"inst-a1": [next_start + 5 * MINUTE]}
+    d2, _ = comparison_day.day([*day2_lines, diff_after_midnight], of, next_start, next_end, d2_served)
+    assert d2["whole"] and not d2["counts"] and d2["wrong"] == {"differs": 1}
+
+    # A difference 1 ms before midnight belongs to Day 1 and NOT Day 2.
+    diff_before_midnight = _diff("gwa-end-minus-1", of, instance="inst-a1", at=END - 1)
+    d1_hit, _ = comparison_day.day([*day1_lines, diff_before_midnight], of, START, END, _served_for(day1_lines, of))
+    assert d1_hit["whole"] and not d1_hit["counts"] and d1_hit["wrong"] == {"differs": 1}
+    d2_clean, _ = comparison_day.day([*day2_lines, diff_before_midnight], of, next_start, next_end, d2_served)
+    assert d2_clean["whole"] and d2_clean["counts"] and d2_clean["wrong"] == {}
+
+    # Served time at END (or END + 500 us) is outside Day 1 and inside Day 2.
+    d1_served_end, _ = comparison_day.day(
+        day1_lines, of, START, END, {**_served_for(day1_lines, of), "inst-next": [END]},
+    )
+    assert d1_served_end["whole"] and d1_served_end["counts"]
+    d2_served_start, _ = comparison_day.day(
+        day2_lines, of, next_start, next_end, {**d2_served, "inst-next": [next_start]},
+    )
+    assert not d2_served_start["whole"] and not d2_served_start["counts"]
+    assert "inst-next" in d2_served_start["ended_by_force"]
+
+    # Totals line at END is excluded from Day 1's surely_within and C7 check.
+    at_end_totals = [
+        _line(START - MINUTE, "a1", of=of, same=0),
+        _line(START + MINUTE, "a1", of=of, same=1),
+        *(_line(at, "a1", of=of, same=1000) for at in range(START + 5 * MINUTE, END, 5 * MINUTE)),
+        _line(END, "a1", of=of, same=1001, differs=1),
+    ]
+    d1_at_end, _ = comparison_day.day(at_end_totals, of, START, END, _served_for(at_end_totals, of))
+    assert d1_at_end["compared"] == 999 and d1_at_end["whole"] and not d1_at_end["counts"]
+    assert d1_at_end["wrong"] == {}
+
 
 def test_answered_and_asked_ends_are_wrong_in_a_comparison_day() -> None:
     """Finding 5 / C3: answered and every asked.* end within the day are wrong."""
@@ -746,6 +848,28 @@ def test_totals_line_after_last_is_a_fault() -> None:
     found_pre = _day(pre_last, "settle", served=_served_for(base, "settle"))
     assert not found_pre["whole"] and not found_pre["counts"]
     assert any("process b2 has a totals line" in fault and "after its last=1 line" in fault for fault in found_pre["first_of_them"])
+
+    # Finding 6 / C9: on an unsampled instance, a pre-day last=1 line with one
+    # open request followed by a pre-day last=0 line closing it must still fault
+    # (never skipped by early return).
+    finding6 = [
+        *base,
+        _line(START - 2 * MINUTE, "f1", last=1, of="settle", instance="inst-unsampled", same=0, open_=1),
+        _line(START - MINUTE, "f1", last=0, of="settle", instance="inst-unsampled", same=1, open_=0),
+    ]
+    found6 = _day(finding6, "settle", served=_served_for(base, "settle"))
+    assert not found6["whole"] and not found6["counts"]
+    assert any("process f1 has a totals line" in fault and "after its last=1 line" in fault for fault in found6["first_of_them"])
+
+    # Also after the day on an unsampled instance.
+    post_unsampled = [
+        *base,
+        _line(END + MINUTE, "f2", last=1, of="settle", instance="inst-unsampled-post", same=1),
+        _line(END + 2 * MINUTE, "f2", last=0, of="settle", instance="inst-unsampled-post", same=2),
+    ]
+    found_post = _day(post_unsampled, "settle", served=_served_for(base, "settle"))
+    assert not found_post["whole"] and not found_post["counts"]
+    assert any("process f2 has a totals line" in fault and "after its last=1 line" in fault for fault in found_post["first_of_them"])
 
 
 def test_hours_option_is_removed_and_day_is_always_24_hours(tmp_path: Path) -> None:
@@ -886,25 +1010,25 @@ def test_edge_totals_with_held_back_is_read_and_ignored() -> None:
 
 RUNBOOK = Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-deploy.md"
 EDGE_BACKEND = Path(__file__).resolve().parents[1] / "infra" / "fastpath_edge_backend.tf"
-NODES_LINES = """gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+NODES_LINES = """(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
   AND labels."unit"="fastpath.service"
   AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE:"fastpath.settle_apart" OR jsonPayload.MESSAGE:"fastpath.settle_differs")
   AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \\
   --project=quill-cloud-proxy --limit=1000000 \\
-  --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log
+  --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log) || exit 1
 """
-SERVED_LINES = """gcloud compute instances list --project=quill-cloud-proxy --filter='name~"^tr-fastpath-[0-9]+$"' \\
-  --format='value(networkInterfaces[0].networkIP,name)' > nodes.txt
+SERVED_LINES = """(set -o pipefail; gcloud compute instances list --project=quill-cloud-proxy --filter='name~"^tr-fastpath-[0-9]+$"' \\
+  --format='value(networkInterfaces[0].networkIP,name)' > nodes.txt) || exit 1
 (set -o pipefail; gcloud logging read 'resource.type="http_load_balancer"
   AND resource.labels.backend_service_name="tr-fastpath-edge-backend"
   AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"
   AND httpRequest.serverIp:*
   AND timestamp>="2026-12-23T00:00:00Z" AND timestamp<"2026-12-24T00:00:00Z"' \\
-  --project=quill-cloud-proxy --limit=1000000 --format='value(httpRequest.serverIp,timestamp)' \\
-  | awk -F'\\t' 'FILENAME == ARGV[1] { node[$1] = $2; known++; next }
-      !($1 in node) { print "no node has " $1 ", which served at " $2 > "/dev/stderr"; bad = 1; next }
-      { print node[$1], $2 }
-      END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt -) > served.txt
+  --project=quill-cloud-proxy --limit=1000000 --format='value(httpRequest.serverIp,timestamp)' > served_raw.txt) || exit 1
+(set -o pipefail; awk -F'\\t' 'FILENAME == ARGV[1] { node[$1] = $2; known++; next }
+    !($1 in node) { print "no node has " $1 ", which served at " $2 > "/dev/stderr"; bad = 1; next }
+    { print node[$1], $2 }
+    END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt served_raw.txt > served.txt) || exit 1
 """
 WHOLE_LINES = """test "$(wc -l < settles.log)" -lt 1000000 && test "$(wc -l < served.txt)" -lt 1000000 && echo whole
 """
@@ -929,7 +1053,7 @@ def _counted_day_blocks() -> list[str]:
 
 def _served_awk(nodes: Path, answer: str) -> subprocess.CompletedProcess[str]:
     """The runbook's own awk, over a list of nodes and the balancer log's answer."""
-    words = shlex.split(SERVED_LINES[SERVED_LINES.index("| awk") + 2 : SERVED_LINES.index("nodes.txt -) >")])
+    words = shlex.split(SERVED_LINES[SERVED_LINES.index("awk -F") : SERVED_LINES.index("nodes.txt served_raw.txt")])
     assert words[:2] == ["awk", "-F\\t"] and len(words) == 3
     return subprocess.run(  # noqa: S603
         [*words, str(nodes), "-"],  # noqa: S607
@@ -945,14 +1069,21 @@ def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
     counted day is held as it is, and what it names is what the tool and the balancer have."""
     blocks = _counted_day_blocks()
     assert blocks[:4] == [NODES_LINES, SERVED_LINES, WHOLE_LINES, DAY_LINES]
-    # R5: reconciliation steps follow DAY_LINES (pending/quarantine, pack+row origin check, edge wires).
-    assert len(blocks) == 7
-    pending_block, reconcile_block, wires_block = blocks[4], blocks[5], blocks[6]
-    assert "tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work}" in pending_block
-    assert "work_done_at IS NULL" in pending_block
-    assert "tr_lease_quarantine" in pending_block
-    assert "--priority=low" in pending_block
+    # R5 + R7 + R8 + R9 + R10: reconciliation steps follow DAY_LINES
+    # (pending snapshot, pending primary-key wait + quarantine, pack+row origin check, edge wires).
+    assert len(blocks) == 8
+    pending_snap_block, pending_wait_block, reconcile_block, wires_block = blocks[4], blocks[5], blocks[6], blocks[7]
+    assert "tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work}" in pending_snap_block
+    assert "work_done_at IS NULL" in pending_snap_block
+    assert "ORDER BY workspace_id, lease_id, commit_version" in pending_snap_block
+    assert "pending_packs.json" in pending_snap_block
+    assert "--priority=low" in pending_snap_block
+    assert "pending_packs.json" in pending_wait_block
+    assert "FROM tr_lease_winners WHERE" in pending_wait_block
+    assert "tr_lease_quarantine" in pending_wait_block
+    assert "--priority=low" in pending_wait_block
     assert "tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work}" in reconcile_block
+    assert "DAY_END" not in reconcile_block
     assert "FROM tr_gateway_authorization WHERE authorization_id IN (" in reconcile_block
     assert "settle_origins" in reconcile_block
     assert "--priority=low" in reconcile_block
@@ -1047,102 +1178,219 @@ def test_the_served_file_is_not_made_from_an_address_that_no_node_has(tmp_path: 
 
 
 def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -> None:
-    """Findings 12, 13, 14, 16 / R1-R6: verify post-apply backends, truncation
-    check, no per-IP fallback, pipefail on every piped command, reconciliation
-    execution, and valid rollback references."""
+    """Findings 7-13 / R1-R13: verify post-apply backends, truncation and
+    split-window recombination, weight-zero latency gate, no per-IP fallback,
+    pipefail and file-checked reads on every block, paginated pending-pack wait,
+    unbounded reconciliation with duplicate-winner detection, paginated
+    Monitoring reads, and valid rollback references."""
     import os
     import shutil
+    import textwrap
 
+    bash = shutil.which("bash") or "/bin/bash"
     full_doc = RUNBOOK.read_text(encoding="utf-8")
     section = _settle_weight_section()
     bash_blocks = re.findall(r"```bash\n(.*?)```", section, flags=re.S)
     assert bash_blocks
 
-    # R1: post-apply query reads BOTH tr-fastpath-edge-backend and
-    # trusted-router-control-terminal-c1-backend, and 1,000 settles apply from
-    # positive weights (not weight 0).
+    # R1 + R12: post-apply query reads BOTH tr-fastpath-edge-backend and
+    # trusted-router-control-terminal-c1-backend; 1,000 settles and the latency
+    # gate apply from the first positive weight (not weight 0).
     step4 = section[section.index("### 4.") : section.index("### 5.")]
     step4_blocks = re.findall(r"```bash\n(.*?)```", step4, flags=re.S)
     post_apply = step4_blocks[-1]
     assert 'resource.labels.backend_service_name="tr-fastpath-edge-backend"' in post_apply
     assert 'resource.labels.backend_service_name="trusted-router-control-terminal-c1-backend"' in post_apply
     step5 = section[section.index("### 5.") : section.index("### 6.")]
+    flat_step5 = " ".join(step5.split())
     assert "Hold weight `0` for an hour" in step5
-    assert "hold each positive step (`1`, `5`, `50`, `100`) for an hour and 1,000" in " ".join(step5.split())
+    assert "hold each positive step (`1`, `5`, `50`, `100`) for an hour and 1,000" in flat_step5
+    assert "latency gate is not read at weight `0`" in flat_step5
+    assert "read from the first positive weight (`1`, `5`, `50`, `100`)" in flat_step5
 
     # R3: aggregate ceiling check has no fallback to per-source request logs;
     # above the ceiling the ramp stops.
-    flat_step5 = " ".join(step5.split())
     assert "per-source rates have to be read from the request logs" not in flat_step5
     assert "At or above 6,000, the ramp stops" in flat_step5
 
-    # R4: every piped shell command in "Raising the settle route weight" runs
-    # inside `(set -o pipefail; ...)`, and text states nonzero exit is a failed read.
+    # R4 + R10: no read runs inside $(...) in Step 5 or Step 6, every piped
+    # shell command uses `(set -o pipefail; ...)`, and text states nonzero exit
+    # is a failed read.
     assert "nonzero exit" in flat_step5 and "failed read" in flat_step5
-    piped_blocks = 0
-    for block in bash_blocks:
-        # Exclude python heredocs where `|` is Python's set union operator.
+    step6 = section[section.index("### 6. The way back") :]
+    step5_blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
+    step6_blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step6, flags=re.S)]
+    for block in [*step5_blocks, *step6_blocks]:
         shell_part = block.split("<<'PY'", 1)[0]
+        assert not re.search(r"\$\(\s*(?:gcloud|curl)\b", shell_part), block
         if re.search(r"(^|\s)\|\s*[a-zA-Z]", shell_part):
-            piped_blocks += 1
-            assert "(set -o pipefail;" in shell_part, shell_part
-    assert piped_blocks >= 5
+            assert "(set -o pipefail;" in shell_part, block
 
-    # R4 / Finding 13: running the served.txt piped command with a gcloud that
-    # emits valid lines and exits 1 must exit nonzero.
-    stub_bin = tmp_path / "stub_bin"
-    stub_bin.mkdir()
-    (stub_bin / "gcloud").write_text(
-        "#!/usr/bin/env bash\n"
-        'if [ "$1" = "compute" ]; then printf "addr-19\\ttr-fastpath-19\\n"; exit 0; fi\n'
-        'printf "addr-19\\t2026-12-23T00:00:01Z\\n"\n'
-        "exit 1\n",
+    # R2 + R13: hourly query checks truncation against 100,000, fails when
+    # truncated, and the split-window block combines underlying quick-success
+    # latencies from all windows together (not per-window medians).
+    hourly_block = next(b for b in step5_blocks if "--limit=100000" in b)
+    split_block = next(b for b in step5_blocks if "window-*.json" in b)
+    assert "truncated: ($rows >= 100000)" in hourly_block
+    assert "not from the windows' individual medians" in flat_step5
+    if shutil.which("jq"):
+        jq_dir = tmp_path / "hourly_ok"
+        jq_dir.mkdir()
+        jq_bin = jq_dir / "bin"
+        jq_bin.mkdir()
+        (jq_bin / "gcloud").write_text(
+            "#!/usr/bin/env bash\n"
+            'printf \'[{"httpRequest":{"status":200,"latency":"0.100s"},"jsonPayload":{"statusDetails":"response_sent_by_backend"}}]\\n\'\n',
+            encoding="utf-8",
+        )
+        (jq_bin / "gcloud").chmod(0o755)
+        ok_hour = subprocess.run(  # noqa: S603
+            [bash, "-c", hourly_block],
+            cwd=jq_dir,
+            env={**os.environ, "PATH": f"{jq_bin}:{os.environ['PATH']}"},
+            capture_output=True, text=True, check=False,
+        )
+        assert ok_hour.returncode == 0, ok_hour.stderr
+        parsed_hour = json.loads(ok_hour.stdout)
+        assert parsed_hour["rows"] == 1 and parsed_hour["truncated"] is False
+
+        trunc_hour = subprocess.run(  # noqa: S603
+            [bash, "-c", hourly_block.replace(">= 100000", ">= 1")],
+            cwd=jq_dir,
+            env={**os.environ, "PATH": f"{jq_bin}:{os.environ['PATH']}"},
+            capture_output=True, text=True, check=False,
+        )
+        assert trunc_hour.returncode != 0
+
+        # R13: two windows whose per-window medians are 20 ms and 500 ms (avg
+        # 260 ms), while combined quick-success latencies [10, 20, 30, 500] ms
+        # have median 30 ms and slow fraction 2/42.
+        split_dir = tmp_path / "split_windows"
+        split_dir.mkdir()
+        (split_dir / "window-1.json").write_text(json.dumps([
+            {"httpRequest": {"status": 200, "latency": "0.010s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
+            {"httpRequest": {"status": 200, "latency": "0.020s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
+            {"httpRequest": {"status": 200, "latency": "0.030s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
+        ]), encoding="utf-8")
+        (split_dir / "window-2.json").write_text(json.dumps([
+            {"httpRequest": {"status": 200, "latency": "0.500s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
+            {"httpRequest": {"status": 200, "latency": "1.200s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
+            {"httpRequest": {"status": 200, "latency": "1.500s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
+        ]), encoding="utf-8")
+        combined = subprocess.run(  # noqa: S603
+            [bash, "-c", split_block],
+            cwd=split_dir, capture_output=True, text=True, check=False,
+        )
+        assert combined.returncode == 0, combined.stderr
+        comb_out = json.loads(combined.stdout)
+        assert comb_out["rows"] == 6
+        assert comb_out["quick_median_ms"] == 30
+        assert comb_out["slow"] == 2
+        assert comb_out["all"] == 42
+        # Any individual window reaching the limit fails closed.
+        trunc_split = subprocess.run(  # noqa: S603
+            [bash, "-c", split_block.replace(">= 100000", ">= 3")],
+            cwd=split_dir, capture_output=True, text=True, check=False,
+        )
+        assert trunc_split.returncode != 0
+
+    # R7: execute pending-pack snapshot and primary-key wait across > 1,000 rows
+    # (spanning 3 pages of 500) so a pack hidden behind 1,000 newer packs is
+    # still captured and waited on until work_done_at is set.
+    assert "does not record when it was won" in flat_step5
+    assert "among those pending after the day's end" in flat_step5
+    counted_blocks = [textwrap.dedent(b) for b in _counted_day_blocks()]
+    pending_snap_block = counted_blocks[4]
+    pending_wait_block = counted_blocks[5]
+    reconcile_block = counted_blocks[6]
+    wires_block = counted_blocks[7]
+
+    pend_dir = tmp_path / "pending_wait"
+    pend_dir.mkdir()
+    pend_bin = pend_dir / "bin"
+    pend_bin.mkdir()
+    # 1,050 pending packs; the last one is ws-0001049, hidden past 1,000 rows.
+    all_pending = [[f"ws-{i:07d}", "lease-made-up", i + 1] for i in range(1050)]
+    pend_state = pend_dir / "state.json"
+    pend_state.write_text(json.dumps({"pending": all_pending, "done_count": 1049, "quarantine": []}), encoding="utf-8")
+    (pend_bin / "gcloud").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, re, sys\n"
+        "sql = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--sql='))\n"
+        "state = json.loads(open(os.environ['PEND_STATE'], encoding='utf-8').read())\n"
+        "if 'tr_lease_quarantine' in sql:\n"
+        "    rows = state['quarantine']\n"
+        "    print(json.dumps({'metadata': {'rowType': {'fields': ["
+        "{'name': 'authorization_id'}, {'name': 'reason'}, {'name': 'quarantined_at'}"
+        "]}}, 'rows': rows}) if rows else '{}')\n"
+        "elif 'tr_lease_winners_by_work' in sql:\n"
+        "    limit = int(re.search(r'LIMIT (\\d+)', sql).group(1))\n"
+        "    m = re.search(r\"workspace_id > '([^']+)'\", sql)\n"
+        "    items = state['pending']\n"
+        "    if m:\n"
+        "        after_ws = m.group(1)\n"
+        "        after_lease = re.search(r\"lease_id > '([^']+)'\", sql).group(1)\n"
+        "        after_ver = int(re.search(r'commit_version > (\\d+)', sql).group(1))\n"
+        "        items = [k for k in items if (k[0], k[1], k[2]) > (after_ws, after_lease, after_ver)]\n"
+        "    page = items[:limit]\n"
+        "    print(json.dumps({'metadata': {'rowType': {'fields': ["
+        "{'name': 'workspace_id'}, {'name': 'lease_id'}, {'name': 'commit_version'}"
+        "]}}, 'rows': [[ws, l, str(v)] for ws, l, v in page]}))\n"
+        "else:\n"
+        "    asked = {(m.group(1), m.group(2), int(m.group(3))) for m in re.finditer("
+        "r\"workspace_id = '([^']+)' AND lease_id = '([^']+)' AND commit_version = (\\d+)\", sql)}\n"
+        "    done_set = {tuple(k) for k in state['pending'][:state['done_count']]}\n"
+        "    rows = [[ws, l, str(v), '2026-12-24T00:00:05Z' if (ws, l, v) in done_set else None] "
+        "for ws, l, v in sorted(asked)]\n"
+        "    print(json.dumps({'metadata': {'rowType': {'fields': ["
+        "{'name': 'workspace_id'}, {'name': 'lease_id'}, {'name': 'commit_version'}, {'name': 'work_done_at'}"
+        "]}}, 'rows': rows}))\n",
         encoding="utf-8",
     )
-    (stub_bin / "gcloud").chmod(0o755)
-    served_block = _counted_day_blocks()[1]
-    served_run = subprocess.run(  # noqa: S603
-        [shutil.which("bash") or "/bin/bash", "-c", served_block],
-        cwd=tmp_path,
-        env={**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}"},
-        capture_output=True,
-        text=True,
-        check=False,
+    (pend_bin / "gcloud").chmod(0o755)
+    pend_env = {**os.environ, "PATH": f"{pend_bin}:{os.environ['PATH']}", "PEND_STATE": str(pend_state)}
+
+    snap_run = subprocess.run(  # noqa: S603
+        [bash, "-c", pending_snap_block],
+        cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
     )
-    assert served_run.returncode != 0
+    assert snap_run.returncode == 0, snap_run.stdout + snap_run.stderr
+    assert json.loads(snap_run.stdout)["pending_snapshot"] == 1050
+    saved_keys = json.loads((pend_dir / "pending_packs.json").read_text(encoding="utf-8"))
+    assert len(saved_keys) == 1050 and saved_keys[-1] == ["ws-0001049", "lease-made-up", 1050]
 
-    # R2 / Finding 12: hourly query checks truncation against 100,000 and fails
-    # when truncated.
-    step5_blocks = re.findall(r"```bash\n(.*?)```", step5, flags=re.S)
-    hourly_block = next(b for b in step5_blocks if "--limit=100000" in b)
-    assert "truncated: ($rows >= 100000)" in hourly_block
-    jq_program = shlex.split(hourly_block[hourly_block.index("| jq") + 2 : hourly_block.rindex(")")])[1]
-    if shutil.which("jq"):
-        ok_jq = subprocess.run(  # noqa: S603
-            ["jq", jq_program],  # noqa: S607
-            input=json.dumps([
-                {"httpRequest": {"status": 200, "latency": "0.100s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}}
-            ]),
-            capture_output=True, text=True, check=False,
-        )
-        assert ok_jq.returncode == 0, ok_jq.stderr
-        parsed_jq = json.loads(ok_jq.stdout)
-        assert parsed_jq["rows"] == 1 and parsed_jq["truncated"] is False
-        # Lower limit in the extracted jq program to 1 to verify truncation fails closed.
-        trunc_jq = subprocess.run(  # noqa: S603
-            ["jq", jq_program.replace(">= 100000", ">= 1")],  # noqa: S607
-            input=json.dumps([
-                {"httpRequest": {"status": 200, "latency": "0.100s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}}
-            ]),
-            capture_output=True, text=True, check=False,
-        )
-        assert trunc_jq.returncode != 0
+    wait_not_done = subprocess.run(  # noqa: S603
+        [bash, "-c", pending_wait_block],
+        cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
+    )
+    assert wait_not_done.returncode == 1
+    wait_out = json.loads(wait_not_done.stdout)
+    assert wait_out["checked"] == 1050 and wait_out["still_pending"] == 1
+    assert wait_out["pending_sample"] == [["ws-0001049", "lease-made-up", 1050]]
 
-    # R5 / Finding 14: execute the runbook's reconciliation script against stub
-    # gcloud for both a clean day and a day with a missing/unexpected origin.
-    reconcile_block = _counted_day_blocks()[5]
-    reconcile_py = reconcile_block.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
-    reconcile_py = "\n".join(line[3:] if line.startswith("   ") else line for line in reconcile_py.splitlines())
+    # Once the 1,050th pack has work_done_at set and quarantine is empty, wait exits 0.
+    pend_state.write_text(json.dumps({"pending": all_pending, "done_count": 1050, "quarantine": []}), encoding="utf-8")
+    wait_done = subprocess.run(  # noqa: S603
+        [bash, "-c", pending_wait_block],
+        cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
+    )
+    assert wait_done.returncode == 0, wait_done.stdout + wait_done.stderr
+    assert json.loads(wait_done.stdout)["still_pending"] == 0
+
+    # Any quarantined settle still holds step 11 (exits 1).
+    pend_state.write_text(
+        json.dumps({"pending": all_pending, "done_count": 1050, "quarantine": [["gwa-q-1", "row_missing", "2026-12-23T12:00:00Z"]]}),
+        encoding="utf-8",
+    )
+    wait_quar = subprocess.run(  # noqa: S603
+        [bash, "-c", pending_wait_block],
+        cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
+    )
+    assert wait_quar.returncode == 1 and json.loads(wait_quar.stdout)["quarantined"] == 1
+
+    # R5 + R8 + R9: execute the runbook's reconciliation block against stub
+    # gcloud for a clean day including a 23:59:59 winner finishing at 00:00:01
+    # (no upper bound on work_done_at), bad origins, and duplicate winners.
     rec_dir = tmp_path / "reconcile"
     rec_dir.mkdir()
     (rec_dir / "apart.txt").write_text("gwa-apart-1\n", encoding="utf-8")
@@ -1152,6 +1400,8 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "#!/usr/bin/env python3\n"
         "import json, os, sys\n"
         "sql = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--sql='))\n"
+        "with open(os.environ['REC_SQL_LOG'], 'a', encoding='utf-8') as log:\n"
+        "    log.write(sql + '\\n')\n"
         "data = json.loads(open(os.environ['REC_DATA'], encoding='utf-8').read())\n"
         "if 'tr_lease_winners' in sql:\n"
         "    print(json.dumps(data['packs']))\n"
@@ -1168,13 +1418,23 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
             {"a": "gwa-unmarked-1", "kind": "settle", "work": {"origin": "async_v1"}},
         ],
     })
+    post_midnight_pack = json.dumps({
+        "v": 1,
+        "winners": [
+            {"a": "gwa-after-midnight", "kind": "settle", "work": {"origin": "async_v1"}},
+        ],
+    })
     clean_data = {
         "packs": {
             "metadata": {"rowType": {"fields": [
                 {"name": "workspace_id"}, {"name": "lease_id"}, {"name": "commit_version"},
                 {"name": "work_done_at"}, {"name": "pack_json"},
             ]}},
-            "rows": [["ws-made-up", "lease-1", "1", "2026-12-23T01:00:00Z", clean_pack]],
+            "rows": [
+                ["ws-made-up", "lease-1", "1", "2026-12-23T01:00:00Z", clean_pack],
+                # R8: settle won at 23:59:59 whose work finished at 00:00:01.
+                ["ws-made-up", "lease-1", "2", "2026-12-24T00:00:01Z", post_midnight_pack],
+            ],
         },
         "auths": {
             "metadata": {"rowType": {"fields": [
@@ -1185,43 +1445,293 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
                 ["gwa-marked-1", "settle", True, "settled", ["async_v1"]],
                 ["gwa-marked-2", "settle", True, "settled", ["older"]],
                 ["gwa-unmarked-1", None, True, "settled", None],
+                ["gwa-after-midnight", "settle", True, "settled", ["async_v1"]],
                 ["gwa-apart-1", "settle", True, "settled", ["sync"]],
             ],
         },
     }
     rec_data = rec_dir / "data.json"
+    rec_sql_log = rec_dir / "sql.log"
     rec_data.write_text(json.dumps(clean_data), encoding="utf-8")
     rec_env = {
         **os.environ,
         "PATH": f"{rec_bin}:{os.environ['PATH']}",
-        "DAY_START": "2026-12-23T00:00:00Z",
-        "DAY_END": "2026-12-24T00:00:00Z",
         "REC_DATA": str(rec_data),
+        "REC_SQL_LOG": str(rec_sql_log),
     }
     ok_rec = subprocess.run(  # noqa: S603
-        [sys.executable, "-c", reconcile_py],
+        [bash, "-c", reconcile_block],
         cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
     )
     assert ok_rec.returncode == 0, ok_rec.stdout + ok_rec.stderr
     rec_out = json.loads(ok_rec.stdout)
-    assert rec_out["marked_winners_by_origin"] == {"async_v1": 1, "older": 1}
+    assert rec_out["marked_winners_by_origin"] == {"async_v1": 2, "older": 1}
     assert rec_out["unmarked_winners"] == 1
     assert rec_out["problem_count"] == 0
+    # R8: verify the SQL query has no upper bound on work_done_at.
+    pack_sql = rec_sql_log.read_text(encoding="utf-8").splitlines()[0]
+    assert "work_done_at >= TIMESTAMP '2026-12-23T00:00:00Z'" in pack_sql
+    assert "work_done_at <" not in pack_sql
 
     # A marked winner with missing settle_origins or unexpected "edge" origin fails.
     bad_data = json.loads(json.dumps(clean_data))
     bad_data["auths"]["rows"][0][4] = ["edge"]
     rec_data.write_text(json.dumps(bad_data), encoding="utf-8")
     bad_rec = subprocess.run(  # noqa: S603
-        [sys.executable, "-c", reconcile_py],
+        [bash, "-c", reconcile_block],
         cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
     )
     assert bad_rec.returncode == 1
     assert json.loads(bad_rec.stdout)["problem_count"] == 2  # unexpected edge + origin != pack
 
+    # R9 / Finding 9: two packs reporting "older" then "async_v1" for the same
+    # authorization must fail (never overwrite the first winner), and two packs
+    # with the SAME origin must also fail as a duplicate winner.
+    dup_conflict = json.loads(json.dumps(clean_data))
+    dup_conflict["packs"]["rows"] = [
+        ["ws-made-up", "lease-1", "1", "2026-12-23T01:00:00Z", json.dumps({
+            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "older"}}],
+        })],
+        ["ws-made-up", "lease-1", "2", "2026-12-23T01:05:00Z", json.dumps({
+            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1"}}],
+        })],
+    ]
+    rec_data.write_text(json.dumps(dup_conflict), encoding="utf-8")
+    dup_conflict_res = subprocess.run(  # noqa: S603
+        [bash, "-c", reconcile_block],
+        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
+    )
+    assert dup_conflict_res.returncode == 1
+    dup_conflict_out = json.loads(dup_conflict_res.stdout)
+    assert dup_conflict_out["problem_count"] == 2
+    assert any("duplicate winner" in p for p in dup_conflict_out["problems"])
+    assert any("row origin 'async_v1' != pack origin 'older'" in p for p in dup_conflict_out["problems"])
+
+    dup_same = json.loads(json.dumps(clean_data))
+    dup_same["packs"]["rows"] = [
+        ["ws-made-up", "lease-1", "1", "2026-12-23T01:00:00Z", json.dumps({
+            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1"}}],
+        })],
+        ["ws-made-up", "lease-1", "2", "2026-12-23T01:05:00Z", json.dumps({
+            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1"}}],
+        })],
+    ]
+    rec_data.write_text(json.dumps(dup_same), encoding="utf-8")
+    dup_same_res = subprocess.run(  # noqa: S603
+        [bash, "-c", reconcile_block],
+        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
+    )
+    assert dup_same_res.returncode == 1
+    dup_same_out = json.loads(dup_same_res.stdout)
+    assert dup_same_out["problem_count"] == 1
+    assert any("duplicate winner" in p for p in dup_same_out["problems"])
+
+    # R11 / Finding 11: Monitoring reads follow nextPageToken across pages and
+    # include series from every page (both rollback check and ceiling check).
+    ceiling_block = next(b for b in step5_blocks if "backend_request_count" in b)
+    rollback_block = next(b for b in step6_blocks if "instance_count" in b)
+    if shutil.which("jq"):
+        mon_dir = tmp_path / "monitoring_pages"
+        mon_dir.mkdir()
+        mon_bin = mon_dir / "bin"
+        mon_bin.mkdir()
+        (mon_bin / "gcloud").write_text(
+            "#!/usr/bin/env bash\n"
+            'if [ "$1" = "auth" ]; then echo "stub-token"; exit 0; fi\n'
+            'if [ "$1" = "run" ]; then echo "100% trusted-router-02000-new"; exit 0; fi\n'
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        (mon_bin / "gcloud").chmod(0o755)
+        (mon_bin / "curl").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "args = ' '.join(sys.argv[1:])\n"
+            "is_page2 = 'pageToken=tok-page-2' in args\n"
+            "if 'instance_count' in args:\n"
+            "    if not is_page2:\n"
+            "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'trusted-router-02000-new'}}, 'points': [{'value': {'int64Value': '2'}}]}], 'nextPageToken': 'tok-page-2'}))\n"
+            "    else:\n"
+            "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'europe-west4', 'revision_name': 'trusted-router-01999-old'}}, 'points': [{'value': {'int64Value': '3'}}]}]}))\n"
+            "else:\n"
+            "    if not is_page2:\n"
+            "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '1200'}}]}], 'nextPageToken': 'tok-page-2'}))\n"
+            "    else:\n"
+            "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '7500'}}]}]}))\n",
+            encoding="utf-8",
+        )
+        (mon_bin / "curl").chmod(0o755)
+        mon_env = {**os.environ, "PATH": f"{mon_bin}:{os.environ['PATH']}"}
+
+        rb_ok = subprocess.run(  # noqa: S603
+            [bash, "-c", rollback_block],
+            cwd=mon_dir, env=mon_env, capture_output=True, text=True, check=False,
+        )
+        assert rb_ok.returncode == 0, rb_ok.stdout + rb_ok.stderr
+        rb_json_start = rb_ok.stdout.index("[")
+        rb_series = json.loads(rb_ok.stdout[rb_json_start:])
+        assert rb_series == [
+            {"region": "us-central1", "revision": "trusted-router-02000-new", "latest_instances": 2},
+            {"region": "europe-west4", "revision": "trusted-router-01999-old", "latest_instances": 3},
+        ]
+
+        ceil_ok = subprocess.run(  # noqa: S603
+            [bash, "-c", ceiling_block],
+            cwd=mon_dir, env=mon_env, capture_output=True, text=True, check=False,
+        )
+        assert ceil_ok.returncode == 0, ceil_ok.stdout + ceil_ok.stderr
+        assert ceil_ok.stdout.strip() == "7500"
+
+    # R10 / Finding 10: every read block in Step 5 and Step 6 must exit nonzero
+    # and print nothing that looks like a result when a read stub emits valid
+    # partial output and exits 1.
+    def _run_failing_read(
+        name: str,
+        block: str,
+        *,
+        gcloud_body: str,
+        curl_body: str | None = None,
+        prep: dict[str, str] | None = None,
+    ) -> None:
+        sub = tmp_path / f"fail_{name}"
+        sub.mkdir()
+        sbin = sub / "bin"
+        sbin.mkdir()
+        (sbin / "gcloud").write_text(gcloud_body, encoding="utf-8")
+        (sbin / "gcloud").chmod(0o755)
+        if curl_body is not None:
+            (sbin / "curl").write_text(curl_body, encoding="utf-8")
+            (sbin / "curl").chmod(0o755)
+        for fname, content in (prep or {}).items():
+            (sub / fname).write_text(content, encoding="utf-8")
+        res = subprocess.run(  # noqa: S603
+            [bash, "-c", block],
+            cwd=sub,
+            env={**os.environ, "PATH": f"{sbin}:{os.environ['PATH']}"},
+            capture_output=True, text=True, check=False,
+        )
+        assert res.returncode != 0, (name, res.stdout, res.stderr)
+        assert res.stdout.strip() == "", (name, res.stdout)
+
+    _run_failing_read(
+        "settles_log",
+        counted_blocks[0],
+        gcloud_body='#!/usr/bin/env bash\nprintf "tr-fastpath-19\\t2026-12-23T00:01:00Z\\tfastpath edge settles total: metric=edge_settles process=a1 last=0 at_ms=1 totals={}\\n"\nexit 1\n',
+    )
+    _run_failing_read(
+        "served_instances_list",
+        counted_blocks[1],
+        gcloud_body=(
+            "#!/usr/bin/env bash\n"
+            'if [ "$1" = "compute" ]; then printf "addr-19\\ttr-fastpath-19\\n"; exit 1; fi\n'
+            'printf "addr-19\\t2026-12-23T00:00:01Z\\n"; exit 0\n'
+        ),
+    )
+    _run_failing_read(
+        "served_logging_read",
+        counted_blocks[1],
+        gcloud_body=(
+            "#!/usr/bin/env bash\n"
+            'if [ "$1" = "compute" ]; then printf "addr-19\\ttr-fastpath-19\\n"; exit 0; fi\n'
+            'printf "addr-19\\t2026-12-23T00:00:01Z\\n"; exit 1\n'
+        ),
+    )
+    _run_failing_read(
+        "hourly_gate",
+        hourly_block,
+        gcloud_body=(
+            "#!/usr/bin/env bash\n"
+            'printf \'[{"httpRequest":{"status":200,"latency":"0.100s"},"jsonPayload":{"statusDetails":"response_sent_by_backend"}}]\\n\'\n'
+            "exit 1\n"
+        ),
+    )
+    _run_failing_read(
+        "wires_log",
+        wires_block,
+        gcloud_body=(
+            "#!/usr/bin/env bash\n"
+            'printf \'fastpath edge settles: arrived=10 wires={"async_v1":10}\\n\'\n'
+            "exit 1\n"
+        ),
+    )
+    _run_failing_read(
+        "pending_snapshot",
+        pending_snap_block,
+        gcloud_body='#!/usr/bin/env bash\nprintf \'{"metadata":{"rowType":{"fields":[{"name":"workspace_id"},{"name":"lease_id"},{"name":"commit_version"}]}},"rows":[["ws-made-up","lease-1","1"]]}\\n\'\nexit 1\n',
+    )
+    assert not (tmp_path / "fail_pending_snapshot" / "pending_packs.json").exists()
+    _run_failing_read(
+        "pending_wait",
+        pending_wait_block,
+        prep={"pending_packs.json": json.dumps([["ws-made-up", "lease-1", 1]])},
+        gcloud_body='#!/usr/bin/env bash\nprintf \'{"metadata":{"rowType":{"fields":[{"name":"workspace_id"},{"name":"lease_id"},{"name":"commit_version"},{"name":"work_done_at"}]}},"rows":[["ws-made-up","lease-1","1","2026-12-24T00:00:05Z"]]}\\n\'\nexit 1\n',
+    )
+    _run_failing_read(
+        "reconcile",
+        reconcile_block,
+        gcloud_body='#!/usr/bin/env bash\nprintf \'{}\\n\'\nexit 1\n',
+    )
+    _run_failing_read(
+        "rollback_describe",
+        rollback_block,
+        gcloud_body=(
+            "#!/usr/bin/env bash\n"
+            'if [ "$1" = "run" ]; then echo "100% trusted-router-02000-new"; exit 1; fi\n'
+            'echo "stub-token"; exit 0\n'
+        ),
+        curl_body='#!/usr/bin/env bash\necho \'{"timeSeries":[]}\'\nexit 0\n',
+    )
+    _run_failing_read(
+        "rollback_token",
+        rollback_block,
+        gcloud_body=(
+            "#!/usr/bin/env bash\n"
+            'if [ "$1" = "run" ]; then echo "100% trusted-router-02000-new"; exit 0; fi\n'
+            'echo "stub-token"; exit 1\n'
+        ),
+        curl_body='#!/usr/bin/env bash\necho \'{"timeSeries":[]}\'\nexit 0\n',
+    )
+    _run_failing_read(
+        "rollback_monitoring_page2",
+        rollback_block,
+        gcloud_body=(
+            "#!/usr/bin/env bash\n"
+            'if [ "$1" = "run" ]; then echo "100% trusted-router-02000-new"; exit 0; fi\n'
+            'echo "stub-token"; exit 0\n'
+        ),
+        curl_body=(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "args = ' '.join(sys.argv[1:])\n"
+            "if 'pageToken=tok-2' in args:\n"
+            "    print(json.dumps({'timeSeries': []}))\n"
+            "    sys.exit(1)\n"
+            "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n"
+        ),
+    )
+    _run_failing_read(
+        "ceiling_token",
+        ceiling_block,
+        gcloud_body='#!/usr/bin/env bash\necho "stub-token"\nexit 1\n',
+        curl_body='#!/usr/bin/env bash\necho \'{"timeSeries":[]}\'\nexit 0\n',
+    )
+    _run_failing_read(
+        "ceiling_monitoring_page2",
+        ceiling_block,
+        gcloud_body='#!/usr/bin/env bash\necho "stub-token"\nexit 0\n',
+        curl_body=(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "args = ' '.join(sys.argv[1:])\n"
+            "if 'pageToken=tok-2' in args:\n"
+            "    print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '100'}}]}]}))\n"
+            "    sys.exit(1)\n"
+            "print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '100'}}]}], 'nextPageToken': 'tok-2'}))\n"
+        ),
+    )
+
     # R6 / Finding 16: rollback references only existing sections, documents
     # revision instance counting, and names existing route tests.
-    step6 = section[section.index("### 6. The way back") :]
     assert "Marking settles" not in step6
     assert "Stopping, and going back" not in step6
     headings = {m.group(1).strip() for m in re.finditer(r"^#{2,4}\s+(.+)$", full_doc, flags=re.M)}
@@ -1232,6 +1742,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     ):
         assert ref in step6 and ref in headings, ref
     assert "run.googleapis.com/container/instance_count" in step6
+    assert "nextPageToken" in step6
     assert "(set -o pipefail;" in step6
     repo_root = RUNBOOK.parents[2]
     for rel_path, fn_name in (

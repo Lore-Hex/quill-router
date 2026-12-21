@@ -86,8 +86,10 @@ usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON [OVERLAP_JSON]
        billing_5xx_lease_headroom.py --line-cutoff REQUESTS_JSON CUTOFF
        billing_5xx_lease_headroom.py --edge-cutoff EDGE_JSON CUTOFF
        billing_5xx_lease_headroom.py --edge-traces EDGE_JSON [CHUNK_SIZE]
+       billing_5xx_lease_headroom.py --union-cloud-run REVISION EDGE_CR_JSON [CANDIDATE_JSON ...]
        billing_5xx_lease_headroom.py --edge-5xx EDGE_JSON CLOUD_RUN_JSON [REVISION [OVERLAP_LB_JSON]]
        billing_5xx_lease_headroom.py --candidate-503s CLOUD_RUN_JSON REVISION CUTOFF [EDGE_JSON [OVERLAP_LB_JSON]]
+       billing_5xx_lease_headroom.py --candidate-overlap-503s CLOUD_RUN_JSON REVISION CUTOFF [EDGE_JSON [OVERLAP_LB_JSON]]
        billing_5xx_lease_headroom.py --keep-seen SEEN_JSON NEW_JSON
        billing_5xx_lease_headroom.py --unconfirmed REQUESTS_JSON LINES_JSON OVERLAP_JSON CUTOFF SEEN_JSON
   REQUESTS_JSON:  gcloud logging read --format=json of the authorize,
@@ -458,14 +460,18 @@ def _match_edge_5xx(
     eligible_edge_sent: list[tuple[int, str, int, tuple[int, int]]] = []
     lb_by_trace: dict[str, list[tuple[int, tuple[int, int] | None]]] = {}
     overlap_untraced_windows: list[tuple[int, int] | None] = []
+    unreadable_traces: set[str] = set()
 
     for index, entry in enumerate(edge_entries):
         backend = backend_service_name(entry)
         details = status_details(entry)
         trace = request_trace(entry)
+        status = request_status(entry)
         window = request_window_ns(entry)
         if trace is not None:
             lb_by_trace.setdefault(trace, []).append((index, window))
+            if status is None or window is None:
+                unreadable_traces.add(trace)
         if backend == CONTROL_TERMINAL_C1_BACKEND:
             if details != EDGE_BACKEND_SENT:
                 balancer_failures.append(entry)
@@ -474,7 +480,6 @@ def _match_edge_5xx(
             balancer_failures.append(entry)
             continue
         edge_sent_indices.append(index)
-        status = request_status(entry)
         path = request_path(entry)
         if (
             backend not in {EDGE_BACKEND, None}
@@ -489,15 +494,17 @@ def _match_edge_5xx(
 
     for offset, entry in enumerate(overlap_lb_entries):
         trace = request_trace(entry)
+        status = request_status(entry)
         window = request_window_ns(entry)
         if trace is not None:
             lb_by_trace.setdefault(trace, []).append((len(edge_entries) + offset, window))
+            if status is None or window is None:
+                unreadable_traces.add(trace)
         else:
-            overlap_untraced_windows.append(window)
+            overlap_untraced_windows.append(None if status is None else window)
 
     candidate_failures: list[dict[str, Any]] = []
-    cr_by_trace: dict[str, list[tuple[int, int | None, tuple[int, int]]]] = {}
-    cr_ambiguous_traces: set[str] = set()
+    cr_by_trace: dict[str, list[tuple[int, int, tuple[int, int]]]] = {}
     for cr_idx, entry in enumerate(cloud_run_entries):
         resource = entry.get("resource")
         if resource is not None:
@@ -520,15 +527,15 @@ def _match_edge_5xx(
         if path is not None and path != SETTLE_UNVERSIONED_PATH:
             continue
         window = request_window_ns(entry)
-        if path is None or window is None:
-            cr_ambiguous_traces.add(trace)
+        if path is None or status is None or window is None:
+            unreadable_traces.add(trace)
             continue
         cr_by_trace.setdefault(trace, []).append((cr_idx, status, window))
 
     matched_edge: set[int] = set()
     matched_cr: set[int] = set()
     for edge_idx, trace, edge_status, (edge_start, edge_end) in eligible_edge_sent:
-        if trace in cr_ambiguous_traces:
+        if trace in unreadable_traces:
             continue
         contained = [
             (cr_idx, cr_status, cr_window)
@@ -599,18 +606,60 @@ def pair_edge_5xx(
     return balancer_failures, edge_own_failures, passed_on
 
 
-def candidate_503s(
+def _cloud_run_entry_key(
+    entry: dict[str, Any],
+    candidate_revision: str,
+    *,
+    from_candidate_read: bool,
+) -> tuple[str, str]:
+    if not from_candidate_read:
+        resource = entry.get("resource")
+        if resource is not None and (
+            not isinstance(resource, dict) or resource.get("type") != "cloud_run_revision"
+        ):
+            return ("__other__", json.dumps(entry, sort_keys=True))
+    rev = revision_name(entry)
+    rev_key = candidate_revision if (rev is None or rev == candidate_revision) else rev
+    body = {key: value for key, value in entry.items() if key != "resource"}
+    return (rev_key, json.dumps(body, sort_keys=True))
+
+
+def union_cloud_run(
+    edge_cr_entries: Sequence[dict[str, Any]],
+    candidate_entry_sets: Sequence[Sequence[dict[str, Any]]],
+    candidate_revision: str,
+) -> list[dict[str, Any]]:
+    """Return the union of Cloud Run entries from by-trace reads and candidate
+    reads without double-counting a candidate entry whose only difference
+    across reads is the resource field."""
+    by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for entry in edge_cr_entries:
+        key = _cloud_run_entry_key(entry, candidate_revision, from_candidate_read=False)
+        by_key.setdefault(key, []).append(entry)
+    for candidate_entries in candidate_entry_sets:
+        seen_in_set: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for entry in candidate_entries:
+            key = _cloud_run_entry_key(entry, candidate_revision, from_candidate_read=True)
+            seen_in_set.setdefault(key, []).append(entry)
+        for key, entries in seen_in_set.items():
+            existing = by_key.setdefault(key, [])
+            if len(entries) > len(existing):
+                existing.extend(entries[len(existing) :])
+    return [entry for entries in by_key.values() for entry in entries]
+
+
+def _partition_candidate_503s(
     cloud_run_entries: list[dict[str, Any]],
     candidate_revision: str,
     cutoff: str,
     *,
     edge_entries: Sequence[dict[str, Any]] = (),
     overlap_lb_entries: Sequence[dict[str, Any]] = (),
-) -> list[dict[str, Any]]:
-    """Return settle 503 entries from cloud_run_entries belonging to
-    candidate_revision (or missing revision_name) that either started at or
-    before cutoff or excused an edge entry (whatever their start time),
-    normalized to the candidate 503 read schema."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split candidate (or missing-revision) 503 entries into promoted entries
+    (started at or before cutoff, missing a parseable start, or excused an edge
+    entry) and unpromoted post-cutoff entries (which still take part in mark
+    ambiguity)."""
     cutoff_ns = parse_timestamp_ns(cutoff)
     if cutoff_ns is None:
         raise ValueError(f"invalid cutoff: {cutoff!r}")
@@ -622,7 +671,8 @@ def candidate_503s(
             candidate_revision=candidate_revision,
             overlap_lb_entries=overlap_lb_entries,
         )
-    found: list[dict[str, Any]] = []
+    promoted: list[dict[str, Any]] = []
+    overlap_only: list[dict[str, Any]] = []
     for cr_idx, entry in enumerate(cloud_run_entries):
         resource = entry.get("resource")
         if resource is not None:
@@ -633,11 +683,55 @@ def candidate_503s(
         rev = revision_name(entry)
         if rev is not None and rev != candidate_revision:
             continue
+        normalized = {key: value for key, value in entry.items() if key != "resource"}
         start_ns = parse_timestamp_ns(entry.get("timestamp"))
         if cr_idx not in matched_cr and start_ns is not None and start_ns > cutoff_ns:
-            continue
-        found.append({key: value for key, value in entry.items() if key != "resource"})
-    return found
+            overlap_only.append(normalized)
+        else:
+            promoted.append(normalized)
+    return promoted, overlap_only
+
+
+def candidate_503s(
+    cloud_run_entries: list[dict[str, Any]],
+    candidate_revision: str,
+    cutoff: str,
+    *,
+    edge_entries: Sequence[dict[str, Any]] = (),
+    overlap_lb_entries: Sequence[dict[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Return candidate (or missing-revision) 503 entries from
+    cloud_run_entries that either started at or before cutoff or excused an
+    edge entry (whatever their start time), normalized to the candidate 503
+    read schema."""
+    return _partition_candidate_503s(
+        cloud_run_entries,
+        candidate_revision,
+        cutoff,
+        edge_entries=edge_entries,
+        overlap_lb_entries=overlap_lb_entries,
+    )[0]
+
+
+def candidate_overlap_503s(
+    cloud_run_entries: list[dict[str, Any]],
+    candidate_revision: str,
+    cutoff: str,
+    *,
+    edge_entries: Sequence[dict[str, Any]] = (),
+    overlap_lb_entries: Sequence[dict[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Return post-cutoff candidate (or missing-revision) 503 entries from
+    cloud_run_entries that were not promoted into candidate_503s, normalized
+    to the candidate 503 read schema so they still take part in mark
+    ambiguity."""
+    return _partition_candidate_503s(
+        cloud_run_entries,
+        candidate_revision,
+        cutoff,
+        edge_entries=edge_entries,
+        overlap_lb_entries=overlap_lb_entries,
+    )[1]
 
 
 def merge(seen: list[dict[str, Any]], new: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -665,8 +759,11 @@ def _sole_marks(
     # pre-cutoff edge entry) can also appear in the post-cutoff overlap read;
     # subtract entries already in requests so it does not make its own mark
     # look ambiguous.
-    request_counts = Counter(json.dumps(entry, sort_keys=True) for entry in requests)
-    overlap_counts = Counter(json.dumps(entry, sort_keys=True) for entry in overlapping)
+    def _candidate_body(entry: dict[str, Any]) -> str:
+        return json.dumps({key: value for key, value in entry.items() if key != "resource"}, sort_keys=True)
+
+    request_counts = Counter(_candidate_body(entry) for entry in requests)
+    overlap_counts = Counter(_candidate_body(entry) for entry in overlapping)
     overlaps: list[tuple[str | None, str | None, int | None, int | None]] = []
     for text in (overlap_counts - request_counts).elements():
         entry = json.loads(text)
@@ -831,13 +928,23 @@ def main(argv: list[str]) -> int:
             print(f"unreadable gate input: {exc}", file=sys.stderr)
             return 2
         return 0
-    if len(argv) in {5, 6, 7} and argv[1] == "--candidate-503s":
+    if len(argv) >= 4 and argv[1] == "--union-cloud-run":
+        try:
+            edge_cr_entries = _load(argv[3])
+            candidate_sets = [_load(path) for path in argv[4:]]
+            print(json.dumps(union_cloud_run(edge_cr_entries, candidate_sets, argv[2])))
+        except (OSError, ValueError) as exc:
+            print(f"unreadable gate input: {exc}", file=sys.stderr)
+            return 2
+        return 0
+    if len(argv) in {5, 6, 7} and argv[1] in {"--candidate-503s", "--candidate-overlap-503s"}:
         try:
             edge_entries = _load(argv[5]) if len(argv) >= 6 else []
             overlap_lb_entries = _load(argv[6]) if len(argv) == 7 else []
+            picker = candidate_503s if argv[1] == "--candidate-503s" else candidate_overlap_503s
             print(
                 json.dumps(
-                    candidate_503s(
+                    picker(
                         _load(argv[2]),
                         argv[3],
                         argv[4],
