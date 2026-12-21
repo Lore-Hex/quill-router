@@ -31,7 +31,15 @@ def vectors() -> Any:
 
 
 def test_the_rows_that_python_takes_are_the_ones_that_the_auditor_is_held_to(vectors: Any) -> None:
-    assert (TESTDATA / "marked_rows_v1.json").read_text(encoding="utf-8") == vectors.render()
+    text = (TESTDATA / "marked_rows_v1.json").read_text(encoding="utf-8")
+    assert text == vectors.render()
+    both = [case for case in json.loads(text) if case["name"] == "both marks"]
+    assert len(both) == 1
+    assert both[0]["columns"]["lease_mark"] == "settle,hb"
+    payload = json.loads(both[0]["payload"])
+    assert payload["lease_mark"] == "settle,hb" and payload["heartbeat_seq"] == 0
+    for field in ("heartbeat_at", "heartbeat_hash", "started_at", "selected_endpoint_id", "delivered_usage"):
+        assert field not in payload
 
 
 @pytest.mark.parametrize("beats", [{}, {
@@ -99,7 +107,7 @@ def test_a_row_as_an_authorize_writes_it_is_taken(vectors: Any, row: dict[str, A
     row = {**row, "lease_id": "a-lease",
            "created_at": dt.datetime.fromtimestamp(row["created_at_us"] / 1_000_000, tz=dt.UTC)}
     read = read_gateway_authorization(vectors._OneRow(row), param_types, row["authorization_id"])
-    assert read is not None and read.lease_mark == "settle"
+    assert read is not None and read.lease_mark == row["lease_mark"] and read.lease_mark in {"settle", "settle,hb"}
     assert billing_pricing_snapshot(read) is not None  # as a mark asks (services/fastpath_marks.py)
     served: Any = SimpleNamespace(usage_type=UsageType.CREDITS, model=read.model_id, provider=read.provider,
                                   total_cost_microdollars=3)

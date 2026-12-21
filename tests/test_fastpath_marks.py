@@ -64,8 +64,16 @@ def _authorization(number: int = 0, **changes: Any) -> GatewayAuthorization:
     return GatewayAuthorization(**{**facts, **changes})
 
 
-def _first_of_share(zero: bool) -> int:
-    return next(n for n in range(1000) if fastpath_shares.held_back(f"gwa-{n:032x}", 8) is zero)
+def _first_of_share(zero: bool, step: int = 8) -> int:
+    return next(n for n in range(1000) if fastpath_shares.held_back(f"gwa-{n:032x}", step) is zero)
+
+
+def _first_of_shares(*, step8_zero: bool, step12_zero: bool) -> int:
+    return next(
+        n for n in range(10_000)
+        if fastpath_shares.held_back(f"gwa-{n:032x}", fastpath_shares.STEP_SETTLES) is step8_zero
+        and fastpath_shares.held_back(f"gwa-{n:032x}", fastpath_shares.STEP_HEARTBEATS) is step12_zero
+    )
 
 
 def test_a_stream_that_froze_its_prices_is_marked() -> None:
@@ -206,7 +214,7 @@ def test_a_row_with_no_lease_is_not_written_with_a_mark() -> None:
         gateway_authorization_insert_statement(param_types, _authorization(lease_mark="settle"), created_at=NOW)
 
 
-@pytest.mark.parametrize("mark", ["settle", None])
+@pytest.mark.parametrize("mark", ["settle", "settle,hb", None])
 def test_the_row_keeps_the_mark_it_was_admitted_with(mark: str | None) -> None:
     """Whatever the settings say by then: the store asks once, for a leased row
     only, and a retry of the request reads the first one's mark and asks nothing."""
@@ -218,6 +226,7 @@ def test_the_row_keeps_the_mark_it_was_admitted_with(mark: str | None) -> None:
     database.fastpath_leases[LEASE_ID] = {
         "workspace_id": workspace.id, "state": "open", "retire_at": None, "admit_floor": None}
     asked: list[str] = []
+    default_expiry = NOW + dt.timedelta(seconds=7_200)
 
     def authorize(answer: str | None, number: int, key_of: str = "marks-key", **leased: Any) -> Any:
         def ask(authorization: GatewayAuthorization) -> str | None:
@@ -229,7 +238,8 @@ def test_the_row_keeps_the_mark_it_was_admitted_with(mark: str | None) -> None:
             has_credit_candidate=True, reservation_usage_type="Credits", model_id=MODEL, provider="fixture-provider",
             requested_model_id=MODEL, candidate_model_ids=[MODEL], region="us-central1", endpoint_id=ENDPOINT,
             candidate_endpoint_ids=[ENDPOINT], idempotency_key=key_of, idempotency_fingerprint="f" * 64,
-            skip_key_limit=True, stage_d_boot_kid="boot-marks", pricing_snapshot=PRICES, fastpath_mark=ask, **STREAMED, **leased,
+            skip_key_limit=True, stage_d_boot_kid="boot-marks", pricing_snapshot=PRICES, fastpath_mark=ask,
+            expires_at=default_expiry, created_at=NOW, **STREAMED, **leased,
         )
 
     leased = {"fastpath_envelope": "ENVELOPE", "fastpath_end_of_life": "2026-12-19T06:00:00Z",
@@ -237,8 +247,15 @@ def test_the_row_keeps_the_mark_it_was_admitted_with(mark: str | None) -> None:
     _, first = authorize(mark, 1, **leased)
     assert first.lease_mark == mark and asked == [first.id]
     assert database.gateway_authorizations[first.id]["lease_mark"] == mark
+    want_expiry = (
+        dt.datetime(2026, 12, 19, 6, 5, 0, tzinfo=dt.UTC)
+        if mark == fastpath_marks.SETTLES_AND_HEARTBEATS
+        else default_expiry
+    )
+    assert database.reservations[first.credit_reservation_id]["expires_at"] == want_expiry
     _, again = authorize("settle" if mark is None else None, 2, **leased)
     assert again.id == first.id and again.lease_mark == mark
+    assert database.reservations[first.credit_reservation_id]["expires_at"] == want_expiry
     # The lease is told beside the mark that names it, and only there.
     assert first.lease_id == again.lease_id == (LEASE_ID if mark else None)
     assert asked == [first.id]
@@ -247,9 +264,61 @@ def test_the_row_keeps_the_mark_it_was_admitted_with(mark: str | None) -> None:
     assert read is not None and read.lease_mark == mark
     # A lease whose id the front door did not tell, and no lease at all.
     for number, admitted in ((3, {**leased, "fastpath_lease_id": None}), (4, {})):
-        _, row = authorize("settle", number, key_of=f"marks-key-{number}", **admitted)
+        _, row = authorize("settle,hb", number, key_of=f"marks-key-{number}", **admitted)
         assert row.id == f"gwa-{number:032x}" and row.lease_mark is None and asked == [first.id]
+        assert database.reservations[row.credit_reservation_id]["expires_at"] == default_expiry
         assert (row.fastpath_envelope is None) is (number == 4)
+
+
+def test_leased_authorize_sets_extended_expiry_only_for_second_marked_streams() -> None:
+    """_authorize_gateway_leased writes end_of_life + 300 s for a second-marked
+    stream and keeps now + 7200 s for a step-12-held-back stream."""
+    store, database = make_fake_store(
+        request_record_write_mode="typed", generation_records_enabled=True, analytics_outbox_enabled=True)
+    workspace = store.create_workspace(owner_user_id="owner-marks", name="marks-expiry")
+    _raw, key = store.create_api_key(workspace_id=workspace.id, name="marks-expiry", creator_user_id="owner-marks")
+    _seed_credit(store, workspace.id, 1_000_000)
+    database.fastpath_leases[LEASE_ID] = {
+        "workspace_id": workspace.id, "state": "open", "retire_at": None, "admit_floor": None}
+    settings = _heartbeat_mark_settings(
+        fastpath_pilot_workspaces=workspace.id,
+        fastpath_settle_mark_workspaces=workspace.id,
+        fastpath_heartbeat_mark_workspaces=workspace.id,
+    )
+    default_expiry = NOW + dt.timedelta(seconds=7_200)
+    both_num = _first_of_shares(step8_zero=False, step12_zero=False)
+    held12_num = _first_of_shares(step8_zero=False, step12_zero=True)
+    held8_num = _first_of_shares(step8_zero=True, step12_zero=False)
+
+    def admit(number: int, *, stream: bool = True, eol: str = "2026-12-19T06:00:00.123456+02:00") -> Any:
+        extra = {**STREAMED, "pricing_snapshot": PRICES} if stream else {"stage_d_reason": "not_streaming"}
+        return store.authorize_gateway_typed(
+            workspace_id=workspace.id, key_hash=key.hash, authorization_id=f"gwa-{number:032x}", estimate=1_000,
+            has_credit_candidate=True, reservation_usage_type="Credits", model_id=MODEL, provider="fixture-provider",
+            requested_model_id=MODEL, candidate_model_ids=[MODEL], region="us-central1", endpoint_id=ENDPOINT,
+            candidate_endpoint_ids=[ENDPOINT], idempotency_key=f"idem-{number}-{stream}",
+            idempotency_fingerprint="f" * 64, skip_key_limit=True, stage_d_boot_kid="boot-marks",
+            fastpath_envelope="ENVELOPE", fastpath_end_of_life=eol, fastpath_lease_id=LEASE_ID,
+            fastpath_mark=lambda auth: fastpath_marks.lease_mark(settings, auth),
+            expires_at=default_expiry, created_at=NOW, **extra,
+        )
+
+    _, both_auth = admit(both_num)
+    assert both_auth.lease_mark == fastpath_marks.SETTLES_AND_HEARTBEATS
+    assert database.reservations[both_auth.credit_reservation_id]["expires_at"] == dt.datetime(
+        2026, 12, 19, 4, 5, 0, 123456, tzinfo=dt.UTC)
+
+    _, held12_auth = admit(held12_num)
+    assert held12_auth.lease_mark == fastpath_marks.SETTLES
+    assert database.reservations[held12_auth.credit_reservation_id]["expires_at"] == default_expiry
+
+    _, held8_auth = admit(held8_num)
+    assert held8_auth.lease_mark is None
+    assert database.reservations[held8_auth.credit_reservation_id]["expires_at"] == default_expiry
+
+    _, non_stream_auth = admit(both_num + 100_000, stream=False)
+    assert non_stream_auth.lease_mark is None
+    assert database.reservations[non_stream_auth.credit_reservation_id]["expires_at"] == default_expiry
 
 
 @pytest.mark.parametrize("marked", [False, True])
@@ -344,14 +413,83 @@ def _heartbeat_mark_settings(**changes: Any) -> Settings:
     return Settings(_env_file=None, **{**options, **changes})
 
 
-def test_the_second_mark_helper_and_lease_mark_stays_first_mark() -> None:
+def test_second_mark_combinations_and_reservation_expiry() -> None:
+    """All five combinations of first and second marks plus reservation_expires_at."""
     assert fastpath_marks.SETTLES_AND_HEARTBEATS == "settle,hb"
+    assert fastpath_marks.HEARTBEAT_MARK_EXPIRY_MARGIN_SECONDS == 300
     assert fastpath_marks.marks_heartbeats("settle,hb") is True
     for other in (None, "", "settle", "other"):
         assert fastpath_marks.marks_heartbeats(other) is False
-    # This piece sets no row with the second mark yet.
-    marked = _first_of_share(zero=False)
-    assert fastpath_marks.lease_mark(_heartbeat_mark_settings(), _authorization(marked)) == "settle"
+
+    default_expiry = NOW + dt.timedelta(seconds=7_200)
+    both_settings = _heartbeat_mark_settings()
+    first_only_settings = _settings()
+    percent_settings = _heartbeat_mark_settings(
+        fastpath_settle_mark_workspaces="", fastpath_settle_mark_percent=100,
+        fastpath_heartbeat_mark_workspaces="", fastpath_heartbeat_mark_percent=100,
+    )
+
+    both_num = _first_of_shares(step8_zero=False, step12_zero=False)
+    held8_num = _first_of_shares(step8_zero=True, step12_zero=False)
+    held12_num = _first_of_shares(step8_zero=False, step12_zero=True)
+
+    # 1. Unmarked workspace gets no mark and keeps default expiry.
+    unmarked = _authorization(both_num, workspace_id=OTHER)
+    assert fastpath_marks.lease_mark(both_settings, unmarked) is None
+    assert fastpath_marks.reservation_expires_at(unmarked, default=default_expiry) == default_expiry
+
+    # 2. Step-8 held back gets no mark even with heartbeat marks on, keeping default expiry.
+    held8 = _authorization(held8_num)
+    assert fastpath_marks.lease_mark(both_settings, held8) is None
+    assert fastpath_marks.reservation_expires_at(held8, default=default_expiry) == default_expiry
+
+    # 3. First mark only gets "settle" and keeps default expiry.
+    first_only = _authorization(both_num)
+    first_only.lease_mark = fastpath_marks.lease_mark(first_only_settings, first_only)
+    assert first_only.lease_mark == "settle"
+    assert fastpath_marks.reservation_expires_at(first_only, default=default_expiry) == default_expiry
+
+    # 4. Step-12 held back keeps "settle" and default expiry.
+    held12 = _authorization(held12_num)
+    held12.lease_mark = fastpath_marks.lease_mark(both_settings, held12)
+    assert held12.lease_mark == "settle"
+    assert fastpath_marks.reservation_expires_at(held12, default=default_expiry) == default_expiry
+
+    # 5. Both marks (named and by percent) gets "settle,hb" and end_of_life + 300 s.
+    for cfg in (both_settings, percent_settings):
+        both = _authorization(both_num)
+        both.lease_mark = fastpath_marks.lease_mark(cfg, both)
+        assert both.lease_mark == "settle,hb"
+        assert fastpath_marks.reservation_expires_at(both, default=default_expiry) == dt.datetime(
+            2026, 12, 19, 6, 5, 0, tzinfo=dt.UTC)
+
+    # Non-stream never gets the second mark, and heartbeat mark never applies without first mark.
+    non_stream = _authorization(both_num, stage_d_reason="not_streaming", pricing_snapshot=None)
+    assert fastpath_marks.lease_mark(both_settings, non_stream) is None
+    only_hb_stub: Any = SimpleNamespace(
+        fastpath_marks_settles_of=lambda _ws: False,
+        fastpath_marks_heartbeats_of=lambda _ws: True,
+    )
+    assert fastpath_marks.lease_mark(only_hb_stub, _authorization(both_num)) is None
+
+    # Offset and sub-microsecond truncation match Go's UTC().Truncate(Microsecond).Add(5m).
+    offset_auth = _authorization(
+        both_num, lease_mark="settle,hb", fastpath_end_of_life="2026-10-18T23:30:00.987654999-05:30",
+    )
+    assert fastpath_marks.reservation_expires_at(offset_auth, default=default_expiry) == dt.datetime(
+        2026, 10, 19, 5, 5, 0, 987654, tzinfo=dt.UTC)
+
+    # Missing or naive end_of_life on a second-marked row raises ValueError.
+    with pytest.raises(ValueError, match="fastpath_end_of_life"):
+        fastpath_marks.reservation_expires_at(
+            _authorization(both_num, lease_mark="settle,hb", fastpath_end_of_life=None),
+            default=default_expiry,
+        )
+    with pytest.raises(ValueError, match="timezone"):
+        fastpath_marks.reservation_expires_at(
+            _authorization(both_num, lease_mark="settle,hb", fastpath_end_of_life="2026-12-19T06:00:00"),
+            default=default_expiry,
+        )
 
 
 def test_step_12_shares_are_independent_of_step_8() -> None:
