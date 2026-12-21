@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -204,6 +205,13 @@ func testOwnerTerminalRefusals(t *testing.T) {
 		"wrong case origin":    baseSettle + `,"origin":"sync"}`,
 		"wrong case began":     baseSettle + `,"publishBegan":"` + b + `","PublishAcked":"` + a + `"}`,
 		"duplicate origin":     baseSettle + `,"Origin":"sync","Origin":"edge"}`,
+		"refund with endpoint": baseRefund + `,"Endpoint":"ep-a"}`,
+		"reap with endpoint":   baseReap + `,"Endpoint":"ep-a"}`,
+		"empty endpoint":       baseSettle + `,"Endpoint":""}`,
+		"null endpoint":        baseSettle + `,"Endpoint":null}`,
+		"spaced endpoint":      baseSettle + `,"Endpoint":" ep-a"}`,
+		"wrong case endpoint":  baseSettle + `,"endpoint":"ep-a"}`,
+		"duplicate endpoint":   baseSettle + `,"Endpoint":"ep-a","Endpoint":"ep-b"}`,
 		"unknown field":        baseSettle + `,"Extra":1}`,
 	}
 	for name, body := range badBodies {
@@ -239,6 +247,8 @@ func testOwnerTerminalRefusals(t *testing.T) {
 		"only acked":           {Lease: leaseID, Auth: adm.Auth, Kind: record.Settle, Charge: 1, Digest: testDigestSettle, PublishAcked: ta},
 		"acked before began":   {Lease: leaseID, Auth: adm.Auth, Kind: record.Settle, Charge: 1, Digest: testDigestSettle, PublishBegan: ta, PublishAcked: tb},
 		"non-UTC":              {Lease: leaseID, Auth: adm.Auth, Kind: record.Settle, Charge: 1, Digest: testDigestSettle, PublishBegan: tb.In(plus2), PublishAcked: ta},
+		"refund with endpoint": {Lease: leaseID, Auth: adm.Auth, Kind: record.Refund, Endpoint: "ep-a"},
+		"bad settle endpoint":  {Lease: leaseID, Auth: adm.Auth, Kind: record.Settle, Charge: 1, Digest: testDigestSettle, Endpoint: " ep-a "},
 	} {
 		if got := lf.local.Terminal(ctx, req); got.Status != Invalid {
 			t.Errorf("Local.Terminal %s: %+v, want Invalid", name, got)
@@ -505,4 +515,110 @@ func TestSendOriginSwitchAcrossPaths(t *testing.T) {
 			t.Fatalf("drain record origins: %q", f.records.origins)
 		}
 	}
+}
+
+// TestSettleEndpointThroughFrontDoorAndOldOwner exercises SettleOf.Endpoint
+// over HTTP through FrontDoor -> Owner (including peer relay and an owner from
+// before the Endpoint field, whose strict decoder rejects it as unreachable).
+func TestSettleEndpointThroughFrontDoorAndOldOwner(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		lf := newLocalWith(t, func(c *owner.Config) { c.RecordFullHeartbeat = true })
+		mesh := &meshTransport{handlers: map[string]http.Handler{"node-a": Handler(nil, lf.local)}}
+		client := &http.Client{Transport: mesh}
+		st := &fakeStore{ev: &events{}}
+		door, err := New(Config{
+			Enabled: everyWorkspace, Owners: HTTPOwners{Client: client, Scheme: "http"},
+			Store: st, Records: &fakeRecords{ev: &events{}},
+			Members: fakeMembers{owners("node-a")}, Key: key,
+			Shards: func(string) int64 { return 1 }, OwnerWait: time.Second, PublishWait: time.Second,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mesh.handlers["door-a"] = Handler(door, nil)
+		gw := Gateway{Client: client, Base: "http://door-a"}
+		c1 := sampleCounts()
+
+		admit := func() (Envelope, string) {
+			t.Helper()
+			_, e := lf.admit(t, OwnerAuthorize{Workspace: "ws-1", Shard: 0, Estimate: 100, Stream: true, Boot: []byte("boot")})
+			return e, sealedAt(t, "node-a", e.Lease, e.Auth)
+		}
+
+		// 1. Heartbeat on ep-a, then settle naming retired ep-b: EndpointMismatch,
+		// nothing decided, nothing appended to the drain log; settling with ep-a wins.
+		_, sealed1 := admit()
+		if ans, err := gw.Heartbeat(ctx, HeartbeatOf{
+			Envelope: sealed1, GatewaySeq: 1, Hash: digestOf([]byte("h1")), Usage: 7, Running: 10,
+			Basis: []byte("terms"), Counts: c1.Clone(), Endpoint: "ep-a",
+		}); err != nil || ans.Status != Accepted {
+			t.Fatalf("heartbeat ep-a: %+v %v", ans, err)
+		}
+		sWrong := settle(sealed1)
+		sWrong.Endpoint = "ep-b"
+		if ans, err := gw.Settle(ctx, sWrong); err != nil || ans.Status != EndpointMismatch {
+			t.Fatalf("settle wrong endpoint: %+v %v, want EndpointMismatch", ans, err)
+		}
+		if len(st.appended) != 0 {
+			t.Fatalf("EndpointMismatch appended to drain log: %+v", st.appended)
+		}
+		sRight := settle(sealed1)
+		sRight.Endpoint = "ep-a"
+		if ans, err := gw.Settle(ctx, sRight); err != nil || ans.Status != Won || ans.Charge != 55 {
+			t.Fatalf("settle matching endpoint: %+v %v, want Won", ans, err)
+		}
+
+		// 2. No heartbeat on the hold: settle naming retired ep-b wins.
+		_, sealed2 := admit()
+		sNoHb := settle(sealed2)
+		sNoHb.Endpoint = "ep-b"
+		if ans, err := gw.Settle(ctx, sNoHb); err != nil || ans.Status != Won || ans.Charge != 55 {
+			t.Fatalf("settle without heartbeat: %+v %v, want Won", ans, err)
+		}
+
+		// 3. Invalid SettleOf.Endpoint is Invalid without calling owner.
+		_, sealed3 := admit()
+		sBad := settle(sealed3)
+		sBad.Endpoint = " ep-b "
+		mesh.take()
+		if ans, err := gw.Settle(ctx, sBad); err != nil || ans.Status != Invalid {
+			t.Fatalf("invalid endpoint settle: %+v %v, want Invalid", ans, err)
+		}
+		for _, rec := range mesh.take() {
+			if rec.Path == "/owner/terminal" {
+				t.Fatalf("invalid endpoint reached owner: %s", rec.Request)
+			}
+		}
+
+		// 4. Empty Endpoint is omitted on OwnerTerminal wire JSON; an owner from
+		// before Endpoint refuses a settle with Endpoint as unreachable, and
+		// accepts one without Endpoint.
+		type ownerTerminalBefore struct {
+			Lease        string
+			Auth         string
+			Kind         record.Kind
+			Charge       int64
+			Digest       []byte
+			Origin       string    `json:",omitempty"`
+			PublishBegan time.Time `json:",omitzero"`
+			PublishAcked time.Time `json:",omitzero"`
+		}
+		oldMux := http.NewServeMux()
+		oldMux.HandleFunc("POST /owner/terminal", serve(func(_ context.Context, req ownerTerminalBefore) (OwnerTerminalAnswer, error) {
+			return OwnerTerminalAnswer{Status: Won, Kind: req.Kind, Charge: req.Charge}, nil
+		}))
+		mesh.handlers["old-a.internal:8080"] = oldMux
+		owners := HTTPOwners{Client: client, Scheme: "http"}
+		if _, err := owners.Terminal(ctx, "old-a.internal:8080", OwnerTerminal{
+			Lease: "lease-1", Auth: "gwa-1", Kind: record.Settle, Charge: 55, Digest: testDigestSettle, Endpoint: "ep-b",
+		}); !errors.Is(err, ErrUnreachable) {
+			t.Fatalf("old owner with Endpoint: err=%v, want ErrUnreachable", err)
+		}
+		if got, err := owners.Terminal(ctx, "old-a.internal:8080", OwnerTerminal{
+			Lease: "lease-1", Auth: "gwa-1", Kind: record.Settle, Charge: 55, Digest: testDigestSettle,
+		}); err != nil || got.Status != Won {
+			t.Fatalf("old owner without Endpoint: %+v %v, want Won", got, err)
+		}
+	})
 }

@@ -324,6 +324,11 @@ func TestOwnerSettleSeqCounts(t *testing.T) {
 
 	// Renew adopts the pending drain-log rows and moves expiry to start + 10m.
 	renew(t, f)
+	for _, adopted := range []string{adopted0, adopted3} {
+		if out, ok := f.lease.Decided(ctx, adopted); !ok || out.Kind != record.Settle {
+			t.Fatalf("adopted settle %s not acknowledged: %+v ok=%v", adopted, out, ok)
+		}
+	}
 
 	// Reap a heartbeated stream hold; reaps must not be counted as settles.
 	reaped := f.admit(t, 20, true)
@@ -352,4 +357,69 @@ func TestOwnerSettleSeqCounts(t *testing.T) {
 	if next.SettleSeq0 != 0 || next.SettleSeq1 != 0 || next.SettleSeq2To9 != 0 || next.SettleSeq10Plus != 0 {
 		t.Fatalf("next TakeTally did not reset settle seq counts: %+v", next)
 	}
+}
+
+// TestOwnerSettleSeqCountedOnlyOnPublishAck verifies inside bubble.Test that
+// a settle whose publication fails through the cutoff is never counted in the
+// owner's settle sequence tally, while one that fails transiently and succeeds
+// on republish is counted once.
+func TestOwnerSettleSeqCountedOnlyOnPublishAck(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		f := newFixture(t, 1000, nil, func(c *Config) { c.AnswerWait = 200 * time.Millisecond })
+		beatTo := func(auth string, n int64) {
+			t.Helper()
+			var echoed time.Time
+			for seq := int64(1); seq <= n; seq++ {
+				hb := HeartbeatOf{
+					GatewaySeq: seq, Hash: sum(fmt.Sprintf("%s-%d", auth, seq)),
+					Usage: seq * 10, Running: seq, Echoed: echoed,
+				}
+				if seq == 1 {
+					hb.Basis = []byte("terms")
+				}
+				d, err := f.lease.Heartbeat(ctx, auth, hb)
+				if err != nil {
+					t.Fatalf("heartbeat %s seq %d: %v", auth, seq, err)
+				}
+				echoed = d
+			}
+		}
+
+		// 1. Transient failure before cutoff, then republish succeeds: counted once.
+		repub := f.admit(t, 20, true)
+		beatTo(repub, 10)
+		_ = f.owner.TakeTally()
+		f.log.fail("lease-1", 1)
+		out, err := f.lease.Settle(ctx, repub, 5, sum("repub-10"))
+		if err != nil || out.Kind != record.Settle {
+			t.Fatalf("republished settle: %+v %v", out, err)
+		}
+		if tl := f.owner.TakeTally(); tl.SettleSeq10Plus != 1 || tl.SettleSeq0 != 0 || tl.SettleSeq1 != 0 || tl.SettleSeq2To9 != 0 {
+			t.Fatalf("republished settle tally = %+v, want SettleSeq10Plus=1", tl)
+		}
+
+		// 2. Publish held and failed through cutoff: not counted by owner.
+		dropped := f.admit(t, 20, true)
+		beatTo(dropped, 10)
+		_ = f.owner.TakeTally()
+		f.log.hold()
+		done := make(chan error, 1)
+		go func() {
+			_, err := f.lease.Settle(ctx, dropped, 5, sum("dropped-10"))
+			done <- err
+		}()
+		synctest.Wait()
+		if tl := f.owner.TakeTally(); tl.SettleSeq10Plus != 0 {
+			t.Fatalf("unacked settle already counted: %+v", tl)
+		}
+		f.clock.advance(time.Minute)
+		f.log.letGoFailing(errors.New("publish failed"))
+		if err := <-done; !errors.Is(err, ErrPastCutoff) {
+			t.Fatalf("failed-through-cutoff settle err = %v, want ErrPastCutoff", err)
+		}
+		if tl := f.owner.TakeTally(); tl.SettleSeq0 != 0 || tl.SettleSeq1 != 0 || tl.SettleSeq2To9 != 0 || tl.SettleSeq10Plus != 0 {
+			t.Fatalf("failed-through-cutoff settle was counted by owner: %+v", tl)
+		}
+	})
 }

@@ -2612,3 +2612,45 @@ def test_refusal_header_absent_on_503s_and_set_on_non_second_marked_rows(
         _route(private, boot, _raw(1, output_tokens=101), on)
     assert unleased_refused.value.status_code == 409
     assert unleased_refused.value.headers == {gateway.HEARTBEAT_REFUSAL_BY_HEADER: "python"}
+
+
+@pytest.mark.parametrize("marked_heartbeats", [True, False], ids=["header_on", "header_off"])
+def test_second_marked_heartbeat_seq_wire_range(
+    monkeypatch: pytest.MonkeyPatch,
+    marked_heartbeats: bool,
+) -> None:
+    """seq past signed int64 (9223372036854775808) on a second-marked first
+    heartbeat is refused terminally as endpoint_mismatch (409) before calling
+    the owner and without touching the front door breaker; the largest valid
+    wire value (9223372036854775807) is forwarded to the owner."""
+    max_int64 = (1 << 63) - 1
+    db, private, boot = _store_second_marked()
+    initial_expiry = db.reservations["reservation-made-up"]["expires_at"]
+    counts = _track_writes(monkeypatch, db)
+    door = _Door({"Status": "rejected", "Hold": {"Before": 0, "Rule": "endpoint_mismatch"}})
+    client = _client(door)
+    _use(monkeypatch, client)
+    settings = _marked_settings(marked_heartbeats=marked_heartbeats)
+    _forget()
+
+    with pytest.raises(HTTPException) as overflow:
+        _route(private, boot, _raw_marked(max_int64 + 1), settings)
+    assert overflow.value.status_code == 409
+    assert overflow.value.detail == _json("rejection_endpoint_mismatch.json")
+    expected_py_headers = {gateway.HEARTBEAT_REFUSAL_BY_HEADER: "python"} if marked_heartbeats else None
+    assert overflow.value.headers == expected_py_headers
+    assert door.seen == []
+    assert client._breakers == {}
+    _assert_zero_heartbeat_writes(db, counts, initial_expiry)
+    assert shape_counts.HEARTBEATS.pending() == {"refused.python.endpoint_mismatch": 1}
+
+    # Largest valid int64 value is forwarded to the owner.
+    with pytest.raises(HTTPException) as max_valid:
+        _route(private, boot, _raw_marked(max_int64), settings)
+    assert max_valid.value.status_code == 409
+    assert max_valid.value.detail == _json("rejection_endpoint_mismatch.json")
+    expected_owner_headers = {gateway.HEARTBEAT_REFUSAL_BY_HEADER: "owner"} if marked_heartbeats else None
+    assert max_valid.value.headers == expected_owner_headers
+    assert len(door.seen) == 1 and door.bodies()[0]["GatewaySeq"] == max_int64
+    assert all(b.failures == 0 for b in client._breakers.values())
+    _assert_zero_heartbeat_writes(db, counts, initial_expiry)

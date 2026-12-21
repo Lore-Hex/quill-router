@@ -2337,3 +2337,35 @@ def test_evaluate_heartbeat_pure_refusals(
         stream=stream,
     )
     assert result == HeartbeatResult(accepted=False, reason=expected_reason), label
+
+
+def test_evaluate_heartbeat_pure_seq_wire_range() -> None:
+    authorization = _pure_authorization()
+    max_int64 = (1 << 63) - 1
+
+    over = evaluate_heartbeat_pure(
+        authorization,
+        seq=max_int64 + 1,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(),
+        stream=True,
+    )
+    assert over == HeartbeatResult(accepted=False, reason="endpoint_mismatch")
+
+    zero = evaluate_heartbeat_pure(
+        authorization,
+        seq=0,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(),
+        stream=True,
+    )
+    assert zero == HeartbeatResult(accepted=False, reason="endpoint_mismatch")
+
+    largest = evaluate_heartbeat_pure(
+        authorization,
+        seq=max_int64,
+        selected_endpoint_id="anthropic/test",
+        usage=_usage(),
+        stream=True,
+    )
+    assert largest == HeartbeatResult(accepted=True, cap_micro=300, running_micro=120)

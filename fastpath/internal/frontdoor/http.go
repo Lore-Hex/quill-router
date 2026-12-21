@@ -102,8 +102,8 @@ var (
 	ownerHeartbeatKnownKeys = []string{"Lease", "Auth", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint", "Tell", "Check"}
 	heartbeatNoNullKeys     = []string{"Echoed", "EchoGranted", "Counts", "Endpoint", "Tell", "Check"}
 	relayHeartbeatKeys      = []string{"Owner", "Request"}
-	ownerTerminalKnownKeys  = []string{"Lease", "Auth", "Kind", "Charge", "Digest", "Origin", "PublishBegan", "PublishAcked"}
-	ownerTerminalNoNullKeys = []string{"Lease", "Auth", "Kind", "Charge", "Origin", "PublishBegan", "PublishAcked"}
+	ownerTerminalKnownKeys  = []string{"Lease", "Auth", "Kind", "Charge", "Digest", "Origin", "PublishBegan", "PublishAcked", "Endpoint"}
+	ownerTerminalNoNullKeys = []string{"Lease", "Auth", "Kind", "Charge", "Origin", "PublishBegan", "PublishAcked", "Endpoint"}
 	ownerTerminalAnswerKeys = []string{"Status", "Kind", "Charge", "SnapshotSeq", "Snapshot", "Digest"}
 	terminalAnswerKeys      = []string{"Status", "Kind", "Charge", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot", "Digest"}
 	dispositionAnswerKeys   = []string{"Status", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot", "Digest"}
@@ -275,6 +275,14 @@ func (t *OwnerTerminal) UnmarshalJSON(data []byte) error {
 			if err := origin.Validate(); err != nil {
 				return fmt.Errorf("frontdoor: %w", err)
 			}
+		}
+	}
+	if rawEndpoint, hasEndpoint := fields["Endpoint"]; hasEndpoint {
+		if w.Kind != record.Settle {
+			return errors.New("frontdoor: only a settle carries an endpoint")
+		}
+		if _, err := record.DecodeStrictEndpoint(rawEndpoint); err != nil {
+			return err
 		}
 	}
 	*t = OwnerTerminal(w)

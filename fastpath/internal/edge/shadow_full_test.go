@@ -1399,6 +1399,9 @@ func TestEveryRowColumnIsCompared(t *testing.T) {
 		{"one microsecond before end_of_life + 300s", func(r *store.AuthorizationForCompare) {
 			r.Reservation.ExpiresAt.Time = r.Reservation.ExpiresAt.Time.Add(-time.Microsecond)
 		}, "differ", []string{"row.reservation.expires_at"}},
+		{"one microsecond after end_of_life + 300s", func(r *store.AuthorizationForCompare) {
+			r.Reservation.ExpiresAt.Time = r.Reservation.ExpiresAt.Time.Add(time.Microsecond)
+		}, "differ", []string{"row.reservation.expires_at"}},
 	} {
 		r := storedRows(t, hbCase)
 		copied := *r.Reservation

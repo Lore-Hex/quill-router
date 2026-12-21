@@ -63,6 +63,9 @@ func (l *Lease) flush() {
 			now := l.o.cfg.Clock()
 			s.acked, s.ackedAt, s.beforeCutoff = true, now, l.withinCutoff(now)
 			l.o.tally.ack(l.o.tally.clock().Sub(s.handedAt))
+			if s.hasSettleSeq {
+				l.o.tally.settleSeq(s.settleSeq)
+			}
 			l.pending -= s.freed
 			l.inflight = l.inflight[1:]
 			l.live--

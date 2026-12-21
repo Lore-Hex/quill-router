@@ -29,7 +29,11 @@ from tests.test_fastpath_streams_cohort import _declared_boot, _stream_settings
 from trusted_router import catalog, catalog_registry
 from trusted_router.config import Settings
 from trusted_router.routes.internal import gateway
-from trusted_router.schemas import GatewaySettleRequest
+from trusted_router.schemas import (
+    GatewayHeartbeatRequest,
+    GatewayHeartbeatUsage,
+    GatewaySettleRequest,
+)
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.services import (
     fastpath_heartbeat,
@@ -38,6 +42,7 @@ from trusted_router.services import (
     fastpath_settle,
     settle_outbox_apply,
     settle_outbox_drain,
+    shape_counts,
 )
 from trusted_router.services.leased_wire import _instant
 from trusted_router.stage_d import (
@@ -83,6 +88,8 @@ class Lease:
         # What the last row's envelope was sealed with: nothing, if with no
         # admission, and None where it was not admitted here.
         self.sealed: dict[str, Any] | None = None
+        # The endpoint that heartbeats named on this open hold, as the owner keeps it.
+        self.heartbeat_endpoint: str | None = None
         self.seen: list[tuple[str, dict[str, Any]]] = []
 
     def handle(self, request: httpx.Request) -> httpx.Response:
@@ -103,11 +110,30 @@ class Lease:
             if row != (own if "Unmarked" in row else self.sealed):
                 return httpx.Response(200, json={"Status": "invalid"})
         if path == "/v1/heartbeat":
-            return httpx.Response(200, json={"Status": "accepted", "Deadline": "2026-10-14T18:00:00Z"})
+            if self.winner is not None:
+                return httpx.Response(200, json={"Status": "decided"})
+            endpoint = sent.get("Endpoint")
+            if self.heartbeat_endpoint is None and endpoint:
+                self.heartbeat_endpoint = endpoint
+            elif self.heartbeat_endpoint is not None and endpoint and endpoint != self.heartbeat_endpoint:
+                return httpx.Response(200, json={
+                    "Status": "rejected", "Hold": {"Before": 1, "Rule": "endpoint_mismatch"},
+                })
+            return httpx.Response(200, json={
+                "Status": "accepted", "Deadline": "2026-10-14T18:00:00Z",
+                "Hold": {"Before": 0, "Counts": sent["Counts"], "Endpoint": endpoint} if sent.get("Tell") else None,
+            })
         instead = self.instead if path == "/v1/settle" else self.instead_refund
         if instead is not None:
             return httpx.Response(200, json=instead)
         if self.winner is None:
+            if (
+                path == "/v1/settle"
+                and (endpoint := sent.get("Endpoint"))
+                and self.heartbeat_endpoint is not None
+                and self.heartbeat_endpoint != endpoint
+            ):
+                return httpx.Response(200, json={"Status": "endpoint_mismatch"})
             self.winner = {"Status": "won", "Kind": "refund", "Charge": 0} if path == "/v1/refund" else {
                 "Status": "won", "Kind": "settle", "Charge": sent["Charge"] + self.over, "Digest": base64.b64encode(
                     hashlib.sha256(base64.b64decode(sent["Full"])).digest()).decode()}
@@ -146,10 +172,19 @@ class Marked:
         _declared_boot(self.store, declares=True)
         self.database.fastpath_leases[LEASE_ID] = {
             "workspace_id": WORKSPACE, "state": "open", "retire_at": None, "admit_floor": None}
+        mark_settings: dict[str, Any] = {}
+        if not (mark if marks is None else marks):
+            mark_settings["fastpath_settle_mark_workspaces"] = ""
+        if mark == fastpath_marks.SETTLES_AND_HEARTBEATS:
+            mark_settings.update(
+                fastpath_heartbeat_fields=True,
+                fastpath_heartbeat_rules=True,
+                fastpath_marked_heartbeats=True,
+                fastpath_heartbeat_mark_workspaces=WORKSPACE,
+            )
         self.authorized = gateway._authorize_gateway_sync(
             _request(), _body(self.key.hash, **{"stream": True, **body}),
-            settings(fastpath_stream_ceiling=ceiling, **(
-                {} if (mark if marks is None else marks) else {"fastpath_settle_mark_workspaces": ""})))["data"]
+            settings(fastpath_stream_ceiling=ceiling, **mark_settings))["data"]
         self.id = self.authorized["authorization_id"]
         self.before = self.held()
         assert self.row().lease_mark == mark and not self.row().settled
@@ -1304,23 +1339,33 @@ def test_a_settle_at_a_route_that_is_gone_lifts_no_hold_on_its_provider(
     assert lifted == [marked.authorized["provider"]] and len(lease.settles()) == 3
 
 
+@pytest.mark.parametrize("mark", ["settle", "settle,hb"], ids=["settle_mark", "heartbeat_mark"])
 @pytest.mark.parametrize("kept", [False, True], ids=["gone", "kept for its settles"])
 @pytest.mark.parametrize("others", [False, True], ids=["alone", "one of two"])
 @pytest.mark.parametrize("recorded", ["nothing", "it", "another"])
 def test_a_settle_at_a_route_that_is_gone_is_taken_where_no_heartbeat_names_another(
     lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, recorded: str, others: bool,
-    kept: bool,
+    kept: bool, mark: str,
 ) -> None:
     """A stream's heartbeats name the endpoint that its settle does, from before its
     head, so one that is still on its way says nothing else. A settle that waited
-    for one that was lost would wait until its ticket ended."""
-    marked = Marked()
+    for one that was lost would wait until its ticket ended. For a second-marked
+    row, the row's heartbeat columns stay as admission wrote them and the owner
+    checks the retired endpoint against its hold's heartbeats."""
+    marked = Marked(mark=mark)
     endpoint = marked.authorized["endpoint_id"]
     row = marked.database.gateway_authorizations[marked.id]
     if others:
         _admitted(_one_more("b/y@q/prepaid", "b/y"))(row)
     if recorded != "nothing":
-        beaten(row, {"it": endpoint, "another": "b/y@q/prepaid"}[recorded])
+        hb_endpoint = {"it": endpoint, "another": "b/y@q/prepaid"}[recorded]
+        if mark == "settle":
+            beaten(row, hb_endpoint)
+        else:
+            # Second-marked rows take no row heartbeats; the owner holds the endpoint.
+            lease.heartbeat_endpoint = hb_endpoint
+    if mark == "settle,hb":
+        assert row["selected_endpoint_id"] is None and row["heartbeat_seq"] == 0 and row["delivered_usage"] is None
     marked.before = marked.held()
     gone = catalog.MODEL_ENDPOINTS[endpoint]
     monkeypatch.delitem(catalog.MODEL_ENDPOINTS, endpoint)
@@ -1329,10 +1374,84 @@ def test_a_settle_at_a_route_that_is_gone_is_taken_where_no_heartbeat_names_anot
             catalog_registry.DELISTED_CHAT_SETTLEMENT_ROUTES, endpoint, (catalog.MODELS[gone.model_id], gone))
     if recorded == "another":
         # The gateway's outbox gives up on a 400, and tries a 503 again.
-        assert _refused(marked).status_code == 503 and _reason(caplog) == "endpoint_not_in_this_catalog"
-        assert not lease.settles() and not marked.written()
+        exc = _refused(marked)
+        assert exc.status_code == 503 and exc.headers == {"Retry-After": "1"}
+        assert _reason(caplog) == "endpoint_not_in_this_catalog"
+        assert lease.winner is None and not marked.written()
+        if mark == "settle":
+            assert not lease.settles()
+        else:
+            assert len(lease.settles()) == 1 and lease.settles()[0]["Endpoint"] == endpoint
     else:
         assert marked.settle()["endpoint_id"] == endpoint and len(lease.settles()) == 1
+        if mark == "settle":
+            assert "Endpoint" not in lease.settles()[0]
+        else:
+            assert lease.settles()[0]["Endpoint"] == endpoint
+
+
+@pytest.mark.parametrize("hb_case", ["another_endpoint", "no_heartbeat", "same_endpoint"])
+def test_second_marked_settle_at_retired_endpoint_checks_owner_heartbeats(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, hb_case: str,
+) -> None:
+    """End-to-end through Python's heartbeat and older-wire settle with a fake owner:
+    a second-marked stream that heartbeated on A and settles on retired B gets a
+    retryable 503 and decides nothing; with no heartbeat or heartbeat on B, it is
+    taken; and a still-listed endpoint omits Endpoint from the owner wire."""
+    monkeypatch.delitem(catalog_registry.DELISTED_CHAT_SETTLEMENT_ROUTES, "b/y@q/prepaid", raising=False)
+    marked = Marked(mark="settle,hb")
+    endpoint_a = marked.authorized["endpoint_id"]
+    endpoint_b = "b/y@q/prepaid"
+    row = marked.database.gateway_authorizations[marked.id]
+    _admitted(_one_more(endpoint_b, "b/y"))(row)
+
+    hb_settings = settings(
+        stage_d_heartbeat_enabled=True,
+        fastpath_heartbeat_fields=True,
+        fastpath_heartbeat_rules=True,
+        fastpath_marked_heartbeats=True,
+        fastpath_heartbeat_mark_workspaces=WORKSPACE,
+    )
+    if hb_case != "no_heartbeat":
+        hb_endpoint = endpoint_a if hb_case == "another_endpoint" else endpoint_b
+        hb_body = GatewayHeartbeatRequest(
+            authorization_id=marked.id,
+            seq=1,
+            started_at_ms=1_760_400_000_000,
+            selected_endpoint_id=hb_endpoint,
+            usage=GatewayHeartbeatUsage(input_tokens=60, output_tokens=20),
+            elapsed_ms=250,
+            stream=True,
+        )
+        with shape_counts.heartbeat_compared(on=False) as compared:
+            hb_reply = gateway._heartbeat_gateway_sync(
+                _request(), hb_body, hb_settings, b"{}", compared,
+            )
+        assert hb_reply["accepted"] is True and lease.heartbeat_endpoint == hb_endpoint
+    # Row heartbeat columns stay untouched as admission wrote them.
+    assert row["selected_endpoint_id"] is None and row["heartbeat_seq"] == 0 and row["delivered_usage"] is None
+    marked.before = marked.held()
+
+    # Endpoint B is not listed in the catalog (retired).
+    assert catalog.endpoint_for_id(endpoint_b) is None
+    if hb_case == "another_endpoint":
+        exc = _refused(marked, selected_endpoint=endpoint_b)
+        assert exc.status_code == 503 and exc.headers == {"Retry-After": "1"}
+        assert _reason(caplog) == "endpoint_not_in_this_catalog"
+        assert lease.winner is None and not marked.written()
+        assert len(lease.settles()) == 1 and lease.settles()[0]["Endpoint"] == endpoint_b
+    else:
+        told = marked.settle(selected_endpoint=endpoint_b)
+        assert (told["model"], told["provider"], told["endpoint_id"]) == ("b/y", "q", endpoint_b)
+        assert lease.winner is not None and len(lease.settles()) == 1
+        assert lease.settles()[0]["Endpoint"] == endpoint_b
+        assert not marked.written()
+
+    # When the settled endpoint is still listed in the catalog, Endpoint is omitted.
+    if hb_case == "another_endpoint":
+        told_a = marked.settle(selected_endpoint=endpoint_a)
+        assert told_a["endpoint_id"] == endpoint_a and lease.winner is not None
+        assert "Endpoint" not in lease.settles()[-1]
 
 
 @pytest.mark.parametrize("recorded", ["nothing", "it", "another"])

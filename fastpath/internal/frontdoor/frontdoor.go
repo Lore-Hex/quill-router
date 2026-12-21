@@ -621,6 +621,11 @@ type SettleOf struct {
 	// Origin names the route, wire or worker that sent the settle
 	// (record.ValidOrigin). Empty is allowed; an invalid value is Invalid.
 	Origin string `json:",omitempty"`
+	// Endpoint is sent only for a second-marked open row whose settle names an
+	// endpoint the catalog no longer lists, so the owner can check it against
+	// the endpoint its open hold's heartbeats named. Empty is allowed; an
+	// invalid value is Invalid.
+	Endpoint string `json:",omitempty"`
 }
 
 // RefundOf is a gateway's refund, with the envelope it echoes and its money
@@ -677,7 +682,8 @@ func (f *FrontDoor) SettleByOwner(ctx context.Context, s SettleOf) (ans Terminal
 func (f *FrontDoor) settle(ctx context.Context, s SettleOf, drain bool) (TerminalAnswer, string) {
 	env, err := f.open(s.Envelope, s.Row)
 	if err != nil || s.Charge < 0 || len(s.Full) == 0 || len(s.Money) == 0 ||
-		(s.Origin != "" && !record.ValidOrigin(s.Origin)) {
+		(s.Origin != "" && !record.ValidOrigin(s.Origin)) ||
+		(s.Endpoint != "" && !record.ValidEndpoint(s.Endpoint)) {
 		return TerminalAnswer{Status: Invalid}, ""
 	}
 	// The publish may outlive the request: it publishes its own copy.
@@ -715,7 +721,7 @@ func (f *FrontDoor) settle(ctx context.Context, s SettleOf, drain bool) (Termina
 		pubBegan, pubAcked = time.Time{}, time.Time{}
 	}
 	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Settle, Charge: s.Charge, Digest: digest[:],
-		Origin: s.Origin, PublishBegan: pubBegan, PublishAcked: pubAcked}
+		Origin: s.Origin, PublishBegan: pubBegan, PublishAcked: pubAcked, Endpoint: s.Endpoint}
 	if !drain {
 		return f.decided(ctx, hops, env, req, false)
 	}

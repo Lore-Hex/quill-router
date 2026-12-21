@@ -842,6 +842,7 @@ def _heartbeat_gateway_sync(
         compared.came_to("heartbeat_marked")
         pure_result = evaluate_heartbeat_pure(
             authorization,
+            seq=body.seq,
             selected_endpoint_id=body.selected_endpoint_id,
             usage=counts,
             stream=body.stream,
@@ -6467,12 +6468,33 @@ def _settle_marked_authorization(
 
     if settle_intent is None:
         raise unavailable("lease_undecided")
+    # For a second-marked open row whose settle names an endpoint the catalog
+    # no longer lists, heartbeats live in the lease rather than the row, so
+    # Python does not take the retired endpoint as found by itself: it sends
+    # it to the owner to check against the hold's heartbeats.
+    check_endpoint = (
+        settle_intent.selected_endpoint_id
+        if not authorization.settled
+        and settle_intent.selected_endpoint_id is not None
+        and fastpath_marks.marks_heartbeats(authorization.lease_mark)
+        and endpoint_for_id(settle_intent.selected_endpoint_id) is None
+        else None
+    )
     try:
         answer = fastpath_marked.settle(
             _fastpath_front_door(settings), STORE, typed_store, authorization, settle_intent, origin="older",
-            settings=settings,
+            settings=settings, endpoint=check_endpoint,
         )
     except fastpath_marked.Undecided as undecided:
+        if undecided.endpoint_mismatch:
+            logger.warning(
+                "billing.settle_endpoint_not_in_this_catalog authorization_id=%s "
+                "endpoint_id=%s kind=%s",
+                _log_value(authorization.id),
+                _log_value(check_endpoint or settle_intent.selected_endpoint_id),
+                "settle",
+            )
+            raise unavailable(SETTLE_ENDPOINT_NOT_IN_THIS_CATALOG) from None
         raise marked_settle_undecided(undecided, authorization.id) from None
     if not answer.ours:
         return {"data": _already_settled_gateway_data(answer.authorization)}
@@ -7294,10 +7316,13 @@ def _marked_settlement_endpoint(authorization: GatewayAuthorization, endpoint_id
     """The endpoint of a marked row's settle. One that the catalog no longer has at
     all is made from its id, and has no price: the row has that. One that takes no
     new requests is not taken against a heartbeat that names another, while the row
-    is open. None has to have named it: a gateway's stream is heartbeated from
-    before its head, at the endpoint that its settle names, so a heartbeat still on
-    its way names no other, and a settle that waited for one could wait for good.
-    What a row ended with costs nothing at any endpoint."""
+    is open; for a second-marked open row (settle,hb) heartbeats live in the lease,
+    so the caller sends the retired endpoint to the owner to check against its
+    hold's heartbeats instead of taking it as found here. None has to have named
+    it: a gateway's stream is heartbeated from before its head, at the endpoint
+    that its settle names, so a heartbeat still on its way names no other, and a
+    settle that waited for one could wait for good. What a row ended with costs
+    nothing at any endpoint."""
     listed = endpoint_for_id(endpoint_id)
     if listed is not None:
         return listed
