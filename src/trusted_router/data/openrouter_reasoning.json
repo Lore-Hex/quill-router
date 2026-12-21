@@ -2955,6 +2955,19 @@
       ],
       "default_effort": "max"
     },
+    "subquadratic/subq-savant-1.5": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "minimal"
+      ],
+      "default_effort": "high"
+    },
     "tencent/hy4": {
       "mandatory": false,
       "default_enabled": true,
