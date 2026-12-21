@@ -815,6 +815,7 @@ def test_confirm_ready_rejects_61st_orphan_row_for_max_batch() -> None:
         (0, "9" * 64),
         (0, _StrSub(_BUDGET.owner)),
         (1, "batch_" + "9" * 32),
+        (2, 0),  # Duplicate index with every other field, including the reference, intact.
         (2, True),
         (2, _IntSub(1)),
         (3, 3),

@@ -35,6 +35,7 @@ from tests.test_storage_batch_runs import (
     _POOL,
     _batch,
     _job,
+    _permit,
     _run_id,
     _slot,
     _Store,
@@ -325,6 +326,7 @@ class TestBatchCreator(unittest.TestCase):
             lambda: self.now if self.db_time is None else self.db_time,
             self.pt,
         )
+
         def execute(tx, sql, *, params, param_types):
             kind, name = params["kind"], params["id"]
             address = (kind, name)
@@ -487,6 +489,37 @@ class TestBatchCreator(unittest.TestCase):
 
     def held_micro(self, budget: Budget) -> int:
         return int(json.loads(self.db.rows[_budget_key(budget)])["held_micro"])
+
+    def test_refuse_before_reading_an_unrelated_permission(self) -> None:
+        wrong = replace(self.job, binding=replace(_BINDING, generation=2))
+        self.db.unavailable = _permit(_BOOT)
+        with self.assertRaisesRegex(RunRefused, "wrong run"):
+            reserve_ready(
+                self.api, wrong, _MANAGED, record_digest=_DIGEST, boot_id=_BOOT,
+                sequence=1, authority=_AUTHORITY, unit_maximum=_UNIT_MAX,
+                resolve=self.resolver(self.make_plan()), pt=self.pt,
+            )
+        self.assertEqual(self.ready.prepare_calls, [])
+
+    def test_refuse_expired_permission_before_resolving(self) -> None:
+        self.now = 20
+        before = self.db.rows.copy()
+        with self.assertRaisesRegex(RunRefused, "permission expired"):
+            reserve_ready(
+                self.api, self.job, _MANAGED, record_digest=_DIGEST, boot_id=_BOOT,
+                sequence=1, authority=_AUTHORITY, unit_maximum=_UNIT_MAX,
+                resolve=lambda *_: self.fail("resolver ran with expired permission"), pt=self.pt,
+            )
+        self.assertEqual(self.db.rows, before)
+
+    def test_permission_issued_at_submission_end_is_read_only(self) -> None:
+        from trusted_router.services.batch_creator import _valid_window
+
+        run = br.RunState(_BINDING, 10, 30, _LIMITS, permission_seconds=10)
+        permit = br.Permission(_BINDING, _BOOT, 1, 30, 35)
+        with self.assertRaisesRegex(RunRefused, "permission expired"):
+            _valid_window(run, permit, sequence=1, for_create=True)
+        self.assertEqual(_valid_window(run, permit, sequence=1, for_create=False), (30, 35))
 
     def test_entity_counts_are_exact(self) -> None:
         before = self.db.rows.copy()
