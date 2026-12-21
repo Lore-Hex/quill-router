@@ -306,16 +306,9 @@ def create_app(
     *,
     configure_store_arg: bool = True,
     init_observability: bool = True,
-    batch_bindings: BatchBindings | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
     surface = settings.service_surface
-    if batch_bindings is not None:
-        from trusted_router.services.batch_mount import validate_batch_startup
-
-        validate_batch_startup(
-            surface=surface, service=settings.internal_gateway_token, bindings=batch_bindings
-        )
     if (
         surface == "combined"
         and settings.environment.lower() not in {"local", "test"}
@@ -976,12 +969,38 @@ def create_app(
             methods=["GET", "HEAD"],
             include_in_schema=False,
         )
-    if batch_bindings is not None:
-        from trusted_router.services.batch_mount import mount_batch_routes
-
-        # Signed paths belong only on the root router, outside the shared /v1 aliases.
-        mount_batch_routes(app.router, surface=surface, bindings=batch_bindings)
     install_operation_servers(app, api)
+    return app
+
+
+def create_internal_batch_app(
+    settings: Settings,
+    *,
+    batch_bindings: BatchBindings,
+    configure_store_arg: bool = True,
+    init_observability: bool = True,
+) -> FastAPI:
+    """Create an internal FastAPI application with signed batch routes mounted."""
+    if type(settings) is not Settings:
+        raise ValueError("invalid batch settings")
+
+    from trusted_router.services.batch_mount import mount_batch_routes, validate_batch_startup
+
+    validate_batch_startup(
+        surface=settings.service_surface,
+        service=settings.internal_gateway_token,
+        bindings=batch_bindings,
+    )
+    app = create_app(
+        settings,
+        configure_store_arg=configure_store_arg,
+        init_observability=init_observability,
+    )
+    mount_batch_routes(
+        app.router,
+        surface=settings.service_surface,
+        bindings=batch_bindings,
+    )
     return app
 
 

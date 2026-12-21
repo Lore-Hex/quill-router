@@ -14,7 +14,7 @@ from tests.test_batch_mount import (
     _make_bindings,
 )
 from trusted_router.config import Settings
-from trusted_router.main import create_app
+from trusted_router.main import create_app, create_internal_batch_app
 from trusted_router.services.batch_classification import Query
 from trusted_router.services.batch_transport import (
     CLASSIFICATION_PATH,
@@ -42,32 +42,64 @@ def test_internal_factory_leaves_batch_off_by_default() -> None:
 
 def test_factory_rejects_wrong_service_or_surface() -> None:
     with pytest.raises(ValueError, match="invalid batch bindings"):
-        create_app(
+        create_internal_batch_app(
             _internal(),
+            batch_bindings=_make_bindings(expected_service="other"),
             configure_store_arg=False,
             init_observability=False,
-            batch_bindings=_make_bindings(expected_service="other"),
         )
 
     for surface in ("control", "observer", "actions", "public", "combined", "settle-drain"):
         settings = _internal().model_copy(update={"service_surface": surface})
         with pytest.raises(ValueError, match="invalid batch surface"):
-            create_app(
+            create_internal_batch_app(
                 settings,
+                batch_bindings=_make_bindings(),
                 configure_store_arg=False,
                 init_observability=False,
-                batch_bindings=_make_bindings(),
             )
+
+
+def test_internal_batch_factory_rejects_startup_before_calling_create_app(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    called = False
+
+    def _unexpected_create_app(*_args: object, **_kwargs: object) -> object:
+        nonlocal called
+        called = True
+        raise AssertionError("create_app must not be called on rejected startup")
+
+    monkeypatch.setattr("trusted_router.main.create_app", _unexpected_create_app)
+
+    with pytest.raises(ValueError, match="invalid batch bindings"):
+        create_internal_batch_app(
+            _internal(),
+            batch_bindings=_make_bindings(expected_service="other"),
+            configure_store_arg=False,
+            init_observability=False,
+        )
+
+    public_settings = _internal().model_copy(update={"service_surface": "public"})
+    with pytest.raises(ValueError, match="invalid batch surface"):
+        create_internal_batch_app(
+            public_settings,
+            batch_bindings=_make_bindings(),
+            configure_store_arg=False,
+            init_observability=False,
+        )
+
+    assert not called
 
 
 @pytest.mark.asyncio
 async def test_internal_factory_only_dispatches_authenticated_exact_paths() -> None:
     calls: list[str] = []
-    app = create_app(
+    app = create_internal_batch_app(
         _internal(),
+        batch_bindings=_make_bindings(calls),
         configure_store_arg=False,
         init_observability=False,
-        batch_bindings=_make_bindings(calls),
     )
     headers = {
         "X-TrustedRouter-Internal-Token": SYNTHETIC_SERVICE,
