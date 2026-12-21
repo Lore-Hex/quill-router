@@ -1387,16 +1387,19 @@ def test_an_hours_alert_is_the_hours_it_is_raised_in(drain: Drain, monkeypatch: 
 
 
 def test_the_alerts_text_says_of_a_held_check_no_more_than_is_so() -> None:
-    """The row of the alert in docs/runbooks/fastpath-alerts.md: a row that is
-    there is not given up, and its check is of what it asks then; an answer of
+    """The row of the alert in docs/runbooks/fastpath-alerts.md: a row with a
+    `due_at` is not given up, and its check is of what it asks then; an answer of
     the refill's is of one call, and the text gives no account of what each
     answer means, which is the refill's code."""
     alerts = (Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-alerts.md").read_text(encoding="utf-8")
     (row,) = [line for line in alerts.splitlines()
               if line.startswith("| `ALERT settle follow-up held row_pending_seconds=N workspace_id=W")]
     for sentence in (
-        "One row's check failed, and the row had waited half an hour or more when the worker looked, which is "
-        "after it made the row's checks:",
+        "One row's check failed, and `N` is half an hour or more: the time from when the row began to wait, as "
+        "this worker claimed it, to when the worker looked, which is after it made the row's checks. `R` is "
+        "what the check answered, or the class of what it raised. The row need not have waited, or failed, for "
+        "all that time: another process can have finished it once this worker's claim ran out, and a row that "
+        "waited to be tried counts from when it began to wait.",
         "While the row has a `due_at` it is not given up: a check is made again of what the row asks then, which "
         "a later settle's asking can have replaced.",
         "Anything else is what the refill's check answered without raising, and no such line was written. An "
@@ -1429,12 +1432,18 @@ def test_the_alerts_text_says_of_a_held_check_no_more_than_is_so() -> None:
         "together, and neither is sure: a process that cannot ask whether another has raised it raises it all "
         "the same, so there can be more, and one that stopped once it had taken the hour for its own leaves the "
         "hour without the line or the issue (`src/trusted_router/synthetic/alerts.py`).",
-        "That search also gives the lines of the processes that did not raise it, which begin `alert already "
-        "emitted by a peer:` and are no alert.",
+        "That search also gives lines that are no alert: an attempt that did not raise it, whether another "
+        "process had the hour or the same pass had asked already, writes `INFO "
+        "trusted_router.synthetic.alerts alert already emitted by a peer:` and then the alert's words.",
     ):
         assert flat.count(sentence) == 1, sentence
     claimed = (root / "src" / "trusted_router" / "synthetic" / "alerts.py").read_text(encoding="utf-8")
     assert claimed.count('safe_log(logger, logging.INFO, "alert already emitted by a peer: %s", message)') == 1
+    # The line begins as the router's handler writes any: its level, the logger's name, and the message.
+    assert claimed.count("\nlogger = logging.getLogger(__name__)\n") == 1
+    console = (root / "src" / "trusted_router" / "main.py").read_text(encoding="utf-8")
+    assert console.count('_ApplicationConsoleFormatter("%(levelname)s %(name)s %(message)s")') == 1
+    assert "the row had waited half an hour" not in row and "which begin `alert already" not in flat
     # What the row names is there.
     for named in ("fastpath/schema/fastpath.sql", "src/trusted_router/services/auto_refill.py", "src/trusted_router/refill_claim.py",
                   "docs/runbooks/auto-refill-reconciliation.md"):

@@ -944,36 +944,37 @@ to 4 are read from that.
 3. *The windows' late records were no more than a hundredth of N.* By the same
    command, over the windows that count, its `late` is no more than a hundredth
    of N, and `over_2m` and `untimed` are 0 in each. A window's part of `late`
-   is the most full records that any one of its lines shows for certain to have
-   been ready after 30 seconds or more, a line that is not complete too:
+   is the most that any one of its lines shows of settles timed at 30 seconds
+   or more that it has not said were short, a line that is not complete too:
    `over_30s` less `short_over_30s`, and less the settles that a reading which
    stopped had timed and had not yet said of whether their record is short
    (`settles` less `compared`, `record_missing`, `row_missing` and `short`),
-   each of which is taken for a late short one. A later line that shows fewer
-   takes nothing back. A settle is timed to when its pack's work is done
-   (`work_done_at`), which is once the work of every winner of the pack is
-   done: for a marked settle that is no sooner than the first writing or
-   keeping of it by an auditor (`settle_quarantined`), and can be later, since
-   a winner's work is more than its rows
-   (`fastpath/internal/auditor/pending.go`). As 2's count, this one is of the
-   settles of the windows that count, and of no row of N by name: a row of N
-   whose pack's work was done before S is in neither. So a marked settle with a
-   full record that was timed is in `over_30s` where its pack's work was done
-   30 seconds or more after a front door began to publish it, whether the
-   auditor wrote it or kept it; one that was not timed is in `untimed`, which
-   fails the size by itself; and the time at which a mend writes a kept one's
-   rows at last is in no count. What says that one was kept is its alert, or
-   the table while its entry is there. That neither does is not to say that
-   none was kept: an entry can go, and not every entry has an alert
-   (`fastpath-alerts.md`, `settle_quarantined`). Any other late settle with a
-   full record is in `over_30s` too, and one of the time after E. So the sum is
-   a bound on the late records that the windows that count show for certain,
-   whoever's they are, set at a hundredth of N. It may fail a size for the
-   others', and it does not say that 99 of each hundred rows of N were written
-   in 30 seconds: a row of N that is in neither count can have been late. A
-   marked settle whose record came short is taken away with the other short
-   ones where it was late. The auditor writes none from a short record, and
-   keeps it (`settle_quarantined`): that is not for this sum to say.
+   each of which is taken for a late short one. One whose record was missing is
+   not taken off, though that record could have been short: `record_missing`
+   fails the size by itself (2). A later line that shows fewer takes nothing
+   back. A settle is timed to when its pack's work is done (`work_done_at`),
+   which is once the work of every winner of the pack is done: for a marked
+   settle that is no sooner than the first writing or keeping of it by an
+   auditor (`settle_quarantined`), and can be later, since a winner's work is
+   more than its rows (`fastpath/internal/auditor/pending.go`). As 2's count,
+   this one is of the settles of the windows that count, and of no row of N by
+   name: a row of N whose pack's work was done before S is in neither. So a
+   marked settle with a full record that was timed is in `over_30s` where its
+   pack's work was done 30 seconds or more after a front door began to publish
+   it, whether the auditor wrote it or kept it; one that was not timed is in
+   `untimed`, which fails the size by itself; and the time at which a mend
+   writes a kept one's rows at last is in no count. What says that one was kept
+   is its alert, or the table while its entry is there. That neither does is
+   not to say that none was kept: an entry can go, and not every entry has an
+   alert (`fastpath-alerts.md`, `settle_quarantined`). Any other late settle
+   with a full record is in `over_30s` too, and one of the time after E. So the
+   sum is of the late settles that the windows that count do not say were
+   short, whoever's they are, held to a hundredth of N. It may fail a size for
+   the others', and it does not say that 99 of each hundred rows of N were
+   written in 30 seconds: a row of N that is in neither count can have been
+   late. A marked settle whose record came short is taken away with the other
+   short ones where it was late. The auditor writes none from a short record,
+   and keeps it (`settle_quarantined`): that is not for this sum to say.
 4. *The hundredth had ten, compared.* The routers and the drain's worker count
    each settle that they write of a row that the step would have marked but for
    its id, by the hour in which its request was admitted, in totals that each
@@ -1119,18 +1120,18 @@ with S the start and E the end:
      --through 2026-12-21T12:31:00Z --of 1000 windows.txt
    ```
 
-   Each window counts once: its late records by the line that shows the most
-   of them for certain, as 3 says, and everything else by the last of its
-   lines that say `complete=true`; what is wrong is summed over them all, and what there is of
+   Each window counts once: its part of `late` by the line that shows the most,
+   as 3 says, and everything else by the last of its lines that say
+   `complete=true`; what is wrong is summed over them all, and what there is of
    a day, the settles compared and those timed, over the windows before E
    alone. It exits 0, or says what does not hold: a window with no complete
-   line, a settle that differed, missed its record or its row, was untimed or
-   took more than two minutes, a difference in any line of a window, which is one to
-   explain though a later line has it no more, more than a hundredth late, a
-   day with fewer than a thousand compared, and a size with fewer compared
-   than N and the hundredth's ten. It refuses a line that is not whole or
-   whose counts cannot be, and two lines of one window and one time that
-   differ.
+   line, a sum of `differing`, `record_missing`, `row_missing`, `untimed` or
+   `over_2m` that is not 0, one of the first three that is not 0 in any line of
+   a window, which is to explain though a later line has it no more, more late
+   than a hundredth allows, a day with fewer than a thousand compared, and a
+   size with fewer compared than N and the hundredth's ten. It refuses a line
+   that is not whole or whose counts cannot be, and two lines of one window and
+   one time that differ.
 
    A gate's day has one number more, which the command does not read. Once
    the comparison has run a day, the day's `in_day.compared` is at least half

@@ -135,7 +135,7 @@ def test_a_day_is_summed_by_each_windows_last_complete_line() -> None:
     assert closed["sums"]["harmless"] == 2 and closed["sums"]["equal"] == 1440 + 16 - 2
     # What there is, is of the twenty-four hours' windows alone.
     assert closed["in_day"] == {"settles": 1440, "compared": 1440, "timed": 1440, "short_timed": 0}
-    assert closed["of"] == 1440 and closed["late"] == 0
+    assert closed["hundredth_of"] == 1440 and closed["late"] == 0
     # Input order does not change which complete line is chosen.
     reordered = close_off.close_windows(
         close_off.read_windows([
@@ -167,8 +167,9 @@ def test_a_day_is_twenty_four_hours_of_whole_windows_and_has_a_thousand_compared
 
 
 def test_a_size_has_as_many_compared_as_were_written_and_the_hundredths_ten() -> None:
-    """A size's whole is the marked rows that the store counted. The windows
-    have each of them, and the ten of the hundredth beside them."""
+    """A size's whole is the count of marked rows that the store gave. The
+    windows have as many compared as that and the hundredth's ten: a count,
+    which pairs no row with a comparison."""
     lines = [_window(0, settles=600), _window(10, settles=410)]
     assert _close(lines, through=15, of=1000)["faults"] == []
     assert _close(lines, through=15, of=1001)["faults"] == [
@@ -212,25 +213,33 @@ def test_a_difference_in_any_line_of_a_window_is_one_to_explain() -> None:
         {"window": "2026-12-19T10:30:00Z", "field": "differing", "most": 1},
         {"window": "2026-12-19T10:40:00Z", "field": "record_missing", "most": 2},
     ]
-    assert closed["faults"] == ["2 differences in a line of a window to explain"]
+    assert closed["faults"] == ["explain has 2: each a window and a count that a line of it has above 0"]
+    # What is counted is a window and a count, and not the settles: five that differed in one line are one.
+    five = _close([_window(0, settles=30, differing=5), _window(0, settles=30, written=700)], through=5)
+    assert five["explain"] == [{"window": "2026-12-19T10:30:00Z", "field": "differing", "most": 5}]
+    assert five["faults"] == ["explain has 1: each a window and a count that a line of it has above 0"]
 
 
-def test_the_share_ready_in_time_is_of_full_records_and_fails_past_a_hundredth() -> None:
+def test_the_windows_late_are_held_to_a_hundredth_of_the_whole() -> None:
     # 1,530 timed in the day, of which 5 are short: 1,525 full ones, 15 of them late.
     first = {"settles": 100, "short": 5, "short_load": 5, "short_timed": 5, "over_30s": 18, "short_over_30s": 3}
     closed = _day(_window(1440, settles=0), **first)
-    assert (closed["late"], closed["of"], closed["faults"]) == (15, 1525, [])
+    assert (closed["late"], closed["hundredth_of"], closed["faults"]) == (15, 1525, [])
     # One more, in a window past the day's end, counts against the day.
     late = _day(_window(1440, settles=50, over_30s=1), **first)
-    assert (late["late"], late["of"]) == (16, 1525)
-    assert late["faults"] == ["16 of 1525 were ready after 30 seconds or more: more than a hundredth"]
+    assert (late["late"], late["hundredth_of"]) == (16, 1525)
+    assert late["faults"] == ["late is 16 over the windows: a hundredth of 1525 allows 15"]
     # A size's whole is given: the marked rows that the store counted.
     lines = [_window(0, settles=100), _window(10, settles=100, over_30s=1)]
     assert _close(lines, through=15, of=100)["faults"] == []
     assert _close(lines, through=15, of=99)["faults"] == [
-        "1 of 99 were ready after 30 seconds or more: more than a hundredth"
+        "late is 1 over the windows: a hundredth of 99 allows 0"
     ]
-    assert _close(lines, through=15, of=0)["faults"] == ["nothing to take the share that was ready in time of"]
+    assert _close(lines, through=15, of=0)["faults"] == ["nothing to take a hundredth of"]
+    # The late are the windows', whoever's they are: there can be more of them than a size has rows.
+    many = _close([_window(0, settles=2010, over_30s=1001, p99_ms=31_000, max_ms=31_000)], through=5, of=1000)
+    assert (many["late"], many["hundredth_of"]) == (1001, 1000)
+    assert many["faults"] == ["late is 1001 over the windows: a hundredth of 1000 allows 10"]
 
 
 def test_a_short_record_that_is_not_the_load_generators_fails() -> None:
@@ -293,7 +302,7 @@ def test_a_summary_that_cannot_be_is_refused_before_anything_is_summed() -> None
         close_off.read_windows([line])
     # As the comparer writes it, the eleven are late, of a thousand: too many.
     assert _close([_window(0, settles=1010, over_30s=11)], through=5, of=1000)["faults"] == [
-        "11 of 1000 were ready after 30 seconds or more: more than a hundredth"]
+        "late is 11 over the windows: a hundredth of 1000 allows 10"]
 
 
 def test_contradictory_timing_and_short_summaries_are_refused() -> None:
@@ -316,7 +325,7 @@ def test_contradictory_timing_and_short_summaries_are_refused() -> None:
         _day(_window(1440, settles=0), each=0, **bad_day_first)
     # With short_timed corrected to 1,000, the day fails at 11 late of 1,000 full settles.
     fixed_day = _day(_window(1440, settles=0), each=0, **{**bad_day_first, "short_timed": 1000})
-    assert fixed_day["faults"] == ["11 of 1000 were ready after 30 seconds or more: more than a hundredth"]
+    assert fixed_day["faults"] == ["late is 11 over the windows: a hundredth of 1000 allows 10"]
 
     # Full late settles cannot exceed full timed settles: over_30s - short_over_30s <= timed - short_timed.
     with pytest.raises(close_off.Refused, match="full late"):
@@ -430,7 +439,7 @@ def test_a_window_counts_by_the_worst_that_any_of_its_lines_shows() -> None:
     stopped = _window(0, complete=False, written=1, settles=1000, over_30s=11, p99_ms=31_000, max_ms=31_000)
     short = dict(short=11, short_load=11, short_timed=11, short_over_30s=11)
     whole = _window(0, settles=1021, compared=1010, equal=1010, over_30s=11, p99_ms=31_000, max_ms=31_000, **short)
-    late = "11 of 1000 were ready after 30 seconds or more: more than a hundredth"
+    late = "late is 11 over the windows: a hundredth of 1000 allows 10"
     assert _close([whole], through=5, of=1000)["faults"] == []
     for lines in ([stopped, whole], [whole, stopped]):
         said = _close(lines, through=5, of=1000)
@@ -439,7 +448,7 @@ def test_a_window_counts_by_the_worst_that_any_of_its_lines_shows() -> None:
     rest = [_window(10 * n, settles=0) for n in range(1, 145)]
     day = close_off.close_windows(
         close_off.read_windows([stopped, whole, *rest]), start=DAY, through=_at(1445), day_end=_at(1440))
-    assert day["late"] == 11 and day["faults"] == ["11 of 1010 were ready after 30 seconds or more: more than a hundredth"]
+    assert day["late"] == 11 and day["faults"] == ["late is 11 over the windows: a hundredth of 1010 allows 10"]
     assert close_off.close_windows(
         close_off.read_windows([whole, *rest]), start=DAY, through=_at(1445), day_end=_at(1440))["faults"] == []
     # A reading times a page before it says of any of the page's settles what
@@ -503,7 +512,7 @@ def test_contradictory_readings_of_one_window_are_refused() -> None:
     slow = _window(0, settles=1010, over_30s=11, p99_ms=31_000, max_ms=31_000, written=10)
     fast = _window(0, settles=1010, over_30s=0, p99_ms=10, max_ms=10, written=700)
     assert _close([slow], through=5, of=1000)["faults"] == [
-        "11 of 1000 were ready after 30 seconds or more: more than a hundredth"
+        "late is 11 over the windows: a hundredth of 1000 allows 10"
     ]
     with pytest.raises(close_off.Refused, match="complete lines disagree"):
         close_off.read_windows([slow, fast])
@@ -1659,6 +1668,14 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
     # Nor is a word that begins as an option a file's name, or a file that no read writes.
     assert not _is_a_reads_file("-windows.txt", written | {"-windows.txt"})
     assert not _is_a_reads_file("other.txt", written) and _is_a_reads_file("other.txt", {"other.txt"})
+    # The size's own command is held as it was reviewed, as each of the others is by its own test: the
+    # reading above is not the shell's, which keeps a word's quoting, fills a word in from what was set
+    # before it alone, and joins a continued line to the next with nothing between.
+    (sizes,) = [block for block in blocks if "--of" in block]
+    assert as_the_shell_reads(sizes) == [
+        "python3 scripts/fastpath/close_off.py windows --from 2026-12-21T00:10:00Z \\",
+        "--through 2026-12-21T12:31:00Z --of 1000 windows.txt",
+    ]
     # A day's and a size's: each of the two forms of `windows` is there.
     forms = sorted(("--day-end" in command, "--of" in command) for command in commands if command.startswith("windows"))
     assert forms == [(False, True), (True, False)]
@@ -1687,14 +1704,19 @@ def _is_a_reads_file(word: str, written: set[str]) -> bool:
 
 def _reasons(sources: list[str]) -> list[str]:
     """The reasons that Go code declares, sorted: the string of every name that begins `Quarantine`,
-    however its declaration is spaced, typed or commented. A name that is used and is given no
-    plain string in a form that this reads fails here, and is not passed over."""
+    however its declaration is spaced, typed or commented. A line that gives such a name a value is
+    that and no more, a plain string whole; a name that is given two values fails here, and so does
+    one that is used and given none."""
     declared: dict[str, str] = {}
     used: set[str] = set()
     for source in sources:
-        code = "\n".join(line.split("//")[0] for line in source.splitlines())
-        declared.update(re.findall(r'\b(Quarantine\w+)\b(?:[ \t]+\w+)?[ \t]*=[ \t]*"(\w+)"', code))
-        used.update(re.findall(r"\b(Quarantine\w+)\b", code))
+        for line in (line.split("//")[0] for line in source.splitlines()):
+            used.update(re.findall(r"\b(Quarantine\w+)\b", line))
+            if re.search(r"\bQuarantine\w+\b(?:[ \t]+\w+)?[ \t]*:?=(?!=)", line):
+                whole = re.fullmatch(
+                    r'[ \t]*(?:(?:const|var)[ \t]+)?(Quarantine\w+)(?:[ \t]+\w+)?[ \t]*=[ \t]*"(\w+)"[ \t]*', line)
+                assert whole, line
+                assert declared.setdefault(whole[1], whole[2]) == whole[2], line
     assert used == set(declared), sorted(used ^ set(declared))
     return sorted(declared.values())
 
@@ -2147,14 +2169,20 @@ def test_what_was_held_back_is_not_said_to_be_all_compared() -> None:
     assert ("and not one whose answer was the authorization's disposition and no win of its own "
             "(`settle_already_decided`), so the count is of no more than were written and can be of fewer") in design
     assert "the routers count as they write each" not in design
+    # And what a size holds its late settles to is a share of that thousand, as the runbook's step says.
+    assert ("So a size's thousand is read from the marked rows themselves, and the late settles of its windows "
+            "are held to a hundredth of it (`docs/runbooks/fastpath-deploy.md`, \"Marking settles\").") in design
+    assert "late is held against the marked ones alone" not in design
     services = ROOT / "src" / "trusted_router" / "services"
     wire = " ".join((services / "leased_wire.py").read_text(encoding="utf-8").split())
     assert ("since the lease's auditor takes each as it does any other, comparing it unless its record came short, "
             "and keeps no count of its own of whose they are.") in wire
     assert "so one that was admitted after a size began is in a window of that size, however long this write took" in wire
-    # The words are the counter's own: one whose records were just written, and whose lease's books held it.
-    assert ("A leased settle whose records were just written: one the lease let win, or, `closed`, one whose "
-            "answer was the authorization's disposition and no win of its own.") in wire
+    # The words are the counter's own, and say nothing of when a record is written: a marked one's need not be yet.
+    assert ("A leased settle, counted where the module's text says: one the lease let win, or, `closed`, one "
+            "whose answer was the authorization's disposition and no win of its own. A marked one's records are "
+            "the auditor's to write, and need not be written yet.") in wire
+    assert "were just written" not in wire
     # What leaves a settle out is the answer that it had, and not when the lease's books came to hold its win.
     for text in (deploy, design, wire):
         assert "books already held" not in text
@@ -2234,9 +2262,9 @@ def test_the_table_of_kept_settles_is_read_whole_before_the_first_mark() -> None
         "So the gate says that the windows that count were whole, counted nothing as `differing`, "
         "`record_missing` or `row_missing`, and compared no fewer than N and the ten, and not that each row of N "
         "is among them.",
-        # The third is a bound on what the windows show, and says nothing of a row of N that is in none.
-        "So the sum is a bound on the late records that the windows that count show for certain, whoever's they "
-        "are, set at a hundredth of N.",
+        # The third is of what the windows show, and says nothing of a row of N that is in none.
+        "So the sum is of the late settles that the windows that count do not say were short, whoever's they "
+        "are, held to a hundredth of N.",
         "It may fail a size for the others', and it does not say that 99 of each hundred rows of N were written "
         "in 30 seconds: a row of N that is in neither count can have been late.",
         "The comparer's shares are of every settle on a lease, marked or not, and do not show them: what each "
@@ -2363,6 +2391,10 @@ def test_a_kept_settle_has_no_rules_for_a_mend_and_no_account_of_the_auditor() -
                         if not path.name.endswith("_test.go")])
     named = row[row.index("did not pass: ") : row.index(". What each check asks")]
     assert sorted(re.findall(r"`(\w+)`", named)) == reasons and len(reasons) == 6, (named, reasons)
+    # Of a key's counters the row says where their writers are listed, and nothing of what removes them.
+    assert row.count("when it was kept, so find why: every writer of the key's counter rows is listed in "
+                     "`tests/test_key_limit_writer_inventory.py`.") == 1
+    assert "no deletion of a key" not in row and (ROOT / "tests" / "test_key_limit_writer_inventory.py").is_file()
     # An alert is of a result that names a reason, whoever wrote the entry, and shows 16 names at most.
     told = (internal / "auditor" / "settlerows.go").read_text(encoding="utf-8")
     assert told.count('\t\tif result.Reason != "" && !w.tell(s, result.Reason) {\n') == 1
@@ -2375,6 +2407,15 @@ def test_a_kept_settle_has_no_rules_for_a_mend_and_no_account_of_the_auditor() -
         _reasons(["var QuarantineOther = reason()\n"])
     with pytest.raises(AssertionError):
         _reasons(['\tQuarantineOther = "other"\n', "use(QuarantineUnnamed)\n"])
+    # Nor is the start of a value taken for the whole of it, or a second value passed over, in the same
+    # source or another; the same value again is the same reason.
+    for more in ('\tQuarantineOther = "other" + "_v2"\n', '\tQuarantineOther = "another"\n',
+                 '\tQuarantineOther := "other"\n', "\tQuarantineOther = other.Reason\n"):
+        with pytest.raises(AssertionError):
+            _reasons(['\tQuarantineOther = "other"\n', more])
+        with pytest.raises(AssertionError):
+            _reasons(['\tQuarantineOther = "other"\n' + more])
+    assert _reasons(['\tQuarantineOther = "other"\n', 'const QuarantineOther = "other"\n']) == ["other"]
     for gone in ("stays open, since Python", "is by the reason", "no authorization row with an id",
                  "the reservation is missing or settled", "sealed for another winner", "At most 500 are told",
                  "which writes no marked row", "A day on which one was kept", "by the writer that wrote it",
@@ -2390,24 +2431,29 @@ def test_a_kept_settle_has_no_rules_for_a_mend_and_no_account_of_the_auditor() -
 
 
 def test_the_runbook_says_the_latency_gate_as_the_command_has_it() -> None:
-    """A window's late records are the most that any one of its lines shows
-    for certain, a line that is not complete too, with what a reading that
-    stopped had not yet said of taken for late short ones. The runbook said
-    the sum of the last complete lines, which the command no longer takes."""
+    """A window's part of `late` is the most that any one of its lines shows
+    of settles timed late that it has not said were short, a line that is not
+    complete too, with what a reading that stopped had not yet said of taken
+    for late short ones. The runbook said the sum of the last complete lines,
+    which the command no longer takes."""
     whole = " ".join((ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8").split())
     for sentence in (
         "3. *The windows' late records were no more than a hundredth of N.* By the same command, over the "
         "windows that count, its `late` is no more than a hundredth of N, and `over_2m` and `untimed` are 0 in "
         "each.",
-        "A window's part of `late` is the most full records that any one of its lines shows for certain to have "
-        "been ready after 30 seconds or more, a line that is not complete too: `over_30s` less "
+        "A window's part of `late` is the most that any one of its lines shows of settles timed at 30 seconds "
+        "or more that it has not said were short, a line that is not complete too: `over_30s` less "
         "`short_over_30s`, and "
         "less the settles that a reading which stopped had timed and had not yet said of whether their record "
         "is short (`settles` less `compared`, `record_missing`, `row_missing` and `short`), each of which is "
-        "taken for a late short one. A later line that shows fewer takes nothing back.",
-        "Each window counts once: its late records by the line that shows the most of them for certain, as 3 "
-        "says, and everything else by the last of its lines that say `complete=true`;",
-        "a settle that differed, missed its record or its row, was untimed or took more than two minutes,",
+        "taken for a late short one. One whose record was missing is not taken off, though that record could "
+        "have been short: `record_missing` fails the size by itself (2). A later line that shows fewer takes "
+        "nothing back.",
+        "Each window counts once: its part of `late` by the line that shows the most, as 3 says, and "
+        "everything else by the last of its lines that say `complete=true`;",
+        "a sum of `differing`, `record_missing`, `row_missing`, `untimed` or `over_2m` that is not 0, one of the "
+        "first three that is not 0 in any line of a window, which is to explain though a later line has it no "
+        "more, more late than a hundredth allows,",
     ):
         assert whole.count(sentence) == 1, sentence
     # The two bounds are the comparer's, each on its own side: a lag of 30 s is late, and one of
@@ -2419,6 +2465,8 @@ def test_the_runbook_says_the_latency_gate_as_the_command_has_it() -> None:
     assert "ready after 30 seconds, a line" not in whole and "untimed or took two minutes" not in whole
     assert "the sum of `over_30s` less `short_over_30s`" not in whole
     assert "Each window counts once, by the last of its lines" not in whole
+    for gone in ("shows for certain", "a settle that differed", "a bound on the late records", "more than a hundredth late"):
+        assert gone not in whole, gone
     # What the sentences say is what the command does: the regression case of the window whose
     # incomplete line shows eleven late and whose complete line calls them short.
     fields = dict.fromkeys(close_off.COUNTS, 0)
@@ -2430,6 +2478,14 @@ def test_the_runbook_says_the_latency_gate_as_the_command_has_it() -> None:
     # Those said of count as said: missing a record or a row, or short.
     assert close_off.established_late({**line, "compared": 11, "short": 5, "record_missing": 3, "row_missing": 1}) == 11
     assert close_off.established_late({**line, "short_over_30s": 4}) == 7
+    # One whose record was missing is timed with the rest and is not taken off, as the text says.
+    missed = {**fields, "settles": 1011, "compared": 1010, "record_missing": 1, "over_30s": 1}
+    assert close_off.established_late(missed) == 1
+    # And what the closing instructions name fails or passes as they say: a difference that the comparer
+    # takes for no fault is in none of those counts.
+    assert _close([_window(0, settles=1010, harmless=1010)], through=5, of=1000)["faults"] == []
+    assert _close([_window(0, settles=1010, differing=1)], through=5, of=1000)["faults"] == [
+        "differing=1", "explain has 1: each a window and a count that a line of it has above 0"]
 
 
 def test_the_runbooks_reads_are_each_of_a_time_that_can_be_said() -> None:

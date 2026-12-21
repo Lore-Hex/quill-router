@@ -132,9 +132,10 @@ def settled(
     authorization: GatewayAuthorization, *, wire: str, settings: Settings,
     arrived_at: dt.datetime | str | None = None, closed: bool = False,
 ) -> None:
-    """A leased settle whose records were just written: one the lease let
-    win, or, `closed`, one whose answer was the authorization's disposition
-    and no win of its own."""
+    """A leased settle, counted where the module's text says: one the lease
+    let win, or, `closed`, one whose answer was the authorization's
+    disposition and no win of its own. A marked one's records are the
+    auditor's to write, and need not be written yet."""
     try:
         if authorization.fastpath_envelope is None:
             return

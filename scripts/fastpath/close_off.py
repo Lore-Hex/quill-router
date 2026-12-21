@@ -422,14 +422,16 @@ def _check_window_lines(window_start: dt.datetime, lines: Sequence[tuple[str, di
 
 
 def established_late(fields: Mapping[str, Any]) -> int:
-    """The full records that a line shows for certain to have been ready after
-    30 seconds or more (the comparer counts a lag of 30 s as late, and one of
-    more than two minutes as `over_2m`), whether the reading was complete or not. A reading times every
-    settle of a page before it says of any whether its record is short
-    (compare.go, read), so one that stopped can have timed settles that it has
-    not said that of: each of those is taken for a late short one, and what is
-    left of the late ones are full records. The packs and their records do
-    not change, so the window has at least as many as any of its lines shows."""
+    """The settles that a line shows to have been timed at 30 seconds or more
+    and has not said were short (the comparer counts a lag of 30 s as late,
+    and one of more than two minutes as `over_2m`), whether the reading was
+    complete or not. A reading times every settle of a page before it says of
+    any whether its record is short (compare.go, read), so one that stopped
+    can have timed settles that it has not said that of: each of those is
+    taken for a late short one. What is left of the late ones has a full
+    record, or a record that was missing, which could have been short and is
+    counted as `record_missing`. The packs and their records do not change,
+    so the window has at least as many as any of its lines shows."""
     unsaid = (
         fields["settles"] - fields["compared"] - fields["record_missing"] - fields["row_missing"] - fields["short"]
     )
@@ -496,7 +498,7 @@ def close_windows(
     whole = of if of is not None else in_day["timed"] - in_day["short_timed"]
     faults = [f"{len(missing)} windows have no complete line"] if missing else []
     faults += [f"{name}={sums[name]}" for name in WRONG if sums[name]]
-    faults += [f"{len(explain)} differences in a line of a window to explain"] if explain else []
+    faults += [f"explain has {len(explain)}: each a window and a count that a line of it has above 0"] if explain else []
     if too_large > python_short:
         raise Refused(f"--too-large is {too_large}, and Python sent {python_short} short")
     if python_short > too_large:
@@ -505,9 +507,9 @@ def close_windows(
             + (f", of which {too_large} were too large" if too_large else "")
         )
     if whole <= 0:
-        faults.append("nothing to take the share that was ready in time of")
+        faults.append("nothing to take a hundredth of")
     elif late * 100 > whole:
-        faults.append(f"{late} of {whole} were ready after 30 seconds or more: more than a hundredth")
+        faults.append(f"late is {late} over the windows: a hundredth of {whole} allows {whole // 100}")
     if of is None and in_day["compared"] < DAY_NEED:
         faults.append(f"{in_day['compared']} were compared in the day, of {DAY_NEED} needed")
     if of is not None and sums["compared"] < of + HELD_BACK_NEED:
@@ -522,7 +524,7 @@ def close_windows(
         "sums": sums,
         "in_day": in_day,
         "late": late,
-        "of": whole,
+        "hundredth_of": whole,
         "python_short": python_short,
         "explain": explain,
         "faults": faults,

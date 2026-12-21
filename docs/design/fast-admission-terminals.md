@@ -2171,8 +2171,8 @@ day is twenty-four hours in a row, and it counts when:
   lease. A size counts the hours that began after it did, since a settle
   admitted then is in one of its windows, whenever its row was written, and
   was compared there unless its record came short. So a size's
-  thousand is read from the marked rows themselves, and what was written
-  late is held against the marked ones alone
+  thousand is read from the marked rows themselves, and the late settles
+  of its windows are held to a hundredth of it
   (`docs/runbooks/fastpath-deploy.md`, "Marking settles"). Answers
   compared as they are given
   (steps 10 and 13, step 12's gate, and the hundredths of 11, 12 and 14)
