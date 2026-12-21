@@ -254,9 +254,11 @@ def test_a_router_whose_read_succeeds_chooses_a_member_that_left_for_half_a_minu
     assert fastpath_frontdoor.FRONT_DOORS_TTL_SECONDS == 30.0
     # The gateway makes its doors with no clock of its own, and the default is `time.monotonic`.
     assert inspect.signature(fastpath_frontdoor.SpannerFrontDoors).parameters["clock"].default is time.monotonic
-    made = [line.strip() for path in sorted((ROOT / "src").rglob("*.py"))
-            for line in path.read_text(encoding="utf-8").splitlines() if "SpannerFrontDoors(" in line]
-    assert made == ["_fastpath.SpannerFrontDoors(database),"], made
+    # The class is named on two lines of src/ and no more: where it is declared, and where the gateway
+    # makes its one. So nothing makes another under another name, or from a class of its own.
+    named = [line.strip() for path in sorted((ROOT / "src").rglob("*.py"))
+             for line in path.read_text(encoding="utf-8").splitlines() if "SpannerFrontDoors" in line]
+    assert named == ["_fastpath.SpannerFrontDoors(database),", "class SpannerFrontDoors:"], named
     stay = ("new-a.internal:8080", "new-b.internal:8080")
     members = _Members("old-a.internal:8080", "old-b.internal:8080", *stay)
     clock = [1000.0]
