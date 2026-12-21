@@ -54,7 +54,7 @@ from trusted_router.services.edge_policy_publisher import (
     PolicyUnavailable,
     build_publisher,
 )
-from trusted_router.services.fastpath_shares import marks_settles_of
+from trusted_router.services.fastpath_shares import answers_settles_of, marks_settles_of
 from trusted_router.services.routing_snapshot_publisher import AUDIENCE, ISSUER, plane_of
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -147,6 +147,9 @@ def _settings(key: tuple[Path, str, str], **overrides: Any) -> Settings:
         "routing_snapshot_public_key": public,
         "fastpath_settle_mark_workspaces": "",
         "fastpath_settle_mark_percent": 0,
+        "fastpath_edge_settles": False,
+        "fastpath_edge_settle_workspaces": "",
+        "fastpath_edge_settle_percent": 0,
         **overrides,
     }
     return Settings(**values)
@@ -2927,3 +2930,207 @@ def test_hosted_decide_setting_default_and_environment(monkeypatch):
         monkeypatch.setenv("TR_FASTPATH_EDGE_HOSTED_DECIDE", mode)
         with pytest.raises(ValidationError):
             Settings(_env_file=None)
+
+
+# ------------------------------------------- the fastpath_edge_settles member --
+
+
+def test_the_edge_settles_vectors_are_what_the_python_publisher_writes_now() -> None:
+    # fastpath/testdata/edge_policy_settles_v1.json holds fastpath_edge_settles
+    # across publisher settings and refused spellings; Go's routingsnapshot
+    # holds every case too (TestTheEdgeSettlesMemberVectors).
+    assert VECTORS.OUTPUT_SETTLES.read_text() == VECTORS.render_settles(), (
+        "fastpath/testdata/edge_policy_settles_v1.json is stale: run "
+        "`uv run python scripts/fastpath/edge_policy_vectors.py` and check the Go reader"
+    )
+
+
+def test_every_edge_settles_vector_is_what_python_reads() -> None:
+    data = json.loads(VECTORS.OUTPUT_SETTLES.read_text())
+    cases, asked = data["cases"], data["asked"]
+    accepted = [c for c in cases if c["accept"]]
+    refused = [c for c in cases if not c["accept"]]
+    assert len(accepted) == 19 and len(refused) == 85
+    for case in cases:
+        if not case["accept"]:
+            with pytest.raises(ValidationError):
+                parse_edge_policy(case["body"])
+            continue
+        parsed = parse_edge_policy(case["body"])
+        assert canonical_edge_policy_bytes(parsed).decode("ascii") == case["body"], case["name"]
+        rules = parsed.fastpath_edge_settles
+        assert (rules is not None) is case["present"], case["name"]
+        assert (rules is not None and rules.decide_route is True) is case["decide_route"], case["name"]
+        answered = (
+            [w for w in asked if answers_settles_of(
+                w, workspaces=frozenset(rules.answer_workspaces or ()), percent=rules.answer_percent or 0)]
+            if rules is not None else []
+        )
+        assert answered == case["answered"], case["name"]
+
+
+def test_edge_settles_off_preserves_published_bytes() -> None:
+    # With fastpath_edge_settles off, the golden body and a body with admission
+    # and ticket authority are byte-identical to before the member existed.
+    s1, _ = VECTORS.ticket_key_pair(1, "ticket-key-a")
+    rt = VECTORS.ticket_runtime(signer=s1)
+    default_cfg = VECTORS.fixture_settings(fastpath_edge_settles=False)
+    assert canonical_edge_policy_bytes(VECTORS.policy(default_cfg)) == VECTORS.OUTPUT_BODY.read_bytes()
+    assert "fastpath_edge_settles" not in VECTORS.OUTPUT_BODY.read_text()
+    admitted = VECTORS.fixture_settings(
+        async_settle_enabled=True, async_settle_protection=True,
+        fastpath_full_record=True, fastpath_marked_settles=True, fastpath_edge_settles=False,
+    )
+    assert canonical_edge_policy_bytes(VECTORS.policy(admitted, runtime=rt)) == canonical_edge_policy_bytes(
+        VECTORS.policy(admitted),
+    )
+
+
+def test_edge_settles_is_read_from_the_live_runtime_and_omitted_without_authority(key) -> None:
+    """The publisher writes fastpath_edge_settles when fastpath_edge_settles is
+    on and the live runtime holds a signer, epoch >= 1 and journal region, and
+    leaves the member out whenever any of those is missing."""
+    s1, k1 = VECTORS.ticket_key_pair(10, "key-b")
+    _, k0 = VECTORS.ticket_key_pair(11, "key-a", iss="https://issuer-a.example")
+    _, dup_k1 = VECTORS.ticket_key_pair(12, "key-b", iss="https://ignored.example")
+    settings = _settings(
+        key,
+        async_settle_enabled=True, async_settle_protection=True,
+        fastpath_full_record=True, fastpath_marked_settles=True,
+        fastpath_pilot_enabled=True, fastpath_pilot_workspaces="ws-1,ws-2",
+        fastpath_edge_settles=True, fastpath_edge_settle_workspaces="ws-2,ws-1",
+        fastpath_edge_settle_percent=10,
+    )
+    clock = Clock(T0)
+    holder: dict[str, Any] = {"runtime": None}
+    publisher = _publisher(settings, clock, runtime=lambda: holder["runtime"])
+    for missing in (
+        None,
+        VECTORS.ticket_runtime(signer=None),
+        VECTORS.ticket_runtime(signer=s1, epoch=0),
+        VECTORS.ticket_runtime(signer=s1, journal_region=""),
+    ):
+        holder["runtime"] = missing
+        published = json.loads(publisher.current().body)
+        assert "fastpath_edge_settles" not in published, missing
+        clock.now += REFRESH_SECONDS
+    holder["runtime"] = VECTORS.ticket_runtime(signer=s1, others=(k0, dup_k1), epoch=2, journal_region="europe-west4")
+    published = json.loads(publisher.current().body)
+    assert published["fastpath_edge_settles"] == {
+        "answer_percent": 10,
+        "answer_workspaces": ["ws-1", "ws-2"],
+        "epoch": 2,
+        "journal_region": "europe-west4",
+        "keys": [
+            {"aud": k0.aud, "iss": k0.iss, "kid": k0.kid, "public_key": k0.public_key_b64url},
+            {"aud": k1.aud, "iss": k1.iss, "kid": k1.kid, "public_key": k1.public_key_b64url},
+        ],
+    }
+    clock.now += REFRESH_SECONDS
+    holder["runtime"] = VECTORS.ticket_runtime(signer=None)
+    assert "fastpath_edge_settles" not in json.loads(publisher.current().body)
+
+
+def test_edge_settles_decide_route_follows_async_settle_decide_route_alone(key) -> None:
+    """fastpath_edge_settles.decide_route is settings.async_settle_decide_route
+    alone, while async_settle.decide_route stays tied to fastpath_edge_hosted_decide."""
+    s1, _ = VECTORS.ticket_key_pair(20, "key-decide")
+    rt = VECTORS.ticket_runtime(signer=s1)
+    for hosted in ("off", "shadow", "on"):
+        for decide in (False, True):
+            settings = _settings(
+                key,
+                async_settle_enabled=True, async_settle_protection=True,
+                fastpath_full_record=True, fastpath_marked_settles=True,
+                fastpath_edge_settles=True, fastpath_edge_hosted_decide=hosted,
+                async_settle_decide_route=decide,
+            )
+            body = _publisher(settings, Clock(T0), runtime=lambda: rt).current().body
+            parsed = json.loads(body)
+            assert ("decide_route" in parsed["fastpath_edge_settles"]) is decide, (hosted, decide)
+            assert ("decide_route" in parsed["async_settle"]) is (hosted != "off" and decide), (hosted, decide)
+
+
+def test_edge_settles_workspaces_are_published_in_order() -> None:
+    s1, _ = VECTORS.ticket_key_pair(21, "key-order")
+    rt = VECTORS.ticket_runtime(signer=s1)
+    named = [f"ws-{n:02}" for n in range(20)]
+    settings = Settings(
+        _env_file=None, environment="test",
+        async_settle_enabled=True, async_settle_protection=True,
+        fastpath_pilot_enabled=True, fastpath_pilot_workspaces=",".join(named),
+        fastpath_full_record=True, fastpath_marked_settles=True,
+        fastpath_edge_settles=True, fastpath_edge_settle_workspaces=",".join(reversed(named)),
+        fastpath_edge_settle_percent=0,
+    )
+    published = publisher_module.edge_settles(settings, rt)
+    assert published["fastpath_edge_settles"]["answer_workspaces"] == named
+
+
+def test_edge_settles_four_keys_publish_and_five_keys_fail_at_start(key, tmp_path: Path) -> None:
+    """Up to four distinct ticket keys start and publish cleanly through
+    load_runtime; a fifth key is refused at Settings startup, never at publish."""
+    from trusted_router.services.async_settle import load_runtime
+
+    signers = [VECTORS.ticket_key_pair(30 + i, f"key-{i}") for i in range(5)]
+    pem_path = tmp_path / "ticket.pem"
+    pem_path.write_bytes(signers[0][0].private.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+    ))
+    base: dict[str, Any] = {
+        "async_settle_enabled": True, "async_settle_protection": True,
+        "fastpath_full_record": True, "fastpath_marked_settles": True,
+        "fastpath_edge_settles": True,
+        "async_settle_ticket_private_key_file": str(pem_path),
+        "async_settle_ticket_kid": "key-0",
+        "async_settle_ticket_issuer": "https://api.trustedrouter.com",
+        "async_settle_ticket_audience": "router-settlement",
+        "async_settle_authority_epoch": 1,
+    }
+    # Four distinct keys (with the signer's kid repeated in public_keys): accepted and published.
+    four = {k.kid: f"{k.iss}~{k.public_key_b64url}" for _, k in signers[:4]}
+    ok_settings = _settings(key, **base, async_settle_ticket_public_keys=json.dumps(four))
+    rt = load_runtime(ok_settings, None)
+    assert len(rt.ticket_keys) == 4
+    body = _publisher(ok_settings, Clock(T0), runtime=lambda: rt).current().body
+    parsed = parse_edge_policy(body)
+    assert parsed.fastpath_edge_settles is not None
+    assert [k.kid for k in parsed.fastpath_edge_settles.keys] == ["key-0", "key-1", "key-2", "key-3"]
+    # Four other keys beside a distinct signer kid makes five: refused at start.
+    four_other = {k.kid: f"{k.iss}~{k.public_key_b64url}" for _, k in signers[1:5]}
+    with pytest.raises(ValidationError, match="TR_FASTPATH_EDGE_SETTLES"):
+        _settings(key, **base, async_settle_ticket_public_keys=json.dumps(four_other))
+    # Five keys in TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS alone: refused at start.
+    five = {k.kid: f"{k.iss}~{k.public_key_b64url}" for _, k in signers}
+    with pytest.raises(ValidationError, match="TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS"):
+        _settings(key, **{**base, "async_settle_ticket_kid": ""}, async_settle_ticket_public_keys=json.dumps(five))
+
+
+def test_edge_settles_epoch_at_max_int64_publishes_and_two_to_63_fails_at_start(key, tmp_path: Path) -> None:
+    """An epoch of 2**63 - 1 starts and publishes cleanly; 2**63 fails at
+    Settings startup rather than when the policy is built."""
+    from trusted_router.services.async_settle import load_runtime
+
+    signer, _ = VECTORS.ticket_key_pair(40, "key-epoch")
+    pem_path = tmp_path / "ticket.pem"
+    pem_path.write_bytes(signer.private.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+    ))
+    base: dict[str, Any] = {
+        "async_settle_enabled": True, "async_settle_protection": True,
+        "fastpath_full_record": True, "fastpath_marked_settles": True,
+        "fastpath_edge_settles": True,
+        "async_settle_ticket_private_key_file": str(pem_path),
+        "async_settle_ticket_kid": "key-epoch",
+        "async_settle_ticket_issuer": "https://api.trustedrouter.com",
+        "async_settle_ticket_audience": "router-settlement",
+    }
+    max_epoch = (1 << 63) - 1
+    ok_settings = _settings(key, **base, async_settle_authority_epoch=max_epoch)
+    rt = load_runtime(ok_settings, None)
+    body = _publisher(ok_settings, Clock(T0), runtime=lambda: rt).current().body
+    parsed = parse_edge_policy(body)
+    assert parsed.fastpath_edge_settles is not None
+    assert parsed.fastpath_edge_settles.epoch == max_epoch
+    with pytest.raises(ValidationError, match="TR_ASYNC_SETTLE_AUTHORITY_EPOCH"):
+        _settings(key, **base, async_settle_authority_epoch=1 << 63)

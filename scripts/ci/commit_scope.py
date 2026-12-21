@@ -72,7 +72,8 @@ later push until a run passes it again, and its red holds every deploy.
   internal/tlc runs TLC on proofs/*.tla, *.cfg and *.guards.toml with
   proofs/tla2tools.jar; schema/ reads every scripts/deploy/*.sh and runs
   migrate_fastpath.sh; internal/store reads migrate_typed_counters.sh;
-  internal/routingsnapshot reads tests/fixtures/usage_cost_vectors.json.
+  internal/routingsnapshot reads tests/fixtures/usage_cost_vectors.json;
+  internal/billingv1 reads tests/fixtures/async_settlement/*.json.
   scripts/fastpath/*.py only write fastpath/testdata, which the Go tests read
   as fastpath/**; a Python test in the default suite holds the two together.
   tests/test_commit_scope.py scans the Go sources for paths that leave the
@@ -271,6 +272,7 @@ FASTPATH_INPUTS: tuple[str, ...] = (
     "fastpath/**",
     "proofs/**",
     "scripts/deploy/*.sh",
+    "tests/fixtures/async_settlement/*.json",
     "tests/fixtures/usage_cost_vectors.json",
 )
 

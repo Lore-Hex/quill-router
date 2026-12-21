@@ -2120,8 +2120,10 @@ func TestAFailedProcessExitsThoughAPartIsWedged(t *testing.T) {
 		if took := time.Since(beganDone); took != 0 {
 			t.Fatalf("the parts stopped %v after wedge released, want 0", took)
 		}
-		if FailStop != 30*time.Second {
-			t.Fatalf("FailStop is %v", FailStop)
+		// Past the servers' wait for their requests, and the 5 s at most that
+		// the edge's own work takes to end after it.
+		if d := Defaults(); FailStop < d.Stopping+5*time.Second {
+			t.Fatalf("FailStop is %v, Stopping %v", FailStop, d.Stopping)
 		}
 	})
 }
