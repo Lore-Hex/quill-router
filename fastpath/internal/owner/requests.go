@@ -678,6 +678,9 @@ func (l *Lease) decide(auth string, t terminalOf) (*sent, error) {
 	l.held, l.consumed, l.allocation, l.shortfall = held, consumed, allocation, shortfall
 	l.buffer -= h.counted()
 	l.pending += freed
+	if t.kind == record.Settle {
+		l.o.tally.settleSeq(h.gatewaySeq)
+	}
 	delete(l.holds, auth)
 	heap.Remove(&l.ends, h.endIndex)
 	if raised {
