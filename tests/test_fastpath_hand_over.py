@@ -17,8 +17,10 @@ When the hand-over has been made, its section goes, and this file with it.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import os
 import re
+import time
 from pathlib import Path
 
 import pytest
@@ -47,7 +49,7 @@ GOES = {"tr-fastpath-17", "tr-fastpath-18"}
 
 # The sha256 of each thing that was read, as it was read.
 READ = {
-    "the hand-over's text": "9874a555babb909cb35535d27868c314de0f35241c5616fcea8ecd4b4068fe51",
+    "the hand-over's text": "81531bc2cd4e30ab19f5bd74285ef56a69c85676d752cf4df07dc76ea4e5d258",
     "the nodes' resource, after its map": "6d9c5b6e7a2abb212f988cc97b6f50d9d4c12a62b2aaca8ccbf2036d48c930db",
     "the edge's backend, with nothing retiring": "c9a4d4c134a38c072f45ec67afd7ffe78afdff45c234fe2be370fe4fa6134bab",
     "infra/backend.tf": "28c4888436be70854c4177610550709e3ca78e83fb7b33d3dd7e9e910087a45c",
@@ -101,10 +103,11 @@ def _row(kind: str) -> str:
 
 
 class _Members:
-    """A database whose one read answers the serving members' addresses that it has then."""
+    """A database whose one read answers the serving members' addresses that it has then, or fails."""
 
     def __init__(self, *serving: str) -> None:
         self.serving = list(serving)
+        self.fails = False
 
     def snapshot(self) -> _Members:
         return self
@@ -117,6 +120,8 @@ class _Members:
 
     def execute_sql(self, sql: str, timeout: float | None = None) -> list[tuple[str]]:
         assert sql == fastpath_frontdoor.FAST_PATH_FRONT_DOORS
+        if self.fails:
+            raise RuntimeError("the members were not read")
         return [(address,) for address in self.serving]
 
 
@@ -173,6 +178,27 @@ def _nodes(tf: str) -> tuple[list[str], str]:
     return names, block[closed:]
 
 
+def _root() -> str:
+    """Every `.tf` file of the root, one after another."""
+    return "".join(path.read_text(encoding="utf-8") for path in sorted((ROOT / "infra").glob("*.tf")))
+
+
+# What Terraform gives the unit's command after the writer's flag with no check of the startup script's.
+ONE_WORD = (
+    "  fastpath_edge_port         = 8081\n",
+    '  fastpath_edge_upstream     = "https://trusted-router-vsjf6qu4la-uc.a.run.app"\n',
+    '  fastpath_edge_token_secret = "projects/${local.gcp_project_id}/secrets/trustedrouter-internal-gateway-token/versions/1"\n',
+    '  gcp_project_id     = "quill-cloud-proxy"\n',
+)
+
+
+def _one_word(root: str) -> bool:
+    """Whether each of those values is given as it was read, once, and its name is given a value
+    nowhere else in the root."""
+    return all(root.count(line) == 1 and len(re.findall(rf"^\s*{line.split()[0]}\s*=", root, re.MULTILINE)) == 1
+               for line in ONE_WORD)
+
+
 def _backend(tf: str) -> tuple[list[str], str]:
     """The edge's backend file: the machines that it names as retiring, and
     the file with none named. The list is one line."""
@@ -206,14 +232,31 @@ def test_the_text_is_the_one_that_was_reviewed() -> None:
     # And the row that 4 sends each kept settle to: what is done with one is said there.
     _held("the alerts' row of settle_quarantined", _row("settle_quarantined"))
     assert "what its `settle_quarantined` would have said (`fastpath-alerts.md`)" in " ".join(section.split())
+    # A command of the node's tool is run by its path, where the startup script installs it: a fresh
+    # login has not that directory on its PATH.
+    hand_over = section[section.index("**The hand-over is forward") :]
+    assert not re.search(r"^ *fastpathctl ", hand_over, re.MULTILINE)
+    assert len(re.findall(r"^ +/opt/fastpath/fastpathctl -database projects/P/instances/I/databases/D (?:node|leave|closed) ADDRESS$",
+                          hand_over, re.MULTILINE)) == 3
+    script = _file("infra", "fastpath_node_startup.sh.tftpl")
+    assert script.count("for binary in fastpath fastpathctl; do\n") == 1
+    assert script.count('  mv "$stage/$file" "/opt/fastpath/$file"\n') == 1
 
 
-def test_a_router_chooses_a_member_that_left_for_half_a_minute_and_no_longer() -> None:
+def test_a_router_whose_read_succeeds_chooses_a_member_that_left_for_half_a_minute() -> None:
     """A router keeps the serving members' addresses for thirty seconds and
-    reads them again at its first call after that, so a member whose row says
-    that it left is chosen by no router for longer. The hand-over's waits
-    were read against that time: the clock here is one that the test moves."""
+    reads them again at its first call after that. Where that read succeeds,
+    a member whose row says that it left is chosen no longer. Where it
+    fails, the router keeps what it had for thirty seconds more, each time
+    that it fails, and can choose a member that left for as long: 3.2 of the
+    hand-over's text says so. The clock here is one that the test moves, and
+    the gateway's doors go by the default, which is held below."""
     assert fastpath_frontdoor.FRONT_DOORS_TTL_SECONDS == 30.0
+    # The gateway makes its doors with no clock of its own, and the default is `time.monotonic`.
+    assert inspect.signature(fastpath_frontdoor.SpannerFrontDoors).parameters["clock"].default is time.monotonic
+    made = [line.strip() for path in sorted((ROOT / "src").rglob("*.py"))
+            for line in path.read_text(encoding="utf-8").splitlines() if "SpannerFrontDoors(" in line]
+    assert made == ["_fastpath.SpannerFrontDoors(database),"], made
     stay = ("new-a.internal:8080", "new-b.internal:8080")
     members = _Members("old-a.internal:8080", "old-b.internal:8080", *stay)
     clock = [1000.0]
@@ -227,6 +270,22 @@ def test_a_router_chooses_a_member_that_left_for_half_a_minute_and_no_longer() -
     # And what that read found is what the calls after it are given, until the next read.
     clock[0] += 29.0
     assert doors() == stay
+    # A read that fails keeps what the router had, and the router does not read again for thirty
+    # seconds, though the members can be read again meanwhile: a member that left is still chosen.
+    members.serving = ["new-a.internal:8080"]
+    members.fails = True
+    clock[0] += 1.0
+    assert doors() == stay
+    members.fails = False
+    clock[0] += 29.0
+    assert doors() == stay
+    clock[0] += 1.0
+    assert doors() == ("new-a.internal:8080",)
+    # And as often as it fails: two reads that fail are a minute of what the router had.
+    members.serving, members.fails = [], True
+    for _ in range(2):
+        clock[0] += 30.0
+        assert doors() == ("new-a.internal:8080",)
 
 
 def test_no_router_is_given_a_setting_that_an_older_node_refuses(tmp_path: Path) -> None:
@@ -310,6 +369,23 @@ def test_what_terraform_makes_of_a_node_and_of_the_backend_is_as_it_was_read() -
     _held("infra/backend.tf", _file("infra", "backend.tf"))
     # No machine retires but one of the pair that goes, and the two that stay are there when one does.
     assert _in_order(names, retiring), (names, retiring)
+    # Three of Terraform's values reach the unit's command after the writer's flag with no check of the
+    # script's: the edge's port, its upstream and the secret of its token. Each is one word, as it was
+    # read. A value with a space in it would be more arguments, and the process takes a flag that is
+    # given twice as it was given last.
+    assert _one_word(_root())
+    for other in (
+        _root().replace('/versions/1"\n', '/versions/1 -write-settles=false"\n'),
+        _root().replace('.a.run.app"\n', '.a.run.app -write-settles=false"\n'),
+        _root().replace("fastpath_edge_port         = 8081\n", 'fastpath_edge_port         = "8081 -write-settles=false"\n'),
+        _root().replace('gcp_project_id     = "quill-cloud-proxy"\n', 'gcp_project_id     = "quill -write-settles=false"\n'),
+        _root() + 'locals {\n  fastpath_edge_upstream = "https://other.example -write-settles=false"\n}\n',
+    ):
+        assert other != _root() and not _one_word(other)
+    # Nor does a file that Terraform reads over the others, or one of another form, give one of them.
+    assert sorted(path.suffix for path in (ROOT / "infra").iterdir() if path.is_file() and ".tf" in path.name) == [
+        *[".tf"] * len(list((ROOT / "infra").glob("*.tf"))), ".tftpl"]
+    assert not [path.name for path in (ROOT / "infra").glob("*.tf") if "override" in path.name]
 
 
 def test_the_apply_workflow_and_its_checks_are_as_they_were_read() -> None:
