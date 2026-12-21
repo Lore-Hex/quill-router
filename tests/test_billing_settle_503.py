@@ -994,25 +994,18 @@ def test_gate_default_grace_covers_settle_route_timeout_plus_ingestion_grace(tmp
     import subprocess
 
     from scripts.deploy import billing_5xx_lease_headroom as pairing
+    from scripts.deploy import service_surface_url_map as url_map
     from tests.test_billing_5xx_lease_headroom import BASH, GATE, STUB_GCLOUD
 
-    tf_path = ROOT / "infra" / "control_lb_url_map.tf"
-    tf_timeout = pairing.settle_route_timeout_seconds(tf_path)
-    assert tf_timeout == 24
-    # A modified Terraform timeout is read dynamically rather than hardcoded.
-    altered = tmp_path / "control_lb_url_map.tf"
-    original_tf = tf_path.read_text(encoding="utf-8")
-    updated_tf = re.sub(
-        r'(paths\s*=\s*\["/internal/gateway/settle"\][\s\S]*?seconds\s*=\s*)\d+',
-        r"\g<1>31",
-        original_tf,
-        count=1,
+    # The gate reads no Terraform when a deploy runs. Its timeout is a constant, held here to the
+    # route's own in the URL map and to the one the URL map script takes a live rule by.
+    said = re.findall(r"^SETTLE_ROUTE_TIMEOUT_SECONDS=(\d+)$", GATE.read_text(encoding="utf-8"), re.MULTILINE)
+    routes = re.findall(
+        r'paths\s*=\s*\["/internal/gateway/settle"\]\s*route_action\s*\{\s*timeout\s*\{\s*seconds\s*=\s*(\d+)\s*\}',
+        re.sub(r"^\s*#.*$", "", (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8"), flags=re.MULTILINE),
     )
-    assert updated_tf != original_tf
-    altered.write_text(updated_tf, encoding="utf-8")
-    assert pairing.settle_route_timeout_seconds(altered) == 31
-    with pytest.raises(ValueError):
-        pairing.settle_route_timeout_seconds(tmp_path / "missing.tf")
+    assert said == routes == [str(url_map.SETTLE_ROUTE_TIMEOUT_SECONDS)] == ["24"], (said, routes)
+    tf_timeout = int(said[0])
 
     # Run the gate with TR_BILLING_5XX_LOG_GRACE_SECONDS unset and stubbed sleep.
     run_dir = tmp_path / "default_grace"

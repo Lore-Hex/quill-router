@@ -87,7 +87,6 @@ usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON [OVERLAP_JSON]
        billing_5xx_lease_headroom.py --edge-cutoff EDGE_JSON CUTOFF
        billing_5xx_lease_headroom.py --edge-5xx EDGE_JSON CLOUD_RUN_JSON [REVISION]
        billing_5xx_lease_headroom.py --candidate-503s CLOUD_RUN_JSON REVISION CUTOFF
-       billing_5xx_lease_headroom.py --settle-route-timeout URL_MAP_TF
        billing_5xx_lease_headroom.py --keep-seen SEEN_JSON NEW_JSON
        billing_5xx_lease_headroom.py --unconfirmed REQUESTS_JSON LINES_JSON OVERLAP_JSON CUTOFF SEEN_JSON
   REQUESTS_JSON:  gcloud logging read --format=json of the authorize,
@@ -126,7 +125,6 @@ import re
 import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -252,46 +250,6 @@ def revision_name(entry: dict[str, Any]) -> str | None:
         return None
     name = labels.get("revision_name")
     return name if isinstance(name, str) else None
-
-
-def settle_route_timeout_seconds(url_map_path: str | Path) -> int:
-    """Read the unversioned /internal/gateway/settle route timeout from
-    infra/control_lb_url_map.tf."""
-    try:
-        source = Path(url_map_path).read_text(encoding="utf-8")
-    except OSError as exc:
-        raise ValueError(f"cannot read URL map {url_map_path}: {exc}") from exc
-    uncommented = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
-    matcher_match = re.search(
-        r'name\s*=\s*"trusted-router-service-surfaces"', uncommented
-    )
-    if matcher_match is None:
-        raise ValueError("trusted-router-service-surfaces path matcher not found")
-    matcher = uncommented[matcher_match.end() :].split("\n  }\n", 1)[0]
-    blocks = re.findall(
-        r'^    (?:dynamic "path_rule"|path_rule) \{\n(.*?)^    \}',
-        matcher,
-        re.MULTILINE | re.DOTALL,
-    )
-    settle_blocks = [
-        block
-        for block in blocks
-        if re.search(r'paths\s*=\s*\["/internal/gateway/settle"\]', block)
-    ]
-    if len(settle_blocks) != 1:
-        raise ValueError(
-            f"expected one /internal/gateway/settle rule, found {len(settle_blocks)}"
-        )
-    timeouts = re.findall(
-        r"route_action\s*\{\s*timeout\s*\{\s*seconds\s*=\s*(\d+)\s*\}",
-        settle_blocks[0],
-    )
-    if len(timeouts) != 1:
-        raise ValueError("settle route timeout not found")
-    seconds = int(timeouts[0], 10)
-    if seconds <= 0:
-        raise ValueError(f"invalid settle route timeout: {seconds}")
-    return seconds
 
 
 def line_kind(entry: dict[str, Any]) -> str | None:
@@ -726,13 +684,6 @@ def main(argv: list[str]) -> int:
     if len(argv) == 4 and argv[1] == "--edge-cutoff":
         try:
             print(edge_cutoff(_load(argv[2]), argv[3]))
-        except (OSError, ValueError) as exc:
-            print(f"unreadable gate input: {exc}", file=sys.stderr)
-            return 2
-        return 0
-    if len(argv) == 3 and argv[1] == "--settle-route-timeout":
-        try:
-            print(settle_route_timeout_seconds(argv[2]))
         except (OSError, ValueError) as exc:
             print(f"unreadable gate input: {exc}", file=sys.stderr)
             return 2

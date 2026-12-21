@@ -74,25 +74,18 @@ REVISION="${3:?usage: assert_no_billing_5xx.sh REGION SINCE_TIMESTAMP REVISION}"
 PROJECT_ID="${PROJECT_ID:-quill-cloud-proxy}"
 SERVICE="${SERVICE:-trusted-router}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-URL_MAP_TF="${SCRIPT_DIR}/../../infra/control_lb_url_map.tf"
 # At this many authorize, heartbeat and settle 503s (or lines) the read may
 # be truncated; the gate then fails rather than pass on a partial pairing.
 LEASE_503_LIMIT="${TR_BILLING_5XX_LEASE_503_LIMIT:-2000}"
 LINE_RETRIES="${TR_BILLING_5XX_LINE_RETRIES:-3}"
 LINE_RETRY_SECONDS="${TR_BILLING_5XX_LINE_RETRY_SECONDS:-15}"
 # A request starting right before CUTOFF can run for the settle route's timeout
-# (read from infra/control_lb_url_map.tf) before failing, plus 20 s for Cloud
-# Logging ingestion.
+# before failing, plus 20 s for Cloud Logging ingestion. The timeout is the one
+# in infra/control_lb_url_map.tf, and a test holds the two equal: a deploy reads
+# no Terraform for it.
+SETTLE_ROUTE_TIMEOUT_SECONDS=24
 LOG_INGESTION_GRACE_SECONDS=20
-if [ -n "${TR_BILLING_5XX_LOG_GRACE_SECONDS:-}" ]; then
-  LOG_GRACE_SECONDS="${TR_BILLING_5XX_LOG_GRACE_SECONDS}"
-else
-  if ! route_timeout="$(python3 "${SCRIPT_DIR}/billing_5xx_lease_headroom.py" --settle-route-timeout "${URL_MAP_TF}")"; then
-    echo "billing-path 5xx gate: could not read settle route timeout from ${URL_MAP_TF}; failing closed" >&2
-    exit 1
-  fi
-  LOG_GRACE_SECONDS="$((route_timeout + LOG_INGESTION_GRACE_SECONDS))"
-fi
+LOG_GRACE_SECONDS="${TR_BILLING_5XX_LOG_GRACE_SECONDS:-$((SETTLE_ROUTE_TIMEOUT_SECONDS + LOG_INGESTION_GRACE_SECONDS))}"
 # A count that is not a whole number would make the retry test below an
 # error, which `if` reads as false, and the loop would retry until the job's
 # timeout. Refuse it at once instead.
