@@ -15,7 +15,7 @@ claude mcp add --transport http nyte-token-index https://trustedrouter.com/mcp/i
         <li><code>get_token_index</code> returns the latest level and 7-day change for every series.</li>
         <li><code>get_token_index_history</code> returns daily closes for one series, with optional start and end dates.</li>
       </ul>
-      <p>Then ask: “How has the price of frontier AI tokens changed since January?”</p>
+      <p style="margin-top:14px">Then ask: “How has the price of frontier AI tokens changed since January?”</p>
     </div>
   </div>
 
@@ -40,7 +40,7 @@ curl "https://trustedrouter.com/index/history.json?series=AAA&amp;start=2026-11-
         <li><code>{{ grade.code }}</code>: {{ grade.name }}. {{ grade.use }}</li>
         {% endfor %}
       </ul>
-      <p>There is one value per UTC day from October 1, 2025. The index is normally refreshed once a day, and past values can be revised. Check <code>as_of</code> for the date of the latest value; <code>stale</code> turns true when it is more than three days old.</p>
+      <p style="margin-top:14px">There is one value per UTC day from October 1, 2025. The index is normally refreshed once a day, and past values can be revised. Check <code>as_of</code> for the date of the latest value; <code>stale</code> turns true when it is more than three days old.</p>
     </div>
   </div>
 

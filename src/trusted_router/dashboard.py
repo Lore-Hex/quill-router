@@ -2061,7 +2061,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         title="NYTE Token Index API and MCP",
         description=(
             "Read the NYTE Token Index, the price of AI inference per billion tokens, "
-            "as JSON or over MCP. No account or API key."
+            "as JSON or over MCP. Daily history from October 2025. No account or API key."
         ),
     ),
     "docs/notify": PublicPage(
