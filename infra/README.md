@@ -86,7 +86,102 @@ merge that touches `infra/**` or `sites/token-exchange/markets.json`. Before
 applying the saved plan, `scripts/deploy/check_terraform_plan.py` rejects any
 resource deletion or replacement, including unrelated state drift. An intentional
 deletion requires a separately reviewed operator plan and apply; automated
-deployment has no override for this guard. Updates still need review of the
+deployment has no override for this guard. A run applies the commit it was
+started for, so `scripts/deploy/check_apply_is_of_main.py` also refuses, after
+each plan is made, a run that is not then of main's newest change of `infra/**`
+or `markets.json`: a run of a commit from before that change, one that waited
+or that somebody started again, does not apply its plan. It is refused once a
+commit of main after its own has changed those paths, and it stays refused
+where a later commit puts them back as it has them. A commit that changes
+neither path refuses no run, so a run of an earlier commit that only such
+commits came after is let through. It is the first check of a plan, before
+the one against deletions and those of a restricted release (`[...-only]` in
+the title of the pushed commit).
+
+A run that this check refuses starts no other run, and neither does one that
+could not read main: each ends as failed, and says what a person does. What
+main has at these paths is applied by main's own run, the run of this workflow
+that the push of main's newest commit that changed them started. (A change
+comes to main as one commit, by one push, whose run is of that commit.) The
+run that is refused names that commit, from main's commits as it fetched them:
+nobody names it from a clone of their own. Its run, with how it ended, is
+
+    gh run list --repo github.com/Lore-Hex/quill-router --workflow infra-apply.yml --event push --commit COMMIT
+
+Every command of `gh` here names GitHub's host, so none goes to another that a
+shell has set; `gh` is signed in to github.com for them. A run that ended in
+success has applied its commit: what main had at these paths when the run that
+was refused fetched main, and nothing that was merged after. A refusal says
+what was so when its run fetched main, and the newest one is the one to go by.
+One that has not ended may still, and may not: a run that waits can lose the
+one waiting place of the workflow's concurrency group to a later run, and one
+that runs can end at a lock. Look again later. One that ended otherwise is
+started again, by its id (`gh run rerun ID --repo
+github.com/Lore-Hex/quill-router`, or "Re-run all jobs" on its page), where its
+commit has this check: its `.github/workflows/infra-apply.yml` runs
+`scripts/deploy/check_apply_is_of_main.py`. Started again, it is of the commit
+that it was of and by the push that it was by, so a restricted release's own
+run is restricted again, by its title, however often it is started. GitHub
+starts a run again only for some time after it first ran: one that it starts no
+more is as one that was never made, below.
+
+A run of a commit that has this check applies no plan that the check has not
+let through, whichever run is started again, and the check lets through only a
+run of main's newest commit that changed these paths, or of a later commit that
+left them alone. The commit that a refusal named can be an earlier one by the
+time a person reads it: where its run is started again and comes to the check,
+it is refused in its turn. The run of an earlier push is refused also where its
+files at these paths are the same as main's now. A run of a commit that does
+not have this check, one from before it or one of a change that took it out,
+applies without it, and none of those is started again from this text.
+
+A run that could not read main names no commit. It is started again once main
+can be read, where a push started it and its commit itself changed one of these
+paths from the commit before it. No other run that could not read main is
+started again from this text: the title that restricts a run of a commit that
+left these paths alone is that commit's, and not that of the change that it
+would apply. A run of a commit that main does not have behind it along first
+parents, as after main was moved back, names none either, and applies nothing
+while main does not have it: what main has is for a run of main's own, a later
+push's that changes these paths or a dispatch by hand, as below.
+
+A list that is empty does not say that the push made no run: GitHub lists a run
+some time after its push. Look again later, and start nothing in its place. A
+push makes no run where its commit's message tells GitHub to make none (`[skip
+ci]`, or another of the forms that GitHub documents for it), and GitHub can
+fail to make one. Where none was made, no run of that commit is there to start
+again: what main has at these paths is unapplied until a later run of main
+applies it, and the run of the next push that changes them is main's own from
+then.
+
+A dispatch by hand (`gh workflow run infra-apply.yml --repo
+github.com/Lore-Hex/quill-router --ref main -f operation=terraform`) is a run
+of main's commit as it is when the dispatch is made. As before this check, the
+title of no push restricts it: it applies everything that its commit has at
+these paths, a restricted release's change among it, with no check of that
+release's. So neither an empty list nor a refusal is by itself a reason for
+one. Started again, a dispatch is a dispatch again, and no title restricts it
+then either: nothing here says to start one again, and whether to is decided as
+making one is.
+
+A restricted release is merged once what was merged before it at these paths is
+applied. While an earlier change is not applied, a run of it that comes to this
+check after the release is merged is refused, and that change, unless the
+release takes it back, can be in the release's plan, where the release's own
+check can refuse it: nothing is applied then until a later push that changes
+these paths, or a dispatch by hand, applies main, as when a restricted
+release's check refuses for any other reason.
+
+A run can also end with nothing applied before its plan is made, because
+another apply holds the state's lock or a provider fails. When what stopped it
+is over, see whether a run of main as it is now has applied or waits. If none
+has, the run that ended so is started again where a push started it and its
+commit itself changed one of these paths from the commit before it, and where
+that commit has this check: where it makes a plan then, the check lets it
+through or refuses it as above. No other run that ended so is started again
+from this text.
+
+Updates still need review of the
 whole plan. A pull request that changes
 one line therefore also reverts every live-only edit made to anything declared
 here since the last apply. That is what happened on 2026-09-21: a one-line
