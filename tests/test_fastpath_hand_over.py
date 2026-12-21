@@ -45,8 +45,8 @@ READ = {
     "the nodes' resource, after its map": "6d9c5b6e7a2abb212f988cc97b6f50d9d4c12a62b2aaca8ccbf2036d48c930db",
     "the edge's backend, with nothing retiring": "c9a4d4c134a38c072f45ec67afd7ffe78afdff45c234fe2be370fe4fa6134bab",
     "infra/backend.tf": "28c4888436be70854c4177610550709e3ca78e83fb7b33d3dd7e9e910087a45c",
-    ".github/workflows/infra-apply.yml": "17bef89ff845e3f0f9f5ef4eb9a8144a9a68565555075ec9021b043046e89417",
-    "scripts/deploy/check_apply_is_of_main.py": "b9c6774c30311acce2c8ba0ac427788ddb58d9b5b743993137a0cda86c734283",
+    ".github/workflows/infra-apply.yml": "04ef079eb7a6f9a5ba9568caaab3826d63e22d05f5927778d6f780ec551c2caf",
+    "scripts/deploy/check_apply_is_of_main.py": "5b796565e20e34e5432093777534479a8c39304bb5d2d4d53b023fa496a8e808",
     "scripts/deploy/check_terraform_plan.py": "4cb97b38bcb8713b9e9948fccf55f1e1fc3a97e4961957f737e9261bd32caed2",
 }
 
