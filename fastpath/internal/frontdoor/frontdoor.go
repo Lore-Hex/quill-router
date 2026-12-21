@@ -626,8 +626,9 @@ type SettleOf struct {
 	// endpoint the catalog no longer lists, so the owner can check it against
 	// the endpoint its open hold's heartbeats named. Empty is allowed; any
 	// non-empty valid UTF-8 string within the wire body limit is accepted, and
-	// invalid UTF-8 is Invalid. On /v1/settle a raw token that is not a strict
-	// JSON string is refused before it is decoded (checkBody).
+	// invalid UTF-8 is Invalid. On /v1/settle a body with any Endpoint token
+	// that is neither null nor a strict JSON string is refused once it has
+	// decoded (checkBody).
 	Endpoint string `json:",omitempty"`
 }
 

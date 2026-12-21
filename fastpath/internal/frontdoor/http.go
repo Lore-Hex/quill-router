@@ -626,15 +626,26 @@ func readOne(r io.Reader, v any) error {
 
 // checkBody refuses a settle body whose Endpoint is not a strict JSON string.
 // The decoder turns invalid UTF-8 and an unpaired surrogate into U+FFFD, which
-// FrontDoor.settle would then take as valid UTF-8, so the raw token is read
-// here: each key that the decoder takes for Endpoint, in any case.
+// FrontDoor.settle would then take as valid UTF-8, so once the body has
+// decoded its raw tokens are read here: every occurrence, in order, of each key
+// that the decoder takes for Endpoint, in any case. A null one is allowed, as
+// the decoder allows it.
 func (s *SettleOf) checkBody(body []byte) error {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
+	d := json.NewDecoder(bytes.NewReader(body))
+	if _, err := d.Token(); err != nil {
 		return err
 	}
-	for k, raw := range fields {
-		if !strings.EqualFold(k, "Endpoint") || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	for d.More() {
+		k, err := d.Token()
+		if err != nil {
+			return err
+		}
+		var raw json.RawMessage
+		if err := d.Decode(&raw); err != nil {
+			return err
+		}
+		key, _ := k.(string)
+		if !strings.EqualFold(key, "Endpoint") || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 			continue
 		}
 		if _, err := record.DecodeStrictString(raw); err != nil {

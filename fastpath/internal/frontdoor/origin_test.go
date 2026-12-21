@@ -971,6 +971,8 @@ func TestSettleEndpointOverHTTPIsAStrictString(t *testing.T) {
 			"unpaired surrogate": base + `,"Endpoint":"ep-\ud800"}`,
 			"lower-case key":     base + `,"endpoint":"` + long + "\xff" + `"}`,
 			"later duplicate":    base + `,"Endpoint":"ep-b","endpoint":"ep-\udc00"}`,
+			"bad then null":      base + `,"Endpoint":"ep-\ud800","Endpoint":null}`,
+			"bad then valid":     base + `,"Endpoint":"` + long + "\xff" + `","Endpoint":"ep-b"}`,
 		} {
 			if got := post(body); got != http.StatusBadRequest {
 				t.Errorf("%s: status %d, want 400", name, got)
