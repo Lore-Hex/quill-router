@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from bs4 import BeautifulSoup
 
 from scripts.pricing.base import (
     PROVIDER_FETCH_TIMEOUT,
@@ -26,6 +27,7 @@ from scripts.pricing.base import (
     ModelPrice,
     PriceTier,
     ProviderPricingResult,
+    fetch_html,
     validate,
 )
 from scripts.pricing.manifest import write_discovered_chat_manifest
@@ -35,6 +37,23 @@ SLUG = "azure"
 DECISION_MODEL_ID = "microsoft/microsoft-decision-1"
 DECISION_11_MODEL_ID = "microsoft/microsoft-decision-1.1"
 DECISION_DEPLOYMENTS = {DECISION_MODEL_ID: "tr-decision-1", DECISION_11_MODEL_ID: "tr-decision-1-1"}
+# Foundry bills Claude in consumption units, not the Azure Retail API meters.
+# https://learn.microsoft.com/azure/foundry/foundry-models/concepts/claude-models-billing
+CCU_URL = "https://platform.claude.com/docs/en/about-claude/pricing"
+
+
+@dataclass(frozen=True)
+class ClaudeDeployment:
+    native: str
+    version: str
+    host: str
+    label: str
+
+
+CLAUDE_CCU = {
+    "anthropic/claude-opus-5.6": ClaudeDeployment("claude-opus-5-6", "1", "anthropic", "Claude Opus 5.6"),
+    "anthropic/claude-sonnet-5.6": ClaudeDeployment("claude-sonnet-5-6", "2", "azure", "Claude Sonnet 5.6"),
+}
 URL = (
     "https://prices.azure.com/api/retail/prices"
     "?$filter=serviceName%20eq%20%27Foundry%20Models%27"
@@ -75,6 +94,7 @@ class RetailRule:
 
 
 _CANONICAL_IDS: dict[str, str] = {
+    **{spec.native: model for model, spec in CLAUDE_CCU.items()},
     "microsoft-decision-1": DECISION_MODEL_ID,
     "microsoft-decision-1.1": DECISION_11_MODEL_ID,
     "claude-haiku-4-5": "anthropic/claude-haiku-4.5",
@@ -574,6 +594,59 @@ def fetch_retail_rows() -> list[dict[str, Any]]:
     return rows
 
 
+def parse_ccu_prices(html: str) -> dict[str, ModelPrice]:
+    """Use only standard online pricing; reject duplicate rows and cache-rate drift."""
+    prices: dict[str, ModelPrice] = {}
+    for table in BeautifulSoup(html, "html.parser").find_all("table"):
+        headers = [cell.get_text(" ", strip=True) for cell in table.select("th")]
+        if headers[:9] != ["Model", "Base tokens", "Prompt caching", "Name",
+                           "Input", "Output", "5m writes", "1h writes", "Hits and refreshes"]:
+            continue
+        for row in table.select("tr"):
+            cells = row.select("td")
+            if len(cells) != 6:
+                continue
+            name = next(iter(cells[0].stripped_strings), "")
+            for model, spec in CLAUDE_CCU.items():
+                if name != spec.label:
+                    continue
+                rates = []
+                for cell in cells[1:]:
+                    match = re.fullmatch(r"\$(\d+(?:\.\d{1,6})?) / MTok", cell.get_text(" ", strip=True))
+                    if not match:
+                        raise ValueError(f"Invalid CCU units for {model}")
+                    rates.append(int(Decimal(match[1]) * 1_000_000))
+                prompt, output, short, long, read = rates
+                if model in prices or min(rates) <= 0 or read > prompt or short * 4 != prompt * 5 or long != prompt * 2:
+                    raise ValueError(f"Ambiguous or unsupported CCU rates for {model}")
+                prices[model] = ModelPrice(prompt, output, prompt_cached_micro_per_m=read)
+    if prices.keys() != CLAUDE_CCU.keys():
+        raise ValueError("Missing standard Foundry Claude CCU pricing")
+    return prices
+
+
+def fetch_ccu_prices() -> dict[str, ModelPrice]:
+    return parse_ccu_prices(fetch_html(CCU_URL))
+
+
+def admitted_ccu_ids() -> frozenset[str]:
+    rows = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))["models"]
+    ids: set[str] = set()
+    for row in rows:
+        model = row.get("id")
+        if model not in CLAUDE_CCU:
+            continue
+        spec = CLAUDE_CCU[model]
+        if (row.get("upstream_id"), row.get("azure_model_name"), row.get("azure_model_version"),
+            row.get("azure_model_format"), row.get("azure_deployment_sku")) != (
+            spec.native, spec.native, spec.version, "Anthropic", "GlobalStandard"
+        ) or model in ids:
+            raise ValueError(f"Unexpected Foundry Claude deployment for {model}")
+        if not provider_model_retired(SLUG, model, spec.native):
+            ids.add(model)
+    return frozenset(ids)
+
+
 def fetch() -> ProviderPricingResult:
     result = ProviderPricingResult(
         slug=SLUG,
@@ -584,6 +657,12 @@ def fetch() -> ProviderPricingResult:
         source="api",
         fetched_url=URL,
     )
+    # Discovery cannot activate new deployments. Only update admitted exact rows.
+    admitted = admitted_ccu_ids()
+    if admitted:
+        rates = fetch_ccu_prices()
+        result.prices.update({model: rates[model] for model in admitted})
+        result.notes.append(f"Claude consumption units: {CCU_URL}")
     errors = validate(result.prices, [])
     if errors:
         raise RuntimeError("; ".join(errors))
