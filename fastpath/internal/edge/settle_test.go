@@ -766,11 +766,29 @@ func (h *settleHarness) pyRequests() []seen {
 	return slices.Clone(h.pySeen)
 }
 
-func (h *settleHarness) post(t *testing.T, body string, headers map[string]string) (*http.Response, []byte) {
-	t.Helper()
+type postResult struct {
+	resp *http.Response
+	body []byte
+	err  error
+}
+
+func (h *settleHarness) doRequest(req *http.Request) postResult {
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return postResult{err: err}
+	}
+	raw, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return postResult{resp: resp, err: err}
+	}
+	return postResult{resp: resp, body: raw}
+}
+
+func (h *settleHarness) tryPost(body string, headers map[string]string) postResult {
 	req, err := http.NewRequest(http.MethodPost, h.server.URL+settlePath, strings.NewReader(body))
 	if err != nil {
-		t.Fatal(err)
+		return postResult{err: err}
 	}
 	req.Header.Set(TokenHeader, token)
 	req.Header.Set("Content-Type", "application/json")
@@ -782,16 +800,16 @@ func (h *settleHarness) post(t *testing.T, body string, headers map[string]strin
 			req.Header.Set(k, v)
 		}
 	}
-	resp, err := h.client.Do(req)
-	if err != nil {
-		t.Fatal(err)
+	return h.doRequest(req)
+}
+
+func (h *settleHarness) post(t *testing.T, body string, headers map[string]string) (*http.Response, []byte) {
+	t.Helper()
+	res := h.tryPost(body, headers)
+	if res.err != nil {
+		t.Fatal(res.err)
 	}
-	raw, err := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return resp, raw
+	return res.resp, res.body
 }
 
 func (h *settleHarness) waitInflight() {
@@ -1501,10 +1519,9 @@ func TestSettleComparisonEndsAndDiffers(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(base.Expect.Ask.Won))
 			})
-			slowDone := make(chan []byte, 1)
+			slowDone := make(chan postResult, 1)
 			go func() {
-				_, got := h.post(t, base.Body, nil)
-				slowDone <- got
+				slowDone <- h.tryPost(base.Body, nil)
 			}()
 			time.Sleep(settleAnswerWait + time.Second)
 			synctest.Wait()
@@ -1514,8 +1531,10 @@ func TestSettleComparisonEndsAndDiffers(t *testing.T) {
 				t.Fatalf("timed-out answer ended=%+v", ended[2])
 			}
 			close(releaseSlow)
-			if got := <-slowDone; string(got) != base.Expect.Ask.Won {
-				t.Fatalf("slow python answer changed: %q", got)
+			if res := <-slowDone; res.err != nil {
+				t.Fatalf("slow python post failed: %v", res.err)
+			} else if string(res.body) != base.Expect.Ask.Won {
+				t.Fatalf("slow python answer changed: %q", res.body)
 			}
 			// It has no second end once Python finishes after all.
 			h.assertPairs(t)
@@ -1745,9 +1764,13 @@ func (failingReader) Close() error             { return nil }
 func TestSettleHasOneEndInEveryWayARequestEnds(t *testing.T) {
 	base := settleVectorNamed(t, "chat_stream_minimal")
 
-	t.Run("unreadable body returns 400 and logs failed.body", func(t *testing.T) {
+	t.Run("unreadable body returns 400 on answering path and logs failed.body", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
-			h := newSettleHarness(t, base, nil, nil, nil)
+			answerWS := func(p *routingsnapshot.EdgePolicy) {
+				ws := []string{base.Settle.WorkspaceID}
+				p.FastpathEdgeSettles.AnswerWorkspaces = &ws
+			}
+			h := newSettleHarness(t, base, nil, answerWS, nil)
 			req := httptest.NewRequest(http.MethodPost, settlePath, failingReader{})
 			req.Header.Set(TokenHeader, token)
 			req.Header.Set(settlementModeHeader, "async-v1")
@@ -1763,6 +1786,25 @@ func TestSettleHasOneEndInEveryWayARequestEnds(t *testing.T) {
 			}
 			if len(h.pyRequests()) != 0 {
 				t.Fatalf("unreadable body reached python")
+			}
+		})
+	})
+
+	t.Run("unreadable body on comparison path returns proxy answer and logs failed.body", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			req := httptest.NewRequest(http.MethodPost, settlePath, failingReader{})
+			req.Header.Set(TokenHeader, token)
+			req.Header.Set(settlementModeHeader, "async-v1")
+			rec := httptest.NewRecorder()
+			h.edge.ServeHTTP(rec, req)
+			h.waitInflight()
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("status %d, want 502", rec.Code)
+			}
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "failed.body" || ended[0]["authorization_id"] != "-" {
+				t.Fatalf("ended=%+v", ended[0])
 			}
 		})
 	})
@@ -2845,13 +2887,9 @@ func TestSettleAnsweringAndEveryWayOut(t *testing.T) {
 					Status: frontdoor.Won, Kind: record.Settle, Charge: s.Charge, Digest: digest,
 				}, ""
 			}
-			firstDone := make(chan struct{})
+			firstDone := make(chan postResult, 1)
 			go func() {
-				resp, body := h.post(t, base.Body, nil)
-				if resp.StatusCode != http.StatusOK || string(body) != base.Expect.Ask.Won {
-					t.Errorf("first response: %d %q", resp.StatusCode, body)
-				}
-				close(firstDone)
+				firstDone <- h.tryPost(base.Body, nil)
 			}()
 			<-entered
 			// Second request cannot acquire a slot and passes straight to Python.
@@ -2863,7 +2901,11 @@ func TestSettleAnsweringAndEveryWayOut(t *testing.T) {
 				t.Fatalf("expected busy request to pass to python, got %d", len(h.pyRequests()))
 			}
 			close(release)
-			<-firstDone
+			if res := <-firstDone; res.err != nil {
+				t.Fatalf("first post failed: %v", res.err)
+			} else if res.resp.StatusCode != http.StatusOK || string(res.body) != base.Expect.Ask.Won {
+				t.Fatalf("first response: %d %q", res.resp.StatusCode, res.body)
+			}
 			h.waitInflight()
 			ended := h.assertPairs(t)
 			if ended[0]["end"] != "answered" || ended[1]["end"] != "failed.busy" {
@@ -2971,13 +3013,9 @@ func TestSettleReadsPolicyAndSnapshotOnceAndReadsRowBeforePythonAnswers(t *testi
 			_, _ = w.Write([]byte(base.Expect.Ask.Won))
 		})
 
-		done := make(chan struct{})
+		done := make(chan postResult, 1)
 		go func() {
-			resp, body := h.post(t, base.Body, nil)
-			if resp.StatusCode != http.StatusOK || string(body) != base.Expect.Ask.Won {
-				t.Errorf("response: %d %q", resp.StatusCode, body)
-			}
-			close(done)
+			done <- h.tryPost(base.Body, nil)
 		}()
 
 		<-rowEntered
@@ -2987,7 +3025,11 @@ func TestSettleReadsPolicyAndSnapshotOnceAndReadsRowBeforePythonAnswers(t *testi
 		h.edge.poller.current.Store(nil)
 		close(rowRelease)
 
-		<-done
+		if res := <-done; res.err != nil {
+			t.Fatalf("post failed: %v", res.err)
+		} else if res.resp.StatusCode != http.StatusOK || string(res.body) != base.Expect.Ask.Won {
+			t.Fatalf("response: %d %q", res.resp.StatusCode, res.body)
+		}
 		h.waitInflight()
 		ended := h.assertPairs(t)
 		if ended[0]["end"] != "same" {
@@ -3009,19 +3051,19 @@ func TestSettleReadsPolicyAndSnapshotOnceAndReadsRowBeforePythonAnswers(t *testi
 				<-rowRelease
 				return base.Row.toSettleRow(t), true, nil
 			}
-			done := make(chan struct{})
+			done := make(chan postResult, 1)
 			go func() {
-				resp, body := h.post(t, base.Body, nil)
-				if resp.StatusCode != http.StatusOK || string(body) != base.Expect.Ask.Won {
-					t.Errorf("response: %d %q", resp.StatusCode, body)
-				}
-				close(done)
+				done <- h.tryPost(base.Body, nil)
 			}()
 			<-rowEntered
 			h.edge.policy.current.Store(nil)
 			h.edge.poller.current.Store(nil)
 			close(rowRelease)
-			<-done
+			if res := <-done; res.err != nil {
+				t.Fatalf("post failed: %v", res.err)
+			} else if res.resp.StatusCode != http.StatusOK || string(res.body) != base.Expect.Ask.Won {
+				t.Fatalf("response: %d %q", res.resp.StatusCode, res.body)
+			}
 			h.waitInflight()
 			ended := h.assertPairs(t)
 			if ended[0]["end"] != "answered" {
@@ -3080,10 +3122,12 @@ func TestSettleStopOrderPeriodicRetryAndNoTotalsAfterLast(t *testing.T) {
 		<-entered
 
 		// Stop the minute worker while it holds the diff off the queue.
+		// The periodic tick wrote its last=0 line before starting the lookup,
+		// and canceling it writes neither a second totals line nor an early diff.
 		cancelRun()
 		<-runDone
-		if got := h.linesWith(settlesTotalPrefix); len(got) != 0 {
-			t.Fatalf("canceled periodic tick wrote totals: %v", got)
+		if got := h.linesWith(settlesTotalPrefix); len(got) != 1 || logFields(got[0])["last"] != "0" {
+			t.Fatalf("totals before WaitSettles=%v, want one last=0 line", got)
 		}
 		if got := h.linesWith(settleDiffPrefix); len(got) != 0 {
 			t.Fatalf("canceled periodic tick logged diff early: %v", got)
@@ -3101,14 +3145,14 @@ func TestSettleStopOrderPeriodicRetryAndNoTotalsAfterLast(t *testing.T) {
 			t.Fatalf("final drain diffs=%v", diffs)
 		}
 		totalsBefore := h.linesWith(settlesTotalPrefix)
-		if len(totalsBefore) != 1 || logFields(totalsBefore[0])["last"] != "1" {
-			t.Fatalf("totals lines=%v, want one last=1", totalsBefore)
+		if len(totalsBefore) != 2 || logFields(totalsBefore[0])["last"] != "0" || logFields(totalsBefore[1])["last"] != "1" {
+			t.Fatalf("totals lines=%v, want [last=0, last=1]", totalsBefore)
 		}
 
 		// Any flush attempted after last=1 writes nothing.
 		h.edge.settles.flush(false)
 		h.edge.settles.flush(true)
-		if totalsAfter := h.linesWith(settlesTotalPrefix); len(totalsAfter) != 1 {
+		if totalsAfter := h.linesWith(settlesTotalPrefix); len(totalsAfter) != 2 {
 			t.Fatalf("totals written after last=1: %v", totalsAfter)
 		}
 	})
@@ -3851,5 +3895,825 @@ func TestSettleTotalsHeldBackCountsAnsweringCohortOnly(t *testing.T) {
 		if !lockHeld || lastLine != wantLine {
 			t.Fatalf("lockHeld=%v\ngot:  %s\nwant: %s", lockHeld, lastLine, wantLine)
 		}
+	})
+}
+
+// TestSettleChecksPolicyAndSnapshotExpiryAfterBodyArrives verifies that a
+// policy or snapshot captured at arrival is judged against the clock read
+// after the body arrives, on both the answering and comparison paths.
+func TestSettleChecksPolicyAndSnapshotExpiryAfterBodyArrives(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	if marks.HeldBack(base.Settle.AuthorizationID, marks.StepAnswers) {
+		t.Fatalf("base vector %s happens to be held back", base.Settle.AuthorizationID)
+	}
+	otherWon := strings.Replace(base.Expect.Ask.Won, `"cost_microdollars":200`, `"cost_microdollars":999`, 1)
+
+	for _, object := range []string{"policy", "snapshot"} {
+		for _, answering := range []bool{true, false} {
+			mode := "comparison"
+			if answering {
+				mode = "answering"
+			}
+			t.Run(object+"/"+mode, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					var polMut func(*routingsnapshot.EdgePolicy)
+					if answering {
+						polMut = func(p *routingsnapshot.EdgePolicy) {
+							ws := []string{base.Settle.WorkspaceID}
+							p.FastpathEdgeSettles.AnswerWorkspaces = &ws
+						}
+					}
+					h := newSettleHarness(t, base, nil, polMut, nil)
+
+					var expiry int64
+					var wantEnd, wantAuth string
+					if object == "policy" {
+						pol := buildSettlePolicy(t, base.Now, base.Rules, polMut)
+						h.edge.policy.current.Store(&heldPolicy{
+							policy: pol,
+							claims: routingsnapshot.PolicyClaims{IssuedAt: pol.IssuedAt, NotAfter: pol.NotAfter, SHA256: "p"},
+						})
+						expiry = pol.NotAfter
+						wantEnd = "passed.no_rules"
+						wantAuth = "-"
+					} else {
+						// Build a snapshot whose not_after falls before the ticket expires,
+						// while keeping the policy fresh past that boundary.
+						snap := buildSettleSnapshot(t, base.Now-3500, base.Settle.Endpoint, base.Settle.Model, base.Settle.Provider, base.ProviderName)
+						h.edge.poller.current.Store(hold(snap, routingsnapshot.Claims{
+							CompiledAt: snap.CompiledAt, NotAfter: snap.NotAfter, SHA256: "s",
+						}))
+						pol := buildSettlePolicy(t, snap.NotAfter, base.Rules, polMut)
+						h.edge.policy.current.Store(&heldPolicy{
+							policy: pol,
+							claims: routingsnapshot.PolicyClaims{IssuedAt: pol.IssuedAt, NotAfter: pol.NotAfter, SHA256: "p"},
+						})
+						expiry = snap.NotAfter
+						wantEnd = "failed.no_snapshot"
+						wantAuth = base.Settle.AuthorizationID
+					}
+					if expiry >= base.Settle.Expires {
+						t.Fatalf("expiry %d must precede ticket expiry %d", expiry, base.Settle.Expires)
+					}
+
+					// Headers arrive 100 ms before the captured object expires.
+					h.clock.set(time.Unix(expiry-1, 900_000_000).UTC())
+
+					var rowReads atomic.Int32
+					h.rows.hook = func(context.Context, string) (store.SettleRow, bool, error) {
+						rowReads.Add(1)
+						return base.Row.toSettleRow(t), true, nil
+					}
+
+					mid := len(base.Body) / 2
+					gotFirst := make(chan struct{})
+					if answering {
+						h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+							w.Header().Set("Content-Type", "application/json")
+							w.WriteHeader(http.StatusOK)
+							_, _ = w.Write([]byte(otherWon))
+						})
+					} else {
+						h.setPythonStream(func(w http.ResponseWriter, r *http.Request) {
+							buf := make([]byte, mid)
+							if _, err := io.ReadFull(r.Body, buf); err != nil {
+								w.WriteHeader(http.StatusInternalServerError)
+								return
+							}
+							close(gotFirst)
+							rest, err := io.ReadAll(r.Body)
+							if err != nil || string(buf)+string(rest) != base.Body {
+								w.WriteHeader(http.StatusInternalServerError)
+								return
+							}
+							w.Header().Set("Content-Type", "application/json")
+							w.WriteHeader(http.StatusOK)
+							_, _ = w.Write([]byte(otherWon))
+						})
+					}
+
+					pr, pw := io.Pipe()
+					defer pw.Close()
+					req, err := http.NewRequest(http.MethodPost, h.server.URL+settlePath, pr)
+					if err != nil {
+						t.Fatal(err)
+					}
+					req.ContentLength = -1
+					req.Header.Set(TokenHeader, token)
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set(settlementModeHeader, "async-v1")
+
+					done := make(chan postResult, 1)
+					go func() {
+						done <- h.doRequest(req)
+					}()
+
+					if _, err := pw.Write([]byte(base.Body[:mid])); err != nil {
+						t.Fatal(err)
+					}
+					if answering {
+						synctest.Wait()
+					} else {
+						<-gotFirst
+					}
+
+					// Last body byte arrives 100 ms after expiry.
+					h.clock.set(time.Unix(expiry, 100_000_000).UTC())
+					if _, err := pw.Write([]byte(base.Body[mid:])); err != nil {
+						t.Fatal(err)
+					}
+					_ = pw.Close()
+
+					res := <-done
+					h.waitInflight()
+
+					if res.err != nil {
+						t.Fatalf("request failed: %v", res.err)
+					}
+					if res.resp.StatusCode != http.StatusOK || string(res.body) != otherWon {
+						t.Fatalf("caller got %d %q, want Python answer %q", res.resp.StatusCode, res.body, otherWon)
+					}
+					if sCalls, dCalls := h.admitter.counts(); sCalls != 0 || dCalls != 0 {
+						t.Fatalf("admitter calls settles=%d disp=%d, want 0 and 0", sCalls, dCalls)
+					}
+					if object == "policy" && rowReads.Load() != 0 {
+						t.Fatalf("row was read %d times for expired policy", rowReads.Load())
+					}
+					if diffs := h.linesWith(settleDiffPrefix); len(diffs) != 0 {
+						t.Fatalf("expired %s still compared: %v", object, diffs)
+					}
+					ended := h.assertPairs(t)
+					if ended[0]["end"] != wantEnd || ended[0]["authorization_id"] != wantAuth {
+						t.Fatalf("ended=%+v, want end=%q auth=%q", ended[0], wantEnd, wantAuth)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestSettleSlotHeldUntilForwardFinishes verifies that AtOnce=1 keeps a slot
+// occupied until the forward to Python finishes for chunked over-limit bodies,
+// unmarked rows, and failed row reads, and that declared Content-Length over
+// maxBody is never buffered and holds no slot.
+func TestSettleSlotHeldUntilForwardFinishes(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	unmarkedRow := settleVectorNamed(t, "refuse_unmarked_row").Row.toSettleRow(t)
+	unmarkedRow.AuthorizationID = base.Row.AuthorizationID
+
+	for _, mode := range []string{"comparison", "answering_other_workspace", "answering_workspace"} {
+		for _, kind := range []string{"chunked_over_limit", "unmarked_row", "row_read_failed"} {
+			t.Run(mode+"/"+kind, func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					var polMut func(*routingsnapshot.EdgePolicy)
+					switch mode {
+					case "answering_other_workspace":
+						polMut = func(p *routingsnapshot.EdgePolicy) {
+							ws := []string{"other-answering-ws"}
+							p.FastpathEdgeSettles.AnswerWorkspaces = &ws
+						}
+					case "answering_workspace":
+						polMut = func(p *routingsnapshot.EdgePolicy) {
+							ws := []string{base.Settle.WorkspaceID}
+							p.FastpathEdgeSettles.AnswerWorkspaces = &ws
+						}
+					}
+					h := newSettleHarness(t, base, func(cfg *Config) {
+						cfg.Settles.AtOnce = 1
+					}, polMut, nil)
+
+					var rowMode atomic.Int32
+					switch kind {
+					case "unmarked_row":
+						rowMode.Store(1)
+					case "row_read_failed":
+						rowMode.Store(2)
+					}
+					h.rows.hook = func(context.Context, string) (store.SettleRow, bool, error) {
+						switch rowMode.Load() {
+						case 1:
+							return unmarkedRow, true, nil
+						case 2:
+							return store.SettleRow{}, false, errors.New("spanner unavailable")
+						default:
+							return base.Row.toSettleRow(t), true, nil
+						}
+					}
+
+					firstEnded := make(chan struct{})
+					var firstEndOnce sync.Once
+					prevEnded := h.edge.settles.ended
+					h.edge.settles.ended = func(number int64, authID, end string) {
+						prevEnded(number, authID, end)
+						if number == 1 {
+							firstEndOnce.Do(func() { close(firstEnded) })
+						}
+					}
+
+					pyHeld := make(chan struct{})
+					pyRelease := make(chan struct{})
+					unblockPy := sync.OnceFunc(func() { close(pyRelease) })
+					defer unblockPy()
+
+					var pyCount atomic.Int32
+					h.setPythonStream(func(w http.ResponseWriter, r *http.Request) {
+						n := pyCount.Add(1)
+						_, _ = io.Copy(io.Discard, r.Body)
+						if n == 1 {
+							close(pyHeld)
+							<-pyRelease
+						}
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte(base.Expect.Ask.Won))
+					})
+
+					firstDone := make(chan postResult, 1)
+					if kind == "chunked_over_limit" {
+						req, err := http.NewRequest(http.MethodPost, h.server.URL+settlePath,
+							io.NopCloser(strings.NewReader(strings.Repeat("x", maxBody+5))))
+						if err != nil {
+							t.Fatal(err)
+						}
+						req.ContentLength = -1
+						req.Header.Set(TokenHeader, token)
+						req.Header.Set("Content-Type", "application/json")
+						req.Header.Set(settlementModeHeader, "async-v1")
+						go func() {
+							firstDone <- h.doRequest(req)
+						}()
+					} else {
+						go func() {
+							firstDone <- h.tryPost(base.Body, nil)
+						}()
+					}
+
+					<-pyHeld
+					if kind != "chunked_over_limit" && mode != "answering_workspace" {
+						// Confirm the comparison finished and returned while the
+						// forward to Python is still held.
+						<-firstEnded
+					}
+					synctest.Wait()
+
+					// A second settle must find no slot while request 1's forward is held.
+					resp2, body2 := h.post(t, base.Body, nil)
+					if resp2.StatusCode != http.StatusOK || string(body2) != base.Expect.Ask.Won {
+						t.Fatalf("busy settle disturbed python: %d %q", resp2.StatusCode, body2)
+					}
+					synctest.Wait()
+					h.pyMu.Lock()
+					end2 := slices.Clone(h.ends[2])
+					h.pyMu.Unlock()
+					if len(end2) != 1 || end2[0]["end"] != "failed.busy" {
+						t.Fatalf("second settle while forward held ended %+v, want failed.busy", end2)
+					}
+
+					// Let request 1 finish; the slot must become available again.
+					unblockPy()
+					res1 := <-firstDone
+					if res1.err != nil {
+						t.Fatalf("first request failed: %v", res1.err)
+					}
+					if res1.resp.StatusCode != http.StatusOK {
+						t.Fatalf("first status %d, want 200", res1.resp.StatusCode)
+					}
+					h.waitInflight()
+					synctest.Wait()
+
+					rowMode.Store(0)
+					resp3, body3 := h.post(t, base.Body, nil)
+					h.waitInflight()
+					if resp3.StatusCode != http.StatusOK || string(body3) != base.Expect.Ask.Won {
+						t.Fatalf("third response: %d %q", resp3.StatusCode, body3)
+					}
+
+					pairs := h.assertPairs(t)
+					wantFirst := map[string]string{
+						"chunked_over_limit": "failed.body",
+						"unmarked_row":       "passed.not_marked",
+						"row_read_failed":    "failed.row_unread",
+					}[kind]
+					wantThird := "same"
+					if mode == "answering_workspace" {
+						wantThird = "answered"
+					}
+					if len(pairs) != 3 || pairs[0]["end"] != wantFirst ||
+						pairs[1]["end"] != "failed.busy" || pairs[2]["end"] != wantThird {
+						t.Fatalf("pairs=%+v", pairs)
+					}
+				})
+			})
+		}
+	}
+
+	t.Run("declared Content-Length over maxBody is never buffered and holds no slot", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, func(cfg *Config) {
+				cfg.Settles.AtOnce = 1
+			}, nil, nil)
+
+			pyGotFirst := make(chan struct{})
+			pyRelease := make(chan struct{})
+			unblockPy := sync.OnceFunc(func() { close(pyRelease) })
+			defer unblockPy()
+
+			var pyCount atomic.Int32
+			h.setPythonStream(func(w http.ResponseWriter, r *http.Request) {
+				if pyCount.Add(1) == 1 {
+					head := make([]byte, 16)
+					if _, err := io.ReadFull(r.Body, head); err != nil {
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+					close(pyGotFirst)
+					<-pyRelease
+					_, _ = io.Copy(io.Discard, r.Body)
+					w.WriteHeader(http.StatusRequestEntityTooLarge)
+					return
+				}
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(base.Expect.Ask.Won))
+			})
+
+			bigDone := make(chan postResult, 1)
+			go func() {
+				bigDone <- h.tryPost(strings.Repeat("x", maxBody+5), nil)
+			}()
+			<-pyGotFirst
+
+			// Request 2 must acquire the single slot and compare same while the
+			// declared over-limit request is still streaming to upstream.
+			resp2, body2 := h.post(t, base.Body, nil)
+			if resp2.StatusCode != http.StatusOK || string(body2) != base.Expect.Ask.Won {
+				t.Fatalf("second response: %d %q", resp2.StatusCode, body2)
+			}
+			synctest.Wait()
+
+			unblockPy()
+			res1 := <-bigDone
+			if res1.err != nil || res1.resp.StatusCode != http.StatusRequestEntityTooLarge {
+				t.Fatalf("big request res=%+v", res1)
+			}
+			h.waitInflight()
+
+			pairs := h.assertPairs(t)
+			if len(pairs) != 2 || pairs[0]["end"] != "failed.body" || pairs[1]["end"] != "same" {
+				t.Fatalf("pairs=%+v", pairs)
+			}
+		})
+	})
+}
+
+// TestSettleComparisonStreamsBodyAndLogsOverLimitAfterUpstream verifies that
+// the comparison-only path streams request chunks to Python as they arrive,
+// compares the completed body as same, and logs failed.body for an over-limit
+// body only after the upstream has finished.
+func TestSettleComparisonStreamsBodyAndLogsOverLimitAfterUpstream(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+
+	t.Run("streams first chunk before second is sent and compares same", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			mid := len(base.Body) / 2
+			gotFirst := make(chan struct{})
+			h.setPythonStream(func(w http.ResponseWriter, r *http.Request) {
+				buf := make([]byte, mid)
+				if _, err := io.ReadFull(r.Body, buf); err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				close(gotFirst)
+				rest, err := io.ReadAll(r.Body)
+				if err != nil || string(buf)+string(rest) != base.Body {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(base.Expect.Ask.Won))
+			})
+
+			pr, pw := io.Pipe()
+			defer pw.Close()
+			req, err := http.NewRequest(http.MethodPost, h.server.URL+settlePath, pr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.ContentLength = -1
+			req.Header.Set(TokenHeader, token)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(settlementModeHeader, "async-v1")
+
+			done := make(chan postResult, 1)
+			go func() {
+				done <- h.doRequest(req)
+			}()
+
+			if _, err := pw.Write([]byte(base.Body[:mid])); err != nil {
+				t.Fatal(err)
+			}
+			// Upstream must signal receipt of the first chunk before the second
+			// chunk is written.
+			<-gotFirst
+			if _, err := pw.Write([]byte(base.Body[mid:])); err != nil {
+				t.Fatal(err)
+			}
+			_ = pw.Close()
+
+			res := <-done
+			h.waitInflight()
+			if res.err != nil {
+				t.Fatalf("request failed: %v", res.err)
+			}
+			if res.resp.StatusCode != http.StatusOK || string(res.body) != base.Expect.Ask.Won {
+				t.Fatalf("response: %d %q", res.resp.StatusCode, res.body)
+			}
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "same" || ended[0]["authorization_id"] != base.Settle.AuthorizationID {
+				t.Fatalf("ended=%+v", ended[0])
+			}
+		})
+	})
+
+	for _, tc := range []struct {
+		name      string
+		chunked   bool
+		answering bool
+	}{
+		{"comparison chunked over limit", true, false},
+		{"comparison declared over limit", false, false},
+		{"answering chunked over limit", true, true},
+	} {
+		t.Run("failed.body logged only after upstream finishes/"+tc.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				var polMut func(*routingsnapshot.EdgePolicy)
+				if tc.answering {
+					polMut = func(p *routingsnapshot.EdgePolicy) {
+						ws := []string{base.Settle.WorkspaceID}
+						p.FastpathEdgeSettles.AnswerWorkspaces = &ws
+					}
+				}
+				h := newSettleHarness(t, base, nil, polMut, nil)
+				pyReadAll := make(chan struct{})
+				pyRelease := make(chan struct{})
+				unblockPy := sync.OnceFunc(func() { close(pyRelease) })
+				defer unblockPy()
+
+				h.setPythonStream(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					close(pyReadAll)
+					<-pyRelease
+					w.WriteHeader(http.StatusRequestEntityTooLarge)
+				})
+
+				big := strings.Repeat("z", maxBody+10)
+				var bodyReader io.Reader = strings.NewReader(big)
+				if tc.chunked {
+					bodyReader = io.NopCloser(strings.NewReader(big))
+				}
+				req, err := http.NewRequest(http.MethodPost, h.server.URL+settlePath, bodyReader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.chunked {
+					req.ContentLength = -1
+				}
+				req.Header.Set(TokenHeader, token)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set(settlementModeHeader, "async-v1")
+
+				done := make(chan postResult, 1)
+				go func() {
+					done <- h.doRequest(req)
+				}()
+
+				<-pyReadAll
+				synctest.Wait()
+				if lines := h.linesWith("fastpath.settle_apart "); len(lines) != 0 {
+					t.Fatalf("failed.body logged before upstream finished: %v", lines)
+				}
+
+				unblockPy()
+				res := <-done
+				h.waitInflight()
+				if res.err != nil {
+					t.Fatalf("request failed: %v", res.err)
+				}
+				if res.resp.StatusCode != http.StatusRequestEntityTooLarge {
+					t.Fatalf("status %d, want 413", res.resp.StatusCode)
+				}
+				ended := h.assertPairs(t)
+				if ended[0]["end"] != "failed.body" || ended[0]["authorization_id"] != "-" {
+					t.Fatalf("ended=%+v", ended[0])
+				}
+			})
+		})
+	}
+}
+
+// TestSettleSettledRowDistinguishesUnansweredLostAndGap verifies that when an
+// eligible marked settle finds its row already settled, an uncaptured or
+// unreadable Python answer ends unanswered, a captured losing answer ends
+// passed.settled, and a captured winning 200 ends gap.settled.
+func TestSettleSettledRowDistinguishesUnansweredLostAndGap(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	settledRow := settleVectorNamed(t, "refuse_settled_normal").Row.toSettleRow(t)
+	settledRow.AuthorizationID = base.Row.AuthorizationID
+
+	t.Run("answer cut short ends unanswered", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			h.rows.by[base.Row.AuthorizationID] = settledRow
+			h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("no hijacker")
+					return
+				}
+				conn, buf, err := hj.Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{\"data\":")
+				_ = buf.Flush()
+				_ = conn.Close()
+			})
+			_ = h.tryPost(base.Body, nil)
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "unanswered" || ended[0]["authorization_id"] != base.Settle.AuthorizationID {
+				t.Fatalf("ended=%+v, want unanswered", ended[0])
+			}
+		})
+	})
+
+	t.Run("caller leaves before answer finishes ends unanswered", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			h.rows.by[base.Row.AuthorizationID] = settledRow
+			flushed := make(chan struct{})
+			pyDone := make(chan struct{})
+			h.setPython(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"data":`))
+				w.(http.Flusher).Flush()
+				close(flushed)
+				<-r.Context().Done()
+				close(pyDone)
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.server.URL+settlePath, strings.NewReader(base.Body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set(TokenHeader, token)
+			req.Header.Set(settlementModeHeader, "async-v1")
+			resp, err := h.client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			<-flushed
+			cancel()
+			_ = resp.Body.Close()
+			<-pyDone
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "unanswered" || ended[0]["authorization_id"] != base.Settle.AuthorizationID {
+				t.Fatalf("ended=%+v, want unanswered", ended[0])
+			}
+		})
+	})
+
+	t.Run("unreadable encoding ends unanswered", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			h.rows.by[base.Row.AuthorizationID] = settledRow
+			h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Encoding", "br")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("compressed"))
+			})
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "unanswered" || ended[0]["authorization_id"] != base.Settle.AuthorizationID {
+				t.Fatalf("ended=%+v, want unanswered", ended[0])
+			}
+		})
+	})
+
+	t.Run("malformed 200 body ends unanswered", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			h.rows.by[base.Row.AuthorizationID] = settledRow
+			h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("not-json"))
+			})
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "unanswered" || ended[0]["authorization_id"] != base.Settle.AuthorizationID {
+				t.Fatalf("ended=%+v, want unanswered", ended[0])
+			}
+		})
+	})
+
+	t.Run("503 retry answer ends unanswered", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			h.rows.by[base.Row.AuthorizationID] = settledRow
+			h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"code":503}}`))
+			})
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "unanswered" || ended[0]["authorization_id"] != base.Settle.AuthorizationID {
+				t.Fatalf("ended=%+v, want unanswered", ended[0])
+			}
+		})
+	})
+
+	t.Run("captured losing 409 ends passed.settled", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			h.rows.by[base.Row.AuthorizationID] = settledRow
+			h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(competingConflict409))
+			})
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "passed.settled" || ended[0]["authorization_id"] != base.Settle.AuthorizationID {
+				t.Fatalf("ended=%+v, want passed.settled", ended[0])
+			}
+		})
+	})
+
+	t.Run("captured winning 200 ends gap.settled", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			h.rows.by[base.Row.AuthorizationID] = settledRow
+			h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(base.Expect.Ask.Won))
+			})
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			ended := h.assertPairs(t)
+			if ended[0]["end"] != "gap.settled" || ended[0]["authorization_id"] != base.Settle.AuthorizationID {
+				t.Fatalf("ended=%+v, want gap.settled", ended[0])
+			}
+		})
+	})
+}
+
+// TestSettleMinuteLineWrittenBeforePendingLookupsReturn verifies that the
+// minute worker writes the period's totals before retrying pending record
+// lookups, while WaitSettles still runs final retries before last=1.
+func TestSettleMinuteLineWrittenBeforePendingLookupsReturn(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	bubble.Test(t, func(t *testing.T) {
+		row, _, ourFull, _ := withSealedEnvelope(t, base, "lease-minute-first")
+		otherFull := strings.Replace(string(ourFull), `"shard":16`, `"shard":9`, 1)
+		otherSum := sha256.Sum256([]byte(otherFull))
+		h := newSettleHarness(t, base, func(cfg *Config) {
+			cfg.ShadowEvery = time.Minute
+			cfg.Settles.ReadWithin = 5 * time.Second
+		}, nil, nil)
+		h.rows.by[row.AuthorizationID] = row
+		h.admitter.dispFn = func(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+			return frontdoor.DispositionAnswer{
+				Status: frontdoor.Settled, Outcome: "settled",
+				Cost: base.Expect.Ask.Charge, CostKnown: true, Digest: otherSum[:],
+			}
+		}
+
+		// Queue two pending record diffs whose initial lookups miss.
+		h.post(t, base.Body, nil)
+		h.post(t, base.Body, nil)
+		h.waitInflight()
+		if len(h.linesWith(settleDiffPrefix)) != 0 {
+			t.Fatalf("logged diff before periodic retry")
+		}
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		var enterOnce sync.Once
+		h.records.mu.Lock()
+		h.records.stagedHook = func(ctx context.Context, _ string, _ []byte) (store.StagedRecord, bool, error) {
+			enterOnce.Do(func() { close(entered) })
+			<-release
+			return store.StagedRecord{
+				AuthorizationID: "lease-minute-first",
+				Digest:          otherSum[:],
+				Body:            []byte(otherFull),
+			}, true, nil
+		}
+		h.records.mu.Unlock()
+
+		runCtx, cancelRun := context.WithCancel(context.Background())
+		runDone := make(chan struct{})
+		go func() {
+			h.edge.settles.run(runCtx)
+			close(runDone)
+		}()
+		defer func() {
+			unblock()
+			cancelRun()
+			<-runDone
+		}()
+
+		time.Sleep(time.Minute)
+		<-entered
+
+		// The minute totals line must already be written before any lookup returns.
+		totals := h.linesWith(settlesTotalPrefix)
+		if len(totals) != 1 || logFields(totals[0])["last"] != "0" ||
+			logFields(totals[0])["totals"] != `{"arrived":2,"differs":2}` {
+			t.Fatalf("minute totals before lookups returned=%v, want one last=0 line", totals)
+		}
+		if diffs := h.linesWith(settleDiffPrefix); len(diffs) != 0 {
+			t.Fatalf("diffs logged before lookups returned: %v", diffs)
+		}
+
+		unblock()
+		synctest.Wait()
+		if diffs := h.linesWith(settleDiffPrefix); len(diffs) != 2 {
+			t.Fatalf("diffs after lookups returned=%v, want 2", diffs)
+		}
+
+		cancelRun()
+		<-runDone
+		h.edge.WaitSettles(context.Background())
+		totals = h.linesWith(settlesTotalPrefix)
+		if len(totals) != 2 || logFields(totals[1])["last"] != "1" {
+			t.Fatalf("totals after WaitSettles=%v, want [last=0, last=1]", totals)
+		}
+	})
+}
+
+// TestSettleTryPostReturnsErrorThroughChannel verifies that a transport or
+// body read error in a child goroutine returns through the result channel
+// rather than stranding the completion signal via t.Fatal.
+func TestSettleTryPostReturnsErrorThroughChannel(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+
+	t.Run("transport error", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			h.server.Close()
+			done := make(chan postResult, 1)
+			go func() {
+				done <- h.tryPost(base.Body, nil)
+			}()
+			res := <-done
+			if res.err == nil {
+				t.Fatal("expected transport error from closed server, got nil")
+			}
+		})
+	})
+
+	t.Run("response read error", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, nil, nil, nil)
+			h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("no hijacker")
+					return
+				}
+				conn, buf, err := hj.Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\nshort")
+				_ = buf.Flush()
+				_ = conn.Close()
+			})
+			done := make(chan postResult, 1)
+			go func() {
+				done <- h.tryPost(base.Body, nil)
+			}()
+			res := <-done
+			if res.err == nil {
+				t.Fatal("expected read error from truncated response, got nil")
+			}
+		})
 	})
 }

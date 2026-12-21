@@ -34,11 +34,13 @@ type settleAnswer struct {
 type settleJob struct {
 	body       []byte
 	at         time.Time
+	policy     *heldPolicy
 	pol        *routingsnapshot.EdgePolicy
 	rules      asyncsettle.Rules
-	snap       *routingsnapshot.Snapshot
+	snapshot   *held
 	admitter   Admitter
 	req        *settleReq
+	slot       *settleSlot
 	preRead    bool
 	settle     *asyncsettle.Settle
 	readReason asyncsettle.Reason
@@ -64,6 +66,94 @@ func (j *settleJob) abandon() {
 	if t != nil {
 		t.drop()
 	}
+}
+
+// settleBodyTap copies a streamed request body up to limit while the proxy
+// forwards it to Python. When the body completes cleanly, it adds a slot
+// reference for the comparison before invoking onBody.
+type settleBodyTap struct {
+	rc     io.ReadCloser
+	limit  int
+	length int64
+	slot   *settleSlot
+	onDrop func()
+	onBody func([]byte)
+
+	mu        sync.Mutex
+	buf       []byte
+	over      bool
+	failed    bool
+	closed    bool
+	done      bool
+	started   bool
+	proxyDone bool
+}
+
+func (t *settleBodyTap) Read(p []byte) (int, error) {
+	n, err := t.rc.Read(p)
+	var (
+		start bool
+		drop  bool
+		body  []byte
+	)
+	t.mu.Lock()
+	if !t.proxyDone && !t.done {
+		if n > 0 && !t.over && !t.failed {
+			if len(t.buf)+n > t.limit {
+				t.over, t.buf = true, nil
+				drop = true
+			} else {
+				t.buf = append(t.buf, p[:n]...)
+			}
+		}
+		switch {
+		case err == io.EOF:
+			t.done = true
+			if !t.over && !t.failed {
+				t.started = true
+				t.slot.add()
+				start = true
+				body = t.buf
+				t.buf = nil
+			}
+		case err != nil:
+			if !t.closed {
+				t.failed, t.buf = true, nil
+				drop = true
+			}
+		case t.length >= 0 && int64(len(t.buf)) == t.length && !t.over && !t.failed:
+			t.done = true
+			t.started = true
+			t.slot.add()
+			start = true
+			body = t.buf
+			t.buf = nil
+		}
+	}
+	t.mu.Unlock()
+	if drop && t.onDrop != nil {
+		t.onDrop()
+	}
+	if start && t.onBody != nil {
+		t.onBody(body)
+	}
+	return n, err
+}
+
+func (t *settleBodyTap) Close() error {
+	t.mu.Lock()
+	t.closed = true
+	t.mu.Unlock()
+	return t.rc.Close()
+}
+
+func (t *settleBodyTap) finishProxy() (started, over, failed bool) {
+	t.mu.Lock()
+	t.proxyDone = true
+	started, over, failed = t.started, t.over, t.failed
+	t.buf = nil
+	t.mu.Unlock()
+	return started, over, failed
 }
 
 type settleTap struct {
@@ -176,7 +266,7 @@ func decodeSettleBody(encoding string, raw []byte) ([]byte, bool) {
 
 func (s *settles) compare(job *settleJob) {
 	defer s.inflight.Done()
-	defer s.release()
+	defer job.slot.release()
 	var authID string
 	defer func() {
 		if recover() != nil {
@@ -185,6 +275,18 @@ func (s *settles) compare(job *settleJob) {
 		}
 	}()
 
+	body := job.body
+	job.body = nil
+	if !job.policy.freshAt(job.at) {
+		job.abandon()
+		job.req.finish("-", "passed.no_rules")
+		return
+	}
+	var snap *routingsnapshot.Snapshot
+	if job.snapshot.freshAt(job.at) {
+		snap = job.snapshot.snapshot
+	}
+
 	var (
 		parsed     *asyncsettle.Settle
 		readReason asyncsettle.Reason
@@ -192,8 +294,9 @@ func (s *settles) compare(job *settleJob) {
 	if job.preRead {
 		parsed, readReason = job.settle, job.readReason
 	} else {
-		parsed, readReason = asyncsettle.Read(job.body, job.rules, job.at.Unix())
+		parsed, readReason = asyncsettle.Read(body, job.rules, job.at.Unix())
 	}
+	body = nil
 
 	var (
 		ask    *asyncsettle.Ask
@@ -204,7 +307,7 @@ func (s *settles) compare(job *settleJob) {
 		reason = string(readReason)
 	} else {
 		authID = parsed.AuthorizationID
-		ask, reason, failed = s.prepare(context.Background(), parsed, job.pol, job.snap, job.admitter)
+		ask, reason, failed = s.prepare(context.Background(), parsed, job.pol, snap, job.admitter)
 	}
 
 	if failed != "" {
@@ -226,6 +329,10 @@ func (s *settles) compare(job *settleJob) {
 	}
 
 	if ask == nil {
+		if reason == string(asyncsettle.ReasonSettled) && !complete {
+			job.req.finish(authID, "unanswered")
+			return
+		}
 		if complete && a.status == http.StatusOK {
 			if status, _, pyAuthID, ok := parseAcceptance(pyBody); ok && status == "duplicate" {
 				if authID == "" {
@@ -233,7 +340,14 @@ func (s *settles) compare(job *settleJob) {
 				}
 				job.req.finish(authID, "gap."+reason)
 				return
+			} else if reason == string(asyncsettle.ReasonSettled) && !ok {
+				job.req.finish(authID, "unanswered")
+				return
 			}
+		}
+		if reason == string(asyncsettle.ReasonSettled) && a.status >= 500 {
+			job.req.finish(authID, "unanswered")
+			return
 		}
 		job.req.finish(authID, "passed."+reason)
 		return
