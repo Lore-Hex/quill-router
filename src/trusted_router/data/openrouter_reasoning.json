@@ -1497,6 +1497,17 @@
       ],
       "default_effort": "max"
     },
+    "moonshotai/kimi-k3.1-pro:tee": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "max"
+    },
     "moonshotai/kimi-k3:batch": {
       "mandatory": false,
       "default_enabled": true,
@@ -3559,6 +3570,17 @@
       "default_effort": "max"
     },
     "~moonshotai/kimi-pro-latest": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "max"
+    },
+    "~moonshotai/kimi-pro-latest:tee": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
