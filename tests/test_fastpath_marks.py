@@ -103,12 +103,14 @@ def test_one_whose_row_no_read_would_take_is_not_marked(changes: dict[str, Any])
 
 
 def test_a_share_is_a_hundredth_and_each_step_has_its_own() -> None:
+    assert fastpath_shares.STEP_SETTLES == 8 and fastpath_shares.STEP_ANSWERS == 11
     ids = [f"gwa-{n:032x}" for n in range(10_000)]
-    settles = {i for i in ids if fastpath_shares.held_back(i, 8)}
-    later = {i for i in ids if fastpath_shares.held_back(i, 11)}
+    settles = {i for i in ids if fastpath_shares.held_back(i, fastpath_shares.STEP_SETTLES)}
+    later = {i for i in ids if fastpath_shares.held_back(i, fastpath_shares.STEP_ANSWERS)}
     assert 60 < len(settles) < 140 and 60 < len(later) < 140
     assert len(settles & later) < 10
-    assert {fastpath_shares.share(i, 8) for i in ids} == set(range(100))
+    assert {fastpath_shares.share(i, fastpath_shares.STEP_SETTLES) for i in ids} == set(range(100))
+    assert {fastpath_shares.share(i, fastpath_shares.STEP_ANSWERS) for i in ids} == set(range(100))
 
 
 def test_the_percent_only_grows_who_is_marked() -> None:
@@ -120,6 +122,18 @@ def test_the_percent_only_grows_who_is_marked() -> None:
         for percent in (0, 1, 10, 50, 100)]
     assert all(a < b for a, b in zip(marked, marked[1:], strict=False))
     assert not marked[0] and marked[-1] == set(ids)
+
+
+def test_the_percent_only_grows_who_is_answered() -> None:
+    """Step 11's percent grows monotonically and picks a different subset than step 8."""
+    ids = [f"ws-{n}" for n in range(500)]
+    answered = [
+        {w for w in ids if fastpath_shares.answers_settles_of(w, workspaces=frozenset(), percent=percent)}
+        for percent in (0, 1, 10, 50, 100)]
+    assert all(a < b for a, b in zip(answered, answered[1:], strict=False))
+    assert not answered[0] and answered[-1] == set(ids)
+    marked_ten = {w for w in ids if fastpath_shares.marks_settles_of(w, workspaces=frozenset(), percent=10)}
+    assert answered[2] != marked_ten
 
 
 @pytest.mark.parametrize(("changes", "message"), [
@@ -246,3 +260,66 @@ def test_a_router_names_every_row_once_it_answers_marked_settles(monkeypatch: py
     changes = {} if marked else {"fastpath_settle_mark_workspaces": "", "fastpath_marked_settles": False}
     client = gateway._fastpath_front_door(_settings(**changes))
     assert client is not None and client.names_every_row is marked
+
+
+def _edge_settle_settings(**changes: Any) -> Settings:
+    options: dict[str, Any] = {
+        "environment": "test",
+        "async_settle_enabled": True,
+        "async_settle_protection": True,
+        "fastpath_full_record": True,
+        "fastpath_marked_settles": True,
+        "fastpath_pilot_enabled": True,
+        "fastpath_pilot_workspaces": f"{WORKSPACE},{OTHER}",
+        "fastpath_edge_settles": True,
+        "fastpath_edge_settle_workspaces": WORKSPACE,
+        "fastpath_edge_settle_percent": 0,
+    }
+    return Settings(_env_file=None, **{**options, **changes})
+
+
+@pytest.mark.parametrize(("changes", "message"), [
+    ({"fastpath_edge_settles": False}, "require fastpath_edge_settles"),
+    ({"fastpath_edge_settles": False, "fastpath_edge_settle_workspaces": "", "fastpath_edge_settle_percent": 1},
+     "require fastpath_edge_settles"),
+    ({"fastpath_marked_settles": False, "fastpath_edge_settle_workspaces": ""}, "require fastpath_marked_settles"),
+    ({"async_settle_enabled": False, "fastpath_edge_settle_workspaces": ""}, "require async_settle_admission_enabled"),
+    ({"async_settle_enabled": False, "async_settle_protection": False, "fastpath_edge_settle_workspaces": ""},
+     "require async_settle_admission_enabled"),
+    ({"fastpath_edge_settle_workspaces": "ws-elsewhere"}, "one the pilot covers"),
+    ({"async_settle_shadow_workspaces": WORKSPACE}, "not one async settle shadows"),
+    ({"client_events_synthetic_workspace_ids": [OTHER]}, "covers no probe's workspace"),
+    ({"fastpath_edge_settle_workspaces": "", "fastpath_edge_settle_percent": 1,
+      "client_events_synthetic_workspace_ids": [OTHER]}, "covers no probe's workspace"),
+    ({"fastpath_pilot_exclude": OTHER}, "none it excludes"),
+    ({"fastpath_edge_settle_workspaces": "not an id"}, "invalid fast path edge settle"),
+    ({"fastpath_edge_settle_workspaces": ",".join(f"ws-{n}" for n in range(33))}, "invalid fast path edge settle"),
+    ({"fastpath_edge_settle_percent": 101}, "less than or equal to 100"),
+    ({"fastpath_edge_settle_percent": -1}, "greater than or equal to 0"),
+    ({"async_settle_authority_epoch": 1 << 63}, "TR_ASYNC_SETTLE_AUTHORITY_EPOCH"),
+])
+def test_edge_settle_settings_that_cannot_hold_do_not_start(changes: dict[str, Any], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        _edge_settle_settings(**changes)
+
+
+def test_edge_settle_settings_defaults_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("TR_FASTPATH_EDGE_SETTLES", "TR_FASTPATH_EDGE_SETTLE_WORKSPACES", "TR_FASTPATH_EDGE_SETTLE_PERCENT"):
+        monkeypatch.delenv(name, raising=False)
+    defaults = Settings(_env_file=None, environment="test")
+    assert defaults.fastpath_edge_settles is False
+    assert not defaults.fastpath_edge_settle_workspace_ids and defaults.fastpath_edge_settle_percent == 0
+    assert not any(defaults.fastpath_answers_settles_of(w) for w in edge_policy_vectors.MARKS_ASKED)
+    monkeypatch.setenv("TR_FASTPATH_EDGE_SETTLES", "true")
+    monkeypatch.setenv("TR_FASTPATH_EDGE_SETTLE_WORKSPACES", f" {OTHER} ,{WORKSPACE},, ")
+    monkeypatch.setenv("TR_FASTPATH_EDGE_SETTLE_PERCENT", "10")
+    loaded = Settings(
+        _env_file=None, environment="test",
+        async_settle_enabled=True, async_settle_protection=True,
+        fastpath_full_record=True, fastpath_marked_settles=True,
+        fastpath_pilot_enabled=True, fastpath_pilot_workspaces=f"{WORKSPACE},{OTHER}",
+    )
+    assert loaded.fastpath_edge_settles is True
+    assert loaded.fastpath_edge_settle_workspace_ids == {WORKSPACE, OTHER}
+    assert loaded.fastpath_edge_settle_percent == 10
+    assert loaded.fastpath_answers_settles_of(WORKSPACE) and loaded.fastpath_answers_settles_of(OTHER)

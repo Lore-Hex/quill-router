@@ -2,6 +2,7 @@ package routingsnapshot
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -43,8 +44,8 @@ var (
 // fastpath_pilot_strict_keys, fastpath_pilot_soft_caps,
 // fastpath_edge_streams, fastpath_pilot_all, fastpath_pilot_exclude,
 // fastpath_stream_ceiling, fastpath_settle_mark_workspaces,
-// fastpath_settle_mark_percent and fastpath_edge_hosted_decide alone may be
-// absent), a float, a duplicate key,
+// fastpath_settle_mark_percent, fastpath_edge_settles and
+// fastpath_edge_hosted_decide alone may be absent), a float, a duplicate key,
 // null anywhere but monitor_lookup_hash, and a body that is not its own
 // canonical encoding.
 type EdgePolicy struct {
@@ -141,10 +142,23 @@ type EdgePolicy struct {
 	// node from before refuses the whole policy.
 	FastpathSettleMarkWorkspaces *[]string `json:"fastpath_settle_mark_workspaces,omitempty"`
 	FastpathSettleMarkPercent    *int64    `json:"fastpath_settle_mark_percent,omitempty"`
+	// FastpathEdgeSettles is optional: present while the edge works marked
+	// async-v1 settles out beside Python (docs/design/
+	// fast-admission-terminals.md, section 5.1), carrying the ticket-verifying
+	// keys and authority facts, and optional answer controls naming whose
+	// settles the edge also answers. Absent is off, the only form of off.
+	FastpathEdgeSettles *EdgeSettles `json:"fastpath_edge_settles,omitempty"`
 }
 
 // maxSettleMarks bounds fastpath_settle_mark_workspaces as Settings does.
 const maxSettleMarks = 32
+
+// maxEdgeSettleWorkspaces bounds fastpath_edge_settles.answer_workspaces as
+// Settings does.
+const maxEdgeSettleWorkspaces = 32
+
+// maxEdgeSettleKeys bounds fastpath_edge_settles.keys.
+const maxEdgeSettleKeys = 4
 
 // maxPilotExclude bounds fastpath_pilot_exclude as Settings bounds
 // fastpath_pilot_exclude (docs/design/fast-admission-widening.md section
@@ -200,6 +214,95 @@ func (p *EdgePolicy) MarksSettles(workspace string) bool {
 	}
 	percent := p.FastpathSettleMarkPercent
 	return percent != nil && int64(marks.Share(workspace, marks.StepSettles)) < *percent
+}
+
+// SettleRules is what the edge reads an async-v1 settle by, and false when the policy has none.
+func (p *EdgePolicy) SettleRules() (*EdgeSettles, bool) {
+	if p == nil || p.FastpathEdgeSettles == nil {
+		return nil, false
+	}
+	return p.FastpathEdgeSettles, true
+}
+
+// AnswersSettles is whether the edge answers the settles of a workspace itself.
+func (p *EdgePolicy) AnswersSettles(workspace string) bool {
+	rules, ok := p.SettleRules()
+	if !ok {
+		return false
+	}
+	if named := rules.AnswerWorkspaces; named != nil && slices.Contains(*named, workspace) {
+		return true
+	}
+	percent := rules.AnswerPercent
+	return percent != nil && int64(marks.Share(workspace, marks.StepAnswers)) < *percent
+}
+
+// EdgeSettles is the policy's fastpath_edge_settles object (docs/design/
+// fast-admission-terminals.md, section 5.1): present while the edge works
+// async-v1 settles out beside Python, and only with async_settle.admission_enabled.
+// AnswerPercent and AnswerWorkspaces are each optional and name whose settles
+// the edge also answers; both absent means none. DecideRoute is optional and
+// true only: Python's async_settle_decide_route alone.
+type EdgeSettles struct {
+	AnswerPercent    *int64          `json:"answer_percent,omitempty"`
+	AnswerWorkspaces *[]string       `json:"answer_workspaces,omitempty"`
+	DecideRoute      *bool           `json:"decide_route,omitempty"`
+	Epoch            int64           `json:"epoch"`
+	JournalRegion    string          `json:"journal_region"`
+	Keys             []EdgeSettleKey `json:"keys"`
+}
+
+// EdgeSettleKey is one Ed25519 ticket-verifying key in
+// fastpath_edge_settles.keys.
+type EdgeSettleKey struct {
+	Aud       string `json:"aud"`
+	Iss       string `json:"iss"`
+	Kid       string `json:"kid"`
+	PublicKey string `json:"public_key"`
+}
+
+func (s *EdgeSettles) validate() error {
+	if s.AnswerPercent != nil && (*s.AnswerPercent < 1 || *s.AnswerPercent > 100) {
+		return errors.New("fastpath_edge_settles.answer_percent is 1 to 100, and absent for none")
+	}
+	if named := s.AnswerWorkspaces; named != nil {
+		if len(*named) < 1 || len(*named) > maxEdgeSettleWorkspaces {
+			return fmt.Errorf("fastpath_edge_settles.answer_workspaces names 1 to %d workspaces, and is absent for none", maxEdgeSettleWorkspaces)
+		}
+		if !sortedUnique(*named) {
+			return errors.New("fastpath_edge_settles.answer_workspaces must be sorted and unique")
+		}
+		for _, value := range *named {
+			if !workspaceID.MatchString(value) {
+				return fmt.Errorf("fastpath_edge_settles.answer_workspaces: %q", value)
+			}
+		}
+	}
+	if s.DecideRoute != nil && !*s.DecideRoute {
+		return errors.New("fastpath_edge_settles.decide_route is absent when off, never false")
+	}
+	if s.Epoch < 1 {
+		return errors.New("fastpath_edge_settles.epoch must be at least 1")
+	}
+	if !identity.MatchString(s.JournalRegion) {
+		return fmt.Errorf("fastpath_edge_settles.journal_region: %q", s.JournalRegion)
+	}
+	if len(s.Keys) < 1 || len(s.Keys) > maxEdgeSettleKeys {
+		return fmt.Errorf("fastpath_edge_settles.keys must hold 1 to %d keys", maxEdgeSettleKeys)
+	}
+	for i, key := range s.Keys {
+		if i > 0 && s.Keys[i-1].Kid >= key.Kid {
+			return errors.New("fastpath_edge_settles.keys must be sorted and unique by kid")
+		}
+		if !identity.MatchString(key.Kid) || !identity.MatchString(key.Iss) || !identity.MatchString(key.Aud) {
+			return fmt.Errorf("fastpath_edge_settles.keys[%d]: invalid kid, iss or aud", i)
+		}
+		raw, err := b64decode(key.PublicKey)
+		if err != nil || len(raw) != ed25519.PublicKeySize {
+			return fmt.Errorf("fastpath_edge_settles.keys[%d]: public_key must be 32 bytes in canonical base64url", i)
+		}
+	}
+	return nil
 }
 
 // The modes of fastpath_pilot_key_windows (KeyWindowsMode): off, the member
@@ -392,6 +495,20 @@ func (a *AsyncSettle) AdmitsLeased(workspace string) bool {
 // SupportsDecide is Python's published permission for decide tickets.
 func (a *AsyncSettle) SupportsDecide() bool {
 	return a != nil && a.DecideRoute != nil && *a.DecideRoute
+}
+
+// TakesSettles is whether Python's async-v1 settle handler accepts fresh
+// settles of the workspace (async_settle_admission_enabled and
+// Settings.async_settle_pilot_allows, checked in async_settle_handler.py). On
+// a non-nil AsyncSettle it asks the same predicate as Admits (AdmissionEnabled
+// on, AdmissionWorkspaces absent or naming workspace, and
+// AdmissionExcludedWorkspaces not naming it). It differs from Admits by
+// handling a nil receiver (returning false when the policy carries no
+// async_settle) and by purpose: settle acceptance rather than authorize
+// admission (unlike AdmitsLeased, it does not narrow by EdgeLeased or
+// OverlapWorkspaces).
+func (a *AsyncSettle) TakesSettles(workspace string) bool {
+	return a != nil && a.Admits(workspace)
 }
 
 func (a *AsyncSettle) validate() error {
@@ -590,6 +707,14 @@ func (p *EdgePolicy) validate() error {
 	}
 	if err := p.validateSettleMarks(); err != nil {
 		return err
+	}
+	if s := p.FastpathEdgeSettles; s != nil {
+		if p.AsyncSettle == nil || !p.AsyncSettle.AdmissionEnabled {
+			return errors.New("fastpath_edge_settles requires async_settle.admission_enabled")
+		}
+		if err := s.validate(); err != nil {
+			return err
+		}
 	}
 	if a := p.AsyncSettle; a != nil {
 		if err := a.validate(); err != nil {
