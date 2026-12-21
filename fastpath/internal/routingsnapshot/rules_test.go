@@ -152,13 +152,19 @@ func TestThePassRules(t *testing.T) {
 // are the one runtime reader, and nothing decides with the evaluator until
 // the edge's handler PR wires it. gwauth, the edge's authorize request
 // parse, builds the evaluator's Request (decision 16 of
-// docs/design/fast-admission-e2-decide.md) and may import it too.
+// docs/design/fast-admission-e2-decide.md) and may import it too. asyncsettle
+// uses its detached JWS verifier for settlement tickets. One test file beside
+// them, the service's edge test, signs a policy publication with this
+// package's types as the router would, and decides nothing with it: it is
+// named by its path, so no other file of the service's may.
 func TestOnlyTheEdgeImportsTheEvaluator(t *testing.T) {
 	const self = "github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 	root := filepath.Join("..", "..")
 	edgeDir := filepath.Join(root, "internal", "edge")
 	gwauthDir := filepath.Join(root, "internal", "gwauth")
-	files, internalImports, edgeImports, gwauthImports := 0, 0, 0, 0
+	asyncsettleDir := filepath.Join(root, "internal", "asyncsettle")
+	serviceTest := filepath.Join(root, "internal", "service", "edge_test.go")
+	files, internalImports, edgeImports, gwauthImports, asyncsettleImports, serviceTestImports := 0, 0, 0, 0, 0, 0
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") {
 			return err
@@ -181,6 +187,13 @@ func TestOnlyTheEdgeImportsTheEvaluator(t *testing.T) {
 				case gwauthDir:
 					gwauthImports++
 					continue
+				case asyncsettleDir:
+					asyncsettleImports++
+					continue
+				}
+				if path == serviceTest {
+					serviceTestImports++
+					continue
 				}
 				t.Errorf("%s imports the routing snapshot evaluator", path)
 			}
@@ -191,10 +204,11 @@ func TestOnlyTheEdgeImportsTheEvaluator(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Positive control: the walk sees the module's code and its internal
-	// imports, and each allowed importer's import of the evaluator.
-	if files < 50 || internalImports < 10 || edgeImports == 0 || gwauthImports == 0 {
-		t.Fatalf("scanned %d files with %d internal imports, %d of the evaluator by the edge, %d by gwauth", files,
-			internalImports, edgeImports, gwauthImports)
+	// imports, and each allowed importer's import of this package.
+	if files < 50 || internalImports < 10 || edgeImports == 0 || gwauthImports == 0 || asyncsettleImports == 0 ||
+		serviceTestImports != 1 {
+		t.Fatalf("scanned %d files with %d internal imports, %d by the edge, %d by gwauth, %d by asyncsettle, %d by the service's edge test",
+			files, internalImports, edgeImports, gwauthImports, asyncsettleImports, serviceTestImports)
 	}
 }
 

@@ -15,6 +15,27 @@ class RefillClaim:
     opened_at: str
     dispatched_at: str
     state: str = "sending"
+    # The card this charge used. Its failure counts toward the decline stop
+    # only while that card is still the saved one; claims written before
+    # this field have "" and never count.
+    payment_method_id: str = ""
+
+
+# 2026-12-21: one workspace's card was declined 20 times in 90 minutes, a
+# fresh charge every five minutes while its requests kept settling. Repeated
+# declines on one card look like card testing to Stripe and to the bank.
+MAX_CONSECUTIVE_DECLINES = 3
+DECLINED_UNTIL_NEW_CARD = "declined_until_new_card"
+
+
+def lift_decline_stop(account: CreditAccount, *, end_wait: bool) -> None:
+    """The owner fixed the card: clear the count. With end_wait, also clear the
+    five-minute wait after the last failure, so the check the owner's action
+    runs can charge at once. A purchase keeps the wait: it credits the
+    workspace itself, and a check racing its credit must not charge again."""
+    account.auto_refill_consecutive_declines = 0
+    if end_wait and (account.last_auto_refill_status or "").startswith("failed:"):
+        account.last_auto_refill_status = "card_updated"
 
 
 def refill_now() -> datetime:
@@ -25,6 +46,8 @@ def recent_block(account: CreditAccount, now: datetime) -> str | None:
     status = account.last_auto_refill_status or ""
     if not account.last_auto_refill_at or not (status == "pending" or status.startswith("failed:")):
         return None
+    if status.startswith("failed:") and account.auto_refill_consecutive_declines >= MAX_CONSECUTIVE_DECLINES:
+        return DECLINED_UNTIL_NEW_CARD
     try:
         last = datetime.fromisoformat(account.last_auto_refill_at)
     except ValueError:
@@ -79,7 +102,9 @@ def decide_claim(
         return "reconcile_required", None
     if used:
         return "already_attempted", None
-    return "claimed", RefillClaim(candidate, payload_hash, stamp, stamp)
+    return "claimed", RefillClaim(
+        candidate, payload_hash, stamp, stamp, payment_method_id=account.stripe_payment_method_id or ""
+    )
 
 
 def record_result(
@@ -101,4 +126,16 @@ def record_result(
         claim = replace(claim, state="accepted" if status == "pending" else status)
     account.last_auto_refill_at = stamp
     account.last_auto_refill_status = status
+    if (
+        status.startswith("failed:")
+        and claim is not None
+        and claim.payment_method_id
+        and claim.payment_method_id == account.stripe_payment_method_id
+    ):
+        # Only a fenced failure of the card still on file counts: an unkeyed
+        # legacy webhook may be delivered more than once, and a charge sent
+        # before the owner saved a new card says nothing about the new one.
+        account.auto_refill_consecutive_declines += 1
+    elif status == "succeeded":
+        account.auto_refill_consecutive_declines = 0
     return True, claim

@@ -192,6 +192,9 @@ type Config struct {
 	// decides. It needs the snapshot and the policy configured. Nil answers
 	// nothing: every request passes to Python.
 	Decide *DecideConfig
+	// Settles, when set, works out async-v1 settles beside Python and answers
+	// those the policy names (settle.go). Nil passes every settle unchanged.
+	Settles *SettleConfig
 }
 
 // Edge serves the enclave's control-plane paths.
@@ -210,6 +213,7 @@ type Edge struct {
 	// decide path is.
 	full    *fullShadow
 	decider *decider
+	settles *settles
 	tickets *ticketClient
 	// passes times the authorizes passed to Python (pass_timing.go).
 	passes *passTimer
@@ -268,7 +272,8 @@ func New(cfg Config) (*Edge, error) {
 			IdleConnTimeout:     90 * time.Second,
 		}
 	}
-	if cfg.Logf == nil {
+	defaultLog := cfg.Logf == nil
+	if defaultLog {
 		cfg.Logf = log.Printf
 	}
 	e := &Edge{cfg: cfg, boots: map[string]cachedBoot{}, passes: newPassTimer(cfg.Logf, cfg.ShadowEvery)}
@@ -326,6 +331,25 @@ func New(cfg Config) (*Edge, error) {
 		}
 		e.tickets = tickets
 	}
+	if s := cfg.Settles; s != nil {
+		if cfg.Snapshot.URL == nil || cfg.Policy.URL == nil {
+			return nil, errors.New("edge: settles needs the routing snapshot and edge policy URLs")
+		}
+		if s.Rows == nil || s.Records == nil {
+			return nil, errors.New("edge: settles needs its row and record readers")
+		}
+		sc := *s
+		if sc.LogDiff == nil && defaultLog {
+			// log.Printf prepends a timestamp, which hides journald's <3>
+			// priority prefix; write difference lines directly to log.Writer().
+			sc.LogDiff = func(line string) { fmt.Fprintln(log.Writer(), "<3>"+line) }
+		}
+		settles, err := newSettles(sc, cfg.Clock, cfg.Logf, cfg.ShadowEvery)
+		if err != nil {
+			return nil, err
+		}
+		e.settles = settles
+	}
 	upstream := *cfg.Upstream
 	upstream.Path, upstream.RawPath = "", ""
 	e.proxy = &httputil.ReverseProxy{
@@ -359,6 +383,9 @@ func New(cfg Config) (*Edge, error) {
 			if job, ok := r.Context().Value(fullKey{}).(*fullJob); ok {
 				job.deliver(pyAnswer{why: "not_reached"})
 			}
+			if job, ok := r.Context().Value(settleJobKey{}).(*settleJob); ok {
+				job.deliver(settleAnswer{missing: true})
+			}
 			answer(w, http.StatusBadGateway, "The control plane was not reached; retry", "bad_gateway")
 		},
 		// A redirect Python builds names the upstream, which the caller
@@ -376,6 +403,9 @@ func New(cfg Config) (*Edge, error) {
 				}
 				if job != nil {
 					e.full.tapFull(resp, job, scope)
+				}
+				if sjob, ok := resp.Request.Context().Value(settleJobKey{}).(*settleJob); ok {
+					e.settles.tapResponse(resp, sjob)
 				}
 			}
 			location := resp.Header.Get("Location")
@@ -454,6 +484,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !e.tokenOK(r) {
 		e.proxy.ServeHTTP(w, r)
 		return
+	}
+	if e.settles != nil && r.Method == http.MethodPost && r.URL.Path == settlePath {
+		if e.handleSettle(w, r) {
+			return
+		}
 	}
 	// An authorize to compare, when the shadow is on and a snapshot held;
 	// the decide shadow's and the decide path's one clock reading for it
@@ -595,9 +630,9 @@ func (b *endAtLength) Read(p []byte) (int, error) {
 }
 
 // Run polls the routing snapshot and the edge policy and runs the shadow
-// comparator, the decide shadow and the decide path (their decide copies
-// and counts), each on its own goroutine, until ctx ends; with none
-// configured it returns at once. ServeHTTP never waits for any.
+// comparator, the decide shadow, the decide path (their decide copies and
+// counts) and the settles' counts, each on its own goroutine, until ctx ends;
+// with none configured it returns at once. ServeHTTP never waits for any.
 func (e *Edge) Run(ctx context.Context) {
 	var runs []func(context.Context)
 	if e.poller != nil {
@@ -614,6 +649,9 @@ func (e *Edge) Run(ctx context.Context) {
 	}
 	if e.decider != nil {
 		runs = append(runs, e.decider.run)
+	}
+	if e.settles != nil {
+		runs = append(runs, e.settles.run)
 	}
 	var wg sync.WaitGroup
 	for _, run := range runs {

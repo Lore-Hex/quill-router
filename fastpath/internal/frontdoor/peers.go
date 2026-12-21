@@ -67,9 +67,11 @@ func (f *FrontDoor) checkAt(_, hops context.Context, env Envelope, req OwnerHear
 	return got, err == nil
 }
 
-// terminalAt sends a terminal to its owner, and if this front door cannot
-// reach it, through a peer within PeerWait; one this node owns goes through
-// none (peer). Both calls end with hops, as a heartbeat's do (heartbeatAt).
+// terminalAt sends a terminal to its owner, and when allowPeer is true and
+// this front door cannot reach it, through a peer within PeerWait; one this
+// node owns goes through none (peer). With allowPeer false (SettleByOwner),
+// no peer is asked and no lease revocation evidence is recorded, since no peer
+// checked the owner. Both calls end with hops, as a heartbeat's do (heartbeatAt).
 // It answers the owner's answer, or why there is none, the drain log row's
 // cause: unreachable, when no owner answered within its wait, or budget,
 // when the answer budget left a call that did not answer less than its
@@ -78,7 +80,7 @@ func (f *FrontDoor) checkAt(_, hops context.Context, env Envelope, req OwnerHear
 // late. Such an owner call is not tried through a peer either: a peer that
 // then reached the owner would be evidence against this front door from a
 // call that did not have its wait.
-func (f *FrontDoor) terminalAt(ctx, hops context.Context, env Envelope, req OwnerTerminal) (OwnerTerminalAnswer, string) {
+func (f *FrontDoor) terminalAt(ctx, hops context.Context, env Envelope, req OwnerTerminal, allowPeer bool) (OwnerTerminalAnswer, string) {
 	const unreachable, budget = "unreachable", "budget"
 	if !f.cfg.SendOrigin {
 		req.Origin, req.PublishBegan, req.PublishAcked = "", time.Time{}, time.Time{}
@@ -101,6 +103,9 @@ func (f *FrontDoor) terminalAt(ctx, hops context.Context, env Envelope, req Owne
 		return OwnerTerminalAnswer{}, budget
 	}
 	f.failedHere(env.Owner)
+	if !allowPeer {
+		return OwnerTerminalAnswer{}, unreachable
+	}
 	if peer, ok := f.peer(env); ok {
 		if hops.Err() != nil {
 			return OwnerTerminalAnswer{}, budget

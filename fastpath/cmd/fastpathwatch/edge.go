@@ -251,10 +251,15 @@ func (r *edgeReport) add(e logEntry) error {
 	if !ok {
 		return nil
 	}
-	sums := r.Decide
-	if l.Of == edge.CountsDecideShadow {
+	var sums *edgeSums
+	switch l.Of {
+	case edge.CountsDecide:
+		sums = r.Decide
+	case edge.CountsDecideShadow:
 		sums = r.DecideShadow
 		r.distinct(l)
+	default:
+		return nil
 	}
 	sums.add(l)
 	if l.Digest == "" {

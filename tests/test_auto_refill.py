@@ -12,6 +12,7 @@ from __future__ import annotations
 import copy
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from threading import Event
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -274,6 +275,156 @@ def test_auto_refill_rate_limits_recent_failures(
         second = maybe_charge_after_settle(configured_workspace, settings=stripe_settings)
     assert second.fired is False
     assert second.reason == "rate_limited"
+
+
+
+class _SteppedClock:
+    """Each step moves the refill clock past the five-minute retry wait."""
+
+    def __init__(self) -> None:
+        import datetime as dt
+
+        self._dt = dt
+        self.offset = dt.timedelta(0)
+
+    def step(self) -> None:
+        self.offset += self._dt.timedelta(minutes=6)
+
+    def __call__(self) -> Any:
+        return self._dt.datetime.now(self._dt.UTC) + self.offset
+
+
+def _decline_until_blocked(workspace_id: str, settings: Settings, clock: _SteppedClock) -> MagicMock:
+    import stripe
+
+    from trusted_router.refill_claim import MAX_CONSECUTIVE_DECLINES
+
+    error = stripe.CardError(message="Decline", param="pm", code="card_declined")
+    create = MagicMock(side_effect=error)
+    with patch("stripe.PaymentIntent.create", create):
+        for attempt in range(MAX_CONSECUTIVE_DECLINES):
+            if attempt:
+                clock.step()
+            outcome = maybe_charge_after_settle(workspace_id, settings=settings)
+            assert outcome.reason == "stripe_error:card_declined"
+    # The clock stays at the last decline, inside its five-minute wait.
+    return create
+
+
+@pytest.fixture
+def stepped_clock() -> Iterator[_SteppedClock]:
+    clock = _SteppedClock()
+    with (
+        patch("trusted_router.services.auto_refill.refill_now", clock),
+        patch("trusted_router.storage.refill_now", clock),
+        # Outcomes are stamped on the same clock the five-minute wait reads.
+        patch("trusted_router.storage.iso_now", lambda: clock().isoformat().replace("+00:00", "Z")),
+    ):
+        yield clock
+
+
+def test_auto_refill_stops_after_consecutive_declines(
+    configured_workspace: str, stripe_settings: Settings, stepped_clock: _SteppedClock
+) -> None:
+    from trusted_router.refill_claim import MAX_CONSECUTIVE_DECLINES
+
+    STORE.settle(STORE.reserve(configured_workspace, "k", 9_000_000).id, 9_000_000)
+    create = _decline_until_blocked(configured_workspace, stripe_settings, stepped_clock)
+    assert create.call_count == MAX_CONSECUTIVE_DECLINES
+    with patch("stripe.PaymentIntent.create", create):
+        for _ in range(3):
+            blocked = maybe_charge_after_settle(configured_workspace, settings=stripe_settings)
+            assert blocked == AutoRefillOutcome(fired=False, reason="declined_until_new_card")
+            assert blocked.retryable is False
+            stepped_clock.step()
+    assert create.call_count == MAX_CONSECUTIVE_DECLINES
+    account = STORE.get_credit_account(configured_workspace)
+    assert account is not None
+    assert account.auto_refill_consecutive_declines == MAX_CONSECUTIVE_DECLINES
+    assert account.last_auto_refill_status == "failed:card_declined"
+
+
+def test_new_card_resumes_auto_refill_after_declines(
+    configured_workspace: str, stripe_settings: Settings, stepped_clock: _SteppedClock
+) -> None:
+    STORE.settle(STORE.reserve(configured_workspace, "k", 9_000_000).id, 9_000_000)
+    _decline_until_blocked(configured_workspace, stripe_settings, stepped_clock)
+    # The same card saved again does not reset the count.
+    STORE.set_stripe_customer(
+        configured_workspace, customer_id="cus_test_123", payment_method_id="pm_test_456", reset_declines="now"
+    )
+    still = maybe_charge_after_settle(configured_workspace, settings=stripe_settings)
+    assert still.reason == "declined_until_new_card"
+    STORE.set_stripe_customer(
+        configured_workspace, customer_id="cus_test_123", payment_method_id="pm_test_new", reset_declines="now"
+    )
+    account = STORE.get_credit_account(configured_workspace)
+    assert account is not None
+    assert account.auto_refill_consecutive_declines == 0
+    intent = MagicMock(id="pi_after_new_card")
+    with patch("stripe.PaymentIntent.create", return_value=intent) as create:
+        resumed = maybe_charge_after_settle(configured_workspace, settings=stripe_settings)
+    assert resumed.fired is True
+    assert create.call_args.kwargs["payment_method"] == "pm_test_new"
+
+
+def test_turning_auto_refill_back_on_resumes_after_declines(
+    configured_workspace: str, stripe_settings: Settings, stepped_clock: _SteppedClock
+) -> None:
+    STORE.settle(STORE.reserve(configured_workspace, "k", 9_000_000).id, 9_000_000)
+    _decline_until_blocked(configured_workspace, stripe_settings, stepped_clock)
+    settings_args = {"threshold_microdollars": 5_000_000, "amount_microdollars": 20_000_000}
+    # Re-saving while still on keeps the stop; off then on lifts it.
+    STORE.update_auto_refill_settings(configured_workspace, enabled=True, **settings_args)
+    account = STORE.get_credit_account(configured_workspace)
+    assert account is not None and account.auto_refill_consecutive_declines == 3
+    STORE.update_auto_refill_settings(configured_workspace, enabled=False, **settings_args)
+    STORE.update_auto_refill_settings(configured_workspace, enabled=True, **settings_args)
+    account = STORE.get_credit_account(configured_workspace)
+    assert account is not None and account.auto_refill_consecutive_declines == 0
+
+
+def test_only_fenced_failures_of_the_saved_card_count() -> None:
+    from trusted_router.refill_claim import RefillClaim, record_result
+    from trusted_router.storage_models import CreditAccount
+
+    stamp = "2026-12-21T00:00:00+00:00"
+    account = CreditAccount(workspace_id="w", stripe_payment_method_id="pm_b", auto_refill_consecutive_declines=2)
+    # An unkeyed legacy failure (may be delivered more than once) is recorded but not counted.
+    changed, _ = record_result(account, None, key=None, status="failed:card_declined", stamp=stamp)
+    assert changed and account.auto_refill_consecutive_declines == 2
+    # A charge sent on the previous card says nothing about the card on file now.
+    old_card = RefillClaim("k-old", "h", stamp, stamp, payment_method_id="pm_a")
+    changed, _ = record_result(account, old_card, key="k-old", status="failed:card_declined", stamp=stamp)
+    assert changed and account.auto_refill_consecutive_declines == 2
+    # A claim written before the card was recorded on it never counts.
+    legacy = RefillClaim("k-legacy", "h", stamp, stamp)
+    record_result(account, legacy, key="k-legacy", status="failed:card_declined", stamp=stamp)
+    assert account.auto_refill_consecutive_declines == 2
+    # The saved card's own failure counts, once, whichever delivery comes second.
+    claim = RefillClaim("k1", "h", stamp, stamp, payment_method_id="pm_b")
+    changed, claim_after = record_result(account, claim, key="k1", status="failed:card_declined", stamp=stamp)
+    assert changed and account.auto_refill_consecutive_declines == 3
+    changed, _ = record_result(account, claim_after, key="k1", status="failed:card_declined", stamp=stamp)
+    assert not changed and account.auto_refill_consecutive_declines == 3
+    # A success resets the count.
+    ok = RefillClaim("k2", "h", stamp, stamp, payment_method_id="pm_b")
+    record_result(account, ok, key="k2", status="pending", stamp=stamp)
+    assert account.auto_refill_consecutive_declines == 3
+    changed, _ = record_result(account, replace(ok, state="accepted"), key="k2", status="succeeded", stamp=stamp)
+    assert changed and account.auto_refill_consecutive_declines == 0
+
+
+def test_a_success_webhook_card_does_not_lift_the_stop(
+    configured_workspace: str, stripe_settings: Settings, stepped_clock: _SteppedClock
+) -> None:
+    STORE.settle(STORE.reserve(configured_workspace, "k", 9_000_000).id, 9_000_000)
+    _decline_until_blocked(configured_workspace, stripe_settings, stepped_clock)
+    # The auto-refill success webhook saves a card without reset_declines: a
+    # replayed old success must not lift the stop.
+    STORE.set_stripe_customer(configured_workspace, customer_id="cus_test_123", payment_method_id="pm_replayed")
+    account = STORE.get_credit_account(configured_workspace)
+    assert account is not None and account.auto_refill_consecutive_declines == 3
 
 
 def test_payment_intent_succeeded_webhook_credits_workspace(
@@ -684,3 +835,193 @@ def test_reconcile_alert_is_sent_once_per_workspace_per_interval(monkeypatch: py
 
     assert [fingerprint[-1] for _message, fingerprint in alerts] == ["ws-burst-a", "ws-burst-b", "ws-burst-a"]
     assert "trigger_authorization_id=none;" in alerts[0][0]
+
+
+def _post_stripe_event(event: dict[str, Any], *, stripe_secret_key: str | None = None) -> Any:
+    settings = Settings(environment="local", stripe_webhook_secret=None, stripe_secret_key=stripe_secret_key)
+    app = create_app(settings, init_observability=False, configure_store_arg=False)
+    with TestClient(app) as client:
+        resp = client.post("/internal/stripe/webhook", json=event)
+    assert resp.status_code == 200, resp.text
+    return resp.json()["data"]
+
+
+def _setup_event(workspace_id: str, payment_method: str, created: int) -> dict[str, Any]:
+    return {
+        "id": f"evt_setup_{payment_method}_{created}",
+        "type": "setup_intent.succeeded",
+        "created": created,
+        "data": {
+            "object": {
+                "id": f"seti_{payment_method}_{created}",
+                "customer": "cus_test_123",
+                "payment_method": payment_method,
+                "metadata": {"workspace_id": workspace_id},
+            }
+        },
+    }
+
+
+def test_setup_webhook_for_a_new_card_lifts_the_stop(
+    configured_workspace: str, stripe_settings: Settings, stepped_clock: _SteppedClock
+) -> None:
+    STORE.settle(STORE.reserve(configured_workspace, "k", 9_000_000).id, 9_000_000)
+    _decline_until_blocked(configured_workspace, stripe_settings, stepped_clock)
+    # Saving the same card again is not a new card: the stop stays.
+    _post_stripe_event(_setup_event(configured_workspace, "pm_test_456", 1))
+    account = STORE.get_credit_account(configured_workspace)
+    assert account is not None and account.auto_refill_consecutive_declines == 3
+    # The owner saves a different card: charges resume, on that card.
+    _post_stripe_event(_setup_event(configured_workspace, "pm_fresh", 2))
+    account = STORE.get_credit_account(configured_workspace)
+    assert account is not None
+    assert account.stripe_payment_method_id == "pm_fresh"
+    assert account.auto_refill_consecutive_declines == 0
+    with patch("stripe.PaymentIntent.create", return_value=MagicMock(id="pi_fresh")) as create:
+        assert maybe_charge_after_settle(configured_workspace, settings=stripe_settings).fired is True
+    assert create.call_args.kwargs["payment_method"] == "pm_fresh"
+
+
+def test_a_late_auto_refill_success_keeps_the_owners_current_card(configured_workspace: str) -> None:
+    STORE.set_stripe_customer(
+        configured_workspace, customer_id="cus_test_123", payment_method_id="pm_current", reset_declines="now"
+    )
+    data = _post_stripe_event({
+        "id": "evt_late_success",
+        "type": "payment_intent.succeeded",
+        "data": {
+            "object": {
+                "id": "pi_late",
+                "amount": 2000,
+                "customer": "cus_test_123",
+                "payment_method": "pm_older",
+                "metadata": {
+                    "workspace_id": configured_workspace,
+                    "auto_refill": "true",
+                    "amount_microdollars": "20000000",
+                },
+            }
+        },
+    })
+    assert data["auto_refill"] is True
+    account = STORE.get_credit_account(configured_workspace)
+    assert account is not None and account.stripe_payment_method_id == "pm_current"
+
+
+def test_a_new_card_charges_at_once_even_within_the_wait(
+    configured_workspace: str, stripe_settings: Settings, stepped_clock: _SteppedClock
+) -> None:
+    STORE.settle(STORE.reserve(configured_workspace, "k", 9_000_000).id, 9_000_000)
+    _decline_until_blocked(configured_workspace, stripe_settings, stepped_clock)
+    # No new settle will come (the balance is spent), and the last decline may
+    # be under five minutes old: the card-save webhook itself runs the check.
+    with (
+        patch("trusted_router.routes.internal.webhook._auto_refill_ineligible_method_type", return_value=None),
+        patch("stripe.PaymentIntent.create", return_value=MagicMock(id="pi_new_card")) as create,
+    ):
+        _post_stripe_event(
+            _setup_event(configured_workspace, "pm_fixed", 3),
+            stripe_secret_key="sk_test_dummy",  # noqa: S106 - fixture key.
+        )
+    assert create.call_count == 1
+    assert create.call_args.kwargs["payment_method"] == "pm_fixed"
+    account = STORE.get_credit_account(configured_workspace)
+    assert account is not None and account.last_auto_refill_status == "pending"
+
+
+def test_turning_auto_refill_back_on_in_the_console_charges_at_once(
+    configured_workspace: str, stripe_settings: Settings, stepped_clock: _SteppedClock
+) -> None:
+    STORE.settle(STORE.reserve(configured_workspace, "k", 9_000_000).id, 9_000_000)
+    _decline_until_blocked(configured_workspace, stripe_settings, stepped_clock)
+    settings = Settings(environment="local", stripe_secret_key="sk_test_dummy")  # noqa: S106 - fixture key.
+    app = create_app(settings, init_observability=False, configure_store_arg=False)
+    user = STORE.ensure_user("alice@example.com")
+    raw_token, _ = STORE.create_auth_session(
+        user_id=user.id, provider="google", label="alice@example.com", ttl_seconds=3600, state="active",
+    )
+    form = {"threshold": "10", "amount": "20"}
+    with TestClient(app) as client, patch(
+        "stripe.PaymentIntent.create", return_value=MagicMock(id="pi_retry")
+    ) as create:
+        client.cookies.set("tr_session", raw_token)
+        # Saving while it stays on runs no check: the stop holds.
+        assert client.post("/console/credits/auto-refill", data={**form, "enabled": "1"},
+                           follow_redirects=False).status_code == 303
+        assert create.call_count == 0
+        client.post("/console/credits/auto-refill", data=form, follow_redirects=False)
+        assert create.call_count == 0
+        # Off, then on: the stop lifts and the check runs at once, inside the
+        # five-minute wait after the last decline.
+        client.post("/console/credits/auto-refill", data={**form, "enabled": "1"}, follow_redirects=False)
+    assert create.call_count == 1
+
+
+def test_a_purchase_lifts_the_stop_but_keeps_the_wait(
+    configured_workspace: str, stripe_settings: Settings, stepped_clock: _SteppedClock
+) -> None:
+    STORE.settle(STORE.reserve(configured_workspace, "k", 9_000_000).id, 9_000_000)
+    _decline_until_blocked(configured_workspace, stripe_settings, stepped_clock)
+    # A purchase saved a new card: the count resets, but a check racing the
+    # purchase's own credit inside the wait must not charge again.
+    STORE.set_stripe_customer(
+        configured_workspace, customer_id="cus_test_123", payment_method_id="pm_bought", reset_declines="keep_wait"
+    )
+    with patch("stripe.PaymentIntent.create") as create:
+        assert maybe_charge_after_settle(configured_workspace, settings=stripe_settings).reason == "rate_limited"
+        stepped_clock.step()
+        create.return_value = MagicMock(id="pi_after_wait")
+        assert maybe_charge_after_settle(configured_workspace, settings=stripe_settings).fired is True
+    assert create.call_args.kwargs["payment_method"] == "pm_bought"
+
+
+
+def test_a_redelivered_card_save_does_not_charge_twice(
+    configured_workspace: str, stripe_settings: Settings, stepped_clock: _SteppedClock
+) -> None:
+    # A refill that does not lift the balance above the threshold: any second
+    # check would charge again, so only the event key stops a redelivery.
+    STORE.settle(STORE.reserve(configured_workspace, "k", 10_000_000).id, 10_000_000)
+    STORE.update_auto_refill_settings(
+        configured_workspace, enabled=True, threshold_microdollars=10_000_000, amount_microdollars=11_000_000
+    )
+    event = _setup_event(configured_workspace, "pm_saved", 1)
+    with (
+        patch("trusted_router.routes.internal.webhook._auto_refill_ineligible_method_type", return_value=None),
+        patch("stripe.PaymentIntent.create", return_value=MagicMock(id="pi_first")) as create,
+    ):
+        _post_stripe_event(event, stripe_secret_key="sk_test_dummy")  # noqa: S106 - fixture key.
+        assert create.call_count == 1
+        STORE.record_auto_refill_outcome(
+            configured_workspace, status="succeeded", attempt_key=create.call_args.kwargs["idempotency_key"]
+        )
+        stepped_clock.step()
+        _post_stripe_event(event, stripe_secret_key="sk_test_dummy")  # noqa: S106 - fixture key.
+    assert create.call_count == 1
+
+
+
+def test_a_redelivered_card_save_after_a_console_charge_does_not_charge(
+    configured_workspace: str, stripe_settings: Settings, stepped_clock: _SteppedClock
+) -> None:
+    from trusted_router.services.auto_refill import maybe_charge_after_settle as check
+
+    STORE.settle(STORE.reserve(configured_workspace, "k", 10_000_000).id, 10_000_000)
+    settings_args = {"threshold_microdollars": 10_000_000, "amount_microdollars": 11_000_000}
+    STORE.update_auto_refill_settings(configured_workspace, enabled=False, **settings_args)
+    event = _setup_event(configured_workspace, "pm_saved", 1)
+    with (
+        patch("trusted_router.routes.internal.webhook._auto_refill_ineligible_method_type", return_value=None),
+        patch("stripe.PaymentIntent.create", return_value=MagicMock(id="pi_console")) as create,
+    ):
+        _post_stripe_event(event, stripe_secret_key="sk_test_dummy")  # noqa: S106 - fixture key.
+        assert create.call_count == 0  # auto-refill is off
+        STORE.update_auto_refill_settings(configured_workspace, enabled=True, **settings_args)
+        check(configured_workspace, settings=stripe_settings)  # the console's check
+        assert create.call_count == 1
+        STORE.record_auto_refill_outcome(
+            configured_workspace, status="succeeded", attempt_key=create.call_args.kwargs["idempotency_key"]
+        )
+        stepped_clock.step()
+        _post_stripe_event(event, stripe_secret_key="sk_test_dummy")  # noqa: S106 - fixture key.
+    assert create.call_count == 1

@@ -41,8 +41,9 @@ Data-only commits. The hourly price refresh publishes commits that touch only
 DATA_ONLY_PATHS and gates publication on the ci.yml run of that commit. Every
 job in SKIPPED_FOR_DATA_ONLY reads none of those files (Go store tests, TLA+
 model checks, the frozen-main settle oracle with its fixture catalog, the BYOK
-write-format diff, the frontend build, the Spanner conformance suites and the
-coverage floor over the Python suite). The jobs that do read them run on every
+write-format diff, the frontend build, the Spanner conformance suites, the
+fault tests beside them, which freeze their own fixture route and prices, and
+the coverage floor over the Python suite). The jobs that do read them run on every
 commit: lint's catalog history check, the production import, the default-clock
 suite and the browser smoke, and the post-cutover suite, whose flag every
 catalog data path sets. tests/test_ci_workflow.py holds the workflow text to
@@ -72,7 +73,8 @@ later push until a run passes it again, and its red holds every deploy.
   internal/tlc runs TLC on proofs/*.tla, *.cfg and *.guards.toml with
   proofs/tla2tools.jar; schema/ reads every scripts/deploy/*.sh and runs
   migrate_fastpath.sh; internal/store reads migrate_typed_counters.sh;
-  internal/routingsnapshot reads tests/fixtures/usage_cost_vectors.json.
+  internal/routingsnapshot reads tests/fixtures/usage_cost_vectors.json;
+  internal/billingv1 reads tests/fixtures/async_settlement/*.json.
   scripts/fastpath/*.py only write fastpath/testdata, which the Go tests read
   as fastpath/**; a Python test in the default suite holds the two together.
   tests/test_commit_scope.py scans the Go sources for paths that leave the
@@ -220,6 +222,9 @@ SKIPPED_FOR_DATA_ONLY: frozenset[str] = frozenset({
     "byok-format-ordering",
     "fastpath",
     "fastpath-spanner",
+    # Fault tests freeze their own fixture route and prices, so catalog data
+    # refreshes cannot change their routing or charges.
+    "fastpath-faults",
     "fastpath-walks",
     "proofs",
 })
@@ -271,6 +276,7 @@ FASTPATH_INPUTS: tuple[str, ...] = (
     "fastpath/**",
     "proofs/**",
     "scripts/deploy/*.sh",
+    "tests/fixtures/async_settlement/*.json",
     "tests/fixtures/usage_cost_vectors.json",
 )
 

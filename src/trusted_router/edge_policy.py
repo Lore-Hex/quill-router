@@ -85,7 +85,7 @@ Fields, all required:
   ticketed, so the edge passes them. Both members are absent with the switch
   off; null and false are refused.
 
-Ten top-level fields are optional:
+Eleven top-level fields are optional:
 
 - ``fastpath_pilot_key_windows``: ``"alert"`` or ``"enforce"``, the setting of
   that name (docs/design/fast-admission-e2-key-windows.md section 5): which
@@ -148,6 +148,20 @@ Ten top-level fields are optional:
   body is byte-identical to one from before the fields existed, and Go reads
   absent as none; ``null``, an empty array and 0 are refused. Go reads them
   first: the settings move only once every node does.
+- ``fastpath_edge_settles``: an object present while the edge works marked
+  ``async-v1`` settles out beside Python (docs/design/fast-admission-terminals.md
+  section 5.1, steps 10 and 11), and only while ``async_settle.admission_enabled``
+  is true. Absent is off, the only form of off, so the default body stays
+  byte-identical and ``null`` is refused. Required members: ``epoch`` (at least
+  1), ``journal_region``, and ``keys`` (1 to 4 ticket-verifying Ed25519 keys,
+  sorted and unique by ``kid``, each with ``aud``, ``iss``, ``kid`` in
+  ``TicketSigner``'s alphabet and length, and ``public_key`` as 32 bytes in
+  canonical unpadded base64url). Optional members: ``answer_percent`` (1 to 100)
+  and ``answer_workspaces`` (1 to 32, sorted, unique) name whose settles the
+  edge also answers (both absent is nobody's; ``null``, ``[]`` and 0 are
+  refused), and ``decide_route: true`` says Python takes tickets of the decide
+  route (``settings.async_settle_decide_route`` alone; ``null`` and ``false``
+  are refused).
 """
 
 from __future__ import annotations
@@ -157,6 +171,7 @@ from typing import Annotated, Final, Literal, Self
 from pydantic import Field, ValidationInfo, field_validator, model_validator
 
 from trusted_router.billing_snapshot import Digest, Frozen, Identity, UInt, canonical_bytes
+from trusted_router.detached_jws import JWSError, b64decode
 
 KIND: Final = "tr-edge-policy"
 # Fixed by the contract: Go checks the same offsets.
@@ -169,6 +184,10 @@ MAX_ADMISSION_WORKSPACES: Final = 32
 MAX_PILOT_EXCLUDE: Final = 64
 # fastpath_settle_mark_workspaces' bound (Go: routingsnapshot.maxSettleMarks).
 MAX_SETTLE_MARKS: Final = 32
+# fastpath_edge_settles.answer_workspaces' bound (Go: routingsnapshot.maxEdgeSettleWorkspaces).
+MAX_EDGE_SETTLE_WORKSPACES: Final = 32
+# fastpath_edge_settles.keys' bound (Go: routingsnapshot.maxEdgeSettleKeys).
+MAX_EDGE_SETTLE_KEYS: Final = 4
 
 Flag = Annotated[bool, Field(strict=True)]
 PositiveInt = Annotated[int, Field(strict=True, ge=1, le=(1 << 63) - 1)]
@@ -289,6 +308,49 @@ class EdgeAsyncSettle(Frozen):
         return self
 
 
+class EdgeSettleKey(Frozen):
+    aud: Identity
+    iss: Identity
+    kid: Identity
+    public_key: Annotated[str, Field(strict=True)]
+
+    @model_validator(mode="after")
+    def valid_public_key(self) -> Self:
+        try:
+            raw = b64decode(self.public_key)
+        except JWSError as exc:
+            raise ValueError("public_key must be canonical unpadded base64url") from exc
+        if len(raw) != 32:
+            raise ValueError("public_key must decode to 32 bytes")
+        return self
+
+
+class EdgeSettles(Frozen):
+    answer_percent: Annotated[int, Field(strict=True, ge=1, le=100)] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    answer_workspaces: tuple[WorkspaceId, ...] | None = Field(
+        default=None, min_length=1, max_length=MAX_EDGE_SETTLE_WORKSPACES,
+        exclude_if=lambda value: value is None,
+    )
+    decide_route: Flag | None = Field(default=None, exclude_if=lambda value: value is None)
+    epoch: PositiveInt
+    journal_region: Identity
+    keys: tuple[EdgeSettleKey, ...] = Field(min_length=1, max_length=MAX_EDGE_SETTLE_KEYS)
+
+    @model_validator(mode="after")
+    def valid_rules(self) -> Self:
+        if self.answer_percent is None and "answer_percent" in self.model_fields_set:
+            raise ValueError("answer_percent is absent when it names none, never null")
+        if self.answer_workspaces is None and "answer_workspaces" in self.model_fields_set:
+            raise ValueError("answer_workspaces is absent when it names none, never null")
+        if "decide_route" in self.model_fields_set and self.decide_route is not True:
+            raise ValueError("decide_route is absent when off, never null or false")
+        _sorted_unique(self.answer_workspaces or (), "answer_workspaces")
+        _sorted_unique(tuple(key.kid for key in self.keys), "keys")
+        return self
+
+
 class EdgePolicyV1(Frozen):
     v: Literal[1]
     kind: Literal["tr-edge-policy"]
@@ -350,6 +412,10 @@ class EdgePolicyV1(Frozen):
     fastpath_settle_mark_percent: Annotated[int, Field(strict=True, ge=1, le=100)] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    # Optional: absent is off, and the canonical bytes omit it then.
+    fastpath_edge_settles: EdgeSettles | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
     @model_validator(mode="after")
     def consistent(self) -> Self:
@@ -371,6 +437,10 @@ class EdgePolicyV1(Frozen):
         if self.fastpath_settle_mark_percent is None and "fastpath_settle_mark_percent" in self.model_fields_set:
             raise ValueError("fastpath_settle_mark_percent is absent when it names none, never null")
         _sorted_unique(self.fastpath_settle_mark_workspaces or (), "fastpath_settle_mark_workspaces")
+        if self.fastpath_edge_settles is None and "fastpath_edge_settles" in self.model_fields_set:
+            raise ValueError("fastpath_edge_settles is absent when off, never null")
+        if self.fastpath_edge_settles is not None and not self.async_settle.admission_enabled:
+            raise ValueError("fastpath_edge_settles requires async_settle.admission_enabled")
         if (self.refresh_at != self.issued_at + REFRESH_SECONDS
                 or self.not_after != self.issued_at + LIFETIME_SECONDS):
             raise ValueError("edge policy window")

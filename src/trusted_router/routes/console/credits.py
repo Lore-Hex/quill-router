@@ -11,7 +11,7 @@ import asyncio
 import json
 from typing import Any, cast
 
-from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
@@ -48,6 +48,7 @@ from trusted_router.services.adyen_billing import (
     adyen_web_asset_urls,
     create_adyen_checkout_session,
 )
+from trusted_router.services.auto_refill import maybe_charge_after_settle
 from trusted_router.services.checkout_fees import (
     FEE_RAILS,
     FeeRail,
@@ -628,6 +629,7 @@ def register(app: FastAPI) -> None:
     def console_save_auto_refill(
         ctx: ConsoleDep,
         settings: SettingsDep,
+        background: BackgroundTasks,
         enabled: str = Form(""),
         threshold: int = Form(..., ge=10, le=500),
         amount: int = Form(..., ge=5, le=2000),
@@ -664,6 +666,12 @@ def register(app: FastAPI) -> None:
             from trusted_router.services.refill_followups import FOLLOW_UPS
 
             FOLLOW_UPS.setting_changed(ctx.workspace.id)
+            if truly_enable:
+                # Check the balance once now: a workspace already below its
+                # threshold with nothing left to spend makes no settle to
+                # trigger the check, as after a decline stop or a removed
+                # card. A stop still in force refuses the charge.
+                background.add_task(maybe_charge_after_settle, ctx.workspace.id, settings=settings)
         except AutoRefillSettingsError:
             return RedirectResponse(
                 url="/console/credits?error=auto_refill_threshold", status_code=303
