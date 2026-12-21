@@ -154,9 +154,19 @@ def _nodes(tf: str) -> tuple[list[str], str]:
     return names, block[closed:]
 
 
+def _joined(texts: list[str]) -> str:
+    """Files of Terraform one after another, as Terraform reads them: each on
+    its own, so that nothing left open at one file's end (a comment, a string,
+    an expression or a heredoc) runs into the next, and each starts on a line of
+    its own."""
+    for text in texts:
+        _code(text)
+    return "".join(text if text.endswith("\n") else text + "\n" for text in texts)
+
+
 def _root() -> str:
     """Every `.tf` file of the root, one after another."""
-    return "".join(path.read_text(encoding="utf-8") for path in sorted((ROOT / "infra").glob("*.tf")))
+    return _joined([path.read_text(encoding="utf-8") for path in sorted((ROOT / "infra").glob("*.tf"))])
 
 
 # What Terraform gives the unit's command after the writer's flag with no check of the startup script's.
@@ -370,6 +380,16 @@ def test_the_code_of_terraform_is_read_without_its_comments() -> None:
     for unended in ('a = "b\n', "a = /* b\n", 'a = "${b"\n', "a = <<EOT\nb\n"):
         with pytest.raises((AssertionError, ValueError)):
             _code(unended)
+        with pytest.raises((AssertionError, ValueError)):
+            _joined([unended, PIN + "\n"])
+    # A comment on a file's last line, with no line end after it, ends with the
+    # file: what the next file starts with is code.
+    for last in ("# note", "// note", "a = 1 # note", "a = 1"):
+        joined = _joined(["locals {\n  b = 2\n}\n" + last, "locals {\n" + PIN + "\n}\n"])
+        assert _defines(joined, PIN) and _code(joined).count(PIN) == 1, last
+        # An assignment that the next file starts with is seen, so it is the second of its name.
+        hidden = _joined(["locals {\n" + PIN + "}\n" + last, 'locals { fastpath_release = "0000" }\n'])
+        assert not _defines(hidden, PIN), last
 
 
 # The flags that the unit passes before the writer's, each with one value, in the unit's order.
