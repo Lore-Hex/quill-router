@@ -531,6 +531,7 @@ def test_dark_and_live_deploy_flags_env_match_round_job_and_validate_settings(
     assert jobs_run.returncode == 0, summarise(jobs_run)
     (round_job_create,) = _gcloud_calls(jobs_run, "run", "jobs", "create", ROUND_JOB)
     round_job_env = _parse_set_env_vars(round_job_create)
+    assert round_job_env["TR_SERVING_REGION"] == _flag_value(round_job_create, "--region")
 
     worker_dir = tmp_path / "worker"
     worker_dir.mkdir()
