@@ -227,29 +227,58 @@ footer{border-top:1px solid var(--tr-legacy-2a3b32, #2a3b32);background:var(--tr
 
 /* Homepage v2 catalog. No routing-promise strip on phones. */
 @media(max-width:700px){.trc .alias{display:none}}
-/* Model catalog as cards from 880px down: two columns at 601-880px, one column
-   at 600px and below. Context comes back on phones. Desktop table (881px and up)
-   is unchanged. */
+/* Model catalog. One privacy chip per row: a rectangle in caps, colours as on
+   the model page. Desktop (881px and up) keeps the full table. */
+.trc .tg{padding:4px 8px;border:1px solid transparent;border-radius:0;font-size:12px;font-weight:600;letter-spacing:.06em;line-height:1.2;text-transform:uppercase}
+.trc .tg.t{background:var(--tr-color-text-primary);color:var(--tr-color-surface-bg)}
+.trc .tg.c{border-color:var(--tr-color-privacy-verified-border);background:var(--tr-color-privacy-verified-bg);color:var(--tr-color-privacy-verified-text)}
+.trc .tg.z{border-color:transparent;background:var(--tr-color-accent-base);color:var(--tr-color-accent-ink)}
+.trc .visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.trc .hm-open{color:var(--tr-color-text-tertiary);font-size:15px}
+.trc .hm-unit,.trc .hm-col-toggle,.trc .hm-toggle-cell,.trc .hm-detail{display:none}
+/* From 880px down each model is a row that opens: name and + on top, privacy
+   and the input price below, a 1.5px rule between rows, nothing boxed. The
+   model ID, exact prices, context and routes are in the opened row. */
 @media(max-width:880px){
- .page .trc table{display:block;overflow:visible;table-layout:auto}
+ .page .trc table{display:block;overflow:visible;table-layout:auto;margin-top:16px}
+ #models{overflow-x:clip}
  .page .trc thead{display:none}
- .page .trc tbody:not([hidden]){display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:16px}
- .page .trc tbody tr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:14px 12px;align-content:start;padding:14px;border:1px solid var(--tr-color-line-rule-soft);border-radius:var(--tr-square, 8px);background:var(--tr-color-surface-bg-alt)}
- .page .trc tbody tr:hover{background:var(--tr-color-surface-panel-inset)}
+ .page .trc tbody:not([hidden]){display:block}
+ .page .trc tbody tr.hm-row{position:relative;isolation:isolate;display:grid;grid-template-columns:auto minmax(0,1fr) auto;grid-template-areas:"name name chev" "chip price price";align-items:center;gap:10px 16px;padding:16px 0;border:0;border-radius:0;background:transparent;cursor:pointer}
+ /* Rules and the open-row shade run to the screen edges. */
+ .page .trc tbody tr.hm-row::before{content:"";position:absolute;z-index:-1;inset:0 -100vmax;pointer-events:none;border-bottom:1.5px solid var(--tr-color-line-rule)}
+ .page .trc tbody tr.hm-row:first-child::before{border-top:1.5px solid var(--tr-color-line-rule)}
+ .page .trc tbody tr.hm-row:hover{background:transparent}
+ .page .trc tbody tr.hm-row.is-open::before{border-bottom-color:transparent}
+ .page .trc tbody tr.hm-row.is-open::before,.page .trc tbody tr.hm-row.is-open+tr.hm-detail::before{background:var(--tr-color-surface-panel-inset)}
  .page .trc td{display:block;border:0;padding:0;min-width:0}
- .page .trc td:nth-child(1),.page .trc td:nth-child(2){grid-column:1/-1}
- .page .trc td:nth-child(5){display:block}
- .page .trc .m{align-items:flex-start;gap:12px}
+ .page .trc .hm-name{grid-area:name}
+ .page .trc .hm-privacy{grid-area:chip}
+ .page .trc .hm-in{grid-area:price;text-align:right}
+ .page .trc .hm-out,.page .trc .hm-ctx,.page .trc .hm-row .m code,.page .trc .hm-row .pc{display:none}
+ .page .trc .hm-toggle-cell{display:block;grid-area:chev}
+ .page .trc .hm-toggle{all:unset;box-sizing:border-box;display:block;min-width:24px;min-height:28px;color:var(--tr-color-text-secondary);font:400 23px/28px var(--font);text-align:right;cursor:pointer}
+ .page .trc .hm-toggle:focus-visible{outline:2px solid var(--tr-color-focus);outline-offset:3px}
+ .page .trc .hm-chev::before{content:"+"}
+ .page .trc .hm-toggle[aria-expanded="true"] .hm-chev::before{content:"\2212"}
+ .page .trc .m{align-items:center;gap:10px}
  .page .trc .m>div{min-width:0}
- .page .trc .m a{display:block;font-size:16px;line-height:1.3}
- .page .trc .m code{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:11.5px}
- .page .trc .tags{gap:6px}
- .page .trc .num{white-space:nowrap;font-size:12.5px;line-height:1.35}
- .page .trc .num:before{content:attr(data-label);display:block;margin-bottom:4px;font:500 10px/1.3 var(--mono);letter-spacing:.08em;color:var(--tr-color-text-tertiary);text-transform:uppercase}
- .page .trc .num small{display:inline;margin-right:4px;font-size:9.5px;letter-spacing:.04em}
-}
-@media(max-width:600px){
- .page .trc tbody:not([hidden]){grid-template-columns:1fr;gap:10px}
+ .page .trc .m img{width:28px;height:28px}
+ .page .trc .m a{display:block;font-size:17px;line-height:1.3}
+ .page .trc .num{white-space:nowrap;font-size:15px;font-weight:450;line-height:1.35}
+ .page .trc .num small{display:inline;margin-right:4px;font-size:15px;letter-spacing:0;text-transform:none;color:inherit}
+ .page .trc .num::before{content:none}
+ .page .trc .hm-unit{display:inline}
+ .page .trc tr.hm-detail{position:relative;isolation:isolate;display:none}
+ .page .trc tr.hm-detail::before{content:"";position:absolute;z-index:-1;inset:0 -100vmax;pointer-events:none;border-bottom:1.5px solid var(--tr-color-line-rule)}
+ .page .trc tr.hm-row.is-open+tr.hm-detail,.page .trc table:not(.hm-js) tr.hm-detail{display:block}
+ .page .trc table:not(.hm-js) .hm-toggle{display:none}
+ .page .trc .hm-detail>td{padding:0 0 18px}
+ .page .trc .hm-detail dl{display:grid;gap:8px;margin:0}
+ .page .trc .hm-detail dl>div{display:flex;justify-content:space-between;gap:16px;font-size:15px;line-height:1.5}
+ .page .trc .hm-detail dt{color:var(--tr-color-text-secondary)}
+ .page .trc .hm-detail dd{margin:0;min-width:0;text-align:right;font-family:var(--mono);overflow-wrap:anywhere;color:var(--tr-color-text-primary)}
+ .page .trc .hm-detail code{font:inherit;color:inherit}
 }
 
 /* Homepage v2 migration block: two levels. A "Code / Agent prompt" switch comes

@@ -63,9 +63,9 @@ const scenarios = () => {
     await page.goto("/");
     const customer = page.locator(".customer-details");
     if (isMobile) {
-      await expect(customer).not.toHaveAttribute("open", "");
-      await customer.locator("summary").click();
-      await expect(customer).toHaveAttribute("open", "");
+      // Phones show the case study button only; the quote stays on wider screens.
+      await expect(customer).toBeHidden();
+      await expect(page.locator("#customers").getByRole("link", { name: "Read the case study" })).toBeVisible();
       await page.getByRole("button", { name: "Menu", exact: true }).click();
       await expect(page.locator("#homepage-nav")).toBeVisible();
       await page.getByRole("button", { name: "Menu", exact: true }).click();
