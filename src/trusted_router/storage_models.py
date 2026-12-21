@@ -768,6 +768,10 @@ class CreditAccount:
     # and surface a helpful error if the saved card declines.
     last_auto_refill_at: str | None = None
     last_auto_refill_status: str | None = None  # "succeeded" | "failed:<code>" | "pending"
+    # Failed automatic charges since the last success or the last change of
+    # card. At MAX_CONSECUTIVE_DECLINES (refill_claim) automatic charges stop
+    # until the owner saves a different card or turns auto-refill back on.
+    auto_refill_consecutive_declines: int = 0
 
 
 TOPUP_FAILURE_NOTICE_KIND = "topup_failure_notice"
