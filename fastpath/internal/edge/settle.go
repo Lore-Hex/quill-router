@@ -105,6 +105,8 @@ type settles struct {
 	answerWait      time.Duration
 	dispositionWait time.Duration
 
+	// Lock order for settles: flushMu before mu, and mu before apartMu.
+	// No path acquires a lock earlier in this order while holding a later one.
 	flushMu     sync.Mutex
 	flushedLast bool
 
@@ -122,6 +124,9 @@ type settles struct {
 
 	// ended, if set, is told of each settle's end, by its number: a test's.
 	ended func(number int64, authID, end string)
+	// beforeApart, if set, runs right between numbering an apart settle and
+	// queueing its line: a test's.
+	beforeApart func()
 
 	// The lines of settles counted apart wait here for the journal, and one
 	// goroutine at a time writes them in order, off the requests' own: a journal
@@ -202,11 +207,7 @@ func (r *settleReq) finish(authID, end string) {
 		if authID == "" {
 			authID = "-"
 		}
-		word, number := r.s.recordEnd(end, r.heldBack)
-		if settleApart(word) {
-			r.s.writeApart(fmt.Sprintf("fastpath.settle_apart process=%s end=%s number=%d authorization_id=%s",
-				r.s.process, word, number, authID))
-		}
+		r.s.recordEnd(authID, end, r.heldBack)
 		if r.s.ended != nil {
 			r.s.ended(r.number, authID, end)
 		}
@@ -271,9 +272,11 @@ func (s *settles) countWire(wire string, noRules bool) {
 	s.mu.Unlock()
 }
 
-// recordEnd counts an end, and says the word that the totals have it by and how
-// many of that word there are now.
-func (s *settles) recordEnd(end string, heldBack bool) (word string, number int64) {
+// recordEnd counts an end and, when it is counted apart, queues its apart line
+// while holding mu (lock order: mu before apartMu) so no other finish takes a
+// number between numbering and queueing. Lines enter apartQueue in their
+// numbers' order, and a full queue leaves out the highest number.
+func (s *settles) recordEnd(authID, end string, heldBack bool) {
 	head, rest, hasDot := strings.Cut(end, ".")
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -288,15 +291,22 @@ func (s *settles) recordEnd(end string, heldBack bool) (word string, number int6
 	if end == "answered" {
 		s.period.answered++
 	}
-	word = end
+	word := end
 	if _, exists := s.totals[word]; hasDot && !exists && len(s.totals) >= maxSettleReasons {
 		word = head + ".other"
 	}
 	s.totals[word]++
+	number := s.totals[word]
 	if heldBack {
 		s.heldBack[word]++
 	}
-	return word, s.totals[word]
+	if settleApart(word) {
+		if s.beforeApart != nil {
+			s.beforeApart()
+		}
+		s.writeApart(fmt.Sprintf("fastpath.settle_apart process=%s end=%s number=%d authorization_id=%s",
+			s.process, word, number, authID))
+	}
 }
 
 func (s *settles) acquire() bool {

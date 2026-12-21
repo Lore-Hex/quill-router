@@ -197,7 +197,9 @@ REQUIRED_CASES: frozenset[str] = frozenset(
         "refuse_price_mismatch",
         "refuse_price_unknown_endpoint",
         "refuse_price_overflow",
+        "price_no_overflow",
         "refuse_price_rounding_overflow",
+        "price_rounding_no_overflow",
         "refuse_usage_mismatch",
         "refuse_usage_cache_exceeds_input",
         "refuse_usage_reasoning_exceeds_output",
@@ -570,6 +572,55 @@ def test_async_settle_vectors_crossing_contents() -> None:
         assert set(body) == {
             "billing_snapshot", "settlement_ticket", "raw_usage", "observed", "terminal", field,
         }
+
+    # 9. Rounding-addition overflow boundary pair: exact terminal charge and usage
+    # on both vectors, differing by 1 in input_micro_per_million.
+    ovf_case = by_name["refuse_price_rounding_overflow"]
+    ok_case = by_name["price_rounding_no_overflow"]
+    ovf_body = json.loads(ovf_case["body"])
+    ok_body = json.loads(ok_case["body"])
+    ovf_rate = ovf_body["billing_snapshot"]["candidates"][0]["rates"]["input_micro_per_million"]
+    ok_rate = ok_body["billing_snapshot"]["candidates"][0]["rates"]["input_micro_per_million"]
+    assert ovf_rate == max_int - 500_000 + 1
+    assert ok_rate == ovf_rate - 1
+    assert ovf_body["raw_usage"] == ok_body["raw_usage"] == {
+        "input_tokens": 1, "output_tokens": 0,
+        "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0,
+    }
+    assert ovf_body["terminal"]["usage"] == ok_body["terminal"]["usage"] == {
+        "uncached_input_tokens": 1, "total_prompt_tokens": 1, "output_tokens": 0,
+        "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0,
+    }
+    assert ovf_body["terminal"]["charge_micro"] == (1 * ovf_rate + 500_000) // 1_000_000
+    assert ok_body["terminal"]["charge_micro"] == (1 * ok_rate + 500_000) // 1_000_000
+    assert ovf_case["refused"] == "price"
+    assert ok_case["refused"] == ""
+    assert ok_case["settle"]["charge"] == ok_body["terminal"]["charge_micro"]
+
+    # 10. Multiplication overflow pair: exact terminal usage and charge on both
+    # vectors for the same MAX_INT input, with rate 2 overflowing and rate 0
+    # accepted (rate 1 would still overflow rounding addition at MAX_INT).
+    mul_ovf_case = by_name["refuse_price_overflow"]
+    mul_ok_case = by_name["price_no_overflow"]
+    mul_ovf_body = json.loads(mul_ovf_case["body"])
+    mul_ok_body = json.loads(mul_ok_case["body"])
+    mul_ovf_rate = mul_ovf_body["billing_snapshot"]["candidates"][0]["rates"]["input_micro_per_million"]
+    mul_ok_rate = mul_ok_body["billing_snapshot"]["candidates"][0]["rates"]["input_micro_per_million"]
+    assert mul_ovf_rate == 2
+    assert mul_ok_rate == 0
+    assert mul_ovf_body["raw_usage"] == mul_ok_body["raw_usage"] == {
+        "input_tokens": max_int, "output_tokens": 0,
+        "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0,
+    }
+    assert mul_ovf_body["terminal"]["usage"] == mul_ok_body["terminal"]["usage"] == {
+        "uncached_input_tokens": max_int, "total_prompt_tokens": max_int, "output_tokens": 0,
+        "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0,
+    }
+    assert mul_ovf_body["terminal"]["charge_micro"] == (max_int * mul_ovf_rate + 500_000) // 1_000_000
+    assert mul_ok_body["terminal"]["charge_micro"] == (max_int * mul_ok_rate + 500_000) // 1_000_000
+    assert mul_ovf_case["refused"] == "price"
+    assert mul_ok_case["refused"] == ""
+    assert mul_ok_case["settle"]["charge"] == mul_ok_body["terminal"]["charge_micro"]
 
 
 def test_async_settle_generator_rejects_noop_mutations() -> None:

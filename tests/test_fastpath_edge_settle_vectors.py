@@ -339,6 +339,69 @@ def test_refusal_stage_comes_from_python_execution(vectors: Any) -> None:
     assert "not_the_tickets" not in vectors.READ_STAGE_REASONS[stage]
 
 
+def test_refusal_rule_comes_from_python_checks(vectors: Any) -> None:
+    """The generator rejects any refusal whose rule disagrees with Python's first failing check."""
+    data: list[dict[str, Any]] = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    by_name = {case["name"]: case for case in data}
+    assert by_name["refuse_endpoint_id_mismatch"]["expect"]["refusal"]["python_rule"] == (
+        "_let_in_as_written:endpoint_id_mismatch"
+    )
+    assert by_name["refuse_candidate_models_length_mismatch"]["expect"]["refusal"]["python_rule"] == (
+        "_let_in_as_written:candidate_models_length_mismatch"
+    )
+
+    base = vectors._auth(
+        "gwa-edge-rule-check",
+        region="us-central1",
+        requested_model_id=vectors.MODEL_ID,
+        gateway_request_id="rlog_0123456789abcdef0123456789abcdef",
+    )
+    snap = vectors._billing_snapshot([vectors.BASE_ENDPOINT])
+    usage = {
+        "input_tokens": 100,
+        "output_tokens": 50,
+        "cache_read_tokens": 0,
+        "cache_creation_tokens": 0,
+        "reasoning_tokens": 0,
+    }
+    base_obj = json.loads(vectors._authorization_payload_json(base))
+
+    for case_name, changes, bad_rule, expected_owner in (
+        (
+            "bad_endpoint_id_rule",
+            {"endpoint_id": vectors.ALT_ENDPOINT_ID},
+            "not_admitted_so:endpoint_id_mismatch",
+            "_let_in_as_written",
+        ),
+        (
+            "bad_candidate_models_rule",
+            {"candidate_model_ids": [vectors.MODEL_ID, vectors.ALT_MODEL_ID]},
+            "not_admitted_so:candidate_models_length_mismatch",
+            "_let_in_as_written",
+        ),
+        (
+            "bad_key_reserved_rule",
+            {"key_reserved_microdollars": 1},
+            "_let_in_as_written:key_reserved",
+            "not_admitted_so",
+        ),
+    ):
+        mutated = {**base_obj, **changes}
+        db_row = vectors._db_row_from_auth(base, payload_override=vectors.json_body(mutated))
+        with pytest.raises(AssertionError, match=expected_owner):
+            vectors._run_case(
+                case_name,
+                db_row=db_row,
+                ticket_auth=base,
+                snapshot=snap,
+                selected_endpoint=vectors.ENDPOINT_ID,
+                raw_usage=usage,
+                expect_reason="not_as_written",
+                expect_rule=bad_rule,
+                expect_status=503,
+            )
+
+
 def test_oversized_marked_record_is_not_sent_to_front_door(vectors: Any) -> None:
     """A marked row whose full record exceeds FULL_RECORD_MAX_BYTES never calls /v1/settle."""
     # The tag appears in authorization, generation and activity payloads, so
