@@ -278,6 +278,7 @@ from trusted_router.storage_gcp_settle_outbox import (
     ENQ_LEASED,
     ENQ_REFRESHED,
 )
+from trusted_router.storage_gcp_stage_d import evaluate_heartbeat_pure
 from trusted_router.storage_models import (
     SYNTHETIC_APP_NAME,
     AmbiguousGatewayRequestId,
@@ -777,6 +778,7 @@ def _heartbeat_gateway_sync(
     compared: shape_counts.Compared,
 ) -> dict[str, Any]:
     require_internal_gateway(request, settings)
+    send_refusal_header = settings.fastpath_marked_heartbeats
     authorization = STORE.get_gateway_authorization(body.authorization_id)
 
     def not_taken(refusal: Exception) -> Exception:
@@ -785,12 +787,16 @@ def _heartbeat_gateway_sync(
         return refusal
 
     if authorization is None:
-        raise not_taken(_heartbeat_rejection("unknown_authorization"))
+        raise not_taken(
+            _heartbeat_rejection("unknown_authorization", send_refusal_header=send_refusal_header)
+        )
     if authorization.fastpath_envelope is None:
         # No owner has it, so whatever becomes of it is nothing to compare.
         compared.came_to("not_leased")
     if not _gateway_boot_auth_accepted(request, authorization, raw_body):
-        raise not_taken(_heartbeat_rejection("boot_not_accepted"))
+        raise not_taken(
+            _heartbeat_rejection("boot_not_accepted", send_refusal_header=send_refusal_header)
+        )
     typed_store = typed_billing_store(STORE)
     heartbeat = getattr(typed_store, "heartbeat_gateway_typed", None)
     if (
@@ -798,21 +804,74 @@ def _heartbeat_gateway_sync(
         or getattr(typed_store, "request_record_write_mode", "legacy") != "typed"
         or not callable(heartbeat)
     ):
-        raise not_taken(_heartbeat_rejection("out_of_cohort"))
+        raise not_taken(
+            _heartbeat_rejection("out_of_cohort", send_refusal_header=send_refusal_header)
+        )
     try:
         started_at = dt.datetime.fromtimestamp(body.started_at_ms / 1000, tz=dt.UTC)
     except (OverflowError, OSError, ValueError) as exc:
         shape_counts.heartbeat_not_taken("bad_started_at")
-        raise not_taken(api_error(400, "started_at_ms is invalid", ErrorType.BAD_REQUEST)) from exc
+        raise not_taken(
+            api_error(
+                400,
+                "started_at_ms is invalid",
+                ErrorType.BAD_REQUEST,
+                headers=_heartbeat_refusal_headers("python", send_refusal_header=send_refusal_header),
+            )
+        ) from exc
     counts = body.usage.canonical_counts()
     if authorization.fastpath_envelope is not None and not _fastpath.counts_fit(counts):
         shape_counts.heartbeat_not_taken("bad_usage")
-        raise not_taken(api_error(400, "usage is too large", ErrorType.BAD_REQUEST))
+        raise not_taken(
+            api_error(
+                400,
+                "usage is too large",
+                ErrorType.BAD_REQUEST,
+                headers=_heartbeat_refusal_headers("python", send_refusal_header=send_refusal_header),
+            )
+        )
     canonical_body = json.dumps(
         body.model_dump(exclude_none=True),
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
+    if fastpath_marks.marks_heartbeats(authorization.lease_mark):
+        # A second-marked stream's heartbeats live in the lease (section 5.2,
+        # step 12): skip the row transaction, run Python's pure checks, and ask
+        # the owner directly.
+        compared.came_to("heartbeat_marked")
+        pure_result = evaluate_heartbeat_pure(
+            authorization,
+            selected_endpoint_id=body.selected_endpoint_id,
+            usage=counts,
+            stream=body.stream,
+        )
+        if not pure_result.accepted or pure_result.running_micro is None or pure_result.cap_micro is None:
+            raise _heartbeat_rejection(
+                str(pure_result.reason), send_refusal_header=send_refusal_header
+            )
+        running_micro = int(pure_result.running_micro)
+        cap_micro = int(pure_result.cap_micro)
+        expires_at_ms, replay = _forward_leased_heartbeat(
+            authorization,
+            body,
+            settings,
+            pure_result,
+            canonical_body=canonical_body,
+            counts=counts,
+            running=min(running_micro, cap_micro),
+            compared=compared,
+            owner_enforced=True,
+            trace_id=_cloud_trace_id(request),
+        )
+        shape_counts.heartbeat_accepted(leased=True, replay=replay)
+        return {
+            "accepted": True,
+            "seq": int(body.seq),
+            "expires_at_ms": expires_at_ms,
+            "cap_micro": cap_micro,
+            "running_micro": running_micro,
+        }
     result = heartbeat(
         authorization_id=body.authorization_id,
         seq=body.seq,
@@ -828,13 +887,13 @@ def _heartbeat_gateway_sync(
             _check_leased_heartbeat(
                 authorization, body, settings, result, canonical_body=canonical_body, counts=counts, compared=compared,
             )
-        raise _heartbeat_rejection(str(result.reason))
+        raise _heartbeat_rejection(str(result.reason), send_refusal_header=send_refusal_header)
     expires_at_ms = int(result.expires_at_ms)
     if authorization.fastpath_envelope is not None:
         # A leased stream (docs/design/fast-admission-streams.md section
         # 4.1): the row's transaction above ran unchanged; the heartbeat now
         # goes to the lease's owner, whose deadline the answer carries.
-        expires_at_ms = _forward_leased_heartbeat(
+        expires_at_ms, _owner_replay = _forward_leased_heartbeat(
             authorization,
             body,
             settings,
@@ -913,15 +972,17 @@ def _forward_leased_heartbeat(
     counts: dict[str, int],
     running: int,
     compared: shape_counts.Compared,
+    owner_enforced: bool = False,
     trace_id: str = "-",
-) -> int:
-    """The owner's answer to a leased heartbeat today's transaction accepted:
-    its deadline in epoch milliseconds, else today's rejection, else 503 with
-    Retry-After as the heartbeat kill switch answers, which the enclave
-    retries within its budget and then stops the stream. A front door's
-    `retry` is sent once more within the same front door budget before it
-    is a 503 (FrontDoorClient.heartbeat); a 503 for a `retry` to both is
-    marked with _log_heartbeat_owner_retry under the request's trace_id."""
+) -> tuple[int, bool]:
+    """The owner's answer to a leased heartbeat today's transaction or pure
+    checks accepted: its deadline in epoch milliseconds and whether the owner
+    reported a replay, else today's rejection, else 503 with Retry-After as the
+    heartbeat kill switch answers, which the enclave retries within its budget
+    and then stops the stream. A front door's `retry` is sent once more within
+    the same front door budget before it is a 503 (FrontDoorClient.heartbeat);
+    a 503 for a `retry` to both is marked with _log_heartbeat_owner_retry under
+    the request's trace_id."""
     from trusted_router.services import fastpath_heartbeat
 
     forwarded = fastpath_heartbeat.forward(
@@ -932,17 +993,22 @@ def _forward_leased_heartbeat(
         counts=counts,
         running=running,
         selected_endpoint_id=body.selected_endpoint_id,
-        send_fields=settings.fastpath_heartbeat_fields,
-        tell=settings.fastpath_heartbeat_rules,
+        send_fields=owner_enforced or settings.fastpath_heartbeat_fields,
+        tell=owner_enforced or settings.fastpath_heartbeat_rules,
+        owner_enforced=owner_enforced,
     )
-    if settings.fastpath_heartbeat_rules:
+    if not owner_enforced and settings.fastpath_heartbeat_rules:
         fastpath_heartbeat.record_owner_rules(
             compared, authorization.id, seq=int(body.seq), result=result, answer=forwarded.answer, counts=counts,
         )
     if forwarded.deadline is not None:
-        return fastpath_heartbeat.epoch_millis(forwarded.deadline)
+        return fastpath_heartbeat.epoch_millis(forwarded.deadline), forwarded.replay
     if forwarded.reason is not None:
-        raise _heartbeat_rejection(forwarded.reason, by="owner")
+        raise _heartbeat_rejection(
+            forwarded.reason,
+            by="owner",
+            send_refusal_header=settings.fastpath_marked_heartbeats,
+        )
     # fastpath_heartbeat.forward logged why the owner did not answer; the
     # enclave retries this 503 within its budget. It is not a Sentry error.
     if forwarded.owner_retry:
@@ -1165,27 +1231,42 @@ def _gateway_authorization_by_gateway_request_id_sync(
             },
             status_code=404,
         )
-    return JSONResponse(
-        {
-            "data": {
-                "authorization_id": authorization.id,
-                "gateway_request_id": authorization.gateway_request_id,
-                "workspace_id": authorization.workspace_id,
-                "authorization_kind": _gateway_authorization_kind(authorization),
-                "settled": bool(authorization.settled),
-                "disposition": _gateway_evidence_disposition(authorization),
-                "stage_d_boot_kid": authorization.stage_d_boot_kid,
-                "heartbeat_seq": (
-                    int(authorization.heartbeat_seq)
-                    if authorization.heartbeat_seq is not None
-                    else None
-                ),
-            }
-        }
-    )
+    heartbeats_lag = fastpath_marks.marks_heartbeats(authorization.lease_mark)
+    data: dict[str, Any] = {
+        "authorization_id": authorization.id,
+        "gateway_request_id": authorization.gateway_request_id,
+        "workspace_id": authorization.workspace_id,
+        "authorization_kind": _gateway_authorization_kind(authorization),
+        "settled": bool(authorization.settled),
+        "disposition": _gateway_evidence_disposition(authorization),
+        "stage_d_boot_kid": authorization.stage_d_boot_kid,
+        "heartbeat_seq": (
+            None
+            if heartbeats_lag
+            else (
+                int(authorization.heartbeat_seq)
+                if authorization.heartbeat_seq is not None
+                else None
+            )
+        ),
+    }
+    if heartbeats_lag:
+        data["heartbeats_lag"] = True
+    return JSONResponse({"data": data})
 
 
-def _heartbeat_rejection(reason: str, *, by: str = "python") -> Exception:
+HEARTBEAT_REFUSAL_BY_HEADER = "X-TR-Heartbeat-Refusal-By"
+
+
+def _heartbeat_refusal_headers(by: str, *, send_refusal_header: bool) -> dict[str, str] | None:
+    if not send_refusal_header:
+        return None
+    return {HEARTBEAT_REFUSAL_BY_HEADER: by}
+
+
+def _heartbeat_rejection(
+    reason: str, *, by: str = "python", send_refusal_header: bool = False,
+) -> Exception:
     """The refusal to raise, counted by who refused and why (step 1 of
     docs/design/fast-admission-terminals.md): Python, by the route's checks
     or the row's transaction, or the lease's owner."""
@@ -1195,6 +1276,7 @@ def _heartbeat_rejection(reason: str, *, by: str = "python") -> Exception:
         code,
         "Gateway heartbeat rejected",
         ErrorType.HEARTBEAT_REJECTED,
+        headers=_heartbeat_refusal_headers(by, send_refusal_header=send_refusal_header),
         extra={"reason": reason},
     )
 

@@ -53,6 +53,51 @@ class _RollbackHeartbeat(Exception):
         self.result = result
 
 
+def evaluate_heartbeat_pure(
+    authorization: Any,
+    *,
+    selected_endpoint_id: str,
+    usage: dict[str, int],
+    stream: bool,
+) -> HeartbeatResult:
+    """Pure non-DB heartbeat checks for a second-marked stream (section 5.2,
+    step 12): settled state, cohort/stream eligibility, token budget, pricing
+    snapshot lookup, and running charge against the prompt-overrun ceiling."""
+    if authorization.settled:
+        return HeartbeatResult(accepted=False, reason="already_terminal")
+    if authorization.pricing_snapshot is None or not stream:
+        return HeartbeatResult(accepted=False, reason="out_of_cohort")
+    if _usage_exceeds_authorized_tokens(authorization, usage, selected_endpoint_id):
+        return HeartbeatResult(accepted=False, reason="usage_exceeds_cap")
+    document = parse_pricing_snapshot(authorization.pricing_snapshot)
+    selected_provider = _selected_provider(authorization, selected_endpoint_id)
+    try:
+        running_micro = delivered_usage_charge_microdollars(
+            authorization,
+            document,
+            selected_provider,
+            selected_endpoint_id,
+            usage,
+        )
+        ceiling_micro = stage_d_ceiling_microdollars(
+            authorization,
+            document,
+            selected_provider,
+            selected_endpoint_id,
+            usage,
+        )
+    except ValueError:
+        return HeartbeatResult(accepted=False, reason="endpoint_mismatch")
+    cap_micro = _cap_micro(authorization)
+    if running_micro > ceiling_micro:
+        return HeartbeatResult(accepted=False, reason="usage_exceeds_cap")
+    return HeartbeatResult(
+        accepted=True,
+        cap_micro=cap_micro,
+        running_micro=running_micro,
+    )
+
+
 def heartbeat_gateway_atomic(
     database: Any,
     param_types: Any,

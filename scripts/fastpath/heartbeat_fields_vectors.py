@@ -129,6 +129,7 @@ def _case(
                 GatewayHeartbeatRequest.model_validate(request),
                 SimpleNamespace(  # type: ignore[arg-type]
                     heartbeat_grace_seconds=30, fastpath_heartbeat_fields=send, fastpath_heartbeat_rules=rules,
+                    fastpath_marked_heartbeats=False,
                 ),
                 b"",
                 shape_counts.Compared(),
