@@ -110,14 +110,18 @@ nobody names it from a clone of their own. Its run, with how it ended, is
 
 Every command of `gh` here names GitHub's host, so none goes to another that a
 shell has set; `gh` is signed in to github.com for them. A run that ended in
-success has applied what main has. One that has not ended may still, and may
-not: a run that waits can lose the one waiting place of the workflow's
-concurrency group to a later run, and one that runs can end at a lock. Look
-again later. One that ended otherwise is started again, by its id (`gh run
-rerun ID --repo github.com/Lore-Hex/quill-router`, or "Re-run all jobs" on its
-page). A run that is started again is of the commit that it was of and by the
-push that it was by, so a restricted release's own run is restricted again, by
-its title, however often it is started.
+success has applied its commit: what main had at these paths when the refusal
+was printed, and nothing that was merged after. A refusal says what was so
+when it was printed, and the newest one is the one to go by. One that has not
+ended may still, and may not: a run that waits can lose the one waiting place
+of the workflow's concurrency group to a later run, and one that runs can end
+at a lock. Look again later. One that ended otherwise is started again, by its
+id (`gh run rerun ID --repo github.com/Lore-Hex/quill-router`, or "Re-run all
+jobs" on its page). A run that is started again is of the commit that it was of
+and by the push that it was by, so a restricted release's own run is
+restricted again, by its title, however often it is started. GitHub starts a
+run again only for some time after it first ran: one that it starts no more
+is as one that was never made, below.
 
 Which run is started again does not decide what is applied. Every run of a
 commit that has this check asks it, and only main's own run, or a run of a
@@ -132,19 +136,25 @@ has the check, since the change that added the check changed them.
 A run that could not read main names no commit: it is started again once main
 can be read, and asks then. A run of a commit that main does not have behind
 it along first parents, as after main was moved back, names none either, and
-no run of that commit applies main: the next push that changes these paths
-does, or a dispatch by hand, as below.
+no run of that commit applies main: that is for a run of main's own, a later
+push's that changes these paths or a dispatch by hand, as below.
 
 A list that is empty does not say that the push made no run: GitHub lists a run
-some time after its push. Look again later, and start nothing in its place
-meanwhile. A push made no run where its commit's message tells GitHub to make
-none (`[skip ci]`, or another of the forms that GitHub documents for it; `git
-log -1 --format=%B COMMIT` prints the message), or where the list is still
-empty an hour after the push. What main has is applied then as it was before
-this check: by the next push that changes these paths, or by a dispatch by
-hand (`gh workflow run infra-apply.yml --repo github.com/Lore-Hex/quill-router
---ref main -f operation=terraform`), neither of which the title of an earlier
-push restricts.
+some time after its push. Look again later, and start nothing in its place. A
+push makes no run where its commit's message tells GitHub to make none (`[skip
+ci]`, or another of the forms that GitHub documents for it), and GitHub can
+fail to make one. Where none was made, no run of that commit is there to start
+again: what main has at these paths is unapplied until a later run of main
+applies it, and the run of the next push that changes them is main's own from
+then.
+
+A dispatch by hand (`gh workflow run infra-apply.yml --repo
+github.com/Lore-Hex/quill-router --ref main -f operation=terraform`) is a run
+of main's commit as it is when the dispatch is made, and comes to this check
+as any run does. As before this check, the title of no push restricts it: it
+applies everything that its commit has at these paths, a restricted release's
+change among it, with no check of that release's. So neither an empty list nor
+a refusal is by itself a reason for one.
 
 A restricted release is merged once what was merged before it at these paths is
 applied. While an earlier change is not applied, a run of it that comes to this
@@ -157,8 +167,8 @@ release's check refuses for any other reason.
 A run can also end with nothing applied before its plan is made, because
 another apply holds the state's lock or a provider fails. When what stopped it
 is over, see whether a run of main as it is now has applied or waits. If none
-has, start the run that ended so again: it comes to the check then, and where
-it is not main's own run it is refused, and names the commit whose run is.
+has, start the run that ended so again: it comes to the check then, which
+lets it through or refuses it as above.
 
 Updates still need review of the
 whole plan. A pull request that changes
