@@ -2202,8 +2202,16 @@
   padding: 28px;
 }
 
+/* No rule under a section heading; the body follows 20px below it. */
 :root main.guide-page > .panel > .panel-head {
-  padding: 0 0 20px;
+  padding: 0;
+  border-bottom: 0;
+}
+
+/* The side box in the opening block: same, inside its own inset. */
+:root main.guide-page > .marketing-split > .panel > .panel-head {
+  padding-bottom: 0;
+  border-bottom: 0;
 }
 
 :root main.guide-page > .panel > .panel-head h2 {
