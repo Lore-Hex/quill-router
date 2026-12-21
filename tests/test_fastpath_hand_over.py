@@ -226,8 +226,10 @@ def _read(text: str) -> tuple[str, str]:
             put(text[i : i + step], not opened)
             i += step
             continue
-        heredoc = HEREDOC.match(text, i)
-        if heredoc:
+        if text.startswith("<<", i):
+            # In code, `<<` is only ever a heredoc's opening: one that is not a valid opening is refused.
+            heredoc = HEREDOC.match(text, i)
+            assert heredoc and _identifier(heredoc.group(1)), "a heredoc's opening that is not one"
             put(heredoc.group(), not opened)
             opened.append(heredoc.group(1))
             i = heredoc.end()
@@ -264,8 +266,15 @@ def _code(text: str) -> str:
     return _read(text)[0]
 
 
-# A heredoc's opening: its name is an identifier, which may have dashes after its first character.
-HEREDOC = re.compile(r"<<-?([^\W\d][\w-]*)\n")
+# A heredoc's opening: `<<` or `<<-`, its name, and the line's end.
+HEREDOC = re.compile(r"<<-?(\S+)\n")
+
+
+def _identifier(name: str) -> bool:
+    """Whether `name` is an identifier as Terraform reads one: a letter or an underscore first, then
+    letters, digits, marks, underscores and dashes, as Unicode has them for identifiers."""
+    return (name[:1] == "_" or name[:1].isidentifier()) and all(
+        part == "-" or ("_" + part).isidentifier() for part in name[1:])
 
 
 def _defines(root: str, line: str) -> bool:
@@ -420,13 +429,18 @@ def test_the_code_of_terraform_is_read_without_its_comments() -> None:
         # Only a line that is the name alone ends it, and a backslash in it escapes nothing.
         ('a = <<EOT\nx EOT\n# kept\nEOT\n', 'a = <<EOT\nx EOT\n# kept\nEOT\n'),
         ('a = <<EOT\n\\${b # c\n}\nEOT\n', 'a = <<EOT\n\\${b \n}\nEOT\n'),
+        # A name may have letters and marks of any script, and dashes after its first character.
+        ('a = <<OUT\n${chomp(<<\u0928\u093e\u092e\n"\n\u0928\u093e\u092e\n) /* x */} # y\nOUT\n# gone\n',
+         'a = <<OUT\n${chomp(<<\u0928\u093e\u092e\n"\n\u0928\u093e\u092e\n)  } # y\nOUT\n\n'),
+        ('a = <<_x-1\nb\n_x-1\n', 'a = <<_x-1\nb\n_x-1\n'),
     ):
         assert _code(text) == read, (text, _code(text))
     # Beside the code, what is inside strings and heredocs is made spaces, each in its place.
     code, plain = _read('a = "b = (" # c\nd = <<EX-1\ne = [\nEX-1\nf = "${g("h")}"\n')
     assert code == 'a = "b = (" \nd = <<EX-1\ne = [\nEX-1\nf = "${g("h")}"\n', code
     assert plain.split("\n") == ['a = "' + ' ' * 5 + '" ', 'd = <<EX-1', ' ' * 5, ' ' * 4, 'f = "' + ' ' * 9 + '"', ''], plain
-    for unended in ('a = "b\n', "a = /* b\n", 'a = "${b"\n', "a = <<EOT\nb\n", "a = <<EOT\nb\nEOT"):
+    for unended in ('a = "b\n', "a = /* b\n", 'a = "${b"\n', "a = <<EOT\nb\n", "a = <<EOT\nb\nEOT",
+                    "a = <<9EOT\nb\n9EOT\n", "a = <<-EOT b\nc\nEOT\n", "a = << EOT\nb\nEOT\n"):
         with pytest.raises((AssertionError, ValueError)):
             _code(unended)
         with pytest.raises((AssertionError, ValueError)):
