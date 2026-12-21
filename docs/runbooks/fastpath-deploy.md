@@ -861,6 +861,14 @@ with, so no setting changes one that is open. Whom new marks go to is
 4. Before the first mark, the rest of the gate of step 8 in the design: step 7's
    day has counted, and the calendar's cases, the faults and the models' corpus
    have passed on the releases that run (section 8.1).
+5. Last, `tr_lease_quarantine` is read whole, by the read of "Stopping, and
+   going back", step 7, from `""` on until a page has fewer than a hundred
+   rows. A node with the flag keeps entries there from its first day, of
+   settles that nobody marked, and an entry can be there that no alert told
+   of. Each entry is taken as its `settle_quarantined` says
+   (`fastpath-alerts.md`) and written down with its reason and what was done.
+   Nobody is marked before this read is made and its entries are written down
+   so: an entry that is found later is then one of the time since.
 
 **Then mark**, each size by a change of `scripts/deploy/fastpath_lists.sh` and
 its deploy to every region: one workspace by name; a tenth (`10`), with the
@@ -1177,19 +1185,17 @@ and in this order:
    process could still make. No ticket of a marked row is left by then either.
    Where it goes on exiting 3 for a row that does not finish, the row may be a
    marked one whose settle the auditor kept: an entry of `tr_lease_quarantine`
-   whose authorization is open (`reservation_not_open`, say) is tried by
-   nothing again once its pack is done, and whatever tries it before then
-   keeps it again while what was wrong is still wrong, so the census says
-   the same until a person mends it. Read the table by the read of 7, mend
-   each entry whose authorization is open as its `settle_quarantined` says
-   (`fastpath-alerts.md`), and run the whole guarded census again with the
-   same T. A mend is not alone with its entry while the entry's pack still
-   waits, for another winner's record, say: an auditor that starts anew, or
-   that takes the pack over, tries the entry again, and where it finds what
-   was wrong mended it writes the settle itself and takes the entry out. So
-   each transaction of a mend reads the entry first and writes only while
-   it is there: one that finds it gone writes nothing, since the settle is
-   written. The two reads of the table in 7 are made all the same.
+   whose authorization is open (`reservation_not_open`, say) is begun on by
+   no pass that finds its pack done, and whatever tries it before then, or
+   had taken the pack before it was done, keeps it again while what was
+   wrong is still wrong, so the census says the same until a person mends
+   it. Read the table by the read of 7, mend each entry whose authorization
+   is open and marked by the rules of `fastpath-alerts.md`, "Mending a kept
+   settle", and run the whole guarded census again with the same T. Those
+   rules are all that this text has of a mend, which is a change of its own:
+   a mend is never alone with its entry, and an entry that is gone does not
+   say that its settle is written. The two reads of the table in 7 are made
+   all the same.
 3. Wait until no marked row is open (the count above is 0). That count is of
    authorizations, and it is not the quarantine's. A settle that the auditor
    kept in `tr_lease_quarantine` holds the count above 0 only while its

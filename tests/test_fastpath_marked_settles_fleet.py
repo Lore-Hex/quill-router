@@ -107,6 +107,37 @@ def _row_of(source: str) -> list[tuple[str, str, str]]:
     return fields
 
 
+def _taken(body: str) -> list[str]:
+    """The members that a struct's fields take from a request, one a field:
+    the name in its tag, or its own. The decoder gives a member to the field
+    whose tag names it before the one that only has its name, so a second
+    field that takes a member's name takes the member, and one of another
+    type refuses the request. Names are compared as the decoder may: without
+    their case."""
+    names = []
+    for line in body.splitlines():
+        if not line.strip() or line.strip().startswith("//"):
+            continue
+        found = re.fullmatch(r"\t(\w+) +([\w.*\[\]]+)(?: +`([^`]*)`)?(?: *//.*)?", line)
+        assert found, line
+        tag = re.search(r'json:"([^",]*)', found.group(3) or "")
+        name = tag.group(1) if tag and tag.group(1) else found.group(1)
+        if name != "-":
+            names.append(name.lower())
+    return names
+
+
+def _assert_one_field_takes_each(source: str, of: str) -> None:
+    """In every request that carries a row, one field and no other takes
+    `Row`, and in the row one field and no other takes each of its members."""
+    structs = dict(_structs(source))
+    for request in sorted(_requests_with_a_row(source)):
+        assert _taken(structs[request]).count("row") == 1, f"{of}: {request} has another field that takes Row"
+    row = _taken(structs["RowOf"])
+    for name, _, _ in ROW_OF:
+        assert row.count(name.lower()) == 1, f"{of}: RowOf has another field that takes {name}"
+
+
 def _routers_name_rows(rollout: str) -> bool:
     """Whether the routers name rows: the setting's one line, a literal, the
     same in every region. Anything but true or false is neither."""
@@ -347,6 +378,16 @@ def test_only_listed_writing_nodes_pass_the_fleet_check() -> None:
     assert _assert_every_node_is_listed_as_writing.__defaults__ == (WRITING_NODES,)
 
 
+def _one_line(block: str) -> str:
+    """A fenced block of one command line, as the shell reads it: the spaces
+    before it are the document's, and nothing else is taken off it."""
+    lines = block.split("\n")
+    assert len(lines) == 2 and lines[1] == "", lines
+    command = lines[0].lstrip(" ")
+    assert command and command == command.strip(), "a command line with more about it than plain spaces before it"
+    return command
+
+
 def test_the_runbooks_live_flag_check_reads_the_flag_in_its_place(tmp_path: Path) -> None:
     """The live check in 'Marking settles' prints every argument of
     /proc/PID/cmdline that has write-settles in it, and exits nonzero unless
@@ -354,13 +395,17 @@ def test_the_runbooks_live_flag_check_reads_the_flag_in_its_place(tmp_path: Path
     passes before it and their values."""
     runbook = RUNBOOK.read_text(encoding="utf-8")
     section = runbook[runbook.index("## Marking settles") : runbook.index("### Stopping, and going back")]
-    blocks = [
-        block.strip() for block in re.findall(r"```bash\n(.*?)```", section, re.DOTALL)
-        if _LIVE_CMDLINE_PREFIX in block
-    ]
+    blocks = [block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", section, re.MULTILINE | re.DOTALL)
+              if _LIVE_CMDLINE_PREFIX in block]
     assert len(blocks) == 1, blocks
-    command = blocks[0]
-    assert "\n" not in command and command.startswith(f"{_LIVE_CMDLINE_PREFIX} | "), command
+    command = _one_line(blocks[0])
+    assert command.startswith(f"{_LIVE_CMDLINE_PREFIX} | "), command
+    # Nothing but the document's own spaces is taken off the line: a space that is not one, before
+    # the command's name, is the first character of that name to the shell.
+    for other_space in ("\u00a0", "\t", "\u2003"):
+        for changed in (blocks[0].replace("sudo cat", other_space + "sudo cat", 1), blocks[0][:-1] + other_space + "\n"):
+            with pytest.raises(AssertionError, match="plain spaces"):
+                _one_line(changed)
     # Arguments end at their NULs, and a line's end within one is made a carriage return
     # before the NULs are made lines' ends, so it ends no line of awk's.
     assert command.startswith(f"{_LIVE_CMDLINE_PREFIX} | tr '\\n\\0' '\\r\\n' | awk '"), command
@@ -496,6 +541,27 @@ def test_the_pinned_release_takes_a_row_in_every_request_that_names_one() -> Non
     assert now <= then, f"the pinned release {pinned[0][:9]} takes no Row in {sorted(now - then)}"
     missing = [member for member in ROW_OF if member not in _row_of(released)]
     assert not missing, f"the pinned release {pinned[0][:9]} does not take {missing} of a row"
+    _assert_one_field_takes_each(released, f"the pinned release {pinned[0][:9]}")
+
+
+def test_one_field_and_no_other_takes_each_member_that_a_router_sends() -> None:
+    """A field more whose tag names a member that the router sends takes
+    that member, and with another type refuses the request, though all that
+    is asked for is declared. This tree's front door has none, whatever is
+    pinned: the pinned release is held to the same where the setting is on."""
+    head = (ROOT / FRONT_DOOR).read_text(encoding="utf-8")
+    assert _row_of(head) == ROW_OF and len(_requests_with_a_row(head)) >= 4
+    _assert_one_field_takes_each(head, "this tree")
+    whole = ('type RowOf struct {\n\tAdmission string\n\tLease     string\n\tEndOfLife time.Time\n'
+             '\tUnmarked bool `json:",omitempty"`\n}\n'
+             'type SettleOf struct {\n\tEnvelope string\n\tRow      *RowOf `json:",omitempty"`\n}\n')
+    _assert_one_field_takes_each(whole, "made up")
+    with pytest.raises(AssertionError, match="RowOf has another field that takes Unmarked"):
+        _assert_one_field_takes_each(whole.replace("\tUnmarked bool", '\tLegacy int `json:"Unmarked"`\n\tUnmarked bool'), "made up")
+    with pytest.raises(AssertionError, match="SettleOf has another field that takes Row"):
+        _assert_one_field_takes_each(whole.replace("\tEnvelope string\n", '\tEnvelope string `json:"Row"`\n'), "made up")
+    # A field that takes nothing is no rival, whatever it is called.
+    _assert_one_field_takes_each(whole.replace("\tEnvelope string\n", '\tRows string `json:"-"`\n'), "made up")
 
 
 def test_every_node_was_made_with_the_unit_that_writes_marked_settles() -> None:

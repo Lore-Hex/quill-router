@@ -45,7 +45,11 @@ request was admitted. Of each process the last line before E is taken, and of
 that the hours that began ten minutes or more after S: the lease let such a
 settle win after it admitted the request, so it was compared in a window of
 the size's, though a router's clock be minutes off. With every line there the
-sum is no more than were held back and compared in the size. A read that lost
+sum is no more than were held back in the size. One of them that Python sent
+short was not compared, and no line says whose it was: `--short` is how many
+Python sent short (the `python_short` that `windows` prints), each is taken
+off, and what is left is the least that were held back and compared. Left at
+0, it takes none off. A read that lost
 a line can have lost the one that shows a process's total to have fallen,
 which refuses the read: the runbook runs this only after a read that is whole.
 
@@ -657,18 +661,14 @@ def read_store(text: str, what: str) -> Waiting:
     if extra:
         raise Refused(f"{what}: not a whole result: it has {extra[0]}, which the read's answer has not")
     # And its metadata is the read's, whole: the five columns with their
-    # types and nothing beside them at any depth, and of the two members
-    # that the command prints beside them, each empty as it prints it for a
-    # read with no parameter and no transaction of its own. A member more is
-    # of an answer that is not this read's, whatever it says.
+    # types and nothing beside them at any depth, and the two members that
+    # the command prints beside them, each empty as it prints it for a read
+    # with no parameter and no transaction of its own. A member more, or
+    # one of the two fewer, is of an answer that is not this read's as the
+    # command prints it, whatever it says.
     metadata = data.get("metadata")
     columns = {"fields": [{"name": name, "type": {"code": code}} for name, code in READ_COLUMNS]}
-    if (
-        not isinstance(metadata, dict)
-        or metadata.get("rowType") != columns
-        or set(metadata) - {"rowType", *READ_METADATA_EMPTY}
-        or any(metadata[member] != {} for member in READ_METADATA_EMPTY if member in metadata)
-    ):
+    if metadata != {"rowType": columns, **dict.fromkeys(READ_METADATA_EMPTY, {})}:
         raise Refused(f"{what}: not an answer of the close-off's read, with its five columns and types")
     rows = data.get("rows", [])
     if not isinstance(rows, list):

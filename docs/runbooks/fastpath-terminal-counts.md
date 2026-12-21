@@ -445,7 +445,11 @@ its end. It refuses the read if any line is not whole, if a name is not a
 step's and an hour's, or if a process's totals fall, but for the oldest hours,
 which a process drops. A settle admitted in the hour in which the size began
 is left out: with every line there the sum is of no more than were held back
-and compared in that size, never a share. A read that lost a line can have
+in that size, never a share. One of those that Python sent short was not
+compared, and no line says whose it was, so the count of those compared is
+the sum less every record that Python sent short (`--short`, the
+`python_short` of the `windows` command; left at 0 it takes none off). A
+read that lost a line can have
 lost the one that shows a total to have fallen, so the reader is run only
 after a read that is whole (`fastpath-deploy.md`).
 
