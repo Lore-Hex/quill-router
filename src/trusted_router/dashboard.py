@@ -405,6 +405,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/free-llm-api",
     "/kimi-k2-api",
     "/gemini-flash-alternative",
+    "/ultra-low-latency-llm-api",
     "/llm-provider-latency-benchmarks",
     "/pricing",
     "/api/reference",
@@ -2476,6 +2477,26 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
         ),
     ),
+    "ultra-low-latency-llm-api": PublicPage(
+        template="public/seo_ultra_low_latency.html",
+        title="Ultra-Low Latency LLM APIs Ranked by TTFT",
+        description=(
+            "Find the fastest LLM API routes by measured time to first token. Compare median and p95 TTFT, "
+            "token prices, model intelligence and throughput by provider."
+        ),
+        faq_items=(
+            (
+                "Which LLM API has the lowest latency?",
+                "The first row has the shortest median wait for a first token among qualifying routes in this sample. "
+                "Check the provider as well as the model. A different host can change the wait for the same model.",
+            ),
+            (
+                "Does a lower TTFT mean a faster answer?",
+                "A short time to first token means streaming starts sooner. A route with higher effective throughput "
+                "can finish a long answer earlier even if its first token arrives later.",
+            ),
+        ),
+    ),
     "llm-provider-latency-benchmarks": PublicPage(
         template="public/seo_llm_provider_latency_benchmarks.html",
         og_card="llm-provider-latency-benchmarks.png",
@@ -4086,6 +4107,7 @@ def public_page_html(
             if page_key in {"llm-gateway-pricing", "docs/cut-llm-api-costs"}
             else decide_page_context() if page_key == "docs/decide"
             else _green_tokens_context() if page_key == "green-tokens"
+            else _latency_ranking(settings) if page_key == "ultra-low-latency-llm-api"
             else {"performance_hrefs": _performance_hrefs(settings)}
             if page_key in {"uncensored-ai-models", "llm-provider-latency-benchmarks", "kimi-k2-api", "gemini-flash-alternative"}
             else token_index_context() if page_key == "index"
@@ -6690,6 +6712,51 @@ def sitemap_providers_xml(settings: Settings) -> str:
     return _sitemap_urlset(domain, paths)
 
 
+def _latency_ranking(settings: Settings) -> dict[str, Any]:
+    """Join one published measurement window to current, public Credits routes."""
+    snapshot, window = performance_snapshot(test_mode=settings.environment == "test")
+    rows: list[dict[str, Any]] = []
+    grouped = _group_performance_rows(snapshot["models"])
+    for model_id, observations in grouped.items():
+        if model_id in META_MODEL_IDS or not _public_comparison_model(model_id):
+            continue
+        model = MODELS[model_id]
+        if not offers_chat(model):
+            continue
+        endpoints = {ep.provider: ep for ep in _credits_endpoints(endpoints_for_model(model_id))}
+        for sample in observations:
+            slug = sample["provider"]
+            endpoint = endpoints.get(slug)
+            ttft = sample.get("p50_ttft_ms")
+            if (
+                endpoint is None or slug not in PROVIDERS or not sample.get("rank_eligible")
+                or not ttft or ttft <= 0 or sample.get("ttft_sample_count", 0) < 3
+                or sample.get("sample_count", 0) < 10
+            ):
+                continue
+            tier = endpoint_privacy_tier(endpoint)
+            privacy = (
+                "Trusted" if tier == PRIVACY_TIER_TRUSTED else
+                "Confidential" if tier >= PRIVACY_TIER_CONFIDENTIAL else
+                "ZDR" if tier >= PRIVACY_TIER_ZERO_RETENTION else "Open"
+            )
+            rows.append({
+                "id": model_id, "name": _hero_model_name(model), "slug": slug,
+                "provider": PROVIDERS[slug].name, "privacy": privacy,
+                "input": _short_dollars(endpoint.prompt_price_microdollars_per_million_tokens, digits=3),
+                "output": _short_dollars(endpoint.completion_price_microdollars_per_million_tokens, digits=3),
+                "ttft": ttft, "p95": sample.get("p95_ttft_ms"), "samples": sample["ttft_sample_count"],
+                "speed": _measured_throughput(sample), "speed_samples": sample.get("throughput_sample_count", 0),
+                "performance": _model_section_indexable(model, "performance", observations),
+            })
+    rows.sort(key=lambda row: (row["ttft"], -row["samples"], row["id"], row["slug"]))
+    return {
+        "routes": rows[:25], "qualified": len(rows),
+        "period": "7-day evidence sample" if window == "7d" else "Recent benchmark sample",
+        "updated": snapshot.get("generated_at"),
+    }
+
+
 def _performance_by_model(settings: Settings) -> dict[str, list[dict[str, Any]]]:
     snapshot, _ = performance_snapshot(test_mode=settings.environment == "test")
     return _group_performance_rows(snapshot["models"])
@@ -7315,6 +7382,7 @@ def docs_llms_txt(settings: Settings) -> str:
             f"- Zero data retention LLM API: https://{domain}/llm-zero-data-retention",
             f"- OpenAI compatible LLM API: https://{domain}/openai-compatible-llm-api",
             f"- Free LLM API key: https://{domain}/free-llm-api",
+            f"- Lowest TTFT by model and provider: https://{domain}/ultra-low-latency-llm-api",
             f"- Latency benchmarks: https://{domain}/llm-provider-latency-benchmarks",
             f"- Blog: https://{domain}/blog",
             f"- Migrate from OpenRouter: https://{domain}/docs/migrate-from-openrouter",
