@@ -6,9 +6,9 @@ out, and its plan would put that back. scripts/deploy/check_apply_is_of_main.py
 refuses it, after each plan is made and before that plan is applied, by the
 files that the plan is made from: a later commit of main that changes none of
 them refuses nothing, and one that changes them refuses every run of an
-earlier commit, also where a commit after it puts them back. A run that it
-refuses starts no other run and makes no call of GitHub's API: it says what a
-person does, and names the commit whose run applies what main has.
+earlier commit, also where a commit after it puts them back. The script
+starts no run and makes no call of GitHub's API: where it refuses, it says
+what a person does, and names the commit whose run applies what main has.
 
 The repositories here are real ones, in a temporary folder: an origin, an
 author who pushes main to it, and a shallow checkout below a working folder,
@@ -40,8 +40,8 @@ WORKFLOW = ROOT / ".github" / "workflows" / "infra-apply.yml"
 CALL = 'python3 src/scripts/deploy/check_apply_is_of_main.py src "$GITHUB_REPOSITORY"'
 REPOSITORY = "example-owner/example-repository"
 OWN_RUN = (
-    "What main has at these paths is applied by main's own run: the run of this workflow that the push of "
-    "main's newest commit that changed them started."
+    "What main has at these paths, infra and sites/token-exchange/markets.json, is applied by main's own run: "
+    "the run of this workflow that the push of main's newest commit that changed them started."
 )
 
 
@@ -53,11 +53,14 @@ def _what_now(commit: str) -> str:
         f"  gh run list --repo github.com/{REPOSITORY} --workflow infra-apply.yml --event push --commit {commit}\n"
         "If that run ended in success, it has applied that commit, which has at these paths what main had when "
         "this run fetched main. If it has not ended, or none is listed, look again later. If it ended otherwise, "
-        "start it again, which restricts it as that commit's title did:\n"
+        "and that commit has this check (its .github/workflows/infra-apply.yml runs "
+        "scripts/deploy/check_apply_is_of_main.py), start it again, which restricts it as that commit's title "
+        "did:\n"
         f"  gh run rerun ID --repo github.com/{REPOSITORY}\n"
-        "A run that is started again asks this again, and can be refused in its turn: the newest refusal is the "
-        "one to go by. Where no run is listed for that commit, start none in its place: infra/README.md says "
-        "when a push made no run, and what applies main then.\n"
+        "Where a run that is started again makes a plan, it asks this again, and can be refused in its turn: the "
+        "newest refusal is the one to go by. A run of a commit that does not have this check applies without "
+        "it, and is not started again from this text. Where no run is listed for that commit, start none in its "
+        "place: infra/README.md says when a push made no run, and what applies main then.\n"
     )
 
 
@@ -68,7 +71,8 @@ WHAT_UNREAD = (
     'its id or by "Re-run all jobs" on its page, where a push started it and its commit itself changed one of '
     "these paths:\n"
     f"  gh run rerun ID --repo github.com/{REPOSITORY}\n"
-    "It asks this again then. No other run that could not read main is started again from this text: no title "
+    "Where it makes a plan then, it asks this again. No other run that could not read main is started again "
+    "from this text: no title "
     "restricts a dispatch by hand, the first time or again, and the title that restricts a run of a commit that "
     "left these paths alone is that commit's, and not that of the change that it would apply "
     "(infra/README.md). Start no other run again for this.\n"
@@ -76,9 +80,9 @@ WHAT_UNREAD = (
 # And what a run of a commit that main does not have says.
 WHAT_NOT_MAINS = (
     "This plan is not applied, and this run starts no other.\n"
-    "While main does not have this run's commit, no run of it applies anything. What main has at these paths "
-    "is for a run of main's own: a later push's that changes these paths, or a dispatch by hand, as "
-    "infra/README.md says.\n"
+    "While main does not have this run's commit, no run of it applies anything. What main has at these "
+    "paths, infra and sites/token-exchange/markets.json, is for a run of main's own: a later push's that "
+    "changes them, or a dispatch by hand, as infra/README.md says.\n"
 )
 # The stand-in writes down what it was asked, and no test finds that it was asked anything.
 FAKE_GH = """import json, os, sys
@@ -246,7 +250,7 @@ def _assert_not_mains(refused: Ran, ours: str, mains: str) -> None:
 
 def _passed(ours: str, mains: str) -> str:
     """What a run that is let through prints."""
-    return f"This run, of {ours}, is of main's newest change of these paths: main, at {mains}, has not changed them since.\n"
+    return f"No commit of main after this run's, {ours}, has changed infra and {MARKETS}: main is at {mains}.\n"
 
 
 @pytest.fixture
@@ -625,8 +629,9 @@ def test_a_run_asks_for_main_once_whatever_it_finds(repositories: Repositories, 
     """One fetch in a run, counted as git is given it and not as the script's
     text has it: a call that stands once in the text can be made twice. So
     the script runs with a git that writes down each call and then is the
-    machine's, where the run is let through, where it is refused, where its
-    commit is none of main's, and where main cannot be read."""
+    machine's, where the run is let through, at main's head and behind it,
+    where it is refused, where its commit is none of main's, and where main
+    cannot be read, each refusal by the words that are its own."""
     real = shutil.which("git")
     assert real, "the script asks git"
     calls = tmp_path / "calls"
@@ -637,22 +642,27 @@ def test_a_run_asks_for_main_once_whatever_it_finds(repositories: Repositories, 
     recording.chmod(0o700)
     fetch = "-C src fetch --quiet --no-tags origin refs/heads/main"
 
-    def fetched(work: Path, script: Path = SCRIPT) -> tuple[int, list[str]]:
-        """How a run ended, and the fetches among the calls of git that it made."""
+    def fetched(work: Path, script: Path = SCRIPT, says: str = "") -> tuple[int, list[str]]:
+        """How a run ended, and the fetches among the calls of git that it made. `says` is what the
+        run must have said to a person, where it refused."""
         calls.write_text("", encoding="utf-8")
         ran = _run(work, git=recording, script=script)
         made = calls.read_text(encoding="utf-8").splitlines()
         # Every call is the script's own, in the checkout, and the first asks which commit the run is of.
         assert made and all(line.startswith("-C src ") for line in made), made
         assert made[0] == "-C src rev-parse --verify HEAD^{commit}", made
+        assert says in ran.stderr and (ran.returncode == 0) == (says == ""), ran.stderr
         return ran.returncode, [line for line in made if line.split()[2] == "fetch"]
 
     work = repositories.checkout()
     assert fetched(work) == (0, [fetch])
-    repositories.commit({"infra/nodes.tf": "nodes = [18]\n"})
-    assert fetched(work) == (1, [fetch])
+    # A run that main has gone on from, by a commit that left the paths alone, is let through too.
+    repositories.commit({"src/app.py": "x = 1\n"})
+    assert fetched(work) == (0, [fetch])
+    newest = repositories.commit({"infra/nodes.tf": "nodes = [18]\n"})
+    assert fetched(work, says=_what_now(newest)) == (1, [fetch])
     repositories.move_back(repositories.began)
-    assert fetched(work) == (1, [fetch])
+    assert fetched(work, says=WHAT_NOT_MAINS) == (1, [fetch])
     # The control: the same call in a loop is one in the script's text, as its reader has it, and two here.
     source = SCRIPT.read_text(encoding="utf-8")
     once = '    git(checkout, "fetch", "--quiet", "--no-tags", "origin", REF)\n'
@@ -660,10 +670,10 @@ def test_a_run_asks_for_main_once_whatever_it_finds(repositories: Repositories, 
     twice = tmp_path / "twice.py"
     twice.write_text(source.replace(once, "    for _ in range(2):\n    " + once), encoding="utf-8")
     assert _asked_of_git(twice.read_text(encoding="utf-8")) == _asked_of_git(source)
-    assert fetched(work, twice) == (1, [fetch, fetch])
+    assert fetched(work, twice, says=WHAT_NOT_MAINS) == (1, [fetch, fetch])
     # And a run that cannot read main asked once too.
     repositories.origin.rename(tmp_path / "moved.git")
-    assert fetched(work) == (1, [fetch])
+    assert fetched(work, says=WHAT_UNREAD) == (1, [fetch])
 
 
 def test_an_answer_of_gits_that_is_no_text_refuses_with_the_same_words(tmp_path: Path) -> None:
@@ -847,11 +857,15 @@ def test_the_paths_compared_are_those_that_start_the_workflow() -> None:
 
 
 # A call of a function of Terraform's that reads a file, however it is spaced and whatever comment
-# stands between its name and its parenthesis.
-A_READ = re.compile(r"\b(?:file[a-z0-9]*|templatefile)(?:\s|/\*.*?\*/|#[^\n]*\n|//[^\n]*\n)*\(", re.DOTALL)
+# stands between its name and its parenthesis. Each is found where it begins, so that none is taken
+# into another, and a comment ends where its first end is.
+A_COMMENT = r"/\*(?:[^*]|\*(?!/))*\*/|#[^\n]*\n|//[^\n]*\n"
+A_READ = re.compile(rf"(?=\b(?:file[a-z0-9]*|templatefile)(?:\s|{A_COMMENT})*\()")
 # The one form of such a call that is resolved: its path given whole, from the root's own folder,
-# with nothing put into it.
-A_WHOLE_READ = re.compile(r'\b(?:file[a-z0-9]*|templatefile)\("\$\{path\.module\}/[\w.-]+(?:/[\w.-]+)*"\s*[,)]')
+# with nothing put into it, and nothing after it.
+A_WHOLE_READ = re.compile(r'(?=\b(?:file[a-z0-9]*|templatefile)\("\$\{path\.module\}/[\w.-]+(?:/[\w.-]+)*"\s*[,)])')
+# A part of a path that goes up a folder, also where it stands against something that is put in.
+A_WAY_UP = re.compile(r"(?:^|/|\})\.\.(?:/|$|\$\{)")
 
 
 def _is_by_no_link(top: Path, name: str) -> bool:
@@ -871,14 +885,18 @@ def _outside_the_root(root: Path) -> set[str]:
     A call of a function of Terraform's that reads a file (`file`, those whose names begin with
     it, and `templatefile`) is found however it is spaced, and whatever comment stands between
     its name and its parenthesis, and each must give its path whole, as `"${path.module}/..."`
-    with nothing put into it: any other is refused. Besides, every run of characters that has
-    `..` as a part of a path is resolved from the root's folder, wherever it stands. Refused
-    too are a module below the root, another path of Terraform's own, a function that takes a
+    with nothing put into it: any other is refused, and so is `fileset`, whose pattern is a
+    path of its own. Besides, every run of characters that has `..` as a part of a path is
+    resolved from the root's folder, wherever it stands, and one that has something put into
+    it is refused. Refused too are a root that is a link, a module below the root, another
+    path of Terraform's own, a function that takes a
     path apart or makes one whole, a file of Terraform's in another form, a link, and a
     template that reads a file: what the root renders is a `.tftpl` file of its own, named
     whole, and none calls a function that reads one. A line that begins as a comment is read
     as any other is: inside a heredoc it is text, and what it interpolates is read by
     Terraform. What a provider or a module reads is beyond this."""
+    # The root is a folder of the repository's own, and no link to one elsewhere.
+    assert root.is_dir() and not root.is_symlink(), root.name
     assert sorted(source.parent for source in root.rglob("*.tf")) == [root] * len(list(root.glob("*.tf")))
     # Terraform reads these as it reads `.tf`: JSON, values for variables, and overrides.
     for form in ("*.tf.json", "*.tfvars", "*.tfvars.json"):
@@ -895,14 +913,17 @@ def _outside_the_root(root: Path) -> set[str]:
             assert word not in code, (source.name, word)
         # A function that takes a path apart or makes one whole, however its call is spaced.
         assert not re.search(r"\b(?:dirname|abspath|pathexpand)\s*\(", code), source.name
-        # Every read of a file gives its path whole, from the root's own folder.
-        assert len(A_READ.findall(code)) == len(A_WHOLE_READ.findall(code)), source.name
+        # Every read of a file gives its path whole, from the root's own folder: each is of that form
+        # where it begins.
+        assert [m.start() for m in A_READ.finditer(code)] == [m.start() for m in A_WHOLE_READ.finditer(code)], source.name
+        # A function that lists files takes a pattern beside its path, which can go anywhere: none is used.
+        assert not re.search(r"\bfileset\b", code), source.name
         # What the root renders is one of the templates read above: a `.tftpl` file of the root, named whole.
         rendered = re.findall(r'\btemplatefile\("\$\{path\.module\}/[\w.-]+\.tftpl"', code)
         assert len(rendered) == len(re.findall(r"\btemplatefile\b", code)), source.name
         # No quote ends a path here, and no space is in one: a path is what stands between them.
         for found in re.findall(r'[^\s"]+', code):
-            if not re.search(r"(?:^|/)\.\.(?:/|$)", found):
+            if not A_WAY_UP.search(found):
                 continue
             relative = found.removeprefix("${path.module}/")
             assert "${" not in relative and "(" not in relative and ")" not in relative, (source.name, found)
@@ -940,6 +961,16 @@ def test_the_inventory_of_files_outside_the_root_refuses_what_it_cannot_read(tmp
                  'd = file ("${path.module}/inside.json")', 'd = file /* notes */ ("${path.module}/inside.json")',
                  'd = file\n    ("${path.module}/inside.json")', 'd = file # notes\n    ("${path.module}/inside.json")',
                  'd = file // notes\n    ("${path.module}/inside.json")', 'd = fileset("${path.module}", "../*")',
+                 # A list of files by a pattern that goes up, and a read that a comment before it could take in.
+                 'd = fileset("${path.module}/.", "..${local.suffix}")', 'd = fileset("${path.module}", "*.json")',
+                 'd = fileset("${path.module}/inside", "*.json")',
+                 'file /* input */ = file("${path.module}/inside.json")\n  next = file /* repo */ ("${path.module}/..${local.suffix}")',
+                 'file /* input */ = file("${path.module}/inside.json")\n  next = file /* repo */ ("${path.module}/inside.json")',
+                 'd = "${path.module}/..${local.suffix}"', 'd = "..${local.suffix}"', 'd = "${local.up}../x"',
+                 # Each of these by itself, in no call that reads a file: another path of Terraform's own,
+                 # and a function that takes a path apart or makes one whole.
+                 "d = path.cwd", 'd = "${path.root}/x"', "d = dirname(path.module)", "d = abspath (path.module)",
+                 'd = pathexpand("~/x")',
                  # Another path of Terraform's own, a path taken apart, a module below.
                  'd = file("${path.root}/../README.md")', 'd = file("${dirname(path.module)}/README.md")',
                  'd = file("${dirname (abspath (path.module))}/README.md")',
@@ -963,6 +994,16 @@ def test_the_inventory_of_files_outside_the_root_refuses_what_it_cannot_read(tmp
         _outside_the_root(root)
     (root / "linked.json").unlink()
     assert _outside_the_root(root) == {"sites/x.json"}
+    # A root that is itself a link is refused, though what it points at is read as this one is.
+    (tmp_path / "linked-root").symlink_to(root, target_is_directory=True)
+    with pytest.raises(AssertionError):
+        _outside_the_root(tmp_path / "linked-root")
+    # An attribute that is named as a function is, with a comment after it, is no read, and the read
+    # after it is its own.
+    (root / "more.tf").write_text(
+        'locals {\n  file /* input */ = file("${path.module}/inside.json")\n}\n', encoding="utf-8")
+    assert _outside_the_root(root) == {"sites/x.json"}
+    (root / "more.tf").unlink()
     for call in ('${file("../README.md")}', '${file ("../README.md")}', '${templatefile\t("x", {})}',
                  '${filebase64sha256("x")}', '${file /* repo notes */ ("../README.md")}'):
         (root / "startup.sh.tftpl").write_text(f"echo {call}\n", encoding="utf-8")
@@ -1062,7 +1103,7 @@ def test_the_workflow_asks_after_each_plan_and_before_each_apply() -> None:
     assert sorted(jobs["apply"]) == ["if", "permissions", "runs-on", "steps"]
     assert sorted(str(key) for key in _workflow()) == ["True", "concurrency", "jobs", "name", "permissions"]
     # The checkout that the script asks is the job's own, of the run's commit: it keeps the
-    # credentials that a fetch needs, and no step after it runs git, so none moves it to another.
+    # credentials that a fetch needs, and no step's own commands run git, so none moves it to another.
     assert steps[0]["with"] == {"path": "src"}
     assert not any(re.search(r"\bgit\b", str(s.get("run", ""))) for s in steps)
     # Every command of Terraform's in the workflow, job by job, with a line that is continued
@@ -1287,7 +1328,8 @@ def test_the_readme_says_what_a_person_does_after_a_refusal() -> None:
         "One that has not ended may still, and may not: a run that waits can lose the one waiting place of the "
         "workflow's concurrency group to a later run, and one that runs can end at a lock.",
         "One that ended otherwise is started again, by its id (`gh run rerun ID --repo github.com/Lore-Hex/quill-router`, or "
-        "\"Re-run all jobs\" on its page).",
+        "\"Re-run all jobs\" on its page), where its commit has this check: its "
+        "`.github/workflows/infra-apply.yml` runs `scripts/deploy/check_apply_is_of_main.py`.",
         "Started again, it is of the commit that it was of and by the push that it was by, so a restricted "
         "release's own run is restricted again, by its title, however often it is started.",
         "GitHub starts a run again only for some time after it first ran: one that it starts no more is as one "
@@ -1295,15 +1337,14 @@ def test_the_readme_says_what_a_person_does_after_a_refusal() -> None:
         "A run of a commit that has this check applies no plan that the check has not let through, whichever run "
         "is started again, and the check lets through only a run of main's newest commit that changed these "
         "paths, or of a later commit that left them alone.",
-        "The commit that a refusal named can be an earlier one by the time a person reads it: its run, started "
-        "again, is then refused in its turn.",
+        "The commit that a refusal named can be an earlier one by the time a person reads it: where its run is "
+        "started again and comes to the check, it is refused in its turn.",
         "The run of an earlier push is refused also where its files at these paths are the same as main's now.",
-        "A run of a commit from before this check applies without it, and none of those is started again.",
-        "Main's newest commit that changed these paths has the check, since the change that added the check "
-        "changed them.",
+        "A run of a commit that does not have this check, one from before it or one of a change that took it "
+        "out, applies without it, and none of those is started again from this text.",
         "A run that could not read main names no commit.",
-        "It is started again once main can be read, and asks then, where a push started it and its commit itself "
-        "changed one of these paths from the commit before it.",
+        "It is started again once main can be read, where a push started it and its commit itself changed one of "
+        "these paths from the commit before it.",
         "No other run that could not read main is started again from this text: the title that restricts a run of "
         "a commit that left these paths alone is that commit's, and not that of the change that it would apply.",
         "A run of a commit that main does not have behind it along first parents, as after main was moved back, "
@@ -1318,8 +1359,7 @@ def test_the_readme_says_what_a_person_does_after_a_refusal() -> None:
         "unapplied until a later run of main applies it, and the run of the next push that changes them is main's "
         "own from then.",
         "A dispatch by hand (`gh workflow run infra-apply.yml --repo github.com/Lore-Hex/quill-router --ref main -f "
-        "operation=terraform`) is a run of main's commit as it is when the dispatch is made, and comes to this "
-        "check as any run does.",
+        "operation=terraform`) is a run of main's commit as it is when the dispatch is made.",
         "As before this check, the title of no push restricts it: it applies everything that its commit has at "
         "these paths, a restricted release's change among it, with no check of that release's.",
         "So neither an empty list nor a refusal is by itself a reason for one.",
@@ -1334,8 +1374,8 @@ def test_the_readme_says_what_a_person_does_after_a_refusal() -> None:
         "lock or a provider fails.",
         "When what stopped it is over, see whether a run of main as it is now has applied or waits.",
         "If none has, the run that ended so is started again where a push started it and its commit itself "
-        "changed one of these paths from the commit before it: it comes to the check then, which lets it through "
-        "or refuses it as above.",
+        "changed one of these paths from the commit before it, and where that commit has this check: where it "
+        "makes a plan then, the check lets it through or refuses it as above.",
         "No other run that ended so is started again from this text.",
     ):
         assert readme.count(sentence) == 1, sentence
@@ -1348,29 +1388,41 @@ def test_the_readme_says_what_a_person_does_after_a_refusal() -> None:
     # Nor does the part about this check have a person read anything from a clone of their own, say when a
     # list has been empty for long enough, or say that a success leaves nothing to do: a dispatch follows
     # from neither an empty list nor a refusal.
-    part = readme[readme.index("## Every apply re-asserts the whole root"):readme.index("Updates still need review")]
+    # The part about this check is its whole section, from its heading to the next one.
+    begins = text.index("## Every apply re-asserts the whole root\n")
+    ends = text.index("\n## ", begins + 1)
+    assert text[ends:].startswith("\n## Running Terraform\n")
+    part = " ".join(text[begins:ends].split())
     for gone in ("git log", "an hour", "has applied what main has", "nothing is left to do", "neither of which",
                  "is applied then as it was before this check", "it is refused, and names the commit whose run is",
                  "started a run of its own", "when the refusal was printed", "does not decide what is applied",
                  "names the newer", "no run of that commit applies main", "start the run that ended so again",
                  "A run that is started again is of the commit", "where a push started it, it is started again",
                  "the run that ended so, where a push started it, is started again", "asks it, whichever",
-                 "does not ask it"):
+                 "does not ask it", "and asks then", "it comes to the check then", "comes to this check as any run",
+                 "has the check, since", "from before this check applies without it", "started again, is then refused"):
         assert gone not in part, gone
+    # And a run is started again only where its commit has the check, which the first place says how to see:
+    # said of the run that a refusal names and of one that ended before its plan. A run that could not read
+    # main ran the check.
+    assert part.count("where its commit has this check: its") == part.count("where that commit has this check") == 1
+    assert part.count("has this check") == 3 and part.count("does not have this check") == 1
     # A push's run is started again only where its commit is itself a change of these paths: said of a
     # run that could not read main, and of one that ended before its plan.
     assert part.count("where a push started it and its commit itself changed one of these paths from the commit "
                       "before it") == 2 and part.count("where a push started it") == 2
-    # And nothing in the part is hidden from the one who reads the page: it has no markup of its own.
-    assert "<" not in part and ">" not in part
+    # And nothing in the part is hidden from the one who reads the page: neither it nor anything before
+    # its end has markup of its own, and the file has no comment that a page does not show.
+    assert "<" not in text[:ends] and ">" not in text[:ends] and "<!--" not in text and "-->" not in text
     # The part is held whole, since a sentence that is added says something too: a change of it fails
     # here until it is read against what this test says of it, and its digest written down.
     assert hashlib.sha256(part.encode("utf-8")).hexdigest() == (
-        "5992eec185801e20a700a204ca3cda7167b409dd9b5cd01cb13f87b1a722de2a")
+        "5123d0897066859ea9330b794933534857e5bb82fbc14279e6a9ca76fbf72ba2")
     script = SCRIPT.read_text(encoding="utf-8")
     assert not re.search(r"`git [^`]*`", part) and "nothing is left to do" not in script
     for gone in ("by the earlier commit's title", "when this run fetched main is applied",
-                 "this run, where a push started it, is started again"):
+                 "this run, where a push started it, is started again", "is of main's newest change of these paths",
+                 "It asks this again then", "A run that is started again asks this again"):
         assert gone not in script, gone
     assert part.count("dispatch by hand") == 3 and part.count("gh workflow run") == 1
     # The command that lists a commit's run is the one that the refusal prints, on a line of its own.

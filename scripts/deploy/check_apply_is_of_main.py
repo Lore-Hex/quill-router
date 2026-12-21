@@ -163,10 +163,14 @@ def again(repository: str) -> str:
     return f"gh run rerun ID --repo {HOST}/{repository}"
 
 
+# The paths by their names, for a message that a person reads with no other beside it.
+NAMED = f"{PATHS[0]} and {PATHS[1]}"
 OWN_RUN = (
-    "What main has at these paths is applied by main's own run: the run of this workflow that the push of "
-    "main's newest commit that changed them started."
+    f"What main has at these paths, {NAMED}, is applied by main's own run: the run of this workflow that the "
+    "push of main's newest commit that changed them started."
 )
+# What it is for a commit to have this check, as a person sees it of a commit.
+CHECKED = "its .github/workflows/infra-apply.yml runs scripts/deploy/check_apply_is_of_main.py"
 
 
 def what_now(repository: str, commit: str) -> str:
@@ -178,11 +182,13 @@ def what_now(repository: str, commit: str) -> str:
         f"  {its_run(repository, commit)}\n"
         "If that run ended in success, it has applied that commit, which has at these paths what main had when "
         "this run fetched main. If it has not ended, or none is listed, look again later. If it ended otherwise, "
-        "start it again, which restricts it as that commit's title did:\n"
+        f"and that commit has this check ({CHECKED}), start it again, which restricts it as that commit's title "
+        "did:\n"
         f"  {again(repository)}\n"
-        "A run that is started again asks this again, and can be refused in its turn: the newest refusal is the "
-        "one to go by. Where no run is listed for that commit, start none in its place: infra/README.md says "
-        "when a push made no run, and what applies main then."
+        "Where a run that is started again makes a plan, it asks this again, and can be refused in its turn: the "
+        "newest refusal is the one to go by. A run of a commit that does not have this check applies without "
+        "it, and is not started again from this text. Where no run is listed for that commit, start none in its "
+        "place: infra/README.md says when a push made no run, and what applies main then."
     )
 
 
@@ -194,7 +200,8 @@ def what_unread(repository: str) -> str:
         'its id or by "Re-run all jobs" on its page, where a push started it and its commit itself changed one of '
         "these paths:\n"
         f"  {again(repository)}\n"
-        "It asks this again then. No other run that could not read main is started again from this text: no title "
+        "Where it makes a plan then, it asks this again. No other run that could not read main is started again "
+        "from this text: no title "
         "restricts a dispatch by hand, the first time or again, and the title that restricts a run of a commit that "
         "left these paths alone is that commit's, and not that of the change that it would apply "
         "(infra/README.md). Start no other run again for this."
@@ -205,9 +212,9 @@ def what_not_mains() -> str:
     """What a person does after a run of a commit that main does not have."""
     return (
         "This plan is not applied, and this run starts no other.\n"
-        "While main does not have this run's commit, no run of it applies anything. What main has at these paths "
-        "is for a run of main's own: a later push's that changes these paths, or a dispatch by hand, as "
-        "infra/README.md says."
+        "While main does not have this run's commit, no run of it applies anything. What main has at these "
+        f"paths, {NAMED}, is for a run of main's own: a later push's that changes them, or a dispatch by hand, "
+        "as infra/README.md says."
     )
 
 
@@ -238,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Refusing automated Terraform apply: this run is of {ours}, and main, at {mains}, {since}.", file=sys.stderr)
         print(what_now(repository, newest), file=sys.stderr)
         return 1
-    print(f"This run, of {ours}, is of main's newest change of these paths: main, at {mains}, has not changed them since.")
+    print(f"No commit of main after this run's, {ours}, has changed {NAMED}: main is at {mains}.")
     return 0
 
 
