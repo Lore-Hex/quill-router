@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from uuid import UUID
@@ -17,6 +18,8 @@ from trusted_router.token_auction.book import Offer
 from trusted_router.token_auction.lifecycle import OfferStatus
 from trusted_router.token_auction.portal_views import PortalViews
 from trusted_router.token_auction.service import AuctionService, build_auction_service
+
+logger = logging.getLogger("trusted_router.token_auction.offer_cli")
 
 
 class Refused(Exception):
@@ -181,9 +184,10 @@ def main() -> int:
         print(json.dumps(receipt, sort_keys=True))
         return 0
     except (Refused, pool_portal.PoolInputError) as exc:
-        print(f"offer refused: {exc}")
+        logger.warning("auction_offer.refused reason=%s", exc)
     except Exception as exc:
-        print(f"offer unconfirmed: {type(exc).__name__}; inspect the same ID before retrying")
+        logger.error("auction_offer.unconfirmed error_type=%s; inspect the same ID before retrying",
+                     type(exc).__name__)
     return 1
 
 
