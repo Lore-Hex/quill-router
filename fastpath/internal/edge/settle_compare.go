@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +20,8 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type settleJobKey struct{}
@@ -540,6 +543,21 @@ func (s *settles) retryPendingDiffs(ctx context.Context, final bool) {
 	s.mu.Unlock()
 }
 
+// isContextError reports whether err is a context cancellation or deadline
+// error, either via context or as a gRPC status.
+func isContextError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if st, ok := status.FromError(err); ok && st != nil {
+		return st.Code() == codes.Canceled || st.Code() == codes.DeadlineExceeded
+	}
+	return false
+}
+
 // readOtherRecord looks for the record whose digest is the one given. interrupted
 // is true when ctx ended before the lookup completed, so that it said nothing.
 func (s *settles) readOtherRecord(ctx context.Context, leaseAuthID string,
@@ -556,7 +574,7 @@ func (s *settles) readOtherRecord(ctx context.Context, leaseAuthID string,
 	staged, ok, err := s.cfg.Records.ReadStaged(stagedCtx, leaseAuthID, digest)
 	cancelStaged()
 	if err != nil {
-		return nil, false, ctx.Err() != nil
+		return nil, false, ctx.Err() != nil && isContextError(err)
 	}
 	if ok {
 		sum := sha256.Sum256(staged.Body)
@@ -572,7 +590,7 @@ func (s *settles) readOtherRecord(ctx context.Context, leaseAuthID string,
 	recs, err := s.cfg.Records.ReadLeaseRecords(recCtx, []string{leaseAuthID})
 	cancelRec()
 	if err != nil {
-		return nil, false, ctx.Err() != nil
+		return nil, false, ctx.Err() != nil && isContextError(err)
 	}
 	rec, ok := recs[leaseAuthID]
 	if !ok || len(rec.Body) == 0 {
