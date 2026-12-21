@@ -21,6 +21,7 @@
 .ultra-info { padding-bottom: 14px; }
 .ultra-info p { margin: 5px 0; font-size: 15px; }
 .ultra-phone { display: none; }
+
 @media (max-width: 899px) {
   .ultra-head, .ultra-run { display: none; }
   .ultra-phone { display: inline; }

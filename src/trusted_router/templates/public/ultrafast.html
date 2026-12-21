@@ -33,7 +33,8 @@
   </details>
   {% endfor %}
   <h2 id="method">How speed is measured</h2>
-  <p>Each request pinned one provider using Credits, with no fallback or retries. We asked for 100 short handbook entries, changing their order between runs. The prompt was about 4,000 reference tokens. Providers reported 4,096 to 5,657 input tokens using their own tokenizers.</p>
+  <p>Each request pinned one provider using Credits, with no fallback or retries. We asked for 100 short handbook entries, changing their order between runs. The prompt was about 4,000 reference tokens. The API reported 4,096 to 5,657 input tokens. Tokenizers differ, and the gateway can report an estimate when a stream ends before final provider usage arrives.</p>
+  <p>A length limit can come from the gateway’s spending cap or the upstream model. These tests do not distinguish the two. A limit without text means no nonblank answer reached the client.</p>
   <p>Effective speed divides reported completion tokens by total client time, including network and startup. Output counts can include reasoning, so this is not visible words per second. The first-text time starts at dispatch and ends at the first nonblank text.</p>
   <p>We require a matching route receipt, visible text, a normal stop and at least 7,000 output tokens after subtracting reported reasoning. Only routes with two qualifying runs receive a median. A length limit can occur before visible text arrives. The timeout was 210 seconds. We did not grade answer quality.</p>
 </section>
