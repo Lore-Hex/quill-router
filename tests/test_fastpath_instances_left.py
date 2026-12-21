@@ -240,8 +240,6 @@ def _spoiled(change: Any) -> dict[str, Any]:
         startTime="2026-12-21T12:10:00.000000001Z", endTime="2026-12-21T12:10:00.000000001Z")),
     _spoiled(lambda r: r["timeSeries"][0]["points"][5]["interval"].update(
         startTime="2026-12-21T12:05:00.000000001Z", endTime="2026-12-21T12:05:00.000000001Z")),
-    _spoiled(lambda r: r["timeSeries"][0]["points"][0]["interval"].update(
-        startTime="2026-12-21T12:10:00.5Z", endTime="2026-12-21T12:10:00.25Z")),
     # An answer to another query has series, labels and counts too.
     _spoiled(lambda r: r["timeSeries"][0]["metric"].update(type="run.googleapis.com/request_count")),
     _spoiled(lambda r: r["timeSeries"][0].pop("metric")),
@@ -282,7 +280,7 @@ def _spoiled(change: Any) -> dict[str, Any]:
         "no count", "two value members", "number", "negative", "after", "before interval", "at start",
         "half minute", "start before interval", "start not end", "one minute span", "null start",
         "start after end", "time", "a millisecond after", "a nanosecond before", "a nanosecond after",
-        "a nanosecond off interior minute", "ends before it begins", "another metric", "no metric",
+        "a nanosecond off interior minute", "another metric", "no metric",
         "another resource", "no resource type", "not a gauge", "no metricKind", "double valueType",
         "no valueType", "an error beside samples", "another member", "a state's instances", "metric labels",
         "another resource label", "another resource member", "another series member", "no project",

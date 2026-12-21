@@ -982,6 +982,8 @@ def test_a_process_keeps_the_hours_that_a_size_reads_and_its_line_stays_small(mo
     size lasts, and the line stays under the limit of one write."""
     written: list[str] = []
     monkeypatch.setattr(shape_counts, "emit", lambda text: written.append(text) or len(text))
+    # The line's time is one that the test gives, as the reader's test above gives it.
+    monkeypatch.setattr(shape_counts.time, "time_ns", lambda: 1_788_307_200_123_456_789)
     source = (ROOT / "src" / "trusted_router" / "services" / "shape_counts.py").read_text(encoding="utf-8")
     call = re.search(r'RunningTotals\("settle_held_back",\s*keep=(\w+)\)', source)
     assert call
@@ -1468,11 +1470,11 @@ def test_non_ascii_digits_are_refused_in_every_wire_grammar(tmp_path: Path) -> N
 @pytest.mark.parametrize("answer", [
     [],
     {},
-    {"timeSeries": []},
+    {"timeSeries": [], "unit": "s"},
     {**_ages((1, 0)), "nextPageToken": "x"},
     {**_ages((1, 0)), "executionErrors": [{"code": 3}]},
     {**_ages((1, 0)), "unreachable": ["projects/p"]},
-    {"timeSeries": _ages((1, 0))["timeSeries"] * 2},
+    {"timeSeries": _ages((1, 0))["timeSeries"] * 2, "unit": "s"},
     _ages((1, 0), metric={"type": "pubsub.googleapis.com/subscription/num_undelivered_messages"}),
     _ages((1, 0), resource={"type": "pubsub_subscription", "labels": {"project_id": close_off.AGE_PROJECT, "subscription_id": "stager"}}),
     _ages((1, 0), resource={"type": "pubsub_subscription", "labels": {"project_id": "stage", "subscription_id": "auditor"}}),
@@ -1505,6 +1507,17 @@ def test_an_answer_of_the_monitor_that_is_not_whole_refuses_the_read(answer: Any
     assert close_off.close_age(_ages((1, 0)), end=E)["faults"] == []
     with pytest.raises(close_off.Refused):
         close_off.close_age(answer, end=E)
+
+
+@pytest.mark.parametrize("series", [[], _ages((1, 0))["timeSeries"] * 2, ["one"], None],
+                         ids=["none", "two", "no object", "no list"])
+def test_an_answer_that_is_not_one_series_is_refused_for_that(series: Any) -> None:
+    """It has its unit, as the query gives it, so what refuses it is the
+    number of its series. Without the unit it is refused for that first."""
+    with pytest.raises(close_off.Refused, match="^the answer is not one time series$"):
+        close_off.close_age({"timeSeries": series, "unit": "s"}, end=E)
+    with pytest.raises(close_off.Refused, match="^the answer does not say that its ages are seconds"):
+        close_off.close_age({"timeSeries": series}, end=E)
 
 
 def test_the_command_says_what_it_read_and_how_it_ended(
@@ -1588,14 +1601,30 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
     assert sorted(command.split()[0] for command in commands) == ["age", "held-back", "waiting", "windows", "windows"]
     empty = tmp_path / "nothing"
     empty.write_text("", encoding="utf-8")
+    # How each ends for a file with nothing in it, once every argument before the file is taken: a
+    # reader of lines finds none and says what is missing, and a reader of an answer finds no JSON.
+    # An argument that it does not take ends it otherwise: refused in other words, or by argparse.
+    ends = {"windows": (1, ""), "held-back": (1, ""), "age": (2, "refused: the answer: not JSON\n"),
+            "waiting": (2, "refused: the first read: not JSON\n")}
+    name = r"[a-z0-9-]+\.(?:txt|json)"
     for command in commands:
+        assert command.isascii(), command
         words = shlex.split(command.replace("\\\n", " "))
         files = [i for i, word in enumerate(words) if word.endswith((".txt", ".json"))]
         assert files and files == list(range(len(words) - len(files), len(words))), words
-        # Parsed, and then failed or refused for a file with nothing in it:
-        # never argparse's exit, which raises.
-        assert close_off.main([*words[: files[0]], *[str(empty)] * len(files)]) in (1, 2), words
-        assert "usage:" not in capsys.readouterr().err
+        # A file is named as the read before the command writes it, with nothing else in its name.
+        assert all(re.fullmatch(name, words[i]) for i in files), words
+        code = close_off.main([*words[: files[0]], *[str(empty)] * len(files)])
+        said = capsys.readouterr()
+        assert (code, said.err) == ends[words[0]], (words, code, said.err)
+        assert code == 2 or json.loads(said.out)["faults"], words
+    # The control: the size's command with a time that is none ends otherwise, and a name with a
+    # character before it that only looks like a space is no file's name here.
+    size = shlex.split(next(c for c in commands if c.startswith("windows") and "--of" in c).replace("\\\n", " "))
+    size[size.index("--through") + 1] = "bad"
+    assert close_off.main([*size[:-1], str(empty)]) == 2
+    assert capsys.readouterr().err not in {said for _, said in ends.values()}
+    assert re.fullmatch(name, "windows.txt") and not re.fullmatch(name, "\u00a0windows.txt")
     # A day's and a size's: each of the two forms of `windows` is there.
     forms = sorted(("--day-end" in command, "--of" in command) for command in commands if command.startswith("windows"))
     assert forms == [(False, True), (True, False)]
@@ -1896,42 +1925,46 @@ def test_going_back_accounts_for_every_settle_that_was_kept() -> None:
         "whether an entry's authorization is in the count is read of the authorization, by its key, and not of "
         "the reason.",
         "The close-off of 7 passes with entries there: 7 reads the table itself.",
-        "4's count is of follow-ups and has nothing of the table either: a settle kept as `usage_unbooked` had "
-        "its workspace's follow-up written with its rows, which waits in 4's count as any settle's does and is "
-        "made whatever becomes of the entry.",
-        "The follow-ups of its key's windows were not written, since no usage of the key's was booked: they are "
-        "for the change that books it, with who makes them once 5 has turned the drain off. The other two have "
-        "none.",
+        "4's count is of follow-ups and has nothing of the table either: a follow-up that was written with the "
+        "rows of a settle kept as `usage_unbooked` waits in 4's count as any settle's does, and is made whatever "
+        "becomes of the entry.",
+        "No follow-up of its key's windows was written, since its usage was not booked on the key: those are "
+        "for the change that books it.",
         # A census that goes on failing for a kept settle is mended before the count is waited for.
         "Where it goes on exiting 3 for a row that does not finish, the row may be a marked one whose settle the "
-        "auditor kept: an entry of `tr_lease_quarantine` whose authorization is open (`reservation_not_open`, "
-        "say) is begun on by no pass that finds its pack done, and whatever tries it before then, or had taken "
-        "the pack before it was done, keeps it again while what was wrong is still wrong, so the census says the "
-        "same until a person mends it.",
+        "auditor kept: an entry of `tr_lease_quarantine` whose authorization is open and marked is not written "
+        "by Python, and nothing says that an auditor will come to it again (`fastpath-alerts.md`, \"Mending a "
+        "kept settle\"), so the census can say the same until it is mended.",
         # A mend is a change of its own, and neither text has rules for one.
         "Read the table by the read of 7. Each entry whose authorization is open and marked is mended by a "
         "change of its own (`fastpath-alerts.md`, \"Mending a kept settle\"), and going back waits for that: "
         "this text has no rules for a mend. Then run the whole guarded census again with the same T.",
         "An entry that is gone does not say that its settle is written. The two reads of the table in 7 are made "
         "all the same.",
-        "Every settle that was kept is accounted for before the nodes change. After R, read "
+        "What the table holds is written down before the nodes change. After R, read "
         "`tr_lease_quarantine` whole, a page at a time by its key, with `\"\"` for AFTER and then the last id of "
         "the page before, until a page has fewer than a hundred rows:",
-        "The table holds nothing while all is well. Every pack that waited when the count read 0 had its work "
-        "done by R, so what that work kept is in this read.",
-        "Each entry is taken as its `settle_quarantined` says (`fastpath-alerts.md`), one at a time, and written "
-        "down with its reason and what was done, before a node without the flag is made: such a node knows "
-        "nothing of the table, so nothing tells of an entry again, and none goes by itself.",
+        # The read is of what is there, and does not say that it has every settle that was ever kept.
+        "The table holds nothing while all is well. What it holds at this read is not every settle that was ever "
+        "kept: an entry can have gone since with no mend (`fastpath-alerts.md`, \"Mending a kept settle\"), and "
+        "of those only their alerts tell, where the limit of alerts was not reached.",
+        "Whether a marked row is still open is for the count of 3 to say, and not for this read.",
+        "Each entry that is there is taken as its `settle_quarantined` says (`fastpath-alerts.md`), one at a "
+        "time, and written down with its reason and what was done, before a node without the flag is made: such "
+        "a node knows nothing of the table, so nothing tells of an entry again, and none goes or changes by "
+        "itself.",
         "An entry that is written down so can stay in the table, as one that says `usage_unbooked` does "
         "whatever was booked since; one that is not written down cannot.",
-        "The table is read the same way once more, ten minutes after the last node with the flag is off, for "
-        "what was kept in between, and has no entry that is not written down.",
+        "A node with the flag can write an entry, or change one, for as long as it runs, also after this read "
+        "has passed the entry's key.",
+        "So the table is read the same way once more, ten minutes after the last node with the flag is off, and "
+        "has no entry then that is not written down as it is then.",
     ):
         assert sentence in flat, sentence
     # And the census's own words for a row that stays open point there.
     assert " ".join(whole.split()).count(
         "inspect any row that remains open longer: a marked one whose settle the auditor kept in "
-        "`tr_lease_quarantine` stays open until a person mends it, as \"Stopping, and going back\" says in its "
+        "`tr_lease_quarantine` can stay open until it is mended, as \"Stopping, and going back\" says in its "
         "step 2), then rerun the complete guarded `lease-census` block above with the same `T`") == 1
     assert "None of those is in the count" not in flat and "has no authorization, and" not in flat
     assert "by the rules of" not in flat and "An entry that a person mended" not in flat
@@ -1961,38 +1994,14 @@ def test_going_back_accounts_for_every_settle_that_was_kept() -> None:
     for reason in ("usage_unbooked", "row_missing", "row_settled_otherwise"):
         assert f'= "{reason}"\n' in writer and f"`{reason}`" in alerts and f"`{reason}`" in flat
     assert "read the table a page at a time by its key, which holds nothing while all is well" in alerts
-    # What "tried again while its pack waits" stands on: what a pack's work has finished with is kept in the
-    # process, until the pack is marked done, and a batch that finds a kept settle written takes its entry out,
-    # having read the entry under a lock that a mend's read waits for.
-    assert "tried by nothing again" not in flat and "since the settle is written" not in flat
-    assert "reads the entry first and writes only while it is there" not in flat
-    pending = (ROOT / "fastpath" / "internal" / "auditor" / "pending.go").read_text(encoding="utf-8")
-    assert pending.count("\tkept, _ := p.under.LoadOrStore(key, newPackWork())\n") == 1
-    assert pending.count("\tif _, err := p.cfg.Store.MarkPackDone(ctx, ref, pack.CommitVersion); err != nil {\n"
-                         "\t\treturn false, err\n\t}\n\tp.under.Delete(key)\n") == 1
-    rows = (ROOT / "fastpath" / "internal" / "auditor" / "settlerows.go").read_text(encoding="utf-8")
-    assert rows.count('if winner.Kind != "settle" || !winner.found || work.rows[winner.AuthorizationID] {') == 1
-    assert writer.count("kept, err := readQuarantined(ctx, txn, leaseAuths(won), sppb.ReadRequest_LOCK_HINT_EXCLUSIVE)") == 1
-    # And the read is made with the lock that its caller names.
-    reads = writer[writer.index("func readQuarantined(") : writer.index("// claimSettles settles")]
-    assert reads.count("}, ids []string, lock sppb.ReadRequest_LockHint) (map[string]string, error) {\n") == 1
-    assert reads.count('\t\t&spanner.ReadOptions{RequestTag: tag("write-settles"), LockHint: lock}).Do(') == 1
-    assert reads.count("LockHint") == 2 and len(re.findall(r"\block\b", reads)) == 2
-    assert writer.count('\t\t\tcase has && got.Reason == "":\n\t\t\t\tmutations = append(mutations, '
-                        'spanner.Delete("tr_lease_quarantine", spanner.Key{id}))\n') == 1
-    # A pack that is done is begun on by no pass that finds it so, which is all that its mark says: a
-    # pass that had loaded it goes by the pack as it loaded it, and the writer asks nothing of a pack.
-    assert "nothing tries an entry again whose pack is done" not in alerts
-    assert ("No pass that finds an entry's pack done begins on the entry again; one that had taken the pack before "
-            "it was done still can.") in alerts
-    assert "MarkPackDone" not in writer and "pack" not in writer[writer.index("func (s *Store) writeSettles("):
-                                                                 writer.index("// ReadQuarantined reads")].lower()
-    # An entry goes for three reasons, and only one of them is that this pass wrote its settle.
-    assert "An entry goes by itself only when a later pass finds its settle written" not in alerts
-    assert ("An entry goes by itself when a later pass writes its settle whole, finds its authorization and its "
-            "reservation settled as the lease won, or finds the row to be one of Python's, open and with no mark: "
-            "so an entry that is gone does not say that its settle is written. One that says `usage_unbooked` "
-            "goes by no pass.") in alerts
+    # Neither text says what a pass does with an entry, or that none comes to it: that is the code's,
+    # and the texts say only that an entry can change or go with no mend.
+    for gone in ("tried by nothing again", "since the settle is written", "is begun on by no pass",
+                 "keeps it again while", "begins on the entry again", "An entry goes by itself when",
+                 "goes by no pass", "Every settle that was kept is accounted for", "so what that work kept is in"):
+        assert gone not in flat and gone not in alerts, gone
+    assert ("An entry that does not say `usage_unbooked` can go, or come to say another reason, with no mend: so "
+            "one that is gone does not say that its settle is written. |") in alerts
 
 
 def test_what_was_held_back_is_not_said_to_be_all_compared() -> None:
@@ -2018,8 +2027,29 @@ def test_what_was_held_back_is_not_said_to_be_all_compared() -> None:
     deploy = " ".join((ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8").split())
     assert ("so a settle that was admitted after S is in a window of this size, however long after that its row "
             "was written; one that was admitted before S may be in a window before it") in deploy
-    for text in (told, counts, deploy):
-        assert "was compared in a window" not in text
+    assert "so the time at which a settle was counted says nothing of the window that it is in." in counts
+    assert ("One that they count as `settle_already_decided`, whose lease's books already held its win when its "
+            "records were written, is not among them: the count is of no more than were written, and can be of "
+            "fewer.") in deploy
+    design = " ".join((ROOT / "docs" / "design" / "fast-admission-terminals.md").read_text(encoding="utf-8").split())
+    assert ("since a settle admitted then is in one of its windows, whenever its row was written, and was compared "
+            "there unless its record came short.") in design
+    services = ROOT / "src" / "trusted_router" / "services"
+    wire = " ".join((services / "leased_wire.py").read_text(encoding="utf-8").split())
+    assert ("since the lease's auditor takes each as it does any other, comparing it unless its record came short, "
+            "and keeps no count of its own of whose they are.") in wire
+    assert "so one that was admitted after a size began is in a window of that size, however long this write took" in wire
+    # The words are the counter's own: one whose records were just written, and whose lease's books held it.
+    assert ("A leased settle whose records were just written: one the lease let win, or, `closed`, one its lease's "
+            "books already held.") in wire
+    assert wire.count("if not closed and fastpath_marks.held_back_of(settings, authorization):") == 1
+    shapes = " ".join(line.strip().lstrip("#").strip()
+                      for line in (services / "shape_counts.py").read_text(encoding="utf-8").splitlines())
+    assert "a settle that was admitted then is in a window of the size's." in shapes
+    for text in (told, counts, deploy, design, wire, shapes):
+        for gone in ("compared in a window", "compared in one of its windows", "the window it was compared in",
+                     "compares each as it does any other"):
+            assert gone not in text, gone
 
 
 def test_the_table_of_kept_settles_is_read_whole_before_the_first_mark() -> None:
@@ -2041,9 +2071,16 @@ def test_the_table_of_kept_settles_is_read_whole_before_the_first_mark() -> None
         "first day, of settles that nobody marked, and an entry can be there that no alert told of. Each entry is "
         "taken as its `settle_quarantined` says (`fastpath-alerts.md`) and written down with its reason and what "
         "was done. Nobody is marked before this read is made and its entries are written down so. An entry that "
-        "is found later was not in what this read saw, which does not say when it was kept: a node can keep one "
-        "while the pages are read, below the last id that a page ended at."
+        "is found later, and is not among those, was not in what this read saw, which does not say when it was "
+        "kept: a node can keep one while the pages are read, below the last id that a page ended at."
     )
+    # A drain's row with no beat is not only one that has never run.
+    listed = " ".join(before.split())
+    assert listed.count(
+        "A row with no `last_beat_at` has no pass that ended well written down: the drain has never run, a "
+        "failure of the store's ended each pass that it made, or the write of its beat failed or has not reached "
+        "the page's store yet. It is read again.") == 1
+    assert "is a drain that has never run, or one whose first beat" not in listed
     # The read that it names is there, in that step, and is the only statement that reads the table.
     back = whole[whole.index("### Stopping, and going back") : whole.index("## Turning the fleet audit on")]
     seventh = back[back.index("\n7. ") : back.index("\n8. ")] if "\n8. " in back else back[back.index("\n7. ") :]
@@ -2053,88 +2090,72 @@ def test_the_table_of_kept_settles_is_read_whole_before_the_first_mark() -> None
     writer = (ROOT / "fastpath" / "internal" / "store" / "settlewrite.go").read_text(encoding="utf-8")
     for setting in ("MarkWorkspaces", "MarkPercent", "os.Getenv"):
         assert setting not in writer, setting
-    # A pack's work is done with a settle kept as well as with one written: the rows' work has
-    # finished with every winner of a batch, whatever became of it. So a settle that was kept and
-    # written late by a mend is in no `over_30s`, and the text does not say that it is.
-    flat = " ".join(section.split())
-    assert ("A pack's work is done once each of its marked settles is written or kept (`settle_quarantined`), so "
-            "one that the auditor wrote late is in `over_30s`. One that it kept is not, however long after that "
-            "its rows are written: it is in the table, and pages.") in flat
-    assert "A pack is done only once its marked settles' rows are written" not in whole
-    rows = (ROOT / "fastpath" / "internal" / "auditor" / "settlerows.go").read_text(encoding="utf-8")
-    assert rows.count("\tfor i, s := range batch {\n\t\twork.rows[s.AuthorizationID] = true\n"
-                      "\t\tresult := wrote.Winners[i]\n") == 1
-
-
-def test_a_kept_settle_has_no_rules_for_a_mend_and_the_writer_bears_out_what_is_said() -> None:
-    """A mend of a kept settle is a change of its own, and the text has no
-    rules for one. What it has is what the auditor does around an entry by
-    itself: it can try the entry between any two transactions, it takes an
-    entry out for a settle that it wrote, for two rows that it found settled
-    as won and for a row of Python's, and it takes one that says that the
-    usage is not booked out for none of those. The writer is held to each."""
-    alerts = (ROOT / "docs" / "runbooks" / "fastpath-alerts.md").read_text(encoding="utf-8")
-    section = alerts[alerts.index("## Mending a kept settle\n") : alerts.index("## Retirement overdue\n")]
+    # A settle is timed by its pack, kept or written. The text does not say that a kept one is in no
+    # count of late ones, that a short one is not taken away, or that one is sure to page.
     flat = " ".join(section.split())
     for sentence in (
-        "This text has no procedure for mending one and no rules for it, and no settle is written from it.",
-        "A mend is a change of its own: written for the entry at hand, from what was read of it and from the "
-        "design (`docs/design/fast-admission-terminals.md`, 4.4 and 4.5), with its tests, and reviewed as any "
-        "change to the money path is. No tool writes a settle by hand.",
-        "It is what has been found of that, and not all that a mend needs to know:",
-        "- **A mend is never alone with its entry.** An auditor can try the entry between any two transactions, "
-        "whether its pack is done or not: one that starts anew, or that takes the pack over, tries it while the "
-        "pack waits, and a node that had taken the pack before it was done still has it.",
-        "So a transaction that is sent again, after an answer that was lost, can find the rows as an auditor has "
-        "left them since.",
-        "- **An auditor that finds what was wrong mended writes the settle whole**, in one transaction (4.4): it "
-        "claims the authorization and its reservation, each only if unsettled, and with them writes the "
-        "generation, the key's usage, the events and the follow-ups, which are the workspace's and one for each "
-        "key and spending window whose usage it booked (4.5).",
-        "It books that usage whatever was booked before, of which it knows nothing.",
-        "It takes the entry out; or, where the key has no row of counters, it writes all but the key's usage and "
-        "the follow-ups of the key's windows, and the entry is there as `usage_unbooked`.",
-        "- **One that finds the authorization and its reservation settled as the lease won writes nothing**, and "
-        "takes the entry out, unless the entry says `usage_unbooked`. It looks at those two rows, and not for "
-        "the generation, the key's usage, the events or a follow-up: what of them is not written by then is "
-        "written by nobody.",
-        "- **One that finds the authorization open with no mark writes nothing either**, and takes the entry "
-        "out, with the same exception: the row is one of Python's. It does not look for an intent of Python's "
-        "for the row.",
-        "A row that has none stays open, and once it has expired Python's leased pass tells of it as "
-        "`settled_without_intent` (\"The control plane's lines\").",
-        # None comes to an entry once its pack is done, which a kept settle does not hold up.
-        "Python writes no marked row, an auditor that comes to it again keeps it again while what was wrong is "
-        "still wrong, and none begins on it once its pack is done.",
-        "- **An entry that says `usage_unbooked` is taken out by no pass**, whatever its rows say.",
-        "So an entry that says `usage_unbooked` does not say that the usage is still owed.",
-        "- **An entry's reason is of the read that kept it.** The rows can say otherwise since: an authorization "
-        "that was missing then can be there now, open and marked.",
-        "So an entry that is gone does not say that its settle is written, and one that is there does not say "
-        "that what its reason names is still so.",
+        "A settle is timed to when its pack's work is done (`work_done_at`), which is once the work of every "
+        "winner of the pack is done: a marked settle's once the auditor has written it or kept it "
+        "(`settle_quarantined`).",
+        "So a marked settle with a full record is in `over_30s` where its pack's work was done 30 seconds or more "
+        "after a front door began to publish it, whether the auditor wrote it or kept it, and the time at which "
+        "a mend writes a kept one's rows at last is in no count.",
+        "What says that one was kept is its alert, where the limit of alerts was not reached, and the table "
+        "while its entry is there.",
+        "A marked settle whose record came short is taken away with the other short ones where it was late.",
+        "The auditor writes none from a short record, and keeps it (`settle_quarantined`): that is not for this "
+        "sum to say.",
     ):
-        assert sentence in flat, sentence
-    # No rule of a mend's is left, in the section or in the kinds' row, and no step of one.
-    for gone in ("keeps to", "It writes only where", "A person's does what", "mends only what stood in its way",
-                 "only the key's counters are owed", "What was mended is not mended again"):
-        assert gone not in alerts, gone
-    assert not re.search(r"^\d\. ", section, re.MULTILINE)
-    assert 'Nothing is mended by hand from this text: a mend is a change of its own ("Mending a kept settle" below).' in alerts
-    # The line that Python tells of a row with no intent by is where the section says.
-    lines = alerts[alerts.index("## The control plane's lines\n") : alerts.index("## The settle follow-ups' lines\n")]
-    assert lines.count("\n| `settled_without_intent` | ") == 1
+        assert flat.count(sentence) == 1, sentence
+    # The comparer's own account of its times is what the text goes by: every one is of the pack's time.
+    compare = (ROOT / "fastpath" / "internal" / "auditor" / "compare.go").read_text(encoding="utf-8")
+    assert ("// p99_ms and max_ms are of work_done_at less that time, the two counts exactly") in compare
+    assert compare.count("s.lag, s.timed = w.time(winner.AuthorizationID, origin.PublishBegan, pack.WorkDoneAt)") == 1
+    assert len(re.findall(r"\bw\.time\(", compare)) == 1
+    for gone in ("One that it kept is not, however long", "is not among those taken away for being short",
+                 "it is in the table, and pages", "A pack is done only once its marked settles' rows are written"):
+        assert gone not in whole, gone
+
+
+def test_a_kept_settle_has_no_rules_for_a_mend_and_no_account_of_the_auditor() -> None:
+    """A mend of a kept settle is a change of its own. The text has no rules
+    for one, and no account of what the auditor does around an entry: that
+    is the code's, which the text names. What it says is for whoever reads
+    the table: an entry can change or go with no mend, so a settle's rows say
+    how it stands, and its entry does not."""
+    alerts = (ROOT / "docs" / "runbooks" / "fastpath-alerts.md").read_text(encoding="utf-8")
+    section = alerts[alerts.index("## Mending a kept settle\n") : alerts.index("## Retirement overdue\n")]
+    # The section whole: a sentence more of what a pass does is a sentence to hold to the code.
+    assert " ".join(section.split()) == (
+        "## Mending a kept settle "
+        "A settle that the auditor kept (`settle_quarantined`) and whose authorization is open and marked is not "
+        "written by Python, which writes no marked row, and nothing says that an auditor will come to it again: "
+        "it can stay open until it is mended. A day on which one was kept is not a day that counts for a wider "
+        "mark (`fastpath-deploy.md`, \"Marking settles\"). "
+        "This text has no procedure for mending one and no rules for it, and no settle is written from it. A mend "
+        "is a change of its own: written for the entry at hand, from what was read of it, from the design "
+        "(`docs/design/fast-admission-terminals.md`, 4.4 and 4.5) and from the code as it is then, with its "
+        "tests, and reviewed as any change to the money path is. No tool writes a settle by hand. Until that "
+        "change is made nobody changes the entry or its rows by hand: they are read, each by its key, and written "
+        "down. "
+        "Nor does this text say what the auditor does around an entry by itself. That is the settle writer's and "
+        "the pending work's (`fastpath/internal/store/settlewrite.go`, and `pending.go` and `settlerows.go` in "
+        "`fastpath/internal/auditor`), with their tests, and a mend is written against them as they are at its "
+        "commit: an account of them here would be shorter than they are, and wrong somewhere. One thing of it is "
+        "for whoever reads the table: "
+        "**An entry can change, or go, with no mend**, unless it says `usage_unbooked`. An auditor can come to an "
+        "entry again, and what it does then is the code's: it can leave the entry as it is, give it another "
+        "reason, or take it out, and it takes one out for more causes than having written the settle. One that "
+        "says `usage_unbooked` it leaves as it is, whatever is booked later. Nothing here says that an auditor "
+        "will come to an entry. So an entry that is gone does not say that its settle is written, and one that "
+        "is there does not say that what its reason names is still so. What says how a settle stands is its "
+        "rows: the authorization, its reservation and what a settle writes, each read by its key."
+    )
+    # The one thing that is said of the writer, in the section, in the kinds' row and where going back reads
+    # the table: an entry that says that the usage is not booked is left as it is. Its case is the first
+    # of the three that decide what becomes of an entry, it writes nothing of the entry, and nothing
+    # else writes the table.
     writer = (ROOT / "fastpath" / "internal" / "store" / "settlewrite.go").read_text(encoding="utf-8")
-    # What a pass calls settled already is read from the authorization and its reservation, and nothing else.
-    settled = writer[writer.index("var readSettledSQL = `") : writer.index("// settledRow is a row of @rows")]
-    assert sorted(set(re.findall(r"\b(tr_\w+)", settled))) == ["tr_gateway_authorization", "tr_reservation"]
-    assert sorted(set(re.findall(r"\b(?:FROM|JOIN) +(\w+)", settled)) - {"UNNEST"}) == [
-        "tr_gateway_authorization", "tr_reservation"]
-    # An entry is taken out for a settle written now, for one found written, and for a row of Python's.
-    assert writer.count("\t\tcase got.settled && got.asWon:\n\t\t\tresult.Done = SettleAlready\n") == 1
-    assert writer.count("\t\tcase !got.marked && w.Unwritable != QuarantineNotItsRow:\n"
-                        "\t\t\tresult.Done = SettleUnmarked\n") == 1
-    # And one that says that the usage is not booked is taken out for none of them: its case is the
-    # first of the three, before the one that takes an entry out, and writes nothing of the entry.
     function = writer[writer.index("func (s *Store) writeSettles(") : writer.index("// ReadQuarantined reads")]
     cases = re.findall(r"^\t\t\tcase (.*):$", function, re.MULTILINE)
     assert cases == ["reason == QuarantineUnbooked", 'has && got.Reason == ""', 'got.Reason != ""'], cases
@@ -2142,16 +2163,39 @@ def test_a_kept_settle_has_no_rules_for_a_mend_and_the_writer_bears_out_what_is_
                           "\t\t\t\t// Its rows are written, and stay so; the usage, and the entry, are for\n"
                           "\t\t\t\t// a hand.\n\t\t\t\tgot.Reason = reason\n"
                           '\t\t\tcase has && got.Reason == "":\n') == 1
-    # The claim is of an open, marked row, and the usage is booked in its transaction: a row that a hand
-    # left open is claimed, and booked, whatever the hand booked before.
-    assert writer.count(" WHERE a.authorization_id IN UNNEST(@ids) AND a.settled = false AND a.lease_mark IS NOT NULL\n") == 1
-    assert writer.count("\tif out.Missed, booked, err = s.bookKeyUsage(ctx, txn, usage, moved); err != nil {\n") == 1
-    # A key with no counters leaves the rows written and the entry there, as usage_unbooked.
+    go = [path for path in (ROOT / "fastpath").rglob("*.go") if not path.name.endswith("_test.go")]
+    writes = {path.name: len(re.findall(r'spanner\.\w+\("tr_lease_quarantine"', path.read_text(encoding="utf-8")))
+              for path in go}
+    assert {name: n for name, n in writes.items() if n} == {"settlewrite.go": 3}
+    assert function.count('spanner.Delete("tr_lease_quarantine", spanner.Key{id})') == 1
+    assert writer.count('spanner.UpdateMap("tr_lease_quarantine", row)') == 1
+    assert writer.count('spanner.InsertMap("tr_lease_quarantine", row)') == 1
+    # It is kept so only for a charge above zero that was not booked, as the row says.
     assert writer.count("\t\tif out.Winners[i].Done == SettleWritten && w.Winner.Charge > 0 && unbooked[w.usageOf()] {\n"
                         "\t\t\tout.Winners[i].Reason = QuarantineUnbooked\n") == 1
-    design = " ".join((ROOT / "docs" / "design" / "fast-admission-terminals.md").read_text(encoding="utf-8").split())
-    assert ("one transaction claims the authorization and its reservation, each only if unsettled, and books the "
-            "key usage") in design
+    # The code that it names is there, with its tests.
+    for path in ("store/settlewrite.go", "store/settlewrite_test.go", "auditor/pending.go", "auditor/pending_test.go",
+                 "auditor/settlerows.go", "auditor/settlerows_test.go"):
+        assert (ROOT / "fastpath" / "internal" / path).is_file(), path
+    # The kinds' row: no rule of a mend's and no account of a pass, and of an entry that says that the
+    # usage is not booked, what it is and that it stays.
+    row = next(line for line in alerts.splitlines() if line.startswith("| `settle_quarantined` | "))
+    for sentence in (
+        "`usage_unbooked`, the key has no row of counters, and the charge is above zero.",
+        "No follow-up of the key's windows was made with it, since its usage was not booked on the key.",
+        "The entry stays whatever is booked later, and does not say that the usage is still owed.",
+        'Nothing is mended by hand from this text: a mend is a change of its own ("Mending a kept settle" below). '
+        "An entry that does not say `usage_unbooked` can go, or come to say another reason, with no mend: so one "
+        "that is gone does not say that its settle is written. |",
+    ):
+        assert row.count(sentence) == 1, sentence
+    for gone in ("keeps to", "It writes only where", "A person's does what", "mends only what stood in its way",
+                 "only the key's counters are owed", "What was mended is not mended again", "as the workspace's was",
+                 "nothing looks at that column again", "terminal_at", "taken out by no pass", "writes the settle whole",
+                 "written by nobody as it stands",
+                 "settled_without_intent", "is never alone with its entry"):
+        assert gone not in section and gone not in row, gone
+    assert not re.search(r"^(?:\d\. |- )", section, re.MULTILINE)
 
 
 def test_the_runbook_says_the_latency_gate_as_the_command_has_it() -> None:

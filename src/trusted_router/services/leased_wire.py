@@ -38,11 +38,11 @@ once a minute by each process, with the settle and heartbeat kinds
   shape_counts.HELD_BACK), beside `settle`, for one of the hundredth that step
   8 leaves with Python (section 8.1): a row that would have been marked but for
   its id (fastpath_marks.held_back_of). A size's gate counts them, since the
-  lease's auditor compares each as it does any other and keeps no count of its
-  own of whose they are. The hour is the one in which the request was admitted
+  lease's auditor takes each as it does any other, comparing it unless its
+  record came short, and keeps no count of its own of whose they are. The hour is the one in which the request was admitted
   (the row's `created_at`), not the one in which this was written: the lease
   let the settle win after it admitted the request, so one that was admitted
-  after a size began was compared in a window of that size, however long this
+  after a size began is in a window of that size, however long this
   write took (scripts/fastpath/close_off.py). A row with no such time is not
   counted. One counted as `settle_already_decided`
   is not counted, though this write was its row's first: the count is of no more

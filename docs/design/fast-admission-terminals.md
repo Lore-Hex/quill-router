@@ -2166,8 +2166,8 @@ day is twenty-four hours in a row, and it counts when:
   `metric=settle_held_back`, `services/leased_wire.py`): the comparer keeps
   no count of whose a settle was, and its shares are of every settle on a
   lease. A size counts the hours that began after it did, since a settle
-  admitted then was compared in one of its windows, whenever its row was
-  written. So a size's
+  admitted then is in one of its windows, whenever its row was written, and
+  was compared there unless its record came short. So a size's
   thousand is read from the marked rows themselves, and what was written
   late is held against the marked ones alone
   (`docs/runbooks/fastpath-deploy.md`, "Marking settles"). Answers

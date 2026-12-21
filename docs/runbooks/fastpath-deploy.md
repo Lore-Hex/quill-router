@@ -853,9 +853,11 @@ with, so no setting changes one that is open. Whom new marks go to is
 
    It prints one row, whose `last_beat_at` is of the last ten minutes. No row
    is a public service without the setting: its deploy has not ended, or it
-   read a router's revision from before. A row with no `last_beat_at` is a
-   drain that has never run, or one whose first beat has not reached the page's
-   store yet: it is read again. The page calls it stale only once the process
+   read a router's revision from before. A row with no `last_beat_at` has no
+   pass that ended well written down: the drain has never run, a failure of
+   the store's ended each pass that it made, or the write of its beat failed
+   or has not reached the page's store yet. It is read again. The page calls
+   it stale only once the process
    that serves it has waited for eleven minutes. The drain's own two alerts are
    in `fastpath-alerts.md`, "The settle follow-ups' lines".
 4. Before the first mark, the rest of the gate of step 8 in the design: step 7's
@@ -868,9 +870,9 @@ with, so no setting changes one that is open. Whom new marks go to is
    of. Each entry is taken as its `settle_quarantined` says
    (`fastpath-alerts.md`) and written down with its reason and what was done.
    Nobody is marked before this read is made and its entries are written down
-   so. An entry that is found later was not in what this read saw, which does
-   not say when it was kept: a node can keep one while the pages are read,
-   below the last id that a page ended at.
+   so. An entry that is found later, and is not among those, was not in what
+   this read saw, which does not say when it was kept: a node can keep one
+   while the pages are read, below the last id that a page ended at.
 
 **Then mark**, each size by a change of `scripts/deploy/fastpath_lists.sh` and
 its deploy to every region: one workspace by name; a tenth (`10`), with the
@@ -938,21 +940,29 @@ that.
    said of whether their record is short (`settles` less `compared`,
    `record_missing`, `row_missing` and `short`), each of which is taken for a
    late short one. A later line that shows fewer takes nothing back.
-   A pack's work is done once each of its marked settles is written or kept
-   (`settle_quarantined`), so one that the auditor wrote late is in `over_30s`.
-   One that it kept is not, however long after that its rows are written: it
-   is in the table, and pages. Any other late settle with a full record is in
-   `over_30s` too, and one of the time after E: the sum holds the marked ones
-   to the 99% that the design asks of them, and may fail a size for the
-   others'. A marked settle
-   whose record came short is not among those taken away for being short, since
-   the auditor writes none from a short record: it is `settle_quarantined`,
-   which pages.
+   A settle is timed to when its pack's work is done (`work_done_at`), which
+   is once the work of every winner of the pack is done: a marked settle's
+   once the auditor has written it or kept it (`settle_quarantined`). So a
+   marked settle with a full record is in `over_30s` where its pack's work
+   was done 30 seconds or more after a front door began to publish it,
+   whether the auditor wrote it or kept it, and the time at which a mend
+   writes a kept one's rows at last is in no count. What says that one was
+   kept is its alert, where the limit of alerts was not reached, and the
+   table while its entry is there. Any other
+   late settle with a full record is in `over_30s` too, and one of the time
+   after E: the sum holds the marked ones to the 99% that the design asks of
+   them, and may fail a size for the others'. A marked settle whose record
+   came short is taken away with the other short ones where it was late. The
+   auditor writes none from a short record, and keeps it
+   (`settle_quarantined`): that is not for this sum to say.
 4. *The hundredth had ten, compared.* The routers and the drain's worker count
    each settle that they write of a row that the step would have marked but for
    its id, by the hour in which its request was admitted, in totals that each
    process writes whole once a minute (`fastpath-terminal-counts.md`,
-   `settle_held_back`). The lines up to E are taken, and read:
+   `settle_held_back`). One that they count as `settle_already_decided`,
+   whose lease's books already held its win when its records were written,
+   is not among them: the count is of no more than were written, and can be
+   of fewer. The lines up to E are taken, and read:
 
    ```bash
    gcloud logging read 'resource.type="cloud_run_revision"
@@ -1190,11 +1200,10 @@ and in this order:
    process could still make. No ticket of a marked row is left by then either.
    Where it goes on exiting 3 for a row that does not finish, the row may be a
    marked one whose settle the auditor kept: an entry of `tr_lease_quarantine`
-   whose authorization is open (`reservation_not_open`, say) is begun on by
-   no pass that finds its pack done, and whatever tries it before then, or
-   had taken the pack before it was done, keeps it again while what was
-   wrong is still wrong, so the census says the same until a person mends
-   it. Read the table by the read of 7. Each entry whose authorization is
+   whose authorization is open and marked is not written by Python, and
+   nothing says that an auditor will come to it again (`fastpath-alerts.md`,
+   "Mending a kept settle"), so the census can say the same until it is
+   mended. Read the table by the read of 7. Each entry whose authorization is
    open and marked is mended by a change of its own (`fastpath-alerts.md`,
    "Mending a kept settle"), and going back waits for that: this text has no
    rules for a mend. Then run the whole guarded census again with the same
@@ -1211,12 +1220,11 @@ and in this order:
    settled one: whether an entry's authorization is in the count is read of
    the authorization, by its key, and not of the reason. The close-off of 7
    passes with entries there: 7 reads the table itself. 4's count is of
-   follow-ups and has nothing of the table either: a settle kept as
-   `usage_unbooked` had its workspace's follow-up written with its rows, which
-   waits in 4's count as any settle's does and is made whatever becomes of
-   the entry. The follow-ups of its key's windows were not written, since no
-   usage of the key's was booked: they are for the change that books it, with
-   who makes them once 5 has turned the drain off. The other two have none.
+   follow-ups and has nothing of the table either: a follow-up that was
+   written with the rows of a settle kept as `usage_unbooked` waits in 4's
+   count as any settle's does, and is made whatever becomes of the entry. No
+   follow-up of its key's windows was written, since its usage was not booked
+   on the key: those are for the change that books it.
 4. Wait until no follow-up waits:
 
    ```bash
@@ -1323,8 +1331,8 @@ and in this order:
    and the binary does not: the nodes are made anew from the startup script
    without the flag, with the pin as it is.
 
-   Every settle that was kept is accounted for before the nodes change. After
-   R, read `tr_lease_quarantine` whole, a page at a time by its key, with `""`
+   What the table holds is written down before the nodes change. After R,
+   read `tr_lease_quarantine` whole, a page at a time by its key, with `""`
    for AFTER and then the last id of the page before, until a page has fewer
    than a hundred rows:
 
@@ -1335,17 +1343,22 @@ and in this order:
      --sql="SELECT authorization_id, reason, quarantined_at FROM tr_lease_quarantine WHERE authorization_id > '$AFTER' ORDER BY authorization_id LIMIT 100"
    ```
 
-   The table holds nothing while all is well. Every pack that waited when the
-   count read 0 had its work done by R, so what that work kept is in this
-   read. Each entry is taken as its `settle_quarantined` says
+   The table holds nothing while all is well. What it holds at this read is
+   not every settle that was ever kept: an entry can have gone since with no
+   mend (`fastpath-alerts.md`, "Mending a kept settle"), and of those only
+   their alerts tell, where the limit of alerts was not reached. Whether a
+   marked row is still open is for the count of 3 to say, and not for this
+   read. Each entry that is there is taken as its `settle_quarantined` says
    (`fastpath-alerts.md`), one at a time, and written down with its reason and
    what was done, before a node without the flag is made: such a node knows
-   nothing of the table, so nothing tells of an entry again, and none goes by
-   itself. An entry that is written down so can stay in the table, as one
-   that says `usage_unbooked` does whatever was booked since; one that is not
-   written down cannot. The table is read the same way once more, ten
-   minutes after the last node with the flag is off, for what was kept in
-   between, and has no entry that is not written down.
+   nothing of the table, so nothing tells of an entry again, and none goes or
+   changes by itself. An entry that is written down so can stay in the table,
+   as one that says `usage_unbooked` does whatever was booked since; one that
+   is not written down cannot. A node with the flag can write an entry, or
+   change one, for as long as it runs, also after this read has passed the
+   entry's key. So the table is read the same way once more, ten minutes
+   after the last node with the flag is off, and has no entry then that is
+   not written down as it is then.
 
    No node and no load generator is given a release from before the mark by
    this runbook, at any time after the first mark. Such a release opens no
@@ -3349,7 +3362,7 @@ Exit codes and what each means:
   those leases afterward. Wait for the open rows to finish (minutes for an
   ordinary hold, up to a hold's life of 2 hours 20 minutes plus grace; inspect
   any row that remains open longer: a marked one whose settle the auditor kept
-  in `tr_lease_quarantine` stays open until a person mends it, as "Stopping,
+  in `tr_lease_quarantine` can stay open until it is mended, as "Stopping,
   and going back" says in its step 2), then rerun the complete guarded
   `lease-census` block above with the same `T` (do not skip the dry run by
   running `-yes` alone) so the dry run is re-checked and any lease granted

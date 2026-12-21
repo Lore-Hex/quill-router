@@ -256,7 +256,8 @@ def test_a_hundredths_settle_that_says_no_time_of_admission_is_in_no_hour(create
     # One that no mark would have been given: no stream that froze its prices.
     (True, {"stage_d_reason": "not_streaming"}, {}, False),
     (True, {"pricing_snapshot": None}, {}, False),
-    # An earlier try's win, which was counted then.
+    # One that the lease's books already held: it is counted as decided before, and not as the
+    # hundredth's, whether or not an earlier try counted it.
     (True, {}, {}, True),
 ], ids=["another id", "marked", "no marks", "another workspace", "no stream", "no prices", "decided before"])
 def test_no_other_settle_is_counted_as_the_hundredths(

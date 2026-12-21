@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import inspect
 import logging
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -1383,6 +1385,33 @@ def test_an_hours_alert_is_the_hours_it_is_raised_in(drain: Drain, monkeypatch: 
         assert drain.run() == {"put_off": 1}
         drain.table.now += dt.timedelta(minutes=5)
     assert raised[0] == "settle-followups|late@2026-12-19T00" and set(raised[1:]) == {"settle-followups|held@2026-12-19T01"}
+
+
+def test_the_alerts_text_says_of_a_held_check_no_more_than_is_so() -> None:
+    """The row of the alert in docs/runbooks/fastpath-alerts.md: a held check
+    is made again unless another process has finished its row; `charged` is a
+    payment that Stripe accepted, whose refill is written down as pending and
+    not as paid; and a budget email's error need not be the sender's."""
+    alerts = (Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-alerts.md").read_text(encoding="utf-8")
+    (row,) = [line for line in alerts.splitlines()
+              if line.startswith("| `ALERT settle follow-up held row_pending_seconds=N workspace_id=W")]
+    for sentence in (
+        "Its check is made again and never given up, unless another process has finished the row since.",
+        "`charged` is an earlier check's payment, sent again by its own key, that Stripe accepted: its refill is "
+        "`pending` then, which says neither that it was paid nor that its credit is booked, and this row's own "
+        "check is still to make,",
+        "A budget email's error is the sender's, or the store's where something that the email is made from could "
+        "not be read. A row that is still there stays until its check can be made. |",
+    ):
+        assert row.count(sentence) == 1, sentence
+    for gone in ("made again, and never given up.", "by its own key and went through",
+                 "where the key could not be read for the check", "The row stays until its check can be made."):
+        assert gone not in row, gone
+    # What the refill writes down once Stripe has taken a payment is `pending`, and what it answers is `charged`.
+    refill = inspect.getsource(auto_refill)
+    taken = refill[refill.index("intent = stripe.PaymentIntent.create(") :]
+    assert refill.count('reason="charged"') == 1 and taken.count('status="pending", attempt_key=key)') == 1
+    assert taken.index('status="pending", attempt_key=key)') < taken.index('fired=True, reason="charged"')
 
 
 def test_a_check_that_stays_put_off_is_told_of_after_half_an_hour(

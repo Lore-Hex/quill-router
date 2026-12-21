@@ -435,7 +435,7 @@ which leaves some out and adds none.
 A size of step 8 needs ten of them compared (`fastpath-deploy.md`, "A size has
 its numbers"). The comparer's windows are by when a lease's pack was done, and
 a settle's row may be written long after that, so the time at which a settle
-was counted says nothing of the window it was compared in. Its admission does:
+was counted says nothing of the window that it is in. Its admission does:
 a lease lets a settle win only after it admitted the request, so one admitted
 after a size began is in a window of that size.
 `scripts/fastpath/close_off.py held-back` takes, for each process, its last

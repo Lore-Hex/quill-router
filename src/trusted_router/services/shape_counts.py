@@ -972,7 +972,7 @@ HEARTBEAT_RULES = RunningTotals("heartbeat_rules")
 # process's last line before the size's end (scripts/fastpath/close_off.py),
 # which a minute's count that is carried from one line to the next cannot
 # give, and of it the hours that began after the size did: a settle that was
-# admitted then was compared in a window of the size's. Two days of hours are
+# admitted then is in a window of the size's. Two days of hours are
 # more than a size lasts.
 HELD_BACK_HOURS = 48
 HELD_BACK = RunningTotals("settle_held_back", keep=HELD_BACK_HOURS)
