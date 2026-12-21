@@ -136,7 +136,7 @@ def test_lithos_discounts_tiers_and_console_expiry():
     assert set(prices) == set(lithosai.MODELS.values())
     assert prices[lithosai.DEEPSEEK_FLASH_1214] == ModelPrice(150_000, 600_000, prompt_cached_micro_per_m=3000)
     assert prices["z-ai/glm-5.3-ultra-chat"] == ModelPrice(3_150_000, 9_900_000, prompt_cached_micro_per_m=585_000)
-    refreshed, console = lithosai.parse_prices(html, datetime(2026, 12, 23, tzinfo=UTC))
+    refreshed, console = lithosai.parse_prices(html, lithosai._CONSOLE_REVIEW_BY)
     assert not console
     assert set(prices) - set(refreshed) == {m for m in prices if m.endswith("-ultra-chat")}
     for invalid in (html + html, html.replace("1M cached", "1K cached"), html.replace("Fast", "Fastest")):
