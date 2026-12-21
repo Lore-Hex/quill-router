@@ -785,6 +785,22 @@ func (h *settleHarness) doRequest(req *http.Request) postResult {
 	return postResult{resp: resp, body: raw}
 }
 
+// awaitSignal waits for signal, unless the request that should reach it ends
+// first: then the test fails with that request's result, rather than waiting on
+// a signal that nothing will send.
+func awaitSignal(t *testing.T, signal <-chan struct{}, done <-chan postResult, what string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case res := <-done:
+		status := 0
+		if res.resp != nil {
+			status = res.resp.StatusCode
+		}
+		t.Fatalf("the request ended before %s: err=%v status=%d body=%q", what, res.err, status, res.body)
+	}
+}
+
 func (h *settleHarness) tryPost(body string, headers map[string]string) postResult {
 	req, err := http.NewRequest(http.MethodPost, h.server.URL+settlePath, strings.NewReader(body))
 	if err != nil {
@@ -828,7 +844,12 @@ func logFields(line string) map[string]string {
 	return out
 }
 
+// linesWith is the lines that begin with prefix, once every line of a settle
+// counted apart that was queued so far has been written.
 func (h *settleHarness) linesWith(prefix string) []string {
+	if h.edge.settles != nil {
+		h.edge.settles.waitAparts()
+	}
 	return h.logs.with(prefix)
 }
 
@@ -2409,6 +2430,7 @@ func TestSettleTotalsKeepTheirLineShort(t *testing.T) {
 	if len(s.totals) != maxSettleReasons+1 || ends != many || s.totals["arrived"] != many || s.totals["gap.other"] != many-maxSettleReasons+1 {
 		t.Fatalf("%d words, %d ends: %v", len(s.totals), ends, s.totals)
 	}
+	s.waitAparts()
 	last := logs.with("fastpath.settle_apart ")
 	if f := logFields(last[len(last)-1]); len(last) != many || f["end"] != "gap.other" || f["number"] != strconv.Itoa(many-maxSettleReasons+1) {
 		t.Fatalf("%d lines, the last %v", len(last), f)
@@ -2538,6 +2560,90 @@ func TestSettleLateRecordLookup(t *testing.T) {
 			}
 			cancelRun()
 			<-runDone
+		})
+	})
+
+	t.Run("a lookup that completed is a try though the stop came after it", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h, _, _ := makeDiffHarness(t, "lease-late-4")
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			// The fifth lookup of the lease's records completes with a miss, and the
+			// minute worker's ctx ends as it returns.
+			h.records.mu.Lock()
+			h.records.recordsHook = func(context.Context, []string) (map[string]store.LeaseRecord, error) {
+				if h.records.recordCalls.Load() == maxRecordDiffTries {
+					cancelRun()
+				}
+				return map[string]store.LeaseRecord{}, nil
+			}
+			h.records.mu.Unlock()
+			runDone := make(chan struct{})
+			go func() {
+				h.edge.settles.run(runCtx)
+				close(runDone)
+			}()
+			defer func() {
+				cancelRun()
+				<-runDone
+			}()
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			// Attempt 1 at once, then flushes 1 to 4.
+			time.Sleep(4 * time.Minute)
+			synctest.Wait()
+			<-runDone
+			// Its five tries are spent, so the stop's final lookups make none more.
+			h.edge.WaitSettles(context.Background())
+			diffs := h.linesWith(settleDiffPrefix)
+			if len(diffs) != 1 || logFields(diffs[0])["members"] != "unread" {
+				t.Fatalf("diffs=%v, want one members=unread", diffs)
+			}
+			if h.records.stagedCalls.Load() != maxRecordDiffTries || h.records.recordCalls.Load() != maxRecordDiffTries {
+				t.Fatalf("calls staged=%d records=%d, want %d each", h.records.stagedCalls.Load(),
+					h.records.recordCalls.Load(), maxRecordDiffTries)
+			}
+		})
+	})
+
+	t.Run("a lookup that the stop cut short is not a try", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h, _, _ := makeDiffHarness(t, "lease-late-5")
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			// The fifth lookup is cut short by the minute worker's stop.
+			h.records.mu.Lock()
+			h.records.stagedHook = func(ctx context.Context, _ string, _ []byte) (store.StagedRecord, bool, error) {
+				if h.records.stagedCalls.Load() == maxRecordDiffTries {
+					cancelRun()
+					<-ctx.Done()
+					return store.StagedRecord{}, false, ctx.Err()
+				}
+				return store.StagedRecord{}, false, nil
+			}
+			h.records.mu.Unlock()
+			runDone := make(chan struct{})
+			go func() {
+				h.edge.settles.run(runCtx)
+				close(runDone)
+			}()
+			defer func() {
+				cancelRun()
+				<-runDone
+			}()
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			time.Sleep(4 * time.Minute)
+			synctest.Wait()
+			<-runDone
+			// It said nothing, so the stop's final lookups make it again, and then give up.
+			h.edge.WaitSettles(context.Background())
+			diffs := h.linesWith(settleDiffPrefix)
+			if len(diffs) != 1 || logFields(diffs[0])["members"] != "unread" {
+				t.Fatalf("diffs=%v, want one members=unread", diffs)
+			}
+			if h.records.stagedCalls.Load() != maxRecordDiffTries+1 || h.records.recordCalls.Load() != maxRecordDiffTries {
+				t.Fatalf("calls staged=%d records=%d, want %d and %d", h.records.stagedCalls.Load(),
+					h.records.recordCalls.Load(), maxRecordDiffTries+1, maxRecordDiffTries)
+			}
 		})
 	})
 
@@ -2879,6 +2985,8 @@ func TestSettleAnsweringAndEveryWayOut(t *testing.T) {
 			}, answerAll, nil)
 			entered := make(chan struct{})
 			release := make(chan struct{})
+			releaseOwner := sync.OnceFunc(func() { close(release) })
+			defer releaseOwner()
 			h.admitter.settleFn = func(ctx context.Context, s frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
 				close(entered)
 				<-release
@@ -2891,7 +2999,7 @@ func TestSettleAnsweringAndEveryWayOut(t *testing.T) {
 			go func() {
 				firstDone <- h.tryPost(base.Body, nil)
 			}()
-			<-entered
+			awaitSignal(t, entered, firstDone, "the owner was asked")
 			// Second request cannot acquire a slot and passes straight to Python.
 			resp, body := h.post(t, base.Body, nil)
 			if resp.StatusCode != http.StatusOK || string(body) != base.Expect.Ask.Won {
@@ -2900,7 +3008,7 @@ func TestSettleAnsweringAndEveryWayOut(t *testing.T) {
 			if len(h.pyRequests()) != 1 {
 				t.Fatalf("expected busy request to pass to python, got %d", len(h.pyRequests()))
 			}
-			close(release)
+			releaseOwner()
 			if res := <-firstDone; res.err != nil {
 				t.Fatalf("first post failed: %v", res.err)
 			} else if res.resp.StatusCode != http.StatusOK || string(res.body) != base.Expect.Ask.Won {
@@ -2996,6 +3104,8 @@ func TestSettleReadsPolicyAndSnapshotOnceAndReadsRowBeforePythonAnswers(t *testi
 		h := newSettleHarness(t, base, nil, nil, nil)
 		rowEntered := make(chan struct{})
 		rowRelease := make(chan struct{})
+		releaseRow := sync.OnceFunc(func() { close(rowRelease) })
+		defer releaseRow()
 		rowDone := make(chan struct{})
 		h.rows.hook = func(ctx context.Context, id string) (store.SettleRow, bool, error) {
 			close(rowEntered)
@@ -3018,12 +3128,12 @@ func TestSettleReadsPolicyAndSnapshotOnceAndReadsRowBeforePythonAnswers(t *testi
 			done <- h.tryPost(base.Body, nil)
 		}()
 
-		<-rowEntered
+		awaitSignal(t, rowEntered, done, "the row was read")
 		// Clear both policy and snapshot mid-request; the in-flight request must
 		// keep using the copies it read at arrival.
 		h.edge.policy.current.Store(nil)
 		h.edge.poller.current.Store(nil)
-		close(rowRelease)
+		releaseRow()
 
 		if res := <-done; res.err != nil {
 			t.Fatalf("post failed: %v", res.err)
@@ -3046,6 +3156,8 @@ func TestSettleReadsPolicyAndSnapshotOnceAndReadsRowBeforePythonAnswers(t *testi
 			h := newSettleHarness(t, base, nil, answerWS, nil)
 			rowEntered := make(chan struct{})
 			rowRelease := make(chan struct{})
+			releaseRow := sync.OnceFunc(func() { close(rowRelease) })
+			defer releaseRow()
 			h.rows.hook = func(ctx context.Context, id string) (store.SettleRow, bool, error) {
 				close(rowEntered)
 				<-rowRelease
@@ -3055,10 +3167,10 @@ func TestSettleReadsPolicyAndSnapshotOnceAndReadsRowBeforePythonAnswers(t *testi
 			go func() {
 				done <- h.tryPost(base.Body, nil)
 			}()
-			<-rowEntered
+			awaitSignal(t, rowEntered, done, "the row was read")
 			h.edge.policy.current.Store(nil)
 			h.edge.poller.current.Store(nil)
-			close(rowRelease)
+			releaseRow()
 			if res := <-done; res.err != nil {
 				t.Fatalf("post failed: %v", res.err)
 			} else if res.resp.StatusCode != http.StatusOK || string(res.body) != base.Expect.Ask.Won {
@@ -4148,7 +4260,7 @@ func TestSettleSlotHeldUntilForwardFinishes(t *testing.T) {
 						}()
 					}
 
-					<-pyHeld
+					awaitSignal(t, pyHeld, firstDone, "Python was held")
 					if kind != "chunked_over_limit" && mode != "answering_workspace" {
 						// Confirm the comparison finished and returned while the
 						// forward to Python is still held.
@@ -4390,7 +4502,7 @@ func TestSettleComparisonStreamsBodyAndLogsOverLimitAfterUpstream(t *testing.T) 
 					done <- h.doRequest(req)
 				}()
 
-				<-pyReadAll
+				awaitSignal(t, pyReadAll, done, "Python read the body")
 				synctest.Wait()
 				if lines := h.linesWith("fastpath.settle_apart "); len(lines) != 0 {
 					t.Fatalf("failed.body logged before upstream finished: %v", lines)
@@ -4578,6 +4690,149 @@ func TestSettleSettledRowDistinguishesUnansweredLostAndGap(t *testing.T) {
 				t.Fatalf("ended=%+v, want gap.settled", ended[0])
 			}
 		})
+	})
+
+	// A 200 of Python's is an accepted or a duplicate settle. Any other acceptance,
+	// though it is a string, establishes neither a winner nor a refusal.
+	for _, c := range []struct{ name, status, want string }{
+		{"empty acceptance status ends unanswered", `""`, "unanswered"},
+		{"unknown acceptance status ends unanswered", `"queued"`, "unanswered"},
+		{"accepted 200 ends passed.settled", `"accepted"`, "passed.settled"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				h := newSettleHarness(t, base, nil, nil, nil)
+				h.rows.by[base.Row.AuthorizationID] = settledRow
+				h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"data":{"acceptance":{"status":` + c.status + `}}}`))
+				})
+				h.post(t, base.Body, nil)
+				h.waitInflight()
+				ended := h.assertPairs(t)
+				if ended[0]["end"] != c.want || ended[0]["authorization_id"] != base.Settle.AuthorizationID {
+					t.Fatalf("ended=%+v, want %s", ended[0], c.want)
+				}
+			})
+		})
+	}
+}
+
+// TestSettleApartLineDoesNotHoldTheAnswer: a settle that ends counted apart has
+// its line written off the request's goroutine, so a journal that does not take
+// the line leaves the caller's answer whole: a chunked answer reaches its end.
+func TestSettleApartLineDoesNotHoldTheAnswer(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	bubble.Test(t, func(t *testing.T) {
+		journal := make(chan struct{})
+		h := newSettleHarness(t, base, func(cfg *Config) {
+			write := cfg.Logf
+			cfg.Logf = func(format string, args ...any) {
+				if strings.HasPrefix(fmt.Sprintf(format, args...), "fastpath.settle_apart ") {
+					<-journal
+				}
+				write(format, args...)
+			}
+		}, nil, nil)
+		h.setPythonStream(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			won := base.Expect.Ask.Won
+			_, _ = w.Write([]byte(won[:1]))
+			w.(http.Flusher).Flush()
+			_, _ = w.Write([]byte(won[1:]))
+		})
+		// A declared length over the limit is passed on unread and ends failed.body.
+		req, err := http.NewRequest(http.MethodPost, h.server.URL+settlePath,
+			strings.NewReader(strings.Repeat("x", maxBody+5)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(TokenHeader, token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(settlementModeHeader, "async-v1")
+		res := h.doRequest(req)
+		if res.err != nil || res.resp.StatusCode != http.StatusOK || string(res.body) != base.Expect.Ask.Won {
+			t.Fatalf("answer %+v %q, want Python's whole", res.err, res.body)
+		}
+		if !slices.Equal(res.resp.TransferEncoding, []string{"chunked"}) {
+			t.Fatalf("transfer encoding %v, want chunked", res.resp.TransferEncoding)
+		}
+		h.waitInflight()
+		synctest.Wait()
+		if lines := h.logs.with("fastpath.settle_apart "); len(lines) != 0 {
+			t.Fatalf("written while the journal held it: %v", lines)
+		}
+		// The stop waits for the line before it writes its last totals: a process
+		// that ends with a line still waiting would lose it.
+		stopped := make(chan struct{})
+		go func() {
+			h.edge.WaitSettles(context.Background())
+			close(stopped)
+		}()
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Fatal("the stop returned with a line still waiting for the journal")
+		default:
+		}
+		close(journal)
+		<-stopped
+		var order []string
+		for _, l := range h.logs.with("fastpath") {
+			if strings.HasPrefix(l, "fastpath.settle_apart ") || strings.HasPrefix(l, settlesTotalPrefix) {
+				order = append(order, l)
+			}
+		}
+		if len(order) != 2 || logFields(order[0])["end"] != "failed.body" || logFields(order[1])["last"] != "1" {
+			t.Fatalf("lines %v, want failed.body's and then the last totals", order)
+		}
+	})
+}
+
+// TestSettleApartLinesWaitInOrderAndAreBounded: the lines that wait for the
+// journal are written in the order that their settles ended, and no more than
+// maxSettleApartQueued wait: one past them is not written, and its number shows
+// the totals that it is missing.
+func TestSettleApartLinesWaitInOrderAndAreBounded(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		journal := make(chan struct{})
+		logs := &logLines{}
+		s, err := newSettles(SettleConfig{}, time.Now, func(format string, args ...any) {
+			<-journal
+			logs.logf(format, args...)
+		}, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		end := func() {
+			req := s.beginRequest()
+			req.finish("gwa-1", "failed.busy")
+			s.inflight.Done()
+		}
+		// The first is taken by the writer, which waits on the journal with it.
+		end()
+		synctest.Wait()
+		const past = 5
+		for range maxSettleApartQueued + past {
+			end()
+		}
+		close(journal)
+		s.waitAparts()
+		lines := logs.with("fastpath.settle_apart ")
+		if len(lines) != 1+maxSettleApartQueued {
+			t.Fatalf("%d lines, want %d", len(lines), 1+maxSettleApartQueued)
+		}
+		for i, l := range lines {
+			if n := logFields(l)["number"]; n != strconv.Itoa(i+1) {
+				t.Fatalf("line %d has number %s", i, n)
+			}
+		}
+		if got := s.totals["failed.busy"]; got != 1+maxSettleApartQueued+past {
+			t.Fatalf("totals counted %d, want every settle", got)
+		}
 	})
 }
 

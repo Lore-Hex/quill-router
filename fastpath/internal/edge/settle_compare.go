@@ -340,7 +340,9 @@ func (s *settles) compare(job *settleJob) {
 				}
 				job.req.finish(authID, "gap."+reason)
 				return
-			} else if reason == string(asyncsettle.ReasonSettled) && !ok {
+			} else if reason == string(asyncsettle.ReasonSettled) && !(ok && status == "accepted") {
+				// Python's 200 is an accepted or a duplicate settle; any other
+				// acceptance establishes neither a winner nor a refusal.
 				job.req.finish(authID, "unanswered")
 				return
 			}
@@ -472,7 +474,7 @@ func (s *settles) recordDiffNow(authID string, pyStatus int, sealedEnvelope, lea
 		s.logDiff(authID, "record", pyStatus, "unread")
 		return
 	}
-	if other, found := s.readOtherRecord(context.Background(), leaseAuthID, digest); found {
+	if other, found, _ := s.readOtherRecord(context.Background(), leaseAuthID, digest); found {
 		s.logDiff(authID, "record", pyStatus, diffJSON(ourFull, other, true))
 		return
 	}
@@ -512,11 +514,14 @@ func (s *settles) retryPendingDiffs(ctx context.Context, final bool) {
 			}
 			continue
 		}
-		if other, found := s.readOtherRecord(ctx, item.leaseAuthID, item.digest); found {
+		other, found, interrupted := s.readOtherRecord(ctx, item.leaseAuthID, item.digest)
+		if found {
 			s.logDiff(item.authID, "record", item.python, diffJSON(item.ourFull, other, true))
 			continue
 		}
-		if !final && ctx.Err() != nil {
+		// A lookup that ctx cut short is not a try; one that completed with a
+		// miss is, even if ctx ended after it.
+		if interrupted && !final {
 			remaining = append(remaining, item)
 			continue
 		}
@@ -535,46 +540,49 @@ func (s *settles) retryPendingDiffs(ctx context.Context, final bool) {
 	s.mu.Unlock()
 }
 
-func (s *settles) readOtherRecord(ctx context.Context, leaseAuthID string, digest []byte) (body []byte, found bool) {
+// readOtherRecord looks for the record whose digest is the one given. interrupted
+// is true when ctx ended before the lookup completed, so that it said nothing.
+func (s *settles) readOtherRecord(ctx context.Context, leaseAuthID string,
+	digest []byte) (body []byte, found, interrupted bool) {
 	defer func() {
 		if recover() != nil {
-			body, found = nil, false
+			body, found, interrupted = nil, false, false
 		}
 	}()
 	if ctx.Err() != nil {
-		return nil, false
+		return nil, false, true
 	}
 	stagedCtx, cancelStaged := context.WithTimeout(ctx, s.cfg.ReadWithin)
 	staged, ok, err := s.cfg.Records.ReadStaged(stagedCtx, leaseAuthID, digest)
 	cancelStaged()
 	if err != nil {
-		return nil, false
+		return nil, false, ctx.Err() != nil
 	}
 	if ok {
 		sum := sha256.Sum256(staged.Body)
 		if len(staged.Body) > 0 && bytes.Equal(sum[:], digest) {
-			return staged.Body, true
+			return staged.Body, true, false
 		}
-		return nil, false
+		return nil, false, false
 	}
 	if ctx.Err() != nil {
-		return nil, false
+		return nil, false, true
 	}
 	recCtx, cancelRec := context.WithTimeout(ctx, s.cfg.ReadWithin)
 	recs, err := s.cfg.Records.ReadLeaseRecords(recCtx, []string{leaseAuthID})
 	cancelRec()
 	if err != nil {
-		return nil, false
+		return nil, false, ctx.Err() != nil
 	}
 	rec, ok := recs[leaseAuthID]
 	if !ok || len(rec.Body) == 0 {
-		return nil, false
+		return nil, false, false
 	}
 	sum := sha256.Sum256(rec.Body)
 	if !bytes.Equal(sum[:], digest) {
-		return nil, false
+		return nil, false, false
 	}
-	return rec.Body, true
+	return rec.Body, true, false
 }
 
 // envelopeAuthID reads the lease's authorization id from a sealed envelope's

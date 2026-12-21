@@ -40,6 +40,11 @@ const (
 	settlesTotalPrefix      = "fastpath edge settles total: metric=edge_settles "
 	settleAnswerWait        = 30 * time.Second
 	settleDispositionWait   = 2 * time.Second
+
+	// maxSettleApartQueued is how many lines of settles counted apart wait at
+	// most for the journal. One past it is not written: its number among its
+	// process's of its word shows the totals that it is missing.
+	maxSettleApartQueued = 4096
 )
 
 // SettleConfig has the edge work out each async-v1 settle beside Python and compare
@@ -117,6 +122,15 @@ type settles struct {
 
 	// ended, if set, is told of each settle's end, by its number: a test's.
 	ended func(number int64, authID, end string)
+
+	// The lines of settles counted apart wait here for the journal, and one
+	// goroutine at a time writes them in order, off the requests' own: a journal
+	// that is slow to take a line never holds the answer that a request passes on
+	// to its caller, which is complete only once its handler has returned.
+	apartMu      sync.Mutex
+	apartIdle    *sync.Cond
+	apartQueue   []string
+	apartWriting bool
 }
 
 func newSettles(cfg SettleConfig, clock func() time.Time, logf func(string, ...any),
@@ -144,7 +158,7 @@ func newSettles(cfg SettleConfig, clock func() time.Time, logf func(string, ...a
 	if logDiffLine == nil {
 		logDiffLine = func(line string) { logf("<3>%s", line) }
 	}
-	return &settles{
+	s := &settles{
 		cfg:             cfg,
 		clock:           clock,
 		logf:            logf,
@@ -157,7 +171,9 @@ func newSettles(cfg SettleConfig, clock func() time.Time, logf func(string, ...a
 		period:          newSettleTally(),
 		totals:          map[string]int64{},
 		heldBack:        map[string]int64{},
-	}, nil
+	}
+	s.apartIdle = sync.NewCond(&s.apartMu)
+	return s, nil
 }
 
 // settleReq counts one request's end, the first that is said.
@@ -188,13 +204,53 @@ func (r *settleReq) finish(authID, end string) {
 		}
 		word, number := r.s.recordEnd(end, r.heldBack)
 		if settleApart(word) {
-			r.s.logf("fastpath.settle_apart process=%s end=%s number=%d authorization_id=%s",
-				r.s.process, word, number, authID)
+			r.s.writeApart(fmt.Sprintf("fastpath.settle_apart process=%s end=%s number=%d authorization_id=%s",
+				r.s.process, word, number, authID))
 		}
 		if r.s.ended != nil {
 			r.s.ended(r.number, authID, end)
 		}
 	})
+}
+
+// writeApart queues a settle's own line for the journal and returns at once.
+func (s *settles) writeApart(line string) {
+	s.apartMu.Lock()
+	defer s.apartMu.Unlock()
+	if len(s.apartQueue) >= maxSettleApartQueued {
+		return
+	}
+	s.apartQueue = append(s.apartQueue, line)
+	if !s.apartWriting {
+		s.apartWriting = true
+		go s.writeAparts()
+	}
+}
+
+// writeAparts writes the queued lines in order until none is left.
+func (s *settles) writeAparts() {
+	for {
+		s.apartMu.Lock()
+		if len(s.apartQueue) == 0 {
+			s.apartWriting = false
+			s.apartIdle.Broadcast()
+			s.apartMu.Unlock()
+			return
+		}
+		line := s.apartQueue[0]
+		s.apartQueue = s.apartQueue[1:]
+		s.apartMu.Unlock()
+		s.logf("%s", line)
+	}
+}
+
+// waitAparts returns once every line queued so far has been written.
+func (s *settles) waitAparts() {
+	s.apartMu.Lock()
+	defer s.apartMu.Unlock()
+	for s.apartWriting {
+		s.apartIdle.Wait()
+	}
 }
 
 func settleApart(word string) bool {
@@ -309,6 +365,7 @@ func (s *settles) run(ctx context.Context) {
 func (e *Edge) WaitSettles(ctx context.Context) {
 	if s := e.settles; s != nil {
 		s.inflight.Wait()
+		s.waitAparts()
 		s.retryPendingDiffs(ctx, true)
 		s.flush(true)
 	}
