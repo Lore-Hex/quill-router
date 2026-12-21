@@ -883,7 +883,7 @@ change to any of them until that is done.
    finishes a pack as 17 and 18 do. On each of the two:
 
    ```bash
-   sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\n\0' '\r\n' | awk 'BEGIN { split("-roles -address -region -database -project -key-secret -topics", want, " ") } NR % 2 == 0 && NR <= 14 && $0 != want[NR / 2] { bad = 1 } /write-settles/ { print; n++; at = NR; ok = ($0 == "-write-settles") } END { exit !(n == 1 && ok && at == 16 && !bad) }'
+   (set -o pipefail; sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\n\0' '\r\n' | awk 'BEGIN { split("-roles -address -region -database -project -key-secret -topics", want, " ") } NR % 2 == 0 && NR <= 14 && $0 != want[NR / 2] { bad = 1 } /write-settles/ { print; n++; at = NR; ok = ($0 == "-write-settles") } END { exit !(n == 1 && ok && at == 16 && !bad) }')
    ```
 
    prints `-write-settles` once and exits 0 (it prints every argument of the
@@ -894,8 +894,10 @@ change to any of them until that is done.
    so a `-write-settles` in another place can be a value that some flag took,
    and writes nothing. An argument ends at its NUL, so a line's end within one
    is made a carriage return before the NULs are made lines' ends: it begins
-   no argument of its own. Where it prints anything else, or nothing, or does
-   not exit 0, the gate does not hold.
+   no argument of its own. The line runs in a shell of its own with
+   `pipefail`, so a read of the arguments that failed, also after it gave some
+   of them, makes it exit nonzero. Where it prints anything else, or nothing,
+   or does not exit 0, the gate does not hold.
 
    The two that stay reach each other and each node that is to go, in the
    time that a heartbeat has, and each has the roles of a node that goes. On

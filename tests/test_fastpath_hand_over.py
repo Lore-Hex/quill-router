@@ -47,7 +47,7 @@ GOES = {"tr-fastpath-17", "tr-fastpath-18"}
 
 # The sha256 of each thing that was read, as it was read.
 READ = {
-    "the hand-over's text": "0f44ff27b818d8c20a512efee31ed3dd168ccdedd32880de822aba0d16996d4b",
+    "the hand-over's text": "777e62193d0a9db36aaf00d4b7983cc8329cbee21ee0f24882214e7cb3fc5a9d",
     "the nodes' resource, after its map": "6d9c5b6e7a2abb212f988cc97b6f50d9d4c12a62b2aaca8ccbf2036d48c930db",
     "the edge's backend, with nothing retiring": "c9a4d4c134a38c072f45ec67afd7ffe78afdff45c234fe2be370fe4fa6134bab",
     "infra/backend.tf": "28c4888436be70854c4177610550709e3ca78e83fb7b33d3dd7e9e910087a45c",
@@ -168,15 +168,72 @@ ONE_WORD = (
 )
 
 
+def _code(text: str) -> str:
+    """Terraform's text without its comments (`#`, `//` and `/* */`), each comment
+    replaced by the line ends that it had, so that every line keeps its place.
+    Strings, with their escapes and the expressions inside them, and heredocs
+    are kept as they are: what looks like a comment inside one is not one."""
+    out: list[str] = []
+    depths: list[int] = []  # one for each string or expression that is open: -1 a string, else open braces
+    i = 0
+    while i < len(text):
+        if depths and depths[-1] < 0:
+            if text.startswith(("$${", "%%{"), i):
+                step = 3
+            elif text[i] == "\\":
+                step = 2
+            elif text.startswith(("${", "%{"), i):
+                depths.append(0)
+                step = 2
+            else:
+                if text[i] == '"':
+                    depths.pop()
+                step = 1
+            out.append(text[i : i + step])
+            i += step
+            continue
+        heredoc = HEREDOC.match(text, i)
+        if heredoc:
+            closing = re.compile(rf"^[ \t]*{heredoc.group(1)}[ \t]*$", re.MULTILINE).search(text, heredoc.end())
+            assert closing, "a heredoc that does not end"
+            out.append(text[i : closing.end()])
+            i = closing.end()
+        elif text.startswith("/*", i):
+            end = text.index("*/", i + 2) + 2
+            out.append("\n" * text.count("\n", i, end) or " ")
+            i = end
+        elif text[i] == "#" or text.startswith("//", i):
+            end = text.find("\n", i)
+            i = len(text) if end < 0 else end
+        else:
+            if text[i] == '"':
+                depths.append(-1)
+            elif depths and text[i] == "{":
+                depths[-1] += 1
+            elif depths and text[i] == "}":
+                if depths[-1] == 0:
+                    depths.pop()
+                else:
+                    depths[-1] -= 1
+            out.append(text[i])
+            i += 1
+    assert not depths, "a string or an expression that does not end"
+    return "".join(out)
+
+
+HEREDOC = re.compile(r"<<-?([A-Za-z_]\w*)\n")
+
+
 def _defines(root: str, line: str) -> bool:
     """Whether `line`, the first line of a local's assignment as it was read, is what gives that
     local its value: it is in the root once; its name is given a value nowhere else in the root,
     on a line of its own or within one, however it is spaced; and it stands directly in a block of
     locals: the last line before it that begins in the first column is that block's opening, and
-    every brace, bracket and parenthesis between the opening and the line is closed again. An
-    assignment that a comment holds defines nothing, and Terraform refuses a root that reads a
-    local which nothing defines, as it refuses a second definition of one."""
+    every brace, bracket and parenthesis between the opening and the line is closed again. All of
+    it is read in the root's code, without its comments: an assignment that a comment holds
+    defines nothing, and a comment between a name and its sign does not hide the name."""
     name = line.split()[0]
+    root = _code(root)
     if root.count(line) != 1 or len(re.findall(rf"(?<![\w.-]){re.escape(name)}\s*=(?!=)", root)) != 1:
         return False
     before = root[: root.index(line)]
@@ -290,6 +347,31 @@ def test_the_text_is_the_one_that_was_reviewed() -> None:
         assert sentence in " ".join(hand_over.split()), sentence
 
 
+def test_the_code_of_terraform_is_read_without_its_comments() -> None:
+    """`_code` takes out what Terraform takes as a comment and nothing else,
+    and keeps each line in its place; the root reads the same to it."""
+    root = _root()
+    code = _code(root)
+    assert code.count("\n") == root.count("\n") and _code(code) == code
+    for line in (PIN, PINS_DIGESTS, *ONE_WORD):
+        assert code.count(line) == root.count(line) == 1, line
+    for text, read in (
+        ('a = 1 # b = 2\nc = 3 // d = 4\n', "a = 1 \nc = 3 \n"),
+        ('a = 1 /* b = 2\n c = 3 */ d = 4\n', "a = 1 \n d = 4\n"),
+        ('a = 1 /* b */ = 2\n', "a = 1   = 2\n"),
+        ('a = "https://x/*y*/#z"\n', 'a = "https://x/*y*/#z"\n'),
+        ('a = "q\\" # r"\n', 'a = "q\\" # r"\n'),
+        ('a = "${b ? "#" : "//"}" # c\n', 'a = "${b ? "#" : "//"}" \n'),
+        ('a = "$${b} # c" # d\n', 'a = "$${b} # c" \n'),
+        ('a = "${{x = 1}.x}" # e\n', 'a = "${{x = 1}.x}" \n'),
+        ('a = <<-EOT\n  # kept /* kept */\n  EOT\n# gone\n', 'a = <<-EOT\n  # kept /* kept */\n  EOT\n\n'),
+    ):
+        assert _code(text) == read, (text, _code(text))
+    for unended in ('a = "b\n', "a = /* b\n", 'a = "${b"\n', "a = <<EOT\nb\n"):
+        with pytest.raises((AssertionError, ValueError)):
+            _code(unended)
+
+
 # The flags that the unit passes before the writer's, each with one value, in the unit's order.
 VALUE_FLAGS = ("roles", "address", "region", "database", "project", "key-secret", "topics")
 LIVE_CMDLINE = "sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline"
@@ -317,13 +399,14 @@ def test_the_gates_flag_check_reads_the_flag_in_its_place(tmp_path: Path) -> Non
     assert len(blocks) == 1, blocks
     command = _one_line(blocks[0])
     for other_space in ("\u00a0", "\t", "\u2003"):
-        for changed in (blocks[0].replace("sudo cat", other_space + "sudo cat", 1), blocks[0][:-1] + other_space + "\n"):
+        for changed in (blocks[0].replace("(set -o", other_space + "(set -o", 1), blocks[0][:-1] + other_space + "\n"):
             with pytest.raises(AssertionError, match="plain spaces"):
                 _one_line(changed)
     # Arguments end at their NULs, and a line's end within one is made a carriage return
     # before the NULs are made lines' ends, so it ends no line of awk's.
-    assert command.startswith(f"{LIVE_CMDLINE} | tr '\\n\\0' '\\r\\n' | awk '"), command
-    assert command.count(" | ") == 2
+    # It runs in a shell of its own with pipefail, so that a read which failed ends it nonzero.
+    assert command.startswith(f"(set -o pipefail; {LIVE_CMDLINE} | tr '\\n\\0' '\\r\\n' | awk '"), command
+    assert command.endswith("')") and command.count(" | ") == 2 and command.count("(set ") == 1
     # The check's flags and place are the unit's: the script that a node starts by writes them so.
     unit = _file("infra", "fastpath_node_startup.sh.tftpl")
     written = unit[unit.index("ExecStart=/opt/fastpath/fastpath \\\n") :].splitlines()[1 : len(VALUE_FLAGS) + 2]
@@ -382,13 +465,16 @@ def test_the_gates_flag_check_reads_the_flag_in_its_place(tmp_path: Path) -> Non
         ("a line's end and a flag's name in a value before it",
          [*head[:2], "admission\n-address", *head[3:], flag, *tail], True, [flag]),
     ]
+    # A read that gives all of the arguments as the unit has them, and then fails.
+    failing_command = command.replace(LIVE_CMDLINE, '{ cat "$CMDLINE"; exit 7; }', 1)
+    cases += [("as the unit has it, from a read that then failed", [*head, flag, *tail], False, [flag])]
     for label, argv, passes, expected_lines in cases:
         cmdline = tmp_path / f"{len(list(tmp_path.iterdir()))}.cmdline"
         cmdline.write_bytes(b"".join(arg.encode("utf-8") + b"\0" for arg in argv))
         # Its output is read as the bytes that it wrote: read as text, a carriage return is a line's end.
         ran = subprocess.run(  # noqa: S603 - the runbook's own line, on arguments of the test's
-            ["bash", "-c", check_command], capture_output=True, check=False,  # noqa: S607
-            env={"PATH": os.environ["PATH"], "CMDLINE": str(cmdline)},
+            ["bash", "-c", failing_command if "then failed" in label else check_command],  # noqa: S607
+            capture_output=True, check=False, env={"PATH": os.environ["PATH"], "CMDLINE": str(cmdline)},
         )
         printed = ran.stdout.decode("utf-8")
         assert (ran.returncode == 0) is passes, (label, ran.returncode, printed, ran.stderr)
@@ -409,6 +495,8 @@ def test_the_gates_flag_check_reads_the_flag_in_its_place(tmp_path: Path) -> Non
         "place can be a value that some flag took, and writes nothing.",
         "An argument ends at its NUL, so a line's end within one is made a carriage return before the NULs are "
         "made lines' ends: it begins no argument of its own.",
+        "The line runs in a shell of its own with `pipefail`, so a read of the arguments that failed, also after "
+        "it gave some of them, makes it exit nonzero.",
         "Where it prints anything else, or nothing, or does not exit 0, the gate does not hold.",
     ):
         assert sentence in flat, sentence
@@ -533,8 +621,17 @@ def test_the_releases_are_the_two_that_the_text_is_of() -> None:
         root.replace(PIN, "}\nmodule \"other\" {\n" + PIN),
         root + 'locals {\n  fastpath_release_digests = {}\n}\n',
         root.replace(PINS_DIGESTS, "  other = {\n" + PINS_DIGESTS + "  }\n"),
+        # The reviewed line inside a block comment, while another gives the local: with a comment between
+        # its name and its sign, or in another file.
+        root.replace(PIN, "  /*\n" + PIN + "  */\n" + f'  fastpath_release /* kept */ = "{RUNS}"\n'),
+        root.replace(PIN, "  /*\n" + PIN + "  */\n") + f'locals {{\n  fastpath_release = "{RUNS}"\n}}\n',
+        root.replace(PIN, PIN.replace(" = ", " /**/ = ") + PIN),
     ):
         assert other != root and not (_defines(other, PIN) and _defines(other, PINS_DIGESTS))
+    # A comment that names the pin defines nothing, so the reviewed line is still the only definition.
+    for named in (root.replace(PIN, f'  # fastpath_release = "{RUNS}"\n' + PIN),
+                  root.replace(PIN, f'  /* fastpath_release = "{RUNS}" */\n' + PIN)):
+        assert named != root and _defines(named, PIN)
     flat = " ".join(_section().split())
     assert flat.count(f"`{RUNS[:9]}` on 17 and 18, and the pin, `{PINNED[:9]}`, on 19 and 20.") == 1
     for release, entry in DIGESTS.items():
