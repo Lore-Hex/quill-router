@@ -13,15 +13,26 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from tests.test_gateway_lb_terraform import declared, resource, uncommented
+from tests.test_gateway_lb_terraform import uncommented
 
 ROOT = Path(__file__).resolve().parents[1]
 TLS_CUSTODY = ROOT / "infra" / "tls_custody.tf"
 TAG = "tr-tls-custody"
+LOCAL = "tls_custody_network_tag"
 
-# Every argument of the rule, as terraform fmt writes it. One that is not here
-# (a second range, a service account, `disabled`) fails the comparison below.
-RULE = """\
+# What Terraform reads in a root as configuration, as a template, or as values.
+READ_BY_TERRAFORM = (".tf", ".tf.json", ".tftpl", ".tfvars", ".tfvars.json")
+
+# The whole of the file but its comment lines, as terraform fmt writes it: one
+# local and one rule. An argument that is not here (a second range, a service
+# account, `disabled`), a second local or resource, or a block comment around
+# any of it, is a file that differs from this.
+CONFIGURATION = """\
+locals {
+  tls_custody_network_tag = "tr-tls-custody"
+}
+
+resource "google_compute_firewall" "tls_custody_isolation" {
   project     = local.gcp_project_id
   name        = "tr-tls-custody-deny-ingress"
   network     = "default"
@@ -35,17 +46,13 @@ RULE = """\
 
   source_ranges = ["0.0.0.0/0"]
   target_tags   = [local.tls_custody_network_tag]
+}
 """
 
 
-def source() -> str:
-    return uncommented(TLS_CUSTODY.read_text(encoding="utf-8"))
-
-
-def denies_everything(rule: str) -> bool:
-    """Whether a rule's body is the one above: all protocols denied, from every
-    address, first among the network's rules, to the check's tag alone."""
-    return rule == RULE
+def configuration(text: str) -> str:
+    """A file without its `#` comment lines, with each run of empty lines as one."""
+    return re.sub(r"\n{2,}", "\n\n", uncommented(text)).strip() + "\n"
 
 
 def tagged_elsewhere(files: dict[str, str]) -> set[str]:
@@ -53,40 +60,54 @@ def tagged_elsewhere(files: dict[str, str]) -> set[str]:
     return {
         name
         for name, text in files.items()
-        if name != TLS_CUSTODY.name and (TAG in uncommented(text) or "tls_custody_network_tag" in uncommented(text))
+        if name != TLS_CUSTODY.name and (TAG in uncommented(text) or LOCAL in uncommented(text))
     }
 
 
-def test_the_file_declares_the_rule_and_nothing_else() -> None:
-    text = source()
-    assert not re.search(r'^module "', text, re.MULTILINE)
-    assert declared(text) == ["google_compute_firewall.tls_custody_isolation"]
-    assert re.findall(r"^\s*tls_custody_network_tag\s*=\s*(.+)$", text, re.MULTILINE) == [f'"{TAG}"']
-
-
-def test_the_rule_denies_everything_to_the_checks_tag() -> None:
-    rule = resource(source(), "google_compute_firewall", "tls_custody_isolation")
-    assert denies_everything(rule)
-    # And the comparison refuses each way that the rule could admit something.
-    for opened in (
-        rule.replace("  deny {\n", "  allow {\n"),
-        rule.replace('    protocol = "all"\n', '    protocol = "tcp"\n'),
-        rule.replace("  priority    = 0\n", "  priority    = 1000\n"),
-        rule.replace('["0.0.0.0/0"]', '["10.128.0.0/9"]'),
-        rule.replace('  direction   = "INGRESS"\n', '  direction   = "EGRESS"\n'),
-        rule.replace('  network     = "default"\n', '  network     = "other"\n'),
-        rule + "  disabled      = true\n",
-        rule.replace("[local.tls_custody_network_tag]", "[local.gateway_network_tag]"),
+def test_the_file_is_the_rule_and_nothing_else() -> None:
+    text = TLS_CUSTODY.read_text(encoding="utf-8")
+    assert configuration(text) == CONFIGURATION
+    # A comment line more is the same file to Terraform, and to this.
+    assert configuration(text.replace("locals {\n", "# One more comment.\nlocals {\n")) == CONFIGURATION
+    # Each of these is another file to Terraform: a rule that it does not make, a second name for
+    # the tag that another file could give a machine, and a rule that admits or denies otherwise.
+    rule = text[text.index('resource "google_compute_firewall"') :]
+    for other in (
+        text.replace(rule, "/*\n" + rule + "*/\n"),
+        text.replace(rule, "".join(f"// {line}\n" for line in rule.splitlines())),
+        text.replace(rule, "".join(f"# {line}\n" for line in rule.splitlines())),
+        text.replace("locals {\n", "locals {\n  node_tags = [local.tls_custody_network_tag]\n"),
+        text + 'locals {\n  other_tag = "tr-tls-custody"\n}\n',
+        text.replace("  deny {\n", "  allow {\n"),
+        text.replace('    protocol = "all"\n', '    protocol = "tcp"\n'),
+        text.replace("  priority    = 0\n", "  priority    = 1000\n"),
+        text.replace('["0.0.0.0/0"]', '["10.128.0.0/9"]'),
+        text.replace('  direction   = "INGRESS"\n', '  direction   = "EGRESS"\n'),
+        text.replace('  network     = "default"\n', '  network     = "other"\n'),
+        text.replace("  target_tags   = [", "  disabled      = true\n  target_tags   = ["),
+        text.replace("[local.tls_custody_network_tag]", "[local.gateway_network_tag]"),
     ):
-        assert opened != rule
-        assert not denies_everything(opened)
+        assert other != text
+        assert configuration(other) != CONFIGURATION
 
 
 def test_no_other_file_gives_a_machine_the_tag() -> None:
     # A serving machine with the tag would take no traffic at all.
-    files = {path.name: path.read_text(encoding="utf-8") for path in sorted((ROOT / "infra").glob("*.tf*"))}
-    assert TLS_CUSTODY.name in files
+    files = {
+        path.name: path.read_text(encoding="utf-8")
+        for path in sorted((ROOT / "infra").iterdir())
+        if path.is_file() and path.name.endswith(READ_BY_TERRAFORM)
+    }
+    assert {TLS_CUSTODY.name, "fastpath.tf", "gateway_lb.tf", "fastpath_node_startup.sh.tftpl"} <= set(files)
     assert tagged_elsewhere(files) == set()
-    for name, line in (("gateway_lb.tf", f'  tags = ["{TAG}"]\n'), ("fastpath.tf", "  tags = [local.tls_custody_network_tag]\n")):
-        assert tagged_elsewhere({**files, name: files[name] + line}) == {name}
+    for name, line in (
+        ("gateway_lb.tf", f'  tags = ["{TAG}"]\n'),
+        ("fastpath.tf", f"  tags = [local.{LOCAL}]\n"),
+        ("fastpath.tf", f"locals {{\n  node_tags = [local.{LOCAL}]\n}}\n"),
+        ("more.auto.tfvars", f'tags = ["{TAG}"]\n'),
+        ("more.tf.json", f'{{"locals": {{"tags": ["{TAG}"]}}}}\n'),
+    ):
+        assert tagged_elsewhere({**files, name: files.get(name, "") + line}) == {name}
     assert tagged_elsewhere({**files, "fastpath.tf": files["fastpath.tf"] + f'# a comment that names "{TAG}"\n'}) == set()
+    # A saved plan is no configuration, and is not read as text.
+    assert not "review.tfplan".endswith(READ_BY_TERRAFORM)
