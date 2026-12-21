@@ -86,10 +86,12 @@ def test_inceptron_managed_routes_return_with_the_replacement_key() -> None:
     assert rotation_candidates().get("inceptron") or not listed
 
 
-def test_wandb_managed_routes_stay_dark_until_its_key_is_replaced() -> None:
-    assert PREPAID_PROVIDER_HOLD_REASONS.get("wandb") == "operator-credential-rejected"
-    assert not [key for key in MODEL_ENDPOINTS if key.endswith("@wandb/prepaid")]
-    assert not rotation_candidates().get("wandb")
+def test_wandb_managed_routes_return_with_the_coreweave_key() -> None:
+    assert "wandb" not in PREPAID_PROVIDER_HOLD_REASONS
+    listed = [row["id"] for row in manifest_rows("wandb") if row.get("routable") is not False]
+    on_sale = [model for model in listed if f"{model}@wandb/prepaid" in MODEL_ENDPOINTS]
+    assert on_sale or not listed
+    assert rotation_candidates().get("wandb") or not listed
 
 
 def _served(monkeypatch: pytest.MonkeyPatch) -> set[str]:
