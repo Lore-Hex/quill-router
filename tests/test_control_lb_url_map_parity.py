@@ -18,8 +18,6 @@ from types import ModuleType
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-# The route's Terraform as the second change has it, read from here until it is in infra/.
-ROUTE_INFRA = ROOT / "tests" / "fixtures" / "settle_route"
 
 
 def _module() -> ModuleType:
@@ -194,15 +192,6 @@ def test_terminal_switch_refuses_unsupported_configuration(
         module.terminal_route_enabled()
 
 
-def _terminal_dynamic(source: str) -> re.Match[str]:
-    matcher = source.split('name            = "trusted-router-service-surfaces"', 1)[1]
-    matcher = matcher.split('\n  }\n', 1)[0]
-    matches = list(re.finditer(r'^    dynamic "path_rule" \{\n(.*?)^    \}', matcher, re.MULTILINE | re.DOTALL))
-    assert len(matches) == 1
-    assert 'for_each = local.terminal_c1_route_enabled ? [1] : []' in matches[0][1]
-    return matches[0]
-
-
 def _terminal_dynamics(source: str) -> list[re.Match[str]]:
     matcher = source.split('name            = "trusted-router-service-surfaces"', 1)[1]
     matcher = matcher.split('\n  }\n', 1)[0]
@@ -221,44 +210,6 @@ def test_terminal_rule_parity_paths_backends_and_plain_service(
     module = _module()
     _switch(module, tmp_path, monkeypatch, enabled)
     source = (ROOT / "infra/control_lb_url_map.tf").read_text()
-    dynamic = _terminal_dynamic(source)
-    # Evaluate this deliberately small HCL block's only two content attributes;
-    # additional route actions or policy attributes fail the complete match.
-    content = re.fullmatch(
-        r'\s*for_each = local\.terminal_c1_route_enabled \? \[1\] : \[\]\s*content \{\s*'
-        r'paths\s*=\s*\[(.*?)\]\s*service\s*=\s*google_compute_backend_service\.control_terminal_c1\.id\s*\}\s*',
-        dynamic[1], re.DOTALL,
-    )
-    assert content is not None, "Terminal rule must have only paths and service"
-    paths = set(re.findall(r'"([^"]+)"', content[1]))
-    assert paths == set(module.TERMINAL_PATH_PATTERNS) == TERMINAL_PATHS
-    resource = (ROOT / "infra/control_terminal_backend.tf").read_text()
-    name = re.search(r'^  name\s*=\s*"([^"]+)"', resource, re.MULTILINE)
-    assert name is not None
-    assert name[1] == module.TERMINAL_BACKEND_NAME
-    expected_link = BASE_LINK + name[1]
-    assert module.terminal_backend_link(CONTROL) == expected_link
-    internal = "internal-backend" if surface == "internal" else CONTROL
-    gateway = "gateway-backend" if surface == "gateway" else None
-    emitted = _render(module, internal=internal, gateway=gateway)
-    rules = emitted["pathMatchers"][0]["pathRules"]
-    terminals = [r for r in rules if set(r["paths"]) & TERMINAL_PATHS]
-    assert terminals == ([{"paths": list(module.TERMINAL_PATH_PATTERNS), "service": expected_link}] if enabled else [])
-    from tests.test_internal_surface_edge import _resolve_backend
-    for path in TERMINAL_PATHS:
-        assert _resolve_backend(emitted, "trustedrouter.com", path) == (
-            expected_link if enabled else gateway or internal
-        )
-
-
-@pytest.mark.parametrize("enabled", [False, True])
-@pytest.mark.parametrize("surface", ["production", "internal", "gateway"])
-def test_settle_route_parity_paths_backends_and_weighted_rule(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool, surface: str,
-) -> None:
-    module = _module()
-    _switch(module, tmp_path, monkeypatch, enabled)
-    source = (ROUTE_INFRA / "control_lb_url_map.tf").read_text()
     uncommented = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
     plain_dynamic, settle_dynamic = _terminal_dynamics(uncommented)
     # Evaluate the plain terminal block's only two content attributes;
@@ -295,7 +246,7 @@ def test_settle_route_parity_paths_backends_and_weighted_rule(
     assert name[1] == module.TERMINAL_BACKEND_NAME
     expected_link = BASE_LINK + name[1]
     assert module.terminal_backend_link(CONTROL) == expected_link
-    edge_resource = (ROUTE_INFRA / "fastpath_edge_backend.tf").read_text()
+    edge_resource = (ROOT / "infra/fastpath_edge_backend.tf").read_text()
     edge_block = edge_resource[edge_resource.index('resource "google_compute_backend_service" "fastpath_edge"'):]
     edge_name = re.search(r'^  name\s*=\s*"([^"]+)"', edge_block, re.MULTILINE)
     assert edge_name is not None
@@ -558,30 +509,6 @@ def test_rollout_between_merge_and_apply_keeps_six_path_plain_rule(
     assert tests_by_path["/internal/gateway/heartbeat"] == terminal_link
     assert tests_by_path["/v1/internal/gateway/refund"] == terminal_link
     assert tests_by_path["/internal/gateway/authorize"] == BASE_LINK + module.EDGE_BACKEND_NAME
-
-
-def test_todays_live_map_renders_six_path_rule_matching_infra() -> None:
-    """Against today's Terraform in infra/, a live map with the six-path plain
-    terminal rule renders the same six-path rule and no weighted settle rule."""
-    module = _module()
-    live = _live_map_with_tests(module, split=False)
-    assert module.existing_gateway_backend(live) is None
-    rendered = _render(module, deepcopy(live))
-    assert module.existing_gateway_backend(rendered) is None
-    rules = rendered["pathMatchers"][0]["pathRules"]
-    terminal_link = BASE_LINK + module.TERMINAL_BACKEND_NAME
-    terminal_rules = [r for r in rules if set(r["paths"]) & TERMINAL_PATHS]
-    assert terminal_rules == [{"paths": list(module.TERMINAL_PATH_PATTERNS), "service": terminal_link}]
-    weighted_rules = [r for r in rules if "routeAction" in r]
-    assert [r["paths"] for r in weighted_rules] == [["/internal/gateway/authorize"]]
-    tf_dynamic = _terminal_dynamic((ROOT / "infra/control_lb_url_map.tf").read_text())
-    tf_paths_block = re.search(r"paths\s*=\s*\[(.*?)\]", tf_dynamic[1], re.DOTALL)
-    assert tf_paths_block is not None
-    assert set(re.findall(r'"([^"]+)"', tf_paths_block.group(1))) == set(terminal_rules[0]["paths"])
-    tests_by_path = {entry["path"]: entry["service"] for entry in rendered["tests"]}
-    for path in ("/internal/gateway/settle", "/v1/internal/gateway/settle",
-                 "/internal/gateway/heartbeat", "/v1/internal/gateway/refund"):
-        assert tests_by_path[path] == terminal_link
 
 
 @pytest.mark.parametrize(

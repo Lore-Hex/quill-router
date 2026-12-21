@@ -69,8 +69,6 @@ from trusted_router.services import async_settle_handler
 from trusted_router.services.async_settle_handler import UnavailableReason
 
 ROOT = Path(__file__).resolve().parents[1]
-# The route's Terraform as the second change has it, read from here until it is in infra/.
-ROUTE_INFRA = ROOT / "tests" / "fixtures" / "settle_route"
 ALERT_5XX = DEPLOY / "gateway-alerts" / "billing-5xx.yaml"
 ALERT_SETTLE_503 = DEPLOY / "gateway-alerts" / "billing-settle-503.yaml"
 ALERT_SURGE = DEPLOY / "gateway-alerts" / "billing-settle-unavailable.yaml"
@@ -1161,7 +1159,7 @@ def test_gate_default_grace_covers_settle_route_timeout_plus_ingestion_grace(tmp
     said = re.findall(r"^SETTLE_ROUTE_TIMEOUT_SECONDS=(\d+)$", GATE.read_text(encoding="utf-8"), re.MULTILINE)
     routes = re.findall(
         r'paths\s*=\s*\["/internal/gateway/settle"\]\s*route_action\s*\{\s*timeout\s*\{\s*seconds\s*=\s*(\d+)\s*\}',
-        re.sub(r"^\s*#.*$", "", (ROUTE_INFRA / "control_lb_url_map.tf").read_text(encoding="utf-8"), flags=re.MULTILINE),
+        re.sub(r"^\s*#.*$", "", (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8"), flags=re.MULTILINE),
     )
     assert said == routes == [str(url_map.SETTLE_ROUTE_TIMEOUT_SECONDS)] == ["24"], (said, routes)
     tf_timeout = int(said[0])

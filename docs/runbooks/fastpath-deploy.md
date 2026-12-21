@@ -1496,9 +1496,9 @@ That is all that is done in a hurry, and it leaves two things as they were:
   `tests/test_billing_settle_503.py`
   (`test_gate_default_grace_covers_settle_route_timeout_plus_ingestion_grace`),
   `tests/test_control_lb_url_map_parity.py`
-  (`test_settle_route_parity_paths_backends_and_weighted_rule`), and
+  (`test_terminal_rule_parity_paths_backends_and_plain_service`), and
   `tests/test_deploy_watchdog.py`
-  (`test_settle_route_is_read_from_terraform_and_matches_the_url_map_and_probes`,
+  (`test_terminal_route_is_read_from_terraform_and_matches_the_url_map_and_probes`,
   `test_terraform_split_settle_route_is_conclusive_at_any_weight`,
   `test_terraform_unreadable_split_keeps_versioned_usable_and_marks_unversioned_unreadable`,
   `test_weight_replacement_works_from_any_configured_step`). Nothing calls
