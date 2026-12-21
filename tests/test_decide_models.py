@@ -715,6 +715,35 @@ async def test_a_named_model_authorizes_on_its_chain_in_order(
     )
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("region", [None, "eu-west-1", "uaenorth"])
+async def test_a_gateway_outside_gcp_skips_wandb_and_keeps_the_chain_order(
+    region: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """W&B's key is on the GCP gateways only (CREDENTIAL_GATEWAY_REGIONS)."""
+    chained = [model_id for model_id in NAMED_IDS if "wandb" in _serving_chain(model_id)]
+    assert chained, "no named chain carries W&B; this test no longer proves anything"
+    for model_id in chained:
+        _serve_on_fixture_routes(monkeypatch, model_id)
+        body: dict[str, Any] = {
+            "model": model_id,
+            "route_type": "decide",
+            "estimated_input_tokens": 480,
+            "max_output_tokens": 700,
+        }
+        if region is not None:
+            body["region"] = region
+        response = await _authorize(body)
+        if [host for host in _serving_chain(model_id) if host != "wandb"]:
+            assert response.status_code == 200, response.text
+            payload = response.json().get("data", response.json())
+            ordered = [payload["provider"]]
+            ordered += [c["provider"] for c in payload.get("route_candidates", []) if c["provider"] not in ordered]
+            assert ordered == [host for host in _serving_chain(model_id) if host != "wandb"]
+        else:
+            assert response.status_code != 200
+
 # GLM 5.3 Fast's real upstream ids, so a provider_lifecycle retirement would
 # match them if one ever named Zev's backing model.
 _ZEV_UPSTREAM_IDS = {
