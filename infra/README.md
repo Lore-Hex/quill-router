@@ -89,13 +89,14 @@ deletion requires a separately reviewed operator plan and apply; automated
 deployment has no override for this guard. A run applies the commit it was
 started for, so `scripts/deploy/check_apply_is_of_main.py` also refuses, after
 each plan is made, a run that is not then of main's newest change of `infra/**`
-or `markets.json`: a run of an earlier commit that waited, or that somebody
-started again, does not apply its plan. It is refused once a commit of main
-after its own has changed those paths, and it stays refused where a later
-commit puts them back as it has them: the push of that commit started a run of
-its own. A commit that changes neither path refuses no run. It is the first
-check of a plan, before the one against deletions and those of a restricted
-release (`[...-only]` in the title of the pushed commit).
+or `markets.json`: a run of a commit from before that change, one that waited
+or that somebody started again, does not apply its plan. It is refused once a
+commit of main after its own has changed those paths, and it stays refused
+where a later commit puts them back as it has them: the push of that commit
+started a run of its own. A commit that changes neither path refuses no run,
+so a run of an earlier commit that only such commits came after is let
+through. It is the first check of a plan, before the one against deletions and
+those of a restricted release (`[...-only]` in the title of the pushed commit).
 
 A run that this check refuses starts no other run, and neither does one that
 could not read main: each ends as failed, and says what a person does. What
