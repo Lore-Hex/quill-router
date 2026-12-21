@@ -18,6 +18,7 @@
 .ttft [data-tier="Confidential"] { background: var(--tr-color-privacy-verified-bg); color: var(--tr-color-privacy-verified-text); }
 .ttft [data-tier="ZDR"] { background: var(--tr-color-accent-base); color: var(--tr-color-accent-ink); }
 .ttft-cost span, .ttft-name button { display: none; }
+
 @media (max-width: 899px) {
   .ttft table, .ttft tbody { display: block; }
   .ttft thead { display: none; }
@@ -26,7 +27,7 @@
   .ttft th:first-child { grid-column: 1/-1; }
   .ttft-name button:not([hidden]) { display: block; margin-left: auto; background: none; color: inherit; border: 0; font-size: 22px; cursor: pointer; }
   .ttft-name button::after { content: "+"; }
-  .ttft-name button[aria-expanded=true]::after { content: "−"; }
+  .ttft-name button[aria-expanded="true"]::after { content: "−"; }
   .ttft .ttft-start { text-align: left; }
   .ttft .ttft-start strong::before { content: "TTFT "; }
   .ttft-cost { grid-area: 2 / 2; }
