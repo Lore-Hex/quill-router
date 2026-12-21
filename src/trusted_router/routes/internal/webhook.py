@@ -36,7 +36,10 @@ from trusted_router.errors import api_error
 from trusted_router.money import MICRODOLLARS_PER_CENT
 from trusted_router.routes.helpers import json_body
 from trusted_router.safe_logging import safe_log
-from trusted_router.services.auto_refill import AUTO_REFILL_PAYMENT_METHOD_TYPES
+from trusted_router.services.auto_refill import (
+    AUTO_REFILL_PAYMENT_METHOD_TYPES,
+    recheck_after_owner_saved_card,
+)
 from trusted_router.services.paused_topup import alert_held_topup
 from trusted_router.services.reserved_tokens import KIND, handle_reservation_event
 from trusted_router.services.stripe_outcome_log import (
@@ -127,6 +130,11 @@ def register(router: APIRouter) -> None:
         # Run it on a worker thread so a slow transaction never stalls the
         # shared event loop for unrelated requests.
         return await run_in_threadpool(_handle_stripe_event, event, settings, background)
+
+
+def _no_saved_payment_method(workspace_id: str) -> bool:
+    account = STORE.get_credit_account(workspace_id)
+    return account is not None and not account.stripe_payment_method_id
 
 
 def _handle_stripe_event(
@@ -298,17 +306,33 @@ def _handle_stripe_event(
         workspace_id = metadata.get("workspace_id")
         customer_id = obj.get("customer")
         payment_method = obj.get("payment_method")
+        account = STORE.get_credit_account(workspace_id) if isinstance(workspace_id, str) else None
         if (
             isinstance(workspace_id, str)
             and isinstance(customer_id, str)
             and isinstance(payment_method, str)
-            and STORE.get_credit_account(workspace_id) is not None
+            and account is not None
         ):
+            card_changed = account.stripe_payment_method_id != payment_method
             STORE.set_stripe_customer(
                 workspace_id,
                 customer_id=customer_id,
                 payment_method_id=payment_method,
+                reset_declines="now",
             )
+            # A card-only save credits nothing, and a spent workspace makes no
+            # new settles: check once now. The check charges only if
+            # auto-refill is on and the balance is below its threshold.
+            # Stripe redelivers events: a redelivery finds the card already
+            # saved and runs no check, and the charge key is the SetupIntent's.
+            setup_intent_id = obj.get("id")
+            if card_changed and isinstance(setup_intent_id, str) and setup_intent_id:
+                recheck_after_owner_saved_card(
+                    workspace_id,
+                    settings=settings,
+                    background=background,
+                    idempotency_key=f"auto-refill:{workspace_id}:setup:{setup_intent_id}",
+                )
             _safe_acquisition(
                 record_payment_method_saved,
                 workspace_id,
@@ -412,9 +436,13 @@ def _handle_stripe_event(
             # Also persist the payment-method if Stripe surfaced one —
             # first auto-refill after a Checkout that didn't include
             # setup_future_usage might be the first time we see the PM.
+            # Only then: a late or replayed success for an older card must
+            # not replace the card the owner saved since.
             payment_method = obj.get("payment_method")
-            if isinstance(payment_method, str) and _auto_refill_method_still_eligible(
-                payment_method, settings, workspace_id=workspace_id
+            if (
+                isinstance(payment_method, str)
+                and _no_saved_payment_method(workspace_id)
+                and _auto_refill_method_still_eligible(payment_method, settings, workspace_id=workspace_id)
             ):
                 STORE.set_stripe_customer(
                     workspace_id,
@@ -452,10 +480,14 @@ def _handle_stripe_event(
                             "trial_credit_granted_microdollars": 0,
                         }
                     }
+                # A purchase saved this card and credits the workspace itself:
+                # lift any decline stop, but run no refill check here, which
+                # could charge again before the purchase is credited.
                 STORE.set_stripe_customer(
                     workspace_id,
                     customer_id=customer_id,
                     payment_method_id=payment_method,
+                    reset_declines="keep_wait",
                 )
                 _safe_acquisition(
                     record_payment_method_saved,
