@@ -26,6 +26,7 @@ from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from trusted_router.config import Settings
@@ -52,7 +53,7 @@ GOES = {"tr-fastpath-17", "tr-fastpath-18"}
 
 # The sha256 of each thing that was read, as it was read.
 READ = {
-    "the hand-over's text": "9c45f27959df4d55400a98c6aa7ad80af05b1b2caa489cf175d3c0e246651b95",
+    "the hand-over's text": "5ec0c5b59d1728c08779de435a499abd30e2a3764af89ed07cdbd672fc9c744e",
     "the nodes' resource, after its map": "6d9c5b6e7a2abb212f988cc97b6f50d9d4c12a62b2aaca8ccbf2036d48c930db",
     "the edge's backend, with nothing retiring": "c9a4d4c134a38c072f45ec67afd7ffe78afdff45c234fe2be370fe4fa6134bab",
     "infra/backend.tf": "28c4888436be70854c4177610550709e3ca78e83fb7b33d3dd7e9e910087a45c",
@@ -281,32 +282,30 @@ def test_the_text_is_the_one_that_was_reviewed() -> None:
     assert script.count("for binary in fastpath fastpathctl; do\n") == 1
     assert script.count('  mv "$stage/$file" "/opt/fastpath/$file"\n') == 1
     # What 3.1 asks of a node's disk says what it found, and how many, of the pilot's two programs and
-    # of nothing else: not of itself, which a search for a name finds too.
-    (asked,) = re.findall(r"^ +ps -eo pid,etime,user,args \| awk '([^']+)'$", hand_over, re.MULTILINE)
+    # of nothing else: not of itself, which a search for a name finds too. And where the listing
+    # failed it says nothing, whatever of the listing came before the failure. The line is run as it
+    # is written, with a listing of the test's in the place of the machine's.
+    (search,) = re.findall(r"^ +(listing=\$\(ps -eo pid,etime,user,args\) && .+)$", hand_over, re.MULTILINE)
     idle = "    PID     ELAPSED USER     COMMAND\n      1  9-02:11:09 root     /sbin/init\n" + (
-        f"   4711       00:00 root     awk {asked}\n    812  9-02:10:55 root     /opt/fastpath/fastpath -roles admission\n")
+        f"   4711       00:00 root     bash -c {search}\n    812  9-02:10:55 root     /opt/fastpath/fastpath -roles admission\n")
     watch = "    640  3-00:10:02 root     /opt/fastpath/fastpathwatch -workspace ws-made-up -max-spend 1\n"
     loop = "    655  3-00:10:01 root     bash ./pilot-audit-hourly.sh\n"
     shell = "    639  3-00:10:03 root     bash ./pilot-watch-ws.sh ws-made-up 1 1\n"
-    for lines, said in ((idle, "0 found\n"), (idle + watch, watch + "1 found\n"), (shell + idle, shell + "1 found\n"),
-                        (watch + idle + loop, watch + loop + "2 found\n"), ("", "0 found\n")):
-        ran = subprocess.run(  # noqa: S603 - awk on the runbook's own program
-            ["awk", asked],  # noqa: S607
-            input=lines, capture_output=True, text=True, check=True,
+    for lines, fails, said in (
+        (idle, "0", "0 found\n"), (idle + watch, "0", watch + "1 found\n"), (shell + idle, "0", shell + "1 found\n"),
+        (watch + idle + loop, "0", watch + loop + "2 found\n"),
+        (idle, "1", ""), (watch + idle, "1", ""), ("", "1", ""),
+    ):
+        ran = subprocess.run(  # noqa: S603 - the runbook's own line, on a listing of the test's
+            ["bash", "-c", 'ps() { printf "%s" "$LISTED"; return "$FAILS"; }; ' + search],  # noqa: S607
+            env={**os.environ, "LISTED": lines, "FAILS": fails}, capture_output=True, text=True, check=False,
         )
-        assert ran.stdout == said, (lines, ran.stdout)
+        assert (ran.stdout, ran.returncode == 0) == (said, fails == "0"), (lines, fails, ran.stdout, ran.returncode)
     for sentence in (
-        "It prints `0 found` and nothing before it.",
-        "a watch and its script by its steps 1 to 4, the audit loop by its step 5.",
-        "The signal is sent once this prints `0 found` alone.",
+        "It prints `0 found` and nothing before it, and the signal is sent only then.",
+        "Where the listing failed it prints nothing, which is no answer, and it is made again.",
     ):
         assert sentence in " ".join(hand_over.split()), sentence
-    # And the list that it sends a watch to is there, with the steps that it names.
-    runbook = _file("docs", "runbooks", "fastpath-deploy.md")
-    edge_on = runbook[runbook.index("## Turning the edge on\n") : runbook.index("## A flag the unit passes\n")]
-    moved = edge_on[edge_on.index("Move them before the old node is drained:") :]
-    assert [line[:2] for line in moved.splitlines() if re.match(r"\d\. ", line)][:5] == ["1.", "2.", "3.", "4.", "5."]
-    assert "4. Only then stop the old node's watch process itself" in moved and "5. Start `pilot-audit-hourly.sh`" in moved
 
 
 def test_a_router_whose_read_succeeds_chooses_a_member_that_left_for_half_a_minute() -> None:
@@ -362,8 +361,9 @@ def test_a_router_whose_read_succeeds_chooses_a_member_that_left_for_half_a_minu
 def test_the_gateways_own_doors_are_that_reader_and_nothing_before_it(monkeypatch: pytest.MonkeyPatch) -> None:
     """What the test above shows of the reader is so of the gateway's calls: each client that the
     gateway makes is given the reader itself, with the default clock and nothing kept in front of
-    it, and the client asks it at every call. Moved by the test's clock, the gateway's own reader
-    reads again half a minute on, and a member that left is chosen no more."""
+    it, and the client asks it at every call. A call of that client's own (`_call_within`), which a
+    transport of the test's answers, is sent to a member that left for half a minute of the test's
+    clock, and to none of them after it."""
     from trusted_router.routes.internal import gateway
 
     sources = [path.read_text(encoding="utf-8") for path in sorted((ROOT / "src").rglob("*.py"))]
@@ -381,17 +381,35 @@ def test_the_gateways_own_doors_are_that_reader_and_nothing_before_it(monkeypatc
     client = gateway._new_front_door(
         SimpleNamespace(fastpath_front_door_timeout_seconds=0.25, fastpath_marked_settles=False))
     assert client is not None
+    clock = [1000.0]
+    sent: list[str] = []
+
+    def answers(request: httpx.Request) -> httpx.Response:
+        sent.append(f"{request.url.host}:{request.url.port}")
+        return httpx.Response(200, json={"Status": "made-up"})
+
+    def asked(calls: int) -> list[str]:
+        """Where that many of the client's calls were sent, each answered by the first that it tried."""
+        del sent[:]
+        for _ in range(calls):
+            assert client._call_within("/v1/disposition", {"Envelope": "made-up"}, clock[0] + 1.0) == {"Status": "made-up"}
+        return sorted(sent)
+
     try:
         doors = client._front_doors
         assert _is_the_reader(doors) and doors._database is members
-        clock = [1000.0]
         monkeypatch.setattr(doors, "_clock", lambda: clock[0])
-        assert client._front_doors(client._budget) == ("old-a.internal:8080", "old-b.internal:8080", *stay)
+        monkeypatch.setattr(client, "_clock", lambda: clock[0])
+        client._client.close()
+        monkeypatch.setattr(client, "_client", httpx.Client(transport=httpx.MockTransport(answers)))
+        everyone = sorted(("old-a.internal:8080", "old-b.internal:8080", *stay))
+        # A call begins one member on from the call before it, so four calls reach all four.
+        assert asked(4) == everyone
         members.serving = list(stay)
         clock[0] += 29.0
-        assert len(client._front_doors(client._budget)) == 4
+        assert asked(4) == everyone
         clock[0] += 1.0
-        assert client._front_doors(client._budget) == stay
+        assert asked(4) == sorted(stay * 2)
     finally:
         client.close()
     # One that keeps the first answer in front of the reader is not the reader, nor is one with a

@@ -834,10 +834,10 @@ change to any of them until that is done.
    by the gate of 2.
 
    On each of the pair that goes, see too that nothing of the pilot's runs
-   from its disk, by the command that 3.1 gives for that, and move what it
-   prints as 3.1 says before anything else is done. Nobody starts a watch or
-   the audit loop on either after that, so that one of the pair which nobody
-   can get onto later runs none.
+   from its disk, by the command that 3.1 gives for that: where it finds
+   anything the hand-over does not begin, as 3.1 says. Nobody starts a watch
+   or the audit loop on either after that, so that one of the pair which
+   nobody can get onto later runs none.
 
    A command of `fastpathctl` exits 0 where what it asks is so, and 3 where it
    read the store and it is not so. Those two are answers. It exits 2 where the
@@ -885,9 +885,8 @@ change to any of them until that is done.
    ```
 
    Both digests are that release's, and the file names it. A 17 or 18 whose
-   installed file is the pin's has booted since the pin was applied, and is no
-   way back: whatever its process is of now, which the first digest says, the
-   next that its unit starts is of the pin.
+   installed file is the pin's is no way back: whatever its process is of now,
+   which the first digest says, the next that its unit starts is of the pin.
 
    The two that stay reach each other and each node that is to go, in the
    time that a heartbeat has, and each has the roles of a node that goes. On
@@ -977,16 +976,18 @@ change to any of them until that is done.
       pilot's runs from its disk (`fastpath-watch.md`):
 
       ```bash
-      ps -eo pid,etime,user,args | awk '/[f]astpathwatch|[p]ilot-watch-ws|[p]ilot-audit-hourly/ {print; n++} END {print n+0, "found"}'
+      listing=$(ps -eo pid,etime,user,args) && printf '%s\n' "$listing" | awk '/[f]astpathwatch|[p]ilot-watch-ws|[p]ilot-audit-hourly/ {print; n++} END {print n+0, "found"}'
       ```
 
-      It prints `0 found` and nothing before it. What it prints before that
-      line is moved first to a node that serves and is not to go, by the list
-      of "Turning the edge on" that follows "Move them before the old node is
-      drained": a watch and its script by its steps 1 to 4, the audit loop by
-      its step 5. The signal is sent once this prints `0 found` alone. A watch
-      that went down with its machine would leave its workspace on, with
-      nothing to hold it to the watch's ceilings.
+      It prints `0 found` and nothing before it, and the signal is sent only
+      then. Where the listing failed it prints nothing, which is no answer,
+      and it is made again. Where it prints anything before that line,
+      nothing of this step is done to that machine, and the hand-over stops
+      as 2 says of a gate that does not hold: a watch that went down with its
+      machine would leave its workspace on, with nothing to hold it to the
+      watch's ceilings. This text moves nothing of the pilot's. What was
+      found is moved or ended by the pilot's own runbook, as work apart from
+      this, and this search is made again before anything else.
 
       `node` exits 0 once the node is leaving and owns no open lease ("For each
       node replaced", step 3, says how long that can take). Just before the
