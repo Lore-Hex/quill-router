@@ -2246,6 +2246,12 @@
   display: none;
 }
 
+/* Card labels start at the same left edge as the card's heading and copy. */
+:root[data-brand="nyte"] main.guide-page .marketing-card .card-label {
+  padding-left: 0;
+  padding-right: 0;
+}
+
 /* Link lists: rows divided by rules inside the panel, not boxes in a box. */
 :root main.guide-page .link-list {
   gap: 0;
