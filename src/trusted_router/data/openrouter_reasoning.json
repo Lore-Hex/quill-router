@@ -3362,6 +3362,16 @@
       ],
       "default_effort": "max"
     },
+    "z-ai/glm-5.3:tee": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
     "z-ai/glm-5.4": {
       "mandatory": true,
       "default_enabled": true,
@@ -3669,6 +3679,16 @@
       "default_effort": "max"
     },
     "~z-ai/glm-latest:free": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
+    "~z-ai/glm-latest:tee": {
       "mandatory": true,
       "default_enabled": true,
       "supported_efforts": [

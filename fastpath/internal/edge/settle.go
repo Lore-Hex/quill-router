@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/asyncsettle"
@@ -39,6 +40,11 @@ const (
 	settlesTotalPrefix      = "fastpath edge settles total: metric=edge_settles "
 	settleAnswerWait        = 30 * time.Second
 	settleDispositionWait   = 2 * time.Second
+
+	// maxSettleApartQueued is how many lines of settles counted apart wait at
+	// most for the journal. One past it is not written: its number among its
+	// process's of its word shows the totals that it is missing.
+	maxSettleApartQueued = 4096
 )
 
 // SettleConfig has the edge work out each async-v1 settle beside Python and compare
@@ -99,6 +105,8 @@ type settles struct {
 	answerWait      time.Duration
 	dispositionWait time.Duration
 
+	// Lock order for settles: flushMu before mu, and mu before apartMu.
+	// No path acquires a lock earlier in this order while holding a later one.
 	flushMu     sync.Mutex
 	flushedLast bool
 
@@ -116,6 +124,18 @@ type settles struct {
 
 	// ended, if set, is told of each settle's end, by its number: a test's.
 	ended func(number int64, authID, end string)
+	// beforeApart, if set, runs right between numbering an apart settle and
+	// queueing its line: a test's.
+	beforeApart func()
+
+	// The lines of settles counted apart wait here for the journal, and one
+	// goroutine at a time writes them in order, off the requests' own: a journal
+	// that is slow to take a line never holds the answer that a request passes on
+	// to its caller, which is complete only once its handler has returned.
+	apartMu      sync.Mutex
+	apartIdle    *sync.Cond
+	apartQueue   []string
+	apartWriting bool
 }
 
 func newSettles(cfg SettleConfig, clock func() time.Time, logf func(string, ...any),
@@ -143,7 +163,7 @@ func newSettles(cfg SettleConfig, clock func() time.Time, logf func(string, ...a
 	if logDiffLine == nil {
 		logDiffLine = func(line string) { logf("<3>%s", line) }
 	}
-	return &settles{
+	s := &settles{
 		cfg:             cfg,
 		clock:           clock,
 		logf:            logf,
@@ -156,7 +176,9 @@ func newSettles(cfg SettleConfig, clock func() time.Time, logf func(string, ...a
 		period:          newSettleTally(),
 		totals:          map[string]int64{},
 		heldBack:        map[string]int64{},
-	}, nil
+	}
+	s.apartIdle = sync.NewCond(&s.apartMu)
+	return s, nil
 }
 
 // settleReq counts one request's end, the first that is said.
@@ -185,15 +207,51 @@ func (r *settleReq) finish(authID, end string) {
 		if authID == "" {
 			authID = "-"
 		}
-		word, number := r.s.recordEnd(end, r.heldBack)
-		if settleApart(word) {
-			r.s.logf("fastpath.settle_apart process=%s end=%s number=%d authorization_id=%s",
-				r.s.process, word, number, authID)
-		}
+		r.s.recordEnd(authID, end, r.heldBack)
 		if r.s.ended != nil {
 			r.s.ended(r.number, authID, end)
 		}
 	})
+}
+
+// writeApart queues a settle's own line for the journal and returns at once.
+func (s *settles) writeApart(line string) {
+	s.apartMu.Lock()
+	defer s.apartMu.Unlock()
+	if len(s.apartQueue) >= maxSettleApartQueued {
+		return
+	}
+	s.apartQueue = append(s.apartQueue, line)
+	if !s.apartWriting {
+		s.apartWriting = true
+		go s.writeAparts()
+	}
+}
+
+// writeAparts writes the queued lines in order until none is left.
+func (s *settles) writeAparts() {
+	for {
+		s.apartMu.Lock()
+		if len(s.apartQueue) == 0 {
+			s.apartWriting = false
+			s.apartIdle.Broadcast()
+			s.apartMu.Unlock()
+			return
+		}
+		line := s.apartQueue[0]
+		s.apartQueue = s.apartQueue[1:]
+		s.apartMu.Unlock()
+		s.logf("%s", line)
+	}
+}
+
+// waitAparts returns once every line queued so far has been written.
+func (s *settles) waitAparts() {
+	s.apartMu.Lock()
+	defer s.apartMu.Unlock()
+	for s.apartWriting {
+		s.apartIdle.Wait()
+	}
 }
 
 func settleApart(word string) bool {
@@ -214,9 +272,11 @@ func (s *settles) countWire(wire string, noRules bool) {
 	s.mu.Unlock()
 }
 
-// recordEnd counts an end, and says the word that the totals have it by and how
-// many of that word there are now.
-func (s *settles) recordEnd(end string, heldBack bool) (word string, number int64) {
+// recordEnd counts an end and, when it is counted apart, queues its apart line
+// while holding mu (lock order: mu before apartMu) so no other finish takes a
+// number between numbering and queueing. Lines enter apartQueue in their
+// numbers' order, and a full queue leaves out the highest number.
+func (s *settles) recordEnd(authID, end string, heldBack bool) {
 	head, rest, hasDot := strings.Cut(end, ".")
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -231,15 +291,22 @@ func (s *settles) recordEnd(end string, heldBack bool) (word string, number int6
 	if end == "answered" {
 		s.period.answered++
 	}
-	word = end
+	word := end
 	if _, exists := s.totals[word]; hasDot && !exists && len(s.totals) >= maxSettleReasons {
 		word = head + ".other"
 	}
 	s.totals[word]++
+	number := s.totals[word]
 	if heldBack {
 		s.heldBack[word]++
 	}
-	return word, s.totals[word]
+	if settleApart(word) {
+		if s.beforeApart != nil {
+			s.beforeApart()
+		}
+		s.writeApart(fmt.Sprintf("fastpath.settle_apart process=%s end=%s number=%d authorization_id=%s",
+			s.process, word, number, authID))
+	}
 }
 
 func (s *settles) acquire() bool {
@@ -253,8 +320,35 @@ func (s *settles) acquire() bool {
 
 func (s *settles) release() { <-s.slots }
 
-// run retries pending record diffs and logs the period's counts each flush,
-// until ctx ends. WaitSettles writes the last ones after run returns.
+// settleSlot shares one slot across the forward to Python and the comparison
+// so buffered request bytes stay bounded by AtOnce until both users finish.
+type settleSlot struct {
+	s    *settles
+	left atomic.Int32
+}
+
+func (s *settles) acquireSlot() *settleSlot {
+	if !s.acquire() {
+		return nil
+	}
+	sl := &settleSlot{s: s}
+	sl.left.Store(1)
+	return sl
+}
+
+func (sl *settleSlot) add() {
+	sl.left.Add(1)
+}
+
+func (sl *settleSlot) release() {
+	if sl != nil && sl.left.Add(-1) == 0 {
+		sl.s.release()
+	}
+}
+
+// run logs the period's counts and then retries pending record diffs each
+// flush, until ctx ends. WaitSettles runs the final retries and writes the
+// last totals after run returns.
 func (s *settles) run(ctx context.Context) {
 	ticker := time.NewTicker(s.every)
 	defer ticker.Stop()
@@ -263,11 +357,11 @@ func (s *settles) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.retryPendingDiffs(ctx, false)
 			if ctx.Err() != nil {
 				return
 			}
 			s.flush(false)
+			s.retryPendingDiffs(ctx, false)
 		}
 	}
 }
@@ -281,6 +375,7 @@ func (s *settles) run(ctx context.Context) {
 func (e *Edge) WaitSettles(ctx context.Context) {
 	if s := e.settles; s != nil {
 		s.inflight.Wait()
+		s.waitAparts()
 		s.retryPendingDiffs(ctx, true)
 		s.flush(true)
 	}
@@ -351,14 +446,34 @@ func settleRulesOf(rules *routingsnapshot.EdgeSettles) asyncsettle.Rules {
 	}
 }
 
-func (e *Edge) snapshot() *routingsnapshot.Snapshot {
+func (e *Edge) heldPolicy() *heldPolicy {
+	if e.policy == nil {
+		return nil
+	}
+	return e.policy.policy()
+}
+
+func (e *Edge) heldSnapshot() *held {
 	if e.poller == nil {
 		return nil
 	}
-	if h := e.poller.snapshot(); h != nil {
-		return h.snapshot
+	return e.poller.snapshot()
+}
+
+func (h *heldPolicy) freshAt(at time.Time) bool {
+	if h == nil {
+		return false
 	}
-	return nil
+	now := at.Unix()
+	return now+policySkew >= h.claims.IssuedAt && now < h.claims.NotAfter
+}
+
+func (h *held) freshAt(at time.Time) bool {
+	if h == nil {
+		return false
+	}
+	now := at.Unix()
+	return now >= h.claims.CompiledAt && now < h.claims.NotAfter
 }
 
 // handleSettle handles a POST to /internal/gateway/settle with the internal
@@ -369,7 +484,11 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request) bool {
 	s := e.settles
 	wire := settleWire(r.Header)
 	// Read the policy, snapshot and admitter once for the request.
-	pol, _ := e.Policy()
+	hp := e.heldPolicy()
+	var pol *routingsnapshot.EdgePolicy
+	if hp != nil {
+		pol = hp.policy
+	}
 	edgeRules, hasRules := pol.SettleRules()
 	s.countWire(wire, wire == wireAsyncV1 && !hasRules)
 	hasBoot := len(r.Header.Values(BootHeader)) > 0 && !listedAsHopByHop(r.Header, BootHeader)
@@ -383,112 +502,166 @@ func (e *Edge) handleSettle(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 
-	snap := e.snapshot()
+	hs := e.heldSnapshot()
 	admitter := e.Admitter()
 	req := s.beginRequest()
 	handedOff := false
-	slotHeld := false
+	var slot *settleSlot
 	defer func() {
-		if slotHeld {
-			s.release()
-		}
 		if !handedOff {
 			req.finish("-", "failed.panic")
+		}
+		if slot != nil {
+			slot.release()
+		}
+		if !handedOff {
 			s.inflight.Done()
 		}
 	}()
 
-	// Ask for a comparison slot before reading the body so a busy node passes
-	// the request to Python unbuffered and logs failed.busy only afterwards.
-	if !s.acquire() {
+	// Ask for a comparison slot before reading or tapping the body so a busy
+	// node passes the request to Python unbuffered and logs failed.busy only
+	// afterwards.
+	slot = s.acquireSlot()
+	if slot == nil {
 		defer req.finish("-", "failed.busy")
 		e.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, Absent)))
 		return true
 	}
-	slotHeld = true
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
-	if err != nil {
-		slotHeld = false
-		s.release()
-		req.finish("-", "failed.body")
-		answer(w, http.StatusBadRequest, "The request body could not be read", "bad_request")
+	// A request whose declared Content-Length is already over maxBody is never
+	// buffered and holds no slot while streaming to Python.
+	if r.ContentLength > maxBody {
+		slot.release()
+		slot = nil
+		defer req.finish("-", "failed.body")
+		e.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, Absent)))
 		return true
 	}
-	if len(body) > maxBody {
-		slotHeld = false
-		s.release()
-		req.finish("-", "failed.body")
-		ctx := context.WithValue(r.Context(), verdictKey{}, Absent)
-		out := r.Clone(ctx)
-		out.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), r.Body))
-		e.proxy.ServeHTTP(w, out)
-		return true
-	}
-	// Read the clock after the full body has arrived so a ticket that expired
-	// in transit is treated as expired, matching Python.
-	at := e.cfg.Clock()
 
 	rules := settleRulesOf(edgeRules)
 	if edgeRules.AnswerWorkspaces != nil || edgeRules.AnswerPercent != nil {
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
+		if err != nil {
+			req.finish("-", "failed.body")
+			answer(w, http.StatusBadRequest, "The request body could not be read", "bad_request")
+			return true
+		}
+		if len(body) > maxBody {
+			defer req.finish("-", "failed.body")
+			ctx := context.WithValue(r.Context(), verdictKey{}, Absent)
+			out := r.Clone(ctx)
+			out.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), r.Body))
+			e.proxy.ServeHTTP(w, out)
+			return true
+		}
+		// Read the clock after the full body has arrived so a ticket, policy or
+		// snapshot that expired in transit counts as expired.
+		at := e.cfg.Clock()
+		if !hp.freshAt(at) {
+			defer req.finish("-", "passed.no_rules")
+			e.forwardSettle(w, r, body, nil)
+			return true
+		}
+		var snap *routingsnapshot.Snapshot
+		if hs.freshAt(at) {
+			snap = hs.snapshot
+		}
 		parsed, readReason, panicked := safeSettleRead(body, rules, at.Unix())
 		if panicked {
-			slotHeld = false
-			s.release()
-			req.finish("-", "failed.panic")
+			defer req.finish("-", "failed.panic")
 			e.forwardSettle(w, r, body, nil)
 			return true
 		}
 		if parsed != nil && pol.AnswersSettles(parsed.WorkspaceID) {
 			if !marks.HeldBack(parsed.AuthorizationID, marks.StepAnswers) {
 				won, end := s.answer(r.Context(), parsed, pol, snap, admitter)
-				slotHeld = false
-				s.release()
 				if won != nil {
+					slot.release()
+					slot = nil
 					writeAnswer(w, http.StatusOK, won)
 					req.finish(parsed.AuthorizationID, "answered")
 					return true
 				}
-				req.finish(parsed.AuthorizationID, end)
+				defer req.finish(parsed.AuthorizationID, end)
 				e.forwardSettle(w, r, body, nil)
 				return true
 			}
 			req.heldBack = true
 		}
 		job := &settleJob{
-			body:       body,
 			at:         at,
+			policy:     hp,
 			pol:        pol,
 			rules:      rules,
-			snap:       snap,
+			snapshot:   hs,
 			admitter:   admitter,
 			req:        req,
+			slot:       slot,
 			preRead:    true,
 			settle:     parsed,
 			readReason: readReason,
 			answer:     make(chan settleAnswer, 1),
 		}
+		slot.add()
 		handedOff = true
-		slotHeld = false
 		go s.compare(job)
 		e.forwardSettle(w, r, body, job)
 		return true
 	}
 
+	// Comparison-only path: start the forward at once and copy the body as the
+	// proxy reads it up to maxBody, starting comparison once the body ends.
 	job := &settleJob{
-		body:     body,
-		at:       at,
+		policy:   hp,
 		pol:      pol,
 		rules:    rules,
-		snap:     snap,
+		snapshot: hs,
 		admitter: admitter,
 		req:      req,
+		slot:     slot,
 		answer:   make(chan settleAnswer, 1),
 	}
-	handedOff = true
-	slotHeld = false
-	go s.compare(job)
-	e.forwardSettle(w, r, body, job)
+	ctx := context.WithValue(r.Context(), verdictKey{}, Absent)
+	ctx = context.WithValue(ctx, settleJobKey{}, job)
+	out := r.Clone(ctx)
+	if r.ContentLength == 0 || r.Body == nil || r.Body == http.NoBody {
+		job.at = e.cfg.Clock()
+		slot.add()
+		handedOff = true
+		go s.compare(job)
+		defer job.deliver(settleAnswer{missing: true})
+		e.proxy.ServeHTTP(w, out)
+		return true
+	}
+	tap := &settleBodyTap{
+		rc:     r.Body,
+		limit:  maxBody,
+		length: r.ContentLength,
+		slot:   slot,
+		onDrop: job.abandon,
+		onBody: func(body []byte) {
+			job.body = body
+			job.at = e.cfg.Clock()
+			go s.compare(job)
+		},
+	}
+	out.Body = tap
+	defer func() {
+		job.deliver(settleAnswer{missing: true})
+		started, over, failed := tap.finishProxy()
+		if started {
+			handedOff = true
+			return
+		}
+		job.abandon()
+		if over || failed {
+			req.finish("-", "failed.body")
+		} else {
+			req.finish("-", "unanswered")
+		}
+	}()
+	e.proxy.ServeHTTP(w, out)
 	return true
 }
 

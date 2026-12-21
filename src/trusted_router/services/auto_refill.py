@@ -27,7 +27,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from trusted_router.config import Settings
-from trusted_router.refill_claim import recent_block, refill_now
+from trusted_router.refill_claim import DECLINED_UNTIL_NEW_CARD, recent_block, refill_now
 from trusted_router.safe_logging import safe_log
 from trusted_router.services.paused_topup import abuse_paused
 from trusted_router.services.stripe_fees import stripe_processing_fee
@@ -50,7 +50,7 @@ AUTO_REFILL_PAYMENT_METHOD_TYPES: tuple[str, ...] = ("card", "link")
 class AutoRefillOutcome:
     fired: bool
     # "charged" | "disabled" | "threshold_not_below_amount" | "above_threshold"
-    # | "pending" | "rate_limited" | "stripe_error:<code>"
+    # | "pending" | "rate_limited" | "declined_until_new_card" | "stripe_error:<code>"
     reason: str
     payment_intent_id: str | None = None
     retryable: bool = False
@@ -164,7 +164,12 @@ def maybe_charge_after_settle(
     if recent_attempt_reason is not None:
         if recent_attempt_reason == "reconcile_required":
             alert_reconcile_required(workspace_id, idempotency_key=idempotency_key)
-        return AutoRefillOutcome(fired=False, reason=recent_attempt_reason, retryable=True)
+        return AutoRefillOutcome(
+            fired=False,
+            reason=recent_attempt_reason,
+            # Waits for the owner, not the clock: retrying only spends attempts.
+            retryable=recent_attempt_reason != DECLINED_UNTIL_NEW_CARD,
+        )
     if not settings.stripe_secret_key:
         return AutoRefillOutcome(fired=False, reason="stripe_not_configured", retryable=True)
 
@@ -263,3 +268,17 @@ def maybe_charge_after_settle(
     )
     return AutoRefillOutcome(
         fired=True, reason="charged", payment_intent_id=intent.id, resent=key != candidate)
+
+
+def recheck_after_owner_saved_card(
+    workspace_id: str, *, settings: Settings, background: Any | None, idempotency_key: str | None = None
+) -> None:
+    """The owner just saved a card. Checks queued during a decline stop were
+    closed, and a workspace with no balance left makes no new settles, so run
+    one check now."""
+    if background is not None:
+        background.add_task(
+            maybe_charge_after_settle, workspace_id, settings=settings, idempotency_key=idempotency_key
+        )
+        return
+    maybe_charge_after_settle(workspace_id, settings=settings, idempotency_key=idempotency_key)

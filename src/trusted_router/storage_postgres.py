@@ -22,7 +22,7 @@ import uuid
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, ClassVar, Never, TypeVar, cast
+from typing import Any, ClassVar, Literal, Never, TypeVar, cast
 
 import psycopg
 from psycopg import pq
@@ -7256,6 +7256,7 @@ class PostgresStore(OperationalAnalyticsReads):
         *,
         customer_id: str,
         payment_method_id: str | None = None,
+        reset_declines: Literal["", "keep_wait", "now"] = "",
     ) -> CreditAccount | None:
         self._not_implemented("set_stripe_customer")
 
