@@ -3,11 +3,13 @@
 
 A person makes it once, from a text that was reviewed as it stands. The text is of two
 releases, which do not change, and it relies on what Terraform makes of a node and of
-the edge's backend, on where Terraform keeps its state, and on the apply workflow with
-its two checks. Each of those is held here as it was read, by its digest: a change to
-one of them fails here until the text has been read again against the change, and the
-new digest is written down with it. Nothing here says what a release's binary does:
-that is for the release's own tests, at its commit.
+the edge's backend, on the script that a new node starts by, on where Terraform keeps
+its state, on the apply workflow with its two checks, and on the row of the alerts'
+runbook that it sends a kept settle to. Each of those is held here as it was read, by
+its digest: a change to one of them fails here until the text has been read again
+against the change, and the new digest is written down with it. How long a router
+keeps the serving members' addresses is held by its value. Nothing here says what a
+release's binary does: that is for the release's own tests, at its commit.
 
 When the hand-over has been made, its section goes, and this file with it.
 """
@@ -22,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from trusted_router.config import Settings
+from trusted_router.services import fastpath_frontdoor
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -44,7 +47,7 @@ GOES = {"tr-fastpath-17", "tr-fastpath-18"}
 
 # The sha256 of each thing that was read, as it was read.
 READ = {
-    "the hand-over's text": "c8b5936ac9eb7897dd0258ae74d27e09df02efb6bc06918cc660158bd058760c",
+    "the hand-over's text": "c104695949a4e60a6397c78b2e1e4e516f991d7183b58526a16e2348339e2ff3",
     "the nodes' resource, after its map": "6d9c5b6e7a2abb212f988cc97b6f50d9d4c12a62b2aaca8ccbf2036d48c930db",
     "the edge's backend, with nothing retiring": "c9a4d4c134a38c072f45ec67afd7ffe78afdff45c234fe2be370fe4fa6134bab",
     "infra/backend.tf": "28c4888436be70854c4177610550709e3ca78e83fb7b33d3dd7e9e910087a45c",
@@ -53,6 +56,8 @@ READ = {
     "scripts/deploy/check_terraform_plan.py": "4cb97b38bcb8713b9e9948fccf55f1e1fc3a97e4961957f737e9261bd32caed2",
     "the section For each node replaced": "b85c88d59446519767af2531e9dd3a8e45b41c8200202271d2e9c8bdacdaec40",
     "the section A forced exit": "31a2216d004d1ad46cbca2e6914f18912681c2415606c708353aa6a808b7ddcc",
+    "infra/fastpath_node_startup.sh.tftpl": "255853b443f42fbd328fe5e35b89ff40c02ecf0bbf19b3d1d286a51447b9aef7",
+    "the alerts' row of settle_quarantined": "9bb962c3735ee83eeebb793988c50d2173cb9a02ce04b5606cfc17532c3ba264",
 }
 
 
@@ -80,6 +85,34 @@ def _part(first: str, after: str) -> str:
 
 def _section() -> str:
     return _part("## A flag the unit passes\n", "## Turning the record comparer on\n")
+
+
+def _row(kind: str) -> str:
+    """The one row of the alerts' table that is of a kind."""
+    rows = [line for line in _file("docs", "runbooks", "fastpath-alerts.md").splitlines()
+            if line.startswith(f"| `{kind}` |")]
+    assert len(rows) == 1, kind
+    return rows[0]
+
+
+class _Members:
+    """A database whose one read answers the serving members' addresses that it has then."""
+
+    def __init__(self, *serving: str) -> None:
+        self.serving = list(serving)
+
+    def snapshot(self) -> _Members:
+        return self
+
+    def __enter__(self) -> _Members:
+        return self
+
+    def __exit__(self, *raised: object) -> None:
+        return None
+
+    def execute_sql(self, sql: str, timeout: float | None = None) -> list[tuple[str]]:
+        assert sql == fastpath_frontdoor.FAST_PATH_FRONT_DOORS
+        return [(address,) for address in self.serving]
 
 
 # The two sections that the hand-over's text sends its reader to, for a drain's wait and for a forced exit.
@@ -165,6 +198,27 @@ def test_the_text_is_the_one_that_was_reviewed() -> None:
     section = _section()
     for sent in ('"For each node replaced"', '"A forced exit"'):
         assert sent in section
+    # And the row that 4 sends each kept settle to: what is done with one is said there.
+    _held("the alerts' row of settle_quarantined", _row("settle_quarantined"))
+    assert "what its `settle_quarantined` would have said (`fastpath-alerts.md`)" in " ".join(section.split())
+
+
+def test_a_router_chooses_a_member_that_left_for_half_a_minute_and_no_longer() -> None:
+    """A router keeps the serving members' addresses for thirty seconds and
+    reads them again at its first call after that, so a member whose row says
+    that it left is chosen by no router for longer. The hand-over's waits
+    were read against that time: the clock here is one that the test moves."""
+    assert fastpath_frontdoor.FRONT_DOORS_TTL_SECONDS == 30.0
+    stay = ("new-a.internal:8080", "new-b.internal:8080")
+    members = _Members("old-a.internal:8080", "old-b.internal:8080", *stay)
+    clock = [1000.0]
+    doors = fastpath_frontdoor.SpannerFrontDoors(members, clock=lambda: clock[0])
+    assert doors() == ("old-a.internal:8080", "old-b.internal:8080", *stay)
+    members.serving = list(stay)
+    clock[0] += 29.0
+    assert len(doors()) == 4
+    clock[0] += 1.0
+    assert doors() == stay
 
 
 def test_no_router_is_given_a_setting_that_an_older_node_refuses(tmp_path: Path) -> None:
@@ -232,14 +286,17 @@ def test_the_releases_are_the_two_that_the_text_is_of() -> None:
 
 def test_what_terraform_makes_of_a_node_and_of_the_backend_is_as_it_was_read() -> None:
     """The text relies on how Terraform changes a node (which it may stop to
-    change, and whose startup script it leaves), on the backend having each
-    node's group but those of the machines named as retiring, and on the one
-    state that the workflow and a hand apply both lock. A node may join the
+    change, and whose startup script it leaves), on the script that a new
+    node starts by, which writes the unit with its flag, on the backend having
+    each node's group but those of the machines named as retiring, and on the
+    one state that the workflow and a hand apply both lock. A node may join the
     map or leave it, and a machine of the pair that goes may be named as
     retiring: those are the hand-over's own changes. Nothing else of these
     changes unread."""
     names, after_the_map = _nodes(_file("infra", "fastpath.tf"))
     _held("the nodes' resource, after its map", after_the_map)
+    assert after_the_map.count('templatefile("${path.module}/fastpath_node_startup.sh.tftpl", {') == 1
+    _held("infra/fastpath_node_startup.sh.tftpl", _file("infra", "fastpath_node_startup.sh.tftpl"))
     retiring, with_none = _backend(_file("infra", "fastpath_edge_backend.tf"))
     _held("the edge's backend, with nothing retiring", with_none)
     _held("infra/backend.tf", _file("infra", "backend.tf"))
@@ -294,8 +351,8 @@ def test_the_readers_of_this_file_read_what_they_say() -> None:
         ([n17, n18, n19, n20], [n17, n17], False),
     ):
         assert _in_order(there, going) is in_order, (there, going)
-    # And a digest is of one text: none of the nine takes another text for the one that was read.
-    assert len(READ) == 9
+    # And a digest is of one text: none of the eleven takes another text for the one that was read.
+    assert len(READ) == 11
     for what in READ:
         with pytest.raises(AssertionError, match=r"^.* is not as it was when the hand-over's text was reviewed"):
             _held(what, "another text")

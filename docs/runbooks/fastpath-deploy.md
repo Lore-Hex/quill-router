@@ -926,16 +926,17 @@ as it was read, and fails for a change to any of them until that is done.
    from each, ten seconds apart. A ping reached the node where it printed
    `204` and `exit=0`. It did not where it printed `000` and `exit=28` (no
    answer in time) or `000` and `exit=7` (no connection). One that printed
-   anything else was not made as it is written: it is looked at and made
-   again, and counts for neither. Where any of the twelve reached the node,
-   nothing is forced: the gate does not hold, and the hand-over stops as above
-   until the way to that node is mended. Where none did, while the two that
-   stay still reach each other, that node answers neither of them, and while
-   its row says `serving` the routers still choose it. It is come to now: 3
-   for that machine alone, from the beginning of 3.1. It is drained as any
-   other where its process takes the signal and writes its row, and it is a
-   forced exit only by what 3.1 says is one. Then the gate is made again,
-   which has no ping of it now, before anything else is touched.
+   anything else says neither: it is made again, and where it says neither
+   again nothing is forced, and the hand-over stops as above. Where any of the
+   twelve reached the node, nothing is forced: the gate does not hold, and the
+   hand-over stops as above until the way to that node is mended. Where each
+   of the twelve did not, while the two that stay still reach each other, that
+   node answers neither of them, and while its row says `serving` the routers
+   still choose it. It is come to now: 3 for that machine alone, from the
+   beginning of 3.1. It is drained as any other where its process takes the
+   signal and writes its row, and it is a forced exit only by what 3.1 says is
+   one. Then the gate is made again, which has no ping of it now, before
+   anything else is touched.
 
    Another case goes on the same way. Everything holds of the two that stay,
    and a machine that 3 has switched off is not as 3 left it: it does not say
@@ -979,9 +980,8 @@ as it was read, and fails for a change to any of them until that is done.
         been written as leaving since the signal. (`withdrawn` is the row of
         a node whose front door could not reach two owners that its peers
         reached.) It is waited for, and not signalled
-        again. One that still says either a minute after the signal does not
-        write its row, and neither wait ends for it: it is a forced exit, by
-        the last paragraphs of this step.
+        again. One that still says either a minute after the signal is a
+        forced exit, by the last paragraphs of this step.
       - Another epoch, whatever the state: a process has joined since the
         signal (one that ends in a failure is started again by its unit five
         seconds later, and joins), and neither wait ends for it. This step
