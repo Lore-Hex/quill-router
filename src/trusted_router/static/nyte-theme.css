@@ -2241,6 +2241,11 @@
   margin-bottom: 0;
 }
 
+/* Small section labels carry no dash on guide pages. */
+:root[data-brand="nyte"] main.guide-page .eyebrow::before {
+  display: none;
+}
+
 /* Link lists: rows divided by rules inside the panel, not boxes in a box. */
 :root main.guide-page .link-list {
   gap: 0;
