@@ -853,6 +853,26 @@ def test_edge_5xx_pairing_separates_cloud_run_passthrough_from_edge_and_balancer
     assert pairing.pair_edge_5xx(
         [edge_502], [old_cr_502], overlap_lb_entries=[c1_missing_status],
     ) == ([], [edge_502], 0)
+    # An untraced overlap entry whose status cannot be read could be any request,
+    # so nothing pairs while it is there, though its window holds no Cloud Run
+    # entry; one whose status is read blocks only the entries within its window.
+    c1_untraced = _edge_lb_log(
+        502, trace=None, details="response_sent_by_backend",
+        timestamp=outside_ts, latency="0.050s",
+        backend="trusted-router-control-terminal-c1-backend",
+    )
+    assert pairing.pair_edge_5xx(
+        [edge_502], [old_cr_502], overlap_lb_entries=[c1_untraced],
+    ) == ([], [], 1)
+    c1_untraced_missing_status = _edge_lb_log(
+        502, trace=None, details="response_sent_by_backend",
+        timestamp=outside_ts, latency="0.050s",
+        backend="trusted-router-control-terminal-c1-backend",
+    )
+    del c1_untraced_missing_status["httpRequest"]["status"]
+    assert pairing.pair_edge_5xx(
+        [edge_502], [old_cr_502], overlap_lb_entries=[c1_untraced_missing_status],
+    ) == ([], [edge_502], 0)
 
     # Missing statusDetails or balancer 503 fails as balancer failure.
     lb_503_no_backend = _edge_lb_log(503, trace=TRACE, details="failed_to_pick_backend")
@@ -1723,6 +1743,30 @@ def test_edge_pairing_sees_candidate_503s_from_candidate_and_overlap_reads(tmp_p
     )
     assert bad_status_res.returncode == 1, bad_status_res.stdout + bad_status_res.stderr
     assert "edge own: 1" in bad_status_res.stdout
+
+
+def test_union_counts_an_entry_that_two_reads_returned_once() -> None:
+    """G4: the union of the Cloud Run reads holds each entry as often as one
+    read returned it. An entry that a trace read and a candidate read both
+    returned (the candidate read without its resource) is one entry, and a
+    later read of the same entry adds none; two alike requests in one read stay
+    two."""
+    from scripts.deploy import billing_5xx_lease_headroom as gate
+
+    rev = "trusted-router-02000-new"
+    by_trace = request_log(
+        503, "/internal/gateway/settle", trace=TRACE, revision=rev,
+        timestamp="2026-11-13T13:04:15.220000Z", latency="0.040s",
+    )
+    by_trace["insertId"] = "cand-503"
+    body = {key: value for key, value in by_trace.items() if key != "resource"}
+    assert gate.union_cloud_run([by_trace], [[body]], rev) == [by_trace]
+    assert gate.union_cloud_run([by_trace], [[body], [body]], rev) == [by_trace]
+    assert gate.union_cloud_run([], [[body, body], [body]], rev) == [body, body]
+    # A read that returned two alike where the union had one adds only the second.
+    assert gate.union_cloud_run([by_trace], [[body, body]], rev) == [by_trace, body]
+    other = {**body, "insertId": "cand-503-b"}
+    assert gate.union_cloud_run([by_trace], [[body, other]], rev) == [by_trace, other]
 
 
 def test_unpromoted_post_cutoff_503_from_trace_read_keeps_mark_ambiguous(tmp_path: Path) -> None:

@@ -1555,9 +1555,9 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
             "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'europe-west4', 'revision_name': 'trusted-router-01999-old'}}, 'points': [{'value': {'int64Value': '3'}}]}]}))\n"
             "else:\n"
             "    if not is_page2:\n"
-            "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '1200'}}]}], 'nextPageToken': 'tok-page-2'}))\n"
+            "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '7500'}}]}], 'nextPageToken': 'tok-page-2'}))\n"
             "    else:\n"
-            "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '7500'}}]}]}))\n",
+            "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '1200'}}]}]}))\n",
             encoding="utf-8",
         )
         (mon_bin / "curl").chmod(0o755)
@@ -1580,6 +1580,8 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
             cwd=mon_dir, env=mon_env, capture_output=True, text=True, check=False,
         )
         assert ceil_ok.returncode == 0, ceil_ok.stdout + ceil_ok.stderr
+        # The highest count is on the first page: a read that kept only the
+        # last page would print 1200.
         assert ceil_ok.stdout.strip() == "7500"
 
     # R10 / Finding 10: every read block in Step 5 and Step 6 must exit nonzero
