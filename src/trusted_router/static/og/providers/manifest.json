@@ -397,10 +397,10 @@
   },
   "greenference": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 8,
     "name": "Greenference",
     "privacy": "Zero retention",
-    "route_count": 9,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "greenference"
   },
