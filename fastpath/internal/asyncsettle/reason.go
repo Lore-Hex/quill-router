@@ -44,6 +44,7 @@ const (
 	// ReasonUnrecordable: the settle's charge, usage, route or payload cannot
 	// be recorded as the auditor requires.
 	ReasonUnrecordable Reason = "unrecordable"
-	// ReasonRecordTooLarge: the encoded full record exceeds FullRecordMaxBytes.
+	// ReasonRecordTooLarge: the row's JSON exceeds collection or nesting
+	// limits, or the encoded full record exceeds FullRecordMaxBytes.
 	ReasonRecordTooLarge Reason = "record_too_large"
 )
