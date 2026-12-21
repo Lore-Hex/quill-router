@@ -204,6 +204,9 @@ func privateTierBasis(candidates []Candidate) bool {
 // inputExcludesCache is provider_contracts.provider_input_excludes_cache
 // over its two keys: the provider slug, and the model id for a reseller.
 func inputExcludesCache(provider, model string) bool {
+	if provider == "azure" && (model == "anthropic/claude-opus-5.6" || model == "anthropic/claude-sonnet-5.6") {
+		return true
+	}
 	return slices.Contains(cacheExclusiveInputProviders, provider) ||
 		(slices.Contains(cacheExclusiveInputResellers, provider) &&
 			strings.HasPrefix(model, cacheExclusiveInputPublisherPrefix))

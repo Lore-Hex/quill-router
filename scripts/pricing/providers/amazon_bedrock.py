@@ -237,6 +237,12 @@ def fetch() -> ProviderPricingResult:
     # as the similarly named Mantle model. Exact Runtime rows replace that alias.
     prices.update(runtime.fetch_runtime_prices())
     rows.update(runtime.fetch_runtime_rows(key))
+    # Even a held US profile in the serving manifest must be in the reviewed
+    # gateway table. Report the staged inventory without publishing or probing it.
+    staged = sorted(runtime.PENDING_PROFILES.keys() & rows.keys() & prices.keys())
+    for model in runtime.PENDING_PROFILES:
+        rows.pop(model, None)
+        prices.pop(model, None)
     checked = sorted(models_requiring_canary(MANIFEST_PATH, set(prices)) | set(runtime.PROFILES))
     with ThreadPoolExecutor(max_workers=4) as pool:
         outcomes = list(pool.map(lambda model: runtime.probe_runtime(key, model) if model in runtime.PROFILES else probe_openai_chat(
@@ -251,7 +257,8 @@ def fetch() -> ProviderPricingResult:
     UPSTREAM_ID_MAP.update({model: row["upstream_id"] for model, row in rows.items()})
     _DISCOVERED_ROWS = rows
     return ProviderPricingResult(slug=SLUG, prices=prices, source="api", fetched_url=PRICING_URL,
-        notes=[f"{len(prices)} exact-priced models; {len(healthy)}/{len(checked)} canaries passed"])
+        notes=[f"{len(prices)} exact-priced models; {len(healthy)}/{len(checked)} canaries passed",
+               f"Runtime models priced but awaiting admission: {staged}"])
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:

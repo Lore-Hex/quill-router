@@ -100,15 +100,16 @@ type Lease struct {
 	storedChunks bool
 
 	// Applied and not yet committed.
-	dirty      bool
-	money      []store.MoneyOp
-	won        []store.Winner
-	put        map[string]bool
-	boundary   *store.Boundary
-	listedSeq  *int64
-	fault      *int64
-	putChunks  []store.Chunk
-	dropChunks bool
+	dirty          bool
+	money          []store.MoneyOp
+	won            []store.Winner
+	put            map[string]bool
+	boundary       *store.Boundary
+	listedSeq      *int64
+	fault          *int64
+	putChunks      []store.Chunk
+	dropChunks     bool
+	drainSettleSeq drainSeqCounts
 
 	// Preflight budgets (defaulting to store.Max* in Load).
 	maxPackBytes       int
@@ -987,6 +988,13 @@ func (l *Lease) ApplyRow(row store.DrainRow) error {
 	if err := l.preflight(cost); err != nil {
 		return err
 	}
+	if row.Kind == "settle" {
+		var seq int64
+		if h := l.holds[row.AuthorizationID]; h != nil && h.row.SnapshotSeq.Valid {
+			seq = h.row.SnapshotSeq.Int64
+		}
+		l.drainSettleSeq.record(seq)
+	}
 	l.winners[row.AuthorizationID] = true
 	l.appendWinner(w, wLen)
 	l.book(row.Charge, 0)
@@ -1060,6 +1068,7 @@ func (l *Lease) Committed(got store.CommitResult) error {
 	l.storedChunks = (l.storedChunks && !l.dropChunks) || len(l.putChunks) > 0
 	l.dirty, l.money, l.won, l.put, l.boundary, l.listedSeq, l.fault = false, nil, nil, map[string]bool{}, nil, nil, nil
 	l.putChunks, l.dropChunks = nil, false
+	l.drainSettleSeq = drainSeqCounts{}
 	l.wonBytes, l.putBytes, l.chunkBytes, l.winDeleteBytes = 0, 0, 0, 0
 	l.hasBookWrite, l.returnOps = false, 0
 	return nil

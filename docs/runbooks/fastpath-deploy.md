@@ -492,6 +492,1018 @@ one-line change merged and applied; the balancer takes it at once. Keep
 the shadow's comparison counts from before the step apart from those
 after it.
 
+## Raising the settle route weight
+
+`fastpath_edge_settle_weight` (`infra/fastpath_edge_backend.tf`) is the
+share, in percent, of the enclave's unversioned `/internal/gateway/settle`
+calls that the control load balancer sends through `tr-fastpath-edge-backend`.
+The remainder stays on `trusted-router-control-terminal-c1-backend`, never on
+the multi-region `trusted-router-control-backend`, because only some regions
+accept `async-v1`. `/v1/internal/gateway/settle`, both heartbeats, and both
+refunds stay on the plain `trusted-router-control-terminal-c1-backend` rule.
+Both sides of the split serve from `us-central1`, so raising this weight
+moves no settle across regions.
+
+Follow step 10 of `docs/design/fast-admission-terminals.md` (section 5.1 and
+section 8) in strict order. Do not raise `fastpath_edge_settle_weight` above
+`0` until steps 1 through 4 are complete.
+
+The step comes as two changes, and the second is not merged before the first
+has rolled out, since each rolls out by itself as soon as it is merged
+(`deploy-production.yml` for the routers and the scripts, `infra-apply.yml`
+for `infra/`, whatever else has or has not happened):
+
+1. Everything but the route: Go (steps 1 and 3 below), the router's policy
+   fields (step 2), which publish nothing until their setting is on, and what
+   watches the route (step 4, up to "Before applying"): the watchdog, the URL
+   map script, the 5xx gate, the alert, and both backends' request logs kept
+   in full for what fails. These read the map as it is today and as it will
+   be.
+2. The route itself, at weight 0 (`infra/control_lb_url_map.tf` and
+   `fastpath_edge_settle_weight`; the rest of step 4). Merged only once the
+   first change's deploy has ended in every region, its alert has been
+   reconciled and its infra applied: the route's 24 s holds for every settle
+   from its apply on, also at weight 0, and nothing before the first change
+   pages or fails a deploy for a settle that the balancer cut off there.
+
+### 1. Go on every node
+
+Pin and roll out the Go release that accepts `fastpath_edge_settles` in the
+signed edge policy, prices marked settles beside Python, and raises
+`Stopping` (`fastpath/internal/service/service.go`) past the 24 s settle
+route timeout. Use "Pinning a release" and "Taking a pinned release" below,
+one node at a time, with the other serving.
+
+Before starting:
+
+- Verify the release's `SHA256SUMS` and `fastpath` digests in
+  `gs://tr-fastpath-releases-quill-cloud-proxy/fastpath/COMMIT/`.
+- Confirm every serving node reports `HEALTHY`:
+
+  ```bash
+  gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy
+  ```
+
+After each node rolls:
+
+- Confirm `/opt/fastpath/release` names the pinned commit and the running
+  process matches `/opt/fastpath/fastpath`:
+
+  ```bash
+  cat /opt/fastpath/release
+  sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe /opt/fastpath/fastpath
+  ```
+
+- Confirm the node serves and the balancer sees it `HEALTHY`:
+
+  ```bash
+  fastpathctl -database projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router node ADDRESS
+  gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy
+  ```
+
+### 2. The router's policy fields
+
+Deploy the control-plane change (`scripts/deploy/rollout.sh` via
+`.github/workflows/deploy-production.yml`) that turns on
+`TR_FASTPATH_EDGE_SETTLES=true` (leaving `TR_FASTPATH_EDGE_SETTLE_WORKSPACES`
+empty and `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` so Go only compares beside
+Python during step 10) and stops tying `decide_route` to hosted decide.
+
+Before deploying:
+
+- Confirm step 1 is complete on every fast-path node. The edge policy parser
+  refuses unknown fields, so publishing `fastpath_edge_settles` before every
+  node runs the reader release breaks policy refreshes on older nodes.
+
+After deploying:
+
+- Confirm every region serves the new `trusted-router` revision:
+
+  ```bash
+  gcloud run services describe trusted-router --region=REGION --project=quill-cloud-proxy --format='value(status.traffic)'
+  ```
+
+- Confirm clean policy polls on the nodes (`fastpath_journal` has no policy
+  parse errors) and no open `TR Fast path` alert.
+
+### 3. Every node stops after its requests
+
+A settle may take 24 s, so a node that stops waits longer than that for its requests
+(`Stopping`), its unit for longer than that (`TimeoutStopSec`), and the balancer
+drains it for as long. A running node keeps the startup script it was made with
+(`ignore_changes = [metadata_startup_script]` in `infra/fastpath.tf`), so the unit's
+part came with the nodes made for step 8 (19 and 20). Confirm it on each node that
+serves, and replace one that says less, as 17 and 18 were:
+
+```bash
+systemctl show fastpath -p TimeoutStopUSec
+gcloud compute backend-services describe tr-fastpath-edge-backend --global --project=quill-cloud-proxy --format='value(connectionDraining.drainingTimeoutSec)'
+```
+
+Both are a minute (`1min`, `60`).
+
+### 4. The watchdog, the URL map script, alerts, and the zero-weight route
+
+Deploy the control-plane scripts that read the split route and edge settle
+5xx before applying the split URL map:
+
+- `scripts/deploy/watchdog.py` (reads both sides of the settle split in
+  `us-central1` from the live URL map and `infra/`).
+- `scripts/deploy/service_surface_url_map.py` (preserves the live settle
+  split pair verbatim once applied while still accepting the six-path plain
+  rule between merge and apply).
+- `scripts/deploy/assert_no_billing_5xx.sh` and
+  `scripts/deploy/billing_5xx_lease_headroom.py` (count edge-originated and
+  balancer-originated settle 5xx on `tr-fastpath-edge-backend`, excluding
+  Cloud Run 5xx passed on by the edge).
+- `scripts/deploy/gateway-alerts/billing-5xx.yaml` (reconciled live via
+  `bash scripts/deploy/gateway_reliability.sh --apply` or
+  `.github/workflows/gateway-reliability.yml`).
+
+Before applying the zero-weight route in `infra/control_lb_url_map.tf`:
+
+- Confirm `fastpath_edge_settle_weight = 0` in `infra/fastpath_edge_backend.tf`
+  and `terminal_c1_route_enabled = true` in `infra/control_terminal_backend.tf`.
+- Confirm `"TR Gateway: billing path 5xx"` has been reconciled with the
+  `tr-fastpath-edge-backend` settle clause.
+- Check live Cloud Armor 429s and per-IP request rates on
+  `tr-fastpath-edge-backend` against the 12,000 requests/min per-IP limit
+  (`google_compute_security_policy.legacy_edge`, rule 1150 in
+  `infra/cloud_armor.tf`):
+
+  ```bash
+  gcloud logging read \
+    'resource.type="http_load_balancer" AND resource.labels.backend_service_name="tr-fastpath-edge-backend" AND httpRequest.status=429' \
+    --project=quill-cloud-proxy --freshness=1h --limit=50 \
+    --format='table(timestamp,httpRequest.remoteIp,httpRequest.requestUrl,jsonPayload.statusDetails)'
+  ```
+
+After `infra-apply.yml` applies the route (plan: `0 to add, 1 to change, 0 to destroy`
+on `google_compute_url_map.control`, removing `/internal/gateway/settle` from
+rule 4 and appending the weighted settle rule at index 7):
+
+- Read back the live URL map and confirm `/v1/internal/gateway/settle`, both
+  heartbeats, and both refunds stay on the plain
+  `trusted-router-control-terminal-c1-backend` rule, while
+  `/internal/gateway/settle` has `routeAction.timeout.seconds = 24` and
+  weights `100` on `trusted-router-control-terminal-c1-backend` and `0` on
+  `tr-fastpath-edge-backend` (never `trusted-router-control-backend`):
+
+  ```bash
+  gcloud compute url-maps describe trusted-router-control-map --global --project=quill-cloud-proxy --format=json
+  ```
+
+- Confirm zero balancer timeout (504 `backend_timeout`), other
+  balancer-generated 5xx, or edge 502 entries appear for
+  `/internal/gateway/settle` on either backend. At weight `0` all unversioned
+  settles still go to `trusted-router-control-terminal-c1-backend`, so reading
+  both backends catches a 24 s `backend_timeout` there too. A nonzero exit of
+  the read is a failed read; if 50 rows are returned, rerun in smaller windows
+  so nothing is cut off by the limit:
+
+  ```bash
+  gcloud logging read \
+    'resource.type="http_load_balancer" AND (resource.labels.backend_service_name="tr-fastpath-edge-backend" OR resource.labels.backend_service_name="trusted-router-control-terminal-c1-backend") AND httpRequest.status>=500 AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"' \
+    --project=quill-cloud-proxy --freshness=1h --limit=50 \
+    --format='table(timestamp,resource.labels.backend_service_name,httpRequest.status,jsonPayload.statusDetails,httpRequest.latency,trace)'
+  ```
+
+### 5. Steps of the weight
+
+Raise `fastpath_edge_settle_weight` (`infra/fastpath_edge_backend.tf`) one
+step at a time: `0 -> 1 -> 5 -> 50 -> 100`. Each step is a one-line change
+merged and applied through `.github/workflows/infra-apply.yml`, whose plan is
+`0 to add, 1 to change, 0 to destroy` on `google_compute_url_map.control`
+with the 24 s route timeout untouched.
+
+Before each step:
+
+- Confirm every node is `HEALTHY` in `tr-fastpath-edge-backend`.
+- Confirm no `"TR Gateway: billing path 5xx"`,
+  `"TR Gateway: settle 503 not marked retryable"`, or `"TR Fast path"` alert
+  is open.
+- Confirm that the step leaves room under the edge's request ceiling. Cloud
+  Armor throttles one source past 12,000 requests a minute on
+  `tr-fastpath-edge-backend` (rule 1150 in `infra/cloud_armor.tf`), and at
+  weight 100 a source's settles are added to its authorizes there. The
+  balancer's metrics do not tell paths or sources apart, so the check is of
+  more than is needed: the busiest minute of the last day, of every request
+  to either backend from every source, is under half the ceiling:
+
+  ```bash
+  (
+    umask 077
+    work="$(mktemp -d)" || exit 1
+    trap 'rm -rf "$work"' EXIT
+    (set -o pipefail; gcloud auth print-access-token > "$work/token.txt") || exit 1
+    test -s "$work/token.txt" || exit 1
+    token="$(tr -d '\r\n' < "$work/token.txt")" || exit 1
+    test -n "$token" || exit 1
+    start_time="$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
+    end_time="$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
+    : > "$work/ceiling_pages.jsonl"
+    page_token=""
+    while :; do
+      page_args=()
+      if [ -n "$page_token" ]; then
+        page_args=(--data-urlencode "pageToken=${page_token}")
+      fi
+      (set -o pipefail; curl -fsS -G -H "Authorization: Bearer ${token}" \
+        https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+        --data-urlencode 'filter=metric.type="loadbalancing.googleapis.com/https/backend_request_count" AND resource.labels.backend_target_name=one_of("tr-fastpath-edge-backend","trusted-router-control-terminal-c1-backend")' \
+        --data-urlencode "interval.startTime=${start_time}" \
+        --data-urlencode "interval.endTime=${end_time}" \
+        --data-urlencode 'aggregation.alignmentPeriod=60s' \
+        --data-urlencode 'aggregation.perSeriesAligner=ALIGN_SUM' \
+        --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
+        ${page_args[@]+"${page_args[@]}"} > "$work/page.json") || exit 1
+      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object")' "$work/page.json" >/dev/null) || exit 1
+      (set -o pipefail; jq -c '.' "$work/page.json" >> "$work/ceiling_pages.jsonl") || exit 1
+      page_token="$(jq -r '.nextPageToken // empty' "$work/page.json")" || exit 1
+      [ -n "$page_token" ] || break
+    done
+    (set -o pipefail; jq -s '[.[].timeSeries[]?.points[].value.int64Value | tonumber] | max' "$work/ceiling_pages.jsonl") || exit 1
+  ) || exit 1
+  ```
+
+  A nonzero exit is a failed read. Each Monitoring page must exit 0 and carry
+  one JSON object (an empty body or any other JSON value fails the read before
+  any page is added). It prints one number, under 6,000. At or above 6,000,
+  the ramp stops: do not raise the weight.
+
+Hold weight `0` for an hour (at weight `0`, zero settles go through the edge,
+so neither the 1,000 settles nor the latency gate is read at weight `0`),
+and hold each positive step (`1`, `5`, `50`, `100`) for an hour and 1,000
+settles through the edge: the sum, over the nodes, of what `arrived` grew by
+in their `fastpath edge settles total:` lines of the hour. Then read the gates
+of that hour. The balancer's metrics are of a whole backend, and the edge's
+backend has the authorizes too, so each gate is read from the two backends'
+request logs, by the path. Both logs keep every answer of 400 or more, every
+call of a second or longer and every answer that the backend did not send, and
+a tenth of the quick successes (`infra/logging_sampling.tf`). With `BACKEND`
+each of `tr-fastpath-edge-backend` and
+`trusted-router-control-terminal-c1-backend`, and the hour's start in place of
+the time:
+
+```bash
+(set -o pipefail; gcloud logging read 'resource.type="http_load_balancer"
+  AND resource.labels.backend_service_name="BACKEND"
+  AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"
+  AND timestamp>="2026-12-22T10:00:00Z" AND timestamp<"2026-12-22T11:00:00Z"' \
+  --project=quill-cloud-proxy --limit=100000 --format=json > hour.json) || exit 1
+(set -o pipefail; jq '[.[] | {s: .httpRequest.status, l: (.httpRequest.latency | rtrimstr("s") | tonumber), d: .jsonPayload.statusDetails}]
+  | length as $rows
+  | ([.[] | select(.s < 400 and .l < 1) | .l] | sort) as $quick
+  | {rows: $rows,
+     truncated: ($rows >= 100000),
+     failed: [.[] | select(.s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
+     throttled: ([.[] | select(.s == 429)] | length),
+     slow: ([.[] | select(.l >= 1)] | length),
+     all: (10 * ($quick | length) + ([.[] | select(.s >= 400 or .l >= 1)] | length)),
+     quick_median_ms: (if ($quick | length) > 0 then ($quick[($quick | length) / 2 | floor] * 1000 | round) else null end)}
+  | if .truncated then ((. | tojson) + "\n" | halt_error(1)) else . end' hour.json) || exit 1
+```
+
+A nonzero exit of the read is a failed read. Check that `rows` is strictly
+under 100,000 (`truncated: false`): an hour that returns its limit of 100,000
+entries fails and is incomplete. When an hour is truncated, read that hour
+again in smaller disjoint windows in a fresh directory made for that backend
+and hour (`mktemp -d`), so window files from one backend or hour never mix
+with another's. Set `BACKEND` to that backend and `WINDOWS` to its disjoint
+`START,END` spans, repeating with smaller spans until no window reaches
+100,000 rows, and compute the hour's `quick_median_ms`, `slow`, `all`,
+`failed`, and `throttled` from the underlying entries of that directory's
+windows only, not from the windows' individual medians:
+
+```bash
+(
+  win_dir="$(mktemp -d)" || exit 1
+  trap 'rm -rf "$win_dir"' EXIT
+  i=0
+  for span in ${WINDOWS:-2026-12-22T10:00:00Z,2026-12-22T10:30:00Z 2026-12-22T10:30:00Z,2026-12-22T11:00:00Z}; do
+    i=$((i + 1))
+    w_start="${span%,*}"
+    w_end="${span#*,}"
+    [ -n "$w_start" ] && [ -n "$w_end" ] && [ "$w_start" != "$span" ] || exit 1
+    (set -o pipefail; gcloud logging read "resource.type=\"http_load_balancer\"
+      AND resource.labels.backend_service_name=\"${BACKEND:-BACKEND}\"
+      AND httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?\$\"
+      AND timestamp>=\"${w_start}\" AND timestamp<\"${w_end}\"" \
+      --project=quill-cloud-proxy --limit=100000 --format=json > "${win_dir}/window-${i}.json") || exit 1
+    (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "array")' "${win_dir}/window-${i}.json" >/dev/null) || exit 1
+  done
+  (set -o pipefail; jq -s '
+    if length == 0 or any(.[]; length >= 100000) then ("truncated window\n" | halt_error(1)) else add end
+    | [.[] | {s: .httpRequest.status, l: (.httpRequest.latency | rtrimstr("s") | tonumber), d: .jsonPayload.statusDetails}]
+    | length as $rows
+    | ([.[] | select(.s < 400 and .l < 1) | .l] | sort) as $quick
+    | {rows: $rows,
+       failed: [.[] | select(.s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
+       throttled: ([.[] | select(.s == 429)] | length),
+       slow: ([.[] | select(.l >= 1)] | length),
+       all: (10 * ($quick | length) + ([.[] | select(.s >= 400 or .l >= 1)] | length)),
+       quick_median_ms: (if ($quick | length) > 0 then ($quick[($quick | length) / 2 | floor] * 1000 | round) else null end)}' "${win_dir}"/window-*.json) || exit 1
+) || exit 1
+```
+
+Only once no window reaches the limit are `failed`, `throttled`, and `slow`
+exact. `all` is an estimate, ten for each quick success that the log kept, and
+`quick_median_ms` is the median of all those quick-success latencies across
+the hour.
+
+- Hard: on the edge's backend `failed` has nothing but 503s with
+  `response_sent_by_backend` (Python's own, which the 503 alerts read), and
+  `throttled` is 0; on the other backend `failed` has nothing that the
+  backend did not send (a 504 `backend_timeout` there is the route's 24 s).
+- Latency: at weight `0` no settle goes through the edge, so the latency gate
+  is not read at weight `0`; like the 1,000 settles, it is read from the first
+  positive weight (`1`, `5`, `50`, `100`). From weight `1` on, the edge's
+  `quick_median_ms` is within 1.2 times the other backend's, and its `slow`
+  over its `all` within 1.5 times the other's (with none slow on the other
+  side, at most one in a thousand). At `100` the other backend carries no
+  unversioned settle, so compare with the hour at `50`.
+- Traffic and health: the edge's `all` over both backends' is about the
+  weight; every node stays `HEALTHY`; and no `TR Fast path` alert fires.
+- The comparison: no `fastpath.settle_differs` line on either node.
+
+The comparison's counted day is a day at `100`, since a settle that does not
+pass the edge is not compared. It is read no sooner than ten minutes after its
+end, from two things, with the day's own times in place of these. A nonzero
+exit of any read below is a failed read and must not be treated as whole.
+
+What the nodes said, from ten minutes before the day to ten minutes after it:
+each node's totals since its process started (`fastpath edge settles total:`),
+and the line of each settle that was counted apart or that differs, each line
+carrying its node's name first and its log timestamp second:
+
+```bash
+(set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+  AND labels."unit"="fastpath.service"
+  AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE:"fastpath.settle_apart" OR jsonPayload.MESSAGE:"fastpath.settle_differs")
+  AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \
+  --project=quill-cloud-proxy --limit=1000000 \
+  --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log) || exit 1
+```
+
+And which node served a settle within the day, and when, by the balancer's log
+and by nothing that a node says of itself. That log has the address that a
+request went to, so the nodes' addresses are read first:
+
+```bash
+(set -o pipefail; gcloud compute instances list --project=quill-cloud-proxy --filter='name~"^tr-fastpath-[0-9]+$"' \
+  --format='value(networkInterfaces[0].networkIP,name)' > nodes.txt) || exit 1
+(set -o pipefail; gcloud logging read 'resource.type="http_load_balancer"
+  AND resource.labels.backend_service_name="tr-fastpath-edge-backend"
+  AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"
+  AND httpRequest.serverIp:*
+  AND timestamp>="2026-12-23T00:00:00Z" AND timestamp<"2026-12-24T00:00:00Z"' \
+  --project=quill-cloud-proxy --limit=1000000 --format='value(httpRequest.serverIp,timestamp)' > served_raw.txt) || exit 1
+(set -o pipefail; awk -F'\t' 'FILENAME == ARGV[1] { node[$1] = $2; known++; next }
+    !($1 in node) { print "no node has " $1 ", which served at " $2 > "/dev/stderr"; bad = 1; next }
+    { print node[$1], $2 }
+    END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt served_raw.txt > served.txt) || exit 1
+```
+
+The second read keeps a tenth of the quick successes, as the gates above say,
+so `served.txt` is a sample of the day's settles and not all of them. An
+address that no node has ends the command with an error, and so does a list
+with no node: a node was made or removed since the day began, and such a day
+is not read by this text, so the gate takes a later day. Each read is whole
+only if its command exited 0 and it ended under its limit:
+
+```bash
+test "$(wc -l < settles.log)" -lt 1000000 && test "$(wc -l < served.txt)" -lt 1000000 && echo whole
+```
+
+One that is not is read again in parts of the day, and the parts put together.
+Then run `comparison_day.py`, passing `--earlier N` for each earlier counted
+day's `compared` count (repeatable, up to seven; omit `--earlier` only on the
+first counted day when no earlier counted day exists):
+
+```bash
+python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:00Z \
+  --served served.txt --apart apart.txt --earlier 2000 --earlier 2400 settles.log
+```
+
+It exits 0 only if every settle that arrived has its end, none differs, failed,
+answered, asked, or hit `passed.no_rules`, each that was counted apart has its
+line, every node that served within the day reported within ten minutes of
+serving, and `compared` is at least `least` (the larger of 1,000 and half the
+mean of the `--earlier` days). `apart.txt` has the authorization of each settle
+that was counted apart. It names a process whose totals stop without `last=1`:
+see in the node's journal what ended it, and if that was no settle's doing, say
+so with `--explained PROCESS`.
+
+Before turning answers on in step 11, also reconcile every marked settle the
+lease says won against its winning origin on `tr_gateway_authorization` and the
+edge's pass-through counts (`docs/design/fast-admission-terminals.md`, section 8,
+step 10). Every command below must exit 0 (a nonzero exit is a failed read),
+and every Spanner read uses `--priority=low` on a named index or primary key:
+
+1. Confirm no pending winner pack from the day remains and
+   `tr_lease_quarantine` has no quarantined settle. A pack in
+   `tr_lease_winners` does not record when it was won, and every pack of the
+   day that is not done is among those pending after the day's end. Run the
+   first command once after the day's end to page every pending pack's key
+   `(workspace_id, lease_id, commit_version)` through index
+   `tr_lease_winners_by_work` (following each page that returned its limit
+   with the next) and write those keys to `pending_packs.json`:
+
+   ```bash
+   python3 - <<'PY' || exit 1
+   import json, os, re, subprocess
+
+   ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+   PAGE = 500
+
+   def run_sql(sql: str) -> list[dict[str, object]]:
+       out = subprocess.run(
+           [
+               "gcloud", "spanner", "databases", "execute-sql", "trusted-router",
+               "--instance=trusted-router-nam6", "--project=quill-cloud-proxy",
+               "--priority=low", "--timeout=15s", "--format=json", f"--sql={sql}",
+           ],
+           check=True, capture_output=True, text=True,
+       ).stdout
+       data = json.loads(out) if out.strip() else {}
+       if "rows" not in data:
+           return []
+       cols = [f["name"] for f in data["metadata"]["rowType"]["fields"]]
+       return [dict(zip(cols, row, strict=True)) for row in data["rows"]]
+
+   keys: list[list[object]] = []
+   cursor: tuple[str, str, int] | None = None
+   while True:
+       if cursor is None:
+           where = "work_done_at IS NULL"
+       else:
+           ws, lease, ver = cursor
+           where = (
+               "work_done_at IS NULL "
+               f"AND (workspace_id > '{ws}' OR (workspace_id = '{ws}' "
+               f"AND (lease_id > '{lease}' OR (lease_id = '{lease}' AND commit_version > {ver}))))"
+           )
+       rows = run_sql(
+           "SELECT workspace_id, lease_id, commit_version "
+           "FROM tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work} "
+           f"WHERE {where} "
+           "ORDER BY workspace_id, lease_id, commit_version "
+           f"LIMIT {PAGE}"
+       )
+       for row in rows:
+           ws = str(row["workspace_id"])
+           lease = str(row["lease_id"])
+           ver = int(str(row["commit_version"]))
+           if not ID_RE.fullmatch(ws) or not ID_RE.fullmatch(lease):
+               raise SystemExit(f"invalid pending pack key: {(ws, lease, ver)!r}")
+           keys.append([ws, lease, ver])
+       if len(rows) < PAGE:
+           break
+       cursor = (str(keys[-1][0]), str(keys[-1][1]), int(str(keys[-1][2])))
+
+   with open("pending_packs.json.tmp", "w", encoding="utf-8") as handle:
+       json.dump(keys, handle, indent=2)
+   os.replace("pending_packs.json.tmp", "pending_packs.json")
+   print(json.dumps({"pending_snapshot": len(keys)}))
+   PY
+   ```
+
+   Then run the second command until it exits 0: it reads every key in
+   `pending_packs.json` again by primary key `(workspace_id, lease_id, commit_version)`
+   until each has `work_done_at` set, and confirms `tr_lease_quarantine` (via
+   primary key `authorization_id`) is empty. Only then is no pack of the day
+   pending; any quarantined settle holds step 11 until resolved. When the
+   command exits 0, write down `wait_ended_at` as `T` for step 2. It is two
+   minutes after the later of the database's time when the wait ended and the
+   last `work_done_at` it read, in the same format as `DAY_START`:
+   `work_done_at` is written by another machine's clock, and the two minutes
+   are for clocks that differ, so a pack that finished before the wait ended
+   is not left out of step 2:
+
+   ```bash
+   python3 - <<'PY' || exit 1
+   import datetime as dt, json, re, subprocess
+
+   ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+   TS_RE = re.compile(
+       r"^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z$"
+   )
+   EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+   CHUNK = 50
+
+   def parse_ts_ns(raw: object) -> int | None:
+       if not isinstance(raw, str):
+           return None
+       m = TS_RE.fullmatch(raw)
+       if not m:
+           return None
+       date_part, time_part, frac = m.groups()
+       try:
+           base = dt.datetime.fromisoformat(f"{date_part}T{time_part}+00:00")
+       except ValueError:
+           return None
+       if base.year < 1970:
+           return None
+       delta = base - EPOCH
+       return (delta.days * 86400 + delta.seconds) * 1_000_000_000 + int((frac or "").ljust(9, "0"), 10)
+
+   def ceil_utc(ns: int) -> str:
+       secs, rem = divmod(ns, 1_000_000_000)
+       if rem:
+           secs += 1
+       return (EPOCH + dt.timedelta(seconds=secs)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+   def run_sql(sql: str) -> list[dict[str, object]]:
+       out = subprocess.run(
+           [
+               "gcloud", "spanner", "databases", "execute-sql", "trusted-router",
+               "--instance=trusted-router-nam6", "--project=quill-cloud-proxy",
+               "--priority=low", "--timeout=15s", "--format=json", f"--sql={sql}",
+           ],
+           check=True, capture_output=True, text=True,
+       ).stdout
+       data = json.loads(out) if out.strip() else {}
+       if "rows" not in data:
+           return []
+       cols = [f["name"] for f in data["metadata"]["rowType"]["fields"]]
+       return [dict(zip(cols, row, strict=True)) for row in data["rows"]]
+
+   with open("pending_packs.json", encoding="utf-8") as handle:
+       raw_keys = json.load(handle)
+   keys: list[tuple[str, str, int]] = []
+   for item in raw_keys:
+       ws, lease, ver = str(item[0]), str(item[1]), int(str(item[2]))
+       if not ID_RE.fullmatch(ws) or not ID_RE.fullmatch(lease):
+           raise SystemExit(f"invalid key in pending_packs.json: {item!r}")
+       keys.append((ws, lease, ver))
+
+   done: set[tuple[str, str, int]] = set()
+   max_done_ns = 0
+   for i in range(0, len(keys), CHUNK):
+       batch = keys[i : i + CHUNK]
+       pred = " OR ".join(
+           f"(workspace_id = '{ws}' AND lease_id = '{lease}' AND commit_version = {ver})"
+           for ws, lease, ver in batch
+       )
+       rows = run_sql(
+           "SELECT workspace_id, lease_id, commit_version, work_done_at "
+           f"FROM tr_lease_winners WHERE {pred}"
+       )
+       for row in rows:
+           done_at = row.get("work_done_at")
+           if done_at:
+               done_ns = parse_ts_ns(done_at)
+               if done_ns is None:
+                   raise SystemExit(f"unreadable work_done_at: {done_at!r}")
+               if done_ns > max_done_ns:
+                   max_done_ns = done_ns
+               done.add((str(row["workspace_id"]), str(row["lease_id"]), int(str(row["commit_version"]))))
+
+   still_pending = [list(k) for k in keys if k not in done]
+   quarantined = run_sql(
+       "SELECT authorization_id, reason, quarantined_at "
+       "FROM tr_lease_quarantine ORDER BY authorization_id LIMIT 100"
+   )
+   now_rows = run_sql("SELECT CURRENT_TIMESTAMP() AS now")
+   now_ns = parse_ts_ns(now_rows[0].get("now")) if len(now_rows) == 1 else None
+   if now_ns is None:
+       raise SystemExit("unreadable database time")
+   SKEW_NS = 120 * 1_000_000_000
+   wait_ended_at = None if (still_pending or quarantined) else ceil_utc(max(now_ns, max_done_ns) + SKEW_NS)
+   print(json.dumps({
+       "checked": len(keys),
+       "still_pending": len(still_pending),
+       "pending_sample": still_pending[:10],
+       "quarantined": len(quarantined),
+       "quarantined_sample": quarantined[:10],
+       "wait_ended_at": wait_ended_at,
+   }, indent=2))
+   raise SystemExit(1 if (still_pending or quarantined) else 0)
+   PY
+   ```
+
+2. After step 1's wait finishes and you record `T`, read every finished winner
+   pack with `work_done_at >= DAY_START - 120s AND work_done_at <= T` from
+   `tr_lease_winners` via index `tr_lease_winners_by_work` (in keyset pages
+   ordered by `(work_done_at, workspace_id, lease_id, commit_version)`). `T`
+   bounds the read so the paging loop terminates even while new packs go on
+   finishing, and every one of the day's own winners already finished before
+   `T` (step 1). The read starts two minutes before `DAY_START` so that it has
+   every settle of the early band below: a winner's work is done after its
+   settle was acked, and the second minute is for clocks that differ.
+   Integrity checks run over every winner read up to `T`,
+   including winners from just before or after the day: any second winner for
+   the same authorization in any pack (whatever the two origins are), any
+   settle winner with no readable `work.acked`, any missing row, any wrong
+   mark or unsettled marked row, any `edge` origin, any row origin not
+   matching the pack origin, and any unmarked row carrying `settle_origins`
+   are faults. Counts use only the day's settles, decided by each settle
+   winner's `acked` time (`work.acked` in the pack: when Pub/Sub acknowledged
+   the settle's full record, which comes before the edge compares the settle;
+   every settle winner carries it): the day's settles are those with
+   `DAY_START <= acked < DAY_END`. Settles acked within 60 seconds before
+   `DAY_END` (`DAY_END - 60s <= acked < DAY_END`) may be compared after the
+   day ends, and settles acked within 60 seconds before `DAY_START`
+   (`DAY_START - 60s <= acked < DAY_START`) may be compared within it; both
+   bands are printed apart by origin (`late_band`, `early_band`) and for
+   unmarked settles (`unmarked_late_band`, `unmarked_early_band`). Then read
+   every settle winner's row and every authorization in `apart.txt` by primary
+   key from `tr_gateway_authorization` in bounded batches of 500:
+
+   ```bash
+   DAY_START=2026-12-23T00:00:00Z DAY_END=2026-12-24T00:00:00Z T=2026-12-24T00:15:00Z python3 - <<'PY' || exit 1
+   import datetime as dt, json, os, re, subprocess
+   from collections import Counter
+
+   ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+   TS_RE = re.compile(
+       r"^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z$"
+   )
+   EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+   DAY_NS = 86_400 * 1_000_000_000
+   BAND_NS = 60 * 1_000_000_000
+
+   def parse_ts_ns(raw: object) -> int | None:
+       if not isinstance(raw, str):
+           return None
+       m = TS_RE.fullmatch(raw)
+       if not m:
+           return None
+       date_part, time_part, frac = m.groups()
+       try:
+           base = dt.datetime.fromisoformat(f"{date_part}T{time_part}+00:00")
+       except ValueError:
+           return None
+       if base.year < 1970:
+           return None
+       delta = base - EPOCH
+       return (delta.days * 86400 + delta.seconds) * 1_000_000_000 + int((frac or "").ljust(9, "0"), 10)
+
+   DAY_START = os.environ["DAY_START"]
+   DAY_END = os.environ["DAY_END"]
+   T = os.environ["T"]
+   day_start_ns = parse_ts_ns(DAY_START)
+   day_end_ns = parse_ts_ns(DAY_END)
+   t_ns = parse_ts_ns(T)
+   if day_start_ns is None:
+       raise SystemExit(f"invalid DAY_START: {DAY_START!r}")
+   if day_end_ns is None or day_end_ns - day_start_ns != DAY_NS:
+       raise SystemExit(f"invalid DAY_END (must be DAY_START + 24h): {DAY_END!r}")
+   if t_ns is None or t_ns < day_end_ns:
+       raise SystemExit(f"invalid T (must be UTC at or after DAY_END): {T!r}")
+   early_start_ns = day_start_ns - BAND_NS
+   def fmt_ns(ns: int) -> str:
+       secs, frac = divmod(ns, 1_000_000_000)
+       base = (EPOCH + dt.timedelta(seconds=secs)).strftime("%Y-%m-%dT%H:%M:%S")
+       return f"{base}.{frac:09d}Z" if frac else f"{base}Z"
+
+   READ_START = fmt_ns(day_start_ns - 120 * 1_000_000_000)
+   late_start_ns = day_end_ns - BAND_NS
+   PAGE = 200
+   CHUNK = 500
+
+   def run_sql(sql: str) -> list[dict[str, object]]:
+       out = subprocess.run(
+           [
+               "gcloud", "spanner", "databases", "execute-sql", "trusted-router",
+               "--instance=trusted-router-nam6", "--project=quill-cloud-proxy",
+               "--priority=low", "--timeout=15s", "--format=json", f"--sql={sql}",
+           ],
+           check=True, capture_output=True, text=True,
+       ).stdout
+       data = json.loads(out) if out.strip() else {}
+       if "rows" not in data:
+           return []
+       cols = [f["name"] for f in data["metadata"]["rowType"]["fields"]]
+       return [dict(zip(cols, row, strict=True)) for row in data["rows"]]
+
+   seen_winners: dict[str, tuple[str, str]] = {}
+   winners: dict[str, tuple[str, int | None]] = {}
+   problems: list[str] = []
+   cursor: tuple[str, str, str, int] | None = None
+   while True:
+       if cursor is None:
+           where = (
+               f"work_done_at >= TIMESTAMP '{READ_START}' "
+               f"AND work_done_at <= TIMESTAMP '{T}'"
+           )
+       else:
+           at, ws, lease, ver = cursor
+           where = (
+               f"work_done_at >= TIMESTAMP '{at}' "
+               f"AND work_done_at <= TIMESTAMP '{T}' "
+               f"AND (work_done_at > TIMESTAMP '{at}' OR workspace_id > '{ws}' "
+               f"OR (workspace_id = '{ws}' AND (lease_id > '{lease}' "
+               f"OR (lease_id = '{lease}' AND commit_version > {ver}))))"
+           )
+       rows = run_sql(
+           "SELECT workspace_id, lease_id, commit_version, work_done_at, "
+           "SAFE_CONVERT_BYTES_TO_STRING(pack) AS pack_json "
+           "FROM tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work} "
+           f"WHERE {where} "
+           "ORDER BY work_done_at, workspace_id, lease_id, commit_version "
+           f"LIMIT {PAGE}"
+       )
+       for row in rows:
+           pack = json.loads(str(row["pack_json"]))
+           for w in pack["winners"]:
+               aid = str(w["a"])
+               if not ID_RE.fullmatch(aid):
+                   raise SystemExit(f"invalid authorization_id in pack: {aid!r}")
+               kind = str(w.get("kind") or "")
+               work = w.get("work") if isinstance(w.get("work"), dict) else {}
+               origin = str(work.get("origin") or "")
+               if aid in seen_winners:
+                   first_kind, first_origin = seen_winners[aid]
+                   problems.append(
+                       f"{aid}: duplicate winner (first {first_kind} origin {first_origin!r}, "
+                       f"second {kind} origin {origin!r})"
+                   )
+                   continue
+               seen_winners[aid] = (kind, origin)
+               if origin == "edge":
+                   problems.append(f"{aid}: unexpected edge origin in its pack during step 10 ({kind})")
+               if kind == "settle":
+                   acked_raw = work.get("acked")
+                   acked_ns = parse_ts_ns(acked_raw)
+                   if acked_ns is None:
+                       problems.append(f"{aid}: settle winner missing or unreadable acked ({acked_raw!r})")
+                   winners[aid] = (origin, acked_ns)
+       if len(rows) < PAGE:
+           break
+       last = rows[-1]
+       at_val = str(last["work_done_at"])
+       ws_val = str(last["workspace_id"])
+       lease_val = str(last["lease_id"])
+       ver_val = int(str(last["commit_version"]))
+       if parse_ts_ns(at_val) is None or not ID_RE.fullmatch(ws_val) or not ID_RE.fullmatch(lease_val):
+           raise SystemExit(f"invalid cursor row: {(at_val, ws_val, lease_val, ver_val)!r}")
+       cursor = (at_val, ws_val, lease_val, ver_val)
+
+   apart_ids: list[str] = []
+   if os.path.exists("apart.txt"):
+       for line in open("apart.txt", encoding="utf-8"):
+           aid = line.strip()
+           if aid and aid != "-":
+               if not ID_RE.fullmatch(aid):
+                   raise SystemExit(f"invalid authorization_id in apart.txt: {aid!r}")
+               apart_ids.append(aid)
+
+   all_ids = sorted(set(winners) | set(apart_ids))
+   auth_rows: dict[str, dict[str, object]] = {}
+   for i in range(0, len(all_ids), CHUNK):
+       batch = ", ".join(f"'{aid}'" for aid in all_ids[i : i + CHUNK])
+       for row in run_sql(
+           "SELECT authorization_id, lease_mark, settled, finalization_outcome, settle_origins "
+           f"FROM tr_gateway_authorization WHERE authorization_id IN ({batch})"
+       ):
+           auth_rows[str(row["authorization_id"])] = row
+
+   marked_by_origin: Counter[str] = Counter()
+   late_band: Counter[str] = Counter()
+   early_band: Counter[str] = Counter()
+   unmarked_winners = 0
+   unmarked_late_band = 0
+   unmarked_early_band = 0
+   out_of_day_winners = 0
+   for aid, (pack_origin, acked_ns) in sorted(winners.items()):
+       row = auth_rows.get(aid)
+       if row is None:
+           problems.append(f"{aid}: missing authorization row")
+           continue
+       mark = row.get("lease_mark")
+       origins = row.get("settle_origins") or []
+       if mark == "settle":
+           if row.get("settled") is not True or row.get("finalization_outcome") != "settled":
+               problems.append(f"{aid}: marked winner not settled ({row.get('settled')}, {row.get('finalization_outcome')})")
+           if not isinstance(origins, list) or not origins:
+               problems.append(f"{aid}: marked winner missing settle_origins")
+               continue
+           if "edge" in origins:
+               problems.append(f"{aid}: unexpected edge origin during step 10 ({origins})")
+           if not pack_origin or origins[0] != pack_origin:
+               problems.append(f"{aid}: row origin {origins[0]!r} != pack origin {pack_origin!r}")
+           if acked_ns is not None:
+               origin_key = str(origins[0])
+               if day_start_ns <= acked_ns < day_end_ns:
+                   marked_by_origin[origin_key] += 1
+                   if acked_ns >= late_start_ns:
+                       late_band[origin_key] += 1
+               else:
+                   out_of_day_winners += 1
+                   if early_start_ns <= acked_ns < day_start_ns:
+                       early_band[origin_key] += 1
+       else:
+           if origins:
+               problems.append(f"{aid}: unmarked row carries settle_origins {origins}")
+           if acked_ns is not None:
+               if day_start_ns <= acked_ns < day_end_ns:
+                   unmarked_winners += 1
+                   if acked_ns >= late_start_ns:
+                       unmarked_late_band += 1
+               else:
+                   out_of_day_winners += 1
+                   if early_start_ns <= acked_ns < day_start_ns:
+                       unmarked_early_band += 1
+
+   apart_summary: Counter[tuple[str, str, str]] = Counter()
+   for aid in apart_ids:
+       row = auth_rows.get(aid)
+       if row is None:
+           apart_summary[("missing", "-", "-")] += 1
+       else:
+           origins = row.get("settle_origins") or []
+           first_origin = str(origins[0]) if isinstance(origins, list) and origins else "-"
+           apart_summary[(str(row.get("lease_mark") or "unmarked"), str(row.get("finalization_outcome") or "open"), first_origin)] += 1
+
+   print(json.dumps({
+       "marked_winners_by_origin": dict(sorted(marked_by_origin.items())),
+       "late_band": dict(sorted(late_band.items())),
+       "early_band": dict(sorted(early_band.items())),
+       "unmarked_winners": unmarked_winners,
+       "unmarked_late_band": unmarked_late_band,
+       "unmarked_early_band": unmarked_early_band,
+       "out_of_day_winners": out_of_day_winners,
+       "apart_rows": {":".join(k): v for k, v in sorted(apart_summary.items())},
+       "problems": problems[:20],
+       "problem_count": len(problems),
+   }, indent=2))
+   raise SystemExit(1 if problems else 0)
+   PY
+   ```
+
+3. Read the edge's per-minute wire counts (`fastpath edge settles:`) for the
+   day from `fastpath_journal` (and confirm it exited 0 and ended under its
+   limit):
+
+   ```bash
+   (set -o pipefail; gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+     AND labels."unit"="fastpath.service"
+     AND jsonPayload.MESSAGE:"fastpath edge settles: arrived="
+     AND timestamp>="2026-12-23T00:00:00Z" AND timestamp<"2026-12-24T00:00:00Z"' \
+     --project=quill-cloud-proxy --limit=1000000 \
+     --format='value(jsonPayload.MESSAGE)' > edge_wires.log) || exit 1
+   test "$(wc -l < edge_wires.log)" -lt 1000000 || exit 1
+   echo whole
+   (set -o pipefail; python3 -c '
+   import collections, json, re, sys
+   wires = collections.Counter()
+   with open(sys.argv[1], encoding="utf-8") as handle:
+       for line in handle:
+           m = re.search(r"\bwires=(\{[^{}]*\})", line)
+           if m:
+               wires.update(json.loads(m.group(1)))
+   print(json.dumps(dict(sorted(wires.items())), indent=2))
+   ' edge_wires.log) || exit 1
+   ```
+
+   Reconcile `marked_winners_by_origin`, `late_band`, `early_band`, and
+   `unmarked_winners` (with `unmarked_late_band` and `unmarked_early_band`)
+   from step 2 against `comparison_day.py`'s `ends`, `apart_rows`, and the
+   edge's `wires`:
+   - `problem_count` must be `0` (no authorization has a second winner in any
+     pack read up to `T`, every settle winner has a readable `work.acked`,
+     every marked winner has a matching winning origin in `settle_origins[0]`,
+     never `edge`, and every unmarked row keeps no origin).
+   - Counts from step 2 include only the day's settles
+     (`DAY_START <= acked < DAY_END`), so next-day settles read before `T` are
+     checked for integrity without entering the day's counts. For each count,
+     the reconciliation holds when the day's count less its late band is at
+     most the edge's count, and the edge's count is at most the day's count
+     plus the early band
+     (`day_count - late_band <= edge_count <= day_count + early_band`).
+   - Marked winners with winning origin `async_v1`
+     (`marked_winners_by_origin["async_v1"]`, bounded by
+     `late_band["async_v1"]` and `early_band["async_v1"]`) must reconcile with
+     `comparison_day.py`'s `same` count plus marked `async_v1` settles the edge
+     passed through (`passed.*`, such as expired tickets) or counted apart
+     (`apart_rows`).
+   - Every other marked winner (`older`, `sync`, `drain`) must reconcile by
+     its winning origin on its row and the edge's pass-through counts
+     (`wires` for `older` and `sync`, and the settle drain for `drain`),
+     bounded by its own `late_band` and `early_band`.
+   - Unmarked winners (`lease_mark IS NULL`, `settle_origins IS NULL`,
+     `unmarked_winners` bounded by `unmarked_late_band` and
+     `unmarked_early_band`) must reconcile with why the edge passed them
+     through (`passed.not_marked` and other `passed.*` or non-`async_v1`
+     wires).
+
+Only once both `comparison_day.py` exits 0 and the marked-winner origin
+reconciliation holds go on to step 11 (`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and
+`TR_FASTPATH_EDGE_SETTLE_PERCENT` in `scripts/deploy/rollout.sh`).
+
+### 6. The way back
+
+To stop routing settles through the edge at any point:
+
+1. If step 11 has already enabled Go settle answers, clear
+   `TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and set
+   `TR_FASTPATH_EDGE_SETTLE_PERCENT=0` in `scripts/deploy/rollout.sh` and
+   deploy through `.github/workflows/deploy-production.yml`.
+2. Set `fastpath_edge_settle_weight = 0` in `infra/fastpath_edge_backend.tf`,
+   merge, and let `.github/workflows/infra-apply.yml` apply (`0 to add, 1 to
+   change, 0 to destroy` on `google_compute_url_map.control`). Because
+   `trusted-router-control-terminal-c1-backend` remains in the weighted rule
+   at weight `0` even when the edge is at `100`, setting
+   `fastpath_edge_settle_weight = 0` sends 100% of `/internal/gateway/settle`
+   straight back to `trusted-router-control-terminal-c1-backend` at once
+   without shifting any URL map rule index.
+3. Read back `gcloud compute url-maps describe trusted-router-control-map --global --project=quill-cloud-proxy --format=json`
+   to confirm weight `100` on `trusted-router-control-terminal-c1-backend`
+   and `0` on `tr-fastpath-edge-backend`, and verify `/internal/gateway/settle`
+   traffic on `tr-fastpath-edge-backend` drops to zero.
+
+That is all that is done in a hurry, and it leaves two things as they were:
+
+- **The policy still has `fastpath_edge_settles`, which a release from before
+  step 1 refuses.** Such a node keeps the policy that it holds and, once that
+  has expired, passes every request to Python. So before any node is given
+  such a release: set `TR_FASTPATH_EDGE_SETTLES=false` in
+  `scripts/deploy/rollout.sh` and deploy every region; confirm every region
+  serves 100% traffic on the new revision and wait until no instance of any
+  earlier revision remains (also compare the revision check in
+  "Backfilling `lease_id` and running the lease census", "1. The old-writer wait"):
+
+  ```bash
+  (
+    umask 077
+    work="$(mktemp -d)" || exit 1
+    trap 'rm -rf "$work"' EXIT
+    : > "$work/traffic.txt"
+    for region in us-central1 us-east4 europe-west4 southamerica-east1; do
+      (set -o pipefail; gcloud run services describe trusted-router --region="$region" --project=quill-cloud-proxy --format='value(status.traffic)' > "$work/traffic-${region}.txt") || exit 1
+      test -s "$work/traffic-${region}.txt" || exit 1
+      awk -v r="$region" '{print r, $0}' "$work/traffic-${region}.txt" >> "$work/traffic.txt" || exit 1
+    done
+    (set -o pipefail; gcloud auth print-access-token > "$work/token.txt") || exit 1
+    test -s "$work/token.txt" || exit 1
+    token="$(tr -d '\r\n' < "$work/token.txt")" || exit 1
+    test -n "$token" || exit 1
+    start_time="$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
+    end_time="$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
+    : > "$work/instance_pages.jsonl"
+    page_token=""
+    while :; do
+      page_args=()
+      if [ -n "$page_token" ]; then
+        page_args=(--data-urlencode "pageToken=${page_token}")
+      fi
+      (set -o pipefail; curl -fsS -G -H "Authorization: Bearer ${token}" \
+        https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+        --data-urlencode 'filter=resource.type="cloud_run_revision" AND resource.labels.service_name="trusted-router" AND metric.type="run.googleapis.com/container/instance_count"' \
+        --data-urlencode "interval.startTime=${start_time}" \
+        --data-urlencode "interval.endTime=${end_time}" \
+        --data-urlencode 'aggregation.alignmentPeriod=60s' \
+        --data-urlencode 'aggregation.perSeriesAligner=ALIGN_MAX' \
+        --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
+        --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
+        --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
+        ${page_args[@]+"${page_args[@]}"} > "$work/page.json") || exit 1
+      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object")' "$work/page.json" >/dev/null) || exit 1
+      (set -o pipefail; jq -c '.' "$work/page.json" >> "$work/instance_pages.jsonl") || exit 1
+      page_token="$(jq -r '.nextPageToken // empty' "$work/page.json")" || exit 1
+      [ -n "$page_token" ] || break
+    done
+    cat "$work/traffic.txt"
+    (set -o pipefail; jq -s '[.[].timeSeries[]? | {region: .resource.labels.location, revision: .resource.labels.revision_name, latest_instances: (.points[0].value.int64Value | tonumber)}]' "$work/instance_pages.jsonl") || exit 1
+  ) || exit 1
+  ```
+
+  A nonzero exit is a failed read. Each Monitoring page must exit 0 and carry
+  one JSON object (an empty body or any other JSON value fails the read before
+  any page is added). The Monitoring read follows `nextPageToken` across every
+  page until none remains so no earlier revision on a later page is missed. Proceed only once `latest_instances` is `0`
+  (or no series remains) for every revision from before the
+  `TR_FASTPATH_EDGE_SETTLES=false` deploy across all four regions, and every
+  node's journal has
+  `fastpath edge policy: poll status=200 outcome=installed` with an
+  `issued_at` later than the end of the last region's deploy. Only then pin
+  the older release ("Pinning a release"). The first node that takes it must
+  then log `outcome=installed` or `outcome=unchanged`; `outcome=refused`
+  means that the member is still published: stop there, with the other node
+  serving on the release it has.
+- **The route keeps its 24 s at weight 0**, for the settles that go straight
+  to Python too. The limit is the weighted rule's, so it goes only with the
+  rule: a change of `infra/control_lb_url_map.tf` that puts
+  `/internal/gateway/settle` back among the plain terminal paths, which the
+  watchdog and the URL map script read as they do today's map. Removing the
+  weighted settle rule in `infra/control_lb_url_map.tf` (and
+  `fastpath_edge_settle_weight` in `infra/fastpath_edge_backend.tf`) must be
+  accompanied in the same change by reversing the route assertions that pin
+  that weighted rule: `tests/test_control_lb_deadlines.py`
+  (`test_settle_route_has_an_explicit_deadline_and_keeps_existing_rule_indices`,
+  `test_settle_weight_accepts_every_runbook_step_and_rejects_other_weights`),
+  `tests/test_billing_settle_503.py`
+  (`test_gate_default_grace_covers_settle_route_timeout_plus_ingestion_grace`),
+  `tests/test_control_lb_url_map_parity.py`
+  (`test_settle_route_parity_paths_backends_and_weighted_rule`), and
+  `tests/test_deploy_watchdog.py`
+  (`test_settle_route_is_read_from_terraform_and_matches_the_url_map_and_probes`,
+  `test_terraform_split_settle_route_is_conclusive_at_any_weight`,
+  `test_terraform_unreadable_split_keeps_versioned_usable_and_marks_unversioned_unreadable`,
+  `test_weight_replacement_works_from_any_configured_step`). Nothing calls
+  for that while the alert and the gate read both backends.
+
 ## Turning the edge policy and the decide shadow on
 
 The edge polls Python's signed edge policy
@@ -2134,7 +3146,10 @@ the row refused by one of those rules.
 3. Read the totals of `heartbeat_rules` for a day
    (`docs/runbooks/fastpath-terminal-counts.md`): no `differs`, and no
    `fastpath.heartbeat_rules_differ` line. Each line has everything since its
-   process started, so take the difference of two, not their sum. That day is no gate. Step 12's
+   process started, so take the difference of two, not their sum; a process that
+   started within the day is counted from nothing, also one that has its last line
+   alone. `scripts/fastpath/comparison_day.py --of heartbeat` reads a day so. That
+   day is no gate. Step 12's
    asks, beside it, that every heartbeat that arrived in its day has its end, and
    none ended `failed`; that at least a thousand were compared; and that each stream
    with one that ended `no_verdict`, `decided`, `other_sequence` or `not_asked`

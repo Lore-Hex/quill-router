@@ -102,8 +102,8 @@ var (
 	ownerHeartbeatKnownKeys = []string{"Lease", "Auth", "GatewaySeq", "Hash", "Usage", "Running", "Echoed", "EchoGranted", "Basis", "Counts", "Endpoint", "Tell", "Check"}
 	heartbeatNoNullKeys     = []string{"Echoed", "EchoGranted", "Counts", "Endpoint", "Tell", "Check"}
 	relayHeartbeatKeys      = []string{"Owner", "Request"}
-	ownerTerminalKnownKeys  = []string{"Lease", "Auth", "Kind", "Charge", "Digest", "Origin", "PublishBegan", "PublishAcked"}
-	ownerTerminalNoNullKeys = []string{"Lease", "Auth", "Kind", "Charge", "Origin", "PublishBegan", "PublishAcked"}
+	ownerTerminalKnownKeys  = []string{"Lease", "Auth", "Kind", "Charge", "Digest", "Origin", "PublishBegan", "PublishAcked", "Endpoint"}
+	ownerTerminalNoNullKeys = []string{"Lease", "Auth", "Kind", "Charge", "Origin", "PublishBegan", "PublishAcked", "Endpoint"}
 	ownerTerminalAnswerKeys = []string{"Status", "Kind", "Charge", "SnapshotSeq", "Snapshot", "Digest"}
 	terminalAnswerKeys      = []string{"Status", "Kind", "Charge", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot", "Digest"}
 	dispositionAnswerKeys   = []string{"Status", "Outcome", "Cost", "CostKnown", "SnapshotSeq", "Snapshot", "Digest"}
@@ -275,6 +275,18 @@ func (t *OwnerTerminal) UnmarshalJSON(data []byte) error {
 			if err := origin.Validate(); err != nil {
 				return fmt.Errorf("frontdoor: %w", err)
 			}
+		}
+	}
+	if rawEndpoint, hasEndpoint := fields["Endpoint"]; hasEndpoint {
+		if w.Kind != record.Settle {
+			return errors.New("frontdoor: only a settle carries an endpoint")
+		}
+		s, err := record.DecodeStrictString(rawEndpoint)
+		if err != nil {
+			return err
+		}
+		if s == "" {
+			return errors.New("frontdoor: empty settle endpoint")
 		}
 	}
 	*t = OwnerTerminal(w)
@@ -605,6 +617,40 @@ func readOne(r io.Reader, v any) error {
 	}
 	if _, err := d.Token(); !errors.Is(err, io.EOF) {
 		return errors.New("frontdoor: a body with more than one JSON value")
+	}
+	if c, ok := v.(interface{ checkBody([]byte) error }); ok {
+		return c.checkBody(body)
+	}
+	return nil
+}
+
+// checkBody refuses a settle body whose Endpoint is not a strict JSON string.
+// The decoder turns invalid UTF-8 and an unpaired surrogate into U+FFFD, which
+// FrontDoor.settle would then take as valid UTF-8, so once the body has
+// decoded its raw tokens are read here: every occurrence, in order, of each key
+// that the decoder takes for Endpoint, in any case. A null one is allowed, as
+// the decoder allows it.
+func (s *SettleOf) checkBody(body []byte) error {
+	d := json.NewDecoder(bytes.NewReader(body))
+	if _, err := d.Token(); err != nil {
+		return err
+	}
+	for d.More() {
+		k, err := d.Token()
+		if err != nil {
+			return err
+		}
+		var raw json.RawMessage
+		if err := d.Decode(&raw); err != nil {
+			return err
+		}
+		key, _ := k.(string)
+		if !strings.EqualFold(key, "Endpoint") || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			continue
+		}
+		if _, err := record.DecodeStrictString(raw); err != nil {
+			return fmt.Errorf("frontdoor: settle endpoint: %w", err)
+		}
 	}
 	return nil
 }

@@ -42,7 +42,9 @@ whether both readers accept it and what the member says, and the settle
 marks' (docs/design/fast-admission-terminals.md section 4.1) to
 fastpath/testdata/settle_marks_v1.json: the publisher's body for each of some
 settings with the workspaces that Python marks, the members' other spellings,
-and the shares that a step's hundredth is taken from, and the edge settles'
+and the shares that a step's hundredth is taken from, the heartbeat marks'
+(section 5.2, step 12) to fastpath/testdata/heartbeat_marks_v1.json in the
+same shape with the shares at step 12, and the edge settles'
 (section 5.1, steps 10 and 11) to fastpath/testdata/edge_policy_settles_v1.json:
 the publisher's body across switches, ticket authority, key sets, decide_route
 and answer controls with the workspaces Python answers, and every refused
@@ -92,7 +94,12 @@ from trusted_router.services.edge_policy_publisher import (  # noqa: E402
     settings_facts,
     ticket_authority,
 )
-from trusted_router.services.fastpath_shares import STEP_ANSWERS, STEP_SETTLES, share  # noqa: E402
+from trusted_router.services.fastpath_shares import (  # noqa: E402
+    STEP_ANSWERS,
+    STEP_HEARTBEATS,
+    STEP_SETTLES,
+    share,
+)
 from trusted_router.services.routing_snapshot_publisher import plane_of  # noqa: E402
 
 OUTPUT_BODY = ROOT / "fastpath" / "testdata" / "edge_policy_v1.body.json"
@@ -105,6 +112,7 @@ OUTPUT_ALL_MANIFEST = ROOT / "fastpath" / "testdata" / "edge_policy_all_v1.manif
 OUTPUT_HOSTED = ROOT / "fastpath/testdata/edge_policy_hosted_decide_v1.json"
 OUTPUT_STREAM_CEILING = ROOT / "fastpath" / "testdata" / "edge_policy_stream_ceiling_v1.json"
 OUTPUT_SETTLE_MARKS = ROOT / "fastpath" / "testdata" / "settle_marks_v1.json"
+OUTPUT_HEARTBEAT_MARKS = ROOT / "fastpath" / "testdata" / "heartbeat_marks_v1.json"
 OUTPUT_SETTLES = ROOT / "fastpath" / "testdata" / "edge_policy_settles_v1.json"
 GENERATOR = "scripts/fastpath/edge_policy_vectors.py"
 
@@ -180,6 +188,11 @@ def fixture_settings(**overrides: object) -> Settings:
         # None marked and edge settles off, whatever the environment says.
         fastpath_settle_mark_workspaces="",
         fastpath_settle_mark_percent=0,
+        fastpath_heartbeat_fields=False,
+        fastpath_heartbeat_rules=False,
+        fastpath_marked_heartbeats=False,
+        fastpath_heartbeat_mark_workspaces="",
+        fastpath_heartbeat_mark_percent=0,
         fastpath_edge_settles=False,
         fastpath_edge_settle_workspaces="",
         fastpath_edge_settle_percent=0,
@@ -347,6 +360,50 @@ def render_settle_marks() -> str:
         "cases": settle_marks_cases(),
         "shares": shares,
         "steps": {"answers": STEP_ANSWERS, "settles": STEP_SETTLES},
+    }, indent=1, sort_keys=True) + "\n"
+
+
+def heartbeat_marks_cases() -> list[dict[str, object]]:
+    """Each settings' body, with who gets the second mark of MARKS_ASKED, then
+    one body with a member spelled every other way."""
+    cases: list[dict[str, object]] = []
+    for named, percent in MARK_SETTINGS:
+        settle_named = named if (named and not percent) else ""
+        settle_percent = 100 if percent else 0
+        settings = fixture_settings(
+            fastpath_settle_mark_workspaces=settle_named, fastpath_settle_mark_percent=settle_percent,
+            fastpath_heartbeat_mark_workspaces=named, fastpath_heartbeat_mark_percent=percent,
+            fastpath_heartbeat_fields=True, fastpath_heartbeat_rules=True,
+            fastpath_full_record=True, fastpath_marked_settles=True,
+            fastpath_settle_followups=True, fastpath_marked_heartbeats=True,
+        )
+        body = canonical_edge_policy_bytes(policy(settings)).decode("ascii")
+        if not named and not percent and body != render_body().decode("ascii"):
+            raise AssertionError("the body that marks no heartbeats is not the golden body")
+        cases.append({"name": f"publisher:{named or 'none'}:{percent}", "body": body, "accept": True,
+                      "marked": [w for w in MARKS_ASKED if settings.fastpath_marks_heartbeats_of(w)]})
+    full = next(c["body"] for c in cases if c["name"] == "publisher:ws-synthetic-pilot-1:10")
+    assert isinstance(full, str)
+    written = {"workspaces": '["ws-synthetic-pilot-1"]', "percent": "10"}
+    for member, spelling in MARKS_REFUSED:
+        text = f'"fastpath_heartbeat_mark_{member}":{written[member]}'
+        if full.count(text) != 1:
+            raise AssertionError(f"the body does not carry {text} once")
+        cases.append({"name": f"refused:{member}:{spelling[:40]}", "accept": False,
+                      "body": full.replace(text, f'"fastpath_heartbeat_mark_{member}":{spelling}')})
+    return cases
+
+
+def render_heartbeat_marks() -> str:
+    """The cases, with the shares that step 12's hundredth is taken from."""
+    shares = [{"id": f"gwa-{n:032x}", "step": STEP_HEARTBEATS, "share": share(f"gwa-{n:032x}", STEP_HEARTBEATS)}
+              for n in range(250)]
+    return json.dumps({
+        "generator": GENERATOR,
+        "asked": MARKS_ASKED,
+        "cases": heartbeat_marks_cases(),
+        "shares": shares,
+        "steps": {"heartbeats": STEP_HEARTBEATS},
     }, indent=1, sort_keys=True) + "\n"
 
 
@@ -909,9 +966,11 @@ if __name__ == "__main__":
     OUTPUT_ALL_MANIFEST.write_text(render_all_manifest())
     OUTPUT_STREAM_CEILING.write_text(render_stream_ceiling())
     OUTPUT_SETTLE_MARKS.write_text(render_settle_marks())
+    OUTPUT_HEARTBEAT_MARKS.write_text(render_heartbeat_marks())
     OUTPUT_SETTLES.write_text(render_settles())
     print(f"wrote {OUTPUT_BODY.relative_to(ROOT)}, {OUTPUT_MANIFEST.relative_to(ROOT)}, "
           f"{OUTPUT_STREAMS.relative_to(ROOT)}, {OUTPUT_ADMISSION.relative_to(ROOT)}, "
           f"{OUTPUT_ALL_BODY.relative_to(ROOT)}, {OUTPUT_ALL_MANIFEST.relative_to(ROOT)}, "
           f"{OUTPUT_STREAM_CEILING.relative_to(ROOT)}, {OUTPUT_TICKETS.relative_to(ROOT)}, "
-          f"{OUTPUT_SETTLE_MARKS.relative_to(ROOT)} and {OUTPUT_SETTLES.relative_to(ROOT)}")
+          f"{OUTPUT_SETTLE_MARKS.relative_to(ROOT)}, {OUTPUT_HEARTBEAT_MARKS.relative_to(ROOT)} "
+          f"and {OUTPUT_SETTLES.relative_to(ROOT)}")

@@ -311,8 +311,10 @@ While the owner's rules are compared with the row's
 sections 5.2 and 8, step 12's gate), each process also writes, once a minute,
 what its heartbeats came to since it started. Unlike the lines above, this one is
 whole each time, so the next one has what a lost one had. It is no addition to the
-one before it. It is written though no heartbeat has come (`totals={}`): a process
-that says nothing was not serving, or was ended by force.
+one before it. It is written though no heartbeat has come (`totals={}`), by the
+processes that take heartbeats: the `internal` service's, and a `combined` one's.
+One of those that says nothing was not serving, or what became of it is to be
+looked up.
 
 ```text
 INFO trusted_router.services.shape_counts metric=heartbeat_rules process=<hex> last=<0|1> at_ms=<epoch> totals={"arrived":<n>,"<word>":<n>,...}
@@ -344,13 +346,14 @@ was lost:
 fastpath.heartbeat_rules_apart process=<hex> end=<word> number=<n> authorization_id=<id> seq=<n>
 ```
 
-`last=1` says that the server had drained, and so that the line has everything. A
-process whose lines stop without it, or an instance that started and has none, was
-ended by force, and what reached it after its last line is not known: Cloud Run's
-log of requests keeps a tenth of the quick ones that succeed
-(`infra/logging_sampling.tf`). Its log of the instance says what ended it. A day that
-is to count may have five such processes, each ended by something that no heartbeat
-did (section 8.1 of that design).
+`last=1` says that the server had drained, and so that the line has everything. Of a
+process whose lines stop without it, or an instance that started and has none, it is
+not known how it ended: by force, or drained with its last line lost, or its writer
+never started. Cloud Run's log of the instance says which. What reached it after its
+last line is not known either way: Cloud Run's log of requests keeps a tenth of the
+quick ones that succeed (`infra/logging_sampling.tf`). A day that is to count may have
+five such processes, each explained by the instance's log as something that no
+heartbeat did (section 8.1 of that design).
 
 ### `leased_wire`
 
