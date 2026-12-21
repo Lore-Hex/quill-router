@@ -974,10 +974,11 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
    primary key `authorization_id`) is empty. Only then is no pack of the day
    pending; any quarantined settle holds step 11 until resolved. When the
    command exits 0, write down `wait_ended_at` as `T` for step 2. It is two
-   minutes after the later of when the wait ended and the last `work_done_at`
-   it read, in the same format as `DAY_START`: `work_done_at` is written by
-   another machine's clock, and the two minutes are for clocks that differ,
-   so a pack that finished before the wait ended is not left out of step 2:
+   minutes after the later of the database's time when the wait ended and the
+   last `work_done_at` it read, in the same format as `DAY_START`:
+   `work_done_at` is written by another machine's clock, and the two minutes
+   are for clocks that differ, so a pack that finished before the wait ended
+   is not left out of step 2:
 
    ```bash
    python3 - <<'PY' || exit 1
@@ -1063,9 +1064,10 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
        "SELECT authorization_id, reason, quarantined_at "
        "FROM tr_lease_quarantine ORDER BY authorization_id LIMIT 100"
    )
-   now = dt.datetime.now(dt.timezone.utc)
-   now_delta = now - EPOCH
-   now_ns = (now_delta.days * 86400 + now_delta.seconds) * 1_000_000_000 + now.microsecond * 1000
+   now_rows = run_sql("SELECT CURRENT_TIMESTAMP() AS now")
+   now_ns = parse_ts_ns(now_rows[0].get("now")) if len(now_rows) == 1 else None
+   if now_ns is None:
+       raise SystemExit("unreadable database time")
    SKEW_NS = 120 * 1_000_000_000
    wait_ended_at = None if (still_pending or quarantined) else ceil_utc(max(now_ns, max_done_ns) + SKEW_NS)
    print(json.dumps({
@@ -1219,6 +1221,8 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
                    )
                    continue
                seen_winners[aid] = (kind, origin)
+               if origin == "edge":
+                   problems.append(f"{aid}: unexpected edge origin in its pack during step 10 ({kind})")
                if kind == "settle":
                    acked_raw = work.get("acked")
                    acked_ns = parse_ts_ns(acked_raw)
@@ -1269,8 +1273,6 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
            continue
        mark = row.get("lease_mark")
        origins = row.get("settle_origins") or []
-       if pack_origin == "edge":
-           problems.append(f"{aid}: unexpected edge origin in its pack during step 10")
        if mark == "settle":
            if row.get("settled") is not True or row.get("finalization_outcome") != "settled":
                problems.append(f"{aid}: marked winner not settled ({row.get('settled')}, {row.get('finalization_outcome')})")
