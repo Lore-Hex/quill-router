@@ -42,14 +42,14 @@ _FAMILIES = {
     "GLM-5.3-Flash": GLM + "-Flash",
     "Kimi K3.1 Pro": KIMI,
 }
-# https://console.lithosai.cloud/models, checked 2026-12-16. Neither /models
+# https://console.lithosai.cloud/models, checked 2026-12-16 and 2026-12-21. Neither /models
 # nor the public pricing table lists Ultra Chat rates. Never derive from Ultra.
 _CONSOLE_RATES = {
     DEEPSEEK + "-ultra-chat": ("1.05", "4.20", "0.021"),
     GLM + "-Flash-ultra-chat": ("0.90", "3.00", "0.18"),
     GLM + "-ultra-chat": ("3.15", "9.90", "0.585"),
 }
-_CONSOLE_REVIEW_BY = datetime(2026, 12, 23, tzinfo=UTC)
+_CONSOLE_REVIEW_BY = datetime(2026, 12, 30, tzinfo=UTC)
 
 
 def parse_prices(html: str, now: datetime) -> tuple[dict[str, ModelPrice], set[str]]:
