@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
-import inspect
 import logging
 from collections.abc import Callable, Iterator
 from dataclasses import replace
@@ -1388,30 +1387,35 @@ def test_an_hours_alert_is_the_hours_it_is_raised_in(drain: Drain, monkeypatch: 
 
 
 def test_the_alerts_text_says_of_a_held_check_no_more_than_is_so() -> None:
-    """The row of the alert in docs/runbooks/fastpath-alerts.md: a held check
-    is made again unless another process has finished its row; `charged` is a
-    payment that Stripe accepted, whose refill is written down as pending and
-    not as paid; and a budget email's error need not be the sender's."""
+    """The row of the alert in docs/runbooks/fastpath-alerts.md: a row that is
+    there is not given up, and its check is of what it asks then; an answer of
+    the refill's is of one call, and the text gives no account of what each
+    answer means, which is the refill's code."""
     alerts = (Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-alerts.md").read_text(encoding="utf-8")
     (row,) = [line for line in alerts.splitlines()
               if line.startswith("| `ALERT settle follow-up held row_pending_seconds=N workspace_id=W")]
     for sentence in (
-        "Its check is made again and never given up, unless another process has finished the row since.",
-        "`charged` is an earlier check's payment, sent again by its own key, that Stripe accepted: its refill is "
-        "`pending` then, which says neither that it was paid nor that its credit is booked, and this row's own "
-        "check is still to make,",
-        "A budget email's error is the sender's, or the store's where something that the email is made from could "
-        "not be read. A row that is still there stays until its check can be made. |",
+        "While the row is there it is not given up: a check is made again of what the row asks then, which a "
+        "later settle's asking can have replaced.",
+        "Anything else is what the refill's check answered without raising, and no such line was written. An "
+        "answer is of that one call: it says neither how the refill stands now nor whether a payment was made or "
+        "its credit booked.",
+        "What each answer is, and every way to it, is the refill's code "
+        "(`src/trusted_router/services/auto_refill.py` and `src/trusted_router/refill_claim.py`, with their "
+        "tests); a payment that is not resolved is for `auto-refill-reconciliation.md`. A row that is still there "
+        "is still owed a check. |",
     ):
         assert row.count(sentence) == 1, sentence
-    for gone in ("made again, and never given up.", "by its own key and went through",
-                 "where the key could not be read for the check", "The row stays until its check can be made."):
+    # No answer is explained in the row, and nothing is said of an email's error.
+    for gone in ("never given up", "by its own key", "its refill is `pending` then", "A budget email's error",
+                 "another check's charge", "has each)", "stays until its check can be made",
+                 "`charged`", "`account_changed`", "`rate_limited`", "`reconcile_required`", "`stripe_error"):
         assert gone not in row, gone
-    # What the refill writes down once Stripe has taken a payment is `pending`, and what it answers is `charged`.
-    refill = inspect.getsource(auto_refill)
-    taken = refill[refill.index("intent = stripe.PaymentIntent.create(") :]
-    assert refill.count('reason="charged"') == 1 and taken.count('status="pending", attempt_key=key)') == 1
-    assert taken.index('status="pending", attempt_key=key)') < taken.index('fired=True, reason="charged"')
+    # What the row names is there.
+    root = Path(__file__).resolve().parents[1]
+    for named in ("src/trusted_router/services/auto_refill.py", "src/trusted_router/refill_claim.py",
+                  "docs/runbooks/auto-refill-reconciliation.md"):
+        assert (root / named).is_file(), named
 
 
 def test_a_check_that_stays_put_off_is_told_of_after_half_an_hour(

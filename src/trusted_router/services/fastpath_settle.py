@@ -486,22 +486,19 @@ def let_in(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> bool
 
 
 def row_of(authorization: GatewayAuthorization, *, every: bool) -> dict[str, Any] | None:
-    """What a row says of its hold beside the envelope on it, which only a front
-    door can open: it acts on none that was sealed for another row, or for this one
-    as it was not admitted. A marked row always says it, and `every` other says its
-    admission while settles can be marked (FrontDoorClient.names_every_row), since
-    the envelope on it can be a marked one's."""
+    """What a row says of its hold, sent beside the envelope on it, which only a
+    front door can open. What the front door makes of the two is its own
+    (frontdoor.go, open) and is not said again here. A marked row always says
+    it, and `every` other says its admission while settles can be marked
+    (FrontDoorClient.names_every_row), since the envelope on it can be a marked
+    one's."""
     unmarked = authorization.lease_mark is None
     if unmarked and not every:
         return None
     # A stored row with a column of another type than an admission writes says
-    # no admission, and nothing here fails on it. An envelope that was sealed
-    # without one is taken as it was before any row was named, and one that has
-    # one is not this row's: the front door refuses it (frontdoor.go, open). A
-    # column of the right type that holds something else than was admitted is not
-    # seen here: the admission is then of what the row says. The front door
-    # finds that it is not the envelope's where the envelope has one, and
-    # compares nothing where it has none.
+    # no admission, and nothing here fails on it. A column of the right type
+    # that holds something else than was admitted is not seen here: the
+    # admission is then of what the row says.
     texts = (authorization.id, authorization.workspace_id, authorization.key_hash)
     optional = (authorization.credit_reservation_id, authorization.idempotency_key, authorization.idempotency_fingerprint)
     admitted = ""

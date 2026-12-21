@@ -2161,9 +2161,12 @@ day is twenty-four hours in a row, and it counts when:
   (§8, above); at a size it is the step's hundredth. Records (step 7,
   and step 8's hundredth) are taken from the lease's books: every settle
   the lease says won, by its id. Which of them are step 8's hundredth the
-  routers count as they write each, under the hour in which its request
-  was admitted (`step=8 admitted=<hour>` in the totals of
-  `metric=settle_held_back`, `services/leased_wire.py`): the comparer keeps
+  routers count as they write them, under the hour in which each one's
+  request was admitted (`step=8 admitted=<hour>` in the totals of
+  `metric=settle_held_back`, `services/leased_wire.py`), and not one whose
+  lease's books already held its win when its records were written
+  (`settle_already_decided`), so the count is of no more than were written
+  and can be of fewer: the comparer keeps
   no count of whose a settle was, and its shares are of every settle on a
   lease. A size counts the hours that began after it did, since a settle
   admitted then is in one of its windows, whenever its row was written, and
