@@ -164,3 +164,28 @@ def test_no_workspace_that_is_left_out_can_have_its_settles_marked(workspace: st
     with pytest.raises(ValueError, match="none it excludes"):
         settings(fastpath_pilot_all=False, fastpath_pilot_workspaces=f"{covered},{workspace}",
                  fastpath_settle_mark_percent=100)
+
+
+@pytest.mark.parametrize("workspace", _assignments()["TR_FASTPATH_PILOT_EXCLUDE"].split(","))
+def test_no_workspace_that_is_left_out_can_have_its_settles_answered(workspace: str) -> None:
+    """The probes' workspaces and any other that the fast path leaves out: the
+    settings refuse an edge-settle list that names one (section 5.2)."""
+    deployed: dict[str, Any] = {
+        "environment": "test", "storage_backend": "spanner-clickhouse", "fastpath_pilot_all": True,
+        "fastpath_pilot_exclude": _assignments()["TR_FASTPATH_PILOT_EXCLUDE"], "fastpath_full_record": True,
+        "fastpath_marked_settles": True, "async_settle_enabled": True, "async_settle_protection": True,
+        "fastpath_edge_settles": True, "fastpath_pilot_workspaces": "",
+        "fastpath_edge_settle_workspaces": "", "fastpath_edge_settle_percent": 0,
+    }
+    covered = _assignments()["TR_FASTPATH_ENABLER_INCLUDE"].split(",")[0]
+
+    def settings(**changes: Any) -> Settings:
+        return Settings(_env_file=None, **{**deployed, **changes})
+
+    assert settings(fastpath_edge_settle_workspaces=covered)
+    with pytest.raises(ValueError, match="one the pilot covers"):
+        settings(fastpath_edge_settle_workspaces=f"{covered},{workspace}")
+    assert not settings(fastpath_edge_settle_percent=100).fastpath_covers(workspace)
+    with pytest.raises(ValueError, match="none it excludes"):
+        settings(fastpath_pilot_all=False, fastpath_pilot_workspaces=f"{covered},{workspace}",
+                 fastpath_edge_settle_percent=100)

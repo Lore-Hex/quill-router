@@ -1,19 +1,29 @@
 package service
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/spanner"
@@ -21,8 +31,11 @@ import (
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
@@ -888,4 +901,968 @@ func TestAProcessStopsWhileTheDecideShadowFollowsARequest(t *testing.T) {
 	if got.Classes["passed.boot.signature"] != 1 || got.Evictions != 1 {
 		t.Fatalf("the followed request was not compared before the stop: %+v", got)
 	}
+}
+
+type servicePipeListener struct {
+	addr   net.Addr
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newServicePipeListener(port int) *servicePipeListener {
+	return &servicePipeListener{
+		addr:   &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port},
+		conns:  make(chan net.Conn),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *servicePipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *servicePipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *servicePipeListener) Addr() net.Addr { return l.addr }
+
+func (l *servicePipeListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
+	select {
+	case <-l.closed:
+		return nil, net.ErrClosed
+	default:
+	}
+	client, server := net.Pipe()
+	select {
+	case l.conns <- server:
+		return client, nil
+	case <-l.closed:
+		_ = client.Close()
+		_ = server.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		_ = client.Close()
+		_ = server.Close()
+		return nil, ctx.Err()
+	}
+}
+
+type lockedLog struct {
+	mu    sync.Mutex
+	lines []string
+	hook  func(line string)
+}
+
+func (l *lockedLog) logf(format string, args ...any) {
+	line := fmt.Sprintf(format, args...)
+	l.mu.Lock()
+	hook := l.hook
+	l.lines = append(l.lines, line)
+	l.mu.Unlock()
+	if hook != nil {
+		hook(line)
+	}
+}
+
+func (l *lockedLog) with(prefix string) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for _, line := range l.lines {
+		if strings.HasPrefix(line, prefix) {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) lines() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	text := strings.TrimSpace(b.buf.String())
+	if text == "" {
+		return nil
+	}
+	return strings.Split(text, "\n")
+}
+
+type serviceSettleRows struct {
+	mu sync.Mutex
+	by map[string]store.SettleRow
+}
+
+func (r *serviceSettleRows) ReadSettleRow(_ context.Context, id string) (store.SettleRow, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	row, ok := r.by[id]
+	return row, ok, nil
+}
+
+type serviceSettleRecords struct {
+	mu          sync.Mutex
+	stagedHook  func(ctx context.Context, auth string, digest []byte) (store.StagedRecord, bool, error)
+	recordsHook func(ctx context.Context, authIDs []string) (map[string]store.LeaseRecord, error)
+}
+
+func (r *serviceSettleRecords) ReadStaged(ctx context.Context, auth string, digest []byte) (store.StagedRecord, bool, error) {
+	r.mu.Lock()
+	hook := r.stagedHook
+	r.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, auth, digest)
+	}
+	return store.StagedRecord{}, false, nil
+}
+
+func (r *serviceSettleRecords) ReadLeaseRecords(ctx context.Context, authIDs []string) (map[string]store.LeaseRecord, error) {
+	r.mu.Lock()
+	hook := r.recordsHook
+	r.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, authIDs)
+	}
+	return map[string]store.LeaseRecord{}, nil
+}
+
+type serviceSettleAdmitter struct {
+	dispFn func(ctx context.Context, d frontdoor.DispositionOf) frontdoor.DispositionAnswer
+}
+
+func (a *serviceSettleAdmitter) Authorize(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+	return frontdoor.Authorized{Status: frontdoor.Busy}
+}
+func (a *serviceSettleAdmitter) Refund(context.Context, frontdoor.RefundOf) frontdoor.TerminalAnswer {
+	return frontdoor.TerminalAnswer{Status: frontdoor.Won}
+}
+func (a *serviceSettleAdmitter) SettleByOwner(context.Context, frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
+	return frontdoor.TerminalAnswer{Status: frontdoor.Failed}, ""
+}
+func (a *serviceSettleAdmitter) Disposition(ctx context.Context, d frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+	if a.dispFn != nil {
+		return a.dispFn(ctx, d)
+	}
+	return frontdoor.DispositionAnswer{Status: frontdoor.Pending}
+}
+func (a *serviceSettleAdmitter) Enabled(string) bool { return true }
+
+type serviceSettleFixture struct {
+	body         string
+	now          int64
+	row          store.SettleRow
+	won          string
+	charge       int64
+	otherDigest  []byte
+	policyPub    []byte
+	snapshotPub  []byte
+	pubKeyBase64 string
+	kid          string
+	authID       string
+}
+
+func loadServiceSettleFixture(t *testing.T) serviceSettleFixture {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "edge_settles_v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		Name  string `json:"name"`
+		Body  string `json:"body"`
+		Now   int64  `json:"now"`
+		Rules struct {
+			Keys []struct {
+				Kid       string `json:"kid"`
+				PublicKey string `json:"public_key"`
+				Issuer    string `json:"issuer"`
+				Audience  string `json:"audience"`
+			} `json:"keys"`
+			JournalRegion string `json:"journal_region"`
+			Epoch         int64  `json:"epoch"`
+			Decide        bool   `json:"decide"`
+		} `json:"rules"`
+		Row struct {
+			AuthorizationID           string  `json:"authorization_id"`
+			WorkspaceID               string  `json:"workspace_id"`
+			KeyHash                   string  `json:"key_hash"`
+			ReservationID             *string `json:"reservation_id"`
+			ModelID                   string  `json:"model_id"`
+			Provider                  string  `json:"provider"`
+			UsageType                 string  `json:"usage_type"`
+			EstimatedMicrodollars     int64   `json:"estimated_microdollars"`
+			Settled                   bool    `json:"settled"`
+			CreatedAt                 string  `json:"created_at"`
+			Payload                   *string `json:"payload"`
+			IdempotencyFingerprint    *string `json:"idempotency_fingerprint"`
+			FinalizationOutcome       *string `json:"finalization_outcome"`
+			FinalizedCostMicrodollars *int64  `json:"finalized_cost_microdollars"`
+			StartedAt                 *string `json:"started_at"`
+			HeartbeatSeq              *int64  `json:"heartbeat_seq"`
+			HeartbeatAt               *string `json:"heartbeat_at"`
+			HeartbeatHash             *string `json:"heartbeat_hash"`
+			SelectedEndpointID        *string `json:"selected_endpoint_id"`
+			DeliveredUsage            *string `json:"delivered_usage"`
+			PricingSnapshot           *string `json:"pricing_snapshot"`
+			StageDBootKid             *string `json:"stage_d_boot_kid"`
+			InvocationNonce           *string `json:"invocation_nonce"`
+			GatewayRequestID          *string `json:"gateway_request_id"`
+			ZeroReapAt                *string `json:"zero_reap_at"`
+			FinalizedGenerationID     *string `json:"finalized_generation_id"`
+			LeaseMark                 *string `json:"lease_mark"`
+			LeaseID                   *string `json:"lease_id"`
+		} `json:"row"`
+		Settle struct {
+			Endpoint string `json:"endpoint"`
+			Model    string `json:"model"`
+			Provider string `json:"provider"`
+		} `json:"settle"`
+		ProviderName string `json:"provider_name"`
+		Expect       struct {
+			Ask *struct {
+				Charge int64  `json:"charge"`
+				Full   string `json:"full"`
+				Won    string `json:"won"`
+				Row    struct {
+					Admission string `json:"Admission"`
+					Lease     string `json:"Lease"`
+					EndOfLife string `json:"EndOfLife"`
+				} `json:"row"`
+			} `json:"ask"`
+		} `json:"expect"`
+	}
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatal(err)
+	}
+	idx := -1
+	for i := range cases {
+		if cases[i].Name == "chat_stream_minimal" {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		t.Fatal("missing chat_stream_minimal vector")
+	}
+	c := cases[idx]
+	created, err := time.Parse(time.RFC3339Nano, c.Row.CreatedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns := func(s *string) spanner.NullString {
+		if s == nil {
+			return spanner.NullString{}
+		}
+		return spanner.NullString{StringVal: *s, Valid: true}
+	}
+	ni := func(n *int64) spanner.NullInt64 {
+		if n == nil {
+			return spanner.NullInt64{}
+		}
+		return spanner.NullInt64{Int64: *n, Valid: true}
+	}
+	nt := func(s *string) spanner.NullTime {
+		if s == nil {
+			return spanner.NullTime{}
+		}
+		at, err := time.Parse(time.RFC3339Nano, *s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return spanner.NullTime{Time: at.UTC(), Valid: true}
+	}
+	eol, err := time.Parse(time.RFC3339Nano, c.Expect.Ask.Row.EndOfLife)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := frontdoor.Seal(bytes.Repeat([]byte{0x42}, frontdoor.MinKeySize), frontdoor.Envelope{
+		Auth:      "lease-svc-auth-1",
+		Workspace: c.Row.WorkspaceID,
+		Lease:     *c.Row.LeaseID,
+		Owner:     "owner-svc-1",
+		Estimate:  c.Row.EstimatedMicrodollars,
+		Stream:    true,
+		EndOfLife: eol.UTC(),
+		Admission: c.Expect.Ask.Row.Admission,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := strings.Replace(*c.Row.Payload, `"ENVELOPE|streams"`, `"`+sealed+`"`, 1)
+	row := store.SettleRow{
+		AuthorizationID:           c.Row.AuthorizationID,
+		WorkspaceID:               c.Row.WorkspaceID,
+		KeyHash:                   c.Row.KeyHash,
+		ReservationID:             ns(c.Row.ReservationID),
+		ModelID:                   c.Row.ModelID,
+		Provider:                  c.Row.Provider,
+		UsageType:                 c.Row.UsageType,
+		EstimatedMicrodollars:     c.Row.EstimatedMicrodollars,
+		Settled:                   c.Row.Settled,
+		CreatedAt:                 created.UTC(),
+		Payload:                   spanner.NullString{StringVal: payload, Valid: true},
+		IdempotencyFingerprint:    ns(c.Row.IdempotencyFingerprint),
+		FinalizationOutcome:       ns(c.Row.FinalizationOutcome),
+		FinalizedCostMicrodollars: ni(c.Row.FinalizedCostMicrodollars),
+		StartedAt:                 nt(c.Row.StartedAt),
+		HeartbeatSeq:              ni(c.Row.HeartbeatSeq),
+		HeartbeatAt:               nt(c.Row.HeartbeatAt),
+		HeartbeatHash:             ns(c.Row.HeartbeatHash),
+		SelectedEndpointID:        ns(c.Row.SelectedEndpointID),
+		DeliveredUsage:            ns(c.Row.DeliveredUsage),
+		PricingSnapshot:           ns(c.Row.PricingSnapshot),
+		StageDBootKid:             ns(c.Row.StageDBootKid),
+		InvocationNonce:           ns(c.Row.InvocationNonce),
+		GatewayRequestID:          ns(c.Row.GatewayRequestID),
+		ZeroReapAt:                nt(c.Row.ZeroReapAt),
+		FinalizedGenerationID:     ns(c.Row.FinalizedGenerationID),
+		LeaseMark:                 ns(c.Row.LeaseMark),
+		LeaseID:                   ns(c.Row.LeaseID),
+	}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid := "routing-snapshot-svc-1"
+	b64url := base64.RawURLEncoding.EncodeToString
+
+	// Build and sign the edge policy publication.
+	ekeys := make([]routingsnapshot.EdgeSettleKey, len(c.Rules.Keys))
+	for i, k := range c.Rules.Keys {
+		ekeys[i] = routingsnapshot.EdgeSettleKey{Aud: k.Audience, Iss: k.Issuer, Kid: k.Kid, PublicKey: k.PublicKey}
+	}
+	slices.SortFunc(ekeys, func(a, b routingsnapshot.EdgeSettleKey) int { return strings.Compare(a.Kid, b.Kid) })
+	var decideRoute *bool
+	if c.Rules.Decide {
+		tr := true
+		decideRoute = &tr
+	}
+	pol := routingsnapshot.EdgePolicy{
+		V:                                 1,
+		Kind:                              routingsnapshot.PolicyKind,
+		Plane:                             routingsnapshot.Plane{Cloud: "gcp", Region: "us-central1"},
+		IssuedAt:                          c.Now - 5,
+		RefreshAt:                         c.Now - 5 + routingsnapshot.PolicyRefreshSeconds,
+		NotAfter:                          c.Now - 5 + routingsnapshot.PolicyLifetimeSeconds,
+		AcceptedImageDigests:              []string{},
+		StageD:                            routingsnapshot.StageDSetting{PilotWorkspaces: []string{}},
+		FastpathPilotWorkspaces:           []string{},
+		FastpathPilotRegions:              []string{"us-central1"},
+		GatewayAuthorizeMaxInFlightPerKey: 10,
+		AsyncSettleShadowWorkspaces:       []string{},
+		ConfiguredRegions:                 []string{"us-central1"},
+		PrimaryRegion:                     "us-central1",
+		InternalModels:                    []string{},
+		AsyncSettle: &routingsnapshot.AsyncSettle{
+			AdmissionEnabled: true, TicketAuthority: true, TypedRecords: true,
+		},
+		FastpathEdgeSettles: &routingsnapshot.EdgeSettles{
+			DecideRoute: decideRoute, Epoch: c.Rules.Epoch, JournalRegion: c.Rules.JournalRegion, Keys: ekeys,
+		},
+	}
+	polRaw, err := json.Marshal(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polTree, err := pyjson.Decode(polRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polBody, err := pyjson.Canonical(polTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polSum := sha256.Sum256(polBody)
+	polHdr := fmt.Sprintf(`{"alg":"EdDSA","kid":%q,"typ":%q}`, kid, routingsnapshot.PolicyTyp)
+	polClaims, err := json.Marshal(routingsnapshot.PolicyClaims{
+		Aud: edge.SnapshotAudience, Iss: edge.SnapshotIssuer, IssuedAt: pol.IssuedAt, NotAfter: pol.NotAfter,
+		Plane: pol.Plane, SHA256: hex.EncodeToString(polSum[:]), Size: int64(len(polBody)), V: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	polSigning := b64url([]byte(polHdr)) + "." + b64url(polClaims)
+	polManifest := polSigning + "." + b64url(ed25519.Sign(priv, []byte(polSigning)))
+	policyPub := []byte(fmt.Sprintf(`{"body":%q,"kind":"tr-edge-policy-publication","manifest":%q,"v":1}`,
+		base64.StdEncoding.EncodeToString(polBody), polManifest))
+
+	// Build and sign the routing snapshot publication.
+	compiledAt := c.Now - 60
+	notAfter := compiledAt + 3600
+	bv := true
+	snap := routingsnapshot.Snapshot{
+		V: 3, Kind: "tr-routing-snapshot", CompiledAt: compiledAt, NotAfter: notAfter,
+		EpochSeconds: 3600, SourceRevision: "test-rev", Plane: routingsnapshot.Plane{Cloud: "gcp", Region: "us-central1"},
+		Settings: routingsnapshot.Settings{
+			Regions: []string{"us-central1"}, PrimaryRegion: "us-central1",
+			RegionPayload: []routingsnapshot.RegionEntry{{
+				ID: "us-central1", Name: "us-central1", Primary: true, Enabled: true, APIBaseURL: "https://api.example.com",
+			}},
+			StageD:                 routingsnapshot.StageDSetting{PilotWorkspaces: []string{}},
+			RequestRecordWriteMode: "typed",
+		},
+		Providers: []routingsnapshot.Provider{{Slug: c.Settle.Provider, Name: c.ProviderName, BYOKStorageSlugs: []string{}}},
+		Models:    []routingsnapshot.Model{{ID: c.Settle.Model, Provider: c.Settle.Provider, SupportsChat: true}},
+		Endpoints: []routingsnapshot.Endpoint{{
+			ID: c.Settle.Endpoint, ModelID: c.Settle.Model, Provider: c.Settle.Provider, UsageType: "Credits",
+			UpstreamModel: c.Settle.Model, SupportedParameters: []string{}, InputModalities: []string{"text"},
+			Privacy:        routingsnapshot.Privacy{Meets: []int64{}},
+			GatewayRegions: routingsnapshot.GatewayRegions{Deny: []string{}},
+			Epochs: []routingsnapshot.Epoch{{
+				StartsAt: compiledAt, BillingValid: &bv,
+				Price: routingsnapshot.Price{
+					EndpointID: c.Settle.Endpoint, PriceHistoryVersion: 1, Tiers: []routingsnapshot.Tier{},
+					Rounding: "half_up_per_million",
+				},
+			}},
+			Response: routingsnapshot.EndpointResponse{
+				InferenceLocation: routingsnapshot.InferenceLocation{
+					AdvertisedRegions: []string{}, ProviderDeclaredLocations: []string{},
+				},
+			},
+		}},
+		Aliases: routingsnapshot.Aliases{
+			RouterPrefixRewrites: []routingsnapshot.PrefixRewrite{}, RouterBaseRewrites: map[string]string{},
+			AliasTargets: map[string]string{}, DatedSuffixPattern: `-\d{4}-\d{2}-\d{2}$`,
+			VariantSuffixes: []routingsnapshot.VariantSuffix{}, ProviderAliases: map[string]string{},
+			ProviderGroupAliases: map[string][]string{}, RouterProviderSlugs: []string{}, PrivacyTiers: map[string]int64{},
+		},
+		Parameters: routingsnapshot.Parameters{
+			CapabilityRequired: map[string][]string{}, Aliases: map[string][]string{}, RouteDeclared: [][]string{},
+		},
+		RequestedModels: []routingsnapshot.RequestedModel{}, DecisionChains: map[string][]string{},
+		Ranking: routingsnapshot.Ranking{
+			Default: map[string]int64{}, Latency: map[string]int64{}, Throughput: map[string]int64{},
+			PrepaidMinRank: map[string]int64{}, ModelProviderPreference: map[string]map[string]int64{},
+			ModelWorkload: routingsnapshot.ModelWorkloadRanking{Version: 1, Workloads: map[string]map[string]map[string]int64{}},
+		},
+		Fees: routingsnapshot.Fees{ReceiptRounding: "ceil_ratio", TokenRounding: "half_up_per_million"},
+	}
+	snapRaw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapTree, err := pyjson.Decode(snapRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapBody, err := pyjson.Dumps(snapTree, pyjson.Options{SortKeys: false, EnsureASCII: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapSum := sha256.Sum256(snapBody)
+	snapHdr := fmt.Sprintf(`{"alg":"EdDSA","kid":%q,"typ":%q}`, kid, routingsnapshot.Typ)
+	snapClaims, err := json.Marshal(routingsnapshot.Claims{
+		Aud: edge.SnapshotAudience, CompiledAt: compiledAt, Iss: edge.SnapshotIssuer,
+		NotAfter: notAfter, Plane: snap.Plane, SHA256: hex.EncodeToString(snapSum[:]),
+		Size: int64(len(snapBody)), SourceRevision: "test-rev", V: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapSigning := b64url([]byte(snapHdr)) + "." + b64url(snapClaims)
+	snapManifest := snapSigning + "." + b64url(ed25519.Sign(priv, []byte(snapSigning)))
+	snapshotPub, err := json.Marshal(map[string]any{
+		"v": 1, "kind": "tr-routing-snapshot-publication", "manifest": snapManifest,
+		"body": base64.StdEncoding.EncodeToString(snapBody), "refresh_at": compiledAt + 3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDigest := sha256.Sum256([]byte("other-record-bytes"))
+
+	return serviceSettleFixture{
+		body:         c.Body,
+		now:          c.Now,
+		row:          row,
+		won:          c.Expect.Ask.Won,
+		charge:       c.Expect.Ask.Charge,
+		otherDigest:  otherDigest[:],
+		policyPub:    policyPub,
+		snapshotPub:  snapshotPub,
+		pubKeyBase64: b64url(pub),
+		kid:          kid,
+		authID:       c.Row.AuthorizationID,
+	}
+}
+
+type serviceEdgeRun struct {
+	edgeLn   *servicePipeListener
+	client   *http.Client
+	alerts   *lockedBuffer
+	logs     *lockedLog
+	rows     *serviceSettleRows
+	records  *serviceSettleRecords
+	admitter *serviceSettleAdmitter
+	parts    *parts
+	cancel   context.CancelFunc
+	done     chan error
+}
+
+func startServiceEdgeInBubble(
+	t *testing.T,
+	fx serviceSettleFixture,
+	serveRules bool,
+	pyHandler func(w http.ResponseWriter, r *http.Request),
+	cfgMut func(*Config),
+	partsMut func(*parts),
+) *serviceEdgeRun {
+	t.Helper()
+	alerts := &lockedBuffer{}
+	savedAlerts := alertOutput
+	alertOutput = alerts
+	t.Cleanup(func() { alertOutput = savedAlerts })
+
+	logs := &lockedLog{}
+	rows := &serviceSettleRows{by: map[string]store.SettleRow{fx.row.AuthorizationID: fx.row}}
+	records := &serviceSettleRecords{}
+	admitter := &serviceSettleAdmitter{
+		dispFn: func(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+			return frontdoor.DispositionAnswer{
+				Status: frontdoor.Settled, Outcome: "settled",
+				Cost: fx.charge, CostKnown: true, Digest: fx.otherDigest,
+			}
+		},
+	}
+
+	polReady, snapReady := make(chan struct{}), make(chan struct{})
+	var polOnce, snapOnce sync.Once
+	upLn := newServicePipeListener(19101)
+	upSrv := &httptest.Server{
+		Listener: upLn,
+		Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/internal/fastpath/edge-policy":
+				if !serveRules {
+					w.Header().Set("Retry-After", "60")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"status":"compiling","retry_at":0}`))
+					polOnce.Do(func() { close(polReady) })
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(fx.policyPub)
+				polOnce.Do(func() { close(polReady) })
+			case r.Method == http.MethodGet && r.URL.Path == "/internal/fastpath/routing-snapshot":
+				if !serveRules {
+					w.Header().Set("Retry-After", "60")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(`{"status":"compiling","retry_at":0}`))
+					snapOnce.Do(func() { close(snapReady) })
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(fx.snapshotPub)
+				snapOnce.Do(func() { close(snapReady) })
+			default:
+				pyHandler(w, r)
+			}
+		})},
+	}
+	upSrv.Start()
+	t.Cleanup(upSrv.Close)
+
+	upTr := &http.Transport{DisableCompression: true, DialContext: upLn.dial}
+	t.Cleanup(upTr.CloseIdleConnections)
+
+	oldNew := newEdge
+	t.Cleanup(func() { newEdge = oldNew })
+	newEdge = func(c edge.Config) (*edge.Edge, error) {
+		c.Transport = upTr
+		c.Logf = logs.logf
+		c.ShadowEvery = time.Minute
+		c.Snapshot.Interval = time.Hour
+		c.Policy.Interval = time.Hour
+		if c.Settles != nil {
+			c.Settles.Rows = rows
+			c.Settles.Records = records
+		}
+		return oldNew(c)
+	}
+
+	edgeLn := newServicePipeListener(19102)
+	cfg := Defaults()
+	cfg.Edge = EdgeConfig{
+		Address:           edgeLn.Addr().String(),
+		Listener:          edgeLn,
+		Upstream:          upSrv.URL,
+		Token:             "token-1",
+		SnapshotURL:       upSrv.URL + "/internal/fastpath/routing-snapshot",
+		PolicyURL:         upSrv.URL + "/internal/fastpath/edge-policy",
+		SnapshotKid:       fx.kid,
+		SnapshotPublicKey: fx.pubKeyBase64,
+		SnapshotPlane:     "gcp/us-central1",
+	}
+	cfg.edgeClock = func() time.Time { return time.Unix(fx.now, 0).UTC() }
+	if cfgMut != nil {
+		cfgMut(&cfg)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan *parts, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- lifecycle(ctx, func(p *parts) {
+			p.failStop = cmp.Or(cfg.failStop, FailStop)
+			p.exit = cfg.Exit
+			if partsMut != nil {
+				partsMut(p)
+			}
+			p.admitter.Bind(admitter)
+			if err := p.edge(cfg, &store.Store{}); err != nil {
+				p.startFailed(ctx, err)
+			}
+			started <- p
+		})
+	}()
+	p := <-started
+	<-p.armed
+	<-polReady
+	<-snapReady
+	synctest.Wait()
+
+	clientTr := &http.Transport{DisableCompression: true, DialContext: edgeLn.dial}
+	t.Cleanup(clientTr.CloseIdleConnections)
+	return &serviceEdgeRun{
+		edgeLn:   edgeLn,
+		client:   &http.Client{Transport: clientTr},
+		alerts:   alerts,
+		logs:     logs,
+		rows:     rows,
+		records:  records,
+		admitter: admitter,
+		parts:    p,
+		cancel:   cancel,
+		done:     done,
+	}
+}
+
+func (r *serviceEdgeRun) postSettle(t *testing.T, body string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, "http://"+r.edgeLn.Addr().String()+"/internal/gateway/settle", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(edge.TokenHeader, "token-1")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-TR-Settlement-Mode", "async-v1")
+	resp, err := r.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+}
+
+// TestServiceStopsEdgeMinuteWorkerBeforeWaitSettles: the service stops the
+// edge's minute worker and waits until it returns before running WaitSettles,
+// so neither a pending difference held during a periodic lookup nor a periodic
+// flush with no rules can lose a difference or write totals after last=1.
+func TestServiceStopsEdgeMinuteWorkerBeforeWaitSettles(t *testing.T) {
+	fx := loadServiceSettleFixture(t)
+	const totalPrefix = "fastpath edge settles total: metric=edge_settles "
+
+	t.Run("pending difference in periodic lookup is drained before last=1", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			r := startServiceEdgeInBubble(t, fx, true, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(fx.won))
+			}, nil, nil)
+
+			// Send one settle whose digest differs; initial lookup misses so it queues.
+			r.postSettle(t, fx.body)
+			synctest.Wait()
+			if got := r.alerts.lines(); len(got) != 0 {
+				t.Fatalf("unexpected early diff lines: %v", got)
+			}
+
+			// Block the periodic retry's lookup (ignoring ctx until released) so
+			// the minute worker holds the pending diff off the queue during stop.
+			inLookup := make(chan struct{})
+			releaseLookup := make(chan struct{})
+			unblockLookup := sync.OnceFunc(func() { close(releaseLookup) })
+			var stopErr error
+			waitDone := sync.OnceFunc(func() { stopErr = <-r.done })
+			defer func() {
+				unblockLookup()
+				r.cancel()
+				waitDone()
+			}()
+			var lookupOnce sync.Once
+			r.records.mu.Lock()
+			r.records.stagedHook = func(context.Context, string, []byte) (store.StagedRecord, bool, error) {
+				lookupOnce.Do(func() {
+					close(inLookup)
+					<-releaseLookup
+				})
+				return store.StagedRecord{}, false, nil
+			}
+			r.records.mu.Unlock()
+
+			time.Sleep(time.Minute)
+			<-inLookup
+
+			// Begin service shutdown while the minute worker owns the diff.
+			r.cancel()
+			synctest.Wait()
+			select {
+			case err := <-r.done:
+				t.Fatalf("service stopped while periodic lookup still ran: %v", err)
+			default:
+			}
+			if totals := r.logs.with(totalPrefix); len(totals) != 0 {
+				t.Fatalf("totals written before minute worker returned: %v", totals)
+			}
+
+			unblockLookup()
+			waitDone()
+			if stopErr != nil {
+				t.Fatalf("service stop error: %v", stopErr)
+			}
+
+			wantDiff := "<3>fastpath.settle_differs authorization_id=" + fx.authID + " what=record python=200 members=unread"
+			alerts := r.alerts.lines()
+			if len(alerts) != 1 || alerts[0] != wantDiff {
+				t.Fatalf("alerts=%v, want [%q]", alerts, wantDiff)
+			}
+			totals := r.logs.with(totalPrefix)
+			if len(totals) == 0 || !strings.Contains(totals[len(totals)-1], " last=1 ") {
+				t.Fatalf("totals=%v, want last line to have last=1", totals)
+			}
+			for i, line := range totals {
+				if strings.Contains(line, " last=1 ") && i != len(totals)-1 {
+					t.Fatalf("totals line written after last=1: %v", totals)
+				}
+			}
+		})
+	})
+
+	t.Run("periodic flush with no rules cannot overtake last=1", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			r := startServiceEdgeInBubble(t, fx, false, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}, nil, nil)
+
+			inFlush := make(chan struct{})
+			releaseFlush := make(chan struct{})
+			unblockFlush := sync.OnceFunc(func() { close(releaseFlush) })
+			var stopErr error
+			waitDone := sync.OnceFunc(func() { stopErr = <-r.done })
+			defer func() {
+				unblockFlush()
+				r.cancel()
+				waitDone()
+			}()
+			var flushOnce sync.Once
+			r.logs.mu.Lock()
+			r.logs.hook = func(line string) {
+				if strings.HasPrefix(line, "fastpath edge settles: ") {
+					flushOnce.Do(func() {
+						close(inFlush)
+						<-releaseFlush
+					})
+				}
+			}
+			r.logs.mu.Unlock()
+
+			time.Sleep(time.Minute)
+			<-inFlush
+
+			r.cancel()
+			synctest.Wait()
+			if totals := r.logs.with(totalPrefix); len(totals) != 0 {
+				t.Fatalf("last=1 overtook periodic flush: %v", totals)
+			}
+
+			unblockFlush()
+			waitDone()
+			if stopErr != nil {
+				t.Fatalf("service stop error: %v", stopErr)
+			}
+
+			totals := r.logs.with(totalPrefix)
+			if len(totals) != 2 || !strings.Contains(totals[0], " last=0 ") || !strings.Contains(totals[1], " last=1 ") {
+				t.Fatalf("totals=%v, want [last=0, last=1]", totals)
+			}
+		})
+	})
+}
+
+// TestServiceFinalSettleDrainFitsInsideFailStop: the final retry of sixteen
+// pending settle differences after a 24-second HTTP drain fits inside FailStop
+// using the bound derived from FailStop and defaultStopping, writes all
+// sixteen unread difference lines, and writes the last=1 totals line.
+func TestServiceFinalSettleDrainFitsInsideFailStop(t *testing.T) {
+	if bound := settleDrainBound(FailStop, Defaults().Stopping); bound <= 0 || Defaults().Stopping+5*time.Second+bound > FailStop {
+		t.Fatalf("settleDrainBound(FailStop, Stopping) = %v, Stopping=%v FailStop=%v", bound, Defaults().Stopping, FailStop)
+	}
+	if bound := settleDrainBound(600*time.Millisecond, 300*time.Millisecond); bound != 100*time.Millisecond {
+		t.Fatalf("short settleDrainBound = %v, want 100ms", bound)
+	}
+	// Each of its rules: the defaults for what is not given, a third of what
+	// is left after Stopping, never more than the default's third, and none
+	// where Stopping leaves nothing.
+	third := (FailStop - defaultStopping) / 3
+	for _, c := range []struct {
+		name               string
+		failStop, stopping time.Duration
+		want               time.Duration
+	}{
+		{"both defaults", 0, 0, third},
+		{"the default stop", FailStop, 0, third},
+		{"the default fail stop", 0, 10 * time.Second, third},
+		{"a long fail stop has the default's third", 10 * time.Minute, defaultStopping, third},
+		{"a third of what is left", 31 * time.Second, defaultStopping, 2 * time.Second},
+		{"a stop as long as the fail stop", FailStop, FailStop, 0},
+		{"a stop past the fail stop", FailStop, FailStop + time.Second, 0},
+		{"a short stop past a short fail stop", 600 * time.Millisecond, 700 * time.Millisecond, 0},
+	} {
+		if got := settleDrainBound(c.failStop, c.stopping); got != c.want {
+			t.Errorf("%s: settleDrainBound(%v, %v) = %v, want %v", c.name, c.failStop, c.stopping, got, c.want)
+		}
+	}
+
+	fx := loadServiceSettleFixture(t)
+	const totalPrefix = "fastpath edge settles total: metric=edge_settles "
+
+	bubble.Test(t, func(t *testing.T) {
+		var failStopExited, stopped atomic.Bool
+		slowEntered := make(chan struct{})
+		r := startServiceEdgeInBubble(t, fx, true, func(w http.ResponseWriter, req *http.Request) {
+			if req.URL.Path == "/internal/gateway/slow" {
+				close(slowEntered)
+				time.Sleep(24 * time.Second)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(fx.won))
+		}, func(cfg *Config) {
+			cfg.Exit = func(int) {
+				if !stopped.Load() {
+					failStopExited.Store(true)
+				}
+			}
+		}, nil)
+
+		// Queue sixteen pending settle differences.
+		for range 16 {
+			r.postSettle(t, fx.body)
+		}
+		synctest.Wait()
+		if got := r.alerts.lines(); len(got) != 0 {
+			t.Fatalf("unexpected early diff lines: %d", len(got))
+		}
+
+		// Every lookup during shutdown stalls until its context expires.
+		r.records.mu.Lock()
+		r.records.stagedHook = func(ctx context.Context, _ string, _ []byte) (store.StagedRecord, bool, error) {
+			<-ctx.Done()
+			return store.StagedRecord{}, false, ctx.Err()
+		}
+		r.records.recordsHook = func(ctx context.Context, _ []string) (map[string]store.LeaseRecord, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		r.records.mu.Unlock()
+
+		// Hold one HTTP request open for 24 seconds during shutdown.
+		slowDone := make(chan struct{})
+		go func() {
+			defer close(slowDone)
+			req, _ := http.NewRequest(http.MethodGet, "http://"+r.edgeLn.Addr().String()+"/internal/gateway/slow", nil)
+			req.Header.Set(edge.TokenHeader, "token-1")
+			resp, err := r.client.Do(req)
+			if err == nil {
+				_, _ = io.ReadAll(resp.Body)
+				resp.Body.Close()
+			}
+		}()
+		<-slowEntered
+
+		// Trigger a process failure (arming FailStop at 40 s) while the 24 s
+		// HTTP request and 16 stalled pending diffs are in flight.
+		beganStop := time.Now()
+		r.parts.fail(errors.New("injected failure"))
+		err := <-r.done
+		stopped.Store(true)
+		elapsed := time.Since(beganStop)
+		<-slowDone
+
+		if err == nil || !strings.Contains(err.Error(), "injected failure") {
+			t.Fatalf("lifecycle err=%v, want injected failure", err)
+		}
+		if failStopExited.Load() {
+			t.Fatalf("FailStop fired after %v before WaitSettles finished", elapsed)
+		}
+		// http.Server.Shutdown polls active connections with up to 500 ms backoff
+		// after the 24 s handler finishes, then WaitSettles runs up to its bound.
+		wantMin := 24*time.Second + settleDrainBound(FailStop, Defaults().Stopping)
+		if elapsed < wantMin || elapsed > wantMin+time.Second || elapsed >= FailStop {
+			t.Fatalf("stop took %v, want in [%v, %v] (under FailStop %v)", elapsed, wantMin, wantMin+time.Second, FailStop)
+		}
+		alerts := r.alerts.lines()
+		if len(alerts) != 16 {
+			t.Fatalf("got %d unread diff lines, want 16: %v", len(alerts), alerts)
+		}
+		wantDiff := "<3>fastpath.settle_differs authorization_id=" + fx.authID + " what=record python=200 members=unread"
+		for i, line := range alerts {
+			if line != wantDiff {
+				t.Fatalf("alert[%d]=%q, want %q", i, line, wantDiff)
+			}
+		}
+		totals := r.logs.with(totalPrefix)
+		if len(totals) != 1 || !strings.Contains(totals[0], " last=1 ") ||
+			!strings.Contains(totals[0], `totals={"arrived":16,"differs":16}`) {
+			t.Fatalf("totals=%v", totals)
+		}
+	})
+}
+
+// TestServiceSettleDiffWritesErrorPriorityToAlertOutput: the service wires
+// Settles.LogDiff so difference lines are written to alertOutput with
+// journald's <3> priority at byte 0, matching writeAlertOf.
+func TestServiceSettleDiffWritesErrorPriorityToAlertOutput(t *testing.T) {
+	fx := loadServiceSettleFixture(t)
+	bubble.Test(t, func(t *testing.T) {
+		r := startServiceEdgeInBubble(t, fx, true, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":400}}`))
+		}, nil, nil)
+
+		r.postSettle(t, fx.body)
+		synctest.Wait()
+		r.cancel()
+		if err := <-r.done; err != nil {
+			t.Fatalf("service stop error: %v", err)
+		}
+
+		want := "<3>fastpath.settle_differs authorization_id=" + fx.authID + " what=refused python=400 members=-"
+		if got := r.alerts.lines(); len(got) != 1 || got[0] != want {
+			t.Fatalf("alertOutput=%v, want [%q]", got, want)
+		}
+		for _, line := range r.logs.lines {
+			if strings.Contains(line, "fastpath.settle_differs") {
+				t.Fatalf("diff line went to normal log instead of alertOutput: %q", line)
+			}
+		}
+	})
 }

@@ -1926,11 +1926,12 @@ class _BothAtOnce:
     """A lock that neither of two callers has before both have come for it."""
 
     def __init__(self) -> None:
-        self._lock, self._both = threading.Lock(), threading.Barrier(2)
+        self._lock, self._both, self.came = threading.Lock(), threading.Barrier(2), 0
 
     def __enter__(self) -> None:
         self._both.wait(HANG_GUARD_SECONDS)
         self._lock.acquire()
+        self.came += 1
 
     def __exit__(self, *_exc: object) -> None:
         self._lock.release()
@@ -1941,7 +1942,7 @@ def test_a_heartbeat_whose_caller_goes_as_its_end_is_said_has_one_end() -> None:
     be saying what it came to. Neither has looked whether it has an end by the
     time that both are there to say one."""
     one = shape_counts.Compared(on=True)
-    one._lock = _BothAtOnce()  # type: ignore[assignment]
+    one._lock = both = _BothAtOnce()  # type: ignore[assignment]
     numbers: dict[str, int] = {}
 
     def say(word: str) -> None:
@@ -1953,6 +1954,7 @@ def test_a_heartbeat_whose_caller_goes_as_its_end_is_said_has_one_end() -> None:
     for caller in callers:
         caller.join(HANG_GUARD_SECONDS)
         assert not caller.is_alive()
+    assert both.came == 2  # each took the lock, and neither before the other was there
     assert sorted(numbers.values()) == [0, 1] and numbers[one.end] == 1
     assert shape_counts.HEARTBEAT_RULES.totals() == {one.end: 1}
 

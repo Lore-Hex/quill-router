@@ -17,6 +17,7 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -1815,4 +1816,57 @@ func TestAFrontDoorWhoseOwnersNoOneReachesServes(t *testing.T) {
 	if f.door.Withdrawn() || len(f.node.written()) != 0 {
 		t.Fatalf("withdrawn %v, %v", f.door.Withdrawn(), f.node.written())
 	}
+}
+
+// TestSettleByOwnerAsksNoPeer: with peers configured, SettleByOwner asks only
+// the owner directly. When the owner cannot be reached directly it answers
+// Failed with cause unreachable, asks no peer, appends nothing to the drain
+// log, and records no lease revocation evidence.
+func TestSettleByOwnerAsksNoPeer(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		f := newPeers(t)
+		f.owners.unreachable["node-b"] = true
+		f.peers.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
+		sealed := sealedAt(t, "node-b", "lease-1", "gwa-1")
+
+		got, cause := f.door.SettleByOwner(ctx, settle(sealed))
+		if got.Status != Failed || cause != "unreachable" {
+			t.Fatalf("SettleByOwner with unreachable owner: %+v cause=%q, want Failed/unreachable", got, cause)
+		}
+		checkEvents(t, f.ev, "publish gwa-1 "+settlelog.FullRecord, "owner node-b settle")
+		if len(f.store.appended) != 0 {
+			t.Fatalf("drain log appended: %+v", f.store.appended)
+		}
+
+		// Repeated direct failures from SettleByOwner must not revoke the lease
+		// because no peer checked whether the owner is reachable elsewhere.
+		f.advance(15 * time.Second)
+		got, cause = f.door.SettleByOwner(ctx, settle(sealed))
+		if got.Status != Failed || cause != "unreachable" {
+			t.Fatalf("second SettleByOwner: %+v cause=%q", got, cause)
+		}
+		f.door.write(ctx)
+		f.door.mu.Lock()
+		failing := len(f.door.failing)
+		f.door.mu.Unlock()
+		if failing != 0 {
+			t.Fatalf("SettleByOwner recorded %d failing leases", failing)
+		}
+
+		// Positive control: regular Settle on the same fixture relays through a
+		// peer and returns Won.
+		if got := f.door.Settle(ctx, settle(sealed)); !reflect.DeepEqual(got, TerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}) {
+			t.Fatalf("Settle through peer on same fixture: %+v", got)
+		}
+		var peerCalls int
+		for _, e := range f.ev.all() {
+			if strings.HasPrefix(e, "peer ") {
+				peerCalls++
+			}
+		}
+		if peerCalls != 1 {
+			t.Fatalf("expected exactly one peer call from Settle alone, got %d in %q", peerCalls, f.ev.all())
+		}
+	})
 }
