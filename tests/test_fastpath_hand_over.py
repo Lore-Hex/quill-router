@@ -20,8 +20,11 @@ import hashlib
 import inspect
 import os
 import re
+import subprocess
 import time
+from functools import cache
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -49,7 +52,7 @@ GOES = {"tr-fastpath-17", "tr-fastpath-18"}
 
 # The sha256 of each thing that was read, as it was read.
 READ = {
-    "the hand-over's text": "81531bc2cd4e30ab19f5bd74285ef56a69c85676d752cf4df07dc76ea4e5d258",
+    "the hand-over's text": "9c45f27959df4d55400a98c6aa7ad80af05b1b2caa489cf175d3c0e246651b95",
     "the nodes' resource, after its map": "6d9c5b6e7a2abb212f988cc97b6f50d9d4c12a62b2aaca8ccbf2036d48c930db",
     "the edge's backend, with nothing retiring": "c9a4d4c134a38c072f45ec67afd7ffe78afdff45c234fe2be370fe4fa6134bab",
     "infra/backend.tf": "28c4888436be70854c4177610550709e3ca78e83fb7b33d3dd7e9e910087a45c",
@@ -60,6 +63,7 @@ READ = {
     "the section A forced exit": "31a2216d004d1ad46cbca2e6914f18912681c2415606c708353aa6a808b7ddcc",
     "infra/fastpath_node_startup.sh.tftpl": "255853b443f42fbd328fe5e35b89ff40c02ecf0bbf19b3d1d286a51447b9aef7",
     "the alerts' row of settle_quarantined": "9bb962c3735ee83eeebb793988c50d2173cb9a02ce04b5606cfc17532c3ba264",
+    "the maps that a node's metadata takes after its own": "dfda6b3b15330720645d45b0e333ad7a9f70cfd326919d6824003a191f00a45b",
 }
 
 
@@ -178,10 +182,15 @@ def _nodes(tf: str) -> tuple[list[str], str]:
     return names, block[closed:]
 
 
-def _named(sources: list[str]) -> list[str]:
-    """Every line of those sources that names the class of the router's doors, without the spaces
-    around it."""
-    return [line.strip() for source in sources for line in source.splitlines() if "SpannerFrontDoors" in line]
+def _named(sources: list[str], name: str = "SpannerFrontDoors") -> list[str]:
+    """Every line of those sources that has a name, the class of the router's doors unless another is
+    given, without the spaces around it."""
+    return [line.strip() for source in sources for line in source.splitlines() if name in line]
+
+
+def _is_the_reader(doors: object) -> bool:
+    """Whether what a client reads the members by is the reader itself, going by the default clock."""
+    return type(doors) is fastpath_frontdoor.SpannerFrontDoors and getattr(doors, "_clock", None) is time.monotonic
 
 
 def _root() -> str:
@@ -203,6 +212,30 @@ def _one_word(root: str) -> bool:
     nowhere else in the root."""
     return all(root.count(line) == 1 and len(re.findall(rf"^\s*{line.split()[0]}\s*=", root, re.MULTILINE)) == 1
                for line in ONE_WORD)
+
+
+# The maps that a node's metadata takes after its own entries, in the order that it takes them: an
+# entry of a later one takes the place of an earlier entry of its name.
+LATER = ("fastpath_edge_snapshot", "fastpath_starved_leases_metadata", "fastpath_edge_decide_cache_wait_metadata",
+         "fastpath_settle_hedge_metadata")
+# The two attributes whose values the startup script gives the unit's command as they are.
+UNCHECKED = ("fastpath-edge-upstream", "fastpath-edge-token-secret")
+
+
+def _later(tf: str) -> str:
+    """What gives each of those maps its entries: from the line that names it to the end of the
+    line that closes it, one after another."""
+    found = []
+    for name in LATER:
+        (start,) = [begun.start() for begun in re.finditer(rf"^  {name} = ", tf, re.MULTILINE)]
+        found.append(tf[start : tf.index("\n", tf.index("\n  }", start) + 1) + 1])
+    return "".join(found)
+
+
+def _given_once(root: str) -> bool:
+    """Whether each of those two attributes is named once in the root: by the node's own entry for
+    it, so that no map which comes later has an entry of that name."""
+    return all(root.count(name) == 1 for name in UNCHECKED)
 
 
 def _backend(tf: str) -> tuple[list[str], str]:
@@ -247,6 +280,33 @@ def test_the_text_is_the_one_that_was_reviewed() -> None:
     script = _file("infra", "fastpath_node_startup.sh.tftpl")
     assert script.count("for binary in fastpath fastpathctl; do\n") == 1
     assert script.count('  mv "$stage/$file" "/opt/fastpath/$file"\n') == 1
+    # What 3.1 asks of a node's disk says what it found, and how many, of the pilot's two programs and
+    # of nothing else: not of itself, which a search for a name finds too.
+    (asked,) = re.findall(r"^ +ps -eo pid,etime,user,args \| awk '([^']+)'$", hand_over, re.MULTILINE)
+    idle = "    PID     ELAPSED USER     COMMAND\n      1  9-02:11:09 root     /sbin/init\n" + (
+        f"   4711       00:00 root     awk {asked}\n    812  9-02:10:55 root     /opt/fastpath/fastpath -roles admission\n")
+    watch = "    640  3-00:10:02 root     /opt/fastpath/fastpathwatch -workspace ws-made-up -max-spend 1\n"
+    loop = "    655  3-00:10:01 root     bash ./pilot-audit-hourly.sh\n"
+    shell = "    639  3-00:10:03 root     bash ./pilot-watch-ws.sh ws-made-up 1 1\n"
+    for lines, said in ((idle, "0 found\n"), (idle + watch, watch + "1 found\n"), (shell + idle, shell + "1 found\n"),
+                        (watch + idle + loop, watch + loop + "2 found\n"), ("", "0 found\n")):
+        ran = subprocess.run(  # noqa: S603 - awk on the runbook's own program
+            ["awk", asked],  # noqa: S607
+            input=lines, capture_output=True, text=True, check=True,
+        )
+        assert ran.stdout == said, (lines, ran.stdout)
+    for sentence in (
+        "It prints `0 found` and nothing before it.",
+        "a watch and its script by its steps 1 to 4, the audit loop by its step 5.",
+        "The signal is sent once this prints `0 found` alone.",
+    ):
+        assert sentence in " ".join(hand_over.split()), sentence
+    # And the list that it sends a watch to is there, with the steps that it names.
+    runbook = _file("docs", "runbooks", "fastpath-deploy.md")
+    edge_on = runbook[runbook.index("## Turning the edge on\n") : runbook.index("## A flag the unit passes\n")]
+    moved = edge_on[edge_on.index("Move them before the old node is drained:") :]
+    assert [line[:2] for line in moved.splitlines() if re.match(r"\d\. ", line)][:5] == ["1.", "2.", "3.", "4.", "5."]
+    assert "4. Only then stop the old node's watch process itself" in moved and "5. Start `pilot-audit-hourly.sh`" in moved
 
 
 def test_a_router_whose_read_succeeds_chooses_a_member_that_left_for_half_a_minute() -> None:
@@ -297,6 +357,52 @@ def test_a_router_whose_read_succeeds_chooses_a_member_that_left_for_half_a_minu
     for _ in range(2):
         clock[0] += 30.0
         assert doors() == ("new-a.internal:8080",)
+
+
+def test_the_gateways_own_doors_are_that_reader_and_nothing_before_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What the test above shows of the reader is so of the gateway's calls: each client that the
+    gateway makes is given the reader itself, with the default clock and nothing kept in front of
+    it, and the client asks it at every call. Moved by the test's clock, the gateway's own reader
+    reads again half a minute on, and a member that left is chosen no more."""
+    from trusted_router.routes.internal import gateway
+
+    sources = [path.read_text(encoding="utf-8") for path in sorted((ROOT / "src").rglob("*.py"))]
+    # One function makes both of the gateway's clients, and a client is made nowhere else.
+    assert _named(sources, "FrontDoorClient(") == ["return _fastpath.FrontDoorClient("]
+    assert _named(sources, "_new_front_door(") == [
+        "_fastpath_client = _new_front_door(settings)", "_fastpath_check_client = _new_front_door(settings)",
+        "def _new_front_door(settings: Settings) -> _fastpath.FrontDoorClient | None:"]
+    # And a client asks what it was given, at each call, for the time that the call has.
+    assert _named(sources, "self._front_doors") == [
+        "self._front_doors = front_doors", "addresses = tuple(self._front_doors(self._budget))"]
+    stay = ("new-a.internal:8080", "new-b.internal:8080")
+    members = _Members("old-a.internal:8080", "old-b.internal:8080", *stay)
+    monkeypatch.setattr(gateway, "STORE", SimpleNamespace(_database=members))
+    client = gateway._new_front_door(
+        SimpleNamespace(fastpath_front_door_timeout_seconds=0.25, fastpath_marked_settles=False))
+    assert client is not None
+    try:
+        doors = client._front_doors
+        assert _is_the_reader(doors) and doors._database is members
+        clock = [1000.0]
+        monkeypatch.setattr(doors, "_clock", lambda: clock[0])
+        assert client._front_doors(client._budget) == ("old-a.internal:8080", "old-b.internal:8080", *stay)
+        members.serving = list(stay)
+        clock[0] += 29.0
+        assert len(client._front_doors(client._budget)) == 4
+        clock[0] += 1.0
+        assert client._front_doors(client._budget) == stay
+    finally:
+        client.close()
+    # One that keeps the first answer in front of the reader is not the reader, nor is one with a
+    # clock of its own, nor one of a class made from the reader's.
+    made = fastpath_frontdoor.SpannerFrontDoors
+
+    class Other(fastpath_frontdoor.SpannerFrontDoors):
+        pass
+
+    for other in (cache(made(members)), made(members, clock=time.process_time), Other(members)):
+        assert not _is_the_reader(other)
 
 
 def test_no_router_is_given_a_setting_that_an_older_node_refuses(tmp_path: Path) -> None:
@@ -393,6 +499,19 @@ def test_what_terraform_makes_of_a_node_and_of_the_backend_is_as_it_was_read() -
         _root() + 'locals {\n  fastpath_edge_upstream = "https://other.example -write-settles=false"\n}\n',
     ):
         assert other != _root() and not _one_word(other)
+    # The node's metadata is its own entries and then four maps, in that order, and an entry of a
+    # later one takes the place of an earlier entry of its name. So what gives those maps their
+    # entries is held too, and neither of the two attributes that the script does not check is named
+    # anywhere but in the node's own entry.
+    tf = _file("infra", "fastpath.tf")
+    (merged,) = [line for line in after_the_map.splitlines() if line.startswith("  }, local.")]
+    assert re.findall(r"\blocal\.(\w+)", merged) == [*LATER], merged
+    _held("the maps that a node's metadata takes after its own", _later(tf))
+    assert _given_once(_root())
+    hedge = "fastpath-settle-hedge = local.fastpath_settle_hedge }"
+    planted = hedge[:-2] + ', fastpath-edge-token-secret = "${local.fastpath_edge_token_secret} -write-settles=false" }'
+    assert tf.count(hedge) == 1 and _root().count(hedge) == 1
+    assert not _given_once(_root().replace(hedge, planted)) and _later(tf.replace(hedge, planted)) != _later(tf)
     # Nor does a file that Terraform reads over the others, or one of another form, give one of them.
     assert sorted(path.suffix for path in (ROOT / "infra").iterdir() if path.is_file() and ".tf" in path.name) == [
         *[".tf"] * len(list((ROOT / "infra").glob("*.tf"))), ".tftpl"]
@@ -446,14 +565,14 @@ def test_the_readers_of_this_file_read_what_they_say() -> None:
         ([n17, n18, n19, n20], [n17, n17], False),
     ):
         assert _in_order(there, going) is in_order, (there, going)
-    # And a digest is of one text: none of the eleven takes another text for the one that was read.
-    assert len(READ) == 11
+    # And a digest is of one text: none of the twelve takes another text for the one that was read.
+    assert len(READ) == 12
     HELD.clear()
     for what in READ:
         with pytest.raises(AssertionError, match=r"^.* is not as it was when the hand-over's text was reviewed"):
             _held(what, "another text")
     assert not HELD
-    # Each of the eleven is asked for by the three tests that hold them: a digest that none asks for holds nothing.
+    # Each of the twelve is asked for by the three tests that hold them: a digest that none asks for holds nothing.
     test_the_apply_workflow_and_its_checks_are_as_they_were_read()
     assert {".github/workflows/infra-apply.yml", "scripts/deploy/check_apply_is_of_main.py",
             "scripts/deploy/check_terraform_plan.py"} == HELD

@@ -833,6 +833,12 @@ change to any of them until that is done.
    and the row keeps the epoch. What a node's process is, is read on the node,
    by the gate of 2.
 
+   On each of the pair that goes, see too that nothing of the pilot's runs
+   from its disk, by the command that 3.1 gives for that, and move what it
+   prints as 3.1 says before anything else is done. Nobody starts a watch or
+   the audit loop on either after that, so that one of the pair which nobody
+   can get onto later runs none.
+
    A command of `fastpathctl` exits 0 where what it asks is so, and 3 where it
    read the store and it is not so. Those two are answers. It exits 2 where the
    command is not one that it takes, an address with no host among them, and 1
@@ -879,8 +885,9 @@ change to any of them until that is done.
    ```
 
    Both digests are that release's, and the file names it. A 17 or 18 whose
-   installed file is the pin's has booted since the pin was applied: it runs
-   the old release until its process next starts, and is no way back.
+   installed file is the pin's has booted since the pin was applied, and is no
+   way back: whatever its process is of now, which the first digest says, the
+   next that its unit starts is of the pin.
 
    The two that stay reach each other and each node that is to go, in the
    time that a heartbeat has, and each has the roles of a node that goes. On
@@ -965,6 +972,21 @@ change to any of them until that is done.
       /opt/fastpath/fastpathctl -database projects/P/instances/I/databases/D node ADDRESS
       gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=quill-cloud-proxy
       ```
+
+      Before the signal, on the node that goes, see that nothing of the
+      pilot's runs from its disk (`fastpath-watch.md`):
+
+      ```bash
+      ps -eo pid,etime,user,args | awk '/[f]astpathwatch|[p]ilot-watch-ws|[p]ilot-audit-hourly/ {print; n++} END {print n+0, "found"}'
+      ```
+
+      It prints `0 found` and nothing before it. What it prints before that
+      line is moved first to a node that serves and is not to go, by the list
+      of "Turning the edge on" that follows "Move them before the old node is
+      drained": a watch and its script by its steps 1 to 4, the audit loop by
+      its step 5. The signal is sent once this prints `0 found` alone. A watch
+      that went down with its machine would leave its workspace on, with
+      nothing to hold it to the watch's ceilings.
 
       `node` exits 0 once the node is leaving and owns no open lease ("For each
       node replaced", step 3, says how long that can take). Just before the
@@ -1051,7 +1073,9 @@ change to any of them until that is done.
       are both of machines that are off is answered by no node, as one whose
       two were of nodes that crashed. No wait of this step is for such a
       router, and nothing is forced for it: it chooses the machine no more
-      once a read of its succeeds.
+      once a read of its succeeds and finds the machine's row saying
+      `serving` no longer, which 3.3's `leave` sees to where the row still
+      says it.
    3. Only now, with nothing of it running, read what it left, and always as
       after a forced exit, whatever the checks before said. Its process may
       have started anew in its last moment, taken a lease, and handed it off as
