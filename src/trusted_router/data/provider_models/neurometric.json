@@ -386,7 +386,6 @@
       "supported_features": [
         "chat",
         "completion",
-        "tools",
         "json_mode",
         "structured_outputs"
       ],
@@ -566,6 +565,7 @@
       "supported_features": [
         "chat",
         "completion",
+        "tools",
         "json_mode",
         "structured_outputs"
       ],
@@ -849,6 +849,6 @@
       "missing_since": "2026-12-17"
     }
   ],
-  "generated_at": "2026-12-21T16:45:49Z",
+  "generated_at": "2026-12-21T17:58:10Z",
   "model_count": 15
 }
