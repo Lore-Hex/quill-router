@@ -44,7 +44,7 @@ def _clauses(filter_text: str, field: str) -> list[str]:
     return re.findall(rf'jsonPayload\.{field}:"(enclave\.[a-z_]+) "', filter_text)
 
 
-EXCLUSIONS = re.findall(r'resource "google_logging_project_exclusion" "([a-z_]+)"', TF)
+EXCLUSIONS = re.findall(r'resource "google_logging_project_exclusion" "([a-z0-9_]+)"', TF)
 
 
 # --- A small evaluator for Cloud Logging filters -----------------------------
@@ -261,6 +261,8 @@ def lb(status: int | None, latency: str, details: str = "response_sent_by_backen
     }
 
 
+TERMINAL_C1 = "trusted-router-control-terminal-c1-backend"
+TERMINAL_C1_EXCLUSION = "sample_control_terminal_c1_lb_request_successes"
 STATIC_SITE = "sample_static_site_request_noise"
 EXCHANGE = "token-exchange-static"
 PUBLIC = "trusted-router-public-backend"
@@ -493,6 +495,10 @@ SAMPLED = {
         lb(200, "0.183s"),
         lb(200, "0.999s", enforcedSecurityPolicy={"outcome": "ACCEPT"}),
     ],
+    TERMINAL_C1_EXCLUSION: [
+        lb(200, "0.183s", backend=TERMINAL_C1),
+        lb(200, "0.999s", backend=TERMINAL_C1, enforcedSecurityPolicy={"outcome": "ACCEPT"}),
+    ],
     "sample_tdx_quote_events": [integrity("tdxLaunchAttestationReportEvent", tdQuoteBody={"reportData": "00"})],
     "sample_control_plane_access_successes": [
         access("200 OK"),
@@ -550,8 +556,22 @@ KEPT = {
         lb(200, "0.300s", "client_disconnected_after_partial_response"),
         lb(None, "0.050s", "client_disconnected_before_any_response"),
         lb(200, "0.100s", previewSecurityPolicy={"outcome": "DENY"}),
-        # Other backends sample at the backend (control_terminal_backend.tf).
-        lb(200, "0.100s", backend="trusted-router-control-terminal-c1-backend"),
+        # Other backends sample at the backend (control backend).
+        lb(200, "0.100s", backend="trusted-router-control-backend"),
+    ],
+    "terminal c1 balancer failures and slow calls": [
+        lb(503, "0.020s", backend=TERMINAL_C1),
+        lb(504, "24.004314s", "backend_timeout", backend=TERMINAL_C1),
+        lb(502, "0.005s", "failed_to_connect_to_backend", backend=TERMINAL_C1),
+        lb(503, "0.005s", "failed_to_pick_backend", backend=TERMINAL_C1),
+        lb(402, "0.150s", backend=TERMINAL_C1),
+        lb(401, "0.090s", backend=TERMINAL_C1),
+        lb(429, "0.001s", "denied_by_security_policy", backend=TERMINAL_C1),
+        lb(200, "1.0s", backend=TERMINAL_C1),
+        lb(200, "4.2s", backend=TERMINAL_C1),
+        lb(200, "0.300s", "client_disconnected_after_partial_response", backend=TERMINAL_C1),
+        lb(None, "0.050s", "client_disconnected_before_any_response", backend=TERMINAL_C1),
+        lb(200, "0.100s", backend=TERMINAL_C1, previewSecurityPolicy={"outcome": "DENY"}),
     ],
     "integrity boot reports and other events": [
         integrity("lateBootReportEvent", policyEvaluationPassed=False),
@@ -709,6 +729,7 @@ def test_no_exclusion_matches_a_failure_or_a_line_something_reads(entry: dict[st
 
 NEW_EXCLUSIONS = (
     "sample_edge_lb_request_successes",
+    TERMINAL_C1_EXCLUSION,
     "sample_tdx_quote_events",
     "sample_control_plane_access_successes",
     "sample_control_plane_routine_lines",
@@ -737,7 +758,7 @@ def test_no_exclusion_matches_an_otherwise_sampled_entry_at_warning_or_above(ent
 
 
 def test_the_new_exclusions_still_match_default_info_and_notice() -> None:
-    for name in ("sample_edge_lb_request_successes", "sample_control_plane_access_successes",
+    for name in ("sample_edge_lb_request_successes", TERMINAL_C1_EXCLUSION, "sample_control_plane_access_successes",
                  "sample_control_plane_routine_lines", STATIC_SITE, AGENT_WARNINGS):
         entry = SAMPLED[name][0]
         for severity in (None, "DEFAULT", "INFO", "NOTICE"):
@@ -1032,7 +1053,17 @@ def test_no_exclusion_matches_a_line_a_gateway_alert_reads() -> None:
     pool_fence_stopped = "ERROR:trusted_router.token_auction.fence:auction_fence.stopped reason=restored book_mark=1 ledger_mark=2"
     pool_round_error = 'ERROR:trusted_router.token_auction.tick_cli:auction_tick.report {"error_count":1}'
     entries: dict[str, list[dict[str, Any]]] = {
-        "billing-5xx.yaml": [run_request(500, "0.4s", "https://x/internal/gateway/settle")],
+        "billing-5xx.yaml": [
+            run_request(500, "0.4s", "https://x/internal/gateway/settle"),
+            {**lb(502, "0.2s", "response_sent_by_backend"),
+             "httpRequest": {"status": 502, "latency": "0.2s", "requestUrl": "https://trustedrouter.com/internal/gateway/settle"}},
+            {**lb(504, "24.0s", "backend_timeout"),
+             "httpRequest": {"status": 504, "latency": "24.0s", "requestUrl": "https://trustedrouter.com/internal/gateway/settle"}},
+            {**lb(504, "24.0s", "backend_timeout", backend=TERMINAL_C1),
+             "httpRequest": {"status": 504, "latency": "24.0s", "requestUrl": "https://trustedrouter.com/internal/gateway/settle"}},
+            {**lb(502, "0.01s", "failed_to_connect_to_backend", backend=TERMINAL_C1),
+             "httpRequest": {"status": 502, "latency": "0.01s", "requestUrl": "https://trustedrouter.com/internal/gateway/settle"}},
+        ],
         "client-invisible-outage.yaml": [
             run_line("INFO trusted_router.routes.client_events client_observed.invisible_outage t")
         ],
@@ -1365,6 +1396,28 @@ def test_edge_balancer_sampling_is_scoped_to_the_edge_and_keeps_failures() -> No
     backend = (ROOT / "infra/fastpath_edge_backend.tf").read_text()
     block = backend[backend.index('resource "google_compute_backend_service" "fastpath_edge"'):]
     assert "sample_rate" not in block
+
+
+def test_terminal_c1_balancer_sampling_matches_edge_exclusion_and_logs_all_at_backend() -> None:
+    edge = _filter("sample_edge_lb_request_successes")
+    c1 = _filter(TERMINAL_C1_EXCLUSION)
+    assert c1 == edge.replace("tr-fastpath-edge-backend", TERMINAL_C1)
+    # Each guard removed in turn lets a kept terminal-c1 entry match.
+    for pattern, entry in (
+        (r"\n\s*AND severity<WARNING", {**lb(200, "0.183s", backend=TERMINAL_C1), "severity": "WARNING"}),
+        (r"\n\s*AND httpRequest\.status<400", {**lb(504, "0.183s", backend=TERMINAL_C1), "severity": "INFO"}),
+        (r'\n\s*AND httpRequest\.latency<"1s"', lb(200, "1.0s", backend=TERMINAL_C1)),
+        (r'\n\s*AND jsonPayload\.statusDetails="response_sent_by_backend"',
+         lb(200, "0.183s", "client_disconnected_after_partial_response", backend=TERMINAL_C1)),
+        (r"\n\s*AND NOT jsonPayload\.previewSecurityPolicy:\*",
+         lb(200, "0.100s", backend=TERMINAL_C1, previewSecurityPolicy={"outcome": "DENY"})),
+    ):
+        loose = _loosened(c1, pattern)
+        assert not matches_either_way(c1, entry), entry
+        assert matches_either_way(loose, entry), entry
+    # The backend logs every request so failures are never sampled out before Logging.
+    backend = (ROOT / "infra/control_terminal_backend.tf").read_text()
+    assert re.search(r"\bsample_rate\s*=\s*1\.0(?:\s|$)", backend)
 
 
 def test_static_site_sampling_is_scoped_to_the_two_site_backends() -> None:

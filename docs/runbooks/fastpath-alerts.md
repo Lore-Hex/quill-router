@@ -932,11 +932,11 @@ fastpath: service: auditor: auditor: a Spanner call ran past its limit, its dead
 and exits, its subscription asking again at once for every record it held,
 so the other members take its leases; systemd starts the unit again five
 seconds later (`Restart=on-failure`). The exit is bounded: a part that
-fails starts a 30 s clock (`service.FailStop`), and if the process has not
+fails starts a 40 s clock (`service.FailStop`), and if the process has not
 exited by then, another part wedged as well, it logs
 
 ```
-service: the process had not stopped 30s after its failure (service: auditor: ...); exiting
+service: the process had not stopped 40s after its failure (service: auditor: ...); exiting
 ```
 
 and exits with code 1 all the same. The Pub/Sub client also stops holding

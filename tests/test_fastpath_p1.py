@@ -671,6 +671,31 @@ def test_the_unit_passes_only_flags_the_pinned_release_takes() -> None:
     assert "two releases, and no flag" in " ".join(deploy.split())  # wherever its lines break
 
 
+def test_a_stopping_node_has_time_to_finish_what_it_passes_on() -> None:
+    """The limits that follow one another at a stop, each past what it waits
+    for: the balancer's timeout of the edge's routes, the servers' wait for
+    their requests, the unit's stop and the balancer's draining."""
+    service = (ROOT / "fastpath" / "internal" / "service" / "service.go").read_text(encoding="utf-8")
+    script = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
+
+    named = dict(re.findall(r"^const (\w+) = (\d+) \* time\.Second$", service, re.MULTILINE))
+
+    def seconds(name: str) -> int:
+        """A default of the service's, written out or by a constant that is."""
+        (found,) = set(re.findall(rf"\b{name}:\s+(\d+ \* time\.Second|\w+),", service))
+        return int(named[found] if found in named else found.removesuffix(" * time.Second"))
+
+    (unit,) = re.findall(r"^TimeoutStopSec=(\d+)$", script, re.MULTILINE)
+    assert int(unit) >= seconds("LiveFor") + seconds("HandOff") + seconds("Stopping") + 5
+    for route_dir in (ROOT / "infra", ROOT / "tests" / "fixtures" / "settle_route"):
+        url_map = (route_dir / "control_lb_url_map.tf").read_text(encoding="utf-8")
+        backend = (route_dir / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
+        routes = [int(found) for found in re.findall(r"timeout \{\s*seconds = (\d+)", url_map)]
+        (draining,) = re.findall(r"connection_draining_timeout_sec = (\d+)", backend)
+        assert routes and seconds("Stopping") > max(routes), route_dir
+        assert int(draining) >= int(unit), route_dir
+
+
 def _goes_in_order(named: set[str]) -> bool:
     """Neither of 17 and 18 is gone from the map of nodes before 19 and 20 are both in it."""
     return {"tr-fastpath-17", "tr-fastpath-18"} <= named or {"tr-fastpath-19", "tr-fastpath-20"} <= named
@@ -717,7 +742,6 @@ def test_a_node_is_added_only_where_a_run_asks_first_whether_it_is_of_main() -> 
 def test_a_stopping_node_has_a_minute() -> None:
     """For its hand-off and its requests; and the balancer drains it for as long."""
     script = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
-    backend = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
     # Every assignment of it, in any spelling: systemd takes the last.
     assert re.findall(r"^\s*TimeoutStopSec\s*=(.*)$", script, re.MULTILINE) == ["60"]
     # And in the section that systemd reads it in: elsewhere it is ignored,
@@ -725,7 +749,9 @@ def test_a_stopping_node_has_a_minute() -> None:
     assert ("TimeoutStopSec", "60") in _unit_sections(script)["Service"]
     # TimeoutSec sets the stop's limit as well as the start's.
     assert re.findall(r"^\s*TimeoutSec\s*=", script, re.MULTILINE) == []
-    assert re.findall(r"^  connection_draining_timeout_sec = (\d+)$", backend, re.MULTILINE) == ["60"]
+    for route_dir in (ROOT / "infra", ROOT / "tests" / "fixtures" / "settle_route"):
+        backend = (route_dir / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
+        assert re.findall(r"^  connection_draining_timeout_sec = (\d+)$", backend, re.MULTILINE) == ["60"], route_dir
 
 
 _SNAPSHOT_ATTRIBUTES = (
