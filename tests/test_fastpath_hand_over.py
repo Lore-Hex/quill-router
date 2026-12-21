@@ -49,7 +49,7 @@ READ = {
     "the edge's backend, with nothing retiring": "c9a4d4c134a38c072f45ec67afd7ffe78afdff45c234fe2be370fe4fa6134bab",
     "infra/backend.tf": "28c4888436be70854c4177610550709e3ca78e83fb7b33d3dd7e9e910087a45c",
     ".github/workflows/infra-apply.yml": "04ef079eb7a6f9a5ba9568caaab3826d63e22d05f5927778d6f780ec551c2caf",
-    "scripts/deploy/check_apply_is_of_main.py": "5b796565e20e34e5432093777534479a8c39304bb5d2d4d53b023fa496a8e808",
+    "scripts/deploy/check_apply_is_of_main.py": "5c474335db074209cbda10e485f3a0e2ee1aea4e07994a6ec78671818986f3ff",
     "scripts/deploy/check_terraform_plan.py": "4cb97b38bcb8713b9e9948fccf55f1e1fc3a97e4961957f737e9261bd32caed2",
     "the section For each node replaced": "b85c88d59446519767af2531e9dd3a8e45b41c8200202271d2e9c8bdacdaec40",
     "the section A forced exit": "31a2216d004d1ad46cbca2e6914f18912681c2415606c708353aa6a808b7ddcc",
