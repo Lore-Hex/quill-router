@@ -1335,8 +1335,8 @@ resource "google_compute_instance" "fastpath_node" {
   # 19 and 20 take the places of 17 and 18 the same way, for the settle
   # writer (-write-settles) and the longer stop: the script 17 and 18 run,
   # from before them, passes no such flag and ends a stopping node after
-  # 30 s. 19 is made first and alone. 20 is made by a change of its own, in
-  # us-central1-b, once 19 has been verified and has served: a router tries
+  # 30 s. 19 was made first and alone, and 20 by this line once 19 had been
+  # verified and had served for an hour with nothing paged: a router tries
   # two of the serving members' addresses for a call, by their rows, so two
   # new nodes that failed the same way at once could be both of a call's two
   # (docs/runbooks/fastpath-deploy.md, "A flag the unit passes"). Then 17 and
@@ -1356,6 +1356,7 @@ resource "google_compute_instance" "fastpath_node" {
     "tr-fastpath-17" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-18" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-19" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
+    "tr-fastpath-20" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
   }
 
   project      = local.gcp_project_id
