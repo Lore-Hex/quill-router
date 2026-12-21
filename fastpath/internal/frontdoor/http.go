@@ -281,8 +281,12 @@ func (t *OwnerTerminal) UnmarshalJSON(data []byte) error {
 		if w.Kind != record.Settle {
 			return errors.New("frontdoor: only a settle carries an endpoint")
 		}
-		if _, err := record.DecodeStrictEndpoint(rawEndpoint); err != nil {
+		s, err := record.DecodeStrictString(rawEndpoint)
+		if err != nil {
 			return err
+		}
+		if s == "" {
+			return errors.New("frontdoor: empty settle endpoint")
 		}
 	}
 	*t = OwnerTerminal(w)

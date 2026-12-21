@@ -3,6 +3,7 @@ package frontdoor
 import (
 	"context"
 	"errors"
+	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/owner"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
@@ -119,7 +120,7 @@ func (l *Local) Terminal(ctx context.Context, req OwnerTerminal) OwnerTerminalAn
 	}
 	switch {
 	case req.Kind == record.Settle && req.Charge >= 0 && len(req.Digest) == record.DigestSize &&
-		origin.Validate() == nil && (req.Endpoint == "" || record.ValidEndpoint(req.Endpoint)):
+		origin.Validate() == nil && (req.Endpoint == "" || utf8.ValidString(req.Endpoint)):
 		out, err = lease.SettleWithEndpoint(ctx, req.Auth, req.Charge, req.Digest, origin, req.Endpoint)
 	case req.Kind == record.Refund && origin.Zero():
 		out, err = lease.Refund(ctx, req.Auth)

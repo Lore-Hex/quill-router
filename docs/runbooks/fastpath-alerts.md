@@ -1164,10 +1164,14 @@ the hold is dropped by each hold's last gateway heartbeat sequence class: `0`
 (including absent or negative), `1`, `2` to `9`, and `10` and over. Its prefix
 omits `auditor` so `fastpath auditor:` prefix filters and the 34-field canary
 gate parser do not match it. Winning settles decided by a living owner (direct
-settles and drain-log settles it adopts) are counted instead in the four fields
-appended at the end of the owner's minute line (`fastpath owner:`):
-`settle_seq_0`, `settle_seq_1`, `settle_seq_2_9`, and `settle_seq_10p`, using
-the same four sequence classes before the hold is dropped.
+settles and drain-log settles it adopts) whose publication the owner saw
+acknowledged are counted instead in the four fields appended at the end of the
+owner's minute line (`fastpath owner:`): `settle_seq_0`, `settle_seq_1`,
+`settle_seq_2_9`, and `settle_seq_10p`, using the same four sequence classes
+before the hold is dropped. A settle whose record was stored but whose
+acknowledgement the owner never saw before its lease ended is counted on
+neither line, so the two lines together can be short of the winners and are
+never over.
 
 ### A goroutine dump of a hung node
 

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 )
@@ -537,7 +538,7 @@ func (l *Lease) SettleWithEndpoint(ctx context.Context, auth string, charge int6
 	if err := origin.Validate(); err != nil {
 		return Outcome{}, fmt.Errorf("owner: %w", err)
 	}
-	if endpoint != "" && !record.ValidEndpoint(endpoint) {
+	if endpoint != "" && !utf8.ValidString(endpoint) {
 		return Outcome{}, errors.New("owner: invalid settle endpoint")
 	}
 	return l.terminal(ctx, auth, record.Settle, charge, digest, origin, endpoint)

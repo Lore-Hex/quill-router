@@ -17,6 +17,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
@@ -623,8 +624,9 @@ type SettleOf struct {
 	Origin string `json:",omitempty"`
 	// Endpoint is sent only for a second-marked open row whose settle names an
 	// endpoint the catalog no longer lists, so the owner can check it against
-	// the endpoint its open hold's heartbeats named. Empty is allowed; an
-	// invalid value is Invalid.
+	// the endpoint its open hold's heartbeats named. Empty is allowed; any
+	// non-empty valid UTF-8 string within the wire body limit is accepted, and
+	// invalid UTF-8 is Invalid.
 	Endpoint string `json:",omitempty"`
 }
 
@@ -683,7 +685,7 @@ func (f *FrontDoor) settle(ctx context.Context, s SettleOf, drain bool) (Termina
 	env, err := f.open(s.Envelope, s.Row)
 	if err != nil || s.Charge < 0 || len(s.Full) == 0 || len(s.Money) == 0 ||
 		(s.Origin != "" && !record.ValidOrigin(s.Origin)) ||
-		(s.Endpoint != "" && !record.ValidEndpoint(s.Endpoint)) {
+		(s.Endpoint != "" && !utf8.ValidString(s.Endpoint)) {
 		return TerminalAnswer{Status: Invalid}, ""
 	}
 	// The publish may outlive the request: it publishes its own copy.
@@ -815,6 +817,26 @@ func (f *FrontDoor) decided(ctx, hops context.Context, env Envelope, req OwnerTe
 // that read fails.
 func (f *FrontDoor) appendTerminal(ctx context.Context, env Envelope, req OwnerTerminal, recordID string,
 	money []byte, cause string) TerminalAnswer {
+	if req.Endpoint != "" {
+		// A settle carrying Endpoint (a second-marked open row whose settle
+		// names an endpoint the catalog no longer lists) is decided by its
+		// owner alone and never appended to the drain log, because the drain
+		// log does not carry Endpoint and neither adoption nor the auditor
+		// can check it against the hold's heartbeats. Consequence: such a
+		// hold whose owner never decides its settle ends as an unsettled hold
+		// ends (its reservation expires and it is refunded), so in that rare
+		// case a charge can be lost and never a wrong one taken. An
+		// authorization already decided (a settle retried after its lease
+		// closed) answers with that decision, as a refused append would, so
+		// the retries end; reading it decides nothing.
+		if d, err := f.cfg.Store.Disposition(ctx, env.Auth); err == nil && d.Outcome != "" && d.Outcome != string(Pending) {
+			if ans, ok := f.settledAs(d); ok {
+				return ans
+			}
+		}
+		f.tally.failed(failedOwner)
+		return TerminalAnswer{Status: Failed}
+	}
 	got, err := f.cfg.Store.Append(ctx, store.DrainTerminal{Ref: store.LeaseRef{Workspace: env.Workspace,
 		LeaseID: env.Lease}, AuthorizationID: env.Auth, RecordID: recordID, Kind: string(req.Kind),
 		Charge: req.Charge, Estimate: env.Estimate, Digest: req.Digest, Money: money, Cause: cause,

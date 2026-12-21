@@ -22,6 +22,7 @@ from fastapi import HTTPException
 from google.api_core.datetime_helpers import DatetimeWithNanoseconds
 from google.api_core.exceptions import ServiceUnavailable
 from google.cloud.spanner_v1 import param_types
+from pydantic import ValidationError
 
 from tests.drain_pass_clock import claim_time_at
 from tests.test_fastpath_pilot_route import WORKSPACE, _body, _credit, _request, _seed
@@ -1452,6 +1453,107 @@ def test_second_marked_settle_at_retired_endpoint_checks_owner_heartbeats(
         told_a = marked.settle(selected_endpoint=endpoint_a)
         assert told_a["endpoint_id"] == endpoint_a and lease.winner is not None
         assert "Endpoint" not in lease.settles()[-1]
+
+
+@pytest.mark.parametrize("failure", ["failed", "down"])
+def test_second_marked_settle_with_endpoint_owner_unreachable_returns_503_and_decides_nothing(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failure: str,
+) -> None:
+    """When the front door cannot have the owner decide a settle carrying Endpoint
+    (it refuses the drain-log append and answers failed, or no front door answers),
+    Python answers the retryable 503 and writes or decides nothing on the row."""
+    caplog.set_level(logging.INFO)
+    monkeypatch.delitem(catalog_registry.DELISTED_CHAT_SETTLEMENT_ROUTES, "b/y@q/prepaid", raising=False)
+    marked = Marked(mark="settle,hb")
+    endpoint_a = marked.authorized["endpoint_id"]
+    endpoint_b = "b/y@q/prepaid"
+    row = marked.database.gateway_authorizations[marked.id]
+    _admitted(_one_more(endpoint_b, "b/y"))(row)
+    lease.heartbeat_endpoint = endpoint_a
+    marked.before = marked.held()
+
+    if failure == "failed":
+        lease.instead = {"Status": "failed"}
+    else:
+        lease.down = True
+
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(gateway.settle_gateway(_request(), marked.body(selected_endpoint=endpoint_b), settings()))
+    assert caught.value.status_code == 503 and caught.value.headers == {"Retry-After": "1"}
+    assert _reason(caplog) == "lease_undecided"
+    assert lease.winner is None and not marked.written()
+    assert not marked.row().settled and not marked.database.settle_outbox
+    if failure == "failed":
+        assert len(lease.settles()) == 1 and lease.settles()[0]["Endpoint"] == endpoint_b
+        assert any(r.getMessage().startswith("billing.settle_frontdoor_failed ") for r in caplog.records)
+
+
+@pytest.mark.parametrize("hb_case", ["no_heartbeat", "another_endpoint"])
+def test_second_marked_settle_at_retired_129_char_endpoint(
+    lease: Lease, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, hb_case: str,
+) -> None:
+    """A frozen 129-character endpoint retired from the catalog is sent verbatim on
+    the older-wire settle for a second-marked row: taken with no heartbeat endpoint,
+    refused with 503 when the hold's heartbeats named another endpoint. Heartbeats
+    keep their 128-character limit."""
+    model_114 = f"made-up/{'m' * 106}"
+    endpoint_129 = f"{model_114}@openai/prepaid"
+    assert len(model_114) == 114 and len(endpoint_129) == 129
+    monkeypatch.delitem(catalog_registry.DELISTED_CHAT_SETTLEMENT_ROUTES, endpoint_129, raising=False)
+    assert catalog.endpoint_for_id(endpoint_129) is None
+
+    marked = Marked(mark="settle,hb")
+    endpoint_a = marked.authorized["endpoint_id"]
+    row = marked.database.gateway_authorizations[marked.id]
+    _admitted(_one_more(endpoint_129, model_114))(row)
+
+    # Heartbeats keep their 128-character limit.
+    with pytest.raises(ValidationError):
+        GatewayHeartbeatRequest(
+            authorization_id=marked.id,
+            seq=1,
+            started_at_ms=1_760_400_000_000,
+            selected_endpoint_id=endpoint_129,
+            usage=GatewayHeartbeatUsage(input_tokens=60, output_tokens=20),
+            elapsed_ms=250,
+            stream=True,
+        )
+
+    if hb_case == "another_endpoint":
+        hb_settings = settings(
+            stage_d_heartbeat_enabled=True,
+            fastpath_heartbeat_fields=True,
+            fastpath_heartbeat_rules=True,
+            fastpath_marked_heartbeats=True,
+            fastpath_heartbeat_mark_workspaces=WORKSPACE,
+        )
+        hb_body = GatewayHeartbeatRequest(
+            authorization_id=marked.id,
+            seq=1,
+            started_at_ms=1_760_400_000_000,
+            selected_endpoint_id=endpoint_a,
+            usage=GatewayHeartbeatUsage(input_tokens=60, output_tokens=20),
+            elapsed_ms=250,
+            stream=True,
+        )
+        with shape_counts.heartbeat_compared(on=False) as compared:
+            hb_reply = gateway._heartbeat_gateway_sync(_request(), hb_body, hb_settings, b"{}", compared)
+        assert hb_reply["accepted"] is True and lease.heartbeat_endpoint == endpoint_a
+    assert row["selected_endpoint_id"] is None and row["heartbeat_seq"] == 0 and row["delivered_usage"] is None
+    marked.before = marked.held()
+
+    if hb_case == "another_endpoint":
+        exc = _refused(marked, selected_endpoint=endpoint_129)
+        assert exc.status_code == 503 and exc.headers == {"Retry-After": "1"}
+        assert _reason(caplog) == "endpoint_not_in_this_catalog"
+        assert lease.winner is None and not marked.written()
+        assert len(lease.settles()) == 1 and lease.settles()[0]["Endpoint"] == endpoint_129
+    else:
+        told = marked.settle(selected_endpoint=endpoint_129)
+        assert (told["model"], told["provider"], told["endpoint_id"]) == (model_114, "openai", endpoint_129)
+        assert lease.winner is not None and len(lease.settles()) == 1
+        assert lease.settles()[0]["Endpoint"] == endpoint_129
+        assert not marked.written()
 
 
 @pytest.mark.parametrize("recorded", ["nothing", "it", "another"])

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -705,9 +706,38 @@ func TestSettleEndpointCheck(t *testing.T) {
 			t.Fatalf("wrong endpoint bumped settle tally: %+v", tl)
 		}
 
-		// Invalid non-empty endpoint is refused without deciding.
-		if _, err := f.lease.SettleWithEndpoint(ctx, other, 55, sum("bad-ep"), record.SettleOrigin{}, " ep-bad "); err == nil {
-			t.Fatal("invalid endpoint accepted")
+		// Invalid UTF-8 endpoint is refused without deciding.
+		if _, err := f.lease.SettleWithEndpoint(ctx, other, 55, sum("bad-ep"), record.SettleOrigin{}, "ep-\xff"); err == nil {
+			t.Fatal("invalid UTF-8 endpoint accepted")
+		}
+
+		// A made-up 129-character endpoint (past heartbeat's 128-character limit)
+		// and a whitespace-padded valid UTF-8 endpoint are accepted on the settle
+		// path and compared byte for byte against the hold's heartbeat endpoint:
+		// refused with ErrEndpointMismatch when the hold has a heartbeat endpoint,
+		// taken when it has none. Heartbeats keep their 128-character limit.
+		ep129 := "made-up/" + strings.Repeat("m", 106) + "@openai/prepaid"
+		if len(ep129) != 129 {
+			t.Fatalf("len(ep129) = %d, want 129", len(ep129))
+		}
+		if _, err := f.lease.HeartbeatWith(ctx, other, HeartbeatOf{
+			GatewaySeq: 2, Hash: sum("h2-129"), Usage: 8, Running: 10, EchoGranted: true,
+			Counts: c1.Clone(), Endpoint: ep129,
+		}); err == nil {
+			t.Fatal("heartbeat accepted 129-character endpoint")
+		}
+		for _, ep := range []string{ep129, " ep-a "} {
+			if out, err := f.lease.SettleWithEndpoint(ctx, other, 55, sum("long-wrong-"+ep), record.SettleOrigin{}, ep); !errors.Is(err, ErrEndpointMismatch) {
+				t.Fatalf("settle %q with heartbeat ep-a: %+v %v, want ErrEndpointMismatch", ep, out, err)
+			}
+			noHbExtra := f.admit(t, 100, true)
+			out, err := f.lease.SettleWithEndpoint(ctx, noHbExtra, 40, sum("no-hb-"+ep), record.SettleOrigin{}, ep)
+			if err != nil || out.Kind != record.Settle || out.Charge != 40 {
+				t.Fatalf("settle %q without heartbeat: %+v %v", ep, out, err)
+			}
+		}
+		if len(f.log.records(t, "lease-1")) != recordsBefore+2 {
+			t.Fatalf("unexpected records logged: got %d, want %d", len(f.log.records(t, "lease-1")), recordsBefore+2)
 		}
 
 		// 3. Same open hold settled with matching endpoint ep-a is taken.
