@@ -534,6 +534,10 @@ def test_every_bool_argument_of_every_public_method_is_validated_before_sql() ->
             max_concurrency=1,
             reveal_provider=v,
         ),
+        ("place_offer", "activate_on_create"): lambda b, v: b.place_offer(
+            offer_id="f1", grade="pro", owner="s", provider="p", model="m",
+            limit_price=10, max_concurrency=1, activate_on_create=v,
+        ),
         ("record_hold_result", "refused"): lambda b, v: b.record_hold_result("o1", refused=v),
         ("run_round", "once_per_minute"): lambda b, v: b.run_round("pro", once_per_minute=v),
         ("fill_instant", "expire_only"): lambda b, v: b.fill_instant("o1", expire_only=v),
