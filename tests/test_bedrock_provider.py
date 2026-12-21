@@ -254,11 +254,11 @@ def test_canary_requires_usage_and_failed_route_stays_held(monkeypatch, tmp_path
     assert row["routable"] is False
     assert row["routable_reason"] == "provider-canary-failed"
     assert set(runtime_probes) == set(bedrock.runtime.PROFILES)
-    for model, profile in bedrock.runtime.PENDING_PROFILES.items():
-        assert model not in result.price_index_model_ids
-        assert rows[model]["upstream_id"] == profile
-        assert rows[model]["routable"] is False
-        assert rows[model]["routable_reason"] == "runtime-enclave-rollout-pending"
+    for model in bedrock.runtime.PENDING_PROFILES:
+        assert model not in result.prices
+        assert model not in rows
+        assert model not in bedrock.UPSTREAM_ID_MAP
+        assert any(model in note for note in result.notes)
     for model, profile in bedrock.runtime.PROFILES.items():
         assert rows[model]["upstream_id"] == profile
         assert rows[model]["routable"] is runtime_qualified
