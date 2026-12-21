@@ -189,9 +189,10 @@ class Ran:
         self.returncode, self.stdout, self.stderr, self.asked = done.returncode, done.stdout, done.stderr, asked
 
 
-def _run(work: Path, *args: str, git: Path | None = None) -> Ran:
+def _run(work: Path, *args: str, git: Path | None = None, env: dict[str, str] | None = None) -> Ran:
     """Run the script as the job does, with a stand-in for gh that writes down what it is asked,
-    and with the machine's git or the stand-in for it that the test gives."""
+    and with the machine's git or the stand-in for it that the test gives. `env` is what a test
+    has the environment say besides, which the job's own does not."""
     bin_dir = work / f"bin-{len(list(work.iterdir()))}"
     bin_dir.mkdir()
     real = shutil.which("git")
@@ -208,7 +209,7 @@ def _run(work: Path, *args: str, git: Path | None = None) -> Ran:
         # below the working folder: git looks for one in every folder above the one it is asked
         # in, and the folder that a test is given can be inside a checkout of this repository.
         env={**GIT_ENV, "PATH": str(bin_dir), "FAKE_GH_ASKED": str(asked_file),
-             "GIT_CEILING_DIRECTORIES": str(work.resolve())},
+             "GIT_CEILING_DIRECTORIES": str(work.resolve()), **(env or {})},
     )
     return Ran(done, _asked(asked_file))
 
@@ -297,6 +298,44 @@ def test_a_later_change_of_a_path_refuses_the_run(
     # A run of main's commit, started after it, is not refused.
     after = _run(repositories.checkout("later"))
     assert after.returncode == 0 and after.asked == []
+
+
+UNLISTED = ("Refusing automated Terraform apply: main could not be compared with this run: "
+            "git ls-tree did not answer (CalledProcessError).\n" + WHAT_UNREAD)
+
+
+@pytest.mark.parametrize(("setting", "answers"), [
+    ("GIT_ICASE_PATHSPECS", False), ("GIT_GLOB_PATHSPECS", False),
+    ("GIT_LITERAL_PATHSPECS", True), ("GIT_NOGLOB_PATHSPECS", True),
+])
+def test_a_setting_of_gits_for_reading_a_paths_name_changes_no_answer(
+    repositories: Repositories, setting: str, answers: bool,
+) -> None:
+    """Git has four settings, each a variable of the environment, for how it
+    reads the name of a path that a command is given. The job sets none of
+    them: the workflow's test holds that. Were one set, the listing that the
+    check reads takes a name as it is written and no other way. Under the two
+    that make more of a name it fails, and the run is refused as one that
+    could not read main, whatever main has changed. Under the two that keep a
+    name as it is written it answers as it does without them."""
+    assert [name for name in GIT_ENV if "PATHSPEC" in name] == []
+    work = repositories.checkout()
+    other = repositories.commit({"src/app.py": "print()\n"})
+    passed = _run(work, env={setting: "1"})
+    if answers:
+        assert (passed.returncode, passed.stdout, passed.stderr) == (0, _passed(repositories.first, other), "")
+    else:
+        assert (passed.returncode, passed.stdout, passed.stderr) == (1, "", UNLISTED)
+    assert passed.asked == []
+    later = repositories.commit({"infra/nodes.tf": "nodes = [18]\n"})
+    refused = _run(work, env={setting: "1"})
+    if answers:
+        _assert_refused(refused, repositories.first, later, "infra")
+    else:
+        assert (refused.returncode, refused.stdout, refused.stderr) == (1, "", UNLISTED)
+    assert refused.asked == []
+    # The control: with the setting at nothing the same checkout is refused for the change.
+    _assert_refused(_run(work, env={setting: ""}), repositories.first, later, "infra")
 
 
 def test_both_paths_changed_are_both_named(repositories: Repositories) -> None:
@@ -926,6 +965,9 @@ def test_the_workflow_asks_after_each_plan_and_before_each_apply() -> None:
     assert _terraform(jobs["release-coordinator"]) == []
     # And nothing in the workflow gives a command of Terraform's an argument from outside its line.
     assert "TF_" not in WORKFLOW.read_text(encoding="utf-8")
+    # Nor does it set a variable of git's, which would be the script's git's too: how git reads a
+    # path's name, where it looks for a repository, what it takes for its configuration.
+    assert not re.search(r"\bGIT_", WORKFLOW.read_text(encoding="utf-8"))
 
 
 def _terraform(job: dict[str, object]) -> list[str]:
