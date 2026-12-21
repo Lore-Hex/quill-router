@@ -834,15 +834,18 @@ change to any of them until that is done.
    command above printed a host before the port. It prints nothing where the
    `describe` did not exit 0, and `:8080` alone where the `describe` gave no
    address: neither names a machine. The same holds of every other command
-   here. One of `gcloud` that did not exit 0, or that warned of a zone or a
-   scope that it could not read, has said nothing, whatever it printed or did
-   not print, and is made again. So what Compute has no more is asked by a
-   list, and never by a `describe`: a `describe` of what is not there does not
-   exit 0, and says nothing by this rule. A list that exits 0 and prints
-   nothing has said that nothing is there. It can warn then that its filter's
-   keys were in no resource, which is of a list that found nothing, and is not
-   a warning of a zone or a scope that it could not read, which says `Some
-   requests did not succeed`. Wherever this text says that a command does not
+   here. One of `gcloud` that did not exit 0 has said nothing, whatever it
+   printed or did not print, and is made again. So what Compute has no more is
+   asked by a list, and never by a `describe`: a `describe` of what is not
+   there does not exit 0, and says nothing by this rule. Each list here is
+   made with `CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR=false` before it, as it is
+   written. Without it a list that could not read a zone or a scope exits 0
+   and only warns (`Some requests did not succeed`), and a warning is not
+   shown where a person's settings hide warnings: such a list would print
+   nothing and say that nothing is there. With it such a list does not exit
+   0. A list that exits 0 and prints nothing has said that nothing is there.
+   It can warn then that its filter's keys were in no resource, which is of a
+   list that found nothing. Wherever this text says that a command does not
    exit 0, that a machine does not say what was written down, or that a list
    has not a name, that is of an answer that was read whole.
 
@@ -875,16 +878,24 @@ change to any of them until that is done.
    which the first digest says, the next that its unit starts is of the pin.
 
    And the process of each of the two that stay was started with the writer's
-   flag, once. A unit that was changed on its node can start the pin's binary
-   without the flag, and such a node finishes a pack as 17 and 18 do. On each
-   of the two:
+   flag, once, in the place that the unit gives it. A unit that was changed on
+   its node can start the pin's binary without the flag, and such a node
+   finishes a pack as 17 and 18 do. On each of the two:
 
    ```bash
-   sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\0' '\n' | grep -e write-settles
+   sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\n\0' '\r\n' | awk 'BEGIN { split("-roles -address -region -database -project -key-secret -topics", want, " ") } NR % 2 == 0 && NR <= 14 && $0 != want[NR / 2] { bad = 1 } /write-settles/ { print; n++; at = NR; ok = ($0 == "-write-settles") } END { exit !(n == 1 && ok && at == 16 && !bad) }'
    ```
 
-   prints one line, `-write-settles`, and nothing else. Where it prints
-   anything else, or nothing, the gate does not hold.
+   prints `-write-settles` once and exits 0 (it prints every argument of the
+   running command that has `write-settles` in it, and exits nonzero unless
+   there is one, the bare `-write-settles`, in the place that the unit gives
+   it: after the seven flags that the unit passes before it, each with its
+   value). A flag that takes a value takes the next argument whatever that is,
+   so a `-write-settles` in another place can be a value that some flag took,
+   and writes nothing. An argument ends at its NUL, so a line's end within one
+   is made a carriage return before the NULs are made lines' ends: it begins
+   no argument of its own. Where it prints anything else, or nothing, or does
+   not exit 0, the gate does not hold.
 
    The two that stay reach each other and each node that is to go, in the
    time that a heartbeat has, and each has the roles of a node that goes. On
@@ -1160,9 +1171,9 @@ change to any of them until that is done.
    by its name:
 
    ```bash
-   gcloud compute instances list --project=quill-cloud-proxy --zones=ZONE \
+   CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR=false gcloud compute instances list --project=quill-cloud-proxy --zones=ZONE \
      --filter='name~^NODE$' --format='value(name,status)'
-   gcloud compute instance-groups unmanaged list --project=quill-cloud-proxy --zones=ZONE \
+   CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR=false gcloud compute instance-groups unmanaged list --project=quill-cloud-proxy --zones=ZONE \
      --filter='name~^NODE-edge$' --format='value(name)'
    ```
 
@@ -1337,15 +1348,15 @@ change to any of them until that is done.
    (`IP` is the address without its port):
 
    ```bash
-   gcloud compute instances list --project=quill-cloud-proxy \
+   CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR=false gcloud compute instances list --project=quill-cloud-proxy \
      --filter='networkInterfaces[0].networkIP=IP' --format='value(name)'
    ```
 
-   That says so only where it exits 0, warns of no zone or scope that it could
-   not read, and prints nothing. One that failed or warned has said nothing: it
-   is made again, and `leave` is not made before one has said so. One that names
-   a machine stops the hand-over (2): the address is another machine's now, and
-   nothing here marks its row. Then `leave` and `closed` as in 3, until `closed`
+   That says so only where it exits 0 and prints nothing. One that did not
+   exit 0 has said nothing: it is made again, and `leave` is not made before
+   one has said so. One that names a machine stops the hand-over (2): the
+   address is another machine's now, and nothing here marks its row. Then
+   `leave` and `closed` as in 3, until `closed`
    exits 0, before the other instance is removed. `fastpathctl node ADDRESS`,
    which changes nothing either, then says the epoch that 3.3 wrote down last.
    One that says another ran between the last check and its removal, whatever

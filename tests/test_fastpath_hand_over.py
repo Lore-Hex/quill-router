@@ -47,7 +47,7 @@ GOES = {"tr-fastpath-17", "tr-fastpath-18"}
 
 # The sha256 of each thing that was read, as it was read.
 READ = {
-    "the hand-over's text": "a86041cc9f29be91c0be8f8ac8d87c10478273b968802aaf9400d4c59964b444",
+    "the hand-over's text": "0f44ff27b818d8c20a512efee31ed3dd168ccdedd32880de822aba0d16996d4b",
     "the nodes' resource, after its map": "6d9c5b6e7a2abb212f988cc97b6f50d9d4c12a62b2aaca8ccbf2036d48c930db",
     "the edge's backend, with nothing retiring": "c9a4d4c134a38c072f45ec67afd7ffe78afdff45c234fe2be370fe4fa6134bab",
     "infra/backend.tf": "28c4888436be70854c4177610550709e3ca78e83fb7b33d3dd7e9e910087a45c",
@@ -168,11 +168,33 @@ ONE_WORD = (
 )
 
 
+def _defines(root: str, line: str) -> bool:
+    """Whether `line`, the first line of a local's assignment as it was read, is what gives that
+    local its value: it is in the root once; its name is given a value nowhere else in the root,
+    on a line of its own or within one, however it is spaced; and it stands directly in a block of
+    locals: the last line before it that begins in the first column is that block's opening, and
+    every brace, bracket and parenthesis between the opening and the line is closed again. An
+    assignment that a comment holds defines nothing, and Terraform refuses a root that reads a
+    local which nothing defines, as it refuses a second definition of one."""
+    name = line.split()[0]
+    if root.count(line) != 1 or len(re.findall(rf"(?<![\w.-]){re.escape(name)}\s*=(?!=)", root)) != 1:
+        return False
+    before = root[: root.index(line)]
+    opened = list(re.finditer(r"^\S.*$", before, re.MULTILINE))
+    if not opened or opened[-1].group() != "locals {":
+        return False
+    between = before[opened[-1].end() :]
+    return all(between.count(a) == between.count(b) for a, b in ("{}", "[]", "()"))
+
+
+# The pin and the map of the releases' digests, as their assignments begin.
+PIN = f'  fastpath_release        = "{PINNED}"\n'
+PINS_DIGESTS = "  fastpath_release_digests = {\n"
+
+
 def _one_word(root: str) -> bool:
-    """Whether each of those values is given as it was read, once, and its name is given a value
-    nowhere else in the root."""
-    return all(root.count(line) == 1 and len(re.findall(rf"^\s*{line.split()[0]}\s*=", root, re.MULTILINE)) == 1
-               for line in ONE_WORD)
+    """Whether each of those values is given as it was read, by the root's only assignment of its name."""
+    return all(_defines(root, line) for line in ONE_WORD)
 
 
 # The maps that a node's metadata takes after its own entries, in the order that it takes them: an
@@ -266,26 +288,175 @@ def test_the_text_is_the_one_that_was_reviewed() -> None:
         "Where the listing failed it prints nothing, which is no answer, and it is made again.",
     ):
         assert sentence in " ".join(hand_over.split()), sentence
-    # What the gate of 2 asks of a process that stays shows every word of its command that names the
-    # writer's flag, so one line, the flag itself, is the flag given once and in no other way. The
-    # line is run as it is written, on a command of the test's in the place of the process's.
-    (asked,) = re.findall(r"^ +(sudo cat /proc/\$\(systemctl show fastpath -p MainPID --value\)/cmdline \| .+)$", hand_over, re.MULTILINE)
-    unit = "/opt/fastpath/fastpath\n-roles\nowner,frontdoor,auditor\n-subscriptions\nauditor,stager\n"
-    for words, fails, said in (
-        (unit + "-write-settles\n", "0", "-write-settles\n"), (unit, "0", ""),
-        (unit + "-write-settles=false\n", "0", "-write-settles=false\n"),
-        (unit + "--write-settles\n", "0", "--write-settles\n"),
-        ("-write-settles\n" + unit + "-write-settles\n", "0", "-write-settles\n-write-settles\n"),
-        (unit + "-write-settles\n-write-settles=false\n", "0", "-write-settles\n-write-settles=false\n"),
-        ("", "1", ""),
-    ):
-        ran = subprocess.run(  # noqa: S603 - the runbook's own line, on a command of the test's
-            ["bash", "-c", 'systemctl() { echo 4711; }; sudo() { [ "$*" = "cat /proc/4711/cmdline" ] || exit 9; '  # noqa: S607
-                           'printf "%s" "$WORDS" | tr "\\n" "\\0"; return "$FAILS"; }; ' + asked],
-            env={**os.environ, "WORDS": words, "FAILS": fails}, capture_output=True, text=True, check=False,
+
+
+# The flags that the unit passes before the writer's, each with one value, in the unit's order.
+VALUE_FLAGS = ("roles", "address", "region", "database", "project", "key-secret", "topics")
+LIVE_CMDLINE = "sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline"
+
+
+def _one_line(block: str) -> str:
+    """A fenced block of one command line, as the shell reads it: the spaces
+    before it are the document's, and nothing else is taken off it."""
+    lines = block.split("\n")
+    assert len(lines) == 2 and lines[1] == "", lines
+    command = lines[0].lstrip(" ")
+    assert command and command == command.strip(), "a command line with more about it than plain spaces before it"
+    return command
+
+
+def test_the_gates_flag_check_reads_the_flag_in_its_place(tmp_path: Path) -> None:
+    """What the gate of 2 asks of a process that stays prints every argument
+    of /proc/PID/cmdline that has write-settles in it, and exits nonzero unless
+    there is one, the bare -write-settles, after the seven flags that the unit
+    passes before it and their values. The line is run as it is written, on
+    arguments of the test's in the place of the process's."""
+    section = _section()
+    blocks = [block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", section, re.MULTILINE | re.DOTALL)
+              if LIVE_CMDLINE in block]
+    assert len(blocks) == 1, blocks
+    command = _one_line(blocks[0])
+    for other_space in ("\u00a0", "\t", "\u2003"):
+        for changed in (blocks[0].replace("sudo cat", other_space + "sudo cat", 1), blocks[0][:-1] + other_space + "\n"):
+            with pytest.raises(AssertionError, match="plain spaces"):
+                _one_line(changed)
+    # Arguments end at their NULs, and a line's end within one is made a carriage return
+    # before the NULs are made lines' ends, so it ends no line of awk's.
+    assert command.startswith(f"{LIVE_CMDLINE} | tr '\\n\\0' '\\r\\n' | awk '"), command
+    assert command.count(" | ") == 2
+    # The check's flags and place are the unit's: the script that a node starts by writes them so.
+    unit = _file("infra", "fastpath_node_startup.sh.tftpl")
+    written = unit[unit.index("ExecStart=/opt/fastpath/fastpath \\\n") :].splitlines()[1 : len(VALUE_FLAGS) + 2]
+    assert [line.split()[0] for line in written[:-1]] == [f"-{name}" for name in VALUE_FLAGS], written
+    assert all(len(line.split()) == 3 and line.endswith(" \\") for line in written[:-1]), written
+    assert written[0] == "  -roles admission,auditor \\" and written[-1] == "  -write-settles \\", written
+    assert f'split("{" ".join("-" + name for name in VALUE_FLAGS)}", want, " ")' in command
+    assert f"NR <= {2 * len(VALUE_FLAGS)} " in command and f"at == {2 * len(VALUE_FLAGS) + 2} " in command
+    check_command = command.replace(LIVE_CMDLINE, 'cat "$CMDLINE"', 1)
+
+    values = ["admission,auditor", "old-a.internal:8080", "us-central1", "projects/p/instances/i/databases/d", "p", "k",
+              "settle-log,records"]
+    head = ["/opt/fastpath/fastpath"]
+    for name, value in zip(VALUE_FLAGS, values, strict=True):
+        head += [f"-{name}", value]
+    tail = ["-subscriptions", "auditor,stager", "-edge-address", "old-a.internal:8081"]
+    flag = "-write-settles"
+
+    def without(index: int) -> list[str]:
+        return head[:index] + head[index + 1 :]
+
+    cases: list[tuple[str, list[str], bool, list[str]]] = [
+        ("as the unit has it", [*head, flag, *tail], True, [flag]),
+        ("as the unit has it, and nothing after", [*head, flag], True, [flag]),
+        # A flag that takes a value takes the next argument, also one that begins with a dash.
+        ("a value of -roles", [head[0], "-roles", flag, *head[1:], *tail], False, [flag]),
+        ("a value of -topics", [*head[:-1], flag, *tail], False, [flag]),
+        ("a value of -subscriptions", [*head, "-subscriptions", flag, *tail[2:]], False, [flag]),
+        ("a value of -subscriptions, which is then given again",
+         [*head, "-subscriptions", flag, "-subscriptions", "auditor,stager"], False, [flag]),
+        ("after the unit's other flags", [*head, *tail, flag], False, [flag]),
+        ("a value left out before it", [*without(4), flag, *tail], False, [flag]),
+        ("a flag left out before it", [*without(3), flag, *tail], False, [flag]),
+        ("another flag in a place of the seven", [*head[:13], "-topic", head[14], flag, *tail], False, [flag]),
+        ("two dashes on one of the seven", [head[0], "--roles", *head[2:], flag, *tail], False, [flag]),
+        ("bare, then off", [*head, flag, *tail, "-write-settles=false"], False, [flag, "-write-settles=false"]),
+        ("off, then bare", [*head, "-write-settles=false", flag, *tail], False, ["-write-settles=false", flag]),
+        ("off", [*head, "-write-settles=false", *tail], False, ["-write-settles=false"]),
+        ("on, said otherwise", [*head, "-write-settles=true", *tail], False, ["-write-settles=true"]),
+        ("two dashes", [*head, "--write-settles", *tail], False, ["--write-settles"]),
+        ("twice", [*head, flag, flag, *tail], False, [flag, flag]),
+        ("a value of -roles, and in its place too", [head[0], "-roles", flag, *head[3:], flag, *tail], False,
+         [flag, flag]),
+        ("in a value after it", [*head, flag, "-subscriptions", "auditor,write-settles"], False,
+         [flag, "auditor,write-settles"]),
+        ("in a value that Terraform gave after it", [*head, flag, *tail, "-edge-token-secret", "s -write-settles=false"],
+         False, [flag, "s -write-settles=false"]),
+        ("no flag", [*head, *tail], False, []),
+        ("empty", [], False, []),
+        # A line's end within an argument ends no argument: the value of -topics is one, to its NUL.
+        ("the name after a line's end in a value", [*head[:14], "settle-log,records\n-write-settles", "-topics",
+                                                     "settle-log,records", *tail], False,
+         ["settle-log,records\r-write-settles"]),
+        ("the flag with a line's end after it", [*head, "-write-settles\n", *tail], False, ["-write-settles\r"]),
+        ("a line's end in a value before it", [*head[:4], "us-central1\nx", *head[5:], flag, *tail], True, [flag]),
+        ("a line's end and a flag's name in a value before it",
+         [*head[:2], "admission\n-address", *head[3:], flag, *tail], True, [flag]),
+    ]
+    for label, argv, passes, expected_lines in cases:
+        cmdline = tmp_path / f"{len(list(tmp_path.iterdir()))}.cmdline"
+        cmdline.write_bytes(b"".join(arg.encode("utf-8") + b"\0" for arg in argv))
+        # Its output is read as the bytes that it wrote: read as text, a carriage return is a line's end.
+        ran = subprocess.run(  # noqa: S603 - the runbook's own line, on arguments of the test's
+            ["bash", "-c", check_command], capture_output=True, check=False,  # noqa: S607
+            env={"PATH": os.environ["PATH"], "CMDLINE": str(cmdline)},
         )
-        assert (ran.stdout, ran.returncode in (0, 1)) == (said, True), (words, fails, ran.stdout, ran.returncode)
-    assert "prints one line, `-write-settles`, and nothing else. Where it prints anything else, or nothing, the gate does not hold." in " ".join(hand_over.split())
+        printed = ran.stdout.decode("utf-8")
+        assert (ran.returncode == 0) is passes, (label, ran.returncode, printed, ran.stderr)
+        assert printed == "".join(line + "\n" for line in expected_lines), (label, printed)
+    # A process whose arguments cannot be read prints nothing and does not exit 0.
+    ran = subprocess.run(  # noqa: S603 - the runbook's own line, where the arguments cannot be read
+        ["bash", "-c", check_command], capture_output=True, check=False,  # noqa: S607
+        env={"PATH": os.environ["PATH"], "CMDLINE": str(tmp_path / "missing.cmdline")},
+    )
+    assert ran.returncode != 0 and ran.stdout == b"", (ran.returncode, ran.stdout, ran.stderr)
+    # What the gate says of the check, beside the command.
+    flat = " ".join(section.split())
+    for sentence in (
+        "prints `-write-settles` once and exits 0 (it prints every argument of the running command that has "
+        "`write-settles` in it, and exits nonzero unless there is one, the bare `-write-settles`, in the place "
+        "that the unit gives it: after the seven flags that the unit passes before it, each with its value).",
+        "A flag that takes a value takes the next argument whatever that is, so a `-write-settles` in another "
+        "place can be a value that some flag took, and writes nothing.",
+        "An argument ends at its NUL, so a line's end within one is made a carriage return before the NULs are "
+        "made lines' ends: it begins no argument of its own.",
+        "Where it prints anything else, or nothing, or does not exit 0, the gate does not hold.",
+    ):
+        assert sentence in flat, sentence
+
+
+FAILS_UNREAD = "CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR=false "
+
+
+def _lists(text: str) -> list[str]:
+    """Each command of a fenced block that asks `gcloud` for a list, as one line."""
+    blocks = re.findall(r"^ *```bash\n(.*?)^ *```$", text, re.MULTILINE | re.DOTALL)
+    commands = [" ".join(command.split()) for block in blocks for command in block.replace("\\\n", " ").splitlines()]
+    return [command for command in commands if "gcloud" in command.split() and "list" in command.split()]
+
+
+def _lists_that_only_warn(text: str) -> list[str]:
+    """Those of them that a zone or a scope which could not be read does not end with an error: by
+    itself such a list exits 0 and warns, and prints nothing where warnings are not shown."""
+    return [command for command in _lists(text) if not command.startswith(FAILS_UNREAD + "gcloud compute ")]
+
+
+def test_a_list_that_could_not_read_a_zone_does_not_exit_0() -> None:
+    """The hand-over takes a list that exits 0 and prints nothing as saying
+    that nothing is there. So each list of the text is made so that a zone or a
+    scope which it could not read ends it with an error."""
+    section = _section()
+    lists = _lists(section)
+    assert [command.split()[1:5] for command in lists] == [
+        ["gcloud", "compute", "instances", "list"],
+        ["gcloud", "compute", "instance-groups", "unmanaged"],
+        ["gcloud", "compute", "instances", "list"],
+    ], lists
+    assert _lists_that_only_warn(section) == []
+    for other, found in (
+        (section.replace(FAILS_UNREAD + "gcloud compute instance-groups", "gcloud compute instance-groups"), 1),
+        (section.replace(FAILS_UNREAD, ""), 3),
+        (section.replace(FAILS_UNREAD, "CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR=true "), 3),
+        (section.replace(FAILS_UNREAD + "gcloud compute instances list", "gcloud compute instances list --verbosity=error"), 2),
+    ):
+        assert other != section and len(_lists_that_only_warn(other)) == found, found
+    # A command that is no list is not one of them, with the setting or without.
+    assert _lists("```bash\ngcloud compute instances describe NODE --zone=ZONE\n```\n") == []
+    flat = " ".join(section.split())
+    for sentence in (
+        "Each list here is made with `CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR=false` before it, as it is written.",
+        "With it such a list does not exit 0.",
+    ):
+        assert sentence in flat, sentence
 
 
 def test_no_router_is_given_a_setting_that_an_older_node_refuses(tmp_path: Path) -> None:
@@ -343,6 +514,27 @@ def test_the_releases_are_the_two_that_the_text_is_of() -> None:
     both, and the digests that the gate compares a binary with are theirs."""
     tf = _file("infra", "fastpath.tf")
     assert re.findall(r'^ *fastpath_release *= *"([^"]*)"$', tf, re.MULTILINE) == [PINNED]
+    # That assignment is the root's only one of the pin, directly in a block of locals, and so is the
+    # digests' map's: an assignment of the same text inside another value is no local's, and another
+    # file, or a block of locals on one line, can give the local that Terraform reads.
+    root = _root()
+    assert tf.count(PIN) == 1 and _defines(root, PIN) and _defines(root, PINS_DIGESTS)
+    nested = PIN.replace("  fastpath_release ", "    fastpath_release ")
+    for other in (
+        root.replace(PIN, "  next_release = {\n" + PIN + "  }\n") + f'locals {{\n  fastpath_release = "{RUNS}"\n}}\n',
+        root.replace(PIN, "  next_release = {\n" + nested + "  }\n") + f'locals {{\n  fastpath_release = "{RUNS}"\n}}\n',
+        root.replace(PIN, "  next_release = {\n" + PIN + "  }\n"),
+        root + f'locals {{ fastpath_release = "{RUNS}" }}\n',
+        root + f'locals {{\n  fastpath_release="{RUNS}"\n}}\n',
+        root.replace(PIN, PIN + PIN),
+        root.replace(PIN, ""),
+        root.replace(PIN, "  next = [{\n" + PIN + "  }]\n"),
+        root.replace(PIN, "") + "terraform {\n" + PIN + "}\n",
+        root.replace(PIN, "}\nmodule \"other\" {\n" + PIN),
+        root + 'locals {\n  fastpath_release_digests = {}\n}\n',
+        root.replace(PINS_DIGESTS, "  other = {\n" + PINS_DIGESTS + "  }\n"),
+    ):
+        assert other != root and not (_defines(other, PIN) and _defines(other, PINS_DIGESTS))
     flat = " ".join(_section().split())
     assert flat.count(f"`{RUNS[:9]}` on 17 and 18, and the pin, `{PINNED[:9]}`, on 19 and 20.") == 1
     for release, entry in DIGESTS.items():
@@ -380,6 +572,14 @@ def test_what_terraform_makes_of_a_node_and_of_the_backend_is_as_it_was_read() -
         _root().replace("fastpath_edge_port         = 8081\n", 'fastpath_edge_port         = "8081 -write-settles=false"\n'),
         _root().replace('gcp_project_id     = "quill-cloud-proxy"\n', 'gcp_project_id     = "quill -write-settles=false"\n'),
         _root() + 'locals {\n  fastpath_edge_upstream = "https://other.example -write-settles=false"\n}\n',
+        # The value that was read is kept inside another value, and a block of locals on one line gives the
+        # local that Terraform reads.
+        _root().replace(ONE_WORD[2], "  kept = {\n" + ONE_WORD[2] + "  }\n")
+        + 'locals { fastpath_edge_token_secret = "projects/p/secrets/s/versions/1 -write-settles=false" }\n',
+        _root() + 'locals { fastpath_edge_port = "8081 -write-settles=false" }\n',
+        _root() + 'locals { gcp_project_id="quill -write-settles=false" }\n',
+        _root().replace(ONE_WORD[0], "") + "terraform {\n" + ONE_WORD[0] + "}\n",
+        _root().replace(ONE_WORD[1], "  kept = [\n" + ONE_WORD[1] + "  ]\n"),
     ):
         assert other != _root() and not _one_word(other)
     # The node's metadata is its own entries and then four maps, in that order, and an entry of a
