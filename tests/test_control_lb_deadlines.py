@@ -11,23 +11,24 @@ ROUTE_INFRA = ROOT / "tests" / "fixtures" / "settle_route"
 
 
 def test_authorize_route_has_an_explicit_deadline_above_billing_budget() -> None:
-    source = (ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8")
-    source = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
-    # Terraform fmt gives top-level path rules four-space indentation.
-    rules = re.findall(r"^    path_rule \{\n(.*?)^    \}", source, re.MULTILINE | re.DOTALL)
-    authorize_rules = [rule for rule in rules if 'paths = ["/internal/gateway/authorize"]' in rule]
-    assert len(authorize_rules) == 1
-    timeout = re.search(r"route_action\s*\{\s*timeout\s*\{\s*seconds\s*=\s*(\d+)\s*\}", authorize_rules[0])
-    assert timeout is not None, "Authorize must not inherit the fast-path backend's 8s timeout"
     from trusted_router.routes.internal.gateway import _BILLING_PATH_SPANNER_BUDGET_SECONDS
     from trusted_router.storage_gcp_io import _ROLLBACK_FLOOR_SECONDS
 
     # quill-cloud-proxy enclave-go/internal/trustedrouter/http_client_direct.go:
     # ResponseHeaderTimeout. The balancer must answer before the enclave gives up.
     enclave_response_header_seconds = 25
-    seconds = int(timeout.group(1))
-    assert _BILLING_PATH_SPANNER_BUDGET_SECONDS + _ROLLBACK_FLOOR_SECONDS <= seconds
-    assert seconds < enclave_response_header_seconds
+    for route_dir in (ROOT / "infra", ROUTE_INFRA):
+        source = (route_dir / "control_lb_url_map.tf").read_text(encoding="utf-8")
+        source = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
+        # Terraform fmt gives top-level path rules four-space indentation.
+        rules = re.findall(r"^    path_rule \{\n(.*?)^    \}", source, re.MULTILINE | re.DOTALL)
+        authorize_rules = [rule for rule in rules if 'paths = ["/internal/gateway/authorize"]' in rule]
+        assert len(authorize_rules) == 1, route_dir
+        timeout = re.search(r"route_action\s*\{\s*timeout\s*\{\s*seconds\s*=\s*(\d+)\s*\}", authorize_rules[0])
+        assert timeout is not None, f"{route_dir}: Authorize must not inherit the fast-path backend's 8s timeout"
+        seconds = int(timeout.group(1))
+        assert _BILLING_PATH_SPANNER_BUDGET_SECONDS + _ROLLBACK_FLOOR_SECONDS <= seconds, route_dir
+        assert seconds < enclave_response_header_seconds, route_dir
 
 
 SETTLE_WEIGHT_STEPS = frozenset({0, 1, 5, 50, 100})
@@ -108,13 +109,14 @@ def test_settle_weight_accepts_every_runbook_step_and_rejects_other_weights() ->
 def test_authorize_rule_is_byte_for_byte_unchanged() -> None:
     import hashlib
 
-    source = (ROOT / "infra/control_lb_url_map.tf").read_text()
-    start = source.index("    # The enclave's authorize")
-    # Include the original explanatory comments, path, deadline and weights.
-    end = source.index('\n    }', source.index('    path_rule {', start)) + len('\n    }')
-    assert hashlib.sha256(source[start:end].encode()).hexdigest() == (
-        "9e80c5b2464d684be63eeeb378e17057bbf15de150a37de6e9b8ebb60c7b3fbc"
-    )
+    for route_dir in (ROOT / "infra", ROUTE_INFRA):
+        source = (route_dir / "control_lb_url_map.tf").read_text(encoding="utf-8")
+        start = source.index("    # The enclave's authorize")
+        # Include the original explanatory comments, path, deadline and weights.
+        end = source.index("\n    }", source.index("    path_rule {", start)) + len("\n    }")
+        assert hashlib.sha256(source[start:end].encode()).hexdigest() == (
+            "9e80c5b2464d684be63eeeb378e17057bbf15de150a37de6e9b8ebb60c7b3fbc"
+        ), route_dir
 
 
 def test_terminal_backend_matches_reviewed_control_subset() -> None:

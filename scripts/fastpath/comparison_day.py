@@ -27,7 +27,8 @@ What the operator must bring:
 
 1. The comparison's logs from ten minutes before the day to ten minutes after it,
    covering totals, apart, and differs lines, with the instance label as the first
-   word of every line (for example, --format='value(labels.instanceId,textPayload)').
+   word and the log entry's RFC 3339 timestamp as the second word of every line
+   (for example, --format='value(labels.instanceId,timestamp,textPayload)').
 2. A --served FILE from the platform's request log, where each non-blank line is
    "<instance> <time>" (RFC 3339 with a zone) recording that this instance served
    a request of the compared kind at that time.
@@ -41,25 +42,27 @@ Example:
 
 What is checked:
 
+- A day is always 24 consecutive hours from --start.
 - Every totals, apart, and differs line of the chosen comparison must carry its
-  instance as the first word. A line without one is a fault.
+  instance as the first word, and every differs line must carry its RFC 3339 log
+  timestamp as the second word. A line missing these is a fault.
 - Every totals line is validated on its own: valid JSON with no duplicate keys,
   every count a whole number of zero or more, and no more ended than arrived.
   A line that fails is a fault and counts for nothing.
 - For every served request at time t on an instance within the day, some process
-  on that instance must have a valid totals line at or after t and no later than
-  ten minutes after t, or a line with last=1 at or after t. Missing coverage is
-  reported once per instance and ten minutes. An instance that served within the
-  day with no process at all is reported as such and counts among the five ended
-  by force; it may be explained by its instance word.
-- Any process with a totals line within the day on an instance unknown to --served
-  is a fault.
+  on that instance must have a valid totals line (including one with last=1) at
+  or after t and no later than ten minutes after t. Missing coverage is reported
+  once per instance and ten minutes. An instance that served within the day with
+  no process at all is reported as such and counts among the five ended by force;
+  it may be explained by its instance word. An instance with totals lines that is
+  absent from --served is not a fault (the served log is sampled), and its counts
+  count.
 - A process's day is the difference between its last line from before the day and
   the first from after it by which everything that arrived had ended, or its line
   with last=1. Only what ended between two of its lines within the day counts
-  towards the required minimum. Totals that go down, gaps over ten minutes between
-  a process's lines in the day, or requests still open at a process's close are
-  faults.
+  towards the required minimum. Totals that go down, any totals line after a
+  process's line with last=1, gaps over ten minutes between a process's lines in
+  the day, or requests still open at a process's close are faults.
 - A process whose lines stop before the day's end without last=1, or whose last
   line is before the day's start without last=1 while its instance served within
   the day or it had requests open at that line, was ended by force. At most five
@@ -68,11 +71,14 @@ What is checked:
 - Numbered apart lines are checked both ways: every increase in a process's totals
   must have its line, and every apart line whose number is past the process's last
   totals counts as an end of that word in the day (and adds its authorization to
-  --apart). Every differs line on an instance past its processes' reported differs
-  increases since the day's start counts as a differs. Explaining a stop never
-  clears any of these.
-- Wrong ends are differs, any failed or failed.<reason>, and for --of settle,
-  passed.no_rules.
+  --apart). A differs line counts only when its log timestamp is within the day;
+  one outside the day counts for nothing. Per instance, the day's differs are at
+  least the larger of the differs lines timestamped within the day and the sum of
+  its processes' differs increases between each process's last line at or before
+  the day's start and its last line at or before the day's end (never a line after
+  the day's end). Explaining a stop never clears any of these.
+- Wrong ends are differs, answered, any asked or asked.<reason>, any failed or
+  failed.<reason>, and for --of settle, passed.no_rules.
 - The day must compare at least the larger of 1,000 and half the mean of any
   --earlier days (reported as "least" in the output).
 
@@ -97,6 +103,7 @@ from typing import Any, NamedTuple
 LEAST = 1000
 EARLIER_MAX = 7
 FORCED = 5
+DAY_MS = 24 * 3_600_000
 # Every ten minutes of the day, each process that serves reports (section 8.1).
 SILENT = 600_000
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
@@ -105,9 +112,10 @@ METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles"}
 APART_LINE = {"heartbeat": "fastpath.heartbeat_rules_apart", "settle": "fastpath.settle_apart"}
 DIFF_LINE = {"heartbeat": "fastpath.heartbeat_rules_differ", "settle": "fastpath.settle_differs"}
 WRONG_WORDS = {
-    "heartbeat": frozenset({"differs"}),
-    "settle": frozenset({"differs", "passed.no_rules"}),
+    "heartbeat": frozenset({"differs", "answered"}),
+    "settle": frozenset({"differs", "passed.no_rules", "answered"}),
 }
+WRONG_PREFIXES = frozenset({"failed", "asked"})
 # The words that have a line each. Of a word with a reason after a dot, what is before it.
 APART = {
     "heartbeat": ("no_verdict", "decided", "other_sequence", "not_asked"),
@@ -148,8 +156,17 @@ class Parsed(NamedTuple):
     totals: dict[str, list[Line]]
     instances: dict[str, str]
     apart: dict[tuple[str, str], dict[int, str]]
-    diffs: dict[str, set[str]]
+    diffs: dict[str, set[tuple[int | None, str]]]
     faults: list[str]
+
+
+def _parse_timestamp_token(token: str) -> int | None:
+    if "T" not in token and "t" not in token:
+        return None
+    try:
+        return milliseconds(token)
+    except argparse.ArgumentTypeError:
+        return None
 
 
 def milliseconds(text: str) -> int:
@@ -199,7 +216,7 @@ def read(lines: Iterable[str], of: str) -> Parsed:
     said_raw: dict[str, set[tuple[str, int, bool, str]]] = defaultdict(set)
     proc_instances: dict[str, set[str]] = defaultdict(set)
     apart: dict[tuple[str, str], dict[int, str]] = defaultdict(dict)
-    diffs: dict[str, set[str]] = defaultdict(set)
+    diffs: dict[str, set[tuple[int | None, str]]] = defaultdict(set)
     faults: set[str] = set()
     want_metric = METRIC[of]
     want_apart = APART_LINE[of]
@@ -210,10 +227,30 @@ def read(lines: Iterable[str], of: str) -> Parsed:
         if not text:
             continue
         if text[0].isspace():
-            instance, rest = "", ""
+            instance, log_ts, rest = "", None, ""
         else:
             parts = text.split(None, 1)
-            instance, rest = (parts[0], parts[1]) if len(parts) == 2 else ("", "")
+            if len(parts) == 2:
+                first, after_first = parts
+                if (
+                    _parse_timestamp_token(first) is not None
+                    or first.startswith("metric=")
+                    or first in {want_apart, want_diff}
+                ):
+                    instance, log_ts, rest = "", None, ""
+                else:
+                    instance = first
+                    second_parts = after_first.split(None, 1)
+                    if len(second_parts) == 2:
+                        ts = _parse_timestamp_token(second_parts[0])
+                        if ts is not None:
+                            log_ts, rest = ts, second_parts[1]
+                        else:
+                            log_ts, rest = None, after_first
+                    else:
+                        log_ts, rest = None, after_first
+            else:
+                instance, log_ts, rest = "", None, ""
 
         m_tot = TOTALS.search(rest) if instance else None
         if m_tot and m_tot.group(1) == want_metric:
@@ -258,15 +295,19 @@ def read(lines: Iterable[str], of: str) -> Parsed:
 
         m_diff = ONE_DIFF.search(rest) if instance else None
         if m_diff and m_diff.group(1) == want_diff:
-            diffs[instance].add(text)
+            if log_ts is None:
+                faults.add(f"line of {want_diff} on {instance} has no timestamp")
+                diffs[instance].add((None, text))
+            else:
+                diffs[instance].add((log_ts, text))
         elif DIFF_TAG[of].search(text):
             m_any = ONE_DIFF.search(text)
             if m_any and m_any.group(1) == want_diff:
                 faults.add(f"line of {want_diff} has no instance")
-                diffs[""].add(text)
+                diffs[""].add((None, text))
             else:
                 faults.add(f"malformed {want_diff} line")
-                diffs["" if not instance or instance == want_diff else instance].add(text)
+                diffs["" if not instance or instance == want_diff else instance].add((None, text))
 
     valid_totals: dict[str, list[Line]] = {}
     for process, found in sorted(said_raw.items()):
@@ -315,7 +356,14 @@ def read(lines: Iterable[str], of: str) -> Parsed:
             proc_instances[process].add(instance)
             parsed_lines.append(Line(at, last, cleaned, instance))
         if parsed_lines:
-            parsed_lines.sort(
+            deduped: list[Line] = []
+            seen_parsed: set[tuple[int, bool, tuple[tuple[str, int], ...], str]] = set()
+            for one in parsed_lines:
+                sig = (one.at, one.last, tuple(sorted(one.totals.items())), one.instance)
+                if sig not in seen_parsed:
+                    seen_parsed.add(sig)
+                    deduped.append(one)
+            deduped.sort(
                 key=lambda one: (
                     one.at,
                     one.last,
@@ -325,7 +373,7 @@ def read(lines: Iterable[str], of: str) -> Parsed:
                     one.instance,
                 )
             )
-            valid_totals[process] = parsed_lines
+            valid_totals[process] = deduped
 
     instances: dict[str, str] = {}
     for process, insts in sorted(proc_instances.items()):
@@ -361,6 +409,8 @@ def faults_of(process: str, lines: list[Line], start: int, end: int) -> list[str
     """What its lines leave unsaid between the day's start and its end."""
     found = []
     for one, after in zip(lines, lines[1:], strict=False):
+        if one.last:
+            found.append(f"process {process} has a totals line at {after.at} after its last=1 line at {one.at}")
         if any(after.totals.get(word, 0) < n for word, n in one.totals.items()):
             found.append(f"process {process} counts less at {after.at} than at {one.at}")
         if after.at - one.at > SILENT and after.at > start and one.at < end:
@@ -379,6 +429,8 @@ def day(
 ) -> tuple[dict[str, Any], list[str]]:
     """What the day from `start` to `end`, in milliseconds, came to, and the
     authorizations of the requests counted apart."""
+    if end - start != DAY_MS:
+        raise ValueError("a day is 24 hours")
     if len(earlier) > EARLIER_MAX:
         raise ValueError(f"at most {EARLIER_MAX} earlier days")
     if any(type(n) is not int or n < 0 for n in earlier):
@@ -415,25 +467,19 @@ def day(
     for process, said in sorted(totals.items()):
         inst = instances[process]
         had, close, whole = of_the_day(said, start, end)
-        diff_increase = said[-1].totals.get("differs", 0) - had.get("differs", 0)
+        at_or_before_end = [line for line in said if line.at <= end]
+        end_differs = at_or_before_end[-1].totals.get("differs", 0) if at_or_before_end else 0
+        diff_increase = end_differs - had.get("differs", 0)
         if diff_increase > 0:
             reported_differs_by_instance[inst] += diff_increase
 
-        within = [line for line in said if start <= line.at <= end]
-        if within:
-            if inst not in served:
-                faults.append(f"process {process} is on instance {inst}, which is not in --served")
-            elif (
-                within[-1].totals.get("arrived", 0) > within[0].totals.get("arrived", 0)
-                and inst not in served_in_day
-            ):
-                faults.append(
-                    f"process {process} on instance {inst} counted requests in the day, "
-                    "but --served has none in the day"
-                )
-
         if close.at < start:
             if whole:
+                for one, after in zip(said, said[1:], strict=False):
+                    if one.last:
+                        faults.append(
+                            f"process {process} has a totals line at {after.at} after its last=1 line at {one.at}"
+                        )
                 continue
             if not (inst in served_in_day or close.open):
                 continue
@@ -482,13 +528,18 @@ def day(
                 else:
                     faults.append(f"process {process} has no line of its {word} number {number}")
 
-    for inst, diff_lines in sorted(diffs.items()):
+    for inst, diff_entries in sorted(diffs.items()):
+        untimestamped = [text for ts, text in diff_entries if ts is None]
+        in_day_diffs = [text for ts, text in diff_entries if ts is not None and start <= ts <= end]
         if not inst:
-            ends["differs"] += len(diff_lines)
+            ends["differs"] += len(untimestamped) + len(in_day_diffs)
+            continue
+        if not untimestamped and not in_day_diffs:
             continue
         if inst not in lines_by_instance:
             faults.append(f"instance {inst} has a line of {DIFF_LINE[of]} and no totals")
-        extra = len(diff_lines) - reported_differs_by_instance.get(inst, 0)
+        ends["differs"] += len(untimestamped)
+        extra = len(in_day_diffs) - reported_differs_by_instance.get(inst, 0)
         if extra > 0:
             ends["differs"] += extra
 
@@ -500,12 +551,9 @@ def day(
         if no_process and inst in explained_set:
             continue
         report_times = sorted(line.at for line in inst_lines)
-        max_last = max((line.at for line in inst_lines if line.last), default=None)
         explained_stops = [at for process, at in forced_by_instance.get(inst, ()) if process in explained_set]
         uncovered: dict[int, int] = {}
         for t in times:
-            if max_last is not None and max_last >= t:
-                continue
             idx = bisect.bisect_left(report_times, t)
             if idx < len(report_times) and report_times[idx] <= t + SILENT:
                 continue
@@ -525,7 +573,7 @@ def day(
     wrong = {
         word: n
         for word, n in sorted(ends.items())
-        if word in WRONG_WORDS[of] or word.split(".")[0] == "failed"
+        if word in WRONG_WORDS[of] or word.split(".")[0] in WRONG_PREFIXES
     }
     whole = not faults and not unexplained
     return {
@@ -551,7 +599,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--of", choices=sorted(APART), required=True)
     parser.add_argument("--start", type=milliseconds, required=True)
     parser.add_argument("--served", type=Path, required=True, metavar="FILE")
-    parser.add_argument("--hours", type=int, default=24)
     parser.add_argument("--apart", type=Path)
     parser.add_argument("--explained", action="append", default=[], metavar="PROCESS")
     parser.add_argument("--earlier", action="append", type=non_negative_int, default=[], metavar="N")
@@ -569,7 +616,7 @@ def main(argv: list[str] | None = None) -> int:
             lines,
             args.of,
             args.start,
-            args.start + args.hours * 3_600_000,
+            args.start + DAY_MS,
             served,
             args.explained,
             args.earlier,

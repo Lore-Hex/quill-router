@@ -85,8 +85,9 @@ usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON [OVERLAP_JSON]
        billing_5xx_lease_headroom.py --count JSON
        billing_5xx_lease_headroom.py --line-cutoff REQUESTS_JSON CUTOFF
        billing_5xx_lease_headroom.py --edge-cutoff EDGE_JSON CUTOFF
-       billing_5xx_lease_headroom.py --edge-5xx EDGE_JSON CLOUD_RUN_JSON [REVISION]
-       billing_5xx_lease_headroom.py --candidate-503s CLOUD_RUN_JSON REVISION CUTOFF
+       billing_5xx_lease_headroom.py --edge-traces EDGE_JSON [CHUNK_SIZE]
+       billing_5xx_lease_headroom.py --edge-5xx EDGE_JSON CLOUD_RUN_JSON [REVISION [OVERLAP_LB_JSON]]
+       billing_5xx_lease_headroom.py --candidate-503s CLOUD_RUN_JSON REVISION CUTOFF [EDGE_JSON [OVERLAP_LB_JSON]]
        billing_5xx_lease_headroom.py --keep-seen SEEN_JSON NEW_JSON
        billing_5xx_lease_headroom.py --unconfirmed REQUESTS_JSON LINES_JSON OVERLAP_JSON CUTOFF SEEN_JSON
   REQUESTS_JSON:  gcloud logging read --format=json of the authorize,
@@ -96,21 +97,29 @@ usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON [OVERLAP_JSON]
                   gate's cutoff. They are neither counted nor excused; a mark
                   that may be one of theirs excuses no other request.
   EDGE_JSON:      gcloud logging read --format=json of tr-fastpath-edge-backend
-                  and balancer-generated trusted-router-control-terminal-c1-backend
+                  and trusted-router-control-terminal-c1-backend
                   http_load_balancer settle 5xx entries
   CLOUD_RUN_JSON: gcloud logging read --format=json of us-central1 Cloud Run
-                  settle 5xx request logs across all revisions
+                  settle request logs (any status) for the edge-sent traces
+  OVERLAP_LB_JSON: http_load_balancer settle 5xx entries of those traces that
+                  started after the gate's cutoff, used only to rule out
+                  ambiguous containment
 --keep-seen prints every entry of either file, so a 503 an earlier read returned
 still counts when a later read leaves it out.
 --unconfirmed prints how many excused requests rest only on marks written after
 CUTOFF that no earlier read returned, and adds this read's marks to SEEN_JSON.
+--edge-traces prints one Cloud Logging trace filter clause per chunk of traces
+that have an edge-backend settle 5xx sent by the edge.
 --edge-5xx separates balancer-generated settle 5xx (statusDetails other than
-response_sent_by_backend, exit 3), candidate-revision non-503 settle 5xx when
-REVISION is given (exit 4), and edge-originated settle 5xx (exit 1) from Cloud
-Run settle 5xx passed on by the edge (exit 0). An edge failure is passed on
-only when its trace has one edge entry and one Cloud Run failure, the Cloud Run
-request lies wholly within the edge request in time, and both have the same
-status.
+response_sent_by_backend, exit 3), candidate-revision (or missing-revision)
+non-503 settle 5xx when REVISION is given (exit 4, matched or not), and
+edge-originated settle 5xx (exit 1) from Cloud Run settle 5xx passed on by the
+edge (exit 0). An edge failure is passed on only when exactly one Cloud Run
+entry of its trace (of any status) lies wholly within the edge entry's window,
+has the edge entry's status, and lies within the window of no other load
+balancer entry of that trace that the gate read (of either backend, the control
+terminal backend included). One Cloud Run entry excuses at most one edge entry;
+two non-overlapping edge entries of one trace can each be passed on.
 Exits 0 when every 503 is paired, 1 when any is not (printing those), 2 on
 unreadable input or setting, 3 on balancer 5xx or over-allowance 503s, and 4 on
 a candidate revision non-503 settle 5xx.
@@ -165,6 +174,8 @@ _ALL_LINE_PREFIXES = {**LINE_PREFIXES, **HEARTBEAT_LINE_PREFIXES, **SETTLE_LINE_
 _ROUTE_BY_KIND = {kind: route for route, kinds in KINDS_BY_ROUTE.items() for kind in kinds}
 _LINE_TRACE = re.compile(r"(?:^|\s)trace=([0-9a-f]{32})(?:\s|$)")
 _REQUEST_TRACE = re.compile(r"^projects/[^/]+/traces/([0-9a-fA-F]{32})$")
+_SAFE_TRACE_RESOURCE = re.compile(r"^projects/([A-Za-z0-9._:-]+)/traces/([0-9a-fA-F]{32})$")
+EDGE_TRACE_CHUNK_SIZE = 25
 _EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 _TIMESTAMP = re.compile(
     r"\A([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt]([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?([Zz]|[+-][0-9]{2}:[0-9]{2})\Z"
@@ -373,50 +384,98 @@ def edge_cutoff(entries: list[dict[str, Any]], base_cutoff: str) -> str:
     return format_timestamp_ns(latest_ns)
 
 
-def _evaluate_edge_5xx(
+def edge_trace_clauses(
+    edge_entries: Sequence[dict[str, Any]],
+    chunk_size: int = EDGE_TRACE_CHUNK_SIZE,
+) -> list[str]:
+    """Build Cloud Logging trace filter clauses, in chunks of chunk_size, for
+    every trace that has an edge-backend settle 5xx sent by the edge."""
+    if chunk_size <= 0:
+        raise ValueError(f"chunk size must be positive: {chunk_size}")
+    traces: set[str] = set()
+    for entry in edge_entries:
+        backend = backend_service_name(entry)
+        if backend not in {EDGE_BACKEND, None}:
+            continue
+        if status_details(entry) != EDGE_BACKEND_SENT:
+            continue
+        status = request_status(entry)
+        if status is None or not 500 <= status < 600:
+            continue
+        if request_path(entry) != SETTLE_UNVERSIONED_PATH:
+            continue
+        if request_window_ns(entry) is None:
+            continue
+        raw_trace = entry.get("trace")
+        if not isinstance(raw_trace, str) or not _REQUEST_TRACE.match(raw_trace):
+            continue
+        safe = _SAFE_TRACE_RESOURCE.match(raw_trace)
+        if safe is None:
+            raise ValueError(f"unsafe trace resource name: {raw_trace!r}")
+        traces.add(f"projects/{safe.group(1)}/traces/{safe.group(2).lower()}")
+    ordered = sorted(traces)
+    clauses: list[str] = []
+    for offset in range(0, len(ordered), chunk_size):
+        chunk = ordered[offset : offset + chunk_size]
+        clauses.append("(" + " OR ".join(f'trace="{trace}"' for trace in chunk) + ")")
+    return clauses
+
+
+def _match_edge_5xx(
     edge_entries: list[dict[str, Any]],
     cloud_run_entries: list[dict[str, Any]],
     *,
     candidate_revision: str | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], int]:
+    overlap_lb_entries: Sequence[dict[str, Any]] = (),
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], set[int], set[int]]:
     """Separate load balancer settle 5xx into balancer-generated failures,
-    edge-originated failures, candidate-revision non-503 failures, and Cloud Run
-    5xx passed on by the edge.
+    edge-originated failures, candidate-revision non-503 failures, matched edge
+    entry indices, and matched Cloud Run entry indices.
 
     For trusted-router-control-terminal-c1-backend, any entry whose
     jsonPayload.statusDetails is not response_sent_by_backend is a balancer
-    failure; response_sent_by_backend is Cloud Run's own answer and is ignored
-    here because Cloud Run logs already cover it.
+    failure; response_sent_by_backend is Cloud Run's own answer, not an edge
+    failure, but still participates as a load balancer entry of its trace so
+    its Cloud Run response cannot excuse a concurrent edge failure.
 
     For tr-fastpath-edge-backend, any entry whose statusDetails is not
     response_sent_by_backend is a balancer failure and is never excused. An
-    entry sent by the edge is passed on from Cloud Run only when its trace has
-    exactly one entry of the edge backend's and exactly one Cloud Run failure,
-    the Cloud Run request lies wholly within the edge's request in time, and the
-    statuses are the same; anything else is the edge's own failure.
+    entry sent by the edge is passed on from Cloud Run only when:
+      1. exactly one Cloud Run settle entry of its trace (of any status) lies
+         wholly within the edge entry's window,
+      2. it has the edge entry's status, and
+      3. it lies within the window of no other load balancer entry of that
+         trace that the gate read (of either backend, including
+         trusted-router-control-terminal-c1-backend and any post-cutoff
+         overlap entries).
+    One Cloud Run entry excuses at most one edge entry; non-overlapping edge
+    entries of one trace can each be passed on. Every Cloud Run 5xx of
+    candidate_revision (or missing revision_name) that is not a 503 is a
+    candidate failure, matched to an edge entry or not.
     """
     balancer_failures: list[dict[str, Any]] = []
-    edge_count_by_trace: Counter[str] = Counter()
-    edge_sent_by_trace: dict[str, list[tuple[int, int, tuple[int, int]]]] = {}
     edge_sent_indices: list[int] = []
+    eligible_edge_sent: list[tuple[int, str, int, tuple[int, int]]] = []
+    lb_by_trace: dict[str, list[tuple[int, tuple[int, int] | None]]] = {}
+    overlap_untraced_windows: list[tuple[int, int] | None] = []
 
     for index, entry in enumerate(edge_entries):
         backend = backend_service_name(entry)
         details = status_details(entry)
+        trace = request_trace(entry)
+        window = request_window_ns(entry)
+        if trace is not None:
+            lb_by_trace.setdefault(trace, []).append((index, window))
         if backend == CONTROL_TERMINAL_C1_BACKEND:
             if details != EDGE_BACKEND_SENT:
                 balancer_failures.append(entry)
             continue
-        trace = request_trace(entry)
-        if trace is not None:
-            edge_count_by_trace[trace] += 1
         if details != EDGE_BACKEND_SENT:
             balancer_failures.append(entry)
             continue
         edge_sent_indices.append(index)
         status = request_status(entry)
         path = request_path(entry)
-        window = request_window_ns(entry)
         if (
             backend not in {EDGE_BACKEND, None}
             or trace is None
@@ -426,64 +485,116 @@ def _evaluate_edge_5xx(
             or window is None
         ):
             continue
-        edge_sent_by_trace.setdefault(trace, []).append((index, status, window))
+        eligible_edge_sent.append((index, trace, status, window))
 
-    run_count_by_trace: Counter[str] = Counter()
-    run_valid_by_trace: dict[str, list[tuple[int, tuple[int, int], dict[str, Any]]]] = {}
-    for entry in cloud_run_entries:
+    for offset, entry in enumerate(overlap_lb_entries):
+        trace = request_trace(entry)
+        window = request_window_ns(entry)
+        if trace is not None:
+            lb_by_trace.setdefault(trace, []).append((len(edge_entries) + offset, window))
+        else:
+            overlap_untraced_windows.append(window)
+
+    candidate_failures: list[dict[str, Any]] = []
+    cr_by_trace: dict[str, list[tuple[int, int | None, tuple[int, int]]]] = {}
+    cr_ambiguous_traces: set[str] = set()
+    for cr_idx, entry in enumerate(cloud_run_entries):
         resource = entry.get("resource")
         if resource is not None:
             if not isinstance(resource, dict) or resource.get("type") != "cloud_run_revision":
                 continue
+        status = request_status(entry)
+        if (
+            candidate_revision is not None
+            and status is not None
+            and 500 <= status < 600
+            and status != 503
+        ):
+            rev = revision_name(entry)
+            if rev is None or rev == candidate_revision:
+                candidate_failures.append(entry)
         trace = request_trace(entry)
         if trace is None:
             continue
-        status = request_status(entry)
-        if status is not None and not 500 <= status < 600:
-            continue
-        run_count_by_trace[trace] += 1
         path = request_path(entry)
+        if path is not None and path != SETTLE_UNVERSIONED_PATH:
+            continue
         window = request_window_ns(entry)
-        if status is None or path != SETTLE_UNVERSIONED_PATH or window is None:
+        if path is None or window is None:
+            cr_ambiguous_traces.add(trace)
             continue
-        run_valid_by_trace.setdefault(trace, []).append((status, window, entry))
+        cr_by_trace.setdefault(trace, []).append((cr_idx, status, window))
 
-    matched: set[int] = set()
-    candidate_failures: list[dict[str, Any]] = []
-    for trace, candidates in edge_sent_by_trace.items():
-        if edge_count_by_trace[trace] != 1 or len(candidates) != 1:
+    matched_edge: set[int] = set()
+    matched_cr: set[int] = set()
+    for edge_idx, trace, edge_status, (edge_start, edge_end) in eligible_edge_sent:
+        if trace in cr_ambiguous_traces:
             continue
-        runs = run_valid_by_trace.get(trace)
-        if run_count_by_trace[trace] != 1 or not runs or len(runs) != 1:
+        contained = [
+            (cr_idx, cr_status, cr_window)
+            for cr_idx, cr_status, cr_window in cr_by_trace.get(trace, ())
+            if edge_start <= cr_window[0] and cr_window[1] <= edge_end
+        ]
+        if len(contained) != 1:
             continue
-        index, edge_status, (edge_start, edge_end) = candidates[0]
-        cr_status, (cr_start, cr_end), cr_entry = runs[0]
-        if edge_status != cr_status:
+        cr_idx, cr_status, (cr_start, cr_end) = contained[0]
+        if cr_status != edge_status:
             continue
-        if not (edge_start <= cr_start and cr_end <= edge_end):
+        if any(
+            other_id != edge_idx
+            and (
+                other_window is None
+                or (other_window[0] <= cr_start and cr_end <= other_window[1])
+            )
+            for other_id, other_window in lb_by_trace.get(trace, ())
+        ):
             continue
-        matched.add(index)
-        if candidate_revision is not None and cr_status != 503:
-            rev = revision_name(cr_entry)
-            if rev is None or rev == candidate_revision:
-                candidate_failures.append(cr_entry)
+        if any(
+            other_window is None
+            or (other_window[0] <= cr_start and cr_end <= other_window[1])
+            for other_window in overlap_untraced_windows
+        ):
+            continue
+        if cr_idx in matched_cr:
+            continue
+        matched_edge.add(edge_idx)
+        matched_cr.add(cr_idx)
 
     edge_own_failures = [
         edge_entries[index]
         for index in edge_sent_indices
-        if index not in matched
+        if index not in matched_edge
     ]
-    return balancer_failures, edge_own_failures, candidate_failures, len(matched)
+    return balancer_failures, edge_own_failures, candidate_failures, matched_edge, matched_cr
+
+
+def _evaluate_edge_5xx(
+    edge_entries: list[dict[str, Any]],
+    cloud_run_entries: list[dict[str, Any]],
+    *,
+    candidate_revision: str | None = None,
+    overlap_lb_entries: Sequence[dict[str, Any]] = (),
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Evaluate load balancer settle 5xx against Cloud Run settle entries."""
+    balancer_failures, edge_own_failures, candidate_failures, matched_edge, _matched_cr = _match_edge_5xx(
+        edge_entries,
+        cloud_run_entries,
+        candidate_revision=candidate_revision,
+        overlap_lb_entries=overlap_lb_entries,
+    )
+    return balancer_failures, edge_own_failures, candidate_failures, len(matched_edge)
 
 
 def pair_edge_5xx(
     edge_entries: list[dict[str, Any]],
     cloud_run_entries: list[dict[str, Any]],
+    *,
+    overlap_lb_entries: Sequence[dict[str, Any]] = (),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
     """Separate load balancer settle 5xx into balancer-generated failures,
     edge-originated failures, and Cloud Run 5xx passed on by the edge."""
     balancer_failures, edge_own_failures, _candidate, passed_on = _evaluate_edge_5xx(
-        edge_entries, cloud_run_entries
+        edge_entries, cloud_run_entries, overlap_lb_entries=overlap_lb_entries,
     )
     return balancer_failures, edge_own_failures, passed_on
 
@@ -492,15 +603,27 @@ def candidate_503s(
     cloud_run_entries: list[dict[str, Any]],
     candidate_revision: str,
     cutoff: str,
+    *,
+    edge_entries: Sequence[dict[str, Any]] = (),
+    overlap_lb_entries: Sequence[dict[str, Any]] = (),
 ) -> list[dict[str, Any]]:
     """Return settle 503 entries from cloud_run_entries belonging to
-    candidate_revision (or missing revision_name) that started at or before
-    cutoff, normalized to the candidate 503 read schema."""
+    candidate_revision (or missing revision_name) that either started at or
+    before cutoff or excused an edge entry (whatever their start time),
+    normalized to the candidate 503 read schema."""
     cutoff_ns = parse_timestamp_ns(cutoff)
     if cutoff_ns is None:
         raise ValueError(f"invalid cutoff: {cutoff!r}")
+    matched_cr: set[int] = set()
+    if edge_entries:
+        _bal, _own, _cand, _me, matched_cr = _match_edge_5xx(
+            list(edge_entries),
+            cloud_run_entries,
+            candidate_revision=candidate_revision,
+            overlap_lb_entries=overlap_lb_entries,
+        )
     found: list[dict[str, Any]] = []
-    for entry in cloud_run_entries:
+    for cr_idx, entry in enumerate(cloud_run_entries):
         resource = entry.get("resource")
         if resource is not None:
             if not isinstance(resource, dict) or resource.get("type") != "cloud_run_revision":
@@ -511,7 +634,7 @@ def candidate_503s(
         if rev is not None and rev != candidate_revision:
             continue
         start_ns = parse_timestamp_ns(entry.get("timestamp"))
-        if start_ns is not None and start_ns > cutoff_ns:
+        if cr_idx not in matched_cr and start_ns is not None and start_ns > cutoff_ns:
             continue
         found.append({key: value for key, value in entry.items() if key != "resource"})
     return found
@@ -538,8 +661,15 @@ def _sole_marks(
             trace, route, start, end = eligible
             by_trace_route.setdefault((trace, route), []).append((index, start, end))
 
+    # A post-cutoff candidate 503 promoted into requests (because it excused a
+    # pre-cutoff edge entry) can also appear in the post-cutoff overlap read;
+    # subtract entries already in requests so it does not make its own mark
+    # look ambiguous.
+    request_counts = Counter(json.dumps(entry, sort_keys=True) for entry in requests)
+    overlap_counts = Counter(json.dumps(entry, sort_keys=True) for entry in overlapping)
     overlaps: list[tuple[str | None, str | None, int | None, int | None]] = []
-    for entry in overlapping:
+    for text in (overlap_counts - request_counts).elements():
+        entry = json.loads(text)
         started, latency = parse_timestamp_ns(entry.get("timestamp")), request_latency_ns(entry)
         ended = None if started is None or latency is None else started + latency
         overlaps.append((request_trace(entry), request_route(entry), started, ended))
@@ -547,18 +677,18 @@ def _sole_marks(
     marks: list[tuple[int, str, int, dict[str, Any]]] = []
     for entry in lines:
         kind = line_kind(entry)
-        trace = line_trace(entry)
+        mark_trace = line_trace(entry)
         ts = parse_timestamp_ns(entry.get("timestamp"))
-        if kind is None or trace is None or ts is None:
+        if kind is None or mark_trace is None or ts is None:
             continue
         route = _ROUTE_BY_KIND[kind]
         candidates = [
             index
-            for index, start, end in by_trace_route.get((trace, route), ())
+            for index, start, end in by_trace_route.get((mark_trace, route), ())
             if start <= ts <= end
         ]
         if len(candidates) != 1 or any(
-            other_trace in {trace, None}
+            other_trace in {mark_trace, None}
             and other_route in {route, None}
             and (started is None or started <= ts)
             and (ended is None or ts <= ended)
@@ -688,22 +818,51 @@ def main(argv: list[str]) -> int:
             print(f"unreadable gate input: {exc}", file=sys.stderr)
             return 2
         return 0
-    if len(argv) == 5 and argv[1] == "--candidate-503s":
+    if len(argv) in {3, 4} and argv[1] == "--edge-traces":
         try:
-            print(json.dumps(candidate_503s(_load(argv[2]), argv[3], argv[4])))
+            chunk_size = EDGE_TRACE_CHUNK_SIZE
+            if len(argv) == 4:
+                if not argv[3].isascii() or not argv[3].isdigit():
+                    raise ValueError(f"invalid chunk size: {argv[3]!r}")
+                chunk_size = int(argv[3], 10)
+            for clause in edge_trace_clauses(_load(argv[2]), chunk_size):
+                print(clause)
         except (OSError, ValueError) as exc:
             print(f"unreadable gate input: {exc}", file=sys.stderr)
             return 2
         return 0
-    if len(argv) in {4, 5} and argv[1] == "--edge-5xx":
+    if len(argv) in {5, 6, 7} and argv[1] == "--candidate-503s":
         try:
-            edge_entries, cloud_run_entries = _load(argv[2]), _load(argv[3])
+            edge_entries = _load(argv[5]) if len(argv) >= 6 else []
+            overlap_lb_entries = _load(argv[6]) if len(argv) == 7 else []
+            print(
+                json.dumps(
+                    candidate_503s(
+                        _load(argv[2]),
+                        argv[3],
+                        argv[4],
+                        edge_entries=edge_entries,
+                        overlap_lb_entries=overlap_lb_entries,
+                    )
+                )
+            )
         except (OSError, ValueError) as exc:
             print(f"unreadable gate input: {exc}", file=sys.stderr)
             return 2
-        candidate_rev = argv[4] if len(argv) == 5 else None
+        return 0
+    if len(argv) in {4, 5, 6} and argv[1] == "--edge-5xx":
+        try:
+            edge_entries, cloud_run_entries = _load(argv[2]), _load(argv[3])
+            overlap_lb_entries = _load(argv[5]) if len(argv) == 6 else []
+        except (OSError, ValueError) as exc:
+            print(f"unreadable gate input: {exc}", file=sys.stderr)
+            return 2
+        candidate_rev = argv[4] if len(argv) >= 5 else None
         balancer_failures, edge_own_failures, candidate_failures, passed_on = _evaluate_edge_5xx(
-            edge_entries, cloud_run_entries, candidate_revision=candidate_rev,
+            edge_entries,
+            cloud_run_entries,
+            candidate_revision=candidate_rev,
+            overlap_lb_entries=overlap_lb_entries,
         )
         print(
             f"edge settle 5xx: {len(edge_entries)}, passed on from Cloud Run: {passed_on}, "
@@ -743,7 +902,7 @@ def main(argv: list[str]) -> int:
                 seen = json.load(handle)
             if not isinstance(seen, list):
                 raise ValueError(f"{argv[6]}: expected a JSON list of marks")
-            count, seen = unconfirmed(*(_load(path) for path in argv[2:5]), argv[5], seen)
+            count, seen = unconfirmed(_load(argv[2]), _load(argv[3]), _load(argv[4]), argv[5], seen)
             with open(argv[6], "w", encoding="utf-8") as handle:
                 json.dump(seen, handle)
         except (OSError, ValueError) as exc:

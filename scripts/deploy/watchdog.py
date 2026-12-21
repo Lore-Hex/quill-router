@@ -262,9 +262,10 @@ def live_routes(run: Any = subprocess.run, project: str | None = None) -> Routes
     else:
         try:
             unversioned_region = rule_region(unversioned_rules[0])
-        except (RuntimeError, ValueError):
-            # A failure describing the edge backend must not hide failures on
-            # the versioned /v1/internal/gateway/settle probe route.
+        except (RuntimeError, ValueError, subprocess.TimeoutExpired):
+            # A failure or timeout describing the edge backend must not hide
+            # failures or disagreements on the versioned
+            # /v1/internal/gateway/settle probe route.
             unversioned_region = UNREADABLE
     return Routes(v1_region, hosts, unversioned_region)
 

@@ -1797,6 +1797,14 @@ case "$query" in
     if [ -f "$STUB_DIR/other.$n.txt" ]; then cat "$STUB_DIR/other.$n.txt"
     else cat "$STUB_DIR/other.txt"; fi
     if [ -f "$STUB_DIR/other.rc" ]; then exit "$(cat "$STUB_DIR/other.rc")"; fi ;;
+  *'resource.type="http_load_balancer"'*'timestamp>"'*)
+    printf '%s' "$query" >"$STUB_DIR/edge_overlap_query.txt"
+    n="$(cat "$STUB_DIR/edge_overlap_calls" 2>/dev/null || echo 0)"
+    echo $((n + 1)) >"$STUB_DIR/edge_overlap_calls"
+    if [ -f "$STUB_DIR/edge_overlap.$n.json" ]; then cat "$STUB_DIR/edge_overlap.$n.json"
+    elif [ -f "$STUB_DIR/edge_overlap.json" ]; then cat "$STUB_DIR/edge_overlap.json"
+    else echo '[]'; fi
+    if [ -f "$STUB_DIR/edge_overlap.rc" ]; then exit "$(cat "$STUB_DIR/edge_overlap.rc")"; fi ;;
   *'resource.type="http_load_balancer"'*)
     printf '%s' "$query" >"$STUB_DIR/edge_query.txt"
     n="$(cat "$STUB_DIR/edge_calls" 2>/dev/null || echo 0)"
@@ -1817,8 +1825,9 @@ case "$query" in
     echo $((n + 1)) >"$STUB_DIR/request_calls"
     if [ -f "$STUB_DIR/requests.$n.json" ]; then cat "$STUB_DIR/requests.$n.json"; else cat "$STUB_DIR/requests.json"; fi
     if [ -f "$STUB_DIR/requests.rc" ]; then exit "$(cat "$STUB_DIR/requests.rc")"; fi ;;
-  *'resource.type="cloud_run_revision"'*'httpRequest.status>=500'*)
+  *'resource.type="cloud_run_revision"'*'trace="'*)
     printf '%s' "$query" >"$STUB_DIR/edge_cr_query.txt"
+    printf '%s\n---\n' "$query" >>"$STUB_DIR/edge_cr_queries.txt"
     n="$(cat "$STUB_DIR/edge_cr_calls" 2>/dev/null || echo 0)"
     echo $((n + 1)) >"$STUB_DIR/edge_cr_calls"
     if [ -f "$STUB_DIR/edge_cr.$n.json" ]; then cat "$STUB_DIR/edge_cr.$n.json"
@@ -1891,6 +1900,8 @@ def _run_gate(
     later_edge: list[dict[str, Any]] | None = None,
     edge_cr: list[dict[str, Any]] | None = None,
     later_edge_cr: list[dict[str, Any]] | None = None,
+    edge_cr_attempts: list[list[dict[str, Any]]] | None = None,
+    edge_overlap: list[dict[str, Any]] | None = None,
     fail_reads: dict[str, int] | None = None,
     env: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
@@ -1925,11 +1936,19 @@ def _run_gate(
         (tmp_path / "edge.json").write_text(json.dumps(later_edge), encoding="utf-8")
     elif edge is not None:
         (tmp_path / "edge.json").write_text(json.dumps(edge), encoding="utf-8")
-    if later_edge_cr is not None:
+    if edge_cr_attempts is not None:
+        for idx, batch in enumerate(edge_cr_attempts):
+            (tmp_path / f"edge_cr.{idx}.json").write_text(json.dumps(batch), encoding="utf-8")
+        (tmp_path / "edge_cr.json").write_text(
+            json.dumps(edge_cr_attempts[-1] if edge_cr_attempts else []), encoding="utf-8"
+        )
+    elif later_edge_cr is not None:
         (tmp_path / "edge_cr.0.json").write_text(json.dumps(edge_cr or []), encoding="utf-8")
         (tmp_path / "edge_cr.json").write_text(json.dumps(later_edge_cr), encoding="utf-8")
     elif edge_cr is not None:
         (tmp_path / "edge_cr.json").write_text(json.dumps(edge_cr), encoding="utf-8")
+    if edge_overlap is not None:
+        (tmp_path / "edge_overlap.json").write_text(json.dumps(edge_overlap), encoding="utf-8")
     log = tmp_path / "gcloud.log"
     result = subprocess.run(  # noqa: S603 - the repo's own script, fixed arguments
         [BASH, str(GATE), region, "2026-11-13T13:00:00Z", "trusted-router-02000-new"],

@@ -1666,6 +1666,7 @@ def test_zero_weight_empty_edge_backend_still_catches_failed_versioned_settle(mo
     "edge-empty-backends",
     "edge-unparseable-group",
     "edge-describe-error",
+    "edge-describe-timeout",
     "zero-total-weight",
     "negative-weight",
     "missing-weighted-services",
@@ -1705,6 +1706,11 @@ def test_unreadable_live_edge_split_keeps_versioned_settle_usable(monkeypatch, c
         def run(args, **kwargs):
             if args[2] == "backend-services" and args[4] == "tr-fastpath-edge-backend":
                 return subprocess.CompletedProcess(args, 1, "", "ERROR: edge backend unavailable")
+            return base_run(args, **kwargs)
+    elif bad_case == "edge-describe-timeout":
+        def run(args, **kwargs):
+            if args[2] == "backend-services" and args[4] == "tr-fastpath-edge-backend":
+                raise subprocess.TimeoutExpired(args, kwargs.get("timeout", 60))
             return base_run(args, **kwargs)
     else:
         run = base_run
@@ -1809,6 +1815,38 @@ def test_terraform_unreadable_split_keeps_versioned_usable_and_marks_unversioned
     assert watchdog.unversioned_settle_route_region(
         url_map_path=url_map, edge_backend_path=edge_tf, fastpath_path=fastpath_tf,
     ) == watchdog.UNREADABLE
+
+
+def test_edge_describe_timeout_preserves_live_v1_disagreement(monkeypatch, capsys) -> None:
+    """Finding 7 / W1: a live versioned backend reporting Europe followed by an
+    edge describe timeout must keep the disagreement rather than falling back to
+    Terraform's us-central1 for both routes."""
+    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
+    watchdog = _load_watchdog()
+    url_map = _split_url_map(50, 50)
+    base_run = _gcloud(url_map, {"trusted-router-control-terminal-c1-backend": [NEG.format("europe-west4")]})
+
+    def run(args, **kwargs):
+        if args[2] == "backend-services" and args[4] == "tr-fastpath-edge-backend":
+            raise subprocess.TimeoutExpired(args, kwargs.get("timeout", 60))
+        return base_run(args, **kwargs)
+
+    routes = watchdog.load_routes(run)
+    assert routes.terminal == watchdog.UNREADABLE
+    assert routes.unversioned_settle == watchdog.UNREADABLE
+    out = capsys.readouterr().out
+    assert "settle evidence is inconclusive until they agree" in out
+    assert "using the routes in infra/" not in out
+    # A failed European settle probe must NOT blame a healthy us-central1 candidate.
+    checks = [
+        _cp("up", "us-central1", "gateway_authorize"),
+        _cp("up", "europe-west4", "gateway_authorize"),
+        _cp("down", "europe-west4", "gateway_settle"),
+    ]
+    assert watchdog.control_plane_per_region(checks, ["us-central1", "europe-west4"], routes) == {
+        "us-central1": "up",
+        "europe-west4": "up",
+    }
 
 
 def test_weight_replacement_works_from_any_configured_step() -> None:

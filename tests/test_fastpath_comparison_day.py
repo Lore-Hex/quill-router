@@ -74,16 +74,18 @@ def _diff(
     of: str = "settle",
     *,
     instance: str = "inst-a1",
+    at: int | None = START + 2 * MINUTE,
     seq: int = 3,
     what: str = "answer",
     status: int = 200,
     members: str = "data",
 ) -> str:
     prefix = f"{instance} " if instance else ""
+    stamp = f"{_iso(at)} " if at is not None else ""
     if of == "settle":
-        return f"{prefix}fastpath.settle_differs authorization_id={who} what={what} python={status} members={members}\n"
+        return f"{prefix}{stamp}fastpath.settle_differs authorization_id={who} what={what} python={status} members={members}\n"
     return (
-        f"{prefix}fastpath.heartbeat_rules_differ authorization_id={who} seq={seq} "
+        f"{prefix}{stamp}fastpath.heartbeat_rules_differ authorization_id={who} seq={seq} "
         "row_before=2 owner_before=2 row=accepted owner=stale_seq\n"
     )
 
@@ -419,11 +421,40 @@ def test_two_line_day_fails_when_platform_served_outside_it() -> None:
     assert not miss["counts"]
     assert miss["first_of_them"] == [f"instance inst-c1 served at {START + 10 * MINUTE - 1} with no totals line"]
 
-    # A last=1 line at or after t covers t even when later than ten minutes after t.
+    # C1 / Finding 3: a last=1 line covers a served time t only within ten
+    # minutes of t (the same bound as any totals line), never 24 minutes later
+    # or twelve hours later.
     assert _day(
-        [*base, _line(START + 25 * MINUTE, "d1", last=1, same=1)],
+        [*base, _line(START + 11 * MINUTE, "d1", last=1, same=1)],
         served={**base_served, "inst-d1": [START + MINUTE]},
     )["counts"]
+    late_last_1ms = _day(
+        [*base, _line(START + 11 * MINUTE + 1, "d1", last=1, same=1)],
+        served={**base_served, "inst-d1": [START + MINUTE]},
+    )
+    assert not late_last_1ms["whole"] and not late_last_1ms["counts"]
+    assert late_last_1ms["first_of_them"] == [f"instance inst-d1 served at {START + MINUTE} with no totals line"]
+
+    late_last_24m = _day(
+        [*base, _line(START + 25 * MINUTE, "d1", last=1, same=1)],
+        served={**base_served, "inst-d1": [START + MINUTE]},
+    )
+    assert not late_last_24m["whole"] and not late_last_24m["counts"]
+    assert late_last_24m["first_of_them"] == [f"instance inst-d1 served at {START + MINUTE} with no totals line"]
+
+    # Finding 3 reproducer: 00:01 and 12:00:30 served, empty totals at noon,
+    # last=1 at 12:01 with 1,000 comparisons must NOT pass.
+    twelve_hour_gap = _day(
+        [
+            f"inst-a1 metric=heartbeat_rules process=a1 last=0 at_ms={START + 12 * HOUR} totals={{}}\n",
+            f"inst-a1 metric=heartbeat_rules process=a1 last=1 at_ms={START + 12 * HOUR + MINUTE} "
+            'totals={"arrived":1000,"same":1000}\n',
+        ],
+        "heartbeat",
+        served={"inst-a1": [START + MINUTE, START + 12 * HOUR + 30_000]},
+    )
+    assert not twelve_hour_gap["whole"] and not twelve_hour_gap["counts"]
+    assert twelve_hour_gap["first_of_them"] == [f"instance inst-a1 served at {START + MINUTE} with no totals line"]
 
 
 def test_instance_that_served_with_no_lines_is_faulted_and_explainable() -> None:
@@ -463,23 +494,37 @@ def test_instance_that_served_with_no_lines_is_faulted_and_explainable() -> None
     assert six["first_of_them"] == ["6 processes were ended by force, more than 5"]
 
 
-def test_process_in_day_on_unknown_instance_is_a_fault() -> None:
-    lines = [*_served(), _line(START + MINUTE, "b2", last=1, same=5)]
-    served_without_b2 = _served_for(_served())
+def test_sampled_out_instance_with_totals_is_not_a_fault_and_counts() -> None:
+    """Finding 10 / C6: --served comes from a tenth-sampled log, so an instance
+    with totals lines that is absent from --served (or has no in-day served row)
+    is not a fault, and its counts count."""
+    base = _served()
+    served_without_b2 = _served_for(base)
+
+    # Replacement process serves one fast settle, reports it, and drains cleanly;
+    # omitted from the tenth-sampled balancer log.
+    lines = [*base, _line(START + MINUTE, "b2", same=1), _line(START + 2 * MINUTE, "b2", last=1, same=5)]
     found = _day(lines, served=served_without_b2)
-    assert not found["whole"] and not found["counts"]
-    assert found["first_of_them"] == ["process b2 is on instance inst-b2, which is not in --served"]
+    assert found["whole"] and found["counts"]
+    assert found["arrived"] == 1205 and found["compared"] == 1198 + 4
+
+    # A wrong end on an instance absent from --served still fails the day.
+    bad_unsampled = [*base, _line(START + MINUTE, "b2", last=1, same=1, failed=1)]
+    found_bad = _day(bad_unsampled, served=served_without_b2)
+    assert found_bad["whole"] and not found_bad["counts"]
+    assert found_bad["wrong"] == {"failed": 1}
 
     # A process that finished cleanly before the day does not need to appear in --served.
-    before_only = [*_served(), _line(START - MINUTE, "c3", last=1, same=10)]
+    before_only = [*base, _line(START - MINUTE, "c3", last=1, same=10)]
     assert _day(before_only, served=served_without_b2)["counts"]
 
-    # An instance known only before the day still fails if its process counted requests in the day.
+    # An instance seen in --served only before the day that counted requests in
+    # the day is not a fault either, and its counts count.
     only_before = {**served_without_b2, "inst-b2": [START - 5 * MINUTE]}
-    in_day_work = [*_served(), _line(START + MINUTE, "b2", same=1), _line(START + 2 * MINUTE, "b2", last=1, same=5)]
-    stale_served = _day(in_day_work, served=only_before)
-    assert not stale_served["whole"] and not stale_served["counts"]
-    assert any("counted requests in the day" in fault for fault in stale_served["first_of_them"])
+    in_day_work = [*base, _line(START + MINUTE, "b2", same=1), _line(START + 2 * MINUTE, "b2", last=1, same=5)]
+    ok_before = _day(in_day_work, served=only_before)
+    assert ok_before["whole"] and ok_before["counts"]
+    assert ok_before["arrived"] == 1205 and ok_before["compared"] == 1198 + 4
 
 
 def test_process_stopped_before_start_without_last_is_ended_by_force() -> None:
@@ -589,9 +634,136 @@ def test_differs_line_past_totals_counts_even_when_explained(of: str) -> None:
     two_lines = [*one_in_totals, _diff("gwa-2", of, instance="inst-a1")]
     assert _day(two_lines, of)["wrong"] == {"differs": 2}
 
-    # A post-day differs line already reflected in a post-day totals line does not taint today.
-    post = [*base, _line(END + 5 * MINUTE, "a1", of=of, same=1002, differs=1), _diff("gwa-post", of, instance="inst-a1")]
+    # A post-day differs line (timestamped after END) counts for nothing.
+    post = [
+        *base,
+        _line(END + 5 * MINUTE, "a1", of=of, same=1002, differs=1),
+        _diff("gwa-post", of, instance="inst-a1", at=END + 5 * MINUTE),
+    ]
     assert _day(post, of, served=_served_for(base, of))["counts"]
+
+    # Finding 4 / C2: process A writes an in-day differs after its last totals
+    # and stops for an explained reason; process B on the SAME instance reports
+    # a clean closing line, then increments differs 5 minutes after the day with
+    # B's individual differs line lost. B's post-day increment must NOT absorb A's.
+    shared_b = _served("b2", of, got=1200, instance="inst-shared")
+    finding4 = [
+        *shared_b,
+        _line(END + 5 * MINUTE, "b2", of=of, instance="inst-shared", same=1200, differs=1),
+        _line(START + MINUTE, "a1", of=of, instance="inst-shared", same=20),
+        _diff("gwa-from-a", of, instance="inst-shared", at=START + 2 * MINUTE),
+    ]
+    found4 = _day(
+        finding4,
+        of,
+        explained=("a1",),
+        served=_served_for(shared_b, of),
+    )
+    assert found4["whole"] and not found4["counts"]
+    assert found4["wrong"] == {"differs": 1}
+
+    # Finding 11 / C2: a differs 5 minutes before midnight, already counted in
+    # the last pre-midnight totals, whose individual line remains in the 10-min
+    # pre-day padding, must NOT spoil the next day.
+    pre_day_totals = _served("a1", of, got=1200, differs=1)
+    pre_day_totals[0] = _line(START - MINUTE, "a1", of=of, same=0, differs=1)
+    pre_day_totals[1] = _line(START + MINUTE, "a1", of=of, same=1, differs=1)
+    finding11 = [
+        *pre_day_totals,
+        _diff("gwa-before-midnight", of, instance="inst-a1", at=START - 5 * MINUTE),
+    ]
+    found11 = _day(finding11, of, served=_served_for(pre_day_totals, of))
+    assert found11["whole"] and found11["counts"] and found11["wrong"] == {}
+
+    # A pre-day differs on another instance with no totals lines also counts for nothing.
+    found11_other = _day(
+        [*base, _diff("gwa-old-inst", of, instance="inst-gone", at=START - 5 * MINUTE)],
+        of,
+        served=_served_for(base, of),
+    )
+    assert found11_other["whole"] and found11_other["counts"] and found11_other["wrong"] == {}
+
+    # A differs line missing its timestamp is a fault and still counts as differs.
+    no_ts = _day(
+        [*base, _diff("gwa-no-ts", of, instance="inst-a1", at=None)],
+        of,
+        served=_served_for(base, of),
+    )
+    assert not no_ts["whole"] and not no_ts["counts"]
+    assert no_ts["wrong"] == {"differs": 1}
+    assert any("has no timestamp" in fault for fault in no_ts["first_of_them"])
+
+    # A line whose first word is a timestamp (instance omitted) is a fault.
+    ts_first_diff = f"{_iso(START + MINUTE)} fastpath.{comparison_day.DIFF_LINE[of].split('.', 1)[1]} authorization_id=gwa-no-inst\n"
+    found_ts_first = _day([*base, ts_first_diff], of, served=_served_for(base, of))
+    assert not found_ts_first["whole"] and not found_ts_first["counts"]
+    assert found_ts_first["wrong"] == {"differs": 1}
+    assert any("has no instance" in fault for fault in found_ts_first["first_of_them"])
+
+
+def test_answered_and_asked_ends_are_wrong_in_a_comparison_day() -> None:
+    """Finding 5 / C3: answered and every asked.* end within the day are wrong."""
+    # Exact Finding 5 scenario: 1,200 same + 80 answered = 1,280 arrivals; for heartbeats too.
+    for of in ("settle", "heartbeat"):
+        answered_day = _day(_served("a1", of, got=1200, answered=80), of)
+        assert answered_day["whole"] and not answered_day["counts"], of
+        assert answered_day["wrong"] == {"answered": 80}, of
+
+    for word in ("asked.retry", "asked.failed", "asked.unknown", "asked"):
+        lines = [line.replace('"asked_end"', f'"{word}"') for line in _served("a1", "settle", got=1200, asked_end=3)]
+        found = _day(lines, "settle")
+        assert found["whole"] and not found["counts"]
+        assert found["wrong"] == {word: 3}
+
+    # Pre-day answered or asked.* that does not grow during the day is not wrong.
+    pre_only = _served("a1", "settle", got=1200, answered=5)
+    pre_only[0] = _line(START - MINUTE, "a1", of="settle", same=0, answered=5)
+    pre_only[1] = _line(START + MINUTE, "a1", of="settle", same=1, answered=5)
+    assert _day(pre_only, "settle")["counts"]
+
+
+def test_totals_line_after_last_is_a_fault() -> None:
+    """Finding 8 / C4: a process with any totals line after its last=1 line is
+    a fault, whether last=1 occurred during the day or before the day started."""
+    # Exact Finding 8 reproducer: last=1 with empty totals, then 1,001 arrivals
+    # (1,000 same + 1 passed.no_rules).
+    finding8 = [
+        f"inst-a1 metric=edge_settles process=a1 last=1 at_ms={START + MINUTE} totals={{}}\n",
+        f"inst-a1 metric=edge_settles process=a1 last=0 at_ms={START + 2 * MINUTE} "
+        'totals={"arrived":1001,"same":1000,"passed.no_rules":1}\n',
+    ]
+    found8 = _day(finding8, "settle", served={"inst-a1": [START + MINUTE]})
+    assert not found8["whole"] and not found8["counts"]
+    assert any("after its last=1 line" in fault for fault in found8["first_of_them"])
+
+    # Even if last=1 happened before the day's start, a subsequent totals line is a fault.
+    base = _served("a1", "settle", got=1200)
+    pre_last = [
+        *base,
+        _line(START - 2 * MINUTE, "b2", last=1, of="settle", same=0),
+        _line(START + MINUTE, "b2", last=0, of="settle", same=5),
+    ]
+    found_pre = _day(pre_last, "settle", served=_served_for(base, "settle"))
+    assert not found_pre["whole"] and not found_pre["counts"]
+    assert any("process b2 has a totals line" in fault and "after its last=1 line" in fault for fault in found_pre["first_of_them"])
+
+
+def test_hours_option_is_removed_and_day_is_always_24_hours(tmp_path: Path) -> None:
+    """Finding 9 / C5: --hours is removed; a day is always 24 consecutive hours."""
+    log, served_file = tmp_path / "log", tmp_path / "served"
+    lines = _served(got=1200)
+    log.write_text("".join(lines), encoding="utf-8")
+    _write_served(served_file, _served_for(lines))
+
+    with pytest.raises(SystemExit) as bad_cli:
+        comparison_day.main([
+            "--of", "heartbeat", "--start", "2026-12-23T04:26:40Z",
+            "--served", str(served_file), "--hours", "1", str(log),
+        ])
+    assert bad_cli.value.code == 2
+
+    with pytest.raises(ValueError, match="24 hours"):
+        comparison_day.day(lines, "heartbeat", START, START + HOUR, _served_for(lines))
 
 
 def test_impossible_totals_line_is_a_fault_and_counts_for_nothing() -> None:
@@ -719,11 +891,11 @@ NODES_LINES = """gcloud logging read 'logName="projects/quill-cloud-proxy/logs/f
   AND (jsonPayload.MESSAGE:"metric=edge_settles" OR jsonPayload.MESSAGE:"fastpath.settle_apart" OR jsonPayload.MESSAGE:"fastpath.settle_differs")
   AND timestamp>="2026-12-22T23:50:00Z" AND timestamp<"2026-12-24T00:10:00Z"' \\
   --project=quill-cloud-proxy --limit=1000000 \\
-  --format='value(labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)' > settles.log
+  --format='value(labels."compute.googleapis.com/resource_name",timestamp,jsonPayload.MESSAGE)' > settles.log
 """
 SERVED_LINES = """gcloud compute instances list --project=quill-cloud-proxy --filter='name~"^tr-fastpath-[0-9]+$"' \\
   --format='value(networkInterfaces[0].networkIP,name)' > nodes.txt
-gcloud logging read 'resource.type="http_load_balancer"
+(set -o pipefail; gcloud logging read 'resource.type="http_load_balancer"
   AND resource.labels.backend_service_name="tr-fastpath-edge-backend"
   AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"
   AND httpRequest.serverIp:*
@@ -732,13 +904,20 @@ gcloud logging read 'resource.type="http_load_balancer"
   | awk -F'\\t' 'FILENAME == ARGV[1] { node[$1] = $2; known++; next }
       !($1 in node) { print "no node has " $1 ", which served at " $2 > "/dev/stderr"; bad = 1; next }
       { print node[$1], $2 }
-      END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt - > served.txt
+      END { if (!known) { print "no node was read" > "/dev/stderr"; exit 1 } exit bad }' nodes.txt -) > served.txt
 """
 WHOLE_LINES = """test "$(wc -l < settles.log)" -lt 1000000 && test "$(wc -l < served.txt)" -lt 1000000 && echo whole
 """
 DAY_LINES = """python3 scripts/fastpath/comparison_day.py --of settle --start 2026-12-23T00:00:00Z \\
-  --served served.txt --apart apart.txt settles.log
+  --served served.txt --apart apart.txt --earlier 2000 --earlier 2400 settles.log
 """
+
+
+def _settle_weight_section() -> str:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    start = text.index("## Raising the settle route weight\n")
+    end = text.index("\n## Turning the edge policy and the decide shadow on\n", start)
+    return text[start:end]
 
 
 def _counted_day_blocks() -> list[str]:
@@ -750,7 +929,7 @@ def _counted_day_blocks() -> list[str]:
 
 def _served_awk(nodes: Path, answer: str) -> subprocess.CompletedProcess[str]:
     """The runbook's own awk, over a list of nodes and the balancer log's answer."""
-    words = shlex.split(SERVED_LINES[SERVED_LINES.index("| awk") + 2 : SERVED_LINES.index("nodes.txt - >")])
+    words = shlex.split(SERVED_LINES[SERVED_LINES.index("| awk") + 2 : SERVED_LINES.index("nodes.txt -) >")])
     assert words[:2] == ["awk", "-F\\t"] and len(words) == 3
     return subprocess.run(  # noqa: S603
         [*words, str(nodes), "-"],  # noqa: S607
@@ -764,7 +943,22 @@ def _served_awk(nodes: Path, answer: str) -> subprocess.CompletedProcess[str]:
 def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
     """What a filter leaves out cannot be seen in what it returns, so each command of the
     counted day is held as it is, and what it names is what the tool and the balancer have."""
-    assert _counted_day_blocks() == [NODES_LINES, SERVED_LINES, WHOLE_LINES, DAY_LINES]
+    blocks = _counted_day_blocks()
+    assert blocks[:4] == [NODES_LINES, SERVED_LINES, WHOLE_LINES, DAY_LINES]
+    # R5: reconciliation steps follow DAY_LINES (pending/quarantine, pack+row origin check, edge wires).
+    assert len(blocks) == 7
+    pending_block, reconcile_block, wires_block = blocks[4], blocks[5], blocks[6]
+    assert "tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work}" in pending_block
+    assert "work_done_at IS NULL" in pending_block
+    assert "tr_lease_quarantine" in pending_block
+    assert "--priority=low" in pending_block
+    assert "tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work}" in reconcile_block
+    assert "FROM tr_gateway_authorization WHERE authorization_id IN (" in reconcile_block
+    assert "settle_origins" in reconcile_block
+    assert "--priority=low" in reconcile_block
+    assert 'jsonPayload.MESSAGE:"fastpath edge settles: arrived="' in wires_block
+    assert "(set -o pipefail;" in wires_block
+
     for name in (
         f"metric={comparison_day.METRIC['settle']}",
         comparison_day.APART_LINE["settle"],
@@ -780,6 +974,7 @@ def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
     assert f'timestamp>="{(start - ten).strftime(stamp)}" AND timestamp<"{(start + day + ten).strftime(stamp)}"' in NODES_LINES
     assert f'timestamp>="{start.strftime(stamp)}" AND timestamp<"{(start + day).strftime(stamp)}"' in SERVED_LINES
     assert f"--start {start.strftime(stamp)} " in DAY_LINES
+    assert "--earlier " in DAY_LINES
     assert NODES_LINES.count("--limit=1000000") == SERVED_LINES.count("--limit=1000000") == 1
     assert WHOLE_LINES.count("-lt 1000000") == 2
 
@@ -799,10 +994,13 @@ def test_the_runbooks_counted_day_of_settles_is_one_the_tool_reads(
         said += [(at, 600, 1, 0) for at in range(start + 5 * MINUTE, end, 5 * MINUTE)]
         said.append((end + MINUTE, 601, 1, 1))
         return [
-            f"{node}\tfastpath edge settles total: metric=edge_settles process={process} last={last} "
+            f"{node}\t{_iso(at)}\tfastpath edge settles total: metric=edge_settles process={process} last={last} "
             f'at_ms={at} totals={{"arrived":{same + apart},"same":{same},"undecided":{apart}}} held_back={{}}\n'
             for at, same, apart, last in said
-        ] + [f"{node}\tfastpath.settle_apart process={process} end=undecided number=1 authorization_id=gwa-{process}\n"]
+        ] + [
+            f"{node}\t{_iso(start + 5 * MINUTE)}\tfastpath.settle_apart process={process} "
+            f"end=undecided number=1 authorization_id=gwa-{process}\n"
+        ]
 
     nodes = tmp_path / "nodes.txt"
     nodes.write_text("10.0.0.19\ttr-fastpath-19\n10.0.0.20\ttr-fastpath-20\n", encoding="utf-8")
@@ -823,7 +1021,7 @@ def test_the_runbooks_counted_day_of_settles_is_one_the_tool_reads(
     )
     assert comparison_day.main(words[2:]) == 0
     found = json.loads(capsys.readouterr().out)
-    assert found["counts"] and found["whole"] and found["ends"] == {"same": 1200, "undecided": 2}
+    assert found["counts"] and found["whole"] and found["least"] == 1100 and found["ends"] == {"same": 1200, "undecided": 2}
     assert (tmp_path / "apart.txt").read_text(encoding="utf-8").split() == ["gwa-a1", "gwa-b2"]
 
     # A node that served within the day and whose lines are not there: the day does not count.
@@ -846,3 +1044,202 @@ def test_the_served_file_is_not_made_from_an_address_that_no_node_has(tmp_path: 
     made = _served_awk(nodes, "10.0.0.19\t2026-12-23T00:00:01Z\n")
     assert made.returncode == 1 and made.stdout == ""
     assert made.stderr.endswith("no node was read\n")
+
+
+def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -> None:
+    """Findings 12, 13, 14, 16 / R1-R6: verify post-apply backends, truncation
+    check, no per-IP fallback, pipefail on every piped command, reconciliation
+    execution, and valid rollback references."""
+    import os
+    import shutil
+
+    full_doc = RUNBOOK.read_text(encoding="utf-8")
+    section = _settle_weight_section()
+    bash_blocks = re.findall(r"```bash\n(.*?)```", section, flags=re.S)
+    assert bash_blocks
+
+    # R1: post-apply query reads BOTH tr-fastpath-edge-backend and
+    # trusted-router-control-terminal-c1-backend, and 1,000 settles apply from
+    # positive weights (not weight 0).
+    step4 = section[section.index("### 4.") : section.index("### 5.")]
+    step4_blocks = re.findall(r"```bash\n(.*?)```", step4, flags=re.S)
+    post_apply = step4_blocks[-1]
+    assert 'resource.labels.backend_service_name="tr-fastpath-edge-backend"' in post_apply
+    assert 'resource.labels.backend_service_name="trusted-router-control-terminal-c1-backend"' in post_apply
+    step5 = section[section.index("### 5.") : section.index("### 6.")]
+    assert "Hold weight `0` for an hour" in step5
+    assert "hold each positive step (`1`, `5`, `50`, `100`) for an hour and 1,000" in " ".join(step5.split())
+
+    # R3: aggregate ceiling check has no fallback to per-source request logs;
+    # above the ceiling the ramp stops.
+    flat_step5 = " ".join(step5.split())
+    assert "per-source rates have to be read from the request logs" not in flat_step5
+    assert "At or above 6,000, the ramp stops" in flat_step5
+
+    # R4: every piped shell command in "Raising the settle route weight" runs
+    # inside `(set -o pipefail; ...)`, and text states nonzero exit is a failed read.
+    assert "nonzero exit" in flat_step5 and "failed read" in flat_step5
+    piped_blocks = 0
+    for block in bash_blocks:
+        # Exclude python heredocs where `|` is Python's set union operator.
+        shell_part = block.split("<<'PY'", 1)[0]
+        if re.search(r"(^|\s)\|\s*[a-zA-Z]", shell_part):
+            piped_blocks += 1
+            assert "(set -o pipefail;" in shell_part, shell_part
+    assert piped_blocks >= 5
+
+    # R4 / Finding 13: running the served.txt piped command with a gcloud that
+    # emits valid lines and exits 1 must exit nonzero.
+    stub_bin = tmp_path / "stub_bin"
+    stub_bin.mkdir()
+    (stub_bin / "gcloud").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "compute" ]; then printf "addr-19\\ttr-fastpath-19\\n"; exit 0; fi\n'
+        'printf "addr-19\\t2026-12-23T00:00:01Z\\n"\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    (stub_bin / "gcloud").chmod(0o755)
+    served_block = _counted_day_blocks()[1]
+    served_run = subprocess.run(  # noqa: S603
+        [shutil.which("bash") or "/bin/bash", "-c", served_block],
+        cwd=tmp_path,
+        env={**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert served_run.returncode != 0
+
+    # R2 / Finding 12: hourly query checks truncation against 100,000 and fails
+    # when truncated.
+    step5_blocks = re.findall(r"```bash\n(.*?)```", step5, flags=re.S)
+    hourly_block = next(b for b in step5_blocks if "--limit=100000" in b)
+    assert "truncated: ($rows >= 100000)" in hourly_block
+    jq_program = shlex.split(hourly_block[hourly_block.index("| jq") + 2 : hourly_block.rindex(")")])[1]
+    if shutil.which("jq"):
+        ok_jq = subprocess.run(  # noqa: S603
+            ["jq", jq_program],  # noqa: S607
+            input=json.dumps([
+                {"httpRequest": {"status": 200, "latency": "0.100s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}}
+            ]),
+            capture_output=True, text=True, check=False,
+        )
+        assert ok_jq.returncode == 0, ok_jq.stderr
+        parsed_jq = json.loads(ok_jq.stdout)
+        assert parsed_jq["rows"] == 1 and parsed_jq["truncated"] is False
+        # Lower limit in the extracted jq program to 1 to verify truncation fails closed.
+        trunc_jq = subprocess.run(  # noqa: S603
+            ["jq", jq_program.replace(">= 100000", ">= 1")],  # noqa: S607
+            input=json.dumps([
+                {"httpRequest": {"status": 200, "latency": "0.100s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}}
+            ]),
+            capture_output=True, text=True, check=False,
+        )
+        assert trunc_jq.returncode != 0
+
+    # R5 / Finding 14: execute the runbook's reconciliation script against stub
+    # gcloud for both a clean day and a day with a missing/unexpected origin.
+    reconcile_block = _counted_day_blocks()[5]
+    reconcile_py = reconcile_block.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    reconcile_py = "\n".join(line[3:] if line.startswith("   ") else line for line in reconcile_py.splitlines())
+    rec_dir = tmp_path / "reconcile"
+    rec_dir.mkdir()
+    (rec_dir / "apart.txt").write_text("gwa-apart-1\n", encoding="utf-8")
+    rec_bin = rec_dir / "bin"
+    rec_bin.mkdir()
+    (rec_bin / "gcloud").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "sql = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--sql='))\n"
+        "data = json.loads(open(os.environ['REC_DATA'], encoding='utf-8').read())\n"
+        "if 'tr_lease_winners' in sql:\n"
+        "    print(json.dumps(data['packs']))\n"
+        "else:\n"
+        "    print(json.dumps(data['auths']))\n",
+        encoding="utf-8",
+    )
+    (rec_bin / "gcloud").chmod(0o755)
+    clean_pack = json.dumps({
+        "v": 1,
+        "winners": [
+            {"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1"}},
+            {"a": "gwa-marked-2", "kind": "settle", "work": {"origin": "older"}},
+            {"a": "gwa-unmarked-1", "kind": "settle", "work": {"origin": "async_v1"}},
+        ],
+    })
+    clean_data = {
+        "packs": {
+            "metadata": {"rowType": {"fields": [
+                {"name": "workspace_id"}, {"name": "lease_id"}, {"name": "commit_version"},
+                {"name": "work_done_at"}, {"name": "pack_json"},
+            ]}},
+            "rows": [["ws-made-up", "lease-1", "1", "2026-12-23T01:00:00Z", clean_pack]],
+        },
+        "auths": {
+            "metadata": {"rowType": {"fields": [
+                {"name": "authorization_id"}, {"name": "lease_mark"}, {"name": "settled"},
+                {"name": "finalization_outcome"}, {"name": "settle_origins"},
+            ]}},
+            "rows": [
+                ["gwa-marked-1", "settle", True, "settled", ["async_v1"]],
+                ["gwa-marked-2", "settle", True, "settled", ["older"]],
+                ["gwa-unmarked-1", None, True, "settled", None],
+                ["gwa-apart-1", "settle", True, "settled", ["sync"]],
+            ],
+        },
+    }
+    rec_data = rec_dir / "data.json"
+    rec_data.write_text(json.dumps(clean_data), encoding="utf-8")
+    rec_env = {
+        **os.environ,
+        "PATH": f"{rec_bin}:{os.environ['PATH']}",
+        "DAY_START": "2026-12-23T00:00:00Z",
+        "DAY_END": "2026-12-24T00:00:00Z",
+        "REC_DATA": str(rec_data),
+    }
+    ok_rec = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", reconcile_py],
+        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
+    )
+    assert ok_rec.returncode == 0, ok_rec.stdout + ok_rec.stderr
+    rec_out = json.loads(ok_rec.stdout)
+    assert rec_out["marked_winners_by_origin"] == {"async_v1": 1, "older": 1}
+    assert rec_out["unmarked_winners"] == 1
+    assert rec_out["problem_count"] == 0
+
+    # A marked winner with missing settle_origins or unexpected "edge" origin fails.
+    bad_data = json.loads(json.dumps(clean_data))
+    bad_data["auths"]["rows"][0][4] = ["edge"]
+    rec_data.write_text(json.dumps(bad_data), encoding="utf-8")
+    bad_rec = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", reconcile_py],
+        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
+    )
+    assert bad_rec.returncode == 1
+    assert json.loads(bad_rec.stdout)["problem_count"] == 2  # unexpected edge + origin != pack
+
+    # R6 / Finding 16: rollback references only existing sections, documents
+    # revision instance counting, and names existing route tests.
+    step6 = section[section.index("### 6. The way back") :]
+    assert "Marking settles" not in step6
+    assert "Stopping, and going back" not in step6
+    headings = {m.group(1).strip() for m in re.finditer(r"^#{2,4}\s+(.+)$", full_doc, flags=re.M)}
+    for ref in (
+        "Pinning a release",
+        "Backfilling `lease_id` and running the lease census",
+        "1. The old-writer wait",
+    ):
+        assert ref in step6 and ref in headings, ref
+    assert "run.googleapis.com/container/instance_count" in step6
+    assert "(set -o pipefail;" in step6
+    repo_root = RUNBOOK.parents[2]
+    for rel_path, fn_name in (
+        ("tests/test_control_lb_deadlines.py", "test_settle_route_has_an_explicit_deadline_and_keeps_existing_rule_indices"),
+        ("tests/test_control_lb_deadlines.py", "test_settle_weight_accepts_every_runbook_step_and_rejects_other_weights"),
+        ("tests/test_billing_settle_503.py", "test_gate_default_grace_covers_settle_route_timeout_plus_ingestion_grace"),
+        ("tests/test_control_lb_url_map_parity.py", "test_settle_route_parity_paths_backends_and_weighted_rule"),
+        ("tests/test_deploy_watchdog.py", "test_settle_route_is_read_from_terraform_and_matches_the_url_map_and_probes"),
+    ):
+        assert rel_path in step6 and fn_name in step6
+        assert f"def {fn_name}(" in (repo_root / rel_path).read_text(encoding="utf-8")

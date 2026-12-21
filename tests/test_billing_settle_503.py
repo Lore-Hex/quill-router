@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import subprocess
 from pathlib import Path
 from typing import Any, get_args
 
@@ -43,6 +44,7 @@ from tests.test_billing_5xx_lease_headroom import (
     SETTLE_UNAVAILABLE_COUNTER,
     SETTLE_UNAVAILABLE_SURGE_COUNTER,
     STRICT_COUNTER,
+    THIRD_TRACE,
     TRACE,
     Promql,
     _alert_5xx_filter,
@@ -715,8 +717,8 @@ def test_edge_5xx_pairing_separates_cloud_run_passthrough_from_edge_and_balancer
     )
     assert pairing.pair_edge_5xx([narrow_edge_502], [exact_cr_502]) == ([], [], 1)
 
-    # Single-entry trace rule: multiple edge entries or multiple Cloud Run failures
-    # on the same trace are never passed-on, even when windows match 1-to-1.
+    # Containment-based pairing: overlapping edge entries or multiple contained
+    # Cloud Run entries (of any status) on the same trace are not passed on.
     second_edge_503 = _edge_lb_log(
         503, trace=TRACE, details="response_sent_by_backend",
         timestamp="2026-11-13T13:04:15.205000Z", latency="0.100s",
@@ -730,7 +732,19 @@ def test_edge_5xx_pairing_separates_cloud_run_passthrough_from_edge_and_balancer
         [], [edge_503, second_edge_503], 0,
     )
     assert pairing.pair_edge_5xx([edge_503], [cr_503, second_cr_503]) == ([], [edge_503], 0)
-    assert pairing.pair_edge_5xx([edge_503], [cr_503, wide_cr_502]) == ([], [edge_503], 0)
+    # Any-status Cloud Run entry inside the edge window makes containment ambiguous.
+    contained_cr_200 = request_log(
+        200, "/internal/gateway/settle", trace=TRACE,
+        timestamp="2026-11-13T13:04:15.215000Z", latency="0.020s",
+    )
+    assert pairing.pair_edge_5xx([edge_503], [cr_503, contained_cr_200]) == ([], [edge_503], 0)
+    assert pairing.pair_edge_5xx([edge_503], [contained_cr_200]) == ([], [edge_503], 0)
+    # Two sequential, non-overlapping retries on the same trace each pass on.
+    later_edge_503 = _edge_lb_log(
+        503, trace=TRACE, details="response_sent_by_backend",
+        timestamp="2026-11-13T13:04:15.490000Z", latency="0.100s",
+    )
+    assert pairing.pair_edge_5xx([edge_503, later_edge_503], [cr_503, later_cr_503]) == ([], [], 2)
     # Distinct traces with one edge entry and one contained Cloud Run failure each both pass.
     other_edge_503 = _edge_lb_log(
         503, trace=OTHER_TRACE, details="response_sent_by_backend",
@@ -746,11 +760,12 @@ def test_edge_5xx_pairing_separates_cloud_run_passthrough_from_edge_and_balancer
     lb_504 = _edge_lb_log(504, trace=TRACE, details="backend_timeout", latency="24.000s")
     cr_504 = request_log(504, "/internal/gateway/settle", trace=TRACE, latency="24.000s")
     assert pairing.pair_edge_5xx([lb_504], [cr_504]) == ([lb_504], [], 0)
-    # A second edge entry (even a balancer timeout) on the same trace prevents passing-on.
+    # Another load balancer entry containing the Cloud Run request prevents passing-on.
     assert pairing.pair_edge_5xx([edge_503, lb_504], [cr_503]) == ([lb_504], [edge_503], 0)
 
-    # Direct terminal backend: balancer-generated 5xx fails as balancer failure, while
-    # backend-sent responses are Cloud Run's own and are ignored here.
+    # Direct terminal backend: balancer-generated 5xx fails as balancer failure;
+    # backend-sent responses are not edge failures, but still prevent a contained
+    # Cloud Run entry from excusing a concurrent edge failure on the same trace.
     c1_504 = _edge_lb_log(
         504, trace=TRACE, details="backend_timeout", latency="24.000s",
         backend="trusted-router-control-terminal-c1-backend",
@@ -763,9 +778,25 @@ def test_edge_5xx_pairing_separates_cloud_run_passthrough_from_edge_and_balancer
         502, trace=TRACE, details="response_sent_by_backend",
         backend="trusted-router-control-terminal-c1-backend",
     )
+    c1_sent_later = _edge_lb_log(
+        502, trace=TRACE, details="response_sent_by_backend",
+        timestamp="2026-11-13T13:04:15.500000Z", latency="0.100s",
+        backend="trusted-router-control-terminal-c1-backend",
+    )
     assert pairing.pair_edge_5xx([c1_504, c1_missing], [cr_504]) == ([c1_504, c1_missing], [], 0)
     assert pairing.pair_edge_5xx([c1_sent], []) == ([], [], 0)
-    assert pairing.pair_edge_5xx([edge_503, c1_sent], [cr_503]) == ([], [], 1)
+    assert pairing.pair_edge_5xx([edge_503, c1_sent], [cr_503]) == ([], [edge_503], 0)
+    assert pairing.pair_edge_5xx([edge_503, c1_sent_later], [cr_503]) == ([], [], 1)
+    # Missing window on another LB entry or Cloud Run entry on the trace fails closed.
+    c1_no_latency = _edge_lb_log(
+        502, trace=TRACE, details="response_sent_by_backend", latency=None,
+        backend="trusted-router-control-terminal-c1-backend",
+    )
+    assert pairing.pair_edge_5xx([edge_503, c1_no_latency], [cr_503]) == ([], [edge_503], 0)
+    cr_no_latency = request_log(
+        200, "/internal/gateway/settle", trace=TRACE, latency=None,
+    )
+    assert pairing.pair_edge_5xx([edge_503], [cr_503, cr_no_latency]) == ([], [edge_503], 0)
 
     # Missing statusDetails or balancer 503 fails as balancer failure.
     lb_503_no_backend = _edge_lb_log(503, trace=TRACE, details="failed_to_pick_backend")
@@ -811,10 +842,28 @@ def test_gate_passes_when_edge_settle_5xx_came_from_cloud_run(tmp_path: Path) ->
     assert matches(edge_query, _edge_lb_log(502, "/internal/gateway/settle"), allow_or=True)
     assert not matches(edge_query, _edge_lb_log(502, "/internal/gateway/authorize"), allow_or=True)
     assert not matches(edge_query, _edge_lb_log(502, "/v1/internal/gateway/settle"), allow_or=True)
-    assert not matches(
+    assert matches(
         edge_query,
         _edge_lb_log(502, "/internal/gateway/settle", details="response_sent_by_backend",
                      backend="trusted-router-control-terminal-c1-backend"),
+        allow_or=True,
+    )
+    edge_cr_query = (tmp_path / "edge_cr_query.txt").read_text(encoding="utf-8")
+    # The by-trace Cloud Run read covers every status (200 as well as 5xx) for
+    # the edge-sent traces, and excludes other traces.
+    assert matches(
+        edge_cr_query,
+        request_log(200, "/internal/gateway/settle", trace=TRACE),
+        allow_or=True,
+    )
+    assert matches(
+        edge_cr_query,
+        request_log(500, "/internal/gateway/settle", trace=OTHER_TRACE),
+        allow_or=True,
+    )
+    assert not matches(
+        edge_cr_query,
+        request_log(502, "/internal/gateway/settle", trace=THIRD_TRACE),
         allow_or=True,
     )
     assert matches(
@@ -1067,3 +1116,364 @@ def test_gate_skips_edge_check_in_secondary_regions(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     assert len(calls) == 2
     assert not any('resource.type="http_load_balancer"' in c for c in calls)
+
+
+def test_concurrent_direct_c1_502_cannot_excuse_edge_generated_502(tmp_path: Path) -> None:
+    """Finding 1 / G1: a concurrent direct C1 502 inside a 400 ms edge 502 on
+    the same trace (even with different query strings) cannot excuse the edge 502."""
+    edge_502 = _edge_lb_log(
+        502, "/internal/gateway/settle?attempt=1", trace=TRACE,
+        details="response_sent_by_backend",
+        timestamp="2026-11-13T13:04:15.100000Z", latency="0.400s",
+    )
+    c1_502 = _edge_lb_log(
+        502, "/internal/gateway/settle?attempt=2", trace=TRACE,
+        details="response_sent_by_backend",
+        backend="trusted-router-control-terminal-c1-backend",
+        timestamp="2026-11-13T13:04:15.200000Z", latency="0.100s",
+    )
+    old_cr_502 = request_log(
+        502, "/internal/gateway/settle?attempt=2", trace=TRACE,
+        revision="trusted-router-01999-old",
+        timestamp="2026-11-13T13:04:15.210000Z", latency="0.080s",
+    )
+    result, _calls = _run_gate(
+        tmp_path,
+        edge=[edge_502, c1_502],
+        edge_cr=[old_cr_502],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert result.returncode == 1
+    assert "edge own: 1" in result.stdout
+
+
+def test_gate_chunks_edge_traces_and_fails_on_chunk_limit(tmp_path: Path) -> None:
+    """G1: Cloud Run trace reads run in chunks of traces and fail closed if a
+    chunk read reaches its limit."""
+    entries_edge = [
+        _edge_lb_log(502, trace=tr, details="response_sent_by_backend",
+                     timestamp="2026-11-13T13:04:15.200000Z", latency="0.100s")
+        for tr in (TRACE, OTHER_TRACE, THIRD_TRACE)
+    ]
+    entries_cr = [
+        request_log(502, "/internal/gateway/settle", trace=tr,
+                    revision="trusted-router-01999-old",
+                    timestamp="2026-11-13T13:04:15.210000Z", latency="0.080s")
+        for tr in (TRACE, OTHER_TRACE, THIRD_TRACE)
+    ]
+    chunk_dir = tmp_path / "chunks"
+    chunk_dir.mkdir()
+    ok, _calls = _run_gate(
+        chunk_dir,
+        edge=entries_edge,
+        edge_cr_attempts=[entries_cr[:2], entries_cr[2:]],
+        env={"TR_BILLING_5XX_EDGE_TRACE_CHUNK_SIZE": "2", "TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    queries = [q.strip() for q in (chunk_dir / "edge_cr_queries.txt").read_text(encoding="utf-8").split("---") if q.strip()]
+    assert len(queries) == 2
+
+    # A chunk read returning LINE_LIMIT entries fails closed (may be cut short). With a limit
+    # of 2 the edge read of one entry is whole, and a chunk's limit is twice that: four.
+    trunc_dir = tmp_path / "truncated"
+    trunc_dir.mkdir()
+    more = [request_log(200, "/internal/gateway/settle", trace=TRACE,
+                        timestamp=f"2026-11-13T13:04:1{second}.000000Z") for second in (6, 7, 8)]
+    truncated, _calls = _run_gate(
+        trunc_dir,
+        edge=[entries_edge[0]],
+        edge_cr=[entries_cr[0], *more],
+        env={"TR_BILLING_5XX_LEASE_503_LIMIT": "2", "TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert truncated.returncode == 1
+    assert "Cloud Run settle entries for us-central1" in truncated.stdout
+    assert "reach the read limit; cannot pair edge logs" in truncated.stdout
+    # One fewer is a whole read, and the gate passes.
+    whole_dir = tmp_path / "whole"
+    whole_dir.mkdir()
+    whole, _calls = _run_gate(
+        whole_dir,
+        edge=[entries_edge[0]],
+        edge_cr=[entries_cr[0], *more[:2]],
+        env={"TR_BILLING_5XX_LEASE_503_LIMIT": "2", "TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert whole.returncode == 0, whole.stdout + whole.stderr
+
+
+def test_gate_passes_on_two_sequential_nonoverlapping_designed_settle_retries(tmp_path: Path) -> None:
+    """Finding 6 / G1: two sequential, non-overlapping settle attempts on one
+    trace, each returning a designed 503 with its own mark and contained Cloud
+    Run entry, must pass the gate."""
+    edge_1 = _edge_lb_log(
+        503, trace=TRACE, details="response_sent_by_backend",
+        timestamp="2026-11-13T13:04:15.100000Z", latency="0.100s",
+    )
+    cr_1 = _settle_503(
+        TRACE, timestamp="2026-11-13T13:04:15.110000Z", latency="0.080s",
+    )
+    cr_1["insertId"] = "cr-1"
+    mark_1 = _settle_frontdoor_failed_line_entry(TRACE, timestamp="2026-11-13T13:04:15.140000Z")
+
+    edge_2 = _edge_lb_log(
+        503, trace=TRACE, details="response_sent_by_backend",
+        timestamp="2026-11-13T13:04:15.400000Z", latency="0.100s",
+    )
+    cr_2 = _settle_503(
+        TRACE, timestamp="2026-11-13T13:04:15.410000Z", latency="0.080s",
+    )
+    cr_2["insertId"] = "cr-2"
+    mark_2 = _settle_frontdoor_failed_line_entry(TRACE, timestamp="2026-11-13T13:04:15.440000Z")
+
+    result, _calls = _run_gate(
+        tmp_path,
+        requests=[cr_1, cr_2],
+        lines=[mark_1, mark_2],
+        edge=[edge_1, edge_2],
+        edge_cr=[cr_1, cr_2],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "edge settle 5xx: 2, passed on from Cloud Run: 2, edge own: 0, balancer: 0" in result.stdout
+
+
+def test_gate_preserves_candidate_evidence_across_attempts_and_unmatched_500s(tmp_path: Path) -> None:
+    """Finding 2 / G3: candidate evidence from an unsuccessful pairing attempt
+    is never overwritten or dropped, and unmatched candidate non-503 5xx fail."""
+    edge_502 = _edge_lb_log(
+        502, trace=TRACE, details="response_sent_by_backend",
+        timestamp="2026-11-13T13:04:15.200000Z", latency="0.100s",
+    )
+    old_cr_502 = request_log(
+        502, "/internal/gateway/settle", trace=TRACE,
+        revision="trusted-router-01999-old",
+        timestamp="2026-11-13T13:04:15.210000Z", latency="0.080s",
+    )
+    old_cr_502["insertId"] = "old-502"
+    # Candidate 503 on the same trace from an earlier attempt (outside edge_502's
+    # window): returned only on attempt 0, omitted on attempt 1 and on candidate reread.
+    cand_cr_503 = request_log(
+        503, "/internal/gateway/settle", trace=TRACE,
+        revision="trusted-router-02000-new",
+        timestamp="2026-11-13T13:04:14.000000Z", latency="0.050s",
+    )
+    cand_cr_503["insertId"] = "cand-503"
+    attempt_dir = tmp_path / "attempt_union"
+    attempt_dir.mkdir()
+    failed_503, _calls = _run_gate(
+        attempt_dir,
+        requests=[],
+        lines=[],
+        edge=[edge_502],
+        edge_cr=[cand_cr_503],
+        later_edge_cr=[old_cr_502],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "1"},
+    )
+    assert failed_503.returncode == 1
+    assert "unpaired: 1" in failed_503.stdout
+
+    # Unmatched candidate 500 in the by-trace read fails at once even when the
+    # edge entry itself matched an older revision's 502.
+    cand_cr_500 = request_log(
+        500, "/internal/gateway/settle", trace=TRACE,
+        revision="trusted-router-02000-new",
+        timestamp="2026-11-13T13:04:14.000000Z", latency="0.050s",
+    )
+    cand_cr_500["insertId"] = "cand-500"
+    unmatched_dir = tmp_path / "unmatched_500"
+    unmatched_dir.mkdir()
+    failed_500, _calls = _run_gate(
+        unmatched_dir,
+        edge=[edge_502],
+        edge_cr=[old_cr_502, cand_cr_500],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert failed_500.returncode == 1
+    assert "Cloud Run settle 5xx on candidate revision" in failed_500.stdout
+
+    # An earlier attempt's Cloud Run 200 inside edge_502's window is also kept
+    # across attempts so a later read that omits it cannot excuse edge_502.
+    cr_200_inside = request_log(
+        200, "/internal/gateway/settle", trace=TRACE,
+        revision="trusted-router-01999-old",
+        timestamp="2026-11-13T13:04:15.220000Z", latency="0.020s",
+    )
+    cr_200_inside["insertId"] = "old-200"
+    keep_cr_dir = tmp_path / "keep_cr_200"
+    keep_cr_dir.mkdir()
+    failed_200, _calls = _run_gate(
+        keep_cr_dir,
+        edge=[edge_502],
+        edge_cr=[cr_200_inside],
+        later_edge_cr=[old_cr_502],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "1"},
+    )
+    assert failed_200.returncode == 1
+    assert "edge own: 1" in failed_200.stdout
+
+
+def _run_cutoff_relative_edge_gate(
+    tmp_path: Path,
+    *,
+    edge: list[tuple[int, dict[str, Any]]],
+    edge_cr: list[tuple[int, dict[str, Any]]],
+    edge_overlap: list[tuple[int, dict[str, Any]]] = (),
+    lines: list[tuple[int, dict[str, Any]]] = (),
+    overlap: list[tuple[int, dict[str, Any]]] = (),
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run assert_no_billing_5xx.sh with timestamps anchored to the gate's own
+    cutoff (in integer nanoseconds), no real sleeps."""
+    import os
+
+    from tests.test_billing_5xx_lease_headroom import BASH, GATE
+
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    stub_gcloud = r"""#!/usr/bin/env python3
+import datetime as dt, json, os, re, sys
+from pathlib import Path
+
+sys.path.insert(0, os.environ["REPO_ROOT"])
+from scripts.deploy.billing_5xx_lease_headroom import parse_timestamp_ns
+
+query = sys.argv[3]
+stub_dir = Path(os.environ["STUB_DIR"])
+upper_match = re.search(r'timestamp<="([^"]+)"', query)
+assert upper_match is not None, query
+bound_str = upper_match.group(1)
+bound_ns = parse_timestamp_ns(bound_str)
+assert bound_ns is not None, bound_str
+
+if "NOT (httpRequest.status=503" in query:
+    (stub_dir / "cutoff.txt").write_text(bound_str, encoding="utf-8")
+    sys.exit(0)
+
+cutoff_ns = parse_timestamp_ns((stub_dir / "cutoff.txt").read_text(encoding="utf-8").strip())
+assert cutoff_ns is not None
+epoch = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
+
+def fmt_ns(ns: int) -> str:
+    secs, rem = divmod(ns, 1_000_000_000)
+    stamp = (epoch + dt.timedelta(seconds=secs)).replace(tzinfo=None).isoformat(timespec="seconds")
+    return f"{stamp}.{rem // 1000:06d}Z" if rem % 1000 == 0 else f"{stamp}.{rem:09d}Z"
+
+spec = json.loads((stub_dir / "spec.json").read_text(encoding="utf-8"))
+
+def emit(key: str, *, require_after_cutoff: bool = False) -> None:
+    out = []
+    for offset_ns, entry in spec[key]:
+        ts_ns = cutoff_ns + offset_ns
+        if require_after_cutoff and ts_ns <= cutoff_ns:
+            continue
+        if ts_ns <= bound_ns:
+            out.append({**entry, "timestamp": fmt_ns(ts_ns)})
+    print(json.dumps(out))
+
+if 'resource.type="http_load_balancer"' in query:
+    if 'timestamp>"' in query:
+        emit("edge_overlap", require_after_cutoff=True)
+    else:
+        emit("edge")
+elif "billing.settle_frontdoor_failed" in query:
+    emit("lines")
+elif "httpRequest.status=503" in query:
+    if 'timestamp>"' in query:
+        emit("overlap", require_after_cutoff=True)
+    else:
+        print("[]")
+elif 'resource.type="cloud_run_revision"' in query and 'trace="' in query:
+    emit("edge_cr")
+else:
+    raise SystemExit(f"unexpected query: {query}")
+"""
+    (stub / "gcloud").write_text(stub_gcloud, encoding="utf-8")
+    (stub / "gcloud").chmod(0o755)
+    (stub / "sleep").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    (stub / "sleep").chmod(0o755)
+    (tmp_path / "spec.json").write_text(
+        json.dumps({
+            "edge": edge,
+            "edge_cr": edge_cr,
+            "edge_overlap": list(edge_overlap),
+            "lines": list(lines),
+            "overlap": list(overlap),
+        }),
+        encoding="utf-8",
+    )
+    return subprocess.run(  # noqa: S603 - repo's own script with stubbed PATH
+        [BASH, str(GATE), "us-central1", "2026-11-13T13:00:00Z", "trusted-router-02000-new"],
+        capture_output=True, text=True, timeout=60,
+        env={
+            **os.environ,
+            "PATH": f"{stub}:{os.environ['PATH']}",
+            "REPO_ROOT": str(ROOT),
+            "STUB_DIR": str(tmp_path),
+            "TR_BILLING_5XX_LOG_GRACE_SECONDS": "20",
+            "TR_BILLING_5XX_LINE_RETRIES": "0",
+            "TR_BILLING_5XX_LINE_RETRY_SECONDS": "0",
+            **(env or {}),
+        },
+    )
+
+
+def test_post_cutoff_candidate_503_excusing_pre_cutoff_edge_entry_must_be_marked(tmp_path: Path) -> None:
+    """Finding 2 / G2: an edge 503 starting 10 ms before CUTOFF excused by a
+    candidate Cloud Run 503 starting 10 ms after CUTOFF must fail when unmarked
+    and pass when properly marked."""
+    edge_503 = _edge_lb_log(
+        503, trace=TRACE, details="response_sent_by_backend", latency="0.100s",
+    )
+    cand_cr_503 = request_log(
+        503, "/internal/gateway/settle", trace=TRACE,
+        revision="trusted-router-02000-new", latency="0.050s",
+    )
+    cand_cr_503["insertId"] = "cand-post-cutoff"
+    cand_cr_503_norm = {k: v for k, v in cand_cr_503.items() if k != "resource"}
+
+    unmarked_dir = tmp_path / "unmarked"
+    unmarked_dir.mkdir()
+    unmarked = _run_cutoff_relative_edge_gate(
+        unmarked_dir,
+        edge=[(-10_000_000, edge_503)],
+        edge_cr=[(10_000_000, cand_cr_503)],
+        overlap=[(10_000_000, cand_cr_503_norm)],
+    )
+    assert unmarked.returncode == 1, unmarked.stdout + unmarked.stderr
+    assert "unpaired: 1" in unmarked.stdout
+
+    # When that same post-cutoff candidate 503 IS properly marked (and also
+    # appears in the post-cutoff overlap read), the gate passes.
+    marked_dir = tmp_path / "marked"
+    marked_dir.mkdir()
+    marked = _run_cutoff_relative_edge_gate(
+        marked_dir,
+        edge=[(-10_000_000, edge_503)],
+        edge_cr=[(10_000_000, cand_cr_503)],
+        overlap=[(10_000_000, cand_cr_503_norm)],
+        lines=[(30_000_000, _settle_frontdoor_failed_line_entry(TRACE))],
+    )
+    assert marked.returncode == 0, marked.stdout + marked.stderr
+
+    # A post-cutoff concurrent C1 502 overlapping the pre-cutoff edge 502 window
+    # still blocks an older Cloud Run 502 from excusing the edge 502.
+    post_c1_dir = tmp_path / "post_c1"
+    post_c1_dir.mkdir()
+    edge_502 = _edge_lb_log(
+        502, trace=TRACE, details="response_sent_by_backend", latency="0.400s",
+    )
+    c1_502 = _edge_lb_log(
+        502, trace=TRACE, details="response_sent_by_backend", latency="0.100s",
+        backend="trusted-router-control-terminal-c1-backend",
+    )
+    old_cr_502 = request_log(
+        502, "/internal/gateway/settle", trace=TRACE,
+        revision="trusted-router-01999-old", latency="0.080s",
+    )
+    post_c1 = _run_cutoff_relative_edge_gate(
+        post_c1_dir,
+        edge=[(-10_000_000, edge_502)],
+        edge_cr=[(60_000_000, old_cr_502)],
+        edge_overlap=[(50_000_000, c1_502)],
+    )
+    assert post_c1.returncode == 1, post_c1.stdout + post_c1.stderr
+    assert "edge own: 1" in post_c1.stdout
