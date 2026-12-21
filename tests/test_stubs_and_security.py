@@ -345,7 +345,7 @@ def test_dashboard_and_trust_pages_are_real_surfaces(client: TestClient) -> None
                 confidential = any(
                     route["endpoint_id"] == f"{scoped_model}@{provider_id}/prepaid"
                     and route["usage_type"] == "Credits"
-                    and route["trustedrouter"]["privacy_tier"] == 3
+                    and route["trustedrouter"]["privacy_tier"] == (4 if provider_id == "confidential-ai" else 3)
                     and route["trustedrouter"]["provider_confidential_compute"] is True
                     and route["trustedrouter"]["provider_e2ee"] is True
                     and route["trustedrouter"]["provider_zero_data_retention"] is True
@@ -353,6 +353,7 @@ def test_dashboard_and_trust_pages_are_real_surfaces(client: TestClient) -> None
                 )
             if confidential:
                 assert "one route" in card.select_one('[data-privacy="confidential"]').get_text()
+        assert card["data-trusted"] == ("true" if row["trusted_provider"] else "false"), provider_id
         assert card["data-zdr"] == ("true" if zdr else "false"), provider_id
         assert card["data-confidential"] == ("true" if confidential else "false"), provider_id
     assert any(card["data-confidential"] == "true" for card in cards.values())

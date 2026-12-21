@@ -205,6 +205,9 @@ def test_public_labels_and_docs(client: TestClient) -> None:
         if card.select('[data-privacy="trusted"]')
     }
     assert trusted == {"tinfoil", "privatemode", "maple", "confidential-ai"}
+    maple = soup.select_one('[data-provider-id="maple"] [data-privacy="trusted"]')
+    assert "select routes" in maple.get_text()
+    assert "Inkling 2 Small Uncensored routes qualify" in client.get("/providers/maple").text
     assert soup.select_one('select[data-provider-privacy] option[value="trusted"]')
     assert {card["data-provider-id"] for card in soup.select('[data-trusted="true"]')} == trusted
     filtered = BeautifulSoup(client.get("/models?filter=trusted").text, "html.parser")
