@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -261,7 +262,7 @@ def apply_step() -> dict[str, object]:
 
 def run_apply_step(
     tmp_path: Path, applies: list[tuple[str, str, int]], *, refuse: str = "", only_flags: bool = False,
-    tee_keeps: int | None = None,
+    tee_keeps: int | None = None, python: Path | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[list[object]]]:
     bash = shutil.which("bash")
     assert bash, "the apply step runs in bash"
@@ -285,7 +286,11 @@ def run_apply_step(
         (tmp_path / f"fake_{name}.py").write_text(source, encoding="utf-8")
         wrapper = bin_dir / name
         # No bytecode beside an interpreter's own files, from a stand-in or from what it starts.
-        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B "{tmp_path / f"fake_{name}.py"}" "$@"\n')
+        # The two paths are quoted for the shell that reads the stand-in: a folder's name can have
+        # anything in it, and a `$` there would be read as a variable's.
+        wrapper.write_text(
+            f'#!/bin/sh\nexec {shlex.quote(str(python or sys.executable))} -B '
+            f'{shlex.quote(str(tmp_path / f"fake_{name}.py"))} "$@"\n')
         wrapper.chmod(0o700)
     script = tmp_path / "apply.sh"
     script.write_text(str(step["run"]), encoding="utf-8")
@@ -343,6 +348,22 @@ def test_an_apply_that_succeeds_is_not_repeated(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     assert calls == [*guards(0), ["apply", 0]]
     assert "Apply complete!" in result.stdout
+
+
+def test_the_stand_ins_run_in_a_folder_of_any_name(tmp_path: Path) -> None:
+    """A stand-in is a command that a shell reads, with two paths in it: its
+    source, and the interpreter that runs it. With both in a folder whose name
+    has what a shell reads as its own, each still runs its own source, and
+    the step's calls are written down as in any other folder."""
+    odd = tmp_path / "a $HOME `x` 'q' \"d\" folder"
+    odd.mkdir()
+    python = odd / "an interpreter"
+    python.symlink_to(sys.executable)
+    result, calls = run_apply_step(odd, [METRIC_404, APPLIED], python=python)
+    for name in ("terraform", "python3", "sleep"):
+        assert (odd / "bin" / name).read_text(encoding="utf-8").count(shlex.quote(str(odd))[:-1]) == 2, name
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls == [*guards(0), ["apply", 0], ["classify"], ["sleep", "600"], ["plan", 1], *guards(1), ["apply", 1]]
 
 
 @pytest.mark.parametrize("only_flags", [False, True])
