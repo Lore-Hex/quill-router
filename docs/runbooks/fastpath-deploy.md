@@ -973,8 +973,11 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
    until each has `work_done_at` set, and confirms `tr_lease_quarantine` (via
    primary key `authorization_id`) is empty. Only then is no pack of the day
    pending; any quarantined settle holds step 11 until resolved. When the
-   command exits 0, write down `wait_ended_at` (the UTC time the wait ended,
-   in the same format as `DAY_START`) as `T` for step 2:
+   command exits 0, write down `wait_ended_at` as `T` for step 2. It is two
+   minutes after the later of when the wait ended and the last `work_done_at`
+   it read, in the same format as `DAY_START`: `work_done_at` is written by
+   another machine's clock, and the two minutes are for clocks that differ,
+   so a pack that finished before the wait ended is not left out of step 2:
 
    ```bash
    python3 - <<'PY' || exit 1
@@ -1063,7 +1066,8 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
    now = dt.datetime.now(dt.timezone.utc)
    now_delta = now - EPOCH
    now_ns = (now_delta.days * 86400 + now_delta.seconds) * 1_000_000_000 + now.microsecond * 1000
-   wait_ended_at = None if (still_pending or quarantined) else ceil_utc(max(now_ns, max_done_ns))
+   SKEW_NS = 120 * 1_000_000_000
+   wait_ended_at = None if (still_pending or quarantined) else ceil_utc(max(now_ns, max_done_ns) + SKEW_NS)
    print(json.dumps({
        "checked": len(keys),
        "still_pending": len(still_pending),
@@ -1146,9 +1150,12 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
    if t_ns is None or t_ns < day_end_ns:
        raise SystemExit(f"invalid T (must be UTC at or after DAY_END): {T!r}")
    early_start_ns = day_start_ns - BAND_NS
-   READ_START = (
-       dt.datetime.fromisoformat(DAY_START.replace("Z", "+00:00")) - dt.timedelta(seconds=120)
-   ).strftime("%Y-%m-%dT%H:%M:%SZ")
+   def fmt_ns(ns: int) -> str:
+       secs, frac = divmod(ns, 1_000_000_000)
+       base = (EPOCH + dt.timedelta(seconds=secs)).strftime("%Y-%m-%dT%H:%M:%S")
+       return f"{base}.{frac:09d}Z" if frac else f"{base}Z"
+
+   READ_START = fmt_ns(day_start_ns - 120 * 1_000_000_000)
    late_start_ns = day_end_ns - BAND_NS
    PAGE = 200
    CHUNK = 500
@@ -1262,6 +1269,8 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
            continue
        mark = row.get("lease_mark")
        origins = row.get("settle_origins") or []
+       if pack_origin == "edge":
+           problems.append(f"{aid}: unexpected edge origin in its pack during step 10")
        if mark == "settle":
            if row.get("settled") is not True or row.get("finalization_outcome") != "settled":
                problems.append(f"{aid}: marked winner not settled ({row.get('settled')}, {row.get('finalization_outcome')})")

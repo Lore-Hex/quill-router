@@ -1476,6 +1476,10 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     wait_done_out = json.loads(wait_done.stdout)
     assert wait_done_out["still_pending"] == 0
     assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", str(wait_done_out["wait_ended_at"]))
+    # T is at least two minutes past the last work_done_at the wait read, so a
+    # pack finished by a clock ahead of this one is still read in step 2.
+    wait_t = dt.datetime.fromisoformat(str(wait_done_out["wait_ended_at"]).replace("Z", "+00:00"))
+    assert wait_t >= dt.datetime(2026, 12, 24, 0, 2, 5, tzinfo=dt.UTC)
 
     # Any quarantined settle still holds step 11 (exits 1).
     pend_state.write_text(
@@ -1649,6 +1653,38 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         assert miss_out["problem_count"] == 1, (bad_acked, miss_out)
         assert any("acked" in p for p in miss_out["problems"]), (bad_acked, miss_out)
 
+    # An unmarked winner whose pack says "edge" is a fault, whatever its row's mark.
+    edge_unmarked = json.loads(json.dumps(clean_data))
+    for pack_row in edge_unmarked["packs"]["rows"]:
+        pack = json.loads(pack_row[4])
+        for winner in pack["winners"]:
+            if winner["a"] == "gwa-unmarked-1":
+                winner["work"]["origin"] = "edge"
+        pack_row[4] = json.dumps(pack)
+    rec_data.write_text(json.dumps(edge_unmarked), encoding="utf-8")
+    edge_res = subprocess.run(  # noqa: S603
+        [bash, "-c", reconcile_block],
+        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
+    )
+    assert edge_res.returncode == 1, edge_res.stdout + edge_res.stderr
+    edge_out = json.loads(edge_res.stdout)
+    assert any("gwa-unmarked-1" in p and "edge" in p for p in edge_out["problems"]), edge_out
+
+    # A DAY_START with a fraction of a second keeps it in the read's start.
+    rec_data.write_text(json.dumps(clean_data), encoding="utf-8")
+    rec_sql_log.write_text("", encoding="utf-8")
+    frac_block = reconcile_block.replace(
+        "DAY_START=2026-12-23T00:00:00Z DAY_END=2026-12-24T00:00:00Z",
+        "DAY_START=2026-12-23T00:00:00.5Z DAY_END=2026-12-24T00:00:00.5Z",
+    )
+    assert frac_block != reconcile_block
+    subprocess.run(  # noqa: S603
+        [bash, "-c", frac_block],
+        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
+    )
+    frac_sql = rec_sql_log.read_text(encoding="utf-8").splitlines()[0]
+    assert "work_done_at >= TIMESTAMP '2026-12-22T23:58:00.500000000Z'" in frac_sql, frac_sql
+
     # A marked winner with missing settle_origins or unexpected "edge" origin fails.
     bad_data = json.loads(json.dumps(clean_data))
     bad_data["auths"]["rows"][1][4] = ["edge"]
@@ -1732,6 +1768,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     for aid, done_ts, acked_ts in (
         ("gwa-k4-early-band", "2026-12-22T23:59:31Z", "2026-12-22T23:59:30Z"),
         ("gwa-k4-before-read", "2026-12-22T23:57:59Z", "2026-12-22T23:57:58Z"),
+        ("gwa-k4-just-after-t", "2026-12-24T00:15:00.001Z", "2026-12-24T00:10:00Z"),
     ):
         pack = json.dumps({"v": 1, "winners": [{"a": aid, "kind": "settle", "work": {"origin": "async_v1", "acked": acked_ts}}]})
         initial_rows.append(["ws-k4-edge", "lease-k4", len(initial_rows) + 1, done_ts, pack])
@@ -1755,18 +1792,20 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "    m_ge = re.search(r\"work_done_at >= TIMESTAMP '([^']+)'\", sql)\n"
         "    m_le = re.search(r\"work_done_at <= TIMESTAMP '([^']+)'\", sql)\n"
         "    m_gt = re.search(r\"work_done_at > TIMESTAMP '([^']+)' OR workspace_id > '([^']+)'\", sql)\n"
+        "    def ts(s):\n"
+        "        return dt.datetime.fromisoformat(s.replace('Z', '+00:00'))\n"
         "    rows = list(state['rows'])\n"
-        "    rows.sort(key=lambda r: (r[3], r[0], r[1], int(r[2])))\n"
+        "    rows.sort(key=lambda r: (ts(r[3]), r[0], r[1], int(r[2])))\n"
         "    if m_ge:\n"
-        "        rows = [r for r in rows if r[3] >= m_ge.group(1)]\n"
+        "        rows = [r for r in rows if ts(r[3]) >= ts(m_ge.group(1))]\n"
         "    if m_le:\n"
-        "        rows = [r for r in rows if r[3] <= m_le.group(1)]\n"
+        "        rows = [r for r in rows if ts(r[3]) <= ts(m_le.group(1))]\n"
         "    if m_gt:\n"
         "        at = m_gt.group(1)\n"
         "        ws = m_gt.group(2)\n"
         "        lease = re.search(r\"lease_id > '([^']+)'\", sql).group(1)\n"
         "        ver = int(re.search(r'commit_version > (\\d+)', sql).group(1))\n"
-        "        rows = [r for r in rows if (r[3], r[0], r[1], int(r[2])) > (at, ws, lease, ver)]\n"
+        "        rows = [r for r in rows if (ts(r[3]), r[0], r[1], int(r[2])) > (ts(at), ws, lease, ver)]\n"
         "    page = rows[:limit]\n"
         "    # Add 200 new packs after T between successive page reads.\n"
         "    base_after = dt.datetime(2026, 12, 24, 0, 15, 1, tzinfo=dt.UTC) + dt.timedelta(seconds=state['added_after_t'])\n"
@@ -1810,6 +1849,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert len(k4_final_state["seen_auth_ids"]) == 451
     assert "gwa-k4-early-band" in k4_final_state["seen_auth_ids"]
     assert "gwa-k4-before-read" not in k4_final_state["seen_auth_ids"]
+    assert "gwa-k4-just-after-t" not in k4_final_state["seen_auth_ids"]
     assert "gwa-k4-pre-t-0009" in k4_final_state["seen_auth_ids"]
     assert not any(aid.startswith("gwa-after-t-") for aid in k4_final_state["seen_auth_ids"])
 
