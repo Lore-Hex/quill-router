@@ -47,12 +47,12 @@ GOES = {"tr-fastpath-17", "tr-fastpath-18"}
 
 # The sha256 of each thing that was read, as it was read.
 READ = {
-    "the hand-over's text": "c104695949a4e60a6397c78b2e1e4e516f991d7183b58526a16e2348339e2ff3",
+    "the hand-over's text": "4dcece08f8e2805e72c1c71e8974c121335af222c1bc215a50113ffbd5e39c0d",
     "the nodes' resource, after its map": "6d9c5b6e7a2abb212f988cc97b6f50d9d4c12a62b2aaca8ccbf2036d48c930db",
     "the edge's backend, with nothing retiring": "c9a4d4c134a38c072f45ec67afd7ffe78afdff45c234fe2be370fe4fa6134bab",
     "infra/backend.tf": "28c4888436be70854c4177610550709e3ca78e83fb7b33d3dd7e9e910087a45c",
-    ".github/workflows/infra-apply.yml": "04ef079eb7a6f9a5ba9568caaab3826d63e22d05f5927778d6f780ec551c2caf",
-    "scripts/deploy/check_apply_is_of_main.py": "5c474335db074209cbda10e485f3a0e2ee1aea4e07994a6ec78671818986f3ff",
+    ".github/workflows/infra-apply.yml": "98dc137cf57e96653b34cbd030905425c6161a08df25cfc67a30d00800a5ac41",
+    "scripts/deploy/check_apply_is_of_main.py": "eecc2400d186ff6a2c2021f8dad93d15a93202b9a663f6deed9820a0e0c7cfdd",
     "scripts/deploy/check_terraform_plan.py": "4cb97b38bcb8713b9e9948fccf55f1e1fc3a97e4961957f737e9261bd32caed2",
     "the section For each node replaced": "b85c88d59446519767af2531e9dd3a8e45b41c8200202271d2e9c8bdacdaec40",
     "the section A forced exit": "31a2216d004d1ad46cbca2e6914f18912681c2415606c708353aa6a808b7ddcc",

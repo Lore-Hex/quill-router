@@ -1212,10 +1212,11 @@ as it was read, and fails for a change to any of them until that is done.
    removal's change, deletes until the removal is made and is refused for it,
    and changes nothing of the machine after.) The removal's change is on main
    before the removal, so every plan that a run of an earlier commit makes after
-   the removal is refused, whenever that run began and however often it is
-   started again, and a plan that was made before the removal has nothing of the
-   machine to make. The same keeps what 5's first change did: once that is on
-   main, no run of an earlier commit gives the backend a group that it took.
+   the removal is refused while main has that change, whenever that run began
+   and however often it is started again, and a plan that was made before the
+   removal has nothing of the machine to make. The same keeps what 5's first
+   change did: once that is on main, no run of an earlier commit gives the
+   backend a group that it took.
    That check was on main before the change that made 19, which is merged onto
    it (`tests/test_fastpath_p1.py` holds that the map names a node beyond 17 and
    18 only where the workflow asks that first), so a run of any commit that
@@ -1245,10 +1246,9 @@ as it was read, and fails for a change to any of them until that is done.
    planned a second time it had applied a part of the first: what it applied was
    of main as main was then, and what it left is still to apply. Either way,
    once the removal has ended, see whether a run of main as it is now has
-   applied or waits, and if none has, start the run that failed again, as
-   `infra/README.md` says: it comes to the check then, and where it is not
-   main's own run it is refused, and names the commit whose run is. A hand apply
-   that failed so is made again, with a new plan, when the run that has the lock
+   applied or waits, and if none has, the run that failed is started again as
+   `infra/README.md` says, and comes to the check then. A hand apply that
+   failed so is made again, with a new plan, when the run that has the lock
    has ended. A lock that no apply holds any more is a state that no step here
    names (2), and it is not forced from this text. With the plan shown, Compute
    is asked once more for the machine's group, by the second list above, which
