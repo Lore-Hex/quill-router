@@ -466,7 +466,8 @@ ExecStart=/opt/fastpath/fastpath \
 # SIGUSR1 marks the node leaving (the deploy runbook); SIGTERM stops it.
 KillSignal=SIGTERM
 # Past the live window (3 s), the hand-off (10 s), the servers' wait for their
-# requests (25 s) and what the edge ends after it.
+# requests (25 s from step 10 of docs/design/fast-admission-terminals.md) and
+# what the edge ends after it.
 TimeoutStopSec=60
 Restart=on-failure
 RestartSec=5
