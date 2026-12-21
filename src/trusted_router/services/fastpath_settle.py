@@ -486,9 +486,9 @@ def let_in(authorization: GatewayAuthorization, intent: SettleOutboxRow) -> bool
 
 
 def row_of(authorization: GatewayAuthorization, *, every: bool) -> dict[str, Any] | None:
-    """What a row says of its hold, sent beside the envelope on it, which only a
-    front door can open. What the front door makes of the two is its own
-    (frontdoor.go, open) and is not said again here. A marked row always says
+    """What a row says of its hold, sent beside the envelope on it. What the
+    front door makes of the two is its own (frontdoor.go, open) and is not said
+    again here. A marked row always says
     it, and `every` other says its admission while settles can be marked
     (FrontDoorClient.names_every_row), since the envelope on it can be a marked
     one's."""

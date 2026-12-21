@@ -133,7 +133,8 @@ def settled(
     arrived_at: dt.datetime | str | None = None, closed: bool = False,
 ) -> None:
     """A leased settle whose records were just written: one the lease let
-    win, or, `closed`, one its lease's books already held."""
+    win, or, `closed`, one whose answer was the authorization's disposition
+    and no win of its own."""
     try:
         if authorization.fastpath_envelope is None:
             return

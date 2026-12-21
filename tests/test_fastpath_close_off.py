@@ -1183,7 +1183,9 @@ def test_waiting_refuses_wrong_column_types() -> None:
             close_off.read_store(bad, "the read")
 
 
-def _ages(*samples: tuple[int, int | str], project: str = close_off.AGE_PROJECT, **changes: Any) -> dict[str, Any]:
+def _ages(
+    *samples: tuple[int, int | str], project: str = close_off.AGE_PROJECT, end: dt.datetime = E, **changes: Any,
+) -> dict[str, Any]:
     """Cloud Monitoring's answer for the auditor's oldest unacked message's age: one
     sample of (minutes after the end, seconds) each."""
     series = {
@@ -1192,7 +1194,7 @@ def _ages(*samples: tuple[int, int | str], project: str = close_off.AGE_PROJECT,
         "metricKind": "GAUGE",
         "valueType": "INT64",
         "points": [
-            {"interval": {"startTime": _z(E + dt.timedelta(minutes=after)), "endTime": _z(E + dt.timedelta(minutes=after))},
+            {"interval": {"startTime": _z(end + dt.timedelta(minutes=after)), "endTime": _z(end + dt.timedelta(minutes=after))},
              "value": {"int64Value": str(age)}}
             for after, age in samples
         ],
@@ -1593,10 +1595,14 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
     # after `&&`: a character before it that only looks like a space would be a part of its name.
     blocks = [block for block in re.findall(r"^ *```bash\n(.*?)^ *```$", runbook, re.MULTILINE | re.DOTALL)
               if "scripts/fastpath/close_off.py" in block]
-    commands = []
+    commands, asked = [], []
     for block in blocks:
-        commands += re.findall(r"^(?:&& )?python3 scripts/fastpath/close_off\.py ((?:[^\n]*\\\n)*[^\n]*)",
-                               "\n".join(as_the_shell_reads(block)), re.MULTILINE)
+        read = "\n".join(as_the_shell_reads(block))
+        found = re.findall(r"^(?:&& )?python3 scripts/fastpath/close_off\.py ((?:[^\n]*\\\n)*[^\n]*)", read, re.MULTILINE)
+        commands += found
+        # With each command, the files that its block's own read writes, and what the block sets for the shell.
+        made = re.findall(rf"> ({A_FILE})(?= \\\n|\n)", read + "\n")
+        asked += [(command, made, dict(re.findall(r"^([A-Z]+)=(\S+)$", read, re.MULTILINE))) for command in found]
     assert len(commands) == runbook.count("scripts/fastpath/close_off.py ") == 5
     assert sorted(command.split()[0] for command in commands) == ["age", "held-back", "waiting", "windows", "windows"]
     empty = tmp_path / "nothing"
@@ -1609,24 +1615,47 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
     # The files that the runbook's reads write, by the redirection that writes each.
     written = set(re.findall(rf"> ({A_FILE})(?= \\\n|\n)", runbook))
     assert written == {"held.txt", "age.json", "closeoff-1.json", "windows.txt"}, written
-    for command in commands:
+    assert [command for command, _, _ in asked] == commands
+    for command, made, sets in asked:
         assert command.isascii(), command
-        words = shlex.split(command.replace("\\\n", " "))
+        as_written = shlex.split(command.replace("\\\n", " "))
+        # A word that the shell fills in is one that the command's own block sets, whole.
+        words = [sets[word[1:]] if word.startswith("$") else word for word in as_written]
+        assert not any("$" in word for word in words) and (words != as_written) == bool(sets), as_written
         files = [i for i, word in enumerate(words) if word.endswith((".txt", ".json"))]
         assert files and files == list(range(len(words) - len(files), len(words))), words
         # A file is named as a read of the runbook writes it, with nothing else in its name.
         assert all(_is_a_reads_file(words[i], written) for i in files), words
+        # And it is the file of the reader's own read: another read's would be refused, or read as nothing.
+        assert _reads_its_own(words, made), (words, made)
         code = close_off.main([*words[: files[0]], *[str(empty)] * len(files)])
         said = capsys.readouterr()
         assert (code, said.err) == ends[words[0]], (words, code, said.err)
         assert code == 2 or json.loads(said.out)["faults"], words
+        if words[0] == "age":
+            # An answer that is one, so that the end is read too: as the block sets it, it is a time,
+            # and as the word stands before the shell fills it in, it is none.
+            end = close_off.instant(words[words.index("--end") + 1])
+            good = tmp_path / "an-answer.json"
+            good.write_text(json.dumps(_ages((2, 30), end=end)), encoding="utf-8")
+            assert close_off.main([*words[: files[0]], str(good)]) == 0
+            capsys.readouterr()
+            assert close_off.main([*as_written[: files[0]], str(good)]) == 2
+            assert "not a time" in capsys.readouterr().err
     # The control: the size's command with a time that is none ends otherwise, and a name with a
     # character before it that only looks like a space is no file's name here.
     size = shlex.split(next(c for c in commands if c.startswith("windows") and "--of" in c).replace("\\\n", " "))
     size[size.index("--through") + 1] = "bad"
     assert close_off.main([*size[:-1], str(empty)]) == 2
     assert capsys.readouterr().err not in {said for _, said in ends.values()}
-    assert _is_a_reads_file("windows.txt", written) and not _is_a_reads_file("\u00a0windows.txt", written)
+    odd = "\u00a0windows.txt"
+    assert _is_a_reads_file("windows.txt", written) and not _is_a_reads_file(odd, written | {odd})
+    # A reader is given its own read's file: not another read's, and, where its block makes one, that one.
+    assert _reads_its_own(["windows", "--of", "1000", "windows.txt"], [])
+    assert not _reads_its_own(["windows", "--of", "1000", "held.txt"], [])
+    assert not _reads_its_own(["held-back", "--short", "0", "held.txt"], ["windows.txt"])
+    assert not _reads_its_own(["waiting", "closeoff-1.json", "age.json"], ["closeoff-1.json"])
+    assert not _reads_its_own(["age", "--end", "x", "closeoff-1.json"], ["age.json"])
     # Nor is a word that begins as an option a file's name, or a file that no read writes.
     assert not _is_a_reads_file("-windows.txt", written | {"-windows.txt"})
     assert not _is_a_reads_file("other.txt", written) and _is_a_reads_file("other.txt", {"other.txt"})
@@ -1638,10 +1667,36 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
 A_FILE = r"[a-z0-9][a-z0-9-]*\.(?:txt|json)"
 
 
+# The files that each reader is given, as the read of its kind writes them.
+READS = {"windows": ["windows.txt"], "held-back": ["held.txt"], "age": ["age.json"],
+         "waiting": ["closeoff-1.json", "closeoff-1.json"]}
+
+
+def _reads_its_own(words: list[str], made: list[str]) -> bool:
+    """Whether a reader's command ends in the files of its own kind's read, those and in that
+    order, and, where its block makes a file, in that one."""
+    files = READS[words[0]]
+    return words[-len(files):] == files and (not made or set(made) == set(files))
+
+
 def _is_a_reads_file(word: str, written: set[str]) -> bool:
     """Whether a word of a command is a file that a read of the runbook writes, with nothing
     else in its name: not one that begins as an option does, and not one that no read writes."""
     return bool(re.fullmatch(A_FILE, word)) and word in written
+
+
+def _reasons(sources: list[str]) -> list[str]:
+    """The reasons that Go code declares, sorted: the string of every name that begins `Quarantine`,
+    however its declaration is spaced, typed or commented. A name that is used and is given no
+    plain string in a form that this reads fails here, and is not passed over."""
+    declared: dict[str, str] = {}
+    used: set[str] = set()
+    for source in sources:
+        code = "\n".join(line.split("//")[0] for line in source.splitlines())
+        declared.update(re.findall(r'\b(Quarantine\w+)\b(?:[ \t]+\w+)?[ \t]*=[ \t]*"(\w+)"', code))
+        used.update(re.findall(r"\b(Quarantine\w+)\b", code))
+    assert used == set(declared), sorted(used ^ set(declared))
+    return sorted(declared.values())
 
 
 def _names_the_table(tree: Path) -> dict[str, list[str]]:
@@ -1910,7 +1965,7 @@ def test_the_runbook_says_what_the_reader_does_not_read() -> None:
         "unmarked rows too.",
         "A refill that waits for its booking in `tr_settle_outbox` asks `/v1/disposition` with its row's "
         "envelope each time it is tried, for as long as it waits, and an older front door would refuse it each "
-        "time, with nothing to say that the refill is stuck.",
+        "time, so that it went on waiting.",
         "An older comparer would read a marked row's envelope as broken: a `fastpath_envelope` difference, and "
         "`record_compare_diff` for a settle that was right.",
         "Going further back is not a step of this text: it is a change of its own, reviewed as one, that first "
@@ -1927,7 +1982,7 @@ def test_the_runbook_says_what_the_reader_does_not_read() -> None:
         "repository, and this gate holds it of what runs, before 7 takes the flag from the nodes.",
     ):
         assert sentence in stopping, sentence
-    assert "older front door refuses" not in stopping
+    assert "older front door refuses" not in stopping and "nothing to say that the refill is stuck" not in runbook
     # No wait is counted for an older release's comparer: none takes over.
     assert "two hours" not in back[: back.index("## Turning the fleet audit on")]
     assert "older pin" not in back[: back.index("## Turning the fleet audit on")]
@@ -1974,8 +2029,8 @@ def test_going_back_reads_the_count_and_the_table_each_for_what_it_says() -> Non
         "the entry's reason.",
         "The close-off of 7 passes with entries there: 7 reads the table itself.",
         "4's count is of follow-ups and has nothing of the table either: a follow-up that was written with the "
-        "rows of a settle kept as `usage_unbooked` waits in 4's count as any settle's does, and is made whatever "
-        "becomes of the entry.",
+        "rows of a settle kept as `usage_unbooked` waits in 4's count as any settle's does, whatever becomes of "
+        "the entry, and what it asks can be replaced by a later settle's asking before it is made.",
         "No follow-up of its key's windows was written, since its usage was not booked on the key: those are "
         "for the change that books it.",
         # A census that goes on failing for a kept settle is mended before the count is waited for.
@@ -2083,13 +2138,13 @@ def test_what_was_held_back_is_not_said_to_be_all_compared() -> None:
     assert ("so a settle that was admitted after S is in a window of this size, however long after that its row "
             "was written; one that was admitted before S may be in a window before it") in deploy
     assert "so the time at which a settle was counted says nothing of the window that it is in." in counts
-    assert ("One that they count as `settle_already_decided`, whose lease's books already held its win when its "
-            "records were written, is not among them: the count is of no more than were written, and can be of "
+    assert ("One that they count as `settle_already_decided`, whose answer was the authorization's disposition "
+            "and no win of its own, is not among them: the count is of no more than were written, and can be of "
             "fewer.") in deploy
     design = " ".join((ROOT / "docs" / "design" / "fast-admission-terminals.md").read_text(encoding="utf-8").split())
     assert ("since a settle admitted then is in one of its windows, whenever its row was written, and was compared "
             "there unless its record came short.") in design
-    assert ("and not one whose lease's books already held its win when its records were written "
+    assert ("and not one whose answer was the authorization's disposition and no win of its own "
             "(`settle_already_decided`), so the count is of no more than were written and can be of fewer") in design
     assert "the routers count as they write each" not in design
     services = ROOT / "src" / "trusted_router" / "services"
@@ -2098,8 +2153,11 @@ def test_what_was_held_back_is_not_said_to_be_all_compared() -> None:
             "and keeps no count of its own of whose they are.") in wire
     assert "so one that was admitted after a size began is in a window of that size, however long this write took" in wire
     # The words are the counter's own: one whose records were just written, and whose lease's books held it.
-    assert ("A leased settle whose records were just written: one the lease let win, or, `closed`, one its lease's "
-            "books already held.") in wire
+    assert ("A leased settle whose records were just written: one the lease let win, or, `closed`, one whose "
+            "answer was the authorization's disposition and no win of its own.") in wire
+    # What leaves a settle out is the answer that it had, and not when the lease's books came to hold its win.
+    for text in (deploy, design, wire):
+        assert "books already held" not in text
     assert wire.count("if not closed and fastpath_marks.held_back_of(settings, authorization):") == 1
     shapes = " ".join(line.strip().lstrip("#").strip()
                       for line in (services / "shape_counts.py").read_text(encoding="utf-8").splitlines())
@@ -2166,13 +2224,23 @@ def test_the_table_of_kept_settles_is_read_whole_before_the_first_mark() -> None
         "That neither does is not to say that none was kept: an entry can go, and not every entry has an alert "
         "(`fastpath-alerts.md`, `settle_quarantined`).",
         # The second number is a count: it pairs no row with a comparison, and says so.
-        "2. *As many were compared, and none differed.*",
+        "2. *As many were compared, and none was counted as differing.*",
         "That is a count, and it pairs no row of N with a comparison.",
         "A row is in the window in which its pack's work was done, and not in the one in which it was written.",
         "And one that was written just after S can be of a pack whose work another auditor had done just before "
         "S, in a window before the first that counts, which this gate does not read.",
-        "So the gate says that the windows that count were whole, had no difference, and compared no fewer than "
-        "N and the ten, and not that each row of N is among them.",
+        "A difference of a kind that the comparer takes for no fault is counted as compared and not as "
+        "`differing` (`harmless`, `fastpath/internal/auditor/compare.go`), and this gate passes with those.",
+        "So the gate says that the windows that count were whole, counted nothing as `differing`, "
+        "`record_missing` or `row_missing`, and compared no fewer than N and the ten, and not that each row of N "
+        "is among them.",
+        # The third is a bound on what the windows show, and says nothing of a row of N that is in none.
+        "So the sum is a bound on the late records that the windows that count show for certain, whoever's they "
+        "are, set at a hundredth of N.",
+        "It may fail a size for the others', and it does not say that 99 of each hundred rows of N were written "
+        "in 30 seconds: a row of N that is in neither count can have been late.",
+        "The comparer's shares are of every settle on a lease, marked or not, and do not show them: what each "
+        "of the four is a count of is said with it.",
         "A marked settle whose record came short is taken away with the other short ones where it was late.",
         "The auditor writes none from a short record, and keeps it (`settle_quarantined`): that is not for this "
         "sum to say.",
@@ -2182,6 +2250,11 @@ def test_the_table_of_kept_settles_is_read_whole_before_the_first_mark() -> None
     compare = (ROOT / "fastpath" / "internal" / "auditor" / "compare.go").read_text(encoding="utf-8")
     assert ("// p99_ms and max_ms are of work_done_at less that time, the two counts exactly") in compare
     assert compare.count("s.lag, s.timed = w.time(winner.AuthorizationID, origin.PublishBegan, pack.WorkDoneAt)") == 1
+    # And a difference that it takes for no fault is one of the compared, and none of the differing.
+    assert compare.count("\t\tcase c.harmless:\n\t\t\tw.compared++\n\t\t\tw.harmless++\n\t\t\treturn\n") == 1
+    for gone in ("none differed", "had no difference", "holds the marked ones to the 99%", "They were written in time",
+                 "each is read of the marked ones"):
+        assert gone not in flat, gone
     assert len(re.findall(r"\bw\.time\(", compare)) == 1
     for gone in ("One that it kept is not, however long", "is not among those taken away for being short",
                  "it is in the table, and pages", "A pack is done only once its marked settles' rows are written",
@@ -2261,19 +2334,21 @@ def test_a_kept_settle_has_no_rules_for_a_mend_and_no_account_of_the_auditor() -
     for sentence in (
         # What a reason is: a name of the writer's, and no account of the rows.
         "Its authorization may be missing, settled or open, whatever the reason says: it is read by its key.",
-        "Then `reason=`, and, where the writer names what was wrong, `diff=` with those names, as "
-        "`record_compare_diff` has them, never a value.",
+        "Then `reason=`, and, where the writer names what was wrong, `diff=` with names of it, as "
+        "`record_compare_diff` has them, never a value: the first 16 where there are more, and then how many "
+        "more.",
         "A reason is the writer's name for the check that the settle did not pass: `row_missing`, "
         "`row_settled_otherwise`, `record_not_its_rows`, `reservation_not_open`, `record_unreadable` or "
         "`usage_unbooked`.",
         "What each check asks, and every case that ends in its name, is the code's (`settlerows.go` and "
         "`compare_record.go` in `fastpath/internal/auditor`, and `fastpath/internal/store/settlewrite.go`, with "
-        "their tests): the name says which check and `diff=` which fields, and neither says how the rows are, so "
-        "they are read.",
+        "their tests): the name says which check and `diff=` names fields, not always all of them, and neither "
+        "says how the rows are, so they are read.",
         "Each node's writer tells of at most 500 in each 30 seconds, counted from the first one that it told, and "
         "its `settle rows:` line counts the others as `untold`.",
-        "An alert is sent once the entry is written, by the writer that wrote it: where that writer stopped "
-        "first, no alert tells of the entry and no `untold` counts it. |",
+        "An alert tells of a writer's result that names a reason, and not of an entry: the result of the writer "
+        "that wrote the entry, or of another that found the entry there. A writer that stopped before it told "
+        "leaves no alert of its own and nothing in `untold`. So an entry can have no alert, or more than one. |",
         "`usage_unbooked`, the key has no row of counters, and the charge is above zero.",
         "No follow-up of the key's windows was made with it, since its usage was not booked on the key.",
         "The entry stays whatever is booked later, and does not say that the usage is still owed.",
@@ -2283,12 +2358,27 @@ def test_a_kept_settle_has_no_rules_for_a_mend_and_no_account_of_the_auditor() -
     ):
         assert row.count(sentence) == 1, sentence
     # The reasons that the row names are the writer's own, all of them and no other.
-    reasons = re.findall(r'^\tQuarantine\w+ = "(\w+)"$', writer, re.MULTILINE)
+    internal = ROOT / "fastpath" / "internal"
+    reasons = _reasons([path.read_text(encoding="utf-8") for path in sorted(internal.rglob("*.go"))
+                        if not path.name.endswith("_test.go")])
     named = row[row.index("did not pass: ") : row.index(". What each check asks")]
-    assert sorted(re.findall(r"`(\w+)`", named)) == sorted(reasons) and len(reasons) == 6, (named, reasons)
+    assert sorted(re.findall(r"`(\w+)`", named)) == reasons and len(reasons) == 6, (named, reasons)
+    # An alert is of a result that names a reason, whoever wrote the entry, and shows 16 names at most.
+    told = (internal / "auditor" / "settlerows.go").read_text(encoding="utf-8")
+    assert told.count('\t\tif result.Reason != "" && !w.tell(s, result.Reason) {\n') == 1
+    assert (internal / "auditor" / "compare.go").read_text(encoding="utf-8").count("\tmaxAlertFields = 16\n") == 1
+    # The control of the reasons' reader: a name that is declared otherwise is read too, and one
+    # that is given no plain string is refused.
+    assert _reasons(['const QuarantineOther = "other"\n', '\tQuarantineMore string = "more" // a note\n',
+                     "use(store.QuarantineOther, QuarantineMore)\n"]) == ["more", "other"]
+    with pytest.raises(AssertionError):
+        _reasons(["var QuarantineOther = reason()\n"])
+    with pytest.raises(AssertionError):
+        _reasons(['\tQuarantineOther = "other"\n', "use(QuarantineUnnamed)\n"])
     for gone in ("stays open, since Python", "is by the reason", "no authorization row with an id",
                  "the reservation is missing or settled", "sealed for another winner", "At most 500 are told",
-                 "which writes no marked row", "A day on which one was kept"):
+                 "which writes no marked row", "A day on which one was kept", "by the writer that wrote it",
+                 "with those names", "which fields"):
         assert gone not in section and gone not in row, gone
     for gone in ("keeps to", "It writes only where", "A person's does what", "mends only what stood in its way",
                  "only the key's counters are owed", "What was mended is not mended again", "as the workspace's was",
@@ -2306,8 +2396,9 @@ def test_the_runbook_says_the_latency_gate_as_the_command_has_it() -> None:
     the sum of the last complete lines, which the command no longer takes."""
     whole = " ".join((ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8").split())
     for sentence in (
-        "3. *They were written in time.* By the same command, over the windows that count, its `late` is no "
-        "more than a hundredth of N, and `over_2m` and `untimed` are 0 in each.",
+        "3. *The windows' late records were no more than a hundredth of N.* By the same command, over the "
+        "windows that count, its `late` is no more than a hundredth of N, and `over_2m` and `untimed` are 0 in "
+        "each.",
         "A window's part of `late` is the most full records that any one of its lines shows for certain to have "
         "been ready after 30 seconds or more, a line that is not complete too: `over_30s` less "
         "`short_over_30s`, and "

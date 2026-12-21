@@ -893,9 +893,9 @@ size's. E is a later time that a person chooses, and is written down before
 anything is read: a size does not end because the next is deployed, since the
 next is deployed only once this one is closed off, and until then the list
 stays as it is. The comparer's shares are of every settle on a lease, marked or
-not, and do not show them: each is read of the marked ones. A size is closed off
-as a day is ("Closing off a day, or a size", below), and 2 to 4 are read from
-that.
+not, and do not show them: what each of the four is a count of is said with it.
+A size is closed off as a day is ("Closing off a day, or a size", below), and 2
+to 4 are read from that.
 
 1. *The auditor wrote a thousand.* The marked rows that a settle ended, read as
    of S and as of E, are a thousand more: N is how many more. Before the first
@@ -921,60 +921,65 @@ that.
    other count stands in for it: one without `finalization_outcome` counts the
    holds that were released and refunded too, which no line of the comparer's
    takes off again.
-2. *As many were compared, and none differed.* The close-off's `windows` command,
-   given `--of N`, exits 0: every window that counts has a line with
-   `complete=true`, and `differing`, `record_missing` and `row_missing` are 0 in
-   each, and in every line of each (`fastpath-alerts.md`, "The record
-   comparer"). The comparer reads every settle that a lease says won, a marked
-   row's with the rest, so a complete window left none of its own out, and the
-   windows have as many compared as N and the hundredth's ten beside them: with
-   fewer, the command fails. That is a count, and it pairs no row of N with a
-   comparison. A row is in the window in which its pack's work was done, and
-   not in the one in which it was written. One that the auditor wrote before
-   E can be in a later window, which is why the windows run on past E, to the
-   one in which the close-off's last read was made. And one that was written
-   just after S can be of a pack whose work another auditor had done just
-   before S, in a window before the first that counts, which this gate does
-   not read. So the gate says that the windows that count were whole, had no
-   difference, and compared no fewer than N and the ten, and not that each
-   row of N is among them.
-3. *They were written in time.* By the same command, over the windows that
-   count, its `late` is no more than a hundredth of N, and `over_2m` and
-   `untimed` are 0 in each. A window's part of `late` is the most full records
-   that any one of its lines shows for certain to have been ready after 30
-   seconds or more, a line that is not complete too: `over_30s` less `short_over_30s`,
-   and less the settles that a reading which stopped had timed and had not yet
-   said of whether their record is short (`settles` less `compared`,
-   `record_missing`, `row_missing` and `short`), each of which is taken for a
-   late short one. A later line that shows fewer takes nothing back.
-   A settle is timed to when its pack's work is done (`work_done_at`), which
-   is once the work of every winner of the pack is done: for a marked settle
-   that is no sooner than the first writing or keeping of it by an auditor
-   (`settle_quarantined`), and can be later, since a winner's work is more
-   than its rows (`fastpath/internal/auditor/pending.go`). As 2's count, this
-   one is of the settles of the windows that count, and of no row of N by
-   name: a row of N whose pack's work was done before S is in neither. So a
-   marked settle with a full record that was timed is in `over_30s` where its
-   pack's work
-   was done 30 seconds or more after a front door began to publish it,
-   whether the auditor wrote it or kept it; one that was not timed is in
-   `untimed`, which fails the size by itself; and the time at which a mend
-   writes a kept one's rows at last is in no count. What says that one was
-   kept is its alert, or the table while its entry is there. That neither
-   does is not to say that none was kept: an entry can go, and not every
-   entry has an alert (`fastpath-alerts.md`, `settle_quarantined`). Any other
-   late settle with a full record is in `over_30s` too, and one of the time
-   after E: the sum holds the marked ones to the 99% that the design asks of
-   them, and may fail a size for the others'. A marked settle whose record
-   came short is taken away with the other short ones where it was late. The
-   auditor writes none from a short record, and keeps it
-   (`settle_quarantined`): that is not for this sum to say.
+2. *As many were compared, and none was counted as differing.* The close-off's
+   `windows` command, given `--of N`, exits 0: every window that counts has a
+   line with `complete=true`, and `differing`, `record_missing` and
+   `row_missing` are 0 in each, and in every line of each
+   (`fastpath-alerts.md`, "The record comparer"). The comparer reads every
+   settle that a lease says won, a marked row's with the rest, so a complete
+   window left none of its own out, and the windows have as many compared as N
+   and the hundredth's ten beside them: with fewer, the command fails. That is
+   a count, and it pairs no row of N with a comparison. A row is in the window
+   in which its pack's work was done, and not in the one in which it was
+   written. One that the auditor wrote before E can be in a later window, which
+   is why the windows run on past E, to the one in which the close-off's last
+   read was made. And one that was written just after S can be of a pack whose
+   work another auditor had done just before S, in a window before the first
+   that counts, which this gate does not read. A difference of a kind that the
+   comparer takes for no fault is counted as compared and not as `differing`
+   (`harmless`, `fastpath/internal/auditor/compare.go`), and this gate passes
+   with those. So the gate says that the windows that count were whole, counted
+   nothing as `differing`, `record_missing` or `row_missing`, and compared no
+   fewer than N and the ten, and not that each row of N is among them.
+3. *The windows' late records were no more than a hundredth of N.* By the same
+   command, over the windows that count, its `late` is no more than a hundredth
+   of N, and `over_2m` and `untimed` are 0 in each. A window's part of `late`
+   is the most full records that any one of its lines shows for certain to have
+   been ready after 30 seconds or more, a line that is not complete too:
+   `over_30s` less `short_over_30s`, and less the settles that a reading which
+   stopped had timed and had not yet said of whether their record is short
+   (`settles` less `compared`, `record_missing`, `row_missing` and `short`),
+   each of which is taken for a late short one. A later line that shows fewer
+   takes nothing back. A settle is timed to when its pack's work is done
+   (`work_done_at`), which is once the work of every winner of the pack is
+   done: for a marked settle that is no sooner than the first writing or
+   keeping of it by an auditor (`settle_quarantined`), and can be later, since
+   a winner's work is more than its rows
+   (`fastpath/internal/auditor/pending.go`). As 2's count, this one is of the
+   settles of the windows that count, and of no row of N by name: a row of N
+   whose pack's work was done before S is in neither. So a marked settle with a
+   full record that was timed is in `over_30s` where its pack's work was done
+   30 seconds or more after a front door began to publish it, whether the
+   auditor wrote it or kept it; one that was not timed is in `untimed`, which
+   fails the size by itself; and the time at which a mend writes a kept one's
+   rows at last is in no count. What says that one was kept is its alert, or
+   the table while its entry is there. That neither does is not to say that
+   none was kept: an entry can go, and not every entry has an alert
+   (`fastpath-alerts.md`, `settle_quarantined`). Any other late settle with a
+   full record is in `over_30s` too, and one of the time after E. So the sum is
+   a bound on the late records that the windows that count show for certain,
+   whoever's they are, set at a hundredth of N. It may fail a size for the
+   others', and it does not say that 99 of each hundred rows of N were written
+   in 30 seconds: a row of N that is in neither count can have been late. A
+   marked settle whose record came short is taken away with the other short
+   ones where it was late. The auditor writes none from a short record, and
+   keeps it (`settle_quarantined`): that is not for this sum to say.
 4. *The hundredth had ten, compared.* The routers and the drain's worker count
    each settle that they write of a row that the step would have marked but for
    its id, by the hour in which its request was admitted, in totals that each
    process writes whole once a minute (`fastpath-terminal-counts.md`,
    `settle_held_back`). One that they count as `settle_already_decided`,
-   whose lease's books already held its win when its records were written,
+   whose answer was the authorization's disposition and no win of its own,
    is not among them: the count is of no more than were written, and can be
    of fewer. The lines up to E are taken, and read:
 
@@ -1234,7 +1239,8 @@ and in this order:
    passes with entries there: 7 reads the table itself. 4's count is of
    follow-ups and has nothing of the table either: a follow-up that was
    written with the rows of a settle kept as `usage_unbooked` waits in 4's
-   count as any settle's does, and is made whatever becomes of the entry. No
+   count as any settle's does, whatever becomes of the entry, and what it
+   asks can be replaced by a later settle's asking before it is made. No
    follow-up of its key's windows was written, since its usage was not booked
    on the key: those are for the change that books it.
 4. Wait until no follow-up waits:
@@ -1381,7 +1387,7 @@ and in this order:
    long after their rows are settled. A refill that waits for its booking in
    `tr_settle_outbox` asks `/v1/disposition` with its row's envelope each
    time it is tried, for as long as it waits, and an older front door would
-   refuse it each time, with nothing to say that the refill is stuck. An older
+   refuse it each time, so that it went on waiting. An older
    comparer would read a marked row's envelope as broken: a
    `fastpath_envelope` difference, and `record_compare_diff` for a settle
    that was right. None of the counts above reads `tr_settle_outbox`, and

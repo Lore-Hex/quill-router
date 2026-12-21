@@ -196,8 +196,9 @@ def test_the_settle_drains_worker_takes_the_marks_without_the_pilots_lists() -> 
 ])
 def test_a_row_whose_columns_no_admission_wrote_says_none(changes: dict[str, Any]) -> None:
     """A stored row with a column of another type fails nothing where rows are
-    named: it says no admission, which an envelope sealed with one is not held
-    to be this row's by (the front door's open), and one sealed without is."""
+    named: it says no admission, marked or not. What a front door makes of
+    that beside an envelope is its own (frontdoor.go, open), and is not said
+    here."""
     from trusted_router.services import fastpath_settle
 
     whole = _authorization(idempotency_key="k")

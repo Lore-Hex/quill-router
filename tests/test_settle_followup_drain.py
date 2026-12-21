@@ -1395,25 +1395,48 @@ def test_the_alerts_text_says_of_a_held_check_no_more_than_is_so() -> None:
     (row,) = [line for line in alerts.splitlines()
               if line.startswith("| `ALERT settle follow-up held row_pending_seconds=N workspace_id=W")]
     for sentence in (
-        "While the row is there it is not given up: a check is made again of what the row asks then, which a "
-        "later settle's asking can have replaced.",
+        "One row's check failed, and the row had waited half an hour or more when the worker looked, which is "
+        "after it made the row's checks:",
+        "While the row has a `due_at` it is not given up: a check is made again of what the row asks then, which "
+        "a later settle's asking can have replaced.",
         "Anything else is what the refill's check answered without raising, and no such line was written. An "
         "answer is of that one call: it says neither how the refill stands now nor whether a payment was made or "
         "its credit booked.",
         "What each answer is, and every way to it, is the refill's code "
         "(`src/trusted_router/services/auto_refill.py` and `src/trusted_router/refill_claim.py`, with their "
-        "tests); a payment that is not resolved is for `auto-refill-reconciliation.md`. A row that is still there "
-        "is still owed a check. |",
+        "tests); a payment that is not resolved is for `auto-refill-reconciliation.md`. A row is owed a check "
+        "while its `due_at` is set, and not for being there: a workspace's row stays for good, with no `due_at` "
+        "once nothing is owed (`fastpath/schema/fastpath.sql`). |",
     ):
         assert row.count(sentence) == 1, sentence
     # No answer is explained in the row, and nothing is said of an email's error.
     for gone in ("never given up", "by its own key", "its refill is `pending` then", "A budget email's error",
                  "another check's charge", "has each)", "stays until its check can be made",
-                 "`charged`", "`account_changed`", "`rate_limited`", "`reconcile_required`", "`stripe_error"):
+                 "`charged`", "`account_changed`", "`rate_limited`", "`reconcile_required`", "`stripe_error",
+                 "While the row is there", "A row that is still there is still owed a check",
+                 "half an hour or more after the row began to wait"):
         assert gone not in row, gone
-    # What the row names is there.
+    # What is owed is by `due_at`, as the table's own account has it, and the worker's claim.
     root = Path(__file__).resolve().parents[1]
-    for named in ("src/trusted_router/services/auto_refill.py", "src/trusted_router/refill_claim.py",
+    schema = " ".join(line.removeprefix("--").strip() for line in
+                      (root / "fastpath" / "schema" / "fastpath.sql").read_text(encoding="utf-8").splitlines())
+    assert "It is never deleted, so no generation comes again." in schema
+    assert "due_at is when a worker may next take the row, NULL once there is nothing to check" in schema
+    # The paragraph above the rows: neither the line nor the issue is sure, and the search has more than alerts.
+    flat = " ".join(alerts.split())
+    for sentence in (
+        "Each is meant as a Sentry issue and an `ERROR` line of the router's, once an hour for all the processes "
+        "together, and neither is sure: a process that cannot ask whether another has raised it raises it all "
+        "the same, so there can be more, and one that stopped once it had taken the hour for its own leaves the "
+        "hour without the line or the issue (`src/trusted_router/synthetic/alerts.py`).",
+        "That search also gives the lines of the processes that did not raise it, which begin `alert already "
+        "emitted by a peer:` and are no alert.",
+    ):
+        assert flat.count(sentence) == 1, sentence
+    claimed = (root / "src" / "trusted_router" / "synthetic" / "alerts.py").read_text(encoding="utf-8")
+    assert claimed.count('safe_log(logger, logging.INFO, "alert already emitted by a peer: %s", message)') == 1
+    # What the row names is there.
+    for named in ("fastpath/schema/fastpath.sql", "src/trusted_router/services/auto_refill.py", "src/trusted_router/refill_claim.py",
                   "docs/runbooks/auto-refill-reconciliation.md"):
         assert (root / named).is_file(), named
 
