@@ -685,7 +685,8 @@ def provider_model_uses_passthrough_retail_price(
 # relays Anthropic-native usage: the anthropic slug itself, and the two
 # resellers that dispatch an anthropic/ model to Anthropic's own runtime
 # (enclave-go/internal/llm/multi.go: amazon-bedrock for an upstream id under
-# us.anthropic., google-vertex for a direct model id under claude-). Every
+# us.anthropic., google-vertex for a direct model id under claude-), plus
+# the two Azure Foundry deployments on the native Messages wire. Every
 # other provider's input count includes its cached subset. The synchronous
 # settle (settle_outbox_apply.normalized_prompt_accounting), the outbox repair
 # path, the async settle boundary, the frozen async billing snapshot
@@ -699,6 +700,7 @@ def provider_model_uses_passthrough_retail_price(
 CACHE_EXCLUSIVE_INPUT_PROVIDERS = frozenset({"anthropic"})
 CACHE_EXCLUSIVE_INPUT_RESELLERS = frozenset({"amazon-bedrock", "google-vertex"})
 CACHE_EXCLUSIVE_INPUT_PUBLISHER_PREFIX = "anthropic/"
+AZURE_NATIVE_CLAUDE_MODELS = ("anthropic/claude-opus-5.6", "anthropic/claude-sonnet-5.6")
 
 
 def provider_input_excludes_cache(provider_slug: str, model_id: str | None = None) -> bool:
@@ -711,6 +713,8 @@ def provider_input_excludes_cache(provider_slug: str, model_id: str | None = Non
     # Equality, not set membership: any value (a slug of another type included)
     # answers as `provider_slug == "anthropic"` did, without raising.
     if any(provider_slug == name for name in CACHE_EXCLUSIVE_INPUT_PROVIDERS):
+        return True
+    if provider_slug == "azure" and model_id in AZURE_NATIVE_CLAUDE_MODELS:
         return True
     return (
         model_id is not None
