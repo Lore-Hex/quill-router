@@ -545,7 +545,7 @@ func endOfLifeOf(t *testing.T, c authorizeCase) time.Time {
 // reason, or, for a reason after the admit, reaches a Decision.
 func TestEveryGoldenCaseThroughThePipeline(t *testing.T) {
 	f := authorizeGoldens(t)
-	answered, passes, admitted, evaluatorPassed, shadowStreams := 0, 0, 0, 0, 0
+	answered, passes, admitted, evaluatorPassed, shadowStreams, secondMarked := 0, 0, 0, 0, 0, 0
 	affinity := map[string]int{}
 	seen := map[string]bool{}
 	for _, c := range f.Cases {
@@ -570,6 +570,9 @@ func TestEveryGoldenCaseThroughThePipeline(t *testing.T) {
 			}
 			if !checkAnswered(t, c, d.ForShadow()) {
 				continue
+			}
+			if c.Expect.AuthorizationRow["lease_mark"] == "settle,hb" {
+				secondMarked++
 			}
 			if c.Expect.Affinity != nil {
 				if !checkAffinity(t, c, d) {
@@ -638,6 +641,9 @@ func TestEveryGoldenCaseThroughThePipeline(t *testing.T) {
 	}
 	if shadowStreams != 1 {
 		t.Errorf("%d streams composed for the shadow as Python leased them, want the goldens' 1", shadowStreams)
+	}
+	if secondMarked == 0 {
+		t.Error("no golden case has lease_mark settle,hb")
 	}
 	if answered < 160 || passes < 90 || admitted < 10 {
 		t.Fatalf("answered %d, passes %d, admitted %d: fewer than the goldens hold", answered, passes, admitted)

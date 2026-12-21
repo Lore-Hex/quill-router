@@ -349,12 +349,23 @@ def _settings(case: dict[str, Any]) -> Settings:
         # (docs/design/fast-admission-streams.md section 12.4, PR 4).
         fastpath_stream_ceiling=policy.get("fastpath_stream_ceiling") is True,
         # A marked case's policy names its workspace or a percent, which the
-        # settings take only with the full record on.
+        # settings take only with the full record and heartbeat rules on.
         fastpath_settle_mark_workspaces=",".join(policy.get("fastpath_settle_mark_workspaces", ())),
         fastpath_settle_mark_percent=policy.get("fastpath_settle_mark_percent", 0),
-        fastpath_full_record=any(name.startswith("fastpath_settle_mark_") for name in policy),
-        fastpath_marked_settles=any(name.startswith("fastpath_settle_mark_") for name in policy),
-        fastpath_settle_followups=any(name.startswith("fastpath_settle_mark_") for name in policy),
+        fastpath_heartbeat_mark_workspaces=",".join(policy.get("fastpath_heartbeat_mark_workspaces", ())),
+        fastpath_heartbeat_mark_percent=policy.get("fastpath_heartbeat_mark_percent", 0),
+        fastpath_heartbeat_fields=any(name.startswith("fastpath_heartbeat_mark_") for name in policy),
+        fastpath_heartbeat_rules=any(name.startswith("fastpath_heartbeat_mark_") for name in policy),
+        fastpath_marked_heartbeats=any(name.startswith("fastpath_heartbeat_mark_") for name in policy),
+        fastpath_full_record=any(
+            name.startswith(("fastpath_settle_mark_", "fastpath_heartbeat_mark_")) for name in policy
+        ),
+        fastpath_marked_settles=any(
+            name.startswith(("fastpath_settle_mark_", "fastpath_heartbeat_mark_")) for name in policy
+        ),
+        fastpath_settle_followups=any(
+            name.startswith(("fastpath_settle_mark_", "fastpath_heartbeat_mark_")) for name in policy
+        ),
     )
 
 
@@ -798,7 +809,12 @@ def _due(then: Callable[[World], Any]) -> Callable[[World], Any]:
 
 
 def _drain_at(offset_seconds: int) -> Callable[[World], Any]:
-    return lambda world: _drain(world, at=world.at + TTL + real_dt.timedelta(seconds=offset_seconds))
+    def act(world: World) -> Any:
+        expires_at = _from_us(world.case["expect"]["reservation_row"]["expires_at_us"])
+        assert expires_at is not None
+        return _drain(world, at=expires_at + real_dt.timedelta(seconds=offset_seconds))
+
+    return act
 
 
 # Each scenario's steps, run the same in both worlds.
@@ -1117,9 +1133,29 @@ def test_go_rows_with_lease_id_are_the_rows_python_writes(case_name: str) -> Non
         go_view = dataclasses.asdict(go_world.store.get_gateway_authorization(go_world.authorization_id))
     assert set(python_authorization) == set(AUTHORIZATION_COLUMNS_WITH_LEASE), case_name
     assert python_authorization["lease_id"] == POPULATED_LEASE_ID
-    # The mark a case is named for is there to compare.
-    unmarked = case_name not in MARK_CASES or any(part in case_name for part in ("held_back", "not_streamed", "percent:34"))
-    assert python_authorization["lease_mark"] == (None if unmarked else "settle"), case_name
+    # The mark a case is named for is there to compare, along with its expiry.
+    if case_name not in MARK_CASES:
+        expected_mark: str | None = None
+    elif case_name.startswith("answer:mark:hb:"):
+        if any(part in case_name for part in ("held_back_step8", "not_streamed")):
+            expected_mark = None
+        elif any(part in case_name for part in ("held_back_step12", "percent:5:")):
+            expected_mark = "settle"
+        else:
+            expected_mark = "settle,hb"
+    elif any(part in case_name for part in ("held_back", "not_streamed", "percent:34")):
+        expected_mark = None
+    else:
+        expected_mark = "settle"
+    assert python_authorization["lease_mark"] == expected_mark, case_name
+    eol = _from_us(case["admitted"]["end_of_life_us"])
+    assert eol is not None
+    expected_expiry = (
+        eol + real_dt.timedelta(seconds=fastpath_marks.HEARTBEAT_MARK_EXPIRY_MARGIN_SECONDS)
+        if expected_mark == fastpath_marks.SETTLES_AND_HEARTBEATS
+        else at + TTL
+    )
+    assert python_reservation["expires_at"] == expected_expiry, case_name
     assert python_authorization == authorization, case_name
     assert python_reservation == reservation, case_name
     assert go_view == python_view, case_name

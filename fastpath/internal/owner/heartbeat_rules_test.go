@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -649,4 +651,122 @@ func TestHoldRulesAcrossRenewalAdoptionAndHandoff(t *testing.T) {
 	}); !errors.Is(err, ErrRetry) || res.Hold != nil {
 		t.Fatalf("check after hand-off: %+v %v", res, err)
 	}
+}
+
+// TestSettleEndpointCheck verifies the owner's retired-endpoint check for a
+// second-marked open hold inside bubble.Test: a settle carrying an Endpoint
+// that differs from the open hold's heartbeat endpoint is refused with
+// ErrEndpointMismatch and decides or keeps nothing; one with no heartbeat or
+// the same endpoint proceeds, and an already-decided hold answers its winner.
+func TestSettleEndpointCheck(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		f := newFixture(t, 1000, nil, func(c *Config) { c.RecordFullHeartbeat = true })
+		c1 := &record.Counts{InputTokens: 5, OutputTokens: 2}
+
+		// 1. Open hold with no heartbeat: settle naming a retired endpoint is taken.
+		noHb := f.admit(t, 100, true)
+		out, err := f.lease.SettleWithEndpoint(ctx, noHb, 40, sum("no-hb"), record.SettleOrigin{}, "ep-retired-b")
+		if err != nil || out.Kind != record.Settle || out.Charge != 40 {
+			t.Fatalf("settle without heartbeat: %+v %v", out, err)
+		}
+
+		// 2. Open hold with heartbeat on ep-a: settle naming ep-retired-b is
+		// refused with ErrEndpointMismatch and decides or keeps nothing.
+		other := f.admit(t, 100, true)
+		if _, err := f.lease.HeartbeatWith(ctx, other, HeartbeatOf{
+			GatewaySeq: 1, Hash: sum("h1"), Usage: 7, Running: 10, Basis: []byte("terms"),
+			Counts: c1.Clone(), Endpoint: "ep-a",
+		}); err != nil {
+			t.Fatalf("heartbeat ep-a: %v", err)
+		}
+		recordsBefore := len(f.log.records(t, "lease-1"))
+		f.lease.mu.Lock()
+		heldBefore, consumedBefore, nextSeqBefore := f.lease.held, f.lease.consumed, f.lease.nextSeq
+		f.lease.mu.Unlock()
+		_ = f.owner.TakeTally()
+
+		if out, err := f.lease.SettleWithEndpoint(ctx, other, 55, sum("wrong-ep"), record.SettleOrigin{}, "ep-retired-b"); !errors.Is(err, ErrEndpointMismatch) {
+			t.Fatalf("settle wrong endpoint: %+v %v, want ErrEndpointMismatch", out, err)
+		}
+		if got, decided := f.lease.Decided(ctx, other); decided {
+			t.Fatalf("wrong endpoint decided hold: %+v", got)
+		}
+		if len(f.log.records(t, "lease-1")) != recordsBefore {
+			t.Fatalf("wrong endpoint logged records: got %d, want %d", len(f.log.records(t, "lease-1")), recordsBefore)
+		}
+		f.lease.mu.Lock()
+		stillOpen := f.lease.holds[other] != nil && f.lease.decided[other] == nil
+		booksUnchanged := f.lease.held == heldBefore && f.lease.consumed == consumedBefore && f.lease.nextSeq == nextSeqBefore
+		f.lease.mu.Unlock()
+		if !stillOpen || !booksUnchanged {
+			t.Fatalf("wrong endpoint mutated lease: stillOpen=%v booksUnchanged=%v", stillOpen, booksUnchanged)
+		}
+		if tl := f.owner.TakeTally(); tl.SettleSeq0 != 0 || tl.SettleSeq1 != 0 || tl.SettleSeq2To9 != 0 || tl.SettleSeq10Plus != 0 {
+			t.Fatalf("wrong endpoint bumped settle tally: %+v", tl)
+		}
+
+		// Invalid UTF-8 endpoint is refused without deciding.
+		if _, err := f.lease.SettleWithEndpoint(ctx, other, 55, sum("bad-ep"), record.SettleOrigin{}, "ep-\xff"); err == nil {
+			t.Fatal("invalid UTF-8 endpoint accepted")
+		}
+
+		// A made-up 129-character endpoint (past heartbeat's 128-character limit)
+		// and a whitespace-padded valid UTF-8 endpoint are accepted on the settle
+		// path and compared byte for byte against the hold's heartbeat endpoint:
+		// refused with ErrEndpointMismatch when the hold has a heartbeat endpoint,
+		// taken when it has none. Heartbeats keep their 128-character limit.
+		ep129 := "made-up/" + strings.Repeat("m", 106) + "@openai/prepaid"
+		if len(ep129) != 129 {
+			t.Fatalf("len(ep129) = %d, want 129", len(ep129))
+		}
+		if _, err := f.lease.HeartbeatWith(ctx, other, HeartbeatOf{
+			GatewaySeq: 2, Hash: sum("h2-129"), Usage: 8, Running: 10, EchoGranted: true,
+			Counts: c1.Clone(), Endpoint: ep129,
+		}); err == nil {
+			t.Fatal("heartbeat accepted 129-character endpoint")
+		}
+		for _, ep := range []string{ep129, " ep-a "} {
+			if out, err := f.lease.SettleWithEndpoint(ctx, other, 55, sum("long-wrong-"+ep), record.SettleOrigin{}, ep); !errors.Is(err, ErrEndpointMismatch) {
+				t.Fatalf("settle %q with heartbeat ep-a: %+v %v, want ErrEndpointMismatch", ep, out, err)
+			}
+			noHbExtra := f.admit(t, 100, true)
+			out, err := f.lease.SettleWithEndpoint(ctx, noHbExtra, 40, sum("no-hb-"+ep), record.SettleOrigin{}, ep)
+			if err != nil || out.Kind != record.Settle || out.Charge != 40 {
+				t.Fatalf("settle %q without heartbeat: %+v %v", ep, out, err)
+			}
+		}
+		if len(f.log.records(t, "lease-1")) != recordsBefore+2 {
+			t.Fatalf("unexpected records logged: got %d, want %d", len(f.log.records(t, "lease-1")), recordsBefore+2)
+		}
+
+		// 3. Same open hold settled with matching endpoint ep-a is taken.
+		out, err = f.lease.SettleWithEndpoint(ctx, other, 55, sum("same-ep"), record.SettleOrigin{}, "ep-a")
+		if err != nil || out.Kind != record.Settle || out.Charge != 55 {
+			t.Fatalf("settle matching endpoint: %+v %v", out, err)
+		}
+
+		// 4. Once decided, a later settle naming ep-retired-b answers the winner.
+		out, err = f.lease.SettleWithEndpoint(ctx, other, 99, sum("late-wrong"), record.SettleOrigin{}, "ep-retired-b")
+		if err != nil || out.Kind != record.Settle || out.Charge != 55 {
+			t.Fatalf("already-decided settle: %+v %v", out, err)
+		}
+
+		// 5. Past cutoff, an open hold with heartbeat on ep-a still refuses
+		// ep-retired-b with ErrEndpointMismatch rather than ErrPastCutoff.
+		past := f.admit(t, 100, true)
+		if _, err := f.lease.HeartbeatWith(ctx, past, HeartbeatOf{
+			GatewaySeq: 1, Hash: sum("p1"), Usage: 7, Running: 10, Basis: []byte("terms"),
+			Counts: c1.Clone(), Endpoint: "ep-a",
+		}); err != nil {
+			t.Fatalf("heartbeat past ep-a: %v", err)
+		}
+		f.clock.advance(10 * time.Minute)
+		if _, err := f.lease.SettleWithEndpoint(ctx, past, 55, sum("past-wrong"), record.SettleOrigin{}, "ep-retired-b"); !errors.Is(err, ErrEndpointMismatch) {
+			t.Fatalf("past cutoff wrong endpoint: %v, want ErrEndpointMismatch", err)
+		}
+		if _, err := f.lease.SettleWithEndpoint(ctx, past, 55, sum("past-same"), record.SettleOrigin{}, "ep-a"); !errors.Is(err, ErrPastCutoff) {
+			t.Fatalf("past cutoff matching endpoint: %v, want ErrPastCutoff", err)
+		}
+	})
 }

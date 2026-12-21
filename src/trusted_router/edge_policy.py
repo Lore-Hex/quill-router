@@ -148,6 +148,15 @@ Eleven top-level fields are optional:
   body is byte-identical to one from before the fields existed, and Go reads
   absent as none; ``null``, an empty array and 0 are refused. Go reads them
   first: the settings move only once every node does.
+- ``fastpath_heartbeat_mark_workspaces`` (sorted, unique, 1 to 32) and
+  ``fastpath_heartbeat_mark_percent`` (1 to 100): whose leased stream
+  authorizations also get the second mark at admission, so that their
+  heartbeats live in the lease (docs/design/fast-admission-terminals.md
+  section 5.2, step 12): those of the workspaces named, and of that percent of
+  all workspaces by a hash of the id at step 12 (services/fastpath_shares).
+  Each absent when it names none, so the default body stays byte-identical, and
+  Go reads absent as none; ``null``, an empty array and 0 are refused. Go reads
+  them first: the settings move only once every node does.
 - ``fastpath_edge_settles``: an object present while the edge works marked
   ``async-v1`` settles out beside Python (docs/design/fast-admission-terminals.md
   section 5.1, steps 10 and 11), and only while ``async_settle.admission_enabled``
@@ -184,6 +193,8 @@ MAX_ADMISSION_WORKSPACES: Final = 32
 MAX_PILOT_EXCLUDE: Final = 64
 # fastpath_settle_mark_workspaces' bound (Go: routingsnapshot.maxSettleMarks).
 MAX_SETTLE_MARKS: Final = 32
+# fastpath_heartbeat_mark_workspaces' bound (Go: routingsnapshot.maxHeartbeatMarks).
+MAX_HEARTBEAT_MARKS: Final = 32
 # fastpath_edge_settles.answer_workspaces' bound (Go: routingsnapshot.maxEdgeSettleWorkspaces).
 MAX_EDGE_SETTLE_WORKSPACES: Final = 32
 # fastpath_edge_settles.keys' bound (Go: routingsnapshot.maxEdgeSettleKeys).
@@ -412,6 +423,12 @@ class EdgePolicyV1(Frozen):
     fastpath_settle_mark_percent: Annotated[int, Field(strict=True, ge=1, le=100)] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    fastpath_heartbeat_mark_workspaces: tuple[WorkspaceId, ...] | None = Field(
+        default=None, min_length=1, max_length=MAX_HEARTBEAT_MARKS, exclude_if=lambda value: value is None,
+    )
+    fastpath_heartbeat_mark_percent: Annotated[int, Field(strict=True, ge=1, le=100)] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     # Optional: absent is off, and the canonical bytes omit it then.
     fastpath_edge_settles: EdgeSettles | None = Field(
         default=None, exclude_if=lambda value: value is None,
@@ -437,6 +454,13 @@ class EdgePolicyV1(Frozen):
         if self.fastpath_settle_mark_percent is None and "fastpath_settle_mark_percent" in self.model_fields_set:
             raise ValueError("fastpath_settle_mark_percent is absent when it names none, never null")
         _sorted_unique(self.fastpath_settle_mark_workspaces or (), "fastpath_settle_mark_workspaces")
+        if (self.fastpath_heartbeat_mark_workspaces is None
+                and "fastpath_heartbeat_mark_workspaces" in self.model_fields_set):
+            raise ValueError("fastpath_heartbeat_mark_workspaces is absent when it names none, never null")
+        if (self.fastpath_heartbeat_mark_percent is None
+                and "fastpath_heartbeat_mark_percent" in self.model_fields_set):
+            raise ValueError("fastpath_heartbeat_mark_percent is absent when it names none, never null")
+        _sorted_unique(self.fastpath_heartbeat_mark_workspaces or (), "fastpath_heartbeat_mark_workspaces")
         if self.fastpath_edge_settles is None and "fastpath_edge_settles" in self.model_fields_set:
             raise ValueError("fastpath_edge_settles is absent when off, never null")
         if self.fastpath_edge_settles is not None and not self.async_settle.admission_enabled:

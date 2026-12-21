@@ -95,6 +95,7 @@ def settle(
     origin: SettleOrigin,
     settings: Settings,
     budget: Budget | None = None,
+    endpoint: str | None = None,
 ) -> Answer:
     """Ask the lease of a settle that has the frozen inputs of `intent`, which is
     written nowhere. Raises Undecided when the hold's outcome is not known, or is
@@ -103,7 +104,7 @@ def settle(
     that."""
     try:
         return _settle(client, store, typed_store, authorization, intent, origin=origin, settings=settings,
-                       budget=budget)
+                       budget=budget, endpoint=endpoint)
     except Undecided as undecided:
         logger.warning(
             "fastpath marked settle undecided, to be retried authorization_id=%s why=%s", authorization.id, undecided)
@@ -120,6 +121,7 @@ def _settle(
     origin: SettleOrigin,
     settings: Settings,
     budget: Budget | None,
+    endpoint: str | None = None,
 ) -> Answer:
     def within_budget() -> contextlib.AbstractContextManager[None]:
         return spanner_rpc_deadline(budget.deadline) if budget is not None else contextlib.nullcontext()
@@ -138,7 +140,7 @@ def _settle(
     arrived = dt.datetime.now(dt.UTC)
     decision = fastpath_settle.forward_terminal(
         client, authorization, success=True, charge=charge, generation=generation, origin=origin, full=full,
-        budget=budget)
+        budget=budget, endpoint=endpoint)
     if decision.success and decision.outcome is None and decision.ours:
         won = fastpath_settle.compose_leased_finalization(
             authorization, success=True, actual_microdollars=decision.charge,
