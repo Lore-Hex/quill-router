@@ -384,3 +384,6 @@ footer{background:var(--tr-color-surface-bg-deep);border-top:1px solid var(--tr-
 /* Verify section: one line icon beside each heading. */
 .proof-point h3{display:flex;align-items:flex-start;gap:12px}
 .proof-point h3 .proof-icon{flex:none;width:22px;height:22px;margin-top:.15em;color:var(--tr-color-accent-base)}
+
+/* Wide screens: "Browse all models" starts where the Routes column starts. */
+@media(min-width:1200px){.trc .fl{position:relative}.trc .fl .catalog-actions{position:absolute;left:calc(73% - 388px);margin:0}}
