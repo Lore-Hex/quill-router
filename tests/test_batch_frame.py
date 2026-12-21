@@ -520,6 +520,8 @@ class BatchFrameTest(unittest.TestCase):
         if not was_tracing:
             tracemalloc.start()
         try:
+            # An existing tracer includes allocations from imports and collection.
+            baseline, _ = tracemalloc.get_traced_memory()
             tracemalloc.reset_peak()
             digest = restricted_digest(large_job, large_shape, large_create)
             _, peak = tracemalloc.get_traced_memory()
@@ -528,7 +530,7 @@ class BatchFrameTest(unittest.TestCase):
                 tracemalloc.stop()
 
         self.assertIsNotNone(re.fullmatch(r"[a-f0-9]{64}", digest))
-        self.assertLess(peak, large_shape.text_bytes)
+        self.assertLess(peak - baseline, large_shape.text_bytes)
 
 
 if __name__ == "__main__":
