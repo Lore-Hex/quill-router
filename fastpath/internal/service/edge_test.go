@@ -1628,8 +1628,8 @@ func TestServiceStopsEdgeMinuteWorkerBeforeWaitSettles(t *testing.T) {
 				t.Fatalf("service stopped while periodic lookup still ran: %v", err)
 			default:
 			}
-			if totals := r.logs.with(totalPrefix); len(totals) != 0 {
-				t.Fatalf("totals written before minute worker returned: %v", totals)
+			if totals := r.logs.with(totalPrefix); len(totals) != 1 || !strings.Contains(totals[0], " last=0 ") {
+				t.Fatalf("totals before minute worker returned: %v, want one last=0 line", totals)
 			}
 
 			unblockLookup()

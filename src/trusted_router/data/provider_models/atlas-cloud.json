@@ -1109,7 +1109,8 @@
       "input_token_price_per_m": 260000,
       "output_token_price_per_m": 380000,
       "cached_input_token_price_per_m": 130000,
-      "pricing_source": "https://api.atlascloud.ai/v1/models"
+      "pricing_source": "https://api.atlascloud.ai/v1/models",
+      "missing_since": "2026-12-21"
     },
     {
       "display_name": "DeepSeek V4 Flash",
@@ -7278,6 +7279,6 @@
       "cached_input_token_price_per_m": 150000
     }
   ],
-  "generated_at": "2026-12-21T09:13:34Z",
+  "generated_at": "2026-12-21T12:43:30Z",
   "model_count": 218
 }

@@ -249,6 +249,7 @@ def test_pre_offline_hy3_is_eligible_only_before_announced_cutoff(
     ("step-5-preview", "stepfun/step-5-preview", datetime(2027, 1, 2, 16, tzinfo=UTC)),
     ("kimi-k2.7-code", "moonshotai/kimi-k2.7-code", datetime(2027, 1, 6, 16, tzinfo=UTC)),
     ("kimi-k2.7-code-highspeed", "moonshotai/kimi-k2.7-code-highspeed", datetime(2027, 1, 6, 16, tzinfo=UTC)),
+    ("deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash", datetime(2027, 1, 21, 16, tzinfo=UTC)),
 ])
 def test_pre_offline_notice_models_are_served_until_their_own_cutoff(
     monkeypatch: pytest.MonkeyPatch, api_mode: dict[str, Any], native: str, model_id: str, cutoff: datetime,
