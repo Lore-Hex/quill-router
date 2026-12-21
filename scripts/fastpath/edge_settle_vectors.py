@@ -47,6 +47,7 @@ import trusted_router.async_settle_timing as timing  # noqa: E402
 import trusted_router.billing_snapshot as billing  # noqa: E402
 import trusted_router.catalog as catalog  # noqa: E402
 import trusted_router.storage_gcp_io as storage_gcp_io  # noqa: E402
+import trusted_router.storage_gcp_request_records as request_records  # noqa: E402
 from trusted_router import config as tr_config  # noqa: E402
 from trusted_router.async_settle_ticket import PURPOSE, TicketSigner  # noqa: E402
 from trusted_router.catalog_data import Model, ModelEndpoint, Provider  # noqa: E402
@@ -605,6 +606,11 @@ def _patched_env(
     real_let_in = async_settle_handler._let_in
     real_marked_settle = fastpath_marked.settle
     real_marked_record = fastpath_settle.marked_record
+    real_hold_marked_row = request_records._hold_marked_row
+    real_not_as_written = request_records._not_as_written
+    real_let_in_as_written = request_records._let_in_as_written
+    real_ended_as_written = request_records._ended_as_written
+    real_not_admitted_so = request_records.not_admitted_so
 
     def traced_parse(raw: bytes) -> async_settle_handler.Input:
         try:
@@ -649,9 +655,51 @@ def _patched_env(
             note_stage("verify_ticket")
             raise
 
+    def traced_hold_marked_row(payload: Any, columns: Any, typed: Any) -> None:
+        try:
+            real_hold_marked_row(payload, columns, typed)
+        except AuthorizationDataError:
+            if trace is not None:
+                trace["hold_marked_raised"] = True
+            raise
+
+    def traced_not_as_written(
+        payload: str, decoded: dict[str, Any], row: GatewayAuthorization, columns: Any, typed: Any,
+    ) -> list[str]:
+        wrong = real_not_as_written(payload, decoded, row, columns, typed)
+        if trace is not None:
+            trace["not_as_written"] = list(wrong)
+        return wrong
+
+    def traced_let_in_as_written(row: GatewayAuthorization) -> bool:
+        ok = real_let_in_as_written(row)
+        if not ok and trace is not None:
+            trace["let_in_as_written_failed"] = True
+        return ok
+
+    def traced_ended_as_written(row: GatewayAuthorization, reaped_at_nothing: bool) -> bool:
+        ok = real_ended_as_written(row, reaped_at_nothing)
+        if not ok and trace is not None:
+            trace["ended_as_written_failed"] = True
+        return ok
+
+    def traced_not_admitted_so(row: GatewayAuthorization) -> list[str]:
+        bad = real_not_admitted_so(row)
+        if bad and trace is not None:
+            trace["not_admitted_so"] = list(bad)
+        return bad
+
     def get_auth(aid: str) -> GatewayAuthorization | None:
         if trace is not None:
             trace["row_read"] = True
+            for key in (
+                "hold_marked_raised",
+                "not_as_written",
+                "let_in_as_written_failed",
+                "ended_as_written_failed",
+                "not_admitted_so",
+            ):
+                trace.pop(key, None)
         if aid != auth_id:
             note_stage("row_missing")
             return None
@@ -724,6 +772,14 @@ def _patched_env(
         mock.patch.object(billing, "exclusion", traced_exclusion),
         mock.patch.object(fastpath_marked, "settle", traced_marked_settle),
         mock.patch.object(fastpath_settle, "marked_record", traced_marked_record),
+        mock.patch.multiple(
+            request_records,
+            _hold_marked_row=traced_hold_marked_row,
+            _not_as_written=traced_not_as_written,
+            _let_in_as_written=traced_let_in_as_written,
+            _ended_as_written=traced_ended_as_written,
+            not_admitted_so=traced_not_admitted_so,
+        ),
         mock.patch.multiple(
             gateway,
             STORE=store,
@@ -888,6 +944,48 @@ def _observed_refusal_stage(
     )
 
 
+def _observed_refusal_rule_owner(
+    name: str,
+    trace: dict[str, Any],
+    stage: str,
+) -> str:
+    """Derive the first Python check that rejected a refused settle."""
+    if stage == "unmarked":
+        return "marked_row"
+    if stage == "settled":
+        return "fastpath_marked.settle"
+    if stage == "ticketed_row":
+        return "_ticketed_row"
+    if stage == "let_in":
+        return "_let_in"
+    if stage == "intent":
+        return "intent"
+    if stage == "read_row":
+        if not trace.get("hold_marked_raised"):
+            return "_authorization_of"
+        if "not_as_written" not in trace:
+            return "_hold_marked_row"
+        if trace.get("not_admitted_so"):
+            return "not_admitted_so"
+        wrong = trace["not_as_written"]
+        if (
+            trace.get("let_in_as_written_failed")
+            and wrong[:1] == ["candidate_endpoint_ids"]
+            and wrong.count("candidate_endpoint_ids") == 1
+        ):
+            return "_let_in_as_written"
+        if (
+            trace.get("ended_as_written_failed")
+            and wrong[:1] == ["finalization_outcome"]
+            and wrong.count("finalization_outcome") == 1
+        ):
+            return "_ended_as_written"
+        return "_not_as_written"
+    if stage in READ_STAGE_REASONS or stage in ROW_STAGE_REASONS:
+        return stage
+    raise AssertionError(f"{name}: cannot derive Python rule owner for stage {stage!r} (trace={trace})")
+
+
 def _run_case(
     name: str,
     *,
@@ -1005,12 +1103,19 @@ def _run_case(
                 )
             else:
                 raise AssertionError(f"{name}: unrecognized stage {observed_stage!r}")
+            observed_owner = _observed_refusal_rule_owner(name, trace, observed_stage)
+            rule_owner, sep, rule_detail = expect_rule.partition(":")
+            assert sep == ":" and rule_detail, (name, expect_rule)
+            assert rule_owner == observed_owner, (
+                f"{name}: expect_rule {expect_rule!r} names {rule_owner!r}, "
+                f"but Python failed first in {observed_owner!r} (trace={trace})"
+            )
             expect_obj = {
                 "ask": None,
                 "refusal": {
                     "stage": observed_stage,
                     "reason": expect_reason,
-                    "python_rule": expect_rule,
+                    "python_rule": f"{observed_owner}:{rule_detail}",
                     "status_code": status_code,
                 },
             }
@@ -2524,17 +2629,28 @@ def _refused_cases() -> list[dict[str, Any]]:
         ("refuse_custom_model_id_set", {"custom_model_id": "cm-1"}),
         ("refuse_user_provided_model_id_set", {"user_provided_model_id": "upm-1"}),
         ("refuse_video_pricing_snapshot_set", {"video_pricing_snapshot": "{}"}),
-        ("refuse_endpoint_id_mismatch", {"endpoint_id": ALT_ENDPOINT_ID}),
-        (
-            "refuse_candidate_models_length_mismatch",
-            {"candidate_model_ids": [MODEL_ID, ALT_MODEL_ID]},
-        ),
     ):
         refuse(
             case_name,
             db_row=row_with(payload=mut_payload(changes)),
             reason="not_as_written",
             rule=f"not_admitted_so:{case_name}",
+            status=503,
+        )
+    let_in_cases: tuple[tuple[str, str, dict[str, Any]], ...] = (
+        ("refuse_endpoint_id_mismatch", "endpoint_id_mismatch", {"endpoint_id": ALT_ENDPOINT_ID}),
+        (
+            "refuse_candidate_models_length_mismatch",
+            "candidate_models_length_mismatch",
+            {"candidate_model_ids": [MODEL_ID, ALT_MODEL_ID]},
+        ),
+    )
+    for case_name, detail, cand_changes in let_in_cases:
+        refuse(
+            case_name,
+            db_row=row_with(payload=mut_payload(cand_changes)),
+            reason="not_as_written",
+            rule=f"_let_in_as_written:{detail}",
             status=503,
         )
     # First candidate matches model/provider/prepaid so only the per-candidate

@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +31,8 @@ import (
 	"time"
 
 	"cloud.google.com/go/spanner"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/asyncsettle"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/billingv1"
@@ -2591,7 +2594,12 @@ func TestSettleLateRecordLookup(t *testing.T) {
 			// Attempt 1 at once, then flushes 1 to 4.
 			time.Sleep(4 * time.Minute)
 			synctest.Wait()
-			<-runDone
+			select {
+			case <-runDone:
+			default:
+				t.Fatalf("minute worker did not stop on fifth lookup: staged=%d records=%d",
+					h.records.stagedCalls.Load(), h.records.recordCalls.Load())
+			}
 			// Its five tries are spent, so the stop's final lookups make none more.
 			h.edge.WaitSettles(context.Background())
 			diffs := h.linesWith(settleDiffPrefix)
@@ -2633,7 +2641,12 @@ func TestSettleLateRecordLookup(t *testing.T) {
 			h.waitInflight()
 			time.Sleep(4 * time.Minute)
 			synctest.Wait()
-			<-runDone
+			select {
+			case <-runDone:
+			default:
+				t.Fatalf("minute worker did not stop on fifth lookup: staged=%d records=%d",
+					h.records.stagedCalls.Load(), h.records.recordCalls.Load())
+			}
 			// It said nothing, so the stop's final lookups make it again, and then give up.
 			h.edge.WaitSettles(context.Background())
 			diffs := h.linesWith(settleDiffPrefix)
@@ -2643,6 +2656,141 @@ func TestSettleLateRecordLookup(t *testing.T) {
 			if h.records.stagedCalls.Load() != maxRecordDiffTries+1 || h.records.recordCalls.Load() != maxRecordDiffTries {
 				t.Fatalf("calls staged=%d records=%d, want %d and %d", h.records.stagedCalls.Load(),
 					h.records.recordCalls.Load(), maxRecordDiffTries+1, maxRecordDiffTries)
+			}
+		})
+	})
+
+	t.Run("a fifth ReadStaged store error is a try though the stop came after it", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h, _, _ := makeDiffHarness(t, "lease-late-err-staged")
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			h.records.mu.Lock()
+			h.records.stagedHook = func(context.Context, string, []byte) (store.StagedRecord, bool, error) {
+				if h.records.stagedCalls.Load() == maxRecordDiffTries {
+					cancelRun()
+					return store.StagedRecord{}, false, status.Error(codes.Unavailable, "store unavailable")
+				}
+				return store.StagedRecord{}, false, nil
+			}
+			h.records.mu.Unlock()
+			runDone := make(chan struct{})
+			go func() {
+				h.edge.settles.run(runCtx)
+				close(runDone)
+			}()
+			defer func() {
+				cancelRun()
+				<-runDone
+			}()
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			time.Sleep(4 * time.Minute)
+			synctest.Wait()
+			select {
+			case <-runDone:
+			default:
+				t.Fatalf("minute worker did not stop on fifth lookup: staged=%d records=%d",
+					h.records.stagedCalls.Load(), h.records.recordCalls.Load())
+			}
+			// Five tries are spent, so shutdown makes no sixth lookup.
+			h.edge.WaitSettles(context.Background())
+			diffs := h.linesWith(settleDiffPrefix)
+			if len(diffs) != 1 || logFields(diffs[0])["members"] != "unread" {
+				t.Fatalf("diffs=%v, want one members=unread", diffs)
+			}
+			if h.records.stagedCalls.Load() != maxRecordDiffTries || h.records.recordCalls.Load() != maxRecordDiffTries-1 {
+				t.Fatalf("calls staged=%d records=%d, want %d and %d", h.records.stagedCalls.Load(),
+					h.records.recordCalls.Load(), maxRecordDiffTries, maxRecordDiffTries-1)
+			}
+		})
+	})
+
+	t.Run("a fifth ReadLeaseRecords store error is a try though the stop came after it", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h, _, _ := makeDiffHarness(t, "lease-late-err-records")
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			h.records.mu.Lock()
+			h.records.recordsHook = func(context.Context, []string) (map[string]store.LeaseRecord, error) {
+				if h.records.recordCalls.Load() == maxRecordDiffTries {
+					cancelRun()
+					return nil, errors.New("independent store failure")
+				}
+				return map[string]store.LeaseRecord{}, nil
+			}
+			h.records.mu.Unlock()
+			runDone := make(chan struct{})
+			go func() {
+				h.edge.settles.run(runCtx)
+				close(runDone)
+			}()
+			defer func() {
+				cancelRun()
+				<-runDone
+			}()
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			time.Sleep(4 * time.Minute)
+			synctest.Wait()
+			select {
+			case <-runDone:
+			default:
+				t.Fatalf("minute worker did not stop on fifth lookup: staged=%d records=%d",
+					h.records.stagedCalls.Load(), h.records.recordCalls.Load())
+			}
+			// Five tries are spent, so shutdown makes no sixth lookup.
+			h.edge.WaitSettles(context.Background())
+			diffs := h.linesWith(settleDiffPrefix)
+			if len(diffs) != 1 || logFields(diffs[0])["members"] != "unread" {
+				t.Fatalf("diffs=%v, want one members=unread", diffs)
+			}
+			if h.records.stagedCalls.Load() != maxRecordDiffTries || h.records.recordCalls.Load() != maxRecordDiffTries {
+				t.Fatalf("calls staged=%d records=%d, want %d each", h.records.stagedCalls.Load(),
+					h.records.recordCalls.Load(), maxRecordDiffTries)
+			}
+		})
+	})
+
+	t.Run("a fifth gRPC canceled lookup with stopped parent is not a try", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h, _, _ := makeDiffHarness(t, "lease-late-grpc-canceled")
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			h.records.mu.Lock()
+			h.records.recordsHook = func(context.Context, []string) (map[string]store.LeaseRecord, error) {
+				if h.records.recordCalls.Load() == maxRecordDiffTries {
+					cancelRun()
+					return nil, fmt.Errorf("read lease records: %w", status.Error(codes.Canceled, "canceled"))
+				}
+				return map[string]store.LeaseRecord{}, nil
+			}
+			h.records.mu.Unlock()
+			runDone := make(chan struct{})
+			go func() {
+				h.edge.settles.run(runCtx)
+				close(runDone)
+			}()
+			defer func() {
+				cancelRun()
+				<-runDone
+			}()
+			h.post(t, base.Body, nil)
+			h.waitInflight()
+			time.Sleep(4 * time.Minute)
+			synctest.Wait()
+			select {
+			case <-runDone:
+			default:
+				t.Fatalf("minute worker did not stop on fifth lookup: staged=%d records=%d",
+					h.records.stagedCalls.Load(), h.records.recordCalls.Load())
+			}
+			// Interrupted by stop, so shutdown retries once more and then gives up.
+			h.edge.WaitSettles(context.Background())
+			diffs := h.linesWith(settleDiffPrefix)
+			if len(diffs) != 1 || logFields(diffs[0])["members"] != "unread" {
+				t.Fatalf("diffs=%v, want one members=unread", diffs)
+			}
+			if h.records.stagedCalls.Load() != maxRecordDiffTries+1 || h.records.recordCalls.Load() != maxRecordDiffTries+1 {
+				t.Fatalf("calls staged=%d records=%d, want %d each", h.records.stagedCalls.Load(),
+					h.records.recordCalls.Load(), maxRecordDiffTries+1)
 			}
 		})
 	})
@@ -2732,6 +2880,32 @@ func TestSettleLateRecordLookup(t *testing.T) {
 			<-runDone
 		})
 	})
+}
+
+func TestIsContextError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"context canceled", context.Canceled, true},
+		{"context deadline", context.DeadlineExceeded, true},
+		{"wrapped context canceled", fmt.Errorf("read: %w", context.Canceled), true},
+		{"wrapped context deadline", fmt.Errorf("read: %w", context.DeadlineExceeded), true},
+		{"grpc canceled", status.Error(codes.Canceled, "canceled"), true},
+		{"grpc deadline", status.Error(codes.DeadlineExceeded, "deadline"), true},
+		{"wrapped grpc canceled", fmt.Errorf("rpc: %w", status.Error(codes.Canceled, "canceled")), true},
+		{"wrapped grpc deadline", fmt.Errorf("rpc: %w", status.Error(codes.DeadlineExceeded, "deadline")), true},
+		{"grpc unavailable", status.Error(codes.Unavailable, "down"), false},
+		{"grpc internal", status.Error(codes.Internal, "boom"), false},
+		{"plain error", errors.New("boom"), false},
+	}
+	for _, tc := range tests {
+		if got := isContextError(tc.err); got != tc.want {
+			t.Errorf("%s: isContextError(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
+		}
+	}
 }
 
 func TestSettleAnsweringAndEveryWayOut(t *testing.T) {
@@ -3322,15 +3496,9 @@ func TestSettleNoRulesCountedInTotalsWithoutReadingBody(t *testing.T) {
 			req.Header.Set(TokenHeader, token)
 			req.Header.Set(settlementModeHeader, "async-v1")
 
-			respDone := make(chan *http.Response, 1)
+			respDone := make(chan postResult, 1)
 			go func() {
-				resp, err := h.client.Do(req)
-				if err != nil {
-					t.Errorf("%s: client.Do: %v", tc.name, err)
-					respDone <- nil
-					return
-				}
-				respDone <- resp
+				respDone <- h.doRequest(req)
 			}()
 
 			if _, err := pw.Write([]byte("part-one:")); err != nil {
@@ -3338,18 +3506,16 @@ func TestSettleNoRulesCountedInTotalsWithoutReadingBody(t *testing.T) {
 			}
 			// Python must receive part-one before part-two is written, proving
 			// the edge did not read the body.
-			<-gotFirst
+			awaitSignal(t, gotFirst, respDone, tc.name+": Python got the first chunk")
 			if _, err := pw.Write([]byte("part-two")); err != nil {
 				t.Fatal(err)
 			}
 			_ = pw.Close()
 
-			resp := <-respDone
-			if resp == nil || resp.StatusCode != http.StatusOK {
-				t.Fatalf("%s: resp=%v", tc.name, resp)
+			res := <-respDone
+			if res.err != nil || res.resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s: err=%v resp=%v body=%q", tc.name, res.err, res.resp, res.body)
 			}
-			_, _ = io.ReadAll(resp.Body)
-			resp.Body.Close()
 		}
 
 		h.waitInflight()
@@ -3567,15 +3733,9 @@ func TestSettleBusyPassesUnbufferedWithoutLoggingBeforePython(t *testing.T) {
 		req.Header.Set(TokenHeader, token)
 		req.Header.Set(settlementModeHeader, "async-v1")
 
-		respDone := make(chan *http.Response, 1)
+		respDone := make(chan postResult, 1)
 		go func() {
-			resp, err := h.client.Do(req)
-			if err != nil {
-				t.Errorf("client.Do: %v", err)
-				respDone <- nil
-				return
-			}
-			respDone <- resp
+			respDone <- h.doRequest(req)
 		}()
 
 		if _, err := pw.Write([]byte("chunk-1:")); err != nil {
@@ -3583,7 +3743,7 @@ func TestSettleBusyPassesUnbufferedWithoutLoggingBeforePython(t *testing.T) {
 		}
 		// Python receives chunk-1 before chunk-2 is written, proving the edge
 		// passed the request unbuffered without reading the body.
-		<-gotFirst
+		awaitSignal(t, gotFirst, respDone, "Python got the first chunk")
 		if loggedBeforePython {
 			t.Fatal("failed.busy was logged before Python received the request")
 		}
@@ -3592,12 +3752,10 @@ func TestSettleBusyPassesUnbufferedWithoutLoggingBeforePython(t *testing.T) {
 		}
 		_ = pw.Close()
 
-		resp := <-respDone
-		if resp == nil || resp.StatusCode != http.StatusOK {
-			t.Fatalf("busy response: %v", resp)
+		res := <-respDone
+		if res.err != nil || res.resp.StatusCode != http.StatusOK {
+			t.Fatalf("busy response: err=%v resp=%v body=%q", res.err, res.resp, res.body)
 		}
-		_, _ = io.ReadAll(resp.Body)
-		resp.Body.Close()
 
 		// An oversized busy body also passes unbuffered as failed.busy, not failed.body.
 		h.setPythonStream(func(w http.ResponseWriter, r *http.Request) {
@@ -4126,7 +4284,7 @@ func TestSettleChecksPolicyAndSnapshotExpiryAfterBodyArrives(t *testing.T) {
 					if answering {
 						synctest.Wait()
 					} else {
-						<-gotFirst
+						awaitSignal(t, gotFirst, done, "Python got the first chunk")
 					}
 
 					// Last body byte arrives 100 ms after expiry.
@@ -4354,7 +4512,7 @@ func TestSettleSlotHeldUntilForwardFinishes(t *testing.T) {
 			go func() {
 				bigDone <- h.tryPost(strings.Repeat("x", maxBody+5), nil)
 			}()
-			<-pyGotFirst
+			awaitSignal(t, pyGotFirst, bigDone, "Python got the first bytes")
 
 			// Request 2 must acquire the single slot and compare same while the
 			// declared over-limit request is still streaming to upstream.
@@ -4429,7 +4587,7 @@ func TestSettleComparisonStreamsBodyAndLogsOverLimitAfterUpstream(t *testing.T) 
 			}
 			// Upstream must signal receipt of the first chunk before the second
 			// chunk is written.
-			<-gotFirst
+			awaitSignal(t, gotFirst, done, "Python got the first chunk")
 			if _, err := pw.Write([]byte(base.Body[mid:])); err != nil {
 				t.Fatal(err)
 			}
@@ -4726,6 +4884,8 @@ func TestSettleApartLineDoesNotHoldTheAnswer(t *testing.T) {
 	base := settleVectorNamed(t, "chat_stream_minimal")
 	bubble.Test(t, func(t *testing.T) {
 		journal := make(chan struct{})
+		releaseJournal := sync.OnceFunc(func() { close(journal) })
+		defer releaseJournal()
 		h := newSettleHarness(t, base, func(cfg *Config) {
 			write := cfg.Logf
 			cfg.Logf = func(format string, args ...any) {
@@ -4778,7 +4938,7 @@ func TestSettleApartLineDoesNotHoldTheAnswer(t *testing.T) {
 			t.Fatal("the stop returned with a line still waiting for the journal")
 		default:
 		}
-		close(journal)
+		releaseJournal()
 		<-stopped
 		var order []string
 		for _, l := range h.logs.with("fastpath") {
@@ -4799,6 +4959,8 @@ func TestSettleApartLineDoesNotHoldTheAnswer(t *testing.T) {
 func TestSettleApartLinesWaitInOrderAndAreBounded(t *testing.T) {
 	bubble.Test(t, func(t *testing.T) {
 		journal := make(chan struct{})
+		releaseJournal := sync.OnceFunc(func() { close(journal) })
+		defer releaseJournal()
 		logs := &logLines{}
 		s, err := newSettles(SettleConfig{}, time.Now, func(format string, args ...any) {
 			<-journal
@@ -4819,7 +4981,7 @@ func TestSettleApartLinesWaitInOrderAndAreBounded(t *testing.T) {
 		for range maxSettleApartQueued + past {
 			end()
 		}
-		close(journal)
+		releaseJournal()
 		s.waitAparts()
 		lines := logs.with("fastpath.settle_apart ")
 		if len(lines) != 1+maxSettleApartQueued {
@@ -4832,6 +4994,179 @@ func TestSettleApartLinesWaitInOrderAndAreBounded(t *testing.T) {
 		}
 		if got := s.totals["failed.busy"]; got != 1+maxSettleApartQueued+past {
 			t.Fatalf("totals counted %d, want every settle", got)
+		}
+	})
+}
+
+// TestSettleApartConcurrentFinishesQueueInNumberOrder verifies that concurrent
+// apart finishes enter the apart queue in their numbers' order.
+func TestSettleApartConcurrentFinishesQueueInNumberOrder(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		journal := make(chan struct{})
+		releaseJournal := sync.OnceFunc(func() { close(journal) })
+		defer releaseJournal()
+
+		logs := &logLines{}
+		s, err := newSettles(SettleConfig{}, time.Now, func(format string, args ...any) {
+			<-journal
+			logs.logf(format, args...)
+		}, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Hold line 1 in the writer so subsequent finishes stay in apartQueue.
+		req0 := s.beginRequest()
+		req0.finish("gwa-0", "failed.busy")
+		s.inflight.Done()
+		synctest.Wait()
+
+		startSecond := make(chan struct{})
+		secondDone := make(chan struct{})
+		var paused atomic.Bool
+		s.beforeApart = func() {
+			if !paused.CompareAndSwap(false, true) {
+				return
+			}
+			close(startSecond)
+			if s.mu.TryLock() {
+				s.mu.Unlock()
+				<-secondDone
+			} else {
+				runtime.Gosched()
+			}
+		}
+
+		req1 := s.beginRequest()
+		req2 := s.beginRequest()
+		go func() {
+			<-startSecond
+			req2.finish("gwa-2", "failed.busy")
+			s.inflight.Done()
+			close(secondDone)
+		}()
+		synctest.Wait()
+
+		req1.finish("gwa-1", "failed.busy")
+		s.inflight.Done()
+		<-secondDone
+
+		s.beforeApart = nil
+		const burst = 16
+		var wg sync.WaitGroup
+		for i := range burst {
+			req := s.beginRequest()
+			authID := fmt.Sprintf("gwa-burst-%d", i)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				req.finish(authID, "failed.busy")
+				s.inflight.Done()
+			}()
+		}
+		wg.Wait()
+
+		releaseJournal()
+		s.waitAparts()
+
+		lines := logs.with("fastpath.settle_apart ")
+		wantCount := 1 + 2 + burst
+		if len(lines) != wantCount {
+			t.Fatalf("%d lines, want %d", len(lines), wantCount)
+		}
+		for i, l := range lines {
+			if n := logFields(l)["number"]; n != strconv.Itoa(i+1) {
+				t.Fatalf("line %d has number %s, want %d (%s)", i, n, i+1, l)
+			}
+		}
+		if got := logFields(lines[1])["authorization_id"]; got != "gwa-1" {
+			t.Fatalf("line 1 authorization_id=%s, want gwa-1", got)
+		}
+		if got := logFields(lines[2])["authorization_id"]; got != "gwa-2" {
+			t.Fatalf("line 2 authorization_id=%s, want gwa-2", got)
+		}
+	})
+}
+
+// TestSettleApartFullQueueDropsHigherNumber verifies that when one slot remains
+// in apartQueue and two finishes run concurrently, the lower number takes the
+// slot and the higher number is left out.
+func TestSettleApartFullQueueDropsHigherNumber(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		journal := make(chan struct{})
+		releaseJournal := sync.OnceFunc(func() { close(journal) })
+		defer releaseJournal()
+
+		logs := &logLines{}
+		s, err := newSettles(SettleConfig{}, time.Now, func(format string, args ...any) {
+			<-journal
+			logs.logf(format, args...)
+		}, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		end := func(authID string) {
+			req := s.beginRequest()
+			req.finish(authID, "failed.busy")
+			s.inflight.Done()
+		}
+		// Hold line 1 in the writer, then fill all but one queue slot.
+		end("gwa-0")
+		synctest.Wait()
+		for range maxSettleApartQueued - 1 {
+			end("gwa-fill")
+		}
+
+		startSecond := make(chan struct{})
+		secondDone := make(chan struct{})
+		var paused atomic.Bool
+		s.beforeApart = func() {
+			if !paused.CompareAndSwap(false, true) {
+				return
+			}
+			close(startSecond)
+			if s.mu.TryLock() {
+				s.mu.Unlock()
+				<-secondDone
+			} else {
+				runtime.Gosched()
+			}
+		}
+
+		req1 := s.beginRequest()
+		req2 := s.beginRequest()
+		go func() {
+			<-startSecond
+			req2.finish("gwa-high", "failed.busy")
+			s.inflight.Done()
+			close(secondDone)
+		}()
+		synctest.Wait()
+
+		req1.finish("gwa-low", "failed.busy")
+		s.inflight.Done()
+		<-secondDone
+
+		releaseJournal()
+		s.waitAparts()
+
+		lines := logs.with("fastpath.settle_apart ")
+		wantQueued := 1 + maxSettleApartQueued
+		if len(lines) != wantQueued {
+			t.Fatalf("%d lines, want %d", len(lines), wantQueued)
+		}
+		for i, l := range lines {
+			if n := logFields(l)["number"]; n != strconv.Itoa(i+1) {
+				t.Fatalf("line %d has number %s, want %d (%s)", i, n, i+1, l)
+			}
+		}
+		last := logFields(lines[len(lines)-1])
+		if last["number"] != strconv.Itoa(wantQueued) || last["authorization_id"] != "gwa-low" {
+			t.Fatalf("last queued line=%v, want number=%d authorization_id=gwa-low", last, wantQueued)
+		}
+		if got := s.totals["failed.busy"]; got != int64(wantQueued+1) {
+			t.Fatalf("totals counted %d, want %d", got, wantQueued+1)
 		}
 	})
 }

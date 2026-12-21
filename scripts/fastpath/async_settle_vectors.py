@@ -1325,33 +1325,90 @@ def cases() -> list[dict[str, Any]]:
     ))
 
     # Overflow in tokens * rate during pricing.
-    overflow_cand = _candidate("openai/overflow@openai/prepaid", "openai", "openai/overflow", _rates(2, 0, 0, 0))
+    # The terminal carries exact usage and exact-arithmetic charge so only the
+    # multiplication overflow refuses it; the sibling carries the same input at
+    # rate 0 (rate 1 still overflows MAX_INT + 500_000 in rounding) and is
+    # accepted by both sides.
+    mul_ovf_rate = 2
+    mul_ovf_charge = (MAX_INT * mul_ovf_rate + 500_000) // 1_000_000
+    overflow_cand = _candidate(
+        "openai/overflow@openai/prepaid", "openai", "openai/overflow",
+        _rates(mul_ovf_rate, 0, 0, 0),
+    )
     overflow_body, _ = _build_good_parts(
         candidates=[overflow_cand],
         raw_usage={"input_tokens": 1, "output_tokens": 0,
                    "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
     )
+    mul_ovf_body = _set_member(overflow_body, ("raw_usage", "input_tokens"), MAX_INT)
+    mul_ovf_body = _set_member(mul_ovf_body, ("terminal", "usage", "uncached_input_tokens"), MAX_INT)
+    mul_ovf_body = _set_member(mul_ovf_body, ("terminal", "usage", "total_prompt_tokens"), MAX_INT)
+    mul_ovf_body = _set_member(mul_ovf_body, ("terminal", "charge_micro"), mul_ovf_charge)
     add(_record_case(
         "refuse_price_overflow",
-        _encode(_set_member(overflow_body, ("raw_usage", "input_tokens"), MAX_INT)),
+        _encode(mul_ovf_body),
         good_rules, BASE_NOW, expect_refused="price",
     ))
 
-    # Exact rounding-addition overflow boundary beside int64_max_rate_and_min_times:
+    mul_ok_rate = 0
+    mul_ok_charge = (MAX_INT * mul_ok_rate + 500_000) // 1_000_000
+    mul_ok_cand = _candidate(
+        "openai/overflow@openai/prepaid", "openai", "openai/overflow",
+        _rates(mul_ok_rate, 0, 0, 0),
+    )
+    mul_ok_body, _ = _build_good_parts(
+        candidates=[mul_ok_cand],
+        raw_usage={"input_tokens": MAX_INT, "output_tokens": 0,
+                   "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
+    )
+    assert mul_ok_body["terminal"]["charge_micro"] == mul_ok_charge
+    add(_record_case(
+        "price_no_overflow",
+        _encode(mul_ok_body),
+        good_rules, BASE_NOW,
+    ))
+
+    # Exact rounding-addition overflow boundary:
     # 1 * (MAX_INT - 500_000 + 1) fits in int64, then + 500_000 overflows by 1.
+    # The terminal carries exact usage and exact-arithmetic charge so only the
+    # overflow rejects it; the sibling one rate lower is accepted by both sides.
+    round_ovf_rate = MAX_INT - 500_000 + 1
+    round_ovf_charge = (1 * round_ovf_rate + 500_000) // 1_000_000
     round_cand = _candidate(
         "openai/roundovf@openai/prepaid", "openai", "openai/roundovf",
-        _rates(MAX_INT - 500_000 + 1, 0, 0, 0),
+        _rates(round_ovf_rate, 0, 0, 0),
     )
     round_body, _ = _build_good_parts(
         candidates=[round_cand],
         raw_usage={"input_tokens": 0, "output_tokens": 0,
                    "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
     )
+    round_ovf_body = _set_member(round_body, ("raw_usage", "input_tokens"), 1)
+    round_ovf_body = _set_member(round_ovf_body, ("terminal", "usage", "uncached_input_tokens"), 1)
+    round_ovf_body = _set_member(round_ovf_body, ("terminal", "usage", "total_prompt_tokens"), 1)
+    round_ovf_body = _set_member(round_ovf_body, ("terminal", "charge_micro"), round_ovf_charge)
     add(_record_case(
         "refuse_price_rounding_overflow",
-        _encode(_set_member(round_body, ("raw_usage", "input_tokens"), 1)),
+        _encode(round_ovf_body),
         good_rules, BASE_NOW, expect_refused="price",
+    ))
+
+    round_ok_rate = round_ovf_rate - 1
+    round_ok_charge = (1 * round_ok_rate + 500_000) // 1_000_000
+    round_ok_cand = _candidate(
+        "openai/roundovf@openai/prepaid", "openai", "openai/roundovf",
+        _rates(round_ok_rate, 0, 0, 0),
+    )
+    round_ok_body, _ = _build_good_parts(
+        candidates=[round_ok_cand],
+        raw_usage={"input_tokens": 1, "output_tokens": 0,
+                   "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
+    )
+    assert round_ok_body["terminal"]["charge_micro"] == round_ok_charge
+    add(_record_case(
+        "price_rounding_no_overflow",
+        _encode(round_ok_body),
+        good_rules, BASE_NOW,
     ))
 
     # 9l. Usage refusals (usage).
