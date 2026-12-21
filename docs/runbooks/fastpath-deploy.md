@@ -1048,55 +1048,6 @@ same refusal. So a new flag lands with or after the pin of a release that
 takes it, never before: `tests/test_fastpath_p1.py` holds the unit's flags
 to the command of the release `infra/fastpath.tf` pins.
 
-A node keeps the startup script that it was made with, so a new flag reaches the
-fleet by new nodes alone.
-
-**`-write-settles`, from 19 and 20 on.** A node without it finishes a pack as it
-always did, and knows nothing of `tr_lease_quarantine`. If a node with it kept a
-settle there and stopped before it told of it, and one without it then finished
-the pack, no alert says so. So the two kinds do not part unread. Whichever pair
-goes, 17 and 18 going forward or 19 and 20 going back:
-
-1. The pair that stays serves first, both of it: `fastpathctl node ADDRESS` says
-   `"State": "serving"` and `"Live": true`, the balancer says `HEALTHY`, and the
-   process runs the release expected of it, read as "Taking a pinned release", 3,
-   reads it. Going back once 17 and 18 were stopped, that is to start them
-   (`sudo systemctl start fastpath`) and to check all of this before 19 or 20 is
-   touched: their metadata names the new release, so the binary on their disk is
-   the old one only while neither was reset or booted.
-2. Each of the pair that goes, one at a time: mark it leaving and wait for its
-   leases, for the balancer to say `UNHEALTHY` and for 24 s more, as above. Only
-   then stop its process, `sudo systemctl stop fastpath`, and write down the time.
-   `fastpathctl node` exiting 0 is not enough: a node that is leaving still passes
-   requests on, and finishes packs until its process ends.
-3. Ten minutes after the second was stopped, by when a sweep that began beside it
-   and a write that it left behind are over, read the table from its beginning, in
-   pages on its primary key, from `""` on, until one has fewer than a hundred rows:
-
-   ```sql
-   SELECT authorization_id, reason, quarantined_at FROM tr_lease_quarantine
-   WHERE authorization_id > @after ORDER BY authorization_id LIMIT 100
-   ```
-
-   Nothing writes the table before the first node with the flag, so every row is
-   of this time. Do with each what its `settle_quarantined` would have said
-   (`fastpath-alerts.md`).
-4. Remove the pair that went: its groups from the backend
-   (`local.fastpath_edge_retiring`), then its instances, by hand, as "For each node
-   replaced" does. Going back that is the change that made 19 and 20, taken out.
-5. A stopped node starts its unit again at a boot. So once the instances are gone,
-   see that neither ran after the time written down in 2:
-
-   ```bash
-   gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND labels."compute.googleapis.com/resource_name"="NODE" AND timestamp>="STOPPED_AT"' \
-     --project=quill-cloud-proxy --limit=5 --format='value(timestamp,jsonPayload.MESSAGE)'
-   ```
-
-   If either did, read the table again from its beginning: nothing of that pair can
-   write or finish a pack any more.
-
-The replacement is complete only then, and so is the way back.
-
 ## Turning the record comparer on
 
 The record comparer (`docs/design/fast-admission-terminals.md` section 8, step
