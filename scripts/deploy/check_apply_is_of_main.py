@@ -179,8 +179,9 @@ def what_now(repository: str, commit: str) -> str:
         "This plan is not applied, and this run starts no other.\n"
         f"{OWN_RUN} That commit is {commit}, by main as this run fetched it. Its run, and how it ended:\n"
         f"  {its_run(repository, commit)}\n"
-        "If that run ended in success, nothing is left to do. If it has not ended, or none is listed, look "
-        "again later. If it ended otherwise, start it again, which restricts it as that commit's title did:\n"
+        "If that run ended in success, what main had at these paths when this was printed is applied. If it has "
+        "not ended, or none is listed, look again later. If it ended otherwise, start it again, which restricts "
+        "it as that commit's title did:\n"
         f"  {again(repository)}\n"
         "A run that is started again asks this again: where main has changed these paths once more by then, it "
         "is refused as this run was, and names the commit whose run is main's own. Where no run is listed for "
@@ -196,8 +197,7 @@ def what_unread(repository: str) -> str:
         f"{OWN_RUN} Which commit that is was not read here. Once main can be read, start this run again, by "
         'its id or by "Re-run all jobs" on its page:\n'
         f"  {again(repository)}\n"
-        "It asks this again: it is let through if it is main's own run, and if not it is refused and names the "
-        "commit whose run is. Start no other run again for this."
+        "It asks this again then. Start no other run again for this."
     )
 
 
@@ -205,8 +205,8 @@ def what_not_mains() -> str:
     """What a person does after a run of a commit that main does not have, which no run of it mends."""
     return (
         "This plan is not applied, and this run starts no other.\n"
-        "No run of this commit applies what main has, however often it is started. What main has is applied by "
-        "the next push to main that changes these paths, or by a dispatch by hand, as infra/README.md says."
+        "No run of this commit applies what main has, however often it is started. That is for a run of main's "
+        "own: a later push's that changes these paths, or a dispatch by hand, as infra/README.md says."
     )
 
 
