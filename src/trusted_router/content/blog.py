@@ -74,6 +74,13 @@ BLOG_POSTS: tuple[BlogPost, ...] = (
 <p>Paper B. Half the flowers on each urban tree were open by April 15. No rural trees were surveyed.</p>
 <p>For each paper, quote the flowering measure, list the sites and calculate the urban versus rural difference where possible. Can we average the two estimates?</p></blockquote>
 <p>Paper A reports first flowering four days earlier in the city. Paper B has no rural comparison and uses a different measure. Only one paper supplies an estimate. Watch for an answer that subtracts April 6 from April 15. That nine-day gap compares different observations across papers.</p>
+<h2>How to check AI citations in a biology literature review</h2>
+<p>Give each claim its own row in your evidence sheet. Record the paper ID, a passage you can find in the original, the comparison group and any calculation you made. In the flowering example, the two rows should look like this.</p>
+<ul>
+<li><strong>Paper A, calculated result.</strong> “April 6 in the city and April 10 outside it” supports a four-day difference. Mark four days as your calculation so a reader can distinguish it from a direct quote.</li>
+<li><strong>Paper B, missing comparison.</strong> “No rural trees were surveyed” explains the empty cell. Enter “unavailable” for the difference. A zero would imply the researchers measured both groups and found identical dates.</li>
+</ul>
+<p>Now hide the summaries and give the evidence sheet to a colleague. Can they reconstruct the conclusion from the quoted passages? If they need a figure, caption or methods section, mark that row for full-text review.</p>
 <h2>What about uncensored AI models for research?</h2>
 <p>“Uncensored” describes how a model tends to respond. It tells you little about its ability to read a figure or preserve a citation. Include the same two excerpts in your <a href="/blog/claude-alternatives-llm-research">LLM evaluation</a> and score the evidence separately from willingness to answer. Use public material for the trial. Keep unpublished work in systems your institution has approved.</p>
 """,
@@ -103,6 +110,9 @@ BLOG_POSTS: tuple[BlogPost, ...] = (
 <p>Try the three records in <a href="/chat">Chat</a> with the bird-count criteria above. Then delete “only” from record C. The sentence now leaves room for other settings. A careful reader will flag it for review.</p>
 <h2>How many relevant papers did the model miss?</h2>
 <p>Test against a set your team has screened independently. If reviewers retained 20 records and the model sent 18 of those to either include or unclear, its screening recall was 18 divided by 20, or 90%. Read the two missed records together. A recurring omission can reveal a definition your team needs to clarify.</p>
+<h2>How much reading time does AI screening save?</h2>
+<p>Suppose the 20 relevant papers came from 100 abstracts. One model sends 60 records to review, including 18 relevant papers. Another sends 80, including all 20. The second model adds 20 reads and recovers two papers. At two minutes per abstract, that is 40 extra minutes for the pair. These are example numbers you can replace with your own.</p>
+<p>Check proposed exclusions separately. If you read 10 of the first model’s 40 proposed exclusions as an audit, you have read 70 abstracts in total. The gross saving falls from 80 minutes to 60 before setup and corrections. You can only compute recall for the entire set if you know which records were relevant across all 100.</p>
 <p>Also count the rows that still need human review. A model that labels everything unclear retains every paper but saves little time. Compare both measures when <a href="/blog/claude-alternatives-biology-research">choosing a biology research assistant</a>. Use the <a href="/blog/claude-alternatives-llm-research">model comparison scorecard</a> to track errors and cost across runs.</p>
 """,
     ),
@@ -132,6 +142,14 @@ BLOG_POSTS: tuple[BlogPost, ...] = (
 <li><strong>Cost per correct result.</strong> At hypothetical total charges of $0.28 for A and $0.45 for B, each correct result cost two cents for A and three cents for B.</li>
 </ul>
 <p>Model B produced one extra correct answer. Model A cost less per correct result. With only 20 cases, repeat the comparison on fresh examples before choosing a default.</p>
+<h2>How to calculate LLM refusal rate in a spreadsheet</h2>
+<p>Use one sheet per model with one row per attempt. Put the case ID in column A, the outcome in B and the billed cost in C. Use exactly four labels in B, spelled <code>correct</code>, <code>incorrect</code>, <code>refusal</code> and <code>request error</code>. For 20 completed rows below a header, use these formulas in separate cells.</p>
+<ul>
+<li><strong>Refusal rate among responses</strong> — <code>=COUNTIF(B2:B21,"refusal")/(20-COUNTIF(B2:B21,"request error"))</code></li>
+<li><strong>Accuracy across attempts</strong> — <code>=COUNTIF(B2:B21,"correct")/20</code></li>
+<li><strong>Cost per correct answer</strong> — <code>=SUM(C2:C21)/COUNTIF(B2:B21,"correct")</code></li>
+</ul>
+<p>Format the first two cells as percentages. If every request failed, the refusal rate is undefined. If no answer was correct, report the total spend and zero correct answers. Keep missing charges blank and flag the cost comparison as incomplete until you have them.</p>
 <h2>Make the comparison reproducible</h2>
 <p>Save the prompt, answer key, model ID, provider, date, sampling settings, retry policy and billed cost for every attempt. Blind reviewers to model names. For a domain-specific test, add the <a href="/blog/claude-alternatives-biology-research">flowering-date exercise</a> and the <a href="/blog/ai-pubmed-abstract-screening">abstract screening cases</a>. Keep a separate set of examples that nobody uses while revising the rubric.</p>
 """,

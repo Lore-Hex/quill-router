@@ -1,51 +1,66 @@
 {% extends "public/_base.html" %}
 {% block body %}
-<section class="marketing-split" aria-label="AWS Bedrock alternative">
+{% set options = [
+  ("Amazon Bedrock", "Existing AWS workloads", "IAM or a Bedrock API key", "Check regional model quotas and compare on-demand rates with provisioned throughput.", "Keep Converse or InvokeModel and the existing AWS request signing flow."),
+  ("Google Vertex AI", "Teams running Gemini on Google Cloud", "Google Cloud credentials", "Check the model’s region, consumption pricing and available capacity.", "Map the model and location, then test tool calls and output limits."),
+  ("Azure OpenAI", "Teams managing deployments in Azure", "Microsoft Entra ID or a key", "Check quota by deployment and region. Price the deployment type you plan to use.", "Map the deployment name and endpoint. Confirm the API version your client expects."),
+  ("Direct model API", "A single publisher and model family", "Publisher credentials", "Check the account rate tier, cached input discounts and output price.", "Translate messages into the publisher’s format and handle rate limits in your app."),
+  ("TrustedRouter", "One client across several providers", "TrustedRouter API key", "Compare provider rates and check which routes qualify for your privacy requirements.", "Set the base URL and model ID in an OpenAI client. Translate native Bedrock requests first.")
+] %}
+<section class="panel" aria-labelledby="bedrock-choices">
+  <div class="panel-head"><h2 id="bedrock-choices">Which Bedrock alternative fits your workload?</h2></div>
+  <div class="panel-body">
+    <p>Choose <a href="/vertex-ai-alternative">Vertex AI</a> for a Gemini deployment on Google Cloud or <a href="/azure-openai-alternative">Azure OpenAI</a> for an Azure-managed deployment. A direct API keeps a single-model application simple. For several model families with provider fallback, compare <a href="/choose">TrustedRouter routes</a>. Keep Bedrock in the comparison if you depend on AWS private endpoints.</p>
+    <div class="model-table-wrap">
+      <table data-reference-table aria-label="LLM inference platforms compared with Amazon Bedrock">
+        <thead><tr><th>Platform</th><th>Best fit</th><th>Authentication</th><th>Pricing and quotas</th><th>Migration</th></tr></thead>
+        <tbody>{% for row in options %}<tr>{% for cell in row %}<td>{{ cell }}</td>{% endfor %}</tr>{% endfor %}</tbody>
+      </table>
+    </div>
+  </div>
+</section>
+<section class="marketing-split" aria-label="AWS Bedrock migration">
   <div class="marketing-copy">
-    <span class="eyebrow">AWS Bedrock alternative</span>
-    <h2>Which Bedrock alternative fits your inference workload?</h2>
-    <ul>
-      <li><a href="/vertex-ai-alternative">Google Vertex AI</a> fits teams that already manage application identity and infrastructure in Google Cloud. Check that the model and region you need are available together.</li>
-      <li><a href="/azure-openai-alternative">Azure OpenAI</a> fits teams deploying OpenAI models with Azure identity and regional deployments. Check quota for the specific deployment before moving traffic.</li>
-      <li>A model developer’s direct API is worth comparing when one model handles the workload. Check its rate limits against your busiest hour and decide how your app should handle an outage.</li>
-      <li>TrustedRouter fits teams that want one OpenAI-compatible client across providers. Compare eligible routes for your model, then test latency and fallback with your own requests.</li>
-    </ul>
-    <p>TrustedRouter is an OpenAI-compatible API in front of <a href="/choose">{{ public_catalog_claim() }}</a> across 100+ providers: Claude, plus GPT, Gemini, DeepSeek, Kimi, Qwen, and GLM. When a provider is down, the gateway rolls traffic over automatically. The prompt path runs inside a hardware-attested confidential-compute gateway whose source is open and whose image digest is published, so you can verify what code touches your prompts.</p>
-    <p><a class="btn primary" href="/chat">Open the playground</a> <a class="btn" href="/security">Check the attestation</a></p>
+    <h2>How to migrate a Bedrock Converse request</h2>
+    <p>Take one saved test case. If you use <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html">Bedrock Converse ↗</a>, replace the AWS client with an OpenAI client. Use a TrustedRouter key instead of the <a href="https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html">Bedrock credential ↗</a>.</p>
+    <p>Map <code>modelId</code> to a <a href="/models">catalog model ID</a>. For a plain text turn, move the text in <code>content[0].text</code> into the message’s <code>content</code>. Map <code>inferenceConfig.maxTokens</code> to <code>max_tokens</code> for the example below.</p>
+    <p>Test streaming, tool results and guardrails independently. A successful text response only verifies the text path. Keep your existing deployment available until the replacement passes the same checks.</p>
+    <p><a class="btn primary" href="/docs/simple-start">Run your first request</a> <a class="btn" href="/pricing">Compare API rates</a></p>
   </div>
   <div class="copy-terminal">
     <div class="code-head"><span>migrate.py</span><span>Python</span></div>
-    <pre><code>from openai import OpenAI
+    <pre><code>import os
+from openai import OpenAI
 
 client = OpenAI(
     base_url="{{ api_base_url }}",
-    api_key=TR_API_KEY,
+    api_key=os.environ["TRUSTEDROUTER_API_KEY"],
 )
 
-resp = client.chat.completions.create(
-    model="trustedrouter/auto",
+response = client.chat.completions.create(
+    model="deepseek/deepseek-v4.1-flash",
     messages=[{"role": "user",
-               "content": "Classify this claims document."}],
-)</code></pre>
+               "content": "Summarize: The train arrives at noon."}],
+    max_tokens=64,
+)
+print(response.choices[0].message.content)</code></pre>
+  </div>
+</section>
+<section class="panel" aria-label="Inference costs">
+  <div class="panel-head"><h2>How much would 10,000 requests cost?</h2></div>
+  <div class="panel-body">
+    <p>At 1,500 uncached input tokens and 300 output tokens per request, you would buy 15 million input tokens and 3 million output tokens. At illustrative rates of $1 and $4 per million respectively, the total is $27. Substitute your actual rates for the same model, region and capacity plan.</p>
+    <p>Compare the cost per successful response during your busiest hour. Include retries, unused reserved capacity and any difference in cache hits. Check <a href="/llm-provider-latency-benchmarks">provider latency</a> against the deadline your users experience.</p>
   </div>
 </section>
 <section class="marketing-grid three">
-  <div class="marketing-card"><span class="card-label">Throughput</span><h3>Route around the quota wall</h3><p>One key fronts {{ public_catalog_claim() }} with automatic rollover when a provider is down. Meta-routes decide per request: trustedrouter/auto for best fit, trustedrouter/fast for latency, trustedrouter/cheap for the cheapest capable route. <code>trustedrouter/frontier</code>, <code>trustedrouter/advanced</code>, <code>trustedrouter/professional</code>, and <code>trustedrouter/efficient</code> use fixed ordered pools with no synthesis or implicit privacy floor. A document-processing company scaled from zero to over a billion tokens per week through the attested gateway within three weeks of onboarding. Measured latency from real routed requests: <a href="/llm-provider-latency-benchmarks">benchmarks</a>.</p></div>
-  <div class="marketing-card"><span class="card-label">Verification</span><h3>Attestation beats a privacy policy</h3><p>Bedrock's privacy case rests on the AWS account boundary. TrustedRouter's rests on hardware: curl the attestation endpoint with a nonce and get back a JWT signed by the CPU vendor's root key, bound to your live TLS session, with an image digest that matches the published artifact. {{ content_handling_claim }} Details at <a href="/security">security</a> and <a href="/security">confidential computing</a>.</p></div>
-  <div class="marketing-card"><span class="card-label">Compliance</span><h3>Documentation your auditors can assess</h3><p>TrustedRouter does not claim SOC 2 or HIPAA certification. It offers verifiable architecture plus readiness documentation your compliance team can assess: <a href="/legal/soc2-readiness">SOC 2 readiness</a>, <a href="/legal/hipaa-readiness">HIPAA readiness</a>, a <a href="/legal/dpa">DPA</a>, a <a href="/legal/baa">BAA</a>, and a <a href="/legal/subprocessors">subprocessor list</a>. Per-route tiers add Zero-Data-Retention or full TEE isolation. Healthcare workloads: <a href="/legal/hipaa-readiness">HIPAA LLM API</a>.</p></div>
-</section>
-<section class="compare-matrix" aria-label="Amazon Bedrock vs TrustedRouter">
-  <div class="matrix-row matrix-head"><span></span><strong>Amazon Bedrock</strong><strong>TrustedRouter</strong></div>
-  <div class="matrix-row"><span>Privacy model</span><span>Data stays in your AWS account; trust rests on AWS controls</span><span>Hardware-attested TEE; open-source gateway you verify live, per session</span></div>
-  <div class="matrix-row"><span>Quotas</span><span>Per-model, per-region limits; Provisioned Throughput sells committed capacity</span><span>100+ providers behind one API; automatic rollover when a provider is down</span></div>
-  <div class="matrix-row"><span>Model catalog</span><span>Curated set including Claude, on AWS's release schedule</span><span>{{ public_catalog_claim() }}: Claude, GPT, Gemini, DeepSeek, Kimi, Qwen, GLM, MiniMax</span></div>
-  <div class="matrix-row"><span>Network</span><span>VPC endpoints and PrivateLink inside AWS</span><span>No PrivateLink equivalent; public endpoint, attestation bound to each TLS session</span></div>
-  <div class="matrix-row"><span>Procurement</span><span>Spend draws down AWS commitments (EDP)</span><span>Prepaid credits, BYOK, or x402 crypto pay-per-request</span></div>
-  <div class="matrix-row"><span>Pricing</span><span>On-demand and provisioned pricing in your AWS bill</span><span>Per-model pricing, thin markup over provider list prices</span></div>
+  <div class="marketing-card"><h3>Plan for provider limits</h3><p>With {{ public_catalog_claim() }} across 100+ providers, the available capacity depends on the model you choose. Check that a second provider can serve the same context length and features before relying on fallback.</p></div>
+  <div class="marketing-card"><h3>Verify the gateway</h3><p>Use the <a href="/security">attestation guide</a> to check the running gateway against its published image digest. Check the selected provider separately for retention and compute requirements.</p></div>
+  <div class="marketing-card"><h3>Review data handling</h3><p>{{ content_handling_claim }} For a procurement review, start with the <a href="/legal/dpa">DPA</a>, <a href="/legal/baa">BAA</a> and <a href="/legal/subprocessors">subprocessor list</a>.</p></div>
 </section>
 <section class="quote-feature">
-  <div><span class="eyebrow">Migration</span><h2>Change the base URL. Keep everything else.</h2></div>
-  <div><p>Point your existing OpenAI SDK at {{ api_base_url }} and keep your code, model ids, and tooling. Per-model pricing is published at <a href="/pricing">pricing</a>: a thin markup over provider list prices. Pay with prepaid credits, bring your own provider keys, or sign in with MetaMask and pay per request with x402. An EU gateway with EU-focused routing is at <a href="/eu">/eu</a>; the smart-cheap-fast chooser is at <a href="/choose">choose</a>.</p>
-  <p>Two things Bedrock does that TrustedRouter does not: private network paths through VPC and PrivateLink, and spend that draws down an AWS EDP commitment. If those anchor your architecture, Bedrock keeps that advantage. If you need high-volume inference with a privacy story your own team can verify from the outside, run the attestation check before you send a single prompt. Privacy you can check beats privacy you're promised.</p></div>
+  <div><h2>When should you stay on Bedrock?</h2></div>
+  <div><p>If your application requires AWS PrivateLink or your procurement team must use an AWS commitment, confirm the network path and contract terms first. A public API endpoint changes that architecture.</p>
+  <p>For a hybrid deployment, keep AWS-dependent traffic in place and evaluate a separate workload on TrustedRouter. Compare one named model first, then test <a href="/llm-failover">provider fallback</a> with the same timeout and privacy requirements.</p></div>
 </section>
 {% endblock %}

@@ -4981,10 +4981,32 @@ def test_nothing_is_counted_between_a_lines_time_and_its_totals(
         held.append(rules._lock.locked())
         return 1_788_307_200_123_456_789
 
+    class CountsAsItIsLetGo:
+        """The totals' lock, with one more counted the moment it is first let go."""
+
+        def __init__(self) -> None:
+            self.lock, self.counted = threading.Lock(), False
+
+        def __enter__(self) -> None:
+            self.lock.acquire()
+
+        def __exit__(self, *_exc: object) -> None:
+            self.lock.release()
+            if not self.counted:
+                self.counted = True
+                rules.add("failed")
+
+        def locked(self) -> bool:
+            return self.lock.locked()
+
     monkeypatch.setattr(shape_counts.time, "time_ns", now)
+    rules._lock = CountsAsItIsLetGo()  # type: ignore[assignment]
     rules.flush()
     assert held == [True] and not rules._lock.locked()
+    # The one counted after the line's time is in the next line, not in this one.
     assert logs[0].endswith('at_ms=1788307200123 totals={"arrived":1}\n')
+    assert rules.totals() == {"arrived": 1, "failed": 1}
+    rules._lock = threading.Lock()
 
 
 def test_a_process_that_compares_tells_of_itself_though_nothing_reached_it(logs: list[str]) -> None:

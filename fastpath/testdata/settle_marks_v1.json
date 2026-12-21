@@ -2848,5 +2848,9 @@
    "share": 98,
    "step": 11
   }
- ]
+ ],
+ "steps": {
+  "answers": 11,
+  "settles": 8
+ }
 }

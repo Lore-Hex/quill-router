@@ -906,7 +906,8 @@ def go_external_reads() -> set[str]:
     """Repository paths outside fastpath/ that a Go file names relative to its
     package directory (go test's working directory): the literal leading
     arguments of a filepath.Join, or a "../" string. A trailing argument that
-    is not a literal makes the read a directory, written as `dir/<any>`."""
+    is not a literal, or a string that ends in a slash, makes the read a
+    directory, written as `dir/<any>`."""
     found: set[str] = set()
     for file in sorted((ROOT / "fastpath").rglob("*.go")):
         source = file.read_text()
@@ -925,6 +926,8 @@ def go_external_reads() -> set[str]:
             if not parts or parts[0] not in ("..",) and not parts[0].startswith("../"):
                 continue
             path = posixpath.normpath(posixpath.join(package, *parts))
+            if parts[-1].endswith("/"):
+                path += "/<any>"
             assert not path.startswith(".."), (file, parts)
             if not path.startswith("fastpath/") and path != "fastpath":
                 found.add(path)
@@ -950,7 +953,7 @@ def test_every_file_the_go_tests_read_outside_the_module_runs_the_fast_path_jobs
     # The reads this scan must find, so a scan that found nothing could not pass.
     assert {"tests/fixtures/usage_cost_vectors.json", "scripts/deploy/migrate_typed_counters.sh",
             "scripts/deploy/migrate_fastpath.sh", "scripts/deploy/*.sh", "scripts/deploy/<any>",
-            "proofs/<any>"} <= reads
+            "proofs/<any>", "tests/fixtures/async_settlement/<any>"} <= reads
     assert [path for path in sorted(reads) if not covered(path, FASTPATH_INPUTS)] == []
     # And the check can fail: without scripts/deploy/*.sh those reads are uncovered.
     narrowed = tuple(pattern for pattern in FASTPATH_INPUTS if pattern != "scripts/deploy/*.sh")

@@ -659,10 +659,26 @@ type TerminalAnswer struct {
 // record topic first, and only once that is acknowledged is the settle sent
 // to its owner, or to the drain log, with the full record's digest.
 func (f *FrontDoor) Settle(ctx context.Context, s SettleOf) TerminalAnswer {
+	ans, _ := f.settle(ctx, s, true)
+	return ans
+}
+
+// SettleByOwner is Settle for a caller that has another way to settle: the
+// edge, which passes what is not decided here to the control plane
+// (docs/design/fast-admission-terminals.md, section 5.1). It asks the owner
+// directly, never a peer, and writes nothing in the drain log. Where Settle
+// would ask a peer or write the drain log, it answers Failed and the cause,
+// and the control plane's own call of the same settle takes over.
+func (f *FrontDoor) SettleByOwner(ctx context.Context, s SettleOf) (ans TerminalAnswer, cause string) {
+	return f.settle(ctx, s, false)
+}
+
+// settle is Settle, and with drain false SettleByOwner.
+func (f *FrontDoor) settle(ctx context.Context, s SettleOf, drain bool) (TerminalAnswer, string) {
 	env, err := f.open(s.Envelope, s.Row)
 	if err != nil || s.Charge < 0 || len(s.Full) == 0 || len(s.Money) == 0 ||
 		(s.Origin != "" && !record.ValidOrigin(s.Origin)) {
-		return TerminalAnswer{Status: Invalid}
+		return TerminalAnswer{Status: Invalid}, ""
 	}
 	// The publish may outlive the request: it publishes its own copy.
 	full := slices.Clone(s.Full)
@@ -687,20 +703,23 @@ func (f *FrontDoor) Settle(ctx context.Context, s SettleOf) TerminalAnswer {
 		f.tally.published(took, took > f.cfg.PublishWait)
 	case ctx.Err() != nil:
 		f.tally.failed(failedGone)
-		return TerminalAnswer{Status: Failed}
+		return TerminalAnswer{Status: Failed}, ""
 	case waitEnded:
 		f.tally.failed(failedPublishTimeout)
-		return TerminalAnswer{Status: Failed}
+		return TerminalAnswer{Status: Failed}, ""
 	default:
 		f.tally.failed(failedPublishError)
-		return TerminalAnswer{Status: Failed}
+		return TerminalAnswer{Status: Failed}, ""
 	}
 	if (record.SettleOrigin{PublishBegan: pubBegan, PublishAcked: pubAcked}).Validate() != nil {
 		pubBegan, pubAcked = time.Time{}, time.Time{}
 	}
 	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Settle, Charge: s.Charge, Digest: digest[:],
 		Origin: s.Origin, PublishBegan: pubBegan, PublishAcked: pubAcked}
-	return f.terminal(ctx, answer, hops, env, req, rowID(req, s.Money), s.Money)
+	if !drain {
+		return f.decided(ctx, hops, env, req, false)
+	}
+	return f.terminal(ctx, answer, hops, env, req, rowID(req, s.Money), s.Money), ""
 }
 
 // rowID names a terminal's drain-log row by all it states, its kind, charge,
@@ -737,11 +756,28 @@ func (f *FrontDoor) Refund(ctx context.Context, r RefundOf) TerminalAnswer {
 // (budget).
 func (f *FrontDoor) terminal(ctx, answer, hops context.Context, env Envelope, req OwnerTerminal, recordID string,
 	money []byte) TerminalAnswer {
-	got, cause := f.terminalAt(ctx, hops, env, req)
+	ans, cause := f.decided(ctx, hops, env, req, true)
+	if cause == "" {
+		return ans
+	}
+	if ctx.Err() != nil {
+		// The gateway stopped waiting: it retries.
+		f.tally.failed(failedGone)
+		return TerminalAnswer{Status: Failed}
+	}
+	return f.appendTerminal(answer, env, req, recordID, money, cause)
+}
+
+// decided is the answer of the owner that a terminal's envelope names, or
+// Failed and the cause when none decides it: one not reached, or one that
+// may never publish it. With allowPeer false, only the owner is asked directly.
+func (f *FrontDoor) decided(ctx, hops context.Context, env Envelope, req OwnerTerminal, allowPeer bool) (TerminalAnswer, string) {
+	got, cause := f.terminalAt(ctx, hops, env, req, allowPeer)
 	switch {
 	case cause != "":
+		return TerminalAnswer{Status: Failed}, cause
 	case got.Status == PastCutoff:
-		cause = "past_cutoff"
+		return TerminalAnswer{Status: Failed}, "past_cutoff"
 	case got.Status == Won:
 		ans := TerminalAnswer{Status: Won, Kind: got.Kind, Charge: got.Charge}
 		if f.cfg.AnswerReapSnapshot && got.Kind == record.Reap {
@@ -752,21 +788,15 @@ func (f *FrontDoor) terminal(ctx, answer, hops context.Context, env Envelope, re
 		}
 		if ans.Validate() != nil {
 			f.tally.failed(failedOwner)
-			return TerminalAnswer{Status: Failed}
+			return TerminalAnswer{Status: Failed}, ""
 		}
-		return ans
+		return ans, ""
 	default:
 		if got.Status == Failed {
 			f.tally.failed(failedOwner)
 		}
-		return TerminalAnswer{Status: got.Status}
+		return TerminalAnswer{Status: got.Status}, ""
 	}
-	if ctx.Err() != nil {
-		// The gateway stopped waiting: it retries.
-		f.tally.failed(failedGone)
-		return TerminalAnswer{Status: Failed}
-	}
-	return f.appendTerminal(answer, env, req, recordID, money, cause)
 }
 
 // appendTerminal appends a terminal to its lease's drain log, with the

@@ -21,6 +21,9 @@ const Settles = "settle"
 // StepSettles is the number of the step that marks settles (section 8).
 const StepSettles = 8
 
+// StepAnswers is the number of the step where the edge answers settles (section 8).
+const StepAnswers = 11
+
 // Share is which of a hundred equal shares an id falls in at a step, from 0 to
 // 99. Each step has shares of its own, so that a step leaves as it was a
 // hundredth of what it would change, and not the hundredth that an earlier

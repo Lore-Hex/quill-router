@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Wafer serverless API. Refreshed hourly from Wafer's OpenAI-compatible /v1/models feed.",
   "provider": "wafer",
   "source": "https://pass.wafer.ai/v1/models",
-  "generated_at": "2026-12-20T17:48:14Z",
+  "generated_at": "2026-12-21T10:39:26Z",
   "price_scale": "microdollars_per_million",
   "zdr_header": "Wafer-ZDR: required",
   "model_count": 20,
@@ -410,7 +410,7 @@
         "structured-outputs",
         "reasoning"
       ],
-      "context_length": 770000,
+      "context_length": 1048576,
       "input_modalities": [
         "text",
         "image"
@@ -436,7 +436,7 @@
         "structured-outputs",
         "reasoning"
       ],
-      "context_length": 770000,
+      "context_length": 1048576,
       "input_modalities": [
         "text",
         "image"

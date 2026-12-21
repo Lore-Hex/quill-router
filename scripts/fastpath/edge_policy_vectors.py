@@ -42,7 +42,11 @@ whether both readers accept it and what the member says, and the settle
 marks' (docs/design/fast-admission-terminals.md section 4.1) to
 fastpath/testdata/settle_marks_v1.json: the publisher's body for each of some
 settings with the workspaces that Python marks, the members' other spellings,
-and the shares that a step's hundredth is taken from. Workspace
+and the shares that a step's hundredth is taken from, and the edge settles'
+(section 5.1, steps 10 and 11) to fastpath/testdata/edge_policy_settles_v1.json:
+the publisher's body across switches, ticket authority, key sets, decide_route
+and answer controls with the workspaces Python answers, and every refused
+spelling for both readers. Workspace
 ids, digests and the monitor key are synthetic. Edge-ticket member cases
 are written to fastpath/testdata/edge_policy_tickets_v1.json, with expected
 Tickets coverage and refused spellings for both readers.
@@ -69,7 +73,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # noqa: E402
     Ed25519PrivateKey,
 )
 
+from trusted_router.async_settle_ticket import PURPOSE as TICKET_PURPOSE  # noqa: E402
+from trusted_router.async_settle_ticket import TicketSigner  # noqa: E402
 from trusted_router.config import Settings  # noqa: E402
+from trusted_router.detached_jws import TrustedKey, b64encode  # noqa: E402
 from trusted_router.edge_policy import (  # noqa: E402
     EdgePolicyV1,
     canonical_edge_policy_bytes,
@@ -78,12 +85,14 @@ from trusted_router.routing_snapshot_signing import (  # noqa: E402
     EdgePolicySigner,
     RoutingSnapshotSigner,
 )
+from trusted_router.services.async_settle import Runtime  # noqa: E402
 from trusted_router.services.edge_policy_publisher import (  # noqa: E402
     build_policy,
     edge_streams_on,
     settings_facts,
+    ticket_authority,
 )
-from trusted_router.services.fastpath_shares import STEP_SETTLES, share  # noqa: E402
+from trusted_router.services.fastpath_shares import STEP_ANSWERS, STEP_SETTLES, share  # noqa: E402
 from trusted_router.services.routing_snapshot_publisher import plane_of  # noqa: E402
 
 OUTPUT_BODY = ROOT / "fastpath" / "testdata" / "edge_policy_v1.body.json"
@@ -96,6 +105,7 @@ OUTPUT_ALL_MANIFEST = ROOT / "fastpath" / "testdata" / "edge_policy_all_v1.manif
 OUTPUT_HOSTED = ROOT / "fastpath/testdata/edge_policy_hosted_decide_v1.json"
 OUTPUT_STREAM_CEILING = ROOT / "fastpath" / "testdata" / "edge_policy_stream_ceiling_v1.json"
 OUTPUT_SETTLE_MARKS = ROOT / "fastpath" / "testdata" / "settle_marks_v1.json"
+OUTPUT_SETTLES = ROOT / "fastpath" / "testdata" / "edge_policy_settles_v1.json"
 GENERATOR = "scripts/fastpath/edge_policy_vectors.py"
 
 ISSUED_AT = calendar.timegm((2026, 10, 19, 0, 0, 0))  # 2026-10-19T00:00Z
@@ -167,9 +177,12 @@ def fixture_settings(**overrides: object) -> Settings:
         # Off, as deployed: the body carries no fastpath_pilot_soft_caps, the
         # member Go nodes accept only from e2-soft-caps' edge release.
         fastpath_pilot_soft_caps="off",
-        # None marked, whatever the environment says.
+        # None marked and edge settles off, whatever the environment says.
         fastpath_settle_mark_workspaces="",
         fastpath_settle_mark_percent=0,
+        fastpath_edge_settles=False,
+        fastpath_edge_settle_workspaces="",
+        fastpath_edge_settle_percent=0,
         fastpath_full_record=False,
         fastpath_marked_settles=False,
         fastpath_settle_followups=False,
@@ -178,14 +191,23 @@ def fixture_settings(**overrides: object) -> Settings:
     return Settings(_env_file=None, **values)  # type: ignore[call-arg, arg-type]
 
 
-def policy(settings: Settings | None = None) -> EdgePolicyV1:
+_DEFAULT_RUNTIME = object()
+
+
+def policy(settings: Settings | None = None, *, runtime: Runtime | None | object = _DEFAULT_RUNTIME) -> EdgePolicyV1:
     settings = settings or fixture_settings()
     # async_settle: admission and the edge's async switch off (pinned in
     # fixture_settings, as rollout.sh deploys them), a ticket authority and
-    # typed records, so the body carries both values.
+    # typed records, so the body carries both values. When an explicit runtime
+    # is passed, ticket_authority and fastpath_edge_settles both read from it.
+    if runtime is _DEFAULT_RUNTIME:
+        authority, live_runtime = True, None
+    else:
+        live_runtime = runtime  # type: ignore[assignment]
+        authority = ticket_authority(live_runtime)
     facts = settings_facts(
         settings, accepted=RESOLVER_DIGESTS | settings.stage_d_accepted_gcp_digests, durable=True,
-        internal=INTERNAL_MODELS, ticket_authority=True, typed_records=True,
+        internal=INTERNAL_MODELS, ticket_authority=authority, typed_records=True, runtime=live_runtime,
     )
     return build_policy(plane_of(settings), ISSUED_AT, facts)
 
@@ -318,9 +340,253 @@ def settle_marks_cases() -> list[dict[str, object]]:
 def render_settle_marks() -> str:
     """The cases, with the shares that a step's hundredth is taken from."""
     shares = [{"id": f"gwa-{n:032x}", "step": step, "share": share(f"gwa-{n:032x}", step)}
-              for step in (STEP_SETTLES, STEP_SETTLES + 3) for n in range(250)]
-    return json.dumps({"generator": GENERATOR, "asked": MARKS_ASKED, "cases": settle_marks_cases(), "shares": shares},
-                      indent=1, sort_keys=True) + "\n"
+              for step in (STEP_SETTLES, STEP_ANSWERS) for n in range(250)]
+    return json.dumps({
+        "generator": GENERATOR,
+        "asked": MARKS_ASKED,
+        "cases": settle_marks_cases(),
+        "shares": shares,
+        "steps": {"answers": STEP_ANSWERS, "settles": STEP_SETTLES},
+    }, indent=1, sort_keys=True) + "\n"
+
+
+def ticket_key_pair(
+    seed: int, kid: str, *, iss: str = "https://api.trustedrouter.com", aud: str = "router-settlement",
+) -> tuple[TicketSigner, TrustedKey]:
+    """A deterministic synthetic Ed25519 ticket signer and its TrustedKey."""
+    private = Ed25519PrivateKey.from_private_bytes(
+        hashlib.sha256(f"synthetic-edge-settle-ticket-key-{seed}".encode("ascii")).digest(),
+    )
+    trusted = TrustedKey(kid, TICKET_PURPOSE, b64encode(private.public_key().public_bytes_raw()), iss, aud)
+    return TicketSigner(private, trusted), trusted
+
+
+def ticket_runtime(
+    *, signer: TicketSigner | None = None, others: tuple[TrustedKey, ...] = (),
+    epoch: int = 1, region: str = "us-central1", journal_region: str | None = "us-central1",
+) -> Runtime:
+    return Runtime(signer, None, region, epoch, journal_region=journal_region, other_ticket_keys=others)
+
+
+EDGE_SETTLE_ANSWER_SETTINGS: tuple[tuple[str, int], ...] = (
+    ("", 0),
+    ("ws-synthetic-pilot-1", 0),
+    ("ws-synthetic-pilot-2,ws-synthetic-pilot-1", 0),
+    ("", 1),
+    ("", 10),
+    ("ws-synthetic-pilot-1", 10),
+    ("", 100),
+)
+
+
+def _edge_settles_case(
+    name: str, settings: Settings, runtime: Runtime | None,
+) -> dict[str, object]:
+    body = canonical_edge_policy_bytes(policy(settings, runtime=runtime)).decode("ascii")
+    parsed = json.loads(body)
+    present = "fastpath_edge_settles" in parsed
+    answered = [w for w in MARKS_ASKED if settings.fastpath_answers_settles_of(w)] if present else []
+    decide = bool(parsed["fastpath_edge_settles"].get("decide_route", False)) if present else False
+    return {
+        "name": name,
+        "body": body,
+        "accept": True,
+        "present": present,
+        "decide_route": decide,
+        "answered": answered,
+    }
+
+
+def edge_settles_cases() -> list[dict[str, object]]:
+    """The fastpath_edge_settles member's vectors (docs/design/
+    fast-admission-terminals.md section 5.1): published bodies across switches,
+    authority facts, decide_route, answer controls and key sets, then every
+    spelling the publisher never writes, refused by both readers."""
+    s1, k1 = ticket_key_pair(1, "ticket-key-a")
+    _, k2 = ticket_key_pair(2, "ticket-key-b", iss="https://issuer-b.example")
+    s3, k3 = ticket_key_pair(3, "ticket-key-c")
+    _, k4 = ticket_key_pair(4, "ticket-key-d")
+    _, k5 = ticket_key_pair(5, "ticket-key-e")
+    _, dup_k3 = ticket_key_pair(6, "ticket-key-c", iss="https://ignored-duplicate.example")
+    rt1 = ticket_runtime(signer=s1)
+    base_on: dict[str, object] = dict(
+        async_settle_enabled=True,
+        async_settle_protection=True,
+        fastpath_full_record=True,
+        fastpath_marked_settles=True,
+        fastpath_edge_settles=True,
+    )
+    cases: list[dict[str, object]] = []
+    # Dormant: off with default settings is byte-identical to the golden body.
+    dormant_default = fixture_settings()
+    if canonical_edge_policy_bytes(policy(dormant_default)) != render_body():
+        raise AssertionError("the dormant body with fastpath_edge_settles off is not the golden body")
+    # Off with admission and ticket authority still omits fastpath_edge_settles.
+    off_with_admission = fixture_settings(
+        async_settle_enabled=True, async_settle_protection=True,
+        fastpath_full_record=True, fastpath_marked_settles=True,
+    )
+    off_body = canonical_edge_policy_bytes(policy(off_with_admission, runtime=rt1))
+    if off_body != canonical_edge_policy_bytes(policy(off_with_admission)):
+        raise AssertionError("fastpath_edge_settles off changed published bytes")
+    cases.append(_edge_settles_case("publisher:off", off_with_admission, rt1))
+    # On, but missing one part of ticket authority: leaves the member out.
+    on_shadow = fixture_settings(**base_on)
+    for label, missing in (
+        ("no_runtime", None),
+        ("no_signer", ticket_runtime(signer=None)),
+        ("epoch_zero", ticket_runtime(signer=s1, epoch=0)),
+        ("no_journal_region", ticket_runtime(signer=s1, journal_region="")),
+    ):
+        cases.append(_edge_settles_case(f"publisher:missing:{label}", on_shadow, missing))
+    # Answer workspaces and percent combinations.
+    for named, percent in EDGE_SETTLE_ANSWER_SETTINGS:
+        cfg = fixture_settings(
+            **base_on, fastpath_edge_settle_workspaces=named, fastpath_edge_settle_percent=percent,
+        )
+        cases.append(_edge_settles_case(f"publisher:answers:{named or 'none'}:{percent}", cfg, rt1))
+    # decide_route follows async_settle_decide_route alone, independent of hosted decide.
+    for hosted in ("off", "on"):
+        for decide in (False, True):
+            cfg = fixture_settings(**base_on, fastpath_edge_hosted_decide=hosted, async_settle_decide_route=decide)
+            cases.append(_edge_settles_case(f"publisher:decide:{hosted}:{decide}", cfg, rt1))
+    # Multiple keys (unsorted input, duplicate signer kid ignored, 4-key cap) and custom authority.
+    rt2 = ticket_runtime(signer=s3, others=(k1,), epoch=2, region="europe-west4", journal_region=None)
+    cases.append(_edge_settles_case("publisher:keys:2:fallback_region", on_shadow, rt2))
+    rt4 = ticket_runtime(signer=s3, others=(k4, k1, dup_k3, k2), epoch=3, journal_region="us-east4")
+    cases.append(_edge_settles_case("publisher:keys:4:dedup_sorted", on_shadow, rt4))
+    # Max 32 answer workspaces.
+    thirty_two = ",".join(f"ws-synthetic-{n:03d}" for n in range(32))
+    cfg32 = fixture_settings(
+        **base_on, fastpath_pilot_workspaces=thirty_two, fastpath_edge_settle_workspaces=thirty_two,
+    )
+    cases.append(_edge_settles_case("publisher:answers:thirty_two", cfg32, rt1))
+
+    # Full valid body carrying all optional members as the base for refusal mutations.
+    full_cfg = fixture_settings(
+        **base_on, fastpath_edge_settle_workspaces="ws-synthetic-pilot-1", fastpath_edge_settle_percent=10,
+        async_settle_decide_route=True,
+    )
+    full = json.loads(canonical_edge_policy_bytes(policy(full_cfg, runtime=rt1)))
+    if set(full["fastpath_edge_settles"]) != {
+        "answer_percent", "answer_workspaces", "decide_route", "epoch", "journal_region", "keys",
+    }:
+        raise AssertionError("the refusal base body does not carry every fastpath_edge_settles field")
+
+    def canonical_json(doc: dict[str, object]) -> str:
+        return json.dumps(doc, sort_keys=True, separators=(",", ":"))
+
+    def refused_top(name: str, value: object) -> None:
+        cases.append({
+            "name": f"refused:top:{name}",
+            "body": canonical_json({**full, "fastpath_edge_settles": value}),
+            "accept": False, "present": False, "decide_route": False, "answered": [],
+        })
+
+    def refused_member(name: str, **changes: object) -> None:
+        section = dict(full["fastpath_edge_settles"])
+        for field, value in changes.items():
+            if value is _REMOVE:
+                section.pop(field, None)
+            else:
+                section[field] = value
+        cases.append({
+            "name": f"refused:{name}",
+            "body": canonical_json({**full, "fastpath_edge_settles": section}),
+            "accept": False, "present": False, "decide_route": False, "answered": [],
+        })
+
+    _REMOVE = object()
+    value: object
+    for name, value in (
+        ("null", None), ("false", False), ("true", True), ("int", 1), ("array", []), ("string", "on"),
+        ("empty_object", {}),
+        ("extra_field", {**full["fastpath_edge_settles"], "extra": True}),
+    ):
+        refused_top(name, value)
+    # Present when async_settle.admission_enabled is false.
+    admission_off = json.loads(json.dumps(full))
+    admission_off["async_settle"] = {
+        "admission_enabled": False, "edge_decide": False, "ticket_authority": True, "typed_records": True,
+    }
+    cases.append({
+        "name": "refused:admission_off",
+        "body": canonical_json(admission_off),
+        "accept": False, "present": False, "decide_route": False, "answered": [],
+    })
+    for name, value in (
+        ("null", None), ("zero", 0), ("negative", -1), ("over_100", 101),
+        ("bool", True), ("string", "10"), ("float", 10.0),
+    ):
+        refused_member(f"answer_percent:{name}", answer_percent=value)
+    for name, value in (
+        ("null", None), ("empty", []), ("string", "ws-synthetic-pilot-1"), ("int_elem", [1]), ("null_elem", [None]),
+        ("unsorted", ["ws-synthetic-pilot-2", "ws-synthetic-pilot-1"]),
+        ("duplicate", ["ws-synthetic-pilot-1", "ws-synthetic-pilot-1"]),
+        ("bad_id", ["not an id"]), ("empty_id", [""]), ("wildcard", ["*"]), ("long_id", ["w" * 65]),
+        ("thirty_three", [f"ws-{n:02d}" for n in range(33)]),
+    ):
+        refused_member(f"answer_workspaces:{name}", answer_workspaces=value)
+    for name, value in (("false", False), ("null", None), ("one", 1), ("string", "true")):
+        refused_member(f"decide_route:{name}", decide_route=value)
+    for name, value in (
+        ("missing", _REMOVE), ("null", None), ("zero", 0), ("negative", -1),
+        ("float", 1.0), ("bool", True), ("string", "1"), ("overflow", 1 << 63),
+    ):
+        refused_member(f"epoch:{name}", epoch=value)
+    for name, value in (
+        ("missing", _REMOVE), ("null", None), ("empty", ""), ("space", "us central1"),
+        ("long", "r" * 513), ("int", 1),
+    ):
+        refused_member(f"journal_region:{name}", journal_region=value)
+
+    def key_obj(k: TrustedKey) -> dict[str, object]:
+        return {"aud": k.aud, "iss": k.iss, "kid": k.kid, "public_key": k.public_key_b64url}
+
+    k_base = key_obj(k1)
+    for name, value in (
+        ("missing", _REMOVE), ("null", None), ("empty", []), ("object", {}), ("string", "k"), ("string_elem", ["k"]),
+        ("five", [key_obj(k) for k in (k1, k2, k3, k4, k5)]),
+        ("unsorted", [key_obj(k2), key_obj(k1)]),
+        ("duplicate_kid", [key_obj(k1), key_obj(k1)]),
+        ("duplicate_kid_diff_key", [key_obj(k3), key_obj(dup_k3)]),
+        ("missing_aud", [{k: v for k, v in k_base.items() if k != "aud"}]),
+        ("missing_iss", [{k: v for k, v in k_base.items() if k != "iss"}]),
+        ("missing_kid", [{k: v for k, v in k_base.items() if k != "kid"}]),
+        ("missing_public_key", [{k: v for k, v in k_base.items() if k != "public_key"}]),
+        ("extra_key_field", [{**k_base, "purpose": TICKET_PURPOSE}]),
+    ):
+        refused_member(f"keys:{name}", keys=value)
+    for field in ("aud", "iss", "kid"):
+        for name, bad in (("empty", ""), ("space", "bad value"), ("long", "x" * 513), ("null", None), ("int", 1)):
+            refused_member(f"key_{field}:{name}", keys=[{**k_base, field: bad}])
+    # public_key: 32 bytes in canonical unpadded base64url.
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    valid_pub = k1.public_key_b64url
+    if alphabet.index(valid_pub[-1]) % 4 != 0:
+        raise AssertionError("canonical 32-byte base64url key must have zero trailing bits")
+    non_canonical_pub = valid_pub[:-1] + alphabet[alphabet.index(valid_pub[-1]) + 1]
+    for name, bad_pub in (
+        ("empty", ""),
+        ("null", None),
+        ("int", 123),
+        ("padded", valid_pub + "="),
+        ("plus", "+" + valid_pub[1:]),
+        ("slash", "/" + valid_pub[1:]),
+        ("non_canonical_bits", non_canonical_pub),
+        ("31_bytes", b64encode(bytes(range(31)))),
+        ("33_bytes", b64encode(bytes(range(33)))),
+    ):
+        refused_member(f"key_public_key:{name}", keys=[{**k_base, "public_key": bad_pub}])
+    return cases
+
+
+def render_settles() -> str:
+    return json.dumps({
+        "generator": GENERATOR,
+        "asked": MARKS_ASKED,
+        "cases": edge_settles_cases(),
+    }, indent=1, sort_keys=True) + "\n"
 
 
 def render_hosted() -> str:
@@ -643,7 +909,9 @@ if __name__ == "__main__":
     OUTPUT_ALL_MANIFEST.write_text(render_all_manifest())
     OUTPUT_STREAM_CEILING.write_text(render_stream_ceiling())
     OUTPUT_SETTLE_MARKS.write_text(render_settle_marks())
+    OUTPUT_SETTLES.write_text(render_settles())
     print(f"wrote {OUTPUT_BODY.relative_to(ROOT)}, {OUTPUT_MANIFEST.relative_to(ROOT)}, "
           f"{OUTPUT_STREAMS.relative_to(ROOT)}, {OUTPUT_ADMISSION.relative_to(ROOT)}, "
-          f"{OUTPUT_ALL_BODY.relative_to(ROOT)}, {OUTPUT_ALL_MANIFEST.relative_to(ROOT)} and "
-          f"{OUTPUT_STREAM_CEILING.relative_to(ROOT)}, {OUTPUT_TICKETS.relative_to(ROOT)}")
+          f"{OUTPUT_ALL_BODY.relative_to(ROOT)}, {OUTPUT_ALL_MANIFEST.relative_to(ROOT)}, "
+          f"{OUTPUT_STREAM_CEILING.relative_to(ROOT)}, {OUTPUT_TICKETS.relative_to(ROOT)}, "
+          f"{OUTPUT_SETTLE_MARKS.relative_to(ROOT)} and {OUTPUT_SETTLES.relative_to(ROOT)}")

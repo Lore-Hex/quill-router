@@ -1716,6 +1716,16 @@ class Settings(BaseSettings):
     # every auditor the one that writes settles, with its switch on.
     fastpath_settle_mark_workspaces: str = ""
     fastpath_settle_mark_percent: int = Field(default=0, ge=0, le=100)
+    # Whether the Go edge works marked async-v1 settles out beside Python, and
+    # whose settles it also answers itself (docs/design/
+    # fast-admission-terminals.md section 5.1, steps 10 and 11). Published in
+    # the edge policy as fastpath_edge_settles only when this switch and async
+    # admission are on and this process holds ticket authority. Both answer
+    # settings require fastpath_edge_settles, which requires
+    # fastpath_marked_settles and async_settle_admission_enabled.
+    fastpath_edge_settles: bool = False
+    fastpath_edge_settle_workspaces: str = ""
+    fastpath_edge_settle_percent: int = Field(default=0, ge=0, le=100)
     # The front door answers an admitted authorize in a few milliseconds, and
     # any call within 1.2 s however slow its owner and peer are (its
     # AnswerWithin), which this budget, the connection's 0.25 s included,
@@ -1727,6 +1737,7 @@ class Settings(BaseSettings):
     _fastpath_pilot_region_ids: frozenset[str] = PrivateAttr(default=frozenset({"us-central1"}))
     _fastpath_pilot_exclude_ids: frozenset[str] = PrivateAttr(default=frozenset())
     _fastpath_settle_mark_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
+    _fastpath_edge_settle_workspace_ids: frozenset[str] = PrivateAttr(default=frozenset())
     stage_d_policy_refresh_seconds: int = 60
     stage_d_policy_cert_identity: str = (
         "https://github.com/Lore-Hex/quill-cloud-proxy/.github/workflows/"
@@ -2604,6 +2615,65 @@ class Settings(BaseSettings):
         if self.async_settle_enabled and not self.async_settle_protection:
             raise ValueError("TR_ASYNC_SETTLE_ENABLED requires TR_ASYNC_SETTLE_PROTECTION")
         return self
+
+    @model_validator(mode="after")
+    def parse_fastpath_edge_settles(self) -> Settings:
+        workspaces = frozenset(part.strip() for part in self.fastpath_edge_settle_workspaces.split(",") if part.strip())
+        if len(workspaces) > 32 or any(re.fullmatch(r"[A-Za-z0-9_./:@+\-]{1,64}", value) is None for value in workspaces):
+            raise ValueError("invalid fast path edge settle workspace set")
+        if workspaces or self.fastpath_edge_settle_percent:
+            if not self.fastpath_edge_settles:
+                raise ValueError("fast path edge settle answers require fastpath_edge_settles")
+        if self.fastpath_edge_settles:
+            if not self.fastpath_marked_settles:
+                raise ValueError("fast path edge settles require fastpath_marked_settles")
+            if not self.async_settle_admission_enabled:
+                raise ValueError("fast path edge settles require async_settle_admission_enabled")
+            # The policy caps fastpath_edge_settles.keys at 4, so refuse more
+            # distinct ticket keys at startup rather than at policy publish.
+            kids = set(self._async_settle_ticket_public_keys)
+            if self.async_settle_ticket_kid:
+                kids.add(self.async_settle_ticket_kid)
+            if len(kids) > 4:
+                raise ValueError(
+                    "TR_FASTPATH_EDGE_SETTLES allows at most 4 ticket keys "
+                    "(TR_ASYNC_SETTLE_TICKET_KID and TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS)"
+                )
+            # EdgeSettles.epoch is a signed 64-bit positive integer (edge_policy.py),
+            # so refuse an epoch past 2**63 - 1 at startup rather than at policy publish.
+            if self.async_settle_authority_epoch > (1 << 63) - 1:
+                raise ValueError(
+                    "TR_FASTPATH_EDGE_SETTLES requires TR_ASYNC_SETTLE_AUTHORITY_EPOCH "
+                    f"to be at most {(1 << 63) - 1}"
+                )
+        if not all(self.fastpath_covers(value) for value in workspaces):
+            raise ValueError("a fast path edge settle workspace is one the pilot covers")
+        if workspaces.intersection(self._async_settle_shadow_workspace_ids):
+            raise ValueError("a fast path edge settle workspace is not one async settle shadows")
+        if workspaces or self.fastpath_edge_settle_percent:
+            if any(
+                self.fastpath_covers(value)
+                for value in self._fastpath_pilot_exclude_ids.union(self.client_events_synthetic_workspace_ids)
+            ):
+                raise ValueError("with edge settles answered, the fast path covers no probe's workspace and none it excludes")
+        self._fastpath_edge_settle_workspace_ids = workspaces
+        return self
+
+    @property
+    def fastpath_edge_settle_workspace_ids(self) -> frozenset[str]:
+        return self._fastpath_edge_settle_workspace_ids
+
+    def fastpath_answers_settles_of(self, workspace_id: str) -> bool:
+        """Whether the edge answers the workspace's settles itself
+        (services/fastpath_shares), as the edge's EdgePolicy.AnswersSettles."""
+        if not self.fastpath_edge_settles:
+            return False
+        from trusted_router.services.fastpath_shares import answers_settles_of
+
+        return answers_settles_of(
+            workspace_id, workspaces=self._fastpath_edge_settle_workspace_ids,
+            percent=self.fastpath_edge_settle_percent,
+        )
 
     @model_validator(mode="after")
     def record_reads_require_clickhouse(self) -> Settings:

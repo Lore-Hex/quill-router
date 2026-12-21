@@ -75,6 +75,55 @@ def _sealed_cases():
     }
 
 
+def _held_start_case(budget=_BUDGET):
+    from datetime import UTC, datetime, timedelta
+
+    from trusted_router.sealed_start import Hold, start_held
+
+    hold = Hold(
+        reservation="sbc-" + "1" * 32, authorization="auth-example", workspace="example",
+        account="e" * 64, run_id=budget.run_id, reference="f" * 64,
+        fingerprint="3" * 64, commitment="4" * 64, model_id="example-model",
+        provider="example-provider", maximum=budget.per_item_maximum,
+    )
+    until = datetime.now(UTC) + timedelta(hours=1)
+    capture = Capture()
+    assert start_held(capture, pt, hold=hold, until=until) is None
+    statement, = capture.statements
+
+    def seed(sql, **values):
+        types = {name: pt.INT64 if type(v) is int else pt.STRING for name, v in values.items()}
+        return sql, values, types
+
+    credit = seed(
+        "INSERT INTO tr_credit_balance (workspace_id, shard, total_credits, reserved) "
+        "VALUES (@ws, 0, @cap, @cap)", ws=hold.workspace, cap=hold.maximum,
+    )
+    common = dict(
+        rid=hold.reservation, aid=hold.authorization, ws=hold.workspace, account=hold.account,
+        cap=hold.maximum, fp=hold.fingerprint,
+    )
+    authorization = seed(
+        "INSERT INTO tr_gateway_authorization (authorization_id, workspace_id, key_hash, "
+        "reservation_id, model_id, provider, usage_type, estimated_microdollars, settled, "
+        "created_at, idempotency_fingerprint) VALUES (@aid, @ws, @account, @rid, @model, "
+        "@provider, 'Credits', @cap, FALSE, CURRENT_TIMESTAMP(), @fp)",
+        **common, provider=hold.provider, model=hold.model_id,
+    )
+    reservation = seed(
+        "INSERT INTO tr_reservation (reservation_id, workspace_id, key_hash, credit_shard, "
+        "authorization_id, credit_reserved_micro, key_reserved_micro, hold_usage_type, "
+        "idempotency_fingerprint, idempotency_scope, expires_at, settled, sealed_run, "
+        "sealed_ref, sealed_cap, sealed_commitment) VALUES (@rid, @ws, @account, 0, @aid, "
+        "@cap, @cap, 'Credits', @fp, CONCAT('tr-sealed-v1:', @ref), "
+        "TIMESTAMP_ADD(CURRENT_TIMESTAMP(), INTERVAL 1 DAY), FALSE, @run, @ref, @cap, @commitment)",
+        **common, run=hold.run_id, ref=hold.reference, commitment=hold.commitment,
+    )
+    sql, params, types = _budget_parent(14 if budget == _BUDGET else 0)
+    params.update(run_id=budget.run_id, owner=budget.owner, maximum=budget.per_item_maximum)
+    return statement, [(sql, params, types), credit, authorization, reservation], hold, until
+
+
 def literal_cases():
     sources = discover()
     sealed = _sealed_cases()
@@ -87,6 +136,11 @@ def literal_cases():
                 sql = scenario["wrapper"].format(sql=sql)
             params, types = typed_parameters(scenario["types"])
             params.update(scenario.get("values", {}))
+            if key.startswith("sealed_start:"):
+                statement, seed, _, _ = _held_start_case()
+                assert statement[0] == sql.strip() and statement[2] == types
+                yield SQLCase(f"{key}/{index}", [statement], seed=seed, expected_counts=[1])
+                continue
             if key.startswith("sealed_budget:"):
                 # The active query extends the discovered literal. Capture
                 # the full emitted SQL in both modes without copying its tail.
@@ -236,15 +290,27 @@ def test_registered_builders_are_actually_called():
 
 @pytest.fixture(scope="session")
 def sql_database(native_emulator_resources):
+    return _apply_draft(native_emulator_resources[0])
+
+
+def _apply_draft(database):
     # Only the disposable loopback emulator gets this draft schema. It is
     # deliberately outside the production migration and schema manifests.
-    database = native_emulator_resources[0]
     draft = Path(__file__).resolve().parents[2] / "docs/design/sealed-budget.sql"
     statements = [part.strip() for part in draft.read_text().split(";") if part.strip()]
     assert [sql.split(" (", 1)[0] for sql in statements] == [
         "CREATE TABLE tr_sealed_budget", "CREATE TABLE tr_sealed_exposure",
     ]
-    database.update_ddl(statements).result(timeout=120)
+    start = draft.with_name("sealed-start.sql")
+    additions = [part.strip() for part in start.read_text().split(";") if part.strip()]
+    assert len(additions) == 7 and all(part.startswith("ALTER TABLE tr_reservation ADD ") for part in additions)
+    position = draft.with_name("sealed-position.sql")
+    assignments = [part.strip() for part in position.read_text().split(";") if part.strip()]
+    assert [sql.split(" (", 1)[0] for sql in assignments] == [
+        "CREATE TABLE tr_sealed_position",
+        "CREATE UNIQUE INDEX tr_sealed_position_by_ref ON tr_sealed_position",
+    ]
+    database.update_ddl(statements + additions + assignments).result(timeout=120)
     return database
 
 
@@ -332,7 +398,11 @@ def test_production_batch_dml_acceptance(sql_database, case):
         if case.name.startswith("sealed_budget:"):
             # The exposure references the parent even in batch DML.
             assert execute_dml(transaction, case.seed, batch=False) == [1]
-        execute_dml(transaction, case.statements, batch=True)
+        if case.name.startswith("sealed_start:"):
+            assert execute_dml(transaction, case.seed, batch=False) == [1] * len(case.seed)
+            assert execute_dml(transaction, case.statements, batch=True) == [1]
+        else:
+            execute_dml(transaction, case.statements, batch=True)
 
 
 def test_sealed_budget_native_rollback(sql_database):
@@ -440,3 +510,106 @@ def test_json_remove_reported_restriction_texts(message):
         assert re.search(pattern, unrelated) is None
 
 
+
+
+def test_fixed_booking_dispatch_requires_active_exposure(sql_database):
+    from datetime import UTC, datetime
+    from functools import partial
+
+    from tests import test_batch_dispatch as cases
+    from trusted_router.services.batch_booking import Booking, consume_booking
+    from trusted_router.storage_batch_runs import _scope
+
+    case = cases.TestBatchDispatch()
+    case.setUp()
+    q = case.query()
+    budget = sealed_budget.Budget(
+        _scope(case.job.binding), _BUDGET.authority, q.api_key_lookup_hash, q.batch_id, case.job.quantity, 1,
+    )
+    booking = Booking(
+        job=case.job, index=q.index, record_digest=q.record_digest,
+        request_sha256=q.request_sha256, permit_sha256=q.permit_sha256,
+        boot_id=q.boot_id, sequence=q.sequence, claim_generation=q.claim_generation,
+        expires_at=q.expires_at, budget=budget, route_sha256="e" * 64,
+        authorization_id="example-auth", reservation_id="example-hold",
+    )
+    starts = []
+
+    def start(tx, saved):
+        starts.append((tx, saved))
+        return datetime.fromtimestamp(q.expires_at, UTC)
+
+    consume = partial(
+        consume_booking, booking=booking, authority=budget.authority, route_sha256=booking.route_sha256,
+        unit_maximum=1, pt=pt, start=start,
+    )
+    with rolled_back(sql_database) as tx:
+        sql, params, types = _budget_parent()
+        params.update(run_id=budget.run_id, owner=budget.owner, maximum=1)
+        assert tx.execute_update(sql, params=params, param_types=types) == 1
+        assert not consume(tx, q)
+        assert not starts
+        sealed_budget.reserve(tx, pt, budget)
+        assert not consume(tx, q, unit_maximum=2)
+        assert not consume(tx, q, route_sha256="f" * 64)
+        assert not starts
+        assert consume(tx, q)
+        assert starts == [(tx, booking)]
+        assert tx.execute_update(
+            "UPDATE tr_sealed_budget SET enabled=FALSE WHERE run_id=@run_id",
+            params={"run_id": budget.run_id}, param_types={"run_id": pt.STRING},
+        ) == 1
+        assert not consume(tx, q)
+        assert starts == [(tx, booking)]
+
+    with rolled_back(sql_database) as tx:
+        assert not sealed_budget.covered(tx, pt, budget, active=False)
+
+
+def test_single_start_checks_exact_hold_before_commit(sql_database):
+    from datetime import timedelta
+
+    from trusted_router.sealed_start import start_held
+
+    _, seed, hold, until = _held_start_case()
+    with rolled_back(sql_database) as tx:
+        assert execute_dml(tx, seed, batch=False) == [1] * len(seed)
+
+        def start(saved, end=until):
+            return start_held(tx, pt, hold=saved, until=end)
+
+        for changes in (
+            {"reservation": "sbc-" + "2" * 32}, {"authorization": "other"}, {"workspace": "other"},
+            {"account": "5" * 64}, {"run_id": "5" * 64}, {"reference": "5" * 64},
+            {"commitment": "5" * 64}, {"fingerprint": "5" * 64}, {"maximum": 8},
+            {"provider": "other"}, {"model_id": "other"},
+        ):
+            assert start(replace(hold, **changes)) is None
+        assert start(hold, until + timedelta(days=2)) is None
+        assert start(hold, until - timedelta(days=2)) is None
+        assert start(hold) == until
+        assert start(hold) is None
+    # All staged updates, including a successful start, rolled back.
+    with rolled_back(sql_database) as tx:
+        assert start_held(tx, pt, hold=hold, until=until) is None
+
+
+@pytest.mark.parametrize("update", [
+    "UPDATE tr_credit_balance SET in_debt=TRUE WHERE workspace_id='example' AND shard=0",
+    "UPDATE tr_credit_balance SET billing_pause_causes=['manual'] WHERE workspace_id='example' AND shard=0",
+    "UPDATE tr_gateway_authorization SET settled=TRUE WHERE authorization_id='auth-example'",
+    "UPDATE tr_sealed_budget SET enabled=FALSE WHERE run_id=@run",
+    "UPDATE tr_reservation SET sealed_review_micro=10 WHERE reservation_id=@rid",
+    "UPDATE tr_reservation SET credit_reserved_micro=1 WHERE reservation_id=@rid",
+    "UPDATE tr_reservation SET key_reserved_micro=1 WHERE reservation_id=@rid",
+    "UPDATE tr_reservation SET expires_at=CURRENT_TIMESTAMP() WHERE reservation_id=@rid",
+])
+def test_held_start_refuses_changed_accounting(sql_database, update):
+    from trusted_router.sealed_start import start_held
+
+    _, seed, hold, until = _held_start_case()
+    with rolled_back(sql_database) as tx:
+        assert execute_dml(tx, seed, batch=False) == [1] * len(seed)
+        args = {k: v for k, v in {"run": hold.run_id, "rid": hold.reservation}.items() if "@" + k in update}
+        assert tx.execute_update(update, params=args, param_types=dict.fromkeys(args, pt.STRING)) == 1
+        assert start_held(tx, pt, hold=hold, until=until) is None
