@@ -61,6 +61,10 @@ READ = {
 }
 
 
+# What was found to be as it was read, by the tests that ran in this process.
+HELD: set[str] = set()
+
+
 def _held(what: str, text: str) -> None:
     """`what` is as it was read, or the test says what to do about it."""
     now = hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -70,6 +74,7 @@ def _held(what: str, text: str) -> None:
         f"new digest for it in tests/test_fastpath_hand_over.py, in the same change: {now}. Where the "
         f"hand-over has been made, its section goes, and this file with it."
     )
+    HELD.add(what)
 
 
 def _file(*parts: str) -> str:
@@ -219,6 +224,9 @@ def test_a_router_chooses_a_member_that_left_for_half_a_minute_and_no_longer() -
     assert len(doors()) == 4
     clock[0] += 1.0
     assert doors() == stay
+    # And what that read found is what the calls after it are given, until the next read.
+    clock[0] += 29.0
+    assert doors() == stay
 
 
 def test_no_router_is_given_a_setting_that_an_older_node_refuses(tmp_path: Path) -> None:
@@ -353,6 +361,15 @@ def test_the_readers_of_this_file_read_what_they_say() -> None:
         assert _in_order(there, going) is in_order, (there, going)
     # And a digest is of one text: none of the eleven takes another text for the one that was read.
     assert len(READ) == 11
+    HELD.clear()
     for what in READ:
         with pytest.raises(AssertionError, match=r"^.* is not as it was when the hand-over's text was reviewed"):
             _held(what, "another text")
+    assert not HELD
+    # Each of the eleven is asked for by the three tests that hold them: a digest that none asks for holds nothing.
+    test_the_apply_workflow_and_its_checks_are_as_they_were_read()
+    assert {".github/workflows/infra-apply.yml", "scripts/deploy/check_apply_is_of_main.py",
+            "scripts/deploy/check_terraform_plan.py"} == HELD
+    test_the_text_is_the_one_that_was_reviewed()
+    test_what_terraform_makes_of_a_node_and_of_the_backend_is_as_it_was_read()
+    assert set(READ) == HELD
