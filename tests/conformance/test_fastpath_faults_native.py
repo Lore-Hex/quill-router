@@ -2112,21 +2112,200 @@ def test_duplicate_and_competing_settle_keeps_first_winner(harness: Harness, wir
     assert billing_data["cost_microdollars"] == charge
 
 
+def _expected_frozen_charge(*, input_tokens: int, output_tokens: int) -> int:
+    """Compute expected microdollar cost independently from the frozen route prices."""
+    prompt = (input_tokens * 1_055_000 + 500_000) // 1_000_000
+    completion = (output_tokens * 5_275_000 + 500_000) // 1_000_000
+    total = prompt + completion
+    return max(total, 1) if (input_tokens > 0 or output_tokens > 0) else 0
+
+
+def _advance_go_clock_to(h: Harness, target: dt.datetime) -> dt.datetime:
+    """Advance the Go nodes' and auditor's injected clock until it reaches target."""
+    target_utc = target.astimezone(dt.UTC) if target.tzinfo is not None else target.replace(tzinfo=dt.UTC)
+    now = h.nodes.clock()
+    delta = (target_utc - now).total_seconds()
+    if delta > 0:
+        h.nodes.advance(delta + 0.01)
+    return h.nodes.clock()
+
+
+def _send_unforwarded_heartbeat(
+    h: Harness,
+    auth_data: dict[str, Any],
+    *,
+    seq: int,
+    input_tokens: int,
+    output_tokens: int,
+    started_at_ms: int,
+    elapsed_ms: int,
+    fail_forward: bool,
+) -> None:
+    """Commit a newer heartbeat locally in Python whose forward to Go fails so
+    the authorization row holds later usage than the lease's last snapshot."""
+    payload = {
+        "authorization_id": auth_data["authorization_id"],
+        "seq": seq,
+        "started_at_ms": started_at_ms,
+        "selected_endpoint_id": auth_data["endpoint_id"],
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "price_tier_input_tokens": 0,
+            "reasoning_tokens": 0,
+        },
+        "elapsed_ms": elapsed_ms,
+        "stream": True,
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if fail_forward:
+        with h.monkeypatch.context() as mp:
+            def unavailable_heartbeat(*_args: Any, **_kwargs: Any) -> Any:
+                raise fd.FrontDoorUnavailable("simulated heartbeat forward failure")
+
+            mp.setattr(fd.FrontDoorClient, "heartbeat", unavailable_heartbeat)
+            resp = h.post_raw("/internal/gateway/heartbeat", raw, signed=True)
+    else:
+        resp = h.post_raw("/internal/gateway/heartbeat", raw, signed=True)
+    assert resp.status_code == 503 and "Retry-After" in resp.headers, (resp.status_code, resp.text)
+    local_row = h.store.get_gateway_authorization(auth_data["authorization_id"])
+    assert local_row is not None and local_row.heartbeat_seq == seq, local_row
+    assert local_row.delivered_usage is not None
+    assert json.loads(local_row.delivered_usage)["output_tokens"] == output_tokens
+
+
+def _assert_killed_lease_transitions(
+    h: Harness,
+    *,
+    workspace_id: str,
+    lease_id: str,
+    wait_drained: Callable[[], Any],
+) -> dict[str, Any]:
+    """Step a killed owner's unlisted lease through expiry, protected draining,
+    and eventual closure using separate injected clock advances."""
+    (open_lease,) = h.read_rows(
+        "tr_lease",
+        "workspace_id = @w AND lease_id = @l",
+        {"w": workspace_id, "l": lease_id},
+        {"w": pt.STRING, "l": pt.STRING},
+    )
+    assert open_lease["state"] == "open", open_lease
+    assert open_lease["drained_by"] is None, open_lease
+    assert open_lease["holds_listed_seq"] is None, open_lease
+    expiry = open_lease["expiry"]
+    assert expiry is not None
+
+    # Step 1: advance just past expiry + Skew (2s) and verify prompt expiration.
+    _advance_go_clock_to(h, expiry + dt.timedelta(seconds=7))
+
+    def lease_draining() -> dict[str, Any] | None:
+        (row,) = h.read_rows(
+            "tr_lease",
+            "workspace_id = @w AND lease_id = @l",
+            {"w": workspace_id, "l": lease_id},
+            {"w": pt.STRING, "l": pt.STRING},
+        )
+        return row if row["state"] == "draining" else None
+
+    draining_row = wait_until(lease_draining, what=f"auditor to mark expired lease {lease_id} draining")
+    assert draining_row["drained_by"] == "auditor", draining_row
+    assert draining_row["holds_listed_seq"] is None, draining_row
+    fence_time = draining_row["fence_time"]
+    assert fence_time is not None
+    assert fence_time == expiry + dt.timedelta(seconds=62), (fence_time, expiry)
+
+    # Step 2: advance past fence_time + Skew (2s) while staying well before
+    # expiry + MaxLife (2h20m) + Grace (2m). Known holds finish draining, yet
+    # the unlisted lease must remain draining across ticks past Skew.
+    _advance_go_clock_to(h, fence_time + dt.timedelta(seconds=7))
+    wait_drained()
+
+    empty_at = h.nodes.clock()
+    h.nodes.wait_tick(lease_id, empty_at)
+    protected_at = expiry + dt.timedelta(hours=2, minutes=12)
+    _advance_go_clock_to(h, protected_at)
+    h.nodes.wait_tick(lease_id, protected_at)
+
+    books_protected = h.nodes.leases(workspace_id)
+    protected_lease = next(item for item in books_protected["leases"] if item["lease_id"] == lease_id)
+    assert protected_lease["state"] == "draining", protected_lease
+    assert protected_lease["open_holds"] == 0, protected_lease
+    assert protected_lease["pending_packs"] == 0, protected_lease
+    assert protected_lease["holds_listed_seq"] is None, protected_lease
+    assert protected_lease["drained_by"] == "auditor", protected_lease
+
+    # Step 3: advance past expiry + MaxLife (2h20m) + Grace (2m) so closeAt can
+    # stamp endSince and close the unlisted lease once Skew passes.
+    close_ready_at = expiry + dt.timedelta(hours=2, minutes=22, seconds=10)
+    _advance_go_clock_to(h, close_ready_at)
+    h.nodes.wait_tick(lease_id, close_ready_at)
+    h.nodes.advance(CLOSE_SKEW_ADVANCE_SECONDS)
+
+    def lease_closed() -> dict[str, Any] | None:
+        b = h.nodes.leases(workspace_id)
+        lease = next((item for item in b["leases"] if item["lease_id"] == lease_id), None)
+        if lease is None or lease["state"] != "closed" or lease["open_holds"] != 0 or lease["pending_packs"] != 0:
+            if lease is not None and lease["state"] == "draining" and lease["open_holds"] == 0:
+                h.nodes.advance(CLOSE_SKEW_ADVANCE_SECONDS)
+            return None
+        return b
+
+    return wait_until(lease_closed, what=f"killed unlisted lease {lease_id} to close after max hold life")
+
+
 @pytest.mark.parametrize("wire", ["older", "async-v1"])
 def test_late_settle_after_owner_reap_answers_reap_winner(harness: Harness, wire: str) -> None:
-    """A settle sent after the owner reaps a stream answers with the stored reap
-    winner and books only the reaped heartbeat's charge, on both wires."""
+    """A settle sent after a snapshot reap answers with the stored reap winner
+    and books only the reaped heartbeat's charge, and a settle sent and replayed
+    after a zero-sequence reap writes one set of zero-cost records with a refund
+    outcome and zero key usage, on both wires."""
     started_ms = int(time.time() * 1000)
     auth, trace_id, nonce = harness.authorize(harness.marked, stream=True, async_v1=(wire == "async-v1"))
     auth_id = auth["authorization_id"]
     open_row = harness.store.get_gateway_authorization(auth_id)
     assert open_row is not None and open_row.lease_mark == "settle" and open_row.fastpath_envelope is not None
-    lease_auth_id = harness.nodes.open_envelope(open_row.fastpath_envelope)["a"]
+    env = harness.nodes.open_envelope(open_row.fastpath_envelope)
+    lease_id = env["l"]
+    lease_auth_id = env["a"]
 
-    harness.heartbeat(auth, seq=1, input_tokens=60, output_tokens=10, started_at_ms=started_ms, elapsed_ms=100)
+    hb1_charge = _expected_frozen_charge(input_tokens=60, output_tokens=10)
+    reaped_charge = _expected_frozen_charge(input_tokens=60, output_tokens=25)
+    assert reaped_charge > hb1_charge > 0
+
+    hb1 = harness.heartbeat(auth, seq=1, input_tokens=60, output_tokens=10, started_at_ms=started_ms, elapsed_ms=100)
+    assert int(hb1["running_micro"]) == hb1_charge
     hb2 = harness.heartbeat(auth, seq=2, input_tokens=60, output_tokens=25, started_at_ms=started_ms, elapsed_ms=200)
-    reaped_charge = int(hb2["running_micro"])
-    assert reaped_charge > 0
+    assert int(hb2["running_micro"]) == reaped_charge
+
+    def hb2_committed() -> bool:
+        holds = harness.read_rows(
+            "tr_lease_hold",
+            "workspace_id = @w AND lease_id = @l AND authorization_id = @a",
+            {"w": harness.marked.workspace_id, "l": lease_id, "a": lease_auth_id},
+            {"w": pt.STRING, "l": pt.STRING, "a": pt.STRING},
+        )
+        return (
+            len(holds) == 1
+            and holds[0]["snapshot_seq"] == 2
+            and holds[0]["running_charge"] == reaped_charge
+        )
+
+    wait_until(hb2_committed, what=f"auditor to commit heartbeat 2 for {wire} snapshot reap")
+
+    # Commit a newer local heartbeat whose forward fails so Python's row holds
+    # higher usage (45 output tokens) than the lease's last snapshot (25).
+    _send_unforwarded_heartbeat(
+        harness,
+        auth,
+        seq=3,
+        input_tokens=60,
+        output_tokens=45,
+        started_at_ms=started_ms,
+        elapsed_ms=300,
+        fail_forward=True,
+    )
 
     harness.nodes.advance(OWNER_REAP_ADVANCE_SECONDS)
 
@@ -2137,6 +2316,25 @@ def test_late_settle_after_owner_reap_answers_reap_winner(harness: Harness, wire
 
     _, winner = wait_until(reaped_and_done, what=f"owner reap of abandoned {wire} stream")
     assert winner["kind"] == "reap" and winner["charge"] == reaped_charge
+
+    # Verify the lease's reap disposition carries heartbeat 2's counts and endpoint.
+    from trusted_router.services import fastpath_settle
+
+    open_before_settle = harness.store.get_gateway_authorization(auth_id)
+    assert open_before_settle is not None and open_before_settle.fastpath_envelope is not None
+    front_door = gateway._fastpath_front_door(harness.settings)
+    assert front_door is not None
+    disp = front_door.disposition(
+        envelope=open_before_settle.fastpath_envelope,
+        row=fastpath_settle.row_of(open_before_settle, every=True),
+        decided=True,
+    )
+    assert disp.status == fd.SETTLED and disp.outcome == "reaped_snapshot", disp
+    assert disp.snapshot_seq is not None and disp.snapshot_seq > 0, disp
+    assert disp.snapshot is not None, disp
+    assert disp.snapshot.charge == reaped_charge, disp
+    assert disp.snapshot.endpoint == auth["endpoint_id"], disp
+    assert disp.snapshot.counts["input_tokens"] == 60 and disp.snapshot.counts["output_tokens"] == 25, disp
 
     if wire == "older":
         data = harness.settle_older_final(auth, input_tokens=90, output_tokens=40)
@@ -2155,6 +2353,18 @@ def test_late_settle_after_owner_reap_answers_reap_winner(harness: Harness, wire
     assert row is not None and row.settled and row.credit_reservation_id is not None
     assert row.finalization_outcome == "reaped_snapshot"
     assert row.finalized_cost_microdollars == reaped_charge
+    assert row.zero_reap_at is None
+    assert row.finalized_input_tokens == 60 and row.finalized_output_tokens == 25
+    assert row.finalized_provider == "anthropic" and row.finalized_model_id == MODEL
+    assert row.selected_endpoint_id == auth["endpoint_id"]
+    gen_id = generation_id_for_authorization(auth_id)
+    assert row.finalized_generation_id == gen_id
+    (gen_row,) = harness.read_rows("tr_generation", "generation_id = @id", {"id": gen_id}, {"id": pt.STRING})
+    gen_payload = json.loads(gen_row["payload"])
+    assert gen_payload["total_cost_microdollars"] == reaped_charge
+    assert gen_payload["tokens_prompt"] == 60 and gen_payload["tokens_completion"] == 25
+    assert gen_payload["provider"] == "anthropic" and gen_payload["model"] == MODEL
+    assert gen_payload["finish_reason"] == "reaped_snapshot"
     (res_row,) = harness.read_rows(
         "tr_reservation", "reservation_id = @id", {"id": row.credit_reservation_id}, {"id": pt.STRING},
     )
@@ -2177,6 +2387,205 @@ def test_late_settle_after_owner_reap_answers_reap_winner(harness: Harness, wire
     matching = [w for lease in books["leases"] for w in lease["winners"] if w["authorization_id"] == lease_auth_id]
     assert len(matching) == 1 and matching[0]["kind"] == "reap" and matching[0]["charge"] == reaped_charge
 
+    # Part 2: zero-sequence reap on the same wire. Hand off a marked stream
+    # before its first heartbeat, verify its hold is listed without a snapshot,
+    # let the auditor reap it with snapshot_owner_seq 0, then deliver and replay
+    # the late settle.
+    auth_zero, trace_zero, nonce_zero = harness.authorize(
+        harness.marked, stream=True, async_v1=(wire == "async-v1"),
+    )
+    auth_id_zero = auth_zero["authorization_id"]
+    open_zero = harness.store.get_gateway_authorization(auth_id_zero)
+    assert open_zero is not None and open_zero.lease_mark == "settle" and open_zero.fastpath_envelope is not None
+    env_zero = harness.nodes.open_envelope(open_zero.fastpath_envelope)
+    lease_id_zero = env_zero["l"]
+    owner_zero = env_zero["o"]
+    lease_auth_zero = env_zero["a"]
+
+    harness.nodes.stop(owner_zero)
+
+    def zero_hold_listed() -> dict[str, Any] | None:
+        (lease_row,) = harness.read_rows(
+            "tr_lease",
+            "workspace_id = @w AND lease_id = @l",
+            {"w": harness.marked.workspace_id, "l": lease_id_zero},
+            {"w": pt.STRING, "l": pt.STRING},
+        )
+        if lease_row["state"] != "draining" or lease_row["holds_listed_seq"] is None:
+            return None
+        return lease_row
+
+    zero_lease_row = wait_until(zero_hold_listed, what=f"hand-off manifest for {wire} zero-reap stream")
+    assert zero_lease_row["drained_by"] == "owner", zero_lease_row
+    (zero_hold,) = harness.read_rows(
+        "tr_lease_hold",
+        "workspace_id = @w AND lease_id = @l AND authorization_id = @a",
+        {"w": harness.marked.workspace_id, "l": lease_id_zero, "a": lease_auth_zero},
+        {"w": pt.STRING, "l": pt.STRING, "a": pt.STRING},
+    )
+    assert zero_hold["listed"] is True, zero_hold
+    assert zero_hold["snapshot_seq"] is None, zero_hold
+    assert zero_hold["snapshot_owner_seq"] is None, zero_hold
+    assert zero_hold["running_charge"] is None, zero_hold
+    assert zero_hold["snapshot_hash"] is None, zero_hold
+    assert zero_hold["snapshot_usage"] is None, zero_hold
+    assert zero_hold["reap_basis"] is None, zero_hold
+
+    # Advance past fence_time + Skew (2s) and hold deadline + Grace (2m) while
+    # staying below expiry + MaxLife + Grace so closure relies on the hand-off.
+    reap_due = max(
+        zero_lease_row["fence_time"] + dt.timedelta(seconds=2),
+        zero_hold["deadline"] + dt.timedelta(minutes=2),
+    ) + dt.timedelta(seconds=10)
+    _advance_go_clock_to(harness, reap_due)
+
+    def zero_reaped_and_closed() -> dict[str, Any] | None:
+        b = harness.nodes.leases(harness.marked.workspace_id)
+        lease = next((item for item in b["leases"] if item["lease_id"] == lease_id_zero), None)
+        w = _find_winner(b, lease_auth_zero)
+        if (
+            lease is None
+            or lease["state"] != "closed"
+            or lease["open_holds"] != 0
+            or lease["pending_packs"] != 0
+            or w is None
+            or not w["work_done"]
+        ):
+            if (
+                lease is not None
+                and lease["state"] == "draining"
+                and lease["open_holds"] == 0
+                and w is not None
+            ):
+                harness.nodes.advance(CLOSE_SKEW_ADVANCE_SECONDS)
+            return None
+        return b
+
+    books_zero = wait_until(zero_reaped_and_closed, what=f"auditor zero reap of {wire} stream")
+    w_zero = _find_winner(books_zero, lease_auth_zero)
+    assert w_zero is not None and w_zero["kind"] == "reap" and w_zero["charge"] == 0 and w_zero["from_drain"]
+    drain_zero_rows = harness.read_rows(
+        "tr_lease_drain",
+        "workspace_id = @w AND lease_id = @l AND authorization_id = @a",
+        {"w": harness.marked.workspace_id, "l": lease_id_zero, "a": lease_auth_zero},
+        {"w": pt.STRING, "l": pt.STRING, "a": pt.STRING},
+    )
+    assert len(drain_zero_rows) == 1, drain_zero_rows
+    assert drain_zero_rows[0]["kind"] == "reap"
+    assert drain_zero_rows[0]["charge"] == 0
+    assert drain_zero_rows[0]["snapshot_owner_seq"] == 0
+
+    gen_id_zero = generation_id_for_authorization(auth_id_zero)
+    pre_zero = harness.store.get_gateway_authorization(auth_id_zero)
+    assert pre_zero is not None and not pre_zero.settled and pre_zero.zero_reap_at is None
+    assert not harness.read_rows("tr_generation", "generation_id = @id", {"id": gen_id_zero}, {"id": pt.STRING})
+
+    # Deliver and replay the late settle with positive usage on the active wire.
+    if wire == "older":
+        raw_zero = harness.older_settle_bytes(auth_zero, input_tokens=90, output_tokens=40)
+        first_zero = harness.settle_older_bytes_final(raw_zero, what="older late settle after zero reap")
+        assert first_zero["settled"] is False
+        assert first_zero["already_settled"] is True
+        assert first_zero["finalization_outcome"] == "refunded"
+        assert int(first_zero["cost_microdollars"]) == 0
+
+        replay_zero = harness.settle_older_bytes_final(raw_zero, what="replay older late settle after zero reap")
+        assert replay_zero["settled"] is False
+        assert replay_zero["already_settled"] is True
+        assert replay_zero["finalization_outcome"] == "refunded"
+        assert int(replay_zero["cost_microdollars"]) == 0
+    else:
+        body_zero = harness.build_async_body(harness.marked, auth_zero, nonce_zero, input_tokens=90, output_tokens=40)
+        assert body_zero["terminal"]["charge_micro"] > 0
+        raw_zero = json.dumps(body_zero, separators=(",", ":")).encode("utf-8")
+
+        first_async_resp = harness.settle_async_raw(raw_zero, mode="async-v1")
+        assert first_async_resp.status_code == 409, first_async_resp.text
+        first_zero = harness.settle_async_bytes_final(
+            raw_zero, start_sync=True, what="sync late settle after zero reap",
+        )
+        assert first_zero["settled"] is False
+        assert first_zero["already_settled"] is True
+        assert first_zero["finalization_outcome"] == "refunded"
+        assert int(first_zero["cost_microdollars"]) == 0
+
+        replay_async_resp = harness.settle_async_raw(raw_zero, mode="async-v1")
+        assert replay_async_resp.status_code == 409, replay_async_resp.text
+        replay_zero = harness.settle_async_bytes_final(
+            raw_zero, start_sync=True, what="replay sync late settle after zero reap",
+        )
+        assert replay_zero["settled"] is False
+        assert replay_zero["already_settled"] is True
+        assert replay_zero["finalization_outcome"] == "refunded"
+        assert int(replay_zero["cost_microdollars"]) == 0
+
+    row_zero = harness.store.get_gateway_authorization(auth_id_zero)
+    assert row_zero is not None and row_zero.settled and row_zero.credit_reservation_id is not None
+    assert row_zero.zero_reap_at is not None
+    assert row_zero.finalization_outcome == "refunded"
+    assert row_zero.finalized_cost_microdollars == 0
+    assert row_zero.finalized_generation_id == gen_id_zero
+    (raw_auth_zero,) = harness.read_rows(
+        "tr_gateway_authorization", "authorization_id = @id", {"id": auth_id_zero}, {"id": pt.STRING},
+    )
+    assert raw_auth_zero["zero_reap_at"] is not None
+    assert raw_auth_zero["finalized_generation_id"] == gen_id_zero
+    (res_zero,) = harness.read_rows(
+        "tr_reservation", "reservation_id = @id", {"id": row_zero.credit_reservation_id}, {"id": pt.STRING},
+    )
+    assert res_zero["settled"] is True and res_zero["actual_micro"] == 0 and res_zero["terminal_at"] is not None
+
+    gen_zero_rows = harness.read_rows("tr_generation", "generation_id = @id", {"id": gen_id_zero}, {"id": pt.STRING})
+    assert len(gen_zero_rows) == 1, gen_zero_rows
+    gen_zero_payload = json.loads(gen_zero_rows[0]["payload"])
+    assert gen_zero_payload["total_cost_microdollars"] == 0
+    assert gen_zero_payload["tokens_prompt"] == 90 and gen_zero_payload["tokens_completion"] == 40
+    assert gen_zero_payload["provider"] == "anthropic" and gen_zero_payload["model"] == MODEL
+
+    act_zero_rows = harness.read_rows(
+        "tr_operational_analytics_outbox",
+        "event_id = @id AND event_kind = 'activity'",
+        {"id": gen_id_zero},
+        {"id": pt.STRING},
+    )
+    assert len(act_zero_rows) == 1, act_zero_rows
+    act_zero_payload = json.loads(act_zero_rows[0]["payload"])
+    assert act_zero_payload["total_cost_microdollars"] == 0
+    assert act_zero_payload["tokens_prompt"] == 90 and act_zero_payload["tokens_completion"] == 40
+
+    bench_zero_rows = harness.read_rows(
+        "tr_analytics_outbox",
+        "event_id = @id",
+        {"id": _benchmark_id(gen_id_zero)},
+        {"id": pt.STRING},
+    )
+    assert len(bench_zero_rows) == 1, bench_zero_rows
+
+    # The zero-reap stream adds zero key usage on top of Part 1's snapshot reap.
+    key_rows_after = harness.read_rows(
+        "tr_key_limit", "key_hash = @k", {"k": harness.marked.api_key.hash}, {"k": pt.STRING},
+    )
+    assert sum(r["usage"] for r in key_rows_after) == reaped_charge
+    assert sum(r["day_usage"] for r in key_rows_after) == reaped_charge
+    assert sum(r["week_usage"] for r in key_rows_after) == reaped_charge
+    assert sum(r["month_usage"] for r in key_rows_after) == reaped_charge
+
+    billing_zero = harness.get_billing(harness.marked, trace_zero)
+    assert billing_zero["billing_status"] == "refunded"
+    assert billing_zero["cost_microdollars"] == 0
+    assert billing_zero["generation_id"] == gen_id_zero
+
+    status_zero = harness.get_settlement_status(harness.marked, auth_id_zero)
+    assert status_zero["settlement_status"] == "refunded"
+    assert status_zero["cost_microdollars"] == 0
+
+    _assert_workspace_whole(
+        harness,
+        harness.marked.workspace_id,
+        expected_booked=reaped_charge,
+        require_closed=(lease_id_zero == lease_id),
+    )
+
 
 def test_graceful_owner_stop_hands_off_and_drains_without_alert(harness: Harness) -> None:
     """Stopping the lease's owner with streams open hands off its holds; settles
@@ -2189,6 +2598,44 @@ def test_graceful_owner_stop_hands_off_and_drains_without_alert(harness: Harness
     ) = _open_marked_stream_pair(harness)
 
     harness.nodes.stop(owner_node)
+
+    # Confirm the owner's hand-off marked the lease draining and that the
+    # auditor committed both handed-off holds as listed with heartbeat 2's
+    # snapshot before submitting either settle.
+    expected_hb2_charge = _expected_frozen_charge(input_tokens=60, output_tokens=25)
+    (post_stop_lease,) = harness.read_rows(
+        "tr_lease",
+        "workspace_id = @w AND lease_id = @l",
+        {"w": harness.marked.workspace_id, "l": lease_id},
+        {"w": pt.STRING, "l": pt.STRING},
+    )
+    assert post_stop_lease["state"] == "draining", post_stop_lease
+    assert post_stop_lease["drained_by"] == "owner", post_stop_lease
+
+    def manifest_committed() -> bool:
+        (row,) = harness.read_rows(
+            "tr_lease",
+            "workspace_id = @w AND lease_id = @l",
+            {"w": harness.marked.workspace_id, "l": lease_id},
+            {"w": pt.STRING, "l": pt.STRING},
+        )
+        return row["holds_listed_seq"] is not None
+
+    wait_until(manifest_committed, what=f"auditor to commit hand-off manifest for {lease_id}")
+
+    for lease_auth_id in (lease_auth_old, lease_auth_async):
+        holds = harness.read_rows(
+            "tr_lease_hold",
+            "workspace_id = @w AND lease_id = @l AND authorization_id = @a",
+            {"w": harness.marked.workspace_id, "l": lease_id, "a": lease_auth_id},
+            {"w": pt.STRING, "l": pt.STRING, "a": pt.STRING},
+        )
+        assert len(holds) == 1, f"missing handed-off hold {lease_auth_id}: {holds}"
+        hold = holds[0]
+        assert hold["listed"] is True, hold
+        assert hold["snapshot_seq"] == 2, hold
+        assert hold["snapshot_owner_seq"] is not None and hold["snapshot_owner_seq"] > 0, hold
+        assert hold["running_charge"] == expected_hb2_charge, hold
 
     raw_old = harness.older_settle_bytes(auth_old, input_tokens=90, output_tokens=40)
     async_body = harness.build_async_body(
@@ -2247,8 +2694,11 @@ def test_graceful_owner_stop_hands_off_and_drains_without_alert(harness: Harness
 
 def test_killed_owner_drains_live_settles_and_closes_by_time(harness: Harness) -> None:
     """Killing the lease's owner with no hand-off while streams are open lets
-    settled streams finish through the surviving node's drain log and closes the
-    lease once every unlisted hold's life has passed."""
+    settled streams finish through the surviving node's drain log, keeps the
+    unlisted lease protected from early closure, closes it once max hold life
+    and grace have passed, and preserves the production 30-second expiry bound."""
+    harness.nodes.verify_default_window_expiry()
+
     (
         auth_old, trace_old, auth_async, trace_async, nonce_async,
         lease_id, owner_node, lease_auth_old, lease_auth_async,
@@ -2272,24 +2722,47 @@ def test_killed_owner_drains_live_settles_and_closes_by_time(harness: Harness) -
         lease_auth_async=lease_auth_async,
         raw_async=raw_async,
     )
-    harness.nodes.advance(KILLED_CLOSE_ADVANCE_SECONDS)
 
-    older_data = harness.settle_older_bytes_final(raw_old, what="older settle after owner kill")
-    async_data = harness.settle_async_bytes_final(
-        raw_async, start_sync=async_sync, what="async settle after owner kill",
+    settled_answers: dict[str, dict[str, Any]] = {}
+
+    def wait_live_settles_drained() -> None:
+        settled_answers["older"] = harness.settle_older_bytes_final(
+            raw_old, what="older settle after owner kill",
+        )
+        settled_answers["async"] = harness.settle_async_bytes_final(
+            raw_async, start_sync=async_sync, what="async settle after owner kill",
+        )
+
+        def both_written() -> bool:
+            for aid in (auth_old["authorization_id"], auth_async["authorization_id"]):
+                row = harness.store.get_gateway_authorization(aid)
+                if row is None or not row.settled:
+                    return False
+            b = harness.nodes.leases(harness.marked.workspace_id)
+            lease = next((item for item in b["leases"] if item["lease_id"] == lease_id), None)
+            if lease is None or lease["open_holds"] != 0 or lease["pending_packs"] != 0:
+                return False
+            wo = _find_winner(b, lease_auth_old)
+            wa = _find_winner(b, lease_auth_async)
+            return bool(wo is not None and wo["work_done"] and wa is not None and wa["work_done"])
+
+        wait_until(both_written, what=f"killed lease {lease_id} drain winners to be written")
+
+    books = _assert_killed_lease_transitions(
+        harness,
+        workspace_id=harness.marked.workspace_id,
+        lease_id=lease_id,
+        wait_drained=wait_live_settles_drained,
     )
+
+    older_data = settled_answers["older"]
+    async_data = settled_answers["async"]
     charge_old = int(older_data["cost_microdollars"])
     assert charge_old > 0 and charge_old != charge_async
     assert older_data["finalization_outcome"] == "settled"
     assert async_data["finalization_outcome"] == "settled"
     assert int(async_data["cost_microdollars"]) == charge_async
 
-    books = _wait_lease_closed_and_written(
-        harness,
-        lease_id,
-        (auth_old["authorization_id"], auth_async["authorization_id"]),
-        what="killed owner lease to drain and close",
-    )
     killed_lease = next(item for item in books["leases"] if item["lease_id"] == lease_id)
     assert killed_lease["holds_listed_seq"] is None
     assert killed_lease["drained_by"] == "auditor"
@@ -2317,10 +2790,47 @@ def test_killed_owner_drains_live_settles_and_closes_by_time(harness: Harness) -
     assert sum(r["usage"] for r in key_rows) == total_charge
 
 
+class _RecordingTransport(fd.httpx.HTTPTransport):
+    """Real HTTP transport that records every front-door address attempted."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.attempts: list[tuple[str, str, int | str]] = []
+
+    def handle_request(self, request: fd.httpx.Request) -> fd.httpx.Response:
+        addr = f"{request.url.host}:{request.url.port}"
+        try:
+            response = super().handle_request(request)
+        except Exception as exc:
+            self.attempts.append((addr, request.url.path, type(exc).__name__))
+            raise
+        self.attempts.append((addr, request.url.path, response.status_code))
+        return response
+
+
 def test_unreachable_front_doors_retry_then_settle_on_restart(harness: Harness) -> None:
-    """With no front door reachable, settles are answered as retries on each wire
-    per design section 4.2 and nothing is written; once a node serves again, the
-    same settles win."""
+    """With no front door reachable, each call tries both doors and answers as a
+    retry per design section 4.2 with nothing written; when one door recovers,
+    single-call failover reaches it, the production circuit breaker skips the
+    dead door once tripped, and the breaker recovers after cooldown."""
+    # Restore production circuit-breaker settings with an injected monotonic
+    # clock and a recording HTTP transport on the real FrontDoorClient.
+    harness.monkeypatch.setattr(fd, "BREAKER_THRESHOLD", 5)
+    harness.monkeypatch.setattr(fd, "BREAKER_COOLDOWN_SECONDS", 30.0)
+    breaker_now = [1000.0]
+
+    def breaker_clock() -> float:
+        return breaker_now[0]
+
+    transport = _RecordingTransport()
+    gateway._fastpath_client = fd.FrontDoorClient(
+        fd.SpannerFrontDoors(harness.database, clock=breaker_clock),
+        timeout_seconds=LONG_WAIT_SECONDS,
+        clock=breaker_clock,
+        transport=transport,
+        names_every_row=True,
+    )
+
     (
         auth_old, trace_old, auth_async, trace_async, nonce_async,
         lease_id, owner_node, lease_auth_old, lease_auth_async,
@@ -2331,11 +2841,17 @@ def test_unreachable_front_doors_retry_then_settle_on_restart(harness: Harness) 
     harness.nodes.kill(other_node)
 
     # Check each wire's retry answer per design section 4.2 while no front door
-    # is reachable; keep the exact bytes to replay after a node restarts.
+    # is reachable, verifying every single call attempts both addresses.
     raw_old = harness.older_settle_bytes(auth_old, input_tokens=90, output_tokens=40)
+    transport.attempts.clear()
     older_down = harness.settle_older_raw(raw_old)
     assert older_down.status_code == 503, older_down.text
     assert "Retry-After" in older_down.headers, older_down.headers
+    assert len(transport.attempts) == 2, transport.attempts
+    assert {(addr, path) for addr, path, _ in transport.attempts} == {
+        (owner_node, "/v1/settle"),
+        (other_node, "/v1/settle"),
+    }, transport.attempts
 
     async_body = harness.build_async_body(
         harness.marked, auth_async, nonce_async, input_tokens=110, output_tokens=50,
@@ -2344,13 +2860,25 @@ def test_unreachable_front_doors_retry_then_settle_on_restart(harness: Harness) 
     assert charge_async > 0
     raw_async = json.dumps(async_body, separators=(",", ":")).encode("utf-8")
 
+    transport.attempts.clear()
     async_down = harness.settle_async_raw(raw_async, mode="async-v1")
     assert async_down.status_code == 200, async_down.text
     assert async_down.json()["data"]["acceptance"]["status"] == "sync_required"
+    assert len(transport.attempts) == 2, transport.attempts
+    assert {(addr, path) for addr, path, _ in transport.attempts} == {
+        (owner_node, "/v1/settle"),
+        (other_node, "/v1/settle"),
+    }, transport.attempts
 
+    transport.attempts.clear()
     sync_down = harness.settle_async_raw(raw_async, mode="sync")
     assert sync_down.status_code == 503, sync_down.text
     assert "Retry-After" in sync_down.headers, sync_down.headers
+    assert len(transport.attempts) == 2, transport.attempts
+    assert {(addr, path) for addr, path, _ in transport.attempts} == {
+        (owner_node, "/v1/settle"),
+        (other_node, "/v1/settle"),
+    }, transport.attempts
 
     # Nothing was written while no front door could be reached.
     for auth in (auth_old, auth_async):
@@ -2377,7 +2905,47 @@ def test_unreachable_front_doors_retry_then_settle_on_restart(harness: Harness) 
     )
     assert sum(r["usage"] for r in key_rows_before) == 0
 
+    # Restart only other_node while owner_node remains down. Both doors already
+    # have 3 failures; verify single-call failover whenever a call starts on the
+    # dead door and drive owner_node to BREAKER_THRESHOLD (5) failures.
     harness.nodes.start(other_node)
+    owner_failovers = 0
+    for _ in range(6):
+        transport.attempts.clear()
+        resp = harness.settle_older_raw(raw_old)
+        assert resp.status_code == 503 and "Retry-After" in resp.headers, (resp.status_code, resp.text)
+        call_attempts = list(transport.attempts)
+        if call_attempts[0][0] == owner_node:
+            assert len(call_attempts) == 2, call_attempts
+            assert call_attempts[1] == (other_node, "/v1/settle", 200), call_attempts
+            owner_failovers += 1
+            if owner_failovers == 2:
+                break
+        else:
+            assert call_attempts == [(other_node, "/v1/settle", 200)], call_attempts
+    assert owner_failovers == 2
+
+    # Advance inside the 30s breaker cooldown (29s) and restart owner_node.
+    # While the breaker stays open, neither rotation slot may attempt owner_node.
+    breaker_now[0] += 29.0
+    harness.nodes.start(owner_node)
+    transport.attempts.clear()
+    for _ in range(2):
+        resp = harness.settle_older_raw(raw_old)
+        assert resp.status_code == 503 and "Retry-After" in resp.headers, (resp.status_code, resp.text)
+    open_attempts = list(transport.attempts)
+    assert len(open_attempts) == 2, open_attempts
+    assert all(attempt == (other_node, "/v1/settle", 200) for attempt in open_attempts), open_attempts
+
+    # Advance past the 30s cooldown (31s total) so the breaker closes and
+    # owner_node is attempted again and succeeds.
+    breaker_now[0] += 2.0
+    transport.attempts.clear()
+    for _ in range(2):
+        resp = harness.settle_older_raw(raw_old)
+        assert resp.status_code == 503 and "Retry-After" in resp.headers, (resp.status_code, resp.text)
+    recovered_attempts = list(transport.attempts)
+    assert (owner_node, "/v1/settle", 200) in recovered_attempts, recovered_attempts
 
     harness.append_pair_to_drain(
         workspace_id=harness.marked.workspace_id,
@@ -2429,9 +2997,9 @@ def test_unreachable_front_doors_retry_then_settle_on_restart(harness: Harness) 
 @pytest.mark.parametrize("owner_state", ["serving", "killed"])
 def test_abandoned_gateway_reaps_and_reconciles(harness: Harness, owner_state: str) -> None:
     """When a gateway stops before delivering any settle, a marked stream with
-    two heartbeats is reaped at its last running charge and closed by Python's
-    reaper as reaped_snapshot, while a marked stream with no heartbeat and an
-    unmarked leased non-stream close uncharged with nothing booked to the key."""
+    two heartbeats is reaped at its last forwarded snapshot and closed by
+    Python's reaper as reaped_snapshot, while a marked stream with no heartbeat
+    and an unmarked leased non-stream close uncharged with nothing booked to the key."""
     started_ms = int(time.time() * 1000)
 
     auth_hb, trace_hb, _ = harness.authorize(harness.marked, stream=True, async_v1=False)
@@ -2457,12 +3025,44 @@ def test_abandoned_gateway_reaps_and_reconciles(harness: Harness, owner_state: s
     assert env_plain["l"] == lease_id and env_plain["o"] == owner_node
     lease_auth_hb, lease_auth_no_hb, lease_auth_plain = env_hb["a"], env_no_hb["a"], env_plain["a"]
 
-    harness.heartbeat(auth_hb, seq=1, input_tokens=60, output_tokens=10, started_at_ms=started_ms, elapsed_ms=100)
+    hb1_charge = _expected_frozen_charge(input_tokens=60, output_tokens=10)
+    reaped_charge = _expected_frozen_charge(input_tokens=60, output_tokens=30)
+    assert reaped_charge > hb1_charge > 0
+
+    hb1 = harness.heartbeat(auth_hb, seq=1, input_tokens=60, output_tokens=10, started_at_ms=started_ms, elapsed_ms=100)
+    assert int(hb1["running_micro"]) == hb1_charge
     hb2 = harness.heartbeat(auth_hb, seq=2, input_tokens=60, output_tokens=30, started_at_ms=started_ms, elapsed_ms=200)
-    reaped_charge = int(hb2["running_micro"])
-    assert reaped_charge > 0
+    assert int(hb2["running_micro"]) == reaped_charge
+
+    def hb2_committed() -> bool:
+        holds = harness.read_rows(
+            "tr_lease_hold",
+            "workspace_id = @w AND lease_id = @l AND authorization_id = @a",
+            {"w": harness.marked.workspace_id, "l": lease_id, "a": lease_auth_hb},
+            {"w": pt.STRING, "l": pt.STRING, "a": pt.STRING},
+        )
+        return (
+            len(holds) == 1
+            and holds[0]["snapshot_seq"] == 2
+            and holds[0]["running_charge"] == reaped_charge
+        )
+
+    wait_until(hb2_committed, what="auditor to commit heartbeat 2")
 
     if owner_state == "serving":
+        # Commit a newer local heartbeat (45 output tokens) whose forward fails
+        # so reconcile must use the lease's snapshot (30 output tokens).
+        _send_unforwarded_heartbeat(
+            harness,
+            auth_hb,
+            seq=3,
+            input_tokens=60,
+            output_tokens=45,
+            started_at_ms=started_ms,
+            elapsed_ms=300,
+            fail_forward=True,
+        )
+
         # Advance 3h past StreamReap (2h + Skew) and MaxLife + Grace (2h22m)
         # while staying inside the 24h lease window so the live owner reaps the
         # two-heartbeat stream and releases both zero-heartbeat holds itself.
@@ -2491,46 +3091,42 @@ def test_abandoned_gateway_reaps_and_reconciles(harness: Harness, owner_state: s
         assert w_no_hb is not None and w_no_hb["kind"] == "release" and w_no_hb["charge"] == 0
         assert w_plain is not None and w_plain["kind"] == "release" and w_plain["charge"] == 0
     else:
-        # Wait for the auditor to commit heartbeat 2 (as PublishDeadline
-        # guarantees before boundary S in production), kill the owner, and then
-        # advance past expiry + MaxLife + Grace so the auditor reaps the
-        # two-heartbeat hold and closes the lease with no winner for the others.
-        def hb2_committed() -> bool:
-            holds = harness.read_rows(
-                "tr_lease_hold",
-                "workspace_id = @w AND lease_id = @l AND authorization_id = @a",
-                {"w": harness.marked.workspace_id, "l": lease_id, "a": lease_auth_hb},
-                {"w": pt.STRING, "l": pt.STRING, "a": pt.STRING},
-            )
-            return len(holds) == 1 and holds[0]["running_charge"] == reaped_charge
-
-        wait_until(hb2_committed, what="auditor to commit heartbeat 2 before owner kill")
         harness.nodes.kill(owner_node)
-        harness.nodes.advance(KILLED_CLOSE_ADVANCE_SECONDS)
+        # With the owner dead, heartbeat 3 commits locally in Python and fails
+        # to forward naturally so the authorization row holds 45 output tokens
+        # while the lease's committed hold retains heartbeat 2 (30 output tokens).
+        _send_unforwarded_heartbeat(
+            harness,
+            auth_hb,
+            seq=3,
+            input_tokens=60,
+            output_tokens=45,
+            started_at_ms=started_ms,
+            elapsed_ms=300,
+            fail_forward=False,
+        )
 
-        def auditor_reaped_and_closed() -> dict[str, Any] | None:
-            b = harness.nodes.leases(harness.marked.workspace_id)
-            lease = next((item for item in b["leases"] if item["lease_id"] == lease_id), None)
-            w_hb = _find_winner(b, lease_auth_hb)
-            if (
-                lease is None
-                or lease["state"] != "closed"
-                or lease["open_holds"] != 0
-                or lease["pending_packs"] != 0
-                or w_hb is None
-                or not w_hb["work_done"]
-            ):
-                if (
+        def wait_hb_reaped() -> None:
+            def reaped() -> bool:
+                b = harness.nodes.leases(harness.marked.workspace_id)
+                lease = next((item for item in b["leases"] if item["lease_id"] == lease_id), None)
+                w_hb = _find_winner(b, lease_auth_hb)
+                return bool(
                     lease is not None
-                    and lease["state"] == "draining"
                     and lease["open_holds"] == 0
+                    and lease["pending_packs"] == 0
                     and w_hb is not None
-                ):
-                    harness.nodes.advance(CLOSE_SKEW_ADVANCE_SECONDS)
-                return None
-            return b
+                    and w_hb["work_done"]
+                )
 
-        books = wait_until(auditor_reaped_and_closed, what="auditor to reap abandoned stream and close killed lease")
+            wait_until(reaped, what="auditor to reap heartbeat 2 hold on killed lease")
+
+        books = _assert_killed_lease_transitions(
+            harness,
+            workspace_id=harness.marked.workspace_id,
+            lease_id=lease_id,
+            wait_drained=wait_hb_reaped,
+        )
         lease_view = next(item for item in books["leases"] if item["lease_id"] == lease_id)
         assert lease_view["holds_listed_seq"] is None
         assert lease_view["drained_by"] == "auditor"
@@ -2548,6 +3144,25 @@ def test_abandoned_gateway_reaps_and_reconciles(harness: Harness, owner_state: s
         "tr_key_limit", "key_hash = @k", {"k": harness.marked.api_key.hash}, {"k": pt.STRING},
     )
     assert sum(r["usage"] for r in key_before) == 0
+
+    # Verify the lease's disposition reports heartbeat 2's counts and endpoint.
+    from trusted_router.services import fastpath_settle
+
+    open_hb_before = harness.store.get_gateway_authorization(id_hb)
+    assert open_hb_before is not None and open_hb_before.fastpath_envelope is not None
+    front_door = gateway._fastpath_front_door(harness.settings)
+    assert front_door is not None
+    disp_hb = front_door.disposition(
+        envelope=open_hb_before.fastpath_envelope,
+        row=fastpath_settle.row_of(open_hb_before, every=True),
+        decided=True,
+    )
+    assert disp_hb.status == fd.SETTLED and disp_hb.outcome == "reaped_snapshot", disp_hb
+    assert disp_hb.snapshot_seq is not None and disp_hb.snapshot_seq > 0, disp_hb
+    assert disp_hb.snapshot is not None, disp_hb
+    assert disp_hb.snapshot.charge == reaped_charge, disp_hb
+    assert disp_hb.snapshot.endpoint == auth_hb["endpoint_id"], disp_hb
+    assert disp_hb.snapshot.counts["input_tokens"] == 60 and disp_hb.snapshot.counts["output_tokens"] == 30, disp_hb
 
     # Run Python's production leased-row reaper through the settle-outbox drain
     # route, which schedules reconcile_expired_leases (reconcile_each asking the
@@ -2586,11 +3201,15 @@ def test_abandoned_gateway_reaps_and_reconciles(harness: Harness, owner_state: s
     assert drain_data["reaped"] == 0
 
     # The marked stream with two heartbeats closes as reaped_snapshot at hb2's
-    # running charge with its generation, key usage, and customer billing read.
+    # running charge and counts (not hb3's unforwarded local usage) with its
+    # generation, key usage, and customer billing read.
     settled_hb = harness.store.get_gateway_authorization(id_hb)
     assert settled_hb is not None and settled_hb.settled and settled_hb.credit_reservation_id is not None
     assert settled_hb.finalization_outcome == "reaped_snapshot"
     assert settled_hb.finalized_cost_microdollars == reaped_charge
+    assert settled_hb.finalized_input_tokens == 60 and settled_hb.finalized_output_tokens == 30
+    assert settled_hb.finalized_provider == "anthropic" and settled_hb.finalized_model_id == MODEL
+    assert settled_hb.selected_endpoint_id == auth_hb["endpoint_id"]
     gen_id_hb = generation_id_for_authorization(id_hb)
     assert settled_hb.finalized_generation_id == gen_id_hb
     (res_hb,) = harness.read_rows(
@@ -2598,7 +3217,11 @@ def test_abandoned_gateway_reaps_and_reconciles(harness: Harness, owner_state: s
     )
     assert res_hb["settled"] is True and res_hb["actual_micro"] == 0 and res_hb["terminal_at"] is not None
     (gen_hb,) = harness.read_rows("tr_generation", "generation_id = @id", {"id": gen_id_hb}, {"id": pt.STRING})
-    assert json.loads(gen_hb["payload"])["total_cost_microdollars"] == reaped_charge
+    gen_hb_payload = json.loads(gen_hb["payload"])
+    assert gen_hb_payload["total_cost_microdollars"] == reaped_charge
+    assert gen_hb_payload["tokens_prompt"] == 60 and gen_hb_payload["tokens_completion"] == 30
+    assert gen_hb_payload["provider"] == "anthropic" and gen_hb_payload["model"] == MODEL
+    assert gen_hb_payload["finish_reason"] == "reaped_snapshot"
 
     billing_hb = harness.get_billing(harness.marked, trace_hb)
     assert billing_hb["billing_status"] == "settled"
@@ -2652,15 +3275,16 @@ def test_authority_epoch_and_journal_region_change(
     change: str,
 ) -> None:
     """When the authority epoch or journal region changes while one router keeps
-    the old setting, async-v1 refuses a live ticket of the other setting with
-    401 and writes nothing, sync mode asks the lease and wins, and both orders
-    against a competing charge leave one winner and one booked charge."""
+    the old setting under the same signing key, async-v1 refuses a live ticket
+    of the other setting with 401 without asking the lease, a different legal
+    terminal in sync mode wins, a cross-signer ticket with identical policy is
+    accepted, and both competing orders leave one winner and one booked charge."""
     issuer = "router-faults"
-    old_priv = Ed25519PrivateKey.generate()
-    new_priv = Ed25519PrivateKey.generate()
-    old_key_path = tmp_path / "old-ticket.pem"
-    new_key_path = tmp_path / "new-ticket.pem"
-    for path, priv in ((old_key_path, old_priv), (new_key_path, new_priv)):
+    shared_priv = Ed25519PrivateKey.generate()
+    peer_priv = Ed25519PrivateKey.generate()
+    shared_key_path = tmp_path / "shared-ticket.pem"
+    peer_key_path = tmp_path / "peer-ticket.pem"
+    for path, priv in ((shared_key_path, shared_priv), (peer_key_path, peer_priv)):
         path.write_bytes(
             priv.private_bytes(
                 serialization.Encoding.PEM,
@@ -2668,8 +3292,8 @@ def test_authority_epoch_and_journal_region_change(
                 serialization.NoEncryption(),
             )
         )
-    old_pub_entry = f"{issuer}~{b64url_encode(old_priv.public_key().public_bytes_raw())}"
-    new_pub_entry = f"{issuer}~{b64url_encode(new_priv.public_key().public_bytes_raw())}"
+    shared_pub_entry = f"{issuer}~{b64url_encode(shared_priv.public_key().public_bytes_raw())}"
+    peer_pub_entry = f"{issuer}~{b64url_encode(peer_priv.public_key().public_bytes_raw())}"
 
     old_epoch, old_region = 1, "us-central1"
     if change == "epoch":
@@ -2677,26 +3301,49 @@ def test_authority_epoch_and_journal_region_change(
     else:
         new_epoch, new_region = 1, "us-east4"
 
+    # Both old_app and new_app use the exact same signing key and kid so only
+    # the policy field (epoch or journal_region) differs between them. peer_app
+    # shares new_app's policy with a different signing key as a cross-signer control.
     _, old_app = harness.make_app(
         authority_epoch=old_epoch,
         primary_region=old_region,
-        ticket_kid="faults-old",
+        ticket_kid="faults-shared",
         ticket_issuer=issuer,
-        ticket_key_path=old_key_path,
-        ticket_public_keys={"faults-new": new_pub_entry},
+        ticket_key_path=shared_key_path,
     )
     _, new_app = harness.make_app(
         authority_epoch=new_epoch,
         primary_region=new_region,
-        ticket_kid="faults-new",
+        ticket_kid="faults-shared",
         ticket_issuer=issuer,
-        ticket_key_path=new_key_path,
-        ticket_public_keys={"faults-old": old_pub_entry},
+        ticket_key_path=shared_key_path,
+        ticket_public_keys={"faults-peer": peer_pub_entry},
+    )
+    _, peer_app = harness.make_app(
+        authority_epoch=new_epoch,
+        primary_region=new_region,
+        ticket_kid="faults-peer",
+        ticket_issuer=issuer,
+        ticket_key_path=peer_key_path,
+        ticket_public_keys={"faults-shared": shared_pub_entry},
     )
     assert old_app.state.async_settle.epoch == old_epoch
     assert old_app.state.async_settle.effective_journal_region == old_region
     assert new_app.state.async_settle.epoch == new_epoch
     assert new_app.state.async_settle.effective_journal_region == new_region
+    assert peer_app.state.async_settle.epoch == new_epoch
+    assert peer_app.state.async_settle.effective_journal_region == new_region
+
+    # Record every call into FrontDoorClient._call so every 401 refusal proves
+    # the lease was never asked (design section 4.2).
+    frontdoor_calls: list[str] = []
+    orig_fd_call = fd.FrontDoorClient._call
+
+    def spy_fd_call(self: Any, path: str, *args: Any, **kwargs: Any) -> Any:
+        frontdoor_calls.append(path)
+        return orig_fd_call(self, path, *args, **kwargs)
+
+    harness.monkeypatch.setattr(fd.FrontDoorClient, "_call", spy_fd_call)
 
     started_ms = int(time.time() * 1000)
 
@@ -2735,11 +3382,12 @@ def test_authority_epoch_and_journal_region_change(
         )
         assert sum(r["usage"] for r in key_rows) == expected_key_usage
 
-    with TestClient(old_app) as old_client, TestClient(new_app) as new_client:
+    with TestClient(old_app) as old_client, TestClient(new_app) as new_client, TestClient(peer_app) as peer_client:
         # 1. Stream admitted before the change: refused with 401 by the new
-        # router on async-v1, nothing written, then wins in sync mode.
+        # router on async-v1 without calling the lease, then a different legal
+        # terminal wins in sync mode.
         auth_1, trace_1, nonce_1, lease_auth_1 = open_marked_stream(old_client)
-        body_1 = harness.build_async_body(
+        body_1_refused = harness.build_async_body(
             harness.marked,
             auth_1,
             nonce_1,
@@ -2748,14 +3396,31 @@ def test_authority_epoch_and_journal_region_change(
             epoch=old_epoch,
             journal_region=old_region,
         )
-        charge_1 = int(body_1["terminal"]["charge_micro"])
-        raw_1 = json.dumps(body_1, separators=(",", ":")).encode("utf-8")
+        body_1_win = harness.build_async_body(
+            harness.marked,
+            auth_1,
+            nonce_1,
+            input_tokens=150,
+            output_tokens=65,
+            epoch=old_epoch,
+            journal_region=old_region,
+        )
+        charge_1 = int(body_1_win["terminal"]["charge_micro"])
+        assert charge_1 > int(body_1_refused["terminal"]["charge_micro"]) > 0
+        raw_1_refused = json.dumps(body_1_refused, separators=(",", ":")).encode("utf-8")
+        raw_1_win = json.dumps(body_1_win, separators=(",", ":")).encode("utf-8")
 
-        refused_1 = harness.settle_async_raw(raw_1, mode="async-v1", client=new_client)
+        calls_before = len(frontdoor_calls)
+        refused_1 = harness.settle_async_raw(raw_1_refused, mode="async-v1", client=new_client)
         assert refused_1.status_code == 401, refused_1.text
+        assert frontdoor_calls[calls_before:] == [], frontdoor_calls[calls_before:]
         assert_nothing_written(auth_1["authorization_id"], lease_auth_1, expected_key_usage=0)
 
-        won_1 = harness.settle_async_bytes_final(raw_1, start_sync=True, client=new_client, what="sync settle of old ticket on new router")
+        calls_before = len(frontdoor_calls)
+        won_1 = harness.settle_async_bytes_final(
+            raw_1_win, start_sync=True, client=new_client, what="sync settle of old ticket on new router",
+        )
+        assert "/v1/settle" in frontdoor_calls[calls_before:], frontdoor_calls[calls_before:]
         assert won_1["settled"] is True and won_1["finalization_outcome"] == "settled"
         assert int(won_1["cost_microdollars"]) == charge_1
 
@@ -2763,9 +3428,10 @@ def test_authority_epoch_and_journal_region_change(
         _wait_auditor_wrote(harness, auth_1["authorization_id"], lease_auth_1, what="auditor to write stream 1")
 
         # 2. Stream admitted after the change: refused with 401 by the old
-        # router on async-v1, nothing written, then wins in sync mode.
+        # router on async-v1 without calling the lease, then a different legal
+        # terminal wins in sync mode.
         auth_2, trace_2, nonce_2, lease_auth_2 = open_marked_stream(new_client)
-        body_2 = harness.build_async_body(
+        body_2_refused = harness.build_async_body(
             harness.marked,
             auth_2,
             nonce_2,
@@ -2774,21 +3440,38 @@ def test_authority_epoch_and_journal_region_change(
             epoch=new_epoch,
             journal_region=new_region,
         )
-        charge_2 = int(body_2["terminal"]["charge_micro"])
-        raw_2 = json.dumps(body_2, separators=(",", ":")).encode("utf-8")
+        body_2_win = harness.build_async_body(
+            harness.marked,
+            auth_2,
+            nonce_2,
+            input_tokens=160,
+            output_tokens=70,
+            epoch=new_epoch,
+            journal_region=new_region,
+        )
+        charge_2 = int(body_2_win["terminal"]["charge_micro"])
+        assert charge_2 > int(body_2_refused["terminal"]["charge_micro"]) > 0
+        raw_2_refused = json.dumps(body_2_refused, separators=(",", ":")).encode("utf-8")
+        raw_2_win = json.dumps(body_2_win, separators=(",", ":")).encode("utf-8")
 
-        refused_2 = harness.settle_async_raw(raw_2, mode="async-v1", client=old_client)
+        calls_before = len(frontdoor_calls)
+        refused_2 = harness.settle_async_raw(raw_2_refused, mode="async-v1", client=old_client)
         assert refused_2.status_code == 401, refused_2.text
+        assert frontdoor_calls[calls_before:] == [], frontdoor_calls[calls_before:]
         assert_nothing_written(auth_2["authorization_id"], lease_auth_2, expected_key_usage=charge_1)
 
-        won_2 = harness.settle_async_bytes_final(raw_2, start_sync=True, client=old_client, what="sync settle of new ticket on old router")
+        calls_before = len(frontdoor_calls)
+        won_2 = harness.settle_async_bytes_final(
+            raw_2_win, start_sync=True, client=old_client, what="sync settle of new ticket on old router",
+        )
+        assert "/v1/settle" in frontdoor_calls[calls_before:], frontdoor_calls[calls_before:]
         assert won_2["settled"] is True and won_2["finalization_outcome"] == "settled"
         assert int(won_2["cost_microdollars"]) == charge_2
         _wait_auditor_wrote(harness, auth_2["authorization_id"], lease_auth_2, what="auditor to write stream 2")
 
         # 3. Order 1: body A is taken by the old router on async-v1 first, then
-        # the new router refuses both A and competing body B on async-v1 and
-        # answers body A's winning charge in sync mode.
+        # the new router refuses both A and competing body B on async-v1 without
+        # calling the lease and answers body A's winning charge in sync mode.
         auth_3, trace_3, nonce_3, lease_auth_3 = open_marked_stream(old_client)
         body_3a = harness.build_async_body(
             harness.marked,
@@ -2817,8 +3500,10 @@ def test_authority_epoch_and_journal_region_change(
         win_3 = harness.settle_async_bytes_final(raw_3a, client=old_client, what="order 1 body A on old router")
         assert int(win_3["cost_microdollars"]) == charge_3a
 
+        calls_before = len(frontdoor_calls)
         assert harness.settle_async_raw(raw_3a, mode="async-v1", client=new_client).status_code == 401
         assert harness.settle_async_raw(raw_3b, mode="async-v1", client=new_client).status_code == 401
+        assert frontdoor_calls[calls_before:] == [], frontdoor_calls[calls_before:]
 
         for label, payload, client, start_sync in (
             ("order 1 body B sync on new router", raw_3b, new_client, True),
@@ -2832,8 +3517,8 @@ def test_authority_epoch_and_journal_region_change(
         _wait_auditor_wrote(harness, auth_3["authorization_id"], lease_auth_3, what="auditor to write stream 3")
 
         # 4. Order 2: competing body B is refused with 401 on async-v1 by the
-        # new router and then wins in sync mode; body A sent to the old router
-        # on async-v1 then answers body B's winning charge.
+        # new router without calling the lease and then wins in sync mode; body A
+        # sent to the old router on async-v1 then answers body B's winning charge.
         auth_4, trace_4, nonce_4, lease_auth_4 = open_marked_stream(old_client)
         body_4a = harness.build_async_body(
             harness.marked,
@@ -2859,7 +3544,9 @@ def test_authority_epoch_and_journal_region_change(
         raw_4a = json.dumps(body_4a, separators=(",", ":")).encode("utf-8")
         raw_4b = json.dumps(body_4b, separators=(",", ":")).encode("utf-8")
 
+        calls_before = len(frontdoor_calls)
         assert harness.settle_async_raw(raw_4b, mode="async-v1", client=new_client).status_code == 401
+        assert frontdoor_calls[calls_before:] == [], frontdoor_calls[calls_before:]
         assert_nothing_written(auth_4["authorization_id"], lease_auth_4, expected_key_usage=charge_1 + charge_2 + charge_3a)
 
         win_4 = harness.settle_async_bytes_final(raw_4b, start_sync=True, client=new_client, what="order 2 body B sync on new router")
@@ -2876,22 +3563,52 @@ def test_authority_epoch_and_journal_region_change(
 
         _wait_auditor_wrote(harness, auth_4["authorization_id"], lease_auth_4, what="auditor to write stream 4")
 
+        # 5. Cross-signer control with identical policy: a ticket signed by
+        # peer_client (different key and kid, same epoch and journal_region)
+        # must be accepted directly on async-v1 by new_client.
+        auth_5, trace_5, nonce_5, lease_auth_5 = open_marked_stream(peer_client)
+        body_5 = harness.build_async_body(
+            harness.marked,
+            auth_5,
+            nonce_5,
+            input_tokens=120,
+            output_tokens=55,
+            epoch=new_epoch,
+            journal_region=new_region,
+        )
+        charge_5 = int(body_5["terminal"]["charge_micro"])
+        assert charge_5 > 0
+        raw_5 = json.dumps(body_5, separators=(",", ":")).encode("utf-8")
+
+        calls_before = len(frontdoor_calls)
+        peer_resp = harness.settle_async_raw(raw_5, mode="async-v1", client=new_client)
+        assert peer_resp.status_code == 200, peer_resp.text
+        peer_data = peer_resp.json()["data"]
+        assert peer_data["acceptance"]["status"] == "duplicate", peer_data
+        assert peer_data["trusted_router_settlement"]["settlement_status"] == "settled", peer_data
+        assert int(peer_data["trusted_router_settlement"]["cost_microdollars"]) == charge_5
+        assert "/v1/settle" in frontdoor_calls[calls_before:], frontdoor_calls[calls_before:]
+        _wait_auditor_wrote(harness, auth_5["authorization_id"], lease_auth_5, what="auditor to write stream 5")
+
     # Verify one winner per stream, exact winning charge in generation and
     # billing reads, and exactly one charge booked per stream.
     expected_streams = (
-        (auth_1["authorization_id"], trace_1, lease_auth_1, charge_1),
-        (auth_2["authorization_id"], trace_2, lease_auth_2, charge_2),
-        (auth_3["authorization_id"], trace_3, lease_auth_3, charge_3a),
-        (auth_4["authorization_id"], trace_4, lease_auth_4, charge_4b),
+        (auth_1["authorization_id"], trace_1, lease_auth_1, charge_1, 150, 65),
+        (auth_2["authorization_id"], trace_2, lease_auth_2, charge_2, 160, 70),
+        (auth_3["authorization_id"], trace_3, lease_auth_3, charge_3a, 90, 40),
+        (auth_4["authorization_id"], trace_4, lease_auth_4, charge_4b, 180, 75),
+        (auth_5["authorization_id"], trace_5, lease_auth_5, charge_5, 120, 55),
     )
-    total_charge = sum(charge for _, _, _, charge in expected_streams)
+    total_charge = sum(charge for _, _, _, charge, _, _ in expected_streams)
     books = _assert_workspace_whole(harness, harness.marked.workspace_id, expected_booked=total_charge)
-    for auth_id, trace_id, lease_auth_id, expected in expected_streams:
+    for auth_id, trace_id, lease_auth_id, expected, exp_in, exp_out in expected_streams:
         matching = [w for lease in books["leases"] for w in lease["winners"] if w["authorization_id"] == lease_auth_id]
         assert len(matching) == 1 and matching[0]["kind"] == "settle" and matching[0]["charge"] == expected
         gen_id = generation_id_for_authorization(auth_id)
         (gen_row,) = harness.read_rows("tr_generation", "generation_id = @id", {"id": gen_id}, {"id": pt.STRING})
-        assert json.loads(gen_row["payload"])["total_cost_microdollars"] == expected
+        gen_payload = json.loads(gen_row["payload"])
+        assert gen_payload["total_cost_microdollars"] == expected
+        assert gen_payload["tokens_prompt"] == exp_in and gen_payload["tokens_completion"] == exp_out
         billing_data = harness.get_billing(harness.marked, trace_id)
         assert billing_data["billing_status"] == "settled"
         assert billing_data["cost_microdollars"] == expected

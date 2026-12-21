@@ -8,6 +8,7 @@ exposes its JSON-line stdin/stdout commands as methods on FastpathNodes.
 from __future__ import annotations
 
 import base64
+import datetime as dt
 import hashlib
 import hmac
 import json
@@ -124,6 +125,7 @@ class FastpathNodes:
         reply_timeout: float = REPLY_HANG_GUARD_SECONDS,
     ) -> None:
         self.envelope_key = envelope_key
+        self._binary = binary
         self._reply_timeout = float(reply_timeout)
         self._stdout_buf = bytearray()
         self._timed_out = False
@@ -292,6 +294,50 @@ class FastpathNodes:
     def leases(self, workspace: str) -> dict[str, Any]:
         """Read a workspace's leases, books, and accounting checks from Go."""
         return self._send({"cmd": "leases", "workspace": workspace})
+
+    def clock(self) -> dt.datetime:
+        """Read the Go nodes' and auditor's current injected UTC clock."""
+        answer = self._send({"cmd": "clock"})
+        return dt.datetime.fromisoformat(str(answer["now"])).astimezone(dt.UTC)
+
+    def wait_tick(self, lease_id: str, after: dt.datetime) -> dt.datetime | None:
+        """Wait until the auditor acknowledges a tick for lease_id at or after
+        after, or return None early if the lease has already closed."""
+        after_utc = after.astimezone(dt.UTC) if after.tzinfo is not None else after.replace(tzinfo=dt.UTC)
+        answer = self._send({
+            "cmd": "wait_tick",
+            "lease": lease_id,
+            "after": after_utc.isoformat().replace("+00:00", "Z"),
+        })
+        if answer.get("closed"):
+            return None
+        return dt.datetime.fromisoformat(str(answer["tick_at"])).astimezone(dt.UTC)
+
+    def verify_default_window_expiry(self) -> None:
+        """Run the isolated Go check of production Defaults().Store 30-second expiry."""
+        env = dict(os.environ)
+        env["FASTPATH_SPANNER_EMULATOR"] = "1"
+        env.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
+        env.pop("GCP_SERVICE_ACCOUNT_KEY_JSON", None)
+        result = subprocess.run(  # noqa: S603 - launches the test binary built by build_serve_binary.
+            [
+                str(self._binary),
+                "-test.run=^TestServeDefaultWindowExpiry$",
+                "-test.v",
+                "-test.count=1",
+                "-test.timeout=5m",
+            ],
+            cwd=FASTPATH_DIR,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0 or "--- PASS: TestServeDefaultWindowExpiry" not in result.stdout:
+            raise AssertionError(
+                f"default window expiry check failed (exit={result.returncode}):\n"
+                f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+            )
 
     def open_envelope(self, sealed: str) -> dict[str, Any]:
         """Verify and decode a sealed v1 fastpath envelope using the shared key."""

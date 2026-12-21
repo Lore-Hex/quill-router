@@ -17,13 +17,17 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/pubsub/v2/pstest"
 	"cloud.google.com/go/spanner"
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/auditor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/ring"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/settlelog"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store/storetest"
 )
@@ -40,6 +44,8 @@ type serveCommand struct {
 	Node      string  `json:"node,omitempty"`
 	Workspace string  `json:"workspace,omitempty"`
 	Seconds   float64 `json:"seconds,omitempty"`
+	Lease     string  `json:"lease,omitempty"`
+	After     string  `json:"after,omitempty"`
 }
 
 type serveWinner struct {
@@ -809,7 +815,7 @@ func TestServeForPython(t *testing.T) {
 	}
 	t.Cleanup(db.Close)
 
-	ps, _ := fakePubSub(t)
+	ps, psServer := fakePubSub(t)
 	clients := Clients{Spanner: db, PubSub: ps}
 
 	var alertMu sync.Mutex
@@ -991,6 +997,31 @@ func TestServeForPython(t *testing.T) {
 				continue
 			}
 			writeJSON(resp)
+		case "clock":
+			writeJSON(map[string]any{
+				"ok":  true,
+				"now": clock().UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano),
+			})
+		case "wait_tick":
+			if req.Lease == "" || req.After == "" {
+				writeJSON(map[string]any{"ok": false, "error": "lease and after are required"})
+				continue
+			}
+			after, err := time.Parse(time.RFC3339Nano, req.After)
+			if err != nil {
+				writeJSON(map[string]any{"ok": false, "error": fmt.Sprintf("parse after: %v", err)})
+				continue
+			}
+			tickAt, closed, err := waitAckedTick(ctx, db, psServer, auditorRun, req.Lease, after.UTC())
+			if err != nil {
+				writeJSON(map[string]any{"ok": false, "error": err.Error()})
+				continue
+			}
+			resp := map[string]any{"ok": true, "closed": closed}
+			if !tickAt.IsZero() {
+				resp["tick_at"] = tickAt.UTC().Format(time.RFC3339Nano)
+			}
+			writeJSON(resp)
 		default:
 			writeJSON(map[string]any{"ok": false, "error": fmt.Sprintf("unknown command %q", req.Cmd)})
 		}
@@ -1124,5 +1155,237 @@ func TestServeHeldListenerKeepsPortAcrossKillAndRestart(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("got status %d, want 204", resp.StatusCode)
+	}
+}
+
+func waitAckedTick(
+	ctx context.Context,
+	db *spanner.Client,
+	srv *pstest.Server,
+	auditorRun *serveRun,
+	leaseID string,
+	after time.Time,
+) (time.Time, bool, error) {
+	deadline := time.Now().Add(serveHangGuard)
+	for {
+		select {
+		case <-auditorRun.done:
+			return time.Time{}, false, fmt.Errorf("auditor exited while waiting for tick on %s: %v", leaseID, auditorRun.err)
+		default:
+		}
+		var latest time.Time
+		for _, msg := range srv.Messages() {
+			if msg.OrderingKey != leaseID || msg.Acks == 0 {
+				continue
+			}
+			r, err := record.Decode(msg.Data)
+			if err != nil || r.Kind != record.Tick || r.Lease != leaseID {
+				continue
+			}
+			if !r.TickAt.Before(after) && r.TickAt.After(latest) {
+				latest = r.TickAt
+			}
+		}
+		if !latest.IsZero() {
+			return latest, false, nil
+		}
+		var state string
+		err := db.Single().Query(ctx, spanner.Statement{
+			SQL:    "SELECT state FROM tr_lease@{FORCE_INDEX=tr_lease_by_id} WHERE lease_id = @l",
+			Params: map[string]any{"l": leaseID},
+		}).Do(func(row *spanner.Row) error {
+			return row.Column(0, &state)
+		})
+		if err == nil && state == "closed" {
+			return time.Time{}, true, nil
+		}
+		if time.Now().After(deadline) {
+			return time.Time{}, false, fmt.Errorf("auditor did not ack a tick on %s at or after %s within %v",
+				leaseID, after.UTC().Format(time.RFC3339Nano), serveHangGuard)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+type observedTickStore struct {
+	auditor.TickStore
+	mu     sync.Mutex
+	lastAt time.Time
+	rounds chan time.Time
+}
+
+func (o *observedTickStore) ScanExpired(ctx context.Context, now time.Time, limit int) ([]store.Expired, time.Time, error) {
+	o.mu.Lock()
+	o.lastAt = now
+	o.mu.Unlock()
+	return o.TickStore.ScanExpired(ctx, now, limit)
+}
+
+func (o *observedTickStore) ScanDraining(ctx context.Context, region string, after store.LeaseRef, limit int) ([]store.LeaseRef, error) {
+	refs, err := o.TickStore.ScanDraining(ctx, region, after, limit)
+	if err == nil && len(refs) < limit {
+		o.mu.Lock()
+		at := o.lastAt
+		o.mu.Unlock()
+		select {
+		case o.rounds <- at:
+		default:
+			select {
+			case <-o.rounds:
+			default:
+			}
+			select {
+			case o.rounds <- at:
+			default:
+			}
+		}
+	}
+	return refs, err
+}
+
+// TestServeDefaultWindowExpiry checks the production 30-second lease expiry
+// requirement directly against Defaults().Store and a real auditor ticker driven
+// by an injected clock.
+func TestServeDefaultWindowExpiry(t *testing.T) {
+	if emulator == nil {
+		t.Skip(skipped)
+	}
+	def := Defaults()
+	if def.Store.Window <= 0 || def.Store.Window > 30*time.Second {
+		t.Fatalf("Defaults().Store.Window = %v, want positive and at most 30s", def.Store.Window)
+	}
+
+	ctx := context.Background()
+	db, err := emulator.Database(ctx, storetest.UniqueID("defexp"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
+
+	ws := storetest.UniqueID("ws")
+	ownerAddr := "127.0.0.1:19001"
+	if _, err := db.Apply(ctx, []*spanner.Mutation{
+		storetest.Enabled(ws),
+		storetest.Member(ownerAddr, 1),
+		spanner.InsertMap("tr_credit_balance", map[string]any{
+			"workspace_id":  ws,
+			"shard":         int64(0),
+			"total_credits": int64(100_000),
+			"trust_tier":    int64(3),
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := store.New(db, def.Store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaseID := store.NewLeaseID()
+	ref := store.LeaseRef{Workspace: ws, LeaseID: leaseID}
+	grant, err := s.Grant(ctx, store.GrantRequest{
+		Workspace:        ws,
+		LeaseID:          leaseID,
+		Region:           "us-central1",
+		WorkspaceShard:   0,
+		Owner:            store.Owner{Node: ownerAddr, Epoch: 1},
+		Amount:           10_000,
+		KeyStatusVersion: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grant.Refused != "" {
+		t.Fatalf("grant refused: %v", grant.Refused)
+	}
+	if got := grant.Expiry.Sub(grant.CommitTS); got <= 0 || got > 30*time.Second {
+		t.Fatalf("granted lease expiry window = %v, want positive and at most 30s", got)
+	}
+
+	ps, _ := fakePubSub(t)
+	settle, err := settlelog.OpenLog(ps, "projects/spike/topics/settle-log", def.settle())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(settle.Stop)
+
+	var clockUnixNano atomic.Int64
+	beforeExpiry := grant.CommitTS.Add(29 * time.Second)
+	clockUnixNano.Store(beforeExpiry.UnixNano())
+
+	obs := &observedTickStore{
+		TickStore: s,
+		rounds:    make(chan time.Time, 1),
+	}
+	ticker, err := auditor.NewTicker(auditor.TickerConfig{
+		Store:  obs,
+		Log:    auditor.FromLog(settle),
+		Region: "us-central1",
+		Every:  50 * time.Millisecond,
+		Limit:  100,
+		Wait:   time.Minute,
+		Clock:  func() time.Time { return time.Unix(0, clockUnixNano.Load()).UTC() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tickerCtx, cancelTicker := context.WithCancel(ctx)
+	tickerDone := make(chan error, 1)
+	go func() { tickerDone <- ticker.Run(tickerCtx) }()
+	t.Cleanup(func() {
+		cancelTicker()
+		select {
+		case err := <-tickerDone:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("ticker exited with error: %v", err)
+			}
+		case <-time.After(serveHangGuard):
+			t.Error("ticker did not stop")
+		}
+	})
+
+	waitRoundAt := func(want time.Time) {
+		t.Helper()
+		guard := time.NewTimer(serveHangGuard)
+		defer guard.Stop()
+		for {
+			select {
+			case seen := <-obs.rounds:
+				if !seen.Before(want) {
+					return
+				}
+			case err := <-tickerDone:
+				t.Fatalf("ticker exited early while waiting for round at %s: %v", want, err)
+			case <-guard.C:
+				t.Fatalf("ticker did not finish a round at or after %s within %v", want, serveHangGuard)
+			}
+		}
+	}
+
+	waitRoundAt(beforeExpiry)
+	lease, _, err := s.ReadLease(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lease.State != "open" {
+		t.Fatalf("lease state before 30s expiry = %q, want open", lease.State)
+	}
+
+	atExpiry := grant.CommitTS.Add(30*time.Second + def.Store.Skew)
+	clockUnixNano.Store(atExpiry.UnixNano())
+	waitRoundAt(atExpiry)
+	lease, _, err = s.ReadLease(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lease.State != "draining" {
+		t.Fatalf("lease state at 30s + skew = %q, want draining", lease.State)
+	}
+	if !lease.DrainedBy.Valid || lease.DrainedBy.StringVal != "auditor" {
+		t.Fatalf("lease drained_by = %+v, want auditor", lease.DrainedBy)
+	}
+	wantFence := grant.Expiry.Add(def.Store.Skew + def.Store.PublishDeadline)
+	if !lease.FenceTime.Valid || !lease.FenceTime.Time.Equal(wantFence) {
+		t.Fatalf("lease fence_time = %+v, want %s", lease.FenceTime, wantFence)
 	}
 }
