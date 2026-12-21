@@ -11,7 +11,7 @@ of Python's refused the settle (with zero calls to ``POST /v1/settle``).
 ``tests/test_fastpath_edge_settle_vectors.py`` holds
 ``fastpath/testdata/edge_settles_v1.json`` to this script.
 
-    ./py.sh scripts/fastpath/edge_settle_vectors.py
+    uv run python scripts/fastpath/edge_settle_vectors.py
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import copy
 import dataclasses
 import datetime as dt
 import hashlib
+import itertools
 import json
 import os
 import sys
@@ -46,6 +47,7 @@ import trusted_router.async_settle_timing as timing  # noqa: E402
 import trusted_router.billing_snapshot as billing  # noqa: E402
 import trusted_router.catalog as catalog  # noqa: E402
 import trusted_router.storage_gcp_io as storage_gcp_io  # noqa: E402
+import trusted_router.storage_gcp_request_records as request_records  # noqa: E402
 from trusted_router import config as tr_config  # noqa: E402
 from trusted_router.async_settle_ticket import PURPOSE, TicketSigner  # noqa: E402
 from trusted_router.catalog_data import Model, ModelEndpoint, Provider  # noqa: E402
@@ -194,6 +196,19 @@ FREE_ENDPOINT = _endpoint(
     prompt_rate=0,
     completion_rate=0,
 )
+FREE_ANTHROPIC_ENDPOINT = _endpoint(
+    ANTHROPIC_MODEL_ID,
+    ANTHROPIC_PROVIDER_SLUG,
+    prompt_rate=0,
+    completion_rate=0,
+)
+MIN_CHARGE_ENDPOINT = _endpoint(
+    MODEL_ID,
+    PROVIDER_SLUG,
+    prompt_rate=1,
+    completion_rate=0,
+)
+MAX_INT = (1 << 63) - 1
 
 
 def _settings(**overrides: Any) -> Settings:
@@ -591,6 +606,11 @@ def _patched_env(
     real_let_in = async_settle_handler._let_in
     real_marked_settle = fastpath_marked.settle
     real_marked_record = fastpath_settle.marked_record
+    real_hold_marked_row = request_records._hold_marked_row
+    real_not_as_written = request_records._not_as_written
+    real_let_in_as_written = request_records._let_in_as_written
+    real_ended_as_written = request_records._ended_as_written
+    real_not_admitted_so = request_records.not_admitted_so
 
     def traced_parse(raw: bytes) -> async_settle_handler.Input:
         try:
@@ -635,9 +655,51 @@ def _patched_env(
             note_stage("verify_ticket")
             raise
 
+    def traced_hold_marked_row(payload: Any, columns: Any, typed: Any) -> None:
+        try:
+            real_hold_marked_row(payload, columns, typed)
+        except AuthorizationDataError:
+            if trace is not None:
+                trace["hold_marked_raised"] = True
+            raise
+
+    def traced_not_as_written(
+        payload: str, decoded: dict[str, Any], row: GatewayAuthorization, columns: Any, typed: Any,
+    ) -> list[str]:
+        wrong = real_not_as_written(payload, decoded, row, columns, typed)
+        if trace is not None:
+            trace["not_as_written"] = list(wrong)
+        return wrong
+
+    def traced_let_in_as_written(row: GatewayAuthorization) -> bool:
+        ok = real_let_in_as_written(row)
+        if not ok and trace is not None:
+            trace["let_in_as_written_failed"] = True
+        return ok
+
+    def traced_ended_as_written(row: GatewayAuthorization, reaped_at_nothing: bool) -> bool:
+        ok = real_ended_as_written(row, reaped_at_nothing)
+        if not ok and trace is not None:
+            trace["ended_as_written_failed"] = True
+        return ok
+
+    def traced_not_admitted_so(row: GatewayAuthorization) -> list[str]:
+        bad = real_not_admitted_so(row)
+        if bad and trace is not None:
+            trace["not_admitted_so"] = list(bad)
+        return bad
+
     def get_auth(aid: str) -> GatewayAuthorization | None:
         if trace is not None:
             trace["row_read"] = True
+            for key in (
+                "hold_marked_raised",
+                "not_as_written",
+                "let_in_as_written_failed",
+                "ended_as_written_failed",
+                "not_admitted_so",
+            ):
+                trace.pop(key, None)
         if aid != auth_id:
             note_stage("row_missing")
             return None
@@ -710,6 +772,14 @@ def _patched_env(
         mock.patch.object(billing, "exclusion", traced_exclusion),
         mock.patch.object(fastpath_marked, "settle", traced_marked_settle),
         mock.patch.object(fastpath_settle, "marked_record", traced_marked_record),
+        mock.patch.multiple(
+            request_records,
+            _hold_marked_row=traced_hold_marked_row,
+            _not_as_written=traced_not_as_written,
+            _let_in_as_written=traced_let_in_as_written,
+            _ended_as_written=traced_ended_as_written,
+            not_admitted_so=traced_not_admitted_so,
+        ),
         mock.patch.multiple(
             gateway,
             STORE=store,
@@ -874,6 +944,48 @@ def _observed_refusal_stage(
     )
 
 
+def _observed_refusal_rule_owner(
+    name: str,
+    trace: dict[str, Any],
+    stage: str,
+) -> str:
+    """Derive the first Python check that rejected a refused settle."""
+    if stage == "unmarked":
+        return "marked_row"
+    if stage == "settled":
+        return "fastpath_marked.settle"
+    if stage == "ticketed_row":
+        return "_ticketed_row"
+    if stage == "let_in":
+        return "_let_in"
+    if stage == "intent":
+        return "intent"
+    if stage == "read_row":
+        if not trace.get("hold_marked_raised"):
+            return "_authorization_of"
+        if "not_as_written" not in trace:
+            return "_hold_marked_row"
+        if trace.get("not_admitted_so"):
+            return "not_admitted_so"
+        wrong = trace["not_as_written"]
+        if (
+            trace.get("let_in_as_written_failed")
+            and wrong[:1] == ["candidate_endpoint_ids"]
+            and wrong.count("candidate_endpoint_ids") == 1
+        ):
+            return "_let_in_as_written"
+        if (
+            trace.get("ended_as_written_failed")
+            and wrong[:1] == ["finalization_outcome"]
+            and wrong.count("finalization_outcome") == 1
+        ):
+            return "_ended_as_written"
+        return "_not_as_written"
+    if stage in READ_STAGE_REASONS or stage in ROW_STAGE_REASONS:
+        return stage
+    raise AssertionError(f"{name}: cannot derive Python rule owner for stage {stage!r} (trace={trace})")
+
+
 def _run_case(
     name: str,
     *,
@@ -885,6 +997,8 @@ def _run_case(
     route_type: str = "chat.completions",
     streamed: bool = True,
     provider_names: dict[str, str] | None = None,
+    live_models: dict[str, Model] | None = None,
+    live_endpoints: dict[str, ModelEndpoint] | None = None,
     expect_reason: str | None = None,
     expect_rule: str | None = None,
     expect_status: int | None = None,
@@ -912,10 +1026,16 @@ def _run_case(
     selected_provider = settle_facts["provider"]
     provider_display = pnames[selected_provider]
     providers = {slug: _provider(slug, display) for slug, display in pnames.items()}
-    models = {c.model_id: _model(c.model_id, c.provider) for c in snapshot.candidates}
-    endpoints = {
-        c.endpoint_id: _endpoint(c.model_id, c.provider) for c in snapshot.candidates
-    }
+    models = (
+        {c.model_id: _model(c.model_id, c.provider) for c in snapshot.candidates}
+        if live_models is None
+        else live_models
+    )
+    endpoints = (
+        {c.endpoint_id: _endpoint(c.model_id, c.provider) for c in snapshot.candidates}
+        if live_endpoints is None
+        else live_endpoints
+    )
 
     trace: dict[str, Any] = {"row_read": False, "enqueued": False}
     with _patched_env(
@@ -983,12 +1103,19 @@ def _run_case(
                 )
             else:
                 raise AssertionError(f"{name}: unrecognized stage {observed_stage!r}")
+            observed_owner = _observed_refusal_rule_owner(name, trace, observed_stage)
+            rule_owner, sep, rule_detail = expect_rule.partition(":")
+            assert sep == ":" and rule_detail, (name, expect_rule)
+            assert rule_owner == observed_owner, (
+                f"{name}: expect_rule {expect_rule!r} names {rule_owner!r}, "
+                f"but Python failed first in {observed_owner!r} (trace={trace})"
+            )
             expect_obj = {
                 "ask": None,
                 "refusal": {
                     "stage": observed_stage,
                     "reason": expect_reason,
-                    "python_rule": expect_rule,
+                    "python_rule": f"{observed_owner}:{rule_detail}",
                     "status_code": status_code,
                 },
             }
@@ -1527,6 +1654,273 @@ def _good_cases() -> list[dict[str, Any]]:
         )
     )
 
+    # 25. Optional raw_usage counters left out alone and all three together.
+    for suffix, raw in (
+        (
+            "cache_read",
+            {"input_tokens": 100, "output_tokens": 50, "cache_creation_tokens": 10, "reasoning_tokens": 15},
+        ),
+        (
+            "cache_creation",
+            {"input_tokens": 100, "output_tokens": 50, "cache_read_tokens": 20, "reasoning_tokens": 15},
+        ),
+        (
+            "reasoning",
+            {"input_tokens": 100, "output_tokens": 50, "cache_read_tokens": 20, "cache_creation_tokens": 10},
+        ),
+        (
+            "all_optional",
+            {"input_tokens": 100, "output_tokens": 50},
+        ),
+    ):
+        auth_opt = _auth(f"gwa-edge-omit-{suffix}", region="us-central1")
+        out.append(
+            _run_case(
+                f"raw_usage_omit_{suffix}",
+                db_row=_db_row_from_auth(auth_opt),
+                ticket_auth=auth_opt,
+                snapshot=base_snap,
+                selected_endpoint=ENDPOINT_ID,
+                raw_usage=raw,
+                route_type="chat.completions",
+                streamed=True,
+            )
+        )
+
+    # 26. Charge below, equal to, and over the authorization's hold (1,000 microdollars).
+    for case_name, auth_suffix, inp in (
+        ("charge_below_hold", "below-hold", 999),
+        ("charge_at_hold", "at-hold", 1_000),
+        ("charge_over_hold", "over-hold", 1_001),
+    ):
+        auth_hold = _auth(f"gwa-edge-{auth_suffix}", estimated_microdollars=1_000, region="us-central1")
+        out.append(
+            _run_case(
+                case_name,
+                db_row=_db_row_from_auth(auth_hold),
+                ticket_auth=auth_hold,
+                snapshot=base_snap,
+                selected_endpoint=ENDPOINT_ID,
+                raw_usage={"input_tokens": inp, "output_tokens": 0},
+                route_type="chat.completions",
+                streamed=True,
+            )
+        )
+
+    # 27. Size class 2^63-1 in the settle itself, including free input and
+    # cache_read both at 2^63-1 with the other optional counters left out.
+    a_max_cr = _auth("gwa-edge-max64-cache-read", endpoints=[FREE_ENDPOINT], region="us-central1")
+    out.append(
+        _run_case(
+            "int64_max_free_input_and_cache_read_omit_rest",
+            db_row=_db_row_from_auth(a_max_cr),
+            ticket_auth=a_max_cr,
+            snapshot=_billing_snapshot([FREE_ENDPOINT]),
+            selected_endpoint=FREE_ENDPOINT.id,
+            raw_usage={"input_tokens": MAX_INT, "output_tokens": 0, "cache_read_tokens": MAX_INT},
+            route_type="chat.completions",
+            streamed=True,
+        )
+    )
+
+    a_max_cc = _auth("gwa-edge-max64-cache-create", endpoints=[FREE_ENDPOINT], region="us-central1")
+    out.append(
+        _run_case(
+            "int64_max_free_cache_creation_and_output_omit_read",
+            db_row=_db_row_from_auth(a_max_cc),
+            ticket_auth=a_max_cc,
+            snapshot=_billing_snapshot([FREE_ENDPOINT]),
+            selected_endpoint=FREE_ENDPOINT.id,
+            raw_usage={
+                "input_tokens": MAX_INT,
+                "output_tokens": MAX_INT,
+                "cache_creation_tokens": MAX_INT,
+                "reasoning_tokens": MAX_INT,
+            },
+            route_type="chat.completions",
+            streamed=True,
+        )
+    )
+
+    a_max_ex = _auth("gwa-edge-max64-excludes-sum", endpoints=[FREE_ANTHROPIC_ENDPOINT], region="us-central1")
+    out.append(
+        _run_case(
+            "int64_max_excludes_cache_sum",
+            db_row=_db_row_from_auth(a_max_ex),
+            ticket_auth=a_max_ex,
+            snapshot=_billing_snapshot([FREE_ANTHROPIC_ENDPOINT]),
+            selected_endpoint=FREE_ANTHROPIC_ENDPOINT.id,
+            raw_usage={"input_tokens": MAX_INT - 1, "output_tokens": 0, "cache_read_tokens": 1},
+            route_type="chat.completions",
+            streamed=True,
+        )
+    )
+
+    # 28. Size class one across counts and minimum charge of one microdollar.
+    a_min_one = _auth("gwa-edge-charge-min-one", endpoints=[MIN_CHARGE_ENDPOINT], region="us-central1")
+    out.append(
+        _run_case(
+            "charge_minimum_one",
+            db_row=_db_row_from_auth(a_min_one),
+            ticket_auth=a_min_one,
+            snapshot=_billing_snapshot([MIN_CHARGE_ENDPOINT]),
+            selected_endpoint=MIN_CHARGE_ENDPOINT.id,
+            raw_usage={"input_tokens": 1, "output_tokens": 0},
+            route_type="chat.completions",
+            streamed=True,
+        )
+    )
+
+    a_one_ex = _auth("gwa-edge-counts-one-ex", endpoints=[ANTHROPIC_ENDPOINT], region="us-central1")
+    out.append(
+        _run_case(
+            "counts_size_one_excludes_cache",
+            db_row=_db_row_from_auth(a_one_ex),
+            ticket_auth=a_one_ex,
+            snapshot=_billing_snapshot([ANTHROPIC_ENDPOINT]),
+            selected_endpoint=ANTHROPIC_ENDPOINT_ID,
+            raw_usage={
+                "input_tokens": 1,
+                "output_tokens": 1,
+                "cache_read_tokens": 1,
+                "cache_creation_tokens": 1,
+                "reasoning_tokens": 1,
+            },
+            route_type="chat.completions",
+            streamed=True,
+        )
+    )
+
+    # 29. Tier boundary at 100 and one either side (99, 100, 101).
+    tiered_snap = _billing_snapshot([BASE_ENDPOINT], tiered=True)
+    for case_name, auth_suffix, prompt_tokens in (
+        ("tier_below_boundary", "tier-99", 99),
+        ("tier_at_boundary", "tier-100", 100),
+        ("tier_above_boundary", "tier-101", 101),
+    ):
+        a_tier = _auth(
+            f"gwa-edge-{auth_suffix}",
+            endpoints=[BASE_ENDPOINT],
+            tiered=True,
+            region="us-central1",
+        )
+        out.append(
+            _run_case(
+                case_name,
+                db_row=_db_row_from_auth(a_tier),
+                ticket_auth=a_tier,
+                snapshot=tiered_snap,
+                selected_endpoint=BASE_ENDPOINT.id,
+                raw_usage={"input_tokens": prompt_tokens, "output_tokens": 0},
+                route_type="chat.completions",
+                streamed=True,
+            )
+        )
+
+    # 30. Full crossing of prompt parts (uncached, cache_read, cache_creation)
+    # and prompt convention.
+    for conv_name, ep in (("includes", BASE_ENDPOINT), ("excludes", ANTHROPIC_ENDPOINT)):
+        ep_snap = _billing_snapshot([ep])
+        for u_flag, r_flag, c_flag in itertools.product((0, 1), repeat=3):
+            uncached = 30 if u_flag else 0
+            cache_read = 60 if r_flag else 0
+            cache_create = 10 if c_flag else 0
+            inp = uncached + cache_read + cache_create if conv_name == "includes" else uncached
+            a_pp = _auth(
+                f"gwa-edge-parts-{conv_name}-u{u_flag}-r{r_flag}-c{c_flag}",
+                endpoints=[ep],
+                region="us-central1",
+            )
+            out.append(
+                _run_case(
+                    f"prompt_parts_{conv_name}_u{u_flag}_r{r_flag}_c{c_flag}",
+                    db_row=_db_row_from_auth(a_pp),
+                    ticket_auth=a_pp,
+                    snapshot=ep_snap,
+                    selected_endpoint=ep.id,
+                    raw_usage={
+                        "input_tokens": inp,
+                        "output_tokens": 20,
+                        "cache_read_tokens": cache_read,
+                        "cache_creation_tokens": cache_create,
+                        "reasoning_tokens": 0,
+                    },
+                    route_type="chat.completions",
+                    streamed=True,
+                )
+            )
+
+    # 31. Endpoint repriced or retired in the live catalog between authorize and settle.
+    a_repriced = _auth("gwa-edge-repriced", region="us-central1")
+    repriced_live = _endpoint(MODEL_ID, PROVIDER_SLUG, prompt_rate=9_000_000, completion_rate=18_000_000)
+    out.append(
+        _run_case(
+            "endpoint_repriced_in_live_catalog",
+            db_row=_db_row_from_auth(a_repriced),
+            ticket_auth=a_repriced,
+            snapshot=base_snap,
+            selected_endpoint=ENDPOINT_ID,
+            raw_usage=std_usage,
+            route_type="chat.completions",
+            streamed=True,
+            live_endpoints={ENDPOINT_ID: repriced_live},
+        )
+    )
+
+    a_retired = _auth("gwa-edge-retired", region="us-central1")
+    out.append(
+        _run_case(
+            "endpoint_retired_from_live_catalog",
+            db_row=_db_row_from_auth(a_retired),
+            ticket_auth=a_retired,
+            snapshot=base_snap,
+            selected_endpoint=ENDPOINT_ID,
+            raw_usage=std_usage,
+            route_type="chat.completions",
+            streamed=True,
+            live_models={},
+            live_endpoints={},
+        )
+    )
+
+    # 32. Exact accepted boundaries beside row and intent refusal cases:
+    # stage_d_prompt_tokens=0, stage_d_max_output_tokens=1, and 128-char endpoint.
+    a_sd_min = _auth(
+        "gwa-edge-sd-min-bounds",
+        stage_d_prompt_tokens=0,
+        stage_d_max_output_tokens=1,
+        region="us-central1",
+    )
+    out.append(
+        _run_case(
+            "stage_d_prompt_zero_output_one",
+            db_row=_db_row_from_auth(a_sd_min),
+            ticket_auth=a_sd_min,
+            snapshot=base_snap,
+            selected_endpoint=ENDPOINT_ID,
+            raw_usage=std_usage,
+            route_type="chat.completions",
+            streamed=True,
+        )
+    )
+
+    ep_128_model = "fixture-lab/" + "m" * 91
+    ep_128 = _endpoint(ep_128_model, PROVIDER_SLUG)
+    assert len(ep_128.id) == 128 and len(ep_128.model_id) <= 128
+    a_ep128 = _auth("gwa-edge-ep-128", endpoints=[ep_128], region="us-central1")
+    out.append(
+        _run_case(
+            "endpoint_at_128_chars",
+            db_row=_db_row_from_auth(a_ep128),
+            ticket_auth=a_ep128,
+            snapshot=_billing_snapshot([ep_128]),
+            selected_endpoint=ep_128.id,
+            raw_usage=std_usage,
+            route_type="chat.completions",
+            streamed=True,
+        )
+    )
+
     return out
 
 
@@ -1559,6 +1953,7 @@ def _refused_cases() -> list[dict[str, Any]]:
         ticket_auth: GatewayAuthorization = base,
         snapshot: billing.BillingSnapshot = base_snap,
         selected_endpoint: str = ENDPOINT_ID,
+        provider_names: dict[str, str] | None = None,
     ) -> None:
         out.append(
             _run_case(
@@ -1570,18 +1965,60 @@ def _refused_cases() -> list[dict[str, Any]]:
                 raw_usage=std_usage,
                 route_type="chat.completions",
                 streamed=True,
+                provider_names=provider_names,
                 expect_reason=reason,
                 expect_rule=rule,
                 expect_status=status,
             )
         )
 
-    def mut_payload(changes: dict[str, Any], *, drop: tuple[str, ...] = ()) -> str:
-        obj = copy.deepcopy(good_obj)
+    def mut_payload(
+        changes: dict[str, Any],
+        *,
+        drop: tuple[str, ...] = (),
+        base_obj: dict[str, Any] = good_obj,
+    ) -> str:
+        original = json_body(base_obj)
+        obj = copy.deepcopy(base_obj)
         for k in drop:
-            obj.pop(k, None)
-        obj.update(changes)
-        return json_body(obj)
+            if k not in obj:
+                raise AssertionError(f"drop key {k!r} not present in payload")
+            del obj[k]
+        for k, v in changes.items():
+            if k in obj and type(obj[k]) is type(v) and obj[k] == v:
+                raise AssertionError(f"payload member {k!r} did not change (still {v!r})")
+            obj[k] = v
+        out_text = json_body(obj)
+        if out_text == original:
+            raise AssertionError("mut_payload produced unchanged payload text")
+        return out_text
+
+    def raw_payload_member(key: str, raw_json_value: str, *, base_obj: dict[str, Any] = good_obj) -> str:
+        sentinel = "__TR_EDGE_PAYLOAD_SENTINEL__"
+        original = json_body(base_obj)
+        if key not in base_obj:
+            raise AssertionError(f"payload member {key!r} does not exist")
+        if sentinel in original:
+            raise AssertionError("sentinel unexpectedly present in base payload")
+        marked = copy.deepcopy(base_obj)
+        marked[key] = sentinel
+        encoded = json_body(marked)
+        quoted = json.dumps(sentinel)
+        if encoded.count(quoted) != 1:
+            raise AssertionError(f"expected sentinel once for {key!r}, got {encoded.count(quoted)}")
+        idx = encoded.index(quoted)
+        result = encoded[:idx] + raw_json_value + encoded[idx + len(quoted):]
+        if result == original:
+            raise AssertionError(f"raw payload mutation for {key!r} did not change text")
+        return result
+
+    def dup_payload_member(key: str, dup_value: Any, *, base_obj: dict[str, Any] = good_obj) -> str:
+        if key not in base_obj:
+            raise AssertionError(f"payload member {key!r} does not exist")
+        first_raw = json.dumps(base_obj[key], sort_keys=True, separators=(",", ":"))
+        second_raw = json.dumps(dup_value, sort_keys=True, separators=(",", ":"))
+        pair_raw = first_raw + "," + json.dumps(key) + ":" + second_raw
+        return raw_payload_member(key, pair_raw, base_obj=base_obj)
 
     def row_with(
         *,
@@ -1736,14 +2173,14 @@ def _refused_cases() -> list[dict[str, Any]]:
     )
     refuse(
         "refuse_payload_unnecessary_escape",
-        db_row=row_with(payload=good_payload.replace("fixture", "\\u0066ixture", 1)),
+        db_row=row_with(payload=raw_payload_member("model_id", '"\\u0066ixture-lab/model-v1"')),
         reason="not_as_written",
         rule="_not_as_written:payload_escape",
         status=503,
     )
     refuse(
         "refuse_payload_duplicate_key",
-        db_row=row_with(payload='{"workspace_id":"other",' + good_payload[1:]),
+        db_row=row_with(payload=dup_payload_member("workspace_id", "other")),
         reason="not_as_written",
         rule="_hold_marked_row:duplicate_key",
         status=503,
@@ -1776,9 +2213,22 @@ def _refused_cases() -> list[dict[str, Any]]:
         rule="_not_as_written:empty_tags",
         status=503,
     )
+    # Row estimate is 1 so that True == 1 under lax coercion; only strict int
+    # validation separates bool from int.
+    est_one_auth = _auth(
+        "gwa-edge-refuse-bool-int",
+        estimated_microdollars=1,
+        region="us-central1",
+        requested_model_id=MODEL_ID,
+    )
+    est_one_obj = json.loads(_authorization_payload_json(est_one_auth))
     refuse(
         "refuse_payload_bool_as_int",
-        db_row=row_with(payload=mut_payload({"estimated_microdollars": True})),
+        db_row=_db_row_from_auth(
+            est_one_auth,
+            payload_override=mut_payload({"estimated_microdollars": True}, base_obj=est_one_obj),
+        ),
+        ticket_auth=est_one_auth,
         reason="not_as_written",
         rule="_hold_marked_row:strict_int_bool",
         status=503,
@@ -1860,6 +2310,21 @@ def _refused_cases() -> list[dict[str, Any]]:
         db_row=row_with(cols={"settled": True}),
         reason="not_as_written",
         rule="_not_as_written:settled_column_mismatch",
+        status=503,
+    )
+    # Settled columns are populated while payload still holds settled=false, so
+    # Go reaches the payload["settled"] check inside rowHasEndedShape.
+    refuse(
+        "refuse_settled_cols_with_payload_settled_false",
+        db_row=row_with(
+            cols={
+                "settled": True,
+                "finalization_outcome": "settled",
+                "finalized_cost_microdollars": 200,
+            }
+        ),
+        reason="not_as_written",
+        rule="_not_as_written:settled_payload_false",
         status=503,
     )
     refuse(
@@ -2164,11 +2629,6 @@ def _refused_cases() -> list[dict[str, Any]]:
         ("refuse_custom_model_id_set", {"custom_model_id": "cm-1"}),
         ("refuse_user_provided_model_id_set", {"user_provided_model_id": "upm-1"}),
         ("refuse_video_pricing_snapshot_set", {"video_pricing_snapshot": "{}"}),
-        ("refuse_endpoint_id_mismatch", {"endpoint_id": ALT_ENDPOINT_ID}),
-        (
-            "refuse_candidate_models_length_mismatch",
-            {"candidate_model_ids": [MODEL_ID, ALT_MODEL_ID]},
-        ),
     ):
         refuse(
             case_name,
@@ -2177,17 +2637,35 @@ def _refused_cases() -> list[dict[str, Any]]:
             rule=f"not_admitted_so:{case_name}",
             status=503,
         )
-    byok_ep = f"{MODEL_ID}@{PROVIDER_SLUG}/byok"
-    byok_prices = json.loads(str(base.pricing_snapshot))
-    byok_prices["candidates"][0]["endpoint_id"] = byok_ep
-    byok_prices_text = canonical_pricing_snapshot(byok_prices)
+    let_in_cases: tuple[tuple[str, str, dict[str, Any]], ...] = (
+        ("refuse_endpoint_id_mismatch", "endpoint_id_mismatch", {"endpoint_id": ALT_ENDPOINT_ID}),
+        (
+            "refuse_candidate_models_length_mismatch",
+            "candidate_models_length_mismatch",
+            {"candidate_model_ids": [MODEL_ID, ALT_MODEL_ID]},
+        ),
+    )
+    for case_name, detail, cand_changes in let_in_cases:
+        refuse(
+            case_name,
+            db_row=row_with(payload=mut_payload(cand_changes)),
+            reason="not_as_written",
+            rule=f"_let_in_as_written:{detail}",
+            status=503,
+        )
+    # First candidate matches model/provider/prepaid so only the per-candidate
+    # prepaid suffix check rejects the second candidate's /byok suffix.
+    byok_ep = f"{ALT_MODEL_ID}@{ALT_PROVIDER_SLUG}/byok"
+    two_cand_prices = json.loads(canonical_pricing_snapshot(_pricing_doc([BASE_ENDPOINT, ALT_ENDPOINT])))
+    two_cand_prices["candidates"][1]["endpoint_id"] = byok_ep
+    byok_prices_text = canonical_pricing_snapshot(two_cand_prices)
     refuse(
         "refuse_candidate_endpoint_byok",
         db_row=row_with(
             payload=mut_payload(
                 {
-                    "endpoint_id": byok_ep,
-                    "candidate_endpoint_ids": [byok_ep],
+                    "candidate_model_ids": [MODEL_ID, ALT_MODEL_ID],
+                    "candidate_endpoint_ids": [ENDPOINT_ID, byok_ep],
                     "pricing_snapshot": byok_prices_text,
                 }
             ),
@@ -2262,23 +2740,38 @@ def _refused_cases() -> list[dict[str, Any]]:
         rule="_let_in:endpoint_not_in_candidates",
         status=401,
     )
-    wrong_model_snap_dict = base_snap.model_dump(mode="json")
-    wrong_model_snap_dict["candidates"][0]["model_id"] = ALT_MODEL_ID
+    # Row admits model "other-lab/model@v2" at "other-provider"
+    # (endpoint "other-lab/model@v2@other-provider/prepaid"). The snapshot
+    # splits the same endpoint string at the earlier "@" so
+    # model + "@" + provider + "/prepaid" == endpoint still holds and only the
+    # candidate model match refuses it.
+    alt_auth = _auth(
+        "gwa-edge-refuse-model-split",
+        endpoints=[ALT_ENDPOINT],
+        region="us-central1",
+        requested_model_id=ALT_MODEL_ID,
+    )
+    wrong_model_snap_dict = _billing_snapshot([ALT_ENDPOINT]).model_dump(mode="json")
+    wrong_model_snap_dict["candidates"][0]["model_id"] = "other-lab/model"
+    wrong_model_snap_dict["candidates"][0]["provider"] = f"v2@{ALT_PROVIDER_SLUG}"
     wrong_model_snap = billing.parse_snapshot(json.dumps(wrong_model_snap_dict))
     refuse(
         "refuse_model_not_in_candidates",
-        db_row=_db_row_from_auth(base),
+        db_row=_db_row_from_auth(alt_auth),
+        ticket_auth=alt_auth,
         snapshot=wrong_model_snap,
-        selected_endpoint=ENDPOINT_ID,
+        selected_endpoint=ALT_ENDPOINT_ID,
+        provider_names={f"v2@{ALT_PROVIDER_SLUG}": ALT_PROVIDER_NAME},
         reason="not_let_in",
         rule="_let_in:model_not_in_candidates",
         status=401,
     )
     # -- 6. Body refused in intent before the row is read (intent -> 400) --
-    # Selected endpoint longer than 128 characters (model is <= 128 chars).
-    long_ep_model = "fixture-lab/" + "m" * 95
+    # Selected endpoint exactly 129 characters (model is <= 128 chars, boundary
+    # beside endpoint_at_128_chars).
+    long_ep_model = "fixture-lab/" + "m" * 92
     long_ep = _endpoint(long_ep_model, PROVIDER_SLUG)
-    assert len(long_ep.model_id) <= 128 and len(long_ep.id) > 128
+    assert len(long_ep.model_id) <= 128 and len(long_ep.id) == 129
     long_ep_auth = _auth("gwa-edge-long-ep", endpoints=[long_ep])
     refuse(
         "refuse_endpoint_over_128_chars",
@@ -2290,17 +2783,19 @@ def _refused_cases() -> list[dict[str, Any]]:
         rule="intent:endpoint_id_over_128",
         status=400,
     )
-    # Selected model longer than 128 characters.
+    # Selected model exactly 129 characters while selected endpoint stays <= 128
+    # characters so only the model length bound refuses it.
     long_model_id = "fixture-lab/" + "x" * 117
-    long_model_ep = _endpoint(long_model_id, PROVIDER_SLUG)
-    assert len(long_model_id) == 129
-    long_model_auth = _auth("gwa-edge-long-model", endpoints=[long_model_ep])
+    assert len(long_model_id) == 129 and len(ENDPOINT_ID) <= 128
+    long_model_snap_dict = base_snap.model_dump(mode="json")
+    long_model_snap_dict["candidates"][0]["model_id"] = long_model_id
+    long_model_snap = billing.parse_snapshot(json.dumps(long_model_snap_dict))
     refuse(
         "refuse_model_over_128_chars",
-        db_row=_db_row_from_auth(long_model_auth),
-        ticket_auth=long_model_auth,
-        snapshot=_billing_snapshot([long_model_ep]),
-        selected_endpoint=long_model_ep.id,
+        db_row=_db_row_from_auth(base),
+        ticket_auth=base,
+        snapshot=long_model_snap,
+        selected_endpoint=ENDPOINT_ID,
         reason="body",
         rule="intent:model_id_over_128",
         status=400,

@@ -384,22 +384,145 @@ func TestDeclaredReasonsCovered(t *testing.T) {
 	}
 }
 
+const testRawSentinel = "__TR_GO_TEST_RAW_SENTINEL__"
+
+func decodeTestDoc(t *testing.T, raw []byte) map[string]any {
+	t.Helper()
+	var doc map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil {
+		t.Fatalf("decode test doc: %v", err)
+	}
+	return doc
+}
+
+func navigateParentObject(t *testing.T, root map[string]any, path []any) (map[string]any, string) {
+	t.Helper()
+	if len(path) == 0 {
+		t.Fatal("empty mutation path")
+	}
+	var cur any = root
+	for i := 0; i < len(path)-1; i++ {
+		switch step := path[i].(type) {
+		case string:
+			m, ok := cur.(map[string]any)
+			if !ok {
+				t.Fatalf("path %v: element %d is not object", path, i)
+			}
+			next, exists := m[step]
+			if !exists {
+				t.Fatalf("path %v: missing key %q", path, step)
+			}
+			cur = next
+		case int:
+			s, ok := cur.([]any)
+			if !ok || step < 0 || step >= len(s) {
+				t.Fatalf("path %v: index %d out of range", path, step)
+			}
+			cur = s[step]
+		default:
+			t.Fatalf("path %v: unsupported step type %T", path, step)
+		}
+	}
+	parent, ok := cur.(map[string]any)
+	if !ok {
+		t.Fatalf("path %v: parent is not object", path)
+	}
+	key, ok := path[len(path)-1].(string)
+	if !ok {
+		t.Fatalf("path %v: last step must be string", path)
+	}
+	return parent, key
+}
+
+func encodeReplacingSentinel(t *testing.T, doc map[string]any, base, rawValue []byte) []byte {
+	t.Helper()
+	quoted := []byte(`"` + testRawSentinel + `"`)
+	if bytes.Contains(base, quoted) {
+		t.Fatal("sentinel unexpectedly present in base bytes")
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(doc); err != nil {
+		t.Fatalf("encode mutated doc: %v", err)
+	}
+	encoded := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	if n := bytes.Count(encoded, quoted); n != 1 {
+		t.Fatalf("expected sentinel once, found %d", n)
+	}
+	out := bytes.Replace(encoded, quoted, rawValue, 1)
+	if bytes.Equal(out, base) {
+		t.Fatalf("mutation produced unchanged bytes")
+	}
+	return out
+}
+
+func setRawMember(t *testing.T, base, rawValue []byte, path ...any) []byte {
+	t.Helper()
+	doc := decodeTestDoc(t, base)
+	parent, key := navigateParentObject(t, doc, path)
+	if _, exists := parent[key]; !exists {
+		t.Fatalf("path %v: key %q does not exist", path, key)
+	}
+	parent[key] = testRawSentinel
+	return encodeReplacingSentinel(t, doc, base, rawValue)
+}
+
+func addRawMember(t *testing.T, base, rawValue []byte, path ...any) []byte {
+	t.Helper()
+	doc := decodeTestDoc(t, base)
+	parent, key := navigateParentObject(t, doc, path)
+	if _, exists := parent[key]; exists {
+		t.Fatalf("path %v: key %q already exists", path, key)
+	}
+	parent[key] = testRawSentinel
+	return encodeReplacingSentinel(t, doc, base, rawValue)
+}
+
+func dupRawMember(t *testing.T, base []byte, dupKeyRaw, dupValRaw []byte, path ...any) []byte {
+	t.Helper()
+	doc := decodeTestDoc(t, base)
+	parent, key := navigateParentObject(t, doc, path)
+	val, exists := parent[key]
+	if !exists {
+		t.Fatalf("path %v: key %q does not exist", path, key)
+	}
+	firstBytes, err := json.Marshal(val)
+	if err != nil {
+		t.Fatalf("marshal existing value: %v", err)
+	}
+	if dupKeyRaw == nil {
+		dupKeyRaw, _ = json.Marshal(key)
+	}
+	if dupValRaw == nil {
+		dupValRaw = firstBytes
+	}
+	pair := append(append(append(firstBytes, ','), dupKeyRaw...), ':')
+	pair = append(pair, dupValRaw...)
+	parent[key] = testRawSentinel
+	return encodeReplacingSentinel(t, doc, base, pair)
+}
+
+func renameOuterKey(t *testing.T, base []byte, key string, rawKeyJSON []byte) []byte {
+	t.Helper()
+	doc := decodeTestDoc(t, base)
+	val, exists := doc[key]
+	if !exists {
+		t.Fatalf("outer key %q does not exist", key)
+	}
+	delete(doc, key)
+	doc[testRawSentinel] = val
+	return encodeReplacingSentinel(t, doc, base, rawKeyJSON)
+}
+
 func TestReadJSONForms(t *testing.T) {
 	base := vectorNamed(t, "route_chat_completions_plain")
 	baseBytes := base.rawBody(t)
-	baseText := string(baseBytes)
 	baseRules := base.Rules.toRules()
 	baseNow := base.Now
 	wantSettle := base.Settle.toSettle()
-
-	// Find exact substrings in baseText so replacements fail loudly if not found.
-	mustReplace := func(old, repl string) []byte {
-		t.Helper()
-		if !strings.Contains(baseText, old) {
-			t.Fatalf("base body does not contain %q", old)
-		}
-		return []byte(strings.Replace(baseText, old, repl, 1))
-	}
 
 	var parsedBase map[string]json.RawMessage
 	if err := json.Unmarshal(baseBytes, &parsedBase); err != nil {
@@ -414,6 +537,26 @@ func TestReadJSONForms(t *testing.T) {
 		t.Fatalf("expected ticket starting with 'e', got %q", ticketStr[:1])
 	}
 
+	intForBoolObserved := addRawMember(t, baseBytes, []byte("1"), "observed", "typed")
+	intForBoolTerminal := setRawMember(t, baseBytes, []byte("0"), "terminal", "streamed")
+	// Confirm each int-for-bool case actually alters its named member.
+	obsCheck := decodeTestDoc(t, intForBoolObserved)
+	if obsCheck["observed"].(map[string]any)["typed"] != json.Number("1") ||
+		obsCheck["terminal"].(map[string]any)["streamed"] != false {
+		t.Fatalf("int_for_bool_observed did not land on observed.typed")
+	}
+	termCheck := decodeTestDoc(t, intForBoolTerminal)
+	if termCheck["terminal"].(map[string]any)["streamed"] != json.Number("0") ||
+		termCheck["observed"].(map[string]any)["streamed"] != false {
+		t.Fatalf("int_for_bool_terminal did not land on terminal.streamed")
+	}
+
+	var prettyBuf bytes.Buffer
+	if err := json.Indent(&prettyBuf, baseBytes, "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	wsBody := append(append([]byte(" \t\r\n"), prettyBuf.Bytes()...), []byte(" \r\n\t")...)
+
 	tests := []struct {
 		name   string
 		body   []byte
@@ -421,20 +564,20 @@ func TestReadJSONForms(t *testing.T) {
 	}{
 		// Accepted forms matching Python.
 		{"compact_valid", baseBytes, ReasonNone},
-		{"json_whitespace", append(append([]byte(" \t\r\n"), bytes.Replace(baseBytes, []byte(`":`), []byte(`" : `), 1)...), []byte(" \r\n\t")...), ReasonNone},
-		{"neg_zero_raw_usage", mustReplace(`"cache_read_tokens":0`, `"cache_read_tokens":-0`), ReasonNone},
-		{"neg_zero_request_fee", mustReplace(`"request_fee_micro":0`, `"request_fee_micro":-0`), ReasonNone},
-		{"escaped_outer_key", mustReplace(`"observed":`, `"\u006fbserved":`), ReasonNone},
-		{"escaped_ticket_char", mustReplace(`"`+ticketStr+`"`, `"`+escapedTicket+`"`), ReasonNone},
+		{"json_whitespace", wsBody, ReasonNone},
+		{"neg_zero_raw_usage", setRawMember(t, baseBytes, []byte("-0"), "raw_usage", "cache_read_tokens"), ReasonNone},
+		{"neg_zero_request_fee", setRawMember(t, baseBytes, []byte("-0"), "billing_snapshot", "candidates", 0, "request_fee_micro"), ReasonNone},
+		{"escaped_outer_key", renameOuterKey(t, baseBytes, "observed", []byte(`"\u006fbserved"`)), ReasonNone},
+		{"escaped_ticket_char", setRawMember(t, baseBytes, []byte(`"`+escapedTicket+`"`), "settlement_ticket"), ReasonNone},
 
 		// Valid JSON accepted by parse, then refused by a later check.
-		{"non_ascii_observed_usage_type", mustReplace(`"observed":{`, `"observed":{"usage_type":"caf\u00e9",`), ReasonExcluded},
-		{"non_ascii_utf8_observed_usage_type", mustReplace(`"observed":{`, `"observed":{"usage_type":"café",`), ReasonExcluded},
-		{"valid_surrogate_pair_observed", mustReplace(`"observed":{`, `"observed":{"usage_type":"\ud83d\ude00",`), ReasonExcluded},
-		{"escaped_nul_observed", mustReplace(`"observed":{`, `"observed":{"usage_type":"\u0000",`), ReasonExcluded},
-		{"escaped_backslash_before_ud800", mustReplace(`"observed":{`, `"observed":{"usage_type":"\\ud800",`), ReasonExcluded},
-		{"escaped_nul_ticket", mustReplace(`"`+ticketStr+`"`, `"\u0000"`), ReasonTicketForm},
-		{"non_ascii_ticket", mustReplace(`"`+ticketStr+`"`, `"café"`), ReasonTicketForm},
+		{"non_ascii_observed_usage_type", addRawMember(t, baseBytes, []byte(`"caf\u00e9"`), "observed", "usage_type"), ReasonExcluded},
+		{"non_ascii_utf8_observed_usage_type", addRawMember(t, baseBytes, []byte(`"café"`), "observed", "usage_type"), ReasonExcluded},
+		{"valid_surrogate_pair_observed", addRawMember(t, baseBytes, []byte(`"\ud83d\ude00"`), "observed", "usage_type"), ReasonExcluded},
+		{"escaped_nul_observed", addRawMember(t, baseBytes, []byte(`"\u0000"`), "observed", "usage_type"), ReasonExcluded},
+		{"escaped_backslash_before_ud800", addRawMember(t, baseBytes, []byte(`"\\ud800"`), "observed", "usage_type"), ReasonExcluded},
+		{"escaped_nul_ticket", setRawMember(t, baseBytes, []byte(`"\u0000"`), "settlement_ticket"), ReasonTicketForm},
+		{"non_ascii_ticket", setRawMember(t, baseBytes, []byte(`"café"`), "settlement_ticket"), ReasonTicketForm},
 
 		// Refused body shapes.
 		{"empty_body", []byte(""), ReasonBody},
@@ -453,10 +596,10 @@ func TestReadJSONForms(t *testing.T) {
 		{"utf16_le_bom", append([]byte{0xff, 0xfe}, baseBytes...), ReasonBody},
 		{"bomless_utf16_nul", []byte{'{', 0, '}', 0}, ReasonBody},
 		{"raw_nul_suffix", append(bytes.Clone(baseBytes), 0), ReasonBody},
-		{"raw_nul_in_ticket", mustReplace(`"`+ticketStr+`"`, "\"a\x00b\""), ReasonBody},
+		{"raw_nul_in_ticket", setRawMember(t, baseBytes, []byte("\"a\x00b\""), "settlement_ticket"), ReasonBody},
 		{"invalid_utf8_ff", append([]byte{0xff}, baseBytes...), ReasonBody},
-		{"invalid_utf8_in_ticket", mustReplace(`"`+ticketStr+`"`, "\"a\xffb\""), ReasonBody},
-		{"invalid_utf8_surrogate_bytes", mustReplace(`"observed":{`, `"observed":{"usage_type":"\xed\xa0\x80",`), ReasonBody},
+		{"invalid_utf8_in_ticket", setRawMember(t, baseBytes, []byte("\"a\xffb\""), "settlement_ticket"), ReasonBody},
+		{"invalid_utf8_surrogate_bytes", addRawMember(t, baseBytes, []byte("\"\xed\xa0\x80\""), "observed", "usage_type"), ReasonBody},
 
 		// Non-JSON whitespace.
 		{"form_feed_ws", append([]byte{0x0c}, baseBytes...), ReasonBody},
@@ -465,63 +608,63 @@ func TestReadJSONForms(t *testing.T) {
 		{"line_sep_ws", append([]byte("\u2028"), baseBytes...), ReasonBody},
 
 		// Duplicate members at every depth.
-		{"dup_outer_plain", append(bytes.Clone(baseBytes[:len(baseBytes)-1]), []byte(`,"observed":{}}`)...), ReasonBody},
-		{"dup_outer_escaped", append(bytes.Clone(baseBytes[:len(baseBytes)-1]), []byte(`,"\u006fbserved":{}}`)...), ReasonBody},
-		{"dup_snapshot_top", mustReplace(`"v":1`, `"v":1,"v":1`), ReasonBody},
-		{"dup_snapshot_rates", mustReplace(`"input_micro_per_million":1000000`, `"input_micro_per_million":1000000,"input_micro_per_million":1000000`), ReasonBody},
-		{"dup_terminal_top", mustReplace(`"charge_micro":1400`, `"charge_micro":1400,"charge_micro":1400`), ReasonBody},
-		{"dup_terminal_usage", mustReplace(`"uncached_input_tokens":1000`, `"uncached_input_tokens":1000,"uncached_input_tokens":1000`), ReasonBody},
-		{"dup_raw_usage", mustReplace(`"input_tokens":1000`, `"input_tokens":1000,"input_tokens":1000`), ReasonBody},
-		{"dup_observed", mustReplace(`"observed":{`, `"observed":{"typed":true,"typed":true,`), ReasonBody},
+		{"dup_outer_plain", dupRawMember(t, baseBytes, nil, []byte(`{}`), "observed"), ReasonBody},
+		{"dup_outer_escaped", dupRawMember(t, baseBytes, []byte(`"\u006fbserved"`), []byte(`{}`), "observed"), ReasonBody},
+		{"dup_snapshot_top", dupRawMember(t, baseBytes, nil, nil, "billing_snapshot", "v"), ReasonBody},
+		{"dup_snapshot_rates", dupRawMember(t, baseBytes, nil, nil, "billing_snapshot", "candidates", 0, "rates", "input_micro_per_million"), ReasonBody},
+		{"dup_terminal_top", dupRawMember(t, baseBytes, nil, nil, "terminal", "charge_micro"), ReasonBody},
+		{"dup_terminal_usage", dupRawMember(t, baseBytes, nil, nil, "terminal", "usage", "uncached_input_tokens"), ReasonBody},
+		{"dup_raw_usage", dupRawMember(t, baseBytes, nil, nil, "raw_usage", "input_tokens"), ReasonBody},
+		{"dup_observed", dupRawMember(t, baseBytes, nil, nil, "observed", "streamed"), ReasonBody},
 
 		// Numbers: floats, exponents, non-finite, leading zero, plus, bool/string coercions, huge ints.
-		{"float_1_0_raw_usage", mustReplace(`"input_tokens":1000`, `"input_tokens":1000.0`), ReasonBody},
-		{"float_1e0_raw_usage", mustReplace(`"input_tokens":1000`, `"input_tokens":1e0`), ReasonBody},
-		{"float_1e3_raw_usage", mustReplace(`"input_tokens":1000`, `"input_tokens":1e3`), ReasonBody},
-		{"float_neg_zero_raw_usage", mustReplace(`"cache_read_tokens":0`, `"cache_read_tokens":-0.0`), ReasonBody},
-		{"float_1e500_raw_usage", mustReplace(`"input_tokens":1000`, `"input_tokens":1e500`), ReasonBody},
-		{"float_1_0_snapshot_v", mustReplace(`"v":1`, `"v":1.0`), ReasonBody},
-		{"float_1_0_terminal_charge", mustReplace(`"charge_micro":1400`, `"charge_micro":1400.0`), ReasonBody},
-		{"nan_raw_usage", mustReplace(`"input_tokens":1000`, `"input_tokens":NaN`), ReasonBody},
-		{"inf_raw_usage", mustReplace(`"input_tokens":1000`, `"input_tokens":Infinity`), ReasonBody},
-		{"neg_inf_raw_usage", mustReplace(`"input_tokens":1000`, `"input_tokens":-Infinity`), ReasonBody},
-		{"plus_sign_int", mustReplace(`"input_tokens":1000`, `"input_tokens":+1000`), ReasonBody},
-		{"leading_zero_int", mustReplace(`"cache_read_tokens":0`, `"cache_read_tokens":00`), ReasonBody},
-		{"true_for_int_raw_usage", mustReplace(`"input_tokens":1000`, `"input_tokens":true`), ReasonBody},
-		{"true_for_int_snapshot_v", mustReplace(`"v":1`, `"v":true`), ReasonBody},
-		{"false_for_int_terminal_epoch", mustReplace(`"epoch":1`, `"epoch":false`), ReasonBody},
-		{"int_for_bool_observed", mustReplace(`"observed":{`, `"observed":{"typed":1,`), ReasonBody},
-		{"int_for_bool_terminal", mustReplace(`"streamed":false`, `"streamed":0`), ReasonBody},
-		{"string_for_int_raw_usage", mustReplace(`"input_tokens":1000`, `"input_tokens":"1000"`), ReasonBody},
-		{"negative_int_raw_usage", mustReplace(`"input_tokens":1000`, `"input_tokens":-1`), ReasonBody},
-		{"int64_overflow", mustReplace(`"input_tokens":1000`, `"input_tokens":9223372036854775808`), ReasonBody},
-		{"huge_int_5000_digits", mustReplace(`"input_tokens":1000`, `"input_tokens":`+strings.Repeat("9", 5000)), ReasonBody},
+		{"float_1_0_raw_usage", setRawMember(t, baseBytes, []byte("1000.0"), "raw_usage", "input_tokens"), ReasonBody},
+		{"float_1e0_raw_usage", setRawMember(t, baseBytes, []byte("1e0"), "raw_usage", "input_tokens"), ReasonBody},
+		{"float_1e3_raw_usage", setRawMember(t, baseBytes, []byte("1e3"), "raw_usage", "input_tokens"), ReasonBody},
+		{"float_neg_zero_raw_usage", setRawMember(t, baseBytes, []byte("-0.0"), "raw_usage", "cache_read_tokens"), ReasonBody},
+		{"float_1e500_raw_usage", setRawMember(t, baseBytes, []byte("1e500"), "raw_usage", "input_tokens"), ReasonBody},
+		{"float_1_0_snapshot_v", setRawMember(t, baseBytes, []byte("1.0"), "billing_snapshot", "v"), ReasonBody},
+		{"float_1_0_terminal_charge", setRawMember(t, baseBytes, []byte("1400.0"), "terminal", "charge_micro"), ReasonBody},
+		{"nan_raw_usage", setRawMember(t, baseBytes, []byte("NaN"), "raw_usage", "input_tokens"), ReasonBody},
+		{"inf_raw_usage", setRawMember(t, baseBytes, []byte("Infinity"), "raw_usage", "input_tokens"), ReasonBody},
+		{"neg_inf_raw_usage", setRawMember(t, baseBytes, []byte("-Infinity"), "raw_usage", "input_tokens"), ReasonBody},
+		{"plus_sign_int", setRawMember(t, baseBytes, []byte("+1000"), "raw_usage", "input_tokens"), ReasonBody},
+		{"leading_zero_int", setRawMember(t, baseBytes, []byte("00"), "raw_usage", "cache_read_tokens"), ReasonBody},
+		{"true_for_int_raw_usage", setRawMember(t, baseBytes, []byte("true"), "raw_usage", "input_tokens"), ReasonBody},
+		{"true_for_int_snapshot_v", setRawMember(t, baseBytes, []byte("true"), "billing_snapshot", "v"), ReasonBody},
+		{"false_for_int_terminal_epoch", setRawMember(t, baseBytes, []byte("false"), "terminal", "epoch"), ReasonBody},
+		{"int_for_bool_observed", intForBoolObserved, ReasonBody},
+		{"int_for_bool_terminal", intForBoolTerminal, ReasonBody},
+		{"string_for_int_raw_usage", setRawMember(t, baseBytes, []byte(`"1000"`), "raw_usage", "input_tokens"), ReasonBody},
+		{"negative_int_raw_usage", setRawMember(t, baseBytes, []byte("-1"), "raw_usage", "input_tokens"), ReasonBody},
+		{"int64_overflow", setRawMember(t, baseBytes, []byte("9223372036854775808"), "raw_usage", "input_tokens"), ReasonBody},
+		{"huge_int_5000_digits", setRawMember(t, baseBytes, []byte(strings.Repeat("9", 5000)), "raw_usage", "input_tokens"), ReasonBody},
 
 		// Lone surrogates and raw control characters.
-		{"lone_high_surrogate_ticket", mustReplace(`"`+ticketStr+`"`, `"\ud800"`), ReasonBody},
-		{"lone_high_surrogate_upper_ticket", mustReplace(`"`+ticketStr+`"`, `"\uDBFF"`), ReasonBody},
-		{"lone_low_surrogate_ticket", mustReplace(`"`+ticketStr+`"`, `"\udc00"`), ReasonBody},
-		{"lone_low_surrogate_upper_ticket", mustReplace(`"`+ticketStr+`"`, `"\uDFFF"`), ReasonBody},
-		{"two_high_surrogates", mustReplace(`"`+ticketStr+`"`, `"\ud800\ud800"`), ReasonBody},
-		{"high_x_low_surrogate", mustReplace(`"`+ticketStr+`"`, `"\ud800x\udc00"`), ReasonBody},
-		{"high_escaped_backslash_low", mustReplace(`"`+ticketStr+`"`, `"\ud800\\udc00"`), ReasonBody},
-		{"reversed_surrogate_pair", mustReplace(`"`+ticketStr+`"`, `"\udc00\ud800"`), ReasonBody},
-		{"pair_plus_lone_low", mustReplace(`"`+ticketStr+`"`, `"\ud800\udc00\udfff"`), ReasonBody},
-		{"escaped_backslash_hex_then_lone", mustReplace(`"`+ticketStr+`"`, `"\u005c\ud800"`), ReasonBody},
-		{"lone_surrogate_outer_key", mustReplace(`"observed":`, `"\ud800":`), ReasonBody},
-		{"lone_surrogate_observed_value", mustReplace(`"observed":{`, `"observed":{"usage_type":"\ud800",`), ReasonBody},
-		{"raw_newline_in_string", mustReplace(`"observed":{`, "\"observed\":{\"usage_type\":\"a\nb\","), ReasonBody},
+		{"lone_high_surrogate_ticket", setRawMember(t, baseBytes, []byte(`"\ud800"`), "settlement_ticket"), ReasonBody},
+		{"lone_high_surrogate_upper_ticket", setRawMember(t, baseBytes, []byte(`"\uDBFF"`), "settlement_ticket"), ReasonBody},
+		{"lone_low_surrogate_ticket", setRawMember(t, baseBytes, []byte(`"\udc00"`), "settlement_ticket"), ReasonBody},
+		{"lone_low_surrogate_upper_ticket", setRawMember(t, baseBytes, []byte(`"\uDFFF"`), "settlement_ticket"), ReasonBody},
+		{"two_high_surrogates", setRawMember(t, baseBytes, []byte(`"\ud800\ud800"`), "settlement_ticket"), ReasonBody},
+		{"high_x_low_surrogate", setRawMember(t, baseBytes, []byte(`"\ud800x\udc00"`), "settlement_ticket"), ReasonBody},
+		{"high_escaped_backslash_low", setRawMember(t, baseBytes, []byte(`"\ud800\\udc00"`), "settlement_ticket"), ReasonBody},
+		{"reversed_surrogate_pair", setRawMember(t, baseBytes, []byte(`"\udc00\ud800"`), "settlement_ticket"), ReasonBody},
+		{"pair_plus_lone_low", setRawMember(t, baseBytes, []byte(`"\ud800\udc00\udfff"`), "settlement_ticket"), ReasonBody},
+		{"escaped_backslash_hex_then_lone", setRawMember(t, baseBytes, []byte(`"\u005c\ud800"`), "settlement_ticket"), ReasonBody},
+		{"lone_surrogate_outer_key", renameOuterKey(t, baseBytes, "observed", []byte(`"\ud800"`)), ReasonBody},
+		{"lone_surrogate_observed_value", addRawMember(t, baseBytes, []byte(`"\ud800"`), "observed", "usage_type"), ReasonBody},
+		{"raw_newline_in_string", addRawMember(t, baseBytes, []byte("\"a\nb\""), "observed", "usage_type"), ReasonBody},
 
 		// Excessive nesting depth.
-		{"depth_70_snapshot", mustReplace(`"billing_snapshot":{`, `"billing_snapshot":`+strings.Repeat("[", 70)+strings.Repeat("]", 70)+`,"unused":{`), ReasonBody},
+		{"depth_70_snapshot", setRawMember(t, baseBytes, []byte(strings.Repeat("[", 70)+strings.Repeat("]", 70)), "billing_snapshot"), ReasonBody},
 		{"depth_70_only_snapshot", []byte(`{"billing_snapshot":` + strings.Repeat("[", 70) + strings.Repeat("]", 70) + `,"settlement_ticket":"a","raw_usage":{},"observed":{},"terminal":{}}`), ReasonBody},
 		{"depth_2000_only_snapshot", []byte(`{"billing_snapshot":` + strings.Repeat("[", 2000) + strings.Repeat("]", 2000) + `,"settlement_ticket":"a","raw_usage":{},"observed":{},"terminal":{}}`), ReasonBody},
 
 		// Non-string settlement_ticket values.
-		{"ticket_null", mustReplace(`"`+ticketStr+`"`, `null`), ReasonBody},
-		{"ticket_bool", mustReplace(`"`+ticketStr+`"`, `true`), ReasonBody},
-		{"ticket_array", mustReplace(`"`+ticketStr+`"`, `[]`), ReasonBody},
-		{"ticket_object", mustReplace(`"`+ticketStr+`"`, `{}`), ReasonBody},
+		{"ticket_null", setRawMember(t, baseBytes, []byte("null"), "settlement_ticket"), ReasonBody},
+		{"ticket_bool", setRawMember(t, baseBytes, []byte("true"), "settlement_ticket"), ReasonBody},
+		{"ticket_array", setRawMember(t, baseBytes, []byte("[]"), "settlement_ticket"), ReasonBody},
+		{"ticket_object", setRawMember(t, baseBytes, []byte("{}"), "settlement_ticket"), ReasonBody},
 	}
 
 	for _, tc := range tests {

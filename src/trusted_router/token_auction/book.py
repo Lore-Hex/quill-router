@@ -1716,8 +1716,9 @@ class AuctionBook:
         limit_price: int | None = None,
         limit_bps: int | None = None,
         reveal_provider: bool = False,
+        activate_on_create: bool = False,
     ) -> Offer:
-        """Place a new provider offer; it starts paused."""
+        """Place a paused offer, optionally activating only the row just inserted."""
         _require_identifier(offer_id, "offer_id")
         _require_identifier(grade, "grade")
         _require_identifier(owner, "owner")
@@ -1726,15 +1727,25 @@ class AuctionBook:
         _validate_offer_limit(limit_price, limit_bps)
         _validate_offer_concurrency(max_concurrency)
         _require_bool(reveal_provider, "reveal_provider")
+        _require_bool(activate_on_create, "activate_on_create")
 
         with self._pool.connection() as conn, conn.transaction():
             _require_running(conn)
             grade_row = conn.execute(
-                "SELECT 1 FROM auction_grades WHERE grade = %s",
+                "SELECT halted FROM auction_grades WHERE grade = %s",
                 [grade],
             ).fetchone()
             if grade_row is None:
                 raise NotFoundError(f"grade {grade!r} does not exist")
+            if activate_on_create:
+                if grade_row[0]:
+                    raise RuleError("cannot activate an offer for a halted grade")
+                if conn.execute(
+                    """SELECT 1 FROM auction_offers WHERE provider = %s
+                       AND status IN ('suspended', 'paused') LIMIT 1""",
+                    [provider],
+                ).fetchone():
+                    raise RuleError("review existing provider holds before activation")
             try:
                 row = conn.execute(
                     """
@@ -1785,7 +1796,7 @@ class AuctionBook:
                     "max_concurrency": max_concurrency,
                 },
             )
-            return offer
+            return self._activate(conn, offer) if activate_on_create else offer
 
     def resume_offer(self, offer_id: str) -> Offer:
         """Make a paused offer live, clearing any pause cause."""
@@ -1801,20 +1812,25 @@ class AuctionBook:
                 )
             if offer.status is OfferStatus.LIVE:
                 return offer
-            row = conn.execute(
-                """
-                UPDATE auction_offers
-                SET status = 'live', paused_for = '', updated_at = now()
-                WHERE offer_id = %s
-                RETURNING offer_id, grade, owner, provider, model, status, paused_for,
-                          limit_price, limit_bps, max_concurrency, in_flight, reveal_provider,
-                          sequence, created_at, updated_at
-                """,
-                [offer_id],
-            ).fetchone()
-            assert row is not None
-            _append_event(conn, kind="offer_resumed", grade=offer.grade, offer_id=offer_id)
-            return _offer_from_row(row)
+            return self._activate(conn, offer)
+
+    @staticmethod
+    def _activate(conn: psycopg.Connection[Any], offer: Offer) -> Offer:
+        row = conn.execute(
+            """
+            UPDATE auction_offers
+            SET status = 'live', paused_for = '', updated_at = now()
+            WHERE offer_id = %s AND status = 'paused'
+            RETURNING offer_id, grade, owner, provider, model, status, paused_for,
+                      limit_price, limit_bps, max_concurrency, in_flight, reveal_provider,
+                      sequence, created_at, updated_at
+            """,
+            [offer.offer_id],
+        ).fetchone()
+        if row is None:
+            raise ConflictError("expected a paused offer")
+        _append_event(conn, kind="offer_resumed", grade=offer.grade, offer_id=offer.offer_id)
+        return _offer_from_row(row)
 
     def pause_offer(
         self,

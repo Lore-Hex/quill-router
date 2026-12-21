@@ -540,11 +540,13 @@ def test_gateway_authorizes_every_liberty_alias_to_working_nemotron_hosts(
             if endpoint.usage_type == "Credits"
         }
         assert "fireworks" in expected_hosts
-        # Doubleword is compiled into GCP only. An omitted region is not
-        # evidence of a GCP gateway, even through a Liberty alias.
+        # Doubleword is compiled into GCP only, and W&B's managed key is on
+        # the GCP gateways only. An omitted region is not evidence of a GCP
+        # gateway, even through a Liberty alias.
         if region != "us-central1":
-            expected_hosts.discard("doubleword")
-            assert "doubleword" not in nemotron_hosts, (model_id, region)
+            for gcp_only in ("doubleword", "wandb"):
+                expected_hosts.discard(gcp_only)
+                assert gcp_only not in nemotron_hosts, (model_id, region)
         assert expected_hosts <= nemotron_hosts, (model_id, routes)
         assert "gmi" not in nemotron_hosts, (model_id, routes)
 

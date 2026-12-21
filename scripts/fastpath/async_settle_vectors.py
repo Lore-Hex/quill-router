@@ -53,6 +53,7 @@ EPOCH = 1
 SEED_A = bytes.fromhex("21" * 32)
 SEED_B = bytes.fromhex("22" * 32)
 SEED_OTHER = bytes.fromhex("23" * 32)
+SEED_65K = bytes.fromhex("24" * 32)
 
 
 def _make_key(seed: bytes, kid: str, issuer: str, audience: str = AUDIENCE) -> tuple[Ed25519PrivateKey, dict[str, str]]:
@@ -64,6 +65,10 @@ def _make_key(seed: bytes, kid: str, issuer: str, audience: str = AUDIENCE) -> t
 PRIV_A, KEY_A = _make_key(SEED_A, "async-settle-test-key-a", "router-test-a")
 PRIV_B, KEY_B = _make_key(SEED_B, "async-settle-test-key-b", "router-test-b")
 PRIV_OTHER, KEY_OTHER = _make_key(SEED_OTHER, "async-settle-test-key-other", "router-test-other")
+# 22-character kid gives a 73-byte canonical header (98 base64url chars), so
+# total token lengths 65,536 and 65,537 both have valid unpadded base64url
+# payload lengths (65,350 and 65,351).
+PRIV_65K, KEY_65K = _make_key(SEED_65K, "async-settle-test-k65k", "router-test-65k")
 
 
 def _trusted_key(entry: dict[str, str]) -> detached_jws.TrustedKey:
@@ -445,6 +450,108 @@ def _encode(body: dict[str, Any]) -> bytes:
     return json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+_RAW_SENTINEL = "__TR_RAW_MEMBER_SENTINEL__"
+
+
+def _navigate_parent(doc: Any, path: tuple[str | int, ...]) -> tuple[Any, str | int]:
+    if not path:
+        raise AssertionError("mutation path must not be empty")
+    cur = doc
+    for step in path[:-1]:
+        if isinstance(step, str):
+            if not isinstance(cur, dict) or step not in cur:
+                raise AssertionError(f"missing object key {step!r} in path {path!r}")
+            cur = cur[step]
+        else:
+            if not isinstance(cur, list) or not (0 <= step < len(cur)):
+                raise AssertionError(f"missing list index {step!r} in path {path!r}")
+            cur = cur[step]
+    return cur, path[-1]
+
+
+def _set_member(doc: dict[str, Any], path: tuple[str | int, ...], value: Any) -> dict[str, Any]:
+    """Return a copy of doc with one existing named member changed."""
+    changed = copy.deepcopy(doc)
+    parent, key = _navigate_parent(changed, path)
+    if isinstance(key, str):
+        if not isinstance(parent, dict) or key not in parent:
+            raise AssertionError(f"member {path!r} does not exist")
+        old = parent[key]
+    else:
+        if not isinstance(parent, list) or not (0 <= key < len(parent)):
+            raise AssertionError(f"index {path!r} out of range")
+        old = parent[key]
+    if type(old) is type(value) and old == value:
+        raise AssertionError(f"member {path!r} did not change (still {old!r})")
+    parent[key] = value
+    return changed
+
+
+def _add_member(doc: dict[str, Any], path: tuple[str | int, ...], value: Any) -> dict[str, Any]:
+    """Return a copy of doc with one previously absent member added."""
+    changed = copy.deepcopy(doc)
+    parent, key = _navigate_parent(changed, path)
+    if not isinstance(key, str) or not isinstance(parent, dict) or key in parent:
+        raise AssertionError(f"member {path!r} already exists or parent is not an object")
+    parent[key] = value
+    return changed
+
+
+def _del_member(doc: dict[str, Any], path: tuple[str | int, ...]) -> dict[str, Any]:
+    """Return a copy of doc with one existing named member removed."""
+    changed = copy.deepcopy(doc)
+    parent, key = _navigate_parent(changed, path)
+    if not isinstance(key, str) or not isinstance(parent, dict) or key not in parent:
+        raise AssertionError(f"member {path!r} does not exist")
+    del parent[key]
+    return changed
+
+
+def _encode_raw_member(
+    doc: dict[str, Any],
+    path: tuple[str | int, ...],
+    raw_value: bytes,
+) -> bytes:
+    """Serialize doc with one named existing member replaced by raw JSON bytes."""
+    original = _encode(doc)
+    token = json.dumps(_RAW_SENTINEL).encode("ascii")
+    if token in original:
+        raise AssertionError("sentinel unexpectedly present in base document")
+    marked = _set_member(doc, path, _RAW_SENTINEL)
+    encoded = _encode(marked)
+    if encoded.count(token) != 1:
+        raise AssertionError(f"expected sentinel once for {path!r}, found {encoded.count(token)}")
+    idx = encoded.index(token)
+    out = encoded[:idx] + raw_value + encoded[idx + len(token):]
+    if out == original:
+        raise AssertionError(f"raw mutation at {path!r} did not change serialized bytes")
+    return out
+
+
+def _encode_duplicate_key(
+    doc: dict[str, Any],
+    obj_path: tuple[str | int, ...],
+    key: str,
+    dup_value: Any | None = None,
+) -> bytes:
+    """Serialize doc with one existing object member emitted twice."""
+    original = _encode(doc)
+    full_path = (*obj_path, key)
+    parent, _ = _navigate_parent(doc, full_path)
+    if not isinstance(parent, dict) or key not in parent:
+        raise AssertionError(f"duplicate target {full_path!r} does not exist")
+    first_val = json.dumps(parent[key], sort_keys=True, separators=(",", ":")).encode("utf-8")
+    second_val = first_val if dup_value is None else json.dumps(
+        dup_value, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    key_bytes = json.dumps(key).encode("ascii")
+    pair_replacement = first_val + b"," + key_bytes + b":" + second_val
+    out = _encode_raw_member(doc, full_path, pair_replacement)
+    if out == original:
+        raise AssertionError(f"duplicate key mutation at {full_path!r} did not change bytes")
+    return out
+
+
 def cases() -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     add = out.append
@@ -467,6 +574,31 @@ def cases() -> list[dict[str, Any]]:
 
     body, _ = _build_good_parts(observed={"service_tier": "default"})
     add(_record_case("observed_service_tier_default", _encode(body), _default_rules(), BASE_NOW))
+
+    body, _ = _build_good_parts(observed={"service_tier": None})
+    add(_record_case("observed_service_tier_null", _encode(body), _default_rules(), BASE_NOW))
+
+    # Optional raw_usage counters omitted alone and all three together.
+    for name, raw in (
+        (
+            "raw_usage_omit_cache_read",
+            {"input_tokens": 1000, "output_tokens": 200, "cache_creation_tokens": 100, "reasoning_tokens": 50},
+        ),
+        (
+            "raw_usage_omit_cache_creation",
+            {"input_tokens": 1000, "output_tokens": 200, "cache_read_tokens": 400, "reasoning_tokens": 50},
+        ),
+        (
+            "raw_usage_omit_reasoning",
+            {"input_tokens": 1000, "output_tokens": 200, "cache_read_tokens": 400, "cache_creation_tokens": 100},
+        ),
+        (
+            "raw_usage_omit_all_optional",
+            {"input_tokens": 1000, "output_tokens": 200},
+        ),
+    ):
+        body, _ = _build_good_parts(raw_usage=raw)
+        add(_record_case(name, _encode(body), _default_rules(), BASE_NOW))
 
     body, _ = _build_good_parts(async_eligible=False)
     add(_record_case("ticket_async_eligible_false", _encode(body), _default_rules(), BASE_NOW))
@@ -513,6 +645,46 @@ def cases() -> list[dict[str, Any]]:
         cand = _candidate(endpoint, provider, model, _rates(3_000_000, 300_000, 3_750_000, 15_000_000))
         body, _ = _build_good_parts(candidates=[cand], raw_usage=cache_raw)
         add(_record_case(name, _encode(body), _default_rules(), BASE_NOW))
+
+    # Full crossing of prompt parts (uncached, cache_read, cache_creation) and
+    # prompt convention (section 8.1: one expression reads a prompt's parts and
+    # their total together).
+    prompt_part_candidates = (
+        (
+            "includes",
+            _candidate(
+                "openai/billing-v1@openai/prepaid", "openai", "openai/billing-v1",
+                _rates(3_000_000, 300_000, 3_750_000, 15_000_000),
+            ),
+        ),
+        (
+            "excludes",
+            _candidate(
+                "anthropic/billing-v1@anthropic/prepaid", "anthropic", "anthropic/billing-v1",
+                _rates(3_000_000, 300_000, 3_750_000, 15_000_000),
+            ),
+        ),
+    )
+    for conv_name, cand in prompt_part_candidates:
+        for u_flag, r_flag, c_flag in itertools.product((0, 1), repeat=3):
+            uncached = 300 if u_flag else 0
+            cache_read = 600 if r_flag else 0
+            cache_create = 100 if c_flag else 0
+            input_tokens = uncached + cache_read + cache_create if conv_name == "includes" else uncached
+            raw = {
+                "input_tokens": input_tokens,
+                "output_tokens": 200,
+                "cache_read_tokens": cache_read,
+                "cache_creation_tokens": cache_create,
+                "reasoning_tokens": 0,
+            }
+            body, _ = _build_good_parts(candidates=[cand], raw_usage=raw)
+            add(_record_case(
+                f"prompt_parts_{conv_name}_u{u_flag}_r{r_flag}_c{c_flag}",
+                _encode(body),
+                _default_rules(),
+                BASE_NOW,
+            ))
 
     # 3. Tiers at, below and above a boundary, unbounded last tier, and bounded last-tier fallback.
     tiered_cand = _candidate(
@@ -595,6 +767,27 @@ def cases() -> list[dict[str, Any]]:
     )
     add(_record_case("charge_minimum_one", _encode(body), _default_rules(), BASE_NOW))
 
+    # Size class one across every usage counter.
+    body, _ = _build_good_parts(
+        candidates=[_candidate(
+            "anthropic/one-v1@anthropic/prepaid", "anthropic", "anthropic/one-v1",
+            _rates(3_000_000, 300_000, 3_750_000, 15_000_000),
+        )],
+        raw_usage={
+            "input_tokens": 1, "output_tokens": 1,
+            "cache_read_tokens": 1, "cache_creation_tokens": 1, "reasoning_tokens": 1,
+        },
+    )
+    add(_record_case("counts_size_one_excludes_cache", _encode(body), _default_rules(), BASE_NOW))
+
+    body, _ = _build_good_parts(
+        raw_usage={
+            "input_tokens": 1, "output_tokens": 1,
+            "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 1,
+        },
+    )
+    add(_record_case("counts_size_one_includes_cache", _encode(body), _default_rules(), BASE_NOW))
+
     # 6. Numbers at the ends of 64 bits.
     body, _ = _build_good_parts(
         candidates=[_candidate(
@@ -615,6 +808,37 @@ def cases() -> list[dict[str, Any]]:
         MAX_INT - 1,
     ))
 
+    # Free candidate with input_tokens and cache_read_tokens both at 2^63-1 and
+    # the other optional counters omitted.
+    body, _ = _build_good_parts(
+        candidates=[_candidate(
+            "openai/free-max-cache@openai/prepaid", "openai", "openai/free-max-cache", _rates(0, 0, 0, 0),
+        )],
+        raw_usage={"input_tokens": MAX_INT, "output_tokens": 0, "cache_read_tokens": MAX_INT},
+    )
+    add(_record_case("int64_max_free_input_and_cache_read_omit_rest", _encode(body), _default_rules(), BASE_NOW))
+
+    # Free candidate with cache_creation_tokens, output_tokens and reasoning_tokens at 2^63-1.
+    body, _ = _build_good_parts(
+        candidates=[_candidate(
+            "openai/free-max-create@openai/prepaid", "openai", "openai/free-max-create", _rates(0, 0, 0, 0),
+        )],
+        raw_usage={
+            "input_tokens": MAX_INT, "output_tokens": MAX_INT,
+            "cache_creation_tokens": MAX_INT, "reasoning_tokens": MAX_INT,
+        },
+    )
+    add(_record_case("int64_max_free_cache_creation_and_output_omit_read", _encode(body), _default_rules(), BASE_NOW))
+
+    # Cache-exclusive total prompt exactly at 2^63-1 (boundary beside refuse_usage_sum_overflow).
+    body, _ = _build_good_parts(
+        candidates=[_candidate(
+            "anthropic/max-sum@anthropic/prepaid", "anthropic", "anthropic/max-sum", _rates(0, 0, 0, 0),
+        )],
+        raw_usage={"input_tokens": MAX_INT - 1, "output_tokens": 0, "cache_read_tokens": 1},
+    )
+    add(_record_case("int64_max_excludes_cache_sum", _encode(body), _default_rules(), BASE_NOW))
+
     body, _ = _build_good_parts(
         candidates=[_candidate(
             "openai/maxrate-v1@openai/prepaid",
@@ -628,6 +852,23 @@ def cases() -> list[dict[str, Any]]:
         exp=1,
     )
     add(_record_case("int64_max_rate_and_min_times", _encode(body), _default_rules(), 0))
+
+    # Exact identity length limits beside the over-limit refusal cases.
+    ep_128 = "a" * 128
+    body, _ = _build_good_parts(
+        candidates=[_candidate(ep_128, "openai", "openai/billing-v1", _rates(1_000_000, 250_000, 1_250_000, 2_000_000))],
+        selected_endpoint=ep_128,
+    )
+    add(_record_case("endpoint_at_128", _encode(body), _default_rules(), BASE_NOW))
+
+    model_128 = "m" * 128
+    body, _ = _build_good_parts(
+        candidates=[_candidate("openai/m@openai/prepaid", "openai", model_128, _rates(1_000_000, 250_000, 1_250_000, 2_000_000))],
+    )
+    add(_record_case("model_at_128", _encode(body), _default_rules(), BASE_NOW))
+
+    body, _ = _build_good_parts(workspace_id="w" * 64)
+    add(_record_case("claim_workspace_at_64", _encode(body), _default_rules(), BASE_NOW))
 
     # 7. Several candidates with the selected one first, in the middle and last.
     multi = [
@@ -652,96 +893,138 @@ def cases() -> list[dict[str, Any]]:
     body_b, _ = _build_good_parts(signer_priv=PRIV_B, signer_key=KEY_B)
     add(_record_case("two_keys_second", _encode(body_b), two_keys, BASE_NOW))
 
-    # 9. Refused cases, changed one at a time from a good body.
+    # 9. Refused cases, changed one named member at a time from a good body.
     good_body, good_claims = _build_good_parts()
     good_raw = _encode(good_body)
-    good_text = good_raw.decode("utf-8")
     good_rules = _default_rules()
 
     # 9a. Body shape refusals (parse).
     add(_record_case("refuse_body_truncated", good_raw[:-5], good_rules, BASE_NOW, expect_refused="parse"))
     add(_record_case("refuse_body_utf8_bom", b"\xef\xbb\xbf" + good_raw, good_rules, BASE_NOW, expect_refused="parse"))
-    add(_record_case("refuse_body_invalid_utf8", b"\xff" + good_raw, good_rules, BASE_NOW, expect_refused="parse"))
-    add(_record_case("refuse_body_raw_nul", good_raw + b"\x00", good_rules, BASE_NOW, expect_refused="parse"))
+    # Invalid UTF-8 and raw NUL inside a JSON string value so encoding/json
+    # would not refuse the byte before UTF-8 validation.
+    add(_record_case(
+        "refuse_body_invalid_utf8",
+        _encode_raw_member(good_body, ("settlement_ticket",), b'"a\xffb"'),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
+    add(_record_case(
+        "refuse_body_raw_nul",
+        _encode_raw_member(good_body, ("settlement_ticket",), b'"a\x00b"'),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
     add(_record_case(
         "refuse_body_lone_surrogate",
-        good_text.replace(good_body["settlement_ticket"], "\\ud800").encode("utf-8"),
+        _encode_raw_member(good_body, ("settlement_ticket",), b'"\\ud800"'),
         good_rules, BASE_NOW, expect_refused="parse",
     ))
 
-    b = copy.deepcopy(good_body)
-    del b["observed"]
-    add(_record_case("refuse_body_missing_member", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
-
-    b = copy.deepcopy(good_body)
-    b["extra"] = 1
-    add(_record_case("refuse_body_extra_member", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
+    add(_record_case(
+        "refuse_body_missing_member",
+        _encode(_del_member(good_body, ("observed",))),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
+    add(_record_case(
+        "refuse_body_extra_member",
+        _encode(_add_member(good_body, ("extra",), 1)),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
+    # Older-wire outer fields refused by async-v1 (section 8.1 and section 4.3).
+    for name, field, value in (
+        ("refuse_body_older_wire_app", "app", "trusted-app"),
+        ("refuse_body_older_wire_metadata", "metadata", {"k": "v"}),
+        ("refuse_body_older_wire_client", "client", {"source": "sdk"}),
+        ("refuse_body_older_wire_latency", "latency", 120),
+        ("refuse_body_older_wire_gateway_request_id", "gateway_request_id", "rlog_0123456789abcdef0123456789abcdef"),
+    ):
+        add(_record_case(
+            name,
+            _encode(_add_member(good_body, (field,), value)),
+            good_rules, BASE_NOW, expect_refused="parse",
+        ))
 
     add(_record_case(
         "refuse_body_duplicate_outer_key",
-        good_raw[:-1] + b',"observed":{}}',
+        _encode_duplicate_key(good_body, (), "observed", {}),
         good_rules, BASE_NOW, expect_refused="parse",
     ))
     add(_record_case(
         "refuse_body_duplicate_inner_key",
-        good_text.replace('"input_tokens":1000', '"input_tokens":1000,"input_tokens":1000').encode("utf-8"),
+        _encode_duplicate_key(good_body, ("raw_usage",), "input_tokens"),
         good_rules, BASE_NOW, expect_refused="parse",
     ))
 
-    b = copy.deepcopy(good_body)
-    b["settlement_ticket"] = 123
-    add(_record_case("refuse_body_ticket_not_string", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
-
-    b = copy.deepcopy(good_body)
-    b["settlement_ticket"] = None
-    add(_record_case("refuse_body_ticket_null", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
-
-    b = copy.deepcopy(good_body)
-    del b["settlement_ticket"]
-    add(_record_case("refuse_body_ticket_missing", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
+    add(_record_case(
+        "refuse_body_ticket_not_string",
+        _encode(_set_member(good_body, ("settlement_ticket",), 123)),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
+    add(_record_case(
+        "refuse_body_ticket_null",
+        _encode(_set_member(good_body, ("settlement_ticket",), None)),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
+    add(_record_case(
+        "refuse_body_ticket_missing",
+        _encode(_del_member(good_body, ("settlement_ticket",))),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
 
     add(_record_case(
         "refuse_body_float_in_raw_usage",
-        good_text.replace('"input_tokens":1000', '"input_tokens":1000.0').encode("utf-8"),
+        _encode_raw_member(good_body, ("raw_usage", "input_tokens"), b"1000.0"),
         good_rules, BASE_NOW, expect_refused="parse",
     ))
     add(_record_case(
         "refuse_body_exponent_in_snapshot",
-        good_text.replace('"input_micro_per_million":1000000', '"input_micro_per_million":1e6').encode("utf-8"),
+        _encode_raw_member(
+            good_body,
+            ("billing_snapshot", "candidates", 0, "rates", "input_micro_per_million"),
+            b"1e6",
+        ),
         good_rules, BASE_NOW, expect_refused="parse",
     ))
     add(_record_case(
         "refuse_body_bool_for_int",
-        good_text.replace('"input_tokens":1000', '"input_tokens":true').encode("utf-8"),
+        _encode(_set_member(good_body, ("raw_usage", "input_tokens"), True)),
         good_rules, BASE_NOW, expect_refused="parse",
     ))
     add(_record_case(
         "refuse_body_int_for_bool",
-        good_text.replace('"streamed":false', '"streamed":0', 1).encode("utf-8"),
+        _encode(_set_member(good_body, ("terminal", "streamed"), 0)),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
+    add(_record_case(
+        "refuse_body_int_for_bool_observed",
+        _encode(_set_member(good_body, ("observed", "streamed"), 0)),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
+    add(_record_case(
+        "refuse_body_negative_int",
+        _encode(_set_member(good_body, ("raw_usage", "input_tokens"), -1)),
         good_rules, BASE_NOW, expect_refused="parse",
     ))
     add(_record_case(
         "refuse_body_huge_int",
-        good_text.replace('"input_tokens":1000', f'"input_tokens":{MAX_INT + 1}').encode("utf-8"),
+        _encode(_set_member(good_body, ("raw_usage", "input_tokens"), MAX_INT + 1)),
         good_rules, BASE_NOW, expect_refused="parse",
     ))
 
-    b = copy.deepcopy(good_body)
-    b["billing_snapshot"]["candidates"] = [multi[1], multi[0]]
-    add(_record_case("refuse_body_unsorted_candidates", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
+    add(_record_case(
+        "refuse_body_unsorted_candidates",
+        _encode(_set_member(good_body, ("billing_snapshot", "candidates"), [multi[1], multi[0]])),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
+    add(_record_case(
+        "refuse_body_wrong_prompt_convention",
+        _encode(_set_member(good_body, ("billing_snapshot", "candidates", 0, "prompt_convention"), "excludes_cache")),
+        good_rules, BASE_NOW, expect_refused="parse",
+    ))
 
-    b = copy.deepcopy(good_body)
-    b["billing_snapshot"]["candidates"][0]["prompt_convention"] = "excludes_cache"
-    add(_record_case("refuse_body_wrong_prompt_convention", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
-
-    b = copy.deepcopy(good_body)
-    b["terminal"]["route_type"] = "decide"
-    b["terminal"]["streamed"] = True
+    b = _set_member(_set_member(good_body, ("terminal", "route_type"), "decide"), ("terminal", "streamed"), True)
     add(_record_case("refuse_body_terminal_decide_streamed", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
 
-    b = copy.deepcopy(good_body)
-    b["terminal"]["terminal_kind"] = "refund"
-    b["terminal"]["charge_micro"] = 1
+    b = _set_member(_set_member(good_body, ("terminal", "terminal_kind"), "refund"), ("terminal", "charge_micro"), 1)
     add(_record_case("refuse_body_refund_nonzero_charge", _encode(b), good_rules, BASE_NOW, expect_refused="parse"))
 
     long_ep = "a" * 129
@@ -758,55 +1041,83 @@ def cases() -> list[dict[str, Any]]:
     add(_record_case("refuse_body_model_over_128", _encode(long_model_body), good_rules, BASE_NOW, expect_refused="parse"))
 
     # 9b. Ticket form refusals (ticket_form).
-    def _with_ticket(ticket: str) -> bytes:
-        changed = copy.deepcopy(good_body)
-        changed["settlement_ticket"] = ticket
-        return _encode(changed)
+    def _with_ticket(ticket: str, *, base: dict[str, Any] = good_body) -> bytes:
+        return _encode(_set_member(base, ("settlement_ticket",), ticket))
 
     h_part, p_part, s_part = good_body["settlement_ticket"].split(".")
-    hdr_bytes = detached_jws.canonical({"alg": "EdDSA", "kid": KEY_A["kid"], "typ": TYP})
+    hdr_dict = {"alg": "EdDSA", "kid": KEY_A["kid"], "typ": TYP}
+    hdr_bytes = detached_jws.canonical(hdr_dict)
     claims_bytes = detached_jws.canonical(good_claims)
 
     add(_record_case("refuse_ticket_two_parts", _with_ticket(h_part + "." + p_part), good_rules, BASE_NOW, expect_refused="ticket_form"))
-    add(_record_case("refuse_ticket_over_65536", _with_ticket("a" * 65537), good_rules, BASE_NOW, expect_refused="ticket_form"))
+
+    # Well-formed signed three-part tickets at 65,536 bytes (passes JWS checks,
+    # refused later in ticket_claims for the extra member) and 65,537 bytes
+    # (refused in ticket_form by the length check alone).
+    body_65k, claims_65k = _build_good_parts(signer_priv=PRIV_65K, signer_key=KEY_65K)
+    rules_65k = _default_rules(keys=[KEY_65K])
+    base_extra_len = len(detached_jws.canonical(_add_member(claims_65k, ("extra",), "")))
+    ticket_at_65536 = _sign_claims(
+        PRIV_65K, KEY_65K, _add_member(claims_65k, ("extra",), "a" * (49012 - base_extra_len)),
+    )
+    ticket_over_65536 = _sign_claims(
+        PRIV_65K, KEY_65K, _add_member(claims_65k, ("extra",), "a" * (49013 - base_extra_len)),
+    )
+    assert len(ticket_at_65536) == 65536 and ticket_at_65536.count(".") == 2
+    assert len(ticket_over_65536) == 65537 and ticket_over_65536.count(".") == 2
+    add(_record_case(
+        "refuse_claim_ticket_at_65536",
+        _with_ticket(ticket_at_65536, base=body_65k),
+        rules_65k, BASE_NOW, expect_refused="ticket_claims",
+    ))
+    add(_record_case(
+        "refuse_ticket_over_65536",
+        _with_ticket(ticket_over_65536, base=body_65k),
+        rules_65k, BASE_NOW, expect_refused="ticket_form",
+    ))
+
     add(_record_case(
         "refuse_ticket_padded_header_b64",
         _with_ticket(h_part + "=" + "." + p_part + "." + s_part),
         good_rules, BASE_NOW, expect_refused="ticket_form",
     ))
+    noncanon_hdr = json.dumps(hdr_dict, sort_keys=True, separators=(", ", ": ")).encode("ascii")
+    assert noncanon_hdr != hdr_bytes
     add(_record_case(
         "refuse_ticket_header_noncanonical",
-        _with_ticket(_sign_raw(PRIV_A, hdr_bytes.replace(b'":"', b'": "', 1), claims_bytes)),
+        _with_ticket(_sign_raw(PRIV_A, noncanon_hdr, claims_bytes)),
         good_rules, BASE_NOW, expect_refused="ticket_form",
     ))
     add(_record_case(
         "refuse_ticket_header_wrong_alg",
-        _with_ticket(_sign_claims(PRIV_A, KEY_A, good_claims, header={"alg": "HS256", "kid": KEY_A["kid"], "typ": TYP})),
+        _with_ticket(_sign_claims(PRIV_A, KEY_A, good_claims, header=_set_member(hdr_dict, ("alg",), "HS256"))),
         good_rules, BASE_NOW, expect_refused="ticket_form",
     ))
     add(_record_case(
         "refuse_ticket_header_wrong_typ",
-        _with_ticket(_sign_claims(PRIV_A, KEY_A, good_claims, header={"alg": "EdDSA", "kid": KEY_A["kid"], "typ": "tr-other-v1"})),
+        _with_ticket(_sign_claims(PRIV_A, KEY_A, good_claims, header=_set_member(hdr_dict, ("typ",), "tr-other-v1"))),
         good_rules, BASE_NOW, expect_refused="ticket_form",
     ))
     add(_record_case(
         "refuse_ticket_header_extra_field",
-        _with_ticket(_sign_claims(PRIV_A, KEY_A, good_claims, header={"alg": "EdDSA", "kid": KEY_A["kid"], "typ": TYP, "x": "y"})),
+        _with_ticket(_sign_claims(PRIV_A, KEY_A, good_claims, header=_add_member(hdr_dict, ("x",), "y"))),
         good_rules, BASE_NOW, expect_refused="ticket_form",
     ))
     add(_record_case(
         "refuse_ticket_payload_backslash",
-        _with_ticket(_sign_raw(PRIV_A, hdr_bytes, claims_bytes.replace(b'"local"', b'"loc\\u0061l"'))),
+        _with_ticket(_sign_raw(
+            PRIV_A, hdr_bytes, _encode_raw_member(good_claims, ("billing_authority",), b'"loc\\u0061l"'),
+        )),
         good_rules, BASE_NOW, expect_refused="ticket_form",
     ))
     add(_record_case(
         "refuse_ticket_payload_float",
-        _with_ticket(_sign_raw(PRIV_A, hdr_bytes, claims_bytes.replace(b'"epoch":1', b'"epoch":1.0'))),
+        _with_ticket(_sign_raw(PRIV_A, hdr_bytes, _encode_raw_member(good_claims, ("epoch",), b"1.0"))),
         good_rules, BASE_NOW, expect_refused="ticket_form",
     ))
     add(_record_case(
         "refuse_ticket_payload_duplicate_key",
-        _with_ticket(_sign_raw(PRIV_A, hdr_bytes, claims_bytes.replace(b'"epoch":1', b'"epoch":1,"epoch":1'))),
+        _with_ticket(_sign_raw(PRIV_A, hdr_bytes, _encode_duplicate_key(good_claims, (), "epoch"))),
         good_rules, BASE_NOW, expect_refused="ticket_form",
     ))
     add(_record_case(
@@ -816,12 +1127,12 @@ def cases() -> list[dict[str, Any]]:
     ))
     add(_record_case(
         "refuse_ticket_payload_negative_int",
-        _with_ticket(_sign_raw(PRIV_A, hdr_bytes, claims_bytes.replace(b'"epoch":1', b'"epoch":-1'))),
+        _with_ticket(_sign_claims(PRIV_A, KEY_A, _set_member(good_claims, ("epoch",), -1))),
         good_rules, BASE_NOW, expect_refused="ticket_form",
     ))
     add(_record_case(
         "refuse_ticket_payload_huge_int",
-        _with_ticket(_sign_raw(PRIV_A, hdr_bytes, claims_bytes.replace(b'"epoch":1', f'"epoch":{MAX_INT + 1}'.encode("ascii")))),
+        _with_ticket(_sign_claims(PRIV_A, KEY_A, _set_member(good_claims, ("epoch",), MAX_INT + 1))),
         good_rules, BASE_NOW, expect_refused="ticket_form",
     ))
     # Non-canonical base64url trailing bits: len(hdr_bytes) % 3 == 2, so the last
@@ -852,84 +1163,48 @@ def cases() -> list[dict[str, Any]]:
     def _resigned(mutated_claims: dict[str, Any]) -> bytes:
         return _with_ticket(_sign_claims(PRIV_A, KEY_A, mutated_claims))
 
-    c = copy.deepcopy(good_claims)
-    del c["reservation_id"]
-    add(_record_case("refuse_claim_missing", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+    add(_record_case("refuse_claim_missing", _resigned(_del_member(good_claims, ("reservation_id",))), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+    add(_record_case("refuse_claim_extra", _resigned(_add_member(good_claims, ("extra",), 1)), good_rules, BASE_NOW, expect_refused="ticket_claims"))
 
-    c = copy.deepcopy(good_claims)
-    c["extra"] = 1
-    add(_record_case("refuse_claim_extra", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
-
+    noncanon_claims = json.dumps(good_claims, sort_keys=True, separators=(", ", ": ")).encode("ascii")
+    assert noncanon_claims != claims_bytes
     add(_record_case(
         "refuse_claim_noncanonical_spacing",
-        _with_ticket(_sign_raw(PRIV_A, hdr_bytes, claims_bytes.replace(b'"epoch":1', b'"epoch": 1'))),
+        _with_ticket(_sign_raw(PRIV_A, hdr_bytes, noncanon_claims)),
         good_rules, BASE_NOW, expect_refused="ticket_claims",
     ))
 
-    c = copy.deepcopy(good_claims)
-    c["streamed"] = 0
-    add(_record_case("refuse_claim_wrong_type", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+    add(_record_case("refuse_claim_wrong_type", _resigned(_set_member(good_claims, ("streamed",), 0)), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+    add(_record_case("refuse_claim_bad_nonce_alphabet", _resigned(_set_member(good_claims, ("invocation_nonce",), "bad/nonce")), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+    ws65_body = _set_member(
+        _set_member(good_body, ("terminal", "workspace_id"), "w" * 65),
+        ("settlement_ticket",),
+        _sign_claims(PRIV_A, KEY_A, _set_member(good_claims, ("workspace_id",), "w" * 65)),
+    )
+    add(_record_case("refuse_claim_workspace_over_64", _encode(ws65_body), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+    add(_record_case("refuse_claim_billing_authority", _resigned(_set_member(good_claims, ("billing_authority",), "remote")), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+    add(_record_case("refuse_claim_settle_origin", _resigned(_set_member(good_claims, ("settle_origin",), "older")), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+    add(_record_case("refuse_claim_snapshot_version", _resigned(_set_member(good_claims, ("snapshot_version",), 2)), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+    add(_record_case("refuse_claim_bad_snapshot_hash", _resigned(_set_member(good_claims, ("snapshot_hash",), "G" * 64)), good_rules, BASE_NOW, expect_refused="ticket_claims"))
 
-    c = copy.deepcopy(good_claims)
-    c["invocation_nonce"] = "bad/nonce"
-    add(_record_case("refuse_claim_bad_nonce_alphabet", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+    c_decide_stream = _set_member(_set_member(good_claims, ("route_type",), "decide"), ("streamed",), True)
+    add(_record_case("refuse_claim_decide_streamed", _resigned(c_decide_stream), good_rules, BASE_NOW, expect_refused="ticket_claims"))
 
-    c = copy.deepcopy(good_claims)
-    c["workspace_id"] = "w" * 65
-    add(_record_case("refuse_claim_workspace_over_64", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
-
-    c = copy.deepcopy(good_claims)
-    c["billing_authority"] = "remote"
-    add(_record_case("refuse_claim_billing_authority", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
-
-    c = copy.deepcopy(good_claims)
-    c["settle_origin"] = "older"
-    add(_record_case("refuse_claim_settle_origin", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
-
-    c = copy.deepcopy(good_claims)
-    c["snapshot_version"] = 2
-    add(_record_case("refuse_claim_snapshot_version", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
-
-    c = copy.deepcopy(good_claims)
-    c["snapshot_hash"] = "G" * 64
-    add(_record_case("refuse_claim_bad_snapshot_hash", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
-
-    c = copy.deepcopy(good_claims)
-    c["route_type"] = "decide"
-    c["streamed"] = True
-    add(_record_case("refuse_claim_decide_streamed", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
-
-    c = copy.deepcopy(good_claims)
-    c["iss"] = "other-issuer"
-    add(_record_case("refuse_claim_wrong_issuer", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
-
+    add(_record_case("refuse_claim_wrong_issuer", _resigned(_set_member(good_claims, ("iss",), "other-issuer")), good_rules, BASE_NOW, expect_refused="ticket_claims"))
     add(_record_case("refuse_claim_future_iat", good_raw, good_rules, BASE_IAT - 1, expect_refused="ticket_claims"))
-
-    c = copy.deepcopy(good_claims)
-    c["exp"] = c["iat"]
-    add(_record_case("refuse_claim_zero_ttl", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
-
-    c = copy.deepcopy(good_claims)
-    c["exp"] = c["iat"] + 301
-    add(_record_case("refuse_claim_ttl_over_300", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
-
-    c = copy.deepcopy(good_claims)
-    c["epoch"] = 0
-    add(_record_case("refuse_claim_epoch_zero", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
-
-    c = copy.deepcopy(good_claims)
-    c["generation_id"] = "gen-" + "0" * 32
-    add(_record_case("refuse_claim_wrong_generation_id", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+    add(_record_case("refuse_claim_zero_ttl", _resigned(_set_member(good_claims, ("exp",), good_claims["iat"])), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+    add(_record_case("refuse_claim_ttl_over_300", _resigned(_set_member(good_claims, ("exp",), good_claims["iat"] + 301)), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+    add(_record_case("refuse_claim_epoch_zero", _resigned(_set_member(good_claims, ("epoch",), 0)), good_rules, BASE_NOW, expect_refused="ticket_claims"))
+    add(_record_case("refuse_claim_wrong_generation_id", _resigned(_set_member(good_claims, ("generation_id",), "gen-" + "0" * 32)), good_rules, BASE_NOW, expect_refused="ticket_claims"))
 
     # 9e. Ticket audience refusals (ticket_audience).
-    c = copy.deepcopy(good_claims)
-    c["aud"] = "other-audience"
-    add(_record_case("refuse_audience_claim_wrong", _resigned(c), good_rules, BASE_NOW, expect_refused="ticket_audience"))
+    c_other_aud = _set_member(good_claims, ("aud",), "other-audience")
+    add(_record_case("refuse_audience_claim_wrong", _resigned(c_other_aud), good_rules, BASE_NOW, expect_refused="ticket_audience"))
 
     other_aud_key = {**KEY_A, "audience": "other-audience"}
     add(_record_case(
         "refuse_audience_key_and_claim_wrong",
-        _resigned(c),
+        _resigned(c_other_aud),
         _default_rules(keys=[other_aud_key]),
         BASE_NOW,
         expect_refused="ticket_audience",
@@ -943,9 +1218,7 @@ def cases() -> list[dict[str, Any]]:
     ))
 
     # 9f. Refund refusal (refund).
-    b = copy.deepcopy(good_body)
-    b["terminal"]["terminal_kind"] = "refund"
-    b["terminal"]["charge_micro"] = 0
+    b = _set_member(_set_member(good_body, ("terminal", "terminal_kind"), "refund"), ("terminal", "charge_micro"), 0)
     add(_record_case("refuse_refund", _encode(b), good_rules, BASE_NOW, expect_refused="refund"))
 
     # 9g. Terminal and observed binding refusals (ticket_binding).
@@ -964,14 +1237,22 @@ def cases() -> list[dict[str, Any]]:
         ("refuse_binding_observed_streamed", "observed", "streamed", True),
     ]
     for name, section, field, value in binding_mutations:
-        b = copy.deepcopy(good_body)
-        b[section][field] = value
-        add(_record_case(name, _encode(b), good_rules, BASE_NOW, expect_refused="ticket_binding"))
+        add(_record_case(
+            name,
+            _encode(_set_member(good_body, (section, field), value)),
+            good_rules, BASE_NOW, expect_refused="ticket_binding",
+        ))
 
     # 9h. Snapshot hash refusal (snapshot_hash).
-    b = copy.deepcopy(good_body)
-    b["billing_snapshot"]["candidates"][0]["rates"]["input_micro_per_million"] += 1
-    add(_record_case("refuse_snapshot_hash_mismatch", _encode(b), good_rules, BASE_NOW, expect_refused="snapshot_hash"))
+    add(_record_case(
+        "refuse_snapshot_hash_mismatch",
+        _encode(_set_member(
+            good_body,
+            ("billing_snapshot", "candidates", 0, "rates", "input_micro_per_million"),
+            good_body["billing_snapshot"]["candidates"][0]["rates"]["input_micro_per_million"] + 1,
+        )),
+        good_rules, BASE_NOW, expect_refused="snapshot_hash",
+    ))
 
     # 9i. Excluded cohort refusals (exclusion): cohort gates, then all sixteen
     # billing exclusion fields alone and in every pair (section 8.1).
@@ -981,9 +1262,11 @@ def cases() -> list[dict[str, Any]]:
         ("refuse_excluded_authority", "authority", "remote"),
         ("refuse_excluded_service_tier", "service_tier", "priority"),
     ):
-        b = copy.deepcopy(good_body)
-        b["observed"][field] = value
-        add(_record_case(name, _encode(b), good_rules, BASE_NOW, expect_refused="exclusion"))
+        add(_record_case(
+            name,
+            _encode(_add_member(good_body, ("observed", field), value)),
+            good_rules, BASE_NOW, expect_refused="exclusion",
+        ))
 
     billing_exclusions: tuple[tuple[str, int | bool], ...] = (
         ("app_markup", 1),
@@ -1004,16 +1287,16 @@ def cases() -> list[dict[str, Any]]:
         ("private_tier_basis", True),
     )
     for field, value in billing_exclusions:
-        b = copy.deepcopy(good_body)
-        b["observed"][field] = value
-        add(_record_case(f"refuse_excluded_{field}", _encode(b), good_rules, BASE_NOW, expect_refused="exclusion"))
+        add(_record_case(
+            f"refuse_excluded_{field}",
+            _encode(_add_member(good_body, ("observed", field), value)),
+            good_rules, BASE_NOW, expect_refused="exclusion",
+        ))
     for (field_a, val_a), (field_b, val_b) in itertools.combinations(billing_exclusions, 2):
-        b = copy.deepcopy(good_body)
-        b["observed"][field_a] = val_a
-        b["observed"][field_b] = val_b
+        paired = _add_member(_add_member(good_body, ("observed", field_a), val_a), ("observed", field_b), val_b)
         add(_record_case(
             f"refuse_excluded_pair_{field_a}_and_{field_b}",
-            _encode(b),
+            _encode(paired),
             good_rules,
             BASE_NOW,
             expect_refused="exclusion",
@@ -1030,37 +1313,121 @@ def cases() -> list[dict[str, Any]]:
     ))
 
     # 9k. Price refusals (price).
-    b = copy.deepcopy(good_body)
-    b["terminal"]["charge_micro"] += 1
-    add(_record_case("refuse_price_mismatch", _encode(b), good_rules, BASE_NOW, expect_refused="price"))
-
-    b = copy.deepcopy(good_body)
-    b["terminal"]["selected_endpoint"] = "openai/other@openai/prepaid"
-    add(_record_case("refuse_price_unknown_endpoint", _encode(b), good_rules, BASE_NOW, expect_refused="price"))
+    add(_record_case(
+        "refuse_price_mismatch",
+        _encode(_set_member(good_body, ("terminal", "charge_micro"), good_body["terminal"]["charge_micro"] + 1)),
+        good_rules, BASE_NOW, expect_refused="price",
+    ))
+    add(_record_case(
+        "refuse_price_unknown_endpoint",
+        _encode(_set_member(good_body, ("terminal", "selected_endpoint"), "openai/other@openai/prepaid")),
+        good_rules, BASE_NOW, expect_refused="price",
+    ))
 
     # Overflow in tokens * rate during pricing.
-    overflow_cand = _candidate("openai/overflow@openai/prepaid", "openai", "openai/overflow", _rates(2, 0, 0, 0))
+    # The terminal carries exact usage and exact-arithmetic charge so only the
+    # multiplication overflow refuses it; the sibling carries the same input at
+    # rate 0 (rate 1 still overflows MAX_INT + 500_000 in rounding) and is
+    # accepted by both sides.
+    mul_ovf_rate = 2
+    mul_ovf_charge = (MAX_INT * mul_ovf_rate + 500_000) // 1_000_000
+    overflow_cand = _candidate(
+        "openai/overflow@openai/prepaid", "openai", "openai/overflow",
+        _rates(mul_ovf_rate, 0, 0, 0),
+    )
     overflow_body, _ = _build_good_parts(
         candidates=[overflow_cand],
         raw_usage={"input_tokens": 1, "output_tokens": 0,
                    "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
     )
-    overflow_body["raw_usage"]["input_tokens"] = MAX_INT
-    add(_record_case("refuse_price_overflow", _encode(overflow_body), good_rules, BASE_NOW, expect_refused="price"))
+    mul_ovf_body = _set_member(overflow_body, ("raw_usage", "input_tokens"), MAX_INT)
+    mul_ovf_body = _set_member(mul_ovf_body, ("terminal", "usage", "uncached_input_tokens"), MAX_INT)
+    mul_ovf_body = _set_member(mul_ovf_body, ("terminal", "usage", "total_prompt_tokens"), MAX_INT)
+    mul_ovf_body = _set_member(mul_ovf_body, ("terminal", "charge_micro"), mul_ovf_charge)
+    add(_record_case(
+        "refuse_price_overflow",
+        _encode(mul_ovf_body),
+        good_rules, BASE_NOW, expect_refused="price",
+    ))
+
+    mul_ok_rate = 0
+    mul_ok_charge = (MAX_INT * mul_ok_rate + 500_000) // 1_000_000
+    mul_ok_cand = _candidate(
+        "openai/overflow@openai/prepaid", "openai", "openai/overflow",
+        _rates(mul_ok_rate, 0, 0, 0),
+    )
+    mul_ok_body, _ = _build_good_parts(
+        candidates=[mul_ok_cand],
+        raw_usage={"input_tokens": MAX_INT, "output_tokens": 0,
+                   "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
+    )
+    assert mul_ok_body["terminal"]["charge_micro"] == mul_ok_charge
+    add(_record_case(
+        "price_no_overflow",
+        _encode(mul_ok_body),
+        good_rules, BASE_NOW,
+    ))
+
+    # Exact rounding-addition overflow boundary:
+    # 1 * (MAX_INT - 500_000 + 1) fits in int64, then + 500_000 overflows by 1.
+    # The terminal carries exact usage and exact-arithmetic charge so only the
+    # overflow rejects it; the sibling one rate lower is accepted by both sides.
+    round_ovf_rate = MAX_INT - 500_000 + 1
+    round_ovf_charge = (1 * round_ovf_rate + 500_000) // 1_000_000
+    round_cand = _candidate(
+        "openai/roundovf@openai/prepaid", "openai", "openai/roundovf",
+        _rates(round_ovf_rate, 0, 0, 0),
+    )
+    round_body, _ = _build_good_parts(
+        candidates=[round_cand],
+        raw_usage={"input_tokens": 0, "output_tokens": 0,
+                   "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
+    )
+    round_ovf_body = _set_member(round_body, ("raw_usage", "input_tokens"), 1)
+    round_ovf_body = _set_member(round_ovf_body, ("terminal", "usage", "uncached_input_tokens"), 1)
+    round_ovf_body = _set_member(round_ovf_body, ("terminal", "usage", "total_prompt_tokens"), 1)
+    round_ovf_body = _set_member(round_ovf_body, ("terminal", "charge_micro"), round_ovf_charge)
+    add(_record_case(
+        "refuse_price_rounding_overflow",
+        _encode(round_ovf_body),
+        good_rules, BASE_NOW, expect_refused="price",
+    ))
+
+    round_ok_rate = round_ovf_rate - 1
+    round_ok_charge = (1 * round_ok_rate + 500_000) // 1_000_000
+    round_ok_cand = _candidate(
+        "openai/roundovf@openai/prepaid", "openai", "openai/roundovf",
+        _rates(round_ok_rate, 0, 0, 0),
+    )
+    round_ok_body, _ = _build_good_parts(
+        candidates=[round_ok_cand],
+        raw_usage={"input_tokens": 1, "output_tokens": 0,
+                   "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
+    )
+    assert round_ok_body["terminal"]["charge_micro"] == round_ok_charge
+    add(_record_case(
+        "price_rounding_no_overflow",
+        _encode(round_ok_body),
+        good_rules, BASE_NOW,
+    ))
 
     # 9l. Usage refusals (usage).
     # Change reasoning_tokens only so charge_micro still equals the evaluated charge.
-    b = copy.deepcopy(good_body)
-    b["raw_usage"]["reasoning_tokens"] = 10
-    add(_record_case("refuse_usage_mismatch", _encode(b), good_rules, BASE_NOW, expect_refused="usage"))
-
-    b = copy.deepcopy(good_body)
-    b["raw_usage"]["cache_read_tokens"] = b["raw_usage"]["input_tokens"] + 1
-    add(_record_case("refuse_usage_cache_exceeds_input", _encode(b), good_rules, BASE_NOW, expect_refused="usage"))
-
-    b = copy.deepcopy(good_body)
-    b["raw_usage"]["reasoning_tokens"] = b["raw_usage"]["output_tokens"] + 1
-    add(_record_case("refuse_usage_reasoning_exceeds_output", _encode(b), good_rules, BASE_NOW, expect_refused="usage"))
+    add(_record_case(
+        "refuse_usage_mismatch",
+        _encode(_set_member(good_body, ("raw_usage", "reasoning_tokens"), 10)),
+        good_rules, BASE_NOW, expect_refused="usage",
+    ))
+    add(_record_case(
+        "refuse_usage_cache_exceeds_input",
+        _encode(_set_member(good_body, ("raw_usage", "cache_read_tokens"), good_body["raw_usage"]["input_tokens"] + 1)),
+        good_rules, BASE_NOW, expect_refused="usage",
+    ))
+    add(_record_case(
+        "refuse_usage_reasoning_exceeds_output",
+        _encode(_set_member(good_body, ("raw_usage", "reasoning_tokens"), good_body["raw_usage"]["output_tokens"] + 1)),
+        good_rules, BASE_NOW, expect_refused="usage",
+    ))
 
     excl_cand = _candidate(
         "anthropic/overflow@anthropic/prepaid", "anthropic", "anthropic/overflow", _rates(0, 0, 0, 0),
@@ -1070,9 +1437,8 @@ def cases() -> list[dict[str, Any]]:
         raw_usage={"input_tokens": 1, "output_tokens": 0,
                    "cache_read_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0},
     )
-    excl_body["raw_usage"]["input_tokens"] = MAX_INT
-    excl_body["raw_usage"]["cache_read_tokens"] = 1
-    add(_record_case("refuse_usage_sum_overflow", _encode(excl_body), good_rules, BASE_NOW, expect_refused="usage"))
+    excl_over = _set_member(_set_member(excl_body, ("raw_usage", "input_tokens"), MAX_INT), ("raw_usage", "cache_read_tokens"), 1)
+    add(_record_case("refuse_usage_sum_overflow", _encode(excl_over), good_rules, BASE_NOW, expect_refused="usage"))
 
     # 9m. Expired ticket refusals (ticket_expired).
     add(_record_case("refuse_ticket_expired_exact", good_raw, good_rules, BASE_EXP, expect_refused="ticket_expired"))
