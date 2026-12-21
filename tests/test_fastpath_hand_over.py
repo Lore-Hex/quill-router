@@ -178,6 +178,12 @@ def _nodes(tf: str) -> tuple[list[str], str]:
     return names, block[closed:]
 
 
+def _named(sources: list[str]) -> list[str]:
+    """Every line of those sources that names the class of the router's doors, without the spaces
+    around it."""
+    return [line.strip() for source in sources for line in source.splitlines() if "SpannerFrontDoors" in line]
+
+
 def _root() -> str:
     """Every `.tf` file of the root, one after another."""
     return "".join(path.read_text(encoding="utf-8") for path in sorted((ROOT / "infra").glob("*.tf")))
@@ -256,9 +262,12 @@ def test_a_router_whose_read_succeeds_chooses_a_member_that_left_for_half_a_minu
     assert inspect.signature(fastpath_frontdoor.SpannerFrontDoors).parameters["clock"].default is time.monotonic
     # The class is named on two lines of src/ and no more: where it is declared, and where the gateway
     # makes its one. So nothing makes another under another name, or from a class of its own.
-    named = [line.strip() for path in sorted((ROOT / "src").rglob("*.py"))
-             for line in path.read_text(encoding="utf-8").splitlines() if "SpannerFrontDoors" in line]
-    assert named == ["_fastpath.SpannerFrontDoors(database),", "class SpannerFrontDoors:"], named
+    sources = [path.read_text(encoding="utf-8") for path in sorted((ROOT / "src").rglob("*.py"))]
+    only = ["_fastpath.SpannerFrontDoors(database),", "class SpannerFrontDoors:"]
+    assert _named(sources) == only, _named(sources)
+    for more in ("Doors = _fastpath.SpannerFrontDoors\n", "class Mine(SpannerFrontDoors):\n",
+                 "    doors = SpannerFrontDoors(database, clock=time.process_time)\n"):
+        assert _named([*sources, more]) == [*only, more.strip()]
     stay = ("new-a.internal:8080", "new-b.internal:8080")
     members = _Members("old-a.internal:8080", "old-b.internal:8080", *stay)
     clock = [1000.0]
