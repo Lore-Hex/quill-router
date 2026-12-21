@@ -59,7 +59,10 @@ def _node_cache_waits(tf: str) -> dict[str, str]:
     for_each = re.search(r"^\s*for_each\s*=\s*\{\n(.*?)^\s*\}$", resource, re.M | re.S)
     assert for_each
     entries = re.findall(r'^\s*"(tr-fastpath-\d+)"\s*=\s*\{([^}\n]*)\}$', for_each.group(1), re.M)
-    assert entries and len(entries) == len(re.findall(r'^\s*"tr-fastpath-\d+"\s*=', for_each.group(1), re.M))
+    # Every line of the map is an entry read here: a key written another way
+    # (unquoted, say) is a node too.
+    written = [line for line in for_each.group(1).splitlines() if line.strip() and not line.strip().startswith("#")]
+    assert entries and len(entries) == len(written), written
     waits = {}
     for name, body in entries:
         wait = re.search(r'\bcache_wait\s*=\s*"([^"]*)"', body)
@@ -166,8 +169,28 @@ def test_a_nodes_own_wait_is_only_on_a_node_from_17_on() -> None:
     waits = _node_cache_waits(tf)
     assert [name for name, wait in waits.items() if wait and int(name.rsplit("-", 1)[1]) < FIRST_READING_NODE] == []
     # 17 was the canary, read beside 18 for an hour (the runbook's step 3);
-    # both now carry the runbook's value.
-    assert {name: wait for name, wait in waits.items() if wait} == {"tr-fastpath-17": "100ms", "tr-fastpath-18": "100ms"}
+    # both now carry the runbook's value, and so does 19, the first of the two
+    # that take their places: 20 is made by a change of its own, once 19 has
+    # served (docs/runbooks/fastpath-deploy.md, "A flag the unit passes").
+    assert waits == {f"tr-fastpath-{number}": "100ms" for number in (17, 18, 19)}
+    # Each new node is where the one whose place it takes is, and of its size,
+    # so the two that stay are in two zones as the two before them were.
+    placed = dict(re.findall(
+        r'^\s*"(tr-fastpath-\d+)"\s*=\s*\{\s*(zone\s*=\s*"[^"]*",\s*machine_type\s*=\s*"[^"]*"),', tf, re.M))
+    assert placed == {
+        "tr-fastpath-17": 'zone = "us-central1-a", machine_type = "e2-standard-4"',
+        "tr-fastpath-18": 'zone = "us-central1-b", machine_type = "e2-standard-4"',
+        "tr-fastpath-19": 'zone = "us-central1-a", machine_type = "e2-standard-4"',
+    }
+    # And the instance is made where its entry says, and of that size: nothing
+    # between the map and the machine chooses another for one of them.
+    node = tf[tf.index('resource "google_compute_instance" "fastpath_node"'):]
+    node = node[: node.index("\nresource ")]
+    assert re.findall(r"^\s*zone\s*=\s*(.+)$", node, re.M) == ["each.value.zone"]
+    assert re.findall(r"^\s*machine_type\s*=\s*(.+)$", node, re.M) == ["each.value.machine_type"]
+    # And it has its entry's name, which is what the runbook's commands and
+    # the hand-over's list look a machine up by.
+    assert re.findall(r"^  name\s*=\s*(.+)$", node, re.M) == ["each.key"]
 
 
 def test_a_nodes_own_wait_needs_the_decide_path() -> None:
@@ -366,27 +389,30 @@ def test_a_nodes_own_wait_wins_over_the_fleets() -> None:
         name: wait for name, wait in waits.items() if wait
     }
     assert [name for name, wait in waits.items() if not wait and _merged_cache_wait(real, name) is not None] == []
-    # The precedence is read on a copy where 17 alone carries a wait and 18
-    # carries none, so the fleet value's reach to a node without one shows.
+    # The precedence is read on a copy where one node alone carries a wait and
+    # another carries none, so the fleet value's reach to a node without one
+    # shows. They are two of the map's, whichever it has: no node is named
+    # here, so a change of the map changes the two inventories and no more.
+    carrier, bare = sorted(waits)[:2]
     tf = real
     for name in waits:
-        tf = _with_wait(tf, name, "100ms" if name == "tr-fastpath-17" else "")
-    assert _merged_cache_wait(tf, "tr-fastpath-17") == "100ms"
-    assert [name for name in waits if name != "tr-fastpath-17" and _merged_cache_wait(tf, name) is not None] == []
+        tf = _with_wait(tf, name, "100ms" if name == carrier else "")
+    assert _merged_cache_wait(tf, carrier) == "100ms"
+    assert [name for name in waits if name != carrier and _merged_cache_wait(tf, name) is not None] == []
     fleet_zero = re.sub(r'^(\s*fastpath_edge_decide_cache_wait\s*=\s*)""$', r'\1"0"', tf, flags=re.M)
     assert fleet_zero != tf
-    assert _merged_cache_wait(fleet_zero, "tr-fastpath-17") == "100ms"
-    assert _merged_cache_wait(fleet_zero, "tr-fastpath-18") == "0"
+    assert _merged_cache_wait(fleet_zero, carrier) == "100ms"
+    assert _merged_cache_wait(fleet_zero, bare) == "0"
     cleared = fleet_zero
     for name in waits:
         cleared = _with_wait(cleared, name, "")
-    assert _merged_cache_wait(cleared, "tr-fastpath-17") == "0"
+    assert _merged_cache_wait(cleared, carrier) == "0"
     cleared = re.sub(r'^(\s*fastpath_edge_decide_cache_wait\s*=\s*)"0"$', r'\1""', cleared, flags=re.M)
     assert [_merged_cache_wait(cleared, name) for name in waits] == [None] * len(waits)
     fleet_merge = "local.fastpath_edge_decide_cache_wait_metadata"
     swapped = fleet_zero.replace(f"{fleet_merge}, {NODE_CACHE_WAIT}", f"{NODE_CACHE_WAIT}, {fleet_merge}")
     assert swapped != fleet_zero
-    assert _merged_cache_wait(swapped, "tr-fastpath-17") == "0"
+    assert _merged_cache_wait(swapped, carrier) == "0"
 
 
 def test_the_runbook_turns_the_wait_off_on_every_node() -> None:

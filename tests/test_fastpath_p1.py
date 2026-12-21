@@ -328,30 +328,166 @@ def test_the_script_stops_when_the_agents_collector_is_not_running(
     assert all(call.split()[-1] == _COLLECTOR for call in calls if call.startswith("systemctl ")), case
 
 
-def _unit_flags(script: str) -> set[str]:
-    """The flags the unit's ExecStart passes the command."""
+# Go's flag package takes one dash or two.
+_FLAG = re.compile(r"--?([a-z][a-z0-9-]*)(=.*)?")
+
+
+def _unit_command(script: str) -> list[str]:
+    """The words of the unit's ExecStart after the command, its continuation
+    lines joined."""
     lines = script.splitlines()
     starts = [i for i, line in enumerate(lines) if line.startswith("ExecStart=/opt/fastpath/fastpath")]
     assert len(starts) == 1, starts
-    flags: set[str] = set()
     i = starts[0]
-    while lines[i].endswith("\\"):
+    command = [lines[i]]
+    while command[-1].endswith("\\"):
         i += 1
-        found = re.match(r"^\s*-([a-z][a-z-]*)", lines[i])
-        assert found, lines[i]
-        flags.add(found.group(1))
+        command.append(lines[i])
+    # As the script's unquoted heredoc joins them: the backslash and the line's
+    # end go, and nothing takes their place, so a line that does not begin with
+    # a space runs into the word before it.
+    words = "".join(line.removesuffix("\\") for line in command).split()
+    # The node's own command, whole: fastpathctl, beside it, begins the same.
+    assert words[0] == "ExecStart=/opt/fastpath/fastpath", words[0]
+    words = words[1:]
+    # Each word is a flag, the one value of the flag before it, or a variable of
+    # flags: the command refuses a word that is none of these.
+    for before, word in zip(["-"] + words, words, strict=False):
+        value_of_flag = bool(_FLAG.fullmatch(before)) and "=" not in before
+        assert _FLAG.fullmatch(word) or re.fullmatch(r"\$[a-z_]+_flags", word) or value_of_flag, (before, word)
+    return words
+
+
+def _unit_sections(script: str) -> dict[str, list[tuple[str, str]]]:
+    """The unit's assignments by the section that each is in, a continued line
+    with the one it continues. systemd reads a directive in its own section
+    only: one that is in another is ignored, with a warning that nobody sees."""
+    unit = script[script.index("cat > /etc/systemd/system/fastpath.service <<UNIT\n"):]
+    unit = unit[unit.index("\n") + 1: unit.index("\nUNIT\n")]
+    # As the script's unquoted heredoc writes it: a backslash at a line's end
+    # goes with the line's end, whatever the line is. So a comment that ends
+    # in one takes the next line into itself, and a directive there is lost.
+    assert "\\\\" not in unit
+    written = unit.replace("\\\n", "")
+    sections: dict[str, list[tuple[str, str]]] = {}
+    name = ""
+    for line in written.splitlines():
+        if not line.strip() or line.lstrip().startswith(("#", ";")):
+            continue
+        header = re.fullmatch(r"\[(\w+)\]", line)
+        if header:
+            name = header.group(1)
+            assert name not in sections, name
+            sections[name] = []
+            continue
+        key, equals, value = line.partition("=")
+        assert equals and name and key == key.strip(), line
+        sections[name].append((key, value.strip()))
+    return sections
+
+
+def _flags_in(words: list[str]) -> list[str]:
+    """The flags among a command's words, in either form (`-flag value` or
+    `-flag=value`), each as often as it is given."""
+    return [found.group(1) for word in words if (found := _FLAG.fullmatch(word))]
+
+
+_FLAGS_VARIABLE = re.compile(r"\$([a-z_]+_flags)")
+
+
+def _flag_assignments(script: str) -> dict[str, list[list[str]]]:
+    """The words the script may set each variable of flags to. A variable of
+    flags is written in three forms alone, on a line of its own or after a
+    case's pattern: `name=""`, `name="-flag ..."` and `name="$name -flag ..."`,
+    which adds to what it held. Any other line that names one reads it (`$name`):
+    one that set it another way (`+=`, a command's output, `read`) would pass
+    words that nothing here has seen."""
+    sets: dict[str, list[list[str]]] = {}
+    for line in script.splitlines():
+        text = line.strip()
+        if text.startswith("#") or not re.search(r"[a-z_]+_flags", text):
+            continue
+        found = re.fullmatch(r'(?:[a-z0-9|*]+\)\s*)?([a-z_]+_flags)="([^"]*)"(?:\s*;;)?', text)
+        if not found:
+            assert not re.search(r"(?<!\$)\b[a-z_]+_flags", text), text
+            continue
+        name, words = found.group(1), found.group(2).split()
+        if words[:1] == ["$" + name]:
+            words = words[1:]
+            assert words, text
+        assert not [word for word in words if _FLAGS_VARIABLE.fullmatch(word)], text
+        sets.setdefault(name, []).append(words)
+    return sets
+
+
+def _unit_flags(script: str) -> set[str]:
+    """The flags the unit's ExecStart passes the command, wherever on a line.
+    The command takes the last of a flag given twice: none is."""
+    given = _flags_in(_unit_command(script))
+    assert len(set(given)) == len(given), given
+    flags = set(given)
     # Flags the script adds from the instance's metadata (the edge's) are
-    # the unit's too, on a node given them.
-    for line in lines:
-        if re.match(r"^\s*edge_flags=\"-", line):
-            flags.update(re.findall(r"(?:^|\s)-([a-z][a-z-]*)", line.split("=", 1)[1].strip().strip('"')))
+    # the unit's too, on a node given them, however the line adds them.
+    for words in _flag_assignments(script).get("edge_flags", []):
+        flags.update(_flags_in(words))
     return flags
 
 
 def _command_flags(source: str) -> set[str]:
     """The flags the command's main.go declares, on the command line or on
     a flag set a helper is given (fs)."""
-    return set(re.findall(r'(?:flag|fs)\.\w+\((?:[^,"()]+, )?"([a-z][a-z0-9-]*)"', source))
+    return set(_flag_takes_a_word(source))
+
+
+def _flag_takes_a_word(source: str) -> dict[str, bool]:
+    """The command's flags, and whether each takes the word after it. Go's flag
+    package gives a boolean none: it is `-flag` alone, or `-flag=value`."""
+    declared = re.findall(r'(?:flag|fs)\.(\w+)\((?:[^,"()]+, )?"([a-z][a-z0-9-]*)"', source)
+    return {name: not kind.startswith("Bool") for kind, name in declared}
+
+
+def _read_as_the_command(words: list[str], takes_a_word: dict[str, bool]) -> list[str]:
+    """The flags among the words, read as Go's flag package reads them: a
+    boolean takes no word after it, any other flag its `=value` or the next
+    word, whatever that is. At a word that is neither a flag nor a flag's value
+    the parse stops, and the command refuses what is left; a flag with its value
+    gone takes the next flag for it. So each word is a flag that the command
+    declares, the one value of the flag before it, or a variable of flags."""
+    flags, left = [], list(words)
+    while left:
+        word = left.pop(0)
+        if _FLAGS_VARIABLE.fullmatch(word):
+            continue
+        found = _FLAG.fullmatch(word)
+        assert found, f"{word} is no flag, and the flag before it takes no word"
+        name = found.group(1)
+        assert name in takes_a_word, f"the command declares no -{name}"
+        # Nothing after the `=` is a value too, and an empty one: the script
+        # writes none.
+        assert found.group(2) != "=", f"-{name} is given nothing"
+        flags.append(name)
+        if takes_a_word[name] and found.group(2) is None:
+            assert left, f"-{name} has no value"
+            value = left.pop(0)
+            assert not _FLAG.fullmatch(value) and not _FLAGS_VARIABLE.fullmatch(value), f"-{name} takes {value}"
+    return flags
+
+
+def _every_unit_flag(script: str, takes_a_word: dict[str, bool]) -> list[str]:
+    """Every flag the unit can pass, read as the command reads them: those
+    written on its ExecStart and those of each variable it expands, which the
+    script sets from the instance's metadata, each as often as it is given over
+    them all. The variables it expands are the ones the script sets."""
+    words = _unit_command(script)
+    given = _read_as_the_command(words, takes_a_word)
+    variables = [word[1:] for word in words if _FLAGS_VARIABLE.fullmatch(word)]
+    assert variables and len(set(variables)) == len(variables), variables
+    sets = _flag_assignments(script)
+    assert sorted(sets) == sorted(variables), (sorted(sets), sorted(variables))
+    for variable in variables:
+        for value in sets[variable]:
+            given += _read_as_the_command(value, takes_a_word)
+    return given
 
 
 def _source_at(commit: str, path: str) -> str:
@@ -372,21 +508,211 @@ def _source_at(commit: str, path: str) -> str:
     return shown.stdout
 
 
+def test_the_unit_is_written_with_the_shells_values_and_one_command() -> None:
+    """The script writes the unit through a heredoc whose word is not quoted,
+    so the shell puts the node's address and each variable of flags into it.
+    Quoted, the unit would hold their names, which systemd expands to nothing:
+    the command would start with no address and none of the instance's flags."""
+    script = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
+    assert re.findall(r"^cat > /etc/systemd/system/fastpath\.service <<(.*)$", script, re.MULTILINE) == ["UNIT"]
+    unit = script[script.index("cat > /etc/systemd/system/fastpath.service <<UNIT\n"):]
+    unit = unit[: unit.index("\nUNIT\n")]
+    # One command, and nothing run before or after it: a service that is not a
+    # oneshot takes one ExecStart, and systemd refuses a unit that has two.
+    assert re.findall(r"^\s*(Exec\w*)\s*=", unit, re.MULTILINE) == ["ExecStart"]
+    assert re.findall(r"^\s*Type\s*=", unit, re.MULTILINE) == []
+    # Each directive is in the section that systemd reads it in.
+    sections = _unit_sections(script)
+    assert list(sections) == ["Unit", "Service", "Install"]
+    assert [key for key, _ in sections["Unit"]] == ["Description", "After", "Wants"]
+    words = _unit_command(script)
+    # The command is the one line that the shell writes of its lines, and each
+    # other directive is still a line of its own.
+    start, command = sections["Service"][0]
+    assert start == "ExecStart" and command.split() == ["/opt/fastpath/fastpath", *words]
+    assert sections["Service"][1:] == [
+        ("KillSignal", "SIGTERM"), ("TimeoutStopSec", "60"), ("Restart", "on-failure"), ("RestartSec", "5")]
+    assert sections["Install"] == [("WantedBy", "multi-user.target")]
+    # The values that no flag's parse holds. The topics are the two that
+    # Terraform makes, in the order that the command reads them in: the settle
+    # log, then the records that the stager's subscription is of.
+    tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
+
+    def named(kind: str, label: str) -> list[tuple[str, str]]:
+        block = tf[tf.index(f'resource "{kind}" "{label}" {{\n'):]
+        return re.findall(r"^  (name|topic)\s*=\s*(.+)$", block[: block.index("\n}\n")], re.MULTILINE)
+
+    # Each by the name that Terraform gives it, and each subscription of its
+    # own topic: with the two names changed about, the auditor would read the
+    # records and the stager the settle log.
+    assert named("google_pubsub_topic", "fastpath_settle_log") == [("name", '"settle-log"')]
+    assert named("google_pubsub_topic", "fastpath_records") == [("name", '"records"')]
+    assert named("google_pubsub_subscription", "fastpath_auditor") == [
+        ("name", '"auditor"'), ("topic", "google_pubsub_topic.fastpath_settle_log.id")]
+    assert named("google_pubsub_subscription", "fastpath_stager") == [
+        ("name", '"stager"'), ("topic", "google_pubsub_topic.fastpath_records.id")]
+    command = (ROOT / "fastpath" / "cmd" / "fastpath" / "main.go").read_text(encoding="utf-8")
+    assert 'flag.String("topics", "settle-log,records", "the settle log\'s topic and the record topic")' in command
+    assert 'flag.String("subscriptions", "auditor,stager", "the auditor\'s subscriptions to the two topics")' in command
+    assert words[words.index("-topics") + 1] == "settle-log,records"
+    assert words[words.index("-subscriptions") + 1] == "auditor,stager"
+    assert words[words.index("-address") + 1] == "$address"
+    # The node's own address at the port that members are known by, which is
+    # not its edge's: the two listen on one machine.
+    assert [line for line in script.splitlines() if re.match(r"\s*address=", line)] == [
+        "address=\"$(curl -sf -H 'Metadata-Flavor: Google' "
+        "'http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/ip'):8080\""]
+    assert re.findall(r"^\s*fastpath_edge_port\s*=\s*(.+)$", tf, re.MULTILINE) == ["8081"]
+    # Each of the template's own values goes to the flag that it is named for,
+    # and Terraform gives each its own.
+    for flag, value in (("-region", "${region}"), ("-database", "${database}"), ("-project", "${project}"),
+                        ("-key-secret", "${key_secret}")):
+        assert words[words.index(flag) + 1] == value, flag
+    node = tf[tf.index('resource "google_compute_instance" "fastpath_node" {\n'):]
+    # The script that the tests here read is the one that a new machine is given.
+    assert re.findall(r"templatefile\(([^,]+),", node[: node.index("\n}\n")]) == [
+        '"${path.module}/fastpath_node_startup.sh.tftpl"']
+    given = node[node.index("  metadata_startup_script = templatefile("):]
+    given = given[given.index("\n") + 1: given.index("\n  })\n")]
+    assert re.findall(r"^    (\w+)\s*=\s*(.+)$", given, re.MULTILINE) == [
+        ("release_bucket", "google_storage_bucket.fastpath_releases.name"),
+        ("region", "local.fastpath_region"),
+        ("database", "local.fastpath_database"),
+        ("project", "local.gcp_project_id"),
+        ("key_secret", '"projects/${local.gcp_project_id}/secrets/'
+                       '${google_secret_manager_secret.fastpath_envelope_key.secret_id}/versions/1"'),
+        ("edge_port", "local.fastpath_edge_port"),
+    ]
+    assert re.findall(r"^\s*fastpath_database\s*=\s*(.+)$", tf, re.MULTILINE) == [
+        '"projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"']
+    assert re.findall(r"^\s*fastpath_region\s*=\s*(.+)$", tf, re.MULTILINE) == ['"us-central1"']
+    # The edge's three take the node's own address at the edge's port, and the
+    # two attributes of the instance, each its own.
+    assert _flag_assignments(script)["edge_flags"] == [[], [
+        "-edge-address", "$${address%:*}:${edge_port}", "-edge-upstream", "$edge_upstream",
+        "-edge-token-secret", "$edge_token_secret"]]
+    for name, attribute in (("edge_upstream", "fastpath-edge-upstream"), ("edge_token_secret", "fastpath-edge-token-secret")):
+        sets = [line for line in script.splitlines() if re.match(rf"\s*{name}=", line)]
+        assert sets == [f'{name}="$(attribute {attribute})" || exit 1'], sets
+    # And Terraform gives each attribute of a node the value of its own name:
+    # the secret's name under the upstream's attribute, say, is a command
+    # that fails as it starts.
+    node = tf[tf.index('resource "google_compute_instance" "fastpath_node" {\n'):]
+    own = node[node.index("  metadata = merge({\n"):]
+    own = dict(re.findall(r"^    (fastpath-[a-z0-9-]+)\s*=\s*(.+)$", own[: own.index("\n  }, ")], re.MULTILINE))
+    assert {"fastpath-edge-upstream", "fastpath-edge-token-secret", "fastpath-release"} <= set(own)
+    for attribute, value in own.items():
+        local = "local." + attribute.replace("-", "_")
+        # One is a switch, written out as the script reads it.
+        whole_value = local + ' ? "true" : "false"' if attribute == "fastpath-fleet-audit" else local
+        assert value == whole_value, (attribute, value)
+
+
 def test_the_unit_passes_only_flags_the_pinned_release_takes() -> None:
     """The node starts the pinned release's command with the unit's flags:
     one that command does not take stops it before either role starts, on
     both nodes, restarted into the same refusal. So the unit's flags are
     held to the pinned command's, not HEAD's (docs/runbooks/fastpath-deploy.md)."""
     script = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
-    pinned = re.search(r'fastpath_release\s*=\s*"([0-9a-f]{40})"', (ROOT / "infra" / "fastpath.tf").read_text())
+    tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
+    pinned = re.search(r'fastpath_release\s*=\s*"([0-9a-f]{40})"', tf)
     assert pinned
+    # The pin is set once, and it is what each machine is told to install: the
+    # node and the load generator each take it as the attribute that their
+    # script reads. One told another release would refuse it, by its digests.
+    assert re.findall(r"^\s*fastpath_release\s*=\s*(.+)$", tf, re.MULTILINE) == [f'"{pinned.group(1)}"']
+    assert re.findall(r"^\s*fastpath-release\s*=\s*(.+)$", tf, re.MULTILINE) == ["local.fastpath_release"] * 2
+    assert [line for line in script.splitlines() if re.match(r"\s*release=", line)] == [
+        "release=\"$(curl -sf -H 'Metadata-Flavor: Google' "
+        "'http://metadata.google.internal/computeMetadata/v1/instance/attributes/fastpath-release' || true)\""]
     passed = _unit_flags(script)
-    assert {"roles", "address", "database"} <= passed
-    taken = _command_flags(_source_at(pinned.group(1), "fastpath/cmd/fastpath/main.go"))
+    assert {"roles", "address", "database", "topics", "write-settles", "subscriptions"} <= passed
+    # The writer is an auditor's, and the service refuses it of a node that is none.
+    # No flag is given twice, on the command or by a variable it expands, so
+    # this is the one roles assignment.
+    # Each word of the command and of a variable it expands is read as the
+    # command reads it: a flag that it declares, with its one value if it takes
+    # one. The variables' flags are held to the command here; whether the pinned
+    # release has them yet is their own tests', below.
+    here = _flag_takes_a_word((ROOT / "fastpath" / "cmd" / "fastpath" / "main.go").read_text(encoding="utf-8"))
+    every = _every_unit_flag(script, here)
+    assert sorted({flag for flag in every if every.count(flag) > 1}) == []
+    words = _unit_command(script)
+    assert words[words.index("-roles") + 1] == "admission,auditor", words
+    # A line of its own, with no value that would turn it off.
+    assert [line.strip() for line in script.splitlines() if "-write-settles" in line] == ["-write-settles \\"]
+    pinned_takes = _flag_takes_a_word(_source_at(pinned.group(1), "fastpath/cmd/fastpath/main.go"))
+    taken = set(pinned_takes)
     assert passed <= taken, sorted(passed - taken)
+    # And the unit's own words, and the edge's, are ones the pinned command reads so.
+    read = _read_as_the_command(words, pinned_takes)
+    for value in _flag_assignments(script)["edge_flags"]:
+        read += _read_as_the_command(value, pinned_takes)
+    assert set(read) == passed, sorted(set(read) ^ passed)
+    # The edge's three go together, in one assignment: the command refuses an
+    # address without its token's secret, and the edge serves nothing without
+    # what it passes requests on to.
+    assert [_flags_in(value) for value in _flag_assignments(script)["edge_flags"]] == [
+        [], ["edge-address", "edge-upstream", "edge-token-secret"]]
+    # The variables are the ones whose flags wait for an attribute of the
+    # instance: each starts empty, and a test of its own holds its flags to the
+    # pinned release once Terraform sets the attribute. Another variable would
+    # pass flags that nothing compares.
+    variables = [word[1:] for word in words if re.fullmatch(r"\$[a-z_]+_flags", word)]
+    assert variables == [
+        "edge_flags", "snapshot_flags", "money_flags", "fleet_flags", "starved_flags", "cache_wait_flags",
+        "hedge_flags",
+    ]
+    for variable in variables:
+        first = re.search(rf"^\s*(?:[a-z0-9|]+\)\s*)?{variable}=(.*)$", script, re.M)
+        assert first and first.group(1) == '""', variable
     deploy = (ROOT / "docs" / "runbooks" / "fastpath-deploy.md").read_text(encoding="utf-8")
     assert "## A flag the unit passes" in deploy
     assert "two releases, and no flag" in " ".join(deploy.split())  # wherever its lines break
+
+
+def test_a_node_is_added_only_where_a_run_asks_first_whether_it_is_of_main() -> None:
+    """Making a machine deletes nothing, so the guard against deletions does
+    not refuse a run of an earlier commit that somebody starts again, and such
+    a run of a commit that names a node would make that node anew after it
+    was taken out. The apply workflow's first check of a plan asks whether
+    main still has what the run's commit has
+    (scripts/deploy/check_apply_is_of_main.py). So the map names a node
+    beyond 17 and 18 only in a tree whose workflow asks that first: this
+    change is merged after that check's, and a run of any commit that names
+    19 has it."""
+    tf = (ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8")
+    resource = tf[tf.index('resource "google_compute_instance" "fastpath_node"'):]
+    resource = resource[: resource.index("\n}\n")]
+    for_each = re.search(r"^\s*for_each\s*=\s*\{\n(.*?)^\s*\}$", resource, re.M | re.S)
+    assert for_each
+    named = re.findall(r'^\s*"(tr-fastpath-\d+)"\s*=', for_each.group(1), re.M)
+    assert set(named) > {"tr-fastpath-17", "tr-fastpath-18"}, named
+    workflow = (ROOT / ".github" / "workflows" / "infra-apply.yml").read_text(encoding="utf-8")
+    asks = 'python3 src/scripts/deploy/check_apply_is_of_main.py src "$GITHUB_REPOSITORY"'
+    guard = workflow[workflow.index("          guard_plan() {\n"):]
+    guard = guard[: guard.index("\n          }\n")]
+    commands = [line.strip() for line in guard.splitlines()[1:] if line.strip() and not line.strip().startswith("#")]
+    assert commands[0] == asks and workflow.count(asks) == 1
+    # Every plan that is applied goes through it: no apply of a plan is but after the guards.
+    lines = [line.strip() for line in workflow.splitlines()]
+    applies = [number for number, line in enumerate(lines) if line.startswith("terraform -chdir=src/infra apply tfplan")]
+    assert len(applies) == 2 and all(lines[number - 1] == "guard_plan" for number in applies)
+    assert (ROOT / "scripts" / "deploy" / "check_apply_is_of_main.py").is_file()
+
+
+def test_a_stopping_node_has_a_minute() -> None:
+    """For its hand-off and its requests; and the balancer drains it for as long."""
+    script = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
+    backend = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
+    # Every assignment of it, in any spelling: systemd takes the last.
+    assert re.findall(r"^\s*TimeoutStopSec\s*=(.*)$", script, re.MULTILINE) == ["60"]
+    # And in the section that systemd reads it in: elsewhere it is ignored,
+    # and the stop has the default's limit.
+    assert ("TimeoutStopSec", "60") in _unit_sections(script)["Service"]
+    # TimeoutSec sets the stop's limit as well as the start's.
+    assert re.findall(r"^\s*TimeoutSec\s*=", script, re.MULTILINE) == []
+    assert re.findall(r"^  connection_draining_timeout_sec = (\d+)$", backend, re.MULTILINE) == ["60"]
 
 
 _SNAPSHOT_ATTRIBUTES = (
@@ -631,7 +957,7 @@ def test_the_snapshot_attributes_terraform_sets_pass_the_startup_script() -> Non
     # one shape for all: { zone = ..., machine_type = ..., cache_wait = ... }.
     for_each = re.search(r"^\s*for_each\s*=\s*\{\n(.*?)^\s*\}$", resource, re.M | re.S)
     assert for_each
-    nodes = re.findall(r'^\s*"tr-fastpath-\d+"\s*=', for_each.group(1), re.M)
+    nodes = [line for line in for_each.group(1).splitlines() if line.strip() and not line.strip().startswith("#")]
     placed = re.findall(
         r'^\s*"tr-fastpath-\d+"\s*=\s*\{\s*zone\s*=\s*"us-central1-[a-z]",\s*machine_type\s*=\s*"[a-z0-9-]+",'
         r'\s*cache_wait\s*=\s*"[^"]*"\s*\}$',
@@ -678,3 +1004,26 @@ def test_a_flag_the_pinned_command_lacks_is_found() -> None:
     assert _unit_flags(unit) - _command_flags(command) == {"hold-boot"}
     given = 'edge_flags="-edge-address $x:8081 -edge-upstream $u"\n' + unit
     assert _unit_flags(given) == {"roles", "hold-boot", "edge-address", "edge-upstream"}
+    # However a line adds to the edge's, and in no form but the three.
+    more = given + '  true) edge_flags="$edge_flags --edge-extra" ;;\n'
+    assert _unit_flags(more) == {"roles", "hold-boot", "edge-address", "edge-upstream", "edge-extra"}
+    assert _flag_assignments(more) == {
+        "edge_flags": [["-edge-address", "$x:8081", "-edge-upstream", "$u"], ["--edge-extra"]]}
+    for line in ('edge_flags+=" --roles=admission"', "edge_flags=$(cat /run/flags)", "read -r edge_flags",
+                 'edge_flags="$other_flags -x"', 'edge_flags="$edge_flags"', "unset edge_flags"):
+        with pytest.raises(AssertionError):
+            _flag_assignments(given + line + "\n")
+    assert _flag_assignments('if [ -z "$edge_flags" ]; then\n# edge_flags+=x\n') == {}
+
+
+def test_the_units_words_are_read_as_the_command_reads_them() -> None:
+    """The control: a boolean takes no word, any other flag takes one."""
+    takes = _flag_takes_a_word(
+        'flag.String("roles", "", "")\nflag.BoolVar(&b, "boot", false, "")\nflag.DurationVar(&d, "wait", 0, "")\n'
+        'fs.Var(service.Money{P: &cfg.Floor}, "floor", "")\n')
+    assert takes == {"roles": True, "boot": False, "wait": True, "floor": True}
+    read = _read_as_the_command("-roles a,b -boot --wait=5s -floor -1 $edge_flags -boot=false".split(), takes)
+    assert read == ["roles", "boot", "wait", "floor", "boot"]
+    for words in ("-boot false", "-roles -boot", "-roles", "-wait $edge_flags", "-other", "word", "-roles a b"):
+        with pytest.raises(AssertionError):
+            _read_as_the_command(words.split(), takes)
