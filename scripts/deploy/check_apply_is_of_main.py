@@ -13,14 +13,13 @@ refused for a change that no apply would follow. A commit changes a path
 where the entry of git's tree for it is another: other bytes, another mode of
 a file, or a path that is there no more.
 
-A commit that changes them makes every run of an earlier commit refuse, and
-for good: also where a later commit puts the files back as the earlier run
-has them. The push that put them back started a run of its own, of its own
-commit and by its own title, and a run of the earlier commit would apply the
-same files by the earlier title, which restricts other changes or none
-(infra/tools/release_scope.py). So which run a person starts again decides
-nothing: only a run of main's newest change of PATHS, or of a later commit
-that left them alone, is let through, whichever is started.
+A commit that changes them makes every run of an earlier commit refuse, also
+where a later commit puts the files back as the earlier run has them. A run
+of the earlier commit would apply those files by the earlier commit's title,
+which restricts other changes than the later one's, or none
+(infra/tools/release_scope.py). So only a run of main's newest change of
+PATHS, or of a later commit that left them alone, is let through, whichever
+run is started again.
 
 Main's commits are those that it has along first parents, one push after
 another. The run's commit is one of them, or the run is refused: a commit
@@ -162,7 +161,7 @@ def its_run(repository: str, commit: str) -> str:
 
 
 def again(repository: str) -> str:
-    """The command that starts a run again: the same run, of the same commit, by the same push."""
+    """The command that starts a run again: the same run, of the same commit, by what started it."""
     return f"gh run rerun ID --repo {HOST}/{repository}"
 
 
@@ -179,14 +178,13 @@ def what_now(repository: str, commit: str) -> str:
         "This plan is not applied, and this run starts no other.\n"
         f"{OWN_RUN} That commit is {commit}, by main as this run fetched it. Its run, and how it ended:\n"
         f"  {its_run(repository, commit)}\n"
-        "If that run ended in success, what main had at these paths when this was printed is applied. If it has "
-        "not ended, or none is listed, look again later. If it ended otherwise, start it again, which restricts "
-        "it as that commit's title did:\n"
+        "If that run ended in success, what main had at these paths when this run fetched main is applied. If it "
+        "has not ended, or none is listed, look again later. If it ended otherwise, start it again, which "
+        "restricts it as that commit's title did:\n"
         f"  {again(repository)}\n"
-        "A run that is started again asks this again: where main has changed these paths once more by then, it "
-        "is refused as this run was, and names the commit whose run is main's own. Where no run is listed for "
-        "that commit, start none in its place: infra/README.md says when a push made no run, and what applies "
-        "main then."
+        "A run that is started again asks this again, and can be refused in its turn: the newest refusal is the "
+        "one to go by. Where no run is listed for that commit, start none in its place: infra/README.md says "
+        "when a push made no run, and what applies main then."
     )
 
 
@@ -194,19 +192,21 @@ def what_unread(repository: str) -> str:
     """What a person does after a run that could not read main, which names no commit."""
     return (
         "This plan is not applied, and this run starts no other.\n"
-        f"{OWN_RUN} Which commit that is was not read here. Once main can be read, start this run again, by "
-        'its id or by "Re-run all jobs" on its page:\n'
+        f"{OWN_RUN} Which commit that is was not read here. Once main can be read, this run, where a push started "
+        'it, is started again, by its id or by "Re-run all jobs" on its page:\n'
         f"  {again(repository)}\n"
-        "It asks this again then. Start no other run again for this."
+        "It asks this again then. Where a dispatch by hand started it, nothing here says to start it again: no "
+        "title restricts a dispatch, the first time or again (infra/README.md). Start no other run again for this."
     )
 
 
 def what_not_mains() -> str:
-    """What a person does after a run of a commit that main does not have, which no run of it mends."""
+    """What a person does after a run of a commit that main does not have."""
     return (
         "This plan is not applied, and this run starts no other.\n"
-        "No run of this commit applies what main has, however often it is started. That is for a run of main's "
-        "own: a later push's that changes these paths, or a dispatch by hand, as infra/README.md says."
+        "While main does not have this run's commit, no run of it applies anything. What main has at these paths "
+        "is for a run of main's own: a later push's that changes these paths, or a dispatch by hand, as "
+        "infra/README.md says."
     )
 
 
