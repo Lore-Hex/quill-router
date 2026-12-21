@@ -2130,12 +2130,12 @@
    unboxed, every body button as a plain link, and one sign-up in the closing
    band (_compare_kit.closing_band, styled by compare.css). */
 :root[data-brand="nyte"] main > .public-hero.page-header.guide-header {
-  padding-bottom: 64px;
+  padding-bottom: 28px;
 }
 
+/* No Band, as on the comparison header: the content starts sooner. */
 :root[data-brand="nyte"] main > .public-hero.page-header.guide-header::after {
-  height: 48px;
-  background-size: 100% 60px;
+  display: none;
 }
 
 /* The free-tokens line lives in the closing band, under the page's only
@@ -2416,12 +2416,7 @@
 
 @media (max-width: 760px) {
   :root[data-brand="nyte"] main > .public-hero.page-header.guide-header {
-    padding-bottom: 40px;
-  }
-
-  :root[data-brand="nyte"] main > .public-hero.page-header.guide-header::after {
-    height: 32px;
-    background-size: 100% 40px;
+    padding-bottom: 24px;
   }
 
   :root main.guide-page > .compare-band {
