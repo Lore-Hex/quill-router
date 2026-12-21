@@ -1722,7 +1722,7 @@ def _good_cases() -> list[dict[str, Any]]:
             cache_create = 10 if c_flag else 0
             inp = uncached + cache_read + cache_create if conv_name == "includes" else uncached
             a_pp = _auth(
-                f"gwa-edge-pp-{conv_name}-u{u_flag}-r{r_flag}-c{c_flag}",
+                f"gwa-edge-parts-{conv_name}-u{u_flag}-r{r_flag}-c{c_flag}",
                 endpoints=[ep],
                 region="us-central1",
             )
