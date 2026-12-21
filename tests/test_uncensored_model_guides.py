@@ -58,7 +58,7 @@ def test_deepseek_python_example_preserves_route_requirements(client: TestClient
     call = next(node for node in ast.walk(tree) if isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute) and node.func.attr == 'create')
     args = {keyword.arg: ast.literal_eval(keyword.value) for keyword in call.keywords}
-    assert args['model'] == 'dealignai/deepseek-v4.1-flash-1017-uncensored'
+    assert args['model'] == 'benthecarman/deepseek-v4.1-flash-1214-uncensored'
     assert args['extra_body']['provider'] == {
         'only': ['maple'], 'allow_fallbacks': False, 'min_privacy': 'confidential',
     }

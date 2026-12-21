@@ -17,7 +17,7 @@ def test_abliterated_deepseek_has_evidence_and_explicit_route(client: TestClient
     response = client.get("/abliterated-deepseek")
     body = response.text
     assert '<link rel="canonical" href="https://trustedrouter.com/abliterated-deepseek">' in body
-    assert "dealignai/deepseek-v4.1-flash-1017-uncensored" in body
+    assert "benthecarman/deepseek-v4.1-flash-1214-uncensored" in body
     assert "DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8" in body
     assert "cyberdefense" in body
     assert "Alert triage" in body

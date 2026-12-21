@@ -861,7 +861,7 @@ def test_all_performance_hrefs_follow_the_sitemap(monkeypatch, eligible) -> None
 
     settings = _settings()
     flash = "abliteration/abliterated-model-large-flash"
-    uncensored = "dealignai/deepseek-v4.1-flash-1017-uncensored"
+    uncensored = "benthecarman/deepseek-v4.1-flash-1214-uncensored"
     gemini = "google/gemini-3.6-flash"
     kimi = "moonshotai/kimi-k2.7-code"
     latency = ["moonshotai/kimi-k2.6", gemini, "openai/gpt-5.4-nano"]

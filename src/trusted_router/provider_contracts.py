@@ -610,6 +610,9 @@ def provider_model_operator_held(
         return True
     native_prefix = _NATIVE_HOSTED_MODEL_PREFIXES.get(provider_slug)
     native_id = upstream_id or model_id
+    # Maple now maps the old ID to a different checkpoint. Never substitute it.
+    if provider_slug == "maple" and (model_id == MAPLE_MODEL_ID or native_id == MAPLE_NATIVE_ID):
+        return True
     if provider_slug == "near-ai" and (
         model_id != NEAR_AI_GATEWAY_MODEL or native_id != NEAR_AI_GATEWAY_MODEL
     ):
