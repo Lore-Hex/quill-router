@@ -203,6 +203,8 @@ func TestPromptConventionRule(t *testing.T) {
 		{"amazon-bedrock", "Anthropic/billing-v1", false}, {"amazon-bedrock", "x/anthropic/billing-v1", false},
 		{"google-vertex", "google/billing-v1", false}, {"google-vertex", "anthropicx/billing-v1", false},
 		{"openai", "anthropic/billing-v1", false}, {"azure", "anthropic/billing-v1", false}, {"venice", "anthropic/billing-v1", false},
+		{"azure", "anthropic/claude-opus-5.6", true}, {"azure", "anthropic/claude-sonnet-5.6", true},
+		{"azure", "anthropic/claude-sonnet-5.6-other", false}, {"azure", "openai/gpt-5-mini", false},
 		{"Anthropic", "anthropic/billing-v1", false}, {"ANTHROPIC", "anthropic/billing-v1", false}, {"anthropic-vertex", "anthropic/billing-v1", false},
 		{"anthropic.", "anthropic/billing-v1", false}, {"anthropic/claude", "anthropic/billing-v1", false}, {"x-anthropic", "anthropic/billing-v1", false},
 		{"anthropi", "anthropic/billing-v1", false}, {"Amazon-Bedrock", "anthropic/billing-v1", false}, {"amazon-bedrock-eu", "anthropic/billing-v1", false},

@@ -1297,7 +1297,8 @@ func checkSnapshot(t *testing.T, got Async, in *AsyncInput, candidates []Candida
 		o := item.(pyjson.Object)
 		id, provider, model := o[0].Value.(string), o[1].Value.(string), o[2].Value.(string)
 		convention := "includes_cache"
-		if provider == "anthropic" || ((provider == "amazon-bedrock" || provider == "google-vertex") &&
+		if (provider == "azure" && (model == "anthropic/claude-opus-5.6" || model == "anthropic/claude-sonnet-5.6")) ||
+			provider == "anthropic" || ((provider == "amazon-bedrock" || provider == "google-vertex") &&
 			strings.HasPrefix(model, "anthropic/")) {
 			convention = "excludes_cache"
 		}
