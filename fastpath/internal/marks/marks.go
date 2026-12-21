@@ -1,9 +1,11 @@
 // Package marks says which authorizations are marked at admission: those whose
-// settles' records are the auditor's to write, in place of Python's
-// (docs/design/fast-admission-terminals.md, section 4.1). The edge and
-// Python's own lease admission mark by one rule
+// settles' records are the auditor's to write, in place of Python's, and those
+// whose stream heartbeats also live in the lease
+// (docs/design/fast-admission-terminals.md, sections 4.1 and 5.2). The edge
+// and Python's own lease admission mark by one rule
 // (src/trusted_router/services/fastpath_shares.py), and
-// fastpath/testdata/settle_marks_v1.json holds the two to it.
+// fastpath/testdata/settle_marks_v1.json and
+// fastpath/testdata/heartbeat_marks_v1.json hold the two to it.
 package marks
 
 import (
@@ -18,11 +20,28 @@ import (
 // auditor writes. The value names every mark that a row has.
 const Settles = "settle"
 
+// SettlesAndHeartbeats is the value of a row's lease_mark whose settle's
+// records the auditor writes and whose stream heartbeats live in the lease
+// (section 5.2, step 12).
+const SettlesAndHeartbeats = "settle,hb"
+
+// HasSettles reports whether mark carries the settle mark: either Settles
+// alone or SettlesAndHeartbeats.
+func HasSettles(mark string) bool { return mark == Settles || mark == SettlesAndHeartbeats }
+
+// HasHeartbeats reports whether mark carries the second mark saying a stream's
+// heartbeats live in the lease.
+func HasHeartbeats(mark string) bool { return mark == SettlesAndHeartbeats }
+
 // StepSettles is the number of the step that marks settles (section 8).
 const StepSettles = 8
 
 // StepAnswers is the number of the step where the edge answers settles (section 8).
 const StepAnswers = 11
+
+// StepHeartbeats is the number of the step that adds the second mark for
+// heartbeats (section 8).
+const StepHeartbeats = 12
 
 // Share is which of a hundred equal shares an id falls in at a step, from 0 to
 // 99. Each step has shares of its own, so that a step leaves as it was a

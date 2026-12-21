@@ -17,6 +17,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/marks"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
@@ -621,6 +622,14 @@ type SettleOf struct {
 	// Origin names the route, wire or worker that sent the settle
 	// (record.ValidOrigin). Empty is allowed; an invalid value is Invalid.
 	Origin string `json:",omitempty"`
+	// Endpoint is sent only for a second-marked open row whose settle names an
+	// endpoint the catalog no longer lists, so the owner can check it against
+	// the endpoint its open hold's heartbeats named. Empty is allowed; any
+	// non-empty valid UTF-8 string within the wire body limit is accepted, and
+	// invalid UTF-8 is Invalid. On /v1/settle a body with any Endpoint token
+	// that is neither null nor a strict JSON string is refused once it has
+	// decoded (checkBody).
+	Endpoint string `json:",omitempty"`
 }
 
 // RefundOf is a gateway's refund, with the envelope it echoes and its money
@@ -677,7 +686,8 @@ func (f *FrontDoor) SettleByOwner(ctx context.Context, s SettleOf) (ans Terminal
 func (f *FrontDoor) settle(ctx context.Context, s SettleOf, drain bool) (TerminalAnswer, string) {
 	env, err := f.open(s.Envelope, s.Row)
 	if err != nil || s.Charge < 0 || len(s.Full) == 0 || len(s.Money) == 0 ||
-		(s.Origin != "" && !record.ValidOrigin(s.Origin)) {
+		(s.Origin != "" && !record.ValidOrigin(s.Origin)) ||
+		(s.Endpoint != "" && !utf8.ValidString(s.Endpoint)) {
 		return TerminalAnswer{Status: Invalid}, ""
 	}
 	// The publish may outlive the request: it publishes its own copy.
@@ -715,7 +725,7 @@ func (f *FrontDoor) settle(ctx context.Context, s SettleOf, drain bool) (Termina
 		pubBegan, pubAcked = time.Time{}, time.Time{}
 	}
 	req := OwnerTerminal{Lease: env.Lease, Auth: env.Auth, Kind: record.Settle, Charge: s.Charge, Digest: digest[:],
-		Origin: s.Origin, PublishBegan: pubBegan, PublishAcked: pubAcked}
+		Origin: s.Origin, PublishBegan: pubBegan, PublishAcked: pubAcked, Endpoint: s.Endpoint}
 	if !drain {
 		return f.decided(ctx, hops, env, req, false)
 	}
@@ -809,6 +819,19 @@ func (f *FrontDoor) decided(ctx, hops context.Context, env Envelope, req OwnerTe
 // that read fails.
 func (f *FrontDoor) appendTerminal(ctx context.Context, env Envelope, req OwnerTerminal, recordID string,
 	money []byte, cause string) TerminalAnswer {
+	if req.Endpoint != "" {
+		// A settle carrying Endpoint (a second-marked open row whose settle
+		// names an endpoint the catalog no longer lists) is decided by its
+		// owner alone and never appended to the drain log, because the drain
+		// log does not carry Endpoint and neither adoption nor the auditor
+		// can check it against the hold's heartbeats. Consequence: a hold
+		// whose owner never decides its settle ends as its lease decides it
+		// without one (reaped at its last acknowledged heartbeat, or
+		// released), which its row reads as any marked row's, so in that rare
+		// case part of a charge can be lost and never a wrong one taken.
+		f.tally.failed(failedOwner)
+		return TerminalAnswer{Status: Failed}
+	}
 	got, err := f.cfg.Store.Append(ctx, store.DrainTerminal{Ref: store.LeaseRef{Workspace: env.Workspace,
 		LeaseID: env.Lease}, AuthorizationID: env.Auth, RecordID: recordID, Kind: string(req.Kind),
 		Charge: req.Charge, Estimate: env.Estimate, Digest: req.Digest, Money: money, Cause: cause,

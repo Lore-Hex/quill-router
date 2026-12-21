@@ -180,7 +180,8 @@ def test_the_cases_name_their_snapshot_and_policy() -> None:
     # whose settles are marked (docs/design/fast-admission-terminals.md section
     # 4.1) the last.
     optional = {"fastpath_edge_streams", "async_settle", "fastpath_stream_ceiling",
-                "fastpath_settle_mark_workspaces", "fastpath_settle_mark_percent"}
+                "fastpath_settle_mark_workspaces", "fastpath_settle_mark_percent",
+                "fastpath_heartbeat_mark_workspaces", "fastpath_heartbeat_mark_percent"}
     for case in vectors["cases"]:
         assert set(case["policy_patch"]) <= set(policy) | optional, case["name"]
         assert case["policy_patch"].get("fastpath_edge_streams", True) is True, case["name"]
@@ -225,7 +226,10 @@ def test_every_answer_agrees_with_its_rows_and_inputs() -> None:
         assert authorization["created_at_us"] == case["at_us"], name
         assert "created_at_us" not in reservation and reservation["created_at"] == "commit_timestamp", name
         assert payload["created_at"] == _instant(case["at_us"]), name
-        assert reservation["expires_at_us"] - case["at_us"] == 7_200_000_000, name
+        if authorization.get("lease_mark") == "settle,hb":
+            assert reservation["expires_at_us"] - case["admitted"]["end_of_life_us"] == 300_000_000, name
+        else:
+            assert reservation["expires_at_us"] - case["at_us"] == 7_200_000_000, name
         assert authorization["settled"] is False and authorization["terminal_at_us"] is None, name
         # The scope row holds nothing, unsharded, credits.
         assert (reservation["credit_reserved_micro"], reservation["key_reserved_micro"]) == (0, 0), name

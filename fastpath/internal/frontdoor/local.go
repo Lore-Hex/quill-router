@@ -3,6 +3,7 @@ package frontdoor
 import (
 	"context"
 	"errors"
+	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/owner"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
@@ -114,9 +115,13 @@ func (l *Local) Terminal(ctx context.Context, req OwnerTerminal) OwnerTerminalAn
 	origin := record.SettleOrigin{Origin: req.Origin, PublishBegan: req.PublishBegan, PublishAcked: req.PublishAcked}
 	var out owner.Outcome
 	var err error
+	if req.Kind != record.Settle && req.Endpoint != "" {
+		return OwnerTerminalAnswer{Status: Invalid}
+	}
 	switch {
-	case req.Kind == record.Settle && req.Charge >= 0 && len(req.Digest) == record.DigestSize && origin.Validate() == nil:
-		out, err = lease.SettleWith(ctx, req.Auth, req.Charge, req.Digest, origin)
+	case req.Kind == record.Settle && req.Charge >= 0 && len(req.Digest) == record.DigestSize &&
+		origin.Validate() == nil && (req.Endpoint == "" || utf8.ValidString(req.Endpoint)):
+		out, err = lease.SettleWithEndpoint(ctx, req.Auth, req.Charge, req.Digest, origin, req.Endpoint)
 	case req.Kind == record.Refund && origin.Zero():
 		out, err = lease.Refund(ctx, req.Auth)
 	default:
@@ -127,6 +132,8 @@ func (l *Local) Terminal(ctx context.Context, req OwnerTerminal) OwnerTerminalAn
 		return OwnerTerminalAnswer{Status: Recorded}
 	case err == nil:
 		return wonAnswer(out)
+	case errors.Is(err, owner.ErrEndpointMismatch):
+		return OwnerTerminalAnswer{Status: EndpointMismatch}
 	case errors.Is(err, owner.ErrPastCutoff):
 		return OwnerTerminalAnswer{Status: PastCutoff}
 	case errors.Is(err, owner.ErrUnknownHold):

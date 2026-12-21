@@ -576,8 +576,8 @@ func TestEveryGoldenCaseThroughTheDecideShadow(t *testing.T) {
 	// unavailable; the two past the hold bound pass as stream.hold. With the
 	// policy's fastpath_stream_ceiling (section 12.4, PR 4) three more
 	// streams and one request that does not stream are answered, and so are the
-	// settle marks' nine.
-	if classes[ClassAgreeFull] != 203+31+1+5+2+9+notLeasedRows || rowsAgree != 203+31+1+9 || notLeasedRows != 1 ||
+	// settle marks' nine and the step-12 heartbeat marks' eleven.
+	if classes[ClassAgreeFull] != 203+31+1+5+2+9+11+notLeasedRows || rowsAgree != 203+31+1+9+11 || notLeasedRows != 1 ||
 		affinityAgree != 18 || readBack != 1 ||
 		classes[ClassPythonUnavailable] != 2+1 || classes[ClassPythonAnsweredGoPassed+"."+PassEvaluate] != 1 ||
 		classes[ClassPythonAnsweredGoPassed+"."+PassStreamHold] != 2 {
@@ -1355,6 +1355,61 @@ func TestEveryRowColumnIsCompared(t *testing.T) {
 		rows.Authorization.Payload = set(strings.Replace(rows.Authorization.Payload.StringVal, `"fastpath_envelope"`, `"x"`, 1))
 		if outcome, fields := compareRows(d.ForShadow(), rows, nil, time.Second); outcome != v.outcome || !slices.Equal(fields, v.want) {
 			t.Errorf("open, admitted by no lease, mark %v: %s %v, want %s %v", v.mark, outcome, fields, v.outcome, v.want)
+		}
+	}
+	// A second-marked stream row carries "settle,hb" and expires at end_of_life + 300 s.
+	var hbCase authorizeCase
+	for _, gc := range f.Cases {
+		if strings.HasPrefix(gc.Name, "answer:mark:hb:named:") && !strings.Contains(gc.Name, "held_back") &&
+			!strings.Contains(gc.Name, "not_streamed") && !strings.Contains(gc.Name, "route_responses") &&
+			!strings.Contains(gc.Name, "read_back") && !strings.Contains(gc.Name, "end_of_life") &&
+			!strings.Contains(gc.Name, "and_percent") {
+			hbCase = gc
+			break
+		}
+	}
+	if hbCase.Name == "" {
+		t.Fatal("no second-marked named golden case")
+	}
+	hbin, _ := caseInputs(t, f, hbCase)
+	hbd := Decide(hbin)
+	if hbd.ForShadow() == nil {
+		t.Fatalf("not a second-marked decision: %q", hbd.Pass)
+	}
+	hbRows := storedRows(t, hbCase)
+	hbRows.Authorization.LeaseID = set("lease")
+	if outcome, fields := compareRows(hbd.ForShadow(), hbRows, nil, time.Second); outcome != "agree" || len(fields) != 0 {
+		t.Errorf("second-marked stream: %s %v, want agree", outcome, fields)
+	}
+	for _, v := range []struct {
+		name    string
+		change  func(*store.AuthorizationForCompare)
+		outcome string
+		want    []string
+	}{
+		{"only first mark in column", func(r *store.AuthorizationForCompare) {
+			r.Authorization.LeaseMark = set("settle")
+		}, "differ", []string{"row.lease_mark"}},
+		{"no mark in column", func(r *store.AuthorizationForCompare) {
+			r.Authorization.LeaseMark = none
+		}, "differ", []string{"row.lease_mark"}},
+		{"default 7200s reservation expiry instead of end_of_life + 300s", func(r *store.AuthorizationForCompare) {
+			r.Reservation.ExpiresAt.Time = r.Authorization.CreatedAt.Add(7200 * time.Second)
+		}, "differ", []string{"row.reservation.expires_at"}},
+		{"one microsecond before end_of_life + 300s", func(r *store.AuthorizationForCompare) {
+			r.Reservation.ExpiresAt.Time = r.Reservation.ExpiresAt.Time.Add(-time.Microsecond)
+		}, "differ", []string{"row.reservation.expires_at"}},
+		{"one microsecond after end_of_life + 300s", func(r *store.AuthorizationForCompare) {
+			r.Reservation.ExpiresAt.Time = r.Reservation.ExpiresAt.Time.Add(time.Microsecond)
+		}, "differ", []string{"row.reservation.expires_at"}},
+	} {
+		r := storedRows(t, hbCase)
+		copied := *r.Reservation
+		r.Reservation = &copied
+		r.Authorization.LeaseID = set("lease")
+		v.change(&r)
+		if outcome, fields := compareRows(hbd.ForShadow(), r, nil, time.Second); outcome != v.outcome || !slices.Equal(fields, v.want) {
+			t.Errorf("second-marked %s: %s %v, want %s %v", v.name, outcome, fields, v.outcome, v.want)
 		}
 	}
 	// A presented key is the request's: Python's own would be a difference.

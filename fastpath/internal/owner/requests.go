@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
 )
@@ -522,19 +523,32 @@ func (l *Lease) Settle(ctx context.Context, auth string, charge int64, digest []
 // invalid origin or interval is refused even while Config.RecordOrigin is off.
 func (l *Lease) SettleWith(ctx context.Context, auth string, charge int64, digest []byte,
 	origin record.SettleOrigin) (Outcome, error) {
+	return l.SettleWithEndpoint(ctx, auth, charge, digest, origin, "")
+}
+
+// SettleWithEndpoint is SettleWith with an optional endpoint for a
+// second-marked open row whose settle names an endpoint the catalog no longer
+// lists. When endpoint is non-empty and the open hold's heartbeats named
+// another endpoint, the settle is refused with ErrEndpointMismatch without
+// deciding or changing anything.
+func (l *Lease) SettleWithEndpoint(ctx context.Context, auth string, charge int64, digest []byte,
+	origin record.SettleOrigin, endpoint string) (Outcome, error) {
 	began := l.o.tally.clock()
 	defer func() { l.o.tally.terminal(l.o.tally.clock().Sub(began)) }()
 	if err := origin.Validate(); err != nil {
 		return Outcome{}, fmt.Errorf("owner: %w", err)
 	}
-	return l.terminal(ctx, auth, record.Settle, charge, digest, origin)
+	if endpoint != "" && !utf8.ValidString(endpoint) {
+		return Outcome{}, errors.New("owner: invalid settle endpoint")
+	}
+	return l.terminal(ctx, auth, record.Settle, charge, digest, origin, endpoint)
 }
 
 // Refund decides a refund for auth.
 func (l *Lease) Refund(ctx context.Context, auth string) (Outcome, error) {
 	began := l.o.tally.clock()
 	defer func() { l.o.tally.terminal(l.o.tally.clock().Sub(began)) }()
-	return l.terminal(ctx, auth, record.Refund, 0, nil, record.SettleOrigin{})
+	return l.terminal(ctx, auth, record.Refund, 0, nil, record.SettleOrigin{}, "")
 }
 
 // Decided is the outcome the lease decided for auth, and whether it has: as a
@@ -570,14 +584,14 @@ func (d *decision) outcome() Outcome {
 // terminal decides auth's terminal under the lease's lock (decide), or
 // answers a later one with the winner's outcome, published once.
 func (l *Lease) terminal(ctx context.Context, auth string, kind record.Kind, charge int64, digest []byte,
-	origin record.SettleOrigin) (Outcome, error) {
+	origin record.SettleOrigin, endpoint string) (Outcome, error) {
 	l.mu.Lock()
 	if d := l.decided[auth]; d != nil {
 		s, out := d.sent, d.outcome()
 		l.mu.Unlock()
 		return l.terminalAnswer(ctx, s, out)
 	}
-	s, err := l.decide(auth, terminalOf{kind: kind, charge: charge, digest: digest, origin: origin})
+	s, err := l.decide(auth, terminalOf{kind: kind, charge: charge, digest: digest, origin: origin, endpoint: endpoint})
 	if err != nil {
 		l.mu.Unlock()
 		return Outcome{}, err
@@ -591,12 +605,13 @@ func (l *Lease) terminal(ctx context.Context, auth string, kind record.Kind, cha
 // record's digest, the drain-log row it adopts, if any, and for a reap, the
 // owner sequence number of the heartbeat record whose snapshot it charges.
 type terminalOf struct {
-	kind    record.Kind
-	charge  int64
-	digest  []byte
-	drain   string
-	snapSeq int64
-	origin  record.SettleOrigin
+	kind     record.Kind
+	charge   int64
+	digest   []byte
+	drain    string
+	snapSeq  int64
+	origin   record.SettleOrigin
+	endpoint string
 }
 
 // recordCeiling is the ceiling a hold's records carry: a stream's, when
@@ -628,6 +643,9 @@ func (l *Lease) decide(auth string, t terminalOf) (*sent, error) {
 	h := l.holds[auth]
 	if h == nil {
 		return nil, ErrUnknownHold
+	}
+	if t.kind == record.Settle && t.endpoint != "" && h.endpoint != "" && h.endpoint != t.endpoint {
+		return nil, ErrEndpointMismatch
 	}
 	if !l.withinCutoff(l.o.cfg.Clock()) {
 		return nil, ErrPastCutoff
@@ -677,6 +695,9 @@ func (l *Lease) decide(auth string, t terminalOf) (*sent, error) {
 	}
 	l.held, l.consumed, l.allocation, l.shortfall = held, consumed, allocation, shortfall
 	l.buffer -= h.counted()
+	if t.kind == record.Settle {
+		s.hasSettleSeq, s.settleSeq = true, h.gatewaySeq
+	}
 	l.pending += freed
 	delete(l.holds, auth)
 	heap.Remove(&l.ends, h.endIndex)

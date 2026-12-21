@@ -3335,3 +3335,137 @@ func TestDecidedHoldLeavesOpenHolds(t *testing.T) {
 		}
 	})
 }
+
+// TestMemberStagesDrainSettleSeq verifies that ApplyRow stages winning
+// drain-log settles by each hold's last heartbeat sequence before dropping the
+// hold, ignores owner settles, losing settles, non-settle rows, and preflight
+// rejections, and clears staged counts on accepted Committed or fresh Load.
+func TestMemberStagesDrainSettleSeq(t *testing.T) {
+	st := loaded("draining")
+	st.Holds = []store.HoldRow{
+		{
+			AuthorizationID: "h-null",
+			Estimate:        100,
+			Deadline:        deadline,
+			Listed:          true,
+			Boot:            boot,
+		},
+		{
+			AuthorizationID:  "h-neg",
+			Estimate:         100,
+			Deadline:         deadline,
+			Listed:           true,
+			SnapshotSeq:      spanner.NullInt64{Int64: -3, Valid: true},
+			SnapshotOwnerSeq: spanner.NullInt64{Int64: 1, Valid: true},
+			RunningCharge:    spanner.NullInt64{Int64: 10, Valid: true},
+			Boot:             boot,
+		},
+	}
+	l, err := Load(ref, st, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.drainSettleSeq != (drainSeqCounts{}) {
+		t.Fatalf("fresh Load had staged counts: %+v", l.drainSettleSeq)
+	}
+
+	// Owner heartbeats, hand-off holds, and an owner settle must not stage
+	// drain settle counts.
+	manifestHolds := []record.HeldHold{
+		{Auth: "h-manifest-0", Estimate: 100, Deadline: deadline, Boot: boot},
+		{
+			Auth: "h-manifest-7", Estimate: 100, Deadline: deadline, Boot: boot,
+			Snapshot: &record.Snapshot{
+				GatewaySeq: 7, Hash: sum("h-manifest-7@7"),
+				Usage: []byte(`{"tokens":7}`), Running: 25, Deadline: deadline,
+			},
+			SnapshotSeq: 1, Basis: []byte("terms"),
+		},
+	}
+	apply(t, l, Applied,
+		hb(1, "h-1", 1, 10),
+		hb(2, "h-2", 1, 10), hb(3, "h-2", 2, 20),
+		hb(4, "h-9", 1, 10), hb(5, "h-9", 9, 20),
+		hb(6, "h-10", 1, 10), hb(7, "h-10", 10, 20),
+		hb(8, "h-100", 1, 10), hb(9, "h-100", 100, 20),
+		hb(10, "h-owner", 1, 10), hb(11, "h-owner", 5, 20), settle(12, "h-owner", 50, 0),
+		hb(13, "h-refund", 1, 10), hb(14, "h-refund", 3, 20),
+		hb(15, "h-reap", 1, 10), hb(16, "h-reap", 4, 20),
+		chunkRec(17, manifestHolds...),
+		manifestRec(18, digestOf(t, manifestHolds...), 17),
+	)
+	if got, err := l.Apply(tick(1, fence.Add(time.Hour)), start); err != nil || got != Applied {
+		t.Fatalf("fence tick: %v %v", got, err)
+	}
+	if l.drainSettleSeq != (drainSeqCounts{}) {
+		t.Fatalf("owner records staged drain settle counts: %+v", l.drainSettleSeq)
+	}
+	if err := l.Committed(store.CommitResult{Ref: ref, NewVersion: 4, State: "draining"}); err != nil {
+		t.Fatal(err)
+	}
+
+	drainSettle := func(auth, id string) store.DrainRow {
+		return store.DrainRow{
+			AuthorizationID: auth, RecordID: id, Kind: "settle", Charge: 10, Estimate: 100,
+			Digest: sum(id), Money: []byte(`{"m":1}`), Cause: "past_cutoff",
+		}
+	}
+	for _, row := range []store.DrainRow{
+		drainSettle("h-absent", "d-absent"),
+		drainSettle("h-null", "d-null"),
+		drainSettle("h-neg", "d-neg"),
+		drainSettle("h-manifest-0", "d-manifest-0"),
+		drainSettle("h-1", "d-1"),
+		drainSettle("h-2", "d-2"),
+		drainSettle("h-manifest-7", "d-manifest-7"),
+		drainSettle("h-9", "d-9"),
+		drainSettle("h-10", "d-10"),
+		drainSettle("h-100", "d-100"),
+		// Duplicate drain settle for an already-decided hold counts nothing.
+		drainSettle("h-1", "d-1-dup"),
+		// Drain settle for a hold decided by the owner counts nothing.
+		drainSettle("h-owner", "d-owner-dup"),
+		// Refund wins, then a losing drain settle arrives: neither counts.
+		{
+			AuthorizationID: "h-refund", RecordID: "d-refund", Kind: "refund",
+			Estimate: 100, Money: []byte(`{"m":1}`), Cause: "past_cutoff",
+		},
+		drainSettle("h-refund", "d-refund-lose"),
+		// Reap is not a settle and counts nothing.
+		{
+			AuthorizationID: "h-reap", RecordID: "reap-h-reap", Kind: "reap",
+			Charge: 20, Estimate: 100, Digest: sum("reap-h-reap"),
+			Money: []byte(`{"m":1}`), Cause: "reap",
+			SnapshotOwnerSeq: spanner.NullInt64{Int64: 16, Valid: true},
+		},
+	} {
+		if err := l.ApplyRow(row); err != nil {
+			t.Fatalf("ApplyRow(%s): %v", row.RecordID, err)
+		}
+	}
+
+	want := drainSeqCounts{seq0: 4, seq1: 1, seq2To9: 3, seq10Plus: 2}
+	if l.drainSettleSeq != want {
+		t.Fatalf("staged drainSettleSeq = %+v, want %+v", l.drainSettleSeq, want)
+	}
+
+	// A drain settle rejected by preflight leaves staged counts unchanged.
+	l.maxPackBytes = l.packBytes()
+	if err := l.ApplyRow(drainSettle("h-full", "d-full")); !errors.Is(err, ErrPackFull) {
+		t.Fatalf("ApplyRow over pack budget err = %v, want ErrPackFull", err)
+	}
+	if l.drainSettleSeq != want {
+		t.Fatalf("staged drainSettleSeq after ErrPackFull = %+v, want %+v", l.drainSettleSeq, want)
+	}
+
+	// A refused commit returns ErrReread; an accepted commit clears staged counts.
+	if err := l.Committed(store.CommitResult{Ref: ref, Refused: store.RefusedVersion}); !errors.Is(err, ErrReread) {
+		t.Fatalf("refused Committed err = %v, want ErrReread", err)
+	}
+	if err := l.Committed(store.CommitResult{Ref: ref, NewVersion: 5, State: "draining"}); err != nil {
+		t.Fatal(err)
+	}
+	if l.drainSettleSeq != (drainSeqCounts{}) {
+		t.Fatalf("staged drainSettleSeq not cleared after Committed: %+v", l.drainSettleSeq)
+	}
+}

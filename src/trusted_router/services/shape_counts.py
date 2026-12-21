@@ -180,7 +180,9 @@ OWNER_REASONS = frozenset({
 # (fastpath_heartbeat.compare_owner_rules), and what else a heartbeat comes to
 # while they are compared.
 OWNER_RULE_VERDICTS = frozenset({"no_verdict", "decided", "other_sequence", "same", "differs"})
-HEARTBEAT_RULE_ENDS = OWNER_RULE_VERDICTS | {"not_leased", "not_taken", "not_asked", "failed"}
+HEARTBEAT_RULE_ENDS = OWNER_RULE_VERDICTS | {
+    "not_leased", "not_taken", "not_asked", "heartbeat_marked", "failed",
+}
 # A heartbeat the route answered and never gave to the row's transaction.
 HEARTBEAT_NOT_TAKEN = frozenset({"disabled", "bad_started_at", "bad_usage"})
 
@@ -936,7 +938,8 @@ def heartbeat_names() -> Callable[[str], bool]:
 def leased_names() -> Callable[[str], bool]:
     return _pattern_check(re.compile(
         OTHER
-        + "|settle(?:_already_decided)? wire=(?:async-v1|older) age=(?:live|expired|unknown) seq=(?:0|1|2-9|10\\+)"
+        + "|settle(?:_already_decided)? wire=(?:async-v1|older) age=(?:live|expired|unknown)"
+        + " seq=(?:0|1|2-9|10\\+|lease)"
         + "|authorize async=(?:ticket|ticket_ineligible|not_admitted|false_only|replay|no_header)"
     ))
 

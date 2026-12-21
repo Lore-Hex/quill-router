@@ -313,6 +313,7 @@ def settings_facts(
         # Absent otherwise, so the default body stays byte-identical.
         **({"fastpath_stream_ceiling": True} if settings.fastpath_stream_ceiling else {}),
         **settle_marks(settings),
+        **heartbeat_marks(settings),
         **edge_settles(settings, runtime),
     }
 
@@ -355,6 +356,20 @@ def settle_marks(settings: Settings) -> dict[str, Any]:
         **({"fastpath_settle_mark_workspaces": named} if named else {}),
         **({"fastpath_settle_mark_percent": settings.fastpath_settle_mark_percent}
            if settings.fastpath_settle_mark_percent else {}),
+    }
+
+
+def heartbeat_marks(settings: Settings) -> dict[str, Any]:
+    """Whose leased streams get the second mark (docs/design/
+    fast-admission-terminals.md section 5.2, step 12): the workspaces named,
+    sorted, and the percent of all workspaces. Each is absent when it names
+    none, so the default body stays byte-identical and a node that predates
+    the members is unaffected."""
+    named = sorted(settings.fastpath_heartbeat_mark_workspace_ids)
+    return {
+        **({"fastpath_heartbeat_mark_workspaces": named} if named else {}),
+        **({"fastpath_heartbeat_mark_percent": settings.fastpath_heartbeat_mark_percent}
+           if settings.fastpath_heartbeat_mark_percent else {}),
     }
 
 
