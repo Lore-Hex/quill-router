@@ -237,7 +237,10 @@ def fetch() -> ProviderPricingResult:
     # as the similarly named Mantle model. Exact Runtime rows replace that alias.
     prices.update(runtime.fetch_runtime_prices())
     rows.update(runtime.fetch_runtime_rows(key))
-    checked = sorted(models_requiring_canary(MANIFEST_PATH, set(prices)) | set(runtime.PROFILES))
+    # Pending profiles are inventory only. Never probe them via Mantle or
+    # promote them because another Runtime model passed its checks.
+    eligible = set(prices) - runtime.PENDING_PROFILES.keys()
+    checked = sorted(models_requiring_canary(MANIFEST_PATH, eligible) | set(runtime.PROFILES))
     with ThreadPoolExecutor(max_workers=4) as pool:
         outcomes = list(pool.map(lambda model: runtime.probe_runtime(key, model) if model in runtime.PROFILES else probe_openai_chat(
             base_url=BASE_URL, api_key=key, model=rows[model]["upstream_id"],
@@ -251,6 +254,7 @@ def fetch() -> ProviderPricingResult:
     UPSTREAM_ID_MAP.update({model: row["upstream_id"] for model, row in rows.items()})
     _DISCOVERED_ROWS = rows
     return ProviderPricingResult(slug=SLUG, prices=prices, source="api", fetched_url=PRICING_URL,
+        price_index_model_ids=frozenset(eligible),
         notes=[f"{len(prices)} exact-priced models; {len(healthy)}/{len(checked)} canaries passed"])
 
 

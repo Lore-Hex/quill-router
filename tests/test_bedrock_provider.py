@@ -223,12 +223,17 @@ def test_canary_requires_usage_and_failed_route_stays_held(monkeypatch, tmp_path
     monkeypatch.setattr(bedrock, "fetch_json", lambda url, **kw: catalog("openai.gpt-oss-20b") if url == bedrock.URL else tariff())
     monkeypatch.setattr(bedrock, "fetch_model_limits", lambda _model: {})
     monkeypatch.setattr(bedrock.runtime, "fetch_runtime_prices", lambda: {
-        model: ModelPrice(110_000, 550_000) for model in bedrock.runtime.PROFILES
+        model: ModelPrice(110_000, 550_000) for model in bedrock.runtime.PROFILES | bedrock.runtime.PENDING_PROFILES
     })
     monkeypatch.setattr(bedrock.runtime, "fetch_runtime_rows", lambda _key: {
         model: {"id": model, "upstream_id": profile, "context_length": 1_000_000,
                 "endpoints": ["chat/completions"]}
         for model, profile in bedrock.runtime.PROFILES.items()
+    } | {
+        model: {"id": model, "upstream_id": profile, "context_length": 1_000_000,
+                "endpoints": ["chat/completions"], "routable": False,
+                "routable_reason": "runtime-enclave-rollout-pending"}
+        for model, profile in bedrock.runtime.PENDING_PROFILES.items()
     })
     runtime_probes = []
     def runtime_probe(key, model):
@@ -249,6 +254,11 @@ def test_canary_requires_usage_and_failed_route_stays_held(monkeypatch, tmp_path
     assert row["routable"] is False
     assert row["routable_reason"] == "provider-canary-failed"
     assert set(runtime_probes) == set(bedrock.runtime.PROFILES)
+    for model, profile in bedrock.runtime.PENDING_PROFILES.items():
+        assert model not in result.price_index_model_ids
+        assert rows[model]["upstream_id"] == profile
+        assert rows[model]["routable"] is False
+        assert rows[model]["routable_reason"] == "runtime-enclave-rollout-pending"
     for model, profile in bedrock.runtime.PROFILES.items():
         assert rows[model]["upstream_id"] == profile
         assert rows[model]["routable"] is runtime_qualified
