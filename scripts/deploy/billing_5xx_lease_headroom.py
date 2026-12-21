@@ -523,12 +523,12 @@ def _match_edge_5xx(
         trace = request_trace(entry)
         if trace is None:
             continue
-        path = request_path(entry)
-        if path is not None and path != SETTLE_UNVERSIONED_PATH:
-            continue
         window = request_window_ns(entry)
-        if path is None or status is None or window is None:
+        path = request_path(entry)
+        if status is None or window is None or path is None:
             unreadable_traces.add(trace)
+            continue
+        if path != SETTLE_UNVERSIONED_PATH:
             continue
         cr_by_trace.setdefault(trace, []).append((cr_idx, status, window))
 

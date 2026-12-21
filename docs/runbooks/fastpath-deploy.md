@@ -691,37 +691,45 @@ Before each step:
   to either backend from every source, is under half the ceiling:
 
   ```bash
-  (set -o pipefail; gcloud auth print-access-token > token.txt) || exit 1
-  test -s token.txt || exit 1
-  token="$(tr -d '\r\n' < token.txt)" || exit 1
-  test -n "$token" || exit 1
-  start_time="$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
-  end_time="$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
-  : > ceiling_pages.jsonl
-  page_token=""
-  while :; do
-    page_args=()
-    if [ -n "$page_token" ]; then
-      page_args=(--data-urlencode "pageToken=${page_token}")
-    fi
-    (set -o pipefail; curl -fsS -G -H "Authorization: Bearer ${token}" \
-      https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
-      --data-urlencode 'filter=metric.type="loadbalancing.googleapis.com/https/backend_request_count" AND resource.labels.backend_target_name=one_of("tr-fastpath-edge-backend","trusted-router-control-terminal-c1-backend")' \
-      --data-urlencode "interval.startTime=${start_time}" \
-      --data-urlencode "interval.endTime=${end_time}" \
-      --data-urlencode 'aggregation.alignmentPeriod=60s' \
-      --data-urlencode 'aggregation.perSeriesAligner=ALIGN_SUM' \
-      --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
-      ${page_args[@]+"${page_args[@]}"} > page.json) || exit 1
-    (set -o pipefail; jq -c '.' page.json >> ceiling_pages.jsonl) || exit 1
-    page_token="$(jq -r '.nextPageToken // empty' page.json)" || exit 1
-    [ -n "$page_token" ] || break
-  done
-  (set -o pipefail; jq -s '[.[].timeSeries[]?.points[].value.int64Value | tonumber] | max' ceiling_pages.jsonl) || exit 1
+  (
+    umask 077
+    work="$(mktemp -d)" || exit 1
+    trap 'rm -rf "$work"' EXIT
+    (set -o pipefail; gcloud auth print-access-token > "$work/token.txt") || exit 1
+    test -s "$work/token.txt" || exit 1
+    token="$(tr -d '\r\n' < "$work/token.txt")" || exit 1
+    test -n "$token" || exit 1
+    start_time="$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
+    end_time="$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
+    : > "$work/ceiling_pages.jsonl"
+    page_token=""
+    while :; do
+      page_args=()
+      if [ -n "$page_token" ]; then
+        page_args=(--data-urlencode "pageToken=${page_token}")
+      fi
+      (set -o pipefail; curl -fsS -G -H "Authorization: Bearer ${token}" \
+        https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+        --data-urlencode 'filter=metric.type="loadbalancing.googleapis.com/https/backend_request_count" AND resource.labels.backend_target_name=one_of("tr-fastpath-edge-backend","trusted-router-control-terminal-c1-backend")' \
+        --data-urlencode "interval.startTime=${start_time}" \
+        --data-urlencode "interval.endTime=${end_time}" \
+        --data-urlencode 'aggregation.alignmentPeriod=60s' \
+        --data-urlencode 'aggregation.perSeriesAligner=ALIGN_SUM' \
+        --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
+        ${page_args[@]+"${page_args[@]}"} > "$work/page.json") || exit 1
+      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object")' "$work/page.json" >/dev/null) || exit 1
+      (set -o pipefail; jq -c '.' "$work/page.json" >> "$work/ceiling_pages.jsonl") || exit 1
+      page_token="$(jq -r '.nextPageToken // empty' "$work/page.json")" || exit 1
+      [ -n "$page_token" ] || break
+    done
+    (set -o pipefail; jq -s '[.[].timeSeries[]?.points[].value.int64Value | tonumber] | max' "$work/ceiling_pages.jsonl") || exit 1
+  ) || exit 1
   ```
 
-  A nonzero exit is a failed read. It prints one number, under 6,000. At or
-  above 6,000, the ramp stops: do not raise the weight.
+  A nonzero exit is a failed read. Each Monitoring page must exit 0 and carry
+  one JSON object (an empty body or any other JSON value fails the read before
+  any page is added). It prints one number, under 6,000. At or above 6,000,
+  the ramp stops: do not raise the weight.
 
 Hold weight `0` for an hour (at weight `0`, zero settles go through the edge,
 so neither the 1,000 settles nor the latency gate is read at weight `0`),
@@ -759,25 +767,43 @@ the time:
 A nonzero exit of the read is a failed read. Check that `rows` is strictly
 under 100,000 (`truncated: false`): an hour that returns its limit of 100,000
 entries fails and is incomplete. When an hour is truncated, read that hour
-again in smaller disjoint windows using the same `gcloud logging read` command
-(writing each window to `window-1.json`, `window-2.json`, and so on, each
-checked with `|| exit 1`) until no window reaches 100,000 rows, and compute
-the hour's `quick_median_ms`, `slow`, `all`, `failed`, and `throttled` from
-the underlying entries of all its windows together, not from the windows'
-individual medians:
+again in smaller disjoint windows in a fresh directory made for that backend
+and hour (`mktemp -d`), so window files from one backend or hour never mix
+with another's. Set `BACKEND` to that backend and `WINDOWS` to its disjoint
+`START,END` spans, repeating with smaller spans until no window reaches
+100,000 rows, and compute the hour's `quick_median_ms`, `slow`, `all`,
+`failed`, and `throttled` from the underlying entries of that directory's
+windows only, not from the windows' individual medians:
 
 ```bash
-(set -o pipefail; jq -s '
-  if any(.[]; length >= 100000) then ("truncated window\n" | halt_error(1)) else add end
-  | [.[] | {s: .httpRequest.status, l: (.httpRequest.latency | rtrimstr("s") | tonumber), d: .jsonPayload.statusDetails}]
-  | length as $rows
-  | ([.[] | select(.s < 400 and .l < 1) | .l] | sort) as $quick
-  | {rows: $rows,
-     failed: [.[] | select(.s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
-     throttled: ([.[] | select(.s == 429)] | length),
-     slow: ([.[] | select(.l >= 1)] | length),
-     all: (10 * ($quick | length) + ([.[] | select(.s >= 400 or .l >= 1)] | length)),
-     quick_median_ms: (if ($quick | length) > 0 then ($quick[($quick | length) / 2 | floor] * 1000 | round) else null end)}' window-*.json) || exit 1
+(
+  win_dir="$(mktemp -d)" || exit 1
+  trap 'rm -rf "$win_dir"' EXIT
+  i=0
+  for span in ${WINDOWS:-2026-12-22T10:00:00Z,2026-12-22T10:30:00Z 2026-12-22T10:30:00Z,2026-12-22T11:00:00Z}; do
+    i=$((i + 1))
+    w_start="${span%,*}"
+    w_end="${span#*,}"
+    [ -n "$w_start" ] && [ -n "$w_end" ] && [ "$w_start" != "$span" ] || exit 1
+    (set -o pipefail; gcloud logging read "resource.type=\"http_load_balancer\"
+      AND resource.labels.backend_service_name=\"${BACKEND:-BACKEND}\"
+      AND httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?\$\"
+      AND timestamp>=\"${w_start}\" AND timestamp<\"${w_end}\"" \
+      --project=quill-cloud-proxy --limit=100000 --format=json > "${win_dir}/window-${i}.json") || exit 1
+    (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "array")' "${win_dir}/window-${i}.json" >/dev/null) || exit 1
+  done
+  (set -o pipefail; jq -s '
+    if length == 0 or any(.[]; length >= 100000) then ("truncated window\n" | halt_error(1)) else add end
+    | [.[] | {s: .httpRequest.status, l: (.httpRequest.latency | rtrimstr("s") | tonumber), d: .jsonPayload.statusDetails}]
+    | length as $rows
+    | ([.[] | select(.s < 400 and .l < 1) | .l] | sort) as $quick
+    | {rows: $rows,
+       failed: [.[] | select(.s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
+       throttled: ([.[] | select(.s == 429)] | length),
+       slow: ([.[] | select(.l >= 1)] | length),
+       all: (10 * ($quick | length) + ([.[] | select(.s >= 400 or .l >= 1)] | length)),
+       quick_median_ms: (if ($quick | length) > 0 then ($quick[($quick | length) / 2 | floor] * 1000 | round) else null end)}' "${win_dir}"/window-*.json) || exit 1
+) || exit 1
 ```
 
 Only once no window reaches the limit are `failed`, `throttled`, and `slow`
@@ -946,14 +972,42 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
    `pending_packs.json` again by primary key `(workspace_id, lease_id, commit_version)`
    until each has `work_done_at` set, and confirms `tr_lease_quarantine` (via
    primary key `authorization_id`) is empty. Only then is no pack of the day
-   pending; any quarantined settle holds step 11 until resolved:
+   pending; any quarantined settle holds step 11 until resolved. When the
+   command exits 0, write down `wait_ended_at` (the UTC time the wait ended,
+   in the same format as `DAY_START`) as `T` for step 2:
 
    ```bash
    python3 - <<'PY' || exit 1
-   import json, re, subprocess
+   import datetime as dt, json, re, subprocess
 
    ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+   TS_RE = re.compile(
+       r"^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z$"
+   )
+   EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
    CHUNK = 50
+
+   def parse_ts_ns(raw: object) -> int | None:
+       if not isinstance(raw, str):
+           return None
+       m = TS_RE.fullmatch(raw)
+       if not m:
+           return None
+       date_part, time_part, frac = m.groups()
+       try:
+           base = dt.datetime.fromisoformat(f"{date_part}T{time_part}+00:00")
+       except ValueError:
+           return None
+       if base.year < 1970:
+           return None
+       delta = base - EPOCH
+       return (delta.days * 86400 + delta.seconds) * 1_000_000_000 + int((frac or "").ljust(9, "0"), 10)
+
+   def ceil_utc(ns: int) -> str:
+       secs, rem = divmod(ns, 1_000_000_000)
+       if rem:
+           secs += 1
+       return (EPOCH + dt.timedelta(seconds=secs)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
    def run_sql(sql: str) -> list[dict[str, object]]:
        out = subprocess.run(
@@ -980,6 +1034,7 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
        keys.append((ws, lease, ver))
 
    done: set[tuple[str, str, int]] = set()
+   max_done_ns = 0
    for i in range(0, len(keys), CHUNK):
        batch = keys[i : i + CHUNK]
        pred = " OR ".join(
@@ -991,7 +1046,13 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
            f"FROM tr_lease_winners WHERE {pred}"
        )
        for row in rows:
-           if row.get("work_done_at"):
+           done_at = row.get("work_done_at")
+           if done_at:
+               done_ns = parse_ts_ns(done_at)
+               if done_ns is None:
+                   raise SystemExit(f"unreadable work_done_at: {done_at!r}")
+               if done_ns > max_done_ns:
+                   max_done_ns = done_ns
                done.add((str(row["workspace_id"]), str(row["lease_id"]), int(str(row["commit_version"]))))
 
    still_pending = [list(k) for k in keys if k not in done]
@@ -999,40 +1060,96 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
        "SELECT authorization_id, reason, quarantined_at "
        "FROM tr_lease_quarantine ORDER BY authorization_id LIMIT 100"
    )
+   now = dt.datetime.now(dt.timezone.utc)
+   now_delta = now - EPOCH
+   now_ns = (now_delta.days * 86400 + now_delta.seconds) * 1_000_000_000 + now.microsecond * 1000
+   wait_ended_at = None if (still_pending or quarantined) else ceil_utc(max(now_ns, max_done_ns))
    print(json.dumps({
        "checked": len(keys),
        "still_pending": len(still_pending),
        "pending_sample": still_pending[:10],
        "quarantined": len(quarantined),
        "quarantined_sample": quarantined[:10],
+       "wait_ended_at": wait_ended_at,
    }, indent=2))
    raise SystemExit(1 if (still_pending or quarantined) else 0)
    PY
    ```
 
-2. After step 1's wait finishes, read every finished winner pack whose work
-   finished at or after `DAY_START`, with no upper bound, from
-   `tr_lease_winners` via index `tr_lease_winners_by_work` (paged in order of
-   `(work_done_at, workspace_id, lease_id, commit_version)`). Because a pack
-   does not record when it was won, a settle won just before the day's end
-   can finish its work after the day's end; reading with no upper bound after
-   step 1's wait checks winners from just before or after the day as well,
-   which costs nothing and leaves none of the day's out. Any second winner for
-   the same authorization, in any pack and whatever the two origins are, is a
-   fault that is never overwritten. Then read every settle winner's row and
-   every authorization in `apart.txt` by primary key from
-   `tr_gateway_authorization` in bounded batches of 500:
+2. After step 1's wait finishes and you record `T`, read every finished winner
+   pack with `work_done_at >= DAY_START - 120s AND work_done_at <= T` from
+   `tr_lease_winners` via index `tr_lease_winners_by_work` (in keyset pages
+   ordered by `(work_done_at, workspace_id, lease_id, commit_version)`). `T`
+   bounds the read so the paging loop terminates even while new packs go on
+   finishing, and every one of the day's own winners already finished before
+   `T` (step 1). The read starts two minutes before `DAY_START` so that it has
+   every settle of the early band below: a winner's work is done after its
+   settle was acked, and the second minute is for clocks that differ.
+   Integrity checks run over every winner read up to `T`,
+   including winners from just before or after the day: any second winner for
+   the same authorization in any pack (whatever the two origins are), any
+   settle winner with no readable `work.acked`, any missing row, any wrong
+   mark or unsettled marked row, any `edge` origin, any row origin not
+   matching the pack origin, and any unmarked row carrying `settle_origins`
+   are faults. Counts use only the day's settles, decided by each settle
+   winner's `acked` time (`work.acked` in the pack: when Pub/Sub acknowledged
+   the settle's full record, which comes before the edge compares the settle;
+   every settle winner carries it): the day's settles are those with
+   `DAY_START <= acked < DAY_END`. Settles acked within 60 seconds before
+   `DAY_END` (`DAY_END - 60s <= acked < DAY_END`) may be compared after the
+   day ends, and settles acked within 60 seconds before `DAY_START`
+   (`DAY_START - 60s <= acked < DAY_START`) may be compared within it; both
+   bands are printed apart by origin (`late_band`, `early_band`) and for
+   unmarked settles (`unmarked_late_band`, `unmarked_early_band`). Then read
+   every settle winner's row and every authorization in `apart.txt` by primary
+   key from `tr_gateway_authorization` in bounded batches of 500:
 
    ```bash
-   DAY_START=2026-12-23T00:00:00Z python3 - <<'PY' || exit 1
-   import json, os, re, subprocess
+   DAY_START=2026-12-23T00:00:00Z DAY_END=2026-12-24T00:00:00Z T=2026-12-24T00:15:00Z python3 - <<'PY' || exit 1
+   import datetime as dt, json, os, re, subprocess
    from collections import Counter
 
    ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-   TS_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z$")
+   TS_RE = re.compile(
+       r"^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?Z$"
+   )
+   EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+   DAY_NS = 86_400 * 1_000_000_000
+   BAND_NS = 60 * 1_000_000_000
+
+   def parse_ts_ns(raw: object) -> int | None:
+       if not isinstance(raw, str):
+           return None
+       m = TS_RE.fullmatch(raw)
+       if not m:
+           return None
+       date_part, time_part, frac = m.groups()
+       try:
+           base = dt.datetime.fromisoformat(f"{date_part}T{time_part}+00:00")
+       except ValueError:
+           return None
+       if base.year < 1970:
+           return None
+       delta = base - EPOCH
+       return (delta.days * 86400 + delta.seconds) * 1_000_000_000 + int((frac or "").ljust(9, "0"), 10)
+
    DAY_START = os.environ["DAY_START"]
-   if not TS_RE.fullmatch(DAY_START):
+   DAY_END = os.environ["DAY_END"]
+   T = os.environ["T"]
+   day_start_ns = parse_ts_ns(DAY_START)
+   day_end_ns = parse_ts_ns(DAY_END)
+   t_ns = parse_ts_ns(T)
+   if day_start_ns is None:
        raise SystemExit(f"invalid DAY_START: {DAY_START!r}")
+   if day_end_ns is None or day_end_ns - day_start_ns != DAY_NS:
+       raise SystemExit(f"invalid DAY_END (must be DAY_START + 24h): {DAY_END!r}")
+   if t_ns is None or t_ns < day_end_ns:
+       raise SystemExit(f"invalid T (must be UTC at or after DAY_END): {T!r}")
+   early_start_ns = day_start_ns - BAND_NS
+   READ_START = (
+       dt.datetime.fromisoformat(DAY_START.replace("Z", "+00:00")) - dt.timedelta(seconds=120)
+   ).strftime("%Y-%m-%dT%H:%M:%SZ")
+   late_start_ns = day_end_ns - BAND_NS
    PAGE = 200
    CHUNK = 500
 
@@ -1052,16 +1169,20 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
        return [dict(zip(cols, row, strict=True)) for row in data["rows"]]
 
    seen_winners: dict[str, tuple[str, str]] = {}
-   winners: dict[str, str] = {}
+   winners: dict[str, tuple[str, int | None]] = {}
    problems: list[str] = []
    cursor: tuple[str, str, str, int] | None = None
    while True:
        if cursor is None:
-           where = f"work_done_at >= TIMESTAMP '{DAY_START}'"
+           where = (
+               f"work_done_at >= TIMESTAMP '{READ_START}' "
+               f"AND work_done_at <= TIMESTAMP '{T}'"
+           )
        else:
            at, ws, lease, ver = cursor
            where = (
                f"work_done_at >= TIMESTAMP '{at}' "
+               f"AND work_done_at <= TIMESTAMP '{T}' "
                f"AND (work_done_at > TIMESTAMP '{at}' OR workspace_id > '{ws}' "
                f"OR (workspace_id = '{ws}' AND (lease_id > '{lease}' "
                f"OR (lease_id = '{lease}' AND commit_version > {ver}))))"
@@ -1081,7 +1202,8 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
                if not ID_RE.fullmatch(aid):
                    raise SystemExit(f"invalid authorization_id in pack: {aid!r}")
                kind = str(w.get("kind") or "")
-               origin = str((w.get("work") or {}).get("origin") or "")
+               work = w.get("work") if isinstance(w.get("work"), dict) else {}
+               origin = str(work.get("origin") or "")
                if aid in seen_winners:
                    first_kind, first_origin = seen_winners[aid]
                    problems.append(
@@ -1091,7 +1213,11 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
                    continue
                seen_winners[aid] = (kind, origin)
                if kind == "settle":
-                   winners[aid] = origin
+                   acked_raw = work.get("acked")
+                   acked_ns = parse_ts_ns(acked_raw)
+                   if acked_ns is None:
+                       problems.append(f"{aid}: settle winner missing or unreadable acked ({acked_raw!r})")
+                   winners[aid] = (origin, acked_ns)
        if len(rows) < PAGE:
            break
        last = rows[-1]
@@ -1099,7 +1225,7 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
        ws_val = str(last["workspace_id"])
        lease_val = str(last["lease_id"])
        ver_val = int(str(last["commit_version"]))
-       if not TS_RE.fullmatch(at_val) or not ID_RE.fullmatch(ws_val) or not ID_RE.fullmatch(lease_val):
+       if parse_ts_ns(at_val) is None or not ID_RE.fullmatch(ws_val) or not ID_RE.fullmatch(lease_val):
            raise SystemExit(f"invalid cursor row: {(at_val, ws_val, lease_val, ver_val)!r}")
        cursor = (at_val, ws_val, lease_val, ver_val)
 
@@ -1123,8 +1249,13 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
            auth_rows[str(row["authorization_id"])] = row
 
    marked_by_origin: Counter[str] = Counter()
+   late_band: Counter[str] = Counter()
+   early_band: Counter[str] = Counter()
    unmarked_winners = 0
-   for aid, pack_origin in sorted(winners.items()):
+   unmarked_late_band = 0
+   unmarked_early_band = 0
+   out_of_day_winners = 0
+   for aid, (pack_origin, acked_ns) in sorted(winners.items()):
        row = auth_rows.get(aid)
        if row is None:
            problems.append(f"{aid}: missing authorization row")
@@ -1141,11 +1272,28 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
                problems.append(f"{aid}: unexpected edge origin during step 10 ({origins})")
            if not pack_origin or origins[0] != pack_origin:
                problems.append(f"{aid}: row origin {origins[0]!r} != pack origin {pack_origin!r}")
-           marked_by_origin[str(origins[0])] += 1
+           if acked_ns is not None:
+               origin_key = str(origins[0])
+               if day_start_ns <= acked_ns < day_end_ns:
+                   marked_by_origin[origin_key] += 1
+                   if acked_ns >= late_start_ns:
+                       late_band[origin_key] += 1
+               else:
+                   out_of_day_winners += 1
+                   if early_start_ns <= acked_ns < day_start_ns:
+                       early_band[origin_key] += 1
        else:
-           unmarked_winners += 1
            if origins:
                problems.append(f"{aid}: unmarked row carries settle_origins {origins}")
+           if acked_ns is not None:
+               if day_start_ns <= acked_ns < day_end_ns:
+                   unmarked_winners += 1
+                   if acked_ns >= late_start_ns:
+                       unmarked_late_band += 1
+               else:
+                   out_of_day_winners += 1
+                   if early_start_ns <= acked_ns < day_start_ns:
+                       unmarked_early_band += 1
 
    apart_summary: Counter[tuple[str, str, str]] = Counter()
    for aid in apart_ids:
@@ -1159,7 +1307,12 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
 
    print(json.dumps({
        "marked_winners_by_origin": dict(sorted(marked_by_origin.items())),
+       "late_band": dict(sorted(late_band.items())),
+       "early_band": dict(sorted(early_band.items())),
        "unmarked_winners": unmarked_winners,
+       "unmarked_late_band": unmarked_late_band,
+       "unmarked_early_band": unmarked_early_band,
+       "out_of_day_winners": out_of_day_winners,
        "apart_rows": {":".join(k): v for k, v in sorted(apart_summary.items())},
        "problems": problems[:20],
        "problem_count": len(problems),
@@ -1193,22 +1346,36 @@ and every Spanner read uses `--priority=low` on a named index or primary key:
    ' edge_wires.log) || exit 1
    ```
 
-   Reconcile `marked_winners_by_origin` and `unmarked_winners` from step 2
-   against `comparison_day.py`'s `ends`, `apart_rows`, and the edge's `wires`:
+   Reconcile `marked_winners_by_origin`, `late_band`, `early_band`, and
+   `unmarked_winners` (with `unmarked_late_band` and `unmarked_early_band`)
+   from step 2 against `comparison_day.py`'s `ends`, `apart_rows`, and the
+   edge's `wires`:
    - `problem_count` must be `0` (no authorization has a second winner in any
-     pack, every marked winner has a matching winning origin in
-     `settle_origins[0]`, never `edge`, and every unmarked row keeps no
-     origin).
-   - Marked winners with winning origin `async_v1` must be accounted for by
+     pack read up to `T`, every settle winner has a readable `work.acked`,
+     every marked winner has a matching winning origin in `settle_origins[0]`,
+     never `edge`, and every unmarked row keeps no origin).
+   - Counts from step 2 include only the day's settles
+     (`DAY_START <= acked < DAY_END`), so next-day settles read before `T` are
+     checked for integrity without entering the day's counts. For each count,
+     the reconciliation holds when the day's count less its late band is at
+     most the edge's count, and the edge's count is at most the day's count
+     plus the early band
+     (`day_count - late_band <= edge_count <= day_count + early_band`).
+   - Marked winners with winning origin `async_v1`
+     (`marked_winners_by_origin["async_v1"]`, bounded by
+     `late_band["async_v1"]` and `early_band["async_v1"]`) must reconcile with
      `comparison_day.py`'s `same` count plus marked `async_v1` settles the edge
      passed through (`passed.*`, such as expired tickets) or counted apart
      (`apart_rows`).
-   - Every other marked winner (`older`, `sync`, `drain`) must be accounted for
-     by its winning origin on its row and by the edge's pass-through counts
-     (`wires` for `older` and `sync`, and the settle drain for `drain`).
-   - Unmarked winners (`lease_mark IS NULL`, `settle_origins IS NULL`) are
-     accounted for apart by why the edge passed them through
-     (`passed.not_marked` and other `passed.*` or non-`async_v1` wires).
+   - Every other marked winner (`older`, `sync`, `drain`) must reconcile by
+     its winning origin on its row and the edge's pass-through counts
+     (`wires` for `older` and `sync`, and the settle drain for `drain`),
+     bounded by its own `late_band` and `early_band`.
+   - Unmarked winners (`lease_mark IS NULL`, `settle_origins IS NULL`,
+     `unmarked_winners` bounded by `unmarked_late_band` and
+     `unmarked_early_band`) must reconcile with why the edge passed them
+     through (`passed.not_marked` and other `passed.*` or non-`async_v1`
+     wires).
 
 Only once both `comparison_day.py` exits 0 and the marked-winner origin
 reconciliation holds go on to step 11 (`TR_FASTPATH_EDGE_SETTLE_WORKSPACES` and
@@ -1247,47 +1414,54 @@ That is all that is done in a hurry, and it leaves two things as they were:
   "Backfilling `lease_id` and running the lease census", "1. The old-writer wait"):
 
   ```bash
-  : > traffic.txt
-  for region in us-central1 us-east4 europe-west4 southamerica-east1; do
-    (set -o pipefail; gcloud run services describe trusted-router --region="$region" --project=quill-cloud-proxy --format='value(status.traffic)' > "traffic-${region}.txt") || exit 1
-    test -s "traffic-${region}.txt" || exit 1
-    awk -v r="$region" '{print r, $0}' "traffic-${region}.txt" >> traffic.txt || exit 1
-  done
-  (set -o pipefail; gcloud auth print-access-token > token.txt) || exit 1
-  test -s token.txt || exit 1
-  token="$(tr -d '\r\n' < token.txt)" || exit 1
-  test -n "$token" || exit 1
-  start_time="$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
-  end_time="$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
-  : > instance_pages.jsonl
-  page_token=""
-  while :; do
-    page_args=()
-    if [ -n "$page_token" ]; then
-      page_args=(--data-urlencode "pageToken=${page_token}")
-    fi
-    (set -o pipefail; curl -fsS -G -H "Authorization: Bearer ${token}" \
-      https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
-      --data-urlencode 'filter=resource.type="cloud_run_revision" AND resource.labels.service_name="trusted-router" AND metric.type="run.googleapis.com/container/instance_count"' \
-      --data-urlencode "interval.startTime=${start_time}" \
-      --data-urlencode "interval.endTime=${end_time}" \
-      --data-urlencode 'aggregation.alignmentPeriod=60s' \
-      --data-urlencode 'aggregation.perSeriesAligner=ALIGN_MAX' \
-      --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
-      --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
-      --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
-      ${page_args[@]+"${page_args[@]}"} > page.json) || exit 1
-    (set -o pipefail; jq -c '.' page.json >> instance_pages.jsonl) || exit 1
-    page_token="$(jq -r '.nextPageToken // empty' page.json)" || exit 1
-    [ -n "$page_token" ] || break
-  done
-  cat traffic.txt
-  (set -o pipefail; jq -s '[.[].timeSeries[]? | {region: .resource.labels.location, revision: .resource.labels.revision_name, latest_instances: (.points[0].value.int64Value | tonumber)}]' instance_pages.jsonl) || exit 1
+  (
+    umask 077
+    work="$(mktemp -d)" || exit 1
+    trap 'rm -rf "$work"' EXIT
+    : > "$work/traffic.txt"
+    for region in us-central1 us-east4 europe-west4 southamerica-east1; do
+      (set -o pipefail; gcloud run services describe trusted-router --region="$region" --project=quill-cloud-proxy --format='value(status.traffic)' > "$work/traffic-${region}.txt") || exit 1
+      test -s "$work/traffic-${region}.txt" || exit 1
+      awk -v r="$region" '{print r, $0}' "$work/traffic-${region}.txt" >> "$work/traffic.txt" || exit 1
+    done
+    (set -o pipefail; gcloud auth print-access-token > "$work/token.txt") || exit 1
+    test -s "$work/token.txt" || exit 1
+    token="$(tr -d '\r\n' < "$work/token.txt")" || exit 1
+    test -n "$token" || exit 1
+    start_time="$(python3 -c 'import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
+    end_time="$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))')" || exit 1
+    : > "$work/instance_pages.jsonl"
+    page_token=""
+    while :; do
+      page_args=()
+      if [ -n "$page_token" ]; then
+        page_args=(--data-urlencode "pageToken=${page_token}")
+      fi
+      (set -o pipefail; curl -fsS -G -H "Authorization: Bearer ${token}" \
+        https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+        --data-urlencode 'filter=resource.type="cloud_run_revision" AND resource.labels.service_name="trusted-router" AND metric.type="run.googleapis.com/container/instance_count"' \
+        --data-urlencode "interval.startTime=${start_time}" \
+        --data-urlencode "interval.endTime=${end_time}" \
+        --data-urlencode 'aggregation.alignmentPeriod=60s' \
+        --data-urlencode 'aggregation.perSeriesAligner=ALIGN_MAX' \
+        --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
+        --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
+        --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
+        ${page_args[@]+"${page_args[@]}"} > "$work/page.json") || exit 1
+      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object")' "$work/page.json" >/dev/null) || exit 1
+      (set -o pipefail; jq -c '.' "$work/page.json" >> "$work/instance_pages.jsonl") || exit 1
+      page_token="$(jq -r '.nextPageToken // empty' "$work/page.json")" || exit 1
+      [ -n "$page_token" ] || break
+    done
+    cat "$work/traffic.txt"
+    (set -o pipefail; jq -s '[.[].timeSeries[]? | {region: .resource.labels.location, revision: .resource.labels.revision_name, latest_instances: (.points[0].value.int64Value | tonumber)}]' "$work/instance_pages.jsonl") || exit 1
+  ) || exit 1
   ```
 
-  A nonzero exit is a failed read. The Monitoring read follows `nextPageToken`
-  across every page until none remains so no earlier revision on a later page
-  is missed. Proceed only once `latest_instances` is `0`
+  A nonzero exit is a failed read. Each Monitoring page must exit 0 and carry
+  one JSON object (an empty body or any other JSON value fails the read before
+  any page is added). The Monitoring read follows `nextPageToken` across every
+  page until none remains so no earlier revision on a later page is missed. Proceed only once `latest_instances` is `0`
   (or no series remains) for every revision from before the
   `TR_FASTPATH_EDGE_SETTLES=false` deploy across all four regions, and every
   node's journal has

@@ -887,6 +887,38 @@ def test_edge_5xx_pairing_separates_cloud_run_passthrough_from_edge_and_balancer
     edge_no_trace = _edge_lb_log(503, trace=None, details="response_sent_by_backend")
     assert pairing.pair_edge_5xx([edge_no_trace], [cr_503]) == ([], [edge_no_trace], 0)
 
+    # K1: unreadable status, timing, or path on ANY Cloud Run entry with a
+    # trace voids that trace before filtering by path or revision.
+    v1_no_latency = request_log(
+        503, "/v1/internal/gateway/settle", trace=TRACE,
+        timestamp=outside_ts, latency=None,
+    )
+    v1_no_latency_cand = {k: v for k, v in v1_no_latency.items() if k != "resource"}
+    assert pairing.pair_edge_5xx([edge_502], [old_cr_502, v1_no_latency_cand]) == ([], [edge_502], 0)
+    assert pairing.pair_edge_5xx([edge_502], [old_cr_502, v1_no_latency]) == ([], [edge_502], 0)
+    v1_no_status = request_log(
+        503, "/v1/internal/gateway/settle", trace=TRACE,
+        revision="trusted-router-01999-old",
+        timestamp=outside_ts, latency="0.050s",
+    )
+    del v1_no_status["httpRequest"]["status"]
+    assert pairing.pair_edge_5xx([edge_502], [old_cr_502, v1_no_status]) == ([], [edge_502], 0)
+    # Readable /v1 entry does not void the trace, and non-Cloud-Run entries
+    # are passed over before the readability check.
+    v1_readable = {
+        k: v for k, v in request_log(
+            503, "/v1/internal/gateway/settle", trace=TRACE,
+            timestamp=outside_ts, latency="0.050s",
+        ).items()
+        if k != "resource"
+    }
+    assert pairing.pair_edge_5xx([edge_502], [old_cr_502, v1_readable]) == ([], [], 1)
+    non_cr_no_latency = {
+        **v1_no_latency,
+        "resource": {"type": "http_load_balancer", "labels": {}},
+    }
+    assert pairing.pair_edge_5xx([edge_502], [old_cr_502, non_cr_no_latency]) == ([], [], 1)
+
 
 def test_gate_passes_when_edge_settle_5xx_came_from_cloud_run(tmp_path: Path) -> None:
     """Both a designed candidate settle 503 and an older revision's settle 500
@@ -1265,13 +1297,17 @@ if 'resource.type="http_load_balancer"' in query:
 elif "billing.lease_headroom_unavailable" in query or "httpRequest.status=503" in query:
     print("[]")
 elif 'resource.type="cloud_run_revision"' in query and 'trace="' in query:
-    queried = set(re.findall(r'trace="projects/[^/]+/traces/([0-9a-fA-F]{32})"', query))
+    def _norm_trace(raw: str) -> str:
+        m = re.fullmatch(r"(projects/[^/]+/traces/)([0-9a-fA-F]{32})", raw)
+        return f"{m.group(1)}{m.group(2).lower()}" if m else raw
+
+    queried = {_norm_trace(t) for t in re.findall(r'trace="(projects/[^"/]+/traces/[0-9a-fA-F]{32})"', query)}
     with (stub_dir / "queried_traces.jsonl").open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(sorted(t.lower() for t in queried)) + "\n")
+        handle.write(json.dumps(sorted(queried)) + "\n")
     all_cr = json.loads((stub_dir / "cr.json").read_text(encoding="utf-8"))
     matched = [
         entry for entry in all_cr
-        if any(str(entry.get("trace") or "").lower().endswith(f"/traces/{t.lower()}") for t in queried)
+        if _norm_trace(str(entry.get("trace") or "")) in queried
     ]
     print(json.dumps(matched))
 else:
@@ -1298,7 +1334,21 @@ else:
         for line in (chunk_dir / "queried_traces.jsonl").read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    assert queried_chunks == [{OTHER_TRACE, THIRD_TRACE}, {TRACE}]
+    assert queried_chunks == [
+        {f"projects/quill-cloud-proxy/traces/{OTHER_TRACE}", f"projects/quill-cloud-proxy/traces/{THIRD_TRACE}"},
+        {f"projects/quill-cloud-proxy/traces/{TRACE}"},
+    ]
+    # K7: a query with the wrong project gets nothing from the chunk reader.
+    wrong_proj = subprocess.run(  # noqa: S603 - stub created by this test
+        [
+            str(stub / "gcloud"), "logging", "read",
+            f'resource.type="cloud_run_revision"\n(trace="projects/wrong-project/traces/{TRACE}")',
+        ],
+        capture_output=True, text=True, timeout=60,
+        env={**os.environ, "STUB_DIR": str(chunk_dir)},
+    )
+    assert wrong_proj.returncode == 0, wrong_proj.stderr
+    assert json.loads(wrong_proj.stdout) == []
 
     # A chunk read returning LINE_LIMIT entries fails closed (may be cut short). With a limit
     # of 2 the edge read of one entry is whole, and a chunk's limit is twice that: four.
@@ -1743,6 +1793,53 @@ def test_edge_pairing_sees_candidate_503s_from_candidate_and_overlap_reads(tmp_p
     )
     assert bad_status_res.returncode == 1, bad_status_res.stdout + bad_status_res.stderr
     assert "edge own: 1" in bad_status_res.stdout
+
+    # K1 end-to-end: an older revision's matching 502 on the edge entry's
+    # trace cannot excuse edge_502 when a candidate overlap read (triggered by
+    # a marked request on another trace spanning the cutoff) returns a
+    # same-trace /v1/internal/gateway/settle 503 with missing latency.
+    k1_dir = tmp_path / "k1_v1_overlap_missing_latency"
+    k1_dir.mkdir()
+    post_v1_no_latency = {
+        k: v for k, v in request_log(
+            503, "/v1/internal/gateway/settle", trace=TRACE, latency=None,
+        ).items()
+        if k != "resource"
+    }
+    post_v1_no_latency["insertId"] = "post-v1-no-lat"
+    k1_res = _run_cutoff_relative_edge_gate(
+        k1_dir,
+        edge=[(-10_000_000, edge_502_rel)],
+        edge_cr=[(10_000_000, old_cr_502_rel)],
+        requests=[],
+        later_requests=[(-5_000_000, other_cand_503)],
+        lines=[(-2_000_000, _settle_frontdoor_failed_line_entry(OTHER_TRACE))],
+        overlap=[(20_000_000, post_v1_no_latency)],
+    )
+    assert k1_res.returncode == 1, k1_res.stdout + k1_res.stderr
+    assert "edge own: 1" in k1_res.stdout
+
+    # Control: when that same /v1/internal/gateway/settle 503 has readable
+    # latency and status, the edge 502 still pairs with old_cr_502 and passes.
+    k1_ok_dir = tmp_path / "k1_v1_overlap_readable"
+    k1_ok_dir.mkdir()
+    post_v1_readable = {
+        k: v for k, v in request_log(
+            503, "/v1/internal/gateway/settle", trace=TRACE, latency="0.040s",
+        ).items()
+        if k != "resource"
+    }
+    post_v1_readable["insertId"] = "post-v1-ok"
+    k1_ok_res = _run_cutoff_relative_edge_gate(
+        k1_ok_dir,
+        edge=[(-10_000_000, edge_502_rel)],
+        edge_cr=[(10_000_000, old_cr_502_rel)],
+        requests=[],
+        later_requests=[(-5_000_000, other_cand_503)],
+        lines=[(-2_000_000, _settle_frontdoor_failed_line_entry(OTHER_TRACE))],
+        overlap=[(20_000_000, post_v1_readable)],
+    )
+    assert k1_ok_res.returncode == 0, k1_ok_res.stdout + k1_ok_res.stderr
 
 
 def test_union_counts_an_entry_that_two_reads_returned_once() -> None:

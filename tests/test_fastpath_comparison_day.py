@@ -1083,7 +1083,10 @@ def test_the_runbooks_counted_day_of_settles_is_held_whole() -> None:
     assert "tr_lease_quarantine" in pending_wait_block
     assert "--priority=low" in pending_wait_block
     assert "tr_lease_winners@{FORCE_INDEX=tr_lease_winners_by_work}" in reconcile_block
-    assert "DAY_END" not in reconcile_block
+    assert "work_done_at <= TIMESTAMP '{T}'" in reconcile_block
+    assert "work_done_at < TIMESTAMP '{DAY_END}'" not in reconcile_block
+    assert "work_done_at <= TIMESTAMP '{DAY_END}'" not in reconcile_block
+    assert "late_band" in reconcile_block and "early_band" in reconcile_block
     assert "FROM tr_gateway_authorization WHERE authorization_id IN (" in reconcile_block
     assert "settle_origins" in reconcile_block
     assert "--priority=low" in reconcile_block
@@ -1226,73 +1229,166 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         if re.search(r"(^|\s)\|\s*[a-zA-Z]", shell_part):
             assert "(set -o pipefail;" in shell_part, block
 
-    # R2 + R13: hourly query checks truncation against 100,000, fails when
-    # truncated, and the split-window block combines underlying quick-success
-    # latencies from all windows together (not per-window medians).
+    # R2 + R13 + K2: hourly query checks truncation against 100,000, fails when
+    # truncated, and the split-window block uses a fresh mktemp -d directory
+    # per backend and hour and combines underlying quick-success latencies from
+    # that directory's windows only (not per-window medians).
     hourly_block = next(b for b in step5_blocks if "--limit=100000" in b)
     split_block = next(b for b in step5_blocks if "window-*.json" in b)
     assert "truncated: ($rows >= 100000)" in hourly_block
     assert "not from the windows' individual medians" in flat_step5
-    if shutil.which("jq"):
-        jq_dir = tmp_path / "hourly_ok"
-        jq_dir.mkdir()
-        jq_bin = jq_dir / "bin"
-        jq_bin.mkdir()
-        (jq_bin / "gcloud").write_text(
-            "#!/usr/bin/env bash\n"
-            'printf \'[{"httpRequest":{"status":200,"latency":"0.100s"},"jsonPayload":{"statusDetails":"response_sent_by_backend"}}]\\n\'\n',
-            encoding="utf-8",
-        )
-        (jq_bin / "gcloud").chmod(0o755)
-        ok_hour = subprocess.run(  # noqa: S603
-            [bash, "-c", hourly_block],
-            cwd=jq_dir,
-            env={**os.environ, "PATH": f"{jq_bin}:{os.environ['PATH']}"},
-            capture_output=True, text=True, check=False,
-        )
-        assert ok_hour.returncode == 0, ok_hour.stderr
-        parsed_hour = json.loads(ok_hour.stdout)
-        assert parsed_hour["rows"] == 1 and parsed_hour["truncated"] is False
+    assert shutil.which("jq"), "jq is required to test the runbook commands"
+    jq_dir = tmp_path / "hourly_ok"
+    jq_dir.mkdir()
+    jq_bin = jq_dir / "bin"
+    jq_bin.mkdir()
+    (jq_bin / "gcloud").write_text(
+        "#!/usr/bin/env bash\n"
+        'printf \'[{"httpRequest":{"status":200,"latency":"0.100s"},"jsonPayload":{"statusDetails":"response_sent_by_backend"}}]\\n\'\n',
+        encoding="utf-8",
+    )
+    (jq_bin / "gcloud").chmod(0o755)
+    ok_hour = subprocess.run(  # noqa: S603
+        [bash, "-c", hourly_block],
+        cwd=jq_dir,
+        env={**os.environ, "PATH": f"{jq_bin}:{os.environ['PATH']}"},
+        capture_output=True, text=True, check=False,
+    )
+    assert ok_hour.returncode == 0, ok_hour.stderr
+    parsed_hour = json.loads(ok_hour.stdout)
+    assert parsed_hour["rows"] == 1 and parsed_hour["truncated"] is False
 
-        trunc_hour = subprocess.run(  # noqa: S603
-            [bash, "-c", hourly_block.replace(">= 100000", ">= 1")],
-            cwd=jq_dir,
-            env={**os.environ, "PATH": f"{jq_bin}:{os.environ['PATH']}"},
-            capture_output=True, text=True, check=False,
-        )
-        assert trunc_hour.returncode != 0
+    trunc_hour = subprocess.run(  # noqa: S603
+        [bash, "-c", hourly_block.replace(">= 100000", ">= 1")],
+        cwd=jq_dir,
+        env={**os.environ, "PATH": f"{jq_bin}:{os.environ['PATH']}"},
+        capture_output=True, text=True, check=False,
+    )
+    assert trunc_hour.returncode != 0
 
-        # R13: two windows whose per-window medians are 20 ms and 500 ms (avg
-        # 260 ms), while combined quick-success latencies [10, 20, 30, 500] ms
-        # have median 30 ms and slow fraction 2/42.
-        split_dir = tmp_path / "split_windows"
-        split_dir.mkdir()
-        (split_dir / "window-1.json").write_text(json.dumps([
+    # K2 + R13: run two backends in the SAME working directory where the first
+    # needs 3 windows (with heavy slow outliers in window-3) and the second
+    # needs 2 windows whose per-window medians are 20 ms and 500 ms (avg 260 ms)
+    # while its combined quick-success latencies [10, 20, 30, 500] ms have
+    # median 30 ms and slow fraction 2/42. The second's figures must come from
+    # its own two windows only.
+    split_dir = tmp_path / "split_windows"
+    split_dir.mkdir()
+    split_tmp = tmp_path / "split_tmp"
+    split_tmp.mkdir()
+    split_bin = split_dir / "bin"
+    split_bin.mkdir()
+    real_mktemp = shutil.which("mktemp")
+    assert real_mktemp, "mktemp is required"
+    split_mktemp_log = tmp_path / "split_mktemp.log"
+    (split_bin / "mktemp").write_text(
+        f"#!/usr/bin/env bash\n"
+        f'd="$({real_mktemp} -d "${{TMPDIR:?}}/work.XXXXXX")" || exit 1\n'
+        'printf \'%s\\n\' "$d" >> "${MKTEMP_LOG:?}"\n'
+        'printf \'%s\\n\' "$d"\n',
+        encoding="utf-8",
+    )
+    (split_bin / "mktemp").chmod(0o755)
+    split_fixtures = {
+        ("tr-fastpath-edge-backend", "2026-12-22T10:00:00Z", "2026-12-22T10:20:00Z"): [
+            {"httpRequest": {"status": 200, "latency": "0.010s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
+        ],
+        ("tr-fastpath-edge-backend", "2026-12-22T10:20:00Z", "2026-12-22T10:40:00Z"): [
+            {"httpRequest": {"status": 200, "latency": "0.020s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
+        ],
+        ("tr-fastpath-edge-backend", "2026-12-22T10:40:00Z", "2026-12-22T11:00:00Z"): [
+            *({"httpRequest": {"status": 200, "latency": "0.900s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}} for _ in range(5)),
+            *({"httpRequest": {"status": 200, "latency": "1.500s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}} for _ in range(10)),
+        ],
+        ("trusted-router-control-terminal-c1-backend", "2026-12-22T10:00:00Z", "2026-12-22T10:30:00Z"): [
             {"httpRequest": {"status": 200, "latency": "0.010s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
             {"httpRequest": {"status": 200, "latency": "0.020s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
             {"httpRequest": {"status": 200, "latency": "0.030s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
-        ]), encoding="utf-8")
-        (split_dir / "window-2.json").write_text(json.dumps([
+        ],
+        ("trusted-router-control-terminal-c1-backend", "2026-12-22T10:30:00Z", "2026-12-22T11:00:00Z"): [
             {"httpRequest": {"status": 200, "latency": "0.500s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
             {"httpRequest": {"status": 200, "latency": "1.200s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
             {"httpRequest": {"status": 200, "latency": "1.500s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
-        ]), encoding="utf-8")
-        combined = subprocess.run(  # noqa: S603
-            [bash, "-c", split_block],
-            cwd=split_dir, capture_output=True, text=True, check=False,
-        )
-        assert combined.returncode == 0, combined.stderr
-        comb_out = json.loads(combined.stdout)
-        assert comb_out["rows"] == 6
-        assert comb_out["quick_median_ms"] == 30
-        assert comb_out["slow"] == 2
-        assert comb_out["all"] == 42
-        # Any individual window reaching the limit fails closed.
-        trunc_split = subprocess.run(  # noqa: S603
-            [bash, "-c", split_block.replace(">= 100000", ">= 3")],
-            cwd=split_dir, capture_output=True, text=True, check=False,
-        )
-        assert trunc_split.returncode != 0
+        ],
+    }
+    split_data_path = tmp_path / "split_fixtures.json"
+    split_data_path.write_text(
+        json.dumps({"|".join(k): v for k, v in split_fixtures.items()}),
+        encoding="utf-8",
+    )
+    (split_bin / "gcloud").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, re, sys\n"
+        "query = sys.argv[3]\n"
+        "assert 'httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?$\"' in query, query\n"
+        "backend = re.search(r'backend_service_name=\"([^\"]+)\"', query).group(1)\n"
+        "start = re.search(r'timestamp>=\"([^\"]+)\"', query).group(1)\n"
+        "end = re.search(r'timestamp<\"([^\"]+)\"', query).group(1)\n"
+        "fixtures = json.loads(open(os.environ['SPLIT_FIXTURES'], encoding='utf-8').read())\n"
+        "print(json.dumps(fixtures[f'{backend}|{start}|{end}']))\n",
+        encoding="utf-8",
+    )
+    (split_bin / "gcloud").chmod(0o755)
+    split_base_env = {
+        **os.environ,
+        "PATH": f"{split_bin}:{os.environ['PATH']}",
+        "TMPDIR": str(split_tmp),
+        "MKTEMP_LOG": str(split_mktemp_log),
+        "SPLIT_FIXTURES": str(split_data_path),
+    }
+
+    b1_res = subprocess.run(  # noqa: S603
+        [bash, "-c", split_block],
+        cwd=split_dir,
+        env={
+            **split_base_env,
+            "BACKEND": "tr-fastpath-edge-backend",
+            "WINDOWS": "2026-12-22T10:00:00Z,2026-12-22T10:20:00Z 2026-12-22T10:20:00Z,2026-12-22T10:40:00Z 2026-12-22T10:40:00Z,2026-12-22T11:00:00Z",
+        },
+        capture_output=True, text=True, check=False,
+    )
+    assert b1_res.returncode == 0, b1_res.stdout + b1_res.stderr
+    b1_out = json.loads(b1_res.stdout)
+    assert b1_out["rows"] == 17
+    assert b1_out["quick_median_ms"] == 900
+    assert b1_out["slow"] == 10
+    assert b1_out["all"] == 80
+
+    b2_res = subprocess.run(  # noqa: S603
+        [bash, "-c", split_block],
+        cwd=split_dir,
+        env={
+            **split_base_env,
+            "BACKEND": "trusted-router-control-terminal-c1-backend",
+            "WINDOWS": "2026-12-22T10:00:00Z,2026-12-22T10:30:00Z 2026-12-22T10:30:00Z,2026-12-22T11:00:00Z",
+        },
+        capture_output=True, text=True, check=False,
+    )
+    assert b2_res.returncode == 0, b2_res.stdout + b2_res.stderr
+    comb_out = json.loads(b2_res.stdout)
+    assert comb_out["rows"] == 6
+    assert comb_out["quick_median_ms"] == 30
+    assert comb_out["slow"] == 2
+    assert comb_out["all"] == 42
+    assert [p.name for p in split_dir.iterdir()] == ["bin"]
+    assert list(split_tmp.iterdir()) == []
+    split_dirs_made = split_mktemp_log.read_text(encoding="utf-8").splitlines()
+    assert len(split_dirs_made) == 2 and len(set(split_dirs_made)) == 2
+    assert all(not Path(d).exists() for d in split_dirs_made)
+    assert "mktemp -d" in split_block
+
+    # Any individual window reaching the limit fails closed.
+    trunc_split = subprocess.run(  # noqa: S603
+        [bash, "-c", split_block.replace(">= 100000", ">= 3")],
+        cwd=split_dir,
+        env={
+            **split_base_env,
+            "BACKEND": "trusted-router-control-terminal-c1-backend",
+            "WINDOWS": "2026-12-22T10:00:00Z,2026-12-22T10:30:00Z 2026-12-22T10:30:00Z,2026-12-22T11:00:00Z",
+        },
+        capture_output=True, text=True, check=False,
+    )
+    assert trunc_split.returncode != 0
 
     # R7: execute pending-pack snapshot and primary-key wait across > 1,000 rows
     # (spanning 3 pages of 500) so a pack hidden behind 1,000 newer packs is
@@ -1367,15 +1463,19 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     wait_out = json.loads(wait_not_done.stdout)
     assert wait_out["checked"] == 1050 and wait_out["still_pending"] == 1
     assert wait_out["pending_sample"] == [["ws-0001049", "lease-made-up", 1050]]
+    assert wait_out["wait_ended_at"] is None
 
-    # Once the 1,050th pack has work_done_at set and quarantine is empty, wait exits 0.
+    # Once the 1,050th pack has work_done_at set and quarantine is empty, wait
+    # exits 0 and prints wait_ended_at in the same UTC format as DAY_START.
     pend_state.write_text(json.dumps({"pending": all_pending, "done_count": 1050, "quarantine": []}), encoding="utf-8")
     wait_done = subprocess.run(  # noqa: S603
         [bash, "-c", pending_wait_block],
         cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
     )
     assert wait_done.returncode == 0, wait_done.stdout + wait_done.stderr
-    assert json.loads(wait_done.stdout)["still_pending"] == 0
+    wait_done_out = json.loads(wait_done.stdout)
+    assert wait_done_out["still_pending"] == 0
+    assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", str(wait_done_out["wait_ended_at"]))
 
     # Any quarantined settle still holds step 11 (exits 1).
     pend_state.write_text(
@@ -1386,11 +1486,24 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         [bash, "-c", pending_wait_block],
         cwd=pend_dir, env=pend_env, capture_output=True, text=True, check=False,
     )
-    assert wait_quar.returncode == 1 and json.loads(wait_quar.stdout)["quarantined"] == 1
+    wait_quar_out = json.loads(wait_quar.stdout)
+    assert wait_quar.returncode == 1 and wait_quar_out["quarantined"] == 1
+    assert wait_quar_out["wait_ended_at"] is None
 
-    # R5 + R8 + R9: execute the runbook's reconciliation block against stub
-    # gcloud for a clean day including a 23:59:59 winner finishing at 00:00:01
-    # (no upper bound on work_done_at), bad origins, and duplicate winners.
+    # R5 + R8 + R9 + K3 + K4: runbook text states T bounds the read, why every
+    # winner of the day finished before T, how acked splits day counts and
+    # late_band/early_band, and the band inequality.
+    assert "DAY_START <= acked < DAY_END" in flat_step5
+    assert "day_count - late_band <= edge_count <= day_count + early_band" in flat_step5
+    assert "bounds the read" in flat_step5
+    assert "finished before `T`" in flat_step5
+
+    # Execute the runbook's reconciliation block against stub gcloud for a clean
+    # day with: in-day winners, a 23:59:59 winner finishing at 00:00:01 (in-day
+    # and in late_band), an early-band winner acked 30 s before DAY_START, ten
+    # genuine next-day winners read before T (integrity-checked, excluded from
+    # day counts), a refund winner without acked, bad origins, missing acked,
+    # and duplicate winners.
     rec_dir = tmp_path / "reconcile"
     rec_dir.mkdir()
     (rec_dir / "apart.txt").write_text("gwa-apart-1\n", encoding="utf-8")
@@ -1410,18 +1523,32 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         encoding="utf-8",
     )
     (rec_bin / "gcloud").chmod(0o755)
+    early_band_pack = json.dumps({
+        "v": 1,
+        "winners": [
+            {"a": "gwa-early-band", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-22T23:59:30Z"}},
+        ],
+    })
     clean_pack = json.dumps({
         "v": 1,
         "winners": [
-            {"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1"}},
-            {"a": "gwa-marked-2", "kind": "settle", "work": {"origin": "older"}},
-            {"a": "gwa-unmarked-1", "kind": "settle", "work": {"origin": "async_v1"}},
+            {"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}},
+            {"a": "gwa-marked-2", "kind": "settle", "work": {"origin": "older", "acked": "2026-12-23T00:59:59Z"}},
+            {"a": "gwa-unmarked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}},
+            {"a": "gwa-refund-1", "kind": "refund", "work": {}},
         ],
     })
-    post_midnight_pack = json.dumps({
+    late_band_pack = json.dumps({
         "v": 1,
         "winners": [
-            {"a": "gwa-after-midnight", "kind": "settle", "work": {"origin": "async_v1"}},
+            {"a": "gwa-after-midnight", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T23:59:59Z"}},
+        ],
+    })
+    next_day_pack = json.dumps({
+        "v": 1,
+        "winners": [
+            {"a": f"gwa-next-day-{n}", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-24T00:01:00Z"}}
+            for n in range(1, 11)
         ],
     })
     clean_data = {
@@ -1431,9 +1558,12 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
                 {"name": "work_done_at"}, {"name": "pack_json"},
             ]}},
             "rows": [
-                ["ws-made-up", "lease-1", "1", "2026-12-23T01:00:00Z", clean_pack],
-                # R8: settle won at 23:59:59 whose work finished at 00:00:01.
-                ["ws-made-up", "lease-1", "2", "2026-12-24T00:00:01Z", post_midnight_pack],
+                ["ws-made-up", "lease-1", "1", "2026-12-23T00:00:02Z", early_band_pack],
+                ["ws-made-up", "lease-1", "2", "2026-12-23T01:00:00Z", clean_pack],
+                # R8 + K3: settle acked at 23:59:59 whose work finished at 00:00:01.
+                ["ws-made-up", "lease-1", "3", "2026-12-24T00:00:01Z", late_band_pack],
+                # K3: ten genuine next-day winners read before T.
+                ["ws-made-up", "lease-1", "4", "2026-12-24T00:02:00Z", next_day_pack],
             ],
         },
         "auths": {
@@ -1442,10 +1572,15 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
                 {"name": "finalization_outcome"}, {"name": "settle_origins"},
             ]}},
             "rows": [
+                ["gwa-early-band", "settle", True, "settled", ["async_v1"]],
                 ["gwa-marked-1", "settle", True, "settled", ["async_v1"]],
                 ["gwa-marked-2", "settle", True, "settled", ["older"]],
                 ["gwa-unmarked-1", None, True, "settled", None],
                 ["gwa-after-midnight", "settle", True, "settled", ["async_v1"]],
+                *(
+                    [f"gwa-next-day-{n}", "settle", True, "settled", ["async_v1"]]
+                    for n in range(1, 11)
+                ),
                 ["gwa-apart-1", "settle", True, "settled", ["sync"]],
             ],
         },
@@ -1465,17 +1600,58 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     )
     assert ok_rec.returncode == 0, ok_rec.stdout + ok_rec.stderr
     rec_out = json.loads(ok_rec.stdout)
+    # K3: ten next-day winners read before T and the early-band winner do NOT
+    # enter marked_winners_by_origin; the 23:59:59 settle IS in late_band, and
+    # the 23:59:30 pre-day settle IS in early_band.
     assert rec_out["marked_winners_by_origin"] == {"async_v1": 2, "older": 1}
+    assert rec_out["late_band"] == {"async_v1": 1}
+    assert rec_out["early_band"] == {"async_v1": 1}
     assert rec_out["unmarked_winners"] == 1
+    assert rec_out["unmarked_late_band"] == 0
+    assert rec_out["unmarked_early_band"] == 0
+    assert rec_out["out_of_day_winners"] == 11
     assert rec_out["problem_count"] == 0
-    # R8: verify the SQL query has no upper bound on work_done_at.
+    # K4: verify SQL query bounds work_done_at by [DAY_START - 120s, T], not DAY_END.
     pack_sql = rec_sql_log.read_text(encoding="utf-8").splitlines()[0]
-    assert "work_done_at >= TIMESTAMP '2026-12-23T00:00:00Z'" in pack_sql
-    assert "work_done_at <" not in pack_sql
+    assert "work_done_at >= TIMESTAMP '2026-12-22T23:58:00Z'" in pack_sql
+    assert "work_done_at <= TIMESTAMP '2026-12-24T00:15:00Z'" in pack_sql
+    assert "work_done_at < TIMESTAMP '2026-12-24T00:00:00Z'" not in pack_sql
+
+    # K3 integrity preservation: a fault on a next-day winner read before T is
+    # still caught even though next-day winners do not enter day counts.
+    bad_next_day = json.loads(json.dumps(clean_data))
+    bad_next_day["auths"]["rows"][5][4] = ["edge"]
+    rec_data.write_text(json.dumps(bad_next_day), encoding="utf-8")
+    bad_next_res = subprocess.run(  # noqa: S603
+        [bash, "-c", reconcile_block],
+        cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
+    )
+    assert bad_next_res.returncode == 1
+    assert json.loads(bad_next_res.stdout)["problem_count"] == 2
+
+    # K3: a settle winner with no acked (or unreadable acked) is a problem.
+    for bad_acked in ("MISSING", None, "not-a-timestamp", "0001-01-01T00:00:00Z"):
+        missing_acked = json.loads(json.dumps(clean_data))
+        work_obj: dict[str, object] = {"origin": "async_v1"}
+        if bad_acked != "MISSING":
+            work_obj["acked"] = bad_acked
+        missing_acked["packs"]["rows"][2][4] = json.dumps({
+            "v": 1,
+            "winners": [{"a": "gwa-after-midnight", "kind": "settle", "work": work_obj}],
+        })
+        rec_data.write_text(json.dumps(missing_acked), encoding="utf-8")
+        miss_res = subprocess.run(  # noqa: S603
+            [bash, "-c", reconcile_block],
+            cwd=rec_dir, env=rec_env, capture_output=True, text=True, check=False,
+        )
+        assert miss_res.returncode == 1, bad_acked
+        miss_out = json.loads(miss_res.stdout)
+        assert miss_out["problem_count"] == 1, (bad_acked, miss_out)
+        assert any("acked" in p for p in miss_out["problems"]), (bad_acked, miss_out)
 
     # A marked winner with missing settle_origins or unexpected "edge" origin fails.
     bad_data = json.loads(json.dumps(clean_data))
-    bad_data["auths"]["rows"][0][4] = ["edge"]
+    bad_data["auths"]["rows"][1][4] = ["edge"]
     rec_data.write_text(json.dumps(bad_data), encoding="utf-8")
     bad_rec = subprocess.run(  # noqa: S603
         [bash, "-c", reconcile_block],
@@ -1490,10 +1666,10 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     dup_conflict = json.loads(json.dumps(clean_data))
     dup_conflict["packs"]["rows"] = [
         ["ws-made-up", "lease-1", "1", "2026-12-23T01:00:00Z", json.dumps({
-            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "older"}}],
+            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "older", "acked": "2026-12-23T00:59:59Z"}}],
         })],
         ["ws-made-up", "lease-1", "2", "2026-12-23T01:05:00Z", json.dumps({
-            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1"}}],
+            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}}],
         })],
     ]
     rec_data.write_text(json.dumps(dup_conflict), encoding="utf-8")
@@ -1510,10 +1686,10 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     dup_same = json.loads(json.dumps(clean_data))
     dup_same["packs"]["rows"] = [
         ["ws-made-up", "lease-1", "1", "2026-12-23T01:00:00Z", json.dumps({
-            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1"}}],
+            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}}],
         })],
         ["ws-made-up", "lease-1", "2", "2026-12-23T01:05:00Z", json.dumps({
-            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1"}}],
+            "v": 1, "winners": [{"a": "gwa-marked-1", "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-23T00:59:59Z"}}],
         })],
     ]
     rec_data.write_text(json.dumps(dup_same), encoding="utf-8")
@@ -1526,63 +1702,280 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert dup_same_out["problem_count"] == 1
     assert any("duplicate winner" in p for p in dup_same_out["problems"])
 
-    # R11 / Finding 11: Monitoring reads follow nextPageToken across pages and
-    # include series from every page (both rollback check and ceiling check).
+    # K4: moving-database paging test. Seed 450 rows in [DAY_START, T] (440
+    # in-day + 10 next-day up to T, including a row right at T) and add 200 new
+    # rows after T between every two page reads; the loop must terminate in 3
+    # pages with all 450 rows up to T and none after T.
+    k4_dir = tmp_path / "k4_moving_db"
+    k4_dir.mkdir()
+    k4_bin = k4_dir / "bin"
+    k4_bin.mkdir()
+    base_ts = dt.datetime(2026, 12, 23, 1, 0, 0, tzinfo=dt.UTC)
+    t_str = "2026-12-24T00:15:00Z"
+    initial_rows: list[list[object]] = []
+    k4_auths: dict[str, list[object]] = {}
+    for idx in range(440):
+        done_ts = (base_ts + dt.timedelta(seconds=idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        acked_ts = (base_ts + dt.timedelta(seconds=idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        aid = f"gwa-k4-day-{idx:04d}"
+        pack = json.dumps({"v": 1, "winners": [{"a": aid, "kind": "settle", "work": {"origin": "async_v1", "acked": acked_ts}}]})
+        initial_rows.append([f"ws-{idx:04d}", "lease-k4", idx + 1, done_ts, pack])
+        k4_auths[aid] = [aid, "settle", True, "settled", ["async_v1"]]
+    for idx in range(10):
+        done_ts = t_str if idx == 9 else f"2026-12-24T00:14:{idx:02d}Z"
+        aid = f"gwa-k4-pre-t-{idx:04d}"
+        pack = json.dumps({"v": 1, "winners": [{"a": aid, "kind": "settle", "work": {"origin": "async_v1", "acked": "2026-12-24T00:05:00Z"}}]})
+        initial_rows.append([f"ws-t-{idx:04d}", "lease-k4", idx + 1, done_ts, pack])
+        k4_auths[aid] = [aid, "settle", True, "settled", ["async_v1"]]
+    # An early-band settle whose work was done before DAY_START is read and
+    # counted in its band; a pack done before the read's start is not read.
+    for aid, done_ts, acked_ts in (
+        ("gwa-k4-early-band", "2026-12-22T23:59:31Z", "2026-12-22T23:59:30Z"),
+        ("gwa-k4-before-read", "2026-12-22T23:57:59Z", "2026-12-22T23:57:58Z"),
+    ):
+        pack = json.dumps({"v": 1, "winners": [{"a": aid, "kind": "settle", "work": {"origin": "async_v1", "acked": acked_ts}}]})
+        initial_rows.append(["ws-k4-edge", "lease-k4", len(initial_rows) + 1, done_ts, pack])
+        k4_auths[aid] = [aid, "settle", True, "settled", ["async_v1"]]
+    k4_state_path = k4_dir / "state.json"
+    k4_state_path.write_text(
+        json.dumps({"rows": initial_rows, "auths": k4_auths, "page_calls": 0, "added_after_t": 0, "seen_auth_ids": []}),
+        encoding="utf-8",
+    )
+    (k4_bin / "gcloud").write_text(
+        "#!/usr/bin/env python3\n"
+        "import datetime as dt, json, os, re, sys\n"
+        "sql = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--sql='))\n"
+        "state_path = os.environ['K4_STATE']\n"
+        "state = json.loads(open(state_path, encoding='utf-8').read())\n"
+        "if 'tr_lease_winners' in sql:\n"
+        "    state['page_calls'] += 1\n"
+        "    if state['page_calls'] > 10:\n"
+        "        raise SystemExit('unbounded pagination did not terminate')\n"
+        "    limit = int(re.search(r'LIMIT (\\d+)', sql).group(1))\n"
+        "    m_ge = re.search(r\"work_done_at >= TIMESTAMP '([^']+)'\", sql)\n"
+        "    m_le = re.search(r\"work_done_at <= TIMESTAMP '([^']+)'\", sql)\n"
+        "    m_gt = re.search(r\"work_done_at > TIMESTAMP '([^']+)' OR workspace_id > '([^']+)'\", sql)\n"
+        "    rows = list(state['rows'])\n"
+        "    rows.sort(key=lambda r: (r[3], r[0], r[1], int(r[2])))\n"
+        "    if m_ge:\n"
+        "        rows = [r for r in rows if r[3] >= m_ge.group(1)]\n"
+        "    if m_le:\n"
+        "        rows = [r for r in rows if r[3] <= m_le.group(1)]\n"
+        "    if m_gt:\n"
+        "        at = m_gt.group(1)\n"
+        "        ws = m_gt.group(2)\n"
+        "        lease = re.search(r\"lease_id > '([^']+)'\", sql).group(1)\n"
+        "        ver = int(re.search(r'commit_version > (\\d+)', sql).group(1))\n"
+        "        rows = [r for r in rows if (r[3], r[0], r[1], int(r[2])) > (at, ws, lease, ver)]\n"
+        "    page = rows[:limit]\n"
+        "    # Add 200 new packs after T between successive page reads.\n"
+        "    base_after = dt.datetime(2026, 12, 24, 0, 15, 1, tzinfo=dt.UTC) + dt.timedelta(seconds=state['added_after_t'])\n"
+        "    for j in range(200):\n"
+        "        n = state['added_after_t'] + j\n"
+        "        ts = (base_after + dt.timedelta(seconds=j)).strftime('%Y-%m-%dT%H:%M:%SZ')\n"
+        "        aid = f'gwa-after-t-{n:05d}'\n"
+        "        pack = json.dumps({'v': 1, 'winners': [{'a': aid, 'kind': 'settle', 'work': {'origin': 'async_v1', 'acked': ts}}]})\n"
+        "        state['rows'].append([f'ws-post-{n:05d}', 'lease-post', n + 1, ts, pack])\n"
+        "        state['auths'][aid] = [aid, 'settle', True, 'settled', ['async_v1']]\n"
+        "    state['added_after_t'] += 200\n"
+        "    open(state_path, 'w', encoding='utf-8').write(json.dumps(state))\n"
+        "    print(json.dumps({'metadata': {'rowType': {'fields': ["
+        "{'name': 'workspace_id'}, {'name': 'lease_id'}, {'name': 'commit_version'}, {'name': 'work_done_at'}, {'name': 'pack_json'}"
+        "]}}, 'rows': [[r[0], r[1], str(r[2]), r[3], r[4]] for r in page]}))\n"
+        "else:\n"
+        "    asked = re.findall(r\"'([^']+)'\", sql.split('IN (', 1)[1])\n"
+        "    state['seen_auth_ids'].extend(asked)\n"
+        "    open(state_path, 'w', encoding='utf-8').write(json.dumps(state))\n"
+        "    rows = [state['auths'][aid] for aid in asked if aid in state['auths']]\n"
+        "    print(json.dumps({'metadata': {'rowType': {'fields': ["
+        "{'name': 'authorization_id'}, {'name': 'lease_mark'}, {'name': 'settled'}, {'name': 'finalization_outcome'}, {'name': 'settle_origins'}"
+        "]}}, 'rows': rows}))\n",
+        encoding="utf-8",
+    )
+    (k4_bin / "gcloud").chmod(0o755)
+    k4_res = subprocess.run(  # noqa: S603
+        [bash, "-c", reconcile_block],
+        cwd=k4_dir,
+        env={**os.environ, "PATH": f"{k4_bin}:{os.environ['PATH']}", "K4_STATE": str(k4_state_path)},
+        capture_output=True, text=True, check=False,
+    )
+    assert k4_res.returncode == 0, k4_res.stdout + k4_res.stderr
+    k4_out = json.loads(k4_res.stdout)
+    k4_final_state = json.loads(k4_state_path.read_text(encoding="utf-8"))
+    assert k4_final_state["page_calls"] == 3
+    assert k4_out["marked_winners_by_origin"] == {"async_v1": 440}
+    assert k4_out["out_of_day_winners"] == 11
+    assert k4_out["early_band"] == {"async_v1": 1}
+    assert k4_out["problem_count"] == 0
+    assert len(k4_final_state["seen_auth_ids"]) == 451
+    assert "gwa-k4-early-band" in k4_final_state["seen_auth_ids"]
+    assert "gwa-k4-before-read" not in k4_final_state["seen_auth_ids"]
+    assert "gwa-k4-pre-t-0009" in k4_final_state["seen_auth_ids"]
+    assert not any(aid.startswith("gwa-after-t-") for aid in k4_final_state["seen_auth_ids"])
+
+    # R11 / Finding 11 + K5 + K6: Monitoring reads follow nextPageToken across
+    # pages, keep the access token only inside a private temp dir (umask 077,
+    # mktemp -d, cleaned up on EXIT), never write token.txt in cwd, and reject
+    # any page whose body is not one JSON object (empty body, [], multiple).
     ceiling_block = next(b for b in step5_blocks if "backend_request_count" in b)
     rollback_block = next(b for b in step6_blocks if "instance_count" in b)
-    if shutil.which("jq"):
-        mon_dir = tmp_path / "monitoring_pages"
-        mon_dir.mkdir()
-        mon_bin = mon_dir / "bin"
-        mon_bin.mkdir()
-        (mon_bin / "gcloud").write_text(
-            "#!/usr/bin/env bash\n"
-            'if [ "$1" = "auth" ]; then echo "stub-token"; exit 0; fi\n'
-            'if [ "$1" = "run" ]; then echo "100% trusted-router-02000-new"; exit 0; fi\n'
-            "exit 1\n",
-            encoding="utf-8",
-        )
-        (mon_bin / "gcloud").chmod(0o755)
-        (mon_bin / "curl").write_text(
-            "#!/usr/bin/env python3\n"
-            "import json, sys\n"
-            "args = ' '.join(sys.argv[1:])\n"
-            "is_page2 = 'pageToken=tok-page-2' in args\n"
-            "if 'instance_count' in args:\n"
-            "    if not is_page2:\n"
-            "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'trusted-router-02000-new'}}, 'points': [{'value': {'int64Value': '2'}}]}], 'nextPageToken': 'tok-page-2'}))\n"
-            "    else:\n"
-            "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'europe-west4', 'revision_name': 'trusted-router-01999-old'}}, 'points': [{'value': {'int64Value': '3'}}]}]}))\n"
-            "else:\n"
-            "    if not is_page2:\n"
-            "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '7500'}}]}], 'nextPageToken': 'tok-page-2'}))\n"
-            "    else:\n"
-            "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '1200'}}]}]}))\n",
-            encoding="utf-8",
-        )
-        (mon_bin / "curl").chmod(0o755)
-        mon_env = {**os.environ, "PATH": f"{mon_bin}:{os.environ['PATH']}"}
+    mon_dir = tmp_path / "monitoring_pages"
+    mon_dir.mkdir()
+    mon_tmp = tmp_path / "monitoring_tmp"
+    mon_tmp.mkdir()
+    mon_bin = tmp_path / "monitoring_bin"
+    mon_bin.mkdir()
+    mon_mktemp_log = tmp_path / "monitoring_mktemp.log"
+    (mon_bin / "mktemp").write_text(
+        f"#!/usr/bin/env bash\n"
+        f'd="$({real_mktemp} -d "${{TMPDIR:?}}/work.XXXXXX")" || exit 1\n'
+        'printf \'%s\\n\' "$d" >> "${MKTEMP_LOG:?}"\n'
+        'printf \'%s\\n\' "$d"\n',
+        encoding="utf-8",
+    )
+    (mon_bin / "mktemp").chmod(0o755)
+    (mon_bin / "gcloud").write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "auth" ]; then echo "stub-token"; exit 0; fi\n'
+        'if [ "$1" = "run" ]; then echo "100% trusted-router-02000-new"; exit 0; fi\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    (mon_bin / "gcloud").chmod(0o755)
+    (mon_bin / "curl").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, stat, sys\n"
+        "from pathlib import Path\n"
+        "cwd = Path.cwd()\n"
+        "assert not (cwd / 'token.txt').exists(), 'token.txt must not be written in cwd'\n"
+        "tmp_root = Path(os.environ['TMPDIR'])\n"
+        "token_files = list(tmp_root.glob('*/token.txt'))\n"
+        "assert len(token_files) == 1, token_files\n"
+        "tok_file = token_files[0]\n"
+        "assert stat.S_IMODE(tok_file.parent.stat().st_mode) == 0o700\n"
+        "assert stat.S_IMODE(tok_file.stat().st_mode) == 0o600\n"
+        "args = ' '.join(sys.argv[1:])\n"
+        "is_page2 = 'pageToken=tok-page-2' in args\n"
+        "if 'instance_count' in args:\n"
+        "    if not is_page2:\n"
+        "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'trusted-router-02000-new'}}, 'points': [{'value': {'int64Value': '2'}}]}], 'nextPageToken': 'tok-page-2'}))\n"
+        "    else:\n"
+        "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'europe-west4', 'revision_name': 'trusted-router-01999-old'}}, 'points': [{'value': {'int64Value': '3'}}]}]}))\n"
+        "else:\n"
+        "    if not is_page2:\n"
+        "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '7500'}}]}], 'nextPageToken': 'tok-page-2'}))\n"
+        "    else:\n"
+        "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '1200'}}]}]}))\n",
+        encoding="utf-8",
+    )
+    (mon_bin / "curl").chmod(0o755)
+    mon_env = {
+        **os.environ,
+        "PATH": f"{mon_bin}:{os.environ['PATH']}",
+        "TMPDIR": str(mon_tmp),
+        "MKTEMP_LOG": str(mon_mktemp_log),
+    }
 
-        rb_ok = subprocess.run(  # noqa: S603
-            [bash, "-c", rollback_block],
-            cwd=mon_dir, env=mon_env, capture_output=True, text=True, check=False,
-        )
-        assert rb_ok.returncode == 0, rb_ok.stdout + rb_ok.stderr
-        rb_json_start = rb_ok.stdout.index("[")
-        rb_series = json.loads(rb_ok.stdout[rb_json_start:])
-        assert rb_series == [
-            {"region": "us-central1", "revision": "trusted-router-02000-new", "latest_instances": 2},
-            {"region": "europe-west4", "revision": "trusted-router-01999-old", "latest_instances": 3},
-        ]
+    rb_ok = subprocess.run(  # noqa: S603
+        [bash, "-c", "umask 022\n" + rollback_block],
+        cwd=mon_dir, env=mon_env, capture_output=True, text=True, check=False,
+    )
+    assert rb_ok.returncode == 0, rb_ok.stdout + rb_ok.stderr
+    rb_json_start = rb_ok.stdout.index("[")
+    rb_series = json.loads(rb_ok.stdout[rb_json_start:])
+    assert rb_series == [
+        {"region": "us-central1", "revision": "trusted-router-02000-new", "latest_instances": 2},
+        {"region": "europe-west4", "revision": "trusted-router-01999-old", "latest_instances": 3},
+    ]
+    assert list(mon_dir.iterdir()) == []
+    assert list(mon_tmp.iterdir()) == []
 
-        ceil_ok = subprocess.run(  # noqa: S603
-            [bash, "-c", ceiling_block],
-            cwd=mon_dir, env=mon_env, capture_output=True, text=True, check=False,
-        )
-        assert ceil_ok.returncode == 0, ceil_ok.stdout + ceil_ok.stderr
-        # The highest count is on the first page: a read that kept only the
-        # last page would print 1200.
-        assert ceil_ok.stdout.strip() == "7500"
+    ceil_ok = subprocess.run(  # noqa: S603
+        [bash, "-c", "umask 022\n" + ceiling_block],
+        cwd=mon_dir, env=mon_env, capture_output=True, text=True, check=False,
+    )
+    assert ceil_ok.returncode == 0, ceil_ok.stdout + ceil_ok.stderr
+    # The highest count is on the first page: a read that kept only the
+    # last page would print 1200.
+    assert ceil_ok.stdout.strip() == "7500"
+    assert list(mon_dir.iterdir()) == []
+    assert list(mon_tmp.iterdir()) == []
+    mon_dirs_made = mon_mktemp_log.read_text(encoding="utf-8").splitlines()
+    assert len(mon_dirs_made) == 2 and all(not Path(d).exists() for d in mon_dirs_made)
+
+    # K5 + K6: empty body, [], or two JSON values on page 1 or page 2 must make
+    # both Monitoring reads exit 1, print nothing that looks like a result, and
+    # leave no token file in cwd or TMPDIR.
+    for block_name, block in (("ceiling", ceiling_block), ("rollback", rollback_block)):
+        for bad_label, curl_script in (
+            ("empty_page1", "#!/usr/bin/env bash\nexit 0\n"),
+            ("array_page1", "#!/usr/bin/env bash\nprintf '[]\\n'\nexit 0\n"),
+            ("two_objects_page1", "#!/usr/bin/env bash\nprintf '{}\\n{}\\n'\nexit 0\n"),
+            (
+                "empty_page2",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
+                "array_page2",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print('[]')\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n",
+            ),
+        ):
+            sub_cwd = tmp_path / f"k5_{block_name}_{bad_label}_cwd"
+            sub_tmp = tmp_path / f"k5_{block_name}_{bad_label}_tmp"
+            sub_bin = tmp_path / f"k5_{block_name}_{bad_label}_bin"
+            sub_mktemp_log = tmp_path / f"k5_{block_name}_{bad_label}_mktemp.log"
+            sub_cwd.mkdir()
+            sub_tmp.mkdir()
+            sub_bin.mkdir()
+            (sub_bin / "mktemp").write_text(
+                f"#!/usr/bin/env bash\n"
+                f'd="$({real_mktemp} -d "${{TMPDIR:?}}/work.XXXXXX")" || exit 1\n'
+                'printf \'%s\\n\' "$d" >> "${MKTEMP_LOG:?}"\n'
+                'printf \'%s\\n\' "$d"\n',
+                encoding="utf-8",
+            )
+            (sub_bin / "mktemp").chmod(0o755)
+            (sub_bin / "gcloud").write_text(
+                "#!/usr/bin/env bash\n"
+                'if [ "$1" = "auth" ]; then echo "stub-token"; exit 0; fi\n'
+                'if [ "$1" = "run" ]; then echo "100% trusted-router-02000-new"; exit 0; fi\n'
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            (sub_bin / "gcloud").chmod(0o755)
+            (sub_bin / "curl").write_text(curl_script, encoding="utf-8")
+            (sub_bin / "curl").chmod(0o755)
+            res = subprocess.run(  # noqa: S603
+                [bash, "-c", "umask 022\n" + block],
+                cwd=sub_cwd,
+                env={
+                    **os.environ,
+                    "PATH": f"{sub_bin}:{os.environ['PATH']}",
+                    "TMPDIR": str(sub_tmp),
+                    "MKTEMP_LOG": str(sub_mktemp_log),
+                },
+                capture_output=True, text=True, check=False,
+            )
+            assert res.returncode == 1, (block_name, bad_label, res.returncode, res.stdout, res.stderr)
+            assert res.stdout.strip() == "", (block_name, bad_label, res.stdout)
+            assert list(sub_cwd.iterdir()) == [], (block_name, bad_label, list(sub_cwd.iterdir()))
+            assert list(sub_tmp.iterdir()) == [], (block_name, bad_label, list(sub_tmp.iterdir()))
+            made_dirs = sub_mktemp_log.read_text(encoding="utf-8").splitlines()
+            assert len(made_dirs) == 1 and not Path(made_dirs[0]).exists()
+    for tok_block in (ceiling_block, rollback_block):
+        assert "umask 077" in tok_block
+        assert 'work="$(mktemp -d)"' in tok_block
+        assert "trap 'rm -rf \"$work\"' EXIT" in tok_block
+        assert 'type == "object"' in tok_block
 
     # R10 / Finding 10: every read block in Step 5 and Step 6 must exit nonzero
     # and print nothing that looks like a result when a read stub emits valid
@@ -1641,6 +2034,15 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     _run_failing_read(
         "hourly_gate",
         hourly_block,
+        gcloud_body=(
+            "#!/usr/bin/env bash\n"
+            'printf \'[{"httpRequest":{"status":200,"latency":"0.100s"},"jsonPayload":{"statusDetails":"response_sent_by_backend"}}]\\n\'\n'
+            "exit 1\n"
+        ),
+    )
+    _run_failing_read(
+        "split_window_gate",
+        split_block,
         gcloud_body=(
             "#!/usr/bin/env bash\n"
             'printf \'[{"httpRequest":{"status":200,"latency":"0.100s"},"jsonPayload":{"statusDetails":"response_sent_by_backend"}}]\\n\'\n'
