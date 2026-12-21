@@ -618,6 +618,29 @@ func readOne(r io.Reader, v any) error {
 	if _, err := d.Token(); !errors.Is(err, io.EOF) {
 		return errors.New("frontdoor: a body with more than one JSON value")
 	}
+	if c, ok := v.(interface{ checkBody([]byte) error }); ok {
+		return c.checkBody(body)
+	}
+	return nil
+}
+
+// checkBody refuses a settle body whose Endpoint is not a strict JSON string.
+// The decoder turns invalid UTF-8 and an unpaired surrogate into U+FFFD, which
+// FrontDoor.settle would then take as valid UTF-8, so the raw token is read
+// here: each key that the decoder takes for Endpoint, in any case.
+func (s *SettleOf) checkBody(body []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return err
+	}
+	for k, raw := range fields {
+		if !strings.EqualFold(k, "Endpoint") || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			continue
+		}
+		if _, err := record.DecodeStrictString(raw); err != nil {
+			return fmt.Errorf("frontdoor: settle endpoint: %w", err)
+		}
+	}
 	return nil
 }
 

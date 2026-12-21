@@ -626,7 +626,8 @@ type SettleOf struct {
 	// endpoint the catalog no longer lists, so the owner can check it against
 	// the endpoint its open hold's heartbeats named. Empty is allowed; any
 	// non-empty valid UTF-8 string within the wire body limit is accepted, and
-	// invalid UTF-8 is Invalid.
+	// invalid UTF-8 is Invalid. On /v1/settle a raw token that is not a strict
+	// JSON string is refused before it is decoded (checkBody).
 	Endpoint string `json:",omitempty"`
 }
 
@@ -822,18 +823,11 @@ func (f *FrontDoor) appendTerminal(ctx context.Context, env Envelope, req OwnerT
 		// names an endpoint the catalog no longer lists) is decided by its
 		// owner alone and never appended to the drain log, because the drain
 		// log does not carry Endpoint and neither adoption nor the auditor
-		// can check it against the hold's heartbeats. Consequence: such a
-		// hold whose owner never decides its settle ends as an unsettled hold
-		// ends (its reservation expires and it is refunded), so in that rare
-		// case a charge can be lost and never a wrong one taken. An
-		// authorization already decided (a settle retried after its lease
-		// closed) answers with that decision, as a refused append would, so
-		// the retries end; reading it decides nothing.
-		if d, err := f.cfg.Store.Disposition(ctx, env.Auth); err == nil && d.Outcome != "" && d.Outcome != string(Pending) {
-			if ans, ok := f.settledAs(d); ok {
-				return ans
-			}
-		}
+		// can check it against the hold's heartbeats. Consequence: a hold
+		// whose owner never decides its settle ends as its lease decides it
+		// without one (reaped at its last acknowledged heartbeat, or
+		// released), which its row reads as any marked row's, so in that rare
+		// case part of a charge can be lost and never a wrong one taken.
 		f.tally.failed(failedOwner)
 		return TerminalAnswer{Status: Failed}
 	}

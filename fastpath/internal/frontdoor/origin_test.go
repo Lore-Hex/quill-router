@@ -14,8 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"cloud.google.com/go/spanner"
-
 	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/owner"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/record"
@@ -789,30 +787,6 @@ func TestSettleEndpointNeverAppendsToDrainLog(t *testing.T) {
 				t.Fatalf("direct appendTerminal with Endpoint appended: %+v", f.store.appended)
 			}
 		}
-
-		// 5. An authorization already decided (its lease closed) answers that
-		// decision, still with no Append; a pending one or a failed read
-		// answers Failed.
-		{
-			_, sealed := envelope(t)
-			f := newDoor(t, 1)
-			f.owners.unreachable["node-b"] = true
-			sWith := settle(sealed)
-			sWith.Endpoint = "ep-b"
-			f.store.disposition = store.Disposition{Outcome: "released", Cost: spanner.NullInt64{Valid: true}, From: "closed"}
-			if got := f.door.Settle(ctx, sWith); got.Status != Settled || got.Outcome != "released" || len(f.store.appended) != 0 {
-				t.Fatalf("decided authorization with Endpoint: %+v appended=%d, want Settled released and 0", got, len(f.store.appended))
-			}
-			f.store.disposition = store.Disposition{Outcome: "pending", From: "nowhere"}
-			if got := f.door.Settle(ctx, sWith); got.Status != Failed || len(f.store.appended) != 0 {
-				t.Fatalf("pending authorization with Endpoint: %+v appended=%d, want Failed and 0", got, len(f.store.appended))
-			}
-			f.store.disposition = store.Disposition{Outcome: "settled", Cost: spanner.NullInt64{Int64: 55, Valid: true}, From: "record"}
-			f.store.failDisp = true
-			if got := f.door.Settle(ctx, sWith); got.Status != Failed || len(f.store.appended) != 0 {
-				t.Fatalf("failed disposition read with Endpoint: %+v appended=%d, want Failed and 0", got, len(f.store.appended))
-			}
-		}
 	})
 }
 
@@ -957,6 +931,63 @@ func TestSettleEndpointThroughPeerRelay(t *testing.T) {
 		sPlain := settle(sealed2)
 		if got := relayDoor.Settle(ctx, sPlain); got.Status != Recorded || len(relayStore.appended) != 1 {
 			t.Fatalf("peer-unreachable without Endpoint: %+v appended=%d, want Recorded and 1", got, len(relayStore.appended))
+		}
+	})
+}
+
+// TestSettleEndpointOverHTTPIsAStrictString checks that /v1/settle refuses an
+// Endpoint whose raw token is not a strict JSON string (invalid UTF-8 or an
+// unpaired surrogate, under any key the decoder takes for Endpoint) before
+// anything reaches the owner, and passes a valid 129-character endpoint and a
+// null one through.
+func TestSettleEndpointOverHTTPIsAStrictString(t *testing.T) {
+	bubble.Test(t, func(t *testing.T) {
+		ev := &events{}
+		stub := &fakeOwners{ev: ev, admitted: map[int64]OwnerAdmitted{}}
+		stub.terminal = OwnerTerminalAnswer{Status: Won, Kind: record.Settle, Charge: 55}
+		door, err := New(Config{
+			Enabled: everyWorkspace, Owners: stub, Store: &fakeStore{ev: ev}, Records: &fakeRecords{ev: ev},
+			Members: fakeMembers{owners("owner-a", "door-a")}, Key: key,
+			Shards: func(string) int64 { return 1 }, OwnerWait: time.Minute, PublishWait: time.Minute,
+			Self: "door-a",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := Handler(door, nil)
+		sealed := sealedAt(t, "owner-a", "lease-1", "gwa-1")
+		base := `{"Envelope":"` + sealed + `","Charge":55,"Full":"eyJmdWxsIjoicmVjb3JkIn0=","Money":"eyJjb3N0Ijo1NX0="`
+		post := func(body string) int {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodPost, "/v1/settle", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			return rec.Code
+		}
+		long := strings.Repeat("a", 128)
+		for name, body := range map[string]string{
+			"invalid byte":       base + `,"Endpoint":"` + long + "\xff" + `"}`,
+			"unpaired surrogate": base + `,"Endpoint":"ep-\ud800"}`,
+			"lower-case key":     base + `,"endpoint":"` + long + "\xff" + `"}`,
+			"later duplicate":    base + `,"Endpoint":"ep-b","endpoint":"ep-\udc00"}`,
+		} {
+			if got := post(body); got != http.StatusBadRequest {
+				t.Errorf("%s: status %d, want 400", name, got)
+			}
+		}
+		if len(stub.terminals) != 0 {
+			t.Fatalf("a refused body reached the owner: %+v", stub.terminals)
+		}
+		valid := long + "b"
+		if got := post(base + `,"Endpoint":"` + valid + `"}`); got != http.StatusOK {
+			t.Fatalf("129-character endpoint: status %d, want 200", got)
+		}
+		if got := post(base + `,"Endpoint":null}`); got != http.StatusOK {
+			t.Fatalf("null endpoint: status %d, want 200", got)
+		}
+		if len(stub.terminals) != 2 || stub.terminals[0].Endpoint != valid || stub.terminals[1].Endpoint != "" {
+			t.Fatalf("owner saw %+v, want the 129-character endpoint unchanged, then none", stub.terminals)
 		}
 	})
 }
