@@ -1246,11 +1246,12 @@ as it was read, and fails for a change to any of them until that is done.
    planned a second time it had applied a part of the first: what it applied was
    of main as main was then, and what it left is still to apply. Either way,
    once the removal has ended, see whether a run of main as it is now has
-   applied or waits, and if none has, the run that failed is started again as
-   `infra/README.md` says, and comes to the check then. A hand apply that
-   failed so is made again, with a new plan, when the run that has the lock
-   has ended. A lock that no apply holds any more is a state that no step here
-   names (2), and it is not forced from this text. With the plan shown, Compute
+   applied or waits, and if none has, what is done with the run that failed is
+   as `infra/README.md` says: where that text has it started again, it comes
+   to the check then. A hand apply that failed so is made again, with a new
+   plan, when the run that has the lock has ended. A lock that no apply holds
+   any more is a state that no step here names (2), and it is not forced from
+   this text. With the plan shown, Compute
    is asked once more for the machine's group, by the second list above, which
    prints its name, or nothing where an apply of this removal that failed has
    deleted it already, and the
