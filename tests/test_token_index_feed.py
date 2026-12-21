@@ -72,6 +72,14 @@ def test_feed_sets_no_cookie_so_the_cdn_can_cache_it(client, path):
     assert client.head(path).status_code == 200
 
 
+def test_days_without_a_value_are_left_out(client, monkeypatch):
+    published = {"start": "2026-01-01", "series": {"C": [None, 20.5, None, 22]}}
+    monkeypatch.setattr(feed, "_published", lambda: published)
+    data = client.get("/index/history.json?series=C").json()
+    assert data["first_available"] == "2026-01-02"
+    assert [row["date"] for row in data["closes"]] == ["2026-01-02", "2026-01-04"]
+
+
 def test_a_missed_refresh_is_flagged(client, monkeypatch):
     as_of = date.fromisoformat(AS_OF_ISO)
     monkeypatch.setattr(feed, "_today", lambda: as_of + timedelta(days=3))
@@ -119,6 +127,9 @@ def test_mcp_rejects_bad_calls_without_echo(client, name, arguments):
 
 
 def test_mcp_protocol_errors(client):
+    for arguments in ([], "", 0, False):
+        params = {"name": "get_token_index", "arguments": arguments}
+        assert rpc(client, "tools/call", params).json()["result"]["isError"] is True
     assert client.post("/mcp/index", content=b"{").status_code == 400
     assert client.post("/mcp/index", content=b"[" * 10_000).status_code == 400
     assert client.post("/mcp/index", content=b"x" * 20_000).status_code == 413

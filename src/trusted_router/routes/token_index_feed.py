@@ -117,13 +117,14 @@ def _handle(payload: Any) -> dict[str, Any] | None:
         if not isinstance(params, dict) or not isinstance(params.get("name"), str):
             return _error(request_id, -32602, "Invalid tool parameters")
         try:
-            data = _call_tool(params["name"], params.get("arguments") or {})
+            arguments = params.get("arguments")
+            data = _call_tool(params["name"], {} if arguments is None else arguments)
             result = {
                 "content": [{"type": "text", "text": json.dumps(data)}],
                 "structuredContent": data,
                 "isError": False,
             }
-        except (ValidationError, ValueError) as exc:
+        except ValueError as exc:
             # ValidationError embeds the submitted values; never echo them.
             message = (
                 "Invalid tool arguments; follow the tool schema"
@@ -153,7 +154,7 @@ def register_token_index_feed_routes(app: FastAPI) -> None:
             return JSONResponse(feed.history(args.series, args.start, args.end), headers=FEED_HEADERS)
         except ValueError as exc:
             detail = (
-                "Use series=ALL, AAA, A, B or C, and start and end as YYYY-MM-DD"
+                "Use only series (ALL, AAA, A, B or C), start and end (YYYY-MM-DD)"
                 if isinstance(exc, ValidationError)
                 else str(exc)
             )

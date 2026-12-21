@@ -64,21 +64,25 @@ def latest() -> dict[str, Any]:
 
 
 def history(series: Series, start: date | None = None, end: date | None = None) -> dict[str, Any]:
-    """Daily closes for one series, oldest first, both ends included. Raises ValueError on a reversed range."""
+    """Daily closes for one series, oldest first, both ends included, days without a value left out. Raises ValueError on a reversed range."""
     if start is not None and end is not None and start > end:
         raise ValueError("start must not be after end")
     data = _published()
     first = date.fromisoformat(data["start"])
     closes = []
+    first_available = None
     for offset, value in enumerate(data["series"][series]):
+        if value is None:
+            continue
         day = first + timedelta(days=offset)
-        if value is None or (start is not None and day < start) or (end is not None and day > end):
+        first_available = first_available or day.isoformat()
+        if (start is not None and day < start) or (end is not None and day > end):
             continue
         closes.append({"date": day.isoformat(), "value": value})
     return {
         **_envelope(),
         "series": series,
         "label": token_index.QUOTES[series]["label"],
-        "first_available": data["start"],
+        "first_available": first_available,
         "closes": closes,
     }
