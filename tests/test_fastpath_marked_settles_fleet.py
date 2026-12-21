@@ -403,17 +403,18 @@ def test_the_runbooks_live_flag_check_reads_the_flag_in_its_place(tmp_path: Path
               if _LIVE_CMDLINE_PREFIX in block]
     assert len(blocks) == 1, blocks
     command = _one_line(blocks[0])
-    assert command.startswith(f"{_LIVE_CMDLINE_PREFIX} | "), command
+    assert command.startswith(f"(set -o pipefail; {_LIVE_CMDLINE_PREFIX} | "), command
     # Nothing but the document's own spaces is taken off the line: a space that is not one, before
     # the command's name, is the first character of that name to the shell.
     for other_space in ("\u00a0", "\t", "\u2003"):
-        for changed in (blocks[0].replace("sudo cat", other_space + "sudo cat", 1), blocks[0][:-1] + other_space + "\n"):
+        for changed in (blocks[0].replace("(set -o", other_space + "(set -o", 1), blocks[0][:-1] + other_space + "\n"):
             with pytest.raises(AssertionError, match="plain spaces"):
                 _one_line(changed)
     # Arguments end at their NULs, and a line's end within one is made a carriage return
     # before the NULs are made lines' ends, so it ends no line of awk's.
-    assert command.startswith(f"{_LIVE_CMDLINE_PREFIX} | tr '\\n\\0' '\\r\\n' | awk '"), command
-    assert command.count(" | ") == 2
+    # It runs in a shell of its own with pipefail, so that a read which failed ends it nonzero.
+    assert command.startswith(f"(set -o pipefail; {_LIVE_CMDLINE_PREFIX} | tr '\\n\\0' '\\r\\n' | awk '"), command
+    assert command.endswith("')") and command.count(" | ") == 2 and command.count("(set ") == 1
     # The check's flags and place are the unit's.
     assert f'split("{" ".join("-" + name for name in VALUE_FLAGS)}", want, " ")' in command
     assert f"NR <= {2 * len(VALUE_FLAGS)} " in command and f"at == {2 * len(VALUE_FLAGS) + 2} " in command
@@ -463,12 +464,16 @@ def test_the_runbooks_live_flag_check_reads_the_flag_in_its_place(tmp_path: Path
         ("a line's end and a flag's name in a value before it",
          [*head[:2], "admission\n-address", *head[3:], flag, *tail], True, [flag]),
     ]
+    # A read that gives the unit's arguments and then fails: the line prints the flag and does not exit 0.
+    failing_command = command.replace(_LIVE_CMDLINE_PREFIX, '{ cat "$CMDLINE"; exit 7; }', 1)
+    cases += [("as the unit has it, from a read that then failed", [*head, flag, *tail], False, [flag])]
     for label, argv, passes, expected_lines in cases:
         cmdline = tmp_path / f"{len(list(tmp_path.iterdir()))}.cmdline"
         cmdline.write_bytes(b"".join(arg.encode("utf-8") + b"\0" for arg in argv))
         # Its output is read as the bytes that it wrote: read as text, a carriage return is a line's end.
         ran = subprocess.run(  # noqa: S603 - the runbook's own one-line live check on a temp cmdline
-            ["bash", "-c", check_command], capture_output=True, check=False,  # noqa: S607
+            ["bash", "-c", failing_command if "then failed" in label else check_command],  # noqa: S607
+            capture_output=True, check=False,
             env={"PATH": os.environ["PATH"], "CMDLINE": str(cmdline)},
         )
         printed = ran.stdout.decode("utf-8")
@@ -487,6 +492,8 @@ def test_the_runbooks_live_flag_check_reads_the_flag_in_its_place(tmp_path: Path
         "it prints every argument of the running command that has `write-settles` in it, and exits nonzero "
         "unless there is one, the bare `-write-settles`, in the place that the unit gives it: after the seven "
         "flags that the unit passes before it, each with its value",
+        "The line runs in a shell of its own with `pipefail`, so a read of the arguments that failed, also after "
+        "it gave some of them, makes it exit nonzero.",
         "An argument ends at its NUL, so a line's end within one is made a carriage return before the NULs are "
         "made lines' ends: it begins no argument of its own.",
         "A flag that takes a value takes the next argument whatever that is, so a `-write-settles` in another "

@@ -824,14 +824,16 @@ with, so no setting changes one that is open. Whom new marks go to is
    value):
 
    ```bash
-   sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\n\0' '\r\n' | awk 'BEGIN { split("-roles -address -region -database -project -key-secret -topics", want, " ") } NR % 2 == 0 && NR <= 14 && $0 != want[NR / 2] { bad = 1 } /write-settles/ { print; n++; at = NR; ok = ($0 == "-write-settles") } END { exit !(n == 1 && ok && at == 16 && !bad) }'
+   (set -o pipefail; sudo cat /proc/$(systemctl show fastpath -p MainPID --value)/cmdline | tr '\n\0' '\r\n' | awk 'BEGIN { split("-roles -address -region -database -project -key-secret -topics", want, " ") } NR % 2 == 0 && NR <= 14 && $0 != want[NR / 2] { bad = 1 } /write-settles/ { print; n++; at = NR; ok = ($0 == "-write-settles") } END { exit !(n == 1 && ok && at == 16 && !bad) }')
    ```
 
    A flag that takes a value takes the next argument whatever that is, so a
    `-write-settles` in another place can be a value that some flag took, and
    writes nothing. An argument ends at its NUL, so a line's end within one is
    made a carriage return before the NULs are made lines' ends: it begins no
-   argument of its own. `tests/test_fastpath_marked_settles_fleet.py` holds the
+   argument of its own. The line runs in a shell of its own with `pipefail`,
+   so a read of the arguments that failed, also after it gave some of them,
+   makes it exit nonzero. `tests/test_fastpath_marked_settles_fleet.py` holds the
    unit to the same lines, and the pinned release to reading them so.
 
 3. The routers of every region roll out with `TR_FASTPATH_MARKED_SETTLES` and
