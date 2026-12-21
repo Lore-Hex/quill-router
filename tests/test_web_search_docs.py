@@ -39,20 +39,27 @@ def test_web_search_docs_are_discoverable(client: TestClient) -> None:
     )
 
 
-def test_nimbleway_search_is_opt_in_and_disclosed(client: TestClient) -> None:
+def test_nimble_search_is_opt_in_and_disclosed(client: TestClient) -> None:
     page = BeautifulSoup(client.get("/docs/web-search").text, "html.parser")
-    section = page.select_one("h2#nimbleway").find_parent("section")
+    section = page.select_one("h2#nimble").find_parent("section")
+    assert section["id"] == "nimbleway"  # Existing deep links.
+    assert "Nimbleway" not in page.get_text()
     assert json.loads(section.select_one("pre code").get_text()) == {
         "type": "web_search",
-        "engine": "nimbleway",
+        "engine": "nimble",
     }
     assert "$0.001161" in section.get_text()
     assert "https://api.trustedrouter.com/v1" in section.get_text()
     assert "without switching engines" in section.get_text()
     for path in ("/docs", "/docs/llms.txt", "/docs/llms-full.txt"):
-        assert "/docs/web-search#nimbleway" in client.get(path).text
+        listing = client.get(path).text
+        assert "/docs/web-search#nimble" in listing
+        assert "/docs/web-search#nimbleway" not in listing
+        assert "Nimble Search Lite" in listing
+        assert "WebRouter by Nimble" in listing
+        assert "Nimbleway" not in listing
     vendors = client.get("/legal/subprocessors.json").json()["system_subprocessors"]
-    nimble = next(item for item in vendors if item["name"] == "Nimbleway (Nimble)")
+    nimble = next(item for item in vendors if item["name"] == "Nimble")
     assert "model-generated search query" in nimble["data_access"]
     assert "does not claim ZDR" in nimble["data_access"]
     assert nimble["policy_url"] == "https://www.nimbleway.com/privacy-policy"
@@ -73,11 +80,11 @@ def test_webrouter_is_distinct_from_direct_nimble_search(client: TestClient) -> 
     assert "uses its own credentials" in section.get_text()
     assert "web_search_providers" in section.get_text()
     assert "nimble_selection" in section.get_text()
-    assert section.select_one('a[href="#nimbleway"]')
+    assert section.select_one('a[href="#nimble"]')
     for path in ("/docs", "/docs/llms.txt", "/docs/llms-full.txt"):
         assert "/docs/web-search#webrouter" in client.get(path).text
     vendors = client.get("/legal/subprocessors.json").json()["system_subprocessors"]
-    nimble = next(item for item in vendors if item["name"] == "Nimbleway (Nimble)")
+    nimble = next(item for item in vendors if item["name"] == "Nimble")
     assert "WebRouter" in nimble["purpose"]
     assert "zero data retention (ZDR) for WebRouter" in nimble["data_access"]
     assert "downstream search providers" in nimble["data_access"]
