@@ -304,7 +304,13 @@ def _apply_draft(database):
     start = draft.with_name("sealed-start.sql")
     additions = [part.strip() for part in start.read_text().split(";") if part.strip()]
     assert len(additions) == 7 and all(part.startswith("ALTER TABLE tr_reservation ADD ") for part in additions)
-    database.update_ddl(statements + additions).result(timeout=120)
+    position = draft.with_name("sealed-position.sql")
+    assignments = [part.strip() for part in position.read_text().split(";") if part.strip()]
+    assert [sql.split(" (", 1)[0] for sql in assignments] == [
+        "CREATE TABLE tr_sealed_position",
+        "CREATE UNIQUE INDEX tr_sealed_position_by_ref ON tr_sealed_position",
+    ]
+    database.update_ddl(statements + additions + assignments).result(timeout=120)
     return database
 
 

@@ -9,14 +9,15 @@ again, runs every guard on the new plan and applies once more.
 The classifier is run on outputs shaped like Terraform's, with colour and
 without, whole and cut short. The apply step is run verbatim, with a fake
 terraform, a fake sleep and a fake python3 that records each guard and the
-plan it read (the classifier itself runs for real), and once with a tee that
-fails partway.
+plan that it stands before (the classifier itself runs for real), and once
+with a tee that fails partway.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -213,7 +214,7 @@ def log(*entry):
 
 if args == ["src/infra/tools/check_metric_propagation_failure.py"]:
     log("classify")
-    os.execv(sys.executable, [sys.executable, *args])
+    os.execv(sys.executable, [sys.executable, "-B", *args])
 if args == ["src/scripts/deploy/check_apply_is_of_main.py", "src", "example-owner/example-repository"]:
     # The one guard that reads no plan: it asks the checkout. The plan it
     # stands before is the last that was made.
@@ -261,7 +262,7 @@ def apply_step() -> dict[str, object]:
 
 def run_apply_step(
     tmp_path: Path, applies: list[tuple[str, str, int]], *, refuse: str = "", only_flags: bool = False,
-    tee_keeps: int | None = None,
+    tee_keeps: int | None = None, python: Path | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[list[object]]]:
     bash = shutil.which("bash")
     assert bash, "the apply step runs in bash"
@@ -270,25 +271,47 @@ def run_apply_step(
     bin_dir, state, runner_temp = tmp_path / "bin", tmp_path / "state", tmp_path / "runner-temp"
     for directory in (bin_dir, state, runner_temp):
         directory.mkdir()
-    # The job checks the repository out at src/; the classifier runs from it.
-    (tmp_path / "src").symlink_to(ROOT, target_is_directory=True)
+    # The job checks the repository out at src/; the classifier runs from it. What is at src/
+    # here is the two folders that the step names and no checkout: nothing that asked git there
+    # would be asking this repository.
+    (tmp_path / "src").mkdir()
+    for folder in ("infra", "scripts"):
+        (tmp_path / "src" / folder).symlink_to(ROOT / folder, target_is_directory=True)
+    assert sorted(entry.name for entry in (tmp_path / "src").iterdir()) == ["infra", "scripts"]
+    assert not (tmp_path / "src" / ".git").exists(), "what the step has at src/ is a checkout"
     fakes = [("terraform", FAKE_TERRAFORM), ("python3", FAKE_PYTHON), ("sleep", FAKE_SLEEP)]
     if tee_keeps is not None:
         fakes.append(("tee", FAKE_TEE))
     for name, source in fakes:
         (tmp_path / f"fake_{name}.py").write_text(source, encoding="utf-8")
         wrapper = bin_dir / name
-        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{tmp_path / f"fake_{name}.py"}" "$@"\n')
+        # No bytecode beside an interpreter's own files, from a stand-in or from what it starts.
+        # The two paths are quoted for the shell that reads the stand-in: a folder's name can have
+        # anything in it, and a `$` there would be read as a variable's.
+        wrapper.write_text(
+            f'#!/bin/sh\nexec {shlex.quote(str(python or sys.executable))} -B '
+            f'{shlex.quote(str(tmp_path / f"fake_{name}.py"))} "$@"\n')
         wrapper.chmod(0o700)
     script = tmp_path / "apply.sh"
     script.write_text(str(step["run"]), encoding="utf-8")
     flag = "true" if only_flags else "false"
+    # Each stand-in is what the step's shell finds by its name, before the step runs: a folder
+    # whose name has the path's separator would be read as two, and the machine's own python3
+    # would run the guards themselves.
+    path = f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin"
+    found = subprocess.run(  # noqa: S603 -- the shell's own lookup, of names fixed here
+        [bash, "--noprofile", "--norc", "-c", 'command -v "$@"', "bash", *(name for name, _ in fakes)],
+        capture_output=True, text=True, encoding="utf-8", timeout=120, env={"PATH": path},
+    )
+    assert found.stdout.splitlines() == [str(bin_dir / name) for name, _ in fakes], found.stdout
     result = subprocess.run(  # noqa: S603 -- the workflow step against fake tools
         # GitHub's own invocation of `shell: bash`.
         [bash, "--noprofile", "--norc", "-eo", "pipefail", str(script)],
         cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=120,
         env={
-            "PATH": f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "PATH": path,
+            # No repository above the working folder is one that git finds from it.
+            "GIT_CEILING_DIRECTORIES": str(tmp_path.resolve()),
             "RUNNER_TEMP": str(runner_temp),
             "FAKE_STATE": str(state),
             "FAKE_APPLIES": json.dumps([{"stdout": out, "stderr": err, "code": code} for out, err, code in applies]),
@@ -325,6 +348,22 @@ def test_an_apply_that_succeeds_is_not_repeated(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     assert calls == [*guards(0), ["apply", 0]]
     assert "Apply complete!" in result.stdout
+
+
+def test_the_stand_ins_run_in_a_folder_of_any_name(tmp_path: Path) -> None:
+    """A stand-in is a command that a shell reads, with two paths in it: its
+    source, and the interpreter that runs it. With both in a folder whose name
+    has what a shell reads as its own, each still runs its own source, and
+    the step's calls are written down as in any other folder."""
+    odd = tmp_path / "a $HOME `x` 'q' \"d\" folder"
+    odd.mkdir()
+    python = odd / "an interpreter"
+    python.symlink_to(sys.executable)
+    result, calls = run_apply_step(odd, [METRIC_404, APPLIED], python=python)
+    for name in ("terraform", "python3", "sleep"):
+        assert (odd / "bin" / name).read_text(encoding="utf-8").count(shlex.quote(str(odd))[:-1]) == 2, name
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls == [*guards(0), ["apply", 0], ["classify"], ["sleep", "600"], ["plan", 1], *guards(1), ["apply", 1]]
 
 
 @pytest.mark.parametrize("only_flags", [False, True])

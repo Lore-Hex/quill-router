@@ -17,11 +17,13 @@ from tests.conformance.test_spanner_sql_acceptance import (
     _apply_draft,
     _held_start_case,
     execute_dml,
+    rolled_back,
 )
-from trusted_router import sealed_budget
+from trusted_router import sealed_assigned, sealed_budget, sealed_pending
 from trusted_router import storage_batch_runs as br
 from trusted_router.services.batch_booking import Booking, consume_held, route_digest
 from trusted_router.services.batch_dispatch import DISPATCH_KIND, _dispatch_key
+from trusted_router.services.batch_history import pending_dispatch
 from trusted_router.services.batch_runs import RunRefused
 from trusted_router.storage_codec import json_body
 from trusted_router.storage_gcp_counter_dml import insert_entity_dml_at
@@ -65,6 +67,61 @@ def _current_case(now):
     return case
 
 
+def _booked_position(budget, hold, query, now):
+    sql = (
+        "INSERT INTO tr_sealed_position "
+        "(owner_lookup_hash,batch_id,item_index,item_count,position_ref,workspace_id,key_hash,"
+        "ledger_authority,restricted,allow_from,allow_until,close_from,assignment_until,"
+        "position_state,decision_at,request_until,claim_generation,authorization_id,reservation_id) "
+        "VALUES (@owner,@batch,@idx,@qty,@ref,@ws,@account,@authority,TRUE,"
+        "TIMESTAMP_SECONDS(@at-5),TIMESTAMP_SECONDS(@end_at+10),TIMESTAMP_SECONDS(@end_at+15),"
+        "TIMESTAMP_SECONDS(@end_at+95),'booked',TIMESTAMP_SECONDS(@at),TIMESTAMP_SECONDS(@end_at),"
+        "@generation,@auth,@rid)"
+    )
+    values = dict(
+        owner=budget.owner, batch=budget.batch, idx=query.index, qty=budget.count, ref=hold.reference,
+        ws=hold.workspace, account=hold.account, authority=budget.authority, at=now,
+        end_at=query.expires_at, generation=query.claim_generation, auth=hold.authorization, rid=hold.reservation,
+    )
+    return sql, values, {k: pt.INT64 if type(v) is int else pt.STRING for k, v in values.items()}
+
+
+def _check_pending_rows(database, budget, hold, query):
+    def read(tx):
+        return sealed_pending.read_pending(
+            tx, pt, budget=budget, workspace=hold.workspace, index=query.index,
+            generation=query.claim_generation, expires_at=query.expires_at,
+            provider=hold.provider, model_id=hold.model_id,
+        )
+
+    # Each alternative is rolled back separately. Check the actual changed row count.
+    for statement in (
+        "UPDATE tr_sealed_position SET restricted=FALSE WHERE position_ref=@ref",
+        "UPDATE tr_sealed_position SET claim_generation=claim_generation+1 WHERE position_ref=@ref",
+        "UPDATE tr_sealed_position SET ledger_authority=owner_lookup_hash WHERE position_ref=@ref",
+        "UPDATE tr_sealed_position SET request_until=TIMESTAMP_SUB(request_until, INTERVAL 1 SECOND) "
+        "WHERE position_ref=@ref",
+        "UPDATE tr_reservation SET sealed_started=NULL WHERE sealed_ref=@ref",
+        "UPDATE tr_reservation SET key_reserved_micro=0 WHERE sealed_ref=@ref",
+        "UPDATE tr_reservation SET credit_reserved_micro=0 WHERE sealed_ref=@ref",
+        "UPDATE tr_reservation SET sealed_review_micro=sealed_cap+1 WHERE sealed_ref=@ref",
+        "UPDATE tr_reservation SET expires_at=TIMESTAMP_SECONDS(1) WHERE sealed_ref=@ref",
+        "UPDATE tr_gateway_authorization SET settled=TRUE WHERE authorization_id=@aid",
+        "UPDATE tr_gateway_authorization SET model_id='changed' WHERE authorization_id=@aid",
+        "UPDATE tr_gateway_authorization SET provider='changed' WHERE authorization_id=@aid",
+        "UPDATE tr_gateway_authorization SET estimated_microdollars=2 WHERE authorization_id=@aid",
+        "UPDATE tr_gateway_authorization SET idempotency_fingerprint=@ref WHERE authorization_id=@aid",
+        "UPDATE tr_sealed_budget SET opens=expires, expires=TIMESTAMP_ADD(expires, INTERVAL 1 SECOND) WHERE run_id=@run",
+        "UPDATE tr_sealed_budget SET expires=TIMESTAMP_SUB(expires, INTERVAL 1 SECOND) WHERE run_id=@run",
+    ):
+        values = {"aid": hold.authorization, "ref": hold.reference, "run": budget.run_id}
+        params = {name: value for name, value in values.items() if "@" + name in statement}
+        with rolled_back(database) as tx:
+            assert read(tx) is not None
+            assert tx.execute_update(statement, params=params, param_types=dict.fromkeys(params, pt.STRING)) == 1
+            assert read(tx) is None, statement
+
+
 @pytest.mark.parametrize("backend", ["spanner-emulator"])
 def test_single_dispatch_across_native_sessions(isolated_draft, backend):
     now = int(time.time())
@@ -76,6 +133,7 @@ def test_single_dispatch_across_native_sessions(isolated_draft, backend):
     accounting = case.consume_key(query.index)
     budget = sealed_budget.Budget(br._scope(job.binding), "b" * 64, owner, job.batch_id, job.quantity, 1)
     _, seeds, hold, _ = _held_start_case(budget)
+    seeds.append(_booked_position(budget, hold, query, now))
     until = datetime.fromtimestamp(query.expires_at, UTC)
     booking = Booking(
         job=job, index=query.index, record_digest=query.record_digest, request_sha256=query.request_sha256,
@@ -172,3 +230,87 @@ def test_single_dispatch_across_native_sessions(isolated_draft, backend):
             case.dispatch(replace(query, nonce="c" * 32), runs=fresh, consume=refuse_replay)
         assert not invoked
         assert read_pair(fresh) == (recorded, payment, started)
+
+        def reconcile(runs):
+            return pending_dispatch(
+                runs=runs, pt=pt, binding=job.binding, batch_id=job.batch_id, index=query.index,
+                authority=budget.authority, provider=hold.provider, model_id=hold.model_id, maximum=hold.maximum,
+            )
+
+        observed = reconcile(fresh)
+        assert observed.row == sealed_pending.PendingRow(
+            reference=hold.reference, authorization=hold.authorization, reservation=hold.reservation,
+        )
+        assert observed.record.request_sha256 == query.request_sha256
+        fresh.halt(job.binding)
+
+        def disable(tx):
+            assert tx.execute_update(
+                "UPDATE tr_sealed_budget SET enabled=FALSE, expires=@end_at WHERE run_id=@run",
+                params={"end_at": until, "run": budget.run_id},
+                param_types={"end_at": pt.TIMESTAMP, "run": pt.STRING},
+            ) == 1
+
+        second._run_in_transaction(disable)
+        assert read_pair(fresh) == (recorded, payment, started)
+
+    with emulator_store(isolated_draft) as third:
+        historical = connect(third)
+        assert reconcile(historical) == observed
+        _check_pending_rows(third._database, budget, hold, query)
+        assert reconcile(historical) == observed
+        assert read_pair(historical) == (recorded, payment, started)
+
+
+@pytest.mark.parametrize("backend", ["spanner-emulator"])
+def test_exact_position_required_before_start(isolated_draft, backend):
+    with emulator_store(isolated_draft) as store:
+        now = int(time.time())
+        case = _current_case(now)
+        job = case.job
+        owner = job.binding.api_key_lookup_hash
+        budget = sealed_budget.Budget(br._scope(job.binding), "b" * 64, owner, job.batch_id, job.quantity, 1)
+        _, _, hold, _ = _held_start_case(budget)
+        # Exercise only the SQL position window here. Leave time for a
+        # slow emulator without changing the signed dispatch lifetime.
+        query = case.query(expires_at=now + 120)
+        sql, values, types = _booked_position(budget, hold, query, now)
+
+        def matches(tx):
+            return sealed_assigned.assigned(
+                tx, pt, budget=budget, hold=hold, index=query.index, generation=query.claim_generation,
+                until=datetime.fromtimestamp(query.expires_at, UTC),
+            )
+
+        # A well-formed hold is insufficient without exactly this booking.
+        with rolled_back(store._database) as tx:
+            assert matches(tx) is False
+            assert tx.execute_update(sql, params=values, param_types=types) == 1
+            assert matches(tx) is True
+
+        for change in (
+            {"owner": "d" * 64},
+            {"batch": "batch_" + "e" * 32},
+            {"idx": query.index + 1},
+            {"qty": job.quantity + 1},
+            {"ref": "7" * 64},
+            {"ws": "other"},
+            {"account": "other"},
+            {"authority": "c" * 64},
+            {"generation": query.claim_generation + 1},
+            {"auth": "other"},
+            {"rid": "sbc-" + "2" * 32},
+            {"at": now + 90},
+            {"end_at": query.expires_at - 1},
+        ):
+            with rolled_back(store._database) as tx:
+                assert tx.execute_update(sql, params=values | change, param_types=types) == 1
+                assert matches(tx) is False, change
+
+        with rolled_back(store._database) as tx:
+            assert tx.execute_update(sql, params=values, param_types=types) == 1
+            assert tx.execute_update(
+                "UPDATE tr_sealed_position SET restricted=FALSE WHERE position_ref=@ref",
+                params={"ref": hold.reference}, param_types={"ref": pt.STRING},
+            ) == 1
+            assert matches(tx) is False
