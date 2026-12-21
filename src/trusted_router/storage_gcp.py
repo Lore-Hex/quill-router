@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from typing import Any, TypeVar, cast
+from typing import Any, Literal, TypeVar, cast
 
 from trusted_router import phone_verification
 from trusted_router import storage_gcp_credit_transfer as spanner_credit_transfer
@@ -54,7 +54,13 @@ from trusted_router.receipt_keys import (
     receipt_key_kid_collides,
     with_receipt_attestation_sha256,
 )
-from trusted_router.refill_claim import RefillClaim, decide_claim, record_result, refill_now
+from trusted_router.refill_claim import (
+    RefillClaim,
+    decide_claim,
+    lift_decline_stop,
+    record_result,
+    refill_now,
+)
 from trusted_router.routable_payouts import (
     EARNINGS_CASHOUT_EXTERNAL_KIND,
     EARNINGS_CASHOUT_IDEMPOTENCY_KIND,
@@ -5148,6 +5154,9 @@ class SpannerStore(OperationalAnalyticsReads):
             account = self._read_entity_tx(transaction, "credit", workspace_id, CreditAccount)
             if account is None:
                 return None
+            if enabled and not account.auto_refill_enabled:
+                # Turning auto-refill back on is the owner asking to try the card again.
+                lift_decline_stop(account, end_wait=True)
             account.auto_refill_enabled = enabled
             account.auto_refill_threshold_microdollars = max(0, threshold_microdollars)
             account.auto_refill_amount_microdollars = max(0, amount_microdollars)
@@ -5162,6 +5171,7 @@ class SpannerStore(OperationalAnalyticsReads):
         *,
         customer_id: str,
         payment_method_id: str | None = None,
+        reset_declines: Literal["", "keep_wait", "now"] = "",
     ) -> CreditAccount | None:
         def txn(transaction: Any) -> CreditAccount | None:
             account = self._read_entity_tx(transaction, "credit", workspace_id, CreditAccount)
@@ -5169,6 +5179,9 @@ class SpannerStore(OperationalAnalyticsReads):
                 return None
             account.stripe_customer_id = customer_id
             if payment_method_id is not None:
+                if reset_declines and payment_method_id != account.stripe_payment_method_id:
+                    # The owner saved a different card: try automatic charges again.
+                    lift_decline_stop(account, end_wait=reset_declines == "now")
                 account.stripe_payment_method_id = payment_method_id
             self._write_entity_tx(transaction, "credit", workspace_id, account)
             return account

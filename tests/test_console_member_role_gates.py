@@ -101,6 +101,8 @@ def billing_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         ),
         ("PaymentMethod.detach", {"id": OWNER_CARD}),
         ("PaymentIntent.search", SimpleNamespace(data=[_PAYMENT])),
+        # Turning auto-refill on runs one refill check at once.
+        ("PaymentIntent.create", SimpleNamespace(id="pi_gates")),
     ):
         monkeypatch.setattr(f"{sdk}.{target}", record(target, result))
     for name in ("create_paypal_checkout_session", "create_adyen_checkout_session"):
@@ -219,6 +221,7 @@ def test_owner_and_admin_can_use_billing(gates: Gates, billing_calls: list[str],
 
     # stripe-details makes its two reads concurrently, so compare as a multiset.
     assert sorted(billing_calls) == sorted([
+        "PaymentIntent.create",  # turning auto-refill on below its threshold charges at once
         "checkout.Session.create",  # checkout
         "checkout.Session.create",  # add a card (setup session)
         "billing_portal.Session.create",
