@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from fastapi import APIRouter, FastAPI, Request
@@ -127,6 +127,9 @@ from trusted_router.storage_errors import (
     transient_store_error_types,
 )
 from trusted_router.types import ErrorType
+
+if TYPE_CHECKING:
+    from trusted_router.services.batch_mount import BatchBindings
 
 # Storage-level 503s leave no other trace: the request log shows a bare 503.
 _storage_error_logger = logging.getLogger(__name__)
@@ -303,9 +306,16 @@ def create_app(
     *,
     configure_store_arg: bool = True,
     init_observability: bool = True,
+    batch_bindings: BatchBindings | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
     surface = settings.service_surface
+    if batch_bindings is not None:
+        from trusted_router.services.batch_mount import validate_batch_startup
+
+        validate_batch_startup(
+            surface=surface, service=settings.internal_gateway_token, bindings=batch_bindings
+        )
     if (
         surface == "combined"
         and settings.environment.lower() not in {"local", "test"}
@@ -966,6 +976,11 @@ def create_app(
             methods=["GET", "HEAD"],
             include_in_schema=False,
         )
+    if batch_bindings is not None:
+        from trusted_router.services.batch_mount import mount_batch_routes
+
+        # Signed paths belong only on the root router, outside the shared /v1 aliases.
+        mount_batch_routes(app.router, surface=surface, bindings=batch_bindings)
     install_operation_servers(app, api)
     return app
 
