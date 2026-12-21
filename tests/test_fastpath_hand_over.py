@@ -181,49 +181,56 @@ ONE_WORD = (
 def _read(text: str) -> tuple[str, str]:
     """Terraform's text without its comments (`#`, `//` and `/* */`), each comment
     replaced by the line ends that it had, so that every line keeps its place;
-    and beside it the same text with what is inside its strings (their escapes,
-    the expressions inside them and the strings inside those) and its heredocs
-    made spaces, line ends kept, so that each character has the same place in
-    both. Strings and heredocs are kept as they are in the first: what looks
-    like a comment inside one is not one. In the second, what looks like code
-    inside one is not code."""
+    and beside it the same text with what is inside its strings and heredocs
+    (and the expressions inside those, and the strings and heredocs inside
+    them) made spaces, line ends kept, so that each character has the same
+    place in both. The text of a string or a heredoc is kept as it is in the
+    first: what looks like a comment there is not one; in an expression there,
+    a comment is one. In the second, what looks like code inside a string or a
+    heredoc is not code. A heredoc ends at the first line that is its name
+    alone, with a line end after it, and that is not inside one of its expressions; a backslash is an
+    escape in a string and not in a heredoc."""
     out: list[str] = []
     bare: list[str] = []
-    depths: list[int] = []  # one for each string or expression that is open: -1 a string, else open braces
+    # One for each string, heredoc or expression that is open: -1 a string, a heredoc's name, else open braces.
+    opened: list[int | str] = []
 
     def blank(part: str) -> str:
         return re.sub(r"[^\n]", " ", part)
 
+    def put(part: str, kept: bool) -> None:
+        out.append(part)
+        bare.append(part if kept else blank(part))
+
     i = 0
     while i < len(text):
-        if depths and depths[-1] < 0:
-            closes = False
+        top = opened[-1] if opened else None
+        if top == -1 or isinstance(top, str):
+            if isinstance(top, str) and (i == 0 or text[i - 1] == "\n"):
+                closing = re.compile(rf"[ \t]*{re.escape(top)}[ \t]*(?=\n)").match(text, i)
+                if closing:
+                    opened.pop()
+                    put(closing.group(), False)
+                    i = closing.end()
+                    continue
+            step = 1
             if text.startswith(("$${", "%%{"), i):
                 step = 3
-            elif text[i] == "\\":
+            elif top == -1 and text[i] == "\\":
                 step = 2
             elif text.startswith(("${", "%{"), i):
-                depths.append(0)
+                opened.append(0)
                 step = 2
-            else:
-                if text[i] == '"':
-                    depths.pop()
-                    closes = not depths
-                step = 1
-            part = text[i : i + step]
-            out.append(part)
-            bare.append(part if closes else blank(part))
+            elif top == -1 and text[i] == '"':
+                opened.pop()
+            put(text[i : i + step], not opened)
             i += step
             continue
         heredoc = HEREDOC.match(text, i)
         if heredoc:
-            closing = re.compile(rf"^[ \t]*{re.escape(heredoc.group(1))}[ \t]*$", re.MULTILINE).search(
-                text, heredoc.end())
-            assert closing, "a heredoc that does not end"
-            part = text[i : closing.end()]
-            out.append(part)
-            bare.append(blank(part) if depths else heredoc.group() + blank(text[heredoc.end() : closing.end()]))
-            i = closing.end()
+            put(heredoc.group(), not opened)
+            opened.append(heredoc.group(1))
+            i = heredoc.end()
         elif text.startswith("/*", i):
             end = text.index("*/", i + 2) + 2
             gone = "\n" * text.count("\n", i, end) or " "
@@ -234,20 +241,19 @@ def _read(text: str) -> tuple[str, str]:
             end = text.find("\n", i)
             i = len(text) if end < 0 else end
         else:
-            inside = bool(depths)
+            kept = not opened
             if text[i] == '"':
-                depths.append(-1)
-            elif depths and text[i] == "{":
-                depths[-1] += 1
-            elif depths and text[i] == "}":
-                if depths[-1] == 0:
-                    depths.pop()
+                opened.append(-1)
+            elif isinstance(top, int) and text[i] == "{":
+                opened[-1] = top + 1
+            elif isinstance(top, int) and text[i] == "}":
+                if top == 0:
+                    opened.pop()
                 else:
-                    depths[-1] -= 1
-            out.append(text[i])
-            bare.append(blank(text[i]) if inside else text[i])
+                    opened[-1] = top - 1
+            put(text[i], kept)
             i += 1
-    assert not depths, "a string or an expression that does not end"
+    assert not opened, "a string, a heredoc or an expression that does not end"
     code, plain = "".join(out), "".join(bare)
     assert len(code) == len(plain)
     return code, plain
@@ -408,13 +414,19 @@ def test_the_code_of_terraform_is_read_without_its_comments() -> None:
         ('a = "${{x = 1}.x}" # e\n', 'a = "${{x = 1}.x}" \n'),
         ('a = <<-EOT\n  # kept /* kept */\n  EOT\n# gone\n', 'a = <<-EOT\n  # kept /* kept */\n  EOT\n\n'),
         ('a = <<EX-1\n# kept /* kept\nEX-1\n# gone\n', 'a = <<EX-1\n# kept /* kept\nEX-1\n\n'),
+        # In an expression in a heredoc, a comment is one, and the heredoc's name in it ends nothing.
+        ('a = <<EOT\n${b /*\nEOT\n*/}\nEOT\n# gone\n', 'a = <<EOT\n${b \n\n}\nEOT\n\n'),
+        ('a = <<EOT\n${"\nEOT\n"}\nEOT\n', 'a = <<EOT\n${"\nEOT\n"}\nEOT\n'),
+        # Only a line that is the name alone ends it, and a backslash in it escapes nothing.
+        ('a = <<EOT\nx EOT\n# kept\nEOT\n', 'a = <<EOT\nx EOT\n# kept\nEOT\n'),
+        ('a = <<EOT\n\\${b # c\n}\nEOT\n', 'a = <<EOT\n\\${b \n}\nEOT\n'),
     ):
         assert _code(text) == read, (text, _code(text))
     # Beside the code, what is inside strings and heredocs is made spaces, each in its place.
     code, plain = _read('a = "b = (" # c\nd = <<EX-1\ne = [\nEX-1\nf = "${g("h")}"\n')
     assert code == 'a = "b = (" \nd = <<EX-1\ne = [\nEX-1\nf = "${g("h")}"\n', code
     assert plain.split("\n") == ['a = "' + ' ' * 5 + '" ', 'd = <<EX-1', ' ' * 5, ' ' * 4, 'f = "' + ' ' * 9 + '"', ''], plain
-    for unended in ('a = "b\n', "a = /* b\n", 'a = "${b"\n', "a = <<EOT\nb\n"):
+    for unended in ('a = "b\n', "a = /* b\n", 'a = "${b"\n', "a = <<EOT\nb\n", "a = <<EOT\nb\nEOT"):
         with pytest.raises((AssertionError, ValueError)):
             _code(unended)
         with pytest.raises((AssertionError, ValueError)):
@@ -435,11 +447,17 @@ def test_the_code_of_terraform_is_read_without_its_comments() -> None:
         'locals { example = "fastpath_release=demo" }\nlocals {\n' + PIN + '}\n',
         'locals {\n  doc = <<EXAMPLE-TEXT\n' + PIN + 'EXAMPLE-TEXT\n' + PIN + '}\n',
         'locals {\n  doc = <<-EX\n  {\n  EX\n' + PIN + '}\n',
+        'locals {\n  doc = <<DOC\n${1 /*\nDOC\n*/}\nDOC\n' + PIN + '}\n',
     ):
         assert _defines(stands, PIN), stands
     # A heredoc whose name has a dash holds the reviewed line and a comment's opening; the local's
     # assignment after it, with the comment's close in its own comment, gives it another value.
     hides = ('locals {\n  doc = <<EXAMPLE-TEXT\n' + PIN + '  /*\nEXAMPLE-TEXT\n'
+             '  fastpath_release = "0000" # */\n}\n')
+    assert not _defines(hides, PIN)
+    # The heredoc's name in a comment in one of its expressions does not end it: the reviewed line
+    # after that is the heredoc's text, and the assignment after its end gives the local its value.
+    hides = ('locals {\n  doc = <<DOC\n${1 /*\nDOC\n# */}\n' + PIN + '  /*\nDOC\n'
              '  fastpath_release = "0000" # */\n}\n')
     assert not _defines(hides, PIN)
 
