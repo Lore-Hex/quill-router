@@ -46,6 +46,11 @@ def test_github_account_of_unknown_or_impossible_age_is_not_old_enough(created_a
     ("farm@outlook.com", 0),
     ("farm@OUTLOOK.fr", 0),
     ("farm@notoutlook.com", 300_000),
+    ("farm@gmx.com", 0),
+    ("farm@GMX.com", 0),
+    ("farm@notgmx.com", 300_000),
+    ("real@gmx.ai", 300_000),
+    ("real@gmx.example.com", 300_000),
     # Match the final domain label, including on subdomains.
     ("real@Example.COM", 300_000),
     ("real@sub.example.com", 300_000),
