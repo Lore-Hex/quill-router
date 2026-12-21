@@ -88,65 +88,62 @@ resource deletion or replacement, including unrelated state drift. An intentiona
 deletion requires a separately reviewed operator plan and apply; automated
 deployment has no override for this guard. A run applies the commit it was
 started for, so `scripts/deploy/check_apply_is_of_main.py` also refuses, after
-each plan is made, a run whose `infra/**` or `markets.json` is not then what
-main has: a run of an earlier commit that waited, or that somebody started
-again, does not apply its plan. It is the first check of a plan, before the
-one against deletions and those of a restricted release (`[...-only]` in the
-title of the pushed commit).
+each plan is made, a run that is not then of main's newest change of `infra/**`
+or `markets.json`: a run of an earlier commit that waited, or that somebody
+started again, does not apply its plan. It is refused once a commit of main
+after its own has changed those paths, and it stays refused where a later
+commit puts them back as it has them: the push of that commit started a run of
+its own. A commit that changes neither path refuses no run. It is the first
+check of a plan, before the one against deletions and those of a restricted
+release (`[...-only]` in the title of the pushed commit).
 
 A run that this check refuses starts no other run, and neither does one that
 could not read main: each ends as failed, and says what a person does. What
 main has at these paths is applied by main's own run, the run of this workflow
 that the push of main's newest commit that changed them started. (A change
-comes to main as one commit, by one push, whose run is of that commit.) That
-commit is named from the commit that GitHub itself says main is at, and from
-that commit's own history, fetched by its id: from no branch of a clone, which
-a fetch need not move, and from nothing that a fetch leaves behind, which
-another fetch can replace. Where git reads GitHub's address as another
-repository's, that commit is still the one read: the fetch brings it, finds it
-in the clone already, or fails. Every command of `gh` here names GitHub's host,
-so none goes to another that a shell has set; `gh` is signed in to github.com
-for them, and where it cannot ask GitHub, the command names no commit. The
-command is for a shell such as `sh`, `bash` or `zsh`, anywhere in a clone that
-has all of main's history; in a shallow one, where another commit would look
-the newest, it prints nothing:
-
-    test "$(git rev-parse --is-shallow-repository)" = false && main=$(gh api --hostname github.com repos/Lore-Hex/quill-router/git/ref/heads/main --jq .object.sha) && git fetch --no-tags https://github.com/Lore-Hex/quill-router.git "$main" && git log -1 --format=%H "$main" -- :/infra :/sites/token-exchange/markets.json
-
-Its run, with how it ended, is
+comes to main as one commit, by one push, whose run is of that commit.) The
+run that is refused names that commit, from main's commits as it fetched them:
+nobody names it from a clone of their own. Its run, with how it ended, is
 
     gh run list --repo github.com/Lore-Hex/quill-router --workflow infra-apply.yml --event push --commit COMMIT
 
-A run that ended in success has applied what main has. One that has not ended
-may still, and may not: a run that waits can lose the one waiting place of the
-workflow's concurrency group to a later run, and one that runs can end at a
-lock. Look again later, and begin then with the first command: a push since may
-have changed these paths, and main's own run is then that push's. One that
-ended otherwise is started again, by its id (`gh run rerun ID --repo
-github.com/Lore-Hex/quill-router`, or "Re-run all jobs" on its page), and only
-right after the first command has named its commit once more. Where that names
-another commit, the other's run is main's own, and this one is left as it
-ended. A run that is started again is of the commit that it was of and by the
+Every command of `gh` here names GitHub's host, so none goes to another that a
+shell has set; `gh` is signed in to github.com for them. A run that ended in
+success has applied what main has. One that has not ended may still, and may
+not: a run that waits can lose the one waiting place of the workflow's
+concurrency group to a later run, and one that runs can end at a lock. Look
+again later. One that ended otherwise is started again, by its id (`gh run
+rerun ID --repo github.com/Lore-Hex/quill-router`, or "Re-run all jobs" on its
+page). A run that is started again is of the commit that it was of and by the
 push that it was by, so a restricted release's own run is restricted again, by
 its title, however often it is started.
 
-No other run is started again for this. The run of an earlier push is of an
-earlier commit, whose title restricts other changes or none, also where its
-files at these paths are the same as main's now: main can come back to what an
-earlier commit had. And a run of a commit from before this check does not ask
-it. Main's newest commit that changed these paths has the check, since the
-change that added the check changed them.
+Which run is started again does not decide what is applied. Every run of a
+commit that has this check asks it, and only main's own run, or a run of a
+later commit that left these paths alone, is let through. The commit that a
+refusal named can be an earlier one by the time a person reads it: its run,
+started again, is then refused in its turn, and names the newer. The run of an
+earlier push is refused also where its files at these paths are the same as
+main's now. Only a run of a commit from before this check does not ask it, and
+none of those is started again. Main's newest commit that changed these paths
+has the check, since the change that added the check changed them.
+
+A run that could not read main names no commit: it is started again once main
+can be read, and asks then. A run of a commit that main does not have behind
+it along first parents, as after main was moved back, names none either, and
+no run of that commit applies main: the next push that changes these paths
+does, or a dispatch by hand, as below.
 
 A list that is empty does not say that the push made no run: GitHub lists a run
-some time after its push. Look again later, from the first command on, and
-start nothing in its place meanwhile. A push made no run where its commit's
-message tells GitHub to make none (`[skip ci]`, or another of the forms that
-GitHub documents for it; `git log -1 --format=%B COMMIT` prints the message),
-or where the list is still empty an hour after the push. What main has is
-applied then as it was before this check: by the next push that changes these
-paths, or by a dispatch by hand (`gh workflow run infra-apply.yml --repo
-github.com/Lore-Hex/quill-router --ref main -f operation=terraform`), neither
-of which the title of an earlier push restricts.
+some time after its push. Look again later, and start nothing in its place
+meanwhile. A push made no run where its commit's message tells GitHub to make
+none (`[skip ci]`, or another of the forms that GitHub documents for it; `git
+log -1 --format=%B COMMIT` prints the message), or where the list is still
+empty an hour after the push. What main has is applied then as it was before
+this check: by the next push that changes these paths, or by a dispatch by
+hand (`gh workflow run infra-apply.yml --repo github.com/Lore-Hex/quill-router
+--ref main -f operation=terraform`), neither of which the title of an earlier
+push restricts.
 
 A restricted release is merged once what was merged before it at these paths is
 applied. While an earlier change is not applied, a run of it that comes to this
@@ -159,7 +156,8 @@ release's check refuses for any other reason.
 A run can also end with nothing applied before its plan is made, because
 another apply holds the state's lock or a provider fails. When what stopped it
 is over, see whether a run of main as it is now has applied or waits. If none
-has, start main's own run again, as above.
+has, start the run that ended so again: it comes to the check then, and where
+it is not main's own run it is refused, and names the commit whose run is.
 
 Updates still need review of the
 whole plan. A pull request that changes
