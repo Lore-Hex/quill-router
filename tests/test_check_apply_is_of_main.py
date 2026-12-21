@@ -1102,8 +1102,9 @@ def test_the_workflow_asks_after_each_plan_and_before_each_apply() -> None:
     assert steps[-1] is step and sorted(step) == ["env", "name", "run", "shell"]
     assert sorted(jobs["apply"]) == ["if", "permissions", "runs-on", "steps"]
     assert sorted(str(key) for key in _workflow()) == ["True", "concurrency", "jobs", "name", "permissions"]
-    # The checkout that the script asks is the job's own, of the run's commit: it keeps the
-    # credentials that a fetch needs, and no step's own commands run git, so none moves it to another.
+    # The checkout that the script asks is the job's own, of the run's commit, and it keeps the
+    # credentials that a fetch needs. No step's own commands name git; what this script asks of
+    # git is held by the test of its calls.
     assert steps[0]["with"] == {"path": "src"}
     assert not any(re.search(r"\bgit\b", str(s.get("run", ""))) for s in steps)
     # Every command of Terraform's in the workflow, job by job, with a line that is continued
