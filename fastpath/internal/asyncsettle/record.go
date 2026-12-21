@@ -92,7 +92,7 @@ func composeWithStats(s *Settle, row store.SettleRow, provider string, stats *re
 		}
 		return nil, ReasonNotMarked
 	}
-	if row.LeaseMark.StringVal != marks.Settles {
+	if !marks.HasSettles(row.LeaseMark.StringVal) {
 		return nil, ReasonNotMarked
 	}
 	if row.Settled {
@@ -571,7 +571,8 @@ func parseOpenMarkedRow(row store.SettleRow) (openRow, bool) {
 	if idVal != row.AuthorizationID || workspaceVal != row.WorkspaceID || keyHashVal != row.KeyHash ||
 		modelVal != row.ModelID || providerVal != row.Provider || usageVal != usageCredits ||
 		estimatedVal != row.EstimatedMicrodollars || settledVal ||
-		createdVal != pyjson.ISOFormat(createdUTC) || leaseMarkVal != marks.Settles {
+		createdVal != pyjson.ISOFormat(createdUTC) ||
+		leaseMarkVal != row.LeaseMark.StringVal || !marks.HasSettles(leaseMarkVal) {
 		return openRow{}, false
 	}
 	if !matchNullString(row.ReservationID, creditResID, hasCreditResID) ||

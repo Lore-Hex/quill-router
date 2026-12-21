@@ -26,6 +26,14 @@ if TYPE_CHECKING:
 # The value of a row's lease_mark whose settle's records the auditor writes.
 # The value names every mark that a row has.
 SETTLES = "settle"
+# The value of a row's lease_mark whose settle's records the auditor writes and
+# whose stream heartbeats live in the lease (section 5.2, step 12).
+SETTLES_AND_HEARTBEATS = "settle,hb"
+
+
+def marks_heartbeats(mark: str | None) -> bool:
+    """Whether a row's lease_mark says its stream heartbeats live in the lease."""
+    return mark == SETTLES_AND_HEARTBEATS
 
 
 def new_reservation_id() -> str:

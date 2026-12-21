@@ -54,7 +54,11 @@ from trusted_router.services.edge_policy_publisher import (
     PolicyUnavailable,
     build_publisher,
 )
-from trusted_router.services.fastpath_shares import answers_settles_of, marks_settles_of
+from trusted_router.services.fastpath_shares import (
+    answers_settles_of,
+    marks_heartbeats_of,
+    marks_settles_of,
+)
 from trusted_router.services.routing_snapshot_publisher import AUDIENCE, ISSUER, plane_of
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -147,6 +151,9 @@ def _settings(key: tuple[Path, str, str], **overrides: Any) -> Settings:
         "routing_snapshot_public_key": public,
         "fastpath_settle_mark_workspaces": "",
         "fastpath_settle_mark_percent": 0,
+        "fastpath_marked_heartbeats": False,
+        "fastpath_heartbeat_mark_workspaces": "",
+        "fastpath_heartbeat_mark_percent": 0,
         "fastpath_edge_settles": False,
         "fastpath_edge_settle_workspaces": "",
         "fastpath_edge_settle_percent": 0,
@@ -2748,6 +2755,59 @@ def test_every_settle_mark_vector_is_what_python_reads() -> None:
         marked = [w for w in VECTORS.MARKS_ASKED if marks_settles_of(
             w, workspaces=frozenset(parsed.fastpath_settle_mark_workspaces or ()),
             percent=parsed.fastpath_settle_mark_percent or 0)]
+        assert marked == case["marked"], case["name"]
+
+
+# ---------------------------------------------- the heartbeat marks' two members --
+
+
+def test_the_heartbeat_mark_vectors_are_what_the_python_publisher_writes_now() -> None:
+    # fastpath/testdata/heartbeat_marks_v1.json holds the two members
+    # (docs/design/fast-admission-terminals.md section 5.2, step 12) and the
+    # step 12 shares they are read by. The Go reader holds every case too
+    # (routingsnapshot's TestTheHeartbeatMarkMemberVectors, package marks's
+    # TestHeartbeatSharesArePythons).
+    assert VECTORS.OUTPUT_HEARTBEAT_MARKS.read_text() == VECTORS.render_heartbeat_marks(), (
+        "fastpath/testdata/heartbeat_marks_v1.json is stale: run "
+        "`uv run python scripts/fastpath/edge_policy_vectors.py` and check the Go reader"
+    )
+
+
+def test_the_heartbeat_marked_workspaces_are_published_in_order() -> None:
+    # The settings keep a set, whose order is another in every process.
+    named = [f"ws-{n:02}" for n in range(20)]
+    settings = Settings(
+        _env_file=None, environment="test", fastpath_pilot_enabled=True, fastpath_pilot_workspaces=",".join(named),
+        fastpath_heartbeat_fields=True, fastpath_heartbeat_rules=True,
+        fastpath_full_record=True, fastpath_marked_settles=True, fastpath_settle_followups=True,
+        fastpath_marked_heartbeats=True,
+        fastpath_settle_mark_workspaces=",".join(named), fastpath_settle_mark_percent=0,
+        fastpath_heartbeat_mark_workspaces=",".join(reversed(named)), fastpath_heartbeat_mark_percent=0,
+    )
+    assert publisher_module.heartbeat_marks(settings) == {"fastpath_heartbeat_mark_workspaces": named}
+    dormant = Settings(
+        _env_file=None, environment="test", fastpath_heartbeat_mark_workspaces="", fastpath_heartbeat_mark_percent=0,
+    )
+    assert publisher_module.heartbeat_marks(dormant) == {}
+
+
+def test_every_heartbeat_mark_vector_is_what_python_reads() -> None:
+    cases = json.loads(VECTORS.OUTPUT_HEARTBEAT_MARKS.read_text())["cases"]
+    accepted = [c for c in cases if c["accept"]]
+    assert len(accepted) == len(VECTORS.MARK_SETTINGS)
+    assert len(cases) - len(accepted) == len(VECTORS.MARKS_REFUSED)
+    # None marked, the body is the golden body from before the members.
+    assert accepted[0]["body"].encode("ascii") == VECTORS.OUTPUT_BODY.read_bytes() and not accepted[0]["marked"]
+    for case in cases:
+        if not case["accept"]:
+            with pytest.raises(ValidationError):
+                parse_edge_policy(case["body"])
+            continue
+        parsed = parse_edge_policy(case["body"])
+        assert canonical_edge_policy_bytes(parsed).decode("ascii") == case["body"], case["name"]
+        marked = [w for w in VECTORS.MARKS_ASKED if marks_heartbeats_of(
+            w, workspaces=frozenset(parsed.fastpath_heartbeat_mark_workspaces or ()),
+            percent=parsed.fastpath_heartbeat_mark_percent or 0)]
         assert marked == case["marked"], case["name"]
 
 

@@ -323,3 +323,159 @@ def test_edge_settle_settings_defaults_and_env(monkeypatch: pytest.MonkeyPatch) 
     assert loaded.fastpath_edge_settle_workspace_ids == {WORKSPACE, OTHER}
     assert loaded.fastpath_edge_settle_percent == 10
     assert loaded.fastpath_answers_settles_of(WORKSPACE) and loaded.fastpath_answers_settles_of(OTHER)
+
+
+def _heartbeat_mark_settings(**changes: Any) -> Settings:
+    options: dict[str, Any] = {
+        "environment": "test",
+        "fastpath_heartbeat_fields": True,
+        "fastpath_heartbeat_rules": True,
+        "fastpath_full_record": True,
+        "fastpath_marked_settles": True,
+        "fastpath_settle_followups": True,
+        "fastpath_marked_heartbeats": True,
+        "fastpath_pilot_enabled": True,
+        "fastpath_pilot_workspaces": f"{WORKSPACE},{OTHER}",
+        "fastpath_settle_mark_workspaces": WORKSPACE,
+        "fastpath_settle_mark_percent": 0,
+        "fastpath_heartbeat_mark_workspaces": WORKSPACE,
+        "fastpath_heartbeat_mark_percent": 0,
+    }
+    return Settings(_env_file=None, **{**options, **changes})
+
+
+def test_the_second_mark_helper_and_lease_mark_stays_first_mark() -> None:
+    assert fastpath_marks.SETTLES_AND_HEARTBEATS == "settle,hb"
+    assert fastpath_marks.marks_heartbeats("settle,hb") is True
+    for other in (None, "", "settle", "other"):
+        assert fastpath_marks.marks_heartbeats(other) is False
+    # This piece sets no row with the second mark yet.
+    marked = _first_of_share(zero=False)
+    assert fastpath_marks.lease_mark(_heartbeat_mark_settings(), _authorization(marked)) == "settle"
+
+
+def test_step_12_shares_are_independent_of_step_8() -> None:
+    assert fastpath_shares.STEP_HEARTBEATS == 12
+    ids = [f"gwa-{n:032x}" for n in range(10_000)]
+    settles = {i for i in ids if fastpath_shares.held_back(i, fastpath_shares.STEP_SETTLES)}
+    heartbeats = {i for i in ids if fastpath_shares.held_back(i, fastpath_shares.STEP_HEARTBEATS)}
+    assert 60 < len(settles) < 140 and 60 < len(heartbeats) < 140
+    assert len(settles & heartbeats) < 10
+    assert {fastpath_shares.share(i, fastpath_shares.STEP_HEARTBEATS) for i in ids} == set(range(100))
+
+    workspaces = [f"ws-{n}" for n in range(500)]
+    marked = [
+        {w for w in workspaces if fastpath_shares.marks_heartbeats_of(w, workspaces=frozenset(), percent=percent)}
+        for percent in (0, 1, 10, 50, 100)]
+    assert all(a < b for a, b in zip(marked, marked[1:], strict=False))
+    assert not marked[0] and marked[-1] == set(workspaces)
+    settle_ten = {w for w in workspaces if fastpath_shares.marks_settles_of(w, workspaces=frozenset(), percent=10)}
+    assert marked[2] != settle_ten
+
+
+@pytest.mark.parametrize(("changes", "message"), [
+    # (a) workspace list shape and percent range
+    ({"fastpath_heartbeat_mark_workspaces": "not an id"}, "invalid fast path heartbeat mark"),
+    ({"fastpath_heartbeat_mark_workspaces": ",".join(f"ws-{n}" for n in range(33))},
+     "invalid fast path heartbeat mark"),
+    ({"fastpath_heartbeat_mark_percent": 101}, "less than or equal to 100"),
+    ({"fastpath_heartbeat_mark_percent": -1}, "greater than or equal to 0"),
+    # (b) fastpath_marked_heartbeats needs fastpath_heartbeat_rules and fastpath_marked_settles
+    ({"fastpath_heartbeat_rules": False, "fastpath_settle_mark_workspaces": "",
+      "fastpath_heartbeat_mark_workspaces": ""}, "require fastpath_heartbeat_rules"),
+    ({"fastpath_heartbeat_fields": False, "fastpath_settle_mark_workspaces": "",
+      "fastpath_heartbeat_mark_workspaces": ""}, "require fastpath_heartbeat_fields"),
+    ({"fastpath_marked_settles": False, "fastpath_settle_mark_workspaces": "",
+      "fastpath_heartbeat_mark_workspaces": ""}, "require fastpath_marked_settles"),
+    ({"fastpath_full_record": False, "fastpath_settle_mark_workspaces": "",
+      "fastpath_heartbeat_mark_workspaces": ""}, "require fastpath_full_record"),
+    # (c) every workspace in the heartbeat list must have fastpath_marks_settles_of True
+    ({"fastpath_heartbeat_mark_workspaces": OTHER}, "whose settles are marked"),
+    ({"fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 0}, "whose settles are marked"),
+    # (d) non-empty heartbeat list or percent > 0 needs fastpath_marked_heartbeats and settle-mark prerequisites
+    ({"fastpath_marked_heartbeats": False}, "require fastpath_marked_heartbeats"),
+    ({"fastpath_marked_heartbeats": False, "fastpath_settle_mark_workspaces": "",
+      "fastpath_settle_mark_percent": 100, "fastpath_heartbeat_mark_workspaces": "",
+      "fastpath_heartbeat_mark_percent": 1}, "require fastpath_marked_heartbeats"),
+    ({"fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 100,
+      "fastpath_heartbeat_mark_workspaces": "ws-elsewhere"}, "one the pilot covers"),
+    ({"fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 100,
+      "async_settle_shadow_workspaces": WORKSPACE}, "not one async settle shadows"),
+    ({"fastpath_settle_followups": False}, "require fastpath_settle_followups"),
+    ({"fastpath_settle_followups": False, "fastpath_settle_mark_workspaces": "",
+      "fastpath_settle_mark_percent": 100, "fastpath_heartbeat_mark_workspaces": "",
+      "fastpath_heartbeat_mark_percent": 1}, "require fastpath_settle_followups"),
+    # (e) heartbeat percent > 0 needs fastpath_settle_mark_percent == 100
+    ({"fastpath_heartbeat_mark_workspaces": "", "fastpath_heartbeat_mark_percent": 1},
+     "fastpath_settle_mark_percent of 100"),
+    ({"fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 99,
+      "fastpath_heartbeat_mark_workspaces": "", "fastpath_heartbeat_mark_percent": 1},
+     "fastpath_settle_mark_percent of 100"),
+    # (f) excluded and probe workspaces are kept off the heartbeat list and percent
+    ({"client_events_synthetic_workspace_ids": [OTHER]}, "covers no probe's workspace"),
+    ({"fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 100,
+      "fastpath_heartbeat_mark_workspaces": "", "fastpath_heartbeat_mark_percent": 1,
+      "client_events_synthetic_workspace_ids": [OTHER]}, "covers no probe's workspace"),
+    ({"fastpath_pilot_exclude": OTHER}, "none it excludes"),
+    ({"storage_backend": "spanner-clickhouse", "fastpath_pilot_all": True, "fastpath_pilot_workspaces": "",
+      "fastpath_pilot_exclude": "ws-probe", "fastpath_settle_mark_workspaces": "",
+      "fastpath_settle_mark_percent": 100, "fastpath_heartbeat_mark_workspaces": "ws-probe"},
+     "one the pilot covers"),
+    ({"storage_backend": "spanner-clickhouse", "fastpath_pilot_all": True, "fastpath_pilot_workspaces": "",
+      "fastpath_settle_mark_workspaces": "", "fastpath_settle_mark_percent": 100,
+      "fastpath_heartbeat_mark_workspaces": "", "fastpath_heartbeat_mark_percent": 1,
+      "client_events_synthetic_workspace_ids": ["ws-probe"]}, "covers no probe's workspace"),
+])
+def test_heartbeat_mark_settings_that_cannot_hold_do_not_start(changes: dict[str, Any], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        _heartbeat_mark_settings(**changes)
+
+
+def test_heartbeat_mark_list_accepts_workspace_covered_by_settle_percent() -> None:
+    in_half = next(w for w in edge_policy_vectors.MARKS_ASKED if fastpath_shares.share(w, 8) < 50)
+    out_half = next(w for w in edge_policy_vectors.MARKS_ASKED if fastpath_shares.share(w, 8) >= 50)
+    ok = _heartbeat_mark_settings(
+        fastpath_pilot_workspaces=f"{in_half},{out_half}",
+        fastpath_settle_mark_workspaces="", fastpath_settle_mark_percent=50,
+        fastpath_heartbeat_mark_workspaces=in_half, fastpath_heartbeat_mark_percent=0,
+    )
+    assert ok.fastpath_marks_heartbeats_of(in_half) and not ok.fastpath_marks_heartbeats_of(out_half)
+    with pytest.raises(ValueError, match="whose settles are marked"):
+        _heartbeat_mark_settings(
+            fastpath_pilot_workspaces=f"{in_half},{out_half}",
+            fastpath_settle_mark_workspaces="", fastpath_settle_mark_percent=50,
+            fastpath_heartbeat_mark_workspaces=out_half, fastpath_heartbeat_mark_percent=0,
+        )
+
+
+def test_heartbeat_mark_settings_defaults_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        "TR_FASTPATH_MARKED_HEARTBEATS",
+        "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES",
+        "TR_FASTPATH_HEARTBEAT_MARK_PERCENT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    defaults = Settings(_env_file=None, environment="test")
+    assert defaults.fastpath_marked_heartbeats is False
+    assert not defaults.fastpath_heartbeat_mark_workspace_ids and defaults.fastpath_heartbeat_mark_percent == 0
+    assert not any(defaults.fastpath_marks_heartbeats_of(w) for w in edge_policy_vectors.MARKS_ASKED)
+    monkeypatch.setenv("TR_FASTPATH_MARKED_HEARTBEATS", "true")
+    monkeypatch.setenv("TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES", f" {OTHER} ,{WORKSPACE},, ")
+    monkeypatch.setenv("TR_FASTPATH_HEARTBEAT_MARK_PERCENT", "10")
+    loaded = Settings(
+        _env_file=None, environment="test",
+        fastpath_heartbeat_fields=True, fastpath_heartbeat_rules=True,
+        fastpath_full_record=True, fastpath_marked_settles=True, fastpath_settle_followups=True,
+        fastpath_pilot_enabled=True, fastpath_pilot_workspaces=f"{WORKSPACE},{OTHER}",
+        fastpath_settle_mark_workspaces="", fastpath_settle_mark_percent=100,
+    )
+    assert loaded.fastpath_marked_heartbeats is True
+    assert loaded.fastpath_heartbeat_mark_workspace_ids == {WORKSPACE, OTHER}
+    assert loaded.fastpath_heartbeat_mark_percent == 10
+    assert loaded.fastpath_marks_heartbeats_of(WORKSPACE) and loaded.fastpath_marks_heartbeats_of(OTHER)
+    in_ten = next(w for w in edge_policy_vectors.MARKS_ASKED if fastpath_shares.share(w, 12) < 10)
+    out_ten = next(
+        w for w in edge_policy_vectors.MARKS_ASKED
+        if w not in {WORKSPACE, OTHER} and fastpath_shares.share(w, 12) >= 10
+    )
+    assert loaded.fastpath_marks_heartbeats_of(in_ten) and not loaded.fastpath_marks_heartbeats_of(out_ten)
