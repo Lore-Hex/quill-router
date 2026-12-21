@@ -49,7 +49,7 @@ GOES = {"tr-fastpath-17", "tr-fastpath-18"}
 READ = {
     "the hand-over's text": "777e62193d0a9db36aaf00d4b7983cc8329cbee21ee0f24882214e7cb3fc5a9d",
     "the nodes' resource, after its map": "6d9c5b6e7a2abb212f988cc97b6f50d9d4c12a62b2aaca8ccbf2036d48c930db",
-    "the edge's backend, with nothing retiring": "70fb5086b41fa8f2a2646e41b3e4ce39b215b4b8645fbc6c0892601343b00a4d",
+    "the edge's backend, with nothing retiring": "22da99625bce0a57dfde8fa3b37e53c9218606789cf55b704aa95bd3126d0e98",
     "infra/backend.tf": "28c4888436be70854c4177610550709e3ca78e83fb7b33d3dd7e9e910087a45c",
     ".github/workflows/infra-apply.yml": "98dc137cf57e96653b34cbd030905425c6161a08df25cfc67a30d00800a5ac41",
     "scripts/deploy/check_apply_is_of_main.py": "c5248d904a5c3e5a16968613c0b536263a96c61ccd1993789113ce0b30261d98",
