@@ -810,7 +810,7 @@ def test_the_5xx_alert_and_the_authorize_503_counter_split_the_original_exactly(
     settle = _settle_503_counter()
     for entry in CORPUS:
         original = matches(ORIGINAL_5XX_FILTER, entry)
-        immediate = matches(narrowed, entry)
+        immediate = matches(narrowed, entry, allow_or=True)
         counted = matches(counter, entry)
         settle_counted = matches(settle, entry)
         # Everything the original paged on still pages, by the immediate
@@ -825,8 +825,8 @@ def test_the_5xx_alert_and_the_authorize_503_counter_split_the_original_exactly(
             assert immediate == ("/refund" in entry["httpRequest"]["requestUrl"]), entry
     # The corpus reaches every side.
     assert any(matches(counter, entry) for entry in CORPUS)
-    assert any(matches(settle, entry) and not matches(narrowed, entry) for entry in CORPUS)
-    assert any(matches(narrowed, entry) for entry in CORPUS)
+    assert any(matches(settle, entry) and not matches(narrowed, entry, allow_or=True) for entry in CORPUS)
+    assert any(matches(narrowed, entry, allow_or=True) for entry in CORPUS)
 
 
 @pytest.mark.parametrize(
@@ -843,12 +843,12 @@ def test_the_5xx_alert_and_the_authorize_503_counter_split_the_original_exactly(
     ],
 )
 def test_every_other_billing_5xx_still_pages_at_once(status: int, path: str) -> None:
-    assert matches(_alert_5xx_filter(), request_log(status, path))
+    assert matches(_alert_5xx_filter(), request_log(status, path), allow_or=True)
 
 
 def test_the_authorize_503_is_set_aside_only_for_the_counted_policy() -> None:
     entry = request_log(503, "/internal/gateway/authorize")
-    assert not matches(_alert_5xx_filter(), entry)
+    assert not matches(_alert_5xx_filter(), entry, allow_or=True)
     assert matches(_authorize_503_counter(), entry)
 
 
@@ -866,7 +866,7 @@ def test_the_authorize_503_is_set_aside_only_for_the_counted_policy() -> None:
 def test_the_partition_check_kills_a_wider_exclusion(mutant: str) -> None:
     narrowed = _alert_5xx_filter()
     exclusion = 'NOT (httpRequest.status = 503 AND httpRequest.requestUrl =~ "/internal/gateway/authorize([?].*)?$")'
-    assert narrowed.endswith(f" AND {exclusion}")
+    assert narrowed.count(f" AND {exclusion})") == 1
     mutated = narrowed.replace(exclusion, f"NOT ({mutant})")
     counter = _authorize_503_counter()
     settle = _settle_503_counter()
@@ -885,7 +885,7 @@ def test_the_partition_check_kills_a_wider_exclusion(mutant: str) -> None:
         lost = [
             entry for entry in CORPUS
             if matches(ORIGINAL_5XX_FILTER, entry)
-            and not (matches(candidate, entry) or counted_elsewhere(entry))
+            and not (matches(candidate, entry, allow_or=True) or counted_elsewhere(entry))
         ]
         assert bool(lost) == expect_lost, (mutant, lost[:1])
 
@@ -1790,17 +1790,50 @@ set -euo pipefail
 printf '%s\n' "$*" | tr '\n' ' ' >>"$STUB_LOG"; printf '\n' >>"$STUB_LOG"
 query="$3"
 case "$query" in
-  *"NOT (httpRequest.status=503"*) printf '%s' "$query" >"$STUB_DIR/immediate_query.txt"; cat "$STUB_DIR/other.txt" ;;
+  *"NOT (httpRequest.status=503"*)
+    printf '%s' "$query" >"$STUB_DIR/immediate_query.txt"
+    n="$(cat "$STUB_DIR/other_calls" 2>/dev/null || echo 0)"
+    echo $((n + 1)) >"$STUB_DIR/other_calls"
+    if [ -f "$STUB_DIR/other.$n.txt" ]; then cat "$STUB_DIR/other.$n.txt"
+    else cat "$STUB_DIR/other.txt"; fi
+    if [ -f "$STUB_DIR/other.rc" ]; then exit "$(cat "$STUB_DIR/other.rc")"; fi ;;
+  *'resource.type="http_load_balancer"'*'timestamp>"'*)
+    printf '%s' "$query" >"$STUB_DIR/edge_overlap_query.txt"
+    n="$(cat "$STUB_DIR/edge_overlap_calls" 2>/dev/null || echo 0)"
+    echo $((n + 1)) >"$STUB_DIR/edge_overlap_calls"
+    if [ -f "$STUB_DIR/edge_overlap.$n.json" ]; then cat "$STUB_DIR/edge_overlap.$n.json"
+    elif [ -f "$STUB_DIR/edge_overlap.json" ]; then cat "$STUB_DIR/edge_overlap.json"
+    else echo '[]'; fi
+    if [ -f "$STUB_DIR/edge_overlap.rc" ]; then exit "$(cat "$STUB_DIR/edge_overlap.rc")"; fi ;;
+  *'resource.type="http_load_balancer"'*)
+    printf '%s' "$query" >"$STUB_DIR/edge_query.txt"
+    n="$(cat "$STUB_DIR/edge_calls" 2>/dev/null || echo 0)"
+    echo $((n + 1)) >"$STUB_DIR/edge_calls"
+    if [ -f "$STUB_DIR/edge.$n.json" ]; then cat "$STUB_DIR/edge.$n.json"
+    elif [ -f "$STUB_DIR/edge.json" ]; then cat "$STUB_DIR/edge.json"
+    else echo '[]'; fi
+    if [ -f "$STUB_DIR/edge.rc" ]; then exit "$(cat "$STUB_DIR/edge.rc")"; fi ;;
   *"billing.lease_headroom_unavailable"*"billing.credit_rebalance_busy"*"billing.strict_budget_busy"*"billing.credit_headroom_raced"*)
     printf '%s' "$query" >"$STUB_DIR/line_query.txt"
     n="$(cat "$STUB_DIR/line_calls" 2>/dev/null || echo 0)"
     echo $((n + 1)) >"$STUB_DIR/line_calls"
-    if [ -f "$STUB_DIR/lines.$n.json" ]; then cat "$STUB_DIR/lines.$n.json"; else cat "$STUB_DIR/lines.json"; fi ;;
+    if [ -f "$STUB_DIR/lines.$n.json" ]; then cat "$STUB_DIR/lines.$n.json"; else cat "$STUB_DIR/lines.json"; fi
+    if [ -f "$STUB_DIR/lines.rc" ]; then exit "$(cat "$STUB_DIR/lines.rc")"; fi ;;
   *"httpRequest.status=503"*)
     printf '%s' "$query" >"$STUB_DIR/read_query.txt"
     n="$(cat "$STUB_DIR/request_calls" 2>/dev/null || echo 0)"
     echo $((n + 1)) >"$STUB_DIR/request_calls"
-    if [ -f "$STUB_DIR/requests.$n.json" ]; then cat "$STUB_DIR/requests.$n.json"; else cat "$STUB_DIR/requests.json"; fi ;;
+    if [ -f "$STUB_DIR/requests.$n.json" ]; then cat "$STUB_DIR/requests.$n.json"; else cat "$STUB_DIR/requests.json"; fi
+    if [ -f "$STUB_DIR/requests.rc" ]; then exit "$(cat "$STUB_DIR/requests.rc")"; fi ;;
+  *'resource.type="cloud_run_revision"'*'trace="'*)
+    printf '%s' "$query" >"$STUB_DIR/edge_cr_query.txt"
+    printf '%s\n---\n' "$query" >>"$STUB_DIR/edge_cr_queries.txt"
+    n="$(cat "$STUB_DIR/edge_cr_calls" 2>/dev/null || echo 0)"
+    echo $((n + 1)) >"$STUB_DIR/edge_cr_calls"
+    if [ -f "$STUB_DIR/edge_cr.$n.json" ]; then cat "$STUB_DIR/edge_cr.$n.json"
+    elif [ -f "$STUB_DIR/edge_cr.json" ]; then cat "$STUB_DIR/edge_cr.json"
+    else echo '[]'; fi
+    if [ -f "$STUB_DIR/edge_cr.rc" ]; then exit "$(cat "$STUB_DIR/edge_cr.rc")"; fi ;;
   *) echo "unexpected query: $query" >&2; exit 3 ;;
 esac
 """
@@ -1854,20 +1887,35 @@ def _raced_line_entry(trace: str, *, timestamp: str = "2026-11-13T13:04:15.23365
 def _run_gate(
     tmp_path: Path,
     *,
+    region: str = "us-central1",
     other: str = "",
+    later_other: str | None = None,
     requests: list[dict[str, Any]] | None = None,
     later_requests: list[dict[str, Any]] | None = None,
     lines: list[dict[str, Any]] | None = None,
     later_lines: list[dict[str, Any]] | None = None,
     requests_raw: str | None = None,
     lines_raw: str | None = None,
+    edge: list[dict[str, Any]] | None = None,
+    later_edge: list[dict[str, Any]] | None = None,
+    edge_cr: list[dict[str, Any]] | None = None,
+    later_edge_cr: list[dict[str, Any]] | None = None,
+    edge_cr_attempts: list[list[dict[str, Any]]] | None = None,
+    edge_overlap: list[dict[str, Any]] | None = None,
+    fail_reads: dict[str, int] | None = None,
     env: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     stub = tmp_path / "bin"
     stub.mkdir()
     (stub / "gcloud").write_text(STUB_GCLOUD, encoding="utf-8")
     (stub / "gcloud").chmod(0o755)
-    (tmp_path / "other.txt").write_text(other, encoding="utf-8")
+    if later_other is not None:
+        (tmp_path / "other.0.txt").write_text(other, encoding="utf-8")
+        (tmp_path / "other.txt").write_text(later_other, encoding="utf-8")
+    else:
+        (tmp_path / "other.txt").write_text(other, encoding="utf-8")
+    for name, code in (fail_reads or {}).items():
+        (tmp_path / f"{name}.rc").write_text(str(code), encoding="utf-8")
     if requests_raw is not None:
         (tmp_path / "requests.json").write_text(requests_raw, encoding="utf-8")
     elif later_requests is not None:
@@ -1883,9 +1931,27 @@ def _run_gate(
         (tmp_path / "lines.json").write_text(
             json.dumps(later_lines if later_lines is not None else (lines or [])), encoding="utf-8"
         )
+    if later_edge is not None:
+        (tmp_path / "edge.0.json").write_text(json.dumps(edge or []), encoding="utf-8")
+        (tmp_path / "edge.json").write_text(json.dumps(later_edge), encoding="utf-8")
+    elif edge is not None:
+        (tmp_path / "edge.json").write_text(json.dumps(edge), encoding="utf-8")
+    if edge_cr_attempts is not None:
+        for idx, batch in enumerate(edge_cr_attempts):
+            (tmp_path / f"edge_cr.{idx}.json").write_text(json.dumps(batch), encoding="utf-8")
+        (tmp_path / "edge_cr.json").write_text(
+            json.dumps(edge_cr_attempts[-1] if edge_cr_attempts else []), encoding="utf-8"
+        )
+    elif later_edge_cr is not None:
+        (tmp_path / "edge_cr.0.json").write_text(json.dumps(edge_cr or []), encoding="utf-8")
+        (tmp_path / "edge_cr.json").write_text(json.dumps(later_edge_cr), encoding="utf-8")
+    elif edge_cr is not None:
+        (tmp_path / "edge_cr.json").write_text(json.dumps(edge_cr), encoding="utf-8")
+    if edge_overlap is not None:
+        (tmp_path / "edge_overlap.json").write_text(json.dumps(edge_overlap), encoding="utf-8")
     log = tmp_path / "gcloud.log"
     result = subprocess.run(  # noqa: S603 - the repo's own script, fixed arguments
-        [BASH, str(GATE), "us-central1", "2026-11-13T13:00:00Z", "trusted-router-02000-new"],
+        [BASH, str(GATE), region, "2026-11-13T13:00:00Z", "trusted-router-02000-new"],
         capture_output=True,
         text=True,
         timeout=60,
@@ -1917,8 +1983,9 @@ def test_gate_passes_with_no_5xx(tmp_path: Path) -> None:
     result, calls = _run_gate(tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "gate passed" in result.stdout
-    # Only the immediate query and the authorize-503 read; no line read.
-    assert len(calls) == 2
+    # Immediate query, designed-503 read, and us-central1 edge settle 5xx read;
+    # no line read and no all-revisions Cloud Run read when edge is empty.
+    assert len(calls) == 3
 
 
 def test_gate_fails_at_once_on_any_other_gateway_5xx(tmp_path: Path) -> None:
@@ -2221,7 +2288,7 @@ def test_gate_passes_on_lines_without_503s_and_does_not_read_them(tmp_path: Path
         lines=[_busy_line_entry(TRACE), _line_entry(OTHER_TRACE)],
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert len(calls) == 2
+    assert len(calls) == 3
     assert not (tmp_path / "line_query.txt").exists()
 
 
@@ -2933,6 +3000,9 @@ assert bound_ns is not None, bound_str
 if "NOT (httpRequest.status=503" in query:
     (stub_dir / "cutoff.txt").write_text(bound_str, encoding="utf-8")
     sys.exit(0)
+if 'resource.type="http_load_balancer"' in query:
+    print("[]")
+    sys.exit(0)
 
 cutoff_ns = parse_timestamp_ns((stub_dir / "cutoff.txt").read_text(encoding="utf-8").strip())
 assert cutoff_ns is not None
@@ -3365,6 +3435,9 @@ from pathlib import Path
 query = sys.argv[3]
 stub_dir = Path(os.environ["STUB_DIR"])
 if "NOT (httpRequest.status=503" in query:
+    sys.exit(0)
+if 'resource.type="http_load_balancer"' in query:
+    print("[]")
     sys.exit(0)
 upper = re.search(r'timestamp<="([^"]+)"', query)
 bound = upper.group(1) if upper else None

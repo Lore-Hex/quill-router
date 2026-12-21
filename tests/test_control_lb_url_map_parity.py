@@ -18,6 +18,8 @@ from types import ModuleType
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+# The route's Terraform as the second change has it, read from here until it is in infra/.
+ROUTE_INFRA = ROOT / "tests" / "fixtures" / "settle_route"
 
 
 def _module() -> ModuleType:
@@ -193,10 +195,22 @@ def test_terminal_switch_refuses_unsupported_configuration(
 
 
 def _terminal_dynamic(source: str) -> re.Match[str]:
-    match = re.search(r'^    dynamic "path_rule" \{\n(.*?)^    \}', source, re.MULTILINE | re.DOTALL)
-    assert match is not None
-    assert 'for_each = local.terminal_c1_route_enabled ? [1] : []' in match[1]
-    return match
+    matcher = source.split('name            = "trusted-router-service-surfaces"', 1)[1]
+    matcher = matcher.split('\n  }\n', 1)[0]
+    matches = list(re.finditer(r'^    dynamic "path_rule" \{\n(.*?)^    \}', matcher, re.MULTILINE | re.DOTALL))
+    assert len(matches) == 1
+    assert 'for_each = local.terminal_c1_route_enabled ? [1] : []' in matches[0][1]
+    return matches[0]
+
+
+def _terminal_dynamics(source: str) -> list[re.Match[str]]:
+    matcher = source.split('name            = "trusted-router-service-surfaces"', 1)[1]
+    matcher = matcher.split('\n  }\n', 1)[0]
+    matches = list(re.finditer(r'^    dynamic "path_rule" \{\n(.*?)^    \}', matcher, re.MULTILINE | re.DOTALL))
+    assert len(matches) == 2
+    for match in matches:
+        assert 'for_each = local.terminal_c1_route_enabled ? [1] : []' in match[1]
+    return matches
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -224,6 +238,69 @@ def test_terminal_rule_parity_paths_backends_and_plain_service(
     assert name[1] == module.TERMINAL_BACKEND_NAME
     expected_link = BASE_LINK + name[1]
     assert module.terminal_backend_link(CONTROL) == expected_link
+    internal = "internal-backend" if surface == "internal" else CONTROL
+    gateway = "gateway-backend" if surface == "gateway" else None
+    emitted = _render(module, internal=internal, gateway=gateway)
+    rules = emitted["pathMatchers"][0]["pathRules"]
+    terminals = [r for r in rules if set(r["paths"]) & TERMINAL_PATHS]
+    assert terminals == ([{"paths": list(module.TERMINAL_PATH_PATTERNS), "service": expected_link}] if enabled else [])
+    from tests.test_internal_surface_edge import _resolve_backend
+    for path in TERMINAL_PATHS:
+        assert _resolve_backend(emitted, "trustedrouter.com", path) == (
+            expected_link if enabled else gateway or internal
+        )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("surface", ["production", "internal", "gateway"])
+def test_settle_route_parity_paths_backends_and_weighted_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool, surface: str,
+) -> None:
+    module = _module()
+    _switch(module, tmp_path, monkeypatch, enabled)
+    source = (ROUTE_INFRA / "control_lb_url_map.tf").read_text()
+    uncommented = re.sub(r"^\s*#.*$", "", source, flags=re.MULTILINE)
+    plain_dynamic, settle_dynamic = _terminal_dynamics(uncommented)
+    # Evaluate the plain terminal block's only two content attributes;
+    # additional route actions or policy attributes fail the complete match.
+    content = re.fullmatch(
+        r'\s*for_each = local\.terminal_c1_route_enabled \? \[1\] : \[\]\s*content \{\s*'
+        r'paths\s*=\s*\[(.*?)\]\s*service\s*=\s*google_compute_backend_service\.control_terminal_c1\.id\s*\}\s*',
+        plain_dynamic[1], re.DOTALL,
+    )
+    assert content is not None, "Plain terminal rule must have only paths and service"
+    plain_paths = set(re.findall(r'"([^"]+)"', content[1]))
+    assert plain_paths == set(module.PLAIN_TERMINAL_PATH_PATTERNS)
+    # Evaluate the weighted settle block's exact shape: unversioned settle only,
+    # explicit 24 s timeout, weighted between control_terminal_c1 and fastpath_edge.
+    settle_match = re.fullmatch(
+        r'\s*for_each = local\.terminal_c1_route_enabled \? \[1\] : \[\]\s*content \{\s*'
+        r'paths\s*=\s*\["/internal/gateway/settle"\]\s*'
+        r'route_action \{\s*'
+        r'timeout \{\s*seconds\s*=\s*24\s*\}\s*'
+        r'weighted_backend_services \{\s*'
+        r'backend_service\s*=\s*google_compute_backend_service\.control_terminal_c1\.id\s*'
+        r'weight\s*=\s*100 - local\.fastpath_edge_settle_weight\s*\}\s*'
+        r'weighted_backend_services \{\s*'
+        r'backend_service\s*=\s*google_compute_backend_service\.fastpath_edge\.id\s*'
+        r'weight\s*=\s*local\.fastpath_edge_settle_weight\s*\}\s*'
+        r'\}\s*\}\s*',
+        settle_dynamic[1], re.DOTALL,
+    )
+    assert settle_match is not None, settle_dynamic[1]
+    assert plain_paths | {module.SETTLE_PATH} == set(module.TERMINAL_PATH_PATTERNS) == TERMINAL_PATHS
+    resource = (ROOT / "infra/control_terminal_backend.tf").read_text()
+    name = re.search(r'^  name\s*=\s*"([^"]+)"', resource, re.MULTILINE)
+    assert name is not None
+    assert name[1] == module.TERMINAL_BACKEND_NAME
+    expected_link = BASE_LINK + name[1]
+    assert module.terminal_backend_link(CONTROL) == expected_link
+    edge_resource = (ROUTE_INFRA / "fastpath_edge_backend.tf").read_text()
+    edge_block = edge_resource[edge_resource.index('resource "google_compute_backend_service" "fastpath_edge"'):]
+    edge_name = re.search(r'^  name\s*=\s*"([^"]+)"', edge_block, re.MULTILINE)
+    assert edge_name is not None
+    assert edge_name[1] == module.EDGE_BACKEND_NAME
+    assert module.edge_backend_link(CONTROL) == BASE_LINK + edge_name[1]
     internal = "internal-backend" if surface == "internal" else CONTROL
     gateway = "gateway-backend" if surface == "gateway" else None
     emitted = _render(module, internal=internal, gateway=gateway)
@@ -392,3 +469,262 @@ def test_pool_orders_aliases_route_to_control_in_both_renderers(
         assert _resolve_backend(rendered, "trustedrouter.com", path) == unlisted
     assert any({"/pool/orders", "/v1", "/v1/*"} <= rule
                for rule in _terraform_rule_paths("trusted-router-control-backend"))
+
+
+def _split_settle_rule(
+    terminal_weight: int = 100,
+    edge_weight: int = 0,
+    *,
+    timeout: dict[str, object] | None = None,
+    reverse: bool = False,
+) -> dict[str, object]:
+    entries = [
+        {"backendService": BASE_LINK + "trusted-router-control-terminal-c1-backend", "weight": terminal_weight},
+        {"backendService": BASE_LINK + "tr-fastpath-edge-backend", "weight": edge_weight},
+    ]
+    if reverse:
+        entries.reverse()
+    return {
+        "paths": ["/internal/gateway/settle"],
+        "routeAction": {
+            "timeout": {"seconds": 24} if timeout is None else timeout,
+            "weightedBackendServices": entries,
+        },
+    }
+
+
+def _live_map_with_tests(
+    module: ModuleType, *, split: bool, settle_rule: dict[str, object] | None = None,
+) -> dict[str, object]:
+    terminal_link = BASE_LINK + module.TERMINAL_BACKEND_NAME
+    authorize = {
+        "paths": ["/internal/gateway/authorize"],
+        "routeAction": {
+            "timeout": {"seconds": 24},
+            "weightedBackendServices": [
+                {"backendService": CONTROL, "weight": 0},
+                {"backendService": BASE_LINK + module.EDGE_BACKEND_NAME, "weight": 100},
+            ],
+        },
+    }
+    live = {
+        "defaultService": BASE_LINK + "trusted-router-public-backend",
+        "pathMatchers": [{
+            "name": module._MATCHER_NAME,
+            "defaultService": BASE_LINK + "trusted-router-public-backend",
+            "pathRules": [
+                {"paths": list(module.PUBLIC_PATH_PATTERNS), "service": BASE_LINK + "trusted-router-public-backend"},
+                {"paths": list(module.ACTIONS_PATH_PATTERNS), "service": CONTROL},
+                {"paths": list(module.CONTROL_PATH_PATTERNS), "service": CONTROL},
+                {"paths": list(module.INTERNAL_PATH_PATTERNS), "service": CONTROL},
+            ],
+        }],
+        "tests": [
+            {"host": "trustedrouter.com", "path": "/internal/gateway/authorize", "service": BASE_LINK + module.EDGE_BACKEND_NAME},
+            {"host": "trustedrouter.com", "path": "/internal/gateway/settle", "service": terminal_link},
+            {"host": "trustedrouter.com", "path": "/v1/internal/gateway/settle", "service": CONTROL},
+            {"host": "trustedrouter.com", "path": "/internal/gateway/heartbeat", "service": CONTROL},
+            {"host": "trustedrouter.com", "path": "/v1/internal/gateway/refund", "service": CONTROL},
+        ],
+    }
+    rules = live["pathMatchers"][0]["pathRules"]
+    if split:
+        rules.append({"paths": list(module.PLAIN_TERMINAL_PATH_PATTERNS), "service": terminal_link})
+        rules.append(authorize)
+        rules.append(_split_settle_rule() if settle_rule is None else settle_rule)
+    else:
+        rules.append({"paths": list(module.TERMINAL_PATH_PATTERNS), "service": terminal_link})
+        rules.append(authorize)
+    return live
+
+
+def test_rollout_between_merge_and_apply_keeps_six_path_plain_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before Terraform applies the split, the live map holds one plain rule
+    with all six paths. A rollout must keep it as one plain rule, create no
+    split of its own, and keep every terminal map test pointing at c1."""
+    module = _module()
+    _switch(module, tmp_path, monkeypatch, True)
+    live = _live_map_with_tests(module, split=False)
+    rendered = _render(module, deepcopy(live))
+    rules = rendered["pathMatchers"][0]["pathRules"]
+    terminal_rules = [r for r in rules if set(r["paths"]) & TERMINAL_PATHS]
+    terminal_link = BASE_LINK + module.TERMINAL_BACKEND_NAME
+    assert terminal_rules == [{"paths": list(module.TERMINAL_PATH_PATTERNS), "service": terminal_link}]
+    tests_by_path = {entry["path"]: entry["service"] for entry in rendered["tests"]}
+    assert tests_by_path["/internal/gateway/settle"] == terminal_link
+    assert tests_by_path["/v1/internal/gateway/settle"] == terminal_link
+    assert tests_by_path["/internal/gateway/heartbeat"] == terminal_link
+    assert tests_by_path["/v1/internal/gateway/refund"] == terminal_link
+    assert tests_by_path["/internal/gateway/authorize"] == BASE_LINK + module.EDGE_BACKEND_NAME
+
+
+def test_todays_live_map_renders_six_path_rule_matching_infra() -> None:
+    """Against today's Terraform in infra/, a live map with the six-path plain
+    terminal rule renders the same six-path rule and no weighted settle rule."""
+    module = _module()
+    live = _live_map_with_tests(module, split=False)
+    assert module.existing_gateway_backend(live) is None
+    rendered = _render(module, deepcopy(live))
+    assert module.existing_gateway_backend(rendered) is None
+    rules = rendered["pathMatchers"][0]["pathRules"]
+    terminal_link = BASE_LINK + module.TERMINAL_BACKEND_NAME
+    terminal_rules = [r for r in rules if set(r["paths"]) & TERMINAL_PATHS]
+    assert terminal_rules == [{"paths": list(module.TERMINAL_PATH_PATTERNS), "service": terminal_link}]
+    weighted_rules = [r for r in rules if "routeAction" in r]
+    assert [r["paths"] for r in weighted_rules] == [["/internal/gateway/authorize"]]
+    tf_dynamic = _terminal_dynamic((ROOT / "infra/control_lb_url_map.tf").read_text())
+    tf_paths_block = re.search(r"paths\s*=\s*\[(.*?)\]", tf_dynamic[1], re.DOTALL)
+    assert tf_paths_block is not None
+    assert set(re.findall(r'"([^"]+)"', tf_paths_block.group(1))) == set(terminal_rules[0]["paths"])
+    tests_by_path = {entry["path"]: entry["service"] for entry in rendered["tests"]}
+    for path in ("/internal/gateway/settle", "/v1/internal/gateway/settle",
+                 "/internal/gateway/heartbeat", "/v1/internal/gateway/refund"):
+        assert tests_by_path[path] == terminal_link
+
+
+@pytest.mark.parametrize(
+    ("terminal_weight", "edge_weight", "timeout", "reverse"),
+    [
+        (100, 0, {"seconds": 24}, False),
+        (95, 5, {"seconds": "24"}, False),
+        (50, 50, {"seconds": 24, "nanos": 0}, True),
+        (0, 100, {"seconds": "24", "nanos": 0}, False),
+    ],
+)
+def test_rollout_after_apply_preserves_split_settle_weights_and_tests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_weight: int,
+    edge_weight: int,
+    timeout: dict[str, object],
+    reverse: bool,
+) -> None:
+    """After Terraform applies the split, a rollout keeps the five-path plain
+    rule and the weighted settle rule verbatim with its live weights, leaves
+    the settle map test untouched, and points the other five tests at c1."""
+    module = _module()
+    _switch(module, tmp_path, monkeypatch, True)
+    settle_rule = _split_settle_rule(terminal_weight, edge_weight, timeout=timeout, reverse=reverse)
+    live = _live_map_with_tests(module, split=True, settle_rule=settle_rule)
+    settle_test_service = BASE_LINK + (module.EDGE_BACKEND_NAME if edge_weight == 100 else module.TERMINAL_BACKEND_NAME)
+    live["tests"][1]["service"] = settle_test_service
+    rendered = _render(module, deepcopy(live))
+    rules = rendered["pathMatchers"][0]["pathRules"]
+    terminal_link = BASE_LINK + module.TERMINAL_BACKEND_NAME
+    terminal_rules = [r for r in rules if set(r["paths"]) & TERMINAL_PATHS]
+    assert terminal_rules == [
+        {"paths": list(module.PLAIN_TERMINAL_PATH_PATTERNS), "service": terminal_link},
+        settle_rule,
+    ]
+    tests_by_path = {entry["path"]: entry["service"] for entry in rendered["tests"]}
+    assert tests_by_path["/internal/gateway/settle"] == settle_test_service
+    assert tests_by_path["/v1/internal/gateway/settle"] == terminal_link
+    assert tests_by_path["/internal/gateway/heartbeat"] == terminal_link
+    assert tests_by_path["/v1/internal/gateway/refund"] == terminal_link
+    assert tests_by_path["/internal/gateway/authorize"] == BASE_LINK + module.EDGE_BACKEND_NAME
+
+
+def test_rollout_with_terminal_switch_off_discards_split_pair_and_restores_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _module()
+    _switch(module, tmp_path, monkeypatch, False)
+    live = _live_map_with_tests(module, split=True, settle_rule=_split_settle_rule(50, 50))
+    rendered = _render(module, deepcopy(live), internal="internal-backend")
+    rules = rendered["pathMatchers"][0]["pathRules"]
+    assert [r for r in rules if set(r["paths"]) & TERMINAL_PATHS] == []
+    tests_by_path = {entry["path"]: entry["service"] for entry in rendered["tests"]}
+    for path in ("/internal/gateway/settle", "/v1/internal/gateway/settle", "/internal/gateway/heartbeat", "/v1/internal/gateway/refund"):
+        assert tests_by_path[path] == "internal-backend"
+    assert tests_by_path["/internal/gateway/authorize"] == BASE_LINK + module.EDGE_BACKEND_NAME
+
+
+@pytest.mark.parametrize(
+    "bad_case",
+    [
+        "plain-five-without-settle",
+        "settle-without-plain-five",
+        "plain-six-with-settle",
+        "multi-region-control-backend",
+        "short-backend-name",
+        "duplicate-backend",
+        "weights-under-100",
+        "weights-over-100",
+        "negative-weight",
+        "bool-weight",
+        "float-weight",
+        "wrong-timeout",
+        "nonzero-nanos",
+        "missing-timeout",
+        "extra-rule-key",
+        "extra-action-key",
+        "extra-weight-key",
+        "service-and-action",
+        "v1-settle-split",
+        "plain-settle-beside-plain-five",
+        "duplicate-settle-split",
+        "edge-on-other-path",
+    ],
+)
+def test_renderer_refuses_unknown_or_malformed_settle_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_case: str,
+) -> None:
+    module = _module()
+    _switch(module, tmp_path, monkeypatch, True)
+    live = _live_map_with_tests(module, split=True)
+    rules = live["pathMatchers"][0]["pathRules"]
+    settle_rule = rules[-1]
+    plain_five = rules[-3]
+    if bad_case == "plain-five-without-settle":
+        rules.pop()
+    elif bad_case == "settle-without-plain-five":
+        rules.remove(plain_five)
+    elif bad_case == "plain-six-with-settle":
+        plain_five["paths"] = list(module.TERMINAL_PATH_PATTERNS)
+    elif bad_case == "multi-region-control-backend":
+        settle_rule["routeAction"]["weightedBackendServices"][0]["backendService"] = CONTROL
+    elif bad_case == "short-backend-name":
+        settle_rule["routeAction"]["weightedBackendServices"][1]["backendService"] = module.EDGE_BACKEND_NAME
+    elif bad_case == "duplicate-backend":
+        settle_rule["routeAction"]["weightedBackendServices"][1]["backendService"] = (
+            BASE_LINK + module.TERMINAL_BACKEND_NAME
+        )
+    elif bad_case == "weights-under-100":
+        settle_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 99
+    elif bad_case == "weights-over-100":
+        settle_rule["routeAction"]["weightedBackendServices"][1]["weight"] = 1
+    elif bad_case == "negative-weight":
+        settle_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 101
+        settle_rule["routeAction"]["weightedBackendServices"][1]["weight"] = -1
+    elif bad_case == "bool-weight":
+        settle_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 99
+        settle_rule["routeAction"]["weightedBackendServices"][1]["weight"] = True
+    elif bad_case == "float-weight":
+        settle_rule["routeAction"]["weightedBackendServices"][0]["weight"] = 50.0
+        settle_rule["routeAction"]["weightedBackendServices"][1]["weight"] = 50
+    elif bad_case == "wrong-timeout":
+        settle_rule["routeAction"]["timeout"]["seconds"] = 8
+    elif bad_case == "nonzero-nanos":
+        settle_rule["routeAction"]["timeout"]["nanos"] = 1
+    elif bad_case == "missing-timeout":
+        del settle_rule["routeAction"]["timeout"]
+    elif bad_case == "extra-rule-key":
+        settle_rule["description"] = "operator-owned"
+    elif bad_case == "extra-action-key":
+        settle_rule["routeAction"]["retryPolicy"] = {"numRetries": 1}
+    elif bad_case == "extra-weight-key":
+        settle_rule["routeAction"]["weightedBackendServices"][0]["headerAction"] = {}
+    elif bad_case == "service-and-action":
+        settle_rule["service"] = BASE_LINK + module.TERMINAL_BACKEND_NAME
+    elif bad_case == "v1-settle-split":
+        settle_rule["paths"] = ["/v1/internal/gateway/settle"]
+    elif bad_case == "plain-settle-beside-plain-five":
+        rules[-1] = {"paths": ["/internal/gateway/settle"], "service": BASE_LINK + module.TERMINAL_BACKEND_NAME}
+    elif bad_case == "duplicate-settle-split":
+        rules.append(deepcopy(settle_rule))
+    elif bad_case == "edge-on-other-path":
+        rules.append({"paths": ["/other"], "service": BASE_LINK + module.EDGE_BACKEND_NAME})
+    with pytest.raises(ValueError, match="ambiguous billing override"):
+        _render(module, live)
