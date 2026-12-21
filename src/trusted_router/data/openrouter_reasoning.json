@@ -3471,7 +3471,7 @@
         "medium",
         "low"
       ],
-      "default_effort": "high"
+      "default_effort": "medium"
     },
     "~anthropic/claude-sonnet-latest": {
       "mandatory": true,
@@ -3483,7 +3483,7 @@
         "medium",
         "low"
       ],
-      "default_effort": "high"
+      "default_effort": "medium"
     },
     "~deepseek/deepseek-flash-latest": {
       "mandatory": false,
