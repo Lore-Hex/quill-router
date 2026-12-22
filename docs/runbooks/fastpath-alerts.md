@@ -581,14 +581,17 @@ gates or for an incident's minutes.
 The decide path's slow passes (`at_edge.*`) end at the forwarding. The rest
 of an authorize's way, to Python and back, is timed for every authorize the
 edge passes with the internal token, with or without `-edge-decide`
-(`fastpath/internal/edge/pass_timing.go`). The timing starts when the
-handler runs, so the balancer's connection to the edge, the accept queue and
-the read of the request's headers fall outside every phase: a small
+(`fastpath/internal/edge/pass_timing.go`). Every settle (`POST
+/internal/gateway/settle`) and every stream heartbeat (`POST
+/internal/gateway/heartbeat`) the edge passes to Python with the internal
+token is timed the same way, each on its own timer. The timing starts when
+the handler runs, so the balancer's connection to the edge, the accept queue
+and the read of the request's headers fall outside every phase: a small
 `edge_ms` does not clear the edge's front door.
 
-- `fastpath edge pass slow: ...`: one line for each pass over 500 ms in
-  all, at most 30 in each counts period (so up to 60 can fall in one minute
-  across a period's end).
+- `fastpath edge pass slow: ...`: one line for each authorize pass over
+  500 ms in all, at most 30 in each counts period (so up to 60 can fall in
+  one minute across a period's end).
   - `status` is Python's (`unreached` when no answer came). `aborted=true`
     means the proxy's copy of the answer broke off: the caller hung up, or
     Python's answer stopped short. The caller did not get it whole.
@@ -609,9 +612,9 @@ the read of the request's headers fall outside every phase: a small
   - `dns_errors`, `connect_errors`, `tls_errors` and `write_errors` count
     failed attempts. A dial over several addresses can fail on one and
     connect on the next, so an error does not mean the pass failed.
-- `fastpath edge pass: ...`: the counts since the last such line. The line
-  is written by the first pass after a minute has passed, and the last one
-  when the service stops, so a quiet node writes none.
+- `fastpath edge pass: ...`: the authorize pass counts since the last such
+  line. The line is written by the first pass after a minute has passed, and
+  the last one when the service stops, so a quiet node writes none.
   - `seconds` is the span covered.
   - `connection` counts passes by connection kind, and `aborted` the
     aborted ones.
@@ -623,6 +626,30 @@ the read of the request's headers fall outside every phase: a small
     passes past the 30 lines. `dropped` counts lines the writer's queue
     could not take: the lines go through one writer goroutine, so a slow
     log never holds a pass.
+  - `added` buckets each pass's time in all less its `python` phase (what
+    the edge, the connection, the write and the copy back added), in
+    `le_5ms`, `le_10ms`, `le_25ms`, `le_50ms`, `le_100ms`, `le_250ms`,
+    `le_1s` and `gt_1s`. Every pass of the period is counted in one bucket.
+- `fastpath edge settle pass slow: ...`: the same fields as
+  `fastpath edge pass slow: ...`, for each settle passed to Python with the
+  internal token that took over 1 s in all, at most 30 in each counts period.
+  A settle the edge answers itself is not a pass and is not timed, and a
+  settle passed without the internal token is not timed.
+- `fastpath edge settle pass: ...`: the same fields as
+  `fastpath edge pass: ...` (including `added`), counting settles apart from
+  authorizes and heartbeats each period, written by the first settle pass
+  after a minute has passed and when the service stops. Its writer goroutine
+  and queue are its own, so timing never holds a settle.
+- `fastpath edge heartbeat pass slow: ...`: the same fields as
+  `fastpath edge pass slow: ...`, for each stream heartbeat passed to Python
+  with the internal token that took over 1 s in all, at most 30 in each
+  counts period. A heartbeat the edge answers itself is not a pass and is
+  not timed, and a heartbeat passed without the internal token is not timed.
+- `fastpath edge heartbeat pass: ...`: the same fields as
+  `fastpath edge pass: ...` (including `added`), counting stream heartbeats
+  apart from authorizes and settles each period, written by the first
+  heartbeat pass after a minute has passed and when the service stops. Its
+  writer goroutine and queue are its own, so timing never holds a heartbeat.
 
 No line carries a body, an id, a key, a path or an address. The slow lines
 of a span, and the counts:
@@ -632,6 +659,18 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
   --project=quill-cloud-proxy --freshness=1h --limit=100 \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge pass: seconds"' \
+  --project=quill-cloud-proxy --freshness=1h --limit=100 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge settle pass slow"' \
+  --project=quill-cloud-proxy --freshness=1h --limit=100 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge settle pass: seconds"' \
+  --project=quill-cloud-proxy --freshness=1h --limit=100 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge heartbeat pass slow"' \
+  --project=quill-cloud-proxy --freshness=1h --limit=100 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge heartbeat pass: seconds"' \
   --project=quill-cloud-proxy --freshness=1h --limit=100 \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```

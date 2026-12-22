@@ -36,11 +36,12 @@
 // 503 when the insert's outcome is not known; every other request still
 // passes to Python unchanged (decide_path.go).
 //
-// Every authorize the edge passes to Python with the internal token is
-// timed, from its arrival to its answer written back, in phases that tell
-// the edge's own time, the connection to Python, Python's answer and the
-// answer's way back apart; a slow pass is logged with its phases, and each
-// period's counts in one line (pass_timing.go).
+// Every authorize, every settle and every heartbeat the edge passes to
+// Python with the internal token is timed, each on its own timer, from its
+// arrival to its answer written back, in phases that tell the edge's own
+// time, the connection to Python, Python's answer and the answer's way back
+// apart; a slow pass is logged with its phases, and each period's counts in
+// one line (pass_timing.go).
 package edge
 
 import (
@@ -220,8 +221,11 @@ type Edge struct {
 	settles    *settles
 	heartbeats *heartbeats
 	tickets    *ticketClient
-	// passes times the authorizes passed to Python (pass_timing.go).
-	passes *passTimer
+	// passes times the authorizes, settlePasses times the settles and
+	// heartbeatPasses times the heartbeats passed to Python (pass_timing.go).
+	passes          *passTimer
+	settlePasses    *passTimer
+	heartbeatPasses *passTimer
 }
 
 type cachedBoot struct {
@@ -281,7 +285,13 @@ func New(cfg Config) (*Edge, error) {
 	if defaultLog {
 		cfg.Logf = log.Printf
 	}
-	e := &Edge{cfg: cfg, boots: map[string]cachedBoot{}, passes: newPassTimer(cfg.Logf, cfg.ShadowEvery)}
+	e := &Edge{
+		cfg:             cfg,
+		boots:           map[string]cachedBoot{},
+		passes:          newPassTimer(cfg.Logf, cfg.ShadowEvery),
+		settlePasses:    newSettlePassTimer(cfg.Logf, cfg.ShadowEvery),
+		heartbeatPasses: newHeartbeatPassTimer(cfg.Logf, cfg.ShadowEvery),
+	}
 	if cfg.Snapshot.URL != nil {
 		p, err := newPoller(cfg.Snapshot, cfg.Upstream, cfg.Token, cfg.Transport, cfg.Clock, cfg.Logf)
 		if err != nil {
@@ -375,8 +385,8 @@ func New(cfg Config) (*Edge, error) {
 	upstream := *cfg.Upstream
 	upstream.Path, upstream.RawPath = "", ""
 	e.proxy = &httputil.ReverseProxy{
-		// The transport is the configured one; an authorize's pass carries
-		// the hooks that time it (pass_timing.go).
+		// The transport is the configured one; an authorize's, settle's or
+		// heartbeat's pass carries the hooks that time it (pass_timing.go).
 		Transport: tracedTransport{base: cfg.Transport},
 		// Every write reaches the enclave as Python made it, so a response
 		// Python streams is streamed.
@@ -519,13 +529,16 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		e.proxy.ServeHTTP(w, r)
 		return
 	}
-	if e.settles != nil && r.Method == http.MethodPost && r.URL.Path == settlePath {
-		if e.handleSettle(w, r) {
+	var pass *passTrace
+	if r.Method == http.MethodPost && r.URL.Path == settlePath {
+		pass = e.settlePasses.start(r, time.Now())
+		if e.settles != nil && e.handleSettle(w, r, pass) {
 			return
 		}
 	}
-	if e.heartbeats != nil && r.Method == http.MethodPost && r.URL.Path == heartbeatPath {
-		if e.handleHeartbeat(w, r) {
+	if r.Method == http.MethodPost && r.URL.Path == heartbeatPath {
+		pass = e.heartbeatPasses.start(r, time.Now())
+		if e.heartbeats != nil && e.handleHeartbeat(w, r, pass) {
 			return
 		}
 	}
@@ -538,8 +551,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if e.full != nil || e.decider != nil {
 		at = e.cfg.Clock()
 	}
-	// An authorize's pass to Python is timed from its arrival.
-	pass := e.passes.start(r, arrived)
+	// An authorize's pass to Python is timed from its arrival; a settle or
+	// heartbeat that fell through from its branch keeps its own trace.
+	if pass == nil {
+		pass = e.passes.start(r, arrived)
+	}
 	headers := r.Header.Values(BootHeader)
 	// A boot header the request names as hop-by-hop (`Connection:
 	// X-TR-Boot-Auth`) is dropped by the proxy: Python sees none.

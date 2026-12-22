@@ -450,7 +450,17 @@ EDGE_REPORT_LINES = [
             "distinct_keys_since=981173106"),
 ]
 EDGE_PASS_LINE = journal(
-    "2001/02/03 04:05:06 fastpath edge pass: seconds=60 passes=12 aborted=0 connection={} conn_wait={} slow=0")
+    '2001/02/03 04:05:06 fastpath edge pass: seconds=60 passes=12 aborted=0 connection={"idle":12} '
+    'conn_wait={} slow=0 slow_by_phase={} unlogged=0 dropped=0 added={"le_5ms":12}'
+)
+EDGE_SETTLE_PASS_LINE = journal(
+    '2001/02/03 04:05:06 fastpath edge settle pass: seconds=60 passes=12 aborted=0 connection={"idle":12} '
+    'conn_wait={} slow=0 slow_by_phase={} unlogged=0 dropped=0 added={"le_5ms":12}'
+)
+EDGE_HEARTBEAT_PASS_LINE = journal(
+    '2001/02/03 04:05:06 fastpath edge heartbeat pass: seconds=60 passes=12 aborted=0 connection={"idle":12} '
+    'conn_wait={} slow=0 slow_by_phase={} unlogged=0 dropped=0 added={"le_5ms":12}'
+)
 FLEET_AUDIT_LINE = journal("2001/02/03 04:05:06 fastpath fleet audit: due=3 audited=3 faults=0")
 RECORD_COMPARE_LINE = journal("2001/02/03 04:05:06 fastpath record compare: window_start=2001-02-03T03:40:00Z settles=3")
 JOURNAL_READ = [
@@ -462,6 +472,10 @@ JOURNAL_READ = [
     *EDGE_REPORT_LINES,
     EDGE_PASS_LINE,
     journal("2001/02/03 04:05:06 fastpath edge pass slow: status=200 aborted=false total_ms=1234"),
+    EDGE_SETTLE_PASS_LINE,
+    journal("2001/02/03 04:05:06 fastpath edge settle pass slow: status=200 aborted=false total_ms=1234"),
+    EDGE_HEARTBEAT_PASS_LINE,
+    journal("2001/02/03 04:05:06 fastpath edge heartbeat pass slow: status=200 aborted=false total_ms=1234"),
     journal("2001/02/03 04:05:06 fastpath front door: published=12 publish_max_ms=34"),
     journal("2001/02/03 04:05:06 gateway.provider_choice provider=p"),
 ]
@@ -1341,8 +1355,8 @@ def test_no_exclusion_matches_a_line_fastpathwatchs_edge_report_reads() -> None:
         for exclusion in EXCLUSIONS:
             assert not matches_either_way(_filter(exclusion), entry), (entry, exclusion)
     # The report reads the decide path's and the shadow's lines, not the
-    # pass timer's, nor the agent's warning about one of them.
-    for entry in (EDGE_PASS_LINE, SAMPLED[AGENT_WARNINGS][0]):
+    # pass timers', nor the agent's warning about one of them.
+    for entry in (EDGE_PASS_LINE, EDGE_SETTLE_PASS_LINE, EDGE_HEARTBEAT_PASS_LINE, SAMPLED[AGENT_WARNINGS][0]):
         assert not matches(edge, {**entry, "timestamp": "2001-02-03T04:05:06Z"}), entry
 
 

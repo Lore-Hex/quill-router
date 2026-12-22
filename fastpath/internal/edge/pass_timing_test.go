@@ -5,6 +5,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +17,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +27,9 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
 // with is the lines that begin with prefix (logLines is shadow_full_test.go's).
@@ -50,8 +56,12 @@ func (l *logLines) last() string {
 }
 
 const (
-	slowPrefix   = "fastpath edge pass slow: "
-	countsPrefix = "fastpath edge pass: "
+	slowPrefix            = "fastpath edge pass slow: "
+	countsPrefix          = "fastpath edge pass: "
+	settleSlowPrefix      = "fastpath edge settle pass slow: "
+	settleCountsPrefix    = "fastpath edge settle pass: "
+	heartbeatSlowPrefix   = "fastpath edge heartbeat pass slow: "
+	heartbeatCountsPrefix = "fastpath edge heartbeat pass: "
 )
 
 // timedOpts shape the timed harness's way to Python.
@@ -1142,4 +1152,1387 @@ func TestAnAnswerSlowOnItsWayBackIsTheResponsePhase(t *testing.T) {
 			})
 		})
 	}
+}
+
+// fieldOrder returns the name=value field names in the order they appear on line.
+func fieldOrder(t *testing.T, line string) []string {
+	t.Helper()
+	var names []string
+	for _, m := range fieldPattern.FindAllStringSubmatch(line, -1) {
+		names = append(names, m[1])
+	}
+	return names
+}
+
+func TestAddedBucketsAtBoundariesAndOrder(t *testing.T) {
+	// Check every bucket boundary and one nanosecond past each.
+	for _, tc := range []struct {
+		took time.Duration
+		want string
+	}{
+		{0, "le_5ms"},
+		{5 * time.Millisecond, "le_5ms"},
+		{5*time.Millisecond + time.Nanosecond, "le_10ms"},
+		{10 * time.Millisecond, "le_10ms"},
+		{10*time.Millisecond + time.Nanosecond, "le_25ms"},
+		{25 * time.Millisecond, "le_25ms"},
+		{25*time.Millisecond + time.Nanosecond, "le_50ms"},
+		{50 * time.Millisecond, "le_50ms"},
+		{50*time.Millisecond + time.Nanosecond, "le_100ms"},
+		{100 * time.Millisecond, "le_100ms"},
+		{100*time.Millisecond + time.Nanosecond, "le_250ms"},
+		{250 * time.Millisecond, "le_250ms"},
+		{250*time.Millisecond + time.Nanosecond, "le_1s"},
+		{time.Second, "le_1s"},
+		{time.Second + time.Nanosecond, "gt_1s"},
+		{2 * time.Second, "gt_1s"},
+	} {
+		if got := addedBucket(tc.took); got != tc.want {
+			t.Fatalf("addedBucket(%v) = %q, want %q", tc.took, got, tc.want)
+		}
+	}
+
+	// All three timers subtract python from total, count every pass in one
+	// bucket, and write added after dropped in bucket order, omitting empty
+	// buckets.
+	for _, kind := range []struct {
+		name   string
+		prefix string
+		make   func(func(string, ...any), time.Duration) *passTimer
+	}{
+		{"authorize", countsPrefix, newPassTimer},
+		{"settle", settleCountsPrefix, newSettlePassTimer},
+		{"heartbeat", heartbeatCountsPrefix, newHeartbeatPassTimer},
+	} {
+		t.Run(kind.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				logs := &logLines{}
+				pt := kind.make(logs.logf, time.Minute)
+				pt.slow = time.Hour
+				t0 := time.Now()
+				// Each sample spends 2 s in Python and the listed duration outside
+				// Python so the bucket reflects total minus python, not total.
+				python := 2 * time.Second
+				samples := []time.Duration{
+					5 * time.Millisecond,
+					5*time.Millisecond + time.Nanosecond,
+					10 * time.Millisecond,
+					10*time.Millisecond + time.Nanosecond,
+					25 * time.Millisecond,
+					25*time.Millisecond + time.Nanosecond,
+					50 * time.Millisecond,
+					50*time.Millisecond + time.Nanosecond,
+					100 * time.Millisecond,
+					100*time.Millisecond + time.Nanosecond,
+					250 * time.Millisecond,
+					250*time.Millisecond + time.Nanosecond,
+					time.Second,
+					time.Second + time.Nanosecond,
+				}
+				for _, added := range samples {
+					p := &passTrace{
+						arrived:   t0,
+						forwarded: t0.Add(added),
+						gotConn:   t0.Add(added),
+						wrote:     t0.Add(added),
+						headers:   t0.Add(added + python),
+						reused:    true,
+						wasIdle:   true,
+					}
+					pt.observe(p, t0.Add(added+python), false)
+				}
+				// An unreached pass has no python phase, so all its time is added.
+				unreached := &passTrace{arrived: t0, forwarded: t0}
+				pt.observe(unreached, t0.Add(5*time.Millisecond), false)
+				// An aborted pass is still counted in one bucket.
+				aborted := &passTrace{
+					arrived:   t0,
+					forwarded: t0,
+					gotConn:   t0,
+					wrote:     t0,
+					headers:   t0.Add(python),
+					reused:    true,
+					wasIdle:   true,
+				}
+				pt.observe(aborted, t0.Add(python+time.Second+time.Nanosecond), true)
+
+				// Trigger the first period's counts line, then put only two buckets in
+				// the second period to verify empty buckets are omitted.
+				t1 := t0.Add(time.Minute + time.Second)
+				pt.observe(&passTrace{
+					arrived:   t1,
+					forwarded: t1.Add(10 * time.Millisecond),
+					gotConn:   t1.Add(10 * time.Millisecond),
+					wrote:     t1.Add(10 * time.Millisecond),
+					headers:   t1.Add(10*time.Millisecond + python),
+					reused:    true,
+					wasIdle:   true,
+				}, t1.Add(10*time.Millisecond+python), false)
+				pt.observe(&passTrace{
+					arrived:   t1,
+					forwarded: t1.Add(2 * time.Second),
+					gotConn:   t1.Add(2 * time.Second),
+					wrote:     t1.Add(2 * time.Second),
+					headers:   t1.Add(2*time.Second + python),
+					reused:    true,
+					wasIdle:   true,
+				}, t1.Add(2*time.Second+python), false)
+				pt.flush()
+
+				lines := logs.with(kind.prefix)
+				if len(lines) != 2 {
+					t.Fatalf("counts lines = %d, want 2: %v", len(lines), lines)
+				}
+				wantOrder := []string{"seconds", "passes", "aborted", "connection", "conn_wait", "slow",
+					"slow_by_phase", "unlogged", "dropped", "added"}
+				if gotOrder := fieldOrder(t, lines[0]); !slices.Equal(gotOrder, wantOrder) {
+					t.Fatalf("field order = %v, want %v (line: %s)", gotOrder, wantOrder, lines[0])
+				}
+				wantAdded := `{"le_5ms":2,"le_10ms":2,"le_25ms":2,"le_50ms":2,"le_100ms":2,"le_250ms":2,"le_1s":2,"gt_1s":2}`
+				wantLine := kind.prefix + `seconds=61 passes=16 aborted=1 connection={"idle":15,"none":1} conn_wait={} ` +
+					`slow=0 slow_by_phase={} unlogged=0 dropped=0 added=` + wantAdded
+				if lines[0] != wantLine {
+					t.Fatalf("period 1:\n got: %s\nwant: %s", lines[0], wantLine)
+				}
+				f0 := fields(t, lines[0])
+				if f0["passes"] != "16" || f0["added"] != wantAdded {
+					t.Fatalf("period 1: %s (want added=%s)", lines[0], wantAdded)
+				}
+				var parsed map[string]int64
+				if err := json.Unmarshal([]byte(f0["added"]), &parsed); err != nil {
+					t.Fatalf("added is not valid JSON: %v (%s)", err, f0["added"])
+				}
+				if total(parsed) != 16 {
+					t.Fatalf("sum(added) = %d, want 16 (%v)", total(parsed), parsed)
+				}
+				f1 := fields(t, lines[1])
+				wantSparse := `{"le_10ms":1,"gt_1s":1}`
+				if f1["passes"] != "2" || f1["added"] != wantSparse {
+					t.Fatalf("period 2: %s (want added=%s)", lines[1], wantSparse)
+				}
+				c := pt.counts()
+				if c.Passes != 18 || total(c.Added) != 18 || c.Added["le_10ms"] != 3 || c.Added["gt_1s"] != 3 {
+					t.Fatalf("total counts: %+v", c)
+				}
+			})
+		})
+	}
+}
+
+func TestSettlePassedIsCountedApartFromAuthorize(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	t.Run("every settle pass path counts in settle timer only", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, func(cfg *Config) { cfg.Settles.AtOnce = 1 }, nil, nil)
+			expectPasses := func(step string, want int64) {
+				t.Helper()
+				synctest.Wait()
+				if got := h.edge.SettlePassCounts().Passes; got != want {
+					t.Fatalf("%s: settle passes = %d, want %d", step, got, want)
+				}
+				if got := h.edge.PassCounts().Passes; got != 0 {
+					t.Fatalf("%s: authorize passes = %d, want 0", step, got)
+				}
+			}
+
+			// 1. Comparison-only streamed body via settleBodyTap.
+			resp, _ := h.post(t, base.Body, nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("comparison-only settle: %d", resp.StatusCode)
+			}
+			h.waitInflight()
+			expectPasses("comparison-only streamed", 1)
+
+			// 2. Comparison-only empty body.
+			resp, _ = h.post(t, "", nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("empty settle: %d", resp.StatusCode)
+			}
+			h.waitInflight()
+			expectPasses("comparison-only empty", 2)
+
+			// 3. Busy path (slot == nil): hold the single comparison slot.
+			if !h.edge.settles.acquire() {
+				t.Fatal("failed to hold comparison slot")
+			}
+			resp, _ = h.post(t, base.Body, nil)
+			h.edge.settles.release()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("busy settle: %d", resp.StatusCode)
+			}
+			h.waitInflight()
+			expectPasses("busy slot", 3)
+
+			// 4. Declared Content-Length over maxBody.
+			resp, _ = h.post(t, strings.Repeat("x", maxBody+1), nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("oversized Content-Length settle: %d", resp.StatusCode)
+			}
+			h.waitInflight()
+			expectPasses("oversized Content-Length", 4)
+
+			// 5. Fall-through: older wire (no X-TR-Settlement-Mode).
+			resp, _ = h.post(t, base.Body, map[string]string{settlementModeHeader: ""})
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("older wire settle: %d", resp.StatusCode)
+			}
+			expectPasses("older wire fall-through", 5)
+
+			// 6. Fall-through: signed settle with boot header.
+			sig := ed25519.Sign(h.bootPriv, Digest(http.MethodPost, settlePath, []byte(base.Body)))
+			bootHdr := "kid=boot-1,sig=" + base64.RawURLEncoding.EncodeToString(sig)
+			resp, _ = h.post(t, base.Body, map[string]string{BootHeader: bootHdr})
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("boot-signed settle: %d", resp.StatusCode)
+			}
+			expectPasses("boot-signed fall-through", 6)
+
+			// 7. Fall-through: no settle rules in policy.
+			savedPol := h.edge.policy.policy()
+			noRules := *savedPol.policy
+			noRules.FastpathEdgeSettles = nil
+			h.edge.policy.current.Store(&heldPolicy{policy: &noRules, claims: savedPol.claims})
+			resp, _ = h.post(t, base.Body, nil)
+			h.edge.policy.current.Store(savedPol)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("no-rules settle: %d", resp.StatusCode)
+			}
+			h.waitInflight()
+			expectPasses("no-rules fall-through", 7)
+
+			// Switch to answering mode for the answering-path forward branches.
+			ansPol := *savedPol.policy
+			ansRules := *savedPol.policy.FastpathEdgeSettles
+			ws := []string{base.Row.WorkspaceID}
+			ansRules.AnswerWorkspaces = &ws
+			ansPol.FastpathEdgeSettles = &ansRules
+			h.edge.policy.current.Store(&heldPolicy{policy: &ansPol, claims: savedPol.claims})
+
+			// 8. Answering path: chunked body over maxBody (len(body) > maxBody).
+			bigReq, err := http.NewRequest(http.MethodPost, h.server.URL+settlePath,
+				io.NopCloser(strings.NewReader(strings.Repeat("y", maxBody+1))))
+			if err != nil {
+				t.Fatal(err)
+			}
+			bigReq.Header.Set(TokenHeader, token)
+			bigReq.Header.Set("Content-Type", "application/json")
+			bigReq.Header.Set(settlementModeHeader, "async-v1")
+			if res := h.doRequest(bigReq); res.err != nil || res.resp.StatusCode != http.StatusOK {
+				t.Fatalf("chunked oversized settle: %+v", res)
+			}
+			h.waitInflight()
+			expectPasses("chunked oversized answering path", 8)
+
+			// 9. Answering path: owner does not win (won == nil -> forwardSettle).
+			origSettle := h.admitter.settleFn
+			h.admitter.settleFn = func(context.Context, frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
+				return frontdoor.TerminalAnswer{Status: frontdoor.Busy}, "busy"
+			}
+			resp, _ = h.post(t, base.Body, nil)
+			h.admitter.settleFn = origSettle
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("owner-busy settle: %d", resp.StatusCode)
+			}
+			h.waitInflight()
+			expectPasses("owner-busy answering path", 9)
+
+			// 10. Answering path: workspace outside AnswerWorkspaces (forwardSettle with job).
+			otherWS := []string{"other-workspace"}
+			otherRules := ansRules
+			otherRules.AnswerWorkspaces = &otherWS
+			otherPol := ansPol
+			otherPol.FastpathEdgeSettles = &otherRules
+			h.edge.policy.current.Store(&heldPolicy{policy: &otherPol, claims: savedPol.claims})
+			resp, _ = h.post(t, base.Body, nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("non-answering-workspace settle: %d", resp.StatusCode)
+			}
+			h.waitInflight()
+			expectPasses("non-answering workspace", 10)
+
+			// 11. Answering path: stale policy (!hp.freshAt(at) -> forwardSettle).
+			staleClaims := savedPol.claims
+			staleClaims.NotAfter = h.clock.now().Unix() - 1
+			h.edge.policy.current.Store(&heldPolicy{policy: &ansPol, claims: staleClaims})
+			resp, _ = h.post(t, base.Body, nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("stale-policy settle: %d", resp.StatusCode)
+			}
+			h.waitInflight()
+			expectPasses("stale-policy answering path", 11)
+
+			// Send one authorize so both timers flush their own counts line.
+			authReq, err := http.NewRequest(http.MethodPost, h.server.URL+authorizePath, strings.NewReader(authorizeBody))
+			if err != nil {
+				t.Fatal(err)
+			}
+			authReq.Header.Set(TokenHeader, token)
+			if res := h.doRequest(authReq); res.err != nil {
+				t.Fatal(res.err)
+			}
+			synctest.Wait()
+			h.edge.FlushPasses()
+
+			if got := h.edge.SettlePassCounts().Passes; got != 11 {
+				t.Fatalf("settle passes after authorize = %d, want 11", got)
+			}
+			if got := h.edge.PassCounts().Passes; got != 1 {
+				t.Fatalf("authorize passes = %d, want 1", got)
+			}
+			settleLines := h.logs.with(settleCountsPrefix)
+			authLines := h.logs.with(countsPrefix)
+			if len(settleLines) != 1 || len(authLines) != 1 {
+				t.Fatalf("counts lines: settle=%v authorize=%v", settleLines, authLines)
+			}
+			sf, af := fields(t, settleLines[0]), fields(t, authLines[0])
+			if sf["passes"] != "11" || sf["added"] != `{"le_5ms":11}` {
+				t.Fatalf("settle counts line: %s", settleLines[0])
+			}
+			if af["passes"] != "1" || af["added"] != `{"le_5ms":1}` {
+				t.Fatalf("authorize counts line: %s", authLines[0])
+			}
+			if !slices.Equal(fieldOrder(t, settleLines[0]), fieldOrder(t, authLines[0])) {
+				t.Fatalf("counts line fields differ: settle=%v authorize=%v",
+					fieldOrder(t, settleLines[0]), fieldOrder(t, authLines[0]))
+			}
+			upstream, _ := url.Parse(h.upstream.URL)
+			edgeHost, _ := url.Parse(h.server.URL)
+			for _, secret := range []string{base.Row.AuthorizationID, base.Row.WorkspaceID, token, "/internal",
+				upstream.Host, edgeHost.Host} {
+				if strings.Contains(settleLines[0], secret) {
+					t.Fatalf("settle counts line %q names %q", settleLines[0], secret)
+				}
+			}
+		})
+	})
+
+	t.Run("settles nil still times passed settles", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newSettleHarness(t, base, func(cfg *Config) { cfg.Settles = nil }, nil, nil)
+			resp, _ := h.post(t, base.Body, nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("settle with Settles nil: %d", resp.StatusCode)
+			}
+			synctest.Wait()
+			h.edge.FlushPasses()
+			if got := h.edge.SettlePassCounts().Passes; got != 1 {
+				t.Fatalf("settle passes = %d, want 1", got)
+			}
+			if got := h.edge.PassCounts().Passes; got != 0 {
+				t.Fatalf("authorize passes = %d, want 0", got)
+			}
+			if lines := h.logs.with(settleCountsPrefix); len(lines) != 1 || fields(t, lines[0])["passes"] != "1" {
+				t.Fatalf("settle counts lines: %v", lines)
+			}
+			if lines := h.logs.with(countsPrefix); len(lines) != 0 {
+				t.Fatalf("unexpected authorize counts lines: %v", lines)
+			}
+		})
+	})
+}
+
+func TestSettleAnsweredByEdgeIsNotTimed(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	bubble.Test(t, func(t *testing.T) {
+		h := newSettleHarness(t, base, nil, func(p *routingsnapshot.EdgePolicy) {
+			ws := []string{base.Row.WorkspaceID}
+			p.FastpathEdgeSettles.AnswerWorkspaces = &ws
+		}, nil)
+		// Answered 200 by the edge itself.
+		resp, body := h.post(t, base.Body, nil)
+		if resp.StatusCode != http.StatusOK || string(body) != base.Expect.Ask.Won {
+			t.Fatalf("edge answer: %d %q", resp.StatusCode, body)
+		}
+		if len(h.pyRequests()) != 0 {
+			t.Fatalf("answered settle reached Python: %d", len(h.pyRequests()))
+		}
+		// Answered 400 by the edge when the body cannot be read in handleSettle.
+		badReq := httptest.NewRequest(http.MethodPost, settlePath, failingReader{})
+		badReq.Header.Set(TokenHeader, token)
+		badReq.Header.Set(settlementModeHeader, "async-v1")
+		rec := httptest.NewRecorder()
+		h.edge.ServeHTTP(rec, badReq)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad body in handleSettle: %d", rec.Code)
+		}
+		// Answered 400 by the edge on the signed fall-through path.
+		badFallthrough := httptest.NewRequest(http.MethodPost, settlePath, failingReader{})
+		badFallthrough.Header.Set(TokenHeader, token)
+		badFallthrough.Header.Set(BootHeader, "kid=boot-1,sig=AA")
+		rec2 := httptest.NewRecorder()
+		h.edge.ServeHTTP(rec2, badFallthrough)
+		if rec2.Code != http.StatusBadRequest {
+			t.Fatalf("bad body on fall-through: %d", rec2.Code)
+		}
+
+		h.waitInflight()
+		h.edge.FlushPasses()
+		if c := h.edge.SettlePassCounts(); c.Passes != 0 {
+			t.Fatalf("settle passes = %+v, want 0", c)
+		}
+		if c := h.edge.PassCounts(); c.Passes != 0 {
+			t.Fatalf("authorize passes = %+v, want 0", c)
+		}
+		if lines := append(h.logs.with(settleCountsPrefix), h.logs.with(settleSlowPrefix)...); len(lines) != 0 {
+			t.Fatalf("unexpected settle pass lines: %v", lines)
+		}
+	})
+}
+
+func TestSettleWithoutTokenIsNotTimed(t *testing.T) {
+	base := settleVectorNamed(t, "chat_stream_minimal")
+	bubble.Test(t, func(t *testing.T) {
+		h := newSettleHarness(t, base, nil, nil, nil)
+		// No internal token: passed as it is, untimed.
+		resp, _ := h.post(t, base.Body, map[string]string{TokenHeader: ""})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("no token settle: %d", resp.StatusCode)
+		}
+		// Wrong internal token: passed as it is, untimed.
+		resp, _ = h.post(t, base.Body, map[string]string{TokenHeader: "wrong-token"})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("wrong token settle: %d", resp.StatusCode)
+		}
+		// Wrong method on settle path with token: untimed.
+		getReq, err := http.NewRequest(http.MethodGet, h.server.URL+settlePath, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		getReq.Header.Set(TokenHeader, token)
+		if res := h.doRequest(getReq); res.err != nil || res.resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET settle: %+v", res)
+		}
+		// Versioned settle path with token: untimed.
+		v1Req, err := http.NewRequest(http.MethodPost, h.server.URL+"/v1"+settlePath, strings.NewReader(base.Body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		v1Req.Header.Set(TokenHeader, token)
+		if res := h.doRequest(v1Req); res.err != nil || res.resp.StatusCode != http.StatusOK {
+			t.Fatalf("v1 settle: %+v", res)
+		}
+		// One valid settle with the token so any earlier timed request would already
+		// have been observed.
+		resp, _ = h.post(t, base.Body, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("valid settle: %d", resp.StatusCode)
+		}
+		h.waitInflight()
+		synctest.Wait()
+		if c := h.edge.SettlePassCounts(); c.Passes != 1 {
+			t.Fatalf("settle passes = %+v, want 1", c)
+		}
+		if c := h.edge.PassCounts(); c.Passes != 0 {
+			t.Fatalf("authorize passes = %+v, want 0", c)
+		}
+	})
+}
+
+func TestSettleSlowLineAtOverOneSecondAndPhasesAddToTotal(t *testing.T) {
+	t.Run("threshold is strictly over one second", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			var pyDelay atomic.Int64
+			h, logs := newTimedHarness(t, timedOpts{})
+			h.respond = func(w http.ResponseWriter) {
+				if d := time.Duration(pyDelay.Load()); d > 0 {
+					time.Sleep(d)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}
+			sendSettle := func(delay time.Duration) {
+				pyDelay.Store(int64(delay))
+				resp := h.send(t, http.MethodPost, settlePath, `{}`, map[string]string{TokenHeader: token})
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				synctest.Wait()
+			}
+			// 600 ms is over authorize's SlowPass (500 ms) but under SlowSettlePass (1 s).
+			sendSettle(600 * time.Millisecond)
+			if c := h.edge.SettlePassCounts(); c.Passes != 1 || c.Slow != 0 || len(logs.with(settleSlowPrefix)) != 0 {
+				t.Fatalf("600ms settle logged slow: %+v %v", c, logs.with(settleSlowPrefix))
+			}
+			// Exactly 1 s is not over one second.
+			sendSettle(time.Second)
+			if c := h.edge.SettlePassCounts(); c.Passes != 2 || c.Slow != 0 || len(logs.with(settleSlowPrefix)) != 0 {
+				t.Fatalf("1s settle logged slow: %+v %v", c, logs.with(settleSlowPrefix))
+			}
+			// 1001 ms is over one second and logs fastpath edge settle pass slow.
+			sendSettle(time.Second + time.Millisecond)
+			if c := h.edge.SettlePassCounts(); c.Passes != 3 || c.Slow != 1 {
+				t.Fatalf("1001ms settle counts: %+v", c)
+			}
+			got := logs.with(settleSlowPrefix)
+			if len(got) != 1 {
+				t.Fatalf("settle slow lines = %d, want 1: %v", len(got), got)
+			}
+			f := fields(t, got[0])
+			sum := ms(t, f, "edge_ms") + ms(t, f, "conn_ms") + ms(t, f, "write_ms") +
+				ms(t, f, "python_ms") + ms(t, f, "response_ms")
+			if totalMS := ms(t, f, "total_ms"); sum != totalMS || totalMS != 1001 || f["phase"] != PassPhasePython {
+				t.Fatalf("settle slow line: sum=%d total=%d line=%s", sum, totalMS, got[0])
+			}
+			// Verify 1 s + 1 ns directly on the settle timer as well.
+			directLogs := &logLines{}
+			pt := newSettlePassTimer(directLogs.logf, time.Minute)
+			t0 := time.Now()
+			pt.observe(idlePass(t0), t0.Add(time.Second), false)
+			pt.observe(idlePass(t0), t0.Add(time.Second+time.Nanosecond), false)
+			pt.flush()
+			if slowLines := directLogs.with(settleSlowPrefix); len(slowLines) != 1 {
+				t.Fatalf("1s vs 1s+1ns slow lines: %v", slowLines)
+			}
+		})
+	})
+
+	t.Run("five phases add to total and added excludes python", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			base := settleVectorNamed(t, "chat_stream_minimal")
+			h := newSettleHarness(t, base, nil, func(p *routingsnapshot.EdgePolicy) {
+				ws := []string{base.Row.WorkspaceID}
+				p.FastpathEdgeSettles.AnswerWorkspaces = &ws
+			}, nil)
+			// Hold ReadSettleRow for 12 ms so edge_ms is 12, then decline to answer so
+			// handleSettle forwards to Python.
+			origRow := h.rows.by[base.Row.AuthorizationID]
+			h.rows.hook = func(context.Context, string) (store.SettleRow, bool, error) {
+				time.Sleep(12 * time.Millisecond)
+				return origRow, true, nil
+			}
+			h.admitter.settleFn = func(context.Context, frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
+				return frontdoor.TerminalAnswer{Status: frontdoor.Busy}, "busy"
+			}
+			// Add 20 ms to the dial so conn_ms is 20.
+			tr := h.edge.proxy.Transport.(tracedTransport)
+			baseTr := tr.base.(*http.Transport)
+			origDial := baseTr.DialContext
+			baseTr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				time.Sleep(20 * time.Millisecond)
+				return origDial(ctx, network, addr)
+			}
+			// Synchronize WroteRequest and ModifyResponse so python_ms and response_ms
+			// take exact fake durations without scheduling races.
+			wroteDone := make(chan struct{})
+			var wroteOnce sync.Once
+			h.edge.proxy.Transport = afterTheEdge{RoundTripper: h.edge.proxy.Transport, trace: func() *httptrace.ClientTrace {
+				return &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) {
+					wroteOnce.Do(func() { close(wroteDone) })
+				}}
+			}}
+			headersDone := make(chan struct{})
+			var headersOnce sync.Once
+			origModify := h.edge.proxy.ModifyResponse
+			h.edge.proxy.ModifyResponse = func(resp *http.Response) error {
+				if err := origModify(resp); err != nil {
+					return err
+				}
+				headersOnce.Do(func() { close(headersDone) })
+				return nil
+			}
+			h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+				<-wroteDone
+				time.Sleep(1050 * time.Millisecond)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", strconv.Itoa(len(base.Expect.Ask.Won)))
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				<-headersDone
+				time.Sleep(30 * time.Millisecond)
+				_, _ = w.Write([]byte(base.Expect.Ask.Won))
+			})
+
+			resp, _ := h.post(t, base.Body, nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d", resp.StatusCode)
+			}
+			h.waitInflight()
+			synctest.Wait()
+
+			// Also log one authorize slow line to verify identical field names.
+			h.edge.passes.slow = -1
+			h.setPython(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			})
+			authReq, err := http.NewRequest(http.MethodPost, h.server.URL+authorizePath, strings.NewReader(authorizeBody))
+			if err != nil {
+				t.Fatal(err)
+			}
+			authReq.Header.Set(TokenHeader, token)
+			if res := h.doRequest(authReq); res.err != nil {
+				t.Fatal(res.err)
+			}
+			synctest.Wait()
+			h.edge.FlushPasses()
+
+			settleSlow := h.logs.with(settleSlowPrefix)
+			authSlow := h.logs.with(slowPrefix)
+			if len(settleSlow) != 1 || len(authSlow) != 1 {
+				t.Fatalf("slow lines: settle=%v authorize=%v", settleSlow, authSlow)
+			}
+			if !slices.Equal(fieldOrder(t, settleSlow[0]), fieldOrder(t, authSlow[0])) {
+				t.Fatalf("slow line fields differ: settle=%v authorize=%v",
+					fieldOrder(t, settleSlow[0]), fieldOrder(t, authSlow[0]))
+			}
+			f := fields(t, settleSlow[0])
+			edgeMS, connMS, writeMS, pyMS, respMS, totalMS := ms(t, f, "edge_ms"), ms(t, f, "conn_ms"),
+				ms(t, f, "write_ms"), ms(t, f, "python_ms"), ms(t, f, "response_ms"), ms(t, f, "total_ms")
+			if edgeMS != 12 || connMS != 20 || writeMS != 0 || pyMS != 1050 || respMS != 30 ||
+				edgeMS+connMS+writeMS+pyMS+respMS != totalMS || totalMS != 1112 ||
+				f["phase"] != PassPhasePython || f["connection"] != PassConnNew ||
+				f["status"] != "200" || f["aborted"] != "false" {
+				t.Fatalf("unexpected settle phases: %s", settleSlow[0])
+			}
+			// Added time is 1112 - 1050 = 62 ms, which belongs in le_100ms, not gt_1s.
+			settleCounts := h.logs.with(settleCountsPrefix)
+			if len(settleCounts) != 1 || fields(t, settleCounts[0])["added"] != `{"le_100ms":1}` {
+				t.Fatalf("settle counts line: %v", settleCounts)
+			}
+		})
+	})
+
+	t.Run("slow log never holds a settle and aborted settle is counted", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			logs := &logLines{}
+			blocked := func(format string, args ...any) {
+				<-release
+				logs.logf(format, args...)
+			}
+			h, _ := newTimedHarness(t, timedOpts{logf: blocked})
+			defer close(release)
+			h.edge.settlePasses.slow = -1
+			h.edge.settlePasses.out = make(chan string, 1)
+			returned := make(chan struct{}, 3)
+			server, pl := newPipeServer(10004, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				h.edge.ServeHTTP(w, r)
+				returned <- struct{}{}
+			}))
+			t.Cleanup(server.Close)
+			h.server = server
+			client := &http.Client{
+				Timeout:   time.Minute,
+				Transport: &http.Transport{DisableKeepAlives: true, DisableCompression: true, DialContext: pl.dial},
+			}
+			atNoCost(t, "three settle passes with the log held", func() {
+				for range 3 {
+					req, err := http.NewRequest(http.MethodPost, h.server.URL+settlePath, strings.NewReader(`{}`))
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					req.Header.Set(TokenHeader, token)
+					resp, err := client.Do(req)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					_, _ = io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+				}
+				for range 3 {
+					<-returned
+				}
+			})
+			if c := h.edge.SettlePassCounts(); c.Passes != 3 || c.Dropped < 1 {
+				t.Fatalf("settle counts with blocked log: %+v", c)
+			}
+		})
+
+		bubble.Test(t, func(t *testing.T) {
+			h, logs := newTimedHarness(t, timedOpts{})
+			h.edge.settlePasses.slow = -1
+			h.respond = func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", "100")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":`))
+				w.(http.Flusher).Flush()
+				panic(http.ErrAbortHandler)
+			}
+			resp := h.send(t, http.MethodPost, settlePath, `{}`, map[string]string{TokenHeader: token})
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			synctest.Wait()
+			if c := h.edge.SettlePassCounts(); c.Passes != 1 || c.Aborted != 1 {
+				t.Fatalf("aborted settle counts: %+v", c)
+			}
+			got := logs.with(settleSlowPrefix)
+			if len(got) != 1 || fields(t, got[0])["aborted"] != "true" {
+				t.Fatalf("aborted settle slow line: %v", got)
+			}
+		})
+	})
+}
+
+func TestHeartbeatPassedIsCountedApartFromAuthorizeAndSettle(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	row := vec.Row.toSettleRow(t)
+	pyBody := pythonAcceptBody(vec.Expect.Seq, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+
+	t.Run("every heartbeat pass path counts in heartbeat timer only", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{atOnce: 1})
+			h.rows.by[row.AuthorizationID] = row
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(pyBody))
+			})
+			expectPasses := func(step string, want int64) {
+				t.Helper()
+				synctest.Wait()
+				if got := h.edge.HeartbeatPassCounts().Passes; got != want {
+					t.Fatalf("%s: heartbeat passes = %d, want %d", step, got, want)
+				}
+				if got := h.edge.PassCounts().Passes; got != 0 {
+					t.Fatalf("%s: authorize passes = %d, want 0", step, got)
+				}
+				if got := h.edge.SettlePassCounts().Passes; got != 0 {
+					t.Fatalf("%s: settle passes = %d, want 0", step, got)
+				}
+			}
+
+			// 1. Streamed body via settleBodyTap, signed with boot header.
+			if rec := h.sendSigned(vec.RequestBody); rec.Code != http.StatusOK {
+				t.Fatalf("signed streamed heartbeat: %d", rec.Code)
+			}
+			h.waitInflight()
+			expectPasses("streamed signed", 1)
+
+			// 2. Streamed body via settleBodyTap, without boot header.
+			if rec := h.send(heartbeatPath, vec.RequestBody, nil); rec.Code != http.StatusOK {
+				t.Fatalf("unsigned streamed heartbeat: %d", rec.Code)
+			}
+			h.waitInflight()
+			expectPasses("streamed unsigned", 2)
+
+			// 3. Empty body path in handleHeartbeat.
+			if rec := h.send(heartbeatPath, "", nil); rec.Code != http.StatusOK {
+				t.Fatalf("empty heartbeat: %d", rec.Code)
+			}
+			h.waitInflight()
+			expectPasses("empty body", 3)
+
+			// 4. Non-JSON Content-Type path in handleHeartbeat.
+			nonJSON := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, strings.NewReader("plain"))
+			nonJSON.Header.Set(TokenHeader, hbTestToken)
+			nonJSON.Header.Set("Content-Type", "text/plain")
+			rec := httptest.NewRecorder()
+			h.edge.ServeHTTP(rec, nonJSON)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("non-JSON heartbeat: %d", rec.Code)
+			}
+			h.waitInflight()
+			expectPasses("non-JSON content type", 4)
+
+			// 5. Declared Content-Length over maxBody path in handleHeartbeat.
+			if rec := h.send(heartbeatPath, strings.Repeat("x", maxBody+1), nil); rec.Code != http.StatusOK {
+				t.Fatalf("oversized Content-Length heartbeat: %d", rec.Code)
+			}
+			h.waitInflight()
+			expectPasses("oversized Content-Length", 5)
+
+			// 6. Busy path (slot == nil): hold the single comparison slot.
+			sl := h.edge.heartbeats.acquireSlot()
+			if sl == nil {
+				t.Fatal("failed to hold heartbeat comparison slot")
+			}
+			if rec := h.sendSigned(vec.RequestBody); rec.Code != http.StatusOK {
+				sl.release()
+				t.Fatalf("busy heartbeat: %d", rec.Code)
+			}
+			sl.release()
+			h.waitInflight()
+			expectPasses("busy slot", 6)
+
+			// 7. Fall-through: no heartbeat rules in policy, unsigned.
+			savedPol := h.edge.policy.policy()
+			noRules := *savedPol.policy
+			noRules.FastpathEdgeHeartbeats = nil
+			h.edge.policy.current.Store(&heldPolicy{policy: &noRules, claims: savedPol.claims})
+			if rec := h.send(heartbeatPath, vec.RequestBody, nil); rec.Code != http.StatusOK {
+				t.Fatalf("no-rules unsigned heartbeat: %d", rec.Code)
+			}
+			h.waitInflight()
+			expectPasses("no-rules fall-through unsigned", 7)
+
+			// 8. Fall-through: no heartbeat rules in policy, boot-signed.
+			if rec := h.sendSigned(vec.RequestBody); rec.Code != http.StatusOK {
+				t.Fatalf("no-rules signed heartbeat: %d", rec.Code)
+			}
+			h.waitInflight()
+			expectPasses("no-rules fall-through signed", 8)
+
+			// 9. Fall-through: expired policy.
+			staleClaims := savedPol.claims
+			staleClaims.NotAfter = h.clock().Unix() - 1
+			h.edge.policy.current.Store(&heldPolicy{policy: savedPol.policy, claims: staleClaims})
+			if rec := h.sendSigned(vec.RequestBody); rec.Code != http.StatusOK {
+				t.Fatalf("expired-policy heartbeat: %d", rec.Code)
+			}
+			h.edge.policy.current.Store(savedPol)
+			h.waitInflight()
+			expectPasses("expired-policy fall-through", 9)
+
+			// Send one settle and one authorize: neither may count in the heartbeat
+			// timer, and each counts in its own timer.
+			if rec := h.send(settlePath, `{}`, nil); rec.Code != http.StatusOK {
+				t.Fatalf("settle: %d", rec.Code)
+			}
+			if rec := h.send(authorizePath, authorizeBody, nil); rec.Code != http.StatusOK {
+				t.Fatalf("authorize: %d", rec.Code)
+			}
+			synctest.Wait()
+			h.edge.FlushPasses()
+
+			if got := h.edge.HeartbeatPassCounts().Passes; got != 9 {
+				t.Fatalf("heartbeat passes after settle and authorize = %d, want 9", got)
+			}
+			if got := h.edge.SettlePassCounts().Passes; got != 1 {
+				t.Fatalf("settle passes = %d, want 1", got)
+			}
+			if got := h.edge.PassCounts().Passes; got != 1 {
+				t.Fatalf("authorize passes = %d, want 1", got)
+			}
+			hbLines := h.logs.with(heartbeatCountsPrefix)
+			settleLines := h.logs.with(settleCountsPrefix)
+			authLines := h.logs.with(countsPrefix)
+			if len(hbLines) != 1 || len(settleLines) != 1 || len(authLines) != 1 {
+				t.Fatalf("counts lines: heartbeat=%v settle=%v authorize=%v", hbLines, settleLines, authLines)
+			}
+			hf, sf, af := fields(t, hbLines[0]), fields(t, settleLines[0]), fields(t, authLines[0])
+			if hf["passes"] != "9" || hf["added"] != `{"le_5ms":9}` {
+				t.Fatalf("heartbeat counts line: %s", hbLines[0])
+			}
+			if sf["passes"] != "1" || sf["added"] != `{"le_5ms":1}` {
+				t.Fatalf("settle counts line: %s", settleLines[0])
+			}
+			if af["passes"] != "1" || af["added"] != `{"le_5ms":1}` {
+				t.Fatalf("authorize counts line: %s", authLines[0])
+			}
+			if !slices.Equal(fieldOrder(t, hbLines[0]), fieldOrder(t, authLines[0])) {
+				t.Fatalf("counts line fields differ: heartbeat=%v authorize=%v",
+					fieldOrder(t, hbLines[0]), fieldOrder(t, authLines[0]))
+			}
+			for _, secret := range []string{row.AuthorizationID, row.WorkspaceID, hbTestToken, "/internal",
+				"upstream.internal", "edge.internal"} {
+				if strings.Contains(hbLines[0], secret) {
+					t.Fatalf("heartbeat counts line %q names %q", hbLines[0], secret)
+				}
+			}
+		})
+	})
+
+	t.Run("heartbeats nil still times passed heartbeats", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{nilHeartbeats: true})
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(pyBody))
+			})
+			if rec := h.send(heartbeatPath, vec.RequestBody, nil); rec.Code != http.StatusOK {
+				t.Fatalf("unsigned heartbeat with Heartbeats nil: %d", rec.Code)
+			}
+			if rec := h.sendSigned(vec.RequestBody); rec.Code != http.StatusOK {
+				t.Fatalf("signed heartbeat with Heartbeats nil: %d", rec.Code)
+			}
+			synctest.Wait()
+			h.edge.FlushPasses()
+			if got := h.edge.HeartbeatPassCounts().Passes; got != 2 {
+				t.Fatalf("heartbeat passes = %d, want 2", got)
+			}
+			if got := h.edge.PassCounts().Passes; got != 0 {
+				t.Fatalf("authorize passes = %d, want 0", got)
+			}
+			if got := h.edge.SettlePassCounts().Passes; got != 0 {
+				t.Fatalf("settle passes = %d, want 0", got)
+			}
+			if lines := h.logs.with(heartbeatCountsPrefix); len(lines) != 1 || fields(t, lines[0])["passes"] != "2" {
+				t.Fatalf("heartbeat counts lines: %v", lines)
+			}
+			if lines := h.logs.with(countsPrefix); len(lines) != 0 {
+				t.Fatalf("unexpected authorize counts lines: %v", lines)
+			}
+			if lines := h.logs.with(settleCountsPrefix); len(lines) != 0 {
+				t.Fatalf("unexpected settle counts lines: %v", lines)
+			}
+		})
+	})
+}
+
+func TestHeartbeatAnsweredByEdgeIsNotTimed(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	bubble.Test(t, func(t *testing.T) {
+		h := newHeartbeatHarness(t, hbOpts{noRules: true})
+
+		// Answered 400 by the edge when Host is absent.
+		noHost := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, strings.NewReader(vec.RequestBody))
+		noHost.Host = ""
+		noHost.Header.Set(TokenHeader, hbTestToken)
+		noHost.Header.Set("Content-Type", "application/json")
+		rec1 := httptest.NewRecorder()
+		h.edge.ServeHTTP(rec1, noHost)
+		if rec1.Code != http.StatusBadRequest {
+			t.Fatalf("missing Host heartbeat: %d", rec1.Code)
+		}
+
+		// Answered 400 by the edge on the signed fall-through path when the body
+		// cannot be read.
+		badFallthrough := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, failingReader{})
+		badFallthrough.Header.Set(TokenHeader, hbTestToken)
+		badFallthrough.Header.Set("Content-Type", "application/json")
+		badFallthrough.Header.Set(BootHeader, "kid=boot-made-up,sig=AA")
+		rec2 := httptest.NewRecorder()
+		h.edge.ServeHTTP(rec2, badFallthrough)
+		if rec2.Code != http.StatusBadRequest {
+			t.Fatalf("bad body on no-rules fall-through: %d", rec2.Code)
+		}
+
+		// Answered 400 by the edge with Heartbeats nil and an unreadable body.
+		hNil := newHeartbeatHarness(t, hbOpts{nilHeartbeats: true})
+		badNil := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, failingReader{})
+		badNil.Header.Set(TokenHeader, hbTestToken)
+		badNil.Header.Set("Content-Type", "application/json")
+		badNil.Header.Set(BootHeader, "kid=boot-made-up,sig=AA")
+		rec3 := httptest.NewRecorder()
+		hNil.edge.ServeHTTP(rec3, badNil)
+		if rec3.Code != http.StatusBadRequest {
+			t.Fatalf("bad body with Heartbeats nil: %d", rec3.Code)
+		}
+
+		h.waitInflight()
+		h.edge.FlushPasses()
+		hNil.edge.FlushPasses()
+
+		for name, hh := range map[string]*hbHarness{"no_rules": h, "nil_heartbeats": hNil} {
+			hh.upMu.Lock()
+			saw := len(hh.upSaw)
+			hh.upMu.Unlock()
+			if saw != 0 {
+				t.Fatalf("%s: answered heartbeat reached Python: %d", name, saw)
+			}
+			if c := hh.edge.HeartbeatPassCounts(); c.Passes != 0 {
+				t.Fatalf("%s: heartbeat passes = %+v, want 0", name, c)
+			}
+			if c := hh.edge.SettlePassCounts(); c.Passes != 0 {
+				t.Fatalf("%s: settle passes = %+v, want 0", name, c)
+			}
+			if c := hh.edge.PassCounts(); c.Passes != 0 {
+				t.Fatalf("%s: authorize passes = %+v, want 0", name, c)
+			}
+			if lines := append(hh.logs.with(heartbeatCountsPrefix), hh.logs.with(heartbeatSlowPrefix)...); len(lines) != 0 {
+				t.Fatalf("%s: unexpected heartbeat pass lines: %v", name, lines)
+			}
+		}
+	})
+}
+
+func TestHeartbeatWithoutTokenIsNotTimed(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	row := vec.Row.toSettleRow(t)
+	pyBody := pythonAcceptBody(vec.Expect.Seq, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+	bubble.Test(t, func(t *testing.T) {
+		h := newHeartbeatHarness(t, hbOpts{})
+		h.rows.by[row.AuthorizationID] = row
+		h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(pyBody))
+		})
+
+		// No internal token: passed as it is, untimed.
+		noTok := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, strings.NewReader(vec.RequestBody))
+		noTok.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.edge.ServeHTTP(rec, noTok)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("no token heartbeat: %d", rec.Code)
+		}
+
+		// Wrong internal token: passed as it is, untimed.
+		wrongTok := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, strings.NewReader(vec.RequestBody))
+		wrongTok.Header.Set(TokenHeader, "wrong-token")
+		wrongTok.Header.Set("Content-Type", "application/json")
+		rec = httptest.NewRecorder()
+		h.edge.ServeHTTP(rec, wrongTok)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("wrong token heartbeat: %d", rec.Code)
+		}
+
+		// Wrong method on heartbeat path with token: untimed.
+		getReq := httptest.NewRequest(http.MethodGet, "http://edge.internal"+heartbeatPath, nil)
+		getReq.Header.Set(TokenHeader, hbTestToken)
+		rec = httptest.NewRecorder()
+		h.edge.ServeHTTP(rec, getReq)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET heartbeat: %d", rec.Code)
+		}
+
+		// Versioned heartbeat path with token: untimed.
+		if rec := h.send("/v1"+heartbeatPath, vec.RequestBody, nil); rec.Code != http.StatusOK {
+			t.Fatalf("v1 heartbeat: %d", rec.Code)
+		}
+
+		// One valid heartbeat with the token so any earlier timed request would
+		// already have been observed.
+		if rec := h.sendSigned(vec.RequestBody); rec.Code != http.StatusOK {
+			t.Fatalf("valid heartbeat: %d", rec.Code)
+		}
+		h.waitInflight()
+		synctest.Wait()
+		if c := h.edge.HeartbeatPassCounts(); c.Passes != 1 {
+			t.Fatalf("heartbeat passes = %+v, want 1", c)
+		}
+		if c := h.edge.SettlePassCounts(); c.Passes != 0 {
+			t.Fatalf("settle passes = %+v, want 0", c)
+		}
+		if c := h.edge.PassCounts(); c.Passes != 0 {
+			t.Fatalf("authorize passes = %+v, want 0", c)
+		}
+	})
+}
+
+func TestHeartbeatSlowLineAtOverOneSecondAndPhasesAddToTotal(t *testing.T) {
+	t.Run("threshold is strictly over one second", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			var pyDelay atomic.Int64
+			h, logs := newTimedHarness(t, timedOpts{})
+			h.respond = func(w http.ResponseWriter) {
+				if d := time.Duration(pyDelay.Load()); d > 0 {
+					time.Sleep(d)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"accepted":true}`))
+			}
+			sendHB := func(delay time.Duration) {
+				pyDelay.Store(int64(delay))
+				resp := h.send(t, http.MethodPost, heartbeatPath, `{}`, map[string]string{TokenHeader: token})
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				synctest.Wait()
+			}
+			// 600 ms is over authorize's SlowPass (500 ms) but under SlowHeartbeatPass (1 s).
+			sendHB(600 * time.Millisecond)
+			if c := h.edge.HeartbeatPassCounts(); c.Passes != 1 || c.Slow != 0 || len(logs.with(heartbeatSlowPrefix)) != 0 {
+				t.Fatalf("600ms heartbeat logged slow: %+v %v", c, logs.with(heartbeatSlowPrefix))
+			}
+			// Exactly 1 s is not over one second.
+			sendHB(time.Second)
+			if c := h.edge.HeartbeatPassCounts(); c.Passes != 2 || c.Slow != 0 || len(logs.with(heartbeatSlowPrefix)) != 0 {
+				t.Fatalf("1s heartbeat logged slow: %+v %v", c, logs.with(heartbeatSlowPrefix))
+			}
+			// 1001 ms is over one second and logs fastpath edge heartbeat pass slow.
+			sendHB(time.Second + time.Millisecond)
+			if c := h.edge.HeartbeatPassCounts(); c.Passes != 3 || c.Slow != 1 {
+				t.Fatalf("1001ms heartbeat counts: %+v", c)
+			}
+			if h.edge.PassCounts().Passes != 0 || h.edge.SettlePassCounts().Passes != 0 {
+				t.Fatalf("other timers counted heartbeat: auth=%+v settle=%+v",
+					h.edge.PassCounts(), h.edge.SettlePassCounts())
+			}
+			got := logs.with(heartbeatSlowPrefix)
+			if len(got) != 1 {
+				t.Fatalf("heartbeat slow lines = %d, want 1: %v", len(got), got)
+			}
+			f := fields(t, got[0])
+			sum := ms(t, f, "edge_ms") + ms(t, f, "conn_ms") + ms(t, f, "write_ms") +
+				ms(t, f, "python_ms") + ms(t, f, "response_ms")
+			if totalMS := ms(t, f, "total_ms"); sum != totalMS || totalMS != 1001 || f["phase"] != PassPhasePython {
+				t.Fatalf("heartbeat slow line: sum=%d total=%d line=%s", sum, totalMS, got[0])
+			}
+			// Verify 1 s + 1 ns directly on the heartbeat timer as well.
+			directLogs := &logLines{}
+			pt := newHeartbeatPassTimer(directLogs.logf, time.Minute)
+			t0 := time.Now()
+			pt.observe(idlePass(t0), t0.Add(time.Second), false)
+			pt.observe(idlePass(t0), t0.Add(time.Second+time.Nanosecond), false)
+			pt.flush()
+			if slowLines := directLogs.with(heartbeatSlowPrefix); len(slowLines) != 1 {
+				t.Fatalf("1s vs 1s+1ns slow lines: %v", slowLines)
+			}
+		})
+	})
+
+	t.Run("five phases add to total and added excludes python", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+			row := vec.Row.toSettleRow(t)
+			pyBody := pythonAcceptBody(vec.Expect.Seq, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+
+			var pyHandler atomic.Pointer[func(http.ResponseWriter, *http.Request)]
+			upstream, upPipe := newPipeServer(10111, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				(*pyHandler.Load())(w, r)
+			}))
+			t.Cleanup(upstream.Close)
+			baseTr := &http.Transport{
+				DisableCompression:  true,
+				MaxIdleConnsPerHost: 16,
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					time.Sleep(20 * time.Millisecond)
+					return upPipe.dial(ctx, network, addr)
+				},
+			}
+			t.Cleanup(baseTr.CloseIdleConnections)
+
+			h := newHeartbeatHarness(t, hbOpts{transport: baseTr})
+			h.rows.by[row.AuthorizationID] = row
+			edgeSrv, edgePipe := newPipeServer(10112, false, nil, h.edge)
+			t.Cleanup(edgeSrv.Close)
+			clientTr := &http.Transport{DisableCompression: true, DialContext: edgePipe.dial}
+			t.Cleanup(clientTr.CloseIdleConnections)
+			client := &http.Client{Transport: clientTr}
+
+			// Synchronize WroteRequest and ModifyResponse per call so python_ms and
+			// response_ms take exact fake durations without scheduling races.
+			var gateMu sync.Mutex
+			var wroteDone, headersDone chan struct{}
+			var wroteOnce, headersOnce *sync.Once
+			resetGates := func() {
+				gateMu.Lock()
+				wroteDone = make(chan struct{})
+				headersDone = make(chan struct{})
+				wroteOnce = &sync.Once{}
+				headersOnce = &sync.Once{}
+				gateMu.Unlock()
+			}
+			h.edge.proxy.Transport = afterTheEdge{RoundTripper: h.edge.proxy.Transport, trace: func() *httptrace.ClientTrace {
+				return &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) {
+					gateMu.Lock()
+					o, ch := wroteOnce, wroteDone
+					gateMu.Unlock()
+					if o != nil {
+						o.Do(func() { close(ch) })
+					}
+				}}
+			}}
+			origModify := h.edge.proxy.ModifyResponse
+			h.edge.proxy.ModifyResponse = func(resp *http.Response) error {
+				if err := origModify(resp); err != nil {
+					return err
+				}
+				gateMu.Lock()
+				o, ch := headersOnce, headersDone
+				gateMu.Unlock()
+				if o != nil {
+					o.Do(func() { close(ch) })
+				}
+				return nil
+			}
+			setPy := func(fn func(http.ResponseWriter, *http.Request)) { pyHandler.Store(&fn) }
+
+			// 1. Fall-through with boot verification delayed 12 ms so edge_ms is 12,
+			// new dial takes 20 ms so conn_ms is 20, python takes 1050 ms and
+			// response takes 30 ms.
+			savedPol := h.edge.policy.policy()
+			noRules := *savedPol.policy
+			noRules.FastpathEdgeHeartbeats = nil
+			h.edge.policy.current.Store(&heldPolicy{policy: &noRules, claims: savedPol.claims})
+			origBoot := h.boots.by[h.bootKid]
+			h.boots.hook = func(context.Context, string) (Boot, bool, error) {
+				time.Sleep(12 * time.Millisecond)
+				return origBoot, true, nil
+			}
+			resetGates()
+			setPy(func(w http.ResponseWriter, _ *http.Request) {
+				<-wroteDone
+				time.Sleep(1050 * time.Millisecond)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", strconv.Itoa(len(pyBody)))
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				<-headersDone
+				time.Sleep(30 * time.Millisecond)
+				_, _ = w.Write([]byte(pyBody))
+			})
+			req1, err := http.NewRequest(http.MethodPost, edgeSrv.URL+heartbeatPath, strings.NewReader(vec.RequestBody))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req1.Header.Set(TokenHeader, hbTestToken)
+			req1.Header.Set("Content-Type", "application/json")
+			req1.Header.Set(BootHeader, hbSignBoot(h.priv, h.bootKid, heartbeatPath, []byte(vec.RequestBody)))
+			resp1, err := client.Do(req1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.ReadAll(resp1.Body)
+			_ = resp1.Body.Close()
+			if resp1.StatusCode != http.StatusOK {
+				t.Fatalf("fall-through heartbeat status = %d", resp1.StatusCode)
+			}
+			h.waitInflight()
+			synctest.Wait()
+
+			// 2. Heartbeat passed by handleHeartbeat itself on the now-idle
+			// connection: edge_ms=0, conn_ms=0, python_ms=1050, response_ms=20.
+			h.boots.hook = nil
+			h.edge.policy.current.Store(savedPol)
+			resetGates()
+			setPy(func(w http.ResponseWriter, _ *http.Request) {
+				<-wroteDone
+				time.Sleep(1050 * time.Millisecond)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", strconv.Itoa(len(pyBody)))
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				<-headersDone
+				time.Sleep(20 * time.Millisecond)
+				_, _ = w.Write([]byte(pyBody))
+			})
+			req2, err := http.NewRequest(http.MethodPost, edgeSrv.URL+heartbeatPath, strings.NewReader(vec.RequestBody))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req2.Header.Set(TokenHeader, hbTestToken)
+			req2.Header.Set("Content-Type", "application/json")
+			req2.Header.Set(BootHeader, hbSignBoot(h.priv, h.bootKid, heartbeatPath, []byte(vec.RequestBody)))
+			resp2, err := client.Do(req2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.ReadAll(resp2.Body)
+			_ = resp2.Body.Close()
+			if resp2.StatusCode != http.StatusOK {
+				t.Fatalf("handleHeartbeat status = %d", resp2.StatusCode)
+			}
+			h.waitInflight()
+			synctest.Wait()
+
+			// Also log one authorize slow line to verify identical field names.
+			h.edge.passes.slow = -1
+			gateMu.Lock()
+			wroteOnce, headersOnce = nil, nil
+			gateMu.Unlock()
+			setPy(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			})
+			authReq, err := http.NewRequest(http.MethodPost, edgeSrv.URL+authorizePath, strings.NewReader(authorizeBody))
+			if err != nil {
+				t.Fatal(err)
+			}
+			authReq.Header.Set(TokenHeader, hbTestToken)
+			authResp, err := client.Do(authReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.ReadAll(authResp.Body)
+			_ = authResp.Body.Close()
+			synctest.Wait()
+			h.edge.FlushPasses()
+
+			hbSlow := h.logs.with(heartbeatSlowPrefix)
+			authSlow := h.logs.with(slowPrefix)
+			if len(hbSlow) != 2 || len(authSlow) != 1 {
+				t.Fatalf("slow lines: heartbeat=%v authorize=%v", hbSlow, authSlow)
+			}
+			if !slices.Equal(fieldOrder(t, hbSlow[0]), fieldOrder(t, authSlow[0])) {
+				t.Fatalf("slow line fields differ: heartbeat=%v authorize=%v",
+					fieldOrder(t, hbSlow[0]), fieldOrder(t, authSlow[0]))
+			}
+			f0 := fields(t, hbSlow[0])
+			if edgeMS, connMS, writeMS, pyMS, respMS, totalMS := ms(t, f0, "edge_ms"), ms(t, f0, "conn_ms"),
+				ms(t, f0, "write_ms"), ms(t, f0, "python_ms"), ms(t, f0, "response_ms"), ms(t, f0, "total_ms"); edgeMS != 12 ||
+				connMS != 20 || writeMS != 0 || pyMS != 1050 || respMS != 30 ||
+				edgeMS+connMS+writeMS+pyMS+respMS != totalMS || totalMS != 1112 ||
+				f0["phase"] != PassPhasePython || f0["connection"] != PassConnNew ||
+				f0["status"] != "200" || f0["aborted"] != "false" {
+				t.Fatalf("unexpected fall-through heartbeat phases: %s", hbSlow[0])
+			}
+			f1 := fields(t, hbSlow[1])
+			if edgeMS, connMS, writeMS, pyMS, respMS, totalMS := ms(t, f1, "edge_ms"), ms(t, f1, "conn_ms"),
+				ms(t, f1, "write_ms"), ms(t, f1, "python_ms"), ms(t, f1, "response_ms"), ms(t, f1, "total_ms"); edgeMS != 0 ||
+				connMS != 0 || writeMS != 0 || pyMS != 1050 || respMS != 20 ||
+				edgeMS+connMS+writeMS+pyMS+respMS != totalMS || totalMS != 1070 ||
+				f1["phase"] != PassPhasePython || f1["connection"] != PassConnIdle ||
+				f1["status"] != "200" || f1["aborted"] != "false" {
+				t.Fatalf("unexpected handleHeartbeat phases: %s", hbSlow[1])
+			}
+			// Added times are 1112 - 1050 = 62 ms (le_100ms) and 1070 - 1050 = 20 ms
+			// (le_25ms), neither in gt_1s.
+			wantCounts := heartbeatCountsPrefix +
+				`seconds=1 passes=2 aborted=0 connection={"idle":1,"new":1} conn_wait={"le_100ms":1} ` +
+				`slow=2 slow_by_phase={"python":2} unlogged=0 dropped=0 added={"le_25ms":1,"le_100ms":1}`
+			hbCounts := h.logs.with(heartbeatCountsPrefix)
+			if len(hbCounts) != 1 || hbCounts[0] != wantCounts {
+				t.Fatalf("heartbeat counts line:\n got: %v\nwant: %s", hbCounts, wantCounts)
+			}
+		})
+	})
+
+	t.Run("slow log never holds a heartbeat and aborted heartbeat is counted", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			release := make(chan struct{})
+			logs := &logLines{}
+			blocked := func(format string, args ...any) {
+				<-release
+				logs.logf(format, args...)
+			}
+			h, _ := newTimedHarness(t, timedOpts{logf: blocked})
+			defer close(release)
+			h.edge.heartbeatPasses.slow = -1
+			h.edge.heartbeatPasses.out = make(chan string, 1)
+			returned := make(chan struct{}, 3)
+			server, pl := newPipeServer(10114, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				h.edge.ServeHTTP(w, r)
+				returned <- struct{}{}
+			}))
+			t.Cleanup(server.Close)
+			h.server = server
+			client := &http.Client{
+				Timeout:   time.Minute,
+				Transport: &http.Transport{DisableKeepAlives: true, DisableCompression: true, DialContext: pl.dial},
+			}
+			atNoCost(t, "three heartbeat passes with the log held", func() {
+				for range 3 {
+					req, err := http.NewRequest(http.MethodPost, h.server.URL+heartbeatPath, strings.NewReader(`{}`))
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					req.Header.Set(TokenHeader, token)
+					resp, err := client.Do(req)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					_, _ = io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+				}
+				for range 3 {
+					<-returned
+				}
+			})
+			if c := h.edge.HeartbeatPassCounts(); c.Passes != 3 || c.Dropped < 1 {
+				t.Fatalf("heartbeat counts with blocked log: %+v", c)
+			}
+		})
+
+		bubble.Test(t, func(t *testing.T) {
+			h, logs := newTimedHarness(t, timedOpts{})
+			h.edge.heartbeatPasses.slow = -1
+			h.respond = func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", "100")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"accepted":`))
+				w.(http.Flusher).Flush()
+				panic(http.ErrAbortHandler)
+			}
+			resp := h.send(t, http.MethodPost, heartbeatPath, `{}`, map[string]string{TokenHeader: token})
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			synctest.Wait()
+			if c := h.edge.HeartbeatPassCounts(); c.Passes != 1 || c.Aborted != 1 {
+				t.Fatalf("aborted heartbeat counts: %+v", c)
+			}
+			got := logs.with(heartbeatSlowPrefix)
+			if len(got) != 1 || fields(t, got[0])["aborted"] != "true" {
+				t.Fatalf("aborted heartbeat slow line: %v", got)
+			}
+		})
+	})
 }
