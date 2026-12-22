@@ -6914,7 +6914,7 @@
       "status": 1,
       "id": "deepseek/deepseek-v4.1-flash-1214",
       "upstream_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
-      "context_length": 262144,
+      "context_length": 1048576,
       "max_output_tokens": 32768,
       "supported_features": [],
       "routable": true,
@@ -7368,7 +7368,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-22T03:46:19Z",
+  "generated_at": "2026-12-22T06:19:29Z",
   "price_scale": "microdollars_per_million",
   "model_count": 298
 }
