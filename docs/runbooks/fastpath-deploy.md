@@ -2021,10 +2021,8 @@ then, and the time is written down. The same deploy ends with the settle drain's
 which takes the list as the routers have it (`scripts/deploy/settle_drain_config.py`).
 The drain's worker writes most leased settles' records, and until it is deployed
 it counts the hundredth by the list before, which only lowers that count. A
-size's numbers need a thousand settles that the auditor wrote and ten in the
-hundredth (1 and 2 below), so the size's workspaces need some thousands of
-leased stream settles in its day; a size that has fewer holds until it has
-them.
+size's numbers need, among the four below, a thousand settles that the
+auditor wrote (1) and ten in the hundredth (4).
 
 **A size has its numbers** (section 8.1 of the design) when all four are so of
 the time from its start, S, to its end, E. S is the first tenth minute at or

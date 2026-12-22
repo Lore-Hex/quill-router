@@ -844,10 +844,13 @@ their own; see the one-hour section above and `pending_work_overdue` in
       full generation or key-usage payload, or carries it (`full_record_v1`,
       `TR_FASTPATH_FULL_RECORD`) for the record comparer alone. Losing that winning full record
       from `stager` with no surviving matching copy does not lose production
-      generation records or key usage, but leaves that winner's pending pack
-      stuck (no outcome records published for the pack, no `tr_lease_record`
-      `generation` and `activity` stand-in rows written by
-      `fastpath/internal/store/records.go`, and its lease unable to retire).
+      generation records or key usage, but holds up that winner: its outcome
+      record and its `tr_lease_record` `generation` and `activity` stand-in
+      rows (`fastpath/internal/store/records.go`) are not written, and its
+      pack is not done, so its lease cannot retire. On a node with
+      `-write-settles` the pack's other winners are written as each one's
+      record is staged (`Pending.Do` in `fastpath/internal/auditor/pending.go`),
+      so they are not held up by it.
     - **A marked settle (step 8):** the
       router stops writing production rows inline for marked settles, and the
       auditor writes each confirmed marked settle's finalized authorization,
