@@ -219,7 +219,7 @@
   ],
   "source": "https://mancer.tech/oai/v1/models",
   "pricing_source": "https://mancer.tech/models",
-  "generated_at": "2026-12-22T14:46:57Z",
+  "generated_at": "2026-12-22T16:03:29Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }
