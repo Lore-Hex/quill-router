@@ -844,8 +844,8 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 		// last totals line finish well inside FailStop.
 		drainCtx, cancelDrain := context.WithTimeout(context.Background(), settleDrainBound(p.failStop, cfg.Stopping))
 		e.WaitSettles(drainCtx)
+		e.WaitHeartbeats(drainCtx)
 		cancelDrain()
-		e.WaitHeartbeats()
 		// The timed passes' last counts, after their queued lines, once no
 		// handler can time another (pass_timing.go).
 		e.FlushPasses()

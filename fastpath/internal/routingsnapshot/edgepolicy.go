@@ -815,6 +815,9 @@ func (p *EdgePolicy) validate() error {
 		}
 	}
 	if h := p.FastpathEdgeHeartbeats; h != nil {
+		if p.AsyncSettle == nil {
+			return errors.New("fastpath_edge_heartbeats requires async_settle")
+		}
 		if err := h.validate(); err != nil {
 			return err
 		}

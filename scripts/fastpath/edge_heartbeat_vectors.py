@@ -1,7 +1,7 @@
 """Golden edge heartbeat canonical hashes and pre-owner verdicts, run through
 Python's real heartbeat handler and pure evaluators.
 
-Three suites are written into ``fastpath/testdata/edge_heartbeats_v1.json``:
+Six suites are written into ``fastpath/testdata/edge_heartbeats_v1.json``:
 
 1. ``hash_cases``: wire JSON bodies passed through ``GatewayHeartbeatRequest``,
    recording Python's canonical JSON (``model_dump(exclude_none=True)``, sorted
@@ -16,9 +16,18 @@ Three suites are written into ``fastpath/testdata/edge_heartbeats_v1.json``:
    Python sent the front door), and ``canonical_hash``; refusals record exact
    HTTP status, refusal reason, and ``X-TR-Heartbeat-Refusal-By``.
 3. ``pure_cases``: direct ``evaluate_heartbeat_pure`` cases covering fee layers
-   (receipt fee and app markup), legacy non-billing-snapshot cohorts, missing
-   limits/snapshots, and legacy endpoint ids that fall back to the row's
-   provider and model.
+   (receipt fee and app markup), legacy non-billing-snapshot cohorts, speech
+   snapshot models, missing limits/snapshots, and legacy endpoint ids that fall
+   back to the row's provider and model.
+4. ``row_cases``: Spanner authorization rows passed through Python's real
+   ``read_gateway_authorization`` reader to hold Go's ``edgeheartbeat.ParseRow``
+   to Python's strict open and settled row validation.
+5. ``pass_cases``: pre-owner pass causes (unread boot, unchecked boot, unleased
+   usage overflow) that Go must pass through without counting a difference.
+6. ``stream_cases``: whole multi-heartbeat streams run through Python's real
+   ``gateway.heartbeat_gateway`` against a stateful owner, covering growing
+   usage, replays, sequence gaps, endpoint mismatches, and hitting the cap part
+   way through an open second-marked stream.
 
 ``tests/test_fastpath_edge_heartbeat_vectors.py`` holds
 ``fastpath/testdata/edge_heartbeats_v1.json`` to this script.
@@ -66,6 +75,7 @@ from trusted_router.services import fastpath_heartbeat as fh  # noqa: E402
 from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document  # noqa: E402
 from trusted_router.storage_gcp_request_records import (  # noqa: E402
     AUTHORIZATION_READ_TYPED_COLUMNS,
+    AuthorizationDataError,
     _authorization_payload_json,
     read_gateway_authorization,
 )
@@ -97,6 +107,12 @@ OTHER_BOOT_SEED = bytes.fromhex("44" * 32)
 
 MAX_INT64 = (1 << 63) - 1
 MAX_STARTED_AT_MS = 253402300799999
+FRONT_DOOR_HANG_GUARD_SECONDS = 60.0
+
+
+def _fixed_clock() -> float:
+    return 0.0
+
 
 OPENAI_PROVIDER = "openai"
 OPENAI_MODEL = "openai/gpt-made-up"
@@ -105,6 +121,19 @@ OPENAI_ENDPOINT = f"{OPENAI_MODEL}@{OPENAI_PROVIDER}/prepaid"
 ANTHROPIC_PROVIDER = "anthropic"
 ANTHROPIC_MODEL = "anthropic/claude-made-up"
 ANTHROPIC_ENDPOINT = f"{ANTHROPIC_MODEL}@{ANTHROPIC_PROVIDER}/prepaid"
+
+AZURE_PROVIDER = "azure"
+AZURE_CLAUDE_OPUS_MODEL = "anthropic/claude-opus-5.6"
+AZURE_CLAUDE_OPUS_ENDPOINT = f"{AZURE_CLAUDE_OPUS_MODEL}@{AZURE_PROVIDER}/prepaid"
+
+AZURE_CLAUDE_SONNET_MODEL = "anthropic/claude-sonnet-5.6"
+AZURE_CLAUDE_SONNET_ENDPOINT = f"{AZURE_CLAUDE_SONNET_MODEL}@{AZURE_PROVIDER}/prepaid"
+
+AZURE_CLAUDE_OTHER_MODEL = "anthropic/claude-other-made-up"
+AZURE_CLAUDE_OTHER_ENDPOINT = f"{AZURE_CLAUDE_OTHER_MODEL}@{AZURE_PROVIDER}/prepaid"
+
+AZURE_OPENAI_MODEL = "openai/gpt-azure-made-up"
+AZURE_OPENAI_ENDPOINT = f"{AZURE_OPENAI_MODEL}@{AZURE_PROVIDER}/prepaid"
 
 BEDROCK_PROVIDER = "amazon-bedrock"
 BEDROCK_CLAUDE_MODEL = "anthropic/claude-bedrock-made-up"
@@ -156,6 +185,18 @@ def _endpoint(
 
 OPENAI_EP = _endpoint(OPENAI_MODEL, OPENAI_PROVIDER, prompt_rate=1_000_000, completion_rate=2_000_000)
 ANTHROPIC_EP = _endpoint(ANTHROPIC_MODEL, ANTHROPIC_PROVIDER, prompt_rate=3_000_000, completion_rate=15_000_000)
+AZURE_CLAUDE_OPUS_EP = _endpoint(
+    AZURE_CLAUDE_OPUS_MODEL, AZURE_PROVIDER, prompt_rate=3_000_000, completion_rate=15_000_000
+)
+AZURE_CLAUDE_SONNET_EP = _endpoint(
+    AZURE_CLAUDE_SONNET_MODEL, AZURE_PROVIDER, prompt_rate=3_000_000, completion_rate=15_000_000
+)
+AZURE_CLAUDE_OTHER_EP = _endpoint(
+    AZURE_CLAUDE_OTHER_MODEL, AZURE_PROVIDER, prompt_rate=3_000_000, completion_rate=15_000_000
+)
+AZURE_OPENAI_EP = _endpoint(
+    AZURE_OPENAI_MODEL, AZURE_PROVIDER, prompt_rate=1_000_000, completion_rate=2_000_000
+)
 BEDROCK_CLAUDE_EP = _endpoint(
     BEDROCK_CLAUDE_MODEL, BEDROCK_PROVIDER, prompt_rate=3_000_000, completion_rate=15_000_000
 )
@@ -328,28 +369,41 @@ def _auth(
     return GatewayAuthorization(**values)
 
 
-def _db_row_tuple(auth: GatewayAuthorization) -> tuple[Any, ...]:
+def _dt_or_none(value: str | None) -> dt.datetime | None:
+    if value is None:
+        return None
+    return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _db_row_tuple(
+    auth: GatewayAuthorization,
+    *,
+    payload_override: str | None = None,
+    typed_overrides: dict[str, Any] | None = None,
+) -> tuple[Any, ...]:
     created_dt = dt.datetime.fromisoformat(CREATED_AT.replace("Z", "+00:00"))
-    payload = _authorization_payload_json(auth)
+    payload = _authorization_payload_json(auth) if payload_override is None else payload_override
     typed: dict[str, Any] = {
         "idempotency_fingerprint": auth.idempotency_fingerprint,
         "finalization_outcome": auth.finalization_outcome,
         "finalized_cost_microdollars": auth.finalized_cost_microdollars,
-        "started_at": None,
+        "started_at": _dt_or_none(auth.started_at),
         "heartbeat_seq": auth.heartbeat_seq,
-        "heartbeat_at": None,
-        "heartbeat_hash": None,
-        "selected_endpoint_id": None,
-        "delivered_usage": None,
+        "heartbeat_at": _dt_or_none(auth.heartbeat_at),
+        "heartbeat_hash": auth.heartbeat_hash,
+        "selected_endpoint_id": auth.selected_endpoint_id,
+        "delivered_usage": auth.delivered_usage,
         "pricing_snapshot": auth.pricing_snapshot,
         "stage_d_boot_kid": auth.stage_d_boot_kid,
         "invocation_nonce": auth.invocation_nonce,
         "gateway_request_id": auth.gateway_request_id,
-        "zero_reap_at": None,
-        "finalized_generation_id": None,
+        "zero_reap_at": _dt_or_none(auth.zero_reap_at),
+        "finalized_generation_id": auth.finalized_generation_id if auth.zero_reap_at is not None else None,
         "lease_mark": auth.lease_mark,
         "lease_id": auth.lease_id,
     }
+    if typed_overrides:
+        typed.update(typed_overrides)
     return (
         auth.id,
         auth.workspace_id,
@@ -735,7 +789,8 @@ def _run_handler_case(
 
     door_client = fd.FrontDoorClient(
         lambda _b: (DOOR_ADDR,),
-        timeout_seconds=5.0,
+        timeout_seconds=FRONT_DOOR_HANG_GUARD_SECONDS,
+        clock=_fixed_clock,
         transport=httpx.MockTransport(door_handler),
     )
 
@@ -746,57 +801,60 @@ def _run_handler_case(
     ).encode("utf-8")
     expected_hash = fh.heartbeat_digest(canonical_body).hex()
 
-    with (
-        _patched_catalog(catalog_endpoints),
-        mock.patch.object(gateway, "STORE", fake_store),
-        mock.patch.object(gateway, "typed_billing_store", lambda _s: fake_store),
-        mock.patch.object(gateway, "_fastpath_front_door", lambda _cfg: door_client),
-    ):
-        try:
-            reply = asyncio.run(gateway.heartbeat_gateway(starlette_req, parsed_req, settings))
-        except HTTPException as exc:
-            detail = exc.detail
-            assert isinstance(detail, dict) and "error" in detail, (name, exc.status_code, detail)
-            err = detail["error"]
-            headers = exc.headers or {}
-            refusal_by = headers.get(gateway.HEARTBEAT_REFUSAL_BY_HEADER, "")
-            if exc.status_code == 503 and err.get("message") == "Stage D heartbeats are disabled":
-                reason = "heartbeats_disabled"
-            elif exc.status_code == 400 and err.get("message") == "started_at_ms is invalid":
-                reason = "bad_started_at"
-            elif exc.status_code == 400 and err.get("message") == "usage is too large":
-                reason = "bad_usage"
+    try:
+        with (
+            _patched_catalog(catalog_endpoints),
+            mock.patch.object(gateway, "STORE", fake_store),
+            mock.patch.object(gateway, "typed_billing_store", lambda _s: fake_store),
+            mock.patch.object(gateway, "_fastpath_front_door", lambda _cfg: door_client),
+        ):
+            try:
+                reply = asyncio.run(gateway.heartbeat_gateway(starlette_req, parsed_req, settings))
+            except HTTPException as exc:
+                detail = exc.detail
+                assert isinstance(detail, dict) and "error" in detail, (name, exc.status_code, detail)
+                err = detail["error"]
+                headers = exc.headers or {}
+                refusal_by = headers.get(gateway.HEARTBEAT_REFUSAL_BY_HEADER, "")
+                if exc.status_code == 503 and err.get("message") == "Stage D heartbeats are disabled":
+                    reason = "heartbeats_disabled"
+                elif exc.status_code == 400 and err.get("message") == "started_at_ms is invalid":
+                    reason = "bad_started_at"
+                elif exc.status_code == 400 and err.get("message") == "usage is too large":
+                    reason = "bad_usage"
+                else:
+                    reason = str(err.get("reason", ""))
+                assert reason != "", (name, exc.status_code, err)
+                assert not owner_calls, f"refused case {name} unexpectedly called owner"
+                expect: dict[str, Any] = {
+                    "accepted": False,
+                    "status": exc.status_code,
+                    "reason": reason,
+                    "refusal_by": refusal_by,
+                    "canonical_hash": expected_hash,
+                }
             else:
-                reason = str(err.get("reason", ""))
-            assert reason != "", (name, exc.status_code, err)
-            assert not owner_calls, f"refused case {name} unexpectedly called owner"
-            expect: dict[str, Any] = {
-                "accepted": False,
-                "status": exc.status_code,
-                "reason": reason,
-                "refusal_by": refusal_by,
-                "canonical_hash": expected_hash,
-            }
-        else:
-            assert reply["accepted"] is True
-            assert len(owner_calls) == 1, f"accepted case {name} expected 1 owner call, got {len(owner_calls)}"
-            owner_req = owner_calls[0]
-            running_micro = int(reply["running_micro"])
-            cap_micro = int(reply["cap_micro"])
-            clamped = min(running_micro, cap_micro)
-            assert int(owner_req["Running"]) == clamped, (name, owner_req["Running"], clamped)
-            assert owner_req["Hash"] == base64.b64encode(bytes.fromhex(expected_hash)).decode("ascii")
-            expect = {
-                "accepted": True,
-                "status": 200,
-                "reason": "",
-                "refusal_by": "",
-                "canonical_hash": expected_hash,
-                "seq": int(reply["seq"]),
-                "cap_micro": cap_micro,
-                "running_micro": running_micro,
-                "clamped_running": clamped,
-            }
+                assert reply["accepted"] is True
+                assert len(owner_calls) == 1, f"accepted case {name} expected 1 owner call, got {len(owner_calls)}"
+                owner_req = owner_calls[0]
+                running_micro = int(reply["running_micro"])
+                cap_micro = int(reply["cap_micro"])
+                clamped = min(running_micro, cap_micro)
+                assert int(owner_req["Running"]) == clamped, (name, owner_req["Running"], clamped)
+                assert owner_req["Hash"] == base64.b64encode(bytes.fromhex(expected_hash)).decode("ascii")
+                expect = {
+                    "accepted": True,
+                    "status": 200,
+                    "reason": "",
+                    "refusal_by": "",
+                    "canonical_hash": expected_hash,
+                    "seq": int(reply["seq"]),
+                    "cap_micro": cap_micro,
+                    "running_micro": running_micro,
+                    "clamped_running": clamped,
+                }
+    finally:
+        door_client.close()
 
     return {
         "name": name,
@@ -837,7 +895,8 @@ def _hb_body(
 def _build_verdict_cases() -> list[dict[str, Any]]:
     cases: list[dict[str, Any]] = []
     all_eps = [
-        OPENAI_EP, ANTHROPIC_EP, BEDROCK_CLAUDE_EP, BEDROCK_META_EP,
+        OPENAI_EP, ANTHROPIC_EP, AZURE_CLAUDE_OPUS_EP, AZURE_CLAUDE_SONNET_EP,
+        AZURE_CLAUDE_OTHER_EP, AZURE_OPENAI_EP, BEDROCK_CLAUDE_EP, BEDROCK_META_EP,
         VERTEX_CLAUDE_EP, VERTEX_GEMINI_EP, AT_EP,
     ]
 
@@ -1104,6 +1163,62 @@ def _build_verdict_cases() -> list[dict[str, Any]]:
         catalog_endpoints=[],
         auth=a,
         req_dict=_hb_body(a.id, endpoint_id=AT_ENDPOINT, usage={"input_tokens": 80, "output_tokens": 20}),
+    ))
+    # Azure Foundry native Claude 5.6 models (cache-exclusive) vs other Azure models (cache-inclusive).
+    a_az = _auth(
+        "gwa-v-azure-claude",
+        endpoints=[AZURE_CLAUDE_OPUS_EP, AZURE_CLAUDE_SONNET_EP, AZURE_CLAUDE_OTHER_EP, AZURE_OPENAI_EP],
+        estimated_microdollars=10_000,
+        prompt_tokens=100,
+        max_output_tokens=50,
+    )
+    cases.append(_run_handler_case(
+        name="accept_azure_claude_opus_5_6_cache_exclusive_at_budget",
+        catalog_endpoints=all_eps,
+        auth=a_az,
+        req_dict=_hb_body(a_az.id, endpoint_id=AZURE_CLAUDE_OPUS_ENDPOINT, usage={
+            "input_tokens": 60, "output_tokens": 60, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+        }),
+    ))
+    cases.append(_run_handler_case(
+        name="refuse_azure_claude_opus_5_6_cache_exclusive_over_budget",
+        catalog_endpoints=all_eps,
+        auth=a_az,
+        req_dict=_hb_body(a_az.id, endpoint_id=AZURE_CLAUDE_OPUS_ENDPOINT, usage={
+            "input_tokens": 60, "output_tokens": 61, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+        }),
+    ))
+    cases.append(_run_handler_case(
+        name="accept_azure_claude_sonnet_5_6_retired_id_at_budget",
+        catalog_endpoints=[],
+        auth=a_az,
+        req_dict=_hb_body(a_az.id, endpoint_id=AZURE_CLAUDE_SONNET_ENDPOINT, usage={
+            "input_tokens": 60, "output_tokens": 60, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+        }),
+    ))
+    cases.append(_run_handler_case(
+        name="refuse_azure_claude_sonnet_5_6_retired_id_over_budget",
+        catalog_endpoints=[],
+        auth=a_az,
+        req_dict=_hb_body(a_az.id, endpoint_id=AZURE_CLAUDE_SONNET_ENDPOINT, usage={
+            "input_tokens": 60, "output_tokens": 61, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+        }),
+    ))
+    cases.append(_run_handler_case(
+        name="accept_azure_non_5_6_claude_cache_inclusive",
+        catalog_endpoints=all_eps,
+        auth=a_az,
+        req_dict=_hb_body(a_az.id, endpoint_id=AZURE_CLAUDE_OTHER_ENDPOINT, usage={
+            "input_tokens": 60, "output_tokens": 90, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+        }),
+    ))
+    cases.append(_run_handler_case(
+        name="accept_azure_openai_cache_inclusive",
+        catalog_endpoints=all_eps,
+        auth=a_az,
+        req_dict=_hb_body(a_az.id, endpoint_id=AZURE_OPENAI_ENDPOINT, usage={
+            "input_tokens": 60, "output_tokens": 90, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+        }),
     ))
     # Cache-inclusive where cached + created > input_tokens: uncached clamps to 0 (no error).
     cases.append(_run_handler_case(
@@ -1419,6 +1534,552 @@ def _build_pure_cases() -> list[dict[str, Any]]:
     add_pure("missing_output_limit", max_output_tokens=None)
     add_pure("unsupported_rounding", pricing_snapshot=bad_round_snap)
     add_pure("invalid_receipt_fee_below_standard", receipt_fee_bps=100)
+    add_pure(
+        "legacy_receipt_fee_max_int64",
+        receipt_fee_bps=MAX_INT64,
+        estimated_microdollars=MAX_INT64,
+        usage={"input_tokens": 100, "output_tokens": 10},
+    )
+    # Speech snapshot model exceptions (stage_d.SPEECH_SNAPSHOT_MODELS): valid
+    # models qualify for billing_pricing_snapshot and strip price_tier_input_tokens;
+    # unlisted models do not qualify and keep the legacy price_tier_input_tokens.
+    for case_name, model_id in (
+        ("speech_snapshot_gemini_2_5_flash_tts_strips_price_tier_basis", "google/gemini-2.5-flash-tts"),
+        ("speech_snapshot_gemini_2_5_pro_tts_strips_price_tier_basis", "google/gemini-2.5-pro-tts"),
+        ("speech_snapshot_gemini_3_1_flash_tts_preview_strips_price_tier_basis", "google/gemini-3.1-flash-tts-preview"),
+        ("speech_snapshot_unlisted_preview_tts_keeps_price_tier_basis", "google/gemini-2.5-flash-preview-tts"),
+    ):
+        ep_id = f"{model_id}@google-ai-studio/prepaid"
+        snap = canonical_pricing_snapshot({
+            **legacy_doc,
+            "candidates": [{**legacy_cand, "endpoint_id": ep_id}],
+        })
+        add_pure(
+            case_name,
+            provider="google-ai-studio",
+            model_id=model_id,
+            pricing_snapshot=snap,
+            stage_d_reason="speech_token_usage",
+            endpoint_id=ep_id,
+            estimated_microdollars=10_000,
+            prompt_tokens=200,
+            max_output_tokens=100,
+            usage={"input_tokens": 120, "output_tokens": 10, "price_tier_input_tokens": 50},
+        )
+    return cases
+
+
+def _build_row_cases() -> list[dict[str, Any]]:
+    """Rows verified through Python's real read_gateway_authorization so Go's
+    edgeheartbeat.ParseRow holds the exact same open and settled invariants."""
+    cases: list[dict[str, Any]] = []
+
+    def check_case(name: str, row_tuple: tuple[Any, ...], expect_status: str) -> None:
+        reader = _RowReader({str(row_tuple[0]): row_tuple})
+        with _patched_catalog([OPENAI_EP]):
+            if expect_status == "unreadable":
+                try:
+                    read_gateway_authorization(reader, param_types, str(row_tuple[0]))
+                except AuthorizationDataError:
+                    pass
+                else:
+                    raise AssertionError(f"expected Python read_gateway_authorization to reject {name}")
+            else:
+                got = read_gateway_authorization(reader, param_types, str(row_tuple[0]))
+                assert got is not None, name
+                if expect_status == "ok":
+                    assert got.lease_mark == "settle,hb", name
+                elif expect_status == "not_marked":
+                    assert got.lease_mark != "settle,hb", name
+        cases.append({
+            "name": name,
+            "row": _serialize_row(row_tuple),
+            "expect_status": expect_status,
+        })
+
+    open_auth = _auth("gwa-row-open", endpoints=[OPENAI_EP])
+    check_case("open_valid", _db_row_tuple(open_auth), "ok")
+
+    settle_only = _auth("gwa-row-settle-only", endpoints=[OPENAI_EP], lease_mark="settle")
+    check_case("open_not_marked_settle_only", _db_row_tuple(settle_only), "not_marked")
+
+    unmarked = _auth("gwa-row-unmarked", endpoints=[OPENAI_EP], lease_mark=None, lease_id=None)
+    check_case("open_not_marked_unmarked", _db_row_tuple(unmarked), "not_marked")
+
+    settled_base = _auth("gwa-row-settled", endpoints=[OPENAI_EP], settled=True)
+    base_payload = json.loads(_authorization_payload_json(settled_base))
+    check_case("settled_valid_no_heartbeats", _db_row_tuple(settled_base), "ok")
+
+    hb_started = "2026-10-14T12:00:01Z"
+    hb_at = "2026-10-14T12:00:05.500000Z"
+    hb_hash = "ab" * 32
+    hb_usage = json.dumps(
+        {
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "input_tokens": 80,
+            "output_tokens": 15,
+            "price_tier_input_tokens": 0,
+            "reasoning_tokens": 0,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    settled_with_hb = _auth(
+        "gwa-row-settled-hb",
+        endpoints=[OPENAI_EP],
+        settled=True,
+        heartbeat_seq=2,
+        started_at=hb_started,
+        heartbeat_at=hb_at,
+        heartbeat_hash=hb_hash,
+        selected_endpoint_id=OPENAI_ENDPOINT,
+        delivered_usage=hb_usage,
+    )
+    hb_payload = json.loads(_authorization_payload_json(settled_with_hb))
+    check_case("settled_valid_with_heartbeats", _db_row_tuple(settled_with_hb), "ok")
+
+    def mutate_settled(
+        name: str,
+        auth_obj: GatewayAuthorization,
+        base_obj: dict[str, Any],
+        *,
+        set_fields: dict[str, Any] | None = None,
+        drop_fields: tuple[str, ...] = (),
+        typed_overrides: dict[str, Any] | None = None,
+    ) -> None:
+        doc = dict(base_obj)
+        for k in drop_fields:
+            doc.pop(k, None)
+        if set_fields:
+            doc.update(set_fields)
+        raw = json.dumps(doc, sort_keys=True, separators=(",", ":"))
+        check_case(
+            name,
+            _db_row_tuple(auth_obj, payload_override=raw, typed_overrides=typed_overrides),
+            "unreadable",
+        )
+
+    # Finding 2: settled payload heartbeat facts must match typed columns by value.
+    mutate_settled("settled_unreadable_payload_heartbeat_seq_differs", settled_base, base_payload, set_fields={"heartbeat_seq": 1})
+    mutate_settled("settled_unreadable_typed_heartbeat_seq_differs", settled_with_hb, hb_payload, set_fields={"heartbeat_seq": 1})
+    mutate_settled("settled_unreadable_heartbeat_hash_differs", settled_with_hb, hb_payload, set_fields={"heartbeat_hash": "cd" * 32})
+    mutate_settled("settled_unreadable_started_at_differs", settled_with_hb, hb_payload, set_fields={"started_at": "2026-10-14T12:00:02Z"})
+    mutate_settled("settled_unreadable_heartbeat_at_differs", settled_with_hb, hb_payload, set_fields={"heartbeat_at": "2026-10-14T12:00:06Z"})
+    mutate_settled("settled_unreadable_selected_endpoint_differs", settled_with_hb, hb_payload, set_fields={"selected_endpoint_id": "other/ep@openai/prepaid"})
+    mutate_settled("settled_unreadable_delivered_usage_differs", settled_with_hb, hb_payload, set_fields={"delivered_usage": "{}"})
+    mutate_settled("settled_unreadable_extra_heartbeat_fields_when_seq_zero", settled_base, base_payload, set_fields={"heartbeat_hash": hb_hash})
+    mutate_settled("settled_unreadable_missing_heartbeat_seq", settled_base, base_payload, drop_fields=("heartbeat_seq",))
+
+    # Finding 3: settled payload rejects missing, null, and unknown members.
+    mutate_settled("settled_unreadable_app_id_null", settled_base, base_payload, set_fields={"app_id": None})
+    mutate_settled("settled_unreadable_missing_app_id", settled_base, base_payload, drop_fields=("app_id",))
+    mutate_settled("settled_unreadable_missing_app_markup_bps", settled_base, base_payload, drop_fields=("app_markup_basis_points",))
+    mutate_settled("settled_unreadable_missing_receipt_fee_bps", settled_base, base_payload, drop_fields=("receipt_fee_basis_points",))
+    mutate_settled("settled_unreadable_missing_custom_markup_bps", settled_base, base_payload, drop_fields=("custom_model_markup_basis_points",))
+    mutate_settled("settled_unreadable_missing_additional_cost", settled_base, base_payload, drop_fields=("additional_cost_reservation_microdollars",))
+    mutate_settled("settled_unreadable_missing_native_batch", settled_base, base_payload, drop_fields=("native_batch_eligible",))
+    mutate_settled("settled_unreadable_extra_finalized_request_id", settled_base, base_payload, set_fields={"finalized_request_id": "req-made-up"})
+    mutate_settled("settled_unreadable_null_region", settled_base, base_payload, set_fields={"region": None})
+    mutate_settled("settled_unreadable_null_started_at", settled_base, base_payload, set_fields={"started_at": None})
+    mutate_settled("settled_unreadable_extra_unknown_field", settled_base, base_payload, set_fields={"unknown_member": 1})
+
+    refunded_base = _auth(
+        "gwa-row-refunded",
+        endpoints=[OPENAI_EP],
+        settled=True,
+        finalization_outcome="refunded",
+        finalized_cost_microdollars=0,
+        finalized_generation_id=None,
+        finalized_input_tokens=0,
+        finalized_output_tokens=0,
+        finalized_reasoning_tokens=0,
+        finalized_cached_input_tokens=0,
+    )
+    refunded_payload = json.loads(_authorization_payload_json(refunded_base))
+    mutate_settled("settled_unreadable_null_finalized_generation_id", refunded_base, refunded_payload, set_fields={"finalized_generation_id": None})
+
+    return cases
+
+
+def _build_pass_cases() -> list[dict[str, Any]]:
+    """Pre-owner pass causes covering every edgeheartbeat.PassCause value."""
+    cases: list[dict[str, Any]] = []
+    open_auth = _auth("gwa-pass-open", endpoints=[OPENAI_EP])
+    open_row = _serialize_row(_db_row_tuple(open_auth))
+    req_body = json.dumps(_hb_body(open_auth.id), separators=(",", ":"))
+    cases.append({
+        "name": "pass_boot_unread_matching_kid",
+        "catalog_endpoints": [{"id": OPENAI_EP.id, "provider": OPENAI_EP.provider, "model_id": OPENAI_EP.model_id}],
+        "heartbeat_enabled": True,
+        "typed_records": True,
+        "row_found": True,
+        "row": open_row,
+        "unleased": False,
+        "request_body": req_body,
+        "boot": {"state": "unread", "kid": BOOT_KID},
+        "expect_pass": "boot_unread",
+    })
+    cases.append({
+        "name": "pass_boot_unchecked",
+        "catalog_endpoints": [{"id": OPENAI_EP.id, "provider": OPENAI_EP.provider, "model_id": OPENAI_EP.model_id}],
+        "heartbeat_enabled": True,
+        "typed_records": True,
+        "row_found": True,
+        "row": open_row,
+        "unleased": False,
+        "request_body": req_body,
+        "boot": {"state": "unchecked", "kid": ""},
+        "expect_pass": "boot_unchecked",
+    })
+
+    # Unleased row with usage exceeding int64: Python skips leased counts_fit
+    # and routes to heartbeat_gateway_typed; Go passes as usage_overflow.
+    unleased_auth = _auth(
+        "gwa-pass-unleased",
+        endpoints=[OPENAI_EP],
+        fastpath_envelope=None,
+        fastpath_end_of_life=None,
+        lease_mark=None,
+        lease_id=None,
+    )
+    overflow_req_dict = _hb_body(unleased_auth.id, usage={"input_tokens": 0, "output_tokens": MAX_INT64 + 1})
+    overflow_wire = json.dumps(overflow_req_dict, separators=(",", ":")).encode("utf-8")
+    parsed_overflow = GatewayHeartbeatRequest.model_validate_json(overflow_wire)
+    priv_good, boot_good = _boot_pair(BOOT_SEED, BOOT_KID, verified=True)
+    reached_typed = False
+
+    class _UnleasedStore(_FakeStore):
+        def heartbeat_gateway_typed(self, **_kwargs: Any) -> Any:
+            nonlocal reached_typed
+            reached_typed = True
+            raise HTTPException(status_code=500, detail="reached_typed")
+
+    tup = _db_row_tuple(unleased_auth)
+    fake_store = _UnleasedStore({unleased_auth.id: tup}, {BOOT_KID: boot_good}, typed_records=True)
+    starlette_req = _starlette_request(overflow_wire, [_boot_header(priv_good, BOOT_KID, overflow_wire)])
+    with (
+        _patched_catalog([OPENAI_EP]),
+        mock.patch.object(gateway, "STORE", fake_store),
+        mock.patch.object(gateway, "typed_billing_store", lambda _s: fake_store),
+    ):
+        try:
+            asyncio.run(gateway.heartbeat_gateway(starlette_req, parsed_overflow, _settings()))
+        except HTTPException as exc:
+            assert exc.detail == "reached_typed"
+    assert reached_typed, "expected unleased overflow heartbeat to bypass leased bad_usage"
+
+    cases.append({
+        "name": "pass_usage_overflow_unleased",
+        "catalog_endpoints": [{"id": OPENAI_EP.id, "provider": OPENAI_EP.provider, "model_id": OPENAI_EP.model_id}],
+        "heartbeat_enabled": True,
+        "typed_records": True,
+        "row_found": True,
+        "row": _serialize_row(tup),
+        "unleased": True,
+        "request_body": overflow_wire.decode("utf-8"),
+        "boot": {"state": "verified", "kid": BOOT_KID},
+        "expect_pass": "usage_overflow",
+    })
+    return cases
+
+
+class _StatefulOwner:
+    """In-memory mock lease owner enforcing the shared heartbeat rules across a
+    whole stream (owner/requests.go:HeartbeatWith)."""
+
+    def __init__(self) -> None:
+        self.held_seq: int = 0
+        self.held_hash: str = ""
+        self.held_endpoint: str = ""
+        self.held_counts: dict[str, int] | None = None
+        self.calls: list[dict[str, Any]] = []
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        self.calls.append(payload)
+        seq = int(payload["GatewaySeq"])
+        req_hash = str(payload["Hash"])
+        endpoint = str(payload.get("Endpoint") or "")
+        counts = dict(payload.get("Counts") or {})
+        before = self.held_seq
+
+        if self.held_seq > 0:
+            if seq < self.held_seq or (seq == self.held_seq and req_hash != self.held_hash):
+                return httpx.Response(200, json={"Status": "stale", "Hold": {"Before": before, "Rule": "stale_seq"}})
+            if seq == self.held_seq:
+                return httpx.Response(
+                    200,
+                    json={
+                        "Status": "accepted",
+                        "Deadline": DEADLINE,
+                        "Hold": {"Before": before, "Counts": self.held_counts or {}, "Endpoint": self.held_endpoint},
+                    },
+                )
+        if (self.held_seq == 0 and seq != 1) or (self.held_seq > 0 and endpoint != self.held_endpoint):
+            return httpx.Response(200, json={"Status": "rejected", "Hold": {"Before": before, "Rule": "endpoint_mismatch"}})
+        if self.held_counts is not None and any(int(counts.get(k, 0)) < int(self.held_counts.get(k, 0)) for k in counts):
+            return httpx.Response(200, json={"Status": "rejected", "Hold": {"Before": before, "Rule": "usage_regression"}})
+
+        self.held_seq = seq
+        self.held_hash = req_hash
+        self.held_endpoint = endpoint
+        self.held_counts = counts
+        return httpx.Response(
+            200,
+            json={
+                "Status": "accepted",
+                "Deadline": DEADLINE,
+                "Hold": {"Before": before, "Counts": counts, "Endpoint": endpoint},
+            },
+        )
+
+
+def _run_stream_case(
+    *,
+    name: str,
+    catalog_endpoints: list[ModelEndpoint],
+    auth: GatewayAuthorization,
+    step_specs: list[tuple[str, dict[str, Any]]],
+) -> dict[str, Any]:
+    priv_good, boot_good = _boot_pair(BOOT_SEED, BOOT_KID, verified=True)
+    tup = _db_row_tuple(auth)
+    fake_store = _FakeStore({auth.id: tup}, {BOOT_KID: boot_good}, typed_records=True)
+    settings = _settings(stage_d_heartbeat_enabled=True)
+    owner = _StatefulOwner()
+    door_client = fd.FrontDoorClient(
+        lambda _b: (DOOR_ADDR,),
+        timeout_seconds=FRONT_DOOR_HANG_GUARD_SECONDS,
+        clock=_fixed_clock,
+        transport=httpx.MockTransport(owner.handle),
+    )
+
+    steps: list[dict[str, Any]] = []
+    try:
+        with (
+            _patched_catalog(catalog_endpoints),
+            mock.patch.object(gateway, "STORE", fake_store),
+            mock.patch.object(gateway, "typed_billing_store", lambda _s: fake_store),
+            mock.patch.object(gateway, "_fastpath_front_door", lambda _cfg: door_client),
+        ):
+            for step_name, req_dict in step_specs:
+                wire_body = json.dumps(req_dict, separators=(",", ":")).encode("utf-8")
+                parsed_req = GatewayHeartbeatRequest.model_validate_json(wire_body)
+                canonical_body = json.dumps(
+                    parsed_req.model_dump(exclude_none=True),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                expected_hash = fh.heartbeat_digest(canonical_body).hex()
+                starlette_req = _starlette_request(wire_body, [_boot_header(priv_good, BOOT_KID, wire_body)])
+                calls_before = len(owner.calls)
+                try:
+                    reply = asyncio.run(gateway.heartbeat_gateway(starlette_req, parsed_req, settings))
+                except HTTPException as exc:
+                    detail = exc.detail
+                    assert isinstance(detail, dict) and "error" in detail, (name, step_name, exc.status_code, detail)
+                    err = detail["error"]
+                    headers = exc.headers or {}
+                    refusal_by = headers.get(gateway.HEARTBEAT_REFUSAL_BY_HEADER, "")
+                    reason = str(err.get("reason", ""))
+                    assert reason != "", (name, step_name, exc.status_code, err)
+                    expect: dict[str, Any] = {
+                        "accepted": False,
+                        "status": exc.status_code,
+                        "reason": reason,
+                        "refusal_by": refusal_by,
+                        "canonical_hash": expected_hash,
+                    }
+                    if refusal_by == "owner":
+                        assert len(owner.calls) == calls_before + 1, (name, step_name)
+                        owner_req = owner.calls[-1]
+                        assert owner_req["Hash"] == base64.b64encode(bytes.fromhex(expected_hash)).decode("ascii")
+                        pure = evaluate_heartbeat_pure(
+                            auth,
+                            seq=int(parsed_req.seq),
+                            selected_endpoint_id=parsed_req.selected_endpoint_id,
+                            usage=parsed_req.usage.canonical_counts(),
+                            stream=parsed_req.stream,
+                        )
+                        assert pure.accepted and pure.cap_micro is not None and pure.running_micro is not None
+                        clamped = min(int(pure.running_micro), int(pure.cap_micro))
+                        assert int(owner_req["Running"]) == clamped, (name, step_name)
+                        pre_owner: dict[str, Any] = {
+                            "accepted": True,
+                            "status": 200,
+                            "reason": "",
+                            "refusal_by": "",
+                            "canonical_hash": expected_hash,
+                            "seq": int(parsed_req.seq),
+                            "cap_micro": int(pure.cap_micro),
+                            "running_micro": int(pure.running_micro),
+                            "clamped_running": clamped,
+                        }
+                    else:
+                        assert len(owner.calls) == calls_before, (name, step_name)
+                        pre_owner = dict(expect)
+                else:
+                    assert reply["accepted"] is True
+                    assert len(owner.calls) == calls_before + 1, (name, step_name)
+                    owner_req = owner.calls[-1]
+                    running_micro = int(reply["running_micro"])
+                    cap_micro = int(reply["cap_micro"])
+                    clamped = min(running_micro, cap_micro)
+                    assert int(owner_req["Running"]) == clamped, (name, step_name)
+                    assert owner_req["Hash"] == base64.b64encode(bytes.fromhex(expected_hash)).decode("ascii")
+                    expect = {
+                        "accepted": True,
+                        "status": 200,
+                        "reason": "",
+                        "refusal_by": "",
+                        "canonical_hash": expected_hash,
+                        "seq": int(reply["seq"]),
+                        "cap_micro": cap_micro,
+                        "running_micro": running_micro,
+                        "clamped_running": clamped,
+                    }
+                    pre_owner = dict(expect)
+
+                steps.append({
+                    "name": step_name,
+                    "request_body": wire_body.decode("utf-8"),
+                    "boot": {"state": "verified", "kid": BOOT_KID},
+                    "expect": expect,
+                    "pre_owner": pre_owner,
+                })
+    finally:
+        door_client.close()
+
+    return {
+        "name": name,
+        "catalog_endpoints": [
+            {"id": ep.id, "provider": ep.provider, "model_id": ep.model_id} for ep in catalog_endpoints
+        ],
+        "row": _serialize_row(tup),
+        "steps": steps,
+    }
+
+
+def _build_stream_cases() -> list[dict[str, Any]]:
+    """Whole multi-heartbeat streams run through Python's real handler on open
+    second-marked rows: growing usage, replays, gaps, and hitting caps."""
+    all_eps = [
+        OPENAI_EP, ANTHROPIC_EP, AZURE_CLAUDE_OPUS_EP, BEDROCK_CLAUDE_EP,
+    ]
+    cases: list[dict[str, Any]] = []
+
+    # 1. OpenAI stream: seq 1 -> replay seq 1 -> seq 2 growing -> seq 4 gap -> replay seq 4 -> stale seq 3.
+    a1 = _auth("gwa-s-openai", endpoints=[OPENAI_EP], estimated_microdollars=1_000, prompt_tokens=100, max_output_tokens=100)
+    step1 = _hb_body(a1.id, seq=1, elapsed_ms=200, usage={"input_tokens": 40, "output_tokens": 10})
+    step2 = _hb_body(a1.id, seq=2, elapsed_ms=500, usage={"input_tokens": 40, "output_tokens": 25, "cache_read_input_tokens": 10, "reasoning_tokens": 5})
+    step4 = _hb_body(a1.id, seq=4, elapsed_ms=900, usage={"input_tokens": 40, "output_tokens": 40, "cache_read_input_tokens": 10, "reasoning_tokens": 10})
+    step3_stale = _hb_body(a1.id, seq=3, elapsed_ms=700, usage={"input_tokens": 40, "output_tokens": 30, "cache_read_input_tokens": 10, "reasoning_tokens": 8})
+    cases.append(_run_stream_case(
+        name="stream_openai_growing_replay_gap_stale",
+        catalog_endpoints=all_eps,
+        auth=a1,
+        step_specs=[
+            ("seq1_initial", step1),
+            ("seq1_replay", step1),
+            ("seq2_growing", step2),
+            ("seq4_gap_growing", step4),
+            ("seq4_replay", step4),
+            ("seq3_stale_owner_refusal", step3_stale),
+        ],
+    ))
+
+    # 2. Anthropic stream: seq 1 -> seq 2 -> replay seq 2 -> seq 3 hits token budget cap part way.
+    a2 = _auth("gwa-s-anthropic", endpoints=[ANTHROPIC_EP], estimated_microdollars=10_000, prompt_tokens=100, max_output_tokens=50)
+    a2_s1 = _hb_body(a2.id, endpoint_id=ANTHROPIC_ENDPOINT, seq=1, elapsed_ms=200, usage={
+        "input_tokens": 60, "output_tokens": 20, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+    })
+    a2_s2 = _hb_body(a2.id, endpoint_id=ANTHROPIC_ENDPOINT, seq=2, elapsed_ms=600, usage={
+        "input_tokens": 60, "output_tokens": 50, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+    })
+    a2_s3 = _hb_body(a2.id, endpoint_id=ANTHROPIC_ENDPOINT, seq=3, elapsed_ms=900, usage={
+        "input_tokens": 60, "output_tokens": 61, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+    })
+    cases.append(_run_stream_case(
+        name="stream_anthropic_cap_reached_partway",
+        catalog_endpoints=all_eps,
+        auth=a2,
+        step_specs=[
+            ("seq1_under_budget", a2_s1),
+            ("seq2_growing_under_budget", a2_s2),
+            ("seq2_replay", a2_s2),
+            ("seq3_exceeds_token_budget", a2_s3),
+        ],
+    ))
+
+    # 3. Azure Claude Opus 5.6 stream: prompt overrun clamped across growing steps, gap, then cap exceeded.
+    a3 = _auth("gwa-s-azure", endpoints=[AZURE_CLAUDE_OPUS_EP], estimated_microdollars=1_050, prompt_tokens=100, max_output_tokens=50)
+    a3_s1 = _hb_body(a3.id, endpoint_id=AZURE_CLAUDE_OPUS_ENDPOINT, seq=1, elapsed_ms=200, usage={
+        "input_tokens": 120, "output_tokens": 10, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+    })
+    a3_s2 = _hb_body(a3.id, endpoint_id=AZURE_CLAUDE_OPUS_ENDPOINT, seq=2, elapsed_ms=500, usage={
+        "input_tokens": 120, "output_tokens": 30, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+    })
+    a3_s4 = _hb_body(a3.id, endpoint_id=AZURE_CLAUDE_OPUS_ENDPOINT, seq=4, elapsed_ms=900, usage={
+        "input_tokens": 120, "output_tokens": 50, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+    })
+    a3_s5 = _hb_body(a3.id, endpoint_id=AZURE_CLAUDE_OPUS_ENDPOINT, seq=5, elapsed_ms=1100, usage={
+        "input_tokens": 120, "output_tokens": 51, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+    })
+    cases.append(_run_stream_case(
+        name="stream_azure_claude_opus_5_6_overrun_growing_to_cap",
+        catalog_endpoints=all_eps,
+        auth=a3,
+        step_specs=[
+            ("seq1_overrun_clamped", a3_s1),
+            ("seq2_growing_clamped", a3_s2),
+            ("seq4_gap_at_ceiling", a3_s4),
+            ("seq5_exceeds_ceiling", a3_s5),
+        ],
+    ))
+
+    # 4. Fallback to Bedrock Claude before first heartbeat: growing, replay, owner endpoint switch, then monetary cap.
+    a4 = _auth(
+        "gwa-s-bedrock",
+        endpoints=[OPENAI_EP, BEDROCK_CLAUDE_EP],
+        estimated_microdollars=800,
+        prompt_tokens=100,
+        max_output_tokens=100,
+    )
+    a4_s1 = _hb_body(a4.id, endpoint_id=BEDROCK_CLAUDE_ENDPOINT, seq=1, elapsed_ms=150, usage={
+        "input_tokens": 50, "output_tokens": 10, "cache_read_input_tokens": 20,
+    })
+    a4_s2 = _hb_body(a4.id, endpoint_id=BEDROCK_CLAUDE_ENDPOINT, seq=2, elapsed_ms=400, usage={
+        "input_tokens": 50, "output_tokens": 30, "cache_read_input_tokens": 20,
+    })
+    a4_s3_switch = _hb_body(a4.id, endpoint_id=OPENAI_ENDPOINT, seq=3, elapsed_ms=600, usage={
+        "input_tokens": 50, "output_tokens": 35, "cache_read_input_tokens": 20,
+    })
+    a4_s3_cap = _hb_body(a4.id, endpoint_id=BEDROCK_CLAUDE_ENDPOINT, seq=3, elapsed_ms=700, usage={
+        "input_tokens": 50, "output_tokens": 50, "cache_read_input_tokens": 20,
+    })
+    cases.append(_run_stream_case(
+        name="stream_bedrock_fallback_growing_and_cap",
+        catalog_endpoints=all_eps,
+        auth=a4,
+        step_specs=[
+            ("seq1_fallback_bedrock", a4_s1),
+            ("seq2_growing", a4_s2),
+            ("seq2_replay", a4_s2),
+            ("seq3_switch_endpoint_owner_refusal", a4_s3_switch),
+            ("seq3_exceeds_monetary_cap", a4_s3_cap),
+        ],
+    ))
+
+    # 5. Initial gap: first heartbeat arrives at seq 2 -> pre-owner accepts, owner refuses endpoint_mismatch.
+    a5 = _auth("gwa-s-init-gap", endpoints=[OPENAI_EP], estimated_microdollars=1_000, prompt_tokens=100, max_output_tokens=50)
+    cases.append(_run_stream_case(
+        name="stream_first_heartbeat_gap_seq_2",
+        catalog_endpoints=all_eps,
+        auth=a5,
+        step_specs=[
+            ("seq2_first_heartbeat_gap", _hb_body(a5.id, seq=2, elapsed_ms=250, usage={"input_tokens": 40, "output_tokens": 10})),
+        ],
+    ))
     return cases
 
 
@@ -1428,6 +2089,9 @@ def render() -> str:
         "hash_cases": _build_hash_cases(),
         "verdict_cases": _build_verdict_cases(),
         "pure_cases": _build_pure_cases(),
+        "row_cases": _build_row_cases(),
+        "pass_cases": _build_pass_cases(),
+        "stream_cases": _build_stream_cases(),
     }
     return json.dumps(payload, indent=1, sort_keys=True) + "\n"
 

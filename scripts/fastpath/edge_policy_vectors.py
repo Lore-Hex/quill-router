@@ -762,6 +762,18 @@ def edge_heartbeats_cases() -> list[dict[str, object]]:
         ("thirty_three", [f"ws-{n:02d}" for n in range(33)]),
     ):
         refused_member(f"answer_workspaces:{name}", answer_workspaces=value)
+
+    none_zero = next(c for c in cases if c["name"] == "publisher:answers:none:0")
+    no_async = {k: v for k, v in json.loads(str(none_zero["body"])).items() if k != "async_settle"}
+    if no_async.get("fastpath_edge_heartbeats") != {}:
+        raise AssertionError("publisher:answers:none:0 does not carry empty fastpath_edge_heartbeats")
+    cases.append({
+        "name": "refused:no_async_settle",
+        "body": canonical_json(no_async),
+        "accept": False,
+        "present": False,
+        "answered": [],
+    })
     return cases
 
 

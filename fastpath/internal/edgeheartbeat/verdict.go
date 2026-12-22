@@ -12,6 +12,9 @@ const (
 	standardPriceMarkupBps int64 = 550
 	sakanaProvider               = "sakana"
 	sakanaFuguModelID            = "sakana-ai/fugu-ultra-v1.1"
+	azureProvider                = "azure"
+	azureClaudeOpus56            = "anthropic/claude-opus-5.6"
+	azureClaudeSonnet56          = "anthropic/claude-sonnet-5.6"
 )
 
 var (
@@ -120,6 +123,9 @@ func SelectedEndpointIdentity(lookup EndpointLookup, rowProvider, rowModelID, en
 // ProviderInputExcludesCache matches provider_contracts.provider_input_excludes_cache.
 func ProviderInputExcludesCache(providerSlug, modelID string) bool {
 	if providerSlug == "anthropic" {
+		return true
+	}
+	if providerSlug == azureProvider && (modelID == azureClaudeOpus56 || modelID == azureClaudeSonnet56) {
 		return true
 	}
 	return (providerSlug == "amazon-bedrock" || providerSlug == "google-vertex") &&
@@ -251,7 +257,8 @@ func SignedReceiptPriceMicrodollars(standardPrice *big.Int, totalFeeBps int64) (
 	if standardPrice.Sign() == 0 {
 		return big.NewInt(0), nil
 	}
-	num := new(big.Int).Mul(standardPrice, big.NewInt(10_000+totalFeeBps))
+	feeFactor := new(big.Int).Add(bigTenThousand, big.NewInt(totalFeeBps))
+	num := new(big.Int).Mul(standardPrice, feeFactor)
 	num.Add(num, new(big.Int).Sub(bigStandardDenom, bigOne))
 	return num.Quo(num, bigStandardDenom), nil
 }

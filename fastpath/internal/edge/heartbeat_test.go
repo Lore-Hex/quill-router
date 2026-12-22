@@ -32,6 +32,7 @@ import (
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/bubble"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edgeheartbeat"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -47,6 +48,24 @@ type hbVectorFile struct {
 	HashCases    []json.RawMessage `json:"hash_cases"`
 	VerdictCases []hbVerdictCase   `json:"verdict_cases"`
 	PureCases    []json.RawMessage `json:"pure_cases"`
+	RowCases     []json.RawMessage `json:"row_cases"`
+	PassCases    []json.RawMessage `json:"pass_cases"`
+	StreamCases  []hbStreamCase    `json:"stream_cases"`
+}
+
+type hbStreamStep struct {
+	Name        string          `json:"name"`
+	RequestBody string          `json:"request_body"`
+	Boot        hbBootVector    `json:"boot"`
+	Expect      hbVerdictExpect `json:"expect"`
+	PreOwner    hbVerdictExpect `json:"pre_owner"`
+}
+
+type hbStreamCase struct {
+	Name             string              `json:"name"`
+	CatalogEndpoints []hbCatalogEndpoint `json:"catalog_endpoints"`
+	Row              settleVectorRow     `json:"row"`
+	Steps            []hbStreamStep      `json:"steps"`
 }
 
 type hbCatalogEndpoint struct {
@@ -241,6 +260,8 @@ type hbOpts struct {
 	policyExpired    bool
 	snapshotExpired  bool
 	startRun         bool
+	transport        http.RoundTripper
+	logDiff          func(line string)
 }
 
 func hbBootKey(seed byte) (ed25519.PrivateKey, ed25519.PublicKey) {
@@ -552,12 +573,16 @@ func newHeartbeatHarness(t *testing.T, opts hbOpts) *hbHarness {
 		return resp, nil
 	})
 
+	var rt http.RoundTripper = transport
+	if opts.transport != nil {
+		rt = opts.transport
+	}
 	cfg := Config{
 		Token:     hbTestToken,
 		Upstream:  upstream,
 		Boots:     h.boots,
 		Clock:     h.clock,
-		Transport: transport,
+		Transport: rt,
 		Logf:      h.logs.logf,
 		Snapshot: SnapshotConfig{
 			URL:      snapURL,
@@ -574,16 +599,20 @@ func newHeartbeatHarness(t *testing.T, opts hbOpts) *hbHarness {
 		ShadowEvery: time.Minute,
 	}
 	if !opts.nilHeartbeats {
+		logDiff := opts.logDiff
+		if logDiff == nil {
+			logDiff = func(line string) {
+				h.diffMu.Lock()
+				h.diffs = append(h.diffs, "<3>"+line)
+				h.diffMu.Unlock()
+			}
+		}
 		cfg.Heartbeats = &HeartbeatConfig{
 			Rows:       h.rows,
 			AtOnce:     opts.atOnce,
 			ReadWithin: opts.readWithin,
 			CacheSize:  opts.cacheSize,
-			LogDiff: func(line string) {
-				h.diffMu.Lock()
-				h.diffs = append(h.diffs, "<3>"+line)
-				h.diffMu.Unlock()
-			},
+			LogDiff:    logDiff,
 		}
 	}
 	e, err := New(cfg)
@@ -632,6 +661,9 @@ func (h *hbHarness) stopRun() {
 }
 
 func (h *hbHarness) diffLines() []string {
+	if h.edge != nil && h.edge.heartbeats != nil {
+		h.edge.heartbeats.waitLines(context.Background())
+	}
 	h.diffMu.Lock()
 	defer h.diffMu.Unlock()
 	return append([]string(nil), h.diffs...)
@@ -1120,28 +1152,33 @@ func TestHeartbeatComparisonClasses(t *testing.T) {
 			if ev.end != "owner_refused" || len(h.diffLines()) != 0 {
 				t.Fatalf("settled+owner refusal: ev=%+v diffs=%v", ev, h.diffLines())
 			}
-			h.edge.WaitHeartbeats()
+			h.edge.WaitHeartbeats(context.Background())
 			h.logs.mu.Lock()
-			aparts := 0
 			for _, l := range h.logs.lines {
-				if strings.Contains(l, "fastpath.heartbeat_apart ") && strings.Contains(l, "end=owner_refused ") {
-					aparts++
+				if strings.Contains(l, "fastpath.heartbeat_apart") {
+					t.Fatalf("unexpected per-heartbeat apart line: %s", l)
+				}
+			}
+			var foundTotals bool
+			for _, l := range h.logs.lines {
+				if strings.HasPrefix(l, heartbeatsTotalPrefix) && strings.Contains(l, `"owner_refused":5`) {
+					foundTotals = true
 				}
 			}
 			h.logs.mu.Unlock()
-			if aparts != 5 {
-				t.Fatalf("expected 5 owner_refused apart lines, got %d", aparts)
+			if !foundTotals {
+				t.Fatalf("expected owner_refused=5 on totals line: %v", h.logs.lines)
 			}
 		})
 	})
 
-	t.Run("owner_retry_and_unanswered_and_gap_body", func(t *testing.T) {
+	t.Run("retry_and_owner_retry_and_unanswered_and_gap_body", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			h := newHeartbeatHarness(t, hbOpts{})
 			row := acceptVec.Row.toSettleRow(t)
 			h.rows.by[row.AuthorizationID] = row
 
-			// 1. owner_retry (503 owner unavailable)
+			// 1a. 503 retry without owner header is counted as retry, not owner_retry.
 			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("Retry-After", "1")
@@ -1149,8 +1186,21 @@ func TestHeartbeatComparisonClasses(t *testing.T) {
 				_, _ = w.Write([]byte(pythonOwnerRetryBody()))
 			})
 			h.sendSigned(acceptVec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "retry" {
+				t.Fatalf("retry without owner header: got %+v, want retry", ev)
+			}
+
+			// 1b. 503 retry with X-TR-Heartbeat-Refusal-By: owner is counted as owner_retry.
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Retry-After", "1")
+				w.Header().Set(heartbeatRefusalByHeader, "owner")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(pythonOwnerRetryBody()))
+			})
+			h.sendSigned(acceptVec.RequestBody)
 			if ev := h.waitEnd(); ev.end != "owner_retry" {
-				t.Fatalf("owner_retry: got %+v", ev)
+				t.Fatalf("owner_retry with owner header: got %+v, want owner_retry", ev)
 			}
 
 			// 2. unanswered (500 internal error)
@@ -1237,8 +1287,9 @@ func TestHeartbeatPassThroughCauses(t *testing.T) {
 			if ev.end != "passed.boot_unread" || len(h.diffLines()) != 0 {
 				t.Fatalf("got %+v diffs=%v", ev, h.diffLines())
 			}
-			if got := h.lastUpstream().headers.Get(VerdictHeader); got != string(Unread) {
-				t.Fatalf("X-TR-Edge-Boot = %q, want %q", got, Unread)
+			// Request streamed ahead of boot verification, so proxy sent Unchecked.
+			if got := h.lastUpstream().headers.Get(VerdictHeader); got != string(Unchecked) {
+				t.Fatalf("X-TR-Edge-Boot = %q, want %q", got, Unchecked)
 			}
 		})
 	})
@@ -1252,17 +1303,19 @@ func TestHeartbeatPassThroughCauses(t *testing.T) {
 			slot := h.edge.heartbeats.acquireSlot()
 			req := h.edge.heartbeats.beginRequest()
 			job := &heartbeatJob{
-				body:     []byte(acceptVec.RequestBody),
-				at:       h.clock(),
-				policy:   hp,
-				pol:      hp.policy,
-				snapshot: hs,
-				seen:     BootSeen{Verdict: Unchecked},
-				traceID:  "-",
-				req:      req,
-				slot:     slot,
-				answer:   make(chan heartbeatAnswer, 1),
+				ctx:            context.Background(),
+				body:           []byte(acceptVec.RequestBody),
+				policy:         hp,
+				pol:            hp.policy,
+				snapshot:       hs,
+				seenPrechecked: true,
+				seen:           BootSeen{Verdict: Unchecked},
+				traceID:        "-",
+				req:            req,
+				slot:           slot,
+				answer:         make(chan heartbeatAnswer, 1),
 			}
+			job.deliver(heartbeatAnswer{status: http.StatusOK, body: []byte(okBody), complete: true})
 			go h.edge.heartbeats.compare(job)
 			ev := h.waitEnd()
 			if ev.end != "passed.boot_unchecked" || len(h.diffLines()) != 0 {
@@ -1319,7 +1372,9 @@ func TestHeartbeatPassThroughCauses(t *testing.T) {
 		})
 	})
 
-	t.Run("passed_settled_since_cached_vs_open_diff", func(t *testing.T) {
+	t.Run("row_changed_vs_open_diff", func(t *testing.T) {
+		settledVec := heartbeatVectorNamed(t, "refuse_settled_row")
+		settledBase := settledVec.Row.toSettleRow(t)
 		bubble.Test(t, func(t *testing.T) {
 			h := newHeartbeatHarness(t, hbOpts{})
 			h.rows.by[baseRow.AuthorizationID] = baseRow
@@ -1342,7 +1397,7 @@ func TestHeartbeatPassThroughCauses(t *testing.T) {
 				t.Fatalf("still-open row should differ: got %+v", ev)
 			}
 
-			// Re-warm cache, then genuinely settle the row in Spanner -> passed.settled_since_cached!
+			// Re-warm cache, then genuinely settle the row in Spanner with a valid settled row -> row_changed!
 			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
 				_, _ = w.Write([]byte(okBody))
 			})
@@ -1350,17 +1405,15 @@ func TestHeartbeatPassThroughCauses(t *testing.T) {
 			if ev := h.waitEnd(); ev.end != "same" {
 				t.Fatalf("re-warm cache: got %+v", ev)
 			}
-			settledRow := baseRow
-			settledRow.Settled = true
-			h.rows.by[baseRow.AuthorizationID] = settledRow
+			h.rows.by[baseRow.AuthorizationID] = cloneSettledVectorRowWithID(t, settledBase, baseRow.AuthorizationID)
 			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
 				w.Header().Set(heartbeatRefusalByHeader, "python")
 				w.WriteHeader(http.StatusConflict)
 				_, _ = w.Write([]byte(pythonRefusalBody(http.StatusConflict, edgeheartbeat.ReasonAlreadyTerminal)))
 			})
 			h.sendSigned(acceptVec.RequestBody)
-			if ev := h.waitEnd(); ev.end != "passed.settled_since_cached" {
-				t.Fatalf("genuinely settled cached row: got %+v, want passed.settled_since_cached", ev)
+			if ev := h.waitEnd(); ev.end != "row_changed" {
+				t.Fatalf("genuinely settled cached row: got %+v, want row_changed", ev)
 			}
 			if h.edge.heartbeats.cache.len() != 0 {
 				t.Fatalf("cache must have forgotten settled row, len=%d", h.edge.heartbeats.cache.len())
@@ -1575,19 +1628,19 @@ func TestHeartbeatRowCacheInvariants(t *testing.T) {
 			}
 			warm(2)
 
-			// Retry (503 owner unavailable): forgets row -> next read is #3.
+			// Retry (503 owner unavailable without owner header): counts retry and forgets row -> next read is #3.
 			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
 				w.Header().Set("Retry-After", "1")
 				w.WriteHeader(http.StatusServiceUnavailable)
 				_, _ = w.Write([]byte(pythonOwnerRetryBody()))
 			})
 			h.sendSigned(acceptVec.RequestBody)
-			if ev := h.waitEnd(); ev.end != "owner_retry" || h.edge.heartbeats.cache.len() != 0 {
-				t.Fatalf("owner retry: ev=%+v cache=%d", ev, h.edge.heartbeats.cache.len())
+			if ev := h.waitEnd(); ev.end != "retry" || h.edge.heartbeats.cache.len() != 0 {
+				t.Fatalf("retry: ev=%+v cache=%d", ev, h.edge.heartbeats.cache.len())
 			}
 			warm(3)
 
-			// Finished (404 unknown_authorization by=python): forgets row -> next read is #4.
+			// Finished (404 unknown_authorization by=python): forgets row and re-reads once (#4) -> next warm is #5.
 			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
 				w.Header().Set(heartbeatRefusalByHeader, "python")
 				w.WriteHeader(http.StatusNotFound)
@@ -1597,7 +1650,7 @@ func TestHeartbeatRowCacheInvariants(t *testing.T) {
 			if ev := h.waitEnd(); ev.end != "differs" || h.edge.heartbeats.cache.len() != 0 {
 				t.Fatalf("404 forget: ev=%+v cache=%d", ev, h.edge.heartbeats.cache.len())
 			}
-			warm(4)
+			warm(5)
 		})
 	})
 
@@ -1609,10 +1662,14 @@ func TestHeartbeatRowCacheInvariants(t *testing.T) {
 				t.Fatalf("ParseRow: %v", st)
 			}
 			now := time.Date(2026, 10, 14, 12, 0, 10, 0, time.UTC)
-			g := c.beginRead(parsed.AuthorizationID)
+			_, _, hit, flight, _, owner := c.lookupOrJoin(parsed.AuthorizationID, now, time.Second)
+			if hit || !owner || flight == nil {
+				t.Fatalf("expected new flight, got hit=%v owner=%v", hit, owner)
+			}
 			c.forget(parsed.AuthorizationID)
-			c.finishRead(parsed.AuthorizationID, g, parsed, now)
-			if _, hit := c.get(parsed.AuthorizationID, now); hit || c.len() != 0 {
+			c.finishFlight(parsed.AuthorizationID, flight, parsed, baseRow, now)
+			flight.cancel()
+			if _, _, hit := c.get(parsed.AuthorizationID, now); hit || c.len() != 0 {
 				t.Fatalf("invalidated in-flight read must not enter cache: hit=%v len=%d", hit, c.len())
 			}
 		})
@@ -1758,7 +1815,7 @@ func TestHeartbeatMinuteLineTotalsAndConfig(t *testing.T) {
 
 		// Stop worker and flush final last=1 totals.
 		h.stopRun()
-		h.edge.WaitHeartbeats()
+		h.edge.WaitHeartbeats(context.Background())
 		// A second flush after last=1 is a no-op.
 		h.edge.heartbeats.flush(true)
 
@@ -1829,5 +1886,1200 @@ func TestHeartbeatMinuteLineTotalsAndConfig(t *testing.T) {
 		if _, err := New(cfg); err == nil {
 			t.Errorf("%s: expected New to reject invalid config", tc.name)
 		}
+	}
+}
+
+func cloneSettledVectorRowWithID(t *testing.T, base store.SettleRow, newID string) store.SettleRow {
+	t.Helper()
+	out := base
+	oldGen := gwauth.GenerationID(base.AuthorizationID)
+	newGen := gwauth.GenerationID(newID)
+	out.AuthorizationID = newID
+	payload := strings.Replace(base.Payload.StringVal, `"`+base.AuthorizationID+`"`, `"`+newID+`"`, 1)
+	payload = strings.Replace(payload, `"`+oldGen+`"`, `"`+newGen+`"`, 1)
+	out.Payload = spanner.NullString{StringVal: payload, Valid: true}
+	if _, st := edgeheartbeat.ParseRow(out); st != edgeheartbeat.RowOK {
+		t.Fatalf("cloneSettledVectorRowWithID produced status %v, want RowOK", st)
+	}
+	return out
+}
+
+// TestHeartbeatNoRulesSkipsTraceHeaderParsing holds Decision 11: when the policy
+// has no fastpath_edge_heartbeats member, trace headers are not parsed.
+func TestHeartbeatNoRulesSkipsTraceHeaderParsing(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	row := vec.Row.toSettleRow(t)
+	pyBody := pythonAcceptBody(vec.Expect.Seq, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+
+	bubble.Test(t, func(t *testing.T) {
+		hOff := newHeartbeatHarness(t, hbOpts{noRules: true})
+		var offCalls atomic.Int32
+		hOff.edge.heartbeats.traceID = func(hdr http.Header) string {
+			offCalls.Add(1)
+			return cloudTraceID(hdr)
+		}
+		hOff.rows.by[row.AuthorizationID] = row
+		hOff.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+			_, _ = w.Write([]byte(pyBody))
+		})
+		hOff.sendSigned(vec.RequestBody, map[string][]string{
+			"X-Cloud-Trace-Context": {"0123456789abcdef0123456789abcdef/1;o=1"},
+		})
+		if ev := hOff.waitEnd(); ev.end != "passed.no_rules" {
+			t.Fatalf("noRules end=%+v, want passed.no_rules", ev)
+		}
+		if got := offCalls.Load(); got != 0 {
+			t.Fatalf("trace header parser called %d times on no_rules path, want 0", got)
+		}
+
+		hOn := newHeartbeatHarness(t, hbOpts{})
+		var onCalls atomic.Int32
+		hOn.edge.heartbeats.traceID = func(hdr http.Header) string {
+			onCalls.Add(1)
+			return cloudTraceID(hdr)
+		}
+		hOn.rows.by[row.AuthorizationID] = row
+		hOn.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+			_, _ = w.Write([]byte(pyBody))
+		})
+		hOn.sendSigned(vec.RequestBody, map[string][]string{
+			"X-Cloud-Trace-Context": {"0123456789abcdef0123456789abcdef/1;o=1"},
+		})
+		if ev := hOn.waitEnd(); ev.end != "same" {
+			t.Fatalf("enabled end=%+v, want same", ev)
+		}
+		if got := onCalls.Load(); got != 1 {
+			t.Fatalf("trace header parser called %d times when enabled, want 1", got)
+		}
+	})
+}
+
+// TestHeartbeatStreamsBodyWithoutBuffering holds Decision 1: heartbeats stream
+// to Python through the body tap without buffering ahead of forwarding, both
+// with and without a boot header; a body read error is never answered with a
+// local 400; and a streamed body over maxBody still reaches Python unchanged.
+func TestHeartbeatStreamsBodyWithoutBuffering(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	row := vec.Row.toSettleRow(t)
+	pyBody := pythonAcceptBody(vec.Expect.Seq, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+	bootMissingVec := heartbeatVectorNamed(t, "refuse_boot_absent")
+	bootMissingRow := bootMissingVec.Row.toSettleRow(t)
+	bootMissingBody := pythonRefusalBody(http.StatusUnauthorized, edgeheartbeat.ReasonBootNotAccepted)
+
+	for _, withBoot := range []bool{false, true} {
+		name := "without_boot"
+		if withBoot {
+			name = "with_boot"
+		}
+		t.Run("streams_"+name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				reqBody := bootMissingVec.RequestBody
+				reqRow := bootMissingRow
+				respCode := http.StatusUnauthorized
+				respBody := bootMissingBody
+				respRefusalBy := "python"
+				if withBoot {
+					reqBody = vec.RequestBody
+					reqRow = row
+					respCode = http.StatusOK
+					respBody = pyBody
+					respRefusalBy = ""
+				}
+				split := len(reqBody) / 2
+				firstChunkSeen := make(chan struct{})
+				var upBody []byte
+				rt := hbRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					buf := make([]byte, split)
+					if _, err := io.ReadFull(r.Body, buf); err != nil {
+						return nil, err
+					}
+					close(firstChunkSeen)
+					rest, err := io.ReadAll(r.Body)
+					_ = r.Body.Close()
+					if err != nil {
+						return nil, err
+					}
+					upBody = append(buf, rest...)
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					if respRefusalBy != "" {
+						rec.Header().Set(heartbeatRefusalByHeader, respRefusalBy)
+					}
+					rec.WriteHeader(respCode)
+					_, _ = rec.Write([]byte(respBody))
+					resp := rec.Result()
+					resp.Request = r
+					return resp, nil
+				})
+				h := newHeartbeatHarness(t, hbOpts{transport: rt})
+				h.rows.by[reqRow.AuthorizationID] = reqRow
+
+				pr, pw := io.Pipe()
+				req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, pr)
+				req.ContentLength = -1
+				req.Header.Set(TokenHeader, hbTestToken)
+				req.Header.Set("Content-Type", "application/json")
+				if withBoot {
+					req.Header.Set(BootHeader, hbSignBoot(h.priv, h.bootKid, heartbeatPath, []byte(reqBody)))
+				}
+				rec := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					h.edge.ServeHTTP(rec, req)
+				}()
+
+				// Write only the first half; upstream must receive it BEFORE the second half is sent.
+				if _, err := pw.Write([]byte(reqBody[:split])); err != nil {
+					t.Fatal(err)
+				}
+				<-firstChunkSeen
+				if _, err := pw.Write([]byte(reqBody[split:])); err != nil {
+					t.Fatal(err)
+				}
+				if err := pw.Close(); err != nil {
+					t.Fatal(err)
+				}
+				<-done
+				ev := h.waitEnd()
+				if string(upBody) != reqBody {
+					t.Fatalf("upstream body mismatch: got %q, want %q", upBody, reqBody)
+				}
+				if rec.Code != respCode || ev.end != "same" {
+					t.Fatalf("code=%d ev=%+v, want %d/same", rec.Code, ev, respCode)
+				}
+			})
+		})
+	}
+
+	t.Run("body_read_error_forwards_without_local_400", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			var upstreamReached atomic.Bool
+			rt := hbRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				upstreamReached.Store(true)
+				_, err := io.ReadAll(r.Body)
+				_ = r.Body.Close()
+				return nil, err
+			})
+			h := newHeartbeatHarness(t, hbOpts{transport: rt})
+			pr, pw := io.Pipe()
+			req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, pr)
+			req.ContentLength = -1
+			req.Header.Set(TokenHeader, hbTestToken)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				h.edge.ServeHTTP(rec, req)
+			}()
+			_, _ = pw.Write([]byte(`{"partial":`))
+			_ = pw.CloseWithError(errors.New("upload dropped"))
+			<-done
+			ev := h.waitEnd()
+			if !upstreamReached.Load() {
+				t.Fatal("request did not stream to upstream proxy transport before body read error")
+			}
+			if rec.Code == http.StatusBadRequest {
+				t.Fatalf("must not synthesize local 400 on body read error; got %d", rec.Code)
+			}
+			if ev.end != "failed.body" {
+				t.Fatalf("ev=%+v, want failed.body", ev)
+			}
+		})
+	})
+
+	t.Run("streamed_body_over_max_reaches_python_unchanged", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			var sawBytes atomic.Int64
+			rt := hbRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				n, err := io.Copy(io.Discard, r.Body)
+				_ = r.Body.Close()
+				if err != nil {
+					return nil, err
+				}
+				sawBytes.Store(n)
+				rec := httptest.NewRecorder()
+				rec.WriteHeader(http.StatusRequestEntityTooLarge)
+				_, _ = rec.Write([]byte(`too large`))
+				resp := rec.Result()
+				resp.Request = r
+				return resp, nil
+			})
+			h := newHeartbeatHarness(t, hbOpts{transport: rt})
+			wantLen := int64(maxBody + 64)
+			req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, io.LimitReader(zeroReader{}, wantLen))
+			req.ContentLength = -1
+			req.Header.Set(TokenHeader, hbTestToken)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.edge.ServeHTTP(rec, req)
+			ev := h.waitEnd()
+			if sawBytes.Load() != wantLen || rec.Code != http.StatusRequestEntityTooLarge || ev.end != "failed.body" {
+				t.Fatalf("saw=%d code=%d ev=%+v", sawBytes.Load(), rec.Code, ev)
+			}
+		})
+	})
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 'a'
+	}
+	return len(p), nil
+}
+
+// TestHeartbeatCoalescesConcurrentCacheMisses holds Decision 2: concurrent
+// cache misses for the same authorization share a single Spanner read.
+func TestHeartbeatCoalescesConcurrentCacheMisses(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	row := vec.Row.toSettleRow(t)
+	pyBody := pythonAcceptBody(vec.Expect.Seq, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+
+	bubble.Test(t, func(t *testing.T) {
+		h := newHeartbeatHarness(t, hbOpts{})
+		h.rows.by[row.AuthorizationID] = row
+		h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(pyBody))
+		})
+
+		readStarted := make(chan struct{})
+		releaseRead := make(chan struct{})
+		var calls atomic.Int32
+		h.rows.hook = func(_ context.Context, id string) (store.SettleRow, bool, error) {
+			if calls.Add(1) == 1 {
+				close(readStarted)
+			}
+			<-releaseRead
+			return row, true, nil
+		}
+
+		go h.sendSigned(vec.RequestBody)
+		<-readStarted
+		go h.sendSigned(vec.RequestBody)
+		synctest.Wait()
+
+		if got := h.rows.readCount(row.AuthorizationID); got != 1 {
+			t.Fatalf("concurrent cache misses issued %d Spanner reads, want 1", got)
+		}
+		close(releaseRead)
+		ev1 := h.waitEnd()
+		ev2 := h.waitEnd()
+		if ev1.end != "same" || ev2.end != "same" {
+			t.Fatalf("coalesced results: ev1=%+v ev2=%+v, want both same", ev1, ev2)
+		}
+		if got := h.rows.readCount(row.AuthorizationID); got != 1 || h.edge.heartbeats.cache.len() != 1 {
+			t.Fatalf("final reads=%d cache=%d, want 1 and 1", got, h.edge.heartbeats.cache.len())
+		}
+	})
+}
+
+// TestHeartbeatEarlyPassEvictsCacheOnTerminalOrRetry holds Decision 3: whatever
+// ends the edge's own verdict early still reads Python's answer and drops the
+// cached row when Python reports a finished stream or a retry.
+func TestHeartbeatEarlyPassEvictsCacheOnTerminalOrRetry(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	row := vec.Row.toSettleRow(t)
+	okBody := pythonAcceptBody(vec.Expect.Seq, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+
+	cases := []struct {
+		name      string
+		setup     func(t *testing.T, h *hbHarness)
+		status    int
+		refusalBy string
+		body      string
+		wantEnd   string
+	}{
+		{
+			name: "no_snapshot_evicts_on_owner_already_terminal",
+			setup: func(t *testing.T, h *hbHarness) {
+				snap, snapClaims, _ := buildSignedSnapshot(t, h.snapPrv, h.snapKid, h.clock().Unix()-7200, nil)
+				h.edge.poller.current.Store(hold(snap, snapClaims))
+			},
+			status:    http.StatusConflict,
+			refusalBy: "owner",
+			body:      pythonRefusalBody(http.StatusConflict, edgeheartbeat.ReasonAlreadyTerminal),
+			wantEnd:   "passed.no_snapshot",
+		},
+		{
+			name: "no_snapshot_evicts_on_503_retry",
+			setup: func(t *testing.T, h *hbHarness) {
+				snap, snapClaims, _ := buildSignedSnapshot(t, h.snapPrv, h.snapKid, h.clock().Unix()-7200, nil)
+				h.edge.poller.current.Store(hold(snap, snapClaims))
+			},
+			status:  http.StatusServiceUnavailable,
+			body:    pythonOwnerRetryBody(),
+			wantEnd: "passed.no_snapshot",
+		},
+		{
+			name: "boot_unread_evicts_on_owner_already_terminal",
+			setup: func(_ *testing.T, h *hbHarness) {
+				h.edge.mu.Lock()
+				clear(h.edge.boots)
+				h.edge.mu.Unlock()
+				h.boots.err = errors.New("boot read failed")
+			},
+			status:    http.StatusConflict,
+			refusalBy: "owner",
+			body:      pythonRefusalBody(http.StatusConflict, edgeheartbeat.ReasonAlreadyTerminal),
+			wantEnd:   "passed.boot_unread",
+		},
+		{
+			name: "boot_unread_evicts_on_503_retry",
+			setup: func(_ *testing.T, h *hbHarness) {
+				h.edge.mu.Lock()
+				clear(h.edge.boots)
+				h.edge.mu.Unlock()
+				h.boots.err = errors.New("boot read failed")
+			},
+			status:  http.StatusServiceUnavailable,
+			body:    pythonOwnerRetryBody(),
+			wantEnd: "passed.boot_unread",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				h := newHeartbeatHarness(t, hbOpts{})
+				h.rows.by[row.AuthorizationID] = row
+				h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(okBody))
+				})
+				h.sendSigned(vec.RequestBody)
+				if ev := h.waitEnd(); ev.end != "same" || h.edge.heartbeats.cache.len() != 1 {
+					t.Fatalf("warm cache: ev=%+v cache=%d", ev, h.edge.heartbeats.cache.len())
+				}
+
+				tc.setup(t, h)
+				h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+					w.Header().Set("Content-Type", "application/json")
+					if tc.refusalBy != "" {
+						w.Header().Set(heartbeatRefusalByHeader, tc.refusalBy)
+					}
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+				})
+				h.sendSigned(vec.RequestBody)
+				ev := h.waitEnd()
+				if ev.end != tc.wantEnd {
+					t.Fatalf("got %+v, want %s", ev, tc.wantEnd)
+				}
+				if h.edge.heartbeats.cache.len() != 0 {
+					t.Fatalf("early pass %s left row cached (len=%d)", tc.wantEnd, h.edge.heartbeats.cache.len())
+				}
+			})
+		})
+	}
+}
+
+// TestHeartbeatUnifiedRowChangeReconciliation holds Decisions 4 and 5:
+//   - a genuine boot mismatch (401 vs 409 already_terminal) is never concealed
+//     by settlement, even when the row was cached open and settled since;
+//   - a cache miss that reads an open row while Python reads the settled row
+//     reconciles to row_changed (not differs);
+//   - an invalidated in-flight read reconciles via the same unified rule;
+//   - a deleted row reconciles to row_changed;
+//   - an unchanged row remains differs.
+func TestHeartbeatUnifiedRowChangeReconciliation(t *testing.T) {
+	acceptVec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	openRow := acceptVec.Row.toSettleRow(t)
+	settledVec := heartbeatVectorNamed(t, "refuse_settled_row")
+	settledRow := cloneSettledVectorRowWithID(t, settledVec.Row.toSettleRow(t), openRow.AuthorizationID)
+	okBody := pythonAcceptBody(acceptVec.Expect.Seq, acceptVec.Expect.CapMicro, acceptVec.Expect.RunningMicro.String())
+
+	t.Run("boot_401_vs_settled_409_remains_differs", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{})
+			h.rows.by[openRow.AuthorizationID] = openRow
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(okBody))
+			})
+			// Warm cache with the open row.
+			h.sendSigned(acceptVec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "same" || h.edge.heartbeats.cache.len() != 1 {
+				t.Fatalf("warm: ev=%+v cache=%d", ev, h.edge.heartbeats.cache.len())
+			}
+
+			// Row settles in Spanner. Now send a request whose boot Go rejects
+			// (401), while Python wrongly verifies it and answers 409 already_terminal.
+			h.rows.by[openRow.AuthorizationID] = settledRow
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set(heartbeatRefusalByHeader, "python")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(pythonRefusalBody(http.StatusConflict, edgeheartbeat.ReasonAlreadyTerminal)))
+			})
+			// Send without boot header -> Go refuses 401 boot_not_accepted before checking settled.
+			h.send(heartbeatPath, acceptVec.RequestBody, nil)
+			ev := h.waitEnd()
+			if ev.end != "differs" || ev.diffClass != hbDiffRefusalStatus {
+				t.Fatalf("401 vs 409 on settled row must be differs/refusal_status, got %+v", ev)
+			}
+			if len(h.diffLines()) != 1 {
+				t.Fatalf("expected 1 diff line, got %v", h.diffLines())
+			}
+		})
+	})
+
+	t.Run("cache_miss_open_then_settled_reconciles_row_changed", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{})
+			var reads atomic.Int32
+			h.rows.hook = func(_ context.Context, _ string) (store.SettleRow, bool, error) {
+				if reads.Add(1) == 1 {
+					return openRow, true, nil
+				}
+				return settledRow, true, nil
+			}
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set(heartbeatRefusalByHeader, "python")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(pythonRefusalBody(http.StatusConflict, edgeheartbeat.ReasonAlreadyTerminal)))
+			})
+			h.sendSigned(acceptVec.RequestBody)
+			ev := h.waitEnd()
+			if ev.end != "row_changed" {
+				t.Fatalf("cache miss settlement race: got %+v, want row_changed", ev)
+			}
+			if reads.Load() != 2 || len(h.diffLines()) != 0 || h.edge.heartbeats.cache.len() != 0 {
+				t.Fatalf("reads=%d diffs=%v cache=%d", reads.Load(), h.diffLines(), h.edge.heartbeats.cache.len())
+			}
+		})
+	})
+
+	t.Run("invalidated_inflight_read_reconciles_row_changed", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{})
+			firstReadEntered := make(chan struct{})
+			releaseFirstRead := make(chan struct{})
+			var reads atomic.Int32
+			h.rows.hook = func(_ context.Context, _ string) (store.SettleRow, bool, error) {
+				if reads.Add(1) == 1 {
+					close(firstReadEntered)
+					<-releaseFirstRead
+					return openRow, true, nil
+				}
+				return settledRow, true, nil
+			}
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set(heartbeatRefusalByHeader, "python")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(pythonRefusalBody(http.StatusConflict, edgeheartbeat.ReasonAlreadyTerminal)))
+			})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				h.sendSigned(acceptVec.RequestBody)
+			}()
+			<-firstReadEntered
+			// Another heartbeat sees a terminal answer and invalidates the flight in progress.
+			h.edge.heartbeats.cache.forget(openRow.AuthorizationID)
+			close(releaseFirstRead)
+			<-done
+			ev := h.waitEnd()
+			if ev.end != "row_changed" {
+				t.Fatalf("invalidated in-flight read: got %+v, want row_changed", ev)
+			}
+			if reads.Load() != 2 || len(h.diffLines()) != 0 || h.edge.heartbeats.cache.len() != 0 {
+				t.Fatalf("reads=%d diffs=%v cache=%d", reads.Load(), h.diffLines(), h.edge.heartbeats.cache.len())
+			}
+		})
+	})
+
+	t.Run("deleted_row_between_reads_reconciles_row_changed", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{})
+			h.rows.by[openRow.AuthorizationID] = openRow
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(okBody))
+			})
+			h.sendSigned(acceptVec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "same" {
+				t.Fatalf("warm: %+v", ev)
+			}
+			delete(h.rows.by, openRow.AuthorizationID)
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set(heartbeatRefusalByHeader, "python")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(pythonRefusalBody(http.StatusNotFound, edgeheartbeat.ReasonUnknownAuthorization)))
+			})
+			h.sendSigned(acceptVec.RequestBody)
+			ev := h.waitEnd()
+			if ev.end != "row_changed" || len(h.diffLines()) != 0 {
+				t.Fatalf("deleted row: ev=%+v diffs=%v", ev, h.diffLines())
+			}
+		})
+	})
+}
+
+// TestHeartbeatCacheClockAtArrivalAndUse holds Decision 6: the clock is read
+// when the row arrives (so a read crossing EOL never inserts) and when the
+// cache is consulted (so a body stream or boot check crossing EOL never uses
+// an expired entry).
+func TestHeartbeatCacheClockAtArrivalAndUse(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	row := vec.Row.toSettleRow(t)
+	okBody := pythonAcceptBody(vec.Expect.Seq, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+
+	refreshMeta := func(t *testing.T, h *hbHarness) {
+		pol, polC, _ := buildSignedPolicy(t, h.snapPrv, h.snapKid, h.clock().Unix()-5, true, true, &routingsnapshot.EdgeHeartbeats{})
+		snap, snapC, _ := buildSignedSnapshot(t, h.snapPrv, h.snapKid, h.clock().Unix()-60, []hbCatalogEndpoint{{
+			ID: "openai/gpt-made-up@openai/prepaid", Provider: "openai", ModelID: "openai/gpt-made-up",
+		}})
+		h.edge.policy.current.Store(&heldPolicy{policy: pol, claims: polC})
+		h.edge.poller.current.Store(hold(snap, snapC))
+	}
+
+	t.Run("read_crossing_eol_never_inserts", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{})
+			h.rows.by[row.AuthorizationID] = row
+			// Move to 13:59:59Z (1 s before EOL 14:00:00Z).
+			h.advance(1*time.Hour + 59*time.Minute + 49*time.Second)
+			refreshMeta(t, h)
+
+			h.rows.hook = func(_ context.Context, _ string) (store.SettleRow, bool, error) {
+				// Read crosses EOL before returning!
+				h.advance(2 * time.Second)
+				return row, true, nil
+			}
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(okBody))
+			})
+			h.sendSigned(vec.RequestBody)
+			ev := h.waitEnd()
+			if ev.end != "same" {
+				t.Fatalf("ev=%+v, want same", ev)
+			}
+			if h.edge.heartbeats.cache.len() != 0 {
+				t.Fatalf("row whose read crossed EOL must not be cached, len=%d", h.edge.heartbeats.cache.len())
+			}
+		})
+	})
+
+	t.Run("boot_check_crossing_eol_never_uses_expired_cache", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{})
+			h.rows.by[row.AuthorizationID] = row
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(okBody))
+			})
+			// Warm cache at 12:00:10Z.
+			h.sendSigned(vec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "same" || h.rows.readCount(row.AuthorizationID) != 1 {
+				t.Fatalf("warm: ev=%+v reads=%d", ev, h.rows.readCount(row.AuthorizationID))
+			}
+
+			// Advance to 13:59:59Z (1 s before EOL). Boot lookup crosses EOL.
+			h.advance(1*time.Hour + 59*time.Minute + 49*time.Second)
+			refreshMeta(t, h)
+			// Clear edge's in-memory boot cache so e.boot invokes h.boots.hook.
+			h.edge.mu.Lock()
+			clear(h.edge.boots)
+			h.edge.mu.Unlock()
+			boot := h.boots.by[h.bootKid]
+			h.boots.hook = func(_ context.Context, _ string) (Boot, bool, error) {
+				h.advance(2 * time.Second)
+				return boot, true, nil
+			}
+
+			h.sendSigned(vec.RequestBody)
+			ev := h.waitEnd()
+			if ev.end != "same" {
+				t.Fatalf("ev=%+v, want same", ev)
+			}
+			if got := h.rows.readCount(row.AuthorizationID); got != 2 {
+				t.Fatalf("expired cached row was consumed after boot check crossed EOL (reads=%d, want 2)", got)
+			}
+			if h.edge.heartbeats.cache.len() != 0 {
+				t.Fatalf("expired row remained in cache, len=%d", h.edge.heartbeats.cache.len())
+			}
+		})
+	})
+
+	t.Run("body_stream_crossing_eol_never_uses_expired_cache", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			split := len(vec.RequestBody) / 2
+			firstChunkSeen := make(chan struct{})
+			rt := hbRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.ContentLength < 0 {
+					buf := make([]byte, split)
+					if _, err := io.ReadFull(r.Body, buf); err != nil {
+						return nil, err
+					}
+					close(firstChunkSeen)
+				}
+				_, err := io.ReadAll(r.Body)
+				_ = r.Body.Close()
+				if err != nil {
+					return nil, err
+				}
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				_, _ = rec.Write([]byte(okBody))
+				resp := rec.Result()
+				resp.Request = r
+				return resp, nil
+			})
+			h := newHeartbeatHarness(t, hbOpts{transport: rt})
+			h.rows.by[row.AuthorizationID] = row
+			h.sendSigned(vec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "same" || h.rows.readCount(row.AuthorizationID) != 1 {
+				t.Fatalf("warm: ev=%+v reads=%d", ev, h.rows.readCount(row.AuthorizationID))
+			}
+
+			// Move to 13:59:59Z (1 s before EOL), start streaming body, advance past EOL mid-upload.
+			h.advance(1*time.Hour + 59*time.Minute + 49*time.Second)
+			refreshMeta(t, h)
+			pr, pw := io.Pipe()
+			req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, pr)
+			req.ContentLength = -1
+			req.Header.Set(TokenHeader, hbTestToken)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(BootHeader, hbSignBoot(h.priv, h.bootKid, heartbeatPath, []byte(vec.RequestBody)))
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				h.edge.ServeHTTP(httptest.NewRecorder(), req)
+			}()
+			if _, err := pw.Write([]byte(vec.RequestBody[:split])); err != nil {
+				t.Fatal(err)
+			}
+			<-firstChunkSeen
+			h.advance(2 * time.Second)
+			if _, err := pw.Write([]byte(vec.RequestBody[split:])); err != nil {
+				t.Fatal(err)
+			}
+			if err := pw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			<-done
+			ev := h.waitEnd()
+			if ev.end != "same" {
+				t.Fatalf("ev=%+v, want same", ev)
+			}
+			if got := h.rows.readCount(row.AuthorizationID); got != 2 {
+				t.Fatalf("expired cached row was consumed after body stream crossed EOL (reads=%d, want 2)", got)
+			}
+			if h.edge.heartbeats.cache.len() != 0 {
+				t.Fatalf("expired row remained in cache, len=%d", h.edge.heartbeats.cache.len())
+			}
+		})
+	})
+}
+
+// TestHeartbeatMediaTypeMatchesFastAPI holds Decision 7: only requests whose
+// Content-Type FastAPI 0.163.1 parses as JSON enter comparison; all others
+// pass through unbuffered as passed.content_type.
+func TestHeartbeatMediaTypeMatchesFastAPI(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		headers http.Header
+		want    bool
+	}{
+		{"absent", http.Header{}, false},
+		{"empty", http.Header{"Content-Type": {""}}, false},
+		{"spaces_only", http.Header{"Content-Type": {"   "}}, false},
+		{"text_plain", http.Header{"Content-Type": {"text/plain"}}, false},
+		{"application_json", http.Header{"Content-Type": {"application/json"}}, true},
+		{"upper_with_charset", http.Header{"Content-Type": {"APPLICATION/JSON; charset=utf-8"}}, true},
+		{"space_before_semi", http.Header{"Content-Type": {"application/json ; charset=latin-1"}}, true},
+		{"problem_json", http.Header{"Content-Type": {"application/problem+json"}}, true},
+		{"vendor_plus_json", http.Header{"Content-Type": {"application/vnd.tr+json; version=1"}}, true},
+		{"bare_plus_json", http.Header{"Content-Type": {"application/+json"}}, true},
+		{"python_latin1_ws", http.Header{"Content-Type": {"\tapplication/json\xa0;x=1"}}, true},
+		{"extra_slash", http.Header{"Content-Type": {"application/json/extra"}}, false},
+		{"json2", http.Header{"Content-Type": {"application/json2"}}, false},
+		{"space_after_slash", http.Header{"Content-Type": {"application/ json"}}, false},
+		{"leading_semicolon", http.Header{"Content-Type": {";application/json"}}, false},
+		{"hop_by_hop_stripped", http.Header{
+			"Connection":   {"Content-Type"},
+			"Content-Type": {"application/json"},
+		}, false},
+		{"first_header_wins_json", http.Header{
+			"Content-Type": {"application/json", "text/plain"},
+		}, true},
+		{"first_header_wins_text", http.Header{
+			"Content-Type": {"text/plain", "application/json"},
+		}, false},
+	} {
+		if got := fastapiParsesJSON(tc.headers); got != tc.want {
+			t.Errorf("%s: fastapiParsesJSON = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	row := vec.Row.toSettleRow(t)
+	okBody := pythonAcceptBody(vec.Expect.Seq, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+
+	bubble.Test(t, func(t *testing.T) {
+		h := newHeartbeatHarness(t, hbOpts{})
+		h.rows.by[row.AuthorizationID] = row
+
+		// text/plain with valid signed JSON body: FastAPI returns 422, edge passes passed.content_type (0 diffs, 0 row reads).
+		h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"detail":"validation error"}`))
+		})
+		for _, ct := range []string{"text/plain", ""} {
+			req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, strings.NewReader(vec.RequestBody))
+			req.Header.Set(TokenHeader, hbTestToken)
+			if ct != "" {
+				req.Header.Set("Content-Type", ct)
+			}
+			req.Header.Set(BootHeader, hbSignBoot(h.priv, h.bootKid, heartbeatPath, []byte(vec.RequestBody)))
+			rec := httptest.NewRecorder()
+			h.edge.ServeHTTP(rec, req)
+			ev := h.waitEnd()
+			if rec.Code != http.StatusUnprocessableEntity || ev.end != "passed.content_type" {
+				t.Fatalf("ct=%q: code=%d ev=%+v, want 422/passed.content_type", ct, rec.Code, ev)
+			}
+		}
+		if h.rows.totalReads() != 0 || len(h.diffLines()) != 0 {
+			t.Fatalf("non-json content-type read rows (%d) or logged diffs (%v)", h.rows.totalReads(), h.diffLines())
+		}
+
+		// application/problem+json; charset=utf-8 IS parsed as JSON by FastAPI -> compared normally.
+		h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(okBody))
+		})
+		req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, strings.NewReader(vec.RequestBody))
+		req.Header.Set(TokenHeader, hbTestToken)
+		req.Header.Set("Content-Type", "application/problem+json; charset=utf-8")
+		req.Header.Set(BootHeader, hbSignBoot(h.priv, h.bootKid, heartbeatPath, []byte(vec.RequestBody)))
+		rec := httptest.NewRecorder()
+		h.edge.ServeHTTP(rec, req)
+		if ev := h.waitEnd(); ev.end != "same" {
+			t.Fatalf("application/problem+json: got %+v, want same", ev)
+		}
+	})
+}
+
+// TestHeartbeat503RetryAttributionAndEviction holds Decision 8: Python's 503
+// retry answer is counted as retry (not owner_retry) unless Python's header
+// says owner, and drops the cached row in every case.
+func TestHeartbeat503RetryAttributionAndEviction(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	row := vec.Row.toSettleRow(t)
+	okBody := pythonAcceptBody(vec.Expect.Seq, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+
+	for _, tc := range []struct {
+		name      string
+		refusalBy string
+		wantEnd   string
+	}{
+		{"no_header_is_retry", "", "retry"},
+		{"python_header_is_retry", "python", "retry"},
+		{"owner_header_is_owner_retry", "owner", "owner_retry"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				h := newHeartbeatHarness(t, hbOpts{})
+				h.rows.by[row.AuthorizationID] = row
+				h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+					_, _ = w.Write([]byte(okBody))
+				})
+				h.sendSigned(vec.RequestBody)
+				if ev := h.waitEnd(); ev.end != "same" || h.edge.heartbeats.cache.len() != 1 {
+					t.Fatalf("warm: ev=%+v cache=%d", ev, h.edge.heartbeats.cache.len())
+				}
+
+				h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("Retry-After", "1")
+					if tc.refusalBy != "" {
+						w.Header().Set(heartbeatRefusalByHeader, tc.refusalBy)
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte(pythonOwnerRetryBody()))
+				})
+				h.sendSigned(vec.RequestBody)
+				ev := h.waitEnd()
+				if ev.end != tc.wantEnd {
+					t.Fatalf("got %+v, want %s", ev, tc.wantEnd)
+				}
+				if h.edge.heartbeats.cache.len() != 0 {
+					t.Fatalf("503 retry must evict cache, len=%d", h.edge.heartbeats.cache.len())
+				}
+			})
+		})
+	}
+}
+
+// TestHeartbeatNoPerHeartbeatLinesAndBoundedShutdown holds Decision 9:
+//   - no per-heartbeat log line for owner_refused, retry, owner_retry,
+//     row_changed, unanswered, gap, or failed (counts go on the minute/totals lines);
+//   - only differences write an error line, through a bounded queue;
+//   - shutdown wait for the line queue is bounded by ctx so last=1 is always written.
+func TestHeartbeatNoPerHeartbeatLinesAndBoundedShutdown(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	row := vec.Row.toSettleRow(t)
+	settledVec := heartbeatVectorNamed(t, "refuse_settled_row")
+	settledRow := cloneSettledVectorRowWithID(t, settledVec.Row.toSettleRow(t), row.AuthorizationID)
+
+	t.Run("no_apart_lines_for_non_diff_outcomes", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{atOnce: 1})
+			h.rows.by[row.AuthorizationID] = row
+
+			// owner_refused
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				w.Header().Set(heartbeatRefusalByHeader, "owner")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(pythonRefusalBody(http.StatusConflict, "stale_seq")))
+			})
+			h.sendSigned(vec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "owner_refused" {
+				t.Fatalf("got %+v", ev)
+			}
+
+			// retry
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(pythonOwnerRetryBody()))
+			})
+			h.sendSigned(vec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "retry" {
+				t.Fatalf("got %+v", ev)
+			}
+
+			// unanswered
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`err`))
+			})
+			h.sendSigned(vec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "unanswered" {
+				t.Fatalf("got %+v", ev)
+			}
+
+			// gap.body
+			laxBody := strings.Replace(vec.RequestBody, `"seq":1`, `"seq":"1"`, 1)
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(pythonAcceptBody(1, 200, "150")))
+			})
+			h.sendSigned(laxBody)
+			if ev := h.waitEnd(); ev.end != "gap.body" {
+				t.Fatalf("got %+v", ev)
+			}
+
+			// failed.busy
+			sl := h.edge.heartbeats.acquireSlot()
+			h.sendSigned(vec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "failed.busy" {
+				t.Fatalf("got %+v", ev)
+			}
+			sl.release()
+
+			// row_changed
+			var reads atomic.Int32
+			h.rows.hook = func(_ context.Context, _ string) (store.SettleRow, bool, error) {
+				if reads.Add(1) == 1 {
+					return row, true, nil
+				}
+				return settledRow, true, nil
+			}
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				w.Header().Set(heartbeatRefusalByHeader, "python")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(pythonRefusalBody(http.StatusConflict, edgeheartbeat.ReasonAlreadyTerminal)))
+			})
+			h.sendSigned(vec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "row_changed" {
+				t.Fatalf("got %+v", ev)
+			}
+
+			// Before flush, zero log lines should have been emitted!
+			h.logs.mu.Lock()
+			beforeFlush := len(h.logs.lines)
+			h.logs.mu.Unlock()
+			if beforeFlush != 0 {
+				t.Fatalf("expected 0 per-heartbeat log lines before flush, got %d: %v", beforeFlush, h.logs.lines)
+			}
+			if len(h.diffLines()) != 0 {
+				t.Fatalf("expected 0 diff lines, got %v", h.diffLines())
+			}
+
+			h.edge.WaitHeartbeats(context.Background())
+			h.logs.mu.Lock()
+			gotLines := append([]string(nil), h.logs.lines...)
+			h.logs.mu.Unlock()
+			if len(gotLines) != 2 {
+				t.Fatalf("expected exactly 2 lines (minute + last=1 totals), got %d: %v", len(gotLines), gotLines)
+			}
+		})
+	})
+
+	t.Run("bounded_queue_and_shutdown_writes_last_1_despite_wedged_journal", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			journalEntered := make(chan struct{})
+			unblockJournal := make(chan struct{})
+			var written atomic.Int32
+			h := newHeartbeatHarness(t, hbOpts{
+				logDiff: func(_ string) {
+					if written.Add(1) == 1 {
+						close(journalEntered)
+						<-unblockJournal
+					}
+				},
+			})
+			h.rows.by[row.AuthorizationID] = row
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(pythonAcceptBody(1, vec.Expect.CapMicro, "999999")))
+			})
+			h.sendSigned(vec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "differs" {
+				t.Fatalf("got %+v, want differs", ev)
+			}
+			<-journalEntered
+
+			// Enqueue past maxHeartbeatLineQueued without blocking.
+			for i := 0; i < maxHeartbeatLineQueued+50; i++ {
+				h.edge.heartbeats.writeDiffLine("fastpath.heartbeat_differs overflow")
+			}
+
+			// Shutdown wait bounded by ctx returns promptly and STILL writes last=1!
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			h.edge.WaitHeartbeats(shutdownCtx)
+
+			h.logs.mu.Lock()
+			hasLast1 := false
+			for _, l := range h.logs.lines {
+				if strings.HasPrefix(l, heartbeatsTotalPrefix) && strings.Contains(l, " last=1 ") {
+					hasLast1 = true
+				}
+			}
+			h.logs.mu.Unlock()
+			if !hasLast1 {
+				t.Fatalf("WaitHeartbeats did not write last=1 totals when journal wedged: %v", h.logs.lines)
+			}
+
+			close(unblockJournal)
+			h.edge.heartbeats.waitLines(context.Background())
+			if got := int(written.Load()); got != maxHeartbeatLineQueued+1 {
+				t.Fatalf("written diff lines = %d, want %d (1 in flight + %d queued cap)",
+					got, maxHeartbeatLineQueued+1, maxHeartbeatLineQueued)
+			}
+		})
+	})
+}
+
+// TestHeartbeatDisconnectCancelsRowRead holds Decision 10: a row read takes its
+// context from the request so a caller disconnect cancels the read immediately
+// and counts it as passed.row_canceled without holding a slot until ReadWithin;
+// when two coalesced waiters share one flight, disconnecting one leaves the
+// shared read running for the other.
+func TestHeartbeatDisconnectCancelsRowRead(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	row := vec.Row.toSettleRow(t)
+	okBody := pythonAcceptBody(vec.Expect.Seq, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+
+	t.Run("single_caller_disconnect_stops_spanner_read", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			readEntered := make(chan struct{})
+			readErrCh := make(chan error, 1)
+			upstreamEntered := make(chan struct{})
+
+			rt := hbRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				_, _ = io.ReadAll(r.Body)
+				_ = r.Body.Close()
+				close(upstreamEntered)
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			})
+			h := newHeartbeatHarness(t, hbOpts{
+				readWithin: 10 * time.Second,
+				atOnce:     1,
+				transport:  rt,
+			})
+			h.rows.hook = func(ctx context.Context, _ string) (store.SettleRow, bool, error) {
+				close(readEntered)
+				<-ctx.Done()
+				readErrCh <- ctx.Err()
+				return store.SettleRow{}, false, ctx.Err()
+			}
+
+			reqCtx, disconnect := context.WithCancel(context.Background())
+			req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, strings.NewReader(vec.RequestBody)).WithContext(reqCtx)
+			req.Header.Set(TokenHeader, hbTestToken)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(BootHeader, hbSignBoot(h.priv, h.bootKid, heartbeatPath, []byte(vec.RequestBody)))
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				h.edge.ServeHTTP(rec, req)
+			}()
+
+			<-readEntered
+			<-upstreamEntered
+			// Disconnect caller immediately (well before 10 s ReadWithin).
+			disconnect()
+			<-done
+			if err := <-readErrCh; !errors.Is(err, context.Canceled) {
+				t.Fatalf("row read err = %v, want context.Canceled", err)
+			}
+			ev := h.waitEnd()
+			if ev.end != "passed.row_canceled" {
+				t.Fatalf("got %+v, want passed.row_canceled", ev)
+			}
+			// Verify the single comparison slot was released immediately.
+			sl := h.edge.heartbeats.acquireSlot()
+			if sl == nil {
+				t.Fatal("comparison slot was not released after caller disconnect")
+			}
+			sl.release()
+		})
+	})
+
+	t.Run("one_of_two_coalesced_waiters_disconnects", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			readEntered := make(chan struct{})
+			releaseRead := make(chan struct{})
+			var readCanceled atomic.Bool
+
+			rt := hbRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				_, _ = io.ReadAll(r.Body)
+				_ = r.Body.Close()
+				select {
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				case <-releaseRead:
+					rec := httptest.NewRecorder()
+					rec.Header().Set("Content-Type", "application/json")
+					_, _ = rec.Write([]byte(okBody))
+					resp := rec.Result()
+					resp.Request = r
+					return resp, nil
+				}
+			})
+			h := newHeartbeatHarness(t, hbOpts{readWithin: 10 * time.Second, transport: rt})
+			h.rows.hook = func(ctx context.Context, _ string) (store.SettleRow, bool, error) {
+				close(readEntered)
+				select {
+				case <-ctx.Done():
+					readCanceled.Store(true)
+					return store.SettleRow{}, false, ctx.Err()
+				case <-releaseRead:
+					return row, true, nil
+				}
+			}
+
+			ctx1, cancel1 := context.WithCancel(context.Background())
+			req1 := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, strings.NewReader(vec.RequestBody)).WithContext(ctx1)
+			req1.Header.Set(TokenHeader, hbTestToken)
+			req1.Header.Set("Content-Type", "application/json")
+			req1.Header.Set(BootHeader, hbSignBoot(h.priv, h.bootKid, heartbeatPath, []byte(vec.RequestBody)))
+			done1 := make(chan struct{})
+			go func() {
+				defer close(done1)
+				h.edge.ServeHTTP(httptest.NewRecorder(), req1)
+			}()
+			<-readEntered
+
+			req2 := httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, strings.NewReader(vec.RequestBody))
+			req2.Header.Set(TokenHeader, hbTestToken)
+			req2.Header.Set("Content-Type", "application/json")
+			req2.Header.Set(BootHeader, hbSignBoot(h.priv, h.bootKid, heartbeatPath, []byte(vec.RequestBody)))
+			done2 := make(chan struct{})
+			go func() {
+				defer close(done2)
+				h.edge.ServeHTTP(httptest.NewRecorder(), req2)
+			}()
+			synctest.Wait()
+
+			// Caller 1 disconnects while Caller 2 is still waiting on the shared flight.
+			cancel1()
+			<-done1
+			ev1 := h.waitEnd()
+			if ev1.end != "passed.row_canceled" {
+				t.Fatalf("caller 1 ev=%+v, want passed.row_canceled", ev1)
+			}
+			if readCanceled.Load() {
+				t.Fatal("shared Spanner read was canceled while caller 2 was still waiting")
+			}
+
+			close(releaseRead)
+			<-done2
+			ev2 := h.waitEnd()
+			if ev2.end != "same" || h.rows.readCount(row.AuthorizationID) != 1 {
+				t.Fatalf("caller 2 ev=%+v reads=%d, want same and 1 read", ev2, h.rows.readCount(row.AuthorizationID))
+			}
+		})
+	})
+}
+
+// TestHeartbeatStreamVectorsThroughEdge replays every whole-stream vector from
+// fastpath/testdata/edge_heartbeats_v1.json through Edge.ServeHTTP, asserting
+// one Spanner read per stream, exact match on every pre-owner step, owner_refused
+// on owner-refused steps, and zero differences.
+func TestHeartbeatStreamVectorsThroughEdge(t *testing.T) {
+	f, err := loadedHeartbeatVectors()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.StreamCases) < 5 {
+		t.Fatalf("expected at least 5 stream cases, got %d", len(f.StreamCases))
+	}
+	for _, sc := range f.StreamCases {
+		t.Run(sc.Name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				h := newHeartbeatHarness(t, hbOpts{endpoints: sc.CatalogEndpoints})
+				row := sc.Row.toSettleRow(t)
+				h.rows.by[row.AuthorizationID] = row
+
+				for _, step := range sc.Steps {
+					var wantStatus int
+					var wantBody string
+					var wantBy string
+					if step.Expect.Accepted {
+						wantStatus = http.StatusOK
+						wantBody = pythonAcceptBody(step.Expect.Seq, step.Expect.CapMicro, step.Expect.RunningMicro.String())
+					} else {
+						wantStatus = step.Expect.Status
+						wantBody = pythonRefusalBody(step.Expect.Status, step.Expect.Reason)
+						wantBy = step.Expect.RefusalBy
+					}
+					h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+						w.Header().Set("Content-Type", "application/json")
+						if wantBy != "" {
+							w.Header().Set(heartbeatRefusalByHeader, wantBy)
+						}
+						w.WriteHeader(wantStatus)
+						_, _ = w.Write([]byte(wantBody))
+					})
+					rec := h.sendSigned(step.RequestBody)
+					ev := h.waitEnd()
+					if rec.Code != wantStatus || rec.Body.String() != wantBody {
+						t.Fatalf("%s: passthrough mismatch got %d %s, want %d %s",
+							step.Name, rec.Code, rec.Body.String(), wantStatus, wantBody)
+					}
+					wantEnd := "same"
+					if wantBy == "owner" {
+						wantEnd = "owner_refused"
+					}
+					if ev.end != wantEnd || ev.diffClass != "" {
+						t.Fatalf("%s: end=%q diff=%q (diffs=%v), want %q",
+							step.Name, ev.end, ev.diffClass, h.diffLines(), wantEnd)
+					}
+				}
+				if got := h.rows.readCount(row.AuthorizationID); got != 1 {
+					t.Fatalf("stream read Spanner %d times, want 1", got)
+				}
+				if len(h.diffLines()) != 0 {
+					t.Fatalf("unexpected diff lines: %v", h.diffLines())
+				}
+			})
+		})
 	}
 }

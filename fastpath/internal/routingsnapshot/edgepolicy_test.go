@@ -1740,8 +1740,8 @@ func TestTheEdgeHeartbeatsMemberVectors(t *testing.T) {
 			some++
 		}
 	}
-	if accepted != 9 || refused != 26 || present != 8 || some != 5 || len(file.Asked) != 102 {
-		t.Fatalf("%d accepted (%d present, %d partial), %d refused, %d asked: want 9 (8, 5), 26, 102",
+	if accepted != 9 || refused != 27 || present != 8 || some != 5 || len(file.Asked) != 102 {
+		t.Fatalf("%d accepted (%d present, %d partial), %d refused, %d asked: want 9 (8, 5), 27, 102",
 			accepted, present, some, refused, len(file.Asked))
 	}
 }

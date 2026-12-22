@@ -71,6 +71,12 @@ func (j *settleJob) abandon() {
 	}
 }
 
+// slotAdder is a comparison slot reference that a request body tap increments
+// before spawning its comparison goroutine (shared by settleSlot and heartbeatSlot).
+type slotAdder interface {
+	add()
+}
+
 // settleBodyTap copies a streamed request body up to limit while the proxy
 // forwards it to Python. When the body completes cleanly, it adds a slot
 // reference for the comparison before invoking onBody.
@@ -78,7 +84,7 @@ type settleBodyTap struct {
 	rc     io.ReadCloser
 	limit  int
 	length int64
-	slot   *settleSlot
+	slot   slotAdder
 	onDrop func()
 	onBody func([]byte)
 
@@ -247,7 +253,7 @@ func (s *settles) tapResponse(resp *http.Response, job *settleJob) {
 	resp.Body = job.tap
 }
 
-func decodeSettleBody(encoding string, raw []byte) ([]byte, bool) {
+func decodeResponseBody(encoding string, raw []byte, limit int) ([]byte, bool) {
 	switch strings.ToLower(strings.TrimSpace(encoding)) {
 	case "", "identity":
 		return raw, true
@@ -257,14 +263,18 @@ func decodeSettleBody(encoding string, raw []byte) ([]byte, bool) {
 			return nil, false
 		}
 		defer zr.Close()
-		out, err := io.ReadAll(io.LimitReader(zr, maxSettleResponse+1))
-		if err != nil || len(out) > maxSettleResponse {
+		out, err := io.ReadAll(io.LimitReader(zr, int64(limit)+1))
+		if err != nil || len(out) > limit {
 			return nil, false
 		}
 		return out, true
 	default:
 		return nil, false
 	}
+}
+
+func decodeSettleBody(encoding string, raw []byte) ([]byte, bool) {
+	return decodeResponseBody(encoding, raw, maxSettleResponse)
 }
 
 func (s *settles) compare(job *settleJob) {

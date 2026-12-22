@@ -2,10 +2,15 @@ package edgeheartbeat
 
 import (
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"math"
 	"math/big"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +25,43 @@ type vectorFile struct {
 	HashCases    []hashCase    `json:"hash_cases"`
 	VerdictCases []verdictCase `json:"verdict_cases"`
 	PureCases    []pureCase    `json:"pure_cases"`
+	RowCases     []rowCase     `json:"row_cases"`
+	PassCases    []passCase    `json:"pass_cases"`
+	StreamCases  []streamCase  `json:"stream_cases"`
+}
+
+type rowCase struct {
+	Name         string    `json:"name"`
+	Row          rowVector `json:"row"`
+	ExpectStatus string    `json:"expect_status"`
+}
+
+type passCase struct {
+	Name             string                  `json:"name"`
+	CatalogEndpoints []catalogEndpointVector `json:"catalog_endpoints"`
+	HeartbeatEnabled bool                    `json:"heartbeat_enabled"`
+	TypedRecords     bool                    `json:"typed_records"`
+	RowFound         bool                    `json:"row_found"`
+	Row              *rowVector              `json:"row"`
+	Unleased         bool                    `json:"unleased"`
+	RequestBody      string                  `json:"request_body"`
+	Boot             bootVector              `json:"boot"`
+	ExpectPass       string                  `json:"expect_pass"`
+}
+
+type streamStepVector struct {
+	Name        string        `json:"name"`
+	RequestBody string        `json:"request_body"`
+	Boot        bootVector    `json:"boot"`
+	Expect      verdictExpect `json:"expect"`
+	PreOwner    verdictExpect `json:"pre_owner"`
+}
+
+type streamCase struct {
+	Name             string                  `json:"name"`
+	CatalogEndpoints []catalogEndpointVector `json:"catalog_endpoints"`
+	Row              rowVector               `json:"row"`
+	Steps            []streamStepVector      `json:"steps"`
 }
 
 type hashCase struct {
@@ -519,5 +561,332 @@ func TestParseRowStatusesAndBootPasses(t *testing.T) {
 	}
 	if _, pass := EvaluatePreOwner(req, parsedOpen, true, BootCheck{State: BootUnchecked}, env); pass != PassBootUnchecked {
 		t.Fatalf("BootUnchecked: pass=%q, want %q", pass, PassBootUnchecked)
+	}
+}
+
+func TestRowVectors(t *testing.T) {
+	f := loadVectors(t)
+	if len(f.RowCases) < 20 {
+		t.Fatalf("expected at least 20 row cases, got %d", len(f.RowCases))
+	}
+	for _, c := range f.RowCases {
+		t.Run(c.Name, func(t *testing.T) {
+			parsed, st := ParseRow(c.Row.toSettleRow(t))
+			var want RowStatus
+			switch c.ExpectStatus {
+			case "ok":
+				want = RowOK
+			case "not_marked":
+				want = RowNotMarked
+			case "unreadable":
+				want = RowUnreadable
+			default:
+				t.Fatalf("unknown expect_status %q", c.ExpectStatus)
+			}
+			if st != want {
+				t.Fatalf("ParseRow status = %v (row=%+v), want %v (%s)", st, parsed, want, c.ExpectStatus)
+			}
+			if want == RowOK && parsed == nil {
+				t.Fatal("RowOK returned nil *Row")
+			}
+			if want != RowOK && parsed != nil {
+				t.Fatalf("non-RowOK (%v) returned non-nil *Row", want)
+			}
+		})
+	}
+}
+
+func TestStreamVectors(t *testing.T) {
+	f := loadVectors(t)
+	if len(f.StreamCases) < 5 {
+		t.Fatalf("expected at least 5 stream cases, got %d", len(f.StreamCases))
+	}
+	for _, sc := range f.StreamCases {
+		t.Run(sc.Name, func(t *testing.T) {
+			row, st := ParseRow(sc.Row.toSettleRow(t))
+			if st != RowOK || row == nil || row.Settled {
+				t.Fatalf("ParseRow open stream row: st=%v row=%+v", st, row)
+			}
+			byID := make(map[string]catalogEndpointVector, len(sc.CatalogEndpoints))
+			for _, ep := range sc.CatalogEndpoints {
+				byID[ep.ID] = ep
+			}
+			env := Env{
+				HeartbeatEnabled: true,
+				TypedRecords:     true,
+				Lookup: func(id string) (string, string, bool) {
+					ep, ok := byID[id]
+					return ep.Provider, ep.ModelID, ok
+				},
+			}
+			for _, step := range sc.Steps {
+				t.Run(step.Name, func(t *testing.T) {
+					req, err := ParseRequest([]byte(step.RequestBody))
+					if err != nil {
+						t.Fatalf("ParseRequest: %v", err)
+					}
+					if req.DigestHex() != step.PreOwner.CanonicalHash {
+						t.Errorf("DigestHex = %s, want %s", req.DigestHex(), step.PreOwner.CanonicalHash)
+					}
+					got, pass := EvaluatePreOwner(req, row, true, step.Boot.toBootCheck(t), env)
+					if pass != PassNone {
+						t.Fatalf("unexpected pass cause %q", pass)
+					}
+					if got.Accepted != step.PreOwner.Accepted || got.Status != step.PreOwner.Status || got.Reason != step.PreOwner.Reason {
+						t.Fatalf("verdict = {accepted:%v status:%d reason:%q}, want {accepted:%v status:%d reason:%q}",
+							got.Accepted, got.Status, got.Reason, step.PreOwner.Accepted, step.PreOwner.Status, step.PreOwner.Reason)
+					}
+					if step.PreOwner.Accepted {
+						wantRunning, ok := new(big.Int).SetString(step.PreOwner.RunningMicro.String(), 10)
+						if !ok {
+							t.Fatalf("bad running_micro %q", step.PreOwner.RunningMicro)
+						}
+						if got.Seq != step.PreOwner.Seq || got.CapMicro != step.PreOwner.CapMicro ||
+							got.RunningMicro == nil || got.RunningMicro.Cmp(wantRunning) != 0 ||
+							got.ClampedRunning != step.PreOwner.ClampedRunning {
+							t.Errorf("accept values = {seq:%d cap:%d running:%v clamped:%d}, want {seq:%d cap:%d running:%s clamped:%d}",
+								got.Seq, got.CapMicro, got.RunningMicro, got.ClampedRunning,
+								step.PreOwner.Seq, step.PreOwner.CapMicro, wantRunning, step.PreOwner.ClampedRunning)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func declaredGoReasonsAndPasses(t *testing.T) (reasons map[string]string, passes map[PassCause]string) {
+	t.Helper()
+	reasons = map[string]string{}
+	passes = map[PassCause]string{}
+	matches, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob *.go: %v", err)
+	}
+	fset := token.NewFileSet()
+	for _, path := range matches {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				isPassType := false
+				if ident, ok := vs.Type.(*ast.Ident); ok && ident.Name == "PassCause" {
+					isPassType = true
+				}
+				for i, ident := range vs.Names {
+					if i >= len(vs.Values) {
+						continue
+					}
+					lit, ok := vs.Values[i].(*ast.BasicLit)
+					if !ok || lit.Kind != token.STRING {
+						continue
+					}
+					val, err := strconv.Unquote(lit.Value)
+					if err != nil {
+						t.Fatalf("%s: unquote %s: %v", path, ident.Name, err)
+					}
+					if strings.HasPrefix(ident.Name, "Reason") {
+						if prev, dup := reasons[val]; dup {
+							t.Fatalf("%s: duplicate Reason value %q (%s and %s)", path, val, prev, ident.Name)
+						}
+						reasons[val] = ident.Name
+					}
+					if isPassType || strings.HasPrefix(ident.Name, "Pass") {
+						if ident.Name == "PassNone" && val == "" {
+							continue
+						}
+						pc := PassCause(val)
+						if prev, dup := passes[pc]; dup {
+							t.Fatalf("%s: duplicate PassCause value %q (%s and %s)", path, val, prev, ident.Name)
+						}
+						passes[pc] = ident.Name
+					}
+				}
+			}
+		}
+		// Also catch any inline string literal assigned to Verdict{Reason: "..."}
+		// or converted to PassCause("...") so an unnamed literal cannot escape coverage.
+		ast.Inspect(file, func(n ast.Node) bool {
+			if cl, ok := n.(*ast.CompositeLit); ok {
+				if ident, ok := cl.Type.(*ast.Ident); ok && ident.Name == "Verdict" {
+					for _, elt := range cl.Elts {
+						kv, ok := elt.(*ast.KeyValueExpr)
+						if !ok {
+							continue
+						}
+						if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "Reason" {
+							if lit, ok := kv.Value.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+								if val, err := strconv.Unquote(lit.Value); err == nil && val != "" {
+									if _, exists := reasons[val]; !exists {
+										reasons[val] = "<literal>"
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			if call, ok := n.(*ast.CallExpr); ok && len(call.Args) == 1 {
+				if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "PassCause" {
+					if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						if val, err := strconv.Unquote(lit.Value); err == nil && val != "" {
+							pc := PassCause(val)
+							if _, exists := passes[pc]; !exists {
+								passes[pc] = "<literal>"
+							}
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+	if len(reasons) == 0 || len(passes) == 0 {
+		t.Fatalf("failed to discover Go reasons (%d) or pass causes (%d)", len(reasons), len(passes))
+	}
+	return reasons, passes
+}
+
+func TestVocabularyCoverageFromGoSource(t *testing.T) {
+	f := loadVectors(t)
+	declaredReasons, declaredPasses := declaredGoReasonsAndPasses(t)
+
+	seenReasons := map[string]bool{}
+	for _, c := range f.VerdictCases {
+		req, err := ParseRequest([]byte(c.RequestBody))
+		if err != nil {
+			t.Fatalf("%s: ParseRequest: %v", c.Name, err)
+		}
+		var row *Row
+		if c.RowFound {
+			parsed, status := ParseRow(c.Row.toSettleRow(t))
+			if status != RowOK || parsed == nil {
+				t.Fatalf("%s: ParseRow status=%v", c.Name, status)
+			}
+			row = parsed
+		}
+		byID := make(map[string]catalogEndpointVector, len(c.CatalogEndpoints))
+		for _, ep := range c.CatalogEndpoints {
+			byID[ep.ID] = ep
+		}
+		env := Env{
+			HeartbeatEnabled: c.HeartbeatEnabled,
+			TypedRecords:     c.TypedRecords,
+			Lookup: func(id string) (string, string, bool) {
+				ep, ok := byID[id]
+				return ep.Provider, ep.ModelID, ok
+			},
+		}
+		got, pass := EvaluatePreOwner(req, row, c.RowFound, c.Boot.toBootCheck(t), env)
+		if pass != PassNone {
+			t.Fatalf("%s: unexpected pass %q", c.Name, pass)
+		}
+		if !got.Accepted {
+			seenReasons[got.Reason] = true
+		}
+	}
+
+	seenPasses := map[PassCause]bool{}
+	for _, c := range f.PassCases {
+		t.Run(c.Name, func(t *testing.T) {
+			req, err := ParseRequest([]byte(c.RequestBody))
+			if err != nil {
+				t.Fatalf("ParseRequest: %v", err)
+			}
+			var row *Row
+			if c.RowFound {
+				if c.Unleased {
+					if c.Row == nil || c.Row.PricingSnapshot == nil || c.Row.StageDBootKid == nil {
+						t.Fatal("unleased pass case missing row fields")
+					}
+					doc, err := ParsePricingDocument(*c.Row.PricingSnapshot)
+					if err != nil {
+						t.Fatalf("ParsePricingDocument: %v", err)
+					}
+					row = &Row{
+						AuthorizationID:       c.Row.AuthorizationID,
+						WorkspaceID:           c.Row.WorkspaceID,
+						ModelID:               c.Row.ModelID,
+						Provider:              c.Row.Provider,
+						UsageType:             c.Row.UsageType,
+						EstimatedMicrodollars: c.Row.EstimatedMicrodollars,
+						Settled:               c.Row.Settled,
+						StageDBootKid:         *c.Row.StageDBootKid,
+						PricingSnapshot:       doc,
+						FastpathEnvelope:      "",
+					}
+				} else {
+					parsed, status := ParseRow(c.Row.toSettleRow(t))
+					if status != RowOK || parsed == nil {
+						t.Fatalf("ParseRow status=%v", status)
+					}
+					row = parsed
+				}
+			}
+			byID := make(map[string]catalogEndpointVector, len(c.CatalogEndpoints))
+			for _, ep := range c.CatalogEndpoints {
+				byID[ep.ID] = ep
+			}
+			env := Env{
+				HeartbeatEnabled: c.HeartbeatEnabled,
+				TypedRecords:     c.TypedRecords,
+				Lookup: func(id string) (string, string, bool) {
+					ep, ok := byID[id]
+					return ep.Provider, ep.ModelID, ok
+				},
+			}
+			_, pass := EvaluatePreOwner(req, row, c.RowFound, c.Boot.toBootCheck(t), env)
+			if pass != PassCause(c.ExpectPass) {
+				t.Fatalf("EvaluatePreOwner pass = %q, want %q", pass, c.ExpectPass)
+			}
+			seenPasses[pass] = true
+		})
+	}
+
+	for reason, constName := range declaredReasons {
+		if !seenReasons[reason] {
+			t.Errorf("Go refusal reason %s (%q) has no covering vector case", constName, reason)
+		}
+	}
+	for reason := range seenReasons {
+		if _, ok := declaredReasons[reason]; !ok {
+			t.Errorf("vector produced undeclared Go refusal reason %q", reason)
+		}
+	}
+	for pass, constName := range declaredPasses {
+		if !seenPasses[pass] {
+			t.Errorf("Go pass cause %s (%q) has no covering vector case", constName, pass)
+		}
+	}
+	for pass := range seenPasses {
+		if _, ok := declaredPasses[pass]; !ok {
+			t.Errorf("vector produced undeclared Go pass cause %q", pass)
+		}
+	}
+}
+
+func TestSignedReceiptPriceArbitraryPrecisionMaxInt64(t *testing.T) {
+	// Python: (100 * (10_000 + (2**63 - 1)) + 10_549) // 10_550
+	//       = 87425327363552473
+	got, err := SignedReceiptPriceMicrodollars(big.NewInt(100), math.MaxInt64)
+	if err != nil {
+		t.Fatalf("SignedReceiptPriceMicrodollars: %v", err)
+	}
+	want, _ := new(big.Int).SetString("87425327363552473", 10)
+	if got.Sign() <= 0 || got.Cmp(want) != 0 {
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }

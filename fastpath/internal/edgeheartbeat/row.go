@@ -263,6 +263,7 @@ func ParsePricingDocument(raw string) (*PricingDocument, error) {
 	for _, item := range candsVal {
 		cobj, ok := item.(pyjson.Object)
 		if !ok {
+			doc.Candidates = append(doc.Candidates, PricingCandidate{ValidBillingValues: false})
 			continue
 		}
 		cand := parsePricingCandidate(cobj)
@@ -579,8 +580,9 @@ func nonOKSnapshotReasonAllowed(row *Row) bool {
 
 func isSpeechSnapshotModel(model string) bool {
 	switch model {
-	case "google/gemini-2.5-flash-preview-tts",
-		"google/gemini-2.5-pro-preview-tts",
+	case "google/gemini-2.5-flash-tts",
+		"google/gemini-2.5-pro-tts",
+		"google/gemini-3.1-flash-tts-preview",
 		"google/gemini-3.8-flash-tts",
 		"google/gemini-3.8-flash-lite-tts":
 		return true
@@ -1081,14 +1083,19 @@ func parseOpenSecondMarkedRow(row store.SettleRow, obj pyjson.Object, createdUTC
 }
 
 // parseSettledSecondMarkedRow validates a settled second-marked row against
-// _hold_marked_row's settled invariants (_ended_as_written and not_admitted_so).
-// A settled row is never cached, and Python still checks boot auth, typed store,
-// started_at_ms, and counts_fit before refusing already_terminal.
+// _hold_marked_row's settled invariants (_not_as_written, _ended_as_written,
+// and not_admitted_so). A settled row is never cached, and Python still checks
+// boot auth, typed store, started_at_ms, and counts_fit before refusing
+// already_terminal.
 func parseSettledSecondMarkedRow(row store.SettleRow, obj pyjson.Object, createdUTC time.Time) (*Row, RowStatus) {
 	if !row.FinalizationOutcome.Valid || !row.FinalizedCostMicrodollars.Valid || row.FinalizedCostMicrodollars.Int64 < 0 {
 		return nil, RowUnreadable
 	}
 	reapedAtNothing := row.ZeroReapAt.Valid
+	beaten := int64(0)
+	if row.HeartbeatSeq.Valid {
+		beaten = row.HeartbeatSeq.Int64
+	}
 	var (
 		idVal, workspaceVal, keyHashVal, modelVal, providerVal, usageVal, createdVal string
 		settlementVal, endpointIDVal, pricingVal, stageDReasonVal                    string
@@ -1097,16 +1104,16 @@ func parseSettledSecondMarkedRow(row store.SettleRow, obj pyjson.Object, created
 		requestedModelID, gatewayRequestID, regionVal                                string
 		finOutcomeVal, finGenIDVal, finUsageVal, finRegionVal                        string
 		finModelVal, finProviderVal                                                  string
+		hbStartedAtVal, hbAtVal, hbHashVal, hbEndpointVal, hbUsageVal                string
 		hasCreditResID, hasInvNonce, hasKey, hasFingerprint, hasGatewayRequestID     bool
-		hasRegion, hasFinOutcome, hasFinCost, hasFinGenID, hasFinUsage, hasFinRegion bool
-		hasFinModel, hasFinProvider                                                  bool
-		hasFinIn, hasFinOut, hasFinReason, hasFinCached                              bool
+		hasRegion, hasFinGenID, hasFinRegion                                         bool
+		hasHBStartedAt, hasHBAt, hasHBHash, hasHBEndpoint, hasHBUsage                bool
 		finCostVal, finInVal, finOutVal, finReasonVal, finCachedVal                  int64
 		candidateModels, candidateEndpoints                                          []string
 		estimatedVal, appMarkupVal, receiptFeeVal, customMarkupVal, addCostVal       int64
-		stageDPromptVal, stageDMaxOutputVal                                          int64
-		hasStageDPrompt, hasStageDMaxOutput, hasStageDReason                         bool
-		settledVal, hasSettled, nativeBatchVal                                       bool
+		heartbeatSeqVal, stageDPromptVal, stageDMaxOutputVal                         int64
+		settledVal, nativeBatchVal                                                   bool
+		requiredSeen, finalizedRequiredSeen                                          int
 	)
 	for _, m := range obj {
 		switch m.Key {
@@ -1116,302 +1123,357 @@ func parseSettledSecondMarkedRow(row store.SettleRow, obj pyjson.Object, created
 				return nil, RowUnreadable
 			}
 			idVal = s
+			requiredSeen++
 		case "workspace_id":
 			s, ok := m.Value.(string)
 			if !ok {
 				return nil, RowUnreadable
 			}
 			workspaceVal = s
+			requiredSeen++
 		case "key_hash":
 			s, ok := m.Value.(string)
 			if !ok {
 				return nil, RowUnreadable
 			}
 			keyHashVal = s
+			requiredSeen++
 		case "model_id":
 			s, ok := m.Value.(string)
 			if !ok {
 				return nil, RowUnreadable
 			}
 			modelVal = s
+			requiredSeen++
 		case "provider":
 			s, ok := m.Value.(string)
 			if !ok {
 				return nil, RowUnreadable
 			}
 			providerVal = s
+			requiredSeen++
 		case "usage_type":
 			s, ok := m.Value.(string)
 			if !ok {
 				return nil, RowUnreadable
 			}
 			usageVal = s
+			requiredSeen++
 		case "estimated_microdollars":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
 				return nil, RowUnreadable
 			}
 			estimatedVal = n
+			requiredSeen++
 		case "settled":
 			b, ok := m.Value.(bool)
 			if !ok {
 				return nil, RowUnreadable
 			}
-			settledVal, hasSettled = b, true
+			settledVal = b
+			requiredSeen++
 		case "created_at":
 			s, ok := m.Value.(string)
 			if !ok {
 				return nil, RowUnreadable
 			}
 			createdVal = s
-		case "settlement":
-			s, ok := m.Value.(string)
-			if !ok {
+			requiredSeen++
+		case "app_id", "app_owner_user_id", "custom_model_owner_user_id":
+			if _, ok := m.Value.(string); !ok {
 				return nil, RowUnreadable
 			}
-			settlementVal = s
-		case "endpoint_id":
-			s, ok := m.Value.(string)
-			if !ok {
-				return nil, RowUnreadable
-			}
-			endpointIDVal = s
-		case "candidate_model_ids":
-			list, ok := parseNonEmptyStringList(m.Value)
-			if !ok {
-				return nil, RowUnreadable
-			}
-			candidateModels = list
-		case "candidate_endpoint_ids":
-			list, ok := parseNonEmptyStringList(m.Value)
-			if !ok {
-				return nil, RowUnreadable
-			}
-			candidateEndpoints = list
-		case "pricing_snapshot":
-			s, ok := m.Value.(string)
-			if !ok {
-				return nil, RowUnreadable
-			}
-			pricingVal = s
-		case "stage_d_boot_kid":
-			s, ok := m.Value.(string)
-			if !ok {
-				return nil, RowUnreadable
-			}
-			bootKidVal = s
-		case "stage_d_reason":
-			s, ok := m.Value.(string)
-			if !ok {
-				return nil, RowUnreadable
-			}
-			stageDReasonVal, hasStageDReason = s, true
-		case "stage_d_prompt_tokens":
-			n, ok := parseStrictInt64(m.Value)
-			if !ok {
-				return nil, RowUnreadable
-			}
-			stageDPromptVal, hasStageDPrompt = n, true
-		case "stage_d_max_output_tokens":
-			n, ok := parseStrictInt64(m.Value)
-			if !ok {
-				return nil, RowUnreadable
-			}
-			stageDMaxOutputVal, hasStageDMaxOutput = n, true
-		case "fastpath_envelope":
-			s, ok := m.Value.(string)
-			if !ok {
-				return nil, RowUnreadable
-			}
-			envelopeVal = s
-		case "fastpath_end_of_life":
-			s, ok := m.Value.(string)
-			if !ok {
-				return nil, RowUnreadable
-			}
-			endOfLifeText = s
-		case "lease_mark":
-			s, ok := m.Value.(string)
-			if !ok {
-				return nil, RowUnreadable
-			}
-			leaseMarkVal = s
-		case "credit_reservation_id":
-			if m.Value != nil {
-				s, ok := m.Value.(string)
-				if !ok {
-					return nil, RowUnreadable
-				}
-				creditResID, hasCreditResID = s, true
-			}
-		case "invocation_nonce":
-			if m.Value != nil {
-				s, ok := m.Value.(string)
-				if !ok {
-					return nil, RowUnreadable
-				}
-				invNonce, hasInvNonce = s, true
-			}
-		case "idempotency_key":
-			if m.Value != nil {
-				s, ok := m.Value.(string)
-				if !ok {
-					return nil, RowUnreadable
-				}
-				idempotencyKey, hasKey = s, true
-			}
-		case "idempotency_fingerprint":
-			if m.Value != nil {
-				s, ok := m.Value.(string)
-				if !ok {
-					return nil, RowUnreadable
-				}
-				idempotencyFingerprint, hasFingerprint = s, true
-			}
-		case "requested_model_id":
-			if m.Value != nil {
-				s, ok := m.Value.(string)
-				if !ok {
-					return nil, RowUnreadable
-				}
-				requestedModelID = s
-			}
-		case "region":
-			if m.Value != nil {
-				s, ok := m.Value.(string)
-				if !ok {
-					return nil, RowUnreadable
-				}
-				regionVal, hasRegion = s, true
-			}
-		case "gateway_request_id":
-			if m.Value != nil {
-				s, ok := m.Value.(string)
-				if !ok {
-					return nil, RowUnreadable
-				}
-				gatewayRequestID, hasGatewayRequestID = s, true
-			}
+			requiredSeen++
 		case "app_markup_basis_points":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
 				return nil, RowUnreadable
 			}
 			appMarkupVal = n
+			requiredSeen++
 		case "receipt_fee_basis_points":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
 				return nil, RowUnreadable
 			}
 			receiptFeeVal = n
+			requiredSeen++
 		case "custom_model_markup_basis_points":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
 				return nil, RowUnreadable
 			}
 			customMarkupVal = n
+			requiredSeen++
 		case "additional_cost_reservation_microdollars":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
 				return nil, RowUnreadable
 			}
 			addCostVal = n
+			requiredSeen++
 		case "native_batch_eligible":
 			b, ok := m.Value.(bool)
 			if !ok {
 				return nil, RowUnreadable
 			}
 			nativeBatchVal = b
-		case "key_reserved_microdollars", "rampart_fee_basis_points":
-			n, ok := parseStrictInt64(m.Value)
-			if !ok || n != 0 {
+			requiredSeen++
+		case "settlement":
+			s, ok := m.Value.(string)
+			if !ok {
 				return nil, RowUnreadable
 			}
+			settlementVal = s
+			requiredSeen++
+		case "endpoint_id":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			endpointIDVal = s
+			requiredSeen++
+		case "candidate_model_ids":
+			list, ok := parseNonEmptyStringList(m.Value)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			candidateModels = list
+			requiredSeen++
+		case "candidate_endpoint_ids":
+			list, ok := parseNonEmptyStringList(m.Value)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			candidateEndpoints = list
+			requiredSeen++
+		case "heartbeat_seq":
+			n, ok := parseStrictInt64(m.Value)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			heartbeatSeqVal = n
+			requiredSeen++
+		case "pricing_snapshot":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			pricingVal = s
+			requiredSeen++
+		case "stage_d_boot_kid":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			bootKidVal = s
+			requiredSeen++
+		case "stage_d_reason":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			stageDReasonVal = s
+			requiredSeen++
+		case "stage_d_prompt_tokens":
+			n, ok := parseStrictInt64(m.Value)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			stageDPromptVal = n
+			requiredSeen++
+		case "stage_d_max_output_tokens":
+			n, ok := parseStrictInt64(m.Value)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			stageDMaxOutputVal = n
+			requiredSeen++
+		case "fastpath_envelope":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			envelopeVal = s
+			requiredSeen++
+		case "fastpath_end_of_life":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			endOfLifeText = s
+			requiredSeen++
+		case "lease_mark":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			leaseMarkVal = s
+			requiredSeen++
 		case "finalization_outcome":
 			s, ok := m.Value.(string)
 			if !ok {
 				return nil, RowUnreadable
 			}
-			finOutcomeVal, hasFinOutcome = s, true
+			finOutcomeVal = s
+			finalizedRequiredSeen++
 		case "finalized_cost_microdollars":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
 				return nil, RowUnreadable
 			}
-			finCostVal, hasFinCost = n, true
-		case "finalized_generation_id":
-			if m.Value != nil {
-				s, ok := m.Value.(string)
-				if !ok {
-					return nil, RowUnreadable
-				}
-				finGenIDVal, hasFinGenID = s, true
-			}
+			finCostVal = n
+			finalizedRequiredSeen++
 		case "finalized_usage_type":
 			s, ok := m.Value.(string)
 			if !ok {
 				return nil, RowUnreadable
 			}
-			finUsageVal, hasFinUsage = s, true
-		case "finalized_region":
-			if m.Value != nil {
-				s, ok := m.Value.(string)
-				if !ok {
-					return nil, RowUnreadable
-				}
-				finRegionVal, hasFinRegion = s, true
-			}
+			finUsageVal = s
+			finalizedRequiredSeen++
 		case "finalized_model_id":
 			s, ok := m.Value.(string)
 			if !ok {
 				return nil, RowUnreadable
 			}
-			finModelVal, hasFinModel = s, true
+			finModelVal = s
+			finalizedRequiredSeen++
 		case "finalized_provider":
 			s, ok := m.Value.(string)
 			if !ok {
 				return nil, RowUnreadable
 			}
-			finProviderVal, hasFinProvider = s, true
+			finProviderVal = s
+			finalizedRequiredSeen++
 		case "finalized_input_tokens":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
 				return nil, RowUnreadable
 			}
-			finInVal, hasFinIn = n, true
+			finInVal = n
+			finalizedRequiredSeen++
 		case "finalized_output_tokens":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
 				return nil, RowUnreadable
 			}
-			finOutVal, hasFinOut = n, true
+			finOutVal = n
+			finalizedRequiredSeen++
 		case "finalized_reasoning_tokens":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
 				return nil, RowUnreadable
 			}
-			finReasonVal, hasFinReason = n, true
+			finReasonVal = n
+			finalizedRequiredSeen++
 		case "finalized_cached_input_tokens":
 			n, ok := parseStrictInt64(m.Value)
 			if !ok {
 				return nil, RowUnreadable
 			}
-			finCachedVal, hasFinCached = n, true
-		case "app_id", "app_owner_user_id", "custom_model_owner_user_id",
-			"user_model_owner_user_id", "expires_at", "finalized_request_id",
-			"started_at", "heartbeat_at", "heartbeat_hash", "selected_endpoint_id", "delivered_usage":
-			if m.Value != nil {
-				if _, ok := m.Value.(string); !ok {
-					return nil, RowUnreadable
-				}
+			finCachedVal = n
+			finalizedRequiredSeen++
+		case "finalized_generation_id":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
 			}
-		case "heartbeat_seq", "custom_model_revision", "user_provided_model_revision",
+			finGenIDVal, hasFinGenID = s, true
+		case "finalized_region":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			finRegionVal, hasFinRegion = s, true
+		case "started_at":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			hbStartedAtVal, hasHBStartedAt = s, true
+		case "heartbeat_at":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			hbAtVal, hasHBAt = s, true
+		case "heartbeat_hash":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			hbHashVal, hasHBHash = s, true
+		case "selected_endpoint_id":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			hbEndpointVal, hasHBEndpoint = s, true
+		case "delivered_usage":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			hbUsageVal, hasHBUsage = s, true
+		case "credit_reservation_id":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			creditResID, hasCreditResID = s, true
+		case "invocation_nonce":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			invNonce, hasInvNonce = s, true
+		case "idempotency_key":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			idempotencyKey, hasKey = s, true
+		case "idempotency_fingerprint":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			idempotencyFingerprint, hasFingerprint = s, true
+		case "requested_model_id":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			requestedModelID = s
+		case "region":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			regionVal, hasRegion = s, true
+		case "gateway_request_id":
+			s, ok := m.Value.(string)
+			if !ok {
+				return nil, RowUnreadable
+			}
+			gatewayRequestID, hasGatewayRequestID = s, true
+		case "tags":
+			if !isNonEmptyStringObject(m.Value) {
+				return nil, RowUnreadable
+			}
+		case "key_reserved_microdollars", "rampart_fee_basis_points":
+			n, ok := parseStrictInt64(m.Value)
+			if !ok || n != 0 {
+				return nil, RowUnreadable
+			}
+		case "custom_model_revision", "user_provided_model_revision",
 			"user_model_prompt_price_microdollars_per_m", "user_model_completion_price_microdollars_per_m":
 			if _, ok := parseStrictInt64(m.Value); !ok {
 				return nil, RowUnreadable
 			}
-		case "tags":
-			if !isNonEmptyStringObject(m.Value) {
+		case "user_model_owner_user_id", "expires_at":
+			if _, ok := m.Value.(string); !ok {
 				return nil, RowUnreadable
 			}
 		default:
@@ -1419,15 +1481,39 @@ func parseSettledSecondMarkedRow(row store.SettleRow, obj pyjson.Object, created
 		}
 	}
 
-	if !hasSettled || !settledVal ||
+	const expectedRequired = 30
+	const expectedFinalizedRequired = 9
+	if requiredSeen != expectedRequired || finalizedRequiredSeen != expectedFinalizedRequired {
+		return nil, RowUnreadable
+	}
+	if !settledVal ||
 		idVal != row.AuthorizationID || workspaceVal != row.WorkspaceID || keyHashVal != row.KeyHash ||
 		modelVal != row.ModelID || providerVal != row.Provider || usageVal != usageCredits ||
 		estimatedVal != row.EstimatedMicrodollars ||
 		createdVal != pyjson.ISOFormat(createdUTC) ||
 		leaseMarkVal != row.LeaseMark.StringVal || !marks.HasHeartbeats(leaseMarkVal) ||
-		!hasFinOutcome || finOutcomeVal != row.FinalizationOutcome.StringVal ||
-		!hasFinCost || finCostVal != row.FinalizedCostMicrodollars.Int64 {
+		finOutcomeVal != row.FinalizationOutcome.StringVal ||
+		finCostVal != row.FinalizedCostMicrodollars.Int64 {
 		return nil, RowUnreadable
+	}
+	// Compare the settled payload's heartbeat facts against the typed columns by value,
+	// matching storage_gcp_request_records._not_as_written.
+	if heartbeatSeqVal != beaten {
+		return nil, RowUnreadable
+	}
+	if beaten == 0 {
+		if hasHBStartedAt || hasHBAt || hasHBHash || hasHBEndpoint || hasHBUsage {
+			return nil, RowUnreadable
+		}
+	} else {
+		if !hasHBStartedAt || !hasHBAt || !hasHBHash || !hasHBEndpoint || !hasHBUsage ||
+			hbStartedAtVal != pyjson.ISOFormat(row.StartedAt.Time.UTC()) ||
+			hbAtVal != pyjson.ISOFormat(row.HeartbeatAt.Time.UTC()) ||
+			hbHashVal != row.HeartbeatHash.StringVal ||
+			hbEndpointVal != row.SelectedEndpointID.StringVal ||
+			hbUsageVal != row.DeliveredUsage.StringVal {
+			return nil, RowUnreadable
+		}
 	}
 	if reapedAtNothing {
 		if !matchNullString(row.FinalizedGenerationID, finGenIDVal, hasFinGenID) {
@@ -1446,8 +1532,8 @@ func parseSettledSecondMarkedRow(row store.SettleRow, obj pyjson.Object, created
 	}
 	if settlementVal != "local" || nativeBatchVal ||
 		appMarkupVal != 0 || receiptFeeVal != 0 || customMarkupVal != 0 || addCostVal != 0 ||
-		!hasStageDReason || stageDReasonVal != gwauth.StageDOK ||
-		!hasStageDPrompt || stageDPromptVal < 0 || !hasStageDMaxOutput || stageDMaxOutputVal <= 0 ||
+		stageDReasonVal != gwauth.StageDOK ||
+		stageDPromptVal < 0 || stageDMaxOutputVal <= 0 ||
 		bootKidVal == "" || envelopeVal == "" {
 		return nil, RowUnreadable
 	}
@@ -1470,8 +1556,7 @@ func parseSettledSecondMarkedRow(row store.SettleRow, obj pyjson.Object, created
 		return nil, RowUnreadable
 	}
 	// _ended_as_written invariants.
-	if !hasFinUsage || finUsageVal != usageCredits || hasFinRegion != hasRegion || finRegionVal != regionVal ||
-		!hasFinModel || !hasFinProvider || !hasFinIn || !hasFinOut || !hasFinReason || !hasFinCached {
+	if finUsageVal != usageCredits || hasFinRegion != hasRegion || finRegionVal != regionVal {
 		return nil, RowUnreadable
 	}
 	if !hasFinGenID {

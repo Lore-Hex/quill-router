@@ -1,12 +1,10 @@
 package edge
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"net/http"
 	"regexp"
 	"slices"
@@ -31,9 +29,9 @@ const (
 	heartbeatsTotalPrefix      = "fastpath edge heartbeats total: metric=edge_heartbeats "
 	heartbeatAnswerWait        = 30 * time.Second
 
-	// maxHeartbeatApartQueued bounds the journal queue for apart lines so a
-	// slow journal never blocks heartbeat pass-throughs.
-	maxHeartbeatApartQueued = 4096
+	// maxHeartbeatLineQueued bounds the async diff-line journal queue, matching
+	// maxSettleApartQueued so a slow journal never blocks heartbeat comparisons.
+	maxHeartbeatLineQueued = maxSettleApartQueued
 )
 
 var (
@@ -84,74 +82,107 @@ func newHeartbeatTally() heartbeatTally {
 type heartbeatCacheEntry struct {
 	key       string
 	row       *edgeheartbeat.Row
+	raw       store.SettleRow
 	endOfLife time.Time
 	prev      *heartbeatCacheEntry
 	next      *heartbeatCacheEntry
 }
 
-type heartbeatReadGuard struct {
+// heartbeatFlight coalesces concurrent cache misses for the same authorization
+// into a single Spanner read on the node, canceling that read if every waiter
+// disconnects before it finishes.
+type heartbeatFlight struct {
+	done        chan struct{}
+	cancel      context.CancelFunc
+	waiters     int
+	canceled    bool
 	invalidated bool
+
+	// Populated by runFlight before close(done).
+	row       *edgeheartbeat.Row
+	raw       store.SettleRow
+	found     bool
+	rowStatus edgeheartbeat.RowStatus
+	err       error
 }
 
 // heartbeatRowCache keeps open second-marked stream rows bounded by maxSize
-// (LRU eviction) and by each stream's end_of_life.
+// (LRU eviction) and by each stream's end_of_life, and coalesces concurrent
+// misses for the same authorization id.
 type heartbeatRowCache struct {
-	mu       sync.Mutex
-	maxSize  int
-	entries  map[string]*heartbeatCacheEntry
-	head     *heartbeatCacheEntry
-	tail     *heartbeatCacheEntry
-	inFlight map[string][]*heartbeatReadGuard
+	mu      sync.Mutex
+	maxSize int
+	entries map[string]*heartbeatCacheEntry
+	head    *heartbeatCacheEntry
+	tail    *heartbeatCacheEntry
+	flights map[string]*heartbeatFlight
 }
 
 func newHeartbeatRowCache(maxSize int) *heartbeatRowCache {
 	return &heartbeatRowCache{
-		maxSize:  maxSize,
-		entries:  map[string]*heartbeatCacheEntry{},
-		inFlight: map[string][]*heartbeatReadGuard{},
+		maxSize: maxSize,
+		entries: map[string]*heartbeatCacheEntry{},
+		flights: map[string]*heartbeatFlight{},
 	}
 }
 
-func (c *heartbeatRowCache) get(id string, now time.Time) (*edgeheartbeat.Row, bool) {
+func (c *heartbeatRowCache) get(id string, now time.Time) (*edgeheartbeat.Row, store.SettleRow, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[id]
 	if !ok {
-		return nil, false
+		return nil, store.SettleRow{}, false
 	}
 	if !now.Before(e.endOfLife) {
 		c.removeLocked(e)
-		return nil, false
+		return nil, store.SettleRow{}, false
 	}
 	c.moveToFrontLocked(e)
-	return e.row, true
+	return e.row, e.raw, true
 }
 
-func (c *heartbeatRowCache) beginRead(id string) *heartbeatReadGuard {
+// lookupOrJoin checks the cache at now; on a miss it either joins an existing
+// in-flight read for id or registers a new flight returned with owner=true.
+func (c *heartbeatRowCache) lookupOrJoin(
+	id string, now time.Time, readWithin time.Duration,
+) (row *edgeheartbeat.Row, raw store.SettleRow, hit bool, flight *heartbeatFlight, flightCtx context.Context, owner bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	g := &heartbeatReadGuard{}
-	c.inFlight[id] = append(c.inFlight[id], g)
-	return g
-}
-
-func (c *heartbeatRowCache) finishRead(id string, g *heartbeatReadGuard, row *edgeheartbeat.Row, now time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	guards := c.inFlight[id]
-	if idx := slices.Index(guards, g); idx >= 0 {
-		guards = slices.Delete(guards, idx, idx+1)
-		if len(guards) == 0 {
-			delete(c.inFlight, id)
-		} else {
-			c.inFlight[id] = guards
+	if e, ok := c.entries[id]; ok {
+		if now.Before(e.endOfLife) {
+			c.moveToFrontLocked(e)
+			return e.row, e.raw, true, nil, nil, false
 		}
+		c.removeLocked(e)
 	}
-	if g.invalidated || row == nil || row.Settled || !row.HasEndOfLife || !now.Before(row.EndOfLife) || c.maxSize <= 0 {
+	if f, exists := c.flights[id]; exists {
+		f.waiters++
+		return nil, store.SettleRow{}, false, f, nil, false
+	}
+	fctx, cancel := context.WithTimeout(context.Background(), readWithin)
+	f := &heartbeatFlight{
+		done:    make(chan struct{}),
+		cancel:  cancel,
+		waiters: 1,
+	}
+	c.flights[id] = f
+	return nil, store.SettleRow{}, false, f, fctx, true
+}
+
+func (c *heartbeatRowCache) finishFlight(
+	id string, f *heartbeatFlight, row *edgeheartbeat.Row, raw store.SettleRow, now time.Time,
+) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.flights[id] == f {
+		delete(c.flights, id)
+	}
+	if f.canceled || f.invalidated || row == nil || row.Settled || !row.HasEndOfLife || !now.Before(row.EndOfLife) || c.maxSize <= 0 {
 		return
 	}
 	if e, exists := c.entries[id]; exists {
 		e.row = row
+		e.raw = raw
 		e.endOfLife = row.EndOfLife
 		c.moveToFrontLocked(e)
 		return
@@ -166,10 +197,28 @@ func (c *heartbeatRowCache) finishRead(id string, g *heartbeatReadGuard, row *ed
 	e := &heartbeatCacheEntry{
 		key:       key,
 		row:       row,
+		raw:       raw,
 		endOfLife: row.EndOfLife,
 	}
 	c.entries[key] = e
 	c.pushFrontLocked(e)
+}
+
+func (c *heartbeatRowCache) leaveFlight(id string, f *heartbeatFlight) {
+	c.mu.Lock()
+	f.waiters--
+	cancelNow := false
+	if f.waiters <= 0 && !f.canceled {
+		f.canceled = true
+		if c.flights[id] == f {
+			delete(c.flights, id)
+		}
+		cancelNow = true
+	}
+	c.mu.Unlock()
+	if cancelNow {
+		f.cancel()
+	}
 }
 
 func (c *heartbeatRowCache) forget(id string) {
@@ -178,8 +227,8 @@ func (c *heartbeatRowCache) forget(id string) {
 	if e, ok := c.entries[id]; ok {
 		c.removeLocked(e)
 	}
-	for _, g := range c.inFlight[id] {
-		g.invalidated = true
+	if f, ok := c.flights[id]; ok {
+		f.invalidated = true
 	}
 }
 
@@ -245,15 +294,17 @@ type heartbeats struct {
 	clock       func() time.Time
 	logf        func(string, ...any)
 	logDiffLine func(string)
+	traceID     func(http.Header) string
 	every       time.Duration
 	process     string
 	slots       chan struct{}
 	inflight    sync.WaitGroup
+	readWG      sync.WaitGroup
 	answerWait  time.Duration
 	cache       *heartbeatRowCache
 
-	// Lock order for heartbeats: flushMu before mu, and mu before apartMu.
-	// cache.mu is an independent leaf lock never held across network or store I/O.
+	// Lock order for heartbeats: flushMu before mu.
+	// cache.mu and lineMu are independent leaf locks never held across network or store I/O.
 	flushMu     sync.Mutex
 	flushedLast bool
 
@@ -264,10 +315,13 @@ type heartbeats struct {
 	// ended, if set, notifies tests of each heartbeat's recorded outcome.
 	ended func(number int64, authID string, seq int64, end, diffClass string)
 
-	apartMu      sync.Mutex
-	apartIdle    *sync.Cond
-	apartQueue   []string
-	apartWriting bool
+	// Difference error lines wait here for the journal, written in order by
+	// one goroutine off the request/comparison goroutines so a slow journal
+	// never blocks heartbeats or prevents last=1 totals at shutdown.
+	lineMu      sync.Mutex
+	lineDone    chan struct{}
+	lineQueue   []string
+	lineWriting bool
 }
 
 func newHeartbeats(cfg HeartbeatConfig, clock func() time.Time, logf func(string, ...any),
@@ -301,11 +355,12 @@ func newHeartbeats(cfg HeartbeatConfig, clock func() time.Time, logf func(string
 	if logDiffLine == nil {
 		logDiffLine = func(line string) { logf("<3>%s", line) }
 	}
-	h := &heartbeats{
+	return &heartbeats{
 		cfg:         cfg,
 		clock:       clock,
 		logf:        logf,
 		logDiffLine: logDiffLine,
+		traceID:     cloudTraceID,
 		every:       every,
 		process:     hex.EncodeToString(proc[:]),
 		slots:       make(chan struct{}, cfg.AtOnce),
@@ -313,9 +368,7 @@ func newHeartbeats(cfg HeartbeatConfig, clock func() time.Time, logf func(string
 		cache:       newHeartbeatRowCache(cfg.CacheSize),
 		period:      newHeartbeatTally(),
 		totals:      map[string]int64{},
-	}
-	h.apartIdle = sync.NewCond(&h.apartMu)
-	return h, nil
+	}, nil
 }
 
 type heartbeatReq struct {
@@ -334,68 +387,63 @@ func (h *heartbeats) beginRequest() *heartbeatReq {
 	return &heartbeatReq{h: h, number: number}
 }
 
-func (r *heartbeatReq) finish(authID string, seq int64, end, diffClass, traceID string) {
+func (r *heartbeatReq) finish(authID string, seq int64, end, diffClass string) {
 	r.once.Do(func() {
 		if authID == "" {
 			authID = "-"
 		}
-		if traceID == "" {
-			traceID = "-"
-		}
-		r.h.recordEnd(authID, seq, end, diffClass, traceID)
+		r.h.recordEnd(end, diffClass)
 		if r.h.ended != nil {
 			r.h.ended(r.number, authID, seq, end, diffClass)
 		}
 	})
 }
 
-func (h *heartbeats) writeApart(line string) {
-	h.apartMu.Lock()
-	defer h.apartMu.Unlock()
-	if len(h.apartQueue) >= maxHeartbeatApartQueued {
+func (h *heartbeats) writeDiffLine(line string) {
+	h.lineMu.Lock()
+	defer h.lineMu.Unlock()
+	if len(h.lineQueue) >= maxHeartbeatLineQueued {
 		return
 	}
-	h.apartQueue = append(h.apartQueue, line)
-	if !h.apartWriting {
-		h.apartWriting = true
-		go h.writeAparts()
+	h.lineQueue = append(h.lineQueue, line)
+	if !h.lineWriting {
+		h.lineWriting = true
+		h.lineDone = make(chan struct{})
+		go h.writeLines(h.lineDone)
 	}
 }
 
-func (h *heartbeats) writeAparts() {
+func (h *heartbeats) writeLines(done chan struct{}) {
 	for {
-		h.apartMu.Lock()
-		if len(h.apartQueue) == 0 {
-			h.apartWriting = false
-			h.apartIdle.Broadcast()
-			h.apartMu.Unlock()
+		h.lineMu.Lock()
+		if len(h.lineQueue) == 0 {
+			h.lineWriting = false
+			close(done)
+			h.lineMu.Unlock()
 			return
 		}
-		line := h.apartQueue[0]
-		h.apartQueue = h.apartQueue[1:]
-		h.apartMu.Unlock()
-		h.logf("%s", line)
+		line := h.lineQueue[0]
+		h.lineQueue = h.lineQueue[1:]
+		h.lineMu.Unlock()
+		h.logDiffLine(line)
 	}
 }
 
-func (h *heartbeats) waitAparts() {
-	h.apartMu.Lock()
-	defer h.apartMu.Unlock()
-	for h.apartWriting {
-		h.apartIdle.Wait()
+func (h *heartbeats) waitLines(ctx context.Context) {
+	h.lineMu.Lock()
+	if !h.lineWriting {
+		h.lineMu.Unlock()
+		return
+	}
+	done := h.lineDone
+	h.lineMu.Unlock()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }
 
-func heartbeatApart(word string) bool {
-	head, _, _ := strings.Cut(word, ".")
-	switch head {
-	case "owner_refused", "owner_retry", "unanswered", "gap", "failed":
-		return true
-	}
-	return false
-}
-
-func (h *heartbeats) recordEnd(authID string, seq int64, end, diffClass, traceID string) {
+func (h *heartbeats) recordEnd(end, diffClass string) {
 	head, rest, hasDot := strings.Cut(end, ".")
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -419,13 +467,6 @@ func (h *heartbeats) recordEnd(authID string, seq int64, end, diffClass, traceID
 		word = head + ".other"
 	}
 	h.totals[word]++
-	number := h.totals[word]
-	if heartbeatApart(word) {
-		h.writeApart(fmt.Sprintf(
-			"fastpath.heartbeat_apart process=%s end=%s number=%d authorization_id=%s seq=%d trace=%s",
-			h.process, word, number, authID, seq, traceID,
-		))
-	}
 }
 
 func (h *heartbeats) acquireSlot() *heartbeatSlot {
@@ -469,13 +510,18 @@ func (h *heartbeats) run(ctx context.Context) {
 	}
 }
 
-// WaitHeartbeats waits for every heartbeat comparison that arrived to end,
-// drains apart lines, and writes the final period and last=1 totals lines.
+// WaitHeartbeats waits for every heartbeat comparison that arrived to end and
+// every in-flight row read to unwind, waits up to ctx for queued difference
+// lines to drain, and always writes the final period and last=1 totals lines.
 // Called at shutdown after handlers and Run have returned, before the store closes.
-func (e *Edge) WaitHeartbeats() {
+func (e *Edge) WaitHeartbeats(ctx context.Context) {
 	if h := e.heartbeats; h != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
 		h.inflight.Wait()
-		h.waitAparts()
+		h.readWG.Wait()
+		h.waitLines(ctx)
 		h.flush(true)
 	}
 }
@@ -526,11 +572,43 @@ func cloudTraceID(h http.Header) string {
 	return "-"
 }
 
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+// fastapiParsesJSON matches FastAPI 0.163.1's request body media-type check
+// (fastapi/routing.py get_request_handler with default strict_content_type=True
+// and stdlib email.message.Message.get_content_type): Content-Type as seen by
+// Python (first value, honoring Connection hop-by-hop removal) must be
+// non-empty, and after taking the substring before the first ';', stripping
+// Python Latin-1 whitespace, and lowercasing ASCII, must have exactly one '/',
+// maintype "application", and subtype "json" or ending in "+json".
+func fastapiParsesJSON(h http.Header) bool {
+	ct := forPython(h, "Content-Type")
+	if ct == "" {
+		return false
+	}
+	head, _, _ := strings.Cut(ct, ";")
+	ctype := asciiLower(trimPythonSpace(head))
+	if strings.Count(ctype, "/") != 1 {
+		return false
+	}
+	maintype, subtype, _ := strings.Cut(ctype, "/")
+	return maintype == "application" && (subtype == "json" || strings.HasSuffix(subtype, "+json"))
+}
+
 // handleHeartbeat handles POST /internal/gateway/heartbeat with the internal
 // token when Config.Heartbeats is set. It returns false when the policy has no
-// fastpath_edge_heartbeats member or when the node is busy so ServeHTTP passes
-// the request unchanged on its standard proxy path. When it returns true, it
-// still always forwards the request to Python unchanged and only compares.
+// fastpath_edge_heartbeats member so ServeHTTP takes the pre-step-13 path
+// unchanged. When it returns true, it never buffers the request ahead of
+// passing it on: the body streams to Python through settleBodyTap while the
+// edge copies a bounded slice for comparison.
 func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request) bool {
 	h := e.heartbeats
 	at := e.cfg.Clock()
@@ -542,33 +620,23 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request) bool {
 	_, hasRules := pol.HeartbeatRules()
 	if !hasRules {
 		req := h.beginRequest()
-		req.finish("-", 0, "passed.no_rules", "", cloudTraceID(r.Header))
+		req.finish("-", 0, "passed.no_rules", "")
 		h.inflight.Done()
 		return false
 	}
 
-	traceID := cloudTraceID(r.Header)
-	slot := h.acquireSlot()
-	if slot == nil {
-		req := h.beginRequest()
-		req.finish("-", 0, "failed.busy", "", traceID)
-		h.inflight.Done()
-		return false
-	}
-
-	if r.ContentLength > maxBody {
-		slot.release()
-		req := h.beginRequest()
-		req.finish("-", 0, "failed.body", "", traceID)
-		h.inflight.Done()
-		return false
+	hasBoot := len(r.Header.Values(BootHeader)) > 0 && !listedAsHopByHop(r.Header, BootHeader)
+	proxyVerdict := Absent
+	if hasBoot {
+		proxyVerdict = Unchecked
 	}
 
 	req := h.beginRequest()
 	handedOff := false
+	var slot *heartbeatSlot
 	defer func() {
 		if !handedOff {
-			req.finish("-", 0, "failed.panic", "", traceID)
+			req.finish("-", 0, "failed.panic", "")
 		}
 		if slot != nil {
 			slot.release()
@@ -578,75 +646,105 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request) bool {
 		}
 	}()
 
-	headers := r.Header.Values(BootHeader)
-	hasBoot := len(headers) > 0 && !listedAsHopByHop(r.Header, BootHeader)
-
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
-	if err != nil {
-		req.finish("-", 0, "failed.body", "", traceID)
-		answer(w, http.StatusBadRequest, "The request body could not be read", "bad_request")
-		return true
-	}
-	if len(body) > maxBody {
-		verdict := Absent
-		if hasBoot {
-			verdict = Unchecked
-		}
-		defer req.finish("-", 0, "failed.body", "", traceID)
-		ctx := context.WithValue(r.Context(), verdictKey{}, verdict)
-		out := r.Clone(ctx)
-		out.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), r.Body))
-		e.proxy.ServeHTTP(w, out)
+	if r.ContentLength > maxBody {
+		defer req.finish("-", 0, "failed.body", "")
+		e.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, proxyVerdict)))
 		return true
 	}
 
+	if !fastapiParsesJSON(r.Header) {
+		defer req.finish("-", 0, "passed.content_type", "")
+		e.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, proxyVerdict)))
+		return true
+	}
+
+	slot = h.acquireSlot()
+	if slot == nil {
+		defer req.finish("-", 0, "failed.busy", "")
+		e.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), verdictKey{}, proxyVerdict)))
+		return true
+	}
+
+	var bootHeaders []string
+	if hasBoot {
+		bootHeaders = slices.Clone(r.Header.Values(BootHeader))
+	}
 	path := r.URL.Path
 	if path == "" {
 		path = "/"
 	}
-	seen := BootSeen{Verdict: Absent}
-	if hasBoot {
-		if printableASCII(path) {
-			seen = e.verdictOf(r.Context(), headers, r.Method, path, body)
-		} else {
-			seen = BootSeen{Verdict: Unchecked}
-		}
-	}
+	// Propagate client disconnect cancellation while proxying, but detach on
+	// clean ServeHTTP return so net/http.Server's post-handler context cancel
+	// does not abort a comparison that already received Python's response.
+	jobCtx, cancelJob := context.WithCancel(context.WithoutCancel(r.Context()))
+	stopReqCancel := context.AfterFunc(r.Context(), cancelJob)
 
 	hs := e.heldSnapshot()
 	job := &heartbeatJob{
-		body:     body,
-		at:       at,
-		policy:   hp,
-		pol:      pol,
-		snapshot: hs,
-		seen:     seen,
-		traceID:  traceID,
-		req:      req,
-		slot:     slot,
-		answer:   make(chan heartbeatAnswer, 1),
+		ctx:         jobCtx,
+		cancel:      cancelJob,
+		edge:        e,
+		method:      r.Method,
+		path:        path,
+		hasBoot:     hasBoot,
+		bootHeaders: bootHeaders,
+		policy:      hp,
+		pol:         pol,
+		snapshot:    hs,
+		traceID:     h.traceID(r.Header),
+		req:         req,
+		slot:        slot,
+		answer:      make(chan heartbeatAnswer, 1),
 	}
-	slot.add()
-	handedOff = true
-	go h.compare(job)
-	e.forwardHeartbeat(w, r, body, seen.Verdict, job)
-	return true
-}
 
-func (e *Edge) forwardHeartbeat(w http.ResponseWriter, r *http.Request, body []byte, verdict Verdict, job *heartbeatJob) {
-	ctx := context.WithValue(r.Context(), verdictKey{}, verdict)
-	if job != nil {
-		ctx = context.WithValue(ctx, heartbeatJobKey{}, job)
-		defer job.deliver(heartbeatAnswer{missing: true})
-	}
+	ctx := context.WithValue(r.Context(), verdictKey{}, proxyVerdict)
+	ctx = context.WithValue(ctx, heartbeatJobKey{}, job)
 	out := r.Clone(ctx)
-	if len(body) == 0 && r.ContentLength == 0 {
-		out.Body = http.NoBody
-	} else {
-		out.Body = io.NopCloser(bytes.NewReader(body))
+
+	if r.ContentLength == 0 || r.Body == nil || r.Body == http.NoBody {
+		slot.add()
+		handedOff = true
+		go h.compare(job)
+		defer func() {
+			if r.Context().Err() != nil || !stopReqCancel() {
+				cancelJob()
+			}
+			job.deliver(heartbeatAnswer{missing: true})
+		}()
+		e.proxy.ServeHTTP(w, out)
+		return true
 	}
-	if r.ContentLength >= 0 {
-		out.ContentLength = int64(len(body))
+
+	tap := &settleBodyTap{
+		rc:     r.Body,
+		limit:  maxBody,
+		length: r.ContentLength,
+		slot:   slot,
+		onDrop: job.abandon,
+		onBody: func(body []byte) {
+			job.body = body
+			go h.compare(job)
+		},
 	}
+	out.Body = tap
+	defer func() {
+		if r.Context().Err() != nil || !stopReqCancel() {
+			cancelJob()
+		}
+		job.deliver(heartbeatAnswer{missing: true})
+		started, over, failed := tap.finishProxy()
+		if started {
+			handedOff = true
+			return
+		}
+		cancelJob()
+		job.abandon()
+		if over || failed {
+			req.finish("-", 0, "failed.body", "")
+		} else {
+			req.finish("-", 0, "unanswered", "")
+		}
+	}()
 	e.proxy.ServeHTTP(w, out)
+	return true
 }

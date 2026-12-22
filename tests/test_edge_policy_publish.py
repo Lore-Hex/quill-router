@@ -3218,7 +3218,8 @@ def test_every_edge_heartbeats_vector_is_what_python_reads() -> None:
     cases, asked = data["cases"], data["asked"]
     accepted = [c for c in cases if c["accept"]]
     refused = [c for c in cases if not c["accept"]]
-    assert len(accepted) == 9 and len(refused) == 26
+    assert len(accepted) == 9 and len(refused) == 27
+    assert any(c["name"] == "refused:no_async_settle" for c in refused)
     for case in cases:
         if not case["accept"]:
             with pytest.raises(ValidationError):
@@ -3288,3 +3289,13 @@ def test_edge_heartbeats_workspaces_are_published_in_order() -> None:
     )
     published = publisher_module.edge_heartbeats(settings)
     assert published["fastpath_edge_heartbeats"]["answer_workspaces"] == named
+
+
+def test_edge_policy_docstring_optional_field_count_matches_schema() -> None:
+    from trusted_router import edge_policy as edge_policy_module
+    from trusted_router.edge_policy import EdgePolicyV1
+
+    optional_count = sum(1 for field in EdgePolicyV1.model_fields.values() if not field.is_required())
+    assert optional_count == 14
+    doc = edge_policy_module.__doc__ or ""
+    assert "Fourteen top-level fields are optional:" in doc
