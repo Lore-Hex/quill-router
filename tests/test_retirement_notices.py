@@ -328,6 +328,47 @@ def test_a_workspace_first_seen_after_a_discovery_is_found_the_next_hour(setup_n
     assert len(case.email.messages) == 1
 
 
+@pytest.mark.parametrize(("until", "closing"), [
+    (timedelta(hours=3), True), (timedelta(hours=3, microseconds=1), False),
+])
+def test_every_start_discovers_while_notices_close(setup_notice, monkeypatch, until, closing):
+    case = setup_notice
+    later = NOW + timedelta(minutes=30)
+    # The first start is outside the window and claims the hour; the second is
+    # `until` before the cutover.
+    monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", (replace(case.retirement, effective_at=later + until),))
+    # A failed read, then a workspace first seen later in the same hour.
+    case.analytics.route_workspaces.side_effect = [RuntimeError("analytics unavailable"), [case.workspace.id]]
+    with pytest.raises(RuntimeError, match="analytics unavailable"):
+        run(case)
+    assert run(case, now=later).sent == int(closing)
+    assert case.analytics.route_workspaces.call_count == 1 + int(closing)
+
+
+def test_a_claimed_hour_reads_only_the_routes_whose_notices_close(setup_notice, monkeypatch):
+    case = setup_notice
+    far = replace(case.retirement, provider="far", model_ids=frozenset({"far/model"}), upstream_ids=frozenset())
+    near = replace(case.retirement, effective_at=NOW + timedelta(hours=3))
+    monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", (far, near))
+    case.analytics.route_workspaces.return_value = []
+    run(case)
+    assert {call.kwargs["provider"] for call in case.analytics.route_workspaces.call_args_list} == {"far", "tinfoil"}
+    case.analytics.route_workspaces.reset_mock()
+    run(case, now=NOW + timedelta(minutes=30))
+    assert {call.kwargs["provider"] for call in case.analytics.route_workspaces.call_args_list} == {"tinfoil"}
+
+
+def test_the_preview_waits_for_the_next_hour_while_notices_close(setup_notice, monkeypatch):
+    case = setup_notice
+    case.settings.retirement_notices_mode = "preview"
+    case.settings.retirement_notices_preview_email = "operator@example.com"
+    monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", (replace(case.retirement, effective_at=NOW + timedelta(hours=2)),))
+    case.analytics.route_workspaces.side_effect = [[], [case.workspace.id]]
+    assert run(case).preview_sent == 0
+    assert run(case, now=NOW + timedelta(minutes=30)) == notices.RetirementNoticePassResult()
+    assert case.analytics.route_workspaces.call_count == 1
+
+
 def test_failed_discovery_is_retried_in_a_later_hour(setup_notice):
     case = setup_notice
     case.analytics.route_workspaces.side_effect = [RuntimeError("analytics unavailable"), [case.workspace.id]]

@@ -36,6 +36,9 @@ log = logging.getLogger(__name__)
 
 _REMAINING_SHOWN = 4
 _DISCOVERY_EVENT = "retirement_notice_discovery"
+# Notices stop an hour before a cutover (see `due`), so this close to one the
+# next hour may already be too late (see run_retirement_notice_pass).
+_CLOSING = timedelta(hours=3)
 _FAILOVER = (
     "Requests fail over automatically to remaining eligible routes when your "
     "provider and credential settings allow them."
@@ -332,10 +335,18 @@ def run_retirement_notice_pass(
     # due model, so each start claims the UTC hour (per mode) before it reads,
     # and one instance discovers in each hour. Sends stay claimed at most once
     # (the preview per day, each notice per workspace); a failed or cut-short
-    # pass leaves the next hour to try again.
+    # pass leaves the next hour to try again. When a retirement's notices are
+    # about to stop, the next hour may be too late, so in send mode a start in
+    # a claimed hour still discovers those routes, and only those, as every
+    # start did before this claim. The preview, an operator report, waits for
+    # the next hour.
     hour = f"{settings.retirement_notices_mode}|{current.strftime('%Y-%m-%dT%H')}"
     if not STORE.record_webhook_event_once(_DISCOVERY_EVENT, hour):
-        return RetirementNoticePassResult()
+        if settings.retirement_notices_mode != "send":
+            return RetirementNoticePassResult()
+        due = [retirement for retirement in due if retirement.effective_at - current <= _CLOSING]
+        if not due:
+            return RetirementNoticePassResult()
     reader = analytics or OperationalAnalyticsClient(
         base_url=settings.operational_analytics_clickhouse_url,
         user=settings.operational_analytics_clickhouse_user,

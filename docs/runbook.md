@@ -48,7 +48,11 @@ loop, so each start claims the current UTC hour (per mode) before it reads
 analytics, and one instance discovers in each hour; a discovery still running
 when the next hour begins can overlap one more. The claims below keep every
 notice and the daily preview to one. A failed read leaves the next hour to try
-again (`services/retirement_notices.py`).
+again. In send mode, once a due cutover is three hours away or less (its
+notices stop an hour before it), a start in a claimed hour still discovers that
+cutover's routes, and only those, since the next hour could be too late. The
+preview, an operator report, waits for the next hour, so a day whose last read
+fails has no preview (`services/retirement_notices.py`).
 
 Preview sends one summary per UTC day to
 `TR_RETIREMENT_NOTICES_PREVIEW_EMAIL` (bound from Secret Manager
