@@ -1351,10 +1351,9 @@ resource "google_compute_instance" "fastpath_node" {
   # be on (tests/test_fastpath_edge_decide_cache_wait.py). Every entry names
   # cache_wait, so the entries share one shape. 17 carried 100ms first, the
   # canary of docs/runbooks/fastpath-deploy.md, "The decide cache's wait"
-  # step 2, read beside 18 for an hour (step 3); 18 carries it since.
+  # step 2, read beside 18 for an hour (step 3); both are removed since, and
+  # 19 and 20 serve in their places with the same value.
   for_each = {
-    "tr-fastpath-17" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
-    "tr-fastpath-18" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-19" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-20" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
   }

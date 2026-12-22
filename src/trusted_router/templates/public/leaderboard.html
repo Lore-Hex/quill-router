@@ -22,13 +22,15 @@
 <section class="lb-hero" aria-labelledby="choose-llm-performance">
   <h2 id="choose-llm-performance">How to choose an LLM API by speed and reliability</h2>
   <p>For interactive chat, compare <strong>time to first token (TTFT)</strong>: lower values mean the response starts sooner. For long answers, compare <strong>effective throughput</strong> in tokens per second. For production traffic, inspect <strong>completion rate, provider availability and sample counts</strong> together; a fast result from a small sample is limited evidence.</p>
-  <p>Use the model rows below to open each model's performance page and compare providers serving the same model. Different model mixes, workloads and measurement windows can change the ranking. Start with {{ optional_link(performance_hrefs.get("abliteration/abliterated-model-large-flash"), "Abliterated Large Flash performance") }} or {{ optional_link(performance_hrefs.get("dealignai/deepseek-v4.1-flash-1017-uncensored"), "uncensored DeepSeek performance") }}, then evaluate your own workload.</p>
+  <p>Use the model rows below to open each model's performance page and compare providers serving the same model. Different model mixes, workloads and measurement windows can change the ranking. Start with {{ optional_link(performance_hrefs.get("abliteration/abliterated-model-large-flash"), "Abliterated Large Flash performance") }} or {{ optional_link(performance_hrefs.get("benthecarman/deepseek-v4.1-flash-1214-uncensored"), "uncensored DeepSeek performance") }}, then evaluate your own workload.</p>
 </section>
 <section class="lb-explorer" data-leaderboard>
   <div class="lb-overview">
     <span><strong>{{ snapshot.provider_count }}</strong> providers</span>
     <span><strong>{{ snapshot.total_samples }}</strong> availability samples</span>
     <span><strong>{{ snapshot.total_throughput_samples }}</strong> sustained throughput samples</span>
+    <a class="card-link" href="/ultra-low-latency-llm-api">Lowest TTFT routes</a>
+    <a href="/leaderboard/ultrafast">Long-output speed benchmark</a>
     <a href="/leaderboard/video">Video leaderboard</a>
   </div>
   {% if speed_comparisons %}

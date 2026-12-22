@@ -842,7 +842,8 @@ def test_t3_pool_jobs_first_armed_release_creates_jobs_and_paused_schedule(
             "-m,trusted_router.token_auction.tick_cli,--budget-seconds,40",
             "150s",
             ROUND_ALL_SECRETS,
-            {"TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED": "true", **EXPECTED_ROUND_EMAIL_ENV},
+            {"TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED": "true", "TR_SERVING_REGION": "us-central1",
+             **EXPECTED_ROUND_EMAIL_ENV},
         ),
     ):
         assert _flag_value(call, "--region") == "us-central1"

@@ -81,11 +81,15 @@ def verified_environment(image: str) -> dict[str, str]:
     ):
         raise SystemExit("unexpected Pool network")
     base = settings(template["spec"]["template"]["spec"], image)
+    # Import-time admission is region scoped. Never infer it from local defaults.
+    if base.get("TR_SERVING_REGION") != REGIONS[0]:
+        raise SystemExit("Pool job region not verified")
     env = {
         k: base[k]
         for k in (
             *COMMON,
             "TR_ENVIRONMENT",
+            "TR_SERVING_REGION",
             "TR_SERVICE_SURFACE",
             "TR_STORAGE_BACKEND",
             "TR_SPANNER_POOL_SIZE",
@@ -98,8 +102,10 @@ def verified_environment(image: str) -> dict[str, str]:
     ):
         raise SystemExit("unexpected Pool worker configuration")
     policy = None
-    for region in REGIONS:
-        svc = cloud("services", "describe", "trusted-router", region=region)
+    targets = [("trusted-router-pool-rounds", REGIONS[0])]
+    targets.extend(("trusted-router", r) for r in REGIONS)
+    for name, region in targets:
+        svc = cloud("services", "describe", name, region=region)
         status = svc["status"]
         ready = status["latestReadyRevisionName"]
         serving = [
@@ -108,8 +114,12 @@ def verified_environment(image: str) -> dict[str, str]:
         if ready != status["latestCreatedRevisionName"] or serving != [(ready, 100)]:
             raise SystemExit(f"rollout incomplete in {region}")
         live = settings(svc["spec"]["template"]["spec"], image)
+        if any(live[k] != env[k] for k in COMMON) or live.get("TR_SERVING_REGION") != region:
+            raise SystemExit(f"exchange or region mismatch for {name} in {region}")
+        if name == "trusted-router-pool-rounds":
+            continue
         current = {k: live[k] for k in POLICY if k in live}
-        if any(live[k] != env[k] for k in COMMON) or (policy is not None and policy != current):
+        if policy is not None and policy != current:
             raise SystemExit(f"exchange or policy mismatch in {region}")
         policy = current
     if not policy or not policy.get("TR_AUCTION_SELLING_PROVIDERS"):

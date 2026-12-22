@@ -110,7 +110,7 @@ SYSTEM_SUBPROCESSORS: tuple[dict[str, str], ...] = (
         "policy_url": "https://exa.ai/privacy",
     },
     {
-        "name": "Nimbleway (Nimble)",
+        "name": "Nimble",
         "purpose": "Optional hosted web search for Chat Completions and Responses requests that explicitly select Nimble Search Lite or WebRouter.",
         "data_access": "A model-generated search query, optional domain and country filters, and search metadata. Queries can reflect prompt content. Our agreement with Nimble covers zero data retention (ZDR) for WebRouter, including downstream search providers and retries. Only explicitly selected WebRouter is available on ZDR routes. TrustedRouter does not claim ZDR for direct Nimble Search Lite. Both engines are blocked on E2E/confidential, Trusted and EU privacy routes.",
         "policy_url": "https://www.nimbleway.com/privacy-policy",

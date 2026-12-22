@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Wafer serverless API. Refreshed hourly from Wafer's OpenAI-compatible /v1/models feed.",
   "provider": "wafer",
   "source": "https://pass.wafer.ai/v1/models",
-  "generated_at": "2026-12-21T20:46:15Z",
+  "generated_at": "2026-12-21T23:03:12Z",
   "price_scale": "microdollars_per_million",
   "zdr_header": "Wafer-ZDR: required",
   "model_count": 20,
@@ -258,15 +258,17 @@
       "input_token_price_per_m": 120000,
       "output_token_price_per_m": 170000,
       "cached_input_token_price_per_m": 24000,
-      "routable": true,
+      "routable": false,
       "supported_features": [
         "tools",
         "json-mode",
         "structured-outputs",
         "reasoning"
       ],
-      "unserved_hold_count": 1,
-      "unserved_lifted_at": "2026-12-21T12:43:31Z"
+      "unserved_hold_count": 2,
+      "unserved_prior_routable": true,
+      "routable_reason": "provider-route-unserved",
+      "unserved_held_at": "2026-12-21T21:58:54Z"
     },
     {
       "id": "deepseek/deepseek-v4.1-flash",

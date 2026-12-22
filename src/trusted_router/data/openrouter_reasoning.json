@@ -2406,6 +2406,12 @@
       ],
       "default_effort": "medium"
     },
+    "openai/gpt-6.2-cyber": {
+      "mandatory": false,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
+    },
     "openai/gpt-6.2-sol": {
       "mandatory": true,
       "default_enabled": true,

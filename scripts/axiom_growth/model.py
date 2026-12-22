@@ -371,7 +371,7 @@ def safe_path(value, exchange=False):
     for family in ('/openrouter-alternative/lp/', '/openrouter-alternative/test/'):
         if path.startswith(family):
             return family + '*'
-    for family in ('models', 'providers', 'provider', 'blog', 'notes', 'docs', 'legal', 'compare', 'benchmarks', 'rankings'):
+    for family in ('apps', 'models', 'providers', 'provider', 'blog', 'notes', 'docs', 'legal', 'compare', 'benchmarks', 'rankings'):
         if path.startswith('/' + family + '/'):
             return '/' + family + '/*'
     if path in {'/auth', '/console'} or path.startswith(('/auth/', '/console/')) or path.endswith('_oauth_callback'):
@@ -390,9 +390,10 @@ PUBLIC_LANDINGS = frozenset(('/' + p) for p in (
     'provider-failover', 'openai-compatible-api', 'migrate', 'chat',
     'openrouter-alternative/experiment', 'openrouter-alternative/quickstart',
     'private-llm-api/quickstart', 'kimi-k3-api', 'glm-5-2-api', 'deepseek-v4-api',
-    'notes', 'status/history', 'benchmarks', 'rankings', 'leaderboard/video', 'api/reference', 'fusion', 'synth',
+    'notes', 'status/history', 'benchmarks', 'rankings', 'leaderboard/video', 'leaderboard/ultrafast', 'api/reference', 'fusion', 'synth',
     'about', 'contact', 'careers', 'media-kit', 'resources', 'customers/robot-robot-human', 'apps', 'for-developers',
     'security', 'trustedos', 'encrypted-ai', 'who-can-see-your-data', 'confidential-cowork', 'fleet', 'sms',
+    'encrypted-ai/models', 'app-rankings', 'app-rankings/models',
     'legal', 'privacy', 'terms', 'llm-gateway-pricing', 'model-precision', 'performance-routing', 'prompt-caching',
     'spend-controls', 'new-york-token-exchange', 'token-exchange/savings', 'token-exchange/security',
     'bedrock-group-buy', 'bedrock-group-buy/manage', 'sign-in-as-startx', 'sign-in-as-vc', 'sign-in-as-ycombinator',
@@ -405,6 +406,7 @@ PUBLIC_LANDINGS = frozenset(('/' + p) for p in (
     'gpt-oss-120b-api', 'groq-alternative', 'hipaa-llm-api', 'kimi-k2-api', 'latest-model-apis',
     'litellm-alternative', 'llm-api-for-financial-services', 'llm-api-for-law-firms', 'llm-data-residency',
     'llm-document-processing', 'llm-failover', 'llm-provider-latency-benchmarks', 'llm-zero-data-retention',
+    'ultra-low-latency-llm-api',
     'minimax-m3-api', 'no-log-llm-api', 'openai-compatible-llm-api', 'openrouter-alternative',
     'portkey-alternative', 'private-llm-api', 'sign-in-with-trustedrouter', 'sillytavern-api',
     'tinfoil-alternative', 'uncensored-ai-models', 'us-ai-models', 'vertex-ai-alternative', 'x402-llm-api',

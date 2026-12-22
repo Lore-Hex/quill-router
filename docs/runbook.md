@@ -2709,6 +2709,10 @@ python -m scripts.operate_pool_offer "${args[@]}" --apply "$confirmation"
 ```
 
 Read the second job's receipt the same way. Require `live` and the same offer ID.
+If creation is blocked, use `python -m scripts.operate_pool_offer "${args[@]}" --inspect`.
+This is read-only and checks the provider/model/grade even when the portal
+assigned a different ID. Only an exact live match returns a live receipt.
+Never take a conflict or an absent result as authorization to override a hold.
 Running the preview again reads the existing offer and recent settled deliveries;
 it cannot resume, replace or reprice it. If uncertain, inspect by the same ID
 before any retry. Stop on a changed owner, suspended offer, paused book or

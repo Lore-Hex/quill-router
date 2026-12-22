@@ -30,7 +30,8 @@ from trusted_router.routing_snapshot import _gateway_regions
 def _fixture_route(monkeypatch, provider, model):
     return serve_on_fixture_route(
         monkeypatch, model, provider, author=model.split("/", 1)[0],
-        upstream_id=MAPLE_NATIVE_ID if provider == "maple" else BEDROCK_RUNTIME_PROFILES[model],
+        upstream_id=(MAPLE_UNCENSORED_1214_NATIVE_ID if model == MAPLE_UNCENSORED_1214_MODEL_ID
+                     else MAPLE_NATIVE_ID if provider == "maple" else BEDROCK_RUNTIME_PROFILES[model]),
     )
 
 
@@ -52,9 +53,12 @@ def test_runtime_catalog_uses_real_control_plane_region_settings(monkeypatch, pr
     endpoint = _fixture_route(monkeypatch, provider, model)
     endpoints = {endpoint.id: endpoint}
     apply_gateway_admission_holds({}, endpoints)
-    assert endpoints == {endpoint.id: endpoint}
+    held = model == "anthropic/claude-sonnet-5.6" and region != "southamerica-east1"
+    assert endpoints == ({} if held else {endpoint.id: endpoint})
     # South America is CP-only; AWS/Azure also use native names on the wire.
-    assert provider_model_available_from_gateway_region(provider, model, region) is (region != "southamerica-east1")
+    assert provider_model_available_from_gateway_region(provider, model, region) is (
+        not held and region != "southamerica-east1"
+    )
 
 
 @pytest.mark.parametrize("region", ["eu-west-2", "westus", "future-region", ""])
@@ -102,7 +106,8 @@ def test_release_admission_names_exact_gateway_fleets_without_expanding_mantle()
     for region in expected:
         assert provider_model_available_from_gateway_region("maple", MAPLE_MODEL_ID, region)
         for model in BEDROCK_RUNTIME_PROFILES:
-            assert provider_model_available_from_gateway_region("amazon-bedrock", model, region)
+            admitted = model != "anthropic/claude-sonnet-5.6" or region in BEDROCK_GATEWAY_REGIONS
+            assert provider_model_available_from_gateway_region("amazon-bedrock", model, region) is admitted
     for unknown in ("", "aws-us-east-1", "azure-westus", "future-region"):
         assert not provider_model_available_from_gateway_region("maple", MAPLE_MODEL_ID, unknown)
         for model in BEDROCK_RUNTIME_PROFILES:
@@ -132,13 +137,13 @@ def test_maple_checkpoint_names_its_weights_author_not_host():
 
 @pytest.mark.parametrize("origin,admitted", [
     (None, False), ("", False), ("unknown-region", False), ("southamerica-east1", False),
-    ("eu-west-1", True), ("eu-west-3", True), ("uaenorth", True), ("australiaeast", True),
+    ("eu-west-1", False), ("eu-west-3", False), ("uaenorth", False), ("australiaeast", False),
     ("us-central1", True), ("us-west1", True), ("us-east4", True), ("europe-west4", True),
-    ("aws-eu-west-3", True), ("azure-uaenorth", True),
+    ("aws-eu-west-3", False), ("azure-uaenorth", False),
 ])
 @pytest.mark.parametrize("privacy", ["confidential", "trusted"])
 @pytest.mark.parametrize("model,native", [
-    (MAPLE_MODEL_ID, MAPLE_NATIVE_ID), ("amazon/ergo", "ergo"), (MAPLE_INKLING_MODEL_ID, MAPLE_INKLING_NATIVE_ID),
+    ("amazon/ergo", "ergo"), (MAPLE_INKLING_MODEL_ID, MAPLE_INKLING_NATIVE_ID),
     (MAPLE_UNCENSORED_1214_MODEL_ID, MAPLE_UNCENSORED_1214_NATIVE_ID),
     (DEEPSEEK_FLASH_1214, MAPLE_FLASH_1214_NATIVE_ID),
 ])
@@ -172,8 +177,6 @@ def test_maple_authorization_does_not_infer_the_gateways_origin(
     resolved = resolve_candidates(
         plan, request, region="us-central1", at=datetime(2026, 10, 29, tzinfo=UTC),
     )
-    if model in {"amazon/ergo", MAPLE_INKLING_MODEL_ID, MAPLE_UNCENSORED_1214_MODEL_ID, DEEPSEEK_FLASH_1214}:
-        admitted = origin in {"us-central1", "us-east4", "europe-west4", "us-west1"}
     assert bool(resolved.candidates) is admitted
     if admitted:
         assert len(resolved.candidates) == 1
@@ -239,7 +242,7 @@ def test_qualified_maple_region_admits_only_reviewed_workload(monkeypatch, regio
 
 
 @pytest.mark.parametrize("provider,model", [
-    ("maple", MAPLE_MODEL_ID),
+    ("maple", MAPLE_UNCENSORED_1214_MODEL_ID),
     *(("amazon-bedrock", model) for model in BEDROCK_RUNTIME_PROFILES),
 ])
 @pytest.mark.parametrize("fleet,native", [
@@ -247,16 +250,14 @@ def test_qualified_maple_region_admits_only_reviewed_workload(monkeypatch, regio
     ("azure-uaenorth", "uaenorth"), ("azure-australiaeast", "australiaeast"),
 ])
 def test_native_gateway_origin_authorization_and_snapshot_follow_qualification(monkeypatch, provider, model, fleet, native):
-    from trusted_router import provider_contracts, routing_snapshot
+    from trusted_router import provider_contracts
     from trusted_router.authorize_candidates import CandidateRequest, plan_route, resolve_candidates
     from trusted_router.config import Settings
 
     endpoint = _fixture_route(monkeypatch, provider, model)
-    contract = "MAPLE_GATEWAY_REGIONS" if provider == "maple" else "BEDROCK_RUNTIME_GATEWAY_REGIONS"
+    contract = "MAPLE_UNCENSORED_1214_GATEWAY_REGIONS" if provider == "maple" else "BEDROCK_RUNTIME_GATEWAY_REGIONS"
     for qualified in (frozenset({fleet}), frozenset({"us-central1"}), frozenset()):
         monkeypatch.setattr(provider_contracts, contract, qualified)
-        if provider == "amazon-bedrock":
-            monkeypatch.setattr(routing_snapshot, contract, qualified)
         snapshot = _gateway_regions(endpoint)
         assert snapshot.requires_explicit_origin
         for origin in (fleet, native, None, "", "southamerica-east1", "eu-west-2", "westus", "future-region"):
@@ -269,8 +270,17 @@ def test_native_gateway_origin_authorization_and_snapshot_follow_qualification(m
                 body_region=origin,
             )
             plan = plan_route(request, Settings(environment="test"), region="us-central1")
+            if provider == "maple" and not qualified:
+                # Without any reviewed region the worker loses Confidential eligibility too.
+                from fastapi import HTTPException
+
+                with pytest.raises(HTTPException) as exc:
+                    resolve_candidates(plan, request, region="us-central1", at=datetime(2026, 10, 29, tzinfo=UTC))
+                assert exc.value.status_code == 400
+                assert not snapshot.only
+                continue
             resolved = resolve_candidates(plan, request, region="us-central1", at=datetime(2026, 10, 29, tzinfo=UTC))
-            admitted = fleet in qualified and origin in (fleet, native)
+            admitted = model != "anthropic/claude-sonnet-5.6" and fleet in qualified and origin in (fleet, native)
             assert bool(resolved.candidates) is admitted
             assert (origin in snapshot.only) is admitted
 
