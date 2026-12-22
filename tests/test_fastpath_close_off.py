@@ -2225,7 +2225,7 @@ def test_the_table_of_kept_settles_is_read_whole_before_the_first_mark() -> None
         "failure of the store's ended each pass that it made, or the write of its beat failed or has not reached "
         "the page's store yet. It is read again.") == 1
     assert "is a drain that has never run, or one whose first beat" not in listed
-    # The read that it names is there, in that step, and is the only statement that reads the table.
+    # The read that it names is there, in that step, and is the only statement in marking that reads the table.
     back = whole[whole.index("### Stopping, and going back") : whole.index("## Turning the fleet audit on")]
     seventh = back[back.index("\n7. ") : back.index("\n8. ")] if "\n8. " in back else back[back.index("\n7. ") :]
     assert seventh.count("FROM tr_lease_quarantine WHERE authorization_id > '$AFTER' ORDER BY authorization_id LIMIT 100") == 1
@@ -2233,7 +2233,8 @@ def test_the_table_of_kept_settles_is_read_whole_before_the_first_mark() -> None
     # emptiness check of their own ("Raising the settle route weight", step 5), which is not this read.
     marking = whole[whole.index("## Marking settles\n") : whole.index("## Turning the fleet audit on")]
     assert marking.count("FROM tr_lease_quarantine") == 1
-    weight = whole[whole.index("## Raising the settle route weight") : whole.index("## Turning the edge policy")]
+    start = whole.index("## Raising the settle route weight\n")
+    weight = whole[start : whole.index("\n## ", start + 1)]
     assert whole.count("FROM tr_lease_quarantine") == marking.count("FROM tr_lease_quarantine") + weight.count(
         "FROM tr_lease_quarantine")
     # The auditor keeps an entry whether or not anybody is marked: the writer reads no setting.
