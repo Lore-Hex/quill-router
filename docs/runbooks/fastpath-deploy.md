@@ -2012,17 +2012,19 @@ with, so no setting changes one that is open. Whom new marks go to is
 **Then mark**, each size by a change of `scripts/deploy/fastpath_lists.sh` and
 its deploy to every region: a tenth (`10`), and then all (`100`). The
 design's first size, one workspace by name, is not used for this step: the
-owner chose to begin at a tenth (2026-12-22). A size still needs its own
-numbers and its own day, so a tenth is not all in the same day. A hundredth of what a size would mark stays with
+owner chose to begin at a tenth (2026-12-22). Each size has its own numbers
+and its own day, and all is marked only after the tenth's day has counted. A
+hundredth of what a size would mark stays with
 Python at every size, as the reference. A node takes the new list with its next
 edge policy, within two minutes of the last region's deploy: a size begins
 then, and the time is written down. The same deploy ends with the settle drain's,
 which takes the list as the routers have it (`scripts/deploy/settle_drain_config.py`).
 The drain's worker writes most leased settles' records, and until it is deployed
 it counts the hundredth by the list before, which only lowers that count. A
-size needs some thousands of marked stream settles in its day, since a thousand
-of them leave about ten to the hundredth, which needs ten; a tenth whose
-workspaces have fewer holds until it has them.
+size's numbers need a thousand settles that the auditor wrote and ten in the
+hundredth (1 and 2 below), so the size's workspaces need some thousands of
+leased stream settles in its day; a size that has fewer holds until it has
+them.
 
 **A size has its numbers** (section 8.1 of the design) when all four are so of
 the time from its start, S, to its end, E. S is the first tenth minute at or
@@ -2308,17 +2310,10 @@ with S the start and E the end:
 A day that counts has more to it (section 8.1): nothing that pages did, which is
 the list below, and every count was reported for every ten minutes.
 
-**The first two sizes share a day only if the tenth begins in the day's first
-twelve hours.** It begins two minutes after the last region's deploy of its list
-has ended, and that time, not the one at which the workspace had its numbers,
-is what the twelfth hour is held to: a workspace that has them at the twelfth
-hour leaves a tenth that begins after it. So the workspace's size is closed off,
-with its four numbers, early enough for the deploy, the tenth is marked with
-nothing paged and no difference so far, has the rest of the day, twelve hours at
-least, and has its own four numbers, of the time since it began, by the day's
-end. If the tenth cannot begin by the twelfth hour, the day is the workspace's
-alone: the tenth is marked when it ends and has the next day, and all the day
-after that.
+**Each size has its own day.** The tenth is closed off with its four numbers
+and its day counted before all is marked, and all has the next day at the
+earliest. The design's shared day of a first workspace and a tenth does not
+arise, since this step has no size of one workspace.
 
 **While any row is marked**, all of these hold, and a day with one that does not
 is not a day that counts:

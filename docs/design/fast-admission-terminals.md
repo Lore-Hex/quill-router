@@ -1701,7 +1701,10 @@ each take two days that count: one workspace and then a tenth in the first,
 and all in the second, with a hundredth of their authorizations left on the
 path before them as the reference (§8.1). The gates of steps 11 and 14 read
 the second day of the step before: step 10's comparison runs on step 8's, and
-step 13's on step 12's, so that each adds no day.
+step 13's on step 12's, so that each adds no day. Step 8 is the one exception,
+by the owner's choice of 2026-12-22: it has no size of one workspace, and its
+first day is a tenth's alone, its second all's
+(`docs/runbooks/fastpath-deploy.md`, "Marking settles").
 
 **Match** means the synthetic match (§8.1) passes on the releases being
 gated, and then a day that counts (§8.1), in production, with no unexplained
@@ -2215,7 +2218,8 @@ day is twenty-four hours in a row, and it counts when:
   size, the new path itself (the auditor's writes, the edge's answers,
   the owner's second-marked heartbeats) served at least a thousand
   requests across the size's workspaces together, and its hundredth
-  compared at least ten. The first size's one workspace is chosen busy
+  compared at least ten (step 8 begins at a tenth, as §8 says). The first
+  size's one workspace is chosen busy
   enough for that alone; no workspace of a later size has to be, most of
   them being quiet (`scripts/deploy/fastpath_enabler_job.sh`). In the day
   that a step's first two sizes share, each reaches these numbers by itself:

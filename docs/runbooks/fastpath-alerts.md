@@ -690,9 +690,12 @@ through a gap until a nonviolating sample arrives or `auto_close` expires
 long the backlog has lasted.
 
 Both subscriptions read the `records` topic. What depends on them differs
-today from Stage A (`docs/design/fast-admission-terminals.md` section 4.3):
+between a settle that is not marked and a marked one, Stage A
+(`docs/design/fast-admission-terminals.md` section 4.3). Step 8 marks a tenth
+of all workspaces by a hash of the id (`TR_FASTPATH_SETTLE_MARK_PERCENT` in
+`scripts/deploy/fastpath_lists.sh` says who), so both kinds run:
 
-- **Today:** the router itself writes the finalized authorization, generation
+- **A settle that is not marked:** the router itself writes the finalized authorization, generation
   record, activity row, benchmark sample and key usage in
   `typed_finalize_leased_result` (`src/trusted_router/storage_gcp.py`), and
   the settle record published to `records` (`full_record` in
@@ -719,12 +722,12 @@ today from Stage A (`docs/design/fast-admission-terminals.md` section 4.3):
     `record` and `outcome`) to Avro files in Cloud Storage; lag on
     `records-archive` alone delays those archive files without stalling
     `stager`, pending packs or lease retirement.
-  So today, `stager` lag holds up only pending packs (`pending_work_overdue`)
+  So for these, `stager` lag holds up only pending packs (`pending_work_overdue`)
   that contain a `settle` or `reap` winner waiting on an unretired lease's
   full record (blocking their `tr_lease_record` stand-in writes, outcome
   publishes and lease retirement), while production generation records and
   key usage are still written by the router.
-- **Once Stage A's marked settles run (step 8, off today):** the router
+- **A marked settle (step 8):** the router
   stops writing those production rows inline for marked settles and publishes
   the full record carrying the finalized authorization, generation, activity,
   benchmark and key usage to `records`. `stager` stages that full record into
@@ -834,7 +837,7 @@ their own; see the one-hour section above and `pending_work_overdue` in
     pending work match by authorization and digest, so losing one message
     strands a pack only when no other matching copy survives (already staged
     or delivered on another message).
-    - **Today:** the router writes production generation records and key
+    - **A settle that is not marked:** the router writes production generation records and key
       usage itself in `typed_finalize_leased_result`
       (`src/trusted_router/storage_gcp.py`), and `full_record`
       (`src/trusted_router/services/fastpath_settle.py`) does not carry the
@@ -845,7 +848,7 @@ their own; see the one-hour section above and `pending_work_overdue` in
       stuck (no outcome records published for the pack, no `tr_lease_record`
       `generation` and `activity` stand-in rows written by
       `fastpath/internal/store/records.go`, and its lease unable to retire).
-    - **Once Stage A's marked settles run (step 8, off today):** the
+    - **A marked settle (step 8):** the
       router stops writing production rows inline for marked settles, and the
       auditor writes each confirmed marked settle's finalized authorization,
       generation record, activity row, benchmark sample and key usage from
