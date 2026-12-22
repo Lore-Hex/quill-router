@@ -153,6 +153,11 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert SHADOWED in deployed
     for name in ("TR_FASTPATH_FULL_RECORD", "TR_FASTPATH_MARKED_SETTLES", "TR_FASTPATH_SETTLE_FOLLOWUPS"):
         assert deployed[name] == "true", name
+    # Step 10: the edge prices marked settles beside Python, and answers none
+    # until step 11 names whose.
+    assert deployed["TR_FASTPATH_EDGE_SETTLES"] == "true"
+    assert "TR_FASTPATH_EDGE_SETTLE_WORKSPACES" not in deployed
+    assert "TR_FASTPATH_EDGE_SETTLE_PERCENT" not in deployed
     # Each is set nowhere else in the script, in any case, for a region of its
     # own or by a line added to the list later: what is read here is what a
     # router gets. And no line of the script makes a setting of these kinds
@@ -174,8 +179,16 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert not [block for block in added if re.search(r"TR_FASTPATH_|TR_ASYNC_SETTLE_", block, re.I)]
     for name, value in deployed.items():
         monkeypatch.setenv(name, value)
+    # The edge's settles need async settle admitted, as every region has it.
+    [array] = re.findall(r"^ENV_VARS=\(\n(.*?)^\)$", ROLLOUT.read_text(encoding="utf-8"), re.M | re.S)
+    for name in ("TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"):
+        [value] = re.findall(rf'^ *"{name}=(.*)"$', array, re.M)
+        assert value == "true", name
+        monkeypatch.setenv(name, value)
     settings = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
     assert settings.fastpath_marked_settles and settings.fastpath_settle_followups
+    assert settings.fastpath_edge_settles and settings.async_settle_admission_enabled
+    assert not settings.fastpath_edge_settle_workspace_ids and settings.fastpath_edge_settle_percent == 0
     assert str(settings.fastpath_settle_mark_percent) == lists["TR_FASTPATH_SETTLE_MARK_PERCENT"]
     assert settings.fastpath_settle_mark_workspace_ids == frozenset(
         part.strip() for part in lists["TR_FASTPATH_SETTLE_MARK_WORKSPACES"].split(",") if part.strip())
