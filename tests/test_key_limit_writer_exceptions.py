@@ -194,9 +194,13 @@ def test_the_pool_key_share_changes_only_an_existing_share() -> None:
     def row(shard: int, cap: int | None, usage: int) -> pool_budget.Counter:
         return pool_budget.Counter(shard, cap, usage, 0, 0, True, {w: (None, 0) for w in pool_budget.WINDOWS})
 
-    rows = [row(0, None, 500), row(1, 300, 0)]
+    key.usage_shard_count = 3
+    rows = [row(0, 100, 300), row(1, 300, 0), row(2, None, 0)]  # over, room, no share
     assert pool_budget.repartition(key, rows) == set()  # type: ignore[arg-type]
-    assert [r.cap for r in rows] == [None, 300]
+    assert [r.cap for r in rows] == [100, 300, None]
+    rows[2].cap = 200  # every row with a share: the same rows are re-split
+    assert pool_budget.repartition(key, rows) == {0, 1, 2}  # type: ignore[arg-type]
+    assert [r.cap for r in rows] == [400, 100, 100]  # each consumed plus a third of 300
 
     # The writer fails the transaction when a row matches nothing.
     store = SimpleNamespace(_param_types=_ParamTypes())

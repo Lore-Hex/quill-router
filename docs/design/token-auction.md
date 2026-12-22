@@ -744,11 +744,15 @@ release after the order's hold row, never after live settings. The names are
 part of the immutable instructions, so the worker decides from them whether
 the order touches the key. A worker that predates key holds refuses both
 names and leaves them pending, so it can never return the money without
-closing the key side. The setting goes on only once every running worker
-knows the names; rolling back below that version strands the key side of
-open keyed orders (a predating book names their releases `release:`, which a
-predating worker applies without closing the key), so turn the setting off
-and let those orders end first.
+closing the key side. The exchange database refuses a `release:<order_id>`
+for an order held as `key-hold:` (trigger
+`auction_ledger_outbox_release_names_its_hold`), so a book that predates key
+holds fails to cancel or expire a keyed order rather than write a release a
+predating worker would apply without the key side. The setting goes on only
+once every process that runs the book or applies ledger instructions (each
+control plane instance as well as the worker) knows the names. Before rolling
+back below that version, turn the setting off and wait until no keyed order
+is open and every keyed release is applied.
 
 - **Hold.** The guarded hold debit takes the workspace's money and then, in
   the same transaction and after the credit row (every transaction that
@@ -782,7 +786,9 @@ and let those orders end first.
   what each shard consumes now (`pool_budget.repartition`, with
   `partition_key_limit` as a limit edit does; only rows that already have a
   share, so no key gains a first limit). Spanner keeps a deleted key's rows
-  for settlements in flight, so there the refund still reaches them. Off each window
+  for settlements in flight, so there the refund still reaches them: with
+  the key gone, every shard a key may have is read, since a reshard may
+  have changed the count after the order was booked. Off each window
   it comes back only while that window still starts where the order was
   booked; a later period never gets credit for it, and no window start moves
   back. What no shard can take is logged (`pool_budget.refund_short`) and
@@ -1405,11 +1411,12 @@ Then the control plane reads the grade's index (none that is fresh: 503
 `pool_index_unavailable`, retryable), sets the order's ceiling price to
 `limit_bps` of it (a ceiling above the largest price is 422), sizes the hold
 as the sum of every request's worst case at the ceiling (all input counted
-as uncached, output at its cap; more than an order may carry is 422), refuses an
-order the key's limits cannot hold (with `TR_AUCTION_KEY_BUDGETS` on: 403
-`key_limit_exceeded`, or 429 `key_window_limit_exceeded` with `Retry-After`),
-places the order, and takes the hold from the workspace's balance (and the
-key's limits) before it answers.
+as uncached, output at its cap; more than an order may carry is 422),
+places the order, and takes the hold from the workspace's balance (and, with
+`TR_AUCTION_KEY_BUDGETS` on, the key's limits) before it answers. When the
+hold was refused and the key's limits explain it, the answer is 403
+`key_limit_exceeded`, or 429 `key_window_limit_exceeded` with `Retry-After`,
+instead of the rejected order ("Orders from keys with spend limits").
 
 Response `data`:
 
@@ -1417,8 +1424,8 @@ Response `data`:
     expires_at, created
 
 `status` is `new` when the hold was taken (or `expired` after a
-solo round when `instant` is true), `rejected` when the balance did
-not cover it, and `pending_new` only when the hold could not be decided
+solo round when `instant` is true), `rejected` when the balance (or
+the key's limits, when they do not explain it as above) did not cover it, and `pending_new` only when the hold could not be decided
 before the answer or the order could not be read again afterwards; the
 gateway then asks orders/status, and the minute job decides any pending hold.
 A `pending_new` answer says that acceptance is not confirmed by this answer:
@@ -2011,9 +2018,8 @@ concerns.
   proceeds all move through account balances (Money), which needed
   nothing new. Still missing: paying a balance out, which is planned
   through the payout rail the earnings screen already uses; a kind of its
-  own for auction movements, so that reports need not read event ids; a
-  hold that counts against the key that placed the order; one credit per
-  provider per pass in place of one per grant, if a busy provider's
+  own for auction movements, so that reports need not read event ids; one
+  credit per provider per pass in place of one per grant, if a busy provider's
   balance row becomes contended; and, for an order of a week or a month,
   whether its whole ceiling stays debited the whole time or a hold is
   taken for a shorter window and renewed, with the order ended when a

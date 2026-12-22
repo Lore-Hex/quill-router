@@ -148,3 +148,24 @@ def test_a_deleted_keys_kept_rows_still_get_the_refund() -> None:
     rows = [database.typed[KEY_LIMIT_TABLE][(key.hash, s)] for s in (0, 1)]
     assert sum(row["usage"] for row in rows) == 100
     assert sum(row["day_usage"] for row in rows) == 100
+
+
+def test_a_key_resharded_then_deleted_still_gets_its_whole_refund() -> None:
+    store, database, key = _ready(1)
+    store.api_keys.update(key.hash, {"limit_microdollars": 1_000})
+    ledger = StoreAuctionLedger(store)
+    event = hold_event_id(BOOK, "ord-reshard-deleted")
+    assert ledger.hold(
+        workspace_id=key.workspace_id, amount_microdollars=800, event_id=event,
+        pool_key_hash=key.hash,
+    ) is HoldOutcome.ACCEPTED
+    split = reshard_key_usage(store, key.hash, 4, apply=True)
+    assert split.ready and split.applied
+    assert store.api_keys.delete(key.hash)
+    ledger.settle_key(
+        workspace_id=key.workspace_id, key_hash=key.hash, hold_event_id=event,
+        hold_microdollars=800, actual_microdollars=100,
+    )
+    rows = [database.typed[KEY_LIMIT_TABLE][(key.hash, s)] for s in range(4)]
+    assert sum(row["usage"] for row in rows) == 100
+    assert sum(row["month_usage"] for row in rows) == 100

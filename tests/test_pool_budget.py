@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import logging
+from typing import Any
 
 import pytest
 
@@ -187,6 +189,16 @@ def test_a_window_start_no_clock_could_have_written_refuses_the_order(
     assert rows[0].windows["daily"] == (start, 200)
 
 
+def test_a_window_start_between_microseconds_refuses_the_order() -> None:
+    from google.api_core.datetime_helpers import DatetimeWithNanoseconds
+
+    odd = DatetimeWithNanoseconds(2030, 3, 5, nanosecond=1, tzinfo=dt.UTC)
+    assert odd == DAY  # what a comparison alone would accept
+    key = _key(limit_daily_microdollars=1_000)
+    rows = [_row(0, None, windows={"daily": (odd, 200)})]
+    assert pool_budget.reserve(key, rows, "ws", "kh", 300, NOW) is None
+
+
 @pytest.mark.parametrize("name, start", [
     ("daily", DAY + dt.timedelta(days=1)),  # a later day than the order's
     ("daily", DAY - dt.timedelta(days=1)),  # an earlier one
@@ -255,31 +267,56 @@ def test_pending_validates_the_marker() -> None:
         pool_budget.pending({"workspace_id": "ws", "outcome": "refused"}, "ws", "kh", 100, 0)
 
 
+def _booked_marker() -> dict[str, Any]:
+    """A marker as a hold writes it: 300 booked to two shards of a key."""
+    key = _key(limit_microdollars=1_000, limit_daily_microdollars=1_000, usage_shard_count=2)
+    budget = pool_budget.reserve(key, [_row(0, 100), _row(1, 900)], "ws", "kh", 300, NOW)
+    assert budget is not None and _amounts(budget) == [(0, 100), (1, 200)]
+    marker = {"workspace_id": "ws", "pool_budget": budget}
+    assert pool_budget.pending(copy.deepcopy(marker), "ws", "kh", 300, 0) is not None
+    return marker
+
+
 @pytest.mark.parametrize("damage", [
-    {"amount": "100"}, {"amount": 0}, {"shard": -1}, {"shard": True}, {"shard": 2},
-    {"starts": None}, {"starts": {"daily": "x", "weekly": "x", "monthly": "x"}},
-    {"starts": {"daily": 1}},
+    lambda b: b["parts"][0].update(amount="100"),
+    lambda b: b["parts"][0].update(amount=0),
+    lambda b: b["parts"][0].update(amount=True),
+    lambda b: b["parts"][0].update(shard=-1),
+    lambda b: b["parts"][0].update(shard=True),
+    lambda b: b["parts"][0].update(shard=2),  # the key had two shards
+    lambda b: b["parts"][0].update(shard=1),  # two parts on one shard
+    lambda b: b["parts"][0].update(starts=None),
+    lambda b: b["parts"][0]["starts"].update(daily="x"),
+    lambda b: b["parts"][0]["starts"].update(daily=1),
+    lambda b: b["parts"][0]["starts"].pop("monthly"),
+    lambda b: b["parts"][0]["starts"].update(daily=DAY.replace(tzinfo=None).isoformat()),
+    lambda b: b["parts"].append("part"),
+    lambda b: b["parts"].append(None),
+    lambda b: b.update(booked=301),
+    lambda b: b.update(booked=300.0),
+    lambda b: b.update(shards=0),
+    lambda b: b.update(shards=pool_budget.MAX_KEY_USAGE_SHARDS + 1),
+    lambda b: b.update(shards=10**18),
+    lambda b: b.update(at="x"),
+    lambda b: b.update(at=NOW.replace(tzinfo=None).isoformat()),
+    lambda b: b.update(at=dt.datetime.max.replace(tzinfo=dt.UTC).isoformat()),
+    lambda b: b.pop("at"),
+    lambda b: b.update(parts=[]),  # a booking whose parts were lost
 ])
-def test_a_damaged_marker_is_a_mismatch_never_a_crash(damage: dict[str, object]) -> None:
-    good = {"shard": 0, "amount": 100, "starts": {w: DAY.isoformat() for w in pool_budget.WINDOWS}}
-    for parts in ([good | damage], [good, good], ["part"], [None]):
-        booked = 100 * len(parts)
-        marker = {"workspace_id": "ws", "pool_budget": {
-            "key": "kh", "parts": parts, "booked": booked, "shards": 2}}
-        with pytest.raises(ValueError, match="Pool key hold mismatch"):
-            pool_budget.pending(marker, "ws", "kh", booked, 0)
+def test_a_damaged_marker_is_a_mismatch_never_a_crash(damage: Any) -> None:
+    marker = _booked_marker()
+    damage(marker["pool_budget"])
+    with pytest.raises(ValueError, match="Pool key hold mismatch"):
+        pool_budget.pending(marker, "ws", "kh", 300, 0)
 
 
 @pytest.mark.parametrize("budget", [
-    {"parts": [], "booked": 100, "shards": 1},  # a booking whose parts were lost
-    {"parts": [], "booked": 0, "shards": 1},
+    {"parts": [], "booked": 0, "shards": 1},  # nothing booked has no shard count
     {"parts": [], "booked": 50},
-    {"parts": [], "booked": 100.0},
     {"parts": []},
-    {"parts": [{"shard": 0, "amount": 100, "starts": {}}], "booked": 100, "shards": 0},
 ])
-def test_a_marker_that_does_not_add_up_is_a_mismatch(budget: dict[str, object]) -> None:
-    marker = {"workspace_id": "ws", "pool_budget": {"key": "kh", **budget}}
+def test_a_marker_that_booked_nothing_must_say_so_exactly(budget: dict[str, object]) -> None:
+    marker = {"workspace_id": "ws", "pool_budget": {"key": "kh", "at": NOW.isoformat(), **budget}}
     with pytest.raises(ValueError, match="Pool key hold mismatch"):
         pool_budget.pending(marker, "ws", "kh", 100, 0)
 

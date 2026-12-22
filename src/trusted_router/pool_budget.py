@@ -41,7 +41,11 @@ from trusted_router.spend_windows import (
     enforced_window_limits,
     window_floors,
 )
-from trusted_router.storage_gcp_counters import key_usage_shard_count, partition_key_limit
+from trusted_router.storage_gcp_counters import (
+    MAX_KEY_USAGE_SHARDS,
+    key_usage_shard_count,
+    partition_key_limit,
+)
 from trusted_router.storage_key_patch import has_spend_limit
 from trusted_router.storage_models import ApiKey
 
@@ -195,7 +199,11 @@ def reserve(
     for row in rows:
         for name, (start, _used) in row.windows.items():
             # Booked only into a period the release can recognise (_parts).
-            if start is not None and (window_floors(start)[name] != start or start > latest[name]):
+            if start is not None and (
+                window_floors(start)[name] != start
+                or getattr(start, "nanosecond", 0) % 1000  # which no comparison sees
+                or start > latest[name]
+            ):
                 logger.error(
                     "pool_budget.window_start_unexpected key_hash=%s shard=%d window=%s",
                     key_hash, row.shard, name,
@@ -253,7 +261,7 @@ def _parts(budget: dict[str, Any], amount: int) -> list[tuple[int, int, dict[str
             raise ValueError("bad budget")
         if booked:
             shard_count = budget["shards"]
-            if type(shard_count) is not int or shard_count < 1:
+            if type(shard_count) is not int or not 1 <= shard_count <= MAX_KEY_USAGE_SHARDS:
                 raise ValueError("bad shard count")
         elif raw or "shards" in budget:
             raise ValueError("parts without a booking")
@@ -283,7 +291,7 @@ def _parts(budget: dict[str, Any], amount: int) -> list[tuple[int, int, dict[str
                 ):
                     raise ValueError("bad window start")
             parsed.append((shard, held, {name: start.astimezone(UTC) for name, start in when.items()}))
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
         raise ValueError("Pool key hold mismatch") from exc
     shards = [shard for shard, _held, _starts in parsed]
     if sum(held for _shard, held, _starts in parsed) != booked or len(set(shards)) != len(shards):
@@ -325,14 +333,15 @@ def settle_shards(
     when there is nothing to refund.
 
     A deleted key's rows are gone with it, unless the backend keeps them
-    (``rows_outlive_key``, Spanner): then the shards the key had when the
-    order was booked are read, and whichever still exist get the refund.
+    (``rows_outlive_key``, Spanner): then every shard a key may have is
+    read (a reshard may have changed its count since the order was booked),
+    and whichever still exist get the refund.
     """
     if not budget["parts"] or actual == amount:
         return []
     if key is None:
         if rows_outlive_key:
-            return list(range(int(budget["shards"])))
+            return list(range(MAX_KEY_USAGE_SHARDS))
         logger.info("pool_budget.key_gone key_hash=%s", budget.get("key"))
         return []
     try:

@@ -25,6 +25,7 @@ from tests.test_token_auction_ledger import (
 )
 from trusted_router.storage import InMemoryStore
 from trusted_router.storage_models import ApiKey
+from trusted_router.token_auction import book as book_mod
 from trusted_router.token_auction.book import (
     MAX_ORDER_ID_BYTES,
     AuctionBook,
@@ -125,7 +126,7 @@ def _place(book: AuctionBook, order_id: str, ws: str, key: ApiKey, hold: int, **
         quantity=kw.pop("quantity", 1),
         hold_microdollars=hold,
         lifetime_seconds=3600,
-        api_key_hash=key.hash,
+        api_key_hash=kw.pop("api_key_hash", key.hash),
         **kw,
     )
 
@@ -224,6 +225,33 @@ def test_release_names_follow_the_hold(env: LedgerEnv) -> None:
     off.cancel_order("ord-m")
     names = [r.idempotency_key for r in off.list_order_outbox("ord-m")]
     assert names == [key_hold_idempotency_key("ord-m"), key_release_idempotency_key("ord-m")]
+
+
+def test_a_book_predating_key_holds_cannot_release_a_keyed_order(
+    env: LedgerEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The exchange database refuses a release:<order_id> for an order held
+    against its key, so a book that predates key holds fails its cancel
+    instead of writing a release that would skip the key side."""
+    store = InMemoryStore()
+    ws, key = _buyer(store, limit_microdollars=100_000)
+    book = AuctionBook(env.pool, key_budgets=True)
+    _setup_grade_and_offer(book)
+    _place(book, "ord-old", ws, key, 10_000)
+    assert AuctionLedgerWorker(book, StoreAuctionLedger(store)).drain().hold.applied == 1
+    monkeypatch.setattr(book_mod, "_RELEASE_NAME_SQL", "'release:' || {oid}")
+    with pytest.raises(psycopg.errors.CheckViolation, match="key-release"):
+        book.cancel_order("ord-old")
+    assert [r.idempotency_key for r in book.list_order_outbox("ord-old")] == [
+        key_hold_idempotency_key("ord-old")
+    ]
+    # A plain order's release keeps its plain name.
+    _place(book, "ord-plain-old", ws, key, 10_000, api_key_hash="")
+    book.cancel_order("ord-plain-old")
+    monkeypatch.undo()
+    # The order is released properly once the book knows key holds.
+    book.cancel_order("ord-old")
+    assert book.list_order_outbox("ord-old")[1].idempotency_key == key_release_idempotency_key("ord-old")
 
 
 def test_the_longest_order_id_closes_its_key_hold(env: LedgerEnv) -> None:
