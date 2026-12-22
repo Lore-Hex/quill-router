@@ -140,6 +140,9 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
         "--end 2026-12-29T10:30:00Z --comparison hb-comparison.json",
         "lease_commit_version",
         "holds_listed_seq",
+        "boundary_seq",
+        "gap_seq",
+        "drain_auth_count",
         "holds_listed_seq IS NULL",
         "payload_lease_mark",
         "idempotency_key",
@@ -149,6 +152,8 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
         "winner_count",
         "p.pack",
         "drain_reap",
+        "drain_auth",
+        "undecided drain terminal",
         "any reap rows in `tr_lease_drain`",
         "all `kind = 'reap'` drain rows",
         "snapshot_owner_seq = 0",
@@ -180,6 +185,13 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
     assert "holds_listed_seq" in spanner_blocks[1]
     assert "l.holds_listed_seq" in spanner_blocks[1]
     assert "CAST(NULL AS INT64) AS holds_listed_seq" in spanner_blocks[1]
+    assert "l.boundary_seq" in spanner_blocks[1]
+    assert "l.gap_seq" in spanner_blocks[1]
+    assert "CAST(NULL AS INT64) AS boundary_seq" in spanner_blocks[1]
+    assert "CAST(NULL AS INT64) AS gap_seq" in spanner_blocks[1]
+    assert "COUNT(DISTINCT d2.authorization_id)" in spanner_blocks[1]
+    assert "AS drain_auth_count" in spanner_blocks[1]
+    assert "'drain_auth' AS row_kind" in spanner_blocks[1]
     assert "LEFT JOIN tr_lease_winners p" in spanner_blocks[1]
     assert "JOIN tr_lease_drain d" in spanner_blocks[1]
     assert "WHERE d.kind = 'reap'" in spanner_blocks[1]

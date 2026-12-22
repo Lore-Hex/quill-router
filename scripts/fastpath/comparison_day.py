@@ -230,20 +230,57 @@ def milliseconds(text: str) -> int:
     return (at - EPOCH) // dt.timedelta(milliseconds=1)
 
 
+_RFC3339_TIME = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})"
+    r"(?:\.([0-9]{1,9}))?(Z|([+-])([0-9]{2}):([0-9]{2}))"
+)
+
+
+def parse_rfc3339(text: str) -> tuple[dt.datetime, int] | None:
+    """Parse an ASCII RFC 3339 timestamp with Z or [+-]HH:MM into UTC
+    (whole second, nanoseconds)."""
+    match = _RFC3339_TIME.fullmatch(text)
+    if match is None:
+        return None
+    year, month, day, hour, minute, second, frac, zone, sign, tz_h, tz_m = match.groups()
+    try:
+        local = dt.datetime(int(year), int(month), int(day), int(hour), int(minute), int(second))
+    except ValueError:
+        return None
+    if zone == "Z":
+        offset_seconds = 0
+    else:
+        hh, mm = int(tz_h), int(tz_m)
+        if hh > 23 or mm > 59:
+            return None
+        offset_seconds = (hh * 60 + mm) * 60
+        if sign == "-":
+            offset_seconds = -offset_seconds
+    try:
+        utc_second = (local - dt.timedelta(seconds=offset_seconds)).replace(tzinfo=dt.UTC)
+    except OverflowError:
+        return None
+    return utc_second, int(f"{frac or '':0<9}")
+
+
+def parse_boundary_utc(text: str) -> tuple[dt.datetime, int]:
+    """Parse a window boundary timestamp into UTC (whole second, nanoseconds),
+    refusing precision finer than whole milliseconds."""
+    parsed = parse_rfc3339(text)
+    if parsed is None:
+        raise ValueError(f"not an RFC 3339 time: {text!r}")
+    if parsed[1] % 1_000_000 != 0:
+        raise ValueError(BOUNDARY_PRECISION_ERROR)
+    return parsed
+
+
 def boundary_milliseconds(text: str) -> int:
     """Parse a window boundary timestamp, refusing precision finer than whole milliseconds."""
     try:
-        at = dt.datetime.fromisoformat(text)
+        sec, nanos = parse_boundary_utc(text)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"not an RFC 3339 time: {text!r}") from exc
-    if at.tzinfo is None:
-        raise argparse.ArgumentTypeError("a time needs its zone")
-    if (
-        (at - EPOCH) % dt.timedelta(milliseconds=1) != dt.timedelta(0)
-        or any(any(ch != "0" for ch in match.group(1)[3:]) for match in re.finditer(r"[.,](\d+)", text))
-    ):
-        raise argparse.ArgumentTypeError(BOUNDARY_PRECISION_ERROR)
-    return (at - EPOCH) // dt.timedelta(milliseconds=1)
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    return ((sec - EPOCH) // dt.timedelta(seconds=1)) * 1000 + nanos // 1_000_000
 
 
 def non_negative_int(text: str) -> int:

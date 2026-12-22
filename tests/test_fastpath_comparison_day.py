@@ -2931,5 +2931,23 @@ def test_boundary_precision_finer_than_milliseconds_is_refused(
 
     assert comparison_day.boundary_milliseconds("2026-12-28T16:30:00.123Z") == comparison_day.milliseconds("2026-12-28T16:30:00.123Z")
     assert comparison_day.boundary_milliseconds("2026-12-28T16:30:00.123000Z") == comparison_day.milliseconds("2026-12-28T16:30:00.123Z")
+    assert comparison_day.boundary_milliseconds("2026-12-28T16:30:00.123000000Z") == comparison_day.milliseconds("2026-12-28T16:30:00.123Z")
     assert comparison_day.boundary_milliseconds("2026-12-28T16:30:00Z") == comparison_day.milliseconds("2026-12-28T16:30:00Z")
     assert comparison_day.milliseconds("2026-12-28T16:30:00.123456Z") == comparison_day.milliseconds("2026-12-28T16:30:00.123Z")
+
+    for bad_syntax in (
+        "2026-12-28T16:30:00.1230000000Z",
+        "2026-12-28 16:30:00Z",
+        "2026-12-28t16:30:00Z",
+        "2026-12-28T16:30:00z",
+        "2026-12-28T16:30:00,123Z",
+        "2026-12-28T16:30Z",
+    ):
+        with pytest.raises(SystemExit) as exc:
+            comparison_day.main([
+                "--of", "heartbeat", "--size",
+                "--start", "2026-12-28T10:30:00Z", "--end", bad_syntax,
+                "--served", str(served_path), str(log_path),
+            ])
+        assert exc.value.code == 2
+        assert "not an RFC 3339 time" in capsys.readouterr().err
