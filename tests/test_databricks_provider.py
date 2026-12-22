@@ -19,9 +19,14 @@ from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.providers import OPENAI_COMPATIBLE_PROVIDERS, ProviderClient
 from trusted_router.services.inference_errors import default_provider_secret_ref
 
+FAST_1214 = "deepseek/deepseek-v4.1-flash-1214-fast"
+FAST_ENDPOINT = "databricks-deepseek-v4-1-flash-1214-fast"
+
 
 def _pricing_html() -> str:
     rows = {
+        "DeepSeek V4.1 Flash (1214)": ("3.571", "14.286", "0.071"),
+        "DeepSeek V4.1 Flash (1214) Fast": ("7.143", "28.571", "0.143"),
         "Kimi K3": ("42.857", "214.286", "4.286"),
         "GLM-5.2": ("20", "62.857", "3.714"),
         "Inkling": ("14.286", "57.857", "2.429"),
@@ -80,6 +85,12 @@ def test_databricks_parser_converts_official_dbu_rates_exactly(
     )
 
     assert set(prices) == set(databricks.EXPECTED_MODELS)
+    fast = prices[FAST_1214].tiers[0]
+    assert (fast.prompt_micro_per_m, fast.completion_micro_per_m, fast.prompt_cached_micro_per_m) == (
+        500_000, 2_000_000, 10_000,
+    )
+    assert discovered[FAST_1214]["upstream_id"] == FAST_ENDPOINT
+    assert discovered[FAST_1214]["context_length"] == 1_048_576
     assert prices["moonshotai/kimi-k3"].prompt_micro_per_m == 3_000_000
     assert prices["moonshotai/kimi-k3"].completion_micro_per_m == 15_000_000
     assert prices["moonshotai/kimi-k3"].tiers[0].prompt_cached_micro_per_m == 300_000
@@ -101,6 +112,18 @@ def test_databricks_parser_converts_official_dbu_rates_exactly(
     assert discovered["z-ai/glm-5.2"]["account_rate_limit_request"] == expected_request
     assert discovered["thinkingmachines/inkling"]["account_rate_limit_request"] == expected_request
     assert "account_rate_limit_request" not in discovered["openai/gpt-oss-120b"]
+
+
+def test_databricks_fast_requires_its_own_endpoint_and_price() -> None:
+    supported = _supported_models_html()
+    pricing = _pricing_html()
+    for rates, docs in [
+        (pricing, supported.replace(FAST_ENDPOINT, "databricks-deepseek-v4-1-flash-1214")),
+        (pricing, supported.replace(FAST_ENDPOINT, FAST_ENDPOINT + "-preview")),
+        (pricing.replace("DeepSeek V4.1 Flash (1214) Fast", "Other model"), supported),
+    ]:
+        prices, discovered = databricks._parse_catalog(rates, docs)
+        assert FAST_1214 not in prices and FAST_1214 not in discovered
 
 
 def test_databricks_parser_prunes_route_when_documented_endpoint_disappears() -> None:
@@ -126,7 +149,7 @@ def test_databricks_reads_only_the_standard_pay_per_token_table(
     monkeypatch.delenv("DATABRICKS_DBU_USD", raising=False)
     supported = _supported_models_html().replace("databricks-inkling", "")
     prices, _ = databricks._parse_catalog(DATABRICKS_PRICING_2026_11_07, supported)
-    assert set(prices) == set(databricks.EXPECTED_MODELS) - {"thinkingmachines/inkling"}
+    assert set(prices) == set(databricks.EXPECTED_MODELS) - {"thinkingmachines/inkling", FAST_1214}
     kimi = prices["moonshotai/kimi-k3"].tiers[0]  # not the Priority row (75 DBU)
     assert (kimi.prompt_micro_per_m, kimi.completion_micro_per_m, kimi.prompt_cached_micro_per_m) == (
         3_000_000, 15_000_000, 300_000,
@@ -300,7 +323,7 @@ def test_databricks_fetch_runs_private_canary_when_pair_is_configured(
 
     routed = {
         model_id for model_id in databricks.EXPECTED_MODELS
-        if databricks.UPSTREAM_ID_MAP[model_id] not in {"databricks-kimi-k3", "databricks-inkling"}
+        if databricks.UPSTREAM_ID_MAP[model_id] not in {"databricks-kimi-k3", "databricks-inkling", FAST_ENDPOINT}
     }
     assert len(routed) == 9
     assert calls == [
@@ -455,26 +478,31 @@ KIMI_K3 = "moonshotai/kimi-k3"
 CONTROL = "openai/gpt-oss-120b"
 
 
-def test_databricks_kimi_k3_is_held_for_disabled_account_access() -> None:
-    # Since 2026-11-13 every configured-route probe fails; on 2026-11-23 the
-    # provider said access to this model is disabled for the workspace
-    # (Sentry QUILL-ROUTER-GK). Only this route is refused; the others serve.
-    assert databricks._OPERATOR_HOLD_REASONS == {KIMI_K3: "provider-access-unavailable"}
+def test_databricks_routes_held_for_disabled_account_access() -> None:
+    assert databricks._OPERATOR_HOLD_REASONS == {
+        KIMI_K3: "provider-access-unavailable",
+        FAST_1214: "provider-access-unavailable",
+    }
     committed = {
         row["id"]: row
         for row in json.loads(databricks.MANIFEST_PATH.read_text(encoding="utf-8"))["models"]
     }
-    assert committed[KIMI_K3]["routable"] is False
-    assert committed[KIMI_K3]["routable_reason"] == "provider-access-unavailable"
+    assert committed[FAST_1214]["upstream_id"] == FAST_ENDPOINT
+    for model_id in (KIMI_K3, FAST_1214):
+        assert committed[model_id]["routable"] is False
+        assert committed[model_id]["routable_reason"] == "provider-access-unavailable"
     # The control serves, unless the refresh itself holds it as unserved.
     control_held = row_taken_down_by_refresh(committed[CONTROL])
     assert committed[CONTROL].get("routable") is not False or control_held
     built = catalog_vehicles.registry_endpoints()
     assert f"{KIMI_K3}@databricks/prepaid" not in built
+    assert f"{FAST_1214}@databricks/prepaid" not in built
     assert (f"{CONTROL}@databricks/prepaid" in built) is not control_held
 
 
-def test_databricks_kimi_k3_hold_survives_refresh_and_passing_canary(
+@pytest.mark.parametrize("held_id", [KIMI_K3, FAST_1214])
+def test_databricks_hold_survives_refresh_and_passing_canary(
+    held_id: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -483,12 +511,12 @@ def test_databricks_kimi_k3_hold_survives_refresh_and_passing_canary(
     manifest_path = tmp_path / "databricks.json"
     raw = json.loads(databricks.MANIFEST_PATH.read_text(encoding="utf-8"))
     for row in raw["models"]:
-        if row["id"] == KIMI_K3:
+        if row["id"] == held_id:
             row["routable"] = True
             row.pop("routable_reason", None)
     manifest_path.write_text(json.dumps(raw), encoding="utf-8")
     prices, discovered = databricks._parse_catalog(_pricing_html(), _supported_models_html())
-    assert discovered[KIMI_K3]["routable"] is True
+    assert discovered[held_id]["routable"] is True
     monkeypatch.setattr(databricks, "MANIFEST_PATH", manifest_path)
     monkeypatch.setattr(databricks, "_DISCOVERED_MANIFEST_ROWS", discovered)
     monkeypatch.setattr(databricks, "_LIVE_CANARY_CHECKED_MODEL_IDS", set(discovered))
@@ -505,14 +533,16 @@ def test_databricks_kimi_k3_hold_survives_refresh_and_passing_canary(
     by_id = {
         row["id"]: row for row in json.loads(manifest_path.read_text(encoding="utf-8"))["models"]
     }
-    assert by_id[KIMI_K3]["routable"] is False
-    assert by_id[KIMI_K3]["routable_reason"] == "provider-access-unavailable"
+    assert by_id[held_id]["routable"] is False
+    assert by_id[held_id]["routable_reason"] == "provider-access-unavailable"
     # The control carries no hold, unless the refresh's own unserved-route
     # hold was on the committed row this test starts from.
     assert "routable_reason" not in by_id[CONTROL] or row_taken_down_by_refresh(by_id[CONTROL])
 
 
-def test_databricks_kimi_k3_hold_stays_out_of_price_index_and_snapshot(
+@pytest.mark.parametrize("held_id", [KIMI_K3, FAST_1214])
+def test_databricks_hold_stays_out_of_price_index_and_snapshot(
+    held_id: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class FakeResponse:
@@ -545,19 +575,26 @@ def test_databricks_kimi_k3_hold_stays_out_of_price_index_and_snapshot(
 
     result = databricks.fetch()
 
-    assert KIMI_K3 in result.prices
+    assert held_id in result.prices
     assert result.price_index_model_ids is not None
-    assert KIMI_K3 not in result.price_index_model_ids
+    assert held_id not in result.price_index_model_ids
     assert CONTROL in result.price_index_model_ids
     # The hourly refresh drops held rows from snapshot endpoints (#2777).
-    assert KIMI_K3 in refresh._manifest_held_routes()["databricks"]
+    assert held_id in refresh._manifest_held_routes()["databricks"]
     snapshot = json.loads(
         (databricks.MANIFEST_PATH.parents[1] / "openrouter_snapshot.json").read_text(
             encoding="utf-8"
         )
     )
-    kimi = next(model for model in snapshot["models"] if model["id"] == KIMI_K3)
-    assert all(e.get("tr_provider_slug") != "databricks" for e in kimi["endpoints"])
+    # Fast is registered through provider manifests, not necessarily the snapshot.
+    matches = [row for row in snapshot["models"] if row["id"] == held_id]
+    if held_id == KIMI_K3:
+        assert matches
+    assert all(
+        endpoint.get("tr_provider_slug") != "databricks"
+        for model in matches
+        for endpoint in model["endpoints"]
+    )
 
 
 def test_provider_client_requires_workspace_host() -> None:

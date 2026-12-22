@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from html.parser import HTMLParser
 from pathlib import Path
@@ -57,6 +58,14 @@ DEFAULT_DBU_USD = Decimal("0.07")
 # Price-page label -> canonical model metadata. Endpoint names are checked
 # against Databricks' live supported-model documentation on every refresh.
 MODEL_CONFIG: dict[str, dict[str, Any]] = {
+    "DeepSeek V4.1 Flash (1214) Fast": {
+        "id": "deepseek/deepseek-v4.1-flash-1214-fast",
+        "upstream_id": "databricks-deepseek-v4-1-flash-1214-fast",
+        "display_name": "DeepSeek V4.1 Flash 1214 Fast",
+        "context_length": 1_048_576,
+        "input_modalities": ["text", "image"],
+        "features": ["chat", "completion", "reasoning", "prompt_caching"],
+    },
     "Kimi K3": {
         "id": "moonshotai/kimi-k3",
         "upstream_id": "databricks-kimi-k3",
@@ -169,6 +178,9 @@ _TIER_2_RATE_LIMIT_REQUEST = {
 # the entry (and regenerate the manifest) only after access is restored and a
 # paid-path canary on the operator account succeeds.
 _OPERATOR_HOLD_REASONS: dict[str, str] = {
+    # Unity discovery is global. Require workspace inference and a verified
+    # gateway mapping for the Fast service before releasing this hold.
+    "deepseek/deepseek-v4.1-flash-1214-fast": "provider-access-unavailable",
     # 2026-11-13 onward: every configured-route probe of databricks-kimi-k3
     # fails (Sentry QUILL-ROUTER-GK). As of 2026-11-23 the provider says
     # "PERMISSION_DENIED: Access to this model is disabled for your
@@ -303,7 +315,7 @@ def _parse_catalog(
     discovered: dict[str, dict[str, Any]] = {}
     for label, config in MODEL_CONFIG.items():
         endpoint = str(config["upstream_id"])
-        if endpoint not in supported_models_html:
+        if not re.search(rf"(?<![\w.-]){re.escape(endpoint)}(?![\w.-])", supported_models_html):
             continue
         source = price_rows.get(label)
         if source is None or len(source) < 3:
