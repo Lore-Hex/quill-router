@@ -2082,6 +2082,9 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         return HTMLResponse(public_app_profile_html(settings, profile, snapshot))
 
     @public_html_route("/encrypted-ai")
+    def encrypted_ai(request: Request) -> str:
+        return app_rankings(request)
+
     @public_html_route("/encrypted-ai/models")
     @public_html_route("/app-rankings")
     @public_html_route("/app-rankings/models")
