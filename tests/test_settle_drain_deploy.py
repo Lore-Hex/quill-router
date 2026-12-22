@@ -228,10 +228,23 @@ def test_worker_plan_rejects_a_switch_it_cannot_read(name, entry):
         worker_plan(revision)
 
 
+_RUNNING = {"headSha": "a" * 40, "status": "in_progress", "conclusion": None, "event": "workflow_dispatch", "attempt": 1}
+# Runs above the commit's push run. Only ci_rerun deploys: a first attempt
+# still running has no result yet, so the push run below it decides.
+CI_RERUNS = {
+    "ci_rerun": [_RUNNING],
+    "ci_rerun_failed": [_RUNNING],  # the push run below it failed
+    "ci_rerun_after_failure": [_RUNNING, {**_RUNNING, "status": "completed", "conclusion": "failure"}],
+    "ci_retry": [{**_RUNNING, "attempt": 2}],  # hides the result of its first attempt
+    "ci_no_attempt": [{k: v for k, v in _RUNNING.items() if k != "attempt"}],
+    "ci_no_status": [{**{k: v for k, v in _RUNNING.items() if k != "status"}, "conclusion": "failure"}],
+}
+
+
 @pytest.mark.parametrize("hotfix", [None, "false", "true"])
 @pytest.mark.parametrize("failure,network,subnet", [
     ("", None, None), ("", "worker-network", "worker-subnet"), ("", "", ""),
-    *((failure, None, None) for failure in ("ci", "ci_pending", "ci_pull_request", "ci_rerun", "ci_rerun_failed", "bake", "mutex", "held", "public", "enabled_worker", "idle", "missing_mutex", "wrong_cloud", "held_region", "other_region", "lost_value", "lost_bool")),
+    *((failure, None, None) for failure in ("ci", "ci_pending", "ci_pull_request", *CI_RERUNS, "bake", "mutex", "held", "public", "enabled_worker", "idle", "missing_mutex", "wrong_cloud", "held_region", "other_region", "lost_value", "lost_bool")),
 ])
 def test_deploy_executes_gates_and_worker_only_commands(tmp_path, monkeypatch, failure, network, subnet, hotfix):
     harness = DeployScriptHarness(tmp_path)
@@ -272,13 +285,10 @@ def test_deploy_executes_gates_and_worker_only_commands(tmp_path, monkeypatch, f
         (r"run services list ", json.dumps([{"metadata": {"name": "trusted-router-settle-drain"}}]) if failure == "enabled_worker" else "[]"),
         # ci_pull_request: the newest run for the commit is a green pull_request
         # run, and the push run below it failed; only the push run counts.
-        # ci_rerun: CI dispatched again for the commit is still running above
-        # the push run; only a finished run counts.
         (r"gh run list ", json.dumps(
             ([{"headSha": "a" * 40, "status": "completed", "conclusion": "success", "event": "pull_request"}]
              if failure == "ci_pull_request" else [])
-            + ([{"headSha": "a" * 40, "status": "in_progress", "conclusion": None, "event": "workflow_dispatch"}]
-               if failure in {"ci_rerun", "ci_rerun_failed"} else [])
+            + CI_RERUNS.get(failure, [])
             + [{"headSha": "a" * 40, "status": "in_progress" if failure == "ci_pending" else "completed",
                 "conclusion": None if failure == "ci_pending" else (
                     "failure" if failure in {"ci", "ci_pull_request", "ci_rerun_failed"} else "success"),
@@ -303,7 +313,7 @@ def test_deploy_executes_gates_and_worker_only_commands(tmp_path, monkeypatch, f
         assert not run.calls, summarise(run)
         return
     if failure in {"bake", "mutex", "public", "missing_mutex", "wrong_cloud", "lost_value", "lost_bool"} or (
-        failure in {"ci", "ci_pending", "ci_pull_request", "ci_rerun_failed"} and hotfix != "true"
+        failure in {"ci", "ci_pending", "ci_pull_request", *CI_RERUNS} - {"ci_rerun"} and hotfix != "true"
     ):
         assert run.returncode != 0, summarise(run)
         # What is checked of the worker after it is deployed fails the deploy:

@@ -36,18 +36,22 @@ SOURCE_REVISION="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["env"
 if [ "$HOTFIX" = true ]; then
   echo "::warning::HOTFIX MODE — skipping the CI-green gate."
 else
-  # The newest finished push or dispatch run: a pull_request run checks a
-  # merge commit and skips the jobs its pull request did not change, and CI
-  # dispatched again for this commit while the rollout ran (it starts an hour
-  # after the release's own CI gate) is still running.
-  CI_RUNS="$(gh run list --repo Lore-Hex/quill-router --workflow ci.yml \
-    --commit "$SOURCE_REVISION" --json headSha,status,conclusion,event)"
+  # The newest push or dispatch run decides: a pull_request run checks a
+  # merge commit and skips the jobs its pull request did not change. This
+  # check runs an hour after the release's own CI gate, so a first attempt
+  # still running (CI dispatched again for this commit meanwhile) has no
+  # result yet and is passed over. A re-run still running hides the result
+  # of the attempt before it, and anything else unfinished or unreadable
+  # refuses.
+  CI_RUNS="$(gh run list --repo Lore-Hex/quill-router --workflow ci.yml --limit 50 \
+    --commit "$SOURCE_REVISION" --json headSha,status,conclusion,event,attempt)"
   python3 -c '
 import json,sys
 runs=[run for run in json.load(sys.stdin) if run.get("event") in ("push", "workflow_dispatch")]
-runs=[run for run in runs if run.get("status")=="completed"]
+unfinished=("requested", "queued", "pending", "waiting", "in_progress")
+runs=[run for run in runs if not (run.get("status") in unfinished and run.get("attempt")==1)]
 assert runs and runs[0]["headSha"]==sys.argv[1]
-assert runs[0]["conclusion"]=="success"
+assert runs[0]["status"]=="completed" and runs[0]["conclusion"]=="success"
 ' "$SOURCE_REVISION" <<<"$CI_RUNS"
 fi
 # Revision overlap is safe under the existing row/reservation and publisher
