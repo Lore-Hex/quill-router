@@ -1019,7 +1019,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Does abliterated DeepSeek connect directly to my SIEM or run security tools?",
              "The Maple route accepts text through Chat Completions; it does not advertise tool calling. Your application can supply selected, sanitized SIEM alerts or code excerpts and collect the response. Keep execution and approval in your own security workflow."),
             ("Which abliterated DeepSeek model is this?",
-             "The model ID is dealignai/deepseek-v4.1-flash-1017-uncensored. It is a third-party checkpoint by dealignai, distinct from stock DeepSeek and from the separately named Abliteration provider's models."),
+             "The model ID is benthecarman/deepseek-v4.1-flash-1214-uncensored. It is a third-party checkpoint by benthecarman, distinct from stock DeepSeek and from the separately named Abliteration provider's models."),
             ("Is abliterated DeepSeek the same as stock DeepSeek?",
              "No. The publisher describes a weight-level edit to refusal behavior, not a system-prompt wrapper. Evaluate the modified checkpoint separately for your own tasks; lower refusal rates do not prove better accuracy."),
             ("Which API features can I use?",

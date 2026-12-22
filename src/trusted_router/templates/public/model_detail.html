@@ -50,14 +50,14 @@
   {% endif %}
   {% if model.id == 'abliteration/abliterated-model-large-flash' %}
   <p class="md-note"><strong>What is Abliterated Large Flash?</strong> Abliteration's chat model is available through the OpenAI-compatible API with the exact ID <code>abliteration/abliterated-model-large-flash</code>. Evaluate it for document analysis, drafting and analyst-assisted security reviews using your own representative tasks; the model name alone does not establish accuracy or a DeepSeek base model.</p>
-  <p class="md-note">Check the current context limit, supported features and provider retention policy below, then compare {{ optional_link(model.performance_href, "measured Large Flash latency and availability") }}. Looking for the separate dealignai checkpoint served by Maple? See <a href="/abliterated-deepseek">abliterated DeepSeek for cyberdefense</a>.</p>
+  <p class="md-note">Check the current context limit, supported features and provider retention policy below, then compare {{ optional_link(model.performance_href, "measured Large Flash latency and availability") }}. Looking for the separate 1214 checkpoint served by Maple? See <a href="/abliterated-deepseek">abliterated DeepSeek for cyberdefense</a>.</p>
   {% endif %}
   {% if model.id == 'dealignai/deepseek-v4.1-flash-1017-uncensored' %}
   <p class="md-note"><strong>Is the FP8 model free?</strong> FP8 describes weight precision. Use <code>{{ model.id }}</code> as shown, without a <code>:free</code> suffix. Starter credit pays for usage at the listed rates. <a href="/uncensored-ai-models">Compare uncensored models</a>.</p>
   <p class="md-note"><strong>Abliterated DeepSeek.</strong> A separate checkpoint by dealignai, not stock DeepSeek or a system-prompt wrapper. <a href="/abliterated-deepseek">Explore uncensored DeepSeek cyberdefense prompts and the Confidential API</a>.</p>
   {% endif %}
   {% if model.id == 'deepseek/deepseek-v4-1-flash-1017-uncensored' %}
-  <p class="md-note">Match the publisher prefix as well as the date. The <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">dealignai release</a> uses a separate ID. For the undated ID, see <a href="/models/deepseek/deepseek-v4-1-flash-uncensored">DeepSeek V4.1 Flash Uncensored</a>.</p>
+  <p class="md-note">Match the publisher prefix as well as the date. The <a href="/models/benthecarman/deepseek-v4.1-flash-1214-uncensored">1214 Maple release</a> uses a separate ID. For the undated ID, see <a href="/models/deepseek/deepseek-v4-1-flash-uncensored">DeepSeek V4.1 Flash Uncensored</a>.</p>
   {% elif model.id == 'deepseek/deepseek-v4-1-flash-uncensored' %}
   <p class="md-note">Matching a request that specifies 1017? Use the <a href="/models/deepseek/deepseek-v4-1-flash-1017-uncensored">dated DeepSeek V4.1 Flash 1017 Uncensored listing</a>.</p>
   {% endif %}
@@ -491,7 +491,7 @@ print(response.choices[0].message.content)
   {% endif %}
 </section>
 
-{% if model.id == 'dealignai/deepseek-v4.1-flash-1017-uncensored' and model.providers|selectattr('slug', 'equalto', 'maple')|selectattr('confidential_available')|list %}
+{% if model.id == 'benthecarman/deepseek-v4.1-flash-1214-uncensored' and model.providers|selectattr('slug', 'equalto', 'maple')|selectattr('confidential_available')|list %}
 <div class="md-section md-legacy">{% include "public/_maple_api.html" %}
 {% include "public/_app_security_guides.html" %}</div>
 {% endif %}

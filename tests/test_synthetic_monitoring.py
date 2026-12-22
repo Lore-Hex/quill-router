@@ -5431,6 +5431,24 @@ def _route_health_sample(
     )
 
 
+def test_maple_health_only_alerts_for_the_current_flash_checkpoint() -> None:
+    from trusted_router.provider_contracts import MAPLE_MODEL_ID, MAPLE_UNCENSORED_1214_MODEL_ID
+
+    # Stored failures outlive a delisting. Evaluate the actual probe rotation.
+    samples = [
+        _route_health_sample(
+            f"{model}-{i}", provider="maple", model=model, status="error",
+            age_hours=i, error_type="provider_error", error_status=502,
+        )
+        for model in (MAPLE_MODEL_ID, MAPLE_UNCENSORED_1214_MODEL_ID)
+        for i in range(6)
+    ]
+    flags = evaluate_route_health(_RouteHealthStore(samples))  # type: ignore[arg-type]
+    assert [(f.provider, f.model, f.kind, f.newest_error_status) for f in flags] == [
+        ("maple", MAPLE_UNCENSORED_1214_MODEL_ID, "availability", 502),
+    ]
+
+
 @pytest.mark.parametrize("error_status", [429, 502, 503, 504, None])
 def test_route_health_reports_sustained_unavailability_not_recovered_outages(
     error_status: int | None,
