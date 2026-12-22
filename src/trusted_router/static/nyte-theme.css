@@ -2417,25 +2417,18 @@
   line-height: 1.3;
 }
 
-/* Where the opening block is two columns, its side box is a sidebar and
-   keeps its small heading. Below that it stacks and takes the section size. */
-@media (min-width: 1041px) {
-  :root #main.guide-page > .marketing-split > .panel > .panel-head h2 {
-    font-size: 18px;
-    line-height: 1.2;
-  }
+/* The opening block's two boxes are styled alike: same heading size and the
+   same inset as every other box, side by side or stacked. */
+:root #main.guide-page > .marketing-split > .panel > .panel-head {
+  padding: 28px 28px 0;
 }
 
-/* Where the opening block stacks, its two boxes use the same inset as every
-   other box, so all text starts at one left edge. */
-@media (max-width: 1040px) {
-  :root #main.guide-page > .marketing-split > .panel > .panel-head {
-    padding: 28px 28px 0;
-  }
+:root #main.guide-page > .marketing-split > .panel > .panel-body {
+  padding: 20px 28px 28px;
+}
 
-  :root #main.guide-page > .marketing-split > .panel > .panel-body {
-    padding: 20px 28px 28px;
-  }
+:root #main.guide-page > .marketing-split > .marketing-copy > h2:first-child {
+  margin-top: 0;
 }
 
 @media (max-width: 760px) {
@@ -2476,14 +2469,14 @@
   }
 }
 
-/* The card group: each card opens with its heading; the small labels above
-   (Evaluate, Verify, Explore) are not shown. */
+/* Card labels start at the same left edge as the card's heading and copy. */
 :root #main.guide-page > .marketing-grid .card-label {
-  display: none;
+  padding-left: 0;
+  padding-right: 0;
 }
 
 :root #main.guide-page > .marketing-grid > .marketing-card > .card-label + h3 {
-  margin-top: 0;
+  margin-top: 8px;
 }
 
 /* Live catalog table where it stacks (guide pages and /openrouter-alternative). One privacy chip per row, the strongest
