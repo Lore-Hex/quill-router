@@ -1948,6 +1948,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def seo_gemini_flash_alternative() -> str:
         return public_page_html(settings, "gemini-flash-alternative")
 
+    @public_html_route("/ultra-low-latency-llm-api")
+    def seo_ultra_low_latency() -> str:
+        return public_page_html(settings, "ultra-low-latency-llm-api")
+
     @public_html_route("/llm-provider-latency-benchmarks")
     def seo_llm_provider_latency_benchmarks() -> str:
         return public_page_html(settings, "llm-provider-latency-benchmarks")
