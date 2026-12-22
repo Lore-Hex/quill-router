@@ -346,6 +346,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/rankings",
     "/index",
     "/leaderboard",
+    "/leaderboard/ultrafast",
     "/leaderboard/video",
     "/status",
     "/security",
@@ -5592,6 +5593,34 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
     )
 
 
+def public_ultrafast_html(settings: Settings) -> str:
+    from trusted_router.synthetic.long_output import published_results
+
+    path = "/leaderboard/ultrafast"
+    url = f"https://{settings.trusted_domain}{path}"
+    description = (
+        "Compare long-output LLM speed across 20 model and provider routes. "
+        "Two streaming tests per route targeted 10,000 output tokens with a 15,000-token limit."
+    )
+    return _env().get_template("public/ultrafast.html").render(
+        api_base_url=settings.api_base_url, site_url=url,
+        title="Ultrafast LLM benchmark: 10K output tokens | TrustedRouter",
+        heading="Long-output LLM speed", description=description,
+        page_kind="ultrafast-leaderboard", rows=published_results(),
+        json_ld_blob=_json_ld_graph(
+            settings,
+            _breadcrumb_node(settings, (("Home", "/"), ("Leaderboard", "/leaderboard"), ("Long output", path))),
+            _dataset_node(
+                name="Ultrafast LLM benchmark, December 21, 2026",
+                url=url, description=description,
+                keywords=("LLM throughput", "time to first token", "long output", "tokens per second"),
+            ),
+        ),
+        google_enabled=settings.google_oauth_enabled, github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=settings.wallet_signin_href, static_version=_static_version(settings),
+    )
+
+
 def public_video_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> str:
     return (
         _env()
@@ -7383,6 +7412,7 @@ def docs_llms_txt(settings: Settings) -> str:
             f"- OpenAI compatible LLM API: https://{domain}/openai-compatible-llm-api",
             f"- Free LLM API key: https://{domain}/free-llm-api",
             f"- Lowest TTFT by model and provider: https://{domain}/ultra-low-latency-llm-api",
+            f"- Long-output speed benchmark: https://{domain}/leaderboard/ultrafast",
             f"- Latency benchmarks: https://{domain}/llm-provider-latency-benchmarks",
             f"- Blog: https://{domain}/blog",
             f"- Migrate from OpenRouter: https://{domain}/docs/migrate-from-openrouter",

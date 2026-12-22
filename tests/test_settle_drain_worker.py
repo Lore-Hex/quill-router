@@ -112,6 +112,12 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
         assert routes.count(directory) == int(published)
         if published:
             routes.remove(directory)
+    for path in ("/leaderboard/ultrafast", "/leaderboard/ultrafast/"):
+        benchmark = [path, ["GET", "HEAD"], "register_public_routes.<locals>.ultrafast_page"]
+        published = evidence_surface in {"combined", "public", "observer"}
+        assert routes.count(benchmark) == int(published)
+        if published:
+            routes.remove(benchmark)
     # Pin these two public-document redirects to the observer only; all
     # remaining routes must still match the complete frozen inventory.
     for path in ("/openapi.json", "/bedrock-group-buy"):

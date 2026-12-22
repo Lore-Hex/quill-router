@@ -1,0 +1,41 @@
+{% extends "public/_base.html" %}
+{% block head_extra %}<link rel="stylesheet" href="/static/ultrafast.css?v={{ static_version }}">{% endblock %}
+{% block body %}
+<section class="ultra-results" aria-labelledby="ultra-heading">
+  <p><a href="/leaderboard">Leaderboard</a> / Long output &middot; <time datetime="2026-12-21">December 21, 2026</time> UTC</p>
+  <h2 id="ultra-heading">Which routes finished both runs?</h2>
+  <p>DeepInfra finished twice with GPT-OSS 120B Ultra and Gemma 4 31B IT Ultra. Four other routes finished once. Of 40 requests, 31 reached a length limit and one timed out. These results describe one writing task, not uptime.</p>
+  <p><a href="#method">How speed is measured</a> &middot; <a href="/ultra-low-latency-llm-api">Compare time to first token</a></p>
+  <div class="ultra-head" aria-hidden="true"><span>Model and provider</span><span>Run 1</span><span>Run 2</span><span>Median tok/s</span></div>
+  {% for row in rows %}
+  <details class="ultra-row">
+    <summary>
+      <span class="ultra-id">{{ row.model }}<small>{{ row.name }}</small></span>
+      {% for sample in row.pair %}
+      <span class="ultra-run"><span class="ultra-phone">Run {{ loop.index }}: </span>
+        {% if sample.outcome == 'complete' %}{{ "%.0f"|format(sample.speed) }} tok/s
+        {% elif sample.outcome == 'timeout' %}Timeout
+        {% elif sample.outcome == 'no_text' %}Limit, no text
+        {% else %}Length limit{% endif %}
+      </span>
+      {% endfor %}
+      <strong>{% if row.median %}{{ "%.0f"|format(row.median) }}<span class="ultra-phone"> tok/s</span>{% else %}{{ row.count }}/2 finished{% endif %}</strong>
+    </summary>
+    <div class="ultra-info">
+      {% for sample in row.pair %}
+      <p>Run {{ sample.run }} at {{ sample.started[11:19] }} UTC:
+        {% if sample.output %}{{ "{:,}".format(sample.input) }} input, {{ "{:,}".format(sample.output) }} output tokens{% else %}no final token counts{% endif %}.
+        {% if sample.first_ms %}First text at {{ "%.2f"|format(sample.first_ms / 1000) }} s.{% endif %}
+        Elapsed: {{ "%.2f"|format(sample.elapsed_ms / 1000) }} s.</p>
+      {% endfor %}
+      <p>{% if row.href %}<a href="{{ row.href }}">Model details</a> &middot; {% endif %}<a href="/providers/{{ provider_page_slug(row.provider) }}">{{ row.name }}</a></p>
+    </div>
+  </details>
+  {% endfor %}
+  <h2 id="method">How speed is measured</h2>
+  <p>Each request pinned one provider using Credits, with no fallback or retries. We asked for 100 short handbook entries, changing their order between runs. The prompt was about 4,000 reference tokens. The API reported 4,096 to 5,657 input tokens. Tokenizers differ, and the gateway can report an estimate when a stream ends before final provider usage arrives.</p>
+  <p>A length limit can come from the gateway’s spending cap or the upstream model. These tests do not distinguish the two. A limit without text means no nonblank answer reached the client.</p>
+  <p>Effective speed divides reported completion tokens by total client time, including network and startup. Output counts can include reasoning, so this is not visible words per second. The first-text time starts at dispatch and ends at the first nonblank text.</p>
+  <p>We require a matching route receipt, visible text, a normal stop and at least 7,000 output tokens after subtracting reported reasoning. Only routes with two qualifying runs receive a median. A length limit can occur before visible text arrives. The timeout was 210 seconds. We did not grade answer quality.</p>
+</section>
+{% endblock %}
