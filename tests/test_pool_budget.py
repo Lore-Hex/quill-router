@@ -18,7 +18,7 @@ def _key(**fields: object) -> ApiKey:
     key = ApiKey(
         hash="kh",
         salt="s",
-        secret_hash="sh",
+        secret_hash="sh",  # noqa: S106 - inert test fixture digest.
         lookup_hash="lh",
         name="pool",
         label="pool",
