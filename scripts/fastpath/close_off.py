@@ -82,7 +82,7 @@ import re
 import sys
 from bisect import bisect_left
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 WINDOW_SECONDS = 600
 # fastpath/internal/service/service.go, Compare: the comparer reads a window
@@ -208,12 +208,14 @@ _CANONICAL_INT64 = re.compile(r"0|[1-9][0-9]{0,18}")
 # store/close.go:49-54, auditor/runtime.go:844-859).
 APART_WINNER_ALLOWANCE_SECONDS = 900
 APART_MAX_LIFE_SECONDS = 2 * 3600 + 20 * 60
+APART_STREAM_REAP_AFTER_ADMISSION_SECONDS = 2 * 3600
 APART_GRACE_SECONDS = 60
 APART_SKEW_SECONDS = 2
 APART_PUBLISH_DEADLINE_SECONDS = 5
 APART_FENCE_SECONDS = APART_SKEW_SECONDS + APART_PUBLISH_DEADLINE_SECONDS
 APART_CLOSED_MIN_SECONDS = APART_MAX_LIFE_SECONDS + APART_GRACE_SECONDS
 APART_CLOSED_ALLOWANCE_SECONDS = APART_CLOSED_MIN_SECONDS + 10 * 60
+BOUNDARY_PRECISION_ERROR = "window boundary cannot be finer than whole milliseconds"
 APART_WINNER_KINDS = frozenset({"settle", "refund", "reap", "release"})
 APART_DRAIN_WINNER_KINDS = frozenset({"settle", "refund", "reap"})
 APART_LEASE_STATES = frozenset({"open", "draining", "closed"})
@@ -297,6 +299,9 @@ _JSON_ESCAPES = frozenset(b'"\\/bfnrt')
 _CANONICAL_UINT63_BYTES = re.compile(rb"0|[1-9][0-9]{0,18}")
 _ROW_EOL = re.compile(
     r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{6}))?(Z|([+-])(\d{2}):(\d{2})(?::(\d{2}))?)$"
+)
+_RFC3339_TIME = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$"
 )
 
 
@@ -890,6 +895,14 @@ def _moment(raw: Any, *, error: str = "a point without its time or its age in wh
     return instant(found[1] + "Z"), int(f"{found[2] or '':0<9}")
 
 
+def _boundary_moment(raw: Any, *, error: str) -> tuple[dt.datetime, int]:
+    """Parse a window boundary timestamp, refusing precision finer than whole milliseconds."""
+    when = _moment(raw, error=error)
+    if when[1] % 1_000_000 != 0:
+        raise Refused(BOUNDARY_PRECISION_ERROR)
+    return when
+
+
 def _delta_ns(later: tuple[dt.datetime, int], earlier: tuple[dt.datetime, int]) -> int:
     """Signed nanosecond difference from `earlier` to `later`."""
     return ((later[0] - earlier[0]) // dt.timedelta(seconds=1)) * 1_000_000_000 + (later[1] - earlier[1])
@@ -1279,14 +1292,126 @@ def _decode_counts(raw: bytes | None) -> dict[str, int] | None:
     return out
 
 
+def _valid_strict_endpoint(text: str) -> bool:
+    """Match fastpath/internal/record/hold_usage.go ValidEndpoint."""
+    if not text or len(text) > _MAX_ENDPOINT_RUNES or len(text.encode("utf-8")) > _MAX_ENDPOINT_BYTES:
+        return False
+    return text[0] not in _GO_WHITESPACE and text[-1] not in _GO_WHITESPACE
+
+
 def _decode_strict_endpoint(raw: bytes | None) -> str | None:
     """Match fastpath/internal/record/hold_usage.go DecodeStrictEndpoint."""
     text = _decode_strict_string(raw)
-    if not text or len(text) > _MAX_ENDPOINT_RUNES or len(text.encode("utf-8")) > _MAX_ENDPOINT_BYTES:
-        return None
-    if text[0] in _GO_WHITESPACE or text[-1] in _GO_WHITESPACE:
+    if text is None or not _valid_strict_endpoint(text):
         return None
     return text
+
+
+def _decode_rfc3339(raw: bytes | None) -> tuple[dt.datetime, int] | None:
+    """Decode an RFC 3339 JSON string timestamp as Go time.Time.UnmarshalJSON does."""
+    text = _decode_strict_string(raw)
+    if text is None:
+        return None
+    match = _RFC3339_TIME.fullmatch(text)
+    if match is None:
+        return None
+    year, month, day, hour, minute, second, frac, zone, sign, tz_h, tz_m = match.groups()
+    try:
+        local = dt.datetime(int(year), int(month), int(day), int(hour), int(minute), int(second))
+    except ValueError:
+        return None
+    if zone == "Z":
+        offset_seconds = 0
+    else:
+        hh, mm = int(tz_h), int(tz_m)
+        if hh > 23 or mm > 59:
+            return None
+        offset_seconds = (hh * 60 + mm) * 60
+        if sign == "-":
+            offset_seconds = -offset_seconds
+    try:
+        utc_second = (local - dt.timedelta(seconds=offset_seconds)).replace(tzinfo=dt.UTC)
+    except OverflowError:
+        return None
+    return utc_second, int(f"{frac or '':0<9}")
+
+
+class _DecodedWork(NamedTuple):
+    """Typed fields of Go's auditor.Work struct (fastpath/internal/auditor/member.go:142-155)."""
+
+    v: int
+    est: int | None
+    digest: bytes | None
+    boot: bytes | None
+    snap: int | None
+    money: bytes | None
+    cause: str | None
+    counts: dict[str, int] | None
+    endpoint: str | None
+    origin: str | None
+    began: tuple[dt.datetime, int] | None
+    acked: tuple[dt.datetime, int] | None
+    keys: frozenset[str]
+
+
+def _decode_work(work_raw: Any) -> _DecodedWork | None:
+    """Decode a winner's pending work JSON into the fields and types of Go's
+    auditor.Work struct, refusing values that Go encoding/json.Unmarshal refuses."""
+    if not isinstance(work_raw, bytes) or not work_raw:
+        return None
+    f = _scan_strict_object(work_raw, known=_WORK_KEYS)
+    if f is None:
+        return None
+    if any(k in f and f[k].strip(_JSON_WS) == b"null" for k in _WORK_KEYS):
+        return None
+    v = _parse_strict_uint63(f["v"]) if "v" in f else 0
+    if v is None:
+        return None
+    est = _parse_strict_uint63(f["est"]) if "est" in f else None
+    if "est" in f and est is None:
+        return None
+    snap = _parse_strict_uint63(f["snap"]) if "snap" in f else None
+    if "snap" in f and snap is None:
+        return None
+    decoded_bytes: dict[str, bytes | None] = {"digest": None, "boot": None, "money": None}
+    for key in decoded_bytes:
+        if key in f:
+            text = _decode_strict_string(f[key])
+            raw_bytes = _decode_std_b64(text) if text is not None else None
+            if raw_bytes is None:
+                return None
+            decoded_bytes[key] = raw_bytes
+    decoded_strs: dict[str, str | None] = {"cause": None, "endpoint": None, "origin": None}
+    for key in decoded_strs:
+        if key in f:
+            text = _decode_strict_string(f[key])
+            if text is None:
+                return None
+            decoded_strs[key] = text
+    counts = _decode_counts(f["counts"]) if "counts" in f else None
+    if "counts" in f and counts is None:
+        return None
+    began = _decode_rfc3339(f["began"]) if "began" in f else None
+    if "began" in f and began is None:
+        return None
+    acked = _decode_rfc3339(f["acked"]) if "acked" in f else None
+    if "acked" in f and acked is None:
+        return None
+    return _DecodedWork(
+        v=v,
+        est=est,
+        digest=decoded_bytes["digest"],
+        boot=decoded_bytes["boot"],
+        snap=snap,
+        money=decoded_bytes["money"],
+        cause=decoded_strs["cause"],
+        counts=counts,
+        endpoint=decoded_strs["endpoint"],
+        origin=decoded_strs["origin"],
+        began=began,
+        acked=acked,
+        keys=frozenset(f),
+    )
 
 
 def _decode_pack_strict(body: bytes, winner_count: int) -> list[dict[str, Any]] | None:
@@ -1337,25 +1462,14 @@ def _decode_pack_strict(body: bytes, winner_count: int) -> list[dict[str, Any]] 
 
 
 def _valid_completed_winner_work(winner: Mapping[str, Any]) -> bool:
-    """Validate a completed pack winner's pending work against
-    fastpath/internal/auditor/pending.go:530-566,585-591 before MarkPackDone."""
-    work_raw = winner.get("work")
-    if not isinstance(work_raw, bytes) or not work_raw:
+    """Validate a completed pack winner's pending work against Go's
+    auditor.Work struct and Pending.Do checks before MarkPackDone
+    (fastpath/internal/auditor/member.go:142-155, pending.go:530-566,585-591)."""
+    work = _decode_work(winner.get("work"))
+    if work is None or work.v != 1:
         return False
-    f = _scan_strict_object(work_raw, known=_WORK_KEYS)
-    if f is None or _parse_strict_uint63(f.get("v")) != 1:
-        return False
-    if "est" in f and _parse_strict_uint63(f["est"]) is None:
-        return False
-    for key in ("digest", "boot", "money"):
-        if key in f:
-            text = _decode_strict_string(f[key])
-            if text is None or _decode_std_b64(text) is None:
-                return False
     if winner.get("kind") in {"settle", "reap"}:
-        digest_str = _decode_strict_string(f.get("digest"))
-        digest_bytes = _decode_std_b64(digest_str) if digest_str is not None else None
-        if digest_bytes is None or len(digest_bytes) != 32:
+        if work.digest is None or len(work.digest) != 32:
             return False
     return True
 
@@ -1371,45 +1485,31 @@ def _valid_reap_winner(
     """Validate a reap winner against fastpath/internal/store/records.go
     parseWinnerReapSnapshot, fastpath/internal/record/record.go charge bounds,
     and section 8's snapshot or zero-reap requirement."""
-    work_raw = winner.get("work")
-    if not isinstance(work_raw, bytes) or not work_raw:
-        return False
-    f = _scan_strict_object(work_raw, known=_WORK_KEYS)
-    if f is None:
-        return False
-    if any(k in f and f[k].strip(_JSON_WS) == b"null" for k in _WORK_KEYS):
-        return False
-    if _parse_strict_uint63(f.get("v")) != 1:
+    work = _decode_work(winner.get("work"))
+    if work is None or work.v != 1:
         return False
     charge = winner["charge"]
     if type(charge) is not int or charge < 0 or charge > spend_ceiling:
         return False
-    est = _parse_strict_uint63(f.get("est"))
-    if est is None or est != env_estimate or est > spend_ceiling:
+    if work.est is None or work.est != env_estimate or work.est > spend_ceiling:
         return False
-    digest_str = _decode_strict_string(f.get("digest"))
-    digest_bytes = _decode_std_b64(digest_str) if digest_str is not None else None
-    if digest_bytes is None or len(digest_bytes) != 32:
+    if work.digest is None or len(work.digest) != 32:
         return False
-    snap_seq = 0
-    if "snap" in f:
-        parsed_snap = _parse_strict_uint63(f["snap"])
-        if parsed_snap is None or parsed_snap <= 0:
-            return False
-        snap_seq = parsed_snap
-    if ("counts" in f) != ("endpoint" in f):
+    if work.snap is not None and work.snap <= 0:
+        return False
+    snap_seq = work.snap or 0
+    if (work.counts is not None) != (work.endpoint is not None):
         return False
     has_snapshot = False
-    if "counts" in f:
-        if _decode_counts(f["counts"]) is None or _decode_strict_endpoint(f["endpoint"]) is None:
+    if work.counts is not None:
+        if work.endpoint is None or not _valid_strict_endpoint(work.endpoint):
             return False
         has_snapshot = True
     record_id = winner["record_id"]
     if winner["from_drain"]:
-        if record_id != f"reap-{lease_auth}" or _decode_strict_string(f.get("cause")) != "reap" or "boot" in f:
+        if record_id != f"reap-{lease_auth}" or work.cause != "reap" or "boot" in work.keys:
             return False
-        money_str = _decode_strict_string(f.get("money"))
-        money_bytes = _decode_std_b64(money_str) if money_str is not None else None
+        money_bytes = work.money
         if money_bytes is None:
             return False
         m = _scan_strict_object(money_bytes)
@@ -1417,13 +1517,13 @@ def _valid_reap_winner(
             return False
         m_charge = _parse_strict_uint63(m.get("charge"))
         m_est = _parse_strict_uint63(m.get("est"))
-        if m_charge != charge or m_est != est:
+        if m_charge != charge or m_est != work.est:
             return False
         if set(m) == {"charge", "est"}:
-            bound = est
+            bound = work.est
         elif set(m) == {"charge", "est", "ceil"}:
             ceil = _parse_strict_uint63(m["ceil"])
-            if ceil is None or ceil <= est or ceil > spend_ceiling:
+            if ceil is None or ceil <= work.est or ceil > spend_ceiling:
                 return False
             bound = ceil
         else:
@@ -1438,9 +1538,9 @@ def _valid_reap_winner(
             return False
         if drain_row is None or not (
             drain_row["charge"] == charge
-            and drain_row["estimate"] == est
-            and drain_row["door_raise"] == max(charge - est, 0)
-            and drain_row["record_digest"] == digest_bytes
+            and drain_row["estimate"] == work.est
+            and drain_row["door_raise"] == max(charge - work.est, 0)
+            and drain_row["record_digest"] == work.digest
             and drain_row["money"] == money_bytes
             and drain_row["snapshot_owner_seq"] == snap_seq
             and drain_row["cause"] == "reap"
@@ -1448,7 +1548,7 @@ def _valid_reap_winner(
             return False
         if snap_seq > 0:
             return has_snapshot
-        if charge != 0 or any(k in f for k in _HEARTBEAT_WORK_KEYS):
+        if charge != 0 or any(k in work.keys for k in _HEARTBEAT_WORK_KEYS):
             return False
         return True
     if not isinstance(record_id, str) or not record_id.startswith("o"):
@@ -1456,7 +1556,7 @@ def _valid_reap_winner(
     owner_seq = _canonical_int64(record_id[1:])
     if owner_seq is None or not (0 < snap_seq < owner_seq):
         return False
-    if "money" in f or "cause" in f:
+    if "money" in work.keys or "cause" in work.keys:
         return False
     if any(
         ws == lease_key[0] and lease == lease_key[1] and d_auth == lease_auth
@@ -1546,8 +1646,8 @@ def read_heartbeat_comparison(
         raise Refused(f"{what}: missing valid apart_sha256")
     if apart_count == 0 and apart_sha256 != hashlib.sha256(b"").hexdigest():
         raise Refused(f"{what}: apart_sha256 does not match an empty apart list")
-    start = _moment(data.get("start"), error=f"{what}: missing valid start timestamp")
-    end = _moment(data.get("end"), error=f"{what}: missing valid end timestamp")
+    start = _boundary_moment(data.get("start"), error=f"{what}: missing valid start timestamp")
+    end = _boundary_moment(data.get("end"), error=f"{what}: missing valid end timestamp")
     if end <= start:
         raise Refused(f"{what}: end timestamp is not after start")
     return apart_count, apart_sha256, start, end
@@ -1762,17 +1862,19 @@ def _classify_winner_record_id(winner: Mapping[str, Any], lease_auth: str) -> tu
 
 def _winner_reap_snap_seq(winner: Mapping[str, Any]) -> int | None:
     """Return the positive heartbeat snapshot owner sequence from a reap
-    winner's strict work object, if present and valid."""
+    winner's decoded work, if present and valid."""
     if winner.get("kind") != "reap":
         return None
-    work_raw = winner.get("work")
-    if not isinstance(work_raw, bytes) or not work_raw:
-        return None
-    fields = _scan_strict_object(work_raw, known=_WORK_KEYS)
-    if fields is None or "snap" not in fields:
-        return None
-    snap = _parse_strict_uint63(fields["snap"])
-    return snap if snap is not None and snap > 0 else None
+    work = _decode_work(winner.get("work"))
+    return work.snap if work is not None and work.snap is not None and work.snap > 0 else None
+
+
+def _expected_pack_count(snapshot: Mapping[str, Any]) -> int:
+    lease_ver = snapshot["lease_commit_version"]
+    assert type(lease_ver) is int
+    if snapshot["state"] == "closed" and snapshot["close_kind"] == "auditor":
+        return lease_ver - 1
+    return lease_ver
 
 
 def _check_lease_owner_sequences(
@@ -1783,16 +1885,21 @@ def _check_lease_owner_sequences(
     pack_orders: Mapping[tuple[str, str], Mapping[int, Sequence[tuple[str, Mapping[str, Any]]]]] | None = None,
 ) -> None:
     """Enforce per-lease winner kind, record_id format, sequence uniqueness,
-    adoption sequence-space reservation, commit-version ordering, and
-    drain-boundary separation (fastpath/schema/fastpath.sql:485,
-    record/record.go:363-375, owner/adopt.go:315-325, owner/requests.go:748-767,
-    frontdoor/frontdoor.go:739-746, auditor/member.go:426-463,675-706,729-732,
-    870-883,976-979, store/commit.go:575,586)."""
+    adoption and empty-owner-pack sequence-space reservation, listing history
+    bounds (leaving room for a handoff chunk when required), commit-version
+    ordering, and drain-boundary separation (fastpath/schema/fastpath.sql:485,
+    record/record.go:363-375, owner/adopt.go:315-325, owner/handoff.go:141-166,
+    205-230, owner/requests.go:748-767, frontdoor/frontdoor.go:739-746,
+    auditor/member.go:426-463,655-706,729-732,870-883,905-915,975-1003,
+    auditor/runtime.go:1263-1264, store/commit.go:575,586)."""
     claimed: dict[tuple[str, str, int], tuple[str, str, int | None]] = {}
     blocked: dict[tuple[str, str], set[int]] = {}
     owner_items_by_pack: dict[tuple[str, str], dict[int, list[int | None]]] = {}
+    drain_versions: dict[tuple[str, str], set[int]] = {}
     max_owner_ver: dict[tuple[str, str], int] = {}
     min_drain_ver: dict[tuple[str, str], int] = {}
+    drain_reap_leases: set[tuple[str, str]] = set()
+    lease_snap_seqs: dict[tuple[str, str], set[int]] = {}
 
     def claim(lease_key: tuple[str, str], seq: int, role: str, auth: str, version: int | None) -> None:
         key = (lease_key[0], lease_key[1], seq)
@@ -1821,6 +1928,7 @@ def _check_lease_owner_sequences(
                 raise Refused(f"{kind} winner carries a non-zero charge")
             id_kind, owner_seq = _classify_winner_record_id(winner, auth)
             if id_kind == "drain":
+                drain_versions.setdefault(lease_key, set()).add(version)
                 prev_min = min_drain_ver.get(lease_key)
                 if prev_min is None or version < prev_min:
                     min_drain_ver[lease_key] = version
@@ -1833,21 +1941,76 @@ def _check_lease_owner_sequences(
                 if pack_orders is None:
                     owner_items_by_pack.setdefault(lease_key, {}).setdefault(version, []).append(owner_seq)
             snap_seq = _winner_reap_snap_seq(winner)
-            if snap_seq is not None and snap_seq != owner_seq:
-                claim(lease_key, snap_seq, "hb", auth, None)
+            if snap_seq is not None:
+                lease_snap_seqs.setdefault(lease_key, set()).add(snap_seq)
+                if snap_seq != owner_seq:
+                    claim(lease_key, snap_seq, "hb", auth, None)
 
     for (ws, lease, auth, _rid), drain_row in drain_reaps.items():
+        lease_key = (ws, lease)
+        drain_reap_leases.add(lease_key)
         snap_seq = drain_row.get("snapshot_owner_seq")
         if type(snap_seq) is int and snap_seq > 0:
-            claim((ws, lease), snap_seq, "hb", auth, None)
+            lease_snap_seqs.setdefault(lease_key, set()).add(snap_seq)
+            claim(lease_key, snap_seq, "hb", auth, None)
+
+    for lease_key, drain_v in min_drain_ver.items():
+        owner_v = max_owner_ver.get(lease_key)
+        if owner_v is not None and owner_v >= drain_v:
+            raise Refused("owner winner cannot appear in or after a drain-winner pack")
+
+    owner_seq_limits: dict[tuple[str, str], int] = {}
+    listed_seqs: dict[tuple[str, str], int] = {}
+    needs_chunk: set[tuple[str, str]] = set()
+    if lease_snapshots is not None:
+        for lease_key, snapshot in lease_snapshots.items():
+            listed_seq = snapshot.get("holds_listed_seq")
+            if type(listed_seq) is int and listed_seq >= 1:
+                listed_seqs[lease_key] = listed_seq
+                has_drain = lease_key in min_drain_ver or lease_key in drain_reap_leases
+                if has_drain:
+                    needs_chunk.add(lease_key)
+                limit = listed_seq - 2 if has_drain else listed_seq - 1
+                if limit < 0:
+                    raise Refused("holds_listed_seq leaves no room for a required handoff chunk")
+                owner_seq_limits[lease_key] = limit
+                for snap_seq in lease_snap_seqs.get(lease_key, ()):
+                    if snap_seq > limit:
+                        raise Refused("heartbeat snapshot sequence must precede holds_listed_seq")
 
     if pack_orders is not None:
-        for lease_key, ordered_by_version in pack_orders.items():
-            blocked_seqs = blocked.get(lease_key, set())
-            min_seq = 0
+        leases_to_check: set[tuple[str, str]] = set(pack_orders)
+    else:
+        leases_to_check = set(owner_items_by_pack) | set(drain_versions)
+        if lease_snapshots is not None:
+            leases_to_check |= set(lease_snapshots)
+
+    for lease_key in leases_to_check:
+        lease_snap = lease_snapshots.get(lease_key) if lease_snapshots is not None else None
+        state = lease_snap["state"] if lease_snap is not None else None
+        blocked_seqs = blocked.get(lease_key, set())
+        seq_limit = owner_seq_limits.get(lease_key)
+        lease_max_owner = max_owner_ver.get(lease_key)
+        lease_min_drain = min_drain_ver.get(lease_key)
+        min_seq = 0
+        trailing_empty = 0
+
+        if pack_orders is not None:
+            ordered_by_version = pack_orders[lease_key]
             for version in sorted(ordered_by_version):
+                entries = ordered_by_version[version]
+                if not entries:
+                    if lease_min_drain is not None and version > lease_min_drain:
+                        raise Refused("empty pack cannot appear after a drain-winner pack")
+                    if state == "open" or (lease_max_owner is not None and version < lease_max_owner):
+                        min_seq += 1
+                        if min_seq >= (1 << 63):
+                            raise Refused("owner terminal sequences exceed INT64 range")
+                    else:
+                        trailing_empty += 1
+                    continue
                 pack_start_seq = min_seq
-                for ordered_auth, ordered_winner in ordered_by_version[version]:
+                for ordered_auth, ordered_winner in entries:
                     id_kind, owner_seq = _classify_winner_record_id(ordered_winner, ordered_auth)
                     if id_kind == "drain":
                         continue
@@ -1856,6 +2019,8 @@ def _check_lease_owner_sequences(
                             raise Refused("owner terminal sequences must strictly increase with commit_version")
                         if owner_seq <= min_seq:
                             raise Refused("owner terminal sequences must strictly increase within a pack")
+                        if seq_limit is not None and owner_seq > seq_limit:
+                            raise Refused("owner terminal sequence must precede holds_listed_seq")
                         min_seq = owner_seq
                     else:
                         cand = min_seq + 1
@@ -1863,17 +2028,37 @@ def _check_lease_owner_sequences(
                             cand += 1
                         if cand >= (1 << 63):
                             raise Refused("owner terminal sequences exceed INT64 range")
+                        if seq_limit is not None and cand > seq_limit:
+                            raise Refused("adopted owner sequence must precede holds_listed_seq")
                         min_seq = cand
-    else:
-        for lease_key, items_by_version in owner_items_by_pack.items():
-            blocked_seqs = blocked.get(lease_key, set())
-            min_seq = 0
-            for version in sorted(items_by_version):
+        else:
+            items_by_version = owner_items_by_pack.get(lease_key, {})
+            lease_drains = drain_versions.get(lease_key, set())
+            version_set = set(items_by_version) | lease_drains
+            if lease_snap is not None:
+                expected_packs = _expected_pack_count(lease_snap)
+                if expected_packs > 0:
+                    version_set |= set(range(1, expected_packs + 1))
+            for version in sorted(version_set):
+                if version in lease_drains:
+                    continue
+                if version not in items_by_version:
+                    if lease_min_drain is not None and version > lease_min_drain:
+                        raise Refused("empty pack cannot appear after a drain-winner pack")
+                    if state == "open" or (lease_max_owner is not None and version < lease_max_owner):
+                        min_seq += 1
+                        if min_seq >= (1 << 63):
+                            raise Refused("owner terminal sequences exceed INT64 range")
+                    else:
+                        trailing_empty += 1
+                    continue
                 items = items_by_version[version]
                 explicit = [x for x in items if x is not None]
                 adopted_count = sum(1 for x in items if x is None)
                 if explicit and min(explicit) <= min_seq:
                     raise Refused("owner terminal sequences must strictly increase with commit_version")
+                if explicit and seq_limit is not None and max(explicit) > seq_limit:
+                    raise Refused("owner terminal sequence must precede holds_listed_seq")
                 used = blocked_seqs | set(explicit)
                 last_placed = min_seq
                 for _ in range(adopted_count):
@@ -1882,14 +2067,14 @@ def _check_lease_owner_sequences(
                         cand += 1
                     if cand >= (1 << 63):
                         raise Refused("owner terminal sequences exceed INT64 range")
+                    if seq_limit is not None and cand > seq_limit:
+                        raise Refused("adopted owner sequence must precede holds_listed_seq")
                     last_placed = cand
                     used.add(cand)
                 min_seq = max(max(explicit, default=0), last_placed)
 
-    for lease_key, drain_v in min_drain_ver.items():
-        owner_v = max_owner_ver.get(lease_key)
-        if owner_v is not None and owner_v >= drain_v:
-            raise Refused("owner winner cannot appear in or after a drain-winner pack")
+        if lease_key in needs_chunk and min_seq + max(0, trailing_empty - 1) > listed_seqs[lease_key]:
+            raise Refused("empty owner packs exceed holds_listed_seq")
 
 
 def _check_lease_packs_and_boundary(
@@ -1929,8 +2114,10 @@ def _check_lease_packs_and_boundary(
                 prev_min = min_drain_ver.get(lease_key)
                 if prev_min is None or version < prev_min:
                     min_drain_ver[lease_key] = version
-                if w["kind"] == "reap" and _winner_reap_snap_seq(w) is None:
-                    zero_drain_reap_leases.add(lease_key)
+                if w["kind"] == "reap":
+                    work = _decode_work(w.get("work"))
+                    if work is not None and (work.snap is None or work.snap == 0):
+                        zero_drain_reap_leases.add(lease_key)
             else:
                 prev_max = max_owner_ver.get(lease_key)
                 if prev_max is None or version > prev_max:
@@ -1956,6 +2143,11 @@ def _check_lease_packs_and_boundary(
                 raise Refused("winners input shows auditor close below lease_commit_version 2")
             if _delta_ns(snapshot["closed_at"], expiry) < APART_FENCE_SECONDS * 1_000_000_000:
                 raise Refused("winners input shows auditor close before expiry plus fence")
+            # fastpath/internal/store/close.go:49-54 and auditor/runtime.go:844-861:
+            # every unlisted lease must wait until expiry + MaxLife + Grace (2h21m)
+            # before the auditor can close it, regardless of whether any authorization won.
+            if listed_seq is None and _delta_ns(snapshot["closed_at"], expiry) < APART_CLOSED_MIN_SECONDS * 1_000_000_000:
+                raise Refused("auditor-closed unlisted lease closed before expiry plus 2h21m")
         expected_packs = lease_ver - 1 if state == "closed" and close_kind == "auditor" else lease_ver
         drain_v = min_drain_ver.get(lease_key)
         has_drain_reap = lease_key in drain_reap_leases
@@ -2472,6 +2664,19 @@ def close_heartbeat_apart(
             ):
                 counts["bad_reap"] += 1
             elif (
+                winner["kind"] == "reap"
+                and _winner_reap_snap_seq(winner) is not None
+                and _delta_ns(done_at, env_eol)
+                < -(APART_MAX_LIFE_SECONDS - APART_STREAM_REAP_AFTER_ADMISSION_SECONDS) * 1_000_000_000
+            ):
+                # fastpath/internal/service/service.go:238-245, owner/owner.go:163-178,
+                # auditor/member.go:722-725, and store/reap.go:137-139: stream
+                # snapshot reaps wait for admission + AfterAdmission (2h) + Skew
+                # on the owner or auditor clock, where admission = env_eol - MaxLife
+                # (2h20m). Allowing Skew against Spanner work_done_at cancels
+                # the floor's +Skew, leaving a minimum of env_eol - 20m.
+                raise Refused("a snapshot reap cannot complete before hold admission plus 2h")
+            elif (
                 winner["from_drain"]
                 and winner["kind"] == "reap"
                 and _winner_reap_snap_seq(winner) is None
@@ -2502,11 +2707,6 @@ def close_heartbeat_apart(
             # lease enumerated every open hold under lock and closure requires
             # none remaining, so it cannot earn winnerless release credit.
             raise Refused("auditor-closed listed lease cannot earn winnerless release credit")
-        elif _delta_ns(win_lease["closed_at"], win_lease["expiry"]) < APART_CLOSED_MIN_SECONDS * 1_000_000_000:
-            # fastpath/internal/store/close.go:49-54 and auditor/runtime.go:844-859:
-            # a winnerless hold can only come from an unlisted lease whose owner
-            # crashed before logging it, which cannot close before expiry + MaxLife + Grace.
-            raise Refused("auditor-closed lease with no winner closed before expiry plus 2h21m")
         elif _within(win_lease["closed_at"], win_lease["expiry"], APART_CLOSED_ALLOWANCE_SECONDS):
             counts["closed_released"] += 1
         else:
@@ -2696,8 +2896,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 need=args.need,
             )
         else:
-            want_start = _moment(args.start, error="invalid --start timestamp")
-            want_end = _moment(args.end, error="invalid --end timestamp")
+            want_start = _boundary_moment(args.start, error="invalid --start timestamp")
+            want_end = _boundary_moment(args.end, error="invalid --end timestamp")
             if want_end <= want_start:
                 raise Refused("--end is not after --start")
             expected_apart, expected_sha256, comp_start, comp_end = read_heartbeat_comparison(

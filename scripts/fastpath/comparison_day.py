@@ -136,6 +136,7 @@ SILENT = 600_000
 # heartbeat router's snapshot time (design sections 4.1 and 4.5).
 HELD_BACK_CLOCK_SKEW_MS = 60_000
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
+BOUNDARY_PRECISION_ERROR = "window boundary cannot be finer than whole milliseconds"
 COMPARED = ("same", "differs")
 HEARTBEAT_SERVED = ("heartbeat_marked",)
 HEARTBEAT_HELD_BACK_HOURS = 28
@@ -226,6 +227,22 @@ def milliseconds(text: str) -> int:
         raise argparse.ArgumentTypeError(f"not an RFC 3339 time: {text!r}") from exc
     if at.tzinfo is None:
         raise argparse.ArgumentTypeError("a time needs its zone")
+    return (at - EPOCH) // dt.timedelta(milliseconds=1)
+
+
+def boundary_milliseconds(text: str) -> int:
+    """Parse a window boundary timestamp, refusing precision finer than whole milliseconds."""
+    try:
+        at = dt.datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"not an RFC 3339 time: {text!r}") from exc
+    if at.tzinfo is None:
+        raise argparse.ArgumentTypeError("a time needs its zone")
+    if (
+        (at - EPOCH) % dt.timedelta(milliseconds=1) != dt.timedelta(0)
+        or any(any(ch != "0" for ch in match.group(1)[3:]) for match in re.finditer(r"[.,](\d+)", text))
+    ):
+        raise argparse.ArgumentTypeError(BOUNDARY_PRECISION_ERROR)
     return (at - EPOCH) // dt.timedelta(milliseconds=1)
 
 
@@ -876,8 +893,8 @@ def day(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     parser.add_argument("--of", choices=sorted(APART), required=True)
-    parser.add_argument("--start", type=milliseconds, required=True)
-    parser.add_argument("--end", type=milliseconds)
+    parser.add_argument("--start", type=boundary_milliseconds, required=True)
+    parser.add_argument("--end", type=boundary_milliseconds)
     parser.add_argument("--size", action="store_true")
     parser.add_argument("--served", type=Path, required=True, metavar="FILE")
     parser.add_argument("--apart", type=Path)

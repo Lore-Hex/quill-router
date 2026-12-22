@@ -2900,3 +2900,36 @@ def test_size_guards_held_back_admission_cutoff_by_clock_skew() -> None:
     assert found_12["whole"] is True and found_12["counts"] is True
     assert found_12["held_back_compared"] == 10
     assert found_12["held_back_ends"] == {"same": 10}
+
+
+def test_boundary_precision_finer_than_milliseconds_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--start and --end refuse sub-millisecond fractional timestamps with
+    BOUNDARY_PRECISION_ERROR while accepting whole-millisecond boundaries and
+    keeping microsecond support in log and --served timestamps."""
+    end = START + 6 * HOUR
+    lines = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=10)
+    log_path = tmp_path / "hb.log"
+    served_path = _write_served(tmp_path / "hb.served", _served_for(lines, "heartbeat"))
+    log_path.write_text("".join(lines), encoding="utf-8")
+
+    for bad_start, bad_end in (
+        ("2026-12-28T10:30:00Z", "2026-12-28T16:30:00.123456Z"),
+        ("2026-12-28T10:30:00Z", "2026-12-28T16:30:00.1234Z"),
+        ("2026-12-28T10:30:00Z", "2026-12-28T16:30:00.123000001Z"),
+        ("2026-12-28T10:30:00.000000001Z", "2026-12-28T16:30:00Z"),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            comparison_day.main([
+                "--of", "heartbeat", "--size",
+                "--start", bad_start, "--end", bad_end,
+                "--served", str(served_path), str(log_path),
+            ])
+        assert exc.value.code == 2
+        assert comparison_day.BOUNDARY_PRECISION_ERROR in capsys.readouterr().err
+
+    assert comparison_day.boundary_milliseconds("2026-12-28T16:30:00.123Z") == comparison_day.milliseconds("2026-12-28T16:30:00.123Z")
+    assert comparison_day.boundary_milliseconds("2026-12-28T16:30:00.123000Z") == comparison_day.milliseconds("2026-12-28T16:30:00.123Z")
+    assert comparison_day.boundary_milliseconds("2026-12-28T16:30:00Z") == comparison_day.milliseconds("2026-12-28T16:30:00Z")
+    assert comparison_day.milliseconds("2026-12-28T16:30:00.123456Z") == comparison_day.milliseconds("2026-12-28T16:30:00.123Z")
