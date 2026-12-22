@@ -1566,18 +1566,6 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "nousresearch/hermes-4-405b": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "nvidia/nemotron-3-nano-30b-a3b": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free": {
       "mandatory": false,
       "default_enabled": true,
