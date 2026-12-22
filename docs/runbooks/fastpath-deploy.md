@@ -2010,16 +2010,19 @@ with, so no setting changes one that is open. Whom new marks go to is
    while the pages are read, below the last id that a page ended at.
 
 **Then mark**, each size by a change of `scripts/deploy/fastpath_lists.sh` and
-its deploy to every region: one workspace by name; a tenth (`10`), with the
-name kept; and all (`100`). A hundredth of what a size would mark stays with
+its deploy to every region: a tenth (`10`), and then all (`100`). The
+design's first size, one workspace by name, is not used for this step: the
+owner chose to begin at a tenth (2026-12-22). A size still needs its own
+numbers and its own day, so a tenth is not all in the same day. A hundredth of what a size would mark stays with
 Python at every size, as the reference. A node takes the new list with its next
 edge policy, within two minutes of the last region's deploy: a size begins
 then, and the time is written down. The same deploy ends with the settle drain's,
 which takes the list as the routers have it (`scripts/deploy/settle_drain_config.py`).
 The drain's worker writes most leased settles' records, and until it is deployed
-it counts the hundredth by the list before, which only lowers that count. The
-one workspace is one of some thousands of stream settles a day, since a thousand
-of them leave about ten to the hundredth, which needs ten.
+it counts the hundredth by the list before, which only lowers that count. A
+size needs some thousands of marked stream settles in its day, since a thousand
+of them leave about ten to the hundredth, which needs ten; a tenth whose
+workspaces have fewer holds until it has them.
 
 **A size has its numbers** (section 8.1 of the design) when all four are so of
 the time from its start, S, to its end, E. S is the first tenth minute at or
