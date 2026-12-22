@@ -769,19 +769,24 @@ the time:
   AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"
   AND timestamp>="2026-12-22T10:00:00Z" AND timestamp<"2026-12-22T11:00:00Z"' \
   --project=quill-cloud-proxy --limit=100000 --format=json > hour.json) || exit 1
-(set -o pipefail; jq '[.[] | {s: .httpRequest.status, l: (.httpRequest.latency | if . == null then null else rtrimstr("s") | tonumber end), d: .jsonPayload.statusDetails}]
+(set -o pipefail; jq '[.[] | {s: .httpRequest.status, l: (.httpRequest.latency | if . == null then null else rtrimstr("s") | tonumber end),
+      d: .jsonPayload.statusDetails, v: (.severity // "DEFAULT"), p: (.jsonPayload.previewSecurityPolicy != null)}
+    | . + {tenth: ((.v | IN("DEFAULT", "DEBUG", "INFO", "NOTICE")) and (.s // 0) < 400 and .l != null and .l < 1
+        and .d == "response_sent_by_backend" and (.p | not))}]
   | length as $rows
-  | [.[] | select(.s != null and .s < 400 and .l != null and .l < 1)] as $q
+  | [.[] | select(.tenth and .s != null)] as $q
   | ($q | map(.l) | sort) as $quick
   | {rows: $rows,
      truncated: ($rows >= 100000),
-     failed: [.[] | select(.s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
+     failed: [.[] | select(.s != null and .s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
      throttled: ([.[] | select(.s == 429)] | length),
-     slow: ([.[] | select(.l >= 1)] | length),
-     unanswered: ([.[] | select(.s == null)] | length),
-     all: (10 * ($quick | length) + ([.[] | select(.s == null or .s >= 400 or .l == null or .l >= 1)] | length)),
+     slow: ([.[] | select(.l != null and .l >= 1)] | length),
+     untimed: ([.[] | select(.l == null)] | length),
+     unanswered: [.[] | select(.s == null)] | group_by(.d) | map({details: .[0].d, n: length}),
+     all: (10 * ([.[] | select(.tenth)] | length) + ([.[] | select(.tenth | not)] | length)),
      quick_median_ms: (if ($quick | length) > 0 then ($quick[($quick | length) / 2 | floor] * 1000 | round) else null end),
-     quick_median_ms_by_status: ($q | group_by(.s) | map({key: (.[0].s | tostring), value: (map(.l) | sort | .[length / 2 | floor] * 1000 | round)}) | from_entries)}
+     quick_by_status: ($q | group_by(.s) | map({key: (.[0].s | tostring),
+       value: {n: length, median_ms: (map(.l) | sort | .[length / 2 | floor] * 1000 | round)}}) | from_entries)}
   | if .truncated then ((. | tojson) + "\n" | halt_error(1)) else . end' hour.json) || exit 1
 ```
 
@@ -815,43 +820,59 @@ windows only, not from the windows' individual medians:
   done
   (set -o pipefail; jq -s '
     if length == 0 or any(.[]; length >= 100000) then ("truncated window\n" | halt_error(1)) else add end
-    | [.[] | {s: .httpRequest.status, l: (.httpRequest.latency | if . == null then null else rtrimstr("s") | tonumber end), d: .jsonPayload.statusDetails}]
+    | [.[] | {s: .httpRequest.status, l: (.httpRequest.latency | if . == null then null else rtrimstr("s") | tonumber end),
+        d: .jsonPayload.statusDetails, v: (.severity // "DEFAULT"), p: (.jsonPayload.previewSecurityPolicy != null)}
+      | . + {tenth: ((.v | IN("DEFAULT", "DEBUG", "INFO", "NOTICE")) and (.s // 0) < 400 and .l != null and .l < 1
+          and .d == "response_sent_by_backend" and (.p | not))}]
     | length as $rows
-    | [.[] | select(.s != null and .s < 400 and .l != null and .l < 1)] as $q
+    | [.[] | select(.tenth and .s != null)] as $q
     | ($q | map(.l) | sort) as $quick
     | {rows: $rows,
-       failed: [.[] | select(.s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
+       failed: [.[] | select(.s != null and .s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
        throttled: ([.[] | select(.s == 429)] | length),
-       slow: ([.[] | select(.l >= 1)] | length),
-       unanswered: ([.[] | select(.s == null)] | length),
-       all: (10 * ($quick | length) + ([.[] | select(.s == null or .s >= 400 or .l == null or .l >= 1)] | length)),
+       slow: ([.[] | select(.l != null and .l >= 1)] | length),
+       untimed: ([.[] | select(.l == null)] | length),
+       unanswered: [.[] | select(.s == null)] | group_by(.d) | map({details: .[0].d, n: length}),
+       all: (10 * ([.[] | select(.tenth)] | length) + ([.[] | select(.tenth | not)] | length)),
        quick_median_ms: (if ($quick | length) > 0 then ($quick[($quick | length) / 2 | floor] * 1000 | round) else null end),
-       quick_median_ms_by_status: ($q | group_by(.s) | map({key: (.[0].s | tostring), value: (map(.l) | sort | .[length / 2 | floor] * 1000 | round)}) | from_entries)}' "${win_dir}"/window-*.json) || exit 1
+       quick_by_status: ($q | group_by(.s) | map({key: (.[0].s | tostring),
+         value: {n: length, median_ms: (map(.l) | sort | .[length / 2 | floor] * 1000 | round)}}) | from_entries)}' "${win_dir}"/window-*.json) || exit 1
 ) || exit 1
 ```
 
-Only once no window reaches the limit are `failed`, `throttled`, `slow` and
-`unanswered` exact. A quick success is an answer below 400 in under a second;
-`unanswered` counts the calls with no status at all (the caller went before
-any answer). `all` is an estimate, ten for each quick success that the log
-kept and one for each other entry, `quick_median_ms` is the median of all
-those quick-success latencies across the hour, and `quick_median_ms_by_status`
-is the same for each answer status apart.
+Only once no window reaches the limit are `failed`, `throttled`, `slow`,
+`untimed` and `unanswered` exact. The log keeps a tenth of one class of
+entry, and every other entry whole (`infra/logging_sampling.tf`): an entry
+below `WARNING`, with a status below 400 (a missing status read as 0, as the
+log reads it), a latency under a second, `response_sent_by_backend`, and no
+previewed Cloud Armor rule. `all` is an estimate, ten for each entry of that
+class and one for each other. A quick success is an entry of that class with
+a status, so the quick successes are a fair sample, and `quick_median_ms` is
+their median across the hour; `quick_by_status` gives, for each status, how
+many there are (`n`) and their median (`median_ms`). `untimed` counts the
+entries with no latency, and `unanswered` the entries with no status, by
+their `statusDetails`.
 
-- Hard: on the edge's backend `failed` has nothing but 503s with
-  `response_sent_by_backend` (Python's own, which the 503 alerts read), and
-  `throttled` and `unanswered` are 0; on the other backend `failed` has nothing that the
-  backend did not send (a 504 `backend_timeout` there is the route's 24 s).
+- Hard: `untimed` is 0 on both backends. On the edge's backend `failed`
+  has nothing but 503s with `response_sent_by_backend` (Python's own, which
+  the 503 alerts read), `throttled` is 0, and `unanswered` is empty; on the
+  other backend `failed` has nothing that the backend did not send (a 504
+  `backend_timeout` there is the route's 24 s), and `unanswered` has nothing
+  but `client_disconnected_before_any_response`. Anything else stops the
+  step until why is known.
 - Latency: at weight `0` no settle goes through the edge, so the latency gate
   is not read at weight `0`; like the count of settles, it is read from the
-  first positive weight (`1`, `5`, `50`, `100`). From weight `1` on, for
-  each status in the edge's `quick_median_ms_by_status`, the edge's median is
-  within 1.2 times the other backend's of the same status (a status that the
-  other backend has no quick success of fails the gate): a settle answered
-  200 and one answered 202 take different paths in Python, several times
-  apart, so one median of both would follow the share of each and not the
-  edge. And the edge's `slow` over its `all` is within 1.5 times the
-  other's (with none slow on the other side, at most one in a thousand).
+  first positive weight (`1`, `5`, `50`, `100`). It is read by status
+  (`quick_by_status`), since a settle answered 200 and one answered 202 take
+  different paths in Python, several times apart, and one median of both
+  would follow the share of each and not the edge. A status is read once the
+  edge has at least 10 quick successes of it: then the edge's median of it
+  is within 1.2 times the other backend's of the same status, and a status
+  that the other backend has no quick success of fails the gate. While a
+  status that is at least a tenth of the other backend's quick successes has
+  fewer than 10 on the edge, the gate is not yet met and the step holds. And
+  the edge's `slow` over its `all` is within 1.5 times the other's (with none
+  slow on the other side, at most one in a thousand).
   At `100` the other backend carries
   no unversioned settle, so compare with the pool of every hour held at `50`.
 - Traffic and health: the edge's `all` over both backends' is about the

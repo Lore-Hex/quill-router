@@ -1980,14 +1980,14 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "is_page2 = 'pageToken=tok-page-2' in args\n"
         "if 'instance_count' in args:\n"
         "    if not is_page2:\n"
-        "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'trusted-router-02000-new'}}, 'points': [{'value': {'int64Value': '2'}}]}], 'nextPageToken': 'tok-page-2'}))\n"
+        "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'trusted-router-02000-new'}}, 'points': [{'value': {'int64Value': '2'}}]}], 'executionErrors': [], 'nextPageToken': 'tok-page-2'}))\n"
         "    else:\n"
         "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'europe-west4', 'revision_name': 'trusted-router-01999-old'}}, 'points': [{'value': {'int64Value': '3'}}]}]}))\n"
         "else:\n"
         "    if not is_page2:\n"
         "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '7500'}}]}], 'nextPageToken': 'tok-page-2'}))\n"
         "    else:\n"
-        "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '1200'}}]}]}))\n",
+        "        print(json.dumps({'timeSeries': [{'points': [{'value': {'int64Value': '1200'}}]}], 'executionErrors': []}))\n",
         encoding="utf-8",
     )
     (mon_bin / "curl").chmod(0o755)
@@ -2055,6 +2055,15 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
                 "#!/usr/bin/env python3\n"
                 "import json\n"
                 "print(json.dumps({'timeSeries': [], 'executionErrors': [{'code': 4, 'message': 'partial'}]}))\n",
+            ),
+            (
+                "execution_errors_full_page1",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-east4', 'revision_name': 'r'}}, 'points': [{'value': {'int64Value': '1'}}]}]}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'r'}}, 'points': [{'value': {'int64Value': '7500'}}]}], 'executionErrors': [{'code': 4, 'message': 'partial'}], 'nextPageToken': 'tok-2'}))\n",
             ),
             (
                 "execution_errors_page2",
@@ -2300,12 +2309,16 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         assert f"def {fn_name}(" in (repo_root / rel_path).read_text(encoding="utf-8")
 
 
-def test_the_weight_gate_reads_latency_by_answer_and_leaves_out_calls_with_no_answer(tmp_path: Path) -> None:
-    """A settle answered 200 and one answered 202 differ several times over, so
-    the step's latency gate compares each status with the same status on the
-    other backend, and a call with no status (the caller went first) is never a
-    quick success: it is counted apart, in `unanswered`, and once in `all`."""
+
+def test_the_weight_gate_reads_latency_by_status_from_the_class_the_log_samples(tmp_path: Path) -> None:
+    """The log keeps a tenth of fast backend-sent successes below WARNING and
+    every other entry whole (infra/logging_sampling.tf), so `all` counts ten
+    only for that class, and the medians are of that class alone, by status:
+    a settle answered 200 and one answered 202 differ several times over. An
+    entry with no latency is never quick and is counted in `untimed`; one with
+    no status is counted in `unanswered` by its statusDetails."""
     import os
+    import random
     import shutil
     import textwrap
 
@@ -2314,54 +2327,97 @@ def test_the_weight_gate_reads_latency_by_answer_and_leaves_out_calls_with_no_an
     section = _settle_weight_section()
     step5 = section[section.index("### 5.") : section.index("### 6.")]
     flat_step5 = " ".join(step5.split())
-    assert ("for each status in the edge's `quick_median_ms_by_status`, the edge's median is within 1.2 times the "
-            "other backend's of the same status (a status that the other backend has no quick success of fails the "
-            "gate)") in flat_step5
-    assert "`throttled` and `unanswered` are 0" in flat_step5
+    for sentence in (
+        "`untimed` is 0 on both backends.",
+        "`throttled` is 0, and `unanswered` is empty;",
+        "and `unanswered` has nothing but `client_disconnected_before_any_response`.",
+        "A status is read once the edge has at least 10 quick successes of it: then the edge's median of it is "
+        "within 1.2 times the other backend's of the same status, and a status that the other backend has no "
+        "quick success of fails the gate.",
+        "While a status that is at least a tenth of the other backend's quick successes has fewer than 10 on the "
+        "edge, the gate is not yet met and the step holds.",
+        "`all` is an estimate, ten for each entry of that class and one for each other.",
+    ):
+        assert sentence in flat_step5, sentence
     step5_blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
     hourly_block = next(b for b in step5_blocks if "--limit=100000" in b)
     split_block = next(b for b in step5_blocks if "window-*.json" in b)
 
-    def entry(status: int | None, latency: str | None) -> dict[str, object]:
+    def entry(status: int | None, latency: str | None, details: str = "response_sent_by_backend",
+              severity: str = "INFO", preview: bool = False) -> dict[str, object]:
         request: dict[str, object] = {}
         if status is not None:
             request["status"] = status
         if latency is not None:
             request["latency"] = latency
-        return {"httpRequest": request, "jsonPayload": {"statusDetails": "response_sent_by_backend"}}
+        payload: dict[str, object] = {"statusDetails": details}
+        if preview:
+            payload["previewSecurityPolicy"] = {"name": "edge"}
+        return {"severity": severity, "httpRequest": request, "jsonPayload": payload}
 
-    # Three quick 202s at 50 ms and two quick 200s at 300 ms: one median of
-    # both is 50 ms whatever the 200s take; by status they are 50 and 300.
-    # One call with no status and a latency, and one with neither.
-    entries = [
-        *(entry(202, "0.050s") for _ in range(3)),
-        *(entry(200, "0.300s") for _ in range(2)),
-        entry(None, "0.020s"),
-        entry(None, None),
+    sampled = [
+        entry(202, "0.070s"), entry(202, "0.050s"), entry(202, "0.090s"),
+        entry(200, "0.400s"), entry(200, "0.300s"), entry(200, "0.350s"), entry(200, "0.320s"),
+        entry(302, "0.040s"),
     ]
+    whole = [
+        entry(200, None),                                                  # answered, no latency
+        entry(None, "0.020s", "client_disconnected_before_any_response"),  # no status
+        entry(None, None, "internal_error"),                               # neither
+        entry(200, "0.010s", severity="WARNING"),                          # kept whole: severity
+        entry(200, "0.015s", preview=True),                                # kept whole: preview
+        entry(200, "0.100s", "client_disconnected_after_partial_response"),  # kept whole: details
+        entry(429, "0.005s"),
+        entry(503, "0.200s"),
+        entry(200, "1.000s"),                                              # exactly a second: slow
+    ]
+    entries = sampled + whole
+    random.Random(7).shuffle(entries)
+    expected = {
+        "rows": 17,
+        "failed": [{"status": 503, "details": "response_sent_by_backend", "n": 1}],
+        "throttled": 1,
+        "slow": 1,
+        "untimed": 2,
+        "unanswered": [{"details": "client_disconnected_before_any_response", "n": 1},
+                       {"details": "internal_error", "n": 1}],
+        "all": 10 * 8 + 9,
+        "quick_median_ms": 300,
+        "quick_by_status": {"200": {"n": 4, "median_ms": 350}, "202": {"n": 3, "median_ms": 70},
+                            "302": {"n": 1, "median_ms": 40}},
+    }
     work = tmp_path / "by_status"
     work.mkdir()
     tmp = tmp_path / "by_status_tmp"
     tmp.mkdir()
     bin_dir = tmp_path / "by_status_bin"
     bin_dir.mkdir()
-    (bin_dir / "entries.json").write_text(json.dumps(entries), encoding="utf-8")
-    (bin_dir / "gcloud").write_text(f"#!/usr/bin/env bash\ncat {bin_dir / 'entries.json'}\n", encoding="utf-8")
+    halves = {"2026-12-22T10:00:00Z|2026-12-22T10:30:00Z": entries[:9],
+              "2026-12-22T10:30:00Z|2026-12-22T11:00:00Z": entries[9:]}
+    (bin_dir / "all.json").write_text(json.dumps(entries), encoding="utf-8")
+    (bin_dir / "halves.json").write_text(json.dumps(halves), encoding="utf-8")
+    (bin_dir / "gcloud").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, re, sys\n"
+        "query = sys.argv[3]\n"
+        f"halves = json.load(open({str(bin_dir / 'halves.json')!r}))\n"
+        "span = re.search(r'timestamp>=\"([^\"]+)\"', query).group(1) + '|' + "
+        "re.search(r'timestamp<\"([^\"]+)\"', query).group(1)\n"
+        f"print(json.dumps(halves[span]) if span in halves else open({str(bin_dir / 'all.json')!r}).read())\n",
+        encoding="utf-8",
+    )
     (bin_dir / "gcloud").chmod(0o755)
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "TMPDIR": str(tmp)}
     for name, block, extra in (
         ("hourly", hourly_block, {}),
         ("windows", split_block, {"BACKEND": "tr-fastpath-edge-backend",
-                                  "WINDOWS": "2026-12-22T10:00:00Z,2026-12-22T11:00:00Z"}),
+                                  "WINDOWS": "2026-12-22T10:00:00Z,2026-12-22T10:30:00Z "
+                                             "2026-12-22T10:30:00Z,2026-12-22T11:00:00Z"}),
     ):
         done = subprocess.run(  # noqa: S603
             [bash, "-c", block], cwd=work, env={**env, **extra}, capture_output=True, text=True, check=False,
         )
         assert done.returncode == 0, (name, done.stdout, done.stderr)
         read = json.loads(done.stdout)
-        assert read["rows"] == 7, name
-        assert read["quick_median_ms_by_status"] == {"200": 300, "202": 50}, name
-        assert read["quick_median_ms"] == 50, name
-        assert read["unanswered"] == 2, name
-        assert read["all"] == 10 * 5 + 2, name
-        assert read["failed"] == [] and read["throttled"] == 0 and read["slow"] == 0, name
+        read.pop("truncated", None)
+        assert read == expected, (name, read)
