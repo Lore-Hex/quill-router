@@ -127,12 +127,20 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
         "--served hb_served.txt",
         "--apart apart.txt",
         "> hb-comparison.json",
-        "close_off.py heartbeat-apart --comparison hb-comparison.json",
+        "apart_sha256",
+        "deadline_passed",
+        "close_off.py heartbeat-apart --start 2026-12-28T10:30:00Z",
+        "--end 2026-12-29T10:30:00Z --comparison hb-comparison.json",
+        "lease_commit_version",
+        "payload_lease_mark",
+        "idempotency_key",
         "pack_count",
         "winner_count",
-        "pack_winner_count",
-        "w_pos",
-        "WITH OFFSET AS w_pos",
+        "p.pack",
+        "drain_reap",
+        "snapshot_owner_seq = 0",
+        "decodePackStrict",
+        "marks.Admission",
         "gwauth.EndOfLifeText",
         "heartbeat_divergence",
         "fastpath.heartbeat_rules_differ",
@@ -152,8 +160,38 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
         assert "--timeout=" in block, block
         assert "LIKE" not in block and "REGEXP_CONTAINS" not in block, block
     assert "WHERE a.authorization_id IN (" in spanner_blocks[0]
-    assert "WHERE (l.workspace_id = " in spanner_blocks[1]
+    assert "WITH leases AS (" in spanner_blocks[1]
+    assert "FROM tr_lease WHERE (workspace_id = " in spanner_blocks[1]
+    assert "LEFT JOIN tr_lease_winners p" in spanner_blocks[1]
+    assert "JOIN tr_lease_drain d" in spanner_blocks[1]
     assert "FORCE_INDEX=tr_gateway_authorization_by_mark" in spanner_blocks[2]
+
+
+def test_marking_heartbeats_documents_mid_minute_size_windows_denominator_and_delayed_work() -> None:
+    """Step 4 documents covering windows for a size starting mid-minute, the
+    timed-full-record denominator (never --of), and closing off delayed work
+    past E via age/waiting through window_of(R)."""
+    section = _section(DEPLOY_RUNBOOK.read_text(encoding="utf-8"), "Marking heartbeats")
+    gate = _subsection(section, "Closing off a heartbeat gate day, or a size")
+    flat_gate = " ".join(gate.split())
+
+    for required in (
+        "Check section 4.6 latency bounds and include delayed work.",
+        "close_off.py age --end E age.json",
+        "close_off.py waiting",
+        "undecided = 0",
+        "still_waiting = 0",
+        "floor_10m(S)",
+        "window_of(R)",
+        "10:32:17Z",
+        "Do not use `--of` for a heartbeat size",
+        "timed - short_timed",
+        "ceil_10m(S)",
+        "floor_10m(E)",
+        "close_off.py windows --from 2026-12-28T10:32:17Z",
+        "--size-end 2026-12-28T16:32:17Z",
+    ):
+        assert required in flat_gate, required
 
 
 def test_marking_heartbeats_rollback_requires_unconditional_census_and_fresh_zero_check() -> None:

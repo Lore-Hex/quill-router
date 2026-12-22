@@ -112,6 +112,7 @@ import argparse
 import bisect
 import datetime as dt
 import fileinput
+import hashlib
 import json
 import re
 import sys
@@ -129,6 +130,9 @@ FORCED = 5
 DAY_MS = 24 * 3_600_000
 # Every ten minutes of the day, each process that serves reports (section 8.1).
 SILENT = 600_000
+# Permitted clock skew between an admitting process's created_at hour and a
+# heartbeat router's snapshot time (design sections 4.1 and 4.5).
+HELD_BACK_CLOCK_SKEW_MS = 60_000
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 COMPARED = ("same", "differs")
 HEARTBEAT_SERVED = ("heartbeat_marked",)
@@ -238,6 +242,13 @@ def _held_back_hour_ms(hour: str) -> int | None:
         return milliseconds(hour + ":00:00Z")
     except argparse.ArgumentTypeError:
         return None
+
+
+def _iso_ms(ms: int) -> str:
+    when = EPOCH + dt.timedelta(milliseconds=ms)
+    base = when.strftime("%Y-%m-%dT%H:%M:%S")
+    rem_ms = when.microsecond // 1000
+    return f"{base}.{rem_ms:03d}Z" if rem_ms else f"{base}Z"
 
 
 def read_served(lines: Iterable[str]) -> dict[str, list[int]]:
@@ -430,10 +441,18 @@ def read(lines: Iterable[str], of: str) -> Parsed:
                 held_hours: set[str] = set()
                 for key, value in parsed_held.items():
                     matched_key = HEARTBEAT_HELD_BACK_KEY.fullmatch(key)
-                    if matched_key is None or _held_back_hour_ms(matched_key.group(2)) is None:
+                    hour_ms = _held_back_hour_ms(matched_key.group(2)) if matched_key is not None else None
+                    if matched_key is None or hour_ms is None:
                         faults.add(
                             f"process {process} has invalid held_back at {at}: "
                             f"key {key!r} is not <same|differs>@YYYY-MM-DDTHH"
+                        )
+                        held_bad = True
+                        break
+                    if hour_ms > at + HELD_BACK_CLOCK_SKEW_MS:
+                        faults.add(
+                            f"process {process} has future held_back admission hour "
+                            f"{matched_key.group(2)!r} at {at}"
                         )
                         held_bad = True
                         break
@@ -497,9 +516,11 @@ def read(lines: Iterable[str], of: str) -> Parsed:
 
 
 def of_the_day(lines: list[Line], start: int, end: int) -> tuple[Line | None, Line, bool]:
-    """What a process had before its day, the line that its day ends with, and
-    whether that one has everything."""
-    before = [line for line in lines if line.at <= start]
+    """What a process had strictly before its day, the line that its day ends
+    with, and whether that one has everything. RunningTotals.flush floors
+    timestamps to milliseconds, so a line at exactly start can include events
+    after start and cannot serve as the pre-window baseline."""
+    before = [line for line in lines if line.at < start]
     for line in lines:
         if not line.open and (line.last or line.at >= end):
             return (before[-1] if before else None), line, True
@@ -543,7 +564,7 @@ def surely_within_held_back(
         if word not in words:
             continue
         hour_ms = _held_back_hour_ms(hour)
-        if hour_ms is None or not (start <= hour_ms < end):
+        if hour_ms is None or not (start <= hour_ms < end) or hour_ms > last.at + HELD_BACK_CLOCK_SKEW_MS:
             continue
         delta += max(0, count - first.held_back.get(key, 0))
     return max(0, delta - first.open)
@@ -703,7 +724,7 @@ def day(
             for key, n in close.held_back.items():
                 word, _, hour = key.partition("@")
                 hour_ms = _held_back_hour_ms(hour)
-                if hour_ms is None or not (start <= hour_ms < end):
+                if hour_ms is None or not (start <= hour_ms < end) or hour_ms > close.at + HELD_BACK_CLOCK_SKEW_MS:
                     continue
                 delta = n - had_held.get(key, 0)
                 if delta > 0:
@@ -807,8 +828,12 @@ def day(
         if word in WRONG_WORDS[of] or word.split(".")[0] in WRONG_PREFIXES
     }
     whole = not faults and not unexplained
+    sorted_apart = sorted(apart)
+    apart_sha256 = hashlib.sha256("".join(f"{one}\n" for one in sorted_apart).encode("utf-8")).hexdigest()
     result: dict[str, Any] = {
         "of": of,
+        "start": _iso_ms(start),
+        "end": _iso_ms(end),
         "processes": processes,
         "arrived": arrived,
         "compared": compared,
@@ -818,7 +843,8 @@ def day(
         "ended_by_force": dict(sorted(forced.items())),
         "unexplained": sorted(unexplained),
         "wrong": wrong,
-        "apart": len(apart),
+        "apart": len(sorted_apart),
+        "apart_sha256": apart_sha256,
         "whole": whole,
     }
     if size:
@@ -839,7 +865,7 @@ def day(
     else:
         result["least"] = least
         result["counts"] = whole and not wrong and compared >= least
-    return result, sorted(apart)
+    return result, sorted_apart
 
 
 def main(argv: list[str] | None = None) -> int:

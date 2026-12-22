@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import importlib.util
 import json
 import re
@@ -158,8 +159,10 @@ def test_a_whole_day(of: str) -> None:
     assert _day(lines, of) == {
         # 1200 and 9, of which the first of a1's, its last and the first five of b2's
         # may have been of other days.
-        "of": of, "processes": 2, "arrived": 1209, "compared": 1198 + 4, "least": 1000, "ends": {"same": 1209},
+        "of": of, "start": comparison_day._iso_ms(START), "end": comparison_day._iso_ms(END),
+        "processes": 2, "arrived": 1209, "compared": 1198 + 4, "least": 1000, "ends": {"same": 1209},
         "faults": 0, "first_of_them": [], "ended_by_force": {}, "unexplained": [], "wrong": {}, "apart": 0,
+        "apart_sha256": hashlib.sha256(b"").hexdigest(),
         "whole": True, "counts": True,
     }
 
@@ -2307,9 +2310,17 @@ def _hb_size_lines(
     extra_totals: Mapping[str, int] | None = None,
     extra_held: Mapping[str, int] | None = None,
 ) -> list[str]:
-    """Build heartbeat_rules lines over [start, end) with exact in-window deltas."""
+    """Build causal heartbeat_rules lines over [start, end) with exact in-window
+    deltas, emitting held_back admission hours only once each hour has begun."""
     hour = held_hour if held_hour is not None else _hour_at_or_after(start)
+    hour_ms = comparison_day.milliseconds(hour + ":00:00Z")
     held_key = f"same@{hour}"
+    pre_has_hour = hour_ms <= start - MINUTE
+    base_totals = {
+        "arrived": had_marked + had_held,
+        "heartbeat_marked": had_marked,
+        "same": had_held,
+    }
     first_totals = {
         "arrived": had_marked + had_held + first_open,
         "heartbeat_marked": had_marked,
@@ -2322,8 +2333,10 @@ def _hb_size_lines(
         **(extra_totals or {}),
     }
     mid_totals["arrived"] = sum(v for k, v in mid_totals.items() if k != "arrived")
-    mid_held = {held_key: had_held + held_same_delta, **(extra_held or {})}
-    first_held = {held_key: had_held} if had_held else None
+    base_held = {held_key: had_held} if (pre_has_hour and had_held) else None
+    mid_held_count = (had_held if pre_has_hour else 0) + held_same_delta
+    mid_held = {held_key: mid_held_count, **(extra_held or {})}
+    activate_at = max(start + 5 * MINUTE, hour_ms)
 
     def raw_line(at: int, totals: dict[str, int], held: dict[str, int] | None, last: int = 0) -> str:
         tail = f" held_back={json.dumps(held, separators=(',', ':'))}" if held is not None else ""
@@ -2334,11 +2347,14 @@ def _hb_size_lines(
         )
 
     lines = [
-        raw_line(start - MINUTE, {"arrived": had_marked + had_held, "heartbeat_marked": had_marked, "same": had_held}, first_held),
-        raw_line(start + MINUTE, first_totals, first_held),
+        raw_line(start - MINUTE, base_totals, base_held),
+        raw_line(start + MINUTE, first_totals, base_held),
     ]
     for at in range(start + 5 * MINUTE, end, 5 * MINUTE):
-        lines.append(raw_line(at, mid_totals, mid_held))
+        if at < activate_at:
+            lines.append(raw_line(at, first_totals, base_held))
+        else:
+            lines.append(raw_line(at, mid_totals, mid_held))
     lines.append(raw_line(end + MINUTE, mid_totals, mid_held))
     return lines
 
@@ -2346,10 +2362,10 @@ def _hb_size_lines(
 def test_heartbeat_held_back_is_validated_strictly() -> None:
     """For --of heartbeat, held_back must be valid JSON with whole non-negative
     counts, no duplicate keys, keys of the form <same|differs>@YYYY-MM-DDTHH
-    naming valid UTC hours (at most 28 hours), bounded by totals both
-    cumulatively and per increment between lines, and monotonic across lines."""
-    hour = _hour_at_or_after(START)
-    good = _served("a1", "heartbeat", held_back={f"same@{hour}": 0})
+    naming valid non-future UTC hours (at most 28 hours), bounded by totals
+    both cumulatively and per increment between lines, and monotonic across lines."""
+    past_hour = dt.datetime.fromtimestamp((START - MINUTE) // 1000, tz=dt.UTC).strftime("%Y-%m-%dT%H")
+    good = _served("a1", "heartbeat", held_back={f"same@{past_hour}": 0})
     assert _day(good, "heartbeat")["whole"]
 
     def make_bad(held_raw: str) -> list[str]:
@@ -2363,24 +2379,25 @@ def test_heartbeat_held_back_is_validated_strictly() -> None:
 
     for bad_held, needle in (
         ("{not-json}", "invalid held_back"),
-        (f'{{"same@{hour}":1,"same@{hour}":2}}', "duplicate keys"),
-        (f'{{"same@{hour}":-1}}', "whole number"),
-        (f'{{"same@{hour}":true}}', "whole number"),
+        (f'{{"same@{past_hour}":1,"same@{past_hour}":2}}', "duplicate keys"),
+        (f'{{"same@{past_hour}":-1}}', "whole number"),
+        (f'{{"same@{past_hour}":true}}', "whole number"),
         ('{"":1}', "whole number"),
         ('{"same":1}', "not <same|differs>@YYYY-MM-DDTHH"),
-        (f'{{"arrived@{hour}":1}}', "not <same|differs>@YYYY-MM-DDTHH"),
-        (f'{{"not_asked@{hour}":1}}', "not <same|differs>@YYYY-MM-DDTHH"),
+        (f'{{"arrived@{past_hour}":1}}', "not <same|differs>@YYYY-MM-DDTHH"),
+        (f'{{"not_asked@{past_hour}":1}}', "not <same|differs>@YYYY-MM-DDTHH"),
         ('{"same@2026-12-28T99":1}', "not <same|differs>@YYYY-MM-DDTHH"),
-        (f'{{"same@{hour}":6}}', "exceeds totals"),
-        (f'{{"same@{hour}":1', "malformed heartbeat_rules totals line"),
+        (f'{{"same@{past_hour}":6}}', "exceeds totals"),
+        (f'{{"same@{past_hour}":1', "malformed heartbeat_rules totals line"),
     ):
         found = _day(make_bad(bad_held), "heartbeat", served=_served_for(_served("a1", "heartbeat"), "heartbeat"))
         assert not found["whole"] and not found["counts"], bad_held
         assert any(needle in f for f in found["first_of_them"]), (bad_held, found["first_of_them"])
 
-    # More than HEARTBEAT_HELD_BACK_HOURS distinct hours in one line is rejected.
+    # More than HEARTBEAT_HELD_BACK_HOURS distinct past hours in one line is rejected.
+    start_hour = dt.datetime.fromtimestamp((START // 1000) // 3600 * 3600, tz=dt.UTC)
     too_many_hours = {
-        f"same@2026-12-{20 + idx // 24:02d}T{idx % 24:02d}": 0
+        f"same@{(start_hour - dt.timedelta(hours=idx)).strftime('%Y-%m-%dT%H')}": 0
         for idx in range(comparison_day.HEARTBEAT_HELD_BACK_HOURS + 1)
     }
     found_many = _day(
@@ -2393,8 +2410,10 @@ def test_heartbeat_held_back_is_validated_strictly() -> None:
 
     # Decreasing held_back between lines is a fault even when totals stay monotonic.
     end = START + 2 * HOUR
+    hour = _hour_at_or_after(START)
     lines = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=10)
-    lines[3] = lines[3].replace(f'held_back={{"same@{hour}":13}}', f'held_back={{"same@{hour}":12}}')
+    assert f'held_back={{"same@{hour}":10}}' in lines[-2]
+    lines[-2] = lines[-2].replace(f'held_back={{"same@{hour}":10}}', f'held_back={{"same@{hour}":9}}')
     parsed_served = _served_for(lines, "heartbeat")
     dec, _ = comparison_day.day(lines, "heartbeat", START, end, parsed_served, size=True)
     assert not dec["whole"] and not dec["counts"]
@@ -2407,6 +2426,7 @@ def test_held_back_increment_must_be_bounded_by_totals_increment() -> None:
     the held_back increment (10) exceeds the totals increment (0) and must fail."""
     end = START + 2 * HOUR
     hour = _hour_at_or_after(START)
+    hour_ms = comparison_day.milliseconds(hour + ":00:00Z")
     t0 = {"arrived": 20, "same": 20}
     t1 = {"arrived": 1020, "same": 20, "heartbeat_marked": 1000}
 
@@ -2421,7 +2441,10 @@ def test_held_back_increment_must_be_bounded_by_totals_increment() -> None:
     lines = [
         raw(START - MINUTE, t0),
         raw(START + MINUTE, t0),
-        *(raw(at, t1, {f"same@{hour}": 10}) for at in range(START + 5 * MINUTE, end, 5 * MINUTE)),
+        *(
+            raw(at, t1, {f"same@{hour}": 10}) if at >= hour_ms else raw(at, t0)
+            for at in range(START + 5 * MINUTE, end, 5 * MINUTE)
+        ),
         raw(end + MINUTE, t1, {f"same@{hour}": 10}),
     ]
     found, _ = comparison_day.day(lines, "heartbeat", START, end, _served_for(lines, "heartbeat"), size=True)
@@ -2441,12 +2464,33 @@ def test_pre_start_and_post_end_held_back_admission_hours_do_not_count_for_size(
     assert pre_found["whole"] and not pre_found["counts"]
     assert pre_found["served"] == 1000 and pre_found["held_back_compared"] == 0
 
-    # An admission hour at or after END is also excluded.
-    post_hour = dt.datetime.fromtimestamp((end // 1000) + 3600, tz=dt.UTC).strftime("%Y-%m-%dT%H")
-    post_lines = _hb_size_lines(start=START, end=end, served_delta=1000, held_same_delta=10, held_hour=post_hour)
-    post_found, _ = comparison_day.day(post_lines, "heartbeat", START, end, _served_for(post_lines, "heartbeat"), size=True)
+    # An admission hour at END (within permitted clock skew near END, or on the
+    # post-END closing line) is valid but excluded from held_back_compared.
+    aligned_end = comparison_day.milliseconds("2026-12-23T10:00:00Z")
+    post_hour = "2026-12-23T10"
+    t0 = {"arrived": 50, "heartbeat_marked": 50}
+    t1 = {"arrived": 1060, "heartbeat_marked": 1050, "same": 10}
+
+    def raw(at: int, totals: dict[str, int], held: dict[str, int] | None = None) -> str:
+        tail = f" held_back={json.dumps(held, separators=(',', ':'))}" if held is not None else ""
+        return (
+            f"inst-a1 {_iso(at)} INFO trusted_router.services.shape_counts "
+            f"metric=heartbeat_rules process=a1 last=0 at_ms={at} "
+            f"totals={json.dumps(totals, separators=(',', ':'))}{tail}\n"
+        )
+
+    post_lines = [
+        raw(START - MINUTE, t0),
+        raw(START + MINUTE, t0),
+        *(raw(at, t0) for at in range(START + 5 * MINUTE, aligned_end - MINUTE, 5 * MINUTE)),
+        raw(aligned_end - 30_000, t1, {f"same@{post_hour}": 10}),
+        raw(aligned_end + MINUTE, t1, {f"same@{post_hour}": 10}),
+    ]
+    post_found, _ = comparison_day.day(
+        post_lines, "heartbeat", START, aligned_end, _served_for(post_lines, "heartbeat"), size=True,
+    )
     assert post_found["whole"] and not post_found["counts"]
-    assert post_found["held_back_compared"] == 0
+    assert post_found["served"] == 1000 and post_found["held_back_compared"] == 0
 
 
 def test_boundary_differs_with_lost_log_line_fails_day_and_size() -> None:
@@ -2600,3 +2644,200 @@ def test_heartbeat_size_mode_thresholds_open_subtraction_and_cli(
         with pytest.raises(SystemExit) as bad_cli:
             comparison_day.main(bad_argv)
         assert bad_cli.value.code == 2
+
+
+def test_sub_millisecond_failure_at_start_is_not_swallowed_by_baseline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failure at S+100us followed by RunningTotals.flush at S+800us floors
+    at_ms to S. Because the pre-window baseline must be strictly before S, the
+    failure stays in wrong for both a 24-hour day and a heartbeat size."""
+    s_iso = "2026-12-28T10:30:00Z"
+    s_ms = comparison_day.milliseconds(s_iso)
+    s_ns = s_ms * 1_000_000
+    day_end = s_ms + DAY
+    size_end = s_ms + 6 * HOUR
+
+    # Drive real RunningTotals.flush with a pinned clock at S+800us to confirm
+    # at_ms floors to S.
+    emitted: list[str] = []
+    monkeypatch.setattr(shape_counts, "emit", lambda text: emitted.append(text) or len(text))
+    monkeypatch.setattr(shape_counts.time, "time_ns", lambda: s_ns + 800_000)
+    tally = shape_counts.RunningTotals("heartbeat_rules")
+    tally.on = True
+    tally.add("arrived")
+    tally.add("failed")
+    tally.flush()
+    assert len(emitted) == 1
+    assert f"at_ms={s_ms} " in emitted[0]
+    proc = re.search(r"process=([0-9a-f]+)", emitted[0])
+    assert proc is not None
+    pid = proc.group(1)
+    inst = f"inst-{pid}"
+    flushed_at_s = f"{inst} {s_iso} {emitted[0].strip()}\n"
+
+    # 1. With a pre-S baseline at S-1ms (failed=0) and flush at S+800us
+    # (at_ms=S, failed=1): failure is reported in wrong for a 24-hour day.
+    served = {inst: [s_ms + 5 * MINUTE]}
+    day_lines = [
+        _line(s_ms - 1, pid, of="heartbeat", same=0),
+        flushed_at_s,
+        *(_line(at, pid, of="heartbeat", same=1200, failed=1) for at in range(s_ms + 5 * MINUTE, day_end, 5 * MINUTE)),
+        _line(day_end + MINUTE, pid, of="heartbeat", same=1200, failed=1),
+    ]
+    found_day, _ = comparison_day.day(day_lines, "heartbeat", s_ms, day_end, served)
+    assert found_day["whole"] and not found_day["counts"], found_day
+    assert found_day["wrong"] == {"failed": 1}
+
+    # 2. Same scenario in --size mode (failure at S+100us, flushed at S+800us).
+    size_hour = "2026-12-28T11"
+    size_hour_ms = comparison_day.milliseconds(size_hour + ":00:00Z")
+    size_lines = [
+        _line(s_ms - MINUTE, pid, of="heartbeat", heartbeat_marked=50),
+        (
+            f"{inst} {s_iso} INFO trusted_router.services.shape_counts "
+            f"metric=heartbeat_rules process={pid} last=0 at_ms={s_ms} "
+            f'totals={{"arrived":51,"failed":1,"heartbeat_marked":50}}\n'
+        ),
+        *(
+            (
+                f"{inst} {_iso(at)} INFO trusted_router.services.shape_counts "
+                f"metric=heartbeat_rules process={pid} last=0 at_ms={at} "
+                f'totals={{"arrived":1061,"failed":1,"heartbeat_marked":1050,"same":10}} '
+                f'held_back={{"same@{size_hour}":10}}\n'
+            )
+            if at >= size_hour_ms
+            else (
+                f"{inst} {_iso(at)} INFO trusted_router.services.shape_counts "
+                f"metric=heartbeat_rules process={pid} last=0 at_ms={at} "
+                f'totals={{"arrived":51,"failed":1,"heartbeat_marked":50}}\n'
+            )
+            for at in range(s_ms + 5 * MINUTE, size_end, 5 * MINUTE)
+        ),
+        (
+            f"{inst} {_iso(size_end + MINUTE)} INFO trusted_router.services.shape_counts "
+            f"metric=heartbeat_rules process={pid} last=0 at_ms={size_end + MINUTE} "
+            f'totals={{"arrived":1061,"failed":1,"heartbeat_marked":1050,"same":10}} '
+            f'held_back={{"same@{size_hour}":10}}\n'
+        ),
+    ]
+    found_size, _ = comparison_day.day(size_lines, "heartbeat", s_ms, size_end, served, size=True)
+    assert found_size["whole"] and not found_size["counts"], found_size
+    assert found_size["wrong"] == {"failed": 1}
+
+    # 3. Also when no line exists before S, a failure flushed at at_ms=S is not dropped.
+    no_pre_lines = day_lines[1:]
+    found_no_pre, _ = comparison_day.day(no_pre_lines, "heartbeat", s_ms, day_end, served)
+    assert found_no_pre["whole"] and not found_no_pre["counts"], found_no_pre
+    assert found_no_pre["wrong"] == {"failed": 1}
+
+    # 4. Control: a failure flushed strictly before S (at_ms = S-1) belongs to
+    # the prior window and does not spoil [S, day_end).
+    pre_only_lines = [
+        _line(s_ms - 1, pid, of="heartbeat", same=0, failed=1),
+        _line(s_ms + MINUTE, pid, of="heartbeat", same=1, failed=1),
+        *(_line(at, pid, of="heartbeat", same=1200, failed=1) for at in range(s_ms + 5 * MINUTE, day_end, 5 * MINUTE)),
+        _line(day_end + MINUTE, pid, of="heartbeat", same=1200, failed=1),
+    ]
+    found_pre, _ = comparison_day.day(pre_only_lines, "heartbeat", s_ms, day_end, served)
+    assert found_pre["whole"] and found_pre["counts"] and found_pre["wrong"] == {}, found_pre
+
+
+def test_future_held_back_admission_hour_beyond_clock_skew_is_rejected() -> None:
+    """Reject held_back admission hours that could not have begun by the
+    snapshot timestamp beyond permitted clock skew, including crediting the
+    05:00 UTC hour by 04:31:40 UTC."""
+    end = START + 6 * HOUR
+    # START is 2026-12-23T04:26:40Z; 05:00 UTC begins at 05:00:00Z.
+    hour = "2026-12-23T05"
+    hour_ms = comparison_day.milliseconds(hour + ":00:00Z")
+    assert START + 5 * MINUTE == comparison_day.milliseconds("2026-12-23T04:31:40Z")
+
+    def raw(at: int, totals: dict[str, int], held: dict[str, int] | None = None) -> str:
+        tail = f" held_back={json.dumps(held, separators=(',', ':'))}" if held is not None else ""
+        return (
+            f"inst-a1 {_iso(at)} INFO trusted_router.services.shape_counts "
+            f"metric=heartbeat_rules process=a1 last=0 at_ms={at} "
+            f"totals={json.dumps(totals, separators=(',', ':'))}{tail}\n"
+        )
+
+    t0 = {"arrived": 50, "heartbeat_marked": 50}
+    t1 = {"arrived": 1060, "heartbeat_marked": 1050, "same": 10}
+    # Crediting 05:00 admissions at 04:31:40Z fails closed as a fault.
+    future_lines = [
+        raw(START - MINUTE, t0),
+        raw(START + MINUTE, t0),
+        *(raw(at, t1, {f"same@{hour}": 10}) for at in range(START + 5 * MINUTE, end, 5 * MINUTE)),
+        raw(end + MINUTE, t1, {f"same@{hour}": 10}),
+    ]
+    found_future, _ = comparison_day.day(
+        future_lines, "heartbeat", START, end, _served_for(future_lines, "heartbeat"), size=True,
+    )
+    assert not found_future["whole"] and not found_future["counts"]
+    assert any("future held_back admission hour" in f for f in found_future["first_of_them"])
+
+    # Exact clock skew boundary: hour_ms - HELD_BACK_CLOCK_SKEW_MS passes,
+    # while 1 ms earlier fails closed.
+    skew = comparison_day.HELD_BACK_CLOCK_SKEW_MS
+    for offset, expect_whole in ((skew, True), (skew + 1, False)):
+        snap_at = hour_ms - offset
+        boundary_lines = [
+            raw(START - MINUTE, t0),
+            raw(START + MINUTE, t0),
+            *(raw(at, t0) for at in range(START + 5 * MINUTE, snap_at, 5 * MINUTE)),
+            raw(snap_at, t1, {f"same@{hour}": 10}),
+            *(raw(at, t1, {f"same@{hour}": 10}) for at in range(hour_ms + 5 * MINUTE, end, 5 * MINUTE)),
+            raw(end + MINUTE, t1, {f"same@{hour}": 10}),
+        ]
+        found_b, _ = comparison_day.day(
+            boundary_lines, "heartbeat", START, end, _served_for(boundary_lines, "heartbeat"), size=True,
+        )
+        assert found_b["whole"] is expect_whole, offset
+        assert found_b["counts"] is expect_whole, offset
+        if not expect_whole:
+            assert any("future held_back admission hour" in f for f in found_b["first_of_them"])
+
+    # Direct surely_within_held_back defense-in-depth rejects future hours too.
+    direct_lines = [
+        comparison_day.Line(START + MINUTE, False, t0, "inst-a1", {}),
+        comparison_day.Line(START + 5 * MINUTE, False, t1, "inst-a1", {f"same@{hour}": 10}),
+    ]
+    assert comparison_day.surely_within_held_back(direct_lines, START, end) == 0
+
+
+def test_comparison_summary_binds_window_and_sorted_apart_sha256(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Summary JSON binds start, end, and apart_sha256 to the exact sorted
+    authorization list written to --apart."""
+    base = _served("a1", "heartbeat", got=1200)
+    # Emit two apart lines in reverse alphabetical order.
+    with_apart = [
+        base[0],
+        _line(START + MINUTE, "a1", of="heartbeat", same=1, decided=2),
+        *(
+            _line(at, "a1", of="heartbeat", same=1200, decided=2)
+            for at in range(START + 5 * MINUTE, END, 5 * MINUTE)
+        ),
+        _line(END + MINUTE, "a1", of="heartbeat", same=1201, decided=2),
+        _apart(1, "decided", "gwa-z-second", "a1", "heartbeat"),
+        _apart(2, "decided", "gwa-a-first", "a1", "heartbeat"),
+    ]
+    served = _served_for(with_apart, "heartbeat")
+    log_path = tmp_path / "hb.txt"
+    served_path = _write_served(tmp_path / "served.txt", served)
+    apart_path = tmp_path / "apart.txt"
+    log_path.write_text("".join(with_apart), encoding="utf-8")
+
+    code = comparison_day.main([
+        "--of", "heartbeat", "--start", _iso(START), "--served", str(served_path),
+        "--apart", str(apart_path), str(log_path),
+    ])
+    assert code == 0
+    out = json.loads(capsys.readouterr().out)
+    apart_bytes = apart_path.read_bytes()
+    assert apart_bytes == b"gwa-a-first\ngwa-z-second\n"
+    assert out["start"] == comparison_day._iso_ms(START)
+    assert out["end"] == comparison_day._iso_ms(END)
+    assert out["apart"] == 2
+    assert out["apart_sha256"] == hashlib.sha256(apart_bytes).hexdigest()

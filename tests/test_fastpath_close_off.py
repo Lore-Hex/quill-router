@@ -10,7 +10,9 @@ they were read from production. No test here waits or reads a clock.
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -21,8 +23,8 @@ from typing import Any
 
 import pytest
 
-from scripts.fastpath import close_off
-from trusted_router.services import shape_counts
+from scripts.fastpath import close_off, comparison_day
+from trusted_router.services import fastpath_marks, shape_counts
 
 ROOT = Path(__file__).resolve().parents[1]
 DAY = dt.datetime(2026, 12, 19, 10, 30, tzinfo=dt.UTC)
@@ -1612,9 +1614,9 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
         # With each command, the files that its block's own read writes, and what the block sets for the shell.
         made = re.findall(rf"> ({A_FILE})(?= \\\n|\n)", read + "\n")
         asked += [(command, made, dict(re.findall(r"^([A-Z]+)=(\S+)$", read, re.MULTILINE))) for command in found]
-    assert len(commands) == runbook.count("scripts/fastpath/close_off.py ") == 6
+    assert len(commands) == runbook.count("scripts/fastpath/close_off.py ") == 7
     assert sorted(command.split()[0] for command in commands) == [
-        "age", "heartbeat-apart", "held-back", "waiting", "windows", "windows",
+        "age", "heartbeat-apart", "held-back", "waiting", "windows", "windows", "windows",
     ]
     empty = tmp_path / "nothing"
     empty.write_text("", encoding="utf-8")
@@ -1695,9 +1697,13 @@ def test_the_runbook_runs_the_reader_with_arguments_that_it_takes(tmp_path: Path
         "python3 scripts/fastpath/close_off.py windows --from 2026-12-21T00:10:00Z \\",
         "--through 2026-12-21T12:31:00Z --of 1000 windows.txt",
     ]
-    # A day's and a size's: each of the two forms of `windows` is there.
-    forms = sorted(("--day-end" in command, "--of" in command) for command in commands if command.startswith("windows"))
-    assert forms == [(False, True), (True, False)]
+    # A day's, a settle size's, and a heartbeat size's: each of the three forms of `windows` is there.
+    forms = sorted(
+        ("--day-end" in command, "--of" in command, "--size-end" in command)
+        for command in commands
+        if command.startswith("windows")
+    )
+    assert forms == [(False, False, True), (False, True, False), (True, False, False)]
 
 
 A_FILE = r"[a-z0-9][a-z0-9-]*\.(?:txt|json)"
@@ -2576,11 +2582,26 @@ def test_the_runbooks_reads_are_each_of_a_time_that_can_be_said() -> None:
     assert "E is a later time that a person chooses, and is written down before anything is read" in flat
 
 
-def _make_b64_id(raw16: bytes) -> str:
-    import base64
+_DEFAULT_COMP_START = "2026-12-28T10:30:00Z"
+_DEFAULT_COMP_END = "2026-12-29T10:30:00Z"
+_SAMPLE_COUNTS = {
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "input_tokens": 120,
+    "output_tokens": 45,
+    "price_tier_input_tokens": 0,
+    "reasoning_tokens": 0,
+}
+_SAMPLE_DIGEST = b"\x33" * 32
 
+
+def _make_b64_id(raw16: bytes) -> str:
     assert len(raw16) == 16
     return base64.urlsafe_b64encode(raw16).rstrip(b"=").decode("ascii")
+
+
+def _b64std(raw: bytes) -> str:
+    return base64.b64encode(raw).decode("ascii")
 
 
 def _make_envelope(
@@ -2596,8 +2617,6 @@ def _make_envelope(
     extra: dict[str, Any] | None = None,
     omit: set[str] | None = None,
 ) -> str:
-    import base64
-
     payload: dict[str, Any] = {
         "a": lease_auth,
         "w": workspace,
@@ -2619,17 +2638,241 @@ def _make_envelope(
     return f"v1.{p}.{m}"
 
 
-def _comparison_json(
-    apart: int,
+def _row_admission(
+    auth_id: str,
+    workspace: str,
     *,
+    key_hash: str = "kh-default",
+    reservation_id: str = "res-default",
+    idempotency_key: str = "ik-default",
+    fingerprint: str = "fp-default",
+    estimate: int = 1000,
+) -> str:
+    return close_off._admission_digest(
+        authorization_id=auth_id,
+        reservation_id=reservation_id,
+        workspace_id=workspace,
+        key_hash=key_hash,
+        idempotency_key=idempotency_key,
+        fingerprint=fingerprint,
+        estimate=estimate,
+    )
+
+
+def _auth_row(
+    auth_id: str,
+    workspace: str,
+    lease: str | None,
+    env: str | None,
+    eol_row: str | None,
+    state: str | None,
+    close_kind: str | None,
+    expiry: str | None,
+    closed_at: str | None,
+    lease_commit_version: str | None,
+    *,
+    key_hash: str = "kh-default",
+    reservation_id: str | None = "res-default",
+    estimate: str = "1000",
+    fingerprint: str | None = "fp-default",
+    idempotency_key: str | None = "ik-default",
+    lease_mark: str | None = "settle,hb",
+    payload_lease_mark: str | None = "settle,hb",
+) -> list[Any]:
+    return [
+        auth_id,
+        workspace,
+        key_hash,
+        reservation_id,
+        estimate,
+        fingerprint,
+        idempotency_key,
+        lease_mark,
+        payload_lease_mark,
+        lease,
+        env,
+        eol_row,
+        state,
+        close_kind,
+        expiry,
+        closed_at,
+        lease_commit_version,
+    ]
+
+
+def _pack_bytes(winners: list[dict[str, Any]], *, v: int = 1) -> bytes:
+    return json.dumps({"v": v, "winners": winners}, separators=(",", ":")).encode("utf-8")
+
+
+def _pack_row(
+    workspace: str,
+    lease: str,
+    state: str,
+    close_kind: str | None,
+    expiry: str,
+    closed_at: str | None,
+    lease_commit_version: str,
+    pack_count: str,
+    commit_version: str | None = None,
+    winner_count: str | None = None,
+    pack_raw: bytes | None = None,
+    work_done_at: str | None = None,
+) -> list[Any]:
+    return [
+        "pack",
+        workspace,
+        lease,
+        state,
+        close_kind,
+        expiry,
+        closed_at,
+        lease_commit_version,
+        pack_count,
+        commit_version,
+        winner_count,
+        _b64std(pack_raw) if pack_raw is not None else None,
+        work_done_at,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    ]
+
+
+def _drain_reap_row(
+    workspace: str,
+    lease: str,
+    lease_auth: str,
+    *,
+    record_id: str | None = None,
+    charge: str = "0",
+    estimate: str = "1000",
+    door_raise: str = "0",
+    digest: bytes | None = _SAMPLE_DIGEST,
+    money: bytes = b'{"charge":0,"est":1000}',
+    snapshot_owner_seq: str = "0",
+    cause: str = "reap",
+) -> list[Any]:
+    return [
+        "drain_reap",
+        workspace,
+        lease,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        lease_auth,
+        record_id if record_id is not None else f"reap-{lease_auth}",
+        charge,
+        estimate,
+        door_raise,
+        _b64std(digest) if digest is not None else None,
+        _b64std(money),
+        snapshot_owner_seq,
+        cause,
+    ]
+
+
+def _owner_reap_winner(
+    lease_auth: str,
+    *,
+    charge: int = 100,
+    estimate: int = 1000,
+    record_id: str = "o5",
+    snap: int = 2,
+    counts: dict[str, int] | None = None,
+    endpoint: str | None = "anthropic/test",
+) -> dict[str, Any]:
+    work: dict[str, Any] = {
+        "v": 1,
+        "est": estimate,
+        "digest": _b64std(_SAMPLE_DIGEST),
+        "snap": snap,
+    }
+    if counts is not None:
+        work["counts"] = counts
+    if endpoint is not None:
+        work["endpoint"] = endpoint
+    return {"a": lease_auth, "kind": "reap", "charge": charge, "record_id": record_id, "work": work}
+
+
+def _drain_reap_winner(
+    lease_auth: str,
+    *,
+    charge: int = 0,
+    estimate: int = 1000,
+    ceil: int | None = None,
+    snap: int | None = None,
+    counts: dict[str, int] | None = None,
+    endpoint: str | None = None,
+) -> tuple[dict[str, Any], bytes]:
+    money_obj: dict[str, int] = {"charge": charge, "est": estimate}
+    if ceil is not None:
+        money_obj["ceil"] = ceil
+    money_bytes = json.dumps(money_obj, separators=(",", ":")).encode("utf-8")
+    work: dict[str, Any] = {
+        "v": 1,
+        "est": estimate,
+        "digest": _b64std(_SAMPLE_DIGEST),
+        "cause": "reap",
+        "money": _b64std(money_bytes),
+    }
+    if snap is not None:
+        work["snap"] = snap
+    if counts is not None:
+        work["counts"] = counts
+    if endpoint is not None:
+        work["endpoint"] = endpoint
+    return (
+        {
+            "a": lease_auth,
+            "kind": "reap",
+            "charge": charge,
+            "from_drain": True,
+            "record_id": f"reap-{lease_auth}",
+            "work": work,
+        },
+        money_bytes,
+    )
+
+
+def _apart_sha256(ids: list[str]) -> str:
+    return hashlib.sha256("".join(f"{one}\n" for one in sorted(ids)).encode("utf-8")).hexdigest()
+
+
+def _comparison_json(
+    apart_ids_or_count: list[str] | int,
+    *,
+    start: str = _DEFAULT_COMP_START,
+    end: str = _DEFAULT_COMP_END,
     of: str = "heartbeat",
     whole: bool = True,
     counts: bool = True,
     faults: int = 0,
     wrong: dict[str, int] | None = None,
+    apart_sha256: str | None = None,
 ) -> str:
+    if isinstance(apart_ids_or_count, list):
+        apart_count = len(apart_ids_or_count)
+        digest = _apart_sha256(apart_ids_or_count) if apart_sha256 is None else apart_sha256
+    else:
+        apart_count = apart_ids_or_count
+        digest = hashlib.sha256(b"").hexdigest() if apart_sha256 is None else apart_sha256
     return json.dumps({
         "of": of,
+        "start": start,
+        "end": end,
         "processes": 1,
         "arrived": 1000,
         "compared": 1000,
@@ -2639,7 +2882,8 @@ def _comparison_json(
         "ended_by_force": {},
         "unexplained": [],
         "wrong": {} if wrong is None else wrong,
-        "apart": apart,
+        "apart": apart_count,
+        "apart_sha256": digest,
         "whole": whole,
         "counts": counts,
     })
@@ -2667,27 +2911,50 @@ def test_heartbeat_apart_allowance_matches_service_go() -> None:
     assert close_off.APART_WINNER_ALLOWANCE_SECONDS == 15 * 60
 
 
+def test_close_off_admission_digest_matches_fastpath_marks() -> None:
+    """close_off._admission_digest matches fastpath_marks.admission identically."""
+    kwargs: dict[str, Any] = {
+        "authorization_id": "gwa-auth-1",
+        "reservation_id": "res-1",
+        "workspace_id": "ws-alpha",
+        "key_hash": "kh-123",
+        "idempotency_key": "idem-key-1",
+        "fingerprint": "fp-abc",
+        "estimate": 123456,
+    }
+    assert close_off._admission_digest(**kwargs) == fastpath_marks.admission(**kwargs)
+
+
 def test_heartbeat_apart_passes_for_empty_and_valid_winners_and_closed_leases(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Empty apart bound to a passing comparison with apart=0 exits 0; all four
-    winner kinds at exact nanosecond env_eol+15m with microsecond-truncated and
-    non-UTC row fastpath_end_of_life, verified empty heartbeat-only packs
-    beside winner packs, and an auditor-closed lease with zero packs at exact
-    expiry+2h31m pass across batched files, printing counts with zero ids."""
+    """Empty apart bound to a passing comparison with apart=0 exits 0; settle,
+    refund, release, owner snapshot reap, drain snapshot reap, drain zero reap
+    with tr_lease_drain confirmation, verified empty heartbeat-only packs,
+    unmarked rows (with or without r), and auditor-closed leases pass across
+    batched files, printing counts and window metadata with zero ids."""
     empty = tmp_path / "empty.txt"
     empty.write_text("", encoding="utf-8")
     comp_zero = tmp_path / "comp0.json"
-    comp_zero.write_text(_comparison_json(0), encoding="utf-8")
-    assert close_off.main(["heartbeat-apart", "--comparison", str(comp_zero), "--apart", str(empty)]) == 0
+    comp_zero.write_text(_comparison_json([]), encoding="utf-8")
+    assert (
+        close_off.main([
+            "heartbeat-apart",
+            "--start", _DEFAULT_COMP_START,
+            "--end", _DEFAULT_COMP_END,
+            "--comparison", str(comp_zero),
+            "--apart", str(empty),
+        ])
+        == 0
+    )
     out_empty = json.loads(capsys.readouterr().out)
     assert out_empty["apart"] == 0 and out_empty["faults"] == []
+    assert out_empty["start"] == _DEFAULT_COMP_START and out_empty["end"] == _DEFAULT_COMP_END
+    assert out_empty["apart_sha256"] == hashlib.sha256(b"").hexdigest()
 
     lease_w = _make_b64_id(b"lease-winners-01")
     lease_c = _make_b64_id(b"lease-closed--02")
     lease_e = _make_b64_id(b"lease-emptypk-03")
-    # Envelope keeps full nanoseconds; row fastpath_end_of_life truncates to
-    # microseconds in UTC or a local offset (gwauth.EndOfLifeText).
     eol_env = "2026-12-28T12:00:00.123456789Z"
     eol_row_utc = "2026-12-28T12:00:00.123456Z"
     eol_row_tz = "2026-12-28T07:00:00.123456-05:00"
@@ -2698,62 +2965,118 @@ def test_heartbeat_apart_passes_for_empty_and_valid_winners_and_closed_leases(
     expiry = "2026-12-28T10:00:00.500000000Z"
     closed_exact = "2026-12-28T12:31:00.500000000Z"
 
-    kinds = ("settle", "refund", "reap", "release")
+    # lease_w has 8 packs (commit_version 1..8, lease_commit_version=8):
+    # 1: verified empty pack; 2: settle; 3: refund (unmarked with r); 4: owner snapshot reap;
+    # 5: release (unmarked without r); 6: drain snapshot reap (with ceil > est);
+    # 7: drain zero reap (confirmed by drain_reap row); 8: unrelated winner with raw 0xff opaque work.
     auth_rows_1: list[list[Any]] = []
-    # lease_w has 6 packs: pack 1 is a verified empty heartbeat-only pack
-    # (winners=[]), packs 2..5 carry the 4 winners, and pack 6 carries an
-    # unrelated winner (plus a second winner in pack 5 to verify multi-winner packs).
     winner_rows_1: list[list[Any]] = [
-        ["ws-alpha", lease_w, "6", "1", "0", "0", "2026-12-28T11:59:00Z", None, None, None],
+        _pack_row("ws-alpha", lease_w, "open", None, expiry, None, "8", "8", "1", "0", _pack_bytes([]), "2026-12-28T11:59:00Z"),
     ]
     apart_ids: list[str] = []
-    for idx, kind in enumerate(kinds):
-        row_id = f"row-win-{idx}"
-        apart_ids.append(row_id)
-        la = "gwa-" + lease_w + _make_b64_id(f"rand-winner-{idx:04d}".encode("ascii"))
-        if idx == 1:
-            env = _make_envelope(la, "ws-alpha", lease_w, eol_env, admission="a" * 64)
-            row_eol = eol_row_tz
-            done_at = done_exact
-        elif idx == 2:
-            env = _make_envelope(la, "ws-alpha", lease_w, eol_env_zero_us)
-            row_eol = eol_row_zero_us
-            done_at = done_zero_us
-        else:
-            env = _make_envelope(la, "ws-alpha", lease_w, eol_env)
-            row_eol = eol_row_utc
-            done_at = done_exact
-        auth_rows_1.append([row_id, "ws-alpha", lease_w, env, row_eol, "open", None, expiry, None])
-        winner_rows_1.append(["ws-alpha", lease_w, "6", str(idx + 2), "1", "1", done_at, "0", la, kind])
-    other_la = "gwa-" + lease_w + _make_b64_id(b"rand-unrelated-9")
-    winner_rows_1.append(["ws-alpha", lease_w, "6", "6", "1", "1", "2026-12-28T23:59:59Z", "0", other_la, "settle"])
 
-    # Closed lease with zero packs (released from closed lease alone).
+    def add_win_case(
+        row_id: str,
+        rand_tag: bytes,
+        pack_ver: int,
+        winner_obj: dict[str, Any],
+        *,
+        env_eol: str = eol_env,
+        row_eol: str = eol_row_utc,
+        done_at: str = done_exact,
+        lease_mark: str | None = "settle,hb",
+        include_r: bool = True,
+        env_est: int = 1000,
+        row_est: int = 1000,
+    ) -> str:
+        apart_ids.append(row_id)
+        la = "gwa-" + lease_w + _make_b64_id(rand_tag)
+        adm = _row_admission(row_id, "ws-alpha", estimate=row_est) if include_r else None
+        env = _make_envelope(la, "ws-alpha", lease_w, env_eol, estimate=env_est, admission=adm)
+        auth_rows_1.append(
+            _auth_row(
+                row_id, "ws-alpha", lease_w, env, row_eol, "open", None, expiry, None, "8",
+                estimate=str(row_est), lease_mark=lease_mark, payload_lease_mark=lease_mark,
+            )
+        )
+        w_copy = {**winner_obj, "a": la}
+        if w_copy.get("from_drain"):
+            w_copy["record_id"] = f"reap-{la}"
+        winner_rows_1.append(
+            _pack_row("ws-alpha", lease_w, "open", None, expiry, None, "8", "8", str(pack_ver), "1", _pack_bytes([w_copy]), done_at)
+        )
+        return la
+
+    add_win_case("row-win-0-settle", b"rand-winner-0000", 2, {"kind": "settle", "charge": 50, "record_id": "o1"})
+    add_win_case(
+        "row-win-1-refund", b"rand-winner-0001", 3, {"kind": "refund", "charge": 0, "record_id": "o2"},
+        row_eol=eol_row_tz, lease_mark=None, include_r=True,
+    )
+    add_win_case(
+        "row-win-2-reap-owner", b"rand-winner-0002", 4,
+        _owner_reap_winner("placeholder", charge=100, estimate=1000, record_id="o5", snap=2, counts=_SAMPLE_COUNTS, endpoint="anthropic/test"),
+        env_eol=eol_env_zero_us, row_eol=eol_row_zero_us, done_at=done_zero_us,
+    )
+    add_win_case(
+        "row-win-3-release", b"rand-winner-0003", 5, {"kind": "release", "charge": 0, "record_id": "o6"},
+        lease_mark=None, include_r=False,
+    )
+    drain_snap_la = "gwa-" + lease_w + _make_b64_id(b"rand-winner-0004")
+    drain_snap_w, _ = _drain_reap_winner(
+        drain_snap_la, charge=1500, estimate=1000, ceil=2000, snap=4, counts=_SAMPLE_COUNTS, endpoint="openai/stream",
+    )
+    add_win_case(
+        "row-win-4-reap-drain-snap", b"rand-winner-0004", 6, drain_snap_w,
+        env_est=1000, row_est=2000,
+    )
+    drain_zero_la = "gwa-" + lease_w + _make_b64_id(b"rand-winner-0005")
+    drain_zero_w, drain_zero_money = _drain_reap_winner(drain_zero_la, charge=0, estimate=1000)
+    add_win_case("row-win-5-reap-drain-zero", b"rand-winner-0005", 7, drain_zero_w)
+    winner_rows_1.append(_drain_reap_row("ws-alpha", lease_w, drain_zero_la, money=drain_zero_money))
+
+    # Pack 8: unrelated winner whose opaque work contains raw 0xff (Go decodePackStrict allows it).
+    other_la = "gwa-" + lease_w + _make_b64_id(b"rand-unrelated-9")
+    raw_ff_pack = (
+        f'{{"v":1,"winners":[{{"a":"{other_la}","kind":"settle","charge":1,"record_id":"o9","work":{{"bad":"'.encode("ascii")
+        + b"\xff"
+        + b'"}}]}'
+    )
+    winner_rows_1.append(
+        _pack_row("ws-alpha", lease_w, "open", None, expiry, None, "8", "8", "8", "1", raw_ff_pack, "2026-12-28T23:59:59Z")
+    )
+
+    # Closed lease with zero packs (auths read while draining v=0, winners read after close v=1).
     closed_row_id = "row-closed-0"
     apart_ids.append(closed_row_id)
     closed_la = "gwa-" + lease_c + _make_b64_id(b"rand-closed-0001")
-    closed_env = _make_envelope(closed_la, "ws-beta", lease_c, eol_env)
+    closed_env = _make_envelope(closed_la, "ws-beta", lease_c, eol_env, admission=_row_admission(closed_row_id, "ws-beta"))
     auth_rows_2: list[list[Any]] = [
-        [closed_row_id, "ws-beta", lease_c, closed_env, eol_row_utc, "closed", "auditor", expiry, closed_exact],
+        _auth_row(closed_row_id, "ws-beta", lease_c, closed_env, eol_row_utc, "draining", None, expiry, None, "0"),
     ]
     winner_rows_2: list[list[Any]] = [
-        ["ws-beta", lease_c, "0", None, None, None, None, None, None, None],
+        _pack_row("ws-beta", lease_c, "closed", "auditor", expiry, closed_exact, "1", "0"),
     ]
 
-    # Closed lease with only a verified empty heartbeat-only pack (no winner).
+    # Closed lease with only a verified empty pack (pack v=1 < lease_commit_version=2).
     empty_pack_row_id = "row-closed-empty-pack"
     apart_ids.append(empty_pack_row_id)
     empty_pack_la = "gwa-" + lease_e + _make_b64_id(b"rand-empty-00001")
-    empty_pack_env = _make_envelope(empty_pack_la, "ws-gamma", lease_e, eol_env)
+    empty_pack_env = _make_envelope(
+        empty_pack_la, "ws-gamma", lease_e, eol_env, admission=_row_admission(empty_pack_row_id, "ws-gamma")
+    )
     auth_rows_2.append(
-        [empty_pack_row_id, "ws-gamma", lease_e, empty_pack_env, eol_row_utc, "closed", "auditor", expiry, closed_exact]
+        _auth_row(
+            empty_pack_row_id, "ws-gamma", lease_e, empty_pack_env, eol_row_utc,
+            "closed", "auditor", expiry, closed_exact, "2", lease_mark="settle", payload_lease_mark="settle",
+        )
     )
     winner_rows_2.append(
-        ["ws-gamma", lease_e, "1", "1", "0", "0", "2026-12-28T11:00:00Z", None, None, None]
+        _pack_row("ws-gamma", lease_e, "closed", "auditor", expiry, closed_exact, "2", "1", "1", "0", _pack_bytes([]), "2026-12-28T11:00:00Z")
     )
 
+    apart_ids.sort()
     comp_file = tmp_path / "comp.json"
-    comp_file.write_text(_comparison_json(len(apart_ids)), encoding="utf-8")
+    comp_file.write_text(_comparison_json(apart_ids), encoding="utf-8")
     apart_file = tmp_path / "apart.txt"
     apart_file.write_text("".join(f"{one}\n" for one in apart_ids), encoding="utf-8")
     a1 = tmp_path / "a1.json"
@@ -2766,15 +3089,20 @@ def test_heartbeat_apart_passes_for_empty_and_valid_winners_and_closed_leases(
     w2.write_text(_result_set(close_off.APART_WINNER_COLUMNS, winner_rows_2), encoding="utf-8")
 
     code = close_off.main([
-        "heartbeat-apart", "--comparison", str(comp_file), "--apart", str(apart_file),
+        "heartbeat-apart",
+        "--start", _DEFAULT_COMP_START,
+        "--end", _DEFAULT_COMP_END,
+        "--comparison", str(comp_file),
+        "--apart", str(apart_file),
         "--auths", str(a1), "--auths", str(a2),
         "--winners", str(w1), "--winners", str(w2),
     ])
     captured = capsys.readouterr()
-    assert code == 0 and captured.err == ""
+    assert code == 0 and captured.err == "", captured.err
     out = json.loads(captured.out)
-    assert out["apart"] == 6 and out["winners"] == 4 and out["closed_released"] == 2 and out["faults"] == []
-    # Never print any authorization, workspace, or lease id.
+    assert out["apart"] == 8 and out["winners"] == 6 and out["closed_released"] == 2 and out["faults"] == []
+    assert out["start"] == _DEFAULT_COMP_START and out["end"] == _DEFAULT_COMP_END
+    assert out["apart_sha256"] == _apart_sha256(apart_ids)
     for secret in (*apart_ids, "ws-alpha", "ws-beta", "ws-gamma", lease_w, lease_c, lease_e, closed_la):
         assert secret not in captured.out
 
@@ -2805,6 +3133,28 @@ def test_heartbeat_apart_passes_for_empty_and_valid_winners_and_closed_leases(
         ("bad_envelope_missing_stream", "bad_envelope"),
         ("bad_envelope_extra_field", "bad_envelope"),
         ("bad_envelope_bad_admission", "bad_envelope"),
+        ("marked_missing_admission", "bad_envelope"),
+        ("marked_settle_missing_admission", "bad_envelope"),
+        ("marked_wrong_admission_b_envelope", "bad_envelope"),
+        ("unmarked_wrong_admission", "bad_envelope"),
+        ("mark_column_payload_mismatch", "bad_envelope"),
+        ("reap_charged_no_work", "bad_reap"),
+        ("reap_charged_null_work", "bad_reap"),
+        ("reap_charged_empty_work", "bad_reap"),
+        ("reap_charged_snap_no_counts", "bad_reap"),
+        ("reap_charged_counts_only", "bad_reap"),
+        ("reap_charged_bad_counts", "bad_reap"),
+        ("reap_charged_bad_endpoint", "bad_reap"),
+        ("reap_owner_snap_ge_seq", "bad_reap"),
+        ("reap_owner_bad_record_id", "bad_reap"),
+        ("reap_owner_with_money", "bad_reap"),
+        ("reap_drain_bad_money", "bad_reap"),
+        ("reap_drain_over_bound", "bad_reap"),
+        ("reap_est_mismatch", "bad_reap"),
+        ("reap_zero_missing_drain_row", "bad_reap"),
+        ("reap_zero_drain_row_seq_1", "bad_reap"),
+        ("reap_zero_drain_row_door_raise", "bad_reap"),
+        ("reap_zero_with_heartbeat_key", "bad_reap"),
     ],
 )
 def test_heartbeat_apart_fails_on_every_gate_violation(
@@ -2812,71 +3162,155 @@ def test_heartbeat_apart_fails_on_every_gate_violation(
 ) -> None:
     lease = _make_b64_id(b"lease-fail-case1")
     la = "gwa-" + lease + _make_b64_id(b"rand-fail-case01")
+    la_b = "gwa-" + lease + _make_b64_id(b"rand-fail-case02")
     eol_env = "2026-12-28T12:00:00.123456789Z"
     eol_row = "2026-12-28T12:00:00.123456Z"
     expiry = "2026-12-28T10:00:00.500000000Z"
-    env = _make_envelope(la, "ws-fail", lease, eol_env)
+    adm = _row_admission("row-1", "ws-fail")
+    env = _make_envelope(la, "ws-fail", lease, eol_env, admission=adm)
 
-    auth_rows: list[list[Any]] = [[
-        "row-1", "ws-fail", lease, env, eol_row, "open", None, expiry, None,
-    ]]
-    winner_rows: list[list[Any]] = [["ws-fail", lease, "0", None, None, None, None, None, None, None]]
+    auth_rows: list[list[Any]] = [
+        _auth_row("row-1", "ws-fail", lease, env, eol_row, "open", None, expiry, None, "0"),
+    ]
+    winner_rows: list[list[Any]] = [
+        _pack_row("ws-fail", lease, "open", None, expiry, None, "0", "0"),
+    ]
+
+    def set_single_winner(winner_obj: dict[str, Any], *, done_at: str | None = "2026-12-28T12:05:00Z") -> None:
+        auth_rows[0][16] = "1"
+        winner_rows[:] = [
+            _pack_row("ws-fail", lease, "open", None, expiry, None, "1", "1", "1", "1", _pack_bytes([winner_obj]), done_at)
+        ]
 
     if case == "winner_late_1ns":
-        winner_rows = [["ws-fail", lease, "1", "1", "1", "1", "2026-12-28T12:15:00.123456790Z", "0", la, "settle"]]
+        set_single_winner({"a": la, "kind": "settle", "charge": 10, "record_id": "o1"}, done_at="2026-12-28T12:15:00.123456790Z")
     elif case == "winner_pending":
-        winner_rows = [["ws-fail", lease, "1", "1", "1", "1", None, "0", la, "settle"]]
+        set_single_winner({"a": la, "kind": "settle", "charge": 10, "record_id": "o1"}, done_at=None)
     elif case == "duplicate_winner":
+        auth_rows[0][16] = "2"
         winner_rows = [
-            ["ws-fail", lease, "2", "1", "1", "1", "2026-12-28T12:05:00Z", "0", la, "settle"],
-            ["ws-fail", lease, "2", "2", "1", "1", "2026-12-28T12:06:00Z", "0", la, "reap"],
+            _pack_row("ws-fail", lease, "open", None, expiry, None, "2", "2", "1", "1", _pack_bytes([{"a": la, "kind": "settle", "charge": 10, "record_id": "o1"}]), "2026-12-28T12:05:00Z"),
+            _pack_row("ws-fail", lease, "open", None, expiry, None, "2", "2", "2", "1", _pack_bytes([{"a": la, "kind": "refund", "charge": 0, "record_id": "o2"}]), "2026-12-28T12:06:00Z"),
         ]
     elif case == "still_draining":
-        auth_rows[0][5] = "draining"
+        auth_rows[0][12] = "draining"
+        winner_rows[0][3] = "draining"
     elif case == "operator_closed":
-        auth_rows[0][5] = "closed"
-        auth_rows[0][6] = "operator"
-        auth_rows[0][8] = "2026-12-28T11:00:00Z"
+        auth_rows[0][12:] = ["closed", "operator", expiry, "2026-12-28T11:00:00Z", "1"]
+        winner_rows = [_pack_row("ws-fail", lease, "closed", "operator", expiry, "2026-12-28T11:00:00Z", "1", "0")]
     elif case == "closed_late_1ns":
-        auth_rows[0][5] = "closed"
-        auth_rows[0][6] = "auditor"
-        auth_rows[0][8] = "2026-12-28T12:31:00.500000001Z"
+        closed_late = "2026-12-28T12:31:00.500000001Z"
+        auth_rows[0][12:] = ["closed", "auditor", expiry, closed_late, "1"]
+        winner_rows = [_pack_row("ws-fail", lease, "closed", "auditor", expiry, closed_late, "1", "0")]
     elif case == "missing_auth":
         auth_rows = []
     elif case == "missing_lease":
-        auth_rows[0][5:] = [None, None, None, None]
+        auth_rows[0][12:] = [None, None, None, None, None]
     elif case == "bad_envelope_ws":
-        auth_rows[0][3] = _make_envelope(la, "ws-other", lease, eol_env)
+        auth_rows[0][10] = _make_envelope(la, "ws-other", lease, eol_env, admission=adm)
     elif case == "bad_envelope_eol":
-        auth_rows[0][4] = "2026-12-28T12:00:01Z"
+        auth_rows[0][11] = "2026-12-28T12:00:01Z"
     elif case == "bad_envelope_eol_9digits":
-        auth_rows[0][4] = eol_env
+        auth_rows[0][11] = eol_env
     elif case == "bad_envelope_eol_rounded":
-        auth_rows[0][4] = "2026-12-28T12:00:00.123457Z"
+        auth_rows[0][11] = "2026-12-28T12:00:00.123457Z"
     elif case == "bad_envelope_eol_zero_us":
-        auth_rows[0][3] = _make_envelope(la, "ws-fail", lease, "2026-12-28T12:00:00.000000789Z")
-        auth_rows[0][4] = "2026-12-28T12:00:00.000000Z"
+        auth_rows[0][10] = _make_envelope(la, "ws-fail", lease, "2026-12-28T12:00:00.000000789Z", admission=adm)
+        auth_rows[0][11] = "2026-12-28T12:00:00.000000Z"
     elif case == "bad_envelope_eol_plus_zero":
-        auth_rows[0][4] = "2026-12-28T12:00:00.123456+00:00"
+        auth_rows[0][11] = "2026-12-28T12:00:00.123456+00:00"
     elif case == "bad_envelope_corrupt":
-        auth_rows[0][3] = "v2.bad.sig"
+        auth_rows[0][10] = "v2.bad.sig"
     elif case == "bad_envelope_no_owner":
-        auth_rows[0][3] = _make_envelope(la, "ws-fail", lease, eol_env, omit={"o"})
+        auth_rows[0][10] = _make_envelope(la, "ws-fail", lease, eol_env, admission=adm, omit={"o"})
     elif case == "bad_envelope_neg_estimate":
-        auth_rows[0][3] = _make_envelope(la, "ws-fail", lease, eol_env, estimate=-1)
+        auth_rows[0][10] = _make_envelope(la, "ws-fail", lease, eol_env, estimate=-1, admission=adm)
     elif case == "bad_envelope_bool_estimate":
-        auth_rows[0][3] = _make_envelope(la, "ws-fail", lease, eol_env, estimate=True)
+        auth_rows[0][10] = _make_envelope(la, "ws-fail", lease, eol_env, estimate=True, admission=adm)
     elif case == "bad_envelope_not_stream":
-        auth_rows[0][3] = _make_envelope(la, "ws-fail", lease, eol_env, stream=False)
+        auth_rows[0][10] = _make_envelope(la, "ws-fail", lease, eol_env, stream=False, admission=adm)
     elif case == "bad_envelope_missing_stream":
-        auth_rows[0][3] = _make_envelope(la, "ws-fail", lease, eol_env, omit={"s"})
+        auth_rows[0][10] = _make_envelope(la, "ws-fail", lease, eol_env, admission=adm, omit={"s"})
     elif case == "bad_envelope_extra_field":
-        auth_rows[0][3] = _make_envelope(la, "ws-fail", lease, eol_env, extra={"x": 1})
+        auth_rows[0][10] = _make_envelope(la, "ws-fail", lease, eol_env, admission=adm, extra={"x": 1})
     elif case == "bad_envelope_bad_admission":
-        auth_rows[0][3] = _make_envelope(la, "ws-fail", lease, eol_env, admission="A" * 64)
+        auth_rows[0][10] = _make_envelope(la, "ws-fail", lease, eol_env, admission="A" * 64)
+    elif case == "marked_missing_admission":
+        auth_rows[0][10] = _make_envelope(la, "ws-fail", lease, eol_env, admission=None)
+        set_single_winner({"a": la, "kind": "settle", "charge": 10, "record_id": "o1"})
+    elif case == "marked_settle_missing_admission":
+        auth_rows[0][7] = "settle"
+        auth_rows[0][8] = "settle"
+        auth_rows[0][10] = _make_envelope(la, "ws-fail", lease, eol_env, admission=None)
+        set_single_winner({"a": la, "kind": "settle", "charge": 10, "record_id": "o1"})
+    elif case == "marked_wrong_admission_b_envelope":
+        # Marked A is given B's genuine envelope and eol on the same lease while
+        # B has a timely winner; A's admission digest rejects the substitution.
+        adm_b = _row_admission("row-b", "ws-fail")
+        auth_rows[0][10] = _make_envelope(la_b, "ws-fail", lease, eol_env, admission=adm_b)
+        set_single_winner({"a": la_b, "kind": "settle", "charge": 10, "record_id": "o1"})
+    elif case == "unmarked_wrong_admission":
+        auth_rows[0][7] = None
+        auth_rows[0][8] = None
+        adm_b = _row_admission("row-b", "ws-fail")
+        auth_rows[0][10] = _make_envelope(la_b, "ws-fail", lease, eol_env, admission=adm_b)
+        set_single_winner({"a": la_b, "kind": "settle", "charge": 10, "record_id": "o1"})
+    elif case == "mark_column_payload_mismatch":
+        auth_rows[0][7] = None
+        auth_rows[0][8] = "settle,hb"
+        auth_rows[0][10] = _make_envelope(la, "ws-fail", lease, eol_env, admission=None)
+        set_single_winner({"a": la, "kind": "settle", "charge": 10, "record_id": "o1"})
+    elif case == "reap_charged_no_work":
+        set_single_winner({"a": la, "kind": "reap", "charge": 100, "record_id": "o5"})
+    elif case == "reap_charged_null_work":
+        set_single_winner({"a": la, "kind": "reap", "charge": 100, "record_id": "o5", "work": None})
+    elif case == "reap_charged_empty_work":
+        set_single_winner({"a": la, "kind": "reap", "charge": 100, "record_id": "o5", "work": {}})
+    elif case == "reap_charged_snap_no_counts":
+        set_single_winner(_owner_reap_winner(la, charge=100, counts=None, endpoint=None))
+    elif case == "reap_charged_counts_only":
+        set_single_winner(_owner_reap_winner(la, charge=100, counts=_SAMPLE_COUNTS, endpoint=None))
+    elif case == "reap_charged_bad_counts":
+        bad_counts = {**_SAMPLE_COUNTS, "output_tokens": -1}
+        set_single_winner(_owner_reap_winner(la, charge=100, counts=bad_counts, endpoint="anthropic/test"))
+    elif case == "reap_charged_bad_endpoint":
+        set_single_winner(_owner_reap_winner(la, charge=100, counts=_SAMPLE_COUNTS, endpoint=" anthropic/test "))
+    elif case == "reap_owner_snap_ge_seq":
+        set_single_winner(_owner_reap_winner(la, charge=100, record_id="o2", snap=2, counts=_SAMPLE_COUNTS, endpoint="anthropic/test"))
+    elif case == "reap_owner_bad_record_id":
+        set_single_winner(_owner_reap_winner(la, charge=100, record_id="o05", snap=2, counts=_SAMPLE_COUNTS, endpoint="anthropic/test"))
+    elif case == "reap_owner_with_money":
+        w = _owner_reap_winner(la, charge=100, counts=_SAMPLE_COUNTS, endpoint="anthropic/test")
+        w["work"]["money"] = _b64std(b'{"charge":100,"est":1000}')
+        set_single_winner(w)
+    elif case == "reap_drain_bad_money":
+        w, _ = _drain_reap_winner(la, charge=100, snap=2, counts=_SAMPLE_COUNTS, endpoint="anthropic/test")
+        w["work"]["money"] = _b64std(b'{"charge":99,"est":1000}')
+        set_single_winner(w)
+    elif case == "reap_drain_over_bound":
+        w, _ = _drain_reap_winner(la, charge=1001, estimate=1000, snap=2, counts=_SAMPLE_COUNTS, endpoint="anthropic/test")
+        set_single_winner(w)
+    elif case == "reap_est_mismatch":
+        set_single_winner(_owner_reap_winner(la, charge=100, estimate=999, counts=_SAMPLE_COUNTS, endpoint="anthropic/test"))
+    elif case == "reap_zero_missing_drain_row":
+        w, _ = _drain_reap_winner(la, charge=0)
+        set_single_winner(w)
+    elif case == "reap_zero_drain_row_seq_1":
+        w, money_bytes = _drain_reap_winner(la, charge=0)
+        set_single_winner(w)
+        winner_rows.append(_drain_reap_row("ws-fail", lease, la, money=money_bytes, snapshot_owner_seq="1"))
+    elif case == "reap_zero_drain_row_door_raise":
+        w, money_bytes = _drain_reap_winner(la, charge=0)
+        set_single_winner(w)
+        winner_rows.append(_drain_reap_row("ws-fail", lease, la, money=money_bytes, door_raise="1"))
+    elif case == "reap_zero_with_heartbeat_key":
+        w, money_bytes = _drain_reap_winner(la, charge=0)
+        w["work"]["gseq"] = 1
+        set_single_winner(w)
+        winner_rows.append(_drain_reap_row("ws-fail", lease, la, money=money_bytes))
 
     comp_file = tmp_path / "comp.json"
-    comp_file.write_text(_comparison_json(1), encoding="utf-8")
+    comp_file.write_text(_comparison_json(["row-1"]), encoding="utf-8")
     apart_file = tmp_path / "apart.txt"
     apart_file.write_text("row-1\n", encoding="utf-8")
     a_file = tmp_path / "auths.json"
@@ -2885,198 +3319,454 @@ def test_heartbeat_apart_fails_on_every_gate_violation(
     w_file.write_text(_result_set(close_off.APART_WINNER_COLUMNS, winner_rows), encoding="utf-8")
 
     code = close_off.main([
-        "heartbeat-apart", "--comparison", str(comp_file), "--apart", str(apart_file),
-        "--auths", str(a_file), "--winners", str(w_file),
+        "heartbeat-apart",
+        "--start", _DEFAULT_COMP_START,
+        "--end", _DEFAULT_COMP_END,
+        "--comparison", str(comp_file),
+        "--apart", str(apart_file),
+        "--auths", str(a_file),
+        "--winners", str(w_file),
     ])
     captured = capsys.readouterr()
-    assert code == 1
+    assert code == 1, (case, captured.out, captured.err)
     out = json.loads(captured.out)
-    assert out[expected_key] == 1 and len(out["faults"]) == 1
+    assert out[expected_key] == 1 and len(out["faults"]) == 1, (case, out)
     assert "row-1" not in captured.out and "ws-fail" not in captured.out and lease not in captured.out
 
 
-def test_heartbeat_apart_refuses_incomplete_or_malformed_inputs(
+def test_heartbeat_apart_refuses_incomplete_stale_swapped_or_malformed_inputs(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Truncated apart files, failed comparisons, missing leases/packs/winners,
-    corrupt empty packs, duplicate lease-auth claims, bad columns, duplicate
-    apart ids, violated tr_lease constraints, unknown winner kinds, and
-    duplicate or conflicting batch rows all refuse with exit 2."""
+    """Truncated or swapped apart files, mismatched windows, stale winners
+    exports paired with closed leases, packs rejected by Go decodePackStrict
+    (including v=2 empty packs), missing leases/packs, duplicate lease-auth
+    claims, bad columns, unsorted/duplicate apart ids, violated tr_lease
+    constraints, and conflicting batch rows all refuse with exit 2."""
     lease = _make_b64_id(b"lease-refuse-001")
     la = "gwa-" + lease + _make_b64_id(b"rand-refuse-0001")
     la_b = "gwa-" + lease + _make_b64_id(b"rand-refuse-0002")
     eol = "2026-12-28T12:00:00Z"
     expiry = "2026-12-28T10:00:00Z"
-    env = _make_envelope(la, "ws-refuse", lease, eol)
+    closed_at = "2026-12-28T11:00:00Z"
+    env = _make_envelope(la, "ws-refuse", lease, eol, admission=_row_admission("row-1", "ws-refuse"))
 
     comp_file = tmp_path / "comp.json"
-    comp_file.write_text(_comparison_json(1), encoding="utf-8")
+    comp_file.write_text(_comparison_json(["row-1"]), encoding="utf-8")
     apart_file = tmp_path / "apart.txt"
     apart_file.write_text("row-1\n", encoding="utf-8")
     valid_auths = _result_set(
         close_off.APART_AUTH_COLUMNS,
-        [["row-1", "ws-refuse", lease, env, eol, "closed", "auditor", expiry, "2026-12-28T11:00:00Z"]],
+        [_auth_row("row-1", "ws-refuse", lease, env, eol, "closed", "auditor", expiry, closed_at, "1")],
     )
     valid_zero_winners = _result_set(
         close_off.APART_WINNER_COLUMNS,
-        [["ws-refuse", lease, "0", None, None, None, None, None, None, None]],
+        [_pack_row("ws-refuse", lease, "closed", "auditor", expiry, closed_at, "1", "0")],
     )
     a_file = tmp_path / "auths.json"
     w_file = tmp_path / "winners.json"
     a_file.write_text(valid_auths, encoding="utf-8")
     w_file.write_text(valid_zero_winners, encoding="utf-8")
 
-    # 1. Truncated apart.txt (empty when comparison reported apart=1) is refused.
+    def run_cli(
+        *,
+        start: str = _DEFAULT_COMP_START,
+        end: str = _DEFAULT_COMP_END,
+        comp: Path = comp_file,
+        apart: Path = apart_file,
+        auths: list[Path] | None = None,
+        winners: list[Path] | None = None,
+    ) -> tuple[int, str]:
+        argv = [
+            "heartbeat-apart", "--start", start, "--end", end,
+            "--comparison", str(comp), "--apart", str(apart),
+        ]
+        for p in [a_file] if auths is None else auths:
+            argv += ["--auths", str(p)]
+        for p in [w_file] if winners is None else winners:
+            argv += ["--winners", str(p)]
+        code = close_off.main(argv)
+        return code, capsys.readouterr().err
+
+    # 1. Truncated apart.txt is refused.
     empty_apart = tmp_path / "empty_apart.txt"
     empty_apart.write_text("", encoding="utf-8")
-    assert close_off.main(["heartbeat-apart", "--comparison", str(comp_file), "--apart", str(empty_apart)]) == 2
-    assert "apart file has 0 authorizations, but comparison reported 1" in capsys.readouterr().err
+    code, err = run_cli(apart=empty_apart, auths=[], winners=[])
+    assert code == 2 and "apart file has 0 authorizations, but comparison reported 1" in err
 
-    # Failed or wrong-kind comparison JSON is refused.
+    # 2. Swapped apart file (same count=1, different authorization id) is refused by apart_sha256.
+    swapped_apart = tmp_path / "swapped_apart.txt"
+    swapped_apart.write_text("row-yesterday\n", encoding="utf-8")
+    code, err = run_cli(apart=swapped_apart)
+    assert code == 2 and "apart_sha256" in err
+
+    # 3. Yesterday's comparison + yesterday's apart file passed for today's window is refused.
+    code, err = run_cli(start="2026-12-29T10:30:00Z", end="2026-12-30T10:30:00Z")
+    assert code == 2 and "comparison window does not match" in err
+
+    # 4. Unsorted apart file is refused.
+    comp_two = tmp_path / "comp2.json"
+    comp_two.write_text(_comparison_json(["row-1", "row-2"]), encoding="utf-8")
+    unsorted_apart = tmp_path / "unsorted.txt"
+    unsorted_apart.write_text("row-2\nrow-1\n", encoding="utf-8")
+    code, err = run_cli(comp=comp_two, apart=unsorted_apart)
+    assert code == 2 and "not sorted" in err
+
+    # 5. Earlier winners export (draining v=1 with 1 empty pack) paired with later
+    # closed auths export (closed, auditor v=3) is refused (Finding 2).
+    a_file.write_text(_result_set(
+        close_off.APART_AUTH_COLUMNS,
+        [_auth_row("row-1", "ws-refuse", lease, env, eol, "closed", "auditor", expiry, closed_at, "3")],
+    ), encoding="utf-8")
+    w_file.write_text(_result_set(
+        close_off.APART_WINNER_COLUMNS,
+        [_pack_row("ws-refuse", lease, "draining", None, expiry, None, "1", "1", "1", "0", _pack_bytes([]), "2026-12-28T10:50:00Z")],
+    ), encoding="utf-8")
+    code, err = run_cli()
+    assert code == 2 and "does not match the closed lease snapshot" in err
+
+    # Also refuse closed winners with stale lease_commit_version (v=2 vs auths v=3).
+    w_file.write_text(_result_set(
+        close_off.APART_WINNER_COLUMNS,
+        [_pack_row("ws-refuse", lease, "closed", "auditor", expiry, closed_at, "2", "1", "1", "0", _pack_bytes([]), "2026-12-28T10:50:00Z")],
+    ), encoding="utf-8")
+    code, err = run_cli()
+    assert code == 2 and "does not match the closed lease snapshot" in err
+
+    # Refuse auditor-closed lease whose pack commit_version equals lease_commit_version.
+    a_file.write_text(_result_set(
+        close_off.APART_AUTH_COLUMNS,
+        [_auth_row("row-1", "ws-refuse", lease, env, eol, "closed", "auditor", expiry, closed_at, "1")],
+    ), encoding="utf-8")
+    w_file.write_text(_result_set(
+        close_off.APART_WINNER_COLUMNS,
+        [_pack_row("ws-refuse", lease, "closed", "auditor", expiry, closed_at, "1", "1", "1", "0", _pack_bytes([]), "2026-12-28T10:50:00Z")],
+    ), encoding="utf-8")
+    code, err = run_cli()
+    assert code == 2 and "pack_count exceeds lease_commit_version bound" in err
+
+    # Restore valid closed auths + winners for subsequent checks.
+    a_file.write_text(valid_auths, encoding="utf-8")
+    w_file.write_text(valid_zero_winners, encoding="utf-8")
+
+    # 6. Failed, wrong-kind, or unbound comparison JSON is refused.
     for bad_comp in (
-        _comparison_json(1, of="settle"),
-        _comparison_json(1, whole=False),
-        _comparison_json(1, counts=False),
-        _comparison_json(1, faults=1),
-        _comparison_json(1, wrong={"differs": 1}),
+        _comparison_json(["row-1"], of="settle"),
+        _comparison_json(["row-1"], whole=False),
+        _comparison_json(["row-1"], counts=False),
+        _comparison_json(["row-1"], faults=1),
+        _comparison_json(["row-1"], wrong={"differs": 1}),
+        json.dumps({"of": "heartbeat", "whole": True, "counts": True, "faults": 0, "wrong": {}, "apart": 1}),
     ):
         bad_c = tmp_path / "bad_comp.json"
         bad_c.write_text(bad_comp, encoding="utf-8")
-        assert close_off.main([
-            "heartbeat-apart", "--comparison", str(bad_c), "--apart", str(apart_file),
-            "--auths", str(a_file), "--winners", str(w_file),
-        ]) == 2
-        capsys.readouterr()
+        code, _ = run_cli(comp=bad_c)
+        assert code == 2
 
-    # 2. Non-empty apart without --auths or --winners is refused.
-    assert close_off.main(["heartbeat-apart", "--comparison", str(comp_file), "--apart", str(apart_file)]) == 2
-    assert "refused:" in capsys.readouterr().err
+    # 7. Non-empty apart without --auths or --winners is refused.
+    code, err = run_cli(auths=[], winners=[])
+    assert code == 2 and "refused:" in err
 
-    # 3. Lease missing from --winners is refused.
+    # 8. Lease missing from --winners is refused.
     w_file.write_text(_result_set(close_off.APART_WINNER_COLUMNS, []), encoding="utf-8")
-    assert close_off.main([
-        "heartbeat-apart", "--comparison", str(comp_file), "--apart", str(apart_file),
-        "--auths", str(a_file), "--winners", str(w_file),
-    ]) == 2
-    assert "does not cover every lease" in capsys.readouterr().err
+    code, err = run_cli()
+    assert code == 2 and "does not cover every lease" in err
 
-    # 4. Dropping A's winner row from a two-winner pack (leaving only B) is refused.
+    # 9. Dropping an entire pack from a two-pack lease is refused.
+    a_file.write_text(_result_set(
+        close_off.APART_AUTH_COLUMNS,
+        [_auth_row("row-1", "ws-refuse", lease, env, eol, "open", None, expiry, None, "2")],
+    ), encoding="utf-8")
     w_file.write_text(_result_set(
         close_off.APART_WINNER_COLUMNS,
-        [["ws-refuse", lease, "1", "1", "2", "2", "2026-12-28T11:00:00Z", "1", la_b, "settle"]],
+        [_pack_row("ws-refuse", lease, "open", None, expiry, None, "2", "2", "1", "1", _pack_bytes([{"a": la_b, "kind": "settle", "charge": 1, "record_id": "o1"}]), "2026-12-28T11:00:00Z")],
     ), encoding="utf-8")
-    assert close_off.main([
-        "heartbeat-apart", "--comparison", str(comp_file), "--apart", str(apart_file),
-        "--auths", str(a_file), "--winners", str(w_file),
-    ]) == 2
-    assert "does not include every winner of a pack" in capsys.readouterr().err
+    code, err = run_cli()
+    assert code == 2 and "does not include every pack" in err
 
-    # Dropping an entire pack from a two-pack lease is refused.
-    w_file.write_text(_result_set(
-        close_off.APART_WINNER_COLUMNS,
-        [["ws-refuse", lease, "2", "1", "1", "1", "2026-12-28T11:00:00Z", "0", la_b, "settle"]],
-    ), encoding="utf-8")
-    assert close_off.main([
-        "heartbeat-apart", "--comparison", str(comp_file), "--apart", str(apart_file),
-        "--auths", str(a_file), "--winners", str(w_file),
-    ]) == 2
-    assert "does not include every pack of a queried lease" in capsys.readouterr().err
-
-    # 5. Two apart rows claiming the same lease authorization (same envelope) are refused.
-    comp_two = tmp_path / "comp2.json"
-    comp_two.write_text(_comparison_json(2), encoding="utf-8")
+    # 10. Two apart rows claiming the same lease authorization are refused.
+    env_2_dup = _make_envelope(la, "ws-refuse", lease, eol, admission=_row_admission("row-2", "ws-refuse"))
     apart_two = tmp_path / "apart2.txt"
     apart_two.write_text("row-1\nrow-2\n", encoding="utf-8")
     dup_claim_auths = tmp_path / "dup_claim_auths.json"
     dup_claim_auths.write_text(_result_set(
         close_off.APART_AUTH_COLUMNS,
         [
-            ["row-1", "ws-refuse", lease, env, eol, "open", None, expiry, None],
-            ["row-2", "ws-refuse", lease, env, eol, "open", None, expiry, None],
+            _auth_row("row-1", "ws-refuse", lease, env, eol, "open", None, expiry, None, "1"),
+            _auth_row("row-2", "ws-refuse", lease, env_2_dup, eol, "open", None, expiry, None, "1"),
         ],
     ), encoding="utf-8")
     w_file.write_text(_result_set(
         close_off.APART_WINNER_COLUMNS,
-        [["ws-refuse", lease, "1", "1", "1", "1", "2026-12-28T12:05:00Z", "0", la, "settle"]],
+        [_pack_row("ws-refuse", lease, "open", None, expiry, None, "1", "1", "1", "1", _pack_bytes([{"a": la, "kind": "settle", "charge": 1, "record_id": "o1"}]), "2026-12-28T12:05:00Z")],
     ), encoding="utf-8")
-    assert close_off.main([
-        "heartbeat-apart", "--comparison", str(comp_two), "--apart", str(apart_two),
-        "--auths", str(dup_claim_auths), "--winners", str(w_file),
-    ]) == 2
-    assert "claims the same lease authorization" in capsys.readouterr().err
+    code, err = run_cli(comp=comp_two, apart=apart_two, auths=[dup_claim_auths])
+    assert code == 2 and "claims the same lease authorization" in err
 
-    # 6. Duplicate, blank, or whitespace apart lines refused.
-    w_file.write_text(valid_zero_winners, encoding="utf-8")
-    for bad_apart, comp_n in (("row-1\nrow-1\n", 2), ("row-1 extra\n", 1), ("row-1\n\n", 1)):
-        apart_file.write_text(bad_apart, encoding="utf-8")
-        c_tmp = tmp_path / "c_tmp.json"
-        c_tmp.write_text(_comparison_json(comp_n), encoding="utf-8")
-        assert close_off.main([
-            "heartbeat-apart", "--comparison", str(c_tmp), "--apart", str(apart_file),
-            "--auths", str(a_file), "--winners", str(w_file),
-        ]) == 2
-        capsys.readouterr()
-    apart_file.write_text("row-1\n", encoding="utf-8")
+    # 11. Every malformed pack rejected by Go decodePackStrict (Finding 4).
+    a_file.write_text(_result_set(
+        close_off.APART_AUTH_COLUMNS,
+        [_auth_row("row-1", "ws-refuse", lease, env, eol, "closed", "auditor", expiry, closed_at, "2")],
+    ), encoding="utf-8")
+    bad_packs: list[tuple[str, bytes, str]] = [
+        ("v2 empty", b'{"v":2,"winners":[]}', "0"),
+        ("v0 empty", b'{"v":0,"winners":[]}', "0"),
+        ("missing v", b'{"winners":[]}', "0"),
+        ("v float", b'{"v":1.0,"winners":[]}', "0"),
+        ("v null", b'{"v":null,"winners":[]}', "0"),
+        ("missing winners", b'{"v":1}', "0"),
+        ("null winners", b'{"v":1,"winners":null}', "0"),
+        ("object winners", b'{"v":1,"winners":{}}', "0"),
+        ("count mismatch", b'{"v":1,"winners":[]}', "1"),
+        ("dup v", b'{"v":1,"v":1,"winners":[]}', "0"),
+        ("case V", b'{"V":1,"v":1,"winners":[]}', "0"),
+        ("case Winners", b'{"v":1,"Winners":[],"winners":[]}', "0"),
+        ("trailing token", b'{"v":1,"winners":[]} {}', "0"),
+        ("trailing comma", b'{"v":1,"winners":[],}', "0"),
+        ("utf8 bom", b'\xef\xbb\xbf{"v":1,"winners":[]}', "0"),
+        ("raw ff outer key", b'{"v":1,"winners":[],"k\xff":1}', "0"),
+        ("lone surrogate outer key", b'{"v":1,"winners":[],"\\uD800":1}', "0"),
+        ("bad kind case", f'{{"v":1,"winners":[{{"a":"{la}","kind":"Settle","charge":0,"record_id":"o1"}}]}}'.encode(), "1"),
+        ("kelvin kind", f'{{"v":1,"winners":[{{"a":"{la}","\\u212aind":"settle","kind":"settle","charge":0,"record_id":"o1"}}]}}'.encode(), "1"),
+        ("neg zero charge", f'{{"v":1,"winners":[{{"a":"{la}","kind":"settle","charge":-0,"record_id":"o1"}}]}}'.encode(), "1"),
+        ("float charge", f'{{"v":1,"winners":[{{"a":"{la}","kind":"settle","charge":1.0,"record_id":"o1"}}]}}'.encode(), "1"),
+        ("overflow charge", f'{{"v":1,"winners":[{{"a":"{la}","kind":"settle","charge":9223372036854775808,"record_id":"o1"}}]}}'.encode(), "1"),
+        ("string from_drain", f'{{"v":1,"winners":[{{"a":"{la}","kind":"settle","charge":0,"record_id":"o1","from_drain":"true"}}]}}'.encode(), "1"),
+        ("empty record_id", f'{{"v":1,"winners":[{{"a":"{la}","kind":"settle","charge":0,"record_id":""}}]}}'.encode(), "1"),
+        ("dup auth in pack", f'{{"v":1,"winners":[{{"a":"{la}","kind":"settle","charge":0,"record_id":"o1"}},{{"a":"{la}","kind":"refund","charge":0,"record_id":"o2"}}]}}'.encode(), "2"),
+        ("lone surrogate in a", b'{"v":1,"winners":[{"a":"a\\uD800","kind":"settle","charge":0,"record_id":"o1"}]}', "1"),
+        ("raw ff winner val", f'{{"v":1,"winners":[{{"a":"{la}","kind":"settle","charge":0,"record_id":"o1","k":"'.encode() + b"\xff" + b'"}]}', "1"),
+    ]
+    for label, raw_pack, wcount in bad_packs:
+        w_file.write_text(_result_set(
+            close_off.APART_WINNER_COLUMNS,
+            [_pack_row("ws-refuse", lease, "closed", "auditor", expiry, closed_at, "2", "1", "1", wcount, raw_pack, "2026-12-28T11:00:00Z")],
+        ), encoding="utf-8")
+        code, _ = run_cli()
+        assert code == 2, label
 
-    # 7. Violated tr_lease constraints, duplicate auth rows, or wrong metadata columns refused.
-    for bad_auth_json in (
-        _result_set(close_off.APART_AUTH_COLUMNS[:-1], []),
-        _result_set(close_off.APART_AUTH_COLUMNS, [["row-1", "ws-refuse", lease, env, eol, "closed", None, expiry, None]]),
-        _result_set(close_off.APART_AUTH_COLUMNS, [["row-1", "ws-refuse", lease, env, eol, "open", "auditor", expiry, "2026-12-28T11:00:00Z"]]),
-        _result_set(close_off.APART_AUTH_COLUMNS, [["row-1", "ws-refuse", lease, env, eol, "bogus", None, expiry, None]]),
-        _result_set(close_off.APART_AUTH_COLUMNS, [
-            ["row-1", "ws-refuse", lease, env, eol, "closed", "auditor", expiry, "2026-12-28T11:00:00Z"],
-            ["row-1", "ws-refuse", lease, env, eol, "closed", "auditor", expiry, "2026-12-28T11:00:00Z"],
-        ]),
-    ):
-        a_file.write_text(bad_auth_json, encoding="utf-8")
-        assert close_off.main([
-            "heartbeat-apart", "--comparison", str(comp_file), "--apart", str(apart_file),
-            "--auths", str(a_file), "--winners", str(w_file),
-        ]) == 2
-        capsys.readouterr()
-    a_file.write_text(valid_auths, encoding="utf-8")
-
-    # 8. Malformed or corrupt winners rows (corrupt empty pack with pack_winner_count=None,
-    # winner_count != pack_winner_count, unknown kind, wrong lease_auth, non-canonical int64,
-    # winner fields in empty/zero-pack lease, duplicate lease_auth in one pack, duplicate w_pos).
-    other_lease_la = "gwa-" + _make_b64_id(b"other-lease-9999") + _make_b64_id(b"rand-other-99999")
-    for bad_winners_json in (
-        _result_set(close_off.APART_WINNER_COLUMNS, [["ws-refuse", lease, "1", "1", "0", None, "2026-12-28T11:00:00Z", None, None, None]]),
-        _result_set(close_off.APART_WINNER_COLUMNS, [["ws-refuse", lease, "1", "1", "1", "2", "2026-12-28T11:00:00Z", "0", la, "settle"]]),
-        _result_set(close_off.APART_WINNER_COLUMNS, [["ws-refuse", lease, "1", "1", "1", "1", "2026-12-28T11:00:00Z", "0", la, "bogus"]]),
-        _result_set(close_off.APART_WINNER_COLUMNS, [["ws-refuse", lease, "1", "1", "1", "1", "2026-12-28T11:00:00Z", "0", other_lease_la, "settle"]]),
-        _result_set(close_off.APART_WINNER_COLUMNS, [["ws-refuse", lease, "1", "01", "1", "1", "2026-12-28T11:00:00Z", "0", la, "settle"]]),
-        _result_set(close_off.APART_WINNER_COLUMNS, [["ws-refuse", lease, "0", None, None, None, None, None, None, "settle"]]),
-        _result_set(close_off.APART_WINNER_COLUMNS, [["ws-refuse", lease, "1", "1", "0", "0", "2026-12-28T11:00:00Z", "0", la, "settle"]]),
-        _result_set(close_off.APART_WINNER_COLUMNS, [
-            ["ws-refuse", lease, "1", "1", "2", "2", "2026-12-28T11:00:00Z", "0", la, "settle"],
-            ["ws-refuse", lease, "1", "1", "2", "2", "2026-12-28T11:00:00Z", "1", la, "reap"],
-        ]),
-        _result_set(close_off.APART_WINNER_COLUMNS, [
-            ["ws-refuse", lease, "1", "1", "1", "1", "2026-12-28T11:00:00Z", "0", la, "settle"],
-            ["ws-refuse", lease, "1", "1", "1", "1", "2026-12-28T11:00:00Z", "0", la, "settle"],
-        ]),
-    ):
-        w_file.write_text(bad_winners_json, encoding="utf-8")
-        assert close_off.main([
-            "heartbeat-apart", "--comparison", str(comp_file), "--apart", str(apart_file),
-            "--auths", str(a_file), "--winners", str(w_file),
-        ]) == 2
-        capsys.readouterr()
-
-    # 9. Conflicting pack metadata across two --winners files is refused.
+    # 12. Conflicting lease snapshots across two --winners files is refused.
+    a_file.write_text(_result_set(
+        close_off.APART_AUTH_COLUMNS,
+        [_auth_row("row-1", "ws-refuse", lease, env, eol, "open", None, expiry, None, "1")],
+    ), encoding="utf-8")
     w2_file = tmp_path / "winners2.json"
     w_file.write_text(_result_set(
         close_off.APART_WINNER_COLUMNS,
-        [["ws-refuse", lease, "1", "1", "1", "1", "2026-12-28T11:00:00Z", "0", la, "settle"]],
+        [_pack_row("ws-refuse", lease, "open", None, expiry, None, "1", "1", "1", "0", _pack_bytes([]), "2026-12-28T11:00:00Z")],
     ), encoding="utf-8")
     w2_file.write_text(_result_set(
         close_off.APART_WINNER_COLUMNS,
-        [["ws-refuse", lease, "1", "1", "1", "1", "2026-12-28T11:01:00Z", "0", la, "settle"]],
+        [_pack_row("ws-refuse", lease, "open", None, expiry, None, "2", "1", "1", "0", _pack_bytes([]), "2026-12-28T11:00:00Z")],
     ), encoding="utf-8")
-    assert close_off.main([
-        "heartbeat-apart", "--comparison", str(comp_file), "--apart", str(apart_file),
-        "--auths", str(a_file), "--winners", str(w_file), "--winners", str(w2_file),
-    ]) == 2
-    assert "conflicting pack metadata" in capsys.readouterr().err
+    code, err = run_cli(winners=[w_file, w2_file])
+    assert code == 2 and "conflicting lease snapshot" in err
+
+
+def test_windows_size_end_supports_mid_minute_heartbeat_sizes_and_delayed_work(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """close_off.py windows --size-end accepts an arbitrary start (such as
+    10:32:17Z), covers windows from floor_10m(S) through window_of(R) for
+    delayed work, and computes the section 4.6 latency denominator from timed
+    full records in complete windows wholly inside [S, E) alone."""
+    base = dt.datetime(2026, 12, 28, 10, 30, tzinfo=dt.UTC)
+    s = "2026-12-28T10:32:17Z"
+    e = "2026-12-28T11:12:17Z"
+    r = "2026-12-28T11:25:00Z"
+
+    def wline(offset_min: int, **counts: Any) -> str:
+        ws = base + dt.timedelta(minutes=offset_min)
+        we = ws + dt.timedelta(minutes=10)
+        entry = (we + dt.timedelta(minutes=10, seconds=3)).strftime("%Y-%m-%dT%H:%M:%S.5Z")
+        vals = {**ZERO, **counts}
+        if "timed" not in counts:
+            vals["timed"] = vals["settles"] - vals["untimed"]
+        if "compared" not in counts:
+            vals["compared"] = vals["settles"] - vals["record_missing"] - vals["row_missing"] - vals["short"]
+        if "equal" not in counts:
+            vals["equal"] = vals["compared"] - vals["harmless"] - vals["differing"]
+        if "max_ms" not in counts:
+            if vals["over_2m"]:
+                vals["max_ms"] = 121_000
+            elif vals["over_30s"]:
+                vals["max_ms"] = 31_000
+            elif vals["timed"]:
+                vals["max_ms"] = 500
+        if "p99_ms" not in counts and vals["timed"]:
+            target = (vals["timed"] * 99 + 99) // 100
+            if target == vals["timed"]:
+                vals["p99_ms"] = vals["max_ms"]
+            elif vals["timed"] - vals["over_2m"] < target:
+                vals["p99_ms"] = vals["max_ms"]
+            elif vals["timed"] - vals["over_30s"] < target:
+                vals["p99_ms"] = 31_000
+            else:
+                vals["p99_ms"] = min(500, vals["max_ms"])
+        fields = " ".join(f"{name}={vals[name]}" for name in close_off.COUNTS if name not in close_off.WORDS)
+        diff_fields = "none" if not vals["differing"] else f"cost={vals['differing']}"
+        harmless_names = "none" if not vals["harmless"] else f"generation_created_at={vals['harmless']}"
+        line = (
+            f"fastpath record compare: window_start={_z(ws)} window_end={_z(we)} "
+            f"settles={vals['settles']} compared={vals['compared']} equal={vals['equal']} "
+            f"differing={vals['differing']} diff_fields={diff_fields} harmless={vals['harmless']} "
+            f"harmless_names={harmless_names} record_missing={vals['record_missing']} "
+            f"row_missing={vals['row_missing']} short={vals['short']} reaps={vals['reaps']} "
+            f"refunds={vals['refunds']} releases={vals['releases']} timed={vals['timed']} "
+            f"untimed={vals['untimed']} over_30s={vals['over_30s']} over_2m={vals['over_2m']} "
+            f"p99_ms={vals['p99_ms']} max_ms={vals['max_ms']} short_timed={vals['short_timed']} "
+            f"short_over_30s={vals['short_over_30s']} short_load={vals['short_load']} "
+            f"untold={vals['untold']} complete=true"
+        )
+        assert fields
+        return f"{entry}\t{line}"
+
+    # Covering windows: 10:30, 10:40, 10:50, 11:00, 11:10, 11:20 (6 windows).
+    # Complete windows wholly inside [10:32:17, 11:12:17): 10:40, 10:50, 11:00 (3 windows).
+    # Put 1000 quick settles in partial opening/tail windows and 100 timed full
+    # records in the 3 inner windows (100 total -> allows at most 1 late).
+    good_lines = [
+        wline(0, settles=1000),
+        wline(10, settles=40),
+        wline(20, settles=30),
+        wline(30, settles=30),
+        wline(40, settles=1000),
+        wline(50, settles=1000, over_30s=1),
+    ]
+    wpath = tmp_path / "windows.txt"
+    wpath.write_text("\n".join(good_lines) + "\n", encoding="utf-8")
+    code = close_off.main(["windows", "--from", s, "--through", r, "--size-end", e, str(wpath)])
+    assert code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["from"] == "2026-12-28T10:30:00Z" and out["through"] == "2026-12-28T11:20:00Z"
+    assert out["windows"] == 6 and out["hundredth_of"] == 100 and out["late"] == 1 and out["faults"] == []
+
+    # One more late record in the opening partial window [10:30, 10:40) pushes
+    # late to 2 > 1% of 100 -> fails even though opening/tail windows have 3,000 quick settles.
+    too_late = [wline(0, settles=1000, over_30s=1), *good_lines[1:]]
+    wpath.write_text("\n".join(too_late) + "\n", encoding="utf-8")
+    code = close_off.main(["windows", "--from", s, "--through", r, "--size-end", e, str(wpath)])
+    assert code == 1
+    out_late = json.loads(capsys.readouterr().out)
+    assert out_late["hundredth_of"] == 100 and out_late["late"] == 2
+    assert any("allows 1" in f for f in out_late["faults"])
+
+    # Missing delayed-work window 11:20 fails the check.
+    wpath.write_text("\n".join(good_lines[:-1]) + "\n", encoding="utf-8")
+    assert close_off.main(["windows", "--from", s, "--through", r, "--size-end", e, str(wpath)]) == 1
+    capsys.readouterr()
+
+    # Refusals on invalid flag combinations and ordering.
+    for bad_args in (
+        ["windows", "--from", s, "--through", r, "--size-end", s, str(wpath)],
+        ["windows", "--from", s, "--through", "2026-12-28T11:00:00Z", "--size-end", e, str(wpath)],
+        ["windows", "--from", "2026-12-28T10:30:00Z", "--through", r, "--size-end", e, "--of", "100", str(wpath)],
+    ):
+        assert close_off.main(bad_args) == 2
+        capsys.readouterr()
+
+
+def test_comparison_day_to_heartbeat_apart_round_trip_blocks_swapped_apart_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """End-to-end binding between comparison_day.py and close_off.py
+    heartbeat-apart: two windows each with one apart stream cannot exchange
+    their apart files."""
+    s1 = comparison_day.milliseconds("2026-12-27T10:30:00Z")
+    e1 = s1 + 6 * 3_600_000
+    s2 = comparison_day.milliseconds("2026-12-28T10:30:00Z")
+    e2 = s2 + 6 * 3_600_000
+
+    def run_window(name: str, start_ms: int, end_ms: int, auth_id: str) -> tuple[Path, Path]:
+        hour = dt.datetime.fromtimestamp((start_ms // 1000 // 3600 + 1) * 3600, tz=dt.UTC).strftime("%Y-%m-%dT%H")
+        hour_ms = comparison_day.milliseconds(hour + ":00:00Z")
+        t0 = '{"arrived":0}'
+        t1 = '{"arrived":1011,"decided":1,"heartbeat_marked":1000,"same":10}'
+        lines = [
+            f"inst-1 {comparison_day._iso_ms(start_ms - 60_000)} INFO trusted_router.services.shape_counts metric=heartbeat_rules process=a1 last=0 at_ms={start_ms - 60_000} totals={t0}\n",
+            f"inst-1 {comparison_day._iso_ms(start_ms + 60_000)} INFO trusted_router.services.shape_counts metric=heartbeat_rules process=a1 last=0 at_ms={start_ms + 60_000} totals={t0}\n",
+        ]
+        for at in range(start_ms + 5 * 60_000, end_ms, 5 * 60_000):
+            if at < hour_ms:
+                lines.append(f"inst-1 {comparison_day._iso_ms(at)} INFO trusted_router.services.shape_counts metric=heartbeat_rules process=a1 last=0 at_ms={at} totals={t0}\n")
+            else:
+                lines.append(
+                    f"inst-1 {comparison_day._iso_ms(at)} INFO trusted_router.services.shape_counts metric=heartbeat_rules process=a1 last=0 at_ms={at} totals={t1} "
+                    f'held_back={{"same@{hour}":10}}\n'
+                )
+        lines.append(
+            f"inst-1 {comparison_day._iso_ms(end_ms + 60_000)} INFO trusted_router.services.shape_counts metric=heartbeat_rules process=a1 last=0 at_ms={end_ms + 60_000} totals={t1} "
+            f'held_back={{"same@{hour}":10}}\n'
+        )
+        lines.append(f"inst-1 fastpath.heartbeat_rules_apart process=a1 end=decided number=1 authorization_id={auth_id} seq=2\n")
+        log_f = tmp_path / f"{name}.log"
+        served_f = tmp_path / f"{name}.served"
+        apart_f = tmp_path / f"{name}.apart"
+        comp_f = tmp_path / f"{name}.comp.json"
+        log_f.write_text("".join(lines), encoding="utf-8")
+        served_f.write_text(f"inst-1 {comparison_day._iso_ms(start_ms + 5 * 60_000)}\n", encoding="utf-8")
+        assert (
+            comparison_day.main([
+                "--of", "heartbeat", "--size",
+                "--start", comparison_day._iso_ms(start_ms), "--end", comparison_day._iso_ms(end_ms),
+                "--served", str(served_f), "--apart", str(apart_f), str(log_f),
+            ])
+            == 0
+        )
+        comp_f.write_text(capsys.readouterr().out, encoding="utf-8")
+        return comp_f, apart_f
+
+    comp_y, apart_y = run_window("yesterday", s1, e1, "auth-yesterday-b")
+    comp_t, apart_t = run_window("today", s2, e2, "auth-today-a")
+
+    lease_y = _make_b64_id(b"lease-yester-001")
+    la_y = "gwa-" + lease_y + _make_b64_id(b"rand-yester-0001")
+    eol_y = "2026-12-27T12:00:00Z"
+    exp_y = "2026-12-27T10:00:00Z"
+    env_y = _make_envelope(la_y, "ws-1", lease_y, eol_y, admission=_row_admission("auth-yesterday-b", "ws-1"))
+    auths_y = tmp_path / "auths_y.json"
+    winners_y = tmp_path / "winners_y.json"
+    auths_y.write_text(_result_set(
+        close_off.APART_AUTH_COLUMNS,
+        [_auth_row("auth-yesterday-b", "ws-1", lease_y, env_y, eol_y, "open", None, exp_y, None, "1")],
+    ), encoding="utf-8")
+    winners_y.write_text(_result_set(
+        close_off.APART_WINNER_COLUMNS,
+        [_pack_row("ws-1", lease_y, "open", None, exp_y, None, "1", "1", "1", "1", _pack_bytes([{"a": la_y, "kind": "settle", "charge": 10, "record_id": "o1"}]), "2026-12-27T12:05:00Z")],
+    ), encoding="utf-8")
+
+    # Yesterday's genuine pair passes for yesterday's window.
+    assert (
+        close_off.main([
+            "heartbeat-apart",
+            "--start", "2026-12-27T10:30:00Z", "--end", "2026-12-27T16:30:00Z",
+            "--comparison", str(comp_y), "--apart", str(apart_y),
+            "--auths", str(auths_y), "--winners", str(winners_y),
+        ])
+        == 0
+    )
+    capsys.readouterr()
+
+    # Swapping yesterday's apart file into today's comparison is refused (exit 2).
+    assert (
+        close_off.main([
+            "heartbeat-apart",
+            "--start", "2026-12-28T10:30:00Z", "--end", "2026-12-28T16:30:00Z",
+            "--comparison", str(comp_t), "--apart", str(apart_y),
+            "--auths", str(auths_y), "--winners", str(winners_y),
+        ])
+        == 2
+    )
+    assert "apart_sha256" in capsys.readouterr().err
+
+    # Passing yesterday's comparison + apart file for today's window is refused (exit 2).
+    assert (
+        close_off.main([
+            "heartbeat-apart",
+            "--start", "2026-12-28T10:30:00Z", "--end", "2026-12-28T16:30:00Z",
+            "--comparison", str(comp_y), "--apart", str(apart_y),
+            "--auths", str(auths_y), "--winners", str(winners_y),
+        ])
+        == 2
+    )
+    assert "comparison window does not match" in capsys.readouterr().err
+    assert apart_t.read_text(encoding="utf-8") == "auth-today-a\n"

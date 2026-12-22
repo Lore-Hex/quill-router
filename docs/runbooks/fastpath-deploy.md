@@ -3352,17 +3352,19 @@ The tenth begins two minutes after the last region's deploy of its list has
 ended, and that time is what the twelfth hour is held to. Close off the one
 workspace's size `[S1, E1)` early enough for the tenth's deploy, verifying its
 `--size` counts, `heartbeat-apart`, zero alerts, and section 4.6 latency checks
-(99 percent of timed full records under 30 seconds, zero `over_2m` and zero
-`untimed` via `close_off.py windows`) before advancing to the tenth. Once the
+(step 4 below: closing off delayed work past `E1` to find `R`, covering windows
+from `floor_10m(S1)` through `window_of(R)`, and verifying 99 percent of timed
+full records under 30 seconds, zero `over_2m`, and zero `untimed` via
+`close_off.py windows --size-end`) before advancing to the tenth. Once the
 tenth starts at S2 (within the first twelve hours of Day 1 `[D0, D0 + 24h)`),
 close off the tenth over `[S2, D0 + 24h)` with `--size` and `heartbeat-apart`,
 and also run `comparison_day.py --of heartbeat --size` (with `heartbeat-apart`)
 over the full unbroken 24 hours `[D0, D0 + 24h)` so the transition interval
 `[E1, S2)` between the first size's close-off and the tenth's start is checked
-with no gap. Check section 4.6 latency bounds over Day 1 before advancing to
-all (`100`). Similarly, across any transition between the end of Day 1 (`D1`)
-and the start of Day 2 at `100` (`S3 > D1`), close off Day 2 over `[S3, S3 +
-24h)` for its own size counts and also verify the continuous span
+with no gap. Check section 4.6 latency bounds over Day 1 (step 4 below) before
+advancing to all (`100`). Similarly, across any transition between the end of
+Day 1 (`D1`) and the start of Day 2 at `100` (`S3 > D1`), close off Day 2 over
+`[S3, S3 + 24h)` for its own size counts and also verify the continuous span
 `[D1, S3 + 24h)` (zero errors, zero `differs`, continuous ten-minute
 reporting, and `heartbeat-apart`) so no failure during `[D1, S3)` can escape.
 If the tenth cannot begin by the twelfth hour, the first day is the workspace's
@@ -3413,7 +3415,8 @@ unchanged until close-off finishes).
    `--explained PROCESS` for any process or instance ended by force (at most
    five, each verified in Cloud Run's instance log as nothing a compared
    heartbeat did). Save the reader's JSON summary to `hb-comparison.json` so
-   step 3 binds `apart.txt` to its reported `apart` count:
+   step 3 binds `apart.txt` to its reported `start`, `end`, `apart` count, and
+   `apart_sha256` digest of the sorted authorization list:
 
    ```bash
    python3 scripts/fastpath/comparison_day.py --of heartbeat \
@@ -3438,13 +3441,14 @@ unchanged until close-off finishes).
      --served hb_served.txt --apart apart.txt hb_rules.txt > hb-comparison.json
    ```
 
-   It enforces every completeness, vocabulary, held-back increment, and
-   zero-error check above over `[S, E)`, and exits 0 only when at least 1,000
-   second-marked heartbeats received an owner verdict (`heartbeat_marked`,
-   excluding Python pure-check refusals and owner-unavailable 503s) strictly
-   within `[S, E)` (`served >= 1000`) and at least 10 step-12 held-back
-   heartbeats from streams admitted in UTC hours within `[S, E)` were compared
-   strictly within `[S, E)` (`held_back_compared >= 10`).
+   It enforces every completeness, vocabulary, held-back increment, clock-skew,
+   and zero-error check above over `[S, E)`, and exits 0 only when at least
+   1,000 second-marked heartbeats received an owner verdict (`heartbeat_marked`,
+   excluding Python pure-check refusals, `decided`, `deadline_passed`,
+   `invalid`, refusals without an expected hold rule, and owner-unavailable
+   503s) strictly within `[S, E)` (`served >= 1000`) and at least 10 step-12
+   held-back heartbeats from streams admitted in UTC hours within `[S, E)` were
+   compared strictly within `[S, E)` (`held_back_compared >= 10`).
 
 3. **Check every stream counted apart ended in its lease's books in time.**
    `apart.txt` names each stream with a heartbeat that ended `no_verdict`,
@@ -3452,60 +3456,114 @@ unchanged until close-off finishes).
    past the last hold's `end_of_life` (or 2 hours 31 minutes past the lease's
    `expiry` for a lease whose owner crashed before logging the hold). If
    `hb-comparison.json` reports `"apart": 0` and `apart.txt` is empty, skip the
-   two Spanner queries and run `heartbeat-apart` with `--comparison
-   hb-comparison.json --apart apart.txt` alone. Otherwise read the
-   authorizations and their leases by primary key (up to 500 ids per file, low
-   priority):
+   two Spanner queries and run `heartbeat-apart` with `--start S --end E
+   --comparison hb-comparison.json --apart apart.txt` alone. Otherwise read the
+   authorizations, their admission fields, and their leases by primary key (up
+   to 500 ids per file, low priority):
 
    ```bash
    gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \
      --project=quill-cloud-proxy --priority=low --timeout=30s --format=json \
-     --sql="SELECT a.authorization_id, a.workspace_id, a.lease_id, JSON_VALUE(a.payload, '$.fastpath_envelope') AS fastpath_envelope, JSON_VALUE(a.payload, '$.fastpath_end_of_life') AS fastpath_end_of_life, l.state, l.close_kind, l.expiry, l.closed_at FROM tr_gateway_authorization a LEFT JOIN tr_lease l ON l.workspace_id = a.workspace_id AND l.lease_id = a.lease_id WHERE a.authorization_id IN ('AUTH1', 'AUTH2')" \
+     --sql="SELECT a.authorization_id, a.workspace_id, a.key_hash, a.reservation_id, a.estimated_microdollars, COALESCE(a.idempotency_fingerprint, JSON_VALUE(a.payload, '$.idempotency_fingerprint')) AS idempotency_fingerprint, JSON_VALUE(a.payload, '$.idempotency_key') AS idempotency_key, a.lease_mark, JSON_VALUE(a.payload, '$.lease_mark') AS payload_lease_mark, a.lease_id, JSON_VALUE(a.payload, '$.fastpath_envelope') AS fastpath_envelope, JSON_VALUE(a.payload, '$.fastpath_end_of_life') AS fastpath_end_of_life, l.state, l.close_kind, l.expiry, l.closed_at, l.commit_version AS lease_commit_version FROM tr_gateway_authorization a LEFT JOIN tr_lease l ON l.workspace_id = a.workspace_id AND l.lease_id = a.lease_id WHERE a.authorization_id IN ('AUTH1', 'AUTH2')" \
      > apart-auths-1.json
    ```
 
    Then read every distinct `(workspace_id, lease_id)` returned above from
-   `tr_lease` left-joined to `tr_lease_winners` by primary key (up to 50 leases
-   per file, low priority). The query returns each lease's `pack_count`, each
-   pack's `winner_count` and `pack_winner_count`, and each winner's `w_pos`
-   offset so the reader verifies complete pack and winner coverage per lease
-   and distinguishes verified empty packs (`winner_count = 0`,
-   `pack_winner_count = 0`) from missing or malformed packs:
+   `tr_lease`, `tr_lease_winners`, and any zero-reap rows in `tr_lease_drain`
+   in one strong read by primary key (up to 50 leases per file, low priority).
+   Returning the lease's own `state`, `close_kind`, `expiry`, `closed_at`,
+   `lease_commit_version`, `pack_count`, raw `p.pack` bytes, and
+   `snapshot_owner_seq = 0` drain-reap rows in one read binds pack enumeration
+   to the lease's closure and commit version, preserves pack version and winner
+   work for strict decoding as Go `decodePackStrict` does, and supplies the
+   drain confirmation required for auditor zero reaps:
 
    ```bash
    gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \
      --project=quill-cloud-proxy --priority=low --timeout=30s --format=json \
-     --sql="SELECT l.workspace_id, l.lease_id, (SELECT COUNT(*) FROM tr_lease_winners p2 WHERE p2.workspace_id = l.workspace_id AND p2.lease_id = l.lease_id) AS pack_count, p.commit_version, p.winner_count, ARRAY_LENGTH(JSON_QUERY_ARRAY(SAFE_CONVERT_BYTES_TO_STRING(p.pack), '$.winners')) AS pack_winner_count, p.work_done_at, w_pos, JSON_VALUE(w, '$.a') AS lease_auth, JSON_VALUE(w, '$.kind') AS kind FROM tr_lease l LEFT JOIN tr_lease_winners p ON p.workspace_id = l.workspace_id AND p.lease_id = l.lease_id LEFT JOIN UNNEST(JSON_QUERY_ARRAY(SAFE_CONVERT_BYTES_TO_STRING(p.pack), '$.winners')) AS w WITH OFFSET AS w_pos WHERE (l.workspace_id = 'WS1' AND l.lease_id = 'LEASE1') OR (l.workspace_id = 'WS2' AND l.lease_id = 'LEASE2')" \
+     --sql="WITH leases AS (SELECT workspace_id, lease_id, state, close_kind, expiry, closed_at, commit_version FROM tr_lease WHERE (workspace_id = 'WS1' AND lease_id = 'LEASE1') OR (workspace_id = 'WS2' AND lease_id = 'LEASE2')) SELECT 'pack' AS row_kind, l.workspace_id, l.lease_id, l.state, l.close_kind, l.expiry, l.closed_at, l.commit_version AS lease_commit_version, (SELECT COUNT(*) FROM tr_lease_winners p2 WHERE p2.workspace_id = l.workspace_id AND p2.lease_id = l.lease_id) AS pack_count, p.commit_version, p.winner_count, p.pack, p.work_done_at, CAST(NULL AS STRING) AS authorization_id, CAST(NULL AS STRING) AS record_id, CAST(NULL AS INT64) AS charge, CAST(NULL AS INT64) AS estimate, CAST(NULL AS INT64) AS door_raise, CAST(NULL AS BYTES) AS record_digest, CAST(NULL AS BYTES) AS money, CAST(NULL AS INT64) AS snapshot_owner_seq, CAST(NULL AS STRING) AS cause FROM leases l LEFT JOIN tr_lease_winners p ON p.workspace_id = l.workspace_id AND p.lease_id = l.lease_id UNION ALL SELECT 'drain_reap' AS row_kind, d.workspace_id, d.lease_id, CAST(NULL AS STRING) AS state, CAST(NULL AS STRING) AS close_kind, CAST(NULL AS TIMESTAMP) AS expiry, CAST(NULL AS TIMESTAMP) AS closed_at, CAST(NULL AS INT64) AS lease_commit_version, CAST(NULL AS INT64) AS pack_count, CAST(NULL AS INT64) AS commit_version, CAST(NULL AS INT64) AS winner_count, CAST(NULL AS BYTES) AS pack, CAST(NULL AS TIMESTAMP) AS work_done_at, d.authorization_id, d.record_id, d.charge, d.estimate, d.door_raise, d.record_digest, d.money, d.snapshot_owner_seq, d.cause FROM leases l JOIN tr_lease_drain d ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id WHERE d.kind = 'reap' AND d.snapshot_owner_seq = 0" \
      > apart-winners-1.json
    ```
 
-   Pass `hb-comparison.json`, `apart.txt`, and all batch files to
-   `close_off.py heartbeat-apart`:
+   Pass `--start`, `--end`, `hb-comparison.json`, `apart.txt`, and all batch
+   files to `close_off.py heartbeat-apart`:
 
    ```bash
-   python3 scripts/fastpath/close_off.py heartbeat-apart --comparison hb-comparison.json \
+   python3 scripts/fastpath/close_off.py heartbeat-apart --start 2026-12-28T10:30:00Z \
+     --end 2026-12-29T10:30:00Z --comparison hb-comparison.json \
      --apart apart.txt --auths apart-auths-1.json --winners apart-winners-1.json
    ```
 
-   It exits 0 only when `hb-comparison.json` passed for heartbeat, `apart.txt`
-   has the exact count `hb-comparison.json` reported, every apart row binds
-   uniquely to its own valid stream envelope and microsecond-matched
-   `fastpath_end_of_life` (`gwauth.EndOfLifeText`), every queried lease and
-   pack has complete verified winner coverage, and every authorization has
-   either:
-   - a single winner in `tr_lease_winners` (`settle`, `refund`, `reap`, or
-     `release`) with `work_done_at` non-null and no later than its envelope's
-     full `end_of_life` plus 15 minutes, or
-   - no winner and a lease closed by the auditor (`state = 'closed'`,
-     `close_kind = 'auditor'`) with `closed_at` no later than `expiry` plus 2
-     hours 31 minutes (`MaxLife` 2 h 20 m plus `Grace` 1 m plus `DrainOverdue`
-     10 m).
+   It exits 0 only when `hb-comparison.json` passed for heartbeat on the exact
+   `[start, end)` window, `apart.txt` is sorted and matches `apart` and
+   `apart_sha256`, every apart row binds uniquely to its own valid stream
+   envelope, microsecond-matched `fastpath_end_of_life` (`gwauth.EndOfLifeText`),
+   agreeing `lease_mark` and `payload_lease_mark`, and row admission digest
+   (`marks.Admission`, checked as `frontdoor.go` does and required for marked
+   rows), every queried lease in the winners export is bound to the
+   authorization export's closure and `lease_commit_version` with complete pack
+   coverage decoded strictly as Go `decodePackStrict` does, and every
+   authorization has either:
+   - a single winner in `tr_lease_winners` (`settle`, `refund`, `release`, or a
+     `reap` backed by valid section 8 evidence: either a snapshot reap with
+     `snap > 0`, valid `counts`, and valid `endpoint`, or a drain zero reap
+     with `charge = 0` confirmed by its `tr_lease_drain` row with
+     `snapshot_owner_seq = 0`) with `work_done_at` non-null and no later than
+     its envelope's full `end_of_life` plus 15 minutes, or
+   - no winner and a lease observed closed by the auditor (`state = 'closed'`,
+     `close_kind = 'auditor'`) in the winners export itself with `closed_at` no
+     later than `expiry` plus 2 hours 31 minutes (`MaxLife` 2 h 20 m plus
+     `Grace` 1 m plus `DrainOverdue` 10 m).
 
    Exit 1 means one or more streams failed the gate; exit 2 means an input file
-   was truncated, incomplete, malformed, duplicate, contradictory, or missed a
-   lease, pack, or winner. Keep `hb-comparison.json`, `apart.txt`,
-   `apart-auths-*.json`, and `apart-winners-*.json` on the operator's machine;
-   write down only the summary counts.
+   was truncated, incomplete, malformed, stale, mismatched to the window or
+   `apart_sha256`, duplicate, contradictory, or missed a lease or pack. Keep
+   `hb-comparison.json`, `apart.txt`, `apart-auths-*.json`, and
+   `apart-winners-*.json` on the operator's machine; write down only the
+   summary counts.
+
+4. **Check section 4.6 latency bounds and include delayed work.**
+   For every gate day and every heartbeat size `[S, E)`:
+   - **Include delayed work past `E`.** Run steps 1 and 2 of "Closing off a
+     day, or a size" with `E` as the end: `close_off.py age --end E age.json`
+     to find `T` after `E`, then the store close-off query (`closeoff-1.json`,
+     `closeoff-2.json`, and so on) after `T` checked with `close_off.py
+     waiting` until `undecided = 0` and `still_waiting = 0`. Let `R` be when
+     that last store read returned, and wait about 20 minutes after `R` so the
+     record comparer has finished reading `window_of(R)`.
+   - **Select covering windows for a size starting within a minute.** A
+     heartbeat size starts two minutes after the last region's deploy (for
+     example, `S = 2026-12-28T10:32:17Z`), which need not sit on a ten-minute
+     boundary. Choose covering windows by flooring `S` down to its containing
+     ten-minute boundary (`W_start = floor_10m(S)`, here `2026-12-28T10:30:00Z`)
+     and reading through `window_of(R)`. Read `fastpath_journal` comparer lines
+     whole from `timestamp >= W_start` onward into `windows.txt` using the
+     whole-read log command in step 3 of "Closing off a day, or a size" (with
+     `wc -l < limit`).
+   - **Determine the timed-full-record denominator.** Do not use `--of` for a
+     heartbeat size: `--of` represents step 8's count of marked settles and
+     enforces `compared >= N + 10`. For a 24-hour gate day aligned to a
+     ten-minute boundary, run `close_off.py windows --from S --through R
+     --day-end E windows.txt`. For any arbitrary heartbeat size `[S, E)`
+     (including a mid-minute start like `10:32:17Z` or a duration shorter than
+     24 hours), run `close_off.py windows` with `--size-end`:
+
+     ```bash
+     python3 scripts/fastpath/close_off.py windows --from 2026-12-28T10:32:17Z \
+       --through 2026-12-28T16:45:00Z --size-end 2026-12-28T16:32:17Z windows.txt
+     ```
+
+     It checks every covering window from `floor_10m(S)` (`10:30:00Z`) through
+     `window_of(R)` (`16:40:00Z`) for completeness, zero `differing`,
+     `record_missing`, `row_missing`, `over_2m`, and `untimed`, `python_short`
+     within `--too-large`, and total `late` full records (including delayed
+     work settled before `E` whose packs finished up to `R`). Its section 4.6
+     denominator (`hundredth_of`) is `timed - short_timed` (timed full records)
+     summed only over complete ten-minute windows wholly inside `[S, E)` (from
+     `ceil_10m(S)`, here `10:40:00Z`, through `floor_10m(E)`, here ending
+     `16:30:00Z`), so quick settles before `S` or after `E` never inflate the
+     denominator while any late record in the covering windows counts against
+     the size.
 
 **While any stream is second-marked**, all of these hold, and a day or size
 with one that does not is not a day that counts:
@@ -3518,9 +3576,12 @@ with one that does not is not a day that counts:
   (`fastpath-alerts.md`).
 - No `fastpath.heartbeat_rules_differ` line has appeared, and
   `comparison_day.py --of heartbeat` reports zero `differs` and zero `failed`.
-- Section 4.6 latency checks hold over the day or size: 99 percent of timed
-  full records are ready and written under 30 seconds, with zero `over_2m` and
-  zero `untimed` in `close_off.py windows`.
+- Section 4.6 latency checks hold over the day or size (step 4 above): delayed
+  work is closed off through `R`, every covering window from `floor_10m(S)`
+  through `window_of(R)` is whole with zero `over_2m` and zero `untimed`, and
+  99 percent of timed full records (`timed - short_timed` over the complete
+  windows inside `[S, E)`) are ready and written under 30 seconds in
+  `close_off.py windows`.
 - The number of open second-marked rows goes down as well as up and stays
   small, read by its index `tr_gateway_authorization_by_mark`:
 

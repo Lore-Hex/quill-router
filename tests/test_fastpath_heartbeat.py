@@ -2416,26 +2416,47 @@ def test_second_marked_stream_accepts_seq1_replay_seq2_and_prompt_overrun_with_z
 
 @pytest.mark.parametrize("marked_heartbeats", [True, False], ids=["header_on", "header_off"])
 @pytest.mark.parametrize(
-    ("owner_answer", "endpoint_id", "expected_reason", "expect_divergence"),
+    ("owner_answer", "endpoint_id", "expected_reason", "expect_divergence", "expected_end"),
     [
-        ({"Status": "stale", "Hold": {"Before": 2, "Rule": "stale_seq"}}, SECOND_MARK_ENDPOINT, "stale_seq", False),
+        (
+            {"Status": "stale", "Hold": {"Before": 2, "Rule": "stale_seq"}},
+            SECOND_MARK_ENDPOINT,
+            "stale_seq",
+            False,
+            "heartbeat_marked",
+        ),
         (
             {"Status": "rejected", "Hold": {"Before": 1, "Rule": "endpoint_mismatch"}},
             SECOND_MARK_ALT_ENDPOINT,
             "endpoint_mismatch",
             False,
+            "heartbeat_marked",
         ),
         (
             {"Status": "rejected", "Hold": {"Before": 1, "Rule": "usage_regression"}},
             SECOND_MARK_ENDPOINT,
             "usage_regression",
             False,
+            "heartbeat_marked",
         ),
-        ({"Status": "decided"}, SECOND_MARK_ENDPOINT, "already_terminal", False),
-        ({"Status": "deadline_passed"}, SECOND_MARK_ENDPOINT, "already_terminal", False),
-        ({"Status": "invalid"}, SECOND_MARK_ENDPOINT, "out_of_cohort", True),
+        ({"Status": "decided"}, SECOND_MARK_ENDPOINT, "already_terminal", False, "decided"),
+        ({"Status": "deadline_passed"}, SECOND_MARK_ENDPOINT, "already_terminal", False, "no_verdict"),
+        ({"Status": "invalid"}, SECOND_MARK_ENDPOINT, "out_of_cohort", True, "differs"),
+        ({"Status": "rejected"}, SECOND_MARK_ENDPOINT, "out_of_cohort", True, "differs"),
+        ({"Status": "rejected", "Hold": {"Before": 1}}, SECOND_MARK_ENDPOINT, "out_of_cohort", True, "differs"),
+        ({"Status": "stale"}, SECOND_MARK_ENDPOINT, "stale_seq", False, "differs"),
     ],
-    ids=["stale_seq", "endpoint_mismatch", "usage_regression", "decided", "deadline_passed", "invalid"],
+    ids=[
+        "stale_seq",
+        "endpoint_mismatch",
+        "usage_regression",
+        "decided",
+        "deadline_passed",
+        "invalid",
+        "rejected_no_hold",
+        "rejected_no_rule",
+        "stale_no_hold",
+    ],
 )
 def test_second_marked_owner_refusals_and_refusal_header(
     monkeypatch: pytest.MonkeyPatch,
@@ -2445,6 +2466,7 @@ def test_second_marked_owner_refusals_and_refusal_header(
     endpoint_id: str,
     expected_reason: str,
     expect_divergence: bool,
+    expected_end: str,
 ) -> None:
     db, private, boot = _store_second_marked()
     initial_expiry = db.reservations["reservation-made-up"]["expires_at"]
@@ -2454,7 +2476,7 @@ def test_second_marked_owner_refusals_and_refusal_header(
     settings = _marked_settings(marked_heartbeats=marked_heartbeats)
     _forget()
 
-    with caplog.at_level("WARNING", logger="trusted_router.fastpath"), pytest.raises(HTTPException) as raised:
+    with caplog.at_level("INFO", logger="trusted_router.fastpath"), pytest.raises(HTTPException) as raised:
         _route(private, boot, _raw_marked(2, endpoint_id=endpoint_id), settings)
 
     assert raised.value.status_code == 409
@@ -2466,7 +2488,40 @@ def test_second_marked_owner_refusals_and_refusal_header(
     assert ("fastpath.heartbeat_divergence" in caplog.text) is expect_divergence
     assert shape_counts.HEARTBEATS.pending() == {f"refused.owner.{expected_reason}": 1}
     if marked_heartbeats:
-        assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "heartbeat_marked": 1}
+        assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, expected_end: 1}
+        if expected_end in fh.APART:
+            assert _apart(caplog) == [
+                f"fastpath.heartbeat_rules_apart process={shape_counts.PROCESS} "
+                f"end={expected_end} number=1 authorization_id={AUTH_ID} seq=2"
+            ]
+        else:
+            assert _apart(caplog) == []
+        assert ("fastpath.heartbeat_rules_differ" in caplog.text) is (expected_end == "differs")
+    else:
+        assert shape_counts.HEARTBEAT_RULES.totals() == {}
+        assert _apart(caplog) == []
+        assert "fastpath.heartbeat_rules_differ" not in caplog.text
+
+
+def test_second_marked_accepted_without_hold_counts_as_differs(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An accepted answer missing Hold despite Tell=True on a second-marked
+    stream counts as differs with a heartbeat_rules_differ line, not
+    heartbeat_marked."""
+    _db, private, boot = _store_second_marked()
+    _use(monkeypatch, _client(_Door({"Status": "accepted", "Deadline": DEADLINE})))
+    settings = _marked_settings(marked_heartbeats=True)
+    _forget()
+
+    with caplog.at_level("INFO", logger="trusted_router.fastpath"):
+        got = _route(private, boot, _raw_marked(1), settings)
+
+    assert got["accepted"] is True
+    assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "differs": 1}
+    assert _apart(caplog) == []
+    assert "fastpath.heartbeat_rules_differ" in caplog.text
 
 
 @pytest.mark.parametrize("marked_heartbeats", [True, False], ids=["header_on", "header_off"])
