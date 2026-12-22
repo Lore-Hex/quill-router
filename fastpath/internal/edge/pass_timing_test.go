@@ -3436,6 +3436,7 @@ func TestPassTotalsWrittenEveryMinuteAndLastOnShutdown(t *testing.T) {
 			t.Cleanup(clientTr.CloseIdleConnections)
 			client := &http.Client{Transport: clientTr}
 
+			setClock(time.UnixMilli(1_788_307_140_250).UTC())
 			runCtx, cancelRun := context.WithCancel(context.Background())
 			runDone := make(chan struct{})
 			go func() {
@@ -3462,20 +3463,33 @@ func TestPassTotalsWrittenEveryMinuteAndLastOnShutdown(t *testing.T) {
 				_ = resp.Body.Close()
 			}
 
+			zeroTotals := `{"passes":0,"aborted":0,"cut":0,"added":{"le_5ms":0,"le_10ms":0,"le_25ms":0,"le_50ms":0,` +
+				`"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0},"status":{}}`
+
+			// Start line: written at once when Run starts, before any minute passes.
+			synctest.Wait()
+			for _, prefix := range []string{totalPrefix, settleTotalPrefix, heartbeatTotalPrefix} {
+				got := logs.with(prefix)
+				want := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=0 at_ms=1788307140250 totals=%s",
+					prefix, e.process, zeroTotals)
+				if len(got) != 1 || got[0] != want {
+					t.Fatalf("start line %q:\n got: %v\nwant: [%s]", prefix, got, want)
+				}
+				t.Log(got[0])
+			}
+
 			// Minute 1: idle process writes all three totals lines with zeros
 			// and the creation started_ms, and writes no period counts line.
 			setClock(time.UnixMilli(1_788_307_200_000).UTC())
 			time.Sleep(time.Minute)
 			synctest.Wait()
 
-			zeroTotals := `{"passes":0,"aborted":0,"added":{"le_5ms":0,"le_10ms":0,"le_25ms":0,"le_50ms":0,` +
-				`"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0},"status":{}}`
 			for _, prefix := range []string{totalPrefix, settleTotalPrefix, heartbeatTotalPrefix} {
 				got := logs.with(prefix)
 				want := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=0 at_ms=1788307200000 totals=%s",
 					prefix, e.process, zeroTotals)
-				if len(got) != 1 || got[0] != want {
-					t.Fatalf("minute 1 %q:\n got: %v\nwant: [%s]", prefix, got, want)
+				if len(got) != 2 || got[1] != want {
+					t.Fatalf("minute 1 %q:\n got: %v\nwant: %s", prefix, got, want)
 				}
 			}
 			for _, prefix := range []string{countsPrefix, settleCountsPrefix, heartbeatCountsPrefix} {
@@ -3542,11 +3556,11 @@ func TestPassTotalsWrittenEveryMinuteAndLastOnShutdown(t *testing.T) {
 			time.Sleep(time.Minute)
 			synctest.Wait()
 
-			wantAuth2 := `{"passes":3,"aborted":1,"added":{"le_5ms":2,"le_10ms":0,"le_25ms":1,"le_50ms":0,` +
+			wantAuth2 := `{"passes":3,"aborted":1,"cut":2,"added":{"le_5ms":2,"le_10ms":0,"le_25ms":1,"le_50ms":0,` +
 				`"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0},"status":{"200":1,"402":1,"none":1}}`
-			wantSettle2 := `{"passes":4,"aborted":0,"added":{"le_5ms":2,"le_10ms":0,"le_25ms":1,"le_50ms":1,` +
+			wantSettle2 := `{"passes":4,"aborted":0,"cut":1,"added":{"le_5ms":2,"le_10ms":0,"le_25ms":1,"le_50ms":1,` +
 				`"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0},"status":{"200":1,"202":1,"502":1,"none":1}}`
-			wantHB2 := `{"passes":2,"aborted":0,"added":{"le_5ms":1,"le_10ms":0,"le_25ms":0,"le_50ms":0,` +
+			wantHB2 := `{"passes":2,"aborted":0,"cut":0,"added":{"le_5ms":1,"le_10ms":0,"le_25ms":0,"le_50ms":0,` +
 				`"le_100ms":0,"le_250ms":1,"le_1s":0,"gt_1s":0},"status":{"200":1,"503":1}}`
 			for _, tc := range []struct {
 				prefix string
@@ -3559,12 +3573,13 @@ func TestPassTotalsWrittenEveryMinuteAndLastOnShutdown(t *testing.T) {
 				got := logs.with(tc.prefix)
 				wantLine := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=0 at_ms=1788307260000 totals=%s",
 					tc.prefix, e.process, tc.want)
-				if len(got) != 2 || got[1] != wantLine {
+				if len(got) != 3 || got[2] != wantLine {
 					t.Fatalf("minute 2 %q:\n got: %v\nwant: %s", tc.prefix, got, wantLine)
 				}
 				var parsed struct {
 					Passes  int64            `json:"passes"`
 					Aborted int64            `json:"aborted"`
+					Cut     int64            `json:"cut"`
 					Added   map[string]int64 `json:"added"`
 					Status  map[string]int64 `json:"status"`
 				}
@@ -3591,7 +3606,7 @@ func TestPassTotalsWrittenEveryMinuteAndLastOnShutdown(t *testing.T) {
 				got := logs.with(tc.prefix)
 				wantLine := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=0 at_ms=1788307320000 totals=%s",
 					tc.prefix, e.process, tc.want)
-				if len(got) != 3 || got[2] != wantLine {
+				if len(got) != 4 || got[3] != wantLine {
 					t.Fatalf("minute 3 %q:\n got: %v\nwant: %s", tc.prefix, got, wantLine)
 				}
 			}
@@ -3609,11 +3624,11 @@ func TestPassTotalsWrittenEveryMinuteAndLastOnShutdown(t *testing.T) {
 			setClock(time.UnixMilli(1_788_307_350_000).UTC())
 			e.FlushPasses()
 
-			wantAuthLast := `{"passes":4,"aborted":1,"added":{"le_5ms":3,"le_10ms":0,"le_25ms":1,"le_50ms":0,` +
+			wantAuthLast := `{"passes":4,"aborted":1,"cut":2,"added":{"le_5ms":3,"le_10ms":0,"le_25ms":1,"le_50ms":0,` +
 				`"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0},"status":{"200":2,"402":1,"none":1}}`
-			wantSettleLast := `{"passes":5,"aborted":0,"added":{"le_5ms":3,"le_10ms":0,"le_25ms":1,"le_50ms":1,` +
+			wantSettleLast := `{"passes":5,"aborted":0,"cut":1,"added":{"le_5ms":3,"le_10ms":0,"le_25ms":1,"le_50ms":1,` +
 				`"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0},"status":{"200":2,"202":1,"502":1,"none":1}}`
-			wantHBLast := `{"passes":3,"aborted":0,"added":{"le_5ms":2,"le_10ms":0,"le_25ms":0,"le_50ms":0,` +
+			wantHBLast := `{"passes":3,"aborted":0,"cut":0,"added":{"le_5ms":2,"le_10ms":0,"le_25ms":0,"le_50ms":0,` +
 				`"le_100ms":0,"le_250ms":1,"le_1s":0,"gt_1s":0},"status":{"200":2,"503":1}}`
 			for _, tc := range []struct {
 				prefix string
@@ -3626,7 +3641,7 @@ func TestPassTotalsWrittenEveryMinuteAndLastOnShutdown(t *testing.T) {
 				got := logs.with(tc.prefix)
 				wantLine := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=1 at_ms=1788307350000 totals=%s",
 					tc.prefix, e.process, tc.want)
-				if len(got) != 4 || got[3] != wantLine {
+				if len(got) != 5 || got[4] != wantLine {
 					t.Fatalf("last=1 %q:\n got: %v\nwant: %s", tc.prefix, got, wantLine)
 				}
 			}
@@ -3639,7 +3654,7 @@ func TestPassTotalsWrittenEveryMinuteAndLastOnShutdown(t *testing.T) {
 			e.heartbeatPasses.flushTotals(false)
 			e.passes.flushTotals(true)
 			for _, prefix := range []string{totalPrefix, settleTotalPrefix, heartbeatTotalPrefix} {
-				if got := logs.with(prefix); len(got) != 4 {
+				if got := logs.with(prefix); len(got) != 5 {
 					t.Fatalf("totals written after last=1 for %q: %v", prefix, got)
 				}
 			}
@@ -3681,7 +3696,6 @@ func TestPassTotalsWrittenEveryMinuteAndLastOnShutdown(t *testing.T) {
 				<-runDone
 			}()
 
-			time.Sleep(time.Minute)
 			<-inWrite
 
 			// flushMu is held across logf so a concurrent flush cannot overtake
@@ -4522,6 +4536,7 @@ func TestBlockedTotalsWriteDoesNotDelayOtherTimersSnapshots(t *testing.T) {
 			clockMu.Unlock()
 		}
 
+		var blockAuthWrite atomic.Bool
 		inAuthWrite := make(chan struct{})
 		var enterOnce sync.Once
 		releaseAuthWrite := make(chan struct{})
@@ -4531,7 +4546,7 @@ func TestBlockedTotalsWriteDoesNotDelayOtherTimersSnapshots(t *testing.T) {
 		logs := &logLines{}
 		logf := func(format string, args ...any) {
 			line := fmt.Sprintf(format, args...)
-			if strings.HasPrefix(line, totalPrefix) && strings.Contains(line, " last=0 ") {
+			if blockAuthWrite.Load() && strings.HasPrefix(line, totalPrefix) && strings.Contains(line, " last=0 ") {
 				enterOnce.Do(func() {
 					close(inAuthWrite)
 					<-releaseAuthWrite
@@ -4559,14 +4574,6 @@ func TestBlockedTotalsWriteDoesNotDelayOtherTimersSnapshots(t *testing.T) {
 		e.settlePasses.slow = time.Hour
 		e.heartbeatPasses.slow = time.Hour
 
-		// One settle and one heartbeat finish before the 10:59:30 tick.
-		sp1 := idlePass(time.Now())
-		sp1.status = http.StatusOK
-		e.settlePasses.observe(sp1, time.Now(), false)
-		hp1 := idlePass(time.Now())
-		hp1.status = http.StatusOK
-		e.heartbeatPasses.observe(hp1, time.Now(), false)
-
 		runCtx, cancelRun := context.WithCancel(context.Background())
 		runDone := make(chan struct{})
 		go func() {
@@ -4580,6 +4587,26 @@ func TestBlockedTotalsWriteDoesNotDelayOtherTimersSnapshots(t *testing.T) {
 			e.FlushPasses()
 		}()
 
+		// Let the start lines finish before observing passes and arming the block
+		// on the 10:59:30 minute tick.
+		synctest.Wait()
+		wantCreated := strconv.FormatInt(created.UnixMilli(), 10)
+		for _, prefix := range []string{totalPrefix, settleTotalPrefix, heartbeatTotalPrefix} {
+			got := logs.with(prefix)
+			if len(got) != 1 || fields(t, got[0])["at_ms"] != wantCreated || !strings.Contains(got[0], `"passes":0`) {
+				t.Fatalf("%q start line: %v", prefix, got)
+			}
+		}
+
+		// One settle and one heartbeat finish before the 10:59:30 tick.
+		sp1 := idlePass(time.Now())
+		sp1.status = http.StatusOK
+		e.settlePasses.observe(sp1, time.Now(), false)
+		hp1 := idlePass(time.Now())
+		hp1.status = http.StatusOK
+		e.heartbeatPasses.observe(hp1, time.Now(), false)
+
+		blockAuthWrite.Store(true)
 		setClock(beforeBoundary)
 		time.Sleep(time.Minute)
 		<-inAuthWrite
@@ -4601,7 +4628,6 @@ func TestBlockedTotalsWriteDoesNotDelayOtherTimersSnapshots(t *testing.T) {
 		unblock()
 		synctest.Wait()
 
-		wantCreated := strconv.FormatInt(created.UnixMilli(), 10)
 		wantBefore := strconv.FormatInt(beforeBoundary.UnixMilli(), 10)
 		for _, tc := range []struct {
 			prefix string
@@ -4612,13 +4638,13 @@ func TestBlockedTotalsWriteDoesNotDelayOtherTimersSnapshots(t *testing.T) {
 			{heartbeatTotalPrefix, `"passes":1`},
 		} {
 			got := logs.with(tc.prefix)
-			if len(got) != 1 {
-				t.Fatalf("%q lines = %v, want 1", tc.prefix, got)
+			if len(got) != 2 {
+				t.Fatalf("%q lines = %v, want 2", tc.prefix, got)
 			}
-			f := fields(t, got[0])
-			if f["started_ms"] != wantCreated || f["at_ms"] != wantBefore || !strings.Contains(got[0], tc.passes) {
+			f := fields(t, got[1])
+			if f["started_ms"] != wantCreated || f["at_ms"] != wantBefore || !strings.Contains(got[1], tc.passes) {
 				t.Fatalf("%q snapshot after blocked authorize write:\n got: %s\nwant started_ms=%s at_ms=%s %s",
-					tc.prefix, got[0], wantCreated, wantBefore, tc.passes)
+					tc.prefix, got[1], wantCreated, wantBefore, tc.passes)
 			}
 		}
 
@@ -4636,8 +4662,8 @@ func TestBlockedTotalsWriteDoesNotDelayOtherTimersSnapshots(t *testing.T) {
 			{heartbeatTotalPrefix, `"passes":2`},
 		} {
 			got := logs.with(tc.prefix)
-			if len(got) != 2 || fields(t, got[1])["at_ms"] != wantShutdown ||
-				!strings.Contains(got[1], " last=1 ") || !strings.Contains(got[1], tc.passes) {
+			if len(got) != 3 || fields(t, got[2])["at_ms"] != wantShutdown ||
+				!strings.Contains(got[2], " last=1 ") || !strings.Contains(got[2], tc.passes) {
 				t.Fatalf("%q shutdown line: %v", tc.prefix, got)
 			}
 		}
@@ -5177,6 +5203,8 @@ func TestFinalFlushHeldDuringSplit1xxLandsInAddedNotPython(t *testing.T) {
 
 	t.Run("zero-length response reused by untimed request keeps connection unbound", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
+			req2BodyRead := make(chan struct{})
+			markReq2BodyRead := sync.OnceFunc(func() { close(req2BodyRead) })
 			upstream, upPipe := newPipeServer(10437, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.ReadAll(r.Body)
 				if r.URL.Path == settlePath {
@@ -5184,6 +5212,7 @@ func TestFinalFlushHeldDuringSplit1xxLandsInAddedNotPython(t *testing.T) {
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
+				markReq2BodyRead()
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(`{"ok":true}`))
 			}))
@@ -5217,48 +5246,140 @@ func TestFinalFlushHeldDuringSplit1xxLandsInAddedNotPython(t *testing.T) {
 			t.Cleanup(e.FlushPasses)
 			e.settlePasses.slow = -1
 
+			pooled := make(chan struct{})
+			markPooled := sync.OnceFunc(func() { close(pooled) })
+			releasePutIdle := make(chan struct{})
+			unblockPutIdle := sync.OnceFunc(func() { close(releasePutIdle) })
+			defer unblockPutIdle()
+
+			var mu sync.Mutex
+			var req1Conn, req2Conn net.Conn
+			var req2Reused, req2WasIdle bool
+
+			tr := e.proxy.Transport.(tracedTransport)
+			origBase := tr.base
+			tr.base = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				var trace *httptrace.ClientTrace
+				if r.URL.Path == settlePath {
+					trace = &httptrace.ClientTrace{
+						GotConn: func(info httptrace.GotConnInfo) {
+							mu.Lock()
+							req1Conn = info.Conn
+							mu.Unlock()
+						},
+						// Pause right after http.Transport inserts the conn into the
+						// idle pool and before tracedTransport unbinds or marks headers.
+						PutIdleConn: func(err error) {
+							if err != nil {
+								return
+							}
+							markPooled()
+							<-releasePutIdle
+						},
+					}
+				} else {
+					trace = &httptrace.ClientTrace{
+						GotConn: func(info httptrace.GotConnInfo) {
+							mu.Lock()
+							req2Conn = info.Conn
+							req2Reused = info.Reused
+							req2WasIdle = info.WasIdle
+							mu.Unlock()
+						},
+					}
+				}
+				return origBase.RoundTrip(r.WithContext(httptrace.WithClientTrace(r.Context(), trace)))
+			})
+			e.proxy.Transport = tr
+
 			srv, edgePipe := newPipeServer(10438, false, nil, e)
 			t.Cleanup(srv.Close)
 			clientTr := &http.Transport{DisableCompression: true, DialContext: edgePipe.dial}
 			t.Cleanup(clientTr.CloseIdleConnections)
 			client := &http.Client{Transport: clientTr}
 
-			req1, err := http.NewRequest(http.MethodPost, srv.URL+settlePath, strings.NewReader(`{"a":1}`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			req1.Header.Set(TokenHeader, token)
-			resp1, err := client.Do(req1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, _ = io.ReadAll(resp1.Body)
-			_ = resp1.Body.Close()
+			req1Err := make(chan error, 1)
+			go func() {
+				req1, err := http.NewRequest(http.MethodPost, srv.URL+settlePath, strings.NewReader(`{"a":1}`))
+				if err != nil {
+					req1Err <- err
+					return
+				}
+				req1.Header.Set(TokenHeader, token)
+				resp1, err := client.Do(req1)
+				if err != nil {
+					req1Err <- err
+					return
+				}
+				_, _ = io.ReadAll(resp1.Body)
+				_ = resp1.Body.Close()
+				if resp1.StatusCode != http.StatusNoContent {
+					req1Err <- fmt.Errorf("req1 status = %d, want 204", resp1.StatusCode)
+					return
+				}
+				req1Err <- nil
+			}()
 
-			// Reuse the idle connection on an untimed request with a slow write.
+			<-pooled
+
+			// Reuse the idle connection on an untimed request with a slow write
+			// before the first pass records final headers.
 			holdWrite.Store(true)
-			req2, err := http.NewRequest(http.MethodPost, srv.URL+"/internal/gateway/other", strings.NewReader(`{}`))
-			if err != nil {
+			req2Err := make(chan error, 1)
+			go func() {
+				req2, err := http.NewRequest(http.MethodPost, srv.URL+"/internal/gateway/other", strings.NewReader(`{}`))
+				if err != nil {
+					req2Err <- err
+					return
+				}
+				req2.Header.Set(TokenHeader, token)
+				resp2, err := client.Do(req2)
+				if err != nil {
+					req2Err <- err
+					return
+				}
+				_, _ = io.ReadAll(resp2.Body)
+				_ = resp2.Body.Close()
+				if resp2.StatusCode != http.StatusOK {
+					req2Err <- fmt.Errorf("req2 status = %d, want 200", resp2.StatusCode)
+					return
+				}
+				req2Err <- nil
+			}()
+
+			<-req2BodyRead
+			synctest.Wait()
+			unblockPutIdle()
+
+			if err := <-req1Err; err != nil {
 				t.Fatal(err)
 			}
-			req2.Header.Set(TokenHeader, token)
-			resp2, err := client.Do(req2)
-			if err != nil {
+			if err := <-req2Err; err != nil {
 				t.Fatal(err)
 			}
-			_, _ = io.ReadAll(resp2.Body)
-			_ = resp2.Body.Close()
 
 			synctest.Wait()
 			e.FlushPasses()
+
+			mu.Lock()
+			c1, c2, reused, wasIdle := req1Conn, req2Conn, req2Reused, req2WasIdle
+			mu.Unlock()
+			if c1 == nil || c2 != c1 || !reused || !wasIdle {
+				t.Fatalf("untimed request did not reuse the 204 idle conn: c1=%p c2=%p reused=%v wasIdle=%v",
+					c1, c2, reused, wasIdle)
+			}
+			if held.Load() == 0 {
+				t.Fatalf("expected held writes on reused conn, got 0")
+			}
 
 			c := e.SettlePassCounts()
 			if c.Passes != 1 || c.Added["le_5ms"] != 1 || c.Status["204"] != 1 {
 				t.Fatalf("settle counts after 204 and untimed reuse: %+v", c)
 			}
 			f := fields(t, logs.with(settleSlowPrefix)[0])
-			if ms(t, f, "python_ms") != 200 || ms(t, f, "write_ms") != 0 {
-				t.Fatalf("settle slow line after 204: %v", f)
+			wantPython := 200 + int64(held.Load())*80
+			if ms(t, f, "python_ms") != wantPython || ms(t, f, "write_ms") != 0 {
+				t.Fatalf("settle slow line after 204: %v (want python_ms=%d write_ms=0)", f, wantPython)
 			}
 		})
 	})
@@ -5615,6 +5736,128 @@ func TestEarlyResponseSetsConnectionCloseAndSkipsBodyDrain(t *testing.T) {
 					t.Fatalf("request %d unexpectedly closed keep-alive: status=%d close=%v headers=%v",
 						i, resp.StatusCode, resp.Close, resp.Header)
 				}
+			}
+		})
+	})
+
+	t.Run("untimed request 502 carries no Connection close and reuses connection", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			upstream, upPipe := newPipeServer(10465, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}))
+			t.Cleanup(upstream.Close)
+			target, err := url.Parse(upstream.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var failDial atomic.Bool
+			upTr := NewTransport(func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if failDial.Load() {
+					return nil, errors.New("upstream dial refused")
+				}
+				return upPipe.dial(ctx, network, addr)
+			})
+			t.Cleanup(upTr.CloseIdleConnections)
+
+			e, err := New(Config{
+				Token:     token,
+				Upstream:  target,
+				Boots:     &boots{},
+				Transport: upTr,
+				Logf:      func(string, ...any) {},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(e.FlushPasses)
+
+			srv, edgePipe := newPipeServer(10466, false, nil, e)
+			t.Cleanup(srv.Close)
+
+			rawConn, err := edgePipe.dial(context.Background(), "tcp", edgePipe.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rawConn.Close()
+			br := bufio.NewReader(rawConn)
+
+			// An untimed route with a valid token keeps old keep-alive behavior on 502.
+			failDial.Store(true)
+			req1 := "POST /internal/gateway/other HTTP/1.1\r\n" +
+				"Host: edge.internal\r\n" +
+				TokenHeader + ": " + token + "\r\n" +
+				"Content-Length: 2\r\n\r\n{}"
+			if _, err := io.WriteString(rawConn, req1); err != nil {
+				t.Fatal(err)
+			}
+			resp1, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.ReadAll(resp1.Body)
+			_ = resp1.Body.Close()
+			if resp1.StatusCode != http.StatusBadGateway {
+				t.Fatalf("untimed route status = %d, want 502", resp1.StatusCode)
+			}
+			if resp1.Close || strings.EqualFold(resp1.Header.Get("Connection"), "close") {
+				t.Fatalf("untimed route 502 unexpectedly set Connection: close: close=%v headers=%v",
+					resp1.Close, resp1.Header)
+			}
+
+			// The server drained the two-byte body and kept the connection open.
+			failDial.Store(false)
+			if _, err := io.WriteString(rawConn, req1); err != nil {
+				t.Fatal(err)
+			}
+			resp2, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("follow-up request on same conn after untimed 502: %v", err)
+			}
+			_, _ = io.ReadAll(resp2.Body)
+			_ = resp2.Body.Close()
+			if resp2.StatusCode != http.StatusOK || resp2.Close {
+				t.Fatalf("follow-up response = status=%d close=%v, want 200 keep-alive",
+					resp2.StatusCode, resp2.Close)
+			}
+
+			// A request without the internal token is also untimed and keeps old behavior on 502.
+			upTr.CloseIdleConnections()
+			failDial.Store(true)
+			req3 := "POST " + settlePath + " HTTP/1.1\r\n" +
+				"Host: edge.internal\r\n" +
+				"Content-Length: 2\r\n\r\n{}"
+			if _, err := io.WriteString(rawConn, req3); err != nil {
+				t.Fatal(err)
+			}
+			resp3, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("unauthenticated request on same conn: %v", err)
+			}
+			_, _ = io.ReadAll(resp3.Body)
+			_ = resp3.Body.Close()
+			if resp3.StatusCode != http.StatusBadGateway {
+				t.Fatalf("unauthenticated status = %d, want 502", resp3.StatusCode)
+			}
+			if resp3.Close || strings.EqualFold(resp3.Header.Get("Connection"), "close") {
+				t.Fatalf("unauthenticated 502 unexpectedly set Connection: close: close=%v headers=%v",
+					resp3.Close, resp3.Header)
+			}
+
+			// The connection remains reusable after the unauthenticated 502 as well.
+			if _, err := io.WriteString(rawConn, "GET /internal/gateway/edge/health HTTP/1.1\r\nHost: edge.internal\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			resp4, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("health check on same conn after unauthenticated 502: %v", err)
+			}
+			_, _ = io.ReadAll(resp4.Body)
+			_ = resp4.Body.Close()
+			if resp4.StatusCode != http.StatusOK {
+				t.Fatalf("health status = %d, want 200", resp4.StatusCode)
 			}
 		})
 	})
@@ -6201,7 +6444,7 @@ func TestWriteTimedConnIgnoresWritesAfterCancelOrHeaders(t *testing.T) {
 			reqCtx, cancel := context.WithCancel(context.Background())
 			p := &passTrace{arrived: t0, forwarded: t0, gotConn: t0, wrote: t0, reqCtx: reqCtx}
 			wc := &writeTimedConn{Conn: c1}
-			wc.bind(p)
+			wc.bind(p, 0)
 
 			time.Sleep(1500 * time.Millisecond)
 			cancel()
@@ -6223,7 +6466,7 @@ func TestWriteTimedConnIgnoresWritesAfterCancelOrHeaders(t *testing.T) {
 			t0 := time.Now()
 			p := &passTrace{arrived: t0, forwarded: t0, gotConn: t0, wrote: t0, reqCtx: context.Background()}
 			wc := &writeTimedConn{Conn: c1}
-			wc.bind(p)
+			wc.bind(p, 0)
 
 			time.Sleep(1500 * time.Millisecond)
 			p.headers = time.Now()
@@ -6233,6 +6476,846 @@ func TestWriteTimedConnIgnoresWritesAfterCancelOrHeaders(t *testing.T) {
 			s := p.phases(time.Now())
 			if s.write != 0 || s.python != 1500*time.Millisecond {
 				t.Fatalf("phases after post-headers write: write=%v python=%v, want 0 and 1.5s", s.write, s.python)
+			}
+		})
+	})
+}
+
+type failWriteConn struct {
+	net.Conn
+	fail *atomic.Bool
+}
+
+func (c *failWriteConn) Write(p []byte) (int, error) {
+	if c.fail.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	return c.Conn.Write(p)
+}
+
+func TestRetryResetsEarlierAttemptTiming(t *testing.T) {
+	t.Run("empty settle failed redial lands in conn and added", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			upstream, upPipe := newPipeServer(10467, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}))
+			t.Cleanup(upstream.Close)
+			target, err := url.Parse(upstream.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var failIdleWrite atomic.Bool
+			var failNextDial atomic.Bool
+			upTr := NewTransport(func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if failNextDial.Load() {
+					time.Sleep(1500 * time.Millisecond)
+					return nil, errors.New("redial failed")
+				}
+				c, err := upPipe.dial(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				return &failWriteConn{Conn: c, fail: &failIdleWrite}, nil
+			})
+			t.Cleanup(upTr.CloseIdleConnections)
+
+			logs := &logLines{}
+			e, err := New(Config{
+				Token:     token,
+				Upstream:  target,
+				Boots:     &boots{},
+				Transport: upTr,
+				Logf:      logs.logf,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(e.FlushPasses)
+
+			var countHooks atomic.Bool
+			var getConnCalls, gotConnCalls, wroteReqCalls atomic.Int32
+			tr := e.proxy.Transport.(tracedTransport)
+			origBase := tr.base
+			tr.base = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if !countHooks.Load() {
+					return origBase.RoundTrip(r)
+				}
+				trace := &httptrace.ClientTrace{
+					GetConn:      func(string) { getConnCalls.Add(1) },
+					GotConn:      func(httptrace.GotConnInfo) { gotConnCalls.Add(1) },
+					WroteRequest: func(httptrace.WroteRequestInfo) { wroteReqCalls.Add(1) },
+				}
+				return origBase.RoundTrip(r.WithContext(httptrace.WithClientTrace(r.Context(), trace)))
+			})
+			e.proxy.Transport = tr
+
+			srv, edgePipe := newPipeServer(10468, false, nil, e)
+			t.Cleanup(srv.Close)
+			clientTr := &http.Transport{DisableCompression: true, DialContext: edgePipe.dial}
+			t.Cleanup(clientTr.CloseIdleConnections)
+			client := &http.Client{Transport: clientTr}
+
+			// Warm one idle upstream connection.
+			warmReq, err := http.NewRequest(http.MethodPost, srv.URL+settlePath, strings.NewReader(`{"warm":1}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			warmReq.Header.Set(TokenHeader, token)
+			warmResp, err := client.Do(warmReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.ReadAll(warmResp.Body)
+			_ = warmResp.Body.Close()
+			if warmResp.StatusCode != http.StatusOK {
+				t.Fatalf("warm status = %d, want 200", warmResp.StatusCode)
+			}
+			synctest.Wait()
+
+			// Empty settle reuses the idle connection; its buffered header flush fails
+			// with zero bytes written, so Go retries and spends 1.5 s in a failed dial.
+			failIdleWrite.Store(true)
+			failNextDial.Store(true)
+			countHooks.Store(true)
+			req, err := http.NewRequest(http.MethodPost, srv.URL+settlePath, http.NoBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set(TokenHeader, token)
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Fatalf("status = %d, want 502", resp.StatusCode)
+			}
+			synctest.Wait()
+			e.FlushPasses()
+
+			if getConnCalls.Load() != 2 || gotConnCalls.Load() != 1 || wroteReqCalls.Load() != 1 {
+				t.Fatalf("expected retry after WroteRequest(nil) and failed redial before GotConn: getConn=%d gotConn=%d wroteReq=%d",
+					getConnCalls.Load(), gotConnCalls.Load(), wroteReqCalls.Load())
+			}
+
+			c := e.SettlePassCounts()
+			if c.Passes != 2 || c.Added["gt_1s"] != 1 || c.Added["le_5ms"] != 1 ||
+				c.Status["none"] != 1 || c.Connection[PassConnNone] != 1 {
+				t.Fatalf("settle counts after failed retry: %+v, want passes=2 gt_1s=1 le_5ms=1 status[none]=1 conn[none]=1", c)
+			}
+			slowLines := logs.with(settleSlowPrefix)
+			if len(slowLines) != 1 {
+				t.Fatalf("settle slow lines: %v", slowLines)
+			}
+			f := fields(t, slowLines[0])
+			if f["status"] != "unreached" || f["connection"] != PassConnNone || f["phase"] != PassPhaseConn ||
+				ms(t, f, "conn_ms") != 1500 || ms(t, f, "write_ms") != 0 ||
+				ms(t, f, "python_ms") != 0 || ms(t, f, "total_ms") != 1500 || ms(t, f, "idle_ms") != 0 {
+				t.Fatalf("settle slow line after failed retry: %v", f)
+			}
+		})
+	})
+
+	t.Run("retry keeps edge phase and ignores late writes and hooks from discarded conn", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			c1, c2 := net.Pipe()
+			defer c1.Close()
+			defer c2.Close()
+
+			t0 := time.Now()
+			time.Sleep(2 * time.Millisecond)
+			p := &passTrace{arrived: t0, forwarded: time.Now(), reqCtx: context.Background()}
+			hooks := p.hooks()
+			wc1 := &writeTimedConn{Conn: c1}
+
+			// First attempt reuses an idle conn, fires WroteRequest(nil), and leaves a write pending.
+			hooks.GetConn("upstream:80")
+			hooks.GotConn(httptrace.GotConnInfo{Conn: wc1, Reused: true, WasIdle: true, IdleTime: 50 * time.Millisecond})
+			hooks.WroteRequest(httptrace.WroteRequestInfo{})
+			writeDone := make(chan struct{})
+			go func() {
+				defer close(writeDone)
+				_, _ = wc1.Write([]byte("stale"))
+			}()
+			synctest.Wait()
+
+			// Second attempt resets attempt-specific state and unbinds the discarded conn.
+			hooks.GetConn("upstream:80")
+			time.Sleep(1500 * time.Millisecond)
+
+			s := p.phases(time.Now())
+			if s.connection != PassConnNone || s.idle != 0 || s.slowest != PassPhaseConn ||
+				s.edge != 2*time.Millisecond || s.conn != 1500*time.Millisecond ||
+				s.write != 0 || s.python != 0 || s.response != 0 || s.total != 1502*time.Millisecond {
+				t.Fatalf("phases during failed retry with 2ms edge overhead: %+v", s)
+			}
+			if got := addedBucket(max(0, s.total-s.python-s.body)); got != "gt_1s" {
+				t.Fatalf("added bucket = %q, want gt_1s", got)
+			}
+
+			// A late WroteRequest(nil) from the discarded attempt before a new GotConn is ignored
+			// even if the new GotConn lands at the same instant and the retry write never finishes.
+			hooks.WroteRequest(httptrace.WroteRequestInfo{})
+			c3, c4 := net.Pipe()
+			defer c3.Close()
+			defer c4.Close()
+			wc2 := &writeTimedConn{Conn: c3}
+			hooks.GotConn(httptrace.GotConnInfo{Conn: wc2})
+			time.Sleep(50 * time.Millisecond)
+			s = p.phases(time.Now())
+			if s.write != 50*time.Millisecond || s.python != 0 {
+				t.Fatalf("phases after late WroteRequest before GotConn: %+v, want write=50ms python=0", s)
+			}
+
+			// Once the second attempt writes and waits on Python, completing the
+			// discarded connection's in-flight write must not turn python into write.
+			hooks.WroteRequest(httptrace.WroteRequestInfo{})
+			time.Sleep(200 * time.Millisecond)
+			_ = c2.Close()
+			<-writeDone
+			p.at(func(now time.Time) { p.headers, p.status = now, http.StatusOK })
+
+			s = p.phases(time.Now())
+			if s.edge != 2*time.Millisecond || s.conn != 1500*time.Millisecond ||
+				s.write != 50*time.Millisecond || s.python != 200*time.Millisecond ||
+				s.response != 0 || s.connection != PassConnNew {
+				t.Fatalf("phases after discarded conn write finished during retry python wait: %+v", s)
+			}
+		})
+	})
+
+	t.Run("prior attempt write error does not mask retry header before WroteRequest", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			t0 := time.Now()
+			p := &passTrace{arrived: t0, forwarded: t0, reqCtx: context.Background()}
+			hooks := p.hooks()
+
+			hooks.GetConn("upstream:80")
+			hooks.GotConn(httptrace.GotConnInfo{Reused: true, WasIdle: true})
+			hooks.WroteRequest(httptrace.WroteRequestInfo{Err: io.ErrClosedPipe})
+
+			hooks.GetConn("upstream:80")
+			time.Sleep(10 * time.Millisecond)
+			hooks.GotConn(httptrace.GotConnInfo{})
+			time.Sleep(20 * time.Millisecond)
+			p.at(func(now time.Time) { p.headers, p.status = now, http.StatusOK })
+			time.Sleep(5 * time.Millisecond)
+
+			s := p.phases(time.Now())
+			if s.writeErrors != 1 || s.conn != 10*time.Millisecond || s.write != 20*time.Millisecond ||
+				s.python != 0 || s.response != 5*time.Millisecond {
+				t.Fatalf("phases when retry headers beat WroteRequest after prior write error: %+v", s)
+			}
+		})
+	})
+}
+
+func TestPassCutAcrossAllThreeTimers(t *testing.T) {
+	type timerSpec struct {
+		name        string
+		path        string
+		body        string
+		slowPrefix  string
+		totalPrefix string
+		timer       func(*Edge) *passTimer
+		counts      func(*Edge) PassCounts
+	}
+	timers := []timerSpec{
+		{
+			name:        "authorize",
+			path:        authorizePath,
+			body:        authorizeBody,
+			slowPrefix:  slowPrefix,
+			totalPrefix: totalPrefix,
+			timer:       func(e *Edge) *passTimer { return e.passes },
+			counts:      (*Edge).PassCounts,
+		},
+		{
+			name:        "settle",
+			path:        settlePath,
+			body:        `{}`,
+			slowPrefix:  settleSlowPrefix,
+			totalPrefix: settleTotalPrefix,
+			timer:       func(e *Edge) *passTimer { return e.settlePasses },
+			counts:      (*Edge).SettlePassCounts,
+		},
+		{
+			name:        "heartbeat",
+			path:        heartbeatPath,
+			body:        `{}`,
+			slowPrefix:  heartbeatSlowPrefix,
+			totalPrefix: heartbeatTotalPrefix,
+			timer:       func(e *Edge) *passTimer { return e.heartbeatPasses },
+			counts:      (*Edge).HeartbeatPassCounts,
+		},
+	}
+
+	assertCut := func(t *testing.T, spec timerSpec, e *Edge, logs *logLines,
+		wantAborted, wantCut int64, wantStatus string, wantSlowStatus string) {
+		t.Helper()
+		c := spec.counts(e)
+		if c.Passes != 1 || c.Aborted != wantAborted || c.Cut != wantCut || c.Status[wantStatus] != 1 {
+			t.Fatalf("%s counts = %+v, want passes=1 aborted=%d cut=%d status[%s]=1",
+				spec.name, c, wantAborted, wantCut, wantStatus)
+		}
+		slowLines := logs.with(spec.slowPrefix)
+		if len(slowLines) != 1 {
+			t.Fatalf("%s slow lines = %v, want 1", spec.name, slowLines)
+		}
+		order := fieldOrder(t, slowLines[0])
+		abortedIdx := slices.Index(order, "aborted")
+		if abortedIdx < 0 || abortedIdx+1 >= len(order) || order[abortedIdx+1] != "cut" {
+			t.Fatalf("%s slow line field order = %v, want cut right after aborted (%s)",
+				spec.name, order, slowLines[0])
+		}
+		f := fields(t, slowLines[0])
+		wantAbortedStr := strconv.FormatBool(wantAborted == 1)
+		wantCutStr := strconv.FormatBool(wantCut == 1)
+		if f["status"] != wantSlowStatus || f["aborted"] != wantAbortedStr || f["cut"] != wantCutStr {
+			t.Fatalf("%s slow line = %s, want status=%s aborted=%s cut=%s",
+				spec.name, slowLines[0], wantSlowStatus, wantAbortedStr, wantCutStr)
+		}
+		totalLines := logs.with(spec.totalPrefix)
+		if len(totalLines) != 1 {
+			t.Fatalf("%s total lines = %v, want 1", spec.name, totalLines)
+		}
+		wantPrefix := fmt.Sprintf(`totals={"passes":1,"aborted":%d,"cut":%d,"added":{`, wantAborted, wantCut)
+		wantStatusJSON := fmt.Sprintf(`"status":{%q:1}}`, wantStatus)
+		if !strings.Contains(totalLines[0], wantPrefix) || !strings.Contains(totalLines[0], wantStatusJSON) {
+			t.Fatalf("%s totals line = %s, want %s and %s", spec.name, totalLines[0], wantPrefix, wantStatusJSON)
+		}
+		t.Log(totalLines[0])
+	}
+
+	for _, spec := range timers {
+		t.Run(spec.name, func(t *testing.T) {
+			t.Run("caller_leaves_while_python_answers_not_cut", func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					pyEntered := make(chan struct{})
+					releasePy := make(chan struct{})
+					unblockPy := sync.OnceFunc(func() { close(releasePy) })
+					defer unblockPy()
+
+					h, logs := newTimedHarness(t, timedOpts{})
+					spec.timer(h.edge).slow = -1
+					h.respond = func(w http.ResponseWriter) {
+						close(pyEntered)
+						<-releasePy
+						w.WriteHeader(http.StatusOK)
+					}
+
+					reqCtx, cancel := context.WithCancel(context.Background())
+					req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, h.server.URL+spec.path,
+						strings.NewReader(spec.body))
+					if err != nil {
+						t.Fatal(err)
+					}
+					req.Header.Set(TokenHeader, token)
+
+					reqDone := make(chan error, 1)
+					go func() {
+						resp, err := h.client.Do(req)
+						if err == nil {
+							_ = resp.Body.Close()
+						}
+						reqDone <- err
+					}()
+
+					<-pyEntered
+					cancel()
+					if err := <-reqDone; err == nil {
+						t.Fatal("expected cancelled request to fail")
+					}
+					synctest.Wait()
+					unblockPy()
+					synctest.Wait()
+					h.edge.FlushPasses()
+
+					assertCut(t, spec, h.edge, logs, 0, 0, "none", "unreached")
+				})
+			})
+
+			t.Run("caller_leaves_during_copy_not_cut", func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					releasePy := make(chan struct{})
+					unblockPy := sync.OnceFunc(func() { close(releasePy) })
+					defer unblockPy()
+
+					h, logs := newTimedHarness(t, timedOpts{})
+					spec.timer(h.edge).slow = -1
+					h.respond = func(w http.ResponseWriter) {
+						w.Header().Set("Content-Type", "application/json")
+						w.Header().Set("Content-Length", "22")
+						w.WriteHeader(http.StatusPaymentRequired)
+						_, _ = w.Write([]byte(`{"error":`))
+						w.(http.Flusher).Flush()
+						<-releasePy
+						_, _ = w.Write([]byte(`{"code":402}}`))
+					}
+
+					resp := h.send(t, http.MethodPost, spec.path, spec.body, map[string]string{TokenHeader: token})
+					_ = resp.Body.Close()
+					synctest.Wait()
+					unblockPy()
+					synctest.Wait()
+					h.edge.FlushPasses()
+
+					assertCut(t, spec, h.edge, logs, 1, 0, "402", "402")
+				})
+			})
+
+			t.Run("python_connection_fails_while_caller_waits_is_cut", func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					h, logs := newTimedHarness(t, timedOpts{closed: true})
+					spec.timer(h.edge).slow = -1
+
+					resp := h.send(t, http.MethodPost, spec.path, spec.body, map[string]string{TokenHeader: token})
+					_, _ = io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					if resp.StatusCode != http.StatusBadGateway {
+						t.Fatalf("status = %d, want 502", resp.StatusCode)
+					}
+					synctest.Wait()
+					h.edge.FlushPasses()
+
+					assertCut(t, spec, h.edge, logs, 0, 1, "none", "unreached")
+				})
+			})
+
+			t.Run("python_copy_breaks_off_while_caller_waits_is_cut", func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					h, logs := newTimedHarness(t, timedOpts{})
+					spec.timer(h.edge).slow = -1
+					h.respond = func(w http.ResponseWriter) {
+						w.Header().Set("Content-Type", "application/json")
+						w.Header().Set("Content-Length", "100")
+						w.WriteHeader(http.StatusPaymentRequired)
+						_, _ = w.Write([]byte(`{"error":`))
+						w.(http.Flusher).Flush()
+						panic(http.ErrAbortHandler)
+					}
+
+					resp := h.send(t, http.MethodPost, spec.path, spec.body, map[string]string{TokenHeader: token})
+					if body, err := io.ReadAll(resp.Body); err == nil {
+						t.Fatalf("caller read broken answer whole: %q", body)
+					}
+					_ = resp.Body.Close()
+					synctest.Wait()
+					h.edge.FlushPasses()
+
+					assertCut(t, spec, h.edge, logs, 1, 1, "402", "402")
+				})
+			})
+
+			t.Run("python_answers_whole_while_caller_waits_not_cut", func(t *testing.T) {
+				bubble.Test(t, func(t *testing.T) {
+					h, logs := newTimedHarness(t, timedOpts{})
+					spec.timer(h.edge).slow = -1
+					h.respond = func(w http.ResponseWriter) {
+						w.WriteHeader(http.StatusBadGateway)
+						_, _ = w.Write([]byte(`{"error":"upstream"}`))
+					}
+
+					resp := h.send(t, http.MethodPost, spec.path, spec.body, map[string]string{TokenHeader: token})
+					_, _ = io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+					synctest.Wait()
+					h.edge.FlushPasses()
+
+					assertCut(t, spec, h.edge, logs, 0, 0, "502", "502")
+				})
+			})
+		})
+	}
+}
+
+type lockCheckContext struct {
+	context.Context
+	cancel           context.CancelFunc
+	doneSampled      *atomic.Bool
+	pass             *atomic.Pointer[passTrace]
+	checkedUnderLock *atomic.Int32
+}
+
+func (c lockCheckContext) Err() error {
+	if c.doneSampled.Load() {
+		if p := c.pass.Load(); p != nil {
+			if p.mu.TryLock() {
+				// Simulate a caller leaving after finish unlocked pass.mu.
+				p.mu.Unlock()
+				c.cancel()
+			} else {
+				c.checkedUnderLock.Add(1)
+			}
+		}
+	}
+	return c.Context.Err()
+}
+
+func TestCallerLeavingAfterPassEndDoesNotChangeCut(t *testing.T) {
+	newCaseEdge := func(t *testing.T, aborted bool) (*Edge, *logLines, *atomic.Pointer[passTrace]) {
+		t.Helper()
+		upstream, upPipe := newPipeServer(10471, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusPaymentRequired)
+			_, _ = w.Write([]byte(`{"error":`))
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		}))
+		t.Cleanup(upstream.Close)
+		if !aborted {
+			upstream.Close()
+		}
+		target, err := url.Parse(upstream.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := NewTransport(upPipe.dial)
+		t.Cleanup(tr.CloseIdleConnections)
+
+		logs := &logLines{}
+		e, err := New(Config{
+			Token:     token,
+			Upstream:  target,
+			Boots:     &boots{},
+			Transport: tr,
+			Logf:      logs.logf,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(e.FlushPasses)
+		e.passes.slow = -1
+
+		var captured atomic.Pointer[passTrace]
+		baseTr := e.proxy.Transport
+		e.proxy.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if p, ok := r.Context().Value(passKey{}).(*passTrace); ok {
+				captured.Store(p)
+			}
+			return baseTr.RoundTrip(r)
+		})
+		return e, logs, &captured
+	}
+
+	serveAllowAbort := func(t *testing.T, e *Edge, req *http.Request, wantAbort bool) {
+		t.Helper()
+		var gotPanic any
+		func() {
+			defer func() {
+				gotPanic = recover()
+			}()
+			e.ServeHTTP(httptest.NewRecorder(), req)
+		}()
+		if wantAbort {
+			if gotPanic != http.ErrAbortHandler {
+				t.Fatalf("panic = %v, want http.ErrAbortHandler", gotPanic)
+			}
+		} else if gotPanic != nil {
+			t.Fatalf("unexpected panic: %v", gotPanic)
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		aborted     bool
+		wantAborted int64
+		wantStatus  string
+	}{
+		{"none_python_unreached", false, 0, "none"},
+		{"aborted_python_copy_break", true, 1, "402"},
+	} {
+		t.Run(tc.name+"/caller_cancels_after_finish_while_observe_waits", func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				e, logs, captured := newCaseEdge(t, tc.aborted)
+				finishEntered := make(chan struct{})
+				var once sync.Once
+				e.passes.now = func() time.Time {
+					once.Do(func() { close(finishEntered) })
+					return time.Now()
+				}
+
+				reqCtx, cancelReq := context.WithCancel(context.Background())
+				defer cancelReq()
+				req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+authorizePath, http.NoBody).
+					WithContext(context.WithValue(reqCtx, http.ServerContextKey, &http.Server{}))
+				req.Header.Set(TokenHeader, token)
+
+				// Hold the timer's lock so observePhases waits after pass.finish returns.
+				e.passes.mu.Lock()
+				served := make(chan struct{})
+				go func() {
+					defer close(served)
+					serveAllowAbort(t, e, req, tc.aborted)
+				}()
+
+				<-finishEntered
+				p := captured.Load()
+				if p == nil {
+					e.passes.mu.Unlock()
+					t.Fatal("pass trace was not captured")
+				}
+				// Wait for pass.finish to release pass.mu before cancelling the caller.
+				p.mu.Lock()
+				ended := p.ended
+				p.mu.Unlock()
+				if ended.IsZero() {
+					e.passes.mu.Unlock()
+					t.Fatal("pass.ended was zero after finish released pass.mu")
+				}
+				cancelReq()
+				e.passes.mu.Unlock()
+
+				<-served
+				synctest.Wait()
+				e.FlushPasses()
+
+				c := e.PassCounts()
+				if c.Passes != 1 || c.Aborted != tc.wantAborted || c.Cut != 1 || c.Status[tc.wantStatus] != 1 {
+					t.Fatalf("counts = %+v, want passes=1 aborted=%d cut=1 status[%s]=1",
+						c, tc.wantAborted, tc.wantStatus)
+				}
+				if s := p.phases(ended); s.callerDone {
+					t.Fatalf("snapshotted callerDone changed after post-end cancel: %+v", s)
+				}
+				slowLines := logs.with(slowPrefix)
+				if len(slowLines) != 1 || fields(t, slowLines[0])["cut"] != "true" {
+					t.Fatalf("slow lines = %v, want cut=true", slowLines)
+				}
+				totals := logs.with(totalPrefix)
+				wantCut := fmt.Sprintf(`"aborted":%d,"cut":1,`, tc.wantAborted)
+				if len(totals) != 1 || !strings.Contains(totals[0], wantCut) {
+					t.Fatalf("totals = %v, want %s", totals, wantCut)
+				}
+			})
+		})
+
+		t.Run(tc.name+"/context_state_is_sampled_under_pass_lock", func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				e, logs, captured := newCaseEdge(t, tc.aborted)
+				reqCtx, cancelReq := context.WithCancel(context.Background())
+				defer cancelReq()
+
+				var doneSampled atomic.Bool
+				var checkedUnderLock atomic.Int32
+				e.passes.now = func() time.Time {
+					if p := captured.Load(); p != nil {
+						if p.mu.TryLock() {
+							p.mu.Unlock()
+							cancelReq()
+						}
+					}
+					doneSampled.Store(true)
+					return time.Now()
+				}
+
+				wrappedCtx := lockCheckContext{
+					Context:          context.WithValue(reqCtx, http.ServerContextKey, &http.Server{}),
+					cancel:           cancelReq,
+					doneSampled:      &doneSampled,
+					pass:             captured,
+					checkedUnderLock: &checkedUnderLock,
+				}
+				req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+authorizePath, http.NoBody).WithContext(wrappedCtx)
+				req.Header.Set(TokenHeader, token)
+
+				serveAllowAbort(t, e, req, tc.aborted)
+				cancelReq()
+				synctest.Wait()
+				e.FlushPasses()
+
+				if checkedUnderLock.Load() < 1 {
+					t.Fatal("incoming context state was not checked under pass.mu in finish")
+				}
+				c := e.PassCounts()
+				if c.Passes != 1 || c.Aborted != tc.wantAborted || c.Cut != 1 || c.Status[tc.wantStatus] != 1 {
+					t.Fatalf("counts = %+v, want passes=1 aborted=%d cut=1 status[%s]=1",
+						c, tc.wantAborted, tc.wantStatus)
+				}
+				slowLines := logs.with(slowPrefix)
+				if len(slowLines) != 1 || fields(t, slowLines[0])["cut"] != "true" {
+					t.Fatalf("slow lines = %v, want cut=true", slowLines)
+				}
+				totals := logs.with(totalPrefix)
+				wantCut := fmt.Sprintf(`"aborted":%d,"cut":1,`, tc.wantAborted)
+				if len(totals) != 1 || !strings.Contains(totals[0], wantCut) {
+					t.Fatalf("totals = %v, want %s", totals, wantCut)
+				}
+			})
+		})
+	}
+}
+
+func TestPassTotalsStartLineWrittenAtRunBeforeFirstMinute(t *testing.T) {
+	zeroTotals := `{"passes":0,"aborted":0,"cut":0,"added":{"le_5ms":0,"le_10ms":0,"le_25ms":0,"le_50ms":0,` +
+		`"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0},"status":{}}`
+
+	t.Run("idle_process_writes_start_line_at_once_on_all_three_timers", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			var clockMu sync.Mutex
+			now := time.UnixMilli(1_788_307_140_000).UTC()
+			getClock := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return now
+			}
+			setClock := func(ts time.Time) {
+				clockMu.Lock()
+				now = ts
+				clockMu.Unlock()
+			}
+
+			upstream, err := url.Parse("http://python.internal")
+			if err != nil {
+				t.Fatal(err)
+			}
+			logs := &logLines{}
+			e, err := New(Config{
+				Token:       token,
+				Upstream:    upstream,
+				Boots:       &boots{},
+				Clock:       getClock,
+				Logf:        logs.logf,
+				ShadowEvery: time.Minute,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Advance the wall clock before Run starts so at_ms differs from started_ms.
+			setClock(time.UnixMilli(1_788_307_140_500).UTC())
+			bubbleStart := time.Now()
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			runDone := make(chan struct{})
+			go func() {
+				e.Run(runCtx)
+				close(runDone)
+			}()
+			t.Cleanup(func() {
+				cancelRun()
+				<-runDone
+				e.FlushPasses()
+			})
+
+			synctest.Wait()
+			if elapsed := time.Since(bubbleStart); elapsed != 0 {
+				t.Fatalf("elapsed = %v before start line, want 0", elapsed)
+			}
+			for _, prefix := range []string{totalPrefix, settleTotalPrefix, heartbeatTotalPrefix} {
+				got := logs.with(prefix)
+				want := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=0 at_ms=1788307140500 totals=%s",
+					prefix, e.process, zeroTotals)
+				if len(got) != 1 || got[0] != want {
+					t.Fatalf("start line %q:\n got: %v\nwant: [%s]", prefix, got, want)
+				}
+				t.Log(got[0])
+			}
+			for _, prefix := range []string{countsPrefix, settleCountsPrefix, heartbeatCountsPrefix} {
+				if got := logs.with(prefix); len(got) != 0 {
+					t.Fatalf("idle start wrote period counts %q: %v", prefix, got)
+				}
+			}
+
+			// 59 seconds later, still only the start line on all three timers.
+			time.Sleep(59 * time.Second)
+			synctest.Wait()
+			for _, prefix := range []string{totalPrefix, settleTotalPrefix, heartbeatTotalPrefix} {
+				if got := logs.with(prefix); len(got) != 1 {
+					t.Fatalf("before first minute %q lines = %d, want 1: %v", prefix, len(got), got)
+				}
+			}
+
+			// At one full minute, the first periodic line lands.
+			setClock(time.UnixMilli(1_788_307_200_500).UTC())
+			time.Sleep(time.Second)
+			synctest.Wait()
+			for _, prefix := range []string{totalPrefix, settleTotalPrefix, heartbeatTotalPrefix} {
+				got := logs.with(prefix)
+				want := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=0 at_ms=1788307200500 totals=%s",
+					prefix, e.process, zeroTotals)
+				if len(got) != 2 || got[1] != want {
+					t.Fatalf("minute 1 %q:\n got: %v\nwant: %s", prefix, got, want)
+				}
+			}
+
+			cancelRun()
+			<-runDone
+			setClock(time.UnixMilli(1_788_307_210_000).UTC())
+			e.FlushPasses()
+			for _, prefix := range []string{totalPrefix, settleTotalPrefix, heartbeatTotalPrefix} {
+				got := logs.with(prefix)
+				want := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=1 at_ms=1788307210000 totals=%s",
+					prefix, e.process, zeroTotals)
+				if len(got) != 3 || got[2] != want {
+					t.Fatalf("shutdown %q:\n got: %v\nwant: %s", prefix, got, want)
+				}
+			}
+		})
+	})
+
+	t.Run("short_lived_idle_process_writes_start_and_last_before_first_minute", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			var clockMu sync.Mutex
+			now := time.UnixMilli(1_788_307_140_000).UTC()
+			getClock := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return now
+			}
+			setClock := func(ts time.Time) {
+				clockMu.Lock()
+				now = ts
+				clockMu.Unlock()
+			}
+
+			upstream, err := url.Parse("http://python.internal")
+			if err != nil {
+				t.Fatal(err)
+			}
+			logs := &logLines{}
+			e, err := New(Config{
+				Token:       token,
+				Upstream:    upstream,
+				Boots:       &boots{},
+				Clock:       getClock,
+				Logf:        logs.logf,
+				ShadowEvery: time.Minute,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			setClock(time.UnixMilli(1_788_307_140_100).UTC())
+			runCtx, cancelRun := context.WithCancel(context.Background())
+			runDone := make(chan struct{})
+			go func() {
+				e.Run(runCtx)
+				close(runDone)
+			}()
+
+			synctest.Wait()
+			time.Sleep(5 * time.Second)
+			cancelRun()
+			<-runDone
+			setClock(time.UnixMilli(1_788_307_145_100).UTC())
+			e.FlushPasses()
+
+			for _, prefix := range []string{totalPrefix, settleTotalPrefix, heartbeatTotalPrefix} {
+				got := logs.with(prefix)
+				wantStart := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=0 at_ms=1788307140100 totals=%s",
+					prefix, e.process, zeroTotals)
+				wantLast := fmt.Sprintf("%sprocess=%s started_ms=1788307140000 last=1 at_ms=1788307145100 totals=%s",
+					prefix, e.process, zeroTotals)
+				if len(got) != 2 || got[0] != wantStart || got[1] != wantLast {
+					t.Fatalf("short-lived idle %q:\n got: %v\nwant: [%s %s]", prefix, got, wantStart, wantLast)
+				}
 			}
 		})
 	})

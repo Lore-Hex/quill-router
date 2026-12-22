@@ -538,12 +538,8 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r = r.WithContext(withCaller(r))
 	// r is the context's copy: the server's own request keeps its body.
-	if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
-		body := &callerBody{ReadCloser: r.Body, hasLength: r.ContentLength > 0, left: r.ContentLength}
-		r.Body = body
-		if r.ProtoMajor < 2 {
-			w = &closeOnUnreadResponse{ResponseWriter: w, body: body}
-		}
+	if r.ContentLength > 0 && r.Body != nil && r.Body != http.NoBody {
+		r.Body = &callerBody{ReadCloser: r.Body, hasLength: true, left: r.ContentLength}
 	}
 	if !e.tokenOK(r) {
 		e.proxy.ServeHTTP(w, r)
@@ -684,10 +680,10 @@ func (e *Edge) evictionFor(resp *http.Response) (*answerScope, *fullJob) {
 // body which failed to read (a malformed chunk) closes the connection
 // after the answer, so the bytes after it are never read as a request.
 //
-// When the edge writes a final HTTP/1 response before callerBody has reached
-// its end (such as an early 413 from Python), closeOnUnreadResponse sets
-// Connection: close so Go's server closes the connection instead of draining
-// the remaining body inside the response write.
+// For a timed pass, forward installs closeOnUnreadResponse on HTTP/1
+// responses so a final response written before callerBody has reached its
+// end (such as an early 413 from Python) sets Connection: close instead of
+// letting Go's server drain the remaining body inside the response write.
 type callerBody struct {
 	io.ReadCloser
 	hasLength bool

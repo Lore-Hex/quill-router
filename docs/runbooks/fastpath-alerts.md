@@ -594,7 +594,9 @@ and the read of the request's headers fall outside every phase: a small
   one minute across a period's end).
   - `status` is Python's (`unreached` when no answer came). `aborted=true`
     means the proxy's copy of the answer broke off: the caller hung up, or
-    Python's answer stopped short. The caller did not get it whole.
+    Python's answer stopped short. The caller did not get it whole. `cut=true`
+    means the pass was aborted or ended with no status from Python while the
+    incoming request's context was not done.
   - Five phases add up to `total_ms`: `edge_ms` (arrival to forwarding),
     `conn_ms` (forwarding to a connection to Python), `write_ms`,
     `python_ms` (request written to Python's final response headers; a 1xx
@@ -604,10 +606,10 @@ and the read of the request's headers fall outside every phase: a small
   - `body_ms` is the time spent inside reads of the incoming request's body,
     whether the edge read it before forwarding (the settle and heartbeat
     branches, the boot check) or the transport read it while writing to
-    Python, including the elapsed portion of an active read still pending
-    when the pass ends. That time is the caller's, not the edge's: it sits
-    inside `edge_ms` or `write_ms` (the five phases still add up to
-    `total_ms`) and is left out of `added`.
+    Python. A pending incoming read counts in `body_ms` for as long as it is
+    pending, up to the pass's end, whichever phase runs beside it (the five
+    phases still add up to `total_ms`), and `added` subtracts `body_ms` once
+    (clamped at zero).
   - `connection` is `idle` (taken from the pool, with `idle_ms`), `handed`
     (no idle one was free: the pass waited until another put one back,
     freed or freshly dialed), `new` (its own dial) or `none`.
@@ -670,9 +672,10 @@ and the read of the request's headers fall outside every phase: a small
   `fastpath edge settle pass total: process=<id> started_ms=<ms> last=<0|1> at_ms=<ms> totals={...}`
   and
   `fastpath edge heartbeat pass total: process=<id> started_ms=<ms> last=<0|1> at_ms=<ms> totals={...}`:
-  each timer's running totals since the process started, written whole
-  every minute whether or not any pass came (`last=0`) and once more at
-  shutdown (`last=1`), after which that timer writes no totals line.
+  each timer's running totals since the process started, written whole at once
+  when the writer starts (`last=0`), every minute whether or not any pass came
+  (`last=0`), and once more at shutdown (`last=1`), after which that timer
+  writes no totals line.
   - `process` is the same process id the settles' totals line uses.
   - `started_ms` (Unix milliseconds) is the time the process's edge was
     created, from the edge's clock. A reader uses it to tell a process that
@@ -682,25 +685,15 @@ and the read of the request's headers fall outside every phase: a small
     time. All three timers' snapshots are captured before writing any of them,
     so a blocked write on one timer does not delay another timer's snapshot.
   - `totals` is
-    `{"passes":N,"aborted":N,"added":{"le_5ms":N,...,"gt_1s":N},"status":{"200":N,"202":N,...,"none":N}}`:
+    `{"passes":N,"aborted":N,"cut":N,"added":{"le_5ms":N,...,"gt_1s":N},"status":{"200":N,"202":N,...,"none":N}}`:
     every `added` bucket is written in bucket order, zeros included, and
     `status` counts Python's answer status as the proxy received it, or
-    `none` when no answer came, keys sorted. Every pass counted in `passes`
-    is in one `added` bucket and one `status`.
-  - Read these lines by differences, per `process`, as
-    `scripts/fastpath/settle_weight_gate.py` reads them: over a span, a
-    process's close is its first line at or after the end (within two
-    minutes) or its `last=1` line before the end, and its baseline is its
-    first line at or after the start, or zero when `started_ms` shows that
-    process started within the span. One line closes a span and opens the
-    next, so a line written late moves the boundary by at most two minutes
-    without losing a pass or counting one twice. Because each line holds
-    the whole running totals, losing an interior snapshot is harmless.
-    Losing the first snapshot at or after a boundary moves the boundary (or
-    leaves a span unclosed past two minutes), and losing every line at or
-    after a span's start for a process whose `started_ms` is earlier leaves
-    its baseline missing. An idle process still writes every minute so a
-    step's last passes are not left unwritten.
+    `none` when no answer came, keys sorted. `cut` counts the passes that were
+    aborted or ended with `none` while the incoming request's context was not
+    done when the pass ended. Every pass counted in `passes` is in one `added`
+    bucket and one `status`.
+  - The totals are read by `scripts/fastpath/settle_weight_gate.py` (PR #3818),
+    whose docstring says how it bounds a span.
 - `fastpath edge proxy error: dropped=N`: the reverse proxy's own error log
   also writes through a bounded queue and the pass timing logger, separate
   from Go's standard logger, so no request waits on a log write; lines that

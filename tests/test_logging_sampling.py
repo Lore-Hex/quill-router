@@ -456,7 +456,7 @@ EDGE_PASS_LINE = journal(
 EDGE_PASS_TOTAL_LINE = journal(
     '2001/02/03 04:05:06 fastpath edge pass total: process=0123456789abcdef started_ms=981173046000 '
     'last=0 at_ms=981173106000 '
-    'totals={"passes":12,"aborted":0,"added":{"le_5ms":12,"le_10ms":0,"le_25ms":0,"le_50ms":0,'
+    'totals={"passes":12,"aborted":0,"cut":0,"added":{"le_5ms":12,"le_10ms":0,"le_25ms":0,"le_50ms":0,'
     '"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0},"status":{"200":12}}'
 )
 EDGE_SETTLE_PASS_LINE = journal(
@@ -466,7 +466,7 @@ EDGE_SETTLE_PASS_LINE = journal(
 EDGE_SETTLE_PASS_TOTAL_LINE = journal(
     '2001/02/03 04:05:06 fastpath edge settle pass total: process=0123456789abcdef started_ms=981173046000 '
     'last=1 at_ms=981173106000 '
-    'totals={"passes":12,"aborted":1,"added":{"le_5ms":10,"le_10ms":1,"le_25ms":0,"le_50ms":0,'
+    'totals={"passes":12,"aborted":1,"cut":1,"added":{"le_5ms":10,"le_10ms":1,"le_25ms":0,"le_50ms":0,'
     '"le_100ms":0,"le_250ms":1,"le_1s":0,"gt_1s":0},"status":{"200":10,"202":1,"none":1}}'
 )
 EDGE_HEARTBEAT_PASS_LINE = journal(
@@ -476,7 +476,7 @@ EDGE_HEARTBEAT_PASS_LINE = journal(
 EDGE_HEARTBEAT_PASS_TOTAL_LINE = journal(
     '2001/02/03 04:05:06 fastpath edge heartbeat pass total: process=0123456789abcdef started_ms=981173046000 '
     'last=0 at_ms=981173106000 '
-    'totals={"passes":0,"aborted":0,"added":{"le_5ms":0,"le_10ms":0,"le_25ms":0,"le_50ms":0,'
+    'totals={"passes":0,"aborted":0,"cut":0,"added":{"le_5ms":0,"le_10ms":0,"le_25ms":0,"le_50ms":0,'
     '"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0},"status":{}}'
 )
 FLEET_AUDIT_LINE = journal("2001/02/03 04:05:06 fastpath fleet audit: due=3 audited=3 faults=0")
@@ -490,13 +490,13 @@ JOURNAL_READ = [
     *EDGE_REPORT_LINES,
     EDGE_PASS_LINE,
     EDGE_PASS_TOTAL_LINE,
-    journal("2001/02/03 04:05:06 fastpath edge pass slow: status=200 aborted=false total_ms=1234 body_ms=1200"),
+    journal("2001/02/03 04:05:06 fastpath edge pass slow: status=200 aborted=false cut=false total_ms=1234 body_ms=1200"),
     EDGE_SETTLE_PASS_LINE,
     EDGE_SETTLE_PASS_TOTAL_LINE,
-    journal("2001/02/03 04:05:06 fastpath edge settle pass slow: status=200 aborted=false total_ms=1234 body_ms=1200"),
+    journal("2001/02/03 04:05:06 fastpath edge settle pass slow: status=200 aborted=false cut=false total_ms=1234 body_ms=1200"),
     EDGE_HEARTBEAT_PASS_LINE,
     EDGE_HEARTBEAT_PASS_TOTAL_LINE,
-    journal("2001/02/03 04:05:06 fastpath edge heartbeat pass slow: status=200 aborted=false total_ms=1234 body_ms=1200"),
+    journal("2001/02/03 04:05:06 fastpath edge heartbeat pass slow: status=200 aborted=false cut=false total_ms=1234 body_ms=1200"),
     journal("2001/02/03 04:05:06 fastpath edge proxy error: dropped=1"),
     journal("2001/02/03 04:05:06 fastpath front door: published=12 publish_max_ms=34"),
     journal("2001/02/03 04:05:06 gateway.provider_choice provider=p"),
@@ -1391,23 +1391,28 @@ def test_no_exclusion_matches_a_line_fastpathwatchs_edge_report_reads() -> None:
 
 
 def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
-    """The runbook documents body_ms, started_ms, accurate loss tolerance and
-    the three running totals lines, its gcloud logging read filters match only
-    their own totals line with limits above one hour of multi-process output,
-    and no Cloud Logging exclusion or Ops Agent rule drops any of them."""
+    """The runbook documents body_ms, started_ms, the pointer to
+    scripts/fastpath/settle_weight_gate.py and the three running totals lines,
+    its gcloud logging read filters match only their own totals line with
+    limits above one hour of multi-process output, and no Cloud Logging
+    exclusion or Ops Agent rule drops any of them."""
     runbook = (ROOT / "docs/runbooks/fastpath-alerts.md").read_text(encoding="utf-8")
     normalized = " ".join(runbook.split())
     assert "`body_ms`" in runbook
-    assert "by differences" in runbook
+    assert "it sits inside `edge_ms` or `write_ms`" not in normalized
+    assert "whichever phase runs beside it" in normalized
+    assert "`added` subtracts `body_ms` once" in normalized
     assert "a lost line costs nothing" not in runbook
+    assert "One line closes a span and opens the next" not in normalized
     assert "last line before the end" not in normalized
     assert "last line before the start" not in normalized
-    assert "scripts/fastpath/settle_weight_gate.py" in runbook
-    assert "first line at or after the end (within two minutes) or its `last=1` line before the end" in normalized
-    assert "first line at or after the start, or zero when `started_ms` shows that process started within the span" in normalized
-    assert "One line closes a span and opens the next" in normalized
-    assert "moves the boundary by at most two minutes without losing a pass or counting one twice" in normalized
-    assert "losing an interior snapshot is harmless" in normalized
+    assert "`cut=true`" in runbook
+    assert '{"passes":N,"aborted":N,"cut":N,"added":' in runbook
+    assert "written whole at once when the writer starts (`last=0`)" in normalized
+    assert (
+        "The totals are read by `scripts/fastpath/settle_weight_gate.py` (PR #3818), "
+        "whose docstring says how it bounds a span."
+    ) in normalized
 
     totals_entries = [
         ("fastpath edge pass total: ", EDGE_PASS_TOTAL_LINE),
@@ -1419,7 +1424,8 @@ def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
         assert f"`{prefix}process=<id> started_ms=<ms> last=<0|1> at_ms=<ms> totals={{...}}`" in runbook
         msg = entry["jsonPayload"]["MESSAGE"]
         assert re.search(
-            rf"{re.escape(prefix)}process=[0-9a-f]{{16}} started_ms=\d+ last=[01] at_ms=\d+ totals=\{{",
+            rf"{re.escape(prefix)}process=[0-9a-f]{{16}} started_ms=\d+ last=[01] at_ms=\d+ "
+            r'totals=\{"passes":\d+,"aborted":\d+,"cut":\d+,"added":\{',
             msg,
         ), msg
         matching = [(q, flags) for q, flags in commands if f'jsonPayload.MESSAGE:"{prefix}"' in q]
