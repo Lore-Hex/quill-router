@@ -116,6 +116,8 @@ class Directory:
     listings: tuple[Listing, ...]
     hidden: frozenset[str]
     reviewed_categories: Mapping[str, str] = field(default_factory=dict)
+    profiles: Mapping[str, Listing] = field(default_factory=dict)
+    by_header: Mapping[str, Listing] = field(default_factory=dict)
 
 
 @cache
@@ -153,12 +155,34 @@ def directory() -> Directory:
         if listing.tier not in tiers - {"verified"} or listing.category not in known:
             raise ValueError(f"encrypted AI listing {listing.slug}: bad tier or category")
         listings.append(listing)
+    # Only editorial entries get public URLs. Never derive a slug, outbound
+    # link or search metadata from an untrusted request header.
+    profiles = {item.slug: item for item in listings}
+    by_header: dict[str, Listing] = {}
+    for item in raw["reviewed_apps"]:
+        profile = Listing(
+            slug=item["slug"], name=item["name"], category=item["category"],
+            url=item["url"], description=item["description"], tier="observed",
+        )
+        if profile.category not in known or profile.slug in profiles:
+            raise ValueError(f"bad app profile: {profile.slug}")
+        profiles[profile.slug] = profile
+        for value in [profile.name, *item["domains"], *item.get("titles", ())]:
+            key = _domain(value)
+            if key in hints or key in by_header:
+                raise ValueError(f"duplicate app category assignment: {key}")
+            by_header[key] = profile
+    for slug, profile in profiles.items():
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug) or not profile.url.startswith("https://"):
+            raise ValueError(f"invalid app profile URL: {slug}")
     return Directory(
         categories=categories,
         consumer_categories=frozenset(str(c) for c in raw["consumer_categories"]),
         listings=tuple(listings),
         hidden=frozenset(_domain(str(h)) for h in raw.get("hidden", ())),
         reviewed_categories=hints,
+        profiles=profiles,
+        by_header=by_header,
     )
 
 
@@ -225,6 +249,8 @@ def _app_category(data: Directory, app: Mapping[str, Any], labels: Mapping[str, 
     # Editorial labels describe a product, not proof that the caller owns it.
     # Use exact matches, never a substring match or a guess based on usage.
     for key in (app["domain"], _domain(app["name"])):
+        if key in data.by_header:
+            return data.by_header[key].category
         if key in data.reviewed_categories:
             return data.reviewed_categories[key]
     for tag in app.get("categories") or ():
@@ -232,6 +258,15 @@ def _app_category(data: Directory, app: Mapping[str, Any], labels: Mapping[str, 
         if category != "other" and category in labels:
             return category
     return "local-client" if app["domain"].endswith(".local") else "other"
+
+
+def _profile_for_app(data: Directory, name: str, domain: str) -> Listing | None:
+    # A title cannot override a different domain or nominate a new website.
+    by_name = data.by_header.get(_domain(name))
+    if not domain:
+        return by_name
+    by_domain = data.by_header.get(domain)
+    return by_domain if by_name is None or by_name == by_domain else None
 
 
 def _public_app(title: str, domain: str, hidden: frozenset[str]) -> bool:
@@ -348,7 +383,10 @@ def aggregate_encrypted_ai(rows: Iterable[Mapping[str, Any]], *, generated_at: s
     return {"generated_at": generated_at, "windows": windows}
 
 
-def directory_view(snapshot: Mapping[str, Any] | None, *, all_privacy: bool = False) -> dict[str, Any]:
+def directory_view(
+    snapshot: Mapping[str, Any] | None, *, all_privacy: bool = False, models_only: bool = False,
+    window_name: str | None = None, category_filter: str | None = None,
+) -> dict[str, Any]:
     """Everything the page renders: the observed ranking per window, the
     curated tiers, and the headline counts.
 
@@ -363,18 +401,20 @@ def directory_view(snapshot: Mapping[str, Any] | None, *, all_privacy: bool = Fa
     model_field = "all_models" if all_privacy else "models"
     # Older workers publish only the encrypted table during a rolling release.
     published = (snapshot or {}).get("windows") or {}
-    available = all(app_field in published.get(n, {}) for n, _, _ in WINDOWS)
+    required = model_field if models_only else app_field
+    available = all(required in published.get(n, {}) for n, _, _ in WINDOWS)
     windows: list[dict[str, Any]] = []
     for name, label, _suffix in WINDOWS:
         window = published[name] if available else {}
         apps: list[dict[str, Any]] = []
-        for app in window.get(app_field) or []:
+        for app in (() if models_only else window.get(app_field) or []):
             if not _public_app(app["name"], app["domain"], directory_.hidden):
                 continue
             ranks, listing = _placement(directory_, str(app.get("name") or ""), str(app.get("domain") or ""))
             if not ranks:
                 continue
-            category = listing.category if listing else _app_category(directory_, app, labels)
+            profile = listing or _profile_for_app(directory_, app["name"], app["domain"])
+            category = profile.category if profile else _app_category(directory_, app, labels)
             domain = app["domain"] if not app["domain"].endswith(".local") else ""
             apps.append({
                 "name": app["name"],
@@ -382,6 +422,7 @@ def directory_view(snapshot: Mapping[str, Any] | None, *, all_privacy: bool = Fa
                 "encrypted_share": app["encrypted_share"],
                 "rank": len(apps) + 1,
                 "listing": listing,
+                "profile": profile,
                 "category": category,
                 "url": f"https://{domain}" if domain else None,
                 "consumer": category in directory_.consumer_categories,
@@ -399,9 +440,25 @@ def directory_view(snapshot: Mapping[str, Any] | None, *, all_privacy: bool = Fa
         tier: [listing for listing in directory_.listings if listing.tier == tier and not listing.confirmed]
         for tier, _label in TIERS if tier != "verified"
     }
+    selected = window_name if window_name in {n for n, _, _ in WINDOWS} else DEFAULT_WINDOW
+    selected_window = next(w for w in windows if w["name"] == selected)
+    active_category = category_filter if not models_only and category_filter in labels else ""
+    if active_category:
+        selected_window = {
+            **selected_window,
+            "apps": [a for a in selected_window["apps"] if a["category"] == active_category],
+        }
+        curated = {
+            tier: [item for item in items if item.category == active_category]
+            for tier, items in curated.items()
+        }
     return {
         "available": available,
         "all_privacy": all_privacy,
+        "base_path": "/app-rankings" if all_privacy else "/encrypted-ai",
+        "models_only": models_only,
+        "selected": selected_window,
+        "category_filter": active_category,
         "generated_at": (snapshot or {}).get("generated_at"),
         "windows": windows,
         "default_window": DEFAULT_WINDOW,
@@ -409,8 +466,32 @@ def directory_view(snapshot: Mapping[str, Any] | None, *, all_privacy: bool = Fa
         "curated": curated,
         "categories": [
             (slug, label) for slug, label in directory_.categories
-            if any(a["category"] == slug for w in windows for a in w["apps"])
+            if slug == active_category or any(a["category"] == slug for w in windows for a in w["apps"])
             or (not all_privacy and any(item.category == slug for item in directory_.listings))
         ],
         "category_labels": labels,
+    }
+
+
+def app_profile_view(profile: Listing, snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Rank positions only. Do not aggregate two independently named clients
+    into a fabricated rank or identify a product by its unconfirmed traffic."""
+    data = directory()
+    periods: list[dict[str, Any]] = []
+    if profile.tier == "observed" or profile.confirmed:
+        encrypted = directory_view(snapshot)
+        overall = directory_view(snapshot, all_privacy=True)
+        for enc, total in zip(encrypted["windows"], overall["windows"], strict=True):
+            periods.append({
+                "name": enc["name"],
+                "label": enc["label"],
+                "encrypted": [a["rank"] for a in enc["apps"] if a["profile"] == profile],
+                "overall": [a["rank"] for a in total["apps"] if a["profile"] == profile],
+            })
+        if not encrypted["available"] or not overall["available"]:
+            periods = []
+    return {
+        "app": profile, "periods": periods, "category": dict(data.categories)[profile.category],
+        "related": [p for p in data.profiles.values()
+                    if p.category == profile.category and p.slug != profile.slug][:5],
     }

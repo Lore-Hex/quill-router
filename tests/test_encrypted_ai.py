@@ -238,7 +238,7 @@ def test_the_page_renders_every_tier_and_never_says_not_encrypted(client: Any) -
     response = client.get("/encrypted-ai")
     assert response.status_code == 200
     html = response.text
-    for text in ("Encrypted AI rankings", "Encrypted, self-attested", "On-device", "Watchlist",
+    for text in ("Encrypted AI apps by token usage", "Encrypted, self-attested", "On-device", "Watchlist",
                  "Not verified", "Claim this listing", "X-NYTE-Title", "Tinfoil Private AI"):
         assert text in html, text
     assert "not encrypted" not in html.lower().replace("not that they are unencrypted", "")
@@ -252,9 +252,9 @@ def test_the_page_headline_with_a_snapshot(client: Any, monkeypatch: pytest.Monk
     )
     monkeypatch.setattr(public_routes, "_encrypted_ai_snapshot", lambda _settings: snapshot)
     html = client.get("/encrypted-ai").text
-    assert 'data-eai-window="month" aria-pressed="true">Last 30 days' in html
+    assert 'data-eai-window="month" aria-current="true">Last 30 days' in html
     assert 'data-eai-window-panel="month">' in html
-    assert 'data-eai-window-panel="week" hidden' in html
+    assert 'data-eai-window-panel="week"' not in html
     assert "Coding agents" in html and 'href="/app-rankings"' in html
     assert "kilocode.ai" in html
     # The page ranks by encrypted tokens but never prints a token count.
@@ -273,11 +273,75 @@ def test_public_all_privacy_ranking(client: Any, monkeypatch: pytest.MonkeyPatch
     assert response.status_code == 200
     html = response.text
     assert 'href="/app-rankings" aria-current="page"' in html
-    assert 'data-eai-window="month" aria-pressed="true"' in html
-    assert 'href="/encrypted-ai"' in html and "Top models" in html
+    assert 'data-eai-window="month" aria-current="true"' in html
+    assert 'href="/encrypted-ai"' in html and 'href="/app-rankings/models"' in html
     assert "Only Open" in html and "Only Open" not in client.get("/encrypted-ai").text
     assert "987654" not in html and "987,654" not in html
     assert "Watchlist" not in html and "Tinfoil Private AI" not in html
+
+
+def test_rankings_and_filters_are_server_rendered_and_linkable(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.routes import public as public_routes
+
+    snapshot = aggregate_encrypted_ai([
+        _row("Cherry Studio", "cherry-ai.com", CONF, t7=100, t30=120),
+        _row("Kilo Code", "kilocode.ai", CONF, t7=12, t30=546),
+    ], generated_at=GENERATED_AT)
+    monkeypatch.setattr(public_routes, "_encrypted_ai_snapshot", lambda _settings: snapshot)
+    for base in ("/encrypted-ai", "/app-rankings"):
+        html = client.get(base + "?window=week&category=coding").text
+        assert 'data-eai-window-panel="week"' in html
+        assert 'href="/apps/kilo-code"' in html and 'href="/apps/cherry-studio"' not in html
+        assert f'href="{base}/models?window=week"' in html
+        assert f'href="{base}?window=day&amp;category=coding"' in html
+        assert f'rel="canonical" href="https://trustedrouter.com{base}"' in html
+        models = client.get(base + "/models?window=week&category=coding").text
+        assert f'rel="canonical" href="https://trustedrouter.com{base}/models"' in models
+        assert f'href="{base}?window=week"' in models
+        assert 'data-eai-list="models"' in models and 'data-eai-list="apps"' not in models
+        assert "Top models" in models and "kilocode.ai" not in models
+        assert 'data-eai-window-panel="month"' in client.get(base + "?window=old").text
+
+
+def test_only_editorial_profiles_can_be_published(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.routes import public as public_routes
+
+    snapshot = aggregate_encrypted_ai([
+        _row("Kilo Code", "kilocode.ai", CONF, t7=12, t30=12345),
+        _row("Kilo Code", "unrelated.example", CONF, t7=100, t30=20000),
+        _row("Private client", "random.example", PLAIN, t30=30000),
+    ], generated_at=GENERATED_AT)
+    monkeypatch.setattr(public_routes, "_encrypted_ai_snapshot", lambda _settings: snapshot)
+    assert 'href="/apps/kilo-code"' in client.get("/apps").text
+    page = client.get("/apps/kilo-code")
+    assert page.status_code == 200
+    assert "Kilo Code" in page.text and "https://kilo.ai/" in page.text
+    assert "<dd>#2</dd>" in page.text and "<dd>#3</dd>" in page.text
+    assert "<dd>#1</dd>" not in page.text and "12345" not in page.text
+    assert "Private client" not in page.text and "unrelated.example" not in page.text
+    assert client.get("/apps/private-client").status_code == 404
+    assert client.get("/apps/robot-robot-and-human").status_code == 404
+    assert "watchlist" in client.get("/apps/muse").text
+    assert "Token usage rankings" not in client.get("/apps/maple-ai").text
+
+
+def test_all_ranking_pages_and_app_profiles_have_canonical_metadata(client: Any) -> None:
+    from tests.test_sitemap_seo_hygiene import _SeoParser
+
+    sitemap = client.get("/sitemap-core.xml").text
+    paths = ["/encrypted-ai", "/encrypted-ai/models", "/app-rankings", "/app-rankings/models"]
+    paths.extend(f"/apps/{slug}" for slug in directory().profiles)
+    titles = set()
+    for path in paths:
+        response = client.get(path, follow_redirects=False)
+        assert response.status_code == 200, path
+        parser = _SeoParser()
+        parser.feed(response.text)
+        assert parser.canonical == f"https://trustedrouter.com{path}"
+        assert f"<loc>{parser.canonical}</loc>" in sitemap, path
+        assert 120 <= len(parser.description or "") <= 160, (path, parser.description)
+        assert parser.title and len(parser.title) <= 60 and parser.title not in titles, path
+        titles.add(parser.title)
 
 
 def test_the_shipped_directory_hides_robot_robot_and_human() -> None:

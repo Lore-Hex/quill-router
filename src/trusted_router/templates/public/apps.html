@@ -50,6 +50,17 @@ X-Title: My AI Product
   {% endif %}
 </section>
 
+<section class="sdk-stack" aria-labelledby="app-profiles">
+  <h2 id="app-profiles">App profiles</h2>
+  <ul class="app-profile-links">
+    {% for profile in app_profiles %}<li><a href="/apps/{{ profile.slug }}">{{ profile.name }}</a></li>{% endfor %}
+  </ul>
+</section>
+<style nonce="{{ csp_nonce() }}">
+  .app-profile-links { columns: 12rem auto; padding: 0; list-style: none; line-height: 2; }
+  .app-profile-links li { break-inside: avoid; }
+</style>
+
 <section class="marketing-grid three" style="margin-top:40px">
   <div class="marketing-card"><h3>Privacy-safe by design</h3><p>The directory is built from metadata-only rollups. No prompt or output bodies are ever read or stored.</p></div>
   <div class="marketing-card"><h3>One API, every model</h3><p>Apps reach {{ public_catalog_claim() }} across providers through a single OpenAI-compatible endpoint.</p></div>

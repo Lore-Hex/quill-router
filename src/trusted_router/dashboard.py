@@ -125,6 +125,8 @@ from trusted_router.content.token_index import token_index_context
 from trusted_router.content_handling import CONTENT_HANDLING_CLAIM, VENDOR_EXCLUSION_CLAIM
 from trusted_router.decision_model_page import decide_page_context
 from trusted_router.domains import canonical_public_url
+from trusted_router.encrypted_ai import Listing, app_profile_view
+from trusted_router.encrypted_ai import directory as app_directory
 from trusted_router.fortanix_launch import COMPARISON_MODEL_ID as LAUNCH_OFFER_BASE_MODEL_ID
 from trusted_router.fortanix_launch import MODEL_ID as LAUNCH_OFFER_MODEL_ID
 from trusted_router.fortanix_launch import (
@@ -411,7 +413,9 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/api/reference",
     "/apps",
     "/app-rankings",
+    "/app-rankings/models",
     "/encrypted-ai",
+    "/encrypted-ai/models",
     "/resources",
     "/customers/robot-robot-human",
     "/careers",
@@ -2640,19 +2644,37 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "app-rankings": PublicPage(
         template="public/encrypted_ai.html",
         og_card="apps.png",
-        title="AI app and model rankings by token usage",
+        title="AI app rankings by token usage",
         description=(
-            "See the most used apps and models across all privacy levels on TrustedRouter, "
-            "ranked by token volume for the last 24 hours, 7 days or 30 days."
+            "Compare the most used AI apps across all privacy levels on TrustedRouter, "
+            "ranked by token volume over the last 24 hours, 7 days or 30 days."
+        ),
+    ),
+    "app-rankings/models": PublicPage(
+        template="public/encrypted_ai.html",
+        og_card="apps.png",
+        title="Top AI models by token usage",
+        description=(
+            "Discover the most used AI models on TrustedRouter across all privacy levels. "
+            "Compare model rankings by token volume over 24 hours, 7 days or 30 days."
         ),
     ),
     "encrypted-ai": PublicPage(
         template="public/encrypted_ai.html",
         og_card="apps.png",
-        title="Encrypted AI apps and models by token usage",
+        title="Encrypted AI apps by token usage",
         description=(
-            "Compare apps and models by encrypted token volume on Confidential and Trusted routes "
-            "over the last 24 hours, 7 days or 30 days."
+            "Compare AI apps by encrypted token volume on Confidential and Trusted routes "
+            "over 24 hours, 7 days or 30 days. See the encrypted share for each app."
+        ),
+    ),
+    "encrypted-ai/models": PublicPage(
+        template="public/encrypted_ai.html",
+        og_card="apps.png",
+        title="Top AI models by encrypted token usage",
+        description=(
+            "Find the most used AI models on Confidential and Trusted routes. "
+            "Compare encrypted token volume rankings over the last 24 hours, 7 days or 30 days."
         ),
     ),
     "token-exchange": PublicPage(
@@ -3688,30 +3710,38 @@ def public_apps_html(settings: Settings, *, apps: dict[str, object]) -> str:
             wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
             apps=apps,
+            app_profiles=sorted(app_directory().profiles.values(), key=lambda item: item.name.casefold()),
         )
     )
 
 
 def public_encrypted_ai_html(settings: Settings, *, view: dict[str, object]) -> str:
-    """Both rankings share a layout, but have distinct metadata and canonical URLs."""
-    slug = "app-rankings" if view["all_privacy"] else "encrypted-ai"
-    page = PUBLIC_PAGES[slug]
-    return (
-        _env()
-        .get_template(page.template)
-        .render(
-            api_base_url=settings.api_base_url,
-            site_url=f"https://{settings.trusted_domain}/{slug}",
-            title=f"{page.title} | TrustedRouter",
-            heading=page.title,
-            description=page.description,
-            og_image=_og_image_url(settings, page.og_card),
-            google_enabled=settings.google_oauth_enabled,
-            github_enabled=settings.github_oauth_enabled,
-            wallet_signin_href=settings.wallet_signin_href,
-            static_version=_static_version(settings),
-            view=view,
-        )
+    """Only the four ranking pages are canonical, not date or category filters."""
+    slug = str(view["base_path"]).lstrip("/") + ("/models" if view["models_only"] else "")
+    return _render_public_page(settings, PUBLIC_PAGES[slug], path=f"/{slug}", extra_context={"view": view})
+
+
+def public_app_profile_html(
+    settings: Settings, profile: Listing, snapshot: Mapping[str, Any] | None,
+) -> str:
+    view = app_profile_view(profile, snapshot)
+    description = profile.description
+    if len(description) < 120:
+        description += f" View the {profile.name} app profile and privacy information on TrustedRouter."
+    path = f"/apps/{profile.slug}"
+    return _render_public_page(
+        settings,
+        PublicPage(
+            template="public/app_profile.html", title=f"{profile.name} AI app profile",
+            description=seo_meta_description(description), og_card="apps.png",
+        ),
+        path=path,
+        extra_context={"view": view},
+        extra_json_ld=({
+            "@type": "SoftwareApplication", "name": profile.name,
+            "applicationCategory": view["category"], "description": profile.description,
+            "url": canonical_public_url(settings, path),
+        },),
     )
 
 
@@ -6696,6 +6726,7 @@ def sitemap_core_xml(settings: Settings) -> str:
         doc_paths.extend(("/docs/pool", "/docs/pool/providers"))
     for path in dict.fromkeys((*SEO_CORE_PATHS, *doc_paths)):
         paths.append((path, "daily" if path in {"/models", "/providers"} else "weekly", "0.9"))
+    paths.extend((f"/apps/{slug}", "weekly", "0.7") for slug in app_directory().profiles)
     lastmods = {"/openrouter-alternative": OPENROUTER_ALTERNATIVES_UPDATED_ON}
     lastmods.update((comparison.href, COMPETITOR_COMPARISONS_VERIFIED_ON) for comparison in COMPETITOR_COMPARISONS)
     for post in published_posts():
