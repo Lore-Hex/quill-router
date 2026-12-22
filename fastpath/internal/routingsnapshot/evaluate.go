@@ -139,6 +139,10 @@ const noRouteMessage = "No route candidates match the requested provider filters
 
 func noRoute() Result { return refused(400, "model_not_supported", noRouteMessage) }
 
+// noCurrentRoutesMessage is routing.NO_CURRENT_ROUTES_MESSAGE: the requested
+// models have no route at all, so no provider filter emptied the list.
+const noCurrentRoutesMessage = "The requested model has no routes available right now"
+
 // The refusals routing.provider_route_preferences makes for the two fields
 // this file evaluates from the snapshot's tables, byte for byte.
 const (
@@ -1005,10 +1009,14 @@ func (s *Snapshot) keep(candidates []int, p prefs, at int64) []int {
 }
 
 // noRouteError is routing._no_route_error: the 400 for a request no
-// candidate route survives. When the provider filters alone keep a route,
+// candidate route survives. With no candidate at all it says the model has
+// no routes now. When the provider filters alone keep a route,
 // the capability-required parameters emptied the list, and the error names
 // them: those no route takes on their own, else all of them together.
 func (s *Snapshot) noRouteError(candidates []int, p prefs, at int64) Result {
+	if len(candidates) == 0 {
+		return refused(400, "model_not_supported", noCurrentRoutesMessage)
+	}
 	kept := func(capability []string) bool {
 		q := p
 		q.capability = capability

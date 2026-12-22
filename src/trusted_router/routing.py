@@ -710,9 +710,11 @@ def decide_route_endpoint_candidates(
         candidates, prefs, _apply_endpoint_provider_filters
     )
     if not filtered:
+        # Go's noRouteError answers hosted decide too, so the two stay equal.
         raise api_error(
             400,
-            "No route candidates match the requested provider filters",
+            "No route candidates match the requested provider filters"
+            if candidates else NO_CURRENT_ROUTES_MESSAGE,
             ErrorType.MODEL_NOT_SUPPORTED,
         )
     candidates = _sort_endpoint_candidates(filtered, prefs)
@@ -1610,13 +1612,23 @@ def _takes_capability_parameters(
     return True
 
 
+NO_CURRENT_ROUTES_MESSAGE = "The requested model has no routes available right now"
+
+
 def _no_route_error(
     candidates: list[tuple[Model, ModelEndpoint]],
     prefs: RoutePreferences,
 ) -> HTTPException:
     """The 400 for a request no candidate route survives. When the provider
     filters alone keep a route, the capability-required parameters emptied
-    the list, and the error names them."""
+    the list, and the error names them. With no candidate at all the
+    requested models have no current route, whatever the caller filtered on,
+    and the error says that instead of blaming provider filters. The Go
+    evaluator (fastpath routingsnapshot noRouteError) makes the same
+    refusals, and its shadow compares the message byte for byte."""
+
+    if not candidates:
+        return api_error(400, NO_CURRENT_ROUTES_MESSAGE, ErrorType.MODEL_NOT_SUPPORTED)
 
     def kept(parameters: frozenset[str]) -> bool:
         return bool(

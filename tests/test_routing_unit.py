@@ -198,6 +198,30 @@ def test_provider_order_is_soft_while_fallbacks_are_enabled() -> None:
     assert len(candidates) > 1
 
 
+@pytest.mark.parametrize("provider", [None, {"only": ["google-vertex"]}])
+def test_a_model_with_no_route_left_is_not_blamed_on_provider_filters(
+    monkeypatch: pytest.MonkeyPatch, provider: dict[str, list[str]] | None,
+) -> None:
+    """An empty pool such as trustedrouter/free answered "No route candidates
+    match the requested provider filters" to a caller who sent none. With no
+    route at all, no filter emptied the list. The Go evaluator's
+    TestAModelWithNoRouteLeftSaysSo holds it to the same message."""
+    model_id = "google/gemma-4-31b-it"
+    assert chat_route_endpoint_candidates({"model": model_id}, _settings())
+    drop_routes(monkeypatch, model_id)
+    body = {"model": model_id, **({"provider": provider} if provider else {})}
+    with pytest.raises(HTTPException) as ctx:
+        chat_route_endpoint_candidates(body, _settings())
+
+    assert ctx.value.status_code == 400
+    assert ctx.value.detail["error"] == {
+        "code": 400,
+        "message": "The requested model has no routes available right now",
+        "type": "model_not_supported",
+        "source": "router",
+    }
+
+
 def test_provider_order_with_fallbacks_disabled_never_escapes_ordered_set() -> None:
     with pytest.raises(HTTPException) as ctx:
         chat_route_endpoint_candidates(

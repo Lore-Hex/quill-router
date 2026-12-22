@@ -218,9 +218,10 @@ Python's other refusal, a model a routing pool chose that neither it nor its
 routes declare, needs `pool_model_ids`, which only a requested model makes,
 and Go passes every requested model; so the model's own
 `supported_parameters` are not carried. When nothing survives, the refusal is
-`_no_route_error`'s: the plain one unless the provider filters alone keep a
-route, else the capability parameters no route takes alone (sorted, `param`
-the first), else all of them together. Its `unsupported_parameters` list is
+`_no_route_error`'s: with no candidate at all, that the model has no routes
+now; else the plain one unless the provider filters alone keep a route,
+else the capability parameters no route takes alone (sorted, `param` the
+first), else all of them together. Its `unsupported_parameters` list is
 in the error body but not compared: the shadow compares status, type, message
 and param.
 
