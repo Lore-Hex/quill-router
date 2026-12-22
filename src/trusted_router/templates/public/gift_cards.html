@@ -1,0 +1,42 @@
+{% extends "public/_base.html" %}
+{% block head_extra %}
+<link rel="stylesheet" href="/static/gift-cards.css?v={{ static_version }}">
+<link rel="alternate" type="application/json" href="/gift-cards/catalog.json" title="Gift card catalog">
+{% endblock %}
+{% block hero %}
+<header class="gift-landscape">
+  <div class="gift-brand"><img src="/static/homepage/mark.svg" alt="" width="36" height="36">TrustedRouter</div>
+  <h1>AI gift cards</h1>
+  <p>Send a friend TrustedRouter credits for AI tokens. They pick the model and use their usual account.</p>
+</header>
+{% endblock %}
+{% block body %}
+<div class="gift-public">
+  <section aria-labelledby="gift-values">
+    <div class="gift-row">
+      <h2 id="gift-values">Choose a gift amount</h2>
+      {% if sales %}<a href="/console/gift-cards#redeem">Redeem a code</a>{% else %}<strong>Sales paused</strong>{% endif %}
+    </div>
+    <p>Your friend gets the full amount in credits. Token counts vary by <a href="/models">model</a>. You pay the card fee at checkout.</p>
+    <div class="gift-grid">
+    {% for item in products %}
+      <article class="gift-value" id="usd-{{ item.face_usd }}">
+        <h3>${{ item.face_usd }}</h3>
+        <span>${{ "%.2f"|format(item.fee_cents / 100) }} fee</span>
+        {% if sales %}
+        <a class="btn primary" href="/console/gift-cards?amount={{ item.face_usd }}" aria-label="Buy a ${{ item.face_usd }} gift card for ${{ '%.2f'|format(item.total_cents / 100) }}">Buy for ${{ "%.2f"|format(item.total_cents / 100) }}</a>
+        {% else %}
+        <strong>${{ "%.2f"|format(item.total_cents / 100) }} total</strong>
+        {% endif %}
+      </article>
+    {% endfor %}
+    </div>
+  </section>
+  <section class="gift-steps" aria-label="How gifting works">
+    <div><h2>Buy</h2><p>Complete <a href="/console/account/verification#identity">Level 4 identity verification</a> and keep a <a href="/console/credits">card on file</a>. Pay for the gift separately from your credit balance.</p></div>
+    <div><h2>Send</h2><p>Copy the code from your purchases and send it privately. Anyone with the code can claim it, but only once.</p></div>
+    <div><h2>Redeem</h2><p>Your friend signs in and <a href="/console/gift-cards#redeem">redeems the code</a> for credits in a workspace they own. No card or identity verification is required to redeem.</p></div>
+  </section>
+  <div class="gift-row gift-partners"><strong>List TrustedRouter gift cards on your site</strong><a href="/gift-cards/catalog.json">Product catalog (JSON)</a><a href="/contact">Contact us</a></div>
+</div>
+{% endblock %}
