@@ -1238,16 +1238,18 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
             "whatever the count is by then") in flat_step5
     assert "and no sooner than 44 s after its end" in flat_step5
     assert "only once it has held for an hour, its count is met, and its gates hold" in flat_step5
-    assert "the step holds and the two are read again with its next hour added" in flat_step5
+    assert "the step holds and the gates are read again with its next hour added" in flat_step5
     assert "with `WINDOWS` set to the step's hours, one window an hour" in flat_step5
     assert "At `1` and `5` the edge's log keeps few quick settles" in flat_step5
     assert "pool each backend's entries of all of the step's hours, each backend apart" in flat_step5
     assert "The pool of every hour held at `50`, which `100` compares with, is read the same way." in flat_step5
-    assert "Neither gate passes on an empty pool" in flat_step5
+    assert "No gate passes on an empty pool" in flat_step5
     assert ("once 1,000 settles (`arrived`, as above) have gone through the edge since the step was applied"
             in flat_step5)
-    assert "At `50` and `100` both gates are read each hour." in flat_step5
-    assert "compare with the pool of every hour held at `50`" in flat_step5
+    assert "At `50` and `100` the gates are read each hour;" in flat_step5
+    assert ("at `50` an hour in which a status is short of its minimum is read together with the hours after it "
+            "until it has it.") in flat_step5
+    assert "both are compared with the pool of every hour held at `50`" in flat_step5
     assert "latency gate is not read at weight `0`" in flat_step5
     assert "read from the first positive weight (`1`, `5`, `50`, `100`)" in flat_step5
 
@@ -1980,7 +1982,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "is_page2 = 'pageToken=tok-page-2' in args\n"
         "if 'instance_count' in args:\n"
         "    if not is_page2:\n"
-        "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'trusted-router-02000-new'}}, 'points': [{'value': {'int64Value': '2'}}]}], 'executionErrors': [], 'nextPageToken': 'tok-page-2'}))\n"
+        "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'trusted-router-02000-new'}}, 'points': [{'value': {'int64Value': '2'}}]}], 'executionErrors': [], 'unreachable': [], 'nextPageToken': 'tok-page-2'}))\n"
         "    else:\n"
         "        print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'europe-west4', 'revision_name': 'trusted-router-01999-old'}}, 'points': [{'value': {'int64Value': '3'}}]}]}))\n"
         "else:\n"
@@ -2064,6 +2066,24 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
                 "    print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-east4', 'revision_name': 'r'}}, 'points': [{'value': {'int64Value': '1'}}]}]}))\n"
                 "    sys.exit(0)\n"
                 "print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'r'}}, 'points': [{'value': {'int64Value': '7500'}}]}], 'executionErrors': [{'code': 4, 'message': 'partial'}], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
+                "unreachable_page1",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': [], 'executionErrors': []}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'r'}}, 'points': [{'value': {'int64Value': '7500'}}]}], 'executionErrors': [], 'unreachable': ['projects/x'], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
+                "unreachable_page2",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': [], 'executionErrors': [], 'unreachable': ['projects/x']}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n",
             ),
             (
                 "execution_errors_page2",
@@ -2331,11 +2351,16 @@ def test_the_weight_gate_reads_latency_by_status_from_the_class_the_log_samples(
         "`untimed` is 0 on both backends.",
         "`throttled` is 0, and `unanswered` is empty;",
         "and `unanswered` has nothing but `client_disconnected_before_any_response`.",
-        "A status is read once the edge has at least 10 quick successes of it: then the edge's median of it is "
-        "within 1.2 times the other backend's of the same status, and a status that the other backend has no "
-        "quick success of fails the gate.",
-        "While a status that is at least a tenth of the other backend's quick successes has fewer than 10 on the "
-        "edge, the gate is not yet met and the step holds.",
+        "so each status is compared with the same status on the other backend in the same hours.",
+        "A status is read once both backends have its minimum of quick successes, 10 at `1` and `5` and 100 at "
+        "`50`: then the edge's median of it is within 1.2 times the other backend's.",
+        "Every status that the other backend has its minimum of must reach it on the edge too, and a status that "
+        "the edge has its minimum of and the other backend has none of fails the gate; until then the gate is not "
+        "yet met and the step holds.",
+        "At `100` nothing runs beside the edge, so its medians are not compared: what the latency gate settles, "
+        "it settles at `50`.",
+        "the edge's `slow` is at most 1.5 times what the other backend's `slow` over its `all` gives for the "
+        "edge's `all`, plus 5, and so is its `rejected` (answers from 400 to 499 but 429).",
         "`all` is an estimate, ten for each entry of that class and one for each other.",
     ):
         assert sentence in flat_step5, sentence
@@ -2368,20 +2393,22 @@ def test_the_weight_gate_reads_latency_by_status_from_the_class_the_log_samples(
         entry(200, "0.015s", preview=True),                                # kept whole: preview
         entry(200, "0.100s", "client_disconnected_after_partial_response"),  # kept whole: details
         entry(429, "0.005s"),
+        entry(404, "0.008s"),
         entry(503, "0.200s"),
         entry(200, "1.000s"),                                              # exactly a second: slow
     ]
     # Kept-whole and sampled entries interleaved, each status out of order.
     entries = [e for pair in itertools.zip_longest(whole, sampled[::-1]) for e in pair if e is not None]
     expected = {
-        "rows": 17,
+        "rows": 18,
         "failed": [{"status": 503, "details": "response_sent_by_backend", "n": 1}],
         "throttled": 1,
+        "rejected": 1,
         "slow": 1,
         "untimed": 2,
         "unanswered": [{"details": "client_disconnected_before_any_response", "n": 1},
                        {"details": "internal_error", "n": 1}],
-        "all": 10 * 8 + 9,
+        "all": 10 * 8 + 10,
         "quick_median_ms": 300,
         "quick_by_status": {"200": {"n": 4, "median_ms": 350}, "202": {"n": 3, "median_ms": 70},
                             "302": {"n": 1, "median_ms": 40}},
