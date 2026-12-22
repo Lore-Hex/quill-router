@@ -711,7 +711,7 @@ def test_lyber_ergo_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, r
 @pytest.mark.parametrize("model,allows_tools", [
     ("benthecarman/inkling-2-small-uncensored", True),
     ("deepseek/deepseek-v4.1-flash-1214", False),
-    ("benthecarman/deepseek-v4.1-flash-1214-uncensored", False),
+    ("benthecarman/deepseek-v4.1-flash-1214-uncensored", True),
 ])
 @pytest.mark.parametrize("backend", ["memory", "typed"])
 @pytest.mark.parametrize("region,expected", [

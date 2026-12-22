@@ -375,7 +375,11 @@
       "id": "benthecarman/deepseek-v4.1-flash-1214-uncensored",
       "upstream_id": "deepseek-v4-1-flash-1214-uncensored",
       "context_length": 1048576,
-      "supports_tools": false,
+      "supports_tools": true,
+      "supported_parameters": [
+        "tools",
+        "tool_choice"
+      ],
       "supports_reasoning": false,
       "routable": true,
       "input_token_price_per_m": 300000,
