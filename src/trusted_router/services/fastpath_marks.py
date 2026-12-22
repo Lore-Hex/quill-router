@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import re
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from trusted_router.services.fastpath_shares import STEP_HEARTBEATS, STEP_SETTLES, held_back
 from trusted_router.storage_gcp_keys import _gateway_authorization_idempotency_index_id
@@ -132,3 +133,61 @@ def held_back_of(settings: Settings, authorization: GatewayAuthorization) -> boo
         and authorization.lease_mark is None
         and not not_admitted_so(authorization)
     )
+
+
+_ADMITTED_AT = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.(\d{1,9}))?(?:Z|[+-]\d{2}:\d{2}(?::\d{2})?)$"
+)
+
+
+def _admitted_at(raw: Any) -> dt.datetime | None:
+    """Parse an authorization's RFC 3339 admission timestamp to UTC, or None."""
+    if not isinstance(raw, str) or not _ADMITTED_AT.fullmatch(raw):
+        return None
+    text = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    if "." in text:
+        head, _, rest = text.partition(".")
+        i = 0
+        while i < len(rest) and rest[i].isdigit():
+            i += 1
+        text = f"{head}.{rest[:min(i, 6)]}{rest[i:]}"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    utc = parsed.astimezone(dt.UTC)
+    if utc.year < 1970 or utc.year > 9999:
+        return None
+    return utc
+
+
+def heartbeat_held_back_hour(settings: Settings, authorization: GatewayAuthorization) -> str | None:
+    """The UTC admission hour ('YYYY-MM-DDTHH') of a leased stream authorization
+    in step 12's hundredth, or None when it is not eligible or its admission
+    time cannot be read.
+
+    The row itself carries only lease_mark='settle' and created_at, not whether
+    its workspace was second-marked at admission. Emitting the admission hour
+    lets comparison_day.py --size exclude streams admitted before the size
+    began, failing closed when created_at cannot be read."""
+    if not (
+        settings.fastpath_marked_heartbeats
+        and authorization.fastpath_envelope is not None
+        and authorization.lease_mark == SETTLES
+        and settings.fastpath_marks_heartbeats_of(authorization.workspace_id)
+        and held_back(authorization.id, STEP_HEARTBEATS)
+    ):
+        return None
+    admitted = _admitted_at(authorization.created_at)
+    if admitted is None:
+        return None
+    return f"{admitted.year:04d}-{admitted.month:02d}-{admitted.day:02d}T{admitted.hour:02d}"
+
+
+def heartbeat_held_back_of(settings: Settings, authorization: GatewayAuthorization) -> bool:
+    """Whether a leased stream authorization is of the hundredth that step 12
+    leaves on the row path (section 8.1, "The hundredth") and carries a
+    readable admission time."""
+    return heartbeat_held_back_hour(settings, authorization) is not None
