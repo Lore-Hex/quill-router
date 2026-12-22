@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -112,8 +113,8 @@ def _env(temp: Path | None) -> dict[str, str]:
     return env
 
 
-def _run(root: Path, temp: Path | None, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "no:randomly",  # noqa: S603 -- fixed argv
+def _run(root: Path, temp: Path | None, *args: str, prefix: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([*prefix, sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "no:randomly",  # noqa: S603 -- fixed argv
                            "-o", "addopts=", "--rootdir", str(root), "tests", *args],
                           cwd=root, env=_env(temp), capture_output=True, text=True, timeout=300)
 
@@ -197,6 +198,22 @@ def _assert_unchanged(result: subprocess.CompletedProcess[str]) -> None:
     assert (result.stderr + result.stdout).count("failure_record:") == 1
 
 
+def _obeys_file_modes() -> tuple[str, ...]:
+    """A command prefix under which a mode of 0o500 stops writes.
+
+    Nothing for a normal user (CI). Root ignores file modes through
+    CAP_DAC_OVERRIDE, so as root the session runs without that capability;
+    where it cannot be dropped, the test is skipped."""
+    if os.geteuid() != 0:
+        return ()
+    setpriv = shutil.which("setpriv")
+    if setpriv is not None:
+        prefix = (setpriv, "--inh-caps", "-dac_override", "--bounding-set", "-dac_override")
+        if subprocess.run([*prefix, sys.executable, "-c", ""], capture_output=True).returncode == 0:  # noqa: S603 -- fixed argv
+            return prefix
+    pytest.skip("root ignores file modes, and setpriv cannot drop CAP_DAC_OVERRIDE here")
+
+
 def test_runner_temp_that_is_a_file_changes_nothing(tmp_path: Path) -> None:
     root = _project(tmp_path, GREEN)
     (tmp_path / "rt").write_text("not a directory")
@@ -204,11 +221,12 @@ def test_runner_temp_that_is_a_file_changes_nothing(tmp_path: Path) -> None:
 
 
 def test_an_unwritable_runner_temp_changes_nothing(tmp_path: Path) -> None:
+    prefix = _obeys_file_modes()
     root = _project(tmp_path, GREEN)
     (tmp_path / "rt").mkdir()
     os.chmod(tmp_path / "rt", 0o500)
     try:
-        _assert_unchanged(_run(root, tmp_path / "rt"))
+        _assert_unchanged(_run(root, tmp_path / "rt", prefix=prefix))
     finally:
         os.chmod(tmp_path / "rt", 0o700)
 
@@ -217,12 +235,13 @@ def test_a_record_that_cannot_be_finished_changes_nothing(tmp_path: Path) -> Non
     # The directory turns unwritable mid-session (a full disk, say): the
     # session stays green, and the other plugins' session-end hooks still run
     # (pytest-split stores its durations).
+    prefix = _obeys_file_modes()
     tests = ("import os\n\ndef test_ok():\n"
              "    os.chmod(os.path.join(os.environ['RUNNER_TEMP'], 'test-failures'), 0o500)\n")
     root = _project(tmp_path, tests)
     durations = tmp_path / "durations.json"
     try:
-        result = _run(root, tmp_path / "rt", "--store-durations", f"--durations-path={durations}")
+        result = _run(root, tmp_path / "rt", "--store-durations", f"--durations-path={durations}", prefix=prefix)
     finally:
         os.chmod(tmp_path / "rt/test-failures", 0o700)
     _assert_unchanged(result)
