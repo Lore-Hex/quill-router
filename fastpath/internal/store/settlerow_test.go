@@ -397,10 +397,31 @@ func TestReadSettleRowAtUsesOneExactTimestampTaggedPointRead(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	ctx := context.Background()
 	id := storetest.UniqueID("gwa-at-tag")
-	at := time.Now().UTC().Add(-time.Second).Truncate(time.Microsecond)
-	if _, found, err := s.ReadSettleRowAt(context.Background(), id, at); err != nil || found {
-		t.Fatalf("ReadSettleRowAt(%s): found=%v err=%v", id, found, err)
+	createdAt := time.Date(2026, 10, 14, 12, 0, 0, 0, time.UTC)
+	at, err := shared.Apply(ctx, []*spanner.Mutation{
+		spanner.InsertMap("tr_gateway_authorization", map[string]any{
+			"authorization_id":       id,
+			"workspace_id":           "ws-made-up",
+			"key_hash":               "key-made-up",
+			"model_id":               "lab/model-a",
+			"provider":               "prov-a",
+			"usage_type":             "Credits",
+			"estimated_microdollars": int64(500),
+			"settled":                false,
+			"created_at":             createdAt,
+			"payload":                `{"id":"` + id + `","settled":false}`,
+			"lease_mark":             "settle,hb",
+			"lease_id":               "lease-made-up",
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, found, err := s.ReadSettleRowAt(ctx, id, at)
+	if err != nil || !found || got.AuthorizationID != id {
+		t.Fatalf("ReadSettleRowAt(%s, %v): got=%+v found=%v err=%v", id, at, got, found, err)
 	}
 	mu.Lock()
 	defer mu.Unlock()

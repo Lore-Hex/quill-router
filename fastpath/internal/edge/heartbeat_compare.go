@@ -215,24 +215,32 @@ func (h *heartbeats) loadRow(
 	}
 }
 
-func (h *heartbeats) readRowOnce(ctx context.Context, authID string) (store.SettleRow, bool, error) {
+func (h *heartbeats) readRowOnce(ctx context.Context, authID string) (raw store.SettleRow, found bool, err error) {
 	if ctx.Err() != nil {
 		return store.SettleRow{}, false, ctx.Err()
 	}
 	readCtx, cancel := context.WithTimeout(ctx, h.cfg.ReadWithin)
-	raw, found, err := h.cfg.Rows.ReadSettleRow(readCtx, authID)
-	cancel()
-	return raw, found, err
+	defer cancel()
+	defer func() {
+		if recover() != nil {
+			raw, found, err = store.SettleRow{}, false, errFlightPanic
+		}
+	}()
+	return h.cfg.Rows.ReadSettleRow(readCtx, authID)
 }
 
-func (h *heartbeats) readRowAtOnce(ctx context.Context, authID string, at time.Time) (store.SettleRow, bool, error) {
+func (h *heartbeats) readRowAtOnce(ctx context.Context, authID string, at time.Time) (raw store.SettleRow, found bool, err error) {
 	if ctx.Err() != nil {
 		return store.SettleRow{}, false, ctx.Err()
 	}
 	readCtx, cancel := context.WithTimeout(ctx, h.cfg.ReadWithin)
-	raw, found, err := h.cfg.Rows.ReadSettleRowAt(readCtx, authID, at)
-	cancel()
-	return raw, found, err
+	defer cancel()
+	defer func() {
+		if recover() != nil {
+			raw, found, err = store.SettleRow{}, false, errFlightPanic
+		}
+	}()
+	return h.cfg.Rows.ReadSettleRowAt(readCtx, authID, at)
 }
 
 func nullStringEqual(a, b spanner.NullString) bool {
@@ -579,9 +587,11 @@ func (h *heartbeats) compareVerdict(
 	// once more. When Go refused as already_terminal and Python accepted
 	// (reverse settlement race), read as of arrival so a terminal committed
 	// between arrival and Go's read reconciles cleanly; otherwise read
-	// strongly. A failed or stopped re-read explains nothing and leaves the
-	// difference intact with reread=failed on its error line.
+	// strongly. A failed, stopped, or panicking re-read explains nothing and
+	// leaves the difference intact with reread=failed on its error line (and a
+	// panic is also counted under reasons.panic).
 	rereadFailed := false
+	rereadPanicked := false
 	if hasRow {
 		jobCtx := job.ctx
 		if jobCtx == nil {
@@ -599,6 +609,7 @@ func (h *heartbeats) compareVerdict(
 		}
 		if readErr != nil {
 			rereadFailed = true
+			rereadPanicked = errors.Is(readErr, errFlightPanic)
 		} else if origFound != freshFound || (freshFound && !settleRowsEqual(origRaw, freshRaw)) {
 			h.cache.forget(authID)
 			var freshRow *edgeheartbeat.Row
@@ -621,7 +632,11 @@ func (h *heartbeats) compareVerdict(
 	}
 
 	h.logDiff(authID, seq, diffClass, verdict, py, job.traceID, rereadFailed)
-	job.req.finish(authID, seq, "differs", diffClass)
+	if rereadPanicked {
+		job.req.finishWithReason(authID, seq, "differs", diffClass, "panic")
+	} else {
+		job.req.finish(authID, seq, "differs", diffClass)
+	}
 }
 
 func compareAccepted(verdict edgeheartbeat.Verdict, py pyHBAnswer) string {

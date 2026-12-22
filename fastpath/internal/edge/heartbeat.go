@@ -1,13 +1,10 @@
 package edge
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"regexp"
 	"slices"
@@ -15,8 +12,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edgeheartbeat"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
@@ -240,6 +235,18 @@ func (c *heartbeatRowCache) forget(id string) {
 	}
 }
 
+func (c *heartbeatRowCache) forgetAll() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.entries)
+	c.head = nil
+	c.tail = nil
+	for id, f := range c.flights {
+		f.invalidated = true
+		delete(c.flights, id)
+	}
+}
+
 func (c *heartbeatRowCache) sweepExpired(now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -311,8 +318,8 @@ type heartbeats struct {
 	answerWait  time.Duration
 	cache       *heartbeatRowCache
 
-	// Lock order for heartbeats: flushMu before mu.
-	// cache.mu and lineMu are independent leaf locks never held across network or store I/O.
+	// Lock order for heartbeats: flushMu before mu, and flushMu before lineMu.
+	// cache.mu and lineMu are leaf locks never held across network or store I/O.
 	flushMu     sync.Mutex
 	flushedLast bool
 
@@ -327,13 +334,31 @@ type heartbeats struct {
 	beforeSlotRelease func()
 	compareDone       func()
 
-	// Difference error lines wait here for the journal, written in order by
-	// one goroutine off the request/comparison goroutines so a slow journal
-	// never blocks heartbeats or prevents last=1 totals at shutdown.
+	// Every line of the heartbeat comparison (difference lines, periodic
+	// minute/totals lines, and the final period and last=1 totals lines) is
+	// written in queued order by one goroutine so last=1 always comes after
+	// every earlier heartbeat line and no heartbeat line comes after it.
 	lineMu      sync.Mutex
 	lineDone    chan struct{}
-	lineQueue   []string
+	finalDone   chan struct{}
+	lineQueue   []heartbeatLine
+	diffQueued  int
 	lineWriting bool
+	skipDiffs   bool
+	finalQueued bool
+}
+
+type heartbeatLineKind uint8
+
+const (
+	heartbeatLineDiff heartbeatLineKind = iota
+	heartbeatLineLog
+	heartbeatLineFinal
+)
+
+type heartbeatLine struct {
+	kind heartbeatLineKind
+	text string
 }
 
 func newHeartbeats(cfg HeartbeatConfig, clock func() time.Time, logf func(string, ...any),
@@ -400,24 +425,22 @@ func (h *heartbeats) beginRequest() *heartbeatReq {
 }
 
 func (r *heartbeatReq) finish(authID string, seq int64, end, diffClass string) {
+	r.finishWithReason(authID, seq, end, diffClass, "")
+}
+
+func (r *heartbeatReq) finishWithReason(authID string, seq int64, end, diffClass, extraReason string) {
 	r.once.Do(func() {
 		if authID == "" {
 			authID = "-"
 		}
-		r.h.recordEnd(end, diffClass)
+		r.h.recordEnd(end, diffClass, extraReason)
 		if r.h.ended != nil {
 			r.h.ended(r.number, authID, seq, end, diffClass)
 		}
 	})
 }
 
-func (h *heartbeats) writeDiffLine(line string) {
-	h.lineMu.Lock()
-	defer h.lineMu.Unlock()
-	if len(h.lineQueue) >= maxHeartbeatLineQueued {
-		return
-	}
-	h.lineQueue = append(h.lineQueue, line)
+func (h *heartbeats) startWriterLocked() {
 	if !h.lineWriting {
 		h.lineWriting = true
 		h.lineDone = make(chan struct{})
@@ -425,33 +448,78 @@ func (h *heartbeats) writeDiffLine(line string) {
 	}
 }
 
+func (h *heartbeats) writeDiffLine(line string) {
+	h.lineMu.Lock()
+	defer h.lineMu.Unlock()
+	if h.finalQueued || h.skipDiffs || h.diffQueued >= maxHeartbeatLineQueued {
+		return
+	}
+	h.lineQueue = append(h.lineQueue, heartbeatLine{kind: heartbeatLineDiff, text: line})
+	h.diffQueued++
+	h.startWriterLocked()
+}
+
+func (h *heartbeats) skipQueuedDiffsLocked() {
+	h.skipDiffs = true
+	if h.diffQueued == 0 {
+		return
+	}
+	kept := h.lineQueue[:0]
+	for _, item := range h.lineQueue {
+		if item.kind != heartbeatLineDiff {
+			kept = append(kept, item)
+		}
+	}
+	for i := len(kept); i < len(h.lineQueue); i++ {
+		h.lineQueue[i] = heartbeatLine{}
+	}
+	h.lineQueue = kept
+	h.diffQueued = 0
+}
+
+func (h *heartbeats) skipQueuedDiffs() {
+	h.lineMu.Lock()
+	h.skipQueuedDiffsLocked()
+	h.lineMu.Unlock()
+}
+
 func (h *heartbeats) writeLines(done chan struct{}) {
 	for {
 		h.lineMu.Lock()
+		for len(h.lineQueue) > 0 && h.skipDiffs && h.lineQueue[0].kind == heartbeatLineDiff {
+			h.lineQueue[0] = heartbeatLine{}
+			h.lineQueue = h.lineQueue[1:]
+			h.diffQueued--
+		}
 		if len(h.lineQueue) == 0 {
+			h.lineQueue = nil
 			h.lineWriting = false
 			close(done)
 			h.lineMu.Unlock()
 			return
 		}
-		line := h.lineQueue[0]
+		item := h.lineQueue[0]
+		h.lineQueue[0] = heartbeatLine{}
 		h.lineQueue = h.lineQueue[1:]
+		if item.kind == heartbeatLineDiff {
+			h.diffQueued--
+		}
 		h.lineMu.Unlock()
-		h.logDiffLine(line)
+		if item.kind == heartbeatLineDiff {
+			h.logDiffLine(item.text)
+		} else {
+			h.logf("%s", item.text)
+		}
 	}
-}
-
-func (h *heartbeats) lineDoneCh() <-chan struct{} {
-	h.lineMu.Lock()
-	defer h.lineMu.Unlock()
-	if !h.lineWriting {
-		return nil
-	}
-	return h.lineDone
 }
 
 func (h *heartbeats) waitLines(ctx context.Context) {
-	done := h.lineDoneCh()
+	h.lineMu.Lock()
+	var done <-chan struct{}
+	if h.lineWriting {
+		done = h.lineDone
+	}
+	h.lineMu.Unlock()
 	if done == nil {
 		return
 	}
@@ -461,7 +529,7 @@ func (h *heartbeats) waitLines(ctx context.Context) {
 	}
 }
 
-func (h *heartbeats) recordEnd(end, diffClass string) {
+func (h *heartbeats) recordEnd(end, diffClass, extraReason string) {
 	head, rest, hasDot := strings.Cut(end, ".")
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -473,12 +541,18 @@ func (h *heartbeats) recordEnd(end, diffClass string) {
 			h.period.diffs[diffClass]++
 		}
 	}
-	if hasDot {
-		if _, exists := h.period.reasons[rest]; !exists && len(h.period.reasons) >= maxHeartbeatReasons {
+	addReason := func(reason string) {
+		if _, exists := h.period.reasons[reason]; !exists && len(h.period.reasons) >= maxHeartbeatReasons {
 			h.period.reasons["other"]++
 		} else {
-			h.period.reasons[rest]++
+			h.period.reasons[reason]++
 		}
+	}
+	if hasDot {
+		addReason(rest)
+	}
+	if extraReason != "" {
+		addReason(extraReason)
 	}
 	word := end
 	if _, exists := h.totals[word]; hasDot && !exists && len(h.totals) >= maxHeartbeatReasons {
@@ -529,9 +603,12 @@ func (h *heartbeats) run(ctx context.Context) {
 }
 
 // WaitHeartbeats waits for every heartbeat comparison that arrived to end and
-// every in-flight row read to unwind, then writes the final period and last=1
-// totals and drains queued difference lines under ctx so a wedged output sink
-// cannot block shutdown past the bound.
+// every in-flight row read to unwind, then queues the final period and last=1
+// totals lines behind everything already queued on the single line writer and
+// waits for the writer to finish. If ctx ends before the writer drains queued
+// difference lines, those queued difference lines are skipped (their counts are
+// already in the totals) and WaitHeartbeats waits for the final two lines to be
+// written with no other bound.
 // Called at shutdown after handlers and Run have returned, before the store closes.
 func (e *Edge) WaitHeartbeats(ctx context.Context) {
 	if h := e.heartbeats; h != nil {
@@ -540,22 +617,31 @@ func (e *Edge) WaitHeartbeats(ctx context.Context) {
 		}
 		h.inflight.Wait()
 		h.readWG.Wait()
-		flushDone := h.flushAsync(true)
-		h.waitLines(ctx)
-		if flushDone != nil {
-			select {
-			case <-flushDone:
-			case <-ctx.Done():
-			}
+		done := h.enqueueFlush(true, ctx.Err() != nil)
+		if done == nil {
+			return
+		}
+		if ctx.Err() != nil {
+			<-done
+			return
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			h.skipQueuedDiffs()
+			<-done
 		}
 	}
 }
 
-func (h *heartbeats) snapshotFlush(last bool) (periodLine, totalLine string, ok bool) {
+func (h *heartbeats) enqueueFlush(last, skipDiffs bool) <-chan struct{} {
 	h.flushMu.Lock()
 	defer h.flushMu.Unlock()
 	if h.flushedLast {
-		return "", "", false
+		h.lineMu.Lock()
+		done := h.finalDone
+		h.lineMu.Unlock()
+		return done
 	}
 	h.mu.Lock()
 	p := h.period
@@ -564,38 +650,41 @@ func (h *heartbeats) snapshotFlush(last bool) (periodLine, totalLine string, ok 
 	totals := jsonOf(h.totals)
 	h.mu.Unlock()
 	ended := 0
+	kind := heartbeatLineLog
 	if last {
 		ended = 1
+		kind = heartbeatLineFinal
 		h.flushedLast = true
 	}
-	periodLine = fmt.Sprintf("fastpath edge heartbeats: arrived=%d ends=%s diffs=%s reasons=%s",
+	periodLine := fmt.Sprintf("fastpath edge heartbeats: arrived=%d ends=%s diffs=%s reasons=%s",
 		p.arrived, jsonOf(p.ends), jsonOf(p.diffs), jsonOf(p.reasons))
-	totalLine = fmt.Sprintf(heartbeatsTotalPrefix+"process=%s last=%d at_ms=%d totals=%s held_back={}",
+	totalLine := fmt.Sprintf(heartbeatsTotalPrefix+"process=%s last=%d at_ms=%d totals=%s held_back={}",
 		h.process, ended, at, totals)
-	return periodLine, totalLine, true
+
+	h.lineMu.Lock()
+	defer h.lineMu.Unlock()
+	if !last && h.finalQueued {
+		return h.finalDone
+	}
+	if last {
+		h.finalQueued = true
+		if skipDiffs {
+			h.skipQueuedDiffsLocked()
+		}
+	}
+	h.lineQueue = append(h.lineQueue,
+		heartbeatLine{kind: kind, text: periodLine},
+		heartbeatLine{kind: kind, text: totalLine},
+	)
+	h.startWriterLocked()
+	if last {
+		h.finalDone = h.lineDone
+	}
+	return h.lineDone
 }
 
 func (h *heartbeats) flush(last bool) {
-	periodLine, totalLine, ok := h.snapshotFlush(last)
-	if !ok {
-		return
-	}
-	h.logf("%s", periodLine)
-	h.logf("%s", totalLine)
-}
-
-func (h *heartbeats) flushAsync(last bool) <-chan struct{} {
-	periodLine, totalLine, ok := h.snapshotFlush(last)
-	if !ok {
-		return nil
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		h.logf("%s", periodLine)
-		h.logf("%s", totalLine)
-	}()
-	return done
+	h.enqueueFlush(last, false)
 }
 
 // cloudTraceID extracts the 32-hex lowercase Cloud Trace id as Python's
@@ -713,17 +802,9 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request) bool {
 		busy := &heartbeatBusy{}
 		ctx := context.WithValue(r.Context(), verdictKey{}, proxyVerdict)
 		ctx = context.WithValue(ctx, heartbeatBusyKey{}, busy)
-		out := r.Clone(ctx)
-		if r.Body != nil && r.Body != http.NoBody {
-			scanner := newBusyAuthIDScanner(r.Body)
-			busy.scanner = scanner
-			out.Body = scanner
-		}
-		e.proxy.ServeHTTP(w, out)
-		if busy.status.Load() != http.StatusOK {
-			if id := busy.authID(); id != "" {
-				h.cache.forget(id)
-			}
+		e.proxy.ServeHTTP(w, r.WithContext(ctx))
+		if !busy.observed.Load() {
+			h.cache.forgetAll()
 		}
 		return true
 	}
@@ -815,282 +896,23 @@ func (e *Edge) handleHeartbeat(w http.ResponseWriter, r *http.Request) bool {
 
 type heartbeatBusyKey struct{}
 
+// heartbeatBusy is a heartbeat passed to Python with no comparison slot free.
+// The edge reads nothing of its body. Python's status alone is observed.
 type heartbeatBusy struct {
-	scanner *busyAuthIDScanner
-	status  atomic.Int32
+	observed atomic.Bool
 }
 
-func (b *heartbeatBusy) authID() string {
-	if b == nil || b.scanner == nil {
-		return ""
-	}
-	return b.scanner.authID()
-}
-
-// observeBusyStatus inspects Python's response status on the busy path without
-// reading or buffering the response body. Any non-accept status drops the
-// authorization's row from the cache.
+// observeBusyStatus takes Python's status for a heartbeat on the busy path,
+// without reading or buffering the response body. Any answer that is not an
+// accept drops every cached row and invalidates every read in progress: the
+// edge did not read which authorization the heartbeat names, and the cache
+// only saves reads, which the comparison slots bound.
 func (h *heartbeats) observeBusyStatus(status int, b *heartbeatBusy) {
 	if b == nil {
 		return
 	}
-	b.status.Store(int32(status))
+	b.observed.Store(true)
 	if status != http.StatusOK {
-		if id := b.authID(); id != "" {
-			h.cache.forget(id)
-		}
-	}
-}
-
-const (
-	busyMaxKeyBytes   = 256
-	busyMaxValueBytes = 2048
-	busyMaxIDRunes    = 128
-)
-
-type busyScanState uint8
-
-const (
-	busyScanStart busyScanState = iota
-	busyScanExpectKey
-	busyScanKey
-	busyScanAfterKey
-	busyScanBeforeVal
-	busyScanAuthVal
-	busyScanSkipString
-	busyScanSkipPrim
-	busyScanSkipNested
-	busyScanAfterVal
-	busyScanDone
-)
-
-// busyAuthIDScanner streams r.Body through to the proxy untouched while
-// extracting the top-level JSON "authorization_id" string in O(1) memory,
-// without buffering the request body.
-type busyAuthIDScanner struct {
-	rc io.ReadCloser
-
-	mu        sync.Mutex
-	foundID   string
-	state     busyScanState
-	depth     int
-	inStr     bool
-	escaped   bool
-	isAuthKey bool
-	keyOver   bool
-	keyBuf    []byte
-	valBuf    []byte
-}
-
-func newBusyAuthIDScanner(rc io.ReadCloser) *busyAuthIDScanner {
-	return &busyAuthIDScanner{rc: rc}
-}
-
-func (s *busyAuthIDScanner) Read(p []byte) (int, error) {
-	n, err := s.rc.Read(p)
-	if n > 0 {
-		s.feed(p[:n])
-	}
-	return n, err
-}
-
-func (s *busyAuthIDScanner) Close() error {
-	return s.rc.Close()
-}
-
-func (s *busyAuthIDScanner) authID() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.foundID
-}
-
-func isJSONSpace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
-}
-
-func (s *busyAuthIDScanner) feed(p []byte) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.state == busyScanDone {
-		return
-	}
-	for _, b := range p {
-		switch s.state {
-		case busyScanStart:
-			if isJSONSpace(b) {
-				continue
-			}
-			if b == '{' {
-				s.depth = 1
-				s.state = busyScanExpectKey
-			} else {
-				s.state = busyScanDone
-				return
-			}
-		case busyScanExpectKey:
-			if isJSONSpace(b) {
-				continue
-			}
-			if b == '"' {
-				s.keyBuf = append(s.keyBuf[:0], '"')
-				s.keyOver = false
-				s.escaped = false
-				s.state = busyScanKey
-			} else {
-				s.state = busyScanDone
-				return
-			}
-		case busyScanKey:
-			if !s.keyOver {
-				if len(s.keyBuf) < busyMaxKeyBytes {
-					s.keyBuf = append(s.keyBuf, b)
-				} else {
-					s.keyOver = true
-				}
-			}
-			if s.escaped {
-				s.escaped = false
-				continue
-			}
-			if b == '\\' {
-				s.escaped = true
-				continue
-			}
-			if b == '"' {
-				s.isAuthKey = false
-				if !s.keyOver {
-					if string(s.keyBuf) == `"authorization_id"` {
-						s.isAuthKey = true
-					} else if bytes.IndexByte(s.keyBuf, '\\') >= 0 {
-						var k string
-						if json.Unmarshal(s.keyBuf, &k) == nil && k == "authorization_id" {
-							s.isAuthKey = true
-						}
-					}
-				}
-				s.state = busyScanAfterKey
-			}
-		case busyScanAfterKey:
-			if isJSONSpace(b) {
-				continue
-			}
-			if b == ':' {
-				s.state = busyScanBeforeVal
-			} else {
-				s.state = busyScanDone
-				return
-			}
-		case busyScanBeforeVal:
-			if isJSONSpace(b) {
-				continue
-			}
-			switch b {
-			case '"':
-				s.escaped = false
-				if s.isAuthKey {
-					s.valBuf = append(s.valBuf[:0], '"')
-					s.state = busyScanAuthVal
-				} else {
-					s.state = busyScanSkipString
-				}
-			case '{', '[':
-				s.depth = 2
-				s.inStr = false
-				s.escaped = false
-				s.state = busyScanSkipNested
-			case '}', ',':
-				s.state = busyScanDone
-				return
-			default:
-				s.state = busyScanSkipPrim
-			}
-		case busyScanAuthVal:
-			if len(s.valBuf) >= busyMaxValueBytes {
-				s.valBuf = nil
-				s.state = busyScanDone
-				return
-			}
-			s.valBuf = append(s.valBuf, b)
-			if s.escaped {
-				s.escaped = false
-				continue
-			}
-			if b == '\\' {
-				s.escaped = true
-				continue
-			}
-			if b == '"' {
-				var raw string
-				if json.Unmarshal(s.valBuf, &raw) == nil {
-					trimmed := strings.TrimFunc(raw, unicode.IsSpace)
-					if trimmed != "" && utf8.RuneCountInString(trimmed) <= busyMaxIDRunes {
-						s.foundID = trimmed
-					}
-				}
-				s.valBuf = nil
-				s.keyBuf = nil
-				s.state = busyScanDone
-				return
-			}
-		case busyScanSkipString:
-			if s.escaped {
-				s.escaped = false
-				continue
-			}
-			if b == '\\' {
-				s.escaped = true
-				continue
-			}
-			if b == '"' {
-				s.state = busyScanAfterVal
-			}
-		case busyScanSkipPrim:
-			if b == ',' {
-				s.state = busyScanExpectKey
-			} else if b == '}' {
-				s.state = busyScanDone
-				return
-			} else if isJSONSpace(b) {
-				s.state = busyScanAfterVal
-			}
-		case busyScanSkipNested:
-			if s.inStr {
-				if s.escaped {
-					s.escaped = false
-					continue
-				}
-				if b == '\\' {
-					s.escaped = true
-					continue
-				}
-				if b == '"' {
-					s.inStr = false
-				}
-				continue
-			}
-			switch b {
-			case '"':
-				s.inStr = true
-			case '{', '[':
-				s.depth++
-			case '}', ']':
-				s.depth--
-				if s.depth == 1 {
-					s.state = busyScanAfterVal
-				}
-			}
-		case busyScanAfterVal:
-			if isJSONSpace(b) {
-				continue
-			}
-			if b == ',' {
-				s.state = busyScanExpectKey
-			} else {
-				s.state = busyScanDone
-				return
-			}
-		case busyScanDone:
-			return
-		}
+		h.cache.forgetAll()
 	}
 }

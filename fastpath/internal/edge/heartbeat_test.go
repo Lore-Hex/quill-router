@@ -2862,7 +2862,7 @@ func TestHeartbeatNoPerHeartbeatLinesAndBoundedShutdown(t *testing.T) {
 		})
 	})
 
-	t.Run("bounded_queue_and_shutdown_writes_last_1_despite_wedged_journal", func(t *testing.T) {
+	t.Run("bounded_queue_caps_diff_lines_without_blocking_and_writes_last_1_after", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			journalEntered := make(chan struct{})
 			unblockJournal := make(chan struct{})
@@ -2890,11 +2890,15 @@ func TestHeartbeatNoPerHeartbeatLinesAndBoundedShutdown(t *testing.T) {
 				h.edge.heartbeats.writeDiffLine("fastpath.heartbeat_differs overflow")
 			}
 
-			// Shutdown wait bounded by ctx returns promptly and STILL writes last=1!
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			h.edge.WaitHeartbeats(shutdownCtx)
+			// Release the paused writer so queued lines drain up to the cap,
+			// then WaitHeartbeats writes last=1 after every queued diff line.
+			close(unblockJournal)
+			h.edge.WaitHeartbeats(context.Background())
 
+			if got := int(written.Load()); got != maxHeartbeatLineQueued+1 {
+				t.Fatalf("written diff lines = %d, want %d (1 in flight + %d queued cap)",
+					got, maxHeartbeatLineQueued+1, maxHeartbeatLineQueued)
+			}
 			h.logs.mu.Lock()
 			hasLast1 := false
 			for _, l := range h.logs.lines {
@@ -2904,14 +2908,7 @@ func TestHeartbeatNoPerHeartbeatLinesAndBoundedShutdown(t *testing.T) {
 			}
 			h.logs.mu.Unlock()
 			if !hasLast1 {
-				t.Fatalf("WaitHeartbeats did not write last=1 totals when journal wedged: %v", h.logs.lines)
-			}
-
-			close(unblockJournal)
-			h.edge.heartbeats.waitLines(context.Background())
-			if got := int(written.Load()); got != maxHeartbeatLineQueued+1 {
-				t.Fatalf("written diff lines = %d, want %d (1 in flight + %d queued cap)",
-					got, maxHeartbeatLineQueued+1, maxHeartbeatLineQueued)
+				t.Fatalf("WaitHeartbeats did not write last=1 totals: %v", h.logs.lines)
 			}
 		})
 	})
@@ -3234,6 +3231,129 @@ func TestHeartbeatFailedRereadKeepsDifference(t *testing.T) {
 			diffs := h.diffLines()
 			if len(diffs) != 1 || !strings.Contains(diffs[0], "what=refuse_vs_accept") || !strings.Contains(diffs[0], " reread=failed") {
 				t.Fatalf("diff lines = %v, want what=refuse_vs_accept and reread=failed", diffs)
+			}
+		})
+	})
+}
+
+// TestHeartbeatRereadPanicKeepsDifferenceAndCountsPanic holds Part 2 Decision 4:
+// a panic in the second row read or in ReadSettleRowAt is recovered where that
+// read is made, keeps the observed difference with reread=failed on its error
+// line, and counts the panic under reasons.panic while keeping arrived/ends/totals
+// consistent.
+func TestHeartbeatRereadPanicKeepsDifferenceAndCountsPanic(t *testing.T) {
+	acceptVec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	openRow := acceptVec.Row.toSettleRow(t)
+	settledVec := heartbeatVectorNamed(t, "refuse_settled_row")
+	settledRow := cloneSettledVectorRowWithID(t, settledVec.Row.toSettleRow(t), openRow.AuthorizationID)
+	okBody := pythonAcceptBody(acceptVec.Expect.Seq, acceptVec.Expect.CapMicro, acceptVec.Expect.RunningMicro.String())
+	wrongBody := pythonAcceptBody(acceptVec.Expect.Seq, acceptVec.Expect.CapMicro, "151")
+
+	t.Run("second_read_panic_keeps_diff_and_counts_panic", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{})
+			var reads atomic.Int32
+			h.rows.hook = func(_ context.Context, _ string) (store.SettleRow, bool, error) {
+				if reads.Add(1) == 1 {
+					return openRow, true, nil
+				}
+				panic("boom in reconciliation reread")
+			}
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(wrongBody))
+			})
+
+			rec := h.sendSigned(acceptVec.RequestBody)
+			if rec.Code != http.StatusOK || rec.Body.String() != wrongBody {
+				t.Fatalf("reread panic disturbed python answer: %d %q", rec.Code, rec.Body.String())
+			}
+			ev := h.waitEnd()
+			if ev.end != "differs" || ev.diffClass != hbDiffRunningMicro {
+				t.Fatalf("second read panic: got %+v, want differs/%s", ev, hbDiffRunningMicro)
+			}
+			h.edge.WaitHeartbeats(context.Background())
+
+			diffs := h.diffLines()
+			if len(diffs) != 1 || !strings.Contains(diffs[0], "what=running_micro") || !strings.Contains(diffs[0], " reread=failed") {
+				t.Fatalf("diff lines = %v, want what=running_micro and reread=failed", diffs)
+			}
+			lines := parsedLines(t, h.logs)
+			if len(lines) != 1 {
+				t.Fatalf("expected 1 heartbeat minute line, got %d: %+v", len(lines), lines)
+			}
+			m := lines[0]
+			if m.Counts["arrived"] != 1 ||
+				!maps.Equal(m.ByName["ends"], map[string]int64{"differs": 1}) ||
+				!maps.Equal(m.ByName["diffs"], map[string]int64{hbDiffRunningMicro: 1}) ||
+				!maps.Equal(m.ByName["reasons"], map[string]int64{"panic": 1}) {
+				t.Fatalf("minute line mismatch after second read panic: %+v", m)
+			}
+			h.logs.mu.Lock()
+			gotLogs := append([]string(nil), h.logs.lines...)
+			h.logs.mu.Unlock()
+			foundTotal := false
+			for _, l := range gotLogs {
+				if strings.HasPrefix(l, heartbeatsTotalPrefix) &&
+					strings.Contains(l, " last=1 ") &&
+					strings.Contains(l, `totals={"arrived":1,"differs":1}`) {
+					foundTotal = true
+				}
+			}
+			if !foundTotal {
+				t.Fatalf("missing last=1 totals with arrived=1 differs=1 in %v", gotLogs)
+			}
+		})
+	})
+
+	t.Run("read_at_arrival_panic_keeps_diff_and_counts_panic", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{})
+			h.rows.by[openRow.AuthorizationID] = settledRow
+			h.rows.hookAt = func(_ context.Context, _ string, _ time.Time) (store.SettleRow, bool, error) {
+				panic("boom in ReadSettleRowAt")
+			}
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(okBody))
+			})
+
+			rec := h.sendSigned(acceptVec.RequestBody)
+			if rec.Code != http.StatusOK || rec.Body.String() != okBody {
+				t.Fatalf("ReadSettleRowAt panic disturbed python answer: %d %q", rec.Code, rec.Body.String())
+			}
+			ev := h.waitEnd()
+			if ev.end != "differs" || ev.diffClass != hbDiffRefuseVsAccept {
+				t.Fatalf("ReadSettleRowAt panic: got %+v, want differs/%s", ev, hbDiffRefuseVsAccept)
+			}
+			h.edge.WaitHeartbeats(context.Background())
+
+			diffs := h.diffLines()
+			if len(diffs) != 1 || !strings.Contains(diffs[0], "what=refuse_vs_accept") || !strings.Contains(diffs[0], " reread=failed") {
+				t.Fatalf("diff lines = %v, want what=refuse_vs_accept and reread=failed", diffs)
+			}
+			lines := parsedLines(t, h.logs)
+			if len(lines) != 1 {
+				t.Fatalf("expected 1 heartbeat minute line, got %d: %+v", len(lines), lines)
+			}
+			m := lines[0]
+			if m.Counts["arrived"] != 1 ||
+				!maps.Equal(m.ByName["ends"], map[string]int64{"differs": 1}) ||
+				!maps.Equal(m.ByName["diffs"], map[string]int64{hbDiffRefuseVsAccept: 1}) ||
+				!maps.Equal(m.ByName["reasons"], map[string]int64{"panic": 1}) {
+				t.Fatalf("minute line mismatch after ReadSettleRowAt panic: %+v", m)
+			}
+			h.logs.mu.Lock()
+			gotLogs := append([]string(nil), h.logs.lines...)
+			h.logs.mu.Unlock()
+			foundTotal := false
+			for _, l := range gotLogs {
+				if strings.HasPrefix(l, heartbeatsTotalPrefix) &&
+					strings.Contains(l, " last=1 ") &&
+					strings.Contains(l, `totals={"arrived":1,"differs":1}`) {
+					foundTotal = true
+				}
+			}
+			if !foundTotal {
+				t.Fatalf("missing last=1 totals with arrived=1 differs=1 in %v", gotLogs)
 			}
 		})
 	})
@@ -3659,6 +3779,149 @@ func TestHeartbeatBusyPathDropsCacheOnNonAccept(t *testing.T) {
 	})
 }
 
+// TestHeartbeatBusyNonAcceptDropsEveryRow holds the busy path: the edge reads
+// nothing of a heartbeat it has no slot for, so an answer from Python that is
+// not an accept drops every cached row and invalidates every read in progress,
+// whatever the body says and however it is sent.
+func TestHeartbeatBusyNonAcceptDropsEveryRow(t *testing.T) {
+	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
+	baseRow := vec.Row.toSettleRow(t)
+	rowA := cloneVectorRowWithID(t, baseRow, "gwa-busy-a")
+	rowB := cloneVectorRowWithID(t, baseRow, "gwa-busy-b")
+	rowC := cloneVectorRowWithID(t, baseRow, "gwa-busy-c")
+	settledC := cloneSettledVectorRowWithID(t, heartbeatVectorNamed(t, "refuse_settled_row").Row.toSettleRow(t), rowC.AuthorizationID)
+	bodyA := cloneVectorBodyWithID(vec.RequestBody, baseRow.AuthorizationID, rowA.AuthorizationID, 1)
+	bodyB := cloneVectorBodyWithID(vec.RequestBody, baseRow.AuthorizationID, rowB.AuthorizationID, 1)
+	bodyC := cloneVectorBodyWithID(vec.RequestBody, baseRow.AuthorizationID, rowC.AuthorizationID, 1)
+	okBody := pythonAcceptBody(vec.Expect.Seq, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+
+	runForgetAllCase := func(t *testing.T, body string, chunked bool) {
+		bubble.Test(t, func(t *testing.T) {
+			h := newHeartbeatHarness(t, hbOpts{atOnce: 2})
+			h.rows.by[rowA.AuthorizationID] = rowA
+			h.rows.by[rowB.AuthorizationID] = rowB
+			h.rows.by[rowC.AuthorizationID] = rowC
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(okBody))
+			})
+
+			// Warm rows A and B.
+			h.sendSigned(bodyA)
+			if ev := h.waitEnd(); ev.end != "same" {
+				t.Fatalf("warm A: %+v", ev)
+			}
+			h.sendSigned(bodyB)
+			if ev := h.waitEnd(); ev.end != "same" {
+				t.Fatalf("warm B: %+v", ev)
+			}
+			h.waitInflight()
+			if h.edge.heartbeats.cache.len() != 2 {
+				t.Fatalf("cache len = %d, want 2", h.edge.heartbeats.cache.len())
+			}
+
+			// Start an in-flight read on row C (occupying slot 1 of 2), paused in hook.
+			flight1Entered := make(chan struct{})
+			releaseFlight1 := make(chan struct{})
+			flight2Started := make(chan struct{})
+			var readsC atomic.Int32
+			h.rows.hook = func(_ context.Context, id string) (store.SettleRow, bool, error) {
+				if id != rowC.AuthorizationID {
+					return h.rows.by[id], true, nil
+				}
+				if readsC.Add(1) == 1 {
+					close(flight1Entered)
+					<-releaseFlight1
+					return rowC, true, nil
+				}
+				close(flight2Started)
+				return settledC, true, nil
+			}
+			doneC1 := make(chan struct{})
+			go func() {
+				defer close(doneC1)
+				h.sendSigned(bodyC)
+			}()
+			<-flight1Entered
+
+			// Occupy slot 2 so the edge is now busy.
+			sl := h.edge.heartbeats.acquireSlot()
+			if sl == nil {
+				t.Fatal("expected second slot to be free")
+			}
+
+			// Send the busy request; upstream returns 409.
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				w.Header().Set(heartbeatRefusalByHeader, "owner")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(pythonRefusalBody(http.StatusConflict, edgeheartbeat.ReasonAlreadyTerminal)))
+			})
+			var req *http.Request
+			if chunked {
+				req = httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, &oneByteReader{data: []byte(body)})
+				req.ContentLength = -1
+			} else {
+				req = httptest.NewRequest(http.MethodPost, "http://edge.internal"+heartbeatPath, strings.NewReader(body))
+			}
+			req.Header.Set(TokenHeader, hbTestToken)
+			req.Header.Set("Content-Type", "application/json")
+			h.edge.ServeHTTP(httptest.NewRecorder(), req)
+			if ev := h.waitEnd(); ev.end != "failed.busy" {
+				t.Fatalf("busy: %+v", ev)
+			}
+
+			// Every cached row (A and B) must have been dropped.
+			if got := h.edge.heartbeats.cache.len(); got != 0 {
+				t.Fatalf("cache len after busy non-accept = %d, want 0", got)
+			}
+
+			// Release slot 2: a fresh request for C must start flight 2 immediately
+			// instead of joining flight 1, proving flight 1 was invalidated.
+			sl.release()
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				w.Header().Set(heartbeatRefusalByHeader, "python")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(pythonRefusalBody(http.StatusConflict, edgeheartbeat.ReasonAlreadyTerminal)))
+			})
+			doneC2 := make(chan struct{})
+			go func() {
+				defer close(doneC2)
+				h.sendSigned(bodyC)
+			}()
+			<-flight2Started
+			<-doneC2
+			if ev := h.waitEnd(); ev.end != "same" {
+				t.Fatalf("C2 after flight invalidation: %+v, want same", ev)
+			}
+
+			// Now release flight 1: it must NOT insert stale rowC into the cache.
+			close(releaseFlight1)
+			<-doneC1
+			_ = h.waitEnd()
+			h.waitInflight()
+			if got := h.edge.heartbeats.cache.len(); got != 0 {
+				t.Fatalf("invalidated flight repopulated cache: len=%d", got)
+			}
+		})
+	}
+
+	paddedA := strings.Replace(bodyA, `"`+rowA.AuthorizationID+`"`, `"`+strings.Repeat(" ", 2048)+rowA.AuthorizationID+`"`, 1)
+	for _, tc := range []struct {
+		name    string
+		body    string
+		chunked bool
+	}{
+		{"a_well_formed_body", bodyA, false},
+		{"the_id_after_2048_spaces", paddedA, true},
+		{"the_key_twice", `{"authorization_id":"gwa-decoy","authorization_id":"` + rowA.AuthorizationID + `","seq":1,"stream":true}`, false},
+		{"a_body_cut_short", `{"authorization_id":"` + rowA.AuthorizationID + `","seq":1`, true},
+		{"no_id", `{"seq":1,"stream":true}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runForgetAllCase(t, tc.body, tc.chunked)
+		})
+	}
+}
+
 // TestHeartbeatSlotAvailabilityWaitsForCompareExit holds Part 2 Decision 7:
 // receiving the end event inside finish happens before the deferred slot
 // release, so a test must wait for the comparison goroutine to finish before
@@ -3708,66 +3971,267 @@ func TestHeartbeatSlotAvailabilityWaitsForCompareExit(t *testing.T) {
 	})
 }
 
-type edgeWedgedSink struct {
-	sem     chan struct{}
-	entered chan struct{}
-	unblock chan struct{}
-	once    sync.Once
+type steppedHeartbeatSink struct {
+	entering chan string
+	proceed  chan struct{}
+	mu       sync.Mutex
+	lines    []string
 }
 
-func newEdgeWedgedSink() *edgeWedgedSink {
-	return &edgeWedgedSink{
-		sem:     make(chan struct{}, 1),
-		entered: make(chan struct{}),
-		unblock: make(chan struct{}),
+func newSteppedHeartbeatSink() *steppedHeartbeatSink {
+	return &steppedHeartbeatSink{
+		entering: make(chan string),
+		proceed:  make(chan struct{}),
 	}
 }
 
-func (s *edgeWedgedSink) writeLine(_ string) {
-	s.sem <- struct{}{}
-	defer func() { <-s.sem }()
-	s.once.Do(func() { close(s.entered) })
-	<-s.unblock
+func (s *steppedHeartbeatSink) writeLine(line string) {
+	s.entering <- line
+	<-s.proceed
+	s.mu.Lock()
+	s.lines = append(s.lines, line)
+	s.mu.Unlock()
 }
 
-// TestEdgeShutdownBoundedWithSharedWedgedSink verifies WaitEdgeShutdown bounds
-// heartbeat diff lines, settle flush, and totals together under one bound when
-// all of them write to one shared sink that never returns.
-func TestEdgeShutdownBoundedWithSharedWedgedSink(t *testing.T) {
+func (s *steppedHeartbeatSink) snapshot() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.lines...)
+}
+
+// TestHeartbeatShutdownOrderAndCtxSkip holds Part 2 Decision 2: every line of
+// the heartbeat comparison, including the final period and last=1 totals lines,
+// goes through one writer goroutine in queued order; an already-ended ctx on a
+// healthy sink still writes the final period and last=1 totals; and ctx ending
+// while difference lines are queued skips those remaining difference lines and
+// writes the final period and last=1 totals next with their counts whole.
+func TestHeartbeatShutdownOrderAndCtxSkip(t *testing.T) {
 	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
 	row := vec.Row.toSettleRow(t)
-	bubble.Test(t, func(t *testing.T) {
-		sink := newEdgeWedgedSink()
-		h := newHeartbeatHarness(t, hbOpts{
-			logDiff: sink.writeLine,
-		})
-		// Route heartbeat ordinary logf (totals) to the exact same wedged sink.
-		h.edge.heartbeats.logf = func(format string, args ...any) {
-			sink.writeLine(fmt.Sprintf(format, args...))
-		}
-		h.rows.by[row.AuthorizationID] = row
-		h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
-			_, _ = w.Write([]byte(pythonAcceptBody(1, vec.Expect.CapMicro, "999999")))
-		})
-		h.sendSigned(vec.RequestBody)
-		if ev := h.waitEnd(); ev.end != "differs" {
-			t.Fatalf("got %+v, want differs", ev)
-		}
-		h.waitInflight()
-		<-sink.entered
+	okBody := pythonAcceptBody(vec.Expect.Seq, vec.Expect.CapMicro, vec.Expect.RunningMicro.String())
+	diffBody := pythonAcceptBody(vec.Expect.Seq, vec.Expect.CapMicro, "999999")
 
-		began := time.Now()
-		bound := 3 * time.Second
-		writeCtx, cancelWrite := context.WithTimeout(context.Background(), bound)
-		defer cancelWrite()
-		retryCtx, cancelRetry := context.WithTimeout(writeCtx, 2*time.Second)
-		defer cancelRetry()
-		h.edge.WaitEdgeShutdown(retryCtx, writeCtx)
-		elapsed := time.Since(began)
-		if elapsed != bound {
-			t.Fatalf("WaitEdgeShutdown took %v, want %v", elapsed, bound)
-		}
-		close(sink.unblock)
-		synctest.Wait()
+	t.Run("last_1_is_last_after_every_diff_with_stepped_sink", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			sink := newSteppedHeartbeatSink()
+			h := newHeartbeatHarness(t, hbOpts{
+				logDiff: func(line string) { sink.writeLine("<3>" + line) },
+			})
+			h.edge.heartbeats.logf = func(format string, args ...any) {
+				sink.writeLine(fmt.Sprintf(format, args...))
+			}
+			h.rows.by[row.AuthorizationID] = row
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(diffBody))
+			})
+
+			// Send 3 differing heartbeats; pause diff #1 inside the stepped sink
+			// so diffs #2 and #3 queue behind it before shutdown starts.
+			h.sendSigned(vec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "differs" {
+				t.Fatalf("req 1: got %+v", ev)
+			}
+			got1 := <-sink.entering
+			if !strings.HasPrefix(got1, hbDiffPref) {
+				t.Fatalf("line 1 = %q, want heartbeat diff", got1)
+			}
+			for i := 2; i <= 3; i++ {
+				h.sendSigned(vec.RequestBody)
+				if ev := h.waitEnd(); ev.end != "differs" {
+					t.Fatalf("req %d: got %+v", i, ev)
+				}
+			}
+			h.waitInflight()
+
+			waitDone := make(chan struct{})
+			go func() {
+				defer close(waitDone)
+				h.edge.WaitHeartbeats(context.Background())
+			}()
+			synctest.Wait()
+
+			select {
+			case <-waitDone:
+				t.Fatal("WaitHeartbeats returned before stepped sink wrote last=1")
+			default:
+			}
+
+			// Step diff #1 -> diff #2 -> diff #3 -> period -> last=1 totals.
+			sink.proceed <- struct{}{}
+			got2 := <-sink.entering
+			if !strings.HasPrefix(got2, hbDiffPref) {
+				t.Fatalf("line 2 = %q, want heartbeat diff before totals", got2)
+			}
+			sink.proceed <- struct{}{}
+			got3 := <-sink.entering
+			if !strings.HasPrefix(got3, hbDiffPref) {
+				t.Fatalf("line 3 = %q, want heartbeat diff before totals", got3)
+			}
+			sink.proceed <- struct{}{}
+			got4 := <-sink.entering
+			if !strings.HasPrefix(got4, "fastpath edge heartbeats: ") {
+				t.Fatalf("line 4 = %q, want final period line", got4)
+			}
+			sink.proceed <- struct{}{}
+			got5 := <-sink.entering
+			if !strings.HasPrefix(got5, heartbeatsTotalPrefix) ||
+				!strings.Contains(got5, " last=1 ") ||
+				!strings.Contains(got5, `totals={"arrived":3,"differs":3}`) {
+				t.Fatalf("line 5 = %q, want last=1 totals with arrived=3 differs=3", got5)
+			}
+			select {
+			case <-waitDone:
+				t.Fatal("WaitHeartbeats returned before last=1 write finished")
+			default:
+			}
+			sink.proceed <- struct{}{}
+			<-waitDone
+
+			// No further lines may be written after last=1, even if flush or writeDiffLine is called.
+			h.edge.heartbeats.writeDiffLine("fastpath.heartbeat_differs late")
+			h.edge.heartbeats.flush(true)
+			synctest.Wait()
+
+			lines := sink.snapshot()
+			if len(lines) != 5 {
+				t.Fatalf("wrote %d lines, want 5: %v", len(lines), lines)
+			}
+			if !strings.Contains(lines[4], " last=1 ") {
+				t.Fatalf("last line is not last=1: %v", lines)
+			}
+		})
+	})
+
+	t.Run("ctx_already_ended_still_writes_final_period_and_totals_on_healthy_sink", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			sink := newSteppedHeartbeatSink()
+			h := newHeartbeatHarness(t, hbOpts{
+				logDiff: func(line string) { sink.writeLine("<3>" + line) },
+			})
+			h.edge.heartbeats.logf = func(format string, args ...any) {
+				sink.writeLine(fmt.Sprintf(format, args...))
+			}
+			h.rows.by[row.AuthorizationID] = row
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(okBody))
+			})
+			h.sendSigned(vec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "same" {
+				t.Fatalf("got %+v, want same", ev)
+			}
+			h.waitInflight()
+
+			endedCtx, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			waitDone := make(chan struct{})
+			go func() {
+				defer close(waitDone)
+				h.edge.WaitHeartbeats(endedCtx)
+			}()
+
+			gotPeriod := <-sink.entering
+			if !strings.HasPrefix(gotPeriod, "fastpath edge heartbeats: arrived=1 ") {
+				t.Fatalf("line 1 = %q, want final period line", gotPeriod)
+			}
+			select {
+			case <-waitDone:
+				t.Fatal("WaitHeartbeats returned on expired ctx before period line finished")
+			default:
+			}
+			sink.proceed <- struct{}{}
+
+			gotTotal := <-sink.entering
+			if !strings.HasPrefix(gotTotal, heartbeatsTotalPrefix) ||
+				!strings.Contains(gotTotal, " last=1 ") ||
+				!strings.Contains(gotTotal, `totals={"arrived":1,"same":1}`) {
+				t.Fatalf("line 2 = %q, want last=1 totals with arrived=1 same=1", gotTotal)
+			}
+			select {
+			case <-waitDone:
+				t.Fatal("WaitHeartbeats returned on expired ctx before last=1 finished")
+			default:
+			}
+			sink.proceed <- struct{}{}
+			<-waitDone
+
+			if lines := sink.snapshot(); len(lines) != 2 {
+				t.Fatalf("wrote %d lines, want 2: %v", len(lines), lines)
+			}
+		})
+	})
+
+	t.Run("ctx_ends_while_diffs_queued_skips_queued_diffs_and_writes_whole_totals", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			sink := newSteppedHeartbeatSink()
+			h := newHeartbeatHarness(t, hbOpts{
+				logDiff: func(line string) { sink.writeLine("<3>" + line) },
+			})
+			h.edge.heartbeats.logf = func(format string, args ...any) {
+				sink.writeLine(fmt.Sprintf(format, args...))
+			}
+			h.rows.by[row.AuthorizationID] = row
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(diffBody))
+			})
+
+			// 4 differing heartbeats: diff #1 pauses in the sink while diffs #2..#4 wait in the queue.
+			h.sendSigned(vec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "differs" {
+				t.Fatalf("req 1: got %+v", ev)
+			}
+			got1 := <-sink.entering
+			if !strings.HasPrefix(got1, hbDiffPref) {
+				t.Fatalf("line 1 = %q, want heartbeat diff", got1)
+			}
+			for i := 2; i <= 4; i++ {
+				h.sendSigned(vec.RequestBody)
+				if ev := h.waitEnd(); ev.end != "differs" {
+					t.Fatalf("req %d: got %+v", i, ev)
+				}
+			}
+			h.waitInflight()
+
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			waitDone := make(chan struct{})
+			go func() {
+				defer close(waitDone)
+				h.edge.WaitHeartbeats(shutdownCtx)
+			}()
+			synctest.Wait()
+
+			// Expire shutdownCtx while diff #1 is still paused in the sink.
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			select {
+			case <-waitDone:
+				t.Fatal("WaitHeartbeats returned before last=1 was written")
+			default:
+			}
+
+			// Release diff #1: diffs #2..#4 must be skipped and period + last=1 written next.
+			sink.proceed <- struct{}{}
+			gotPeriod := <-sink.entering
+			if !strings.HasPrefix(gotPeriod, "fastpath edge heartbeats: arrived=4 ") ||
+				!strings.Contains(gotPeriod, `ends={"differs":4}`) {
+				t.Fatalf("line 2 = %q, want final period line with arrived=4 (queued diffs skipped)", gotPeriod)
+			}
+			sink.proceed <- struct{}{}
+
+			gotTotal := <-sink.entering
+			if !strings.HasPrefix(gotTotal, heartbeatsTotalPrefix) ||
+				!strings.Contains(gotTotal, " last=1 ") ||
+				!strings.Contains(gotTotal, `totals={"arrived":4,"differs":4}`) {
+				t.Fatalf("line 3 = %q, want last=1 totals with whole counts arrived=4 differs=4", gotTotal)
+			}
+			sink.proceed <- struct{}{}
+			<-waitDone
+
+			lines := sink.snapshot()
+			if len(lines) != 3 {
+				t.Fatalf("wrote %d lines, want 3 (diff #1, period, last=1): %v", len(lines), lines)
+			}
+		})
 	})
 }

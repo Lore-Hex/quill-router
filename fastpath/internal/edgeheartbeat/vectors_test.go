@@ -544,6 +544,24 @@ func TestParseRowStatusesAndBootPasses(t *testing.T) {
 	if _, st := ParseRow(mismatchMark); st != RowUnreadable {
 		t.Fatalf("mismatched lease_mark status = %v, want RowUnreadable", st)
 	}
+	// Open rows remain strict on idempotency fields (both absent with NULL typed
+	// fingerprint stays RowUnreadable, unlike settled rows).
+	var openPayload map[string]any
+	if err := json.Unmarshal([]byte(openRow.Payload.StringVal), &openPayload); err != nil {
+		t.Fatal(err)
+	}
+	delete(openPayload, "idempotency_key")
+	delete(openPayload, "idempotency_fingerprint")
+	openNoIdemBytes, err := json.Marshal(openPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openNoIdem := openRow
+	openNoIdem.IdempotencyFingerprint = spanner.NullString{}
+	openNoIdem.Payload = spanner.NullString{StringVal: string(openNoIdemBytes), Valid: true}
+	if _, st := ParseRow(openNoIdem); st != RowUnreadable {
+		t.Fatalf("open row without idempotency fields status = %v, want RowUnreadable", st)
+	}
 
 	// Boot unread with matching kid passes through; wrong kid with unread refuses 401.
 	req, err := ParseRequest([]byte(
@@ -708,14 +726,20 @@ func discoverGoReasonsAndPasses(t *testing.T, fset *token.FileSet, files []*ast.
 		}
 	}
 
-	// 2. Discover any constant string expression (literal, named constant, or
-	// computed constant) assigned to Verdict.Reason or converted to PassCause.
+	// 2. Discover every constant-valued expression whose type after conversion is
+	// PassCause (including implicit conversions in returns, assignments, calls,
+	// and composite literals), and every Reason in a Verdict composite literal
+	// (keyed or unkeyed) or assignment.
 	constString := func(expr ast.Expr) (string, bool) {
 		tv, ok := info.Types[expr]
 		if !ok || tv.Value == nil || tv.Value.Kind() != constant.String {
 			return "", false
 		}
 		return constant.StringVal(tv.Value), true
+	}
+	isPassCauseType := func(t types.Type) bool {
+		named, ok := t.(*types.Named)
+		return ok && named.Obj().Name() == "PassCause"
 	}
 	isVerdictType := func(expr ast.Expr) bool {
 		t := info.TypeOf(expr)
@@ -728,11 +752,36 @@ func discoverGoReasonsAndPasses(t *testing.T, fset *token.FileSet, files []*ast.
 		named, ok := t.(*types.Named)
 		return ok && named.Obj().Name() == "Verdict"
 	}
+	verdictReasonIdx := -1
+	if obj := pkg.Scope().Lookup("Verdict"); obj != nil {
+		if st, ok := obj.Type().Underlying().(*types.Struct); ok {
+			for i := 0; i < st.NumFields(); i++ {
+				if st.Field(i).Name() == "Reason" {
+					verdictReasonIdx = i
+					break
+				}
+			}
+		}
+	}
+
+	for _, tv := range info.Types {
+		if tv.Value == nil || tv.Value.Kind() != constant.String || !isPassCauseType(tv.Type) {
+			continue
+		}
+		val := constant.StringVal(tv.Value)
+		if val == "" {
+			continue
+		}
+		pc := PassCause(val)
+		if _, exists := passes[pc]; !exists {
+			passes[pc] = "<const-expr>"
+		}
+	}
 
 	for _, file := range files {
 		ast.Inspect(file, func(n ast.Node) bool {
-			if cl, ok := n.(*ast.CompositeLit); ok {
-				if ident, ok := cl.Type.(*ast.Ident); ok && ident.Name == "Verdict" {
+			if cl, ok := n.(*ast.CompositeLit); ok && isVerdictType(cl) && len(cl.Elts) > 0 {
+				if _, isKeyed := cl.Elts[0].(*ast.KeyValueExpr); isKeyed {
 					for _, elt := range cl.Elts {
 						kv, ok := elt.(*ast.KeyValueExpr)
 						if !ok {
@@ -746,6 +795,12 @@ func discoverGoReasonsAndPasses(t *testing.T, fset *token.FileSet, files []*ast.
 							}
 						}
 					}
+				} else if verdictReasonIdx >= 0 && verdictReasonIdx < len(cl.Elts) {
+					if val, ok := constString(cl.Elts[verdictReasonIdx]); ok && val != "" {
+						if _, exists := reasons[val]; !exists {
+							reasons[val] = "<const-expr>"
+						}
+					}
 				}
 			}
 			if as, ok := n.(*ast.AssignStmt); ok {
@@ -757,16 +812,6 @@ func discoverGoReasonsAndPasses(t *testing.T, fset *token.FileSet, files []*ast.
 					if val, ok := constString(as.Rhs[i]); ok && val != "" {
 						if _, exists := reasons[val]; !exists {
 							reasons[val] = "<const-expr>"
-						}
-					}
-				}
-			}
-			if call, ok := n.(*ast.CallExpr); ok && len(call.Args) == 1 {
-				if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "PassCause" {
-					if val, ok := constString(call.Args[0]); ok && val != "" {
-						pc := PassCause(val)
-						if _, exists := passes[pc]; !exists {
-							passes[pc] = "<const-expr>"
 						}
 					}
 				}
@@ -807,7 +852,9 @@ func TestVocabularyDiscoveryFindsComputedConstants(t *testing.T) {
 type PassCause string
 
 type Verdict struct {
-	Reason string
+	Accepted bool
+	Status   int
+	Reason   string
 }
 
 const (
@@ -818,12 +865,25 @@ const (
 	PassComputed    PassCause = "pass_" + "computed"
 )
 
-func synthetic() (Verdict, Verdict, PassCause) {
+func synthetic() (Verdict, Verdict, Verdict, []Verdict, PassCause) {
 	var v Verdict
 	v.Reason = "assigned_" + "reason"
+	elided := []Verdict{{false, 409, "elided_" + "reason"}}
 	return Verdict{Reason: ReasonComputed},
 		Verdict{Reason: hiddenPrefix + "reason"},
+		Verdict{false, 409, "unkeyed_" + "reason"},
+		elided,
 		PassCause("pass_" + "inline")
+}
+
+func implicitReturnPass() (Verdict, PassCause) {
+	return Verdict{}, "new_" + "pass"
+}
+
+func implicitAssignPass() PassCause {
+	var p PassCause
+	p = "assigned_" + "pass"
+	return p
 }
 `
 	fset := token.NewFileSet()
@@ -832,12 +892,25 @@ func synthetic() (Verdict, Verdict, PassCause) {
 		t.Fatalf("parse synthetic source: %v", err)
 	}
 	reasons, passes := discoverGoReasonsAndPasses(t, fset, []*ast.File{f})
-	for _, want := range []string{"base_reason", "new_reason", "inline_reason", "assigned_reason"} {
+	for _, want := range []string{
+		"base_reason",
+		"new_reason",
+		"inline_reason",
+		"assigned_reason",
+		"unkeyed_reason",
+		"elided_reason",
+	} {
 		if _, ok := reasons[want]; !ok {
 			t.Errorf("missed reason %q; discovered=%v", want, reasons)
 		}
 	}
-	for _, want := range []PassCause{"pass_base", "pass_computed", "pass_inline"} {
+	for _, want := range []PassCause{
+		"pass_base",
+		"pass_computed",
+		"pass_inline",
+		"new_pass",
+		"assigned_pass",
+	} {
 		if _, ok := passes[want]; !ok {
 			t.Errorf("missed pass cause %q; discovered=%v", want, passes)
 		}

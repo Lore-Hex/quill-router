@@ -1549,9 +1549,6 @@ func parseSettledSecondMarkedRow(row store.SettleRow, obj pyjson.Object, created
 		strings.HasPrefix(idempotencyKey, nativeBatchIdempotencyPref) {
 		return nil, RowUnreadable
 	}
-	if !hasFingerprint || !fingerprintForm.MatchString(idempotencyFingerprint) {
-		return nil, RowUnreadable
-	}
 	if !candidatesValid(row.ModelID, row.Provider, endpointIDVal, pricingVal, candidateEndpoints, candidateModels) {
 		return nil, RowUnreadable
 	}

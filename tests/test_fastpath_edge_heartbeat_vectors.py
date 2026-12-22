@@ -13,16 +13,26 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, get_args
+from unittest import mock
 
 import pytest
 
+import trusted_router.catalog as catalog
+from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.routes.internal import gateway
 from trusted_router.services import fastpath_frontdoor, shape_counts
+from trusted_router.stage_d import parse_pricing_snapshot
 from trusted_router.storage_gcp_stage_d import (
     HeartbeatReason,
+    _selected_provider,
+    _usage_exceeds_authorized_tokens,
+    delivered_usage_charge_microdollars,
     evaluate_heartbeat_pure,
     normalized_delivered_prompt,
+    stage_d_ceiling_microdollars,
 )
+from trusted_router.storage_models import GatewayAuthorization
+from trusted_router.types import UsageType
 
 ROOT = Path(__file__).parents[1]
 FIXTURE = ROOT / "fastpath" / "testdata" / "edge_heartbeats_v1.json"
@@ -186,7 +196,13 @@ REQUIRED_ROW_CASES: frozenset[str] = frozenset({
     "settled_unreadable_extra_unknown_field",
     "settled_unreadable_null_finalized_generation_id",
     "settled_valid_without_idempotency_key",
+    "settled_valid_without_idempotency_fields",
+    "settled_valid_without_idempotency_fingerprint",
+    "settled_valid_non_hex_idempotency_fingerprint",
     "settled_unreadable_null_idempotency_key",
+    "settled_unreadable_null_idempotency_fingerprint",
+    "settled_unreadable_missing_payload_idempotency_fingerprint",
+    "settled_unreadable_extra_payload_idempotency_fingerprint",
 })
 
 REQUIRED_PASS_CASES: frozenset[str] = frozenset({
@@ -376,15 +392,23 @@ def test_edge_heartbeat_vectors_cover_all_rules_and_reasons() -> None:
     assert clamped["running_micro"] > clamped["cap_micro"]
     assert clamped["clamped_running"] == clamped["cap_micro"]
 
-    # Every case or stream step whose label claims clamped/unclamped must match
-    # its actual running_micro vs cap_micro and clamped_running.
-    _assert_clamp_labels(data)
+    # Every case or stream step whose label names a clamp, ceiling, budget, or
+    # refusal boundary must match the actual computed values and refusal cause.
+    _assert_label_invariants(data)
 
-    # Settled payload without idempotency_key is valid in Python and Go.
+    # Settled payload idempotency fields follow Python's reader: omitting
+    # idempotency_key alone or omitting both fields with a NULL typed
+    # fingerprint is accepted in Python and Go.
     row_by_name = {c["name"]: c for c in data["row_cases"]}
     no_idem = row_by_name["settled_valid_without_idempotency_key"]
     assert no_idem["expect_status"] == "ok"
     assert "idempotency_key" not in json.loads(no_idem["row"]["payload"])
+    no_both = row_by_name["settled_valid_without_idempotency_fields"]
+    assert no_both["expect_status"] == "ok"
+    no_both_payload = json.loads(no_both["row"]["payload"])
+    assert "idempotency_key" not in no_both_payload
+    assert "idempotency_fingerprint" not in no_both_payload
+    assert no_both["row"]["idempotency_fingerprint"] is None
 
     # Whole stream coverage: each (accounting convention, stream scenario) pair
     # checked on its own, with genuine growing usage (never sequence numbers alone).
@@ -394,6 +418,90 @@ def test_edge_heartbeat_vectors_cover_all_rules_and_reasons() -> None:
     gen_source = (ROOT / "scripts" / "fastpath" / "edge_heartbeat_vectors.py").read_text(encoding="utf-8")
     assert "./py.sh" not in gen_source
     assert "uv run python scripts/fastpath/edge_heartbeat_vectors.py" in gen_source
+
+
+_MAX_INT64 = (1 << 63) - 1
+_MAX_STARTED_AT_MS = 253402300799999
+
+
+def _catalog_map(cat_eps: list[dict[str, Any]]) -> dict[str, ModelEndpoint]:
+    return {
+        ep["id"]: ModelEndpoint(
+            id=ep["id"],
+            model_id=ep["model_id"],
+            provider=ep["provider"],
+            usage_type=UsageType.CREDITS,
+        )
+        for ep in cat_eps
+    }
+
+
+def _auth_from_row_vector(row: dict[str, Any]) -> GatewayAuthorization:
+    payload = json.loads(row["payload"])
+    known = GatewayAuthorization.__dataclass_fields__
+    return GatewayAuthorization(**{k: v for k, v in payload.items() if k in known})
+
+
+def _auth_from_pure_row(row: dict[str, Any], name: str) -> GatewayAuthorization:
+    return GatewayAuthorization(
+        id=f"gwa-pure-{name}",
+        workspace_id="ws-made-up",
+        key_hash="key-made-up",
+        model_id=row["model_id"],
+        provider=row["provider"],
+        usage_type=UsageType.CREDITS,
+        estimated_microdollars=int(row["estimated_microdollars"]),
+        settled=bool(row["settled"]),
+        endpoint_id=row["endpoint_id"] or None,
+        candidate_endpoint_ids=list(row["candidate_endpoint_ids"]),
+        candidate_model_ids=list(row["candidate_model_ids"]),
+        pricing_snapshot=row["pricing_snapshot"],
+        stage_d_reason=row["stage_d_reason"],
+        stage_d_prompt_tokens=row["stage_d_prompt_tokens"],
+        stage_d_max_output_tokens=row["stage_d_max_output_tokens"],
+        receipt_fee_basis_points=int(row["receipt_fee_basis_points"]),
+        app_markup_basis_points=int(row["app_markup_basis_points"]),
+    )
+
+
+def _eval_usage_metrics(
+    auth: GatewayAuthorization | None,
+    cat_eps: list[dict[str, Any]],
+    selected_endpoint_id: str,
+    usage: dict[str, int],
+) -> tuple[bool | None, int | None, int | None, int | None, int | None, int | None]:
+    """Compute (token_over, total_prompt, used_tokens, token_budget, running_charge, ceiling_micro)."""
+    if auth is None:
+        return None, None, None, None, None, None
+    by_id = _catalog_map(cat_eps)
+    with mock.patch.object(catalog, "MODEL_ENDPOINTS", by_id):
+        provider = _selected_provider(auth, selected_endpoint_id)
+        ep = by_id.get(selected_endpoint_id)
+        if ep is not None:
+            model_id = ep.model_id
+        elif "@" in selected_endpoint_id and "/" in selected_endpoint_id.rsplit("@", 1)[1]:
+            model_id = selected_endpoint_id.rsplit("@", 1)[0]
+        else:
+            model_id = auth.model_id
+        _uncached, total_prompt = normalized_delivered_prompt(provider, usage, model_id=model_id)
+        token_over = _usage_exceeds_authorized_tokens(auth, usage, selected_endpoint_id)
+        used_tokens: int | None = None
+        token_budget: int | None = None
+        if auth.stage_d_prompt_tokens is not None and auth.stage_d_max_output_tokens is not None:
+            p_lim = int(auth.stage_d_prompt_tokens)
+            o_lim = int(auth.stage_d_max_output_tokens)
+            used_tokens = min(total_prompt, p_lim) + int(usage["output_tokens"])
+            token_budget = p_lim + o_lim
+        running_charge: int | None = None
+        ceiling_micro: int | None = None
+        if auth.pricing_snapshot is not None:
+            try:
+                doc = parse_pricing_snapshot(auth.pricing_snapshot)
+                running_charge = delivered_usage_charge_microdollars(auth, doc, provider, selected_endpoint_id, usage)
+                ceiling_micro = stage_d_ceiling_microdollars(auth, doc, provider, selected_endpoint_id, usage)
+            except ValueError:
+                pass
+    return token_over, total_prompt, used_tokens, token_budget, running_charge, ceiling_micro
 
 
 def _assert_clamp_labels(data: dict[str, Any]) -> None:
@@ -428,6 +536,175 @@ def _assert_clamp_labels(data: dict[str, Any]) -> None:
             assert exp["clamped_running"] == exp["running_micro"], (
                 f"{label} claims unclamped but clamped_running={exp['clamped_running']} != running_micro={exp['running_micro']}"
             )
+
+
+def _assert_label_invariants(data: dict[str, Any]) -> None:
+    """Hold every case and stream step to every boundary and refusal reason its
+    label names: clamped/unclamped, at_ceiling exact equality, token-budget
+    boundaries, monetary vs token-budget usage_exceeds_cap causes, and every
+    other named refusal reason."""
+    _assert_clamp_labels(data)
+
+    # Collect (label, auth, cat_eps, selected_ep, usage, req_or_none, exp, is_verdict).
+    records: list[tuple[str, GatewayAuthorization | None, list[dict[str, Any]], str, dict[str, int], dict[str, Any] | None, dict[str, Any], bool]] = []
+    for vc in data["verdict_cases"]:
+        req = json.loads(vc["request_body"])
+        auth = _auth_from_row_vector(vc["row"]) if vc["row_found"] and vc["row"] is not None else None
+        records.append((
+            vc["name"],
+            auth,
+            vc["catalog_endpoints"],
+            req["selected_endpoint_id"],
+            _usage_dict(req),
+            req,
+            vc["expect"],
+            True,
+        ))
+    for pc in data["pure_cases"]:
+        auth = _auth_from_pure_row(pc["row"], pc["name"])
+        records.append((
+            pc["name"],
+            auth,
+            pc["catalog_endpoints"],
+            pc["selected_endpoint_id"],
+            {k: int(v) for k, v in pc["usage"].items()},
+            None,
+            pc["expect"],
+            False,
+        ))
+    for sc in data["stream_cases"]:
+        auth = _auth_from_row_vector(sc["row"])
+        for step in sc["steps"]:
+            req = json.loads(step["request_body"])
+            records.append((
+                f"{sc['name']}/{step['name']}",
+                auth,
+                sc["catalog_endpoints"],
+                req["selected_endpoint_id"],
+                _usage_dict(req),
+                req,
+                step["expect"],
+                False,
+            ))
+
+    for label, auth, cat_eps, sel_ep, usage, req, exp, is_verdict in records:
+        leaf = label.rsplit("/", 1)[-1]
+        token_over, total_prompt, used_tokens, token_budget, running_charge, ceiling_micro = _eval_usage_metrics(
+            auth, cat_eps, sel_ep, usage,
+        )
+
+        if is_verdict:
+            if leaf.startswith("accept_"):
+                assert exp["accepted"] is True and exp["status"] == 200 and exp["reason"] == "", (label, exp)
+            elif leaf.startswith("refuse_"):
+                assert exp["accepted"] is False and exp["status"] != 200 and exp["reason"] != "", (label, exp)
+
+        if "under_cap" in leaf:
+            assert exp["accepted"] is True, label
+            assert exp["running_micro"] < exp["cap_micro"], (label, exp)
+
+        if "at_ceiling" in leaf:
+            assert exp["accepted"] is True, label
+            assert ceiling_micro is not None and running_charge is not None, label
+            assert exp["running_micro"] == running_charge == ceiling_micro, (
+                f"{label}: running_micro={exp['running_micro']} != ceiling={ceiling_micro}"
+            )
+
+        if "at_budget" in leaf or "at_limit" in leaf:
+            assert exp["accepted"] is True, label
+            assert token_over is False and used_tokens is not None and token_budget is not None, label
+            assert used_tokens == token_budget, (label, used_tokens, token_budget)
+
+        if "exceeded_by_one" in leaf or "over_by_one" in leaf:
+            assert exp["accepted"] is False and exp["reason"] == "usage_exceeds_cap", (label, exp)
+            assert token_over is True and used_tokens is not None and token_budget is not None, label
+            assert used_tokens == token_budget + 1, (label, used_tokens, token_budget)
+            assert running_charge is not None and ceiling_micro is not None and running_charge <= ceiling_micro, (
+                label, running_charge, ceiling_micro,
+            )
+
+        # Monetary ceiling/cap refusal must pass token budget and exceed monetary ceiling.
+        if any(tag in leaf for tag in ("monetary_ceiling", "monetary_cap", "exceeds_ceiling", "charge_over_cap")):
+            assert exp["accepted"] is False and exp["reason"] == "usage_exceeds_cap", (label, exp)
+            if "refusal_by" in exp:
+                assert exp["refusal_by"] == "python", (label, exp)
+            assert token_over is False, f"{label} refused on token budget instead of monetary ceiling"
+            assert running_charge is not None and ceiling_micro is not None and running_charge > ceiling_micro, (
+                f"{label}: running_charge={running_charge} <= ceiling={ceiling_micro}"
+            )
+            assert auth is not None
+            if "without_prompt_overrun" in leaf:
+                assert ceiling_micro == auth.estimated_microdollars, (label, ceiling_micro, auth.estimated_microdollars)
+            elif "prompt_overrun" in leaf:
+                assert ceiling_micro > auth.estimated_microdollars, (label, ceiling_micro, auth.estimated_microdollars)
+
+        # Token-budget refusal must fail token budget and stay within monetary ceiling.
+        if (
+            "exceeds_token_budget" in leaf
+            or "over_budget" in leaf
+            or leaf.endswith("_output_over")
+            or "output_over_by_one" in leaf
+            or ("token_budget" in leaf and leaf.startswith("refuse_"))
+        ):
+            assert exp["accepted"] is False and exp["reason"] == "usage_exceeds_cap", (label, exp)
+            if "refusal_by" in exp:
+                assert exp["refusal_by"] == "python", (label, exp)
+            assert token_over is True, f"{label} did not exceed token budget"
+            assert running_charge is not None and ceiling_micro is not None and running_charge <= ceiling_micro, (
+                f"{label}: running_charge={running_charge} > ceiling={ceiling_micro}"
+            )
+
+        # Every refusal reason named in a label must match the expected reason (and status/refusal_by).
+        if "heartbeats_disabled" in leaf:
+            assert exp["accepted"] is False and exp["reason"] == "heartbeats_disabled" and exp["status"] == 503, (label, exp)
+        if "unknown_authorization" in leaf:
+            assert exp["accepted"] is False and exp["reason"] == "unknown_authorization" and exp["status"] == 404, (label, exp)
+        if "bad_boot" in leaf or leaf.startswith("refuse_boot_"):
+            assert exp["accepted"] is False and exp["reason"] == "boot_not_accepted" and exp["status"] == 401, (label, exp)
+        if "bad_started_at" in leaf or "started_at_ms_overflow" in leaf:
+            assert exp["accepted"] is False and exp["reason"] == "bad_started_at" and exp["status"] == 400, (label, exp)
+        if "bad_usage" in leaf or (leaf.startswith("refuse_counts_fit_")):
+            assert exp["accepted"] is False and exp["reason"] == "bad_usage" and exp["status"] == 400, (label, exp)
+        if "untyped_store" in leaf or "stream_false" in leaf or "missing_pricing_snapshot" in leaf:
+            assert exp["accepted"] is False and exp["reason"] == "out_of_cohort", (label, exp)
+        if "settled_row" in leaf and not any(x in leaf for x in ("bad_boot_first", "bad_started_at_first", "bad_usage_first")):
+            assert exp["accepted"] is False and exp["reason"] == "already_terminal" and exp["status"] == 409, (label, exp)
+        if any(
+            tag in leaf
+            for tag in (
+                "seq_over_int64",
+                "endpoint_not_in_pricing_snapshot",
+                "unsupported_rounding",
+                "invalid_receipt_fee_below_standard",
+                "switch_primary",
+                "first_heartbeat_gap",
+            )
+        ):
+            assert exp["accepted"] is False and exp["reason"] == "endpoint_mismatch", (label, exp)
+        if "stale" in leaf:
+            assert exp["accepted"] is False and exp["reason"] == "stale_seq", (label, exp)
+        if "owner_refusal" in leaf:
+            assert exp["accepted"] is False and exp["refusal_by"] == "owner", (label, exp)
+        if "missing_prompt_limit" in leaf or "missing_output_limit" in leaf:
+            assert exp["accepted"] is False and exp["reason"] == "usage_exceeds_cap" and token_over is True, (label, exp)
+
+        # Named numeric boundaries.
+        if "started_at_ms_max" in leaf and req is not None:
+            assert int(req["started_at_ms"]) == _MAX_STARTED_AT_MS, (label, req["started_at_ms"])
+        if "seq_int64_max" in leaf and req is not None:
+            assert int(req["seq"]) == _MAX_INT64, (label, req["seq"])
+        if "at_int64_max_sum" in leaf:
+            four_sum = (
+                usage["input_tokens"]
+                + usage["output_tokens"]
+                + usage["cache_read_input_tokens"]
+                + usage["cache_creation_input_tokens"]
+            )
+            assert four_sum == _MAX_INT64, (label, four_sum)
+        if "at_boundary_100" in leaf:
+            assert total_prompt == 100, (label, total_prompt)
+        if "above_boundary_101" in leaf:
+            assert total_prompt == 101, (label, total_prompt)
 
 
 def _usage_dict(req: dict[str, Any]) -> dict[str, int]:
@@ -486,49 +763,72 @@ def _assert_stream_coverage(stream_cases: list[dict[str, Any]]) -> None:
                     prev_out, prev_reason, prev_run = u["output_tokens"], u["reasoning_tokens"], exp["running_micro"]
 
             elif scenario == "prompt_overrun":
+                auth = _auth_from_row_vector(sc["row"])
                 saw_unclamped_overrun = False
-                saw_clamped_overrun = False
+                saw_clamped_below_ceiling = False
+                saw_at_ceiling = False
                 saw_monetary_refusal = False
                 prev_out, prev_run = -1, -1
                 for step, req in parsed_steps:
                     exp = step["expect"]
                     assert req["selected_endpoint_id"] == endpoint_id, (name, step["name"])
                     u = _usage_dict(req)
-                    _uncached, total_prompt = normalized_delivered_prompt(provider, u, model_id=model_id)
-                    assert total_prompt > prompt_limit, (name, step["name"], total_prompt, prompt_limit)
+                    token_over, total_prompt, _, _, running_charge, ceiling_micro = _eval_usage_metrics(
+                        auth, sc["catalog_endpoints"], endpoint_id, u,
+                    )
+                    assert total_prompt is not None and total_prompt > prompt_limit, (
+                        name, step["name"], total_prompt, prompt_limit,
+                    )
+                    assert running_charge is not None and ceiling_micro is not None, (name, step["name"])
                     if exp["accepted"]:
                         assert u["output_tokens"] > prev_out and exp["running_micro"] > prev_run, (name, step["name"])
+                        assert exp["running_micro"] == running_charge, (name, step["name"])
                         prev_out, prev_run = u["output_tokens"], exp["running_micro"]
                         if exp["running_micro"] < exp["cap_micro"]:
                             saw_unclamped_overrun = True
                         elif exp["running_micro"] > exp["cap_micro"] and exp["clamped_running"] == exp["cap_micro"]:
-                            saw_clamped_overrun = True
+                            if exp["running_micro"] == ceiling_micro:
+                                saw_at_ceiling = True
+                            else:
+                                saw_clamped_below_ceiling = True
                     else:
                         assert exp["refusal_by"] == "python" and exp["reason"] == "usage_exceeds_cap", (name, step["name"])
-                        # Must pass token budget so refusal genuinely exercises the monetary ceiling.
-                        assert min(total_prompt, prompt_limit) + u["output_tokens"] <= prompt_limit + output_limit, (
-                            name, step["name"],
+                        # Must pass token budget and exceed monetary ceiling.
+                        assert token_over is False and running_charge > ceiling_micro, (
+                            name, step["name"], token_over, running_charge, ceiling_micro,
                         )
                         saw_monetary_refusal = True
-                assert saw_unclamped_overrun and saw_clamped_overrun and saw_monetary_refusal, (
-                    name, saw_unclamped_overrun, saw_clamped_overrun, saw_monetary_refusal,
+                assert saw_unclamped_overrun and saw_clamped_below_ceiling and saw_at_ceiling and saw_monetary_refusal, (
+                    name, saw_unclamped_overrun, saw_clamped_below_ceiling, saw_at_ceiling, saw_monetary_refusal,
                 )
 
             elif scenario == "fallback_before_first_heartbeat":
+                auth = _auth_from_row_vector(sc["row"])
                 cands = payload["candidate_endpoint_ids"]
                 assert len(cands) >= 2 and cands[0] == payload["endpoint_id"] and cands[1] == endpoint_id, (name, cands)
                 assert parsed_steps[0][1]["selected_endpoint_id"] == endpoint_id, name
                 assert parsed_steps[0][0]["expect"]["accepted"] is True, name
+                accepted_count = 0
+                saw_fallback_growth = False
                 saw_owner_switch = False
-                saw_cap_end = False
-                prev_out, prev_run = -1, -1
+                saw_monetary_cap_end = False
+                prev_seq, prev_out, prev_reason, prev_run = 0, -1, -1, -1
                 for step, req in parsed_steps:
                     exp = step["expect"]
                     u = _usage_dict(req)
                     if exp["accepted"]:
+                        seq = int(req["seq"])
                         assert req["selected_endpoint_id"] == endpoint_id, (name, step["name"])
-                        assert u["output_tokens"] > prev_out and exp["running_micro"] > prev_run, (name, step["name"])
-                        prev_out, prev_run = u["output_tokens"], exp["running_micro"]
+                        assert seq > prev_seq, (name, step["name"])
+                        assert (
+                            u["output_tokens"] > prev_out
+                            and u["reasoning_tokens"] > prev_reason
+                            and exp["running_micro"] > prev_run
+                        ), (name, step["name"])
+                        accepted_count += 1
+                        if accepted_count >= 2:
+                            saw_fallback_growth = True
+                        prev_seq, prev_out, prev_reason, prev_run = seq, u["output_tokens"], u["reasoning_tokens"], exp["running_micro"]
                     elif exp["refusal_by"] == "owner":
                         assert req["selected_endpoint_id"] == cands[0] and exp["reason"] == "endpoint_mismatch", (name, step["name"])
                         saw_owner_switch = True
@@ -536,8 +836,16 @@ def _assert_stream_coverage(stream_cases: list[dict[str, Any]]) -> None:
                         assert req["selected_endpoint_id"] == endpoint_id and exp["refusal_by"] == "python" and exp["reason"] == "usage_exceeds_cap", (
                             name, step["name"],
                         )
-                        saw_cap_end = True
-                assert saw_owner_switch and saw_cap_end, (name, saw_owner_switch, saw_cap_end)
+                        token_over, _, _, _, running_charge, ceiling_micro = _eval_usage_metrics(
+                            auth, sc["catalog_endpoints"], endpoint_id, u,
+                        )
+                        assert token_over is False and running_charge is not None and ceiling_micro is not None and running_charge > ceiling_micro, (
+                            name, step["name"], token_over, running_charge, ceiling_micro,
+                        )
+                        saw_monetary_cap_end = True
+                assert accepted_count >= 2 and saw_fallback_growth and saw_owner_switch and saw_monetary_cap_end, (
+                    name, accepted_count, saw_fallback_growth, saw_owner_switch, saw_monetary_cap_end,
+                )
 
             elif scenario == "usage_in_steps":
                 accepted_advances = 0
@@ -664,6 +972,57 @@ def test_stream_coverage_and_clamp_label_guards() -> None:
     azure_over["steps"][0]["name"] = "seq1_overrun_clamped"
     with pytest.raises(AssertionError):
         _assert_clamp_labels(bad_clamp)
+
+    # Removing seq2_fallback_growing leaves only one accept and must fail stream coverage.
+    no_fallback_growth = copy.deepcopy(data["stream_cases"])
+    fb_sc = next(sc for sc in no_fallback_growth if sc["name"] == "stream_openai_fallback_before_first_heartbeat")
+    fb_sc["steps"] = [st for st in fb_sc["steps"] if st["name"] != "seq2_fallback_growing"]
+    with pytest.raises(AssertionError):
+        _assert_stream_coverage(no_fallback_growth)
+
+    # Changing Azure prompt_overrun seq3 from 50 to 49 output tokens gives 1193
+    # against a ceiling of 1208: still clamped, but must fail at_ceiling checks.
+    under_ceiling = copy.deepcopy(data)
+    azure_ceil = next(sc for sc in under_ceiling["stream_cases"] if sc["name"] == "stream_azure_claude_5_6_prompt_overrun")
+    seq3 = next(st for st in azure_ceil["steps"] if st["name"] == "seq3_at_ceiling_clamped")
+    seq3_req = json.loads(seq3["request_body"])
+    seq3_req["usage"]["output_tokens"] = 49
+    seq3["request_body"] = json.dumps(seq3_req, separators=(",", ":"))
+    seq3["expect"]["running_micro"] = 1193
+    with pytest.raises(AssertionError):
+        _assert_label_invariants(under_ceiling)
+    with pytest.raises(AssertionError):
+        _assert_stream_coverage(under_ceiling["stream_cases"])
+
+    # Turning a fallback monetary cap refusal into a token-budget refusal must fail.
+    fb_token_refusal = copy.deepcopy(data)
+    fb_mon = next(sc for sc in fb_token_refusal["stream_cases"] if sc["name"] == "stream_openai_fallback_before_first_heartbeat")
+    fb_end = next(st for st in fb_mon["steps"] if st["name"] == "seq3_fallback_exceeds_monetary_cap")
+    fb_end_req = json.loads(fb_end["request_body"])
+    fb_end_req["usage"]["output_tokens"] = 500
+    fb_end["request_body"] = json.dumps(fb_end_req, separators=(",", ":"))
+    with pytest.raises(AssertionError):
+        _assert_label_invariants(fb_token_refusal)
+    with pytest.raises(AssertionError):
+        _assert_stream_coverage(fb_token_refusal["stream_cases"])
+
+    # Giving a refusal case a reason different from what its label names must fail.
+    bad_refusal_label = copy.deepcopy(data)
+    stale_sc = next(sc for sc in bad_refusal_label["stream_cases"] if sc["name"] == "stream_openai_usage_in_steps")
+    stale_step = next(st for st in stale_sc["steps"] if st["name"] == "seq3_stale_owner_refusal")
+    stale_step["expect"]["reason"] = "endpoint_mismatch"
+    with pytest.raises(AssertionError):
+        _assert_label_invariants(bad_refusal_label)
+
+    # Turning a token-budget refusal into a monetary refusal must fail.
+    bad_tok_refusal = copy.deepcopy(data)
+    tok_sc = next(sc for sc in bad_tok_refusal["stream_cases"] if sc["name"] == "stream_openai_usage_in_steps")
+    tok_step = next(st for st in tok_sc["steps"] if st["name"] == "seq5_exceeds_token_budget")
+    tok_req = json.loads(tok_step["request_body"])
+    tok_req["usage"]["output_tokens"] = 10
+    tok_step["request_body"] = json.dumps(tok_req, separators=(",", ":"))
+    with pytest.raises(AssertionError):
+        _assert_label_invariants(bad_tok_refusal)
 
 
 def test_vector_generator_ignores_real_monotonic_clock(vectors: Any, monkeypatch: pytest.MonkeyPatch) -> None:

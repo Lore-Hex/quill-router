@@ -2012,47 +2012,49 @@ func TestServiceHeartbeatDiffWritesErrorPriorityAndDrainsLastTotals(t *testing.T
 	})
 }
 
-type wedgedSharedOutput struct {
-	sem     chan struct{}
-	wedged  atomic.Bool
-	entered chan struct{}
-	unblock chan struct{}
-	once    sync.Once
-	lines   []string
+type steppedSharedOutput struct {
+	stepping atomic.Bool
+	entering chan string
+	proceed  chan struct{}
+	mu       sync.Mutex
+	lines    []string
 }
 
-func newWedgedSharedOutput() *wedgedSharedOutput {
-	return &wedgedSharedOutput{
-		sem:     make(chan struct{}, 1),
-		entered: make(chan struct{}),
-		unblock: make(chan struct{}),
+func newSteppedSharedOutput() *steppedSharedOutput {
+	return &steppedSharedOutput{
+		entering: make(chan string),
+		proceed:  make(chan struct{}),
 	}
 }
 
-func (w *wedgedSharedOutput) arm() { w.wedged.Store(true) }
+func (w *steppedSharedOutput) arm() { w.stepping.Store(true) }
 
-func (w *wedgedSharedOutput) Write(p []byte) (int, error) {
-	w.sem <- struct{}{}
-	defer func() { <-w.sem }()
-	if !w.wedged.Load() {
-		return len(p), nil
+func (w *steppedSharedOutput) Write(p []byte) (int, error) {
+	line := strings.TrimRight(string(p), "\n")
+	if w.stepping.Load() {
+		w.entering <- line
+		<-w.proceed
 	}
-	w.once.Do(func() { close(w.entered) })
-	<-w.unblock
-	w.lines = append(w.lines, strings.TrimRight(string(p), "\n"))
+	w.mu.Lock()
+	w.lines = append(w.lines, line)
+	w.mu.Unlock()
 	return len(p), nil
 }
 
-// TestServiceShutdownBoundedWithOneSharedWedgedSink holds Part 2 Decision 6:
-// when heartbeat diff lines, settle diff/apart lines, settle flush, and totals
-// all write to ONE shared sink that never returns (as stderr in production),
-// shutdown waits at most one bound shorter than FailStop and goes on without
-// FailStop exiting the process.
-func TestServiceShutdownBoundedWithOneSharedWedgedSink(t *testing.T) {
+func (w *steppedSharedOutput) snapshot() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]string(nil), w.lines...)
+}
+
+// TestServiceShutdownHeartbeatOrderAndZeroDrainBudget holds Part 2 Decisions 1
+// and 2 through the service's real shutdown path (WaitSettles, WaitHeartbeats,
+// FlushPasses): on one shared stepped sink, heartbeat last=1 always follows
+// every heartbeat diff line; and with Stopping == FailStop (settleDrainBound ==
+// 0, so drainCtx is already ended), a healthy sink still receives both the
+// final heartbeat period and last=1 totals lines and the final settle totals.
+func TestServiceShutdownHeartbeatOrderAndZeroDrainBudget(t *testing.T) {
 	fx := loadServiceSettleFixture(t)
-	// Re-sign policy with fastpath_edge_heartbeats present and
-	// stage_d.heartbeat_enabled=false so a heartbeat immediately triggers a
-	// heartbeat_differs write into the shared wedged sink.
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -2131,202 +2133,220 @@ func TestServiceShutdownBoundedWithOneSharedWedgedSink(t *testing.T) {
 	}
 	fx.pubKeyBase64 = b64url(pub)
 
-	bubble.Test(t, func(t *testing.T) {
-		sink := newWedgedSharedOutput()
-		var failStopExited, stopped atomic.Bool
+	runCase := func(t *testing.T, stopping time.Duration, portBase int) {
+		bubble.Test(t, func(t *testing.T) {
+			sink := newSteppedSharedOutput()
+			var failStopExited, stopped atomic.Bool
 
-		// Wire BOTH alertOutput (LogDiff for heartbeats and settles) and
-		// edge.Config.Logf (settle flush, apart lines, totals, pass counts) to
-		// the exact same wedged sink.
-		savedAlerts := alertOutput
-		alertOutput = sink
-		t.Cleanup(func() { alertOutput = savedAlerts })
+			savedAlerts := alertOutput
+			alertOutput = sink
+			t.Cleanup(func() { alertOutput = savedAlerts })
 
-		rows := &serviceSettleRows{by: map[string]store.SettleRow{fx.row.AuthorizationID: fx.row}}
-		records := &serviceSettleRecords{}
-		admitter := &serviceSettleAdmitter{
-			dispFn: func(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer {
-				return frontdoor.DispositionAnswer{
-					Status: frontdoor.Settled, Outcome: "settled",
-					Cost: fx.charge, CostKnown: true, Digest: fx.otherDigest,
+			rows := &serviceSettleRows{by: map[string]store.SettleRow{fx.row.AuthorizationID: fx.row}}
+			records := &serviceSettleRecords{}
+			admitter := &serviceSettleAdmitter{
+				dispFn: func(context.Context, frontdoor.DispositionOf) frontdoor.DispositionAnswer {
+					return frontdoor.DispositionAnswer{
+						Status: frontdoor.Settled, Outcome: "settled",
+						Cost: fx.charge, CostKnown: true, Digest: fx.otherDigest,
+					}
+				},
+			}
+
+			polReady, snapReady := make(chan struct{}), make(chan struct{})
+			var polOnce, snapOnce sync.Once
+			upLn := newServicePipeListener(portBase)
+			upSrv := &httptest.Server{
+				Listener: upLn,
+				Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/internal/fastpath/edge-policy":
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write(fx.policyPub)
+						polOnce.Do(func() { close(polReady) })
+					case r.Method == http.MethodGet && r.URL.Path == "/internal/fastpath/routing-snapshot":
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write(fx.snapshotPub)
+						snapOnce.Do(func() { close(snapReady) })
+					case r.URL.Path == "/internal/gateway/heartbeat":
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{"accepted":true,"seq":1,"expires_at_ms":1791979500000,"cap_micro":1000,"running_micro":100}`))
+					default:
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = w.Write([]byte(`{"error":{"code":400}}`))
+					}
+				})},
+			}
+			upSrv.Start()
+			t.Cleanup(upSrv.Close)
+
+			upTr := &http.Transport{DisableCompression: true, DialContext: upLn.dial}
+			t.Cleanup(upTr.CloseIdleConnections)
+
+			oldNew := newEdge
+			t.Cleanup(func() { newEdge = oldNew })
+			newEdge = func(c edge.Config) (*edge.Edge, error) {
+				c.Transport = upTr
+				c.Logf = func(format string, args ...any) {
+					_, _ = fmt.Fprintf(sink, format+"\n", args...)
 				}
-			},
-		}
-
-		polReady, snapReady := make(chan struct{}), make(chan struct{})
-		var polOnce, snapOnce sync.Once
-		upLn := newServicePipeListener(19111)
-		upSrv := &httptest.Server{
-			Listener: upLn,
-			Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch {
-				case r.Method == http.MethodGet && r.URL.Path == "/internal/fastpath/edge-policy":
-					w.Header().Set("Content-Type", "application/json")
-					_, _ = w.Write(fx.policyPub)
-					polOnce.Do(func() { close(polReady) })
-				case r.Method == http.MethodGet && r.URL.Path == "/internal/fastpath/routing-snapshot":
-					w.Header().Set("Content-Type", "application/json")
-					_, _ = w.Write(fx.snapshotPub)
-					snapOnce.Do(func() { close(snapReady) })
-				case r.URL.Path == "/internal/gateway/heartbeat":
-					w.Header().Set("Content-Type", "application/json")
-					_, _ = w.Write([]byte(`{"accepted":true,"seq":1,"expires_at_ms":1791979500000,"cap_micro":1000,"running_micro":100}`))
-				default:
-					w.WriteHeader(http.StatusBadRequest)
-					_, _ = w.Write([]byte(`{"error":{"code":400}}`))
+				c.ShadowEvery = time.Minute
+				c.Snapshot.Interval = time.Hour
+				c.Policy.Interval = time.Hour
+				if c.Settles != nil {
+					c.Settles.Rows = rows
+					c.Settles.Records = records
 				}
-			})},
-		}
-		upSrv.Start()
-		t.Cleanup(upSrv.Close)
-
-		upTr := &http.Transport{DisableCompression: true, DialContext: upLn.dial}
-		t.Cleanup(upTr.CloseIdleConnections)
-
-		oldNew := newEdge
-		t.Cleanup(func() { newEdge = oldNew })
-		newEdge = func(c edge.Config) (*edge.Edge, error) {
-			c.Transport = upTr
-			c.Logf = func(format string, args ...any) {
-				_, _ = fmt.Fprintf(sink, format+"\n", args...)
-			}
-			c.ShadowEvery = time.Minute
-			c.Snapshot.Interval = time.Hour
-			c.Policy.Interval = time.Hour
-			if c.Settles != nil {
-				c.Settles.Rows = rows
-				c.Settles.Records = records
-			}
-			if c.Heartbeats != nil {
-				c.Heartbeats.Rows = rows
-			}
-			return oldNew(c)
-		}
-
-		edgeLn := newServicePipeListener(19112)
-		cfg := Defaults()
-		cfg.Edge = EdgeConfig{
-			Address:           edgeLn.Addr().String(),
-			Listener:          edgeLn,
-			Upstream:          upSrv.URL,
-			Token:             "token-1",
-			SnapshotURL:       upSrv.URL + "/internal/fastpath/routing-snapshot",
-			PolicyURL:         upSrv.URL + "/internal/fastpath/edge-policy",
-			SnapshotKid:       fx.kid,
-			SnapshotPublicKey: fx.pubKeyBase64,
-			SnapshotPlane:     "gcp/us-central1",
-		}
-		cfg.edgeClock = func() time.Time { return time.Unix(fx.now, 0).UTC() }
-		cfg.Exit = func(int) {
-			if !stopped.Load() {
-				failStopExited.Store(true)
-			}
-		}
-
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		started := make(chan *parts, 1)
-		done := make(chan error, 1)
-		go func() {
-			done <- lifecycle(ctx, func(p *parts) {
-				p.failStop = FailStop
-				p.exit = cfg.Exit
-				p.admitter.Bind(admitter)
-				if err := p.edge(cfg, &store.Store{}); err != nil {
-					p.startFailed(ctx, err)
+				if c.Heartbeats != nil {
+					c.Heartbeats.Rows = rows
 				}
-				started <- p
-			})
-		}()
-		p := <-started
-		<-p.armed
-		<-polReady
-		<-snapReady
-		synctest.Wait()
-
-		clientTr := &http.Transport{DisableCompression: true, DialContext: edgeLn.dial}
-		t.Cleanup(clientTr.CloseIdleConnections)
-		client := &http.Client{Transport: clientTr}
-
-		// Wedge the shared sink now that startup polls have completed.
-		sink.arm()
-
-		// Trigger a heartbeat diff so the heartbeat line writer wedges the shared sink.
-		hbBody := `{"authorization_id":"` + fx.authID + `","seq":1,"started_at_ms":1791979200000,` +
-			`"selected_endpoint_id":"openai/gpt-made-up@openai/prepaid","usage":{"input_tokens":10,"output_tokens":5},` +
-			`"elapsed_ms":100,"stream":true}`
-		hbReq, err := http.NewRequest(http.MethodPost, "http://"+edgeLn.Addr().String()+"/internal/gateway/heartbeat", strings.NewReader(hbBody))
-		if err != nil {
-			t.Fatal(err)
-		}
-		hbReq.Header.Set(edge.TokenHeader, "token-1")
-		hbReq.Header.Set("Content-Type", "application/json")
-		hbResp, err := client.Do(hbReq)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, _ = io.ReadAll(hbResp.Body)
-		hbResp.Body.Close()
-		<-sink.entered
-
-		// Also send a settle diff so settle diff/flush/totals contend on the same wedged sink.
-		settleReq, err := http.NewRequest(http.MethodPost, "http://"+edgeLn.Addr().String()+"/internal/gateway/settle", strings.NewReader(fx.body))
-		if err != nil {
-			t.Fatal(err)
-		}
-		settleReq.Header.Set(edge.TokenHeader, "token-1")
-		settleReq.Header.Set("Content-Type", "application/json")
-		settleReq.Header.Set("X-TR-Settlement-Mode", "async-v1")
-		settleResp, err := client.Do(settleReq)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, _ = io.ReadAll(settleResp.Body)
-		settleResp.Body.Close()
-		synctest.Wait()
-
-		// Arm FailStop and shut down while the shared sink never returns.
-		began := time.Now()
-		p.fail(errors.New("injected failure"))
-		stopErr := <-done
-		stopped.Store(true)
-		elapsed := time.Since(began)
-
-		if stopErr == nil || !strings.Contains(stopErr.Error(), "injected failure") {
-			t.Fatalf("stop err = %v, want injected failure", stopErr)
-		}
-		if failStopExited.Load() {
-			t.Fatalf("FailStop fired after %v while waiting on shared wedged sink", elapsed)
-		}
-		retryBound := settleDrainBound(FailStop, Defaults().Stopping)
-		wantBound := shutdownWriteBound(FailStop, Defaults().Stopping, retryBound)
-		if elapsed != wantBound || elapsed >= FailStop {
-			t.Fatalf("shutdown took %v, want exact bound %v (under FailStop %v)", elapsed, wantBound, FailStop)
-		}
-
-		// Unblock the shared sink so background writer goroutines exit cleanly
-		// and verify all four outputs actually targeted the single shared sink.
-		close(sink.unblock)
-		synctest.Wait()
-
-		var sawHBDiff, sawSettleDiff, sawSettleTotals, sawHBTotals bool
-		for _, l := range sink.lines {
-			if strings.HasPrefix(l, "<3>fastpath.heartbeat_differs ") {
-				sawHBDiff = true
+				return oldNew(c)
 			}
-			if strings.HasPrefix(l, "<3>fastpath.settle_differs ") {
-				sawSettleDiff = true
+
+			edgeLn := newServicePipeListener(portBase + 1)
+			cfg := Defaults()
+			cfg.Stopping = stopping
+			cfg.Edge = EdgeConfig{
+				Address:           edgeLn.Addr().String(),
+				Listener:          edgeLn,
+				Upstream:          upSrv.URL,
+				Token:             "token-1",
+				SnapshotURL:       upSrv.URL + "/internal/fastpath/routing-snapshot",
+				PolicyURL:         upSrv.URL + "/internal/fastpath/edge-policy",
+				SnapshotKid:       fx.kid,
+				SnapshotPublicKey: fx.pubKeyBase64,
+				SnapshotPlane:     "gcp/us-central1",
 			}
-			if strings.HasPrefix(l, "fastpath edge settles total: metric=edge_settles ") && strings.Contains(l, " last=1 ") {
-				sawSettleTotals = true
+			cfg.edgeClock = func() time.Time { return time.Unix(fx.now, 0).UTC() }
+			cfg.Exit = func(int) {
+				if !stopped.Load() {
+					failStopExited.Store(true)
+				}
 			}
-			if strings.HasPrefix(l, "fastpath edge heartbeats total: metric=edge_heartbeats ") && strings.Contains(l, " last=1 ") {
-				sawHBTotals = true
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			started := make(chan *parts, 1)
+			done := make(chan error, 1)
+			go func() {
+				done <- lifecycle(ctx, func(p *parts) {
+					p.failStop = FailStop
+					p.exit = cfg.Exit
+					p.admitter.Bind(admitter)
+					if err := p.edge(cfg, &store.Store{}); err != nil {
+						p.startFailed(ctx, err)
+					}
+					started <- p
+				})
+			}()
+			p := <-started
+			<-p.armed
+			<-polReady
+			<-snapReady
+			synctest.Wait()
+
+			clientTr := &http.Transport{DisableCompression: true, DialContext: edgeLn.dial}
+			t.Cleanup(clientTr.CloseIdleConnections)
+			client := &http.Client{Transport: clientTr}
+
+			// Step every line written to the shared sink from here on.
+			sink.arm()
+
+			hbBody := `{"authorization_id":"` + fx.authID + `","seq":1,"started_at_ms":1791979200000,` +
+				`"selected_endpoint_id":"openai/gpt-made-up@openai/prepaid","usage":{"input_tokens":10,"output_tokens":5},` +
+				`"elapsed_ms":100,"stream":true}`
+			sendHB := func() {
+				req, err := http.NewRequest(http.MethodPost, "http://"+edgeLn.Addr().String()+"/internal/gateway/heartbeat", strings.NewReader(hbBody))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set(edge.TokenHeader, "token-1")
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = io.ReadAll(resp.Body)
+				resp.Body.Close()
 			}
+
+			// Send 2 differing heartbeats: diff #1 pauses in the stepped sink while
+			// diff #2 queues behind it.
+			sendHB()
+			firstLine := <-sink.entering
+			if !strings.HasPrefix(firstLine, "<3>fastpath.heartbeat_differs ") {
+				t.Fatalf("first stepped line = %q, want heartbeat_differs", firstLine)
+			}
+			sendHB()
+			synctest.Wait()
+
+			// Begin shutdown while diff #1 is still paused in the stepped sink.
+			cancel()
+
+			// Step every remaining write on the shared sink until service shutdown finishes.
+			var stopErr error
+			sink.proceed <- struct{}{}
+		drainLoop:
+			for {
+				select {
+				case <-sink.entering:
+					sink.proceed <- struct{}{}
+				case stopErr = <-done:
+					break drainLoop
+				}
+			}
+			stopped.Store(true)
+
+			if stopErr != nil {
+				t.Fatalf("service stop err = %v, want nil", stopErr)
+			}
+			if failStopExited.Load() {
+				t.Fatal("FailStop unexpectedly fired on a healthy stepped sink")
+			}
+
+			lines := sink.snapshot()
+			hbDiffIdx := -1
+			hbPeriodIdx := -1
+			hbTotalIdx := -1
+			sawSettleTotals := false
+			for i, l := range lines {
+				if strings.HasPrefix(l, "<3>fastpath.heartbeat_differs ") {
+					hbDiffIdx = i
+				}
+				if strings.HasPrefix(l, "fastpath edge heartbeats: ") {
+					hbPeriodIdx = i
+				}
+				if strings.HasPrefix(l, "fastpath edge heartbeats total: metric=edge_heartbeats ") && strings.Contains(l, " last=1 ") {
+					hbTotalIdx = i
+				}
+				if strings.HasPrefix(l, "fastpath edge settles total: metric=edge_settles ") && strings.Contains(l, " last=1 ") {
+					sawSettleTotals = true
+				}
+			}
+			if !sawSettleTotals {
+				t.Fatalf("missing settle last=1 totals in %v", lines)
+			}
+			if hbPeriodIdx < 0 || hbTotalIdx < 0 {
+				t.Fatalf("missing heartbeat final period (%d) or last=1 totals (%d) in %v", hbPeriodIdx, hbTotalIdx, lines)
+			}
+			if hbDiffIdx < 0 || hbDiffIdx >= hbPeriodIdx || hbPeriodIdx >= hbTotalIdx {
+				t.Fatalf("heartbeat shutdown order wrong (diff=%d period=%d total=%d) in %v",
+					hbDiffIdx, hbPeriodIdx, hbTotalIdx, lines)
+			}
+			if !strings.Contains(lines[hbTotalIdx], `totals={"arrived":2,"differs":2}`) {
+				t.Fatalf("heartbeat last=1 totals missing whole counts: %q", lines[hbTotalIdx])
+			}
+		})
+	}
+
+	t.Run("default_stopping_orders_last_1_after_diffs", func(t *testing.T) {
+		runCase(t, Defaults().Stopping, 19111)
+	})
+
+	t.Run("stopping_equals_failstop_zero_drain_budget_still_writes_final_totals", func(t *testing.T) {
+		if got := settleDrainBound(FailStop, FailStop); got != 0 {
+			t.Fatalf("settleDrainBound(FailStop, FailStop) = %v, want 0", got)
 		}
-		if !sawHBDiff || !sawSettleDiff || !sawSettleTotals || !sawHBTotals {
-			t.Fatalf("missing expected lines on shared sink: hbDiff=%v settleDiff=%v settleTotals=%v hbTotals=%v lines=%v",
-				sawHBDiff, sawSettleDiff, sawSettleTotals, sawHBTotals, sink.lines)
-		}
+		runCase(t, FailStop, 19113)
 	})
 }

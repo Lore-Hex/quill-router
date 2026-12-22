@@ -1732,9 +1732,10 @@ def _build_row_cases() -> list[dict[str, Any]]:
     refunded_payload = json.loads(_authorization_payload_json(refunded_base))
     mutate_settled("settled_unreadable_null_finalized_generation_id", refunded_base, refunded_payload, set_fields={"finalized_generation_id": None})
 
-    # Settled payload without idempotency_key is accepted by Python's reader
-    # (GatewayAuthorization.idempotency_key defaults to None and is omitted by
-    # json_body), whereas explicit null is rejected.
+    # Settled payload idempotency fields follow Python's reader
+    # (storage_gcp_request_records.py): either or both fields may be absent when
+    # the typed fingerprint matches NULL, and any string fingerprint matching the
+    # typed column is accepted, whereas explicit null or typed mismatch is rejected.
     no_idem_doc = dict(base_payload)
     no_idem_doc.pop("idempotency_key", None)
     no_idem_raw = json.dumps(no_idem_doc, sort_keys=True, separators=(",", ":"))
@@ -1743,7 +1744,61 @@ def _build_row_cases() -> list[dict[str, Any]]:
         _db_row_tuple(settled_base, payload_override=no_idem_raw),
         "ok",
     )
+    no_both_idem_doc = dict(no_idem_doc)
+    no_both_idem_doc.pop("idempotency_fingerprint", None)
+    no_both_idem_raw = json.dumps(no_both_idem_doc, sort_keys=True, separators=(",", ":"))
+    check_case(
+        "settled_valid_without_idempotency_fields",
+        _db_row_tuple(
+            settled_base,
+            payload_override=no_both_idem_raw,
+            typed_overrides={"idempotency_fingerprint": None},
+        ),
+        "ok",
+    )
+    no_fp_doc = dict(base_payload)
+    no_fp_doc.pop("idempotency_fingerprint", None)
+    no_fp_raw = json.dumps(no_fp_doc, sort_keys=True, separators=(",", ":"))
+    check_case(
+        "settled_valid_without_idempotency_fingerprint",
+        _db_row_tuple(
+            settled_base,
+            payload_override=no_fp_raw,
+            typed_overrides={"idempotency_fingerprint": None},
+        ),
+        "ok",
+    )
+    non_hex_fp_doc = dict(base_payload, idempotency_fingerprint="fp-made-up")
+    non_hex_fp_raw = json.dumps(non_hex_fp_doc, sort_keys=True, separators=(",", ":"))
+    check_case(
+        "settled_valid_non_hex_idempotency_fingerprint",
+        _db_row_tuple(
+            settled_base,
+            payload_override=non_hex_fp_raw,
+            typed_overrides={"idempotency_fingerprint": "fp-made-up"},
+        ),
+        "ok",
+    )
     mutate_settled("settled_unreadable_null_idempotency_key", settled_base, base_payload, set_fields={"idempotency_key": None})
+    mutate_settled(
+        "settled_unreadable_null_idempotency_fingerprint",
+        settled_base,
+        base_payload,
+        set_fields={"idempotency_fingerprint": None},
+        typed_overrides={"idempotency_fingerprint": None},
+    )
+    mutate_settled(
+        "settled_unreadable_missing_payload_idempotency_fingerprint",
+        settled_base,
+        base_payload,
+        drop_fields=("idempotency_fingerprint",),
+    )
+    mutate_settled(
+        "settled_unreadable_extra_payload_idempotency_fingerprint",
+        settled_base,
+        base_payload,
+        typed_overrides={"idempotency_fingerprint": None},
+    )
 
     return cases
 
