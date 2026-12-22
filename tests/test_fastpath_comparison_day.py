@@ -1205,8 +1205,9 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert bash_blocks
 
     # R1 + R12: post-apply query reads BOTH tr-fastpath-edge-backend and
-    # trusted-router-control-terminal-c1-backend; 1,000 settles and the latency
-    # gate apply from the first positive weight (not weight 0).
+    # trusted-router-control-terminal-c1-backend; the count of settles, which
+    # grows with the weight, and the latency gate apply from the first positive
+    # weight (not weight 0).
     step4 = section[section.index("### 4.") : section.index("### 5.")]
     step4_blocks = re.findall(r"```bash\n(.*?)```", step4, flags=re.S)
     post_apply = step4_blocks[-1]
@@ -1215,7 +1216,9 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     step5 = section[section.index("### 5.") : section.index("### 6.")]
     flat_step5 = " ".join(step5.split())
     assert "Hold weight `0` for an hour" in step5
-    assert "hold each positive step (`1`, `5`, `50`, `100`) for an hour and 1,000" in flat_step5
+    assert "hold each positive step for an hour and a count of settles through the edge" in flat_step5
+    assert "10 at `1`, 100 at `5`, and 1,000 at each of `50` and `100`" in flat_step5
+    assert "a latency miss there holds the step" in flat_step5
     assert "latency gate is not read at weight `0`" in flat_step5
     assert "read from the first positive weight (`1`, `5`, `50`, `100`)" in flat_step5
 

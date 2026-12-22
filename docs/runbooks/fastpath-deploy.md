@@ -732,11 +732,15 @@ Before each step:
   the ramp stops: do not raise the weight.
 
 Hold weight `0` for an hour (at weight `0`, zero settles go through the edge,
-so neither the 1,000 settles nor the latency gate is read at weight `0`),
-and hold each positive step (`1`, `5`, `50`, `100`) for an hour and 1,000
-settles through the edge: the sum, over the nodes, of what `arrived` grew by
-in their `fastpath edge settles total:` lines of the hour. Then read the gates
-of that hour. The balancer's metrics are of a whole backend, and the edge's
+so neither a count of settles nor the latency gate is read at weight `0`),
+and hold each positive step for an hour and a count of settles through the
+edge that grows with the share the step gives it: 10 at `1`, 100 at `5`, and
+1,000 at each of `50` and `100`. The count is the sum, over the nodes, of what
+`arrived` grew by in their `fastpath edge settles total:` lines since the step
+was applied. A low weight sends the edge few settles, so its step finds a
+failure that most settles meet; the 1,000 at `50` find a rarer one before
+every settle goes through the edge. Then read the gates of each hour of the
+step. The balancer's metrics are of a whole backend, and the edge's
 backend has the authorizes too, so each gate is read from the two backends'
 request logs, by the path. Both logs keep every answer of 400 or more, every
 call of a second or longer and every answer that the backend did not send, and
@@ -816,8 +820,12 @@ the hour.
   `throttled` is 0; on the other backend `failed` has nothing that the
   backend did not send (a 504 `backend_timeout` there is the route's 24 s).
 - Latency: at weight `0` no settle goes through the edge, so the latency gate
-  is not read at weight `0`; like the 1,000 settles, it is read from the first
-  positive weight (`1`, `5`, `50`, `100`). From weight `1` on, the edge's
+  is not read at weight `0`; like the count of settles, it is read from the
+  first positive weight (`1`, `5`, `50`, `100`). At `1` and `5` the edge's
+  log keeps few quick settles, so a latency miss there holds the step: read
+  the gate again over all of the step's hours, and the step fails only if it
+  still misses once 1,000 settles have gone through the edge at that weight.
+  From weight `1` on, the edge's
   `quick_median_ms` is within 1.2 times the other backend's, and its `slow`
   over its `all` within 1.5 times the other's (with none slow on the other
   side, at most one in a thousand). At `100` the other backend carries no
