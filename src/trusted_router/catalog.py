@@ -714,6 +714,17 @@ _OPEN_WEIGHT_CONTAINS = (
     "gpt-oss",
     "zai-glm",
 )
+# Exact IDs, where a prefix would also claim releases that may stay closed.
+_OPEN_WEIGHT_MODEL_IDS = frozenset({
+    # Amazon published Ergo 1.0's weights on 2026-12-01 under the Amazon Ergo
+    # Open-Weights License (https://huggingface.co/Amazon-FMR/Ergo). Coral Bricks
+    # serves that checkpoint in Standard and Value tiers under its own namespace.
+    "amazon/ergo",
+    "coralbricks/amazon-ergo-1.0",
+    "coralbricks/amazon-ergo-1.0-value",
+    # M3.1's weights were announced for later release, not published at launch.
+    "minimax/minimax-m3",
+})
 
 
 # Models served under an open-weights family prefix whose weights are not
@@ -742,8 +753,7 @@ def model_open_weights(model: Model, *, _seen: frozenset[str] = frozenset()) -> 
             return False
         next_seen = frozenset((*_seen, model.id))
         return all(model_open_weights(candidate, _seen=next_seen) for candidate in candidates)
-    # M3.1's weights were announced for later release, not published at launch.
-    return model_id == "minimax/minimax-m3" or model_id.startswith(_OPEN_WEIGHT_PREFIXES) or any(
+    return model_id in _OPEN_WEIGHT_MODEL_IDS or model_id.startswith(_OPEN_WEIGHT_PREFIXES) or any(
         marker in model_id for marker in _OPEN_WEIGHT_CONTAINS
     )
 
