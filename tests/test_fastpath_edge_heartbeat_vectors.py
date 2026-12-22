@@ -1098,12 +1098,35 @@ def test_stream_coverage_and_clamp_label_guards() -> None:
 
     def _one_more_input(req: dict[str, Any], _vc: dict[str, Any]) -> None:
         u = req["usage"]
-        other_counts = ("actual_input_tokens", "actual_output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
-        assert not any(u.get(k) for k in other_counts) and int(u.get("output_tokens") or 0) % 1_000_000 != 500_000, u
+        effective = _usage_dict(req)
+        # It relies on the input being the half: no cache counts, output off the
+        # half, and the input the reader reads being input_tokens.
+        assert not effective["cache_read_input_tokens"] and not effective["cache_creation_input_tokens"], u
+        assert effective["output_tokens"] % 1_000_000 != 500_000 and u.get("actual_input_tokens") is None, u
         u["input_tokens"] += 1
 
     with pytest.raises(AssertionError, match=off_half):
         _assert_label_invariants(_with_verdict_case(half, _one_more_input))
+
+    # A prompt-tier count only picks a tier, and a case with no output, or whose
+    # output is overridden to zero, still has its input on the half.
+    def _tier_count_no_output(req: dict[str, Any], _vc: dict[str, Any]) -> None:
+        req["usage"]["price_tier_input_tokens"] = 50
+        req["usage"]["output_tokens"] = 0
+
+    def _output_overridden_to_zero(req: dict[str, Any], _vc: dict[str, Any]) -> None:
+        req["usage"]["output_tokens"] = 500_000
+        req["usage"]["actual_output_tokens"] = 0
+
+    for change in (_tier_count_no_output, _output_overridden_to_zero):
+        _assert_label_invariants(_with_verdict_case(half, change))
+
+        def _then_one_more_input(req: dict[str, Any], vc: dict[str, Any], change: Any = change) -> None:
+            change(req, vc)
+            _one_more_input(req, vc)
+
+        with pytest.raises(AssertionError, match=off_half):
+            _assert_label_invariants(_with_verdict_case(half, _then_one_more_input))
 
     # Each part is read as the charge reads it: cache creation moves the uncached
     # input off the half, and a creation part on the half is a half.
@@ -1140,9 +1163,13 @@ def test_stream_coverage_and_clamp_label_guards() -> None:
     assert retired not in {ep["id"] for ep in half_case["catalog_endpoints"]}
     retired_payload = json.loads(half_case["row"]["payload"])
     retired_snapshot = json.loads(retired_payload["pricing_snapshot"])
-    retired_snapshot["candidates"] = [{**retired_snapshot["candidates"][0], "endpoint_id": retired}]
+    retired_snapshot["candidates"].append({**retired_snapshot["candidates"][0], "endpoint_id": retired})
     retired_payload["pricing_snapshot"] = json.dumps(retired_snapshot, separators=(",", ":"))
+    retired_payload["candidate_endpoint_ids"] = [*retired_payload["candidate_endpoint_ids"], retired]
+    retired_payload["candidate_model_ids"] = [*retired_payload["candidate_model_ids"], "anthropic/claude-made-up"]
     retired_auth = _auth_from_row_vector({"payload": json.dumps(retired_payload)})
+    # The fallback is priced from the billing snapshot, as the charge prices it.
+    assert billing_pricing_snapshot(retired_auth) is not None
 
     def _retired_remainders(input_tokens: int) -> list[int]:
         usage = {
