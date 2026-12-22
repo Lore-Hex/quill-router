@@ -601,6 +601,12 @@ and the read of the request's headers fall outside every phase: a small
     does not end it) and `response_ms` (those headers to the answer written
     back, or to the abort). A phase whose end never came takes the rest.
     `phase` names the longest.
+  - `body_ms` is the time spent inside reads of the incoming request's body,
+    whether the edge read it before forwarding (the settle and heartbeat
+    branches, the boot check) or the transport read it while writing to
+    Python. That time is the caller's, not the edge's: it sits inside
+    `edge_ms` or `write_ms` (the five phases still add up to `total_ms`)
+    and is left out of `added`.
   - `connection` is `idle` (taken from the pool, with `idle_ms`), `handed`
     (no idle one was free: the pass waited until another put one back,
     freed or freshly dialed), `new` (its own dial) or `none`.
@@ -623,13 +629,23 @@ and the read of the request's headers fall outside every phase: a small
     is resent after a second, then again two seconds later, so lost SYNs
     show up as `le_2s` and `gt_2s`.
   - `slow_by_phase` counts slow passes by `phase`. `unlogged` counts slow
-    passes past the 30 lines. `dropped` counts lines the writer's queue
+    passes past the 30 lines. `dropped` counts slow lines the writer's queue
     could not take: the lines go through one writer goroutine, so a slow
-    log never holds a pass.
-  - `added` buckets each pass's time in all less its `python` phase (what
-    the edge, the connection, the write and the copy back added), in
-    `le_5ms`, `le_10ms`, `le_25ms`, `le_50ms`, `le_100ms`, `le_250ms`,
-    `le_1s` and `gt_1s`. Every pass of the period is counted in one bucket.
+    log never holds a pass. If a counts line cannot be queued, that period's
+    tally is kept and merged into the next period's (with `seconds` spanning
+    both) so no pass is lost from the counts.
+  - `added` buckets each pass's time in all less its `python` phase and
+    less its `body_ms` (what the edge, the connection, the write outside
+    caller body reads and the copy back added), in `le_5ms`, `le_10ms`,
+    `le_25ms`, `le_50ms`, `le_100ms`, `le_250ms`, `le_1s` and `gt_1s`.
+    Every pass of the period is counted in one bucket.
+    The `python` phase begins when the transport reports the request written
+    (`WroteRequest`), which is before it flushes the last of its write buffer
+    (at most its 4 KB) to the connection, so for a small request the whole
+    send is in `python`. The edge's default transport (`edge.go`, a custom
+    `DialContext` and no `ForceAttemptHTTP2`, so HTTP/1.1, one request at a
+    time on a connection) hands those bytes to the socket, whose buffer has
+    room for them, so that flush does not wait on the network.
 - `fastpath edge settle pass slow: ...`: the same fields as
   `fastpath edge pass slow: ...`, for each settle passed to Python with the
   internal token that took over 1 s in all, at most 30 in each counts period.
@@ -650,6 +666,33 @@ and the read of the request's headers fall outside every phase: a small
   apart from authorizes and settles each period, written by the first
   heartbeat pass after a minute has passed and when the service stops. Its
   writer goroutine and queue are its own, so timing never holds a heartbeat.
+- `fastpath edge pass total: process=<id> last=<0|1> at_ms=<ms> totals={...}`,
+  `fastpath edge settle pass total: process=<id> last=<0|1> at_ms=<ms> totals={...}`
+  and
+  `fastpath edge heartbeat pass total: process=<id> last=<0|1> at_ms=<ms> totals={...}`:
+  each timer's running totals since the process started, written whole
+  every minute whether or not any pass came (`last=0`) and once more at
+  shutdown (`last=1`), after which that timer writes no totals line.
+  - `process` is the same process id the settles' totals line uses.
+  - `at_ms` (Unix milliseconds) and `totals` are taken under the one lock
+    that counts each pass, so a line holds exactly what was counted by its
+    time.
+  - `totals` is
+    `{"passes":N,"aborted":N,"added":{"le_5ms":N,...,"gt_1s":N},"status":{"200":N,"202":N,...,"none":N}}`:
+    every `added` bucket is written in bucket order, zeros included, and
+    `status` counts Python's answer status as the proxy received it, or
+    `none` when no answer came, keys sorted. Every pass counted in `passes`
+    is in one `added` bucket and one `status`.
+  - Read these lines by differences, per `process`: over a span, take each
+    process's last line before the end less its last line before the start,
+    or zero when that process started within the span. Because each line
+    holds the whole running totals, a lost line costs nothing, and an idle
+    process still writes every minute so a step's last passes are not left
+    unwritten.
+- `fastpath edge proxy error: dropped=N`: the reverse proxy's own error log
+  also writes through a bounded queue so no request waits on a log write;
+  lines that do not fit are dropped and counted in this line when the queue
+  drains or at shutdown.
 
 No line carries a body, an id, a key, a path or an address. The slow lines
 of a span, and the counts:
@@ -671,6 +714,15 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
   --project=quill-cloud-proxy --freshness=1h --limit=100 \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge heartbeat pass: seconds"' \
+  --project=quill-cloud-proxy --freshness=1h --limit=100 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge pass total: "' \
+  --project=quill-cloud-proxy --freshness=1h --limit=100 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge settle pass total: "' \
+  --project=quill-cloud-proxy --freshness=1h --limit=100 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge heartbeat pass total: "' \
   --project=quill-cloud-proxy --freshness=1h --limit=100 \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```

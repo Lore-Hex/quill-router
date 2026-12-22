@@ -48,8 +48,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -204,10 +206,11 @@ type Config struct {
 
 // Edge serves the enclave's control-plane paths.
 type Edge struct {
-	cfg   Config
-	proxy *httputil.ReverseProxy
-	mu    sync.Mutex
-	boots map[string]cachedBoot
+	cfg     Config
+	process string
+	proxy   *httputil.ReverseProxy
+	mu      sync.Mutex
+	boots   map[string]cachedBoot
 	// poller and shadow are nil unless the snapshot is configured, and the
 	// shadow unless it is on.
 	poller *poller
@@ -223,9 +226,11 @@ type Edge struct {
 	tickets    *ticketClient
 	// passes times the authorizes, settlePasses times the settles and
 	// heartbeatPasses times the heartbeats passed to Python (pass_timing.go).
+	// proxyErrors buffers the reverse proxy's ErrorLog writes off the request path.
 	passes          *passTimer
 	settlePasses    *passTimer
 	heartbeatPasses *passTimer
+	proxyErrors     *proxyErrorLog
 }
 
 type cachedBoot struct {
@@ -285,12 +290,19 @@ func New(cfg Config) (*Edge, error) {
 	if defaultLog {
 		cfg.Logf = log.Printf
 	}
+	var proc [8]byte
+	if _, err := rand.Read(proc[:]); err != nil {
+		return nil, err
+	}
+	process := hex.EncodeToString(proc[:])
 	e := &Edge{
 		cfg:             cfg,
+		process:         process,
 		boots:           map[string]cachedBoot{},
-		passes:          newPassTimer(cfg.Logf, cfg.ShadowEvery),
-		settlePasses:    newSettlePassTimer(cfg.Logf, cfg.ShadowEvery),
-		heartbeatPasses: newHeartbeatPassTimer(cfg.Logf, cfg.ShadowEvery),
+		passes:          newPassTimer(cfg.Logf, cfg.Clock, process, cfg.ShadowEvery),
+		settlePasses:    newSettlePassTimer(cfg.Logf, cfg.Clock, process, cfg.ShadowEvery),
+		heartbeatPasses: newHeartbeatPassTimer(cfg.Logf, cfg.Clock, process, cfg.ShadowEvery),
+		proxyErrors:     newProxyErrorLog(cfg.Logf, proxyErrorQueue),
 	}
 	if cfg.Snapshot.URL != nil {
 		p, err := newPoller(cfg.Snapshot, cfg.Upstream, cfg.Token, cfg.Transport, cfg.Clock, cfg.Logf)
@@ -363,6 +375,8 @@ func New(cfg Config) (*Edge, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Share one process id across the settles' and pass timers' totals lines.
+		settles.process = process
 		e.settles = settles
 	}
 	if h := cfg.Heartbeats; h != nil {
@@ -388,6 +402,9 @@ func New(cfg Config) (*Edge, error) {
 		// The transport is the configured one; an authorize's, settle's or
 		// heartbeat's pass carries the hooks that time it (pass_timing.go).
 		Transport: tracedTransport{base: cfg.Transport},
+		// Buffer proxy errors off the request path so a blocked destination
+		// or the standard logger's mutex never holds a request.
+		ErrorLog: log.New(e.proxyErrors, "", 0),
 		// Every write reaches the enclave as Python made it, so a response
 		// Python streams is streamed.
 		FlushInterval: -1,
@@ -686,10 +703,14 @@ func (b *endAtLength) Read(p []byte) (int, error) {
 
 // Run polls the routing snapshot and the edge policy and runs the shadow
 // comparator, the decide shadow, the decide path (their decide copies and
-// counts) and the settles' counts, each on its own goroutine, until ctx ends;
-// with none configured it returns at once. ServeHTTP never waits for any.
+// counts), the settles' and heartbeats' counts, and the pass timers' running
+// totals writer, each on its own goroutine, until ctx ends. ServeHTTP never
+// waits for any.
 func (e *Edge) Run(ctx context.Context) {
 	var runs []func(context.Context)
+	if e.passes != nil || e.settlePasses != nil || e.heartbeatPasses != nil {
+		runs = append(runs, e.runPassTotals)
+	}
 	if e.poller != nil {
 		runs = append(runs, e.poller.run)
 	}

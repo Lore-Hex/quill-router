@@ -1,9 +1,11 @@
 package edge
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptrace"
@@ -24,11 +26,20 @@ import (
 //   - edge: the arrival to the forwarding (the body's read, the boot check
 //     and the decide path, which count their own slow passes);
 //   - conn: the forwarding to a connection to Python;
-//   - write: the connection to the request written;
-//   - python: the request written to Python's final response headers;
+//   - write: the connection to the transport's WroteRequest report;
+//   - python: the transport's WroteRequest report to Python's final response
+//     headers;
 //   - response: those headers to the answer written back, or to the proxy's
 //     abort when the copy broke off (the caller hung up, or Python's answer
 //     stopped short).
+//
+// The python phase begins when the transport reports the request written
+// (WroteRequest), which is before it flushes the last of its write buffer (at
+// most its 4 KB default) to the connection, so for a small request the whole
+// send is in the python phase. The edge's default transport (edge.go, a
+// custom DialContext and no ForceAttemptHTTP2, so HTTP/1.1, one request at a
+// time on a connection) hands those bytes to the socket, whose buffer has
+// room for them, so that flush does not wait on the network.
 //
 // A phase whose end never came (Python not reached, a write that failed,
 // no answer) takes the rest of the time, so the phases add up to the total.
@@ -43,13 +54,22 @@ import (
 //
 // A pass slower than SlowPass (or SlowSettlePass for a settle, or
 // SlowHeartbeatPass for a heartbeat) in all gets one line of its phases, at
-// most SlowPassLines a period. Each period's
-// counts are one line, written when the first pass after the period ends,
-// and the last period's by FlushPasses; so a quiet node writes none, and
-// Run keeps no goroutine for them. The lines are handed to one writer
-// goroutine per timer through a bounded queue, so a slow log never holds a
-// pass; a line the full queue cannot take is counted (dropped). No line
-// carries a body, an id, a key, a path or an address.
+// most SlowPassLines a period, including body_ms: the time spent inside reads
+// of the incoming request's body, which is the caller's and is subtracted with
+// python from added. Each period's counts are one line, written when the first
+// pass after the period ends, and the last period's by FlushPasses; so a quiet
+// node writes no period counts line. Each timer also keeps its running totals
+// since the process started: Run writes them whole every minute whether or not
+// any pass came (last=0), and FlushPasses writes them once more at shutdown
+// (last=1), after which that timer writes no totals line. The slow and period
+// lines are handed to one writer goroutine per timer through a bounded queue,
+// so a slow log never holds a pass. A slow line the full queue cannot take is
+// counted (dropped); a counts line that cannot be queued is not lost, and
+// instead its period's tally stays and merges into the next period's (with
+// seconds spanning both) so every pass reaches some written counts line. The
+// reverse proxy's own error log also writes through a bounded queue
+// (proxyErrorLog) so no request waits on a log write. No pass line carries a
+// body, an id, a key, a path or an address.
 
 const (
 	// SlowPass is the time in all, from the arrival, past which an authorize
@@ -68,6 +88,16 @@ const (
 	// passQueue is how many lines wait for the writer before more are
 	// dropped: two periods' slow lines and their counts.
 	passQueue = 2*SlowPassLines + 4
+	// proxyErrorQueue is how many reverse proxy error lines wait for the
+	// writer before more are dropped.
+	proxyErrorQueue = 64
+	// proxyErrorDroppedPrefix starts the line written when dropped reverse
+	// proxy error lines are reported.
+	proxyErrorDroppedPrefix = "fastpath edge proxy error: dropped="
+
+	passTotalPrefix          = "fastpath edge pass total: "
+	settlePassTotalPrefix    = "fastpath edge settle pass total: "
+	heartbeatPassTotalPrefix = "fastpath edge heartbeat pass total: "
 )
 
 // The phases of a pass, in order; a slow pass is counted under the one it
@@ -98,6 +128,7 @@ type passKey struct{}
 type passTrace struct {
 	timer                     *passTimer
 	mu                        sync.Mutex
+	entered                   bool
 	arrived, forwarded        time.Time
 	gotConn                   time.Time
 	dnsStart, dnsDone         time.Time
@@ -112,6 +143,33 @@ type passTrace struct {
 	dnsErrors, connectErrors, tlsErrors, writeErrors int
 	// status is Python's; 0 when no answer came.
 	status int
+	// body is the time spent inside reads of the incoming request's body.
+	body time.Duration
+}
+
+// timedBody sums the time spent inside reads of the incoming request's body
+// on its pass's trace, so waiting on the caller is not charged to the edge.
+type timedBody struct {
+	io.ReadCloser
+	pass *passTrace
+}
+
+func (b *timedBody) Read(p []byte) (int, error) {
+	started := time.Now()
+	n, err := b.ReadCloser.Read(p)
+	if took := time.Since(started); took > 0 {
+		b.pass.mu.Lock()
+		b.pass.body += took
+		b.pass.mu.Unlock()
+	}
+	return n, err
+}
+
+func (p *passTrace) enteredRoundTrip() bool {
+	p.mu.Lock()
+	entered := p.entered
+	p.mu.Unlock()
+	return entered
 }
 
 func (p *passTrace) at(set func(now time.Time)) {
@@ -196,6 +254,7 @@ func (p *passTrace) hooks() *httptrace.ClientTrace {
 type passPhases struct {
 	total                               time.Duration
 	edge, conn, write, python, response time.Duration
+	body                                time.Duration
 	dns, connect, tls, idle             time.Duration
 	connection                          string
 	status                              int
@@ -209,7 +268,7 @@ type passPhases struct {
 func (p *passTrace) phases(done time.Time) passPhases {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	s := passPhases{total: span(p.arrived, done), dns: span(p.dnsStart, p.dnsDone),
+	s := passPhases{total: span(p.arrived, done), body: p.body, dns: span(p.dnsStart, p.dnsDone),
 		connect: span(p.connectStart, p.connectDone), tls: span(p.tlsStart, p.tlsDone), status: p.status,
 		dnsErrors: p.dnsErrors, connectErrors: p.connectErrors, tlsErrors: p.tlsErrors, writeErrors: p.writeErrors}
 	switch {
@@ -280,14 +339,15 @@ func waitBucket(took time.Duration) string {
 	return "gt_2s"
 }
 
-// addedBuckets lists the buckets of a pass's added time (total less python)
-// in the order countsLine writes them.
+// addedBuckets lists the buckets of a pass's added time (total less python
+// less caller body read time) in the order countsLine and totalsJSON write
+// them.
 var addedBuckets = []string{
 	"le_5ms", "le_10ms", "le_25ms", "le_50ms", "le_100ms", "le_250ms", "le_1s", "gt_1s",
 }
 
-// addedBucket is the time a pass spent outside Python (total less python),
-// as the counts name it.
+// addedBucket is the time a pass spent outside Python and caller body reads
+// (total less python less body), as the counts name it.
 func addedBucket(took time.Duration) string {
 	switch {
 	case took <= 5*time.Millisecond:
@@ -310,18 +370,27 @@ func addedBucket(took time.Duration) string {
 
 // passTimer keeps the passes' counts and writes their lines.
 type passTimer struct {
-	prefix string
-	match  func(*http.Request) bool
-	logf   func(string, ...any)
-	every  time.Duration
+	prefix      string
+	totalPrefix string
+	process     string
+	match       func(*http.Request) bool
+	logf        func(string, ...any)
+	clock       func() time.Time
+	every       time.Duration
 	// slow and lines are SlowPass (or SlowSettlePass, or SlowHeartbeatPass)
 	// and SlowPassLines; a test shortens them.
 	slow  time.Duration
 	lines int
 
+	// Lock order for passTimer: flushMu before mu. No path acquires flushMu
+	// while holding mu.
+	flushMu     sync.Mutex
+	flushedLast bool
+
 	mu      sync.Mutex
-	started time.Time // the period's first pass, on the real clock
-	logged  int       // the period's slow-pass lines
+	started time.Time // the first pass of the un-emitted tally in period, on the real clock
+	window  time.Time // the current period's start, on the real clock
+	logged  int       // the current period's slow-pass lines
 	total   passTally
 	period  passTally
 	// out is the writer's queue: its goroutine starts with the first line
@@ -335,12 +404,13 @@ type passTimer struct {
 // passTally is the passes' counts: the passes, of which aborted (the
 // proxy's copy broke off), by their connection, the conn phase of those
 // that found no idle connection (wait, by waitBucket), the time added
-// outside Python (added, by addedBucket), the slow passes, by their slowest
-// phase, those not logged past the bound, and the lines the writer's queue
-// could not take.
+// outside Python and caller body reads (added, by addedBucket), Python's
+// answer status ("none" when no answer came), the slow passes, by their
+// slowest phase, those not logged past the bound, and the lines the writer's
+// queue could not take.
 type passTally struct {
 	passes, aborted, slow, unlogged, dropped int64
-	connection, wait, slowBy, added          map[string]int64
+	connection, wait, slowBy, added, status  map[string]int64
 }
 
 func newPassTally() passTally {
@@ -349,36 +419,43 @@ func newPassTally() passTally {
 		wait:       map[string]int64{},
 		slowBy:     map[string]int64{},
 		added:      map[string]int64{},
+		status:     map[string]int64{},
 	}
 }
 
-func newPassTimer(logf func(string, ...any), every time.Duration) *passTimer {
-	return newTimer("fastpath edge pass", SlowPass, func(r *http.Request) bool {
+func newPassTimer(logf func(string, ...any), clock func() time.Time, process string, every time.Duration) *passTimer {
+	return newTimer("fastpath edge pass", passTotalPrefix, SlowPass, func(r *http.Request) bool {
 		return r.Method == http.MethodPost && authorizeRoutes[r.URL.Path]
-	}, logf, every)
+	}, logf, clock, process, every)
 }
 
-func newSettlePassTimer(logf func(string, ...any), every time.Duration) *passTimer {
-	return newTimer("fastpath edge settle pass", SlowSettlePass, func(r *http.Request) bool {
+func newSettlePassTimer(logf func(string, ...any), clock func() time.Time, process string, every time.Duration) *passTimer {
+	return newTimer("fastpath edge settle pass", settlePassTotalPrefix, SlowSettlePass, func(r *http.Request) bool {
 		return r.Method == http.MethodPost && r.URL.Path == settlePath
-	}, logf, every)
+	}, logf, clock, process, every)
 }
 
-func newHeartbeatPassTimer(logf func(string, ...any), every time.Duration) *passTimer {
-	return newTimer("fastpath edge heartbeat pass", SlowHeartbeatPass, func(r *http.Request) bool {
+func newHeartbeatPassTimer(logf func(string, ...any), clock func() time.Time, process string, every time.Duration) *passTimer {
+	return newTimer("fastpath edge heartbeat pass", heartbeatPassTotalPrefix, SlowHeartbeatPass, func(r *http.Request) bool {
 		return r.Method == http.MethodPost && r.URL.Path == heartbeatPath
-	}, logf, every)
+	}, logf, clock, process, every)
 }
 
-func newTimer(prefix string, slow time.Duration, match func(*http.Request) bool,
-	logf func(string, ...any), every time.Duration) *passTimer {
+func newTimer(prefix, totalPrefix string, slow time.Duration, match func(*http.Request) bool,
+	logf func(string, ...any), clock func() time.Time, process string, every time.Duration) *passTimer {
 	if every <= 0 {
 		every = time.Minute
 	}
+	if clock == nil {
+		clock = time.Now
+	}
 	return &passTimer{
 		prefix:        prefix,
+		totalPrefix:   totalPrefix,
+		process:       process,
 		match:         match,
 		logf:          logf,
+		clock:         clock,
 		every:         every,
 		slow:          slow,
 		lines:         SlowPassLines,
@@ -389,17 +466,25 @@ func newTimer(prefix string, slow time.Duration, match func(*http.Request) bool,
 	}
 }
 
-// start is a trace for a request this timer times, nil for any other.
+// start is a trace for a request this timer times, nil for any other. It
+// wraps a non-empty incoming body so reads waiting on the caller are summed
+// on the trace.
 func (pt *passTimer) start(r *http.Request, arrived time.Time) *passTrace {
 	if pt == nil || !pt.match(r) {
 		return nil
 	}
-	return &passTrace{timer: pt, arrived: arrived}
+	p := &passTrace{timer: pt, arrived: arrived}
+	if r.Body != nil && r.Body != http.NoBody {
+		r.Body = &timedBody{ReadCloser: r.Body, pass: p}
+	}
+	return p
 }
 
 // observe counts a pass that ended at done (aborted when the proxy's copy
 // broke off), queues the period's counts line first if the period has
 // ended, and the pass's line if it was slow and the period's bound allows.
+// If a counts line cannot be queued, the period's tally stays and merges
+// into the next period's so every pass reaches some written counts line.
 // The counting and the queueing share one hold of mu, so a pass is never
 // counted without its line queued or counted dropped.
 func (pt *passTimer) observe(p *passTrace, done time.Time, aborted bool) {
@@ -407,19 +492,33 @@ func (pt *passTimer) observe(p *passTrace, done time.Time, aborted bool) {
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
 	if pt.started.IsZero() {
-		pt.started = done
-	} else if took := done.Sub(pt.started); took >= pt.every {
-		counts := pt.countsLine(pt.period, took)
-		// A counts line the queue cannot take is the new period's drop.
-		pt.period, pt.started, pt.logged = newPassTally(), done, 0
-		pt.emitLocked(counts)
+		pt.started, pt.window = done, done
+	} else if done.Sub(pt.window) >= pt.every {
+		if pt.period.passes == 0 {
+			pt.started, pt.window, pt.logged = done, done, 0
+		} else if pt.closed {
+			// After FlushPasses no further counts line will be written.
+			pt.period, pt.started, pt.window, pt.logged = newPassTally(), done, done, 0
+			pt.total.dropped++
+			pt.period.dropped++
+		} else if pt.tryQueueLocked(pt.countsLine(pt.period, done.Sub(pt.started))) {
+			pt.period, pt.started, pt.window, pt.logged = newPassTally(), done, done, 0
+		} else {
+			// Keep period and started so the counts merge into the next period
+			// with seconds spanning both.
+			pt.window, pt.logged = done, 0
+		}
 	}
 	slow := s.total > pt.slow
 	line := slow && pt.logged < pt.lines
 	if line {
 		pt.logged++
 	}
-	added := addedBucket(s.total - s.python)
+	added := addedBucket(max(0, s.total-s.python-s.body))
+	status := "none"
+	if s.status > 0 {
+		status = strconv.Itoa(s.status)
+	}
 	for _, t := range []*passTally{&pt.total, &pt.period} {
 		t.passes++
 		t.connection[s.connection]++
@@ -427,6 +526,7 @@ func (pt *passTimer) observe(p *passTrace, done time.Time, aborted bool) {
 			t.wait[waitBucket(s.conn)]++
 		}
 		t.added[added]++
+		t.status[status]++
 		if aborted {
 			t.aborted++
 		}
@@ -439,14 +539,62 @@ func (pt *passTimer) observe(p *passTrace, done time.Time, aborted bool) {
 		}
 	}
 	if line {
-		pt.emitLocked(fmt.Sprintf("%s slow: status=%s aborted=%t total_ms=%d phase=%s edge_ms=%d "+
-			"conn_ms=%d write_ms=%d python_ms=%d response_ms=%d connection=%s idle_ms=%d dns_ms=%d connect_ms=%d "+
-			"tls_ms=%d dns_errors=%d connect_errors=%d tls_errors=%d write_errors=%d", pt.prefix,
+		slowLine := fmt.Sprintf("%s slow: status=%s aborted=%t total_ms=%d phase=%s edge_ms=%d "+
+			"conn_ms=%d write_ms=%d python_ms=%d response_ms=%d body_ms=%d connection=%s idle_ms=%d dns_ms=%d "+
+			"connect_ms=%d tls_ms=%d dns_errors=%d connect_errors=%d tls_errors=%d write_errors=%d", pt.prefix,
 			statusName(s.status), aborted, s.total.Milliseconds(), s.slowest, s.edge.Milliseconds(),
 			s.conn.Milliseconds(), s.write.Milliseconds(), s.python.Milliseconds(), s.response.Milliseconds(),
-			s.connection, s.idle.Milliseconds(), s.dns.Milliseconds(), s.connect.Milliseconds(), s.tls.Milliseconds(),
-			s.dnsErrors, s.connectErrors, s.tlsErrors, s.writeErrors))
+			s.body.Milliseconds(), s.connection, s.idle.Milliseconds(), s.dns.Milliseconds(),
+			s.connect.Milliseconds(), s.tls.Milliseconds(), s.dnsErrors, s.connectErrors, s.tlsErrors,
+			s.writeErrors)
+		if !pt.tryQueueLocked(slowLine) {
+			pt.total.dropped++
+			pt.period.dropped++
+		}
 	}
+}
+
+// flushTotals writes the timer's running totals whole. The time and totals
+// are taken under the lock that a count takes so the line holds exactly what
+// was counted by its time. After last=1 is written, no further totals line is
+// written.
+func (pt *passTimer) flushTotals(last bool) {
+	if pt == nil {
+		return
+	}
+	pt.flushMu.Lock()
+	defer pt.flushMu.Unlock()
+	pt.flushTotalsLocked(last)
+}
+
+func (pt *passTimer) flushTotalsLocked(last bool) {
+	if pt.flushedLast {
+		return
+	}
+	pt.mu.Lock()
+	at := pt.clock().UnixMilli()
+	t := pt.total
+	var b strings.Builder
+	fmt.Fprintf(&b, `{"passes":%d,"aborted":%d,"added":{`, t.passes, t.aborted)
+	for i, k := range addedBuckets {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%q:%d", k, t.added[k])
+	}
+	status := t.status
+	if status == nil {
+		status = map[string]int64{}
+	}
+	fmt.Fprintf(&b, `},"status":%s}`, jsonOf(status))
+	totals := b.String()
+	pt.mu.Unlock()
+	ended := 0
+	if last {
+		ended = 1
+		pt.flushedLast = true
+	}
+	pt.logf("%sprocess=%s last=%d at_ms=%d totals=%s", pt.totalPrefix, pt.process, ended, at, totals)
 }
 
 // countsLine is a period's counts, over took (its first pass to the pass
@@ -468,23 +616,22 @@ func (pt *passTimer) countsLine(t passTally, took time.Duration) string {
 		jsonOf(t.connection), jsonOf(t.wait), t.slow, jsonOf(t.slowBy), t.unlogged, t.dropped, added.String())
 }
 
-// emitLocked hands a line to the writer, starting it with the first; a
-// line the full queue cannot take, or one after FlushPasses, is counted
-// dropped. mu is held.
-func (pt *passTimer) emitLocked(line string) {
-	if !pt.closed {
-		if !pt.writing {
-			pt.writing = true
-			go pt.write()
-		}
-		select {
-		case pt.out <- line:
-			return
-		default:
-		}
+// tryQueueLocked hands a line to the writer, starting it with the first, and
+// reports whether the queue took it. mu is held.
+func (pt *passTimer) tryQueueLocked(line string) bool {
+	if pt.closed {
+		return false
 	}
-	pt.total.dropped++
-	pt.period.dropped++
+	if !pt.writing {
+		pt.writing = true
+		go pt.write()
+	}
+	select {
+	case pt.out <- line:
+		return true
+	default:
+		return false
+	}
 }
 
 // write logs the queued lines until the queue is closed.
@@ -512,23 +659,151 @@ func (pt *passTimer) flush() {
 	}
 	writing := pt.writing
 	pt.mu.Unlock()
-	// No line is queued once closed is set: emitLocked checks it under mu.
+	// No line is queued once closed is set: tryQueueLocked checks it under mu.
 	close(pt.out)
 	if writing {
 		<-pt.writerStopped
 	}
+	pt.flushMu.Lock()
+	defer pt.flushMu.Unlock()
 	if counts != "" {
 		pt.logf("%s", counts)
+	}
+	pt.flushTotalsLocked(true)
+}
+
+// runPassTotals writes each pass timer's running totals every minute whether
+// or not any pass came, until ctx ends. FlushPasses writes the last=1 lines
+// at shutdown.
+func (e *Edge) runPassTotals(ctx context.Context) {
+	every := e.cfg.ShadowEvery
+	if every <= 0 && e.passes != nil {
+		every = e.passes.every
+	}
+	if every <= 0 {
+		every = time.Minute
+	}
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if ctx.Err() != nil {
+				return
+			}
+			e.passes.flushTotals(false)
+			e.settlePasses.flushTotals(false)
+			e.heartbeatPasses.flushTotals(false)
+		}
 	}
 }
 
 // FlushPasses ends the passes' timing at shutdown, once the edge's handlers
-// have returned: the lines still queued are written, then the last
-// period's counts. A pass after it is counted, its lines dropped.
+// and Run have returned: the lines still queued are written, then the last
+// period's counts and each timer's last=1 totals line, and any queued reverse
+// proxy error lines are drained. A pass after it is counted, its lines
+// dropped, and no further totals line is written.
 func (e *Edge) FlushPasses() {
 	e.passes.flush()
 	e.settlePasses.flush()
 	e.heartbeatPasses.flush()
+	e.proxyErrors.flush()
+}
+
+// proxyErrorLog is the reverse proxy's ErrorLog writer. It hands each line to
+// one writer goroutine through a bounded queue so no request waits on a log
+// write or shares the standard logger's mutex with a blocked timing writer.
+// Lines that do not fit are dropped and counted in a line of their own when
+// the queue drains or at FlushPasses.
+type proxyErrorLog struct {
+	logf func(string, ...any)
+	cap  int
+
+	mu      sync.Mutex
+	queue   []string
+	dropped int64
+	writing bool
+	closed  bool
+	stopped chan struct{}
+}
+
+func newProxyErrorLog(logf func(string, ...any), limit int) *proxyErrorLog {
+	return &proxyErrorLog{logf: logf, cap: limit}
+}
+
+func (l *proxyErrorLog) Write(p []byte) (int, error) {
+	line := string(bytes.TrimSuffix(p, []byte("\n")))
+	l.mu.Lock()
+	if l.closed || len(l.queue) >= l.cap {
+		l.dropped++
+		l.mu.Unlock()
+		return len(p), nil
+	}
+	l.queue = append(l.queue, line)
+	if !l.writing {
+		l.writing = true
+		l.stopped = make(chan struct{})
+		go l.write(l.stopped)
+	}
+	l.mu.Unlock()
+	return len(p), nil
+}
+
+func (l *proxyErrorLog) write(stopped chan struct{}) {
+	defer close(stopped)
+	for {
+		l.mu.Lock()
+		if len(l.queue) > 0 {
+			line := l.queue[0]
+			l.queue[0] = ""
+			l.queue = l.queue[1:]
+			if len(l.queue) == 0 {
+				l.queue = nil
+			}
+			l.mu.Unlock()
+			l.logf("%s", line)
+			continue
+		}
+		if l.dropped > 0 {
+			dropped := l.dropped
+			l.dropped = 0
+			l.mu.Unlock()
+			l.logf("%s%d", proxyErrorDroppedPrefix, dropped)
+			continue
+		}
+		l.writing = false
+		l.mu.Unlock()
+		return
+	}
+}
+
+func (l *proxyErrorLog) flush() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return
+	}
+	l.closed = true
+	var stopped chan struct{}
+	if l.writing {
+		stopped = l.stopped
+	}
+	l.mu.Unlock()
+	if stopped != nil {
+		<-stopped
+	}
+	l.mu.Lock()
+	dropped := l.dropped
+	l.dropped = 0
+	l.mu.Unlock()
+	if dropped > 0 {
+		l.logf("%s%d", proxyErrorDroppedPrefix, dropped)
+	}
 }
 
 // statusName is Python's status as the line names it: unreached when no
@@ -544,7 +819,7 @@ func statusName(status int) string {
 // passTally).
 type PassCounts struct {
 	Passes, Aborted, Slow, Unlogged, Dropped int64
-	Connection, Wait, SlowBy, Added          map[string]int64
+	Connection, Wait, SlowBy, Added, Status  map[string]int64
 }
 
 func (pt *passTimer) counts() PassCounts {
@@ -557,7 +832,7 @@ func (pt *passTimer) counts() PassCounts {
 	return PassCounts{
 		Passes: t.passes, Aborted: t.aborted, Slow: t.slow, Unlogged: t.unlogged, Dropped: t.dropped,
 		Connection: maps.Clone(t.connection), Wait: maps.Clone(t.wait), SlowBy: maps.Clone(t.slowBy),
-		Added: maps.Clone(t.added),
+		Added: maps.Clone(t.added), Status: maps.Clone(t.status),
 	}
 }
 
@@ -586,6 +861,9 @@ func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if !ok {
 		return t.base.RoundTrip(r)
 	}
+	p.mu.Lock()
+	p.entered = true
+	p.mu.Unlock()
 	resp, err := t.base.RoundTrip(r.WithContext(httptrace.WithClientTrace(r.Context(), p.hooks())))
 	if err == nil {
 		p.at(func(now time.Time) { p.headers, p.status = now, resp.StatusCode })
@@ -595,7 +873,9 @@ func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 // forward passes a request to Python, timing it when pass is not nil. A
 // copy that breaks off makes the proxy panic with http.ErrAbortHandler,
-// which the server handles; the pass is counted, aborted, on the way.
+// which the server handles; the pass is counted, aborted, on the way. A
+// request the proxy refuses before entering the traced transport's RoundTrip
+// is not counted.
 func (e *Edge) forward(w http.ResponseWriter, r *http.Request, pass *passTrace) {
 	if pass == nil {
 		e.proxy.ServeHTTP(w, r)
@@ -607,7 +887,11 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request, pass *passTrace) 
 	}
 	pass.at(func(now time.Time) { pass.forwarded = now })
 	completed := false
-	defer func() { pt.observe(pass, time.Now(), !completed) }()
+	defer func() {
+		if pass.enteredRoundTrip() {
+			pt.observe(pass, time.Now(), !completed)
+		}
+	}()
 	e.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), passKey{}, pass)))
 	completed = true
 }
