@@ -194,7 +194,8 @@ def test_preview_sends_only_one_operator_summary_without_customer_claims(setup_n
     case.settings.retirement_notices_mode = "preview"
     case.settings.retirement_notices_preview_email = "operator@example.com"
     with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(lambda _: run(case), range(4)))
+        # An hour apart, so each pass discovers and the preview's claim decides.
+        results = list(pool.map(lambda hours: run(case, now=NOW + timedelta(hours=hours)), range(4)))
     assert sum(result.preview_sent for result in results) == 1
     assert sum(result.sent for result in results) == 0
     [message] = case.email.messages
@@ -281,7 +282,7 @@ def test_analytics_failure_does_not_consume_notices(setup_notice):
     assert case.email.messages == []
 
 
-def test_starts_during_or_after_the_days_pass_read_nothing(setup_notice):
+def test_one_discovery_per_hour_for_the_fleet(setup_notice):
     case = setup_notice
     inside, release = threading.Event(), threading.Event()
 
@@ -305,12 +306,25 @@ def test_starts_during_or_after_the_days_pass_read_nothing(setup_notice):
         assert second == notices.RetirementNoticePassResult()
         assert first.result(timeout=60).sent == 1
     assert case.analytics.route_workspaces.call_count == 1
-    # Later that day the pass is done: no analytics read at all.
-    assert run(case, now=NOW + timedelta(hours=3)) == notices.RetirementNoticePassResult()
+    # Later in the same hour: no analytics read at all.
+    assert run(case, now=NOW + timedelta(minutes=59)) == notices.RetirementNoticePassResult()
     assert case.analytics.route_workspaces.call_count == 1
-    # The next day discovers again; the customer claim keeps it to one mail.
-    assert run(case, now=NOW + timedelta(days=1)) == notices.RetirementNoticePassResult(workspaces=1)
+    # The next hour discovers again; the customer claim keeps it to one mail.
+    assert run(case, now=NOW + timedelta(hours=1)) == notices.RetirementNoticePassResult(workspaces=1)
     assert case.analytics.route_workspaces.call_count == 2
+    assert len(case.email.messages) == 1
+
+
+@pytest.mark.parametrize("mode", ["send", "preview"])
+def test_a_workspace_first_seen_after_a_discovery_is_found_the_next_hour(setup_notice, mode):
+    case = setup_notice
+    case.settings.retirement_notices_mode = mode
+    case.settings.retirement_notices_preview_email = "operator@example.com"
+    case.analytics.route_workspaces.side_effect = [[], [case.workspace.id]]
+    assert run(case) == notices.RetirementNoticePassResult()
+    assert case.email.messages == []
+    later = run(case, now=NOW + timedelta(hours=1))
+    assert (later.preview_sent if mode == "preview" else later.sent) == 1
     assert len(case.email.messages) == 1
 
 

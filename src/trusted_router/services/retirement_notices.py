@@ -329,13 +329,12 @@ def run_retirement_notice_pass(
         return RetirementNoticePassResult()
     # Every control instance runs this pass when it starts, and a deploy or a
     # scale-out starts dozens at once. Discovery scans 30 days of activity per
-    # due model, so the fleet does it once per UTC day and mode: a start finds
-    # the day done with one read, or claims the hour so that one instance
-    # reads. A failed discovery leaves the day open for a later hour.
-    day = f"{settings.retirement_notices_mode}|{current.date().isoformat()}"
-    if STORE.webhook_event_recorded(_DISCOVERY_EVENT, day):
-        return RetirementNoticePassResult()
-    if not STORE.record_webhook_event_once(_DISCOVERY_EVENT, f"{day}T{current.hour:02d}"):
+    # due model, so each start claims the UTC hour (per mode) before it reads,
+    # and one instance discovers in each hour. Sends stay claimed at most once
+    # (the preview per day, each notice per workspace); a failed or cut-short
+    # pass leaves the next hour to try again.
+    hour = f"{settings.retirement_notices_mode}|{current.strftime('%Y-%m-%dT%H')}"
+    if not STORE.record_webhook_event_once(_DISCOVERY_EVENT, hour):
         return RetirementNoticePassResult()
     reader = analytics or OperationalAnalyticsClient(
         base_url=settings.operational_analytics_clickhouse_url,
@@ -367,9 +366,6 @@ def run_retirement_notice_pass(
                     notices.append(notice)
 
     recipients = {workspace: _recipients(workspace, service) for workspace in sorted(by_workspace)}
-    # Discovery succeeded. What follows is claimed at most once anyway (the
-    # preview per day, each notice per workspace), so the day is done.
-    STORE.record_webhook_event_once(_DISCOVERY_EVENT, day)
     if settings.retirement_notices_mode == "preview":
         return _preview(settings, current, by_workspace, recipients, service)
 

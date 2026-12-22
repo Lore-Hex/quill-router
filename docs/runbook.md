@@ -44,10 +44,11 @@ production `scripts/deploy/rollout.sh` sets it to `preview`. The
 control/combined service runs the same in-process startup loop used by
 activation reminders: an initial pass after 5 to 30 seconds, then every 24
 hours. No additional cron or public route is needed. Every instance runs that
-loop, so the pass reads analytics once per UTC day and mode for the fleet: a
-start finds the day done, or claims the current UTC hour so that one instance
-reads. A failed read leaves the day to a start in a later hour
-(`services/retirement_notices.py`).
+loop, so each start claims the current UTC hour (per mode) before it reads
+analytics, and one instance discovers in each hour; a discovery still running
+when the next hour begins can overlap one more. The claims below keep every
+notice and the daily preview to one. A failed read leaves the next hour to try
+again (`services/retirement_notices.py`).
 
 Preview sends one summary per UTC day to
 `TR_RETIREMENT_NOTICES_PREVIEW_EMAIL` (bound from Secret Manager
