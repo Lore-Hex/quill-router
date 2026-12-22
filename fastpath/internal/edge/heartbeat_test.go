@@ -3842,6 +3842,9 @@ func TestHeartbeatBusyNonAcceptDropsEveryRow(t *testing.T) {
 				h.sendSigned(bodyC)
 			}()
 			<-flight1Entered
+			// Flight 1's own request has had Python's accept before the upstream
+			// changes, so only the drop can keep its row out of the cache.
+			<-doneC1
 
 			// Occupy slot 2 so the edge is now busy.
 			sl := h.edge.heartbeats.acquireSlot()
@@ -3895,8 +3898,9 @@ func TestHeartbeatBusyNonAcceptDropsEveryRow(t *testing.T) {
 
 			// Now release flight 1: it must NOT insert stale rowC into the cache.
 			close(releaseFlight1)
-			<-doneC1
-			_ = h.waitEnd()
+			if ev := h.waitEnd(); ev.end != "same" {
+				t.Fatalf("C1 after its flight was invalidated: %+v, want same", ev)
+			}
 			h.waitInflight()
 			if got := h.edge.heartbeats.cache.len(); got != 0 {
 				t.Fatalf("invalidated flight repopulated cache: len=%d", got)
@@ -4231,6 +4235,85 @@ func TestHeartbeatShutdownOrderAndCtxSkip(t *testing.T) {
 			lines := sink.snapshot()
 			if len(lines) != 3 {
 				t.Fatalf("wrote %d lines, want 3 (diff #1, period, last=1): %v", len(lines), lines)
+			}
+		})
+	})
+
+	t.Run("minute_lines_do_not_queue_behind_a_paused_sink", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			sink := newSteppedHeartbeatSink()
+			h := newHeartbeatHarness(t, hbOpts{
+				logDiff: func(line string) { sink.writeLine("<3>" + line) },
+			})
+			h.edge.heartbeats.logf = func(format string, args ...any) {
+				sink.writeLine(fmt.Sprintf(format, args...))
+			}
+			runCtx, stopRun := context.WithCancel(context.Background())
+			runDone := make(chan struct{})
+			go func() {
+				defer close(runDone)
+				h.edge.heartbeats.run(runCtx)
+			}()
+			h.rows.by[row.AuthorizationID] = row
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(diffBody))
+			})
+
+			// Difference #1 pauses in the sink; #2 and #3 wait in the queue.
+			h.sendSigned(vec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "differs" {
+				t.Fatalf("req 1: got %+v", ev)
+			}
+			if got := <-sink.entering; !strings.HasPrefix(got, hbDiffPref) {
+				t.Fatalf("line 1 = %q, want heartbeat diff", got)
+			}
+			for i := 2; i <= 3; i++ {
+				h.sendSigned(vec.RequestBody)
+				if ev := h.waitEnd(); ev.end != "differs" {
+					t.Fatalf("req %d: got %+v", i, ev)
+				}
+			}
+			h.waitInflight()
+
+			// Five minutes pass while the sink holds difference #1: the minute
+			// worker waits on the sink itself and queues nothing.
+			time.Sleep(5 * time.Minute)
+			synctest.Wait()
+			h.edge.heartbeats.lineMu.Lock()
+			queued := len(h.edge.heartbeats.lineQueue)
+			h.edge.heartbeats.lineMu.Unlock()
+			if queued != 2 {
+				t.Fatalf("%d lines queued after five minutes, want the 2 differences only", queued)
+			}
+
+			// Release difference #1, then let every line through to last=1.
+			sink.proceed <- struct{}{}
+			stopRun()
+			waitDone := make(chan struct{})
+			go func() {
+				defer close(waitDone)
+				<-runDone
+				h.edge.WaitHeartbeats(context.Background())
+			}()
+			for open := true; open; {
+				select {
+				case <-sink.entering:
+					sink.proceed <- struct{}{}
+				case <-waitDone:
+					open = false
+				}
+			}
+			lines := sink.snapshot()
+			diffs := 0
+			for _, l := range lines {
+				if strings.HasPrefix(l, hbDiffPref) {
+					diffs++
+				}
+			}
+			last := lines[len(lines)-1]
+			if diffs != 3 || !strings.HasPrefix(last, heartbeatsTotalPrefix) || !strings.Contains(last, " last=1 ") ||
+				!strings.Contains(last, `totals={"arrived":3,"differs":3}`) {
+				t.Fatalf("lines = %v, want the 3 differences and last=1 totals last", lines)
 			}
 		})
 	})

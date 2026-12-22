@@ -352,7 +352,6 @@ type heartbeatLineKind uint8
 
 const (
 	heartbeatLineDiff heartbeatLineKind = iota
-	heartbeatLineLog
 	heartbeatLineFinal
 )
 
@@ -604,11 +603,13 @@ func (h *heartbeats) run(ctx context.Context) {
 
 // WaitHeartbeats waits for every heartbeat comparison that arrived to end and
 // every in-flight row read to unwind, then queues the final period and last=1
-// totals lines behind everything already queued on the single line writer and
-// waits for the writer to finish. If ctx ends before the writer drains queued
-// difference lines, those queued difference lines are skipped (their counts are
-// already in the totals) and WaitHeartbeats waits for the final two lines to be
-// written with no other bound.
+// totals lines behind everything already queued on the one line writer and
+// waits for the writer to write them. If ctx ends first, whenever that is, the
+// difference lines still queued are skipped (their counts are already in the
+// totals) and the final two are written next. The wait for them has no other
+// bound, as the settles' final lines written just before have none
+// (WaitSettles): a sink that never returns holds the process until the unit's
+// stop timeout ends it (TimeoutStopSec in infra/fastpath_node_startup.sh.tftpl).
 // Called at shutdown after handlers and Run have returned, before the store closes.
 func (e *Edge) WaitHeartbeats(ctx context.Context) {
 	if h := e.heartbeats; h != nil {
@@ -617,12 +618,8 @@ func (e *Edge) WaitHeartbeats(ctx context.Context) {
 		}
 		h.inflight.Wait()
 		h.readWG.Wait()
-		done := h.enqueueFlush(true, ctx.Err() != nil)
+		done := h.enqueueFinal()
 		if done == nil {
-			return
-		}
-		if ctx.Err() != nil {
-			<-done
 			return
 		}
 		select {
@@ -634,7 +631,27 @@ func (e *Edge) WaitHeartbeats(ctx context.Context) {
 	}
 }
 
-func (h *heartbeats) enqueueFlush(last, skipDiffs bool) <-chan struct{} {
+// snapshot takes the period's counts, which start again, and the totals, which
+// are whole in every line, under the lock that a count takes, and makes their
+// two lines. Called with flushMu held.
+func (h *heartbeats) snapshot(ended int) (periodLine, totalLine string) {
+	h.mu.Lock()
+	p := h.period
+	h.period = newHeartbeatTally()
+	at := h.clock().UnixMilli()
+	totals := jsonOf(h.totals)
+	h.mu.Unlock()
+	periodLine = fmt.Sprintf("fastpath edge heartbeats: arrived=%d ends=%s diffs=%s reasons=%s",
+		p.arrived, jsonOf(p.ends), jsonOf(p.diffs), jsonOf(p.reasons))
+	totalLine = fmt.Sprintf(heartbeatsTotalPrefix+"process=%s last=%d at_ms=%d totals=%s held_back={}",
+		h.process, ended, at, totals)
+	return periodLine, totalLine
+}
+
+// enqueueFinal queues the final period and last=1 totals lines once, behind
+// every line already queued, and returns the channel that closes once the
+// writer has written them. No line is queued after them.
+func (h *heartbeats) enqueueFinal() <-chan struct{} {
 	h.flushMu.Lock()
 	defer h.flushMu.Unlock()
 	if h.flushedLast {
@@ -643,48 +660,37 @@ func (h *heartbeats) enqueueFlush(last, skipDiffs bool) <-chan struct{} {
 		h.lineMu.Unlock()
 		return done
 	}
-	h.mu.Lock()
-	p := h.period
-	h.period = newHeartbeatTally()
-	at := h.clock().UnixMilli()
-	totals := jsonOf(h.totals)
-	h.mu.Unlock()
-	ended := 0
-	kind := heartbeatLineLog
-	if last {
-		ended = 1
-		kind = heartbeatLineFinal
-		h.flushedLast = true
-	}
-	periodLine := fmt.Sprintf("fastpath edge heartbeats: arrived=%d ends=%s diffs=%s reasons=%s",
-		p.arrived, jsonOf(p.ends), jsonOf(p.diffs), jsonOf(p.reasons))
-	totalLine := fmt.Sprintf(heartbeatsTotalPrefix+"process=%s last=%d at_ms=%d totals=%s held_back={}",
-		h.process, ended, at, totals)
-
+	h.flushedLast = true
+	periodLine, totalLine := h.snapshot(1)
 	h.lineMu.Lock()
 	defer h.lineMu.Unlock()
-	if !last && h.finalQueued {
-		return h.finalDone
-	}
-	if last {
-		h.finalQueued = true
-		if skipDiffs {
-			h.skipQueuedDiffsLocked()
-		}
-	}
+	h.finalQueued = true
 	h.lineQueue = append(h.lineQueue,
-		heartbeatLine{kind: kind, text: periodLine},
-		heartbeatLine{kind: kind, text: totalLine},
+		heartbeatLine{kind: heartbeatLineFinal, text: periodLine},
+		heartbeatLine{kind: heartbeatLineFinal, text: totalLine},
 	)
 	h.startWriterLocked()
-	if last {
-		h.finalDone = h.lineDone
-	}
+	h.finalDone = h.lineDone
 	return h.lineDone
 }
 
+// flush writes the period's counts and the totals. The minute's flush writes
+// them from the minute worker itself, as the settles' does, so a slow journal
+// holds that worker and no periodic lines pile up; once the last=1 pair is
+// queued it writes nothing. flush(true) queues the final pair (enqueueFinal).
 func (h *heartbeats) flush(last bool) {
-	h.enqueueFlush(last, false)
+	if last {
+		h.enqueueFinal()
+		return
+	}
+	h.flushMu.Lock()
+	defer h.flushMu.Unlock()
+	if h.flushedLast {
+		return
+	}
+	periodLine, totalLine := h.snapshot(0)
+	h.logf("%s", periodLine)
+	h.logf("%s", totalLine)
 }
 
 // cloudTraceID extracts the 32-hex lowercase Cloud Trace id as Python's
