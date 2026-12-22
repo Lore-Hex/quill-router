@@ -126,5 +126,6 @@ def test_orchestration_note_matches_required_configuration(client: TestClient) -
     assert configured == {code for code in codes if code.startswith("trustedrouter/")}
     assert all(rows[model_id]["supports_chat"] is False for model_id in configured)
     assert "controller_model" in rows["trustedrouter/subagent"]["required_configuration"]
+    assert note.select("a[href]")
     for link in note.select("a[href]"):
         assert client.get(link["href"]).status_code == 200
