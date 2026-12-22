@@ -208,8 +208,8 @@ def _obeys_file_modes() -> tuple[str, ...]:
         return ()
     setpriv = shutil.which("setpriv")
     if setpriv is not None:
-        prefix = (setpriv, "--bounding-set", "-dac_override")
-        if subprocess.run([*prefix, "true"], capture_output=True).returncode == 0:  # noqa: S603 -- fixed argv
+        prefix = (setpriv, "--inh-caps", "-dac_override", "--bounding-set", "-dac_override")
+        if subprocess.run([*prefix, sys.executable, "-c", ""], capture_output=True).returncode == 0:  # noqa: S603 -- fixed argv
             return prefix
     pytest.skip("root ignores file modes, and setpriv cannot drop CAP_DAC_OVERRIDE here")
 
