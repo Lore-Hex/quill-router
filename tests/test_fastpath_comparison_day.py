@@ -1218,9 +1218,10 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert "Hold weight `0` for an hour" in step5
     assert "hold each positive step for an hour and a count of settles through the edge" in flat_step5
     assert "10 at `1`, 100 at `5`, and 1,000 at each of `50` and `100`" in flat_step5
-    # At 1 and 5 alone: latency and traffic read once over the step's pooled
-    # hours, each backend apart; an empty pool passes nothing; the step fails
-    # only past 1,000 arrived since its apply; 100 compares with every hour at 50.
+    # Every gate is read on the hour alone and on the step's pool, each backend
+    # apart; a span with no settle through the edge passes nothing; at 1 and 5
+    # the step fails past 1,000 arrived or 24 hours since its apply, whichever is
+    # first; 100 compares with every hour at 50.
     assert ("its `arrived` in its last such line before the end of the last hour read (the line's `at_ms` less "
             "than the hour's end, which the request logs also leave out) less its `arrived` in its first such line "
             "at or after the step was applied") in flat_step5
@@ -1240,13 +1241,12 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert "only once it has held for an hour, its count is met, and its gates hold" in flat_step5
     assert "the step holds and the gates are read again with its next hour added" in flat_step5
     assert "with `WINDOWS` set to the step's hours, one window an hour" in flat_step5
-    assert "at `1` and `5` the edge's log keeps few quick settles" in flat_step5
-    assert "are read on the step's pool, every hour of the step so far, each backend apart" in flat_step5
-    assert ("At `50` and `100` they are read both on the hour alone and on the step's pool, and both must hold"
-            in flat_step5)
+    assert ("each gate below is read on the hour alone and on the step's pool, every hour of the step so far, "
+            "and both must hold") in flat_step5
+    assert "Pool each backend apart: run the window form above for that backend" in flat_step5
     assert ("At `100` nothing runs beside the edge, so it is compared with the other backend's pool of every hour "
-            "held at `50`, read the same way;") in flat_step5
-    assert "Holding and failing: no gate passes on an empty pool." in flat_step5
+            "held at `50`, read the same way.") in flat_step5
+    assert "Holding and failing: no gate passes on a span with no settle through the edge." in flat_step5
     assert ("once 1,000 settles (`arrived`, as above) have gone through the edge since the step was applied"
             in flat_step5)
     assert "at `50` and `100`, if a gate misses or is not met three hours running." in flat_step5
@@ -1310,9 +1310,9 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
 
     # K2 + R13: run two backends in the SAME working directory where the first
     # needs 3 windows (with heavy slow outliers in window-3) and the second
-    # needs 2 windows whose per-window means are 20 ms and 500 ms (avg 260 ms)
-    # while its combined quick-success latencies [10, 20, 30, 500] ms have
-    # mean 140 ms and slow fraction 2/42. The second's figures must come from
+    # needs 2 windows of 3 and 1 quick successes, so its figures (4 quick
+    # successes, slow fraction 2/42) count every entry of both windows once.
+    # The second's figures must come from
     # its own two windows only.
     split_dir = tmp_path / "split_windows"
     split_dir.mkdir()
@@ -1392,7 +1392,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert b1_res.returncode == 0, b1_res.stdout + b1_res.stderr
     b1_out = json.loads(b1_res.stdout)
     assert b1_out["rows"] == 17
-    assert b1_out["quick_by_status"] == {"200": {"n": 7, "mean_ms": 647}}
+    assert b1_out["quick_by_status"] == {"200": 7}
     assert b1_out["slow"] == 10
     assert b1_out["all"] == 80
 
@@ -1409,7 +1409,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert b2_res.returncode == 0, b2_res.stdout + b2_res.stderr
     comb_out = json.loads(b2_res.stdout)
     assert comb_out["rows"] == 6
-    assert comb_out["quick_by_status"] == {"200": {"n": 4, "mean_ms": 140}}
+    assert comb_out["quick_by_status"] == {"200": 4}
     assert comb_out["slow"] == 2
     assert comb_out["all"] == 42
     assert [p.name for p in split_dir.iterdir()] == ["bin"]
@@ -2122,6 +2122,15 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
                 "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n",
             ),
             (
+                "time_series_false_page2",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': False}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'r'}}, 'points': [{'value': {'int64Value': '1200'}}]}], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
                 "execution_errors_page2",
                 "#!/usr/bin/env python3\n"
                 "import json, sys\n"
@@ -2366,11 +2375,11 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
 
 
 
-def test_the_weight_gate_reads_latency_by_status_from_the_class_the_log_samples(tmp_path: Path) -> None:
+def test_the_weight_gate_reads_the_class_the_log_samples_by_status(tmp_path: Path) -> None:
     """The log keeps a tenth of fast backend-sent successes below WARNING and
     every other entry whole (infra/logging_sampling.tf), so `all` counts ten
-    only for that class, and the means are of that class alone, by status:
-    a settle answered 200 and one answered 202 differ several times over. An
+    only for that class, and the quick successes are counted by status for
+    the mix gate. An
     entry with no latency is never quick and is counted in `untimed`; one with
     no status is counted in `unanswered` by its statusDetails; an answer below
     400 that the backend did not send whole is counted in `cut`."""
@@ -2389,15 +2398,14 @@ def test_the_weight_gate_reads_latency_by_status_from_the_class_the_log_samples(
         "`throttled` is 0, and `unanswered` is empty;",
         "and `unanswered` has nothing but `client_disconnected_before_any_response`.",
         "and the edge is compared with the other backend over the same hours.",
-        "the step goes on to `100` only once that pool has at least 1,000 quick successes",
-        "A status is compared once both sides have at least 30 quick successes of it: then the edge's mean of it "
-        "is within 1.2 times the other side's.",
-        "On the step's pool, the other side's most common status, and every status that is at least a tenth of the "
-        "edge's quick successes, must be compared; until they are, the gate is not yet met.",
-        "the statuses that have 30 on both sides in that hour are compared, and an hour that has none is not a "
-        "miss.",
-        "every status that is at least a tenth of either side's quick successes is from half to twice as large a "
-        "share of the edge's quick successes as of the other side's.",
+        "the `added` member of its `fastpath edge settle pass:` lines counts each pass by what the edge added to "
+        "it, its time in all less Python's",
+        "at most one pass in 20, plus 2, added more than 100 ms (`le_250ms`, `le_1s` and `gt_1s`); at most one in "
+        "200, plus 2, more than 250 ms (`le_1s` and `gt_1s`); and at most 2 more than a second (`gt_1s`).",
+        "Until every node of `tr-fastpath-edge-backend` runs a release that writes these lines, the latency gate "
+        "is not met;",
+        "The edge's count of it is at least the smaller of `E / 2` and `E - 3 * sqrt(E) - 3`, and at most the "
+        "larger of `2 * E` and `E + 3 * sqrt(E) + 3`.",
         "the edge's `slow` is at most 1.5 times what the other side's `slow` over its `all` gives for the edge's "
         "`all`, plus 5, and so are its `rejected` (answers from 400 to 499 but 429) and its `cut`.",
         "on the step's pool the 5 is for the step as a whole.",
@@ -2452,8 +2460,7 @@ def test_the_weight_gate_reads_latency_by_status_from_the_class_the_log_samples(
         "unanswered": [{"details": "client_disconnected_before_any_response", "n": 1},
                        {"details": "internal_error", "n": 1}],
         "all": 10 * 8 + 10,
-        "quick_by_status": {"200": {"n": 4, "mean_ms": 343}, "202": {"n": 3, "mean_ms": 70},
-                            "302": {"n": 1, "mean_ms": 40}},
+        "quick_by_status": {"200": 4, "202": 3, "302": 1},
     }
     work = tmp_path / "by_status"
     work.mkdir()
@@ -2490,3 +2497,56 @@ def test_the_weight_gate_reads_latency_by_status_from_the_class_the_log_samples(
         read = json.loads(done.stdout)
         read.pop("truncated", None)
         assert read == expected, (name, read)
+
+
+def test_the_weight_gate_reads_the_edge_added_time_from_its_settle_pass_lines(tmp_path: Path) -> None:
+    """The latency gate is the edge's own time: the read sums the `added`
+    buckets of every `fastpath edge settle pass:` line of the span, and a
+    line with no `added` member, or a span at the limit, fails the read."""
+    import os
+    import shutil
+    import textwrap
+
+    bash = shutil.which("bash") or "/bin/bash"
+    assert shutil.which("jq"), "jq is required to test the runbook commands"
+    section = _settle_weight_section()
+    blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", section, flags=re.S)]
+    block = next(b for b in blocks if "fastpath edge settle pass: " in b)
+    assert 'jsonPayload.MESSAGE:"fastpath edge settle pass: "' in block
+
+    def line(added: str) -> dict[str, object]:
+        return {"jsonPayload": {"MESSAGE": "2026/12/22 10:01:02 fastpath edge settle pass: seconds=60 passes=9 "
+                                           "aborted=0 connection={} conn_wait={} slow=0 slow_by_phase={} "
+                                           f"unlogged=0 dropped=0 added={added}"}}
+
+    cases = {
+        "two": [line('{"le_5ms":5,"le_100ms":1,"le_250ms":2}'), line('{"le_5ms":1,"le_1s":1,"gt_1s":1}')],
+        "missing": [line('{"le_5ms":1}'), {"jsonPayload": {"MESSAGE": "fastpath edge settle pass: seconds=60 passes=1"}}],
+        "full": [line('{"le_5ms":1}')] * 100000,
+    }
+    bin_dir = tmp_path / "added_bin"
+    bin_dir.mkdir()
+    for name, lines in cases.items():
+        (bin_dir / f"{name}.json").write_text(json.dumps(lines), encoding="utf-8")
+    (bin_dir / "gcloud").write_text(
+        "#!/usr/bin/env bash\n"
+        f'cat "{bin_dir}/$CASE.json"\n',
+        encoding="utf-8",
+    )
+    (bin_dir / "gcloud").chmod(0o755)
+    results = {}
+    for name in cases:
+        work = tmp_path / f"added_{name}"
+        work.mkdir()
+        results[name] = subprocess.run(  # noqa: S603
+            [bash, "-c", block], cwd=work, capture_output=True, text=True, check=False,
+            env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "CASE": name},
+        )
+    assert results["two"].returncode == 0, results["two"].stderr
+    assert json.loads(results["two"].stdout) == {
+        "lines": 2, "passes": 11,
+        "added": {"le_5ms": 6, "le_100ms": 1, "le_250ms": 2, "le_1s": 1, "gt_1s": 1},
+        "over_100ms": 4, "over_250ms": 2, "over_1s": 1,
+    }
+    assert results["missing"].returncode != 0
+    assert results["full"].returncode != 0
