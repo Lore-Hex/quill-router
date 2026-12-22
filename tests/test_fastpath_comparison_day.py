@@ -1222,8 +1222,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert "Smaller differences are not what the gates are for." in flat_step5
     assert "Money is held by the comparison (`differs` 0) and the hard gate, not by these statistics." in flat_step5
     for alert_name in (
-        "`TR Fast path:`",
-        "`TR Fast path control plane:`",
+        "any policy whose name begins `TR Fast path`",
         "`TR Gateway: settle unavailable surge`",
         "`TR Gateway: billing path 5xx`",
         "`TR Gateway: settle 503 not marked retryable`",
@@ -1231,23 +1230,20 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         assert flat_step5.count(alert_name) >= 2, alert_name
     assert "none is open or opened during the span" in flat_step5
     assert "no incident is open or opened during the span" in flat_step5
-    assert "Both runs must exit `0` for the step to be met." in flat_step5
-    assert "the step's pool (every hour of the step so far)" in flat_step5
-    assert "`--reference-lb` holding the direct backend's pool from every hour held at `50`" in flat_step5
-    assert "the step fails if still not met or missed, the count included, once 1,000 settles (`arrived`) have arrived since it was applied or 24 hours have passed, whichever is first." in flat_step5
-    assert "At `50` and `100`, the step fails when a gate misses or is not met three hours running." in flat_step5
-    assert "A `stop` stops the step at once until why is known." in flat_step5
-    assert "each step's hours, pool, count, and deadlines start at its own apply time (the infra apply's `Apply complete`)." in flat_step5
-    assert "No step is applied until every node of `tr-fastpath-edge-backend` runs a release writing `started_ms`, and one whole hour has been read on it with every gate met" in flat_step5
-    assert "only the first step applied after the timing release starts instead at the first hour that begins after the last node started that release, when that is later; until then the current weight holds." in flat_step5
-    assert ("no process's `differs` in its `fastpath edge settles total:` lines grew from its last line before the "
-            "apply (zero for a process with no line before it) to its first line at least five minutes after the "
-            "hour's end, or to its `last=1` line if it stopped before then") in flat_step5
+    assert "the step's pool (`--scope pool`, every hour of the step so far from the step's start to the latest hour's end)" in flat_step5
+    assert "each hour, `hard` and `comparison` are read, and either failing (`stop`, exit `4`) stops the step at once until why is known." in flat_step5
+    assert "it fails at once when a pool gate is missed (exit `1`); and it fails when still not met 24 hours after its start." in flat_step5
+    assert "No hourly statistical gate remains." in flat_step5
+    assert "whatever weight is held when the timing release reaches the last node of `tr-fastpath-edge-backend` restarts its measurement (hours, pool, count, and 24-hour deadline) at the first hour that begins after that node started it." in flat_step5
+    assert "Every later step starts at its own apply (the infra apply's `Apply complete`)." in flat_step5
+    assert ("no active process's `differs` in its `fastpath edge settles total:` lines grew from its last line at or "
+            "before the span's start (zero for a process started after) to its first line at or after `E + 5 minutes` "
+            "or its `last=1` line.") in flat_step5
     assert ("A process that stopped within the step without a `last=1` line, or for anything but a roll or "
             "replacement made by hand, leaves differences that cannot be read: once why it stopped is known, the "
             "step starts again, read as if it had been applied at the start of the next hour, its hours, count and "
             "baselines included.") in flat_step5
-    assert "this gate is read no sooner than five minutes after the hour's end" in flat_step5
+    assert "no sooner than five minutes after the hour's end" in flat_step5
 
     # R3: aggregate ceiling check has no fallback to per-source request logs;
     # above the ceiling the ramp stops.
@@ -1267,62 +1263,47 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         if re.search(r"(^|\s)\|\s*[a-zA-Z]", shell_part):
             assert "(set -o pipefail;" in shell_part, block
 
-    # R2 + R13 + K2: the hourly read writes one JSON array, the split-window block
-    # uses a fresh mktemp -d directory per backend so files never mix, and the
-    # script combines underlying entries from that directory's windows only.
+    # R2 + R13 + K2: the hourly LB read writes distinct files per hour and backend
+    # with a 30s overlap, and the script summarizes each backend's entries cleanly.
     from scripts.fastpath import settle_weight_gate
 
-    hourly_block = next(b for b in step5_blocks if "EDGE_LB_OUT:-edge_lb.json" in b)
-    split_block = next(b for b in step5_blocks if "window-${i}.json" in b)
+    hourly_block = next(b for b in step5_blocks if "EDGE_LB_OUT:-edge_lb_${tag}.json" in b)
     journal_block = next(b for b in step5_blocks if "JOURNAL_OUT:-journal.json" in b)
     compare_block = next(b for b in step5_blocks if "COMPARE_OUT:-compare_journal.json" in b)
     assert shutil.which("jq"), "jq is required to test the runbook commands"
     real_mktemp = shutil.which("mktemp")
     assert real_mktemp, "mktemp is required"
 
-    split_dir = tmp_path / "split_windows"
-    split_dir.mkdir()
-    split_tmp = tmp_path / "split_tmp"
-    split_tmp.mkdir()
-    split_bin = split_dir / "bin"
-    split_bin.mkdir()
-    split_mktemp_log = tmp_path / "split_mktemp.log"
-    (split_bin / "mktemp").write_text(
-        f"#!/usr/bin/env bash\n"
-        f'd="$({real_mktemp} -d "${{TMPDIR:?}}/work.XXXXXX")" || exit 1\n'
-        'printf \'%s\\n\' "$d" >> "${MKTEMP_LOG:?}"\n'
-        'printf \'%s\\n\' "$d"\n',
-        encoding="utf-8",
-    )
-    (split_bin / "mktemp").chmod(0o755)
-    split_fixtures = {
-        ("tr-fastpath-edge-backend", "2026-12-22T10:00:00Z", "2026-12-22T10:20:00Z"): [
+    lb_dir = tmp_path / "hourly_lb_reads"
+    lb_dir.mkdir()
+    lb_bin = lb_dir / "bin"
+    lb_bin.mkdir()
+    lb_fixtures = {
+        ("tr-fastpath-edge-backend", "2026-12-22T09:59:30Z", "2026-12-22T11:00:00Z"): [
             {"httpRequest": {"status": 200, "latency": "0.010s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
-        ],
-        ("tr-fastpath-edge-backend", "2026-12-22T10:20:00Z", "2026-12-22T10:40:00Z"): [
             {"httpRequest": {"status": 200, "latency": "0.020s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
         ],
-        ("tr-fastpath-edge-backend", "2026-12-22T10:40:00Z", "2026-12-22T11:00:00Z"): [
+        ("tr-fastpath-edge-backend", "2026-12-22T10:59:30Z", "2026-12-22T12:00:00Z"): [
             *({"httpRequest": {"status": 200, "latency": "0.900s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}} for _ in range(5)),
             *({"httpRequest": {"status": 200, "latency": "1.500s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}} for _ in range(10)),
         ],
-        ("trusted-router-control-terminal-c1-backend", "2026-12-22T10:00:00Z", "2026-12-22T10:30:00Z"): [
+        ("trusted-router-control-terminal-c1-backend", "2026-12-22T09:59:30Z", "2026-12-22T11:00:00Z"): [
             {"httpRequest": {"status": 200, "latency": "0.010s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
             {"httpRequest": {"status": 200, "latency": "0.020s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
             {"httpRequest": {"status": 200, "latency": "0.030s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
         ],
-        ("trusted-router-control-terminal-c1-backend", "2026-12-22T10:30:00Z", "2026-12-22T11:00:00Z"): [
+        ("trusted-router-control-terminal-c1-backend", "2026-12-22T10:59:30Z", "2026-12-22T12:00:00Z"): [
             {"httpRequest": {"status": 200, "latency": "0.500s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
             {"httpRequest": {"status": 200, "latency": "1.200s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
             {"httpRequest": {"status": 200, "latency": "1.500s"}, "jsonPayload": {"statusDetails": "response_sent_by_backend"}},
         ],
     }
-    split_data_path = tmp_path / "split_fixtures.json"
-    split_data_path.write_text(
-        json.dumps({"|".join(k): v for k, v in split_fixtures.items()}),
+    lb_data_path = tmp_path / "lb_fixtures.json"
+    lb_data_path.write_text(
+        json.dumps({"|".join(k): v for k, v in lb_fixtures.items()}),
         encoding="utf-8",
     )
-    (split_bin / "gcloud").write_text(
+    (lb_bin / "gcloud").write_text(
         "#!/usr/bin/env python3\n"
         "import json, os, re, sys\n"
         "query = sys.argv[3]\n"
@@ -1330,60 +1311,39 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "backend = re.search(r'backend_service_name=\"([^\"]+)\"', query).group(1)\n"
         "start = re.search(r'timestamp>=\"([^\"]+)\"', query).group(1)\n"
         "end = re.search(r'timestamp<\"([^\"]+)\"', query).group(1)\n"
-        "fixtures = json.loads(open(os.environ['SPLIT_FIXTURES'], encoding='utf-8').read())\n"
+        "fixtures = json.loads(open(os.environ['LB_FIXTURES'], encoding='utf-8').read())\n"
         "print(json.dumps(fixtures[f'{backend}|{start}|{end}']))\n",
         encoding="utf-8",
     )
-    (split_bin / "gcloud").chmod(0o755)
-    split_base_env = {
+    (lb_bin / "gcloud").chmod(0o755)
+    lb_base_env = {
         **os.environ,
-        "PATH": f"{split_bin}:{os.environ['PATH']}",
-        "TMPDIR": str(split_tmp),
-        "MKTEMP_LOG": str(split_mktemp_log),
-        "SPLIT_FIXTURES": str(split_data_path),
+        "PATH": f"{lb_bin}:{os.environ['PATH']}",
+        "LB_FIXTURES": str(lb_data_path),
     }
 
-    b1_res = subprocess.run(  # noqa: S603
-        [bash, "-c", split_block],
-        cwd=split_dir,
-        env={
-            **split_base_env,
-            "BACKEND": "tr-fastpath-edge-backend",
-            "WINDOWS": "2026-12-22T10:00:00Z,2026-12-22T10:20:00Z 2026-12-22T10:20:00Z,2026-12-22T10:40:00Z 2026-12-22T10:40:00Z,2026-12-22T11:00:00Z",
-        },
-        capture_output=True, text=True, check=False,
-    )
-    assert b1_res.returncode == 0, b1_res.stdout + b1_res.stderr
-    b1_dir = Path(b1_res.stdout.strip())
-    b1_out = settle_weight_gate.summarize_lb(settle_weight_gate.read_log_files(sorted(b1_dir.glob("window-*.json")))).to_dict()
+    for hour_val in ("2026-12-22T10:00:00Z", "2026-12-22T11:00:00Z"):
+        h_res = subprocess.run(  # noqa: S603
+            [bash, "-c", hourly_block],
+            cwd=lb_dir,
+            env={**lb_base_env, "HOUR": hour_val},
+            capture_output=True, text=True, check=False,
+        )
+        assert h_res.returncode == 0, h_res.stdout + h_res.stderr
+    b1_out = settle_weight_gate.summarize_lb(
+        settle_weight_gate.read_log_files(sorted(lb_dir.glob("edge_lb_*.json")))
+    ).to_dict()
     assert b1_out["rows"] == 17
     assert b1_out["quick_by_status"] == {"200": 7}
     assert b1_out["slow"] == 10
     assert b1_out["all"] == 80
-
-    b2_res = subprocess.run(  # noqa: S603
-        [bash, "-c", split_block],
-        cwd=split_dir,
-        env={
-            **split_base_env,
-            "BACKEND": "trusted-router-control-terminal-c1-backend",
-            "WINDOWS": "2026-12-22T10:00:00Z,2026-12-22T10:30:00Z 2026-12-22T10:30:00Z,2026-12-22T11:00:00Z",
-        },
-        capture_output=True, text=True, check=False,
-    )
-    assert b2_res.returncode == 0, b2_res.stdout + b2_res.stderr
-    b2_dir = Path(b2_res.stdout.strip())
-    comb_out = settle_weight_gate.summarize_lb(settle_weight_gate.read_log_files(sorted(b2_dir.glob("window-*.json")))).to_dict()
+    comb_out = settle_weight_gate.summarize_lb(
+        settle_weight_gate.read_log_files(sorted(lb_dir.glob("other_lb_*.json")))
+    ).to_dict()
     assert comb_out["rows"] == 6
     assert comb_out["quick_by_status"] == {"200": 4}
     assert comb_out["slow"] == 2
     assert comb_out["all"] == 42
-    assert [p.name for p in split_dir.iterdir()] == ["bin"]
-    split_dirs_made = split_mktemp_log.read_text(encoding="utf-8").splitlines()
-    assert len(split_dirs_made) == 2 and len(set(split_dirs_made)) == 2
-    assert "mktemp -d" in split_block
-    shutil.rmtree(b1_dir)
-    shutil.rmtree(b2_dir)
 
     # R7: execute pending-pack snapshot and primary-key wait across > 1,000 rows
     # (spanning 3 pages of 500) so a pack hidden behind 1,000 newer packs is
@@ -2198,15 +2158,6 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     _run_failing_read(
         "hourly_gate",
         hourly_block,
-        gcloud_body=(
-            "#!/usr/bin/env bash\n"
-            'printf \'[{"httpRequest":{"status":200,"latency":"0.100s"},"jsonPayload":{"statusDetails":"response_sent_by_backend"}}]\\n\'\n'
-            "exit 1\n"
-        ),
-    )
-    _run_failing_read(
-        "split_window_gate",
-        split_block,
         gcloud_body=(
             "#!/usr/bin/env bash\n"
             'printf \'[{"httpRequest":{"status":200,"latency":"0.100s"},"jsonPayload":{"statusDetails":"response_sent_by_backend"}}]\\n\'\n'
