@@ -10,7 +10,7 @@ Provider slug `maple`, legal name Maple Privacy Labs Inc. Maple must never be
 added to `OPENAI_COMPATIBLE_PROVIDERS`: its managed Credits adapter uses
 Transport V2, not bearer-only OpenAI HTTP.
 
-## Initial model
+## Initial model (retired December 21, 2026)
 
 | TR ID | Native ID | Input USD/M | Cached input USD/M | Output USD/M |
 | --- | --- | ---: | ---: | ---: |
@@ -18,22 +18,27 @@ Transport V2, not bearer-only OpenAI HTTP.
 
 The canonical ID names the author of the immutable weights in the reviewed
 i02 deployment, not the inference host. It does not alias stock DeepSeek.
-Only this exact model/native-ID pair under the managed credential qualifies;
-unknown models, alternate native IDs and BYOK cannot inherit its privacy claims.
+Maple now redirects this upstream name to another checkpoint. Keep the old
+tariff for history, but do not dispatch it or alias it to the new weights.
 
-### Current tier: Confidential (2026-11-27)
+### Trusted operator decision (2026-12-21)
 
-The exact managed route remains eligible for Confidential. Maple is not in the
-Trusted operator set, including as a fallback. This supersedes the November 20
-operator decision; upgrades require a new review before any promotion.
+The operator decision supersedes November 27 only for the managed Flash 1214
+stock and uncensored workers and Inkling 2 Small Uncensored in their existing
+qualified GCP regions. It does not qualify Ergo, 1017, BYOK, or any new worker.
+Each route must independently satisfy Confidential and the gateway identity
+checks in quill-cloud-proxy #1310. This is TrustedRouter's operator judgment,
+not a facility audit or a new hardware guarantee.
 
 The public [Maple provider page](https://trustedrouter.com/providers/maple#maple-api)
-and [model page](https://trustedrouter.com/models/dealignai/deepseek-v4.1-flash-1017-uncensored#maple-api)
+and [model page](https://trustedrouter.com/models/benthecarman/deepseek-v4.1-flash-1214-uncensored#maple-api)
 include the same copyable Chat Completions example whenever the qualified route
 is published. It requires `provider.only=["maple"]`, `allow_fallbacks=false` and
 `min_privacy="confidential"`, uses a TrustedRouter key rather than a Maple key,
 and requests streaming token/cost usage and route metadata. It does not imply
 that a regional gateway pins the downstream GPU's location.
+
+### Historical 1017 evidence only
 
 Precision metadata names the mixed **FP8 + FP4 experts** configuration, with
 `fp8_ds_mla` KV cache. The evidence is the dedicated worker at

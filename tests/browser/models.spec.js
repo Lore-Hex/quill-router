@@ -18,6 +18,7 @@ test("model providers default to privacy and keep details paired when sorted", a
   expect(initial).toEqual([...initial].sort((a, b) => b.privacy - a.privacy || a.price - b.price));
   const selected = page.locator("#provider-confidential-ai");
   await expect(selected).toHaveAttribute("data-sort-privacy", "3");
+  await expect(selected.locator('[data-privacy="trusted"]')).toHaveCount(0);
   await selected.locator(".md-toggle").click();
   await price.click();
   await expect(price).toBeChecked();

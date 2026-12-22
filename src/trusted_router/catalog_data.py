@@ -74,7 +74,7 @@ PRIVACY_TIER_TRUSTED = 4  # Confidential plus TrustedRouter's curated operator a
 # This is an explicit product allowlist, not inferred from a provider's own
 # security claims. Adding an operator requires a separate physical-security
 # and operating-history review; technical Confidential eligibility still applies.
-TRUSTED_PROVIDER_ORDER = ("tinfoil", "privatemode")
+TRUSTED_PROVIDER_ORDER = ("tinfoil", "privatemode", "maple")
 TRUSTED_PROVIDER_SLUGS = frozenset(TRUSTED_PROVIDER_ORDER)
 
 PRIVACY_TIER_ALIASES: dict[str, int] = {
@@ -2657,7 +2657,7 @@ PROVIDERS: dict[str, Provider] = {
         provider_e2ee=True,
         provider_policy=(
             "On qualified gateways, the managed DeepSeek V4.1 Flash 1214, DeepSeek V4.1 Flash 1214 Uncensored, "
-            "DeepSeek V4.1 Flash 1017 Uncensored and Inkling 2 Small Uncensored "
+            "and Inkling 2 Small Uncensored "
             "routes use Maple Transport V2 from inside TrustedRouter's measured enclave. "
             "Each request verifies the Maple front against that model's measurement "
             "policy. The two 1214 checkpoints use separate workers. Amazon Ergo requires a separate "

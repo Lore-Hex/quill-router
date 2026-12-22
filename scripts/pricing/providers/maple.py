@@ -311,7 +311,7 @@ def parse_catalog(html: str) -> dict[str, dict[str, Any]]:
                 if flags["image input"]:
                     row["input_modalities"].append("image")
             discovered[canonical] = row
-    if MODEL_ID not in discovered:
+    if not {MODEL_ID, MAPLE_UNCENSORED_1214_MODEL_ID}.intersection(discovered):
         raise RuntimeError("maple: release-pinned model capability missing")
     if any(code.get_text(strip=True) == "nomic-embed-text" for code in soup.find_all("code")):
         # Maple documents an alias, not a versioned weights identity or price.
@@ -344,19 +344,26 @@ def fetch() -> ProviderPricingResult:
     )
 
 
-def _retire_ergo(rows: list[Any]) -> None:
-    # Maple's 2026-12-15 registry explicitly retires i03 Ergo. Retain
-    # its historical tariff but never restore it from a stale page or timer.
+_RETIRED = {
+    MAPLE_ERGO_MODEL_ID: (MAPLE_ERGO_NATIVE_ID, "2026-12-15"),
+    MODEL_ID: (NATIVE_ID, "2026-12-21"),
+}
+
+
+def _retire_delisted(rows: list[Any]) -> None:
+    # Preserve historical tariffs without restoring a different upstream checkpoint.
     for row in rows:
-        if (not isinstance(row, dict) or row.get("id") != MAPLE_ERGO_MODEL_ID
-                or row.get("upstream_id") != MAPLE_ERGO_NATIVE_ID):
+        if not isinstance(row, dict) or row.get("id") not in _RETIRED:
+            continue
+        native, retired_at = _RETIRED[row["id"]]
+        if row.get("upstream_id") != native:
             continue
         if row.get("routable") is False and row.get("routable_reason") not in {
             UNSERVED_ROUTE_HOLD_REASON, "delisted-upstream",
         }:
             continue
         row.update(routable=False, routable_reason="delisted-upstream")
-        row.setdefault("missing_since", "2026-12-15")
+        row.setdefault("missing_since", retired_at)
         for field in (UNSERVED_ROUTE_HELD_AT_FIELD, UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD, UNSERVED_ROUTE_PRIOR_REASON_FIELD):
             row.pop(field, None)
 
@@ -372,12 +379,13 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
             if row.get("routable") is False and row.get("routable_reason") == "provider-canary-failed":
                 holds[row["id"]] = "provider-canary-failed"
             elif (row.get("routable") is False and row.get("routable_reason") == UNSERVED_ROUTE_HOLD_REASON
-                  and row["id"] != MAPLE_ERGO_MODEL_ID
+                  and row["id"] not in _RETIRED
                   and _DISCOVERED.get(row["id"], {}).get("routable") is True):
                 # Only the route-health hold workflow may lift this hold.
                 holds[row["id"]] = UNSERVED_ROUTE_HOLD_REASON
+    holds.update({key: "delisted-upstream" for key in _RETIRED if key in _DISCOVERED})
     return write_discovered_chat_manifest(
         result, manifest_path=MANIFEST_PATH, discovered_rows=_DISCOVERED,
         source_url=MODEL_DOCS_URL, pricing_source_url=PRICING_URL,
-        operator_hold_reasons=holds, prepare_rows=_retire_ergo,
+        operator_hold_reasons=holds, prepare_rows=_retire_delisted,
     )

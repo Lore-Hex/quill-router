@@ -53,6 +53,8 @@ def test_confidential_ai_pinned_managed_text_only(monkeypatch, region):
         replace(managed, input_modalities=None), replace(managed, input_modalities=("text", "image")),
     ):
         assert not gateway_supports_floor(changed, {PRIVACY_TIER_CONFIDENTIAL})
+        assert not gateway_supports_floor(changed, {PRIVACY_TIER_TRUSTED})
+        assert not endpoint_meets_privacy_requirement(changed, PRIVACY_TIER_TRUSTED)
         assert not endpoint_meets_privacy_requirement(changed, PRIVACY_TIER_CONFIDENTIAL)
         assert endpoint_e2ee(changed) is False
         endpoints = {changed.id: changed}

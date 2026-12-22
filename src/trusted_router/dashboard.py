@@ -51,7 +51,6 @@ from trusted_router.catalog import (
     PRIVACY_TIER_ZERO_RETENTION,
     PROVIDERS,
     TRUSTED_MODEL_ID,
-    TRUSTED_PROVIDER_SLUGS,
     VARIABLE_PRICE_META_MODEL_IDS,
     Model,
     ModelEndpoint,
@@ -77,6 +76,7 @@ from trusted_router.catalog import (
     orchestration_primitive,
     orchestration_role,
     provider_confidential_inference,
+    provider_has_trusted_route,
     provider_is_routable,
     providers_for_display,
     published_context_length,
@@ -1018,7 +1018,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Does abliterated DeepSeek connect directly to my SIEM or run security tools?",
              "The Maple route accepts text through Chat Completions; it does not advertise tool calling. Your application can supply selected, sanitized SIEM alerts or code excerpts and collect the response. Keep execution and approval in your own security workflow."),
             ("Which abliterated DeepSeek model is this?",
-             "The model ID is dealignai/deepseek-v4.1-flash-1017-uncensored. It is a third-party checkpoint by dealignai, distinct from stock DeepSeek and from the separately named Abliteration provider's models."),
+             "The model ID is benthecarman/deepseek-v4.1-flash-1214-uncensored. It is a third-party checkpoint by benthecarman, distinct from stock DeepSeek and from the separately named Abliteration provider's models."),
             ("Is abliterated DeepSeek the same as stock DeepSeek?",
              "No. The publisher describes a weight-level edit to refusal behavior, not a system-prompt wrapper. Evaluate the modified checkpoint separately for your own tasks; lower refusal rates do not prove better accuracy."),
             ("Which API features can I use?",
@@ -1790,7 +1790,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Which providers serve DeepSeek through TrustedRouter?",
              "A specific model ID can be served by any provider on its model page. For private "
              "work, choose trustedrouter/trusted: it runs only on Trusted-tier confidential "
-             "endpoints from Tinfoil and Privatemode, prefers DeepSeek V4.1 Flash, and fails "
+             "endpoints from Tinfoil, Privatemode and Maple, prefers DeepSeek V4.1 Flash, and fails "
              "instead of falling back to a less private provider. The trustedrouter/zdr and "
              "trustedrouter/e2e pools also restrict providers. All three choose the model too."),
         ),
@@ -7987,6 +7987,7 @@ def _provider_view(provider: Provider) -> dict[str, object]:
 
     routing_status = "active" if provider_is_routable(provider) else "blocked"
     verified_route_model = _verified_route_model(provider)
+    trusted = provider_has_trusted_route(provider)
     route_kind = "embedding" if verified_route_model == PHALA_QWEN_EMBED else "text"
     confidential_verified = (
         provider.slug != "trustedrouter"
@@ -8030,7 +8031,7 @@ def _provider_view(provider: Provider) -> dict[str, object]:
         "provider_e2ee_label": _policy_label(provider.provider_e2ee),
         "verified_route_model": verified_route_model,
         "confidential_inference_verified": confidential_verified or verified_route_model is not None,
-        "trusted_provider": confidential_verified and provider.slug in TRUSTED_PROVIDER_SLUGS,
+        "trusted_provider": trusted,
         "confidential_inference_label": (
             f"Verified on one managed {route_kind} route" if verified_route_model
             else "Verified" if confidential_verified else "Not verified"
@@ -8038,7 +8039,8 @@ def _provider_view(provider: Provider) -> dict[str, object]:
         "policy": provider.provider_policy,
         "policy_url": provider.provider_policy_url,
         "privacy_tier": (
-            f"Verified (managed {verified_route_model} {route_kind} only)" if verified_route_model
+            f"Verified (managed {verified_route_model} {route_kind} only)"
+            if verified_route_model
             else _provider_privacy_tier(provider)
         ),
         "detail_href": f"/providers/{provider_page_slug(provider.slug)}",
@@ -8156,7 +8158,7 @@ def _provider_privacy_tier(provider: Provider) -> str:
     if provider.slug == "trustedrouter":
         return "TR gateway"
     if provider_confidential_inference(provider, prepaid=True):
-        if provider.slug in TRUSTED_PROVIDER_SLUGS:
+        if provider_has_trusted_route(provider):
             return "Trusted"
         return "Verified"
     if provider.provider_zero_data_retention:

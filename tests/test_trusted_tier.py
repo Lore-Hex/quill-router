@@ -26,7 +26,10 @@ from trusted_router.catalog import (
     provider_to_openrouter_shape,
 )
 from trusted_router.config import Settings
-from trusted_router.provider_contracts import MAPLE_MODEL_ID, MAPLE_NATIVE_ID
+from trusted_router.provider_contracts import (
+    MAPLE_UNCENSORED_1214_MODEL_ID,
+    MAPLE_UNCENSORED_1214_NATIVE_ID,
+)
 from trusted_router.routing import (
     chat_route_endpoint_candidates,
     provider_route_preferences,
@@ -89,11 +92,11 @@ def test_specific_model_can_require_trusted(pinned_model) -> None:
 @pytest.mark.parametrize("alias", ["verified", "confidential", "e2e", "e2ee"])
 def test_confidential_with_maple_only_selects_only_the_reviewed_workload(alias) -> None:
     candidates = chat_route_endpoint_candidates({
-        "model": MAPLE_MODEL_ID,
+        "model": MAPLE_UNCENSORED_1214_MODEL_ID,
         "provider": {"only": ["maple"], "min_privacy": alias, "allow_fallbacks": False},
     }, Settings())
     assert {(e.provider, e.model_id, e.upstream_id, e.usage_type) for _, e in candidates} == {
-        ("maple", MAPLE_MODEL_ID, MAPLE_NATIVE_ID, "Credits"),
+        ("maple", MAPLE_UNCENSORED_1214_MODEL_ID, MAPLE_UNCENSORED_1214_NATIVE_ID, "Credits"),
     }
 
 
@@ -110,7 +113,7 @@ def test_unverified_endpoint_never_satisfies_alias(alias, pinned_model, monkeypa
 @pytest.mark.parametrize("provider", [
     {"only": ["openai"]}, {"only": ["phala"]},
     {"order": ["openai"], "allow_fallbacks": False},
-    {"only": ["maple"]}, {"ignore": ["tinfoil", "privatemode"]},
+    {"only": ["confidential-ai"]}, {"ignore": sorted(TRUSTED_PROVIDER_SLUGS)},
 ])
 def test_conflicting_provider_filter_fails_closed(provider) -> None:
     with pytest.raises(HTTPException):
@@ -136,7 +139,7 @@ def test_trusted_operator_still_requires_every_confidential_property(
 def test_empty_trusted_pool_never_falls_back_to_other_confidential_providers(monkeypatch) -> None:
     for slug in TRUSTED_PROVIDER_SLUGS:
         monkeypatch.setitem(PROVIDERS, slug, replace(
-            PROVIDERS[slug], provider_e2ee=False,
+            PROVIDERS[slug], provider_e2ee=False, provider_confidential_compute=False,
         ))
     with pytest.raises(HTTPException):
         chat_route_endpoint_candidates({
@@ -150,7 +153,7 @@ def test_catalog_and_snapshot_publish_the_same_trusted_contract() -> None:
     tr = payload["trustedrouter"]
     assert "nyte/trusted" in tr["aliases"]
     assert tr["route_kind"] == "trusted_pool"
-    assert tr["required_provider_slugs"] == ["tinfoil", "privatemode"]
+    assert tr["required_provider_slugs"] == ["tinfoil", "privatemode", "maple"]
     assert tr["required_privacy_tier"] == PRIVACY_TIER_TRUSTED
     snapshot_model = next(m for m in live_requested_models(Settings()) if m.id == TRUSTED_MODEL_ID)
     assert snapshot_model.overrides.privacy_requirements == (PRIVACY_TIER_TRUSTED,)
@@ -201,7 +204,10 @@ def test_public_labels_and_docs(client: TestClient) -> None:
         card["data-provider-id"] for card in soup.select("[data-provider-row]")
         if card.select('[data-privacy="trusted"]')
     }
-    assert trusted == {"tinfoil", "privatemode"}
+    assert trusted == {"tinfoil", "privatemode", "maple"}
+    maple = soup.select_one('[data-provider-id="maple"] [data-privacy="trusted"]')
+    assert "select routes" in maple.get_text()
+    assert "Inkling 2 Small Uncensored routes qualify" in client.get("/providers/maple").text
     assert soup.select_one('select[data-provider-privacy] option[value="trusted"]')
     assert {card["data-provider-id"] for card in soup.select('[data-trusted="true"]')} == trusted
     filtered = BeautifulSoup(client.get("/models?filter=trusted").text, "html.parser")

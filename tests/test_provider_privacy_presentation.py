@@ -134,6 +134,7 @@ def test_confidential_ai_badge_requires_current_exact_route(
     view = _provider_view(PROVIDERS["confidential-ai"])
     assert view["confidential_inference_verified"] is False
     assert view["confidential_inference_label"] == "Not verified"
+    assert view["trusted_provider"] is False
     assert view["privacy_tier"] == "ZDR"
 
 
@@ -161,6 +162,7 @@ def test_provider_cards_show_independent_scoped_privacy_badges(client: TestClien
             assert not confidential
             assert "one route" in badges.select_one('[data-privacy="confidential"]').get_text()
             assert card["data-trusted"] == "false"
+            assert not badges.select('[data-privacy="trusted"]')
             confidential = True
         assert bool(badges.select('[data-privacy="confidential"]')) is confidential
         assert bool(badges.select('[data-privacy="zdr"]')) is zdr

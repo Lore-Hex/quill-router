@@ -110,7 +110,7 @@
     <p><strong>Gateway only.</strong> TrustedRouter's attestation covers the router. Compare <a href="/providers">upstream providers</a> for model inference privacy, or <a href="/trust">verify the gateway</a>.</p>
     {% else %}
     <p>These privacy labels describe {{ provider.name }}, the upstream model provider. Verified requires all three: verified provider compute, end-to-end encryption and explicit zero data retention. Account and billing metadata are outside the content-retention claim.</p>
-    {% if provider.trusted_provider %}<p><a href="/docs#trusted-tier">Trusted</a> adds TrustedRouter's assessment of the operator's physical-security posture and reliability history. Only qualifying confidential routes receive this designation.{% if provider.id == "maple" %} For Maple, this covers only the TR-managed DeepSeek V4.1 Flash Uncensored route, not other models or customer keys.{% endif %}</p>{% endif %}
+    {% if provider.trusted_provider %}<p><a href="/docs#trusted-tier">Trusted</a> adds TrustedRouter's assessment of the operator's physical-security posture and reliability history. Only qualifying confidential routes receive this designation.{% if provider.id == "maple" %} For Maple, only the managed DeepSeek V4.1 Flash 1214 (stock and uncensored) and Inkling 2 Small Uncensored routes qualify in supported regions. Other models and customer keys do not qualify.{% endif %}</p>{% endif %}
     {% endif %}
     <table{% if provider.id == 'byteplus' %} data-reference-table class="byteplus-facts"{% endif %}>
       <tbody>
@@ -154,7 +154,7 @@
 {% if provider.id in ['maple', 'abliteration', 'abliterate'] %}
 <section class="panel"><div class="panel-body"><p><a href="/abliterated-deepseek">Explore abliterated (uncensored) DeepSeek for cyberdefense</a>, including Maple's dedicated checkpoint and the distinction from Abliteration and Abliterate. Use this provider's model list and policy below to verify its own offerings; these are separate providers, not interchangeable privacy guarantees.</p></div></section>
 {% endif %}
-{% if provider.id == 'maple' and provider.confidential_inference_verified and served_models|selectattr('id', 'equalto', 'dealignai/deepseek-v4.1-flash-1017-uncensored')|list %}
+{% if provider.id == 'maple' and provider.confidential_inference_verified and served_models|selectattr('id', 'equalto', 'benthecarman/deepseek-v4.1-flash-1214-uncensored')|list %}
 {% include "public/_maple_api.html" %}
 {% endif %}
 

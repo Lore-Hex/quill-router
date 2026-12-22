@@ -114,7 +114,7 @@ def test_fetch_writes_held_text_only_route_without_inventing_fees(monkeypatch, t
     assert row["id"] == maple.MODEL_ID
     assert row["upstream_id"] == maple.NATIVE_ID
     assert row["routable"] is False
-    assert row["routable_reason"] == "attested-enclave-rollout-pending"
+    assert row["routable_reason"] == "delisted-upstream"
     assert row["input_modalities"] == ["text"]
     assert row["supports_tools"] is False
     assert row["cached_input_token_price_per_m"] == 130_000
@@ -148,7 +148,7 @@ def test_price_refresh_preserves_existing_route_hold(monkeypatch, tmp_path, reas
     maple.write_provider_manifest(maple.fetch())
     row = json.loads(maple.MANIFEST_PATH.read_text())["models"][0]
     assert row["routable"] is False
-    assert row["routable_reason"] == reason
+    assert row["routable_reason"] == "delisted-upstream"
 
 
 def test_maple_manifest_prices_expire_and_pending_routes_stay_closed(monkeypatch, tmp_path):
@@ -177,7 +177,7 @@ def test_reviewed_maple_refresh_publishes_only_exact_text_workload(monkeypatch, 
     maple.write_provider_manifest(maple.fetch())
     row, = json.loads(maple.MANIFEST_PATH.read_text())["models"]
     assert row["id"] == maple.MODEL_ID and row["upstream_id"] == maple.NATIVE_ID
-    assert row["routable"] is True and "routable_reason" not in row
+    assert row["routable"] is False and row["routable_reason"] == "delisted-upstream"
     assert row["input_modalities"] == ["text"] and row["endpoints"] == ["chat/completions"]
     assert not row["supports_tools"] and not row["supports_reasoning"]
     assert row["cached_input_token_price_per_m"] == 130_000
@@ -220,7 +220,7 @@ def test_all_published_models_discovered_without_promoting_unqualified_routes(mo
     maple.write_provider_manifest(result)
     rows = {row["id"]: row for row in json.loads(maple.MANIFEST_PATH.read_text())["models"]}
     assert len(rows) == 10
-    assert {key for key, row in rows.items() if row["routable"]} == {maple.MODEL_ID}
+    assert not any(row["routable"] for row in rows.values())
     for native, canonical, _, context, prompt, cached, output in EXPANDED_MODELS:
         row = rows[canonical]
         assert row["upstream_id"] == native
@@ -296,9 +296,9 @@ def test_live_catalog_inventories_inkling_2_small_as_a_held_row(monkeypatch, tmp
     ergo = rows["amazon/ergo"]
     assert ergo["upstream_id"] == "ergo" and ergo["context_length"] == 1_048_576
     assert ergo["supports_reasoning"] and ergo["supports_tools"] and ergo["input_modalities"] == ["text"]
-    assert ergo["routable"] is False and ergo["routable_reason"] == "attested-enclave-qualification-pending"
-    # Inventory only: the qualified uncensored workload stays the sole route.
-    assert {key for key, row in rows.items() if row["routable"]} == {maple.MODEL_ID}
+    assert ergo["routable"] is False and ergo["routable_reason"] == "delisted-upstream"
+    # Inventory only: a stale upstream listing cannot revive the retired route.
+    assert not any(row["routable"] for row in rows.values())
     inkling = rows["thinkingmachines/inkling-2-small"]
     assert inkling["upstream_id"] == "inkling-2-small"
     assert inkling["display_name"] == "Inkling 2 Small"
@@ -494,7 +494,7 @@ def test_flash_1214_qualification_is_independent_of_retired_ergo(monkeypatch, tm
     else:
         assert rows[model]["routable_reason"] == "attested-enclave-qualification-pending"
     assert rows[maple.MODEL_ID]["upstream_id"] == maple.NATIVE_ID
-    assert rows[maple.MODEL_ID]["routable"]
+    assert not rows[maple.MODEL_ID]["routable"]
     assert rows[maple.MAPLE_INKLING_MODEL_ID]["routable"]
     pages.update(live_maple_pages())
     maple.write_provider_manifest(maple.fetch())
@@ -679,7 +679,6 @@ def test_expanded_discovery_does_not_reuse_state_after_a_price_failure(monkeypat
 
 @pytest.mark.parametrize("uncached,cached,output", [(36, 0, 4), (81, 12_288, 19), (0, 1_000_000, 100_000)])
 @pytest.mark.parametrize("model,native,tariff", [
-    (maple.MODEL_ID, maple.NATIVE_ID, (685_750, 137_150, 1_529_750)),
     ("amazon/ergo", "ergo", (1_055_000, 105_500, 3_165_000)),
     (maple.MAPLE_INKLING_MODEL_ID, maple.MAPLE_INKLING_NATIVE_ID, (474_750, 52_750, 1_582_500)),
     (maple.MAPLE_UNCENSORED_1214_MODEL_ID, maple.MAPLE_UNCENSORED_1214_NATIVE_ID, (316_500, 14_770, 1_688_000)),
@@ -695,7 +694,7 @@ def test_published_maple_route_uses_standard_retail_markup_without_request_minim
     # The committed tariff of each published Maple route, whether or not the
     # hourly refresh holds one this hour because Maple refuses it.
     expected_models = {
-        maple.MODEL_ID, "amazon/ergo", maple.MAPLE_INKLING_MODEL_ID,
+        "amazon/ergo", maple.MAPLE_INKLING_MODEL_ID,
         maple.DEEPSEEK_FLASH_1214, maple.MAPLE_UNCENSORED_1214_MODEL_ID,
     }
     for published in sorted(expected_models):

@@ -30,8 +30,10 @@ from trusted_router.catalog_data import (
     model_vendor_provider_slugs,
 )
 from trusted_router.gateway_confidential_routes import (
+    TRUSTED_MAPLE_MODELS,
     confidential_ai_managed_endpoint,
     phala_managed_embedding,
+    trusted_identity,
 )
 from trusted_router.managed_retention import managed_retention_policy
 from trusted_router.provider_contracts import (
@@ -102,7 +104,8 @@ def _model_provider_privacy_override(
             return ModelProviderPrivacyOverride(
                 privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
                 stores_content=False, provider_zero_data_retention=True,
-                provider_confidential_compute=True, provider_e2ee=True,
+                provider_confidential_compute=PROVIDERS["maple"].provider_confidential_compute,
+                provider_e2ee=PROVIDERS["maple"].provider_e2ee,
                 provider_policy="The measured gateway uses Maple Transport V2 and verifies the signed "
                 "front release. The reviewed front routes this checkpoint only to its dedicated "
                 f"attested {worker} worker. Managed requests have zero prompt and output retention; "
@@ -246,7 +249,9 @@ def _model_provider_privacy_tier(model_id: str, provider_slug: str) -> int:
         and model_provider_e2ee(model_id, provider_slug) is True
         and model_provider_zero_data_retention(model_id, provider_slug) is True
     ):
-        if provider_slug in TRUSTED_PROVIDER_SLUGS:
+        if provider_slug in TRUSTED_PROVIDER_SLUGS and (
+            provider_slug != "maple" or model_id in TRUSTED_MAPLE_MODELS
+        ):
             return PRIVACY_TIER_TRUSTED
         return PRIVACY_TIER_CONFIDENTIAL
     if override is not None:
@@ -371,7 +376,7 @@ def endpoint_meets_privacy_requirement(endpoint: ModelEndpoint, requirement: int
         return endpoint_zero_data_retention(endpoint) is True
     if requirement in {PRIVACY_TIER_CONFIDENTIAL, PRIVACY_TIER_TRUSTED}:
         return (
-            (requirement != PRIVACY_TIER_TRUSTED or endpoint.provider in TRUSTED_PROVIDER_SLUGS)
+            (requirement != PRIVACY_TIER_TRUSTED or trusted_identity(endpoint))
             and endpoint_confidential_compute(endpoint) is True
             and endpoint_e2ee(endpoint) is True
             and endpoint_zero_data_retention(endpoint) is True
