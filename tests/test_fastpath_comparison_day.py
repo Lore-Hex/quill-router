@@ -1220,7 +1220,8 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert "scripts/fastpath/settle_weight_gate.py" in flat_step5
     assert "defaultSettleBeforeTerminal" in flat_step5
     assert "Smaller differences are not what the gates are for." in flat_step5
-    assert "Money is held by the comparison (`differs` 0) and the hard gate, not by these statistics." in flat_step5
+    assert "Money is held by the comparison (`differs` 0) and the hard gate." in flat_step5
+    assert "so no gate estimates a rate from samples." in flat_step5
     for alert_name in (
         "any policy whose name begins `TR Fast path`",
         "`TR Gateway: settle unavailable surge`",
@@ -1230,12 +1231,12 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         assert flat_step5.count(alert_name) >= 2, alert_name
     assert "none is open or opened during the span" in flat_step5
     assert "no incident is open or opened during the span" in flat_step5
-    assert "the step's pool (`--scope pool`, every hour of the step so far from the step's start to the latest hour's end)" in flat_step5
-    assert "each hour, `hard` and `comparison` are read, and either failing (`stop`, exit `4`) stops the step at once until why is known." in flat_step5
-    assert "it fails at once when a pool gate is missed (exit `1`); and when still not met `72` hours after its start, it exits `5` and stays held at its weight for a person to decide rather than failing." in flat_step5
-    assert "No hourly statistical gate remains." in flat_step5
-    assert "whatever weight is held when the timing release reaches the last node of `tr-fastpath-edge-backend` restarts its measurement (hours, pool, count, and 72-hour hold) at the first hour that begins after that node started it." in flat_step5
-    assert "Every later step starts at its own apply (the infra apply's `Apply complete`)." in flat_step5
+    assert "the step's pool (`--scope pool`, every hour of the step so far from the step's own start to the latest hour's end)" in flat_step5
+    assert "each hour, `hard` and `comparison` are read without a gap from the first step's start through weight `100` (the hour that holds an apply included), and either failing (`stop`, exit `4`) stops the step at once until why is known." in flat_step5
+    assert "it fails at once when a pool gate is missed (exit `1`); and when `count` or `added` is still not met `72` hours after the step's start, it exits `5` and stays held at its weight for a person to decide rather than failing." in flat_step5
+    assert "No rate gate or hourly statistical gate remains." in flat_step5
+    assert "whatever weight is held when the timing release reaches the last node of `tr-fastpath-edge-backend` restarts its measurement (hours, pool, count, and 72-hour hold) at the first hour boundary at least five minutes after the last systemd start that came with the release" in flat_step5
+    assert "Every later step's pool starts at its own apply (the infra apply's `Apply complete`), while hourly `hard` and `comparison` reads continue without a gap across the handoff." in flat_step5
     assert ("no active process's `differs` in its `fastpath edge settles total:` lines grew in either read from its "
             "last line strictly before the span's start (`at_ms < S`, zero for a process started after) to its "
             "closing line") in flat_step5
@@ -1344,6 +1345,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         edge_entries.extend(
             settle_weight_gate.read_lb_file(
                 lb_dir / f"edge_lb_{tag}.json",
+                expected_backend=settle_weight_gate.EDGE_BACKEND,
                 expected_start_ns=exp_start_ns,
                 expected_end_ns=exp_end_ns,
             )
@@ -1351,20 +1353,17 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         other_entries.extend(
             settle_weight_gate.read_lb_file(
                 lb_dir / f"other_lb_{tag}.json",
+                expected_backend=settle_weight_gate.OTHER_BACKEND,
                 expected_start_ns=exp_start_ns,
                 expected_end_ns=exp_end_ns,
             )
         )
     b1_out = settle_weight_gate.summarize_lb(edge_entries).to_dict()
-    assert b1_out["rows"] == 17
-    assert b1_out["quick_by_status"] == {"200": 7}
     assert b1_out["slow"] == 10
-    assert b1_out["all"] == 80
+    assert "all" not in b1_out and "rows" not in b1_out and "quick_by_status" not in b1_out
     comb_out = settle_weight_gate.summarize_lb(other_entries).to_dict()
-    assert comb_out["rows"] == 6
-    assert comb_out["quick_by_status"] == {"200": 4}
     assert comb_out["slow"] == 2
-    assert comb_out["all"] == 42
+    assert "all" not in comb_out and "rows" not in comb_out and "quick_by_status" not in comb_out
 
     # R7: execute pending-pack snapshot and primary-key wait across > 1,000 rows
     # (spanning 3 pages of 500) so a pack hidden behind 1,000 newer packs is

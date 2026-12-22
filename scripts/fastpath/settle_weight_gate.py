@@ -3,15 +3,16 @@
 (docs/runbooks/fastpath-deploy.md, "Raising the settle route weight", step 5).
 
     settle_weight_gate.py --weight W --configured-weight N --start S --end E \\
-        --scope hour|pool --nodes NODE,NODE --edge-lb HOUR=FILE... \\
-        --other-lb HOUR=FILE... --journal FILE... [--compare FILE...]
+        --scope hour|pool [--previous-end PREV] --nodes NODE,NODE \\
+        --edge-lb HOUR=FILE... --other-lb HOUR=FILE... \\
+        --journal FILE... [--compare FILE...]
 
 Each journal or compare FILE is one `gcloud logging read --format=json` output.
 Each backend's load balancer evidence is one JSON object file per hour on the
-step's hour grid, recording the query interval [H - 30s, H + 1h) beside its
-entries and selected by completion time (start plus latency, or start when
-untimed). Any file holding 100,000 entries fails the read because Cloud Logging
-truncated it at the limit.
+step's hour grid, recording the queried backend and query interval
+[H - 30s, H + 1h) beside its entries and selected by completion time (start
+plus latency, or start when untimed). Any file holding 100,000 entries fails
+the read because Cloud Logging truncated it at the limit.
 
 Exit codes:
   0  Every gate read is met.
@@ -30,7 +31,6 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
-import math
 import re
 import sys
 from collections import Counter, defaultdict
@@ -45,7 +45,7 @@ MAX_LOG_ENTRIES = 100_000
 HOUR_MS = 3_600_000
 HOUR_NS = HOUR_MS * 1_000_000
 LB_OVERLAP_NS = 30 * 1_000_000_000
-LB_FILE_KEYS = frozenset({"start", "end", "entries"})
+LB_FILE_KEYS = frozenset({"backend", "start", "end", "entries"})
 START_LINE_WINDOW_MS = 5_000
 SYSTEMD_START_WINDOW_MS = 10_000
 TWO_MINUTES_MS = 120_000
@@ -59,7 +59,6 @@ OTHER_BACKEND = "trusted-router-control-terminal-c1-backend"
 BACKEND_SENT = "response_sent_by_backend"
 CLIENT_DISCONNECT = "client_disconnected_before_any_response"
 CLIENT_DISCONNECT_PREFIX = "client_disconnected_"
-SAMPLED_SEVERITIES = frozenset({"DEFAULT", "DEBUG", "INFO", "NOTICE"})
 ADDED_BUCKETS = (
     "le_5ms",
     "le_10ms",
@@ -77,10 +76,6 @@ OVER_25MS_BUCKETS = ("le_50ms", "le_100ms", "le_250ms", "le_1s", "gt_1s")
 OVER_100MS_BUCKETS = ("le_250ms", "le_1s", "gt_1s")
 OVER_250MS_BUCKETS = ("le_1s", "gt_1s")
 
-RATE_DIFF_MAX = 0.01
-RATE_Z = 2.128
-RATE_WEIGHTS = frozenset({5, 50})
-RATE_CHECKPOINT_HOURS = (6, 24, 72)
 HOLD_HOURS = 72
 COUNT_MINIMUMS: dict[int, int] = {
     1: 100,
@@ -129,7 +124,6 @@ class Refused(Exception):
 
 @dataclass(frozen=True)
 class LBSummary:
-    rows: int
     failed: list[dict[str, Any]]
     throttled: int
     rejected: int
@@ -138,17 +132,10 @@ class LBSummary:
     untimed: int
     unanswered: list[dict[str, Any]]
     odd: int
-    all_estimate: int
-    quick_by_status: dict[str, int]
-    sampled_rows: int
-    whole_rows: int
     bad_details: list[dict[str, Any]]
-    unsuccessful: int
-    slow_successes: int
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "rows": self.rows,
             "failed": self.failed,
             "throttled": self.throttled,
             "rejected": self.rejected,
@@ -157,8 +144,6 @@ class LBSummary:
             "untimed": self.untimed,
             "unanswered": self.unanswered,
             "odd": self.odd,
-            "all": self.all_estimate,
-            "quick_by_status": self.quick_by_status,
         }
 
 
@@ -392,11 +377,12 @@ def parse_lb_hour_specs(
 def read_lb_file(
     raw_path: str | Path,
     *,
+    expected_backend: str,
     expected_start_ns: int,
     expected_end_ns: int,
 ) -> list[dict[str, Any]]:
-    """Read one hourly LB file, require its recorded query interval to match
-    [H - 30s, H + 1h) exactly (even when empty), and refuse truncation."""
+    """Read one hourly LB file, require its recorded backend and query interval
+    [H - 30s, H + 1h) to match exactly (even when empty), and refuse truncation."""
     path = Path(raw_path)
     try:
         content = path.read_text(encoding="utf-8")
@@ -405,6 +391,9 @@ def read_lb_file(
     data = _loads_strict(content, str(path))
     if not isinstance(data, dict) or set(data.keys()) != LB_FILE_KEYS:
         raise Refused(f"{path} must be a JSON object with keys {sorted(LB_FILE_KEYS)}")
+    backend_raw = data["backend"]
+    if not isinstance(backend_raw, str) or backend_raw != expected_backend:
+        raise Refused(f"{path} recorded backend {backend_raw!r} is not {expected_backend!r}")
     start_raw = data["start"]
     end_raw = data["end"]
     if not isinstance(start_raw, str) or not isinstance(end_raw, str):
@@ -451,6 +440,7 @@ def read_lb_windows(
         query_start_ns = hour_ns - LB_OVERLAP_NS
         entries = read_lb_file(
             path,
+            expected_backend=expected_backend,
             expected_start_ns=query_start_ns,
             expected_end_ns=hour_end_ns,
         )
@@ -545,22 +535,16 @@ def read_lb_windows(
 
 
 def summarize_lb(entries: Sequence[dict[str, Any]]) -> LBSummary:
-    """Classify load balancer entries under Cloud Logging's sampling contract."""
+    """Classify load balancer entries without reading sampled quick successes."""
     failed_counts: Counter[tuple[int, str | None]] = Counter()
     unanswered_counts: Counter[str | None] = Counter()
     bad_details_counts: Counter[tuple[int | None, str | None]] = Counter()
-    quick_by_status: Counter[int] = Counter()
     throttled = 0
     rejected = 0
     cut = 0
     slow = 0
     untimed = 0
     odd = 0
-    all_estimate = 0
-    sampled_rows = 0
-    whole_rows = 0
-    unsuccessful = 0
-    slow_successes = 0
 
     for idx, entry in enumerate(entries):
         what = f"load balancer entry {idx}"
@@ -587,44 +571,9 @@ def summarize_lb(entries: Sequence[dict[str, Any]]) -> LBSummary:
         if details is not None and not isinstance(details, str):
             raise Refused(f"{what} has invalid statusDetails {details!r}")
 
-        severity = entry.get("severity")
-        if severity is None:
-            severity = "DEFAULT"
-        elif not isinstance(severity, str):
-            raise Refused(f"{what} has invalid severity {severity!r}")
-
-        preview = payload.get("previewSecurityPolicy") is not None
         is_disconnect = _is_client_disconnect(details)
-
-        # Cloud Logging treats a missing status as 0 when evaluating status < 400.
-        tenth = (
-            severity in SAMPLED_SEVERITIES
-            and (status if status is not None else 0) < 400
-            and lat_parts is not None
-            and not is_slow
-            and details == BACKEND_SENT
-            and not preview
-        )
-        if tenth:
-            sampled_rows += 1
-            all_estimate += 10
-        else:
-            whole_rows += 1
-            all_estimate += 1
-
         if not is_disconnect and details != BACKEND_SENT:
             bad_details_counts[(status, details)] += 1
-
-        is_unsuccessful = (
-            is_disconnect
-            or (status is not None and 400 <= status < 500 and status != 429)
-            or (status is not None and status >= 500 and details == BACKEND_SENT)
-        )
-        if is_unsuccessful:
-            unsuccessful += 1
-
-        if status is not None and status < 400 and details == BACKEND_SENT and is_slow:
-            slow_successes += 1
 
         if status is None:
             unanswered_counts[details] += 1
@@ -645,9 +594,6 @@ def summarize_lb(entries: Sequence[dict[str, Any]]) -> LBSummary:
         elif is_slow:
             slow += 1
 
-        if tenth and status is not None:
-            quick_by_status[status] += 1
-
     failed = [
         {"status": s, "details": d, "n": n}
         for (s, d), n in sorted(
@@ -666,10 +612,8 @@ def summarize_lb(entries: Sequence[dict[str, Any]]) -> LBSummary:
             key=lambda item: (item[0][0] is not None, item[0][0] or -1, item[0][1] is not None, item[0][1] or ""),
         )
     ]
-    quick_by_status_out = {str(s): n for s, n in sorted(quick_by_status.items())}
 
     return LBSummary(
-        rows=len(entries),
         failed=failed,
         throttled=throttled,
         rejected=rejected,
@@ -678,13 +622,7 @@ def summarize_lb(entries: Sequence[dict[str, Any]]) -> LBSummary:
         untimed=untimed,
         unanswered=unanswered,
         odd=odd,
-        all_estimate=all_estimate,
-        quick_by_status=quick_by_status_out,
-        sampled_rows=sampled_rows,
-        whole_rows=whole_rows,
         bad_details=bad_details,
-        unsuccessful=unsuccessful,
-        slow_successes=slow_successes,
     )
 
 
@@ -1162,6 +1100,15 @@ def read_journal(
             for proc, lines in pass_by_proc.items()
             if lines[0].node == node and lines[0].started_ms >= start_line_floor_ms
         )
+        # A process started less than SYSTEMD_START_WINDOW_MS after the read
+        # begins may have its systemd line just before the read, where it
+        # cannot be seen; such a process is not matched.
+        while (
+            proc_starts
+            and proc_starts[0][0] < start_line_floor_ms + SYSTEMD_START_WINDOW_MS
+            and (not sys_starts or proc_starts[0][0] < sys_starts[0])
+        ):
+            proc_starts.pop(0)
         if len(sys_starts) != len(proc_starts):
             raise Refused(
                 f"node {node} has {len(sys_starts)} systemd start lines for "
@@ -1198,15 +1145,18 @@ def read_journal(
 
     active_pass_starts: dict[str, int] = {}
     # Every process a node ran around the span, as (start, stop, stopped
-    # cleanly): stop is its last=1 line's at_ms, or E for one still running.
+    # cleanly): stop is its last=1 line's at_ms, or at least E for one still
+    # running. Include processes started at or after E so a clean stop before E
+    # followed by a verified start after E within the allowed gap closes the
+    # trailing restart gap.
     intervals_by_node: dict[str, list[tuple[int, int, bool]]] = defaultdict(list)
     for lines in pass_by_proc.values():
-        if lines[0].started_ms >= end_ms:
-            continue
         if lines[-1].last:
             intervals_by_node[lines[0].node].append((lines[0].started_ms, lines[-1].at_ms, True))
         else:
-            intervals_by_node[lines[0].node].append((lines[0].started_ms, end_ms, False))
+            intervals_by_node[lines[0].node].append(
+                (lines[0].started_ms, max(end_ms, lines[0].started_ms), False)
+            )
 
     total_passes = 0
     total_narrow_passes = 0
@@ -1541,74 +1491,6 @@ def _evaluate_comparison(compare: CompareSummary) -> dict[str, Any]:
     }
 
 
-def _one_sided_rate_gate(
-    u1: int,
-    w1: int,
-    q1: int,
-    u2: int,
-    w2: int,
-    q2: int,
-    *,
-    limit: float,
-    no_passes: bool,
-    pool_hours: int,
-) -> dict[str, Any]:
-    """One-sided rate gate using the 10% quick-success retention delta-method
-    variance, decided only at pool checkpoints 6, 24, and 72 hours."""
-    n1 = w1 + 10 * q1
-    n2 = w2 + 10 * q2
-    at_checkpoint = pool_hours in RATE_CHECKPOINT_HOURS
-    base: dict[str, Any] = {
-        "checkpoint": at_checkpoint,
-        "pool_hours": pool_hours,
-        "checkpoints": list(RATE_CHECKPOINT_HOURS),
-        "edge_count": u1,
-        "edge_whole": w1,
-        "edge_sampled": q1,
-        "edge_n": n1,
-        "other_count": u2,
-        "other_whole": w2,
-        "other_sampled": q2,
-        "other_n": n2,
-        "z": RATE_Z,
-        "limit": limit,
-    }
-    if not at_checkpoint or no_passes or n1 == 0 or n2 == 0:
-        return {
-            "state": "not_met",
-            **base,
-            "diff": None,
-            "se": None,
-            "lower": None,
-            "upper": None,
-        }
-    p1 = u1 / n1
-    p2 = u2 / n2
-    # Adverse counts are observed whole while quick successes are expanded by
-    # ten, so var(total) = 90 * Q and delta-method rate variance adds
-    # p^2 * 90 * Q / total^2 to p * (1 - p) / total.
-    var1 = max(0.0, p1 * (1.0 - p1)) / n1 + (p1 * p1) * (90.0 * q1) / (n1 * n1)
-    var2 = max(0.0, p2 * (1.0 - p2)) / n2 + (p2 * p2) * (90.0 * q2) / (n2 * n2)
-    diff = p1 - p2
-    se = math.sqrt(var1 + var2)
-    lower = diff - RATE_Z * se
-    upper = diff + RATE_Z * se
-    if lower > limit:
-        state = "missed"
-    elif upper <= limit:
-        state = "met"
-    else:
-        state = "not_met"
-    return {
-        "state": state,
-        **base,
-        "diff": diff,
-        "se": se,
-        "lower": lower,
-        "upper": upper,
-    }
-
-
 def evaluate(
     *,
     weight: int,
@@ -1623,6 +1505,7 @@ def evaluate(
     totals: SpanTotals,
     journal_differs: JournalDiffers,
     compare: CompareSummary | None = None,
+    previous_end: str | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Evaluate all gates and compute the report and exit code."""
     gates: dict[str, dict[str, Any]] = {}
@@ -1644,7 +1527,7 @@ def evaluate(
         gates["comparison"] = {"state": "skipped"}
 
     if weight == 0 or scope == "hour":
-        for name in ("added", "unsuccessful", "slow", "count"):
+        for name in ("added", "count"):
             gates[name] = {"state": "skipped"}
     else:
         no_passes = totals.narrow_passes == 0
@@ -1694,34 +1577,6 @@ def evaluate(
             "over_1s_max": 1,
         }
 
-        # unsuccessful and slow: pool only, read at weights 5 and 50 at checkpoints.
-        if weight not in RATE_WEIGHTS:
-            gates["unsuccessful"] = {"state": "skipped"}
-            gates["slow"] = {"state": "skipped"}
-        else:
-            gates["unsuccessful"] = _one_sided_rate_gate(
-                edge_lb.unsuccessful,
-                edge_lb.whole_rows,
-                edge_lb.sampled_rows,
-                other_lb.unsuccessful,
-                other_lb.whole_rows,
-                other_lb.sampled_rows,
-                limit=RATE_DIFF_MAX,
-                no_passes=no_passes,
-                pool_hours=pool_hours,
-            )
-            gates["slow"] = _one_sided_rate_gate(
-                edge_lb.slow_successes,
-                edge_lb.whole_rows,
-                edge_lb.sampled_rows,
-                other_lb.slow_successes,
-                other_lb.whole_rows,
-                other_lb.sampled_rows,
-                limit=RATE_DIFF_MAX,
-                no_passes=no_passes,
-                pool_hours=pool_hours,
-            )
-
         # count: narrow completed passes reach the step's minimum.
         min_passes = COUNT_MINIMUMS[weight]
         cnt_state = "met" if totals.narrow_passes >= min_passes else "not_met"
@@ -1757,6 +1612,8 @@ def evaluate(
         "totals": totals.to_dict(),
         "gates": gates,
     }
+    if previous_end is not None:
+        report["previous_end"] = previous_end
     if compare is not None:
         report["compare"] = compare.to_dict()
     return report, code
@@ -1772,6 +1629,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
     parser.add_argument("--scope", choices=VALID_SCOPES, required=True)
+    parser.add_argument("--previous-end", default=None)
     parser.add_argument("--nodes", required=True)
     parser.add_argument("--edge-lb", action="extend", nargs="+", required=True, metavar="HOUR=FILE")
     parser.add_argument("--other-lb", action="extend", nargs="+", required=True, metavar="HOUR=FILE")
@@ -1794,6 +1652,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         pool_hours = span_ms // HOUR_MS
         if args.scope == "hour" and span_ms != HOUR_MS:
             raise Refused("--scope hour requires a span of exactly one hour")
+        if args.previous_end is not None:
+            if args.scope != "hour":
+                raise Refused("--previous-end is only valid for --scope hour")
+            prev_end_ms = parse_utc_ms(args.previous_end)
+            if start_ms != prev_end_ms:
+                raise Refused(
+                    f"--start {args.start!r} does not match --previous-end {args.previous_end!r}"
+                )
         nodes = parse_nodes(args.nodes)
 
         if args.weight == 0:
@@ -1861,6 +1727,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         totals=totals,
         journal_differs=journal_differs,
         compare=compare,
+        previous_end=args.previous_end,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
     return exit_code
