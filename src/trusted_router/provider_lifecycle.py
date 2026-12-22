@@ -80,6 +80,8 @@ NEBIUS_NOVEMBER_9_RETIREMENT_AT = datetime(2026, 11, 9, 0, 0, tzinfo=UTC)
 DECISIONMODELS_PINNED_S1_PRO_RETIREMENT_AT = datetime(2026, 11, 30, 23, 0, tzinfo=UTC)
 # Anthropic retires claude-sonnet-4-5 on 30 Nov 2026 at 9AM PT (PST, UTC-8).
 ANTHROPIC_SONNET_45_RETIREMENT_AT = datetime(2026, 11, 30, 17, 0, tzinfo=UTC)
+# Anthropic retires claude-opus-4-5 on 22 Jan 2027 at 12PM PT (PST, UTC-8).
+ANTHROPIC_OPUS_45_RETIREMENT_AT = datetime(2027, 1, 22, 20, 0, tzinfo=UTC)
 MISTRAL_MEDIUM_35_RETIREMENT_AT = datetime(2027, 4, 30, 0, 0, tzinfo=UTC)
 # Mistral's models page (checked 2026-11-07) deprecates Voxtral TTS 26.03 on
 # 10/31/2026 and retires it on 4/30/2027 (date-only, so 00:00 UTC).
@@ -1539,6 +1541,18 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"claude-sonnet-4-5-20250929", "claude-sonnet-4-5"}),
         effective_at=ANTHROPIC_SONNET_45_RETIREMENT_AT,
         replacement_model_ids=("anthropic/claude-sonnet-5.5",),
+    ),
+    # Anthropic's December 22 reminder: Claude Opus 4.5 retires on the Claude
+    # API, Claude Platform on AWS and Claude Models on Google Cloud (Anthropic
+    # managed); recommended replacement Claude Opus 5.6, or Opus 5.5 where the
+    # 5.6 data-retention requirement can't be met. Provider-scoped to the
+    # native route; Google's Vertex AI route and resellers are not covered.
+    _Retirement(
+        provider="anthropic",
+        model_ids=frozenset({"anthropic/claude-opus-4.5"}),
+        upstream_ids=frozenset({"claude-opus-4-5-20251101", "claude-opus-4-5"}),
+        effective_at=ANTHROPIC_OPUS_45_RETIREMENT_AT,
+        replacement_model_ids=("anthropic/claude-opus-5.6", "anthropic/claude-opus-5.5"),
     ),
     # Mistral's October 30 notice retires Mistral Medium 3.5 from the
     # serverless API on 30 April 2027 (date-only, so 00:00 UTC); recommended
