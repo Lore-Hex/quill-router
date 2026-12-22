@@ -89,7 +89,7 @@ EVIDENCE_FIELDS = ("customer_domain", "customer_domain_verified", "customer_doma
 CLICK_FIELDS = ("click_section", "click_kind", "click_element", "destination_path")
 CLICK_SECTIONS = frozenset({"site_menu", "header", "body", "footer"})
 CLICK_KINDS = frozenset({"sign_in", "sign_in_returning", "link", "outside_link", "same_page", "copy", "expand", "button"})
-CLICK_ELEMENTS = frozenset({"hero", "quickstart", "closing", "provider_sort", "provider_details", "code_tab"})
+CLICK_ELEMENTS = frozenset({"hero", "quickstart", "closing", "provider_sort", "provider_details", "code_tab", "model_bar"})
 CATALOG_FIELDS = ("catalog_model_id", "catalog_provider_id", "catalog_pick", "catalog_filter", "catalog_sort")
 FIELDS = (*CATALOG_FIELDS, *CLICK_FIELDS, "event", "anonymous_fingerprint", "amount_microdollars", "referer_host", "signup_path", "site_domain", "requester_domain", "website_client_ip",
           "market", "exchange_market", "exchange_visitor_fingerprint", "page_path", "cta", "position", "form", "destination_host", "unit", "underlying_kind", "grade", "device_category", "reward_placement", "reward_action", "observation_id",

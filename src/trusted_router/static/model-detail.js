@@ -11,6 +11,34 @@
 // Each detail row moves with its main row. The quickstart box and chip row
 // are driven by quickstart.js.
 (() => {
+  // The signup bar shows once the hero's button has scrolled away, and hides
+  // whenever another "Start building" button or the footer is on screen.
+  // Signed-in visitors never see it.
+  const bar = document.querySelector("[data-md-bar]");
+  const hero = document.querySelector(".md-hero .md-cta");
+  const others = document.querySelectorAll(".md-code .md-cta, .md-closing, .site-footer");
+  if (!bar || !hero || !("IntersectionObserver" in window)) return;
+  if (document.documentElement.classList.contains("signed-in")) return;
+  const blocking = new Set([hero]);
+  const update = (entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting) blocking.add(entry.target);
+      else blocking.delete(entry.target);
+    }
+    const show = blocking.size === 0;
+    // Hiding the button under a keyboard user would drop their focus.
+    if (!show && bar.querySelector(":focus-visible")) return;
+    bar.hidden = !show;
+    document.documentElement.classList.toggle("md-bar-open", show);
+  };
+  // The area reaches far below the screen, so the hero's button stops counting
+  // only once it is above the screen, including after a jump to an anchor.
+  new IntersectionObserver(update, { rootMargin: "0px 0px 100000px 0px" }).observe(hero);
+  const observer = new IntersectionObserver(update);
+  others.forEach((element) => observer.observe(element));
+})();
+
+(() => {
   const table = document.querySelector("[data-md-providers]");
   if (!table) return;
   const body = table.tBodies[0];

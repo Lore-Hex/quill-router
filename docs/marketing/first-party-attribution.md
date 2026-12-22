@@ -72,7 +72,8 @@ button), and for links
 controls that would otherwise look alike also send `click_element`, from
 `data-track-element` in the template: hero, quickstart, closing (the three
 "Start building" buttons), provider_sort, provider_details (opening or closing a
-provider row, on its toggle or anywhere on the row) and code_tab. Clicks on bare
+provider row, on its toggle or anywhere on the row), code_tab and model_bar (the
+button in the bar that follows the reader). Clicks on bare
 provider rows were not recorded before this field existed, so compare
 provider_details only with later data. Adding a name means updating the lists in
 `dashboard.ts`, `routes/acquisition.py` and `scripts/axiom_growth/model.py`; a
