@@ -178,6 +178,34 @@ def test_the_pool_key_counter_read_locks_and_reads_only() -> None:
     assert transaction.mutations == []
 
 
+def test_the_pool_key_share_changes_only_an_existing_share() -> None:
+    from trusted_router import pool_budget
+    from trusted_router.storage_gcp import SpannerStore
+    from trusted_router.storage_gcp_counter_dml import pool_key_share_statement
+
+    sql, params, _types = pool_key_share_statement(_ParamTypes(), "kh", 1, 300)
+    assert written_columns(sql) == {"limit_micro", "updated_at"}
+    assert sql.endswith("WHERE key_hash=@kh AND shard=@shard AND limit_micro IS NOT NULL")
+    assert params == {"kh": "kh", "shard": 1, "share": 300}
+
+    # repartition never gives a share to a row that has none.
+    key = SimpleNamespace(hash="kh", limit_microdollars=600, usage_shard_count=2)
+
+    def row(shard: int, cap: int | None, usage: int) -> pool_budget.Counter:
+        return pool_budget.Counter(shard, cap, usage, 0, 0, True, {w: (None, 0) for w in pool_budget.WINDOWS})
+
+    rows = [row(0, None, 500), row(1, 300, 0)]
+    assert pool_budget.repartition(key, rows) == set()  # type: ignore[arg-type]
+    assert [r.cap for r in rows] == [None, 300]
+
+    # The writer fails the transaction when a row matches nothing.
+    store = SimpleNamespace(_param_types=_ParamTypes())
+    transaction = _Capture(count=0)
+    with pytest.raises(RuntimeError, match="lost Pool key limit share"):
+        SpannerStore._write_pool_shares_tx(store, transaction, "kh", [row(0, 100, 0)], {0})  # type: ignore[arg-type]
+    assert transaction.mutations == []
+
+
 # --- storage_gcp_strict_budget -----------------------------------------------
 
 

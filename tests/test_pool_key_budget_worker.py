@@ -355,12 +355,43 @@ def test_a_key_booking_runs_the_budget_alert_check_once(monkeypatch: pytest.Monk
         event_id=hold_event_id("0123456789ab", "ord-mail"), pool_key_hash=key.hash,
     ) is HoldOutcome.ACCEPTED
 
-    # The service wires the hook to the budget alert email check.
-    from trusted_router.services import budget_alerts
+    # The service's hook is the budget alert check itself: the order's
+    # 6_000 crossed the key's 5_000 daily alert, so the owner hears once.
+    from trusted_router.config import Settings
+    from trusted_router.storage import STORE
     from trusted_router.token_auction import service as service_mod
 
-    seen: list[dict[str, Any]] = []
-    monkeypatch.setattr(budget_alerts, "maybe_send_budget_alerts", lambda **kw: seen.append(kw))
-    settings = object()
-    service_mod._budget_alerts(settings)(ws, key.hash)  # type: ignore[arg-type]
-    assert seen == [{"api_key_hash": key.hash, "workspace_id": ws, "settings": settings}]
+    class _Mail:
+        def __init__(self) -> None:
+            self.sent: list[Any] = []
+
+        def send(self, message: Any) -> bool:
+            self.sent.append(message)
+            return True
+
+    mail = _Mail()
+    monkeypatch.setattr("trusted_router.services.budget_alerts.get_email_service", lambda _s: mail)
+    STORE.reset()
+    owner = STORE.ensure_user("pool-alert-owner@example.com")
+    owner_ws = STORE.list_workspaces_for_user(owner.id)[0].id
+    assert STORE.credit_workspace_once(owner_ws, 1_000_000, "seed-pool-alert") is True
+    _, alert_key = STORE.create_api_key(
+        workspace_id=owner_ws, name="k", creator_user_id=owner.id,
+        limit_daily_microdollars=5_000, budget_alert_only=True,
+    )
+    hooked = StoreAuctionLedger(STORE, on_key_booked=service_mod._budget_alerts(Settings(environment="test")))
+    for order_id in ("ord-alert-1", "ord-alert-2"):
+        assert hooked.hold(
+            workspace_id=owner_ws, amount_microdollars=6_000,
+            event_id=hold_event_id("0123456789ab", order_id), pool_key_hash=alert_key.hash,
+        ) is HoldOutcome.ACCEPTED
+    assert [message.to for message in mail.sent] == ["pool-alert-owner@example.com"]
+    assert "daily" in mail.sent[0].subject
+
+    # A store that cannot read typed counters (Postgres) sends nothing, as
+    # for ordinary requests, and says nothing louder than debug.
+    def unsupported(_self: Any, _key_hash: str, **_kw: Any) -> Any:
+        raise NotImplementedError("typed_key_usage")
+
+    monkeypatch.setattr(InMemoryStore, "typed_key_usage", unsupported)
+    service_mod._budget_alerts(Settings(environment="test"))(owner_ws, alert_key.hash)

@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from trusted_router import spend_windows
@@ -152,6 +152,11 @@ def counters_needed(key: ApiKey | None, workspace_id: str, key_hash: str) -> int
         return 0
 
 
+#: How far ahead of this server's clock another's may have started a window
+#: period that an order is booked to (``reserve`` never moves a start back).
+START_AHEAD = timedelta(hours=1)
+
+
 def reserve(
     key: ApiKey | None, rows: list[Counter], workspace_id: str, key_hash: str,
     amount: int, now: datetime,
@@ -186,6 +191,16 @@ def reserve(
         )
         return None
     floors = window_floors(now)
+    latest = window_floors(now + START_AHEAD)
+    for row in rows:
+        for name, (start, _used) in row.windows.items():
+            # Booked only into a period the release can recognise (_parts).
+            if start is not None and (window_floors(start)[name] != start or start > latest[name]):
+                logger.error(
+                    "pool_budget.window_start_unexpected key_hash=%s shard=%d window=%s",
+                    key_hash, row.shard, name,
+                )
+                return None
     outstanding = sum(r.reserved for r in rows) if key.budget_strict else 0
     for window, cap in enforced_window_limits(key).items():
         used = sum(r.current(window, floors[window]) for r in rows)
@@ -243,6 +258,11 @@ def _parts(budget: dict[str, Any], amount: int) -> list[tuple[int, int, dict[str
         elif raw or "shards" in budget:
             raise ValueError("parts without a booking")
         parsed = []
+        if raw:
+            at = datetime.fromisoformat(budget["at"])
+            if at.tzinfo is None:
+                raise ValueError("naive booking time")
+            earliest, latest = window_floors(at), window_floors(at + START_AHEAD)
         for part in raw:
             shard, held, starts = part["shard"], part["amount"], part["starts"]
             if (
@@ -251,9 +271,18 @@ def _parts(budget: dict[str, Any], amount: int) -> list[tuple[int, int, dict[str
                 or not isinstance(starts, dict) or set(starts) != set(WINDOWS)
             ):
                 raise ValueError("bad part")
-            parsed.append((shard, held, {
-                name: datetime.fromisoformat(starts[name]).astimezone(UTC) for name in WINDOWS
-            }))
+            when = {name: datetime.fromisoformat(starts[name]) for name in WINDOWS}
+            for name, start in when.items():
+                # A period the order could have been booked to: the one
+                # current when it was booked, or one a server whose clock
+                # ran ahead had already started.
+                if (
+                    start.tzinfo is None
+                    or window_floors(start)[name] != start
+                    or not earliest[name] <= start <= latest[name]
+                ):
+                    raise ValueError("bad window start")
+            parsed.append((shard, held, {name: start.astimezone(UTC) for name, start in when.items()}))
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("Pool key hold mismatch") from exc
     shards = [shard for shard, _held, _starts in parsed]
@@ -455,9 +484,9 @@ def room_refusal(
     """Why ``amount`` would not fit the key's limits now, for a clear answer.
 
     Returns ``("lifetime", room, None)`` or ``(window, room, decision)``, or
-    None when it fits (or the counters cannot be read: the hold decides).
-    The guarded debit is authoritative; this only explains a refusal before
-    the order is placed.
+    None when it fits (or the counters cannot be read). The guarded debit
+    decides; registration uses this only after the hold was refused, to tell
+    the buyer the key's limits were the reason.
     """
     if usage is None:
         return None

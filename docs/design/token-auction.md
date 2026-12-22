@@ -776,21 +776,29 @@ and let those orders end first.
   first off any shard over its share of the limit (a limit cut while the
   order was open), then off the order's own shards, then off any other, so
   no shard gains headroom the key as a whole does not have. A shard over its
-  share because of an open request's hold or BYOK usage keeps that excess:
-  the order's shards then get their part back as an ordinary request's
-  shard does when it settles below its hold, which is how any limit cut
-  below what is already held behaves (`partition_key_limit`). Off each window
+  share because of an open request's hold or BYOK usage keeps that excess,
+  which no refund can take; when the refund leaves such a shard beside one
+  with room, the same transaction splits the key's lifetime limit again over
+  what each shard consumes now (`pool_budget.repartition`, with
+  `partition_key_limit` as a limit edit does; only rows that already have a
+  share, so no key gains a first limit). Spanner keeps a deleted key's rows
+  for settlements in flight, so there the refund still reaches them. Off each window
   it comes back only while that window still starts where the order was
   booked; a later period never gets credit for it, and no window start moves
   back. What no shard can take is logged (`pool_budget.refund_short`) and
   the key keeps it as usage. A close that fails leaves the release
   instruction pending, and the next pass repeats it; the release credit is
   once-only. A marker that does not add up (its parts must sum to the
-  booked amount, on shards the key had) is an error naming the hold's event
-  id: no retry mends it.
+  booked amount, on shards the key had, each window start a period
+  boundary the order could have been booked to) is an error naming the
+  hold's event id: no retry mends it. The hold refuses an order rather than
+  book it into a period the release would not recognise (a start that is
+  not a boundary, or more than an hour ahead of this server's clock).
 - **Budget alerts.** After an accepted hold the worker runs the key's
   budget-alert check, as a settle does for an ordinary request, so Pool
-  usage that crosses an alert-only window emails the owner.
+  usage that crosses an alert-only window emails the owner. Postgres does
+  not read typed counters yet, so it sends none, for ordinary requests
+  either.
 - **Registration.** The control plane admits keys with limits. Registering
   applies the hold at once, and the hold decides. When it was refused and the
   key's enforced limits explain the refusal when the control plane looks
@@ -799,7 +807,8 @@ and let those orders end first.
   402 through), 429 `key_window_limit_exceeded` with `Retry-After` for a
   window. The order stays rejected either way and nothing moved, so a replay
   gets the same kind of answer; racing calls cannot turn an accepted order
-  into a refusal. Postgres does not read typed counters yet, so there a
+  into a refusal. The explanation is best effort: if the key's usage cannot
+  be read, the rejected order is the answer. Postgres does not read typed counters yet, so there a
   refused order comes back rejected without the key-limit answer.
 
 A key's usage therefore shows an open order at its full hold until the order

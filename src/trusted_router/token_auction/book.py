@@ -226,8 +226,9 @@ MAX_FREE_TEXT_BYTES = 1_000
 # that stores an event id holds 160 characters. A UTF-8 byte bound is also a
 # character bound.
 MAX_ORDER_ID_BYTES = 128
-# The lookup hash of the API key that placed an order. No matching rule reads
-# it; the ledger worker holds a key-hold order against that key's limits.
+# The hash of the API key that placed an order (ApiKey.hash, the key's store
+# id, not its lookup hash). No matching rule reads it; the ledger worker holds
+# a key-hold order against that key's limits.
 MAX_API_KEY_HASH_BYTES = 128
 
 
@@ -2137,8 +2138,8 @@ class AuctionBook:
         ``order_id`` is at most ``MAX_ORDER_ID_BYTES`` UTF-8 bytes, so that the
         ledger event ids built from it fit the ledger's id columns.
 
-        ``api_key_hash`` is the lookup hash of the API key that placed the
-        order (``""`` when there is none): text of at most
+        ``api_key_hash`` is the hash of the API key that placed the order
+        (``ApiKey.hash``, not its lookup hash; ``""`` when there is none): text of at most
         ``MAX_API_KEY_HASH_BYTES`` UTF-8 bytes, stored on the order and returned
         with it. No rule of the auction reads it, but it is one of the order's
         parameters: a replay with a different value is a conflict.

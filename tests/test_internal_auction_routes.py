@@ -6557,3 +6557,12 @@ def test_register_with_key_budgets_admits_limited_keys_and_explains_refusals(
     for key, order_id in ((alert, "ord-kb-alert"), (free, "ord-kb-free")):
         resp = post(key.lookup_hash, order_id)
         assert resp.status_code == 200 and resp.json()["data"]["status"] == "rejected"
+
+    # The explanation is only that: a usage read that fails leaves the
+    # rejected order as the answer.
+    def unreadable(_self: Any, _key_hash: str, **_kw: Any) -> Any:
+        raise RuntimeError("configured tr_key_limit usage shard set is incomplete")
+
+    monkeypatch.setattr(InMemoryStore, "typed_key_usage", unreadable)
+    resp = post(life.lookup_hash, "ord-kb-unread")
+    assert resp.status_code == 200 and resp.json()["data"]["status"] == "rejected"

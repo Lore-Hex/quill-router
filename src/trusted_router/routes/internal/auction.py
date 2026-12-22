@@ -446,12 +446,20 @@ def _key_limit_refusal(settings: Settings, key: ApiKey, order: Order) -> HTTPExc
         or not pool_budget.enforces_limit(key)
     ):
         return None
+    hold = order.hold_microdollars
     try:
         usage = STORE.typed_key_usage(key.hash)
+        refusal = pool_budget.room_refusal(key, usage, hold, pool_budget.clock())
     except NotImplementedError:
         return None  # Postgres does not read typed counters yet
-    hold = order.hold_microdollars
-    refusal = pool_budget.room_refusal(key, usage, hold, pool_budget.clock())
+    except Exception as exc:
+        # Only an explanation: the order is rejected and nothing moved, and
+        # the rejected order is still the answer.
+        logger.warning(
+            "auction.key_refusal_unexplained order_id=%s error_class=%s",
+            order.order_id, type(exc).__name__,
+        )
+        return None
     if refusal is None:
         return None
     window, room, decision = refusal

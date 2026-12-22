@@ -349,3 +349,43 @@ def test_racing_orders_share_the_key_exactly(store: Store, workspace_id: str, un
     assert accepted == 2
     assert _counters(store, workspace_id, key)["usage"] == 800
     assert _available(store, workspace_id) == 10_000 - 800
+
+
+def test_a_refusal_that_loses_to_an_acceptance_answers_accepted(
+    store: Store, workspace_id: str, unique: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused key hold rolls its debit back, then records the refusal in a
+    second transaction unless the order has an answer by then. If another
+    worker accepted the same order in between, both callers see it accepted,
+    and the order is debited and booked once. A store that refuses and
+    records in one step (memory) keeps the remembered refusal instead."""
+    _funded(store, workspace_id, unique)
+    key = _key(store, workspace_id, limit_microdollars=1_000)
+    blocker = hold_event_id(unique, "ord-blocker")
+    assert _hold(store, workspace_id, key, 800, blocker) is HoldOutcome.ACCEPTED
+    event = hold_event_id(unique, "ord-raced")
+    remember = getattr(store, "_remember_refusal_tx", None)
+    raced: list[HoldOutcome] = []
+
+    def racing(*args: Any, **kwargs: Any) -> Any:
+        if not raced:
+            # After the refused debit rolled back, before its refusal is
+            # recorded: room comes back and another worker takes the order.
+            _settle(store, workspace_id, key, blocker, 800, 0)
+            raced.append(_hold(store, workspace_id, key, 400, event))
+        return remember(*args, **kwargs)  # type: ignore[misc]
+
+    if remember is not None:
+        monkeypatch.setattr(store, "_remember_refusal_tx", racing)
+    first = _hold(store, workspace_id, key, 400, event)
+    if remember is None:
+        assert first is HoldOutcome.REFUSED
+        _settle(store, workspace_id, key, blocker, 800, 0)
+        assert _hold(store, workspace_id, key, 400, event) is HoldOutcome.REFUSED
+        assert _counters(store, workspace_id, key)["usage"] == 0
+        assert _available(store, workspace_id) == 10_000 - 800
+        return
+    assert raced == [HoldOutcome.ACCEPTED] and first is HoldOutcome.ACCEPTED
+    assert _hold(store, workspace_id, key, 400, event) is HoldOutcome.ACCEPTED
+    assert _counters(store, workspace_id, key)["usage"] == 400
+    assert _available(store, workspace_id) == 10_000 - 800 - 400

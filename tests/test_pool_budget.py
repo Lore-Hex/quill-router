@@ -157,9 +157,10 @@ def test_strict_windows_count_outstanding_reservations() -> None:
 
 def test_a_window_a_faster_clock_turned_keeps_its_start() -> None:
     tomorrow = DAY + dt.timedelta(days=1)
+    late = dt.datetime(2030, 3, 5, 23, 30, tzinfo=dt.UTC)
     key = _key(limit_daily_microdollars=1_000)
     rows = [_row(0, None, windows={"daily": (tomorrow, 200), "weekly": (WEEK, 50)})]
-    budget = pool_budget.reserve(key, rows, "ws", "kh", 300, NOW)
+    budget = pool_budget.reserve(key, rows, "ws", "kh", 300, late)
     assert budget is not None
     # Booked into the newer day, and that start is what the refund matches.
     assert rows[0].windows == {
@@ -169,6 +170,41 @@ def test_a_window_a_faster_clock_turned_keeps_its_start() -> None:
     assert rows[0].windows == {
         "daily": (tomorrow, 300), "weekly": (WEEK, 150), "monthly": (MONTH, 100),
     }
+
+
+@pytest.mark.parametrize("start", [
+    DAY + dt.timedelta(days=1),  # a day that begins twelve hours from now
+    DAY + dt.timedelta(hours=1),  # not the start of any day
+])
+def test_a_window_start_no_clock_could_have_written_refuses_the_order(
+    start: dt.datetime, caplog: pytest.LogCaptureFixture,
+) -> None:
+    key = _key(limit_daily_microdollars=1_000)
+    rows = [_row(0, None, windows={"daily": (start, 200)})]
+    with caplog.at_level(logging.ERROR):
+        assert pool_budget.reserve(key, rows, "ws", "kh", 300, NOW) is None
+    assert "pool_budget.window_start_unexpected" in caplog.text
+    assert rows[0].windows["daily"] == (start, 200)
+
+
+@pytest.mark.parametrize("name, start", [
+    ("daily", DAY + dt.timedelta(days=1)),  # a later day than the order's
+    ("daily", DAY - dt.timedelta(days=1)),  # an earlier one
+    ("daily", DAY + dt.timedelta(hours=1)),  # not the start of a day
+    ("weekly", DAY),  # a Tuesday
+    ("monthly", WEEK),  # not the first of the month
+])
+def test_a_marker_naming_a_period_the_order_was_not_booked_to_is_a_mismatch(
+    name: str, start: dt.datetime,
+) -> None:
+    key = _key(limit_daily_microdollars=1_000)
+    rows = [_row(0, None)]
+    budget = pool_budget.reserve(key, rows, "ws", "kh", 300, NOW)
+    assert budget is not None
+    budget["parts"][0]["starts"][name] = start.isoformat()
+    marker = {"workspace_id": "ws", "pool_budget": budget}
+    with pytest.raises(ValueError, match="Pool key hold mismatch"):
+        pool_budget.pending(marker, "ws", "kh", 300, 0)
 
 
 def test_settle_never_moves_a_window_start_back() -> None:

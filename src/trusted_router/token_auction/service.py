@@ -536,7 +536,12 @@ def _budget_alerts(settings: Settings) -> Callable[[str, str], None]:
     def check(workspace_id: str, key_hash: str) -> None:
         from trusted_router.services.budget_alerts import maybe_send_budget_alerts
 
-        maybe_send_budget_alerts(api_key_hash=key_hash, workspace_id=workspace_id, settings=settings)
+        try:
+            maybe_send_budget_alerts(api_key_hash=key_hash, workspace_id=workspace_id, settings=settings)
+        except NotImplementedError:
+            # Postgres does not read typed counters yet, so it sends no
+            # budget alerts for ordinary requests either.
+            logger.debug("auction.budget_alerts_unsupported workspace_id=%s", workspace_id)
 
     return check
 
