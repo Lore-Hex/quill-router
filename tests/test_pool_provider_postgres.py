@@ -84,8 +84,13 @@ def test_operator_listing_against_postgres(pg_pool_env: tuple[Settings, str]) ->
     assert preview["input_usd_per_million"] == "0.0794"
     assert preview["status"] == "preview"
     book = service.book
+    assert run(settings, STORE, service, spec, inspect=True) == {
+        "status": "absent", "provider_holds": 0,
+    }
     assert book.get_offer(spec.offer_id) is None
     token = str(preview["confirmation"])
+    with pytest.raises(Refused, match="inspection"):
+        run(settings, STORE, service, spec, apply=token, inspect=True)
     with pytest.raises(Refused, match="confirmation"):
         run(settings, STORE, service, replace(spec, capacity=11), apply=token)
     STORE.revoke_provider_access(user.id, "chutes")
@@ -95,6 +100,12 @@ def test_operator_listing_against_postgres(pg_pool_env: tuple[Settings, str]) ->
     assert book.get_offer(spec.offer_id) is None
     assert run(settings, STORE, service, spec, apply=token)["created"] is True
     assert run(settings, STORE, service, spec, apply=token)["created"] is False
+    other = replace(spec, offer_id="other")
+    found = run(settings, STORE, service, other, inspect=True)
+    assert found["created"] is False and found["offer_id"] == spec.offer_id
+    changed = run(settings, STORE, service, replace(other, capacity=2), inspect=True)
+    assert changed["status"] == "conflict" and changed["capacity"] == 10
+    assert "confirmation" not in changed
     with pytest.raises(Refused, match="existing"):
         run(settings, STORE, service, replace(spec, offer_id="other"))
     book.place_order(order_id="buyer_order", owner="buyer", batch_id="batch",
@@ -106,6 +117,8 @@ def test_operator_listing_against_postgres(pg_pool_env: tuple[Settings, str]) ->
         (spec.offer_id, ws.id, spec.limit_price)
     ]
     book.pause_offer(spec.offer_id)
+    paused = run(settings, STORE, service, other, inspect=True)
+    assert paused["status"] == "conflict" and paused["actual_status"] == "paused"
     with pytest.raises(Refused, match="not live"):
         run(settings, STORE, service, spec, apply=token)
     assert book.get_offer(spec.offer_id).status is OfferStatus.PAUSED
