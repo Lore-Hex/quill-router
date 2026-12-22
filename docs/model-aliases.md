@@ -31,16 +31,16 @@ To check one ID without reading the whole list, ask for its routes. It needs
 no API key and takes either spelling:
 
 ```bash
-curl -s https://trustedrouter.com/v1/models/deepseek/deepseek-chat/endpoints \
+curl -fsS https://trustedrouter.com/v1/models/deepseek/deepseek-chat/endpoints \
   | jq -r '[.data[].endpoint_id | split("@")[0]] | unique[]'
 # deepseek/deepseek-v3
 ```
 
 An accepted alias returns the canonical model's routes. The part of each
-`endpoint_id` before the `@` is the canonical ID. An ID the router does not
-accept returns an empty `data` list. There is no single-model
-`GET /v1/models/{author}/{slug}`: it returns 404 for canonical IDs and aliases
-alike, so use `/endpoints` or the list.
+`endpoint_id` before the `@` is the canonical ID. An `author/slug` ID
+with no routes, such as a misspelled one, returns an empty `data` list. There
+is no single-model `GET /v1/models/{author}/{slug}`: it returns 404 for
+canonical IDs and aliases alike, so use `/endpoints` or the list.
 
 | Accepted OpenRouter ID | TrustedRouter model |
 | --- | --- |
