@@ -132,18 +132,3 @@ def held_back_of(settings: Settings, authorization: GatewayAuthorization) -> boo
         and authorization.lease_mark is None
         and not not_admitted_so(authorization)
     )
-
-
-def heartbeat_held_back_of(settings: Settings, authorization: GatewayAuthorization) -> bool:
-    """Whether a leased stream authorization is of the hundredth that step 12
-    leaves on the row path (section 8.1, "The hundredth"): one carrying the
-    first mark alone whose workspace is marked for heartbeats and whose id is
-    held back at step 12. It is asked when a heartbeat is handled, by the
-    settings of then."""
-    return (
-        settings.fastpath_marked_heartbeats
-        and authorization.fastpath_envelope is not None
-        and authorization.lease_mark == SETTLES
-        and settings.fastpath_marks_heartbeats_of(authorization.workspace_id)
-        and held_back(authorization.id, STEP_HEARTBEATS)
-    )

@@ -8,12 +8,9 @@ once a minute, and with last=1 once its last request has ended:
 
     <instance> ... metric=<what> process=<hex> last=<0|1> at_ms=<epoch> totals={"arrived":<n>,"<word>":<n>,...}
 
-The edge's totals line and Python's heartbeat_rules totals line may carry a
-second member after totals={...}, written " held_back={...}". For --of settle
-it is read and ignored. For --of heartbeat it is validated strictly (valid JSON
-with no duplicate keys, whole numbers of zero or more, no "arrived", never
-exceeding totals for any word, and monotonic non-decreasing across a process's
-lines) and used by --size to check step 12's hundredth.
+The edge's totals line may carry a second member after totals={...}, written
+" held_back={...}". This reads lines with and without it and ignores held_back
+for now.
 
 Those counted apart, by a reason that leaves the request to be looked up, have a line
 of their own, numbered among their process's of that word:
@@ -87,12 +84,6 @@ What is checked:
   failed.<reason>, and for --of settle, passed.no_rules.
 - The day must compare at least the larger of 1,000 and half the mean of any
   --earlier days (reported as "least" in the output).
-- For --of heartbeat --size (with optional --end, defaulting to 24 hours after
-  --start), the window [start, end) may be any positive length, --earlier is
-  not accepted, and the size counts when it is whole with no wrong ends, at
-  least 1,000 second-marked heartbeats ended as heartbeat_marked strictly
-  within the window, and at least 10 step-12 held-back heartbeats were compared
-  strictly within the window.
 
 It prints what it found as JSON, writes the authorizations of those counted apart to
 the --apart file one per line, and exits 1 unless the day counts.
@@ -107,15 +98,12 @@ import fileinput
 import json
 import re
 import sys
-import types
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
 LEAST = 1000
-SIZE_SERVED_LEAST = 1000
-SIZE_HELD_BACK_LEAST = 10
 EARLIER_MAX = 7
 FORCED = 5
 DAY_MS = 24 * 3_600_000
@@ -123,7 +111,6 @@ DAY_MS = 24 * 3_600_000
 SILENT = 600_000
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 COMPARED = ("same", "differs")
-HEARTBEAT_SERVED = ("heartbeat_marked",)
 METRIC = {"heartbeat": "heartbeat_rules", "settle": "edge_settles"}
 APART_LINE = {"heartbeat": "fastpath.heartbeat_rules_apart", "settle": "fastpath.settle_apart"}
 DIFF_LINE = {"heartbeat": "fastpath.heartbeat_rules_differ", "settle": "fastpath.settle_differs"}
@@ -139,7 +126,7 @@ APART = {
 }
 TOTALS = re.compile(
     r"\bmetric=(\w+) process=([0-9a-f]+) last=([01]) at_ms=(\d+) "
-    r"totals=(\{[^{}]*\})(?: held_back=(\{[^{}]*\}))?\s*$"
+    r"totals=(\{[^{}]*\})(?: held_back=\{[^{}]*\})?\s*$"
 )
 ONE_APART = re.compile(
     r"\b(fastpath\.\w+_apart) process=([0-9a-f]+) end=(\S+) number=(\d+) authorization_id=(\S+)"
@@ -152,9 +139,6 @@ APART_TAG = {of: re.compile(rf"\b{re.escape(name)}\b") for of, name in APART_LIN
 DIFF_TAG = {of: re.compile(rf"\b{re.escape(name)}\b") for of, name in DIFF_LINE.items()}
 
 
-_EMPTY_COUNTS: Mapping[str, int] = types.MappingProxyType({})
-
-
 class Line(NamedTuple):
     """A process's totals as it wrote them."""
 
@@ -162,7 +146,6 @@ class Line(NamedTuple):
     last: bool
     totals: dict[str, int]
     instance: str = ""
-    held_back: Mapping[str, int] = _EMPTY_COUNTS
 
     @property
     def open(self) -> int:
@@ -230,46 +213,10 @@ def read_served(lines: Iterable[str]) -> dict[str, list[int]]:
     return dict(served)
 
 
-def _parse_counts(
-    raw: str, *, process: str, at: int, what: str, faults: set[str],
-) -> dict[str, int] | None:
-    """Parse one totals or held_back JSON object, rejecting duplicate keys and
-    non-whole or negative counts."""
-    duplicate = False
-
-    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
-        nonlocal duplicate
-        out: dict[str, Any] = {}
-        for key, value in items:
-            if key in out:
-                duplicate = True
-            out[key] = value
-        return out
-
-    try:
-        loaded = json.loads(raw, object_pairs_hook=pairs)
-    except json.JSONDecodeError:
-        faults.add(f"process {process} has invalid {what} at {at}: not valid JSON")
-        return None
-    if duplicate or not isinstance(loaded, dict):
-        faults.add(f"process {process} has invalid {what} at {at}: duplicate keys")
-        return None
-    cleaned: dict[str, int] = {}
-    for key, value in loaded.items():
-        if type(key) is not str or not key or type(value) is not int or value < 0:
-            faults.add(
-                f"process {process} has invalid {what} at {at}: "
-                f"count for {key!r} is not a whole number of zero or more"
-            )
-            return None
-        cleaned[key] = value
-    return cleaned
-
-
 def read(lines: Iterable[str], of: str) -> Parsed:
     """Read each process's valid totals in order, its instance, its apart lines,
     each instance's differs lines, and any line-level faults."""
-    said_raw: dict[str, set[tuple[str, int, bool, str, str]]] = defaultdict(set)
+    said_raw: dict[str, set[tuple[str, int, bool, str]]] = defaultdict(set)
     proc_instances: dict[str, set[str]] = defaultdict(set)
     apart: dict[tuple[str, str], dict[int, str]] = defaultdict(dict)
     diffs: dict[str, set[tuple[int | None, str]]] = defaultdict(set)
@@ -310,8 +257,8 @@ def read(lines: Iterable[str], of: str) -> Parsed:
 
         m_tot = TOTALS.search(rest) if instance else None
         if m_tot and m_tot.group(1) == want_metric:
-            _, process, last, at_str, raw_totals, raw_held_back = m_tot.groups()
-            said_raw[process].add((instance, int(at_str), last == "1", raw_totals, raw_held_back or ""))
+            _, process, last, at_str, raw_totals = m_tot.groups()
+            said_raw[process].add((instance, int(at_str), last == "1", raw_totals))
         elif METRIC_TAG[of].search(text):
             m_any = TOTALS.search(text)
             if m_any and m_any.group(1) == want_metric:
@@ -368,9 +315,38 @@ def read(lines: Iterable[str], of: str) -> Parsed:
     valid_totals: dict[str, list[Line]] = {}
     for process, found in sorted(said_raw.items()):
         parsed_lines: list[Line] = []
-        for instance, at, last, raw_totals, raw_held_back in sorted(found):
-            cleaned = _parse_counts(raw_totals, process=process, at=at, what="totals", faults=faults)
-            if cleaned is None:
+        for instance, at, last, raw_totals in sorted(found):
+            duplicate = False
+
+            def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+                nonlocal duplicate
+                out: dict[str, Any] = {}
+                for key, value in items:
+                    if key in out:
+                        duplicate = True
+                    out[key] = value
+                return out
+
+            try:
+                loaded = json.loads(raw_totals, object_pairs_hook=pairs)
+            except json.JSONDecodeError:
+                faults.add(f"process {process} has invalid totals at {at}: not valid JSON")
+                continue
+            if duplicate or not isinstance(loaded, dict):
+                faults.add(f"process {process} has invalid totals at {at}: duplicate keys")
+                continue
+            bad = False
+            cleaned: dict[str, int] = {}
+            for key, value in loaded.items():
+                if type(key) is not str or not key or type(value) is not int or value < 0:
+                    faults.add(
+                        f"process {process} has invalid totals at {at}: "
+                        f"count for {key!r} is not a whole number of zero or more"
+                    )
+                    bad = True
+                    break
+                cleaned[key] = value
+            if bad:
                 continue
             arrived_count = cleaned.get("arrived", 0)
             ended_count = sum(v for k, v in cleaned.items() if k != "arrived")
@@ -380,37 +356,13 @@ def read(lines: Iterable[str], of: str) -> Parsed:
                     f"{ended_count} ended is more than {arrived_count} arrived"
                 )
                 continue
-            cleaned_held: dict[str, int] = {}
-            if of == "heartbeat" and raw_held_back:
-                parsed_held = _parse_counts(raw_held_back, process=process, at=at, what="held_back", faults=faults)
-                if parsed_held is None:
-                    continue
-                if "arrived" in parsed_held:
-                    faults.add(f"process {process} has impossible held_back at {at}: arrived is not counted in held_back")
-                    continue
-                over = next((k for k, v in parsed_held.items() if v > cleaned.get(k, 0)), None)
-                if over is not None:
-                    faults.add(
-                        f"process {process} has impossible held_back at {at}: "
-                        f"{over} exceeds totals"
-                    )
-                    continue
-                cleaned_held = parsed_held
             proc_instances[process].add(instance)
-            parsed_lines.append(Line(at, last, cleaned, instance, cleaned_held))
+            parsed_lines.append(Line(at, last, cleaned, instance))
         if parsed_lines:
             deduped: list[Line] = []
-            seen_parsed: set[
-                tuple[int, bool, tuple[tuple[str, int], ...], tuple[tuple[str, int], ...], str]
-            ] = set()
+            seen_parsed: set[tuple[int, bool, tuple[tuple[str, int], ...], str]] = set()
             for one in parsed_lines:
-                sig = (
-                    one.at,
-                    one.last,
-                    tuple(sorted(one.totals.items())),
-                    tuple(sorted(one.held_back.items())),
-                    one.instance,
-                )
+                sig = (one.at, one.last, tuple(sorted(one.totals.items())), one.instance)
                 if sig not in seen_parsed:
                     seen_parsed.add(sig)
                     deduped.append(one)
@@ -421,8 +373,6 @@ def read(lines: Iterable[str], of: str) -> Parsed:
                     one.totals.get("arrived", 0),
                     sum(one.totals.values()),
                     sorted(one.totals.items()),
-                    sum(one.held_back.values()),
-                    sorted(one.held_back.items()),
                     one.instance,
                 )
             )
@@ -437,33 +387,25 @@ def read(lines: Iterable[str], of: str) -> Parsed:
     return Parsed(valid_totals, instances, dict(apart), dict(diffs), sorted(faults))
 
 
-def of_the_day(lines: list[Line], start: int, end: int) -> tuple[Line | None, Line, bool]:
+def of_the_day(lines: list[Line], start: int, end: int) -> tuple[dict[str, int], Line, bool]:
     """What a process had before its day, the line that its day ends with, and
     whether that one has everything."""
-    before = [line for line in lines if line.at <= start]
+    before = [line.totals for line in lines if line.at <= start]
     for line in lines:
         if not line.open and (line.last or line.at >= end):
-            return (before[-1] if before else None), line, True
-    return (before[-1] if before else None), lines[-1], False
+            return (before[-1] if before else {}), line, True
+    return (before[-1] if before else {}), lines[-1], False
 
 
-def surely_within(
-    lines: list[Line],
-    start: int,
-    end: int,
-    *,
-    words: Sequence[str] = COMPARED,
-    held_back: bool = False,
-) -> int:
-    """How many ends of `words` from the window's own requests ended between
-    the first and the last of its lines within [start, end): those in flight by
-    the first are left out, since they may have arrived before."""
+def surely_within(lines: list[Line], start: int, end: int) -> int:
+    """How many comparisons of the day's own requests ended between the first and the
+    last of its lines within the day: those in flight by the first are left out,
+    since they may have arrived before."""
     within = [line for line in lines if start <= line.at < end]
     if not within:
         return 0
     first, last = within[0], within[-1]
-    pick = (lambda line: line.held_back) if held_back else (lambda line: line.totals)
-    return max(0, sum(pick(last).get(word, 0) - pick(first).get(word, 0) for word in words) - first.open)
+    return max(0, sum(last.totals.get(word, 0) - first.totals.get(word, 0) for word in COMPARED) - first.open)
 
 
 def last_line_faults(process: str, lines: list[Line]) -> list[str]:
@@ -481,8 +423,6 @@ def faults_of(process: str, lines: list[Line], start: int, end: int) -> list[str
     for one, after in zip(lines, lines[1:], strict=False):
         if any(after.totals.get(word, 0) < n for word, n in one.totals.items()):
             found.append(f"process {process} counts less at {after.at} than at {one.at}")
-        if any(after.held_back.get(word, 0) < n for word, n in one.held_back.items()):
-            found.append(f"process {process} counts less held_back at {after.at} than at {one.at}")
         if after.at - one.at > SILENT and after.at > start and one.at < end:
             found.append(f"process {process} says nothing from {one.at} to {after.at}")
     return found
@@ -496,35 +436,22 @@ def day(
     served: Mapping[str, Sequence[int]],
     explained: Sequence[str] = (),
     earlier: Sequence[int] = (),
-    *,
-    size: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
-    """What the day (or size, when `size=True`) from `start` to `end`, in
-    milliseconds, came to, and the authorizations of the requests counted
-    apart."""
-    if size:
-        if of != "heartbeat":
-            raise ValueError("--size is only for --of heartbeat")
-        if end <= start:
-            raise ValueError("a size end must be after its start")
-        if earlier:
-            raise ValueError("--earlier does not apply to a size")
-        least = LEAST
+    """What the day from `start` to `end`, in milliseconds, came to, and the
+    authorizations of the requests counted apart."""
+    if end - start != DAY_MS:
+        raise ValueError("a day is 24 hours")
+    if len(earlier) > EARLIER_MAX:
+        raise ValueError(f"at most {EARLIER_MAX} earlier days")
+    if any(type(n) is not int or n < 0 for n in earlier):
+        raise ValueError("earlier day counts must be whole numbers of zero or more")
+    if earlier:
+        denom = 2 * len(earlier)
+        least = max(LEAST, (sum(earlier) + denom - 1) // denom)
     else:
-        if end - start != DAY_MS:
-            raise ValueError("a day is 24 hours")
-        if len(earlier) > EARLIER_MAX:
-            raise ValueError(f"at most {EARLIER_MAX} earlier days")
-        if any(type(n) is not int or n < 0 for n in earlier):
-            raise ValueError("earlier day counts must be whole numbers of zero or more")
-        if earlier:
-            denom = 2 * len(earlier)
-            least = max(LEAST, (sum(earlier) + denom - 1) // denom)
-        else:
-            least = LEAST
+        least = LEAST
 
     ends: Counter[str] = Counter()
-    held_back_ends: Counter[str] = Counter()
     parsed = read(lines, of)
     totals, instances, numbered, diffs = parsed.totals, parsed.instances, parsed.apart, parsed.diffs
     faults: list[str] = list(parsed.faults)
@@ -532,7 +459,6 @@ def day(
     forced: dict[str, int] = {}
     explained_set = set(explained)
     processes = arrived = compared = 0
-    size_served = size_held_back_compared = 0
 
     served_in_day: dict[str, list[int]] = {}
     for inst, times in served.items():
@@ -557,8 +483,7 @@ def day(
             if diff_increase > 0:
                 totals_differs_by_instance[inst] += diff_increase
 
-        before_line, close, whole = of_the_day(said, start, end)
-        had = before_line.totals if before_line is not None else {}
+        had, close, whole = of_the_day(said, start, end)
 
         if close.at < start:
             if whole:
@@ -580,16 +505,6 @@ def day(
             forced_by_instance[inst].append((process, close.at))
         faults += faults_of(process, said, start, end)
         compared += surely_within(said, start, end)
-        if size:
-            size_served += surely_within(said, start, end, words=HEARTBEAT_SERVED)
-            size_held_back_compared += surely_within(said, start, end, words=COMPARED, held_back=True)
-            had_held = before_line.held_back if before_line is not None else {}
-            came_held = {
-                word: n - had_held.get(word, 0)
-                for word, n in close.held_back.items()
-                if n > had_held.get(word, 0)
-            }
-            held_back_ends.update(came_held)
         came = {word: n - had.get(word, 0) for word, n in close.totals.items() if n > had.get(word, 0)}
         arrived += came.pop("arrived", 0)
         processes += bool(came)
@@ -677,11 +592,12 @@ def day(
         if word in WRONG_WORDS[of] or word.split(".")[0] in WRONG_PREFIXES
     }
     whole = not faults and not unexplained
-    result: dict[str, Any] = {
+    return {
         "of": of,
         "processes": processes,
         "arrived": arrived,
         "compared": compared,
+        "least": least,
         "ends": dict(sorted(ends.items())),
         "faults": len(faults),
         "first_of_them": faults[:20],
@@ -690,51 +606,22 @@ def day(
         "wrong": wrong,
         "apart": len(apart),
         "whole": whole,
-    }
-    if size:
-        result.update({
-            "size": True,
-            "served": size_served,
-            "served_least": SIZE_SERVED_LEAST,
-            "held_back_compared": size_held_back_compared,
-            "held_back_least": SIZE_HELD_BACK_LEAST,
-            "held_back_ends": dict(sorted(held_back_ends.items())),
-            "counts": (
-                whole
-                and not wrong
-                and size_served >= SIZE_SERVED_LEAST
-                and size_held_back_compared >= SIZE_HELD_BACK_LEAST
-            ),
-        })
-    else:
-        result["least"] = least
-        result["counts"] = whole and not wrong and compared >= least
-    return result, sorted(apart)
+        "counts": whole and not wrong and compared >= least,
+    }, sorted(apart)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     parser.add_argument("--of", choices=sorted(APART), required=True)
     parser.add_argument("--start", type=milliseconds, required=True)
-    parser.add_argument("--end", type=milliseconds)
-    parser.add_argument("--size", action="store_true")
     parser.add_argument("--served", type=Path, required=True, metavar="FILE")
     parser.add_argument("--apart", type=Path)
     parser.add_argument("--explained", action="append", default=[], metavar="PROCESS")
     parser.add_argument("--earlier", action="append", type=non_negative_int, default=[], metavar="N")
     parser.add_argument("logs", nargs="*")
     args = parser.parse_args(argv)
-    if args.size and args.of != "heartbeat":
-        parser.error("--size is only for --of heartbeat")
-    if args.end is not None and not args.size:
-        parser.error("--end requires --size")
-    if args.size and args.earlier:
-        parser.error("--earlier cannot be used with --size")
     if len(args.earlier) > EARLIER_MAX:
         parser.error(f"--earlier takes at most {EARLIER_MAX} days")
-    end = args.end if args.end is not None else args.start + DAY_MS
-    if args.size and end <= args.start:
-        parser.error("--end must be after --start")
     try:
         with args.served.open(encoding="utf-8") as handle:
             served = read_served(handle)
@@ -745,11 +632,10 @@ def main(argv: list[str] | None = None) -> int:
             lines,
             args.of,
             args.start,
-            end,
+            args.start + DAY_MS,
             served,
             args.explained,
             args.earlier,
-            size=args.size,
         )
     if args.apart:
         args.apart.write_text("".join(f"{one}\n" for one in apart), encoding="utf-8")

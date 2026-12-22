@@ -924,9 +924,10 @@ ENV_VARS=(
   # (fastpath_front_door_timeout_seconds, 1.5 s). It needs
   # TR_FASTPATH_HEARTBEAT_FIELDS above. On once every node and the load
   # generator run 0be5c34b0 (#3717) or later, which take both members: an older
-  # node refuses them. Way back: false here and in
-  # tests/test_fastpath_streams_cohort.py together, deployed in every region,
-  # before any node goes back below 0be5c34b0.
+  # node refuses them. Way back: TR_FASTPATH_MARKED_HEARTBEATS below goes off
+  # first (a router refuses to start with it on and this off); then false here
+  # and in tests/test_fastpath_streams_cohort.py together, deployed in every
+  # region, before any node goes back below 0be5c34b0.
   "TR_FASTPATH_HEARTBEAT_RULES=true"
   # A leased settle sends its full record and where it came from, which the
   # record comparer holds to the rows Python writes (step 7 of
@@ -959,11 +960,12 @@ ENV_VARS=(
   # the edge policy, and SettleOf.Endpoint on /v1/settle; f2d71bb2e, #3802, or
   # later), for TR_FASTPATH_HEARTBEAT_RULES above, and for
   # TR_FASTPATH_MARKED_SETTLES above. Only trusted-router reads these three
-  # settings. Way back (docs/runbooks/fastpath-deploy.md, "Marking
-  # heartbeats"): empty the second-mark list and set the percent to 0 first,
-  # wait for every live second-marked stream to finish (up to 2 h 20 min),
-  # then set this literal to false and deploy every region before any node
-  # goes back below that release.
+  # settings. Way back: empty the second-mark list and set the percent to 0
+  # first, wait for every live second-marked stream to finish (up to 2 h 20
+  # min), then set this literal to false here and in the tests that hold it
+  # (tests/test_fastpath_lists.py, tests/test_fastpath_marked_heartbeats_fleet.py)
+  # together, and deploy every region before any node goes back below that
+  # release. While nobody has been second-marked, the wait is none.
   "TR_FASTPATH_MARKED_HEARTBEATS=true"
   "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES=${TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES}"
   "TR_FASTPATH_HEARTBEAT_MARK_PERCENT=${TR_FASTPATH_HEARTBEAT_MARK_PERCENT}"

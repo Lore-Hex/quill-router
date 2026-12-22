@@ -780,28 +780,3 @@ def test_step_14_shares_are_independent_of_earlier_steps() -> None:
     assert not answered[0] and answered[-1] == set(workspaces)
     marked_ten = {w for w in workspaces if fastpath_shares.marks_heartbeats_of(w, workspaces=frozenset(), percent=10)}
     assert answered[2] != marked_ten
-
-
-@pytest.mark.parametrize("marks_hb", [True, False])
-@pytest.mark.parametrize("held12", [True, False])
-@pytest.mark.parametrize("lease_mark", ["settle", "settle,hb", None])
-def test_heartbeat_held_back_of_matches_step_12_hundredth(
-    marks_hb: bool, held12: bool, lease_mark: str | None,
-) -> None:
-    """Step 12's hundredth is a leased row with lease_mark='settle' alone whose
-    workspace is second-marked and whose id is held back at step 12."""
-    settings = _heartbeat_mark_settings(
-        fastpath_heartbeat_mark_workspaces=WORKSPACE if marks_hb else "",
-    )
-    number = _first_of_shares(step8_zero=False, step12_zero=held12)
-    row = _authorization(number, lease_mark=lease_mark, fastpath_envelope="v1.env.sig")
-    expected = marks_hb and held12 and lease_mark == fastpath_marks.SETTLES
-    assert fastpath_marks.heartbeat_held_back_of(settings, row) is expected
-    # Without an envelope or with fastpath_marked_heartbeats off it is always False.
-    assert not fastpath_marks.heartbeat_held_back_of(
-        settings, dataclasses.replace(row, fastpath_envelope=None),
-    )
-    off = _heartbeat_mark_settings(
-        fastpath_marked_heartbeats=False, fastpath_heartbeat_mark_workspaces="",
-    )
-    assert not fastpath_marks.heartbeat_held_back_of(off, row)
