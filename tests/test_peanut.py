@@ -3,6 +3,7 @@ from dataclasses import replace
 import pytest
 from fastapi import HTTPException
 
+from tests.test_gateway_fallback_billing import _client_and_key
 from trusted_router.catalog import (
     MODEL_ENDPOINTS,
     MODELS,
@@ -87,3 +88,33 @@ def test_peanut_gcp_only(monkeypatch) -> None:
         routes = {ep.id: ep}
         apply_gateway_admission_holds(models, routes)
         assert bool(routes) == bool(models) == (region in allowed or region == "southamerica-east1")
+
+
+def test_peanut_trusted_gateway_authorization_and_settlement() -> None:
+    client, key = _client_and_key()
+    request = {
+        "api_key_hash": key["hash"], "model": PEANUT_ID,
+        "route_type": "chat.completions", "region": "us-central1",
+        "estimated_input_tokens": 100, "max_output_tokens": 256,
+        "requested_parameters": ["max_tokens"], "input_modalities": ["text"],
+        "provider": {"min_privacy": "trusted", "allow_fallbacks": False, "data_collection": "deny"},
+    }
+    response = client.post("/v1/internal/gateway/authorize", json=request)
+    assert response.status_code == 200
+    auth = response.json()["data"]
+    assert auth["requested_model"] == PEANUT_ID
+    assert len(auth["route_candidates"]) == 1
+    for choice in (auth, *auth["route_candidates"]):
+        assert choice["provider"] == "trustedrouter" and choice["model"] == PEANUT_ID
+        assert choice["upstream_model"] == "vertex-0.6-15m-instruct-q4-0"
+        assert choice["endpoint_id"] == PEANUT_ENDPOINT and choice["usage_type"] == "Credits"
+        assert not choice.get("byok_provider") and not choice.get("byok_secret_ref")
+    assert not auth.get("broadcast_destinations")
+    settled = client.post("/v1/internal/gateway/settle", json={
+        "authorization_id": auth["authorization_id"], "selected_endpoint": PEANUT_ENDPOINT,
+        "actual_input_tokens": 100, "actual_output_tokens": 200,
+    })
+    assert settled.status_code == 200
+    receipt = settled.json()["data"]
+    assert receipt["model"] == PEANUT_ID and receipt["provider"] == "trustedrouter"
+    assert receipt["cost_microdollars"] == 3
