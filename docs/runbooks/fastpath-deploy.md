@@ -732,11 +732,28 @@ Before each step:
   the ramp stops: do not raise the weight.
 
 Hold weight `0` for an hour (at weight `0`, zero settles go through the edge,
-so neither the 1,000 settles nor the latency gate is read at weight `0`),
-and hold each positive step (`1`, `5`, `50`, `100`) for an hour and 1,000
-settles through the edge: the sum, over the nodes, of what `arrived` grew by
-in their `fastpath edge settles total:` lines of the hour. Then read the gates
-of that hour. The balancer's metrics are of a whole backend, and the edge's
+so neither a count of settles nor the latency gate is read at weight `0`),
+and hold each positive step for an hour and a count of settles through the
+edge that grows with the share the step gives it: 10 at `1`, 100 at `5`, and
+1,000 at each of `50` and `100`. The count is a sum over the nodes'
+processes (`process=` in their `fastpath edge settles total:` lines): for
+each, its `arrived` in its last such line before the end of the last hour
+read (the line's `at_ms` less than the hour's end, which the request logs
+also leave out) less its `arrived` in its first such line
+at or after the step was applied (its `Apply complete` in the infra apply), so
+the count holds no settle of an hour whose gates were not read yet. A
+totals object with no `arrived` counts zero, as `scripts/fastpath/comparison_day.py`
+reads it: a process with no settle yet writes `totals={}`. A settle of the
+minute before that first line goes uncounted, which only lengthens the hold. A low weight sends the edge few settles, so its step
+finds a failure that most settles meet; the 1,000 at `50` find a rarer one
+before every settle goes through the edge. Read the gates of each hour of
+the step once that hour has ended, the hours counted from the apply, whatever
+the count is by then (the latency and traffic gates at `1` and `5` as below),
+and no sooner than 44 s after its end: a settle that starts just before the
+end can run for the route's 24 s, and the log takes up to 20 s more, as
+`scripts/deploy/assert_no_billing_5xx.sh` waits. A
+step goes on to the next weight only once it has held for an hour, its count
+is met, and its gates hold. The balancer's metrics are of a whole backend, and the edge's
 backend has the authorizes too, so each gate is read from the two backends'
 request logs, by the path. Both logs keep every answer of 400 or more, every
 call of a second or longer and every answer that the backend did not send, and
@@ -816,15 +833,40 @@ the hour.
   `throttled` is 0; on the other backend `failed` has nothing that the
   backend did not send (a 504 `backend_timeout` there is the route's 24 s).
 - Latency: at weight `0` no settle goes through the edge, so the latency gate
-  is not read at weight `0`; like the 1,000 settles, it is read from the first
-  positive weight (`1`, `5`, `50`, `100`). From weight `1` on, the edge's
-  `quick_median_ms` is within 1.2 times the other backend's, and its `slow`
-  over its `all` within 1.5 times the other's (with none slow on the other
-  side, at most one in a thousand). At `100` the other backend carries no
-  unversioned settle, so compare with the hour at `50`.
+  is not read at weight `0`; like the count of settles, it is read from the
+  first positive weight (`1`, `5`, `50`, `100`). From weight `1` on, the
+  edge's `quick_median_ms` is within 1.2 times the other backend's, and its
+  `slow` over its `all` within 1.5 times the other's (with none slow on the
+  other side, at most one in a thousand). At `100` the other backend carries
+  no unversioned settle, so compare with the pool of every hour held at `50`.
 - Traffic and health: the edge's `all` over both backends' is about the
   weight; every node stays `HEALTHY`; and no `TR Fast path` alert fires.
-- The comparison: no `fastpath.settle_differs` line on either node.
+- At `1` and `5` the edge's log keeps few quick settles, often none in an
+  hour, so the latency gate and the traffic share are read once for the step
+  as a whole and not each hour: pool each backend's entries of all of the
+  step's hours, each backend apart, by running the window form above for that
+  backend with `WINDOWS` set to the step's hours, one window an hour, which
+  computes `quick_median_ms`, `slow` and `all` from the windows' entries
+  together; no file of an earlier read is needed. The pool of every hour
+  held at `50`, which `100` compares with, is read the same way. Neither gate
+  passes on an empty pool: while the edge's pool has no quick success, or
+  either gate misses, the step holds and the two are read again with its
+  next hour added. The step fails if they still miss, or the pool still has
+  no quick success, once 1,000 settles (`arrived`, as above) have gone
+  through the edge since the step was applied. At `50` and `100` both gates
+  are read each hour.
+- The comparison: no `fastpath.settle_differs` line on either node, and no
+  process's `differs` in its `fastpath edge settles total:` lines grew from
+  its last line before the apply (zero for a process with no line before
+  it) to its first line at least five minutes after the hour's end, or to
+  its `last=1` line if it stopped before then. A difference is counted when
+  its comparison ends, but its own line can wait four minutes for its
+  retries (`fastpath/internal/edge/settle_compare.go`), so this gate is read
+  no sooner than five minutes after the hour's end. A process that stopped
+  within the step without a `last=1` line, or for anything but a roll or
+  replacement made by hand, leaves differences that cannot be read: once why
+  it stopped is known, the step starts again, read as if it had been applied
+  at the start of the next hour, its hours, count and baselines included.
 
 The comparison's counted day is a day at `100`, since a settle that does not
 pass the edge is not compared. It is read no sooner than ten minutes after its

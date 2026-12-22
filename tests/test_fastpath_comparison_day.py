@@ -1205,8 +1205,9 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert bash_blocks
 
     # R1 + R12: post-apply query reads BOTH tr-fastpath-edge-backend and
-    # trusted-router-control-terminal-c1-backend; 1,000 settles and the latency
-    # gate apply from the first positive weight (not weight 0).
+    # trusted-router-control-terminal-c1-backend; the count of settles, which
+    # grows with the weight, and the latency gate apply from the first positive
+    # weight (not weight 0).
     step4 = section[section.index("### 4.") : section.index("### 5.")]
     step4_blocks = re.findall(r"```bash\n(.*?)```", step4, flags=re.S)
     post_apply = step4_blocks[-1]
@@ -1215,7 +1216,38 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     step5 = section[section.index("### 5.") : section.index("### 6.")]
     flat_step5 = " ".join(step5.split())
     assert "Hold weight `0` for an hour" in step5
-    assert "hold each positive step (`1`, `5`, `50`, `100`) for an hour and 1,000" in flat_step5
+    assert "hold each positive step for an hour and a count of settles through the edge" in flat_step5
+    assert "10 at `1`, 100 at `5`, and 1,000 at each of `50` and `100`" in flat_step5
+    # At 1 and 5 alone: latency and traffic read once over the step's pooled
+    # hours, each backend apart; an empty pool passes nothing; the step fails
+    # only past 1,000 arrived since its apply; 100 compares with every hour at 50.
+    assert ("its `arrived` in its last such line before the end of the last hour read (the line's `at_ms` less "
+            "than the hour's end, which the request logs also leave out) less its `arrived` in its first such line "
+            "at or after the step was applied") in flat_step5
+    assert ("no process's `differs` in its `fastpath edge settles total:` lines grew from its last line before the "
+            "apply (zero for a process with no line before it) to its first line at least five minutes after the "
+            "hour's end, or to its `last=1` line if it stopped before then") in flat_step5
+    assert ("A process that stopped within the step without a `last=1` line, or for anything but a roll or "
+            "replacement made by hand, leaves differences that cannot be read: once why it stopped is known, the "
+            "step starts again, read as if it had been applied at the start of the next hour, its hours, count and "
+            "baselines included.") in flat_step5
+    assert "this gate is read no sooner than five minutes after the hour's end" in flat_step5
+    assert "The count is a sum over the nodes' processes (`process=` in their" in flat_step5
+    assert "A totals object with no `arrived` counts zero" in flat_step5
+    assert ("Read the gates of each hour of the step once that hour has ended, the hours counted from the apply, "
+            "whatever the count is by then") in flat_step5
+    assert "and no sooner than 44 s after its end" in flat_step5
+    assert "only once it has held for an hour, its count is met, and its gates hold" in flat_step5
+    assert "the step holds and the two are read again with its next hour added" in flat_step5
+    assert "with `WINDOWS` set to the step's hours, one window an hour" in flat_step5
+    assert "At `1` and `5` the edge's log keeps few quick settles" in flat_step5
+    assert "pool each backend's entries of all of the step's hours, each backend apart" in flat_step5
+    assert "The pool of every hour held at `50`, which `100` compares with, is read the same way." in flat_step5
+    assert "Neither gate passes on an empty pool" in flat_step5
+    assert ("once 1,000 settles (`arrived`, as above) have gone through the edge since the step was applied"
+            in flat_step5)
+    assert "At `50` and `100` both gates are read each hour." in flat_step5
+    assert "compare with the pool of every hour held at `50`" in flat_step5
     assert "latency gate is not read at weight `0`" in flat_step5
     assert "read from the first positive weight (`1`, `5`, `50`, `100`)" in flat_step5
 
