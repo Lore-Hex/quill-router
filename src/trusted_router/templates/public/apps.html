@@ -26,6 +26,7 @@ X-Title: My AI Product
 
 <section style="margin-top:48px">
   <h2 class="section-center">App directory</h2>
+  <p>Ranked by token volume: <a href="/app-rankings">All privacy levels</a> or <a href="/encrypted-ai">Encrypted only</a>.</p>
   {% if apps and apps.apps %}
   <div class="table-wrap">
     <table class="home-table">
@@ -37,7 +38,7 @@ X-Title: My AI Product
       </tbody>
     </table>
   </div>
-  <p class="sdk-stack-note">Ranked by request volume over the recent traffic window, combining organic and synthetic-coverage requests. A further {{ "{:,}".format(apps.direct_requests) }} requests came from untitled / Direct traffic and are aggregated anonymously. Set <code>X-Title</code> to appear here. Apps on Verified routes are also ranked in the <a href="/encrypted-ai">encrypted AI directory</a>.</p>
+  <p class="sdk-stack-note">Ranked by recent request volume. A further {{ "{:,}".format(apps.direct_requests) }} requests came from untitled / Direct traffic and are aggregated anonymously. Set <code>X-Title</code> to appear here.</p>
   {% elif apps and apps.data_unavailable %}
   <div class="callout" role="status">
     <strong>The app directory is temporarily unavailable.</strong> Usage data could not be read just now, so no apps are listed. This is not a report that no app is sending traffic.
@@ -48,6 +49,17 @@ X-Title: My AI Product
   </div>
   {% endif %}
 </section>
+
+<section class="sdk-stack" aria-labelledby="app-profiles">
+  <h2 id="app-profiles">App profiles</h2>
+  <ul class="app-profile-links">
+    {% for profile in app_profiles %}<li><a href="/apps/{{ profile.slug }}">{{ profile.name }}</a></li>{% endfor %}
+  </ul>
+</section>
+<style nonce="{{ csp_nonce() }}">
+  .app-profile-links { columns: 12rem auto; padding: 0; list-style: none; line-height: 2; }
+  .app-profile-links li { break-inside: avoid; }
+</style>
 
 <section class="marketing-grid three" style="margin-top:40px">
   <div class="marketing-card"><h3>Privacy-safe by design</h3><p>The directory is built from metadata-only rollups. No prompt or output bodies are ever read or stored.</p></div>

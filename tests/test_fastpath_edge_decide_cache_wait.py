@@ -168,18 +168,16 @@ def test_a_nodes_own_wait_is_only_on_a_node_from_17_on() -> None:
     assert "ignore_changes = [metadata_startup_script]" in tf
     waits = _node_cache_waits(tf)
     assert [name for name, wait in waits.items() if wait and int(name.rsplit("-", 1)[1]) < FIRST_READING_NODE] == []
-    # 17 was the canary, read beside 18 for an hour (the runbook's step 3);
-    # both now carry the runbook's value, and so do 19 and 20, which take their
-    # places: 20 was made by a change of its own, once 19 had served
-    # (docs/runbooks/fastpath-deploy.md, "A flag the unit passes").
-    assert waits == {f"tr-fastpath-{number}": "100ms" for number in (17, 18, 19, 20)}
+    # 17 was the canary, read beside 18 for an hour (the runbook's step 3).
+    # 19 and 20 carry the runbook's value and take the places of 17 and 18,
+    # which are removed: 20 was made by a change of its own, once 19 had
+    # served (docs/runbooks/fastpath-deploy.md, "A flag the unit passes").
+    assert waits == {f"tr-fastpath-{number}": "100ms" for number in (19, 20)}
     # Each new node is where the one whose place it takes is, and of its size,
     # so the two that stay are in two zones as the two before them were.
     placed = dict(re.findall(
         r'^\s*"(tr-fastpath-\d+)"\s*=\s*\{\s*(zone\s*=\s*"[^"]*",\s*machine_type\s*=\s*"[^"]*"),', tf, re.M))
     assert placed == {
-        "tr-fastpath-17": 'zone = "us-central1-a", machine_type = "e2-standard-4"',
-        "tr-fastpath-18": 'zone = "us-central1-b", machine_type = "e2-standard-4"',
         "tr-fastpath-19": 'zone = "us-central1-a", machine_type = "e2-standard-4"',
         "tr-fastpath-20": 'zone = "us-central1-b", machine_type = "e2-standard-4"',
     }
@@ -189,8 +187,8 @@ def test_a_nodes_own_wait_is_only_on_a_node_from_17_on() -> None:
     node = node[: node.index("\nresource ")]
     assert re.findall(r"^\s*zone\s*=\s*(.+)$", node, re.M) == ["each.value.zone"]
     assert re.findall(r"^\s*machine_type\s*=\s*(.+)$", node, re.M) == ["each.value.machine_type"]
-    # And it has its entry's name, which is what the runbook's commands and
-    # the hand-over's list look a machine up by.
+    # And it has its entry's name, which is what the runbook's commands look a
+    # machine up by.
     assert re.findall(r"^  name\s*=\s*(.+)$", node, re.M) == ["each.key"]
 
 

@@ -5,7 +5,9 @@ never writes a list of its own."""
 
 from __future__ import annotations
 
+import os
 import re
+import runpy
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -23,10 +25,13 @@ FIELDS = {
     "TR_FASTPATH_PILOT_WORKSPACES": "fastpath_pilot_workspaces",
     "TR_FASTPATH_PILOT_EXCLUDE": "fastpath_pilot_exclude",
     "TR_FASTPATH_ENABLER_INCLUDE": "fastpath_enabler_include",
+    "TR_FASTPATH_SETTLE_MARK_WORKSPACES": "fastpath_settle_mark_workspaces",
+    "TR_FASTPATH_SETTLE_MARK_PERCENT": "fastpath_settle_mark_percent",
 }
 # Every script that sources the lists, and the variables each renders.
 SOURCING = {
-    ROLLOUT: ("TR_FASTPATH_PILOT_WORKSPACES", "TR_FASTPATH_PILOT_EXCLUDE"),
+    ROLLOUT: ("TR_FASTPATH_PILOT_WORKSPACES", "TR_FASTPATH_PILOT_EXCLUDE",
+              "TR_FASTPATH_SETTLE_MARK_WORKSPACES", "TR_FASTPATH_SETTLE_MARK_PERCENT"),
     JOB: ("TR_FASTPATH_PILOT_EXCLUDE", "TR_FASTPATH_ENABLER_INCLUDE"),
 }
 ASSIGNMENT = re.compile(r'^([A-Z][A-Z0-9_]*)="([^"$`\\]*)"$')
@@ -104,7 +109,103 @@ def test_each_list_is_one_the_settings_accept() -> None:
         "fastpath_heartbeat_mark_workspaces": "", "fastpath_heartbeat_mark_percent": 0,
     }
     for name, value in _assignments().items():
-        Settings(_env_file=None, environment="test", **{**marks, FIELDS[name]: value})  # type: ignore[call-arg, arg-type]
+        if "MARK" not in name:
+            Settings(_env_file=None, environment="test", **{**marks, FIELDS[name]: value})  # type: ignore[call-arg, arg-type]
+
+
+# Whom async settle shadows, which no marked workspace may be among.
+SHADOWED = "TR_ASYNC_SETTLE_SHADOW_WORKSPACES"
+
+
+def _every_region() -> dict[str, str]:
+    """What rollout.sh gives every region's router for the fast path, with the
+    lists in it, and whom async settle shadows: the lines of their own alone, and
+    each name once."""
+    rollout = ROLLOUT.read_text(encoding="utf-8")
+    [array] = re.findall(r"^ENV_VARS=\(\n(.*?)^\)$", rollout, re.M | re.S)
+    lines = re.findall(rf'^ *"(TR_FASTPATH_[A-Z0-9_]+|{SHADOWED})=(.*)"$', array, re.M)
+    values = dict(lines)
+    assert len(values) == len(lines)
+    lists = _assignments()
+    deployed = {name: lists[name] if value == f"${{{name}}}" else value for name, value in values.items()}
+    # A literal, or a list of fastpath_lists.sh, whole: nothing that a shell makes.
+    assert not [name for name, value in deployed.items() if "$" in value or "`" in value]
+    return deployed
+
+
+def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The switches that a mark needs are on in every region, literals, whoever is
+    marked, and together with the lists they are settings that a router starts with:
+    each workspace marked is one that the pilot covers and async settle does not
+    shadow (docs/design/fast-admission-terminals.md section 4.1)."""
+    for name in list(os.environ):
+        if name.upper().startswith(("TR_FASTPATH_", "TR_ASYNC_SETTLE_")):
+            monkeypatch.delenv(name)
+    deployed = _every_region()
+    lists = _assignments()
+    # Each list reaches a router as it is written, and so does whom async settle shadows.
+    for name in ("TR_FASTPATH_SETTLE_MARK_WORKSPACES", "TR_FASTPATH_SETTLE_MARK_PERCENT"):
+        assert deployed[name] == lists[name], name
+    assert SHADOWED in deployed
+    for name in ("TR_FASTPATH_FULL_RECORD", "TR_FASTPATH_MARKED_SETTLES", "TR_FASTPATH_SETTLE_FOLLOWUPS"):
+        assert deployed[name] == "true", name
+    # Each is set nowhere else in the script, in any case, for a region of its
+    # own or by a line added to the list later: what is read here is what a
+    # router gets. And no line of the script makes a setting of these kinds
+    # from anything but its own name.
+    script = "\n".join(
+        line for line in ROLLOUT.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
+    for name in deployed:
+        assert len(re.findall(rf"(?<![A-Za-z0-9_]){name}=", script, re.I)) == 1, name
+    # And each is named by one line alone, its own element of the array: a line
+    # that adds to its variable (`NAME+=`), exports it, or reads it into
+    # another, would change what a router gets with no `NAME=` to count.
+    lines = [line.strip() for line in script.splitlines()]
+    for name, value in deployed.items():
+        named = [line for line in lines if re.search(rf"(?<![A-Za-z0-9_]){name}(?![A-Za-z0-9_])", line, re.I)]
+        written = f"${{{name}}}" if name in lists else value
+        assert named == [f'"{name}={written}"'], (name, named)
+    assert not re.findall(r"^\s*ENV_VARS\+=.*(?:TR_FASTPATH_|TR_ASYNC_SETTLE_)", script, re.I | re.M)
+    added = re.findall(r"^\s*ENV_VARS\+=\(\n(.*?)^\s*\)$", script, re.M | re.S)
+    assert not [block for block in added if re.search(r"TR_FASTPATH_|TR_ASYNC_SETTLE_", block, re.I)]
+    for name, value in deployed.items():
+        monkeypatch.setenv(name, value)
+    settings = Settings(_env_file=None, environment="test", storage_backend="spanner-clickhouse")  # type: ignore[call-arg]
+    assert settings.fastpath_marked_settles and settings.fastpath_settle_followups
+    assert str(settings.fastpath_settle_mark_percent) == lists["TR_FASTPATH_SETTLE_MARK_PERCENT"]
+    assert settings.fastpath_settle_mark_workspace_ids == frozenset(
+        part.strip() for part in lists["TR_FASTPATH_SETTLE_MARK_WORKSPACES"].split(",") if part.strip())
+    assert settings.async_settle_shadow_workspace_ids == frozenset(
+        part.strip() for part in deployed[SHADOWED].split(",") if part.strip())
+    for workspace in settings.fastpath_settle_mark_workspace_ids:
+        assert settings.fastpath_covers(workspace)
+
+
+def test_the_deployed_marks_are_in_the_one_spelling_that_the_worker_copies() -> None:
+    """The settle drain's worker is deployed after the routers, and copies the
+    marks from a serving router in one spelling alone
+    (scripts/deploy/settle_drain_config.py). The router's Settings takes more:
+    a space after a comma, a comma at the end. A list written so would deploy
+    the routers and then stop the worker's deploy, with the routers marking by
+    a list that the worker does not count by: it fails here instead."""
+    forms = runpy.run_path(str(ROOT / "scripts" / "deploy" / "settle_drain_config.py"))["OPTIONAL_COPIED_MARKS"]
+    assert set(forms) == {"TR_FASTPATH_SETTLE_MARK_WORKSPACES", "TR_FASTPATH_SETTLE_MARK_PERCENT"}
+    lists = _assignments()
+    for name, (form, _nobody) in forms.items():
+        assert re.fullmatch(form, lists[name]), (name, lists[name])
+    # The spellings that Settings takes and the worker's copy refuses.
+    workspaces, percent = (forms[name][0] for name in sorted(forms, reverse=True))
+    assert re.fullmatch(workspaces, "a,b") and re.fullmatch(percent, "10")
+    for loose in ("a, b", "a,b,", ",a", "a,,b", " a", "a "):
+        assert not re.fullmatch(workspaces, loose), loose
+        marked = Settings(  # type: ignore[call-arg]
+            _env_file=None, environment="test", storage_backend="spanner-clickhouse", fastpath_pilot_all=True,
+            fastpath_full_record=True, fastpath_marked_settles=True, fastpath_settle_followups=True,
+            fastpath_settle_mark_workspaces=loose,
+        ).fastpath_settle_mark_workspace_ids
+        assert marked <= {"a", "b"} and marked, loose
+    for loose in ("01", "10 ", "+10", "10.0", "101"):
+        assert not re.fullmatch(percent, loose), loose
 
 
 @pytest.mark.parametrize("script", sorted(SOURCING), ids=lambda path: path.name)

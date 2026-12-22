@@ -2163,7 +2163,21 @@ day is twenty-four hours in a row, and it counts when:
   not keep. At a gate that is everything the gate's comparison covers
   (§8, above); at a size it is the step's hundredth. Records (step 7,
   and step 8's hundredth) are taken from the lease's books: every settle
-  the lease says won, by its id. Answers compared as they are given
+  the lease says won, by its id. Which of them are step 8's hundredth the
+  routers count as they write them, under the hour in which each one's
+  request was admitted (`step=8 admitted=<hour>` in the totals of
+  `metric=settle_held_back`, `services/leased_wire.py`), and not one whose
+  answer was the authorization's disposition and no win of its own
+  (`settle_already_decided`), so the count is of no more than were written
+  and can be of fewer: the comparer keeps
+  no count of whose a settle was, and its shares are of every settle on a
+  lease. A size counts the hours that began after it did, since a settle
+  admitted then is in one of its windows, whenever its row was written, and
+  was compared there unless its record came short. So a size's
+  thousand is read from the marked rows themselves, and the late settles
+  of its windows are held to a hundredth of it
+  (`docs/runbooks/fastpath-deploy.md`, "Marking settles"). Answers
+  compared as they are given
   (steps 10 and 13, step 12's gate, and the hundredths of 11, 12 and 14)
   have no such list: an accepted replay writes no owner record, a check
   writes none, and a heartbeat Python refuses is never sent on. So the

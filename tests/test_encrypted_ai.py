@@ -106,7 +106,80 @@ def test_the_view_says_so_when_no_consumer_agent_verified() -> None:
     view = directory_view(snapshot)
     week = next(w for w in view["windows"] if w["name"] == "week")
     assert [a["name"] for a in week["apps"]] == ["Kilo Code"]
-    assert week["consumer_count"] == 0 and week["apps"][0]["category"] == "other"
+    assert week["consumer_count"] == 0 and week["apps"][0]["category"] == "coding"
+
+
+@pytest.mark.parametrize(("title", "domain", "expected"), [
+    ("Z Code@electron", "zcode.z.ai", "coding"),
+    ("Cherry Studio", "www.cherry-ai.com", "workspace"),
+    ("Kilo Code", "kilocode.ai", "coding"),
+    ("Chub AI", "chub.ai", "roleplay"),
+    ("SillyTavern", "", "roleplay"),
+    ("Sophia's LoreBary", "lorebary.com", "roleplay"),
+    ("Naruto RP", "", "roleplay"),
+    ("Roo Code", "github.com", "coding"),
+    ("Different project", "github.com", "other"),
+    ("BrandonAI", "chat.brandonmercer.ca", "chat"),
+    ("APIKeyFactory Gateway", "gateway.local", "gateway"),
+    ("openrouter.ai", "openrouter.ai", "gateway"),
+    ("ai-sdk-provider live test", "", "api-testing"),
+    ("Reddit co-pilot", "reddit-copilot.local", "social"),
+    ("story2video", "", "video"),
+    ("Config API RP (Test)", "", "api-testing"),
+    ("Argus", "argus.local", "local-client"),
+    ("loki-arena", "", "other"),
+    ("Fake Kilo Code", "notkilocode.ai", "other"),
+])
+def test_reviewed_app_categories(title: str, domain: str, expected: str) -> None:
+    snapshot = aggregate_encrypted_ai(
+        [_row(title, domain, CONF, t30=12)], generated_at=GENERATED_AT,
+    )
+    for all_privacy in (True, False):
+        view = directory_view(snapshot, all_privacy=all_privacy)
+        app = view["windows"][2]["apps"][0]
+        assert app["category"] == expected
+        if domain.endswith(".local"):
+            assert not app["url"] and not app["domain"]
+
+
+def test_all_routes_and_encrypted_rank_independently() -> None:
+    standard = next(
+        (endpoint.provider, model_id) for model_id in MODELS if model_id != CONF[1]
+        for endpoint in endpoints_for_model(model_id)
+        if not is_confidential_route(endpoint.provider, model_id)
+    )
+    rows = [
+        _row("Z Code@electron", "zcode.z.ai", CONF, t7=4, t30=100, categories=("travel",)),
+        _row("Mixed", "", standard, t30=500, categories=("code-gen",)),
+        _row("Mixed", "", CONF, t30=10),
+        _row("Only Open", "", standard, t7=2, t30=130),
+        _row("attested-gateway", "", standard, t30=50),
+        _row("Hidden", "sub.robotrobotandhuman.com", standard, t30=1000),
+        _row("Maple AI", "impersonator.com", standard, t30=1100),
+        _row("127.0.0.1", "127.0.0.1", standard, t30=1200),
+        _row("person@example.com", "", standard, t30=1300),
+        _row("", "", ("unknown", "non-catalog/private-model"), t30=2000),
+    ]
+    snapshot = aggregate_encrypted_ai(rows, generated_at=GENERATED_AT)
+    enc = directory_view(snapshot)["windows"][2]
+    any_ = directory_view(snapshot, all_privacy=True)["windows"]
+    assert [a["name"] for a in enc["apps"]] == ["Z Code@electron", "Mixed"]
+    assert [a["name"] for a in any_[2]["apps"]] == ["Mixed", "Only Open", "Z Code@electron"]
+    assert [a["name"] for a in any_[1]["apps"]] == ["Z Code@electron", "Only Open"]
+    assert any_[2]["apps"][0]["encrypted_share"] == pytest.approx(10 / 510)
+    assert any_[2]["apps"][1]["encrypted_share"] == 0
+    assert any_[2]["apps"][0]["category"] == any_[2]["apps"][2]["category"] == "coding"
+    assert [m.id for m in enc["models"]] == [CONF[1]]
+    assert [m.id for m in any_[2]["models"]] == [standard[1], CONF[1]]
+    assert all("model" not in a and "tokens" not in a for a in any_[2]["apps"])
+
+
+def test_old_snapshot_never_passes_for_all_traffic() -> None:
+    old = aggregate_encrypted_ai([_row("Kilo Code", "", CONF, t30=2)], generated_at=GENERATED_AT)
+    for window in old["windows"].values():
+        del window["all_apps"], window["all_models"], window["models"]
+    assert directory_view(old)["available"]
+    assert not directory_view(old, all_privacy=True)["available"]
 
 
 def _with_listing_data(monkeypatch: pytest.MonkeyPatch, **changes: Any) -> None:
@@ -173,7 +246,7 @@ def test_the_page_renders_every_tier_and_never_says_not_encrypted(client: Any) -
     response = client.get("/encrypted-ai")
     assert response.status_code == 200
     html = response.text
-    for text in ("Verified encrypted", "Encrypted, self-attested", "On-device", "Watchlist",
+    for text in ("Encrypted AI apps by token usage", "Encrypted, self-attested", "On-device", "Watchlist",
                  "Not verified", "Claim this listing", "X-NYTE-Title", "Tinfoil Private AI"):
         assert text in html, text
     assert "not encrypted" not in html.lower().replace("not that they are unencrypted", "")
@@ -187,10 +260,109 @@ def test_the_page_headline_with_a_snapshot(client: Any, monkeypatch: pytest.Monk
     )
     monkeypatch.setattr(public_routes, "_encrypted_ai_snapshot", lambda _settings: snapshot)
     html = client.get("/encrypted-ai").text
-    assert "No consumer agent has verified yet." in html
+    assert 'data-eai-window="month" aria-current="true">Last 30 days' in html
+    assert 'data-eai-window-panel="month">' in html
+    assert 'data-eai-window-panel="week"' not in html
+    assert "Coding agents" in html and 'href="/app-rankings"' in html
     assert "kilocode.ai" in html
     # The page ranks by encrypted tokens but never prints a token count.
     assert "12,345" not in html and "12345" not in html
+
+
+def test_public_all_privacy_ranking(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.routes import public as public_routes
+
+    snapshot = aggregate_encrypted_ai([
+        _row("Only Open", "sample.example", PLAIN, t30=987654),
+        _row("Kilo Code", "kilocode.ai", CONF, t30=55),
+    ], generated_at=GENERATED_AT)
+    monkeypatch.setattr(public_routes, "_encrypted_ai_snapshot", lambda _settings: snapshot)
+    response = client.get("/app-rankings")
+    assert response.status_code == 200
+    html = response.text
+    assert 'href="/app-rankings" aria-current="page"' in html
+    assert 'data-eai-window="month" aria-current="true"' in html
+    assert 'href="/encrypted-ai"' in html and 'href="/app-rankings/models"' in html
+    assert "Only Open" in html and "Only Open" not in client.get("/encrypted-ai").text
+    assert "987654" not in html and "987,654" not in html
+    assert "Watchlist" not in html and "Tinfoil Private AI" not in html
+
+
+def test_rankings_and_filters_are_server_rendered_and_linkable(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.routes import public as public_routes
+
+    snapshot = aggregate_encrypted_ai([
+        _row("Cherry Studio", "cherry-ai.com", CONF, t7=100, t30=120),
+        _row("Kilo Code", "kilocode.ai", CONF, t7=12, t30=546),
+    ], generated_at=GENERATED_AT)
+    monkeypatch.setattr(public_routes, "_encrypted_ai_snapshot", lambda _settings: snapshot)
+    for base in ("/encrypted-ai", "/app-rankings"):
+        html = client.get(base + "?window=week&category=coding").text
+        assert 'data-eai-window-panel="week"' in html
+        assert 'href="/apps/kilo-code"' in html and 'href="/apps/cherry-studio"' not in html
+        assert f'href="{base}/models?window=week"' in html
+        assert f'href="{base}?window=day&amp;category=coding"' in html
+        assert f'rel="canonical" href="https://trustedrouter.com{base}"' in html
+        models = client.get(base + "/models?window=week&category=coding").text
+        assert f'rel="canonical" href="https://trustedrouter.com{base}/models"' in models
+        assert f'href="{base}?window=week"' in models
+        assert 'data-eai-list="models"' in models and 'data-eai-list="apps"' not in models
+        assert "Top models" in models and "kilocode.ai" not in models
+        assert 'data-eai-window-panel="month"' in client.get(base + "?window=old").text
+
+
+def test_only_editorial_profiles_can_be_published(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.routes import public as public_routes
+
+    snapshot = aggregate_encrypted_ai([
+        _row("Kilo Code", "kilocode.ai", CONF, t7=12, t30=12345),
+        _row("Kilo Code", "unrelated.example", CONF, t7=100, t30=20000),
+        _row("Private client", "random.example", PLAIN, t30=30000),
+    ], generated_at=GENERATED_AT)
+    monkeypatch.setattr(public_routes, "_encrypted_ai_snapshot", lambda _settings: snapshot)
+    assert 'href="/apps/kilo-code"' in client.get("/apps").text
+    page = client.get("/apps/kilo-code")
+    assert page.status_code == 200
+    assert "Kilo Code" in page.text and "https://kilo.ai/" in page.text
+    assert "<dd>#2</dd>" in page.text and "<dd>#3</dd>" in page.text
+    assert "<dd>#1</dd>" not in page.text and "12345" not in page.text
+    assert "Private client" not in page.text and "unrelated.example" not in page.text
+    assert client.get("/apps/private-client").status_code == 404
+    assert client.get("/apps/robot-robot-and-human").status_code == 404
+    assert "watchlist" in client.get("/apps/muse").text
+    assert "Token usage rankings" not in client.get("/apps/maple-ai").text
+
+
+def test_all_ranking_pages_and_app_profiles_have_canonical_metadata(client: Any) -> None:
+    from tests.test_sitemap_seo_hygiene import _SeoParser
+
+    sitemap = client.get("/sitemap-core.xml").text
+    paths = ["/encrypted-ai", "/encrypted-ai/models", "/app-rankings", "/app-rankings/models"]
+    paths.extend(f"/apps/{slug}" for slug in directory().profiles)
+    titles = set()
+    for path in paths:
+        response = client.get(path, follow_redirects=False)
+        assert response.status_code == 200, path
+        parser = _SeoParser()
+        parser.feed(response.text)
+        assert parser.canonical == f"https://trustedrouter.com{path}"
+        assert f"<loc>{parser.canonical}</loc>" in sitemap, path
+        assert 120 <= len(parser.description or "") <= 160, (path, parser.description)
+        assert parser.title and len(parser.title) <= 60 and parser.title not in titles, path
+        titles.add(parser.title)
+
+
+def test_ranking_omits_known_probes_but_not_apps_with_similar_names() -> None:
+    rows = [
+        _row("G135-NYTE-Title", "", CONF, t30=100),
+        _row("G153-App-B", "g153-b.example", PLAIN, t30=100),
+        _row("g165 <b>probe</b> & test", "", PLAIN, t30=100),
+        _row("G135 Studio", "", CONF, t30=10),
+    ]
+    snapshot = aggregate_encrypted_ai(rows, generated_at=GENERATED_AT)
+    for all_privacy in (True, False):
+        apps = directory_view(snapshot, all_privacy=all_privacy)["windows"][2]["apps"]
+        assert [(a["rank"], a["name"]) for a in apps] == [(1, "G135 Studio")]
 
 
 def test_the_shipped_directory_hides_robot_robot_and_human() -> None:

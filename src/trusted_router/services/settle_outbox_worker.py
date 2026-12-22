@@ -494,6 +494,9 @@ def create_worker_app(settings: Settings) -> FastAPI:
             return
         from trusted_router.services import shape_counts
 
+        # As the routers (main.py): a size's gate reads the last of a process's
+        # lines before the size's end, so it writes them from its start.
+        shape_counts.HELD_BACK.on = settings.fastpath_marked_settles
         shape_counts.start()
         cadence.progress_at = time.monotonic()
         worker_finished.clear()

@@ -1,14 +1,14 @@
 {
-  "generated_at": "2026-12-21T01:20:09.607Z",
+  "generated_at": "2026-12-22T01:22:26.743Z",
   "routes": [
     {
       "input_bucket": 1,
       "model": "abliteration/abliterated-model",
       "provider": "abliteration",
-      "throughput_samples": 30,
+      "throughput_samples": 28,
       "tps_milli": 123502,
       "ttft_ms": 1845,
-      "ttft_samples": 31
+      "ttft_samples": 29
     },
     {
       "input_bucket": 0,
@@ -32,19 +32,19 @@
       "input_bucket": 0,
       "model": "abliteration/abliterated-model-large-flash",
       "provider": "abliteration",
-      "throughput_samples": 67,
+      "throughput_samples": 78,
       "tps_milli": 106456,
       "ttft_ms": 1072,
-      "ttft_samples": 70
+      "ttft_samples": 81
     },
     {
       "input_bucket": 1,
       "model": "abliteration/abliterated-model-large-flash",
       "provider": "abliteration",
-      "throughput_samples": 42,
-      "tps_milli": 155864,
+      "throughput_samples": 53,
+      "tps_milli": 123951,
       "ttft_ms": 900,
-      "ttft_samples": 43
+      "ttft_samples": 54
     },
     {
       "input_bucket": 1,
@@ -68,19 +68,19 @@
       "input_bucket": 0,
       "model": "anthropic/claude-haiku-5.5",
       "provider": "amazon-bedrock",
-      "throughput_samples": 1933,
+      "throughput_samples": 2555,
       "tps_milli": 94678,
       "ttft_ms": 3348,
-      "ttft_samples": 2007
+      "ttft_samples": 2640
     },
     {
       "input_bucket": 1,
       "model": "anthropic/claude-haiku-5.5",
       "provider": "amazon-bedrock",
-      "throughput_samples": 355,
+      "throughput_samples": 465,
       "tps_milli": 136067,
       "ttft_ms": 3523,
-      "ttft_samples": 362
+      "ttft_samples": 473
     },
     {
       "input_bucket": 2,
@@ -104,82 +104,82 @@
       "input_bucket": 0,
       "model": "benthecarman/deepseek-v4.1-flash-1214-uncensored",
       "provider": "maple",
-      "throughput_samples": 101,
+      "throughput_samples": 102,
       "tps_milli": 177436,
       "ttft_ms": 1276,
-      "ttft_samples": 169
+      "ttft_samples": 176
     },
     {
       "input_bucket": 1,
       "model": "benthecarman/deepseek-v4.1-flash-1214-uncensored",
       "provider": "maple",
-      "throughput_samples": 174,
+      "throughput_samples": 186,
       "tps_milli": 195756,
       "ttft_ms": 1442,
-      "ttft_samples": 187
+      "ttft_samples": 199
     },
     {
       "input_bucket": 2,
       "model": "benthecarman/deepseek-v4.1-flash-1214-uncensored",
       "provider": "maple",
-      "throughput_samples": 3132,
+      "throughput_samples": 4600,
       "tps_milli": 189830,
       "ttft_ms": 1171,
-      "ttft_samples": 3150
+      "ttft_samples": 4621
     },
     {
       "input_bucket": 3,
       "model": "benthecarman/deepseek-v4.1-flash-1214-uncensored",
       "provider": "maple",
-      "throughput_samples": 11972,
+      "throughput_samples": 18358,
       "tps_milli": 192446,
       "ttft_ms": 1689,
-      "ttft_samples": 12078
+      "ttft_samples": 18471
     },
     {
       "input_bucket": 0,
       "model": "coralbricks/deepseek-v4.1-flash",
       "provider": "coralbricks",
-      "throughput_samples": 65,
+      "throughput_samples": 73,
       "tps_milli": 134265,
       "ttft_ms": 581,
-      "ttft_samples": 115
+      "ttft_samples": 147
     },
     {
       "input_bucket": 0,
       "model": "coralbricks/deepseek-v4.1-flash-abliterated",
       "provider": "coralbricks",
-      "throughput_samples": 107,
-      "tps_milli": 107858,
-      "ttft_ms": 887,
-      "ttft_samples": 120
+      "throughput_samples": 90,
+      "tps_milli": 78421,
+      "ttft_ms": 1356,
+      "ttft_samples": 102
     },
     {
       "input_bucket": 1,
       "model": "coralbricks/deepseek-v4.1-flash-abliterated",
       "provider": "coralbricks",
-      "throughput_samples": 2310,
-      "tps_milli": 143322,
-      "ttft_ms": 790,
-      "ttft_samples": 2338
+      "throughput_samples": 143,
+      "tps_milli": 97483,
+      "ttft_ms": 2486,
+      "ttft_samples": 148
     },
     {
       "input_bucket": 2,
       "model": "coralbricks/deepseek-v4.1-flash-abliterated",
       "provider": "coralbricks",
-      "throughput_samples": 938,
-      "tps_milli": 113577,
-      "ttft_ms": 913,
-      "ttft_samples": 967
+      "throughput_samples": 315,
+      "tps_milli": 79215,
+      "ttft_ms": 1337,
+      "ttft_samples": 324
     },
     {
       "input_bucket": 3,
       "model": "coralbricks/deepseek-v4.1-flash-abliterated",
       "provider": "coralbricks",
-      "throughput_samples": 202,
-      "tps_milli": 120588,
-      "ttft_ms": 1310,
-      "ttft_samples": 207
+      "throughput_samples": 235,
+      "tps_milli": 74924,
+      "ttft_ms": 1644,
+      "ttft_samples": 249
     },
     {
       "input_bucket": 0,
@@ -194,28 +194,46 @@
       "input_bucket": 1,
       "model": "coralbricks/deepseek-v4.1-flash-abliterated-value",
       "provider": "coralbricks",
-      "throughput_samples": 263,
+      "throughput_samples": 303,
       "tps_milli": 67472,
       "ttft_ms": 919,
-      "ttft_samples": 281
+      "ttft_samples": 321
     },
     {
       "input_bucket": 2,
       "model": "coralbricks/deepseek-v4.1-flash-abliterated-value",
       "provider": "coralbricks",
-      "throughput_samples": 1219,
+      "throughput_samples": 1358,
       "tps_milli": 80769,
-      "ttft_ms": 1057,
-      "ttft_samples": 1224
+      "ttft_ms": 1350,
+      "ttft_samples": 1367
     },
     {
       "input_bucket": 3,
       "model": "coralbricks/deepseek-v4.1-flash-abliterated-value",
       "provider": "coralbricks",
-      "throughput_samples": 915,
+      "throughput_samples": 182,
       "tps_milli": 51769,
-      "ttft_ms": 4062,
-      "ttft_samples": 926
+      "ttft_ms": 2260,
+      "ttft_samples": 183
+    },
+    {
+      "input_bucket": 2,
+      "model": "coralbricks/deepseek-v4.1-flash-value",
+      "provider": "coralbricks",
+      "throughput_samples": 159,
+      "tps_milli": 36554,
+      "ttft_ms": 2014,
+      "ttft_samples": 185
+    },
+    {
+      "input_bucket": 3,
+      "model": "coralbricks/deepseek-v4.1-flash-value",
+      "provider": "coralbricks",
+      "throughput_samples": 43,
+      "tps_milli": 40594,
+      "ttft_ms": 2407,
+      "ttft_samples": 45
     },
     {
       "input_bucket": 0,
@@ -224,7 +242,7 @@
       "throughput_samples": 23,
       "tps_milli": null,
       "ttft_ms": 687,
-      "ttft_samples": 31
+      "ttft_samples": 32
     },
     {
       "input_bucket": 1,
@@ -257,46 +275,55 @@
       "input_bucket": 0,
       "model": "coralbricks/qwen4-35b-a3b-abliterated-value",
       "provider": "coralbricks",
-      "throughput_samples": 35,
+      "throughput_samples": 37,
       "tps_milli": 148941,
       "ttft_ms": 636,
-      "ttft_samples": 44
+      "ttft_samples": 46
+    },
+    {
+      "input_bucket": 1,
+      "model": "coralbricks/qwen4-35b-a3b-abliterated-value",
+      "provider": "coralbricks",
+      "throughput_samples": 32,
+      "tps_milli": 128820,
+      "ttft_ms": 942,
+      "ttft_samples": 34
     },
     {
       "input_bucket": 2,
       "model": "coralbricks/qwen4-35b-a3b-abliterated-value",
       "provider": "coralbricks",
-      "throughput_samples": 240,
+      "throughput_samples": 310,
       "tps_milli": 90703,
       "ttft_ms": 1226,
-      "ttft_samples": 262
+      "ttft_samples": 333
     },
     {
       "input_bucket": 3,
       "model": "coralbricks/qwen4-35b-a3b-abliterated-value",
       "provider": "coralbricks",
-      "throughput_samples": 45,
+      "throughput_samples": 58,
       "tps_milli": 82584,
       "ttft_ms": 1395,
-      "ttft_samples": 51
+      "ttft_samples": 64
     },
     {
       "input_bucket": 1,
       "model": "dealignai/deepseek-v4.1-flash-1017-uncensored",
       "provider": "chutes",
-      "throughput_samples": 97,
+      "throughput_samples": 86,
       "tps_milli": 24153,
       "ttft_ms": 7303,
-      "ttft_samples": 106
+      "ttft_samples": 95
     },
     {
       "input_bucket": 2,
       "model": "dealignai/deepseek-v4.1-flash-1017-uncensored",
       "provider": "chutes",
-      "throughput_samples": 429,
+      "throughput_samples": 330,
       "tps_milli": 25934,
       "ttft_ms": 7187,
-      "ttft_samples": 462
+      "ttft_samples": 363
     },
     {
       "input_bucket": 3,
@@ -311,64 +338,64 @@
       "input_bucket": 0,
       "model": "dealignai/deepseek-v4.1-flash-1017-uncensored",
       "provider": "maple",
-      "throughput_samples": 50,
+      "throughput_samples": 35,
       "tps_milli": 136535,
       "ttft_ms": 1282,
-      "ttft_samples": 91
+      "ttft_samples": 70
     },
     {
       "input_bucket": 1,
       "model": "dealignai/deepseek-v4.1-flash-1017-uncensored",
       "provider": "maple",
-      "throughput_samples": 51,
+      "throughput_samples": 69,
       "tps_milli": 127027,
       "ttft_ms": 1555,
-      "ttft_samples": 52
+      "ttft_samples": 70
     },
     {
       "input_bucket": 2,
       "model": "dealignai/deepseek-v4.1-flash-1017-uncensored",
       "provider": "maple",
-      "throughput_samples": 110,
+      "throughput_samples": 123,
       "tps_milli": 131922,
       "ttft_ms": 1717,
-      "ttft_samples": 115
+      "ttft_samples": 128
     },
     {
       "input_bucket": 0,
       "model": "dealignai/deepseek-v4.1-flash-1214-uncensored",
       "provider": "chutes",
-      "throughput_samples": 42,
+      "throughput_samples": 49,
       "tps_milli": 69279,
       "ttft_ms": 8282,
-      "ttft_samples": 49
+      "ttft_samples": 57
     },
     {
       "input_bucket": 1,
       "model": "dealignai/deepseek-v4.1-flash-1214-uncensored",
       "provider": "chutes",
-      "throughput_samples": 65,
+      "throughput_samples": 67,
       "tps_milli": 82388,
       "ttft_ms": 8991,
-      "ttft_samples": 67
+      "ttft_samples": 69
     },
     {
       "input_bucket": 2,
       "model": "dealignai/deepseek-v4.1-flash-1214-uncensored",
       "provider": "chutes",
-      "throughput_samples": 173,
+      "throughput_samples": 176,
       "tps_milli": 73540,
       "ttft_ms": 3182,
-      "ttft_samples": 175
+      "ttft_samples": 178
     },
     {
       "input_bucket": 3,
       "model": "dealignai/deepseek-v4.1-flash-1214-uncensored",
       "provider": "chutes",
-      "throughput_samples": 41,
+      "throughput_samples": 43,
       "tps_milli": 76733,
       "ttft_ms": 10054,
-      "ttft_samples": 41
+      "ttft_samples": 43
     },
     {
       "input_bucket": 2,
@@ -380,15 +407,6 @@
       "ttft_samples": 48
     },
     {
-      "input_bucket": 0,
-      "model": "deepseek/deepseek-flash",
-      "provider": "deepseek",
-      "throughput_samples": 23,
-      "tps_milli": null,
-      "ttft_ms": 987,
-      "ttft_samples": 27
-    },
-    {
       "input_bucket": 2,
       "model": "deepseek/deepseek-flash",
       "provider": "deepseek",
@@ -398,40 +416,49 @@
       "ttft_samples": 30
     },
     {
+      "input_bucket": 1,
+      "model": "deepseek/deepseek-v3.2",
+      "provider": "deepinfra",
+      "throughput_samples": 23,
+      "tps_milli": null,
+      "ttft_ms": 880,
+      "ttft_samples": 31
+    },
+    {
       "input_bucket": 0,
       "model": "deepseek/deepseek-v4-1-flash-1017-uncensored",
       "provider": "venice",
-      "throughput_samples": 109,
+      "throughput_samples": 110,
       "tps_milli": 121612,
       "ttft_ms": 810,
-      "ttft_samples": 190
+      "ttft_samples": 188
     },
     {
       "input_bucket": 1,
       "model": "deepseek/deepseek-v4-1-flash-1017-uncensored",
       "provider": "venice",
-      "throughput_samples": 321,
+      "throughput_samples": 353,
       "tps_milli": 117101,
       "ttft_ms": 1331,
-      "ttft_samples": 333
+      "ttft_samples": 365
     },
     {
       "input_bucket": 2,
       "model": "deepseek/deepseek-v4-1-flash-1017-uncensored",
       "provider": "venice",
-      "throughput_samples": 5312,
+      "throughput_samples": 4980,
       "tps_milli": 106152,
       "ttft_ms": 1592,
-      "ttft_samples": 5489
+      "ttft_samples": 5155
     },
     {
       "input_bucket": 3,
       "model": "deepseek/deepseek-v4-1-flash-1017-uncensored",
       "provider": "venice",
-      "throughput_samples": 5723,
+      "throughput_samples": 4316,
       "tps_milli": 51797,
       "ttft_ms": 4037,
-      "ttft_samples": 5858
+      "ttft_samples": 4435
     },
     {
       "input_bucket": 0,
@@ -446,28 +473,28 @@
       "input_bucket": 1,
       "model": "deepseek/deepseek-v4-1-flash-uncensored",
       "provider": "venice",
-      "throughput_samples": 687,
+      "throughput_samples": 649,
       "tps_milli": 155873,
       "ttft_ms": 1059,
-      "ttft_samples": 700
+      "ttft_samples": 659
     },
     {
       "input_bucket": 2,
       "model": "deepseek/deepseek-v4-1-flash-uncensored",
       "provider": "venice",
-      "throughput_samples": 5349,
+      "throughput_samples": 5208,
       "tps_milli": 157074,
       "ttft_ms": 1084,
-      "ttft_samples": 5418
+      "ttft_samples": 5262
     },
     {
       "input_bucket": 3,
       "model": "deepseek/deepseek-v4-1-flash-uncensored",
       "provider": "venice",
-      "throughput_samples": 1919,
+      "throughput_samples": 1931,
       "tps_milli": 79120,
       "ttft_ms": 2605,
-      "ttft_samples": 1954
+      "ttft_samples": 1966
     },
     {
       "input_bucket": 1,
@@ -476,151 +503,133 @@
       "throughput_samples": 47,
       "tps_milli": 83069,
       "ttft_ms": 1092,
-      "ttft_samples": 51
+      "ttft_samples": 50
     },
     {
       "input_bucket": 2,
       "model": "deepseek/deepseek-v4-flash",
       "provider": "parasail",
-      "throughput_samples": 30,
-      "tps_milli": 69473,
+      "throughput_samples": 264,
+      "tps_milli": 97384,
       "ttft_ms": 1631,
+      "ttft_samples": 264
+    },
+    {
+      "input_bucket": 1,
+      "model": "deepseek/deepseek-v4-flash-0731",
+      "provider": "baseten",
+      "throughput_samples": 15,
+      "tps_milli": null,
+      "ttft_ms": 1249,
+      "ttft_samples": 27
+    },
+    {
+      "input_bucket": 2,
+      "model": "deepseek/deepseek-v4-flash-0731",
+      "provider": "baseten",
+      "throughput_samples": 61,
+      "tps_milli": 188355,
+      "ttft_ms": 770,
+      "ttft_samples": 64
+    },
+    {
+      "input_bucket": 0,
+      "model": "deepseek/deepseek-v4.1-flash",
+      "provider": "tinfoil",
+      "throughput_samples": 70,
+      "tps_milli": 110089,
+      "ttft_ms": 1119,
+      "ttft_samples": 97
+    },
+    {
+      "input_bucket": 1,
+      "model": "deepseek/deepseek-v4.1-flash",
+      "provider": "tinfoil",
+      "throughput_samples": 776,
+      "tps_milli": 132243,
+      "ttft_ms": 1430,
+      "ttft_samples": 843
+    },
+    {
+      "input_bucket": 2,
+      "model": "deepseek/deepseek-v4.1-flash",
+      "provider": "tinfoil",
+      "throughput_samples": 122,
+      "tps_milli": 139744,
+      "ttft_ms": 1940,
+      "ttft_samples": 125
+    },
+    {
+      "input_bucket": 0,
+      "model": "deepseek/deepseek-v4.1-flash-1017",
+      "provider": "sail-research",
+      "throughput_samples": 1292,
+      "tps_milli": 35642,
+      "ttft_ms": 2196,
+      "ttft_samples": 1292
+    },
+    {
+      "input_bucket": 1,
+      "model": "deepseek/deepseek-v4.1-flash-1017",
+      "provider": "sail-research",
+      "throughput_samples": 739,
+      "tps_milli": 38574,
+      "ttft_ms": 2517,
+      "ttft_samples": 739
+    },
+    {
+      "input_bucket": 0,
+      "model": "deepseek/deepseek-v4.1-flash-1017",
+      "provider": "tinfoil",
+      "throughput_samples": 14,
+      "tps_milli": null,
+      "ttft_ms": 837,
       "ttft_samples": 30
     },
     {
       "input_bucket": 1,
-      "model": "deepseek/deepseek-v4-flash-0731",
-      "provider": "baseten",
-      "throughput_samples": 21,
-      "tps_milli": null,
-      "ttft_ms": 1249,
-      "ttft_samples": 29
+      "model": "deepseek/deepseek-v4.1-flash-1017",
+      "provider": "tinfoil",
+      "throughput_samples": 132,
+      "tps_milli": 183831,
+      "ttft_ms": 831,
+      "ttft_samples": 153
     },
     {
       "input_bucket": 2,
-      "model": "deepseek/deepseek-v4-flash-0731",
-      "provider": "baseten",
-      "throughput_samples": 43,
-      "tps_milli": 188355,
-      "ttft_ms": 770,
-      "ttft_samples": 46
-    },
-    {
-      "input_bucket": 0,
-      "model": "deepseek/deepseek-v4.1-flash",
+      "model": "deepseek/deepseek-v4.1-flash-1017",
       "provider": "tinfoil",
-      "throughput_samples": 40,
-      "tps_milli": 110089,
-      "ttft_ms": 1119,
+      "throughput_samples": 67,
+      "tps_milli": 173711,
+      "ttft_ms": 2222,
       "ttft_samples": 68
     },
     {
-      "input_bucket": 1,
-      "model": "deepseek/deepseek-v4.1-flash",
-      "provider": "tinfoil",
-      "throughput_samples": 754,
-      "tps_milli": 132243,
-      "ttft_ms": 1430,
-      "ttft_samples": 815
-    },
-    {
-      "input_bucket": 2,
-      "model": "deepseek/deepseek-v4.1-flash",
-      "provider": "tinfoil",
-      "throughput_samples": 121,
-      "tps_milli": 139744,
-      "ttft_ms": 1940,
-      "ttft_samples": 123
-    },
-    {
       "input_bucket": 0,
       "model": "deepseek/deepseek-v4.1-flash-1017",
-      "provider": "sail-research",
-      "throughput_samples": 796,
-      "tps_milli": 58788,
-      "ttft_ms": 1504,
-      "ttft_samples": 796
-    },
-    {
-      "input_bucket": 1,
-      "model": "deepseek/deepseek-v4.1-flash-1017",
-      "provider": "sail-research",
-      "throughput_samples": 755,
-      "tps_milli": 38574,
-      "ttft_ms": 2517,
-      "ttft_samples": 755
-    },
-    {
-      "input_bucket": 0,
-      "model": "deepseek/deepseek-v4.1-flash-1017",
-      "provider": "tinfoil",
+      "provider": "wafer",
       "throughput_samples": 15,
       "tps_milli": null,
-      "ttft_ms": 837,
-      "ttft_samples": 32
-    },
-    {
-      "input_bucket": 1,
-      "model": "deepseek/deepseek-v4.1-flash-1017",
-      "provider": "tinfoil",
-      "throughput_samples": 142,
-      "tps_milli": 183831,
-      "ttft_ms": 831,
-      "ttft_samples": 167
-    },
-    {
-      "input_bucket": 2,
-      "model": "deepseek/deepseek-v4.1-flash-1017",
-      "provider": "tinfoil",
-      "throughput_samples": 363,
-      "tps_milli": 130952,
-      "ttft_ms": 2222,
-      "ttft_samples": 364
-    },
-    {
-      "input_bucket": 3,
-      "model": "deepseek/deepseek-v4.1-flash-1017",
-      "provider": "tinfoil",
-      "throughput_samples": 47,
-      "tps_milli": 142990,
-      "ttft_ms": 1535,
-      "ttft_samples": 47
-    },
-    {
-      "input_bucket": 0,
-      "model": "deepseek/deepseek-v4.1-flash-1017",
-      "provider": "wafer",
-      "throughput_samples": 17,
-      "tps_milli": null,
       "ttft_ms": 923,
-      "ttft_samples": 58
-    },
-    {
-      "input_bucket": 1,
-      "model": "deepseek/deepseek-v4.1-flash-1017",
-      "provider": "wafer",
-      "throughput_samples": 67,
-      "tps_milli": 140488,
-      "ttft_ms": 897,
-      "ttft_samples": 73
+      "ttft_samples": 52
     },
     {
       "input_bucket": 2,
       "model": "deepseek/deepseek-v4.1-flash-1017",
       "provider": "wafer",
-      "throughput_samples": 566,
+      "throughput_samples": 419,
       "tps_milli": 121359,
       "ttft_ms": 2308,
-      "ttft_samples": 593
+      "ttft_samples": 440
     },
     {
       "input_bucket": 3,
       "model": "deepseek/deepseek-v4.1-flash-1017",
       "provider": "wafer",
-      "throughput_samples": 257,
+      "throughput_samples": 197,
       "tps_milli": 156644,
-      "ttft_ms": 2648,
-      "ttft_samples": 271
+      "ttft_ms": 1296,
+      "ttft_samples": 202
     },
     {
       "input_bucket": 1,
@@ -635,10 +644,10 @@
       "input_bucket": 2,
       "model": "deepseek/deepseek-v4.1-flash-1214",
       "provider": "baseten",
-      "throughput_samples": 83,
+      "throughput_samples": 84,
       "tps_milli": 183980,
       "ttft_ms": 1165,
-      "ttft_samples": 84
+      "ttft_samples": 85
     },
     {
       "input_bucket": 2,
@@ -659,24 +668,6 @@
       "ttft_samples": 45
     },
     {
-      "input_bucket": 1,
-      "model": "deepseek/deepseek-v4.1-flash-1214",
-      "provider": "deepseek",
-      "throughput_samples": 26,
-      "tps_milli": 179267,
-      "ttft_ms": 872,
-      "ttft_samples": 26
-    },
-    {
-      "input_bucket": 2,
-      "model": "deepseek/deepseek-v4.1-flash-1214",
-      "provider": "deepseek",
-      "throughput_samples": 76,
-      "tps_milli": 174541,
-      "ttft_ms": 1057,
-      "ttft_samples": 76
-    },
-    {
       "input_bucket": 3,
       "model": "deepseek/deepseek-v4.1-flash-1214",
       "provider": "inceptron",
@@ -689,10 +680,10 @@
       "input_bucket": 0,
       "model": "deepseek/deepseek-v4.1-flash-1214",
       "provider": "parasail",
-      "throughput_samples": 73,
+      "throughput_samples": 78,
       "tps_milli": 99258,
       "ttft_ms": 868,
-      "ttft_samples": 87
+      "ttft_samples": 92
     },
     {
       "input_bucket": 1,
@@ -743,19 +734,19 @@
       "input_bucket": 0,
       "model": "deepseek/deepseek-v4.1-flash-1214",
       "provider": "tinfoil",
-      "throughput_samples": 44,
+      "throughput_samples": 50,
       "tps_milli": 97459,
       "ttft_ms": 1578,
-      "ttft_samples": 47
+      "ttft_samples": 57
     },
     {
       "input_bucket": 2,
       "model": "deepseek/deepseek-v4.1-flash-1214",
       "provider": "tinfoil",
-      "throughput_samples": 96,
+      "throughput_samples": 100,
       "tps_milli": 237554,
       "ttft_ms": 1646,
-      "ttft_samples": 96
+      "ttft_samples": 100
     },
     {
       "input_bucket": 1,
@@ -764,7 +755,7 @@
       "throughput_samples": 36,
       "tps_milli": 128771,
       "ttft_ms": 774,
-      "ttft_samples": 37
+      "ttft_samples": 38
     },
     {
       "input_bucket": 2,
@@ -792,6 +783,15 @@
       "tps_milli": 477372,
       "ttft_ms": 543,
       "ttft_samples": 30
+    },
+    {
+      "input_bucket": 0,
+      "model": "deepseek/deepseek-v4.1-flash-fast",
+      "provider": "baseten",
+      "throughput_samples": 25,
+      "tps_milli": 261583,
+      "ttft_ms": 573,
+      "ttft_samples": 26
     },
     {
       "input_bucket": 0,
@@ -824,19 +824,19 @@
       "input_bucket": 0,
       "model": "google/gemma-4-26b-a4b-it",
       "provider": "parasail",
-      "throughput_samples": 25,
+      "throughput_samples": 26,
       "tps_milli": 74635,
       "ttft_ms": 1143,
-      "ttft_samples": 32
+      "ttft_samples": 33
     },
     {
       "input_bucket": 1,
       "model": "google/gemma-4-26b-a4b-it",
       "provider": "parasail",
-      "throughput_samples": 332,
+      "throughput_samples": 339,
       "tps_milli": 86049,
       "ttft_ms": 1259,
-      "ttft_samples": 497
+      "ttft_samples": 508
     },
     {
       "input_bucket": 2,
@@ -851,7 +851,7 @@
       "input_bucket": 0,
       "model": "google/gemma-4-31b-it",
       "provider": "tinfoil",
-      "throughput_samples": 99,
+      "throughput_samples": 102,
       "tps_milli": 83876,
       "ttft_ms": 1023,
       "ttft_samples": 598
@@ -860,82 +860,82 @@
       "input_bucket": 2,
       "model": "lyber/deepseek-v4.1-flash-1017-abliterated",
       "provider": "lyber",
-      "throughput_samples": 43,
+      "throughput_samples": 27,
       "tps_milli": 132255,
       "ttft_ms": 1099,
-      "ttft_samples": 43
+      "ttft_samples": 27
     },
     {
       "input_bucket": 3,
       "model": "lyber/deepseek-v4.1-flash-1017-abliterated",
       "provider": "lyber",
-      "throughput_samples": 103,
+      "throughput_samples": 40,
       "tps_milli": 162145,
       "ttft_ms": 1155,
-      "ttft_samples": 104
+      "ttft_samples": 40
     },
     {
       "input_bucket": 0,
       "model": "lyber/deepseek-v4.1-flash-1214-abliterated",
       "provider": "lyber",
-      "throughput_samples": 36,
+      "throughput_samples": 42,
       "tps_milli": 89557,
       "ttft_ms": 1040,
-      "ttft_samples": 58
+      "ttft_samples": 65
     },
     {
       "input_bucket": 1,
       "model": "lyber/deepseek-v4.1-flash-1214-abliterated",
       "provider": "lyber",
-      "throughput_samples": 71,
+      "throughput_samples": 73,
       "tps_milli": 81769,
       "ttft_ms": 1068,
-      "ttft_samples": 75
+      "ttft_samples": 77
     },
     {
       "input_bucket": 2,
       "model": "lyber/deepseek-v4.1-flash-1214-abliterated",
       "provider": "lyber",
-      "throughput_samples": 203,
+      "throughput_samples": 207,
       "tps_milli": 105805,
       "ttft_ms": 1458,
-      "ttft_samples": 206
+      "ttft_samples": 210
     },
     {
       "input_bucket": 3,
       "model": "lyber/deepseek-v4.1-flash-1214-abliterated",
       "provider": "lyber",
-      "throughput_samples": 84,
+      "throughput_samples": 85,
       "tps_milli": 120767,
       "ttft_ms": 1161,
-      "ttft_samples": 84
+      "ttft_samples": 85
     },
     {
       "input_bucket": 1,
       "model": "lyber/qwen4-35b-a3b-abliterated",
       "provider": "lyber",
-      "throughput_samples": 27,
+      "throughput_samples": 36,
       "tps_milli": 86441,
       "ttft_ms": 2212,
-      "ttft_samples": 31
+      "ttft_samples": 37
     },
     {
       "input_bucket": 2,
       "model": "lyber/qwen4-35b-a3b-abliterated",
       "provider": "lyber",
-      "throughput_samples": 130,
-      "tps_milli": 64599,
+      "throughput_samples": 76,
+      "tps_milli": 116175,
       "ttft_ms": 2332,
-      "ttft_samples": 131
+      "ttft_samples": 76
     },
     {
       "input_bucket": 3,
       "model": "lyber/qwen4-35b-a3b-abliterated",
       "provider": "lyber",
-      "throughput_samples": 302,
-      "tps_milli": 36344,
-      "ttft_ms": 3959,
-      "ttft_samples": 316
+      "throughput_samples": 45,
+      "tps_milli": 26939,
+      "ttft_ms": 5722,
+      "ttft_samples": 46
     },
     {
       "input_bucket": 2,
@@ -945,6 +945,15 @@
       "tps_milli": 64963,
       "ttft_ms": 1758,
       "ttft_samples": 35
+    },
+    {
+      "input_bucket": 0,
+      "model": "nvidia/nemotron-3.5-super-vl",
+      "provider": "nebius",
+      "throughput_samples": 177,
+      "tps_milli": 126679,
+      "ttft_ms": 1245,
+      "ttft_samples": 181
     },
     {
       "input_bucket": 0,
@@ -959,10 +968,10 @@
       "input_bucket": 0,
       "model": "openai/gpt-6-luna",
       "provider": "openai",
-      "throughput_samples": 169,
+      "throughput_samples": 180,
       "tps_milli": 139677,
       "ttft_ms": 681,
-      "ttft_samples": 178
+      "ttft_samples": 207
     },
     {
       "input_bucket": 1,
@@ -971,16 +980,16 @@
       "throughput_samples": 1399,
       "tps_milli": 152794,
       "ttft_ms": 956,
-      "ttft_samples": 1411
+      "ttft_samples": 1410
     },
     {
       "input_bucket": 2,
       "model": "openai/gpt-6-luna",
       "provider": "openai",
-      "throughput_samples": 741,
+      "throughput_samples": 755,
       "tps_milli": 167150,
       "ttft_ms": 971,
-      "ttft_samples": 742
+      "ttft_samples": 756
     },
     {
       "input_bucket": 3,
@@ -995,19 +1004,19 @@
       "input_bucket": 2,
       "model": "openai/gpt-6.3-astra",
       "provider": "openai",
-      "throughput_samples": 39,
+      "throughput_samples": 38,
       "tps_milli": 42347,
       "ttft_ms": 2327,
-      "ttft_samples": 40
+      "ttft_samples": 39
     },
     {
       "input_bucket": 3,
       "model": "openai/gpt-6.3-astra",
       "provider": "openai",
-      "throughput_samples": 55,
+      "throughput_samples": 49,
       "tps_milli": 35313,
       "ttft_ms": 2738,
-      "ttft_samples": 60
+      "ttft_samples": 54
     },
     {
       "input_bucket": 0,
@@ -1022,28 +1031,28 @@
       "input_bucket": 1,
       "model": "openai/gpt-oss-120b",
       "provider": "tinfoil",
-      "throughput_samples": 30,
+      "throughput_samples": 33,
       "tps_milli": 38717,
       "ttft_ms": 2013,
-      "ttft_samples": 1038
+      "ttft_samples": 1034
     },
     {
       "input_bucket": 1,
       "model": "openai/gpt-oss-20b",
       "provider": "parasail",
-      "throughput_samples": 395,
+      "throughput_samples": 367,
       "tps_milli": 91099,
       "ttft_ms": 1257,
-      "ttft_samples": 460
+      "ttft_samples": 424
     },
     {
       "input_bucket": 2,
       "model": "openai/gpt-oss-20b",
       "provider": "parasail",
-      "throughput_samples": 215,
+      "throughput_samples": 198,
       "tps_milli": 129443,
       "ttft_ms": 1307,
-      "ttft_samples": 292
+      "ttft_samples": 274
     },
     {
       "input_bucket": 2,
@@ -1058,64 +1067,37 @@
       "input_bucket": 3,
       "model": "phala/qwen4-35b-a3b-uncensored",
       "provider": "phala",
-      "throughput_samples": 62,
+      "throughput_samples": 63,
       "tps_milli": 50914,
       "ttft_ms": 2407,
-      "ttft_samples": 96
+      "ttft_samples": 97
     },
     {
       "input_bucket": 0,
       "model": "prism-ml/ternary-bonsai-27b",
       "provider": "together",
-      "throughput_samples": 62,
+      "throughput_samples": 56,
       "tps_milli": 24226,
       "ttft_ms": 1090,
-      "ttft_samples": 63
-    },
-    {
-      "input_bucket": 0,
-      "model": "qwen/qwen3.5-9b",
-      "provider": "regolo",
-      "throughput_samples": 22,
-      "tps_milli": null,
-      "ttft_ms": 1082,
-      "ttft_samples": 26
+      "ttft_samples": 57
     },
     {
       "input_bucket": 1,
       "model": "qwen/qwen3.5-9b",
       "provider": "regolo",
-      "throughput_samples": 127,
+      "throughput_samples": 73,
       "tps_milli": 150982,
       "ttft_ms": 962,
-      "ttft_samples": 133
+      "ttft_samples": 75
     },
     {
       "input_bucket": 2,
       "model": "qwen/qwen3.5-9b",
       "provider": "regolo",
-      "throughput_samples": 502,
+      "throughput_samples": 429,
       "tps_milli": 119544,
       "ttft_ms": 1527,
-      "ttft_samples": 509
-    },
-    {
-      "input_bucket": 2,
-      "model": "qwen/qwen4-35b-a3b",
-      "provider": "io-net",
-      "throughput_samples": 46,
-      "tps_milli": 97660,
-      "ttft_ms": 2834,
-      "ttft_samples": 48
-    },
-    {
-      "input_bucket": 3,
-      "model": "qwen/qwen4-35b-a3b",
-      "provider": "io-net",
-      "throughput_samples": 78,
-      "tps_milli": 52885,
-      "ttft_ms": 3331,
-      "ttft_samples": 88
+      "ttft_samples": 436
     },
     {
       "input_bucket": 1,
@@ -1139,28 +1121,28 @@
       "input_bucket": 0,
       "model": "z-ai/glm-5-3-flash-uncensored",
       "provider": "venice",
-      "throughput_samples": 138,
+      "throughput_samples": 131,
       "tps_milli": 50307,
       "ttft_ms": 3244,
-      "ttft_samples": 152
+      "ttft_samples": 145
     },
     {
       "input_bucket": 1,
       "model": "z-ai/glm-5-3-flash-uncensored",
       "provider": "venice",
-      "throughput_samples": 210,
+      "throughput_samples": 337,
       "tps_milli": 72766,
       "ttft_ms": 1927,
-      "ttft_samples": 261
+      "ttft_samples": 388
     },
     {
       "input_bucket": 2,
       "model": "z-ai/glm-5-3-flash-uncensored",
       "provider": "venice",
-      "throughput_samples": 486,
+      "throughput_samples": 435,
       "tps_milli": 63128,
       "ttft_ms": 2673,
-      "ttft_samples": 694
+      "ttft_samples": 626
     },
     {
       "input_bucket": 3,
@@ -1181,121 +1163,103 @@
       "ttft_samples": 53
     },
     {
-      "input_bucket": 3,
+      "input_bucket": 1,
       "model": "z-ai/glm-5.3",
-      "provider": "nebius",
-      "throughput_samples": 47,
-      "tps_milli": 74699,
-      "ttft_ms": 1942,
-      "ttft_samples": 52
+      "provider": "baseten",
+      "throughput_samples": 32,
+      "tps_milli": 209536,
+      "ttft_ms": 625,
+      "ttft_samples": 50
     },
     {
       "input_bucket": 1,
       "model": "z-ai/glm-5.3-flash",
       "provider": "baseten",
-      "throughput_samples": 31,
+      "throughput_samples": 30,
       "tps_milli": 107683,
       "ttft_ms": 932,
-      "ttft_samples": 34
+      "ttft_samples": 31
     },
     {
       "input_bucket": 0,
       "model": "z-ai/glm-5.3-flash",
       "provider": "greenference",
-      "throughput_samples": 76,
+      "throughput_samples": 97,
       "tps_milli": 102889,
       "ttft_ms": 930,
-      "ttft_samples": 92
+      "ttft_samples": 121
     },
     {
       "input_bucket": 1,
       "model": "z-ai/glm-5.3-flash",
       "provider": "greenference",
-      "throughput_samples": 684,
+      "throughput_samples": 636,
       "tps_milli": 72091,
       "ttft_ms": 1224,
-      "ttft_samples": 850
+      "ttft_samples": 788
     },
     {
       "input_bucket": 2,
       "model": "z-ai/glm-5.3-flash",
       "provider": "greenference",
-      "throughput_samples": 251,
+      "throughput_samples": 188,
       "tps_milli": 58743,
       "ttft_ms": 1769,
-      "ttft_samples": 310
+      "ttft_samples": 223
     },
     {
       "input_bucket": 3,
       "model": "z-ai/glm-5.3-flash",
       "provider": "inceptron",
-      "throughput_samples": 3,
+      "throughput_samples": 1,
       "tps_milli": null,
       "ttft_ms": 48081,
-      "ttft_samples": 46
+      "ttft_samples": 42
     },
     {
       "input_bucket": 1,
       "model": "z-ai/glm-5.3-flash",
       "provider": "parasail",
-      "throughput_samples": 185,
+      "throughput_samples": 144,
       "tps_milli": 100044,
       "ttft_ms": 1143,
-      "ttft_samples": 222
+      "ttft_samples": 173
     },
     {
       "input_bucket": 2,
       "model": "z-ai/glm-5.3-flash",
       "provider": "parasail",
-      "throughput_samples": 1265,
+      "throughput_samples": 762,
       "tps_milli": 109106,
       "ttft_ms": 1061,
-      "ttft_samples": 1405
+      "ttft_samples": 839
     },
     {
       "input_bucket": 3,
       "model": "z-ai/glm-5.3-flash",
       "provider": "parasail",
-      "throughput_samples": 5061,
+      "throughput_samples": 3547,
       "tps_milli": 88010,
       "ttft_ms": 1641,
-      "ttft_samples": 5721
+      "ttft_samples": 3907
     },
     {
       "input_bucket": 1,
       "model": "z-ai/glm-5.3-flash",
       "provider": "privatemode",
-      "throughput_samples": 475,
+      "throughput_samples": 153,
       "tps_milli": 60718,
       "ttft_ms": 938,
-      "ttft_samples": 679
+      "ttft_samples": 253
     },
     {
       "input_bucket": 2,
       "model": "z-ai/glm-5.3-flash",
       "provider": "privatemode",
-      "throughput_samples": 503,
+      "throughput_samples": 110,
       "tps_milli": 56432,
       "ttft_ms": 1061,
-      "ttft_samples": 700
-    },
-    {
-      "input_bucket": 3,
-      "model": "z-ai/glm-5.3-flash",
-      "provider": "privatemode",
-      "throughput_samples": 78,
-      "tps_milli": 21823,
-      "ttft_ms": 4295,
-      "ttft_samples": 82
-    },
-    {
-      "input_bucket": 3,
-      "model": "z-ai/glm-5.3-flash",
-      "provider": "telnyx",
-      "throughput_samples": 3,
-      "tps_milli": null,
-      "ttft_ms": 8219,
-      "ttft_samples": 43
+      "ttft_samples": 176
     },
     {
       "input_bucket": 1,

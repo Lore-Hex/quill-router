@@ -2,7 +2,7 @@
 
 Rules for public pages. They apply to TrustedRouter pages first and to NY Token
 Exchange (NYTE) pages after that. Source: the "NYTE Additions to the Brand Guide"
-document and the brand review of 2026-12-15. Last updated 2026-12-18.
+document and the brand review of 2026-12-15. Last updated 2026-12-21.
 
 Sources:
 
@@ -31,11 +31,16 @@ whole site in one change.
 | Order | Page category | Reference page | Status |
 | :- | :- | :- | :- |
 | 1 | Compare pages | `/compare/models/deepseek/deepseek-v4-pro/vs/z-ai/glm-5.3` | Done |
-| 2 | Model pages, including performance pages | `/models/z-ai/glm-5.3` and `/models/z-ai/glm-5.3/performance` | Model page in review; performance page not started |
-| 3 | Provider pages, including performance pages | `/providers/google-vertex` and `/providers/google-vertex/performance` | Not started |
-| 4 | Models list | `/models` | Not started |
-| 5 | Guide pages | `/abliterated-deepseek` | Not started |
-| 6 | Home | `/` | Not started |
+| 2 | Model pages | `/models/z-ai/glm-5.3` | Done |
+| 3 | Home | `/` | In review |
+| 4 | SEO pages | `/abliterated-deepseek` and `/uncensored-ai-models` | Not started |
+| 5 | App and model usage rankings | `/encrypted-ai`, `/app-rankings` | In review |
+
+Skipped, by phone traffic (Axiom, 3 to 21 Dec 2026): provider pages, the models
+list, docs, other guide and blog pages, and the model and provider performance
+pages. Together they had about 170 engaged phone visitors in 18 days, against
+484 on the home page and 156 on the two SEO pages. They are not worked on as
+their own rounds. Pick one up again only if its phone traffic grows.
 
 ## Rules
 
@@ -154,6 +159,9 @@ Where the table rules apply:
 - Model page, Providers table: all rules.
 - Provider page, models table: all rules; the row is the model instead of the provider.
 - Models list: rules 1 to 7, 9 and 10.
+- Home, featured models list: rules 1 to 7, 9 and 10, as on the Models list. The
+  opened row holds the model ID, exact input and output prices, context and the
+  number of providers.
 - Guide pages: all rules, for any table on the page.
 - Performance pages, model and provider: all rules, for any table on the page,
   except the column list in rule 5 and the section list in rule 8. Those two

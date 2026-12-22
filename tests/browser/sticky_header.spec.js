@@ -219,10 +219,9 @@ for (const width of [1199, 1000, 999, 768]) {
   });
 }
 
-test("footer byline marks the exchange link as leaving the site", async ({ page }) => {
+test("footer byline names the new tab without an arrow", async ({ page }) => {
   await page.goto("/pricing");
   const footerByline = page.locator(".trft .brand-parent");
   await expect(footerByline).toHaveAccessibleName("from NY Token Exchange (opens nytokenexchange.com in a new tab)");
-  await expect(footerByline.locator(".brand-parent-out")).toBeVisible();
-  await expect(page.locator(".trnav .brand-parent-out")).toHaveCount(0);
+  await expect(page.locator(".brand-parent-out")).toHaveCount(0);
 });

@@ -97,6 +97,27 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     routes = sorted([path, sorted(getattr(route, "methods", []) or []),
                      getattr(getattr(route, "endpoint", None), "__qualname__", "")]
                     for path, route in effective_routes(app))
+    # The original /encrypted-ai remains in the frozen baseline. Pin the four
+    # new GET/HEAD routes and their slash aliases to public surfaces only.
+    for path, handler in (
+        ("/apps/{slug}", "app_profile"),
+        ("/app-rankings", "app_rankings"),
+        ("/app-rankings/models", "app_rankings"),
+        ("/encrypted-ai/models", "app_rankings"),
+    ):
+        for suffix in ("", "/"):
+            entry = [path + suffix, ["GET", "HEAD"], f"register_public_routes.<locals>.{handler}"]
+            published = evidence_surface in {"combined", "public", "observer"}
+            assert routes.count(entry) == int(published)
+            if published:
+                routes.remove(entry)
+    # Pin both latency ranking paths to the public surfaces only.
+    for path in ("/ultra-low-latency-llm-api", "/ultra-low-latency-llm-api/"):
+        ranking = [path, ["GET", "HEAD"], "register_public_routes.<locals>.seo_ultra_low_latency"]
+        published = evidence_surface in {"combined", "public", "observer"}
+        assert routes.count(ranking) == int(published)
+        if published:
+            routes.remove(ranking)
     # The public directory and its slash alias must never be registered on
     # the internal, control, actions or isolated settlement surfaces.
     for path in ("/providers/featherless/models", "/providers/featherless/models/"):
@@ -105,6 +126,12 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
         assert routes.count(directory) == int(published)
         if published:
             routes.remove(directory)
+    for path in ("/leaderboard/ultrafast", "/leaderboard/ultrafast/"):
+        benchmark = [path, ["GET", "HEAD"], "register_public_routes.<locals>.ultrafast_page"]
+        published = evidence_surface in {"combined", "public", "observer"}
+        assert routes.count(benchmark) == int(published)
+        if published:
+            routes.remove(benchmark)
     # Pin these two public-document redirects to the observer only; all
     # remaining routes must still match the complete frozen inventory.
     for path in ("/openapi.json", "/bedrock-group-buy"):
@@ -403,6 +430,20 @@ def test_worker_rejects_other_surface_credentials(name, value):
 def test_worker_rejects_incompatible_pins(overrides):
     with pytest.raises(ValueError):
         config(**overrides)
+
+
+def test_the_worker_writes_its_held_back_totals_from_its_start():
+    """The worker writes most leased settles' records. A size's gate reads the
+    last of a process's totals lines before the size's end
+    (scripts/fastpath/close_off.py), so the worker writes them from its first
+    minute, as the routers do, and not only once it has counted one."""
+    source = ast.parse(inspect.getsource(worker))
+    start, = [n for n in ast.walk(source) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_start_settle_drain"]
+    said = [ast.unparse(statement) for statement in start.body]
+    at = said.index("shape_counts.start()")
+    assert said[at - 1] == "shape_counts.HELD_BACK.on = settings.fastpath_marked_settles"
+    # After the idle worker has returned: one that drains nothing counts nothing.
+    assert any("settle_outbox_fast_drain_enabled" in statement for statement in said[:at - 1])
 
 
 def test_fast_off_is_idle_healthy_and_logs_once(monkeypatch, caplog):
@@ -812,6 +853,7 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
         "    async def _start_shape_counts() -> None:\n"
         "        from trusted_router.services import shape_counts\n"
         "        shape_counts.HEARTBEAT_RULES.on = settings.fastpath_heartbeat_rules\n"
+        "        shape_counts.HELD_BACK.on = settings.fastpath_marked_settles\n"
         "        shape_counts.start()\n").body[0])
     node.body.remove(shape_counts_start)
     # And New York Token Exchange's 404 relay, on the public surfaces only.
