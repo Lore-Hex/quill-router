@@ -358,14 +358,18 @@ def test_inkling_tool_support_requires_positive_current_vendor_claim(monkeypatch
     assert row["supported_parameters"] == []
 
 
-def test_committed_inkling_offers_only_qualified_tool_controls(monkeypatch, tmp_path):
+@pytest.mark.parametrize("model,native", [
+    (maple.MAPLE_INKLING_MODEL_ID, maple.MAPLE_INKLING_NATIVE_ID),
+    (maple.MAPLE_UNCENSORED_1214_MODEL_ID, maple.MAPLE_UNCENSORED_1214_NATIVE_ID),
+])
+def test_committed_maple_workers_offer_only_qualified_tool_controls(monkeypatch, tmp_path, model, native):
     from trusted_router.catalog import MODEL_ENDPOINTS, MODELS
     from trusted_router.request_capabilities import endpoint_capabilities
 
-    route = f"{maple.MAPLE_INKLING_MODEL_ID}@maple/prepaid"
+    route = f"{model}@maple/prepaid"
     serve_committed_route(monkeypatch, tmp_path, route)
     endpoint = MODEL_ENDPOINTS[route]
-    assert endpoint.upstream_id == maple.MAPLE_INKLING_NATIVE_ID
+    assert endpoint.upstream_id == native
     capabilities = endpoint_capabilities(MODELS[endpoint.model_id], endpoint)
     assert capabilities["tools"] and capabilities["confidential"]
     assert not capabilities["vision"]
@@ -425,13 +429,14 @@ def test_reviewed_pricing_section_is_the_live_text_and_states_the_unit():
     assert {"Inkling 2 Small", "OpenAI GPT-OSS Safeguard 120B API only"} <= names
 
 
-def test_flash_1214_uncensored_has_its_own_tariff_and_text_only_transport(monkeypatch, tmp_path):
+@pytest.mark.parametrize("claim", ["Yes", "No", "Unknown", ""])
+def test_flash_1214_uncensored_has_its_own_tariff_and_tool_contract(monkeypatch, tmp_path, claim):
     pages = live_maple_pages()
     price = ('<tr><th scope="row">DeepSeek V4.1 Flash 1214 Uncensored</th>'
              '<td>$0.30</td><td>$0.014</td><td>$1.60</td></tr>')
     model = ('<tr><td>DeepSeek V4.1 Flash 1214 Uncensored<br/>'
              '<code>deepseek-v4-1-flash-1214-uncensored</code></td>'
-             '<td>1,048,576</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>')
+             f'<td>1,048,576</td><td>Yes</td><td>Yes</td><td>{claim}</td></tr>')
     for url, row in [(maple.PRICING_URL, price), (maple.MODEL_DOCS_URL, model)]:
         pages[url] = pages[url].replace("<tbody>", "<tbody>" + row, 1)
     monkeypatch.setattr(maple, "MANIFEST_PATH", tmp_path / "maple.json")
@@ -445,7 +450,9 @@ def test_flash_1214_uncensored_has_its_own_tariff_and_text_only_transport(monkey
     variant = next(row for row in json.loads(maple.MANIFEST_PATH.read_text())["models"] if row["id"] == key)
     assert variant["upstream_id"] == "deepseek-v4-1-flash-1214-uncensored"
     assert variant["routable"] and variant["input_modalities"] == ["text"]
-    assert not variant["supports_tools"] and not variant["supports_reasoning"]
+    assert not variant["supports_reasoning"]
+    assert variant["supports_tools"] is (claim == "Yes")
+    assert variant["supported_parameters"] == (["tools", "tool_choice"] if claim == "Yes" else [])
 
 
 @pytest.mark.parametrize("qualified", [False, True])

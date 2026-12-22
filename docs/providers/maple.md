@@ -205,6 +205,19 @@ complete the normal full CI, trust and guarded deployment gates. Kimi and
 shared Tinfoil/Continuum routes must not inherit the dedicated uncensored
 worker's Confidential qualification. Refreshing prices cannot clear these holds.
 
+### DeepSeek V4.1 Flash 1214 Uncensored tools (2026-12-22 UTC)
+
+Only the managed `benthecarman/deepseek-v4.1-flash-1214-uncensored` route
+uses dedicated i04. The [vendor table](https://maple.ai/docs/proxy/models)
+must still explicitly report tool calls on this exact worker. The encrypted
+Transport V2 test verified an automatic function call, its matching result
+with a random label and a named call. The named call finished with `stop`.
+Require [gateway #1313](https://github.com/Lore-Hex/quill-cloud-proxy/pull/1313)
+in all four admitted GCP regions before publishing the catalog. The adapter
+validates the call before normalizing the finish at authenticated EOF.
+No parallel controls, images, reasoning controls, BYOK, tier or region
+changes. Stock 1214 and the 1017 checkpoint do not inherit this capability.
+
 ### Inkling 2 Small Uncensored tools (2026-12-12 UTC)
 
 The dedicated i02 route is distinct from stock Inkling on Tinfoil. Maple's
