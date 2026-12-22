@@ -107,6 +107,9 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
         "TR_FASTPATH_SETTLE_MARK_PERCENT=100",
         "fastpath_shares.held_back(authorization_id, 12)",
         "<word>@YYYY-MM-DDTHH",
+        "at least 60 seconds after S",
+        "HELD_BACK_CLOCK_SKEW_MS",
+        "12:00",
         "twelve hours",
         "continuous 24-hour coverage",
         "[E1, S2)",
@@ -119,6 +122,7 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
         "at least 10",
     ):
         assert required in flat_sizes, required
+    assert "UTC hours at or after S" not in flat_sizes
 
     for required in (
         "comparison_day.py --of heartbeat",
@@ -129,6 +133,9 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
         "> hb-comparison.json",
         "apart_sha256",
         "deadline_passed",
+        "at least 60 seconds after S and before E",
+        "[S + 60s, E)",
+        "12:00",
         "close_off.py heartbeat-apart --start 2026-12-28T10:30:00Z",
         "--end 2026-12-29T10:30:00Z --comparison hb-comparison.json",
         "lease_commit_version",
@@ -138,6 +145,8 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
         "winner_count",
         "p.pack",
         "drain_reap",
+        "any reap rows in `tr_lease_drain`",
+        "all `kind = 'reap'` drain rows",
         "snapshot_owner_seq = 0",
         "decodePackStrict",
         "marks.Admission",
@@ -150,6 +159,8 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
         "seq=lease",
     ):
         assert required in flat_gate, required
+    assert "UTC hours within `[S, E)`" not in flat_gate
+    assert "any zero-reap rows in `tr_lease_drain`" not in flat_gate
 
     # Every Spanner query in the gate section uses low priority and seeks by
     # primary key or a named index.
@@ -164,6 +175,8 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
     assert "FROM tr_lease WHERE (workspace_id = " in spanner_blocks[1]
     assert "LEFT JOIN tr_lease_winners p" in spanner_blocks[1]
     assert "JOIN tr_lease_drain d" in spanner_blocks[1]
+    assert "WHERE d.kind = 'reap'" in spanner_blocks[1]
+    assert "snapshot_owner_seq = 0" not in spanner_blocks[1]
     assert "FORCE_INDEX=tr_gateway_authorization_by_mark" in spanner_blocks[2]
 
 

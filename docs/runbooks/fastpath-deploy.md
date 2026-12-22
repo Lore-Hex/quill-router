@@ -3338,8 +3338,10 @@ left with `lease_mark = 'settle'` on Python's row path as the reference
 outcomes (`same` and `differs`) are counted in `held_back={...}` on
 `metric=heartbeat_rules` keyed by end word and UTC admission hour
 (`<word>@YYYY-MM-DDTHH`). Counting by admission hour lets `--size` include only
-streams admitted in UTC hours at or after S, excluding streams admitted before
-the size began and failing closed if `created_at` cannot be read. Every node
+streams admitted in UTC hours starting at least 60 seconds after S (the
+`HELD_BACK_CLOCK_SKEW_MS` clock-skew guard, so with S at 11:00 UTC the first
+credited admission hour is 12:00), excluding streams admitted before the size
+began and failing closed if `created_at` cannot be read. Every node
 takes the new signed edge policy within two minutes of the last region's deploy
 (the policy's 60 s lifetime plus refresh margin): a size begins then, and S is
 written down. Choose the first size's workspace busy enough to serve at least
@@ -3447,8 +3449,10 @@ unchanged until close-off finishes).
    excluding Python pure-check refusals, `decided`, `deadline_passed`,
    `invalid`, refusals without an expected hold rule, and owner-unavailable
    503s) strictly within `[S, E)` (`served >= 1000`) and at least 10 step-12
-   held-back heartbeats from streams admitted in UTC hours within `[S, E)` were
-   compared strictly within `[S, E)` (`held_back_compared >= 10`).
+   held-back heartbeats from streams admitted in UTC hours starting at least 60
+   seconds after S and before E (`[S + 60s, E)`, the clock-skew guard, so with
+   S at 11:00 UTC the first credited hour is 12:00) were compared strictly
+   within `[S, E)` (`held_back_compared >= 10`).
 
 3. **Check every stream counted apart ended in its lease's books in time.**
    `apart.txt` names each stream with a heartbeat that ended `no_verdict`,
@@ -3469,19 +3473,20 @@ unchanged until close-off finishes).
    ```
 
    Then read every distinct `(workspace_id, lease_id)` returned above from
-   `tr_lease`, `tr_lease_winners`, and any zero-reap rows in `tr_lease_drain`
-   in one strong read by primary key (up to 50 leases per file, low priority).
+   `tr_lease`, `tr_lease_winners`, and any reap rows in `tr_lease_drain` in one
+   strong read by primary key (up to 50 leases per file, low priority).
    Returning the lease's own `state`, `close_kind`, `expiry`, `closed_at`,
-   `lease_commit_version`, `pack_count`, raw `p.pack` bytes, and
-   `snapshot_owner_seq = 0` drain-reap rows in one read binds pack enumeration
-   to the lease's closure and commit version, preserves pack version and winner
-   work for strict decoding as Go `decodePackStrict` does, and supplies the
-   drain confirmation required for auditor zero reaps:
+   `lease_commit_version`, `pack_count`, raw `p.pack` bytes, and all
+   `kind = 'reap'` drain rows in one read binds pack enumeration to the lease's
+   closure and commit version, preserves pack version and winner work for
+   strict decoding as Go `decodePackStrict` does, and supplies the drain
+   evidence to cross-check every auditor reap (both snapshot reaps and zero
+   reaps):
 
    ```bash
    gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \
      --project=quill-cloud-proxy --priority=low --timeout=30s --format=json \
-     --sql="WITH leases AS (SELECT workspace_id, lease_id, state, close_kind, expiry, closed_at, commit_version FROM tr_lease WHERE (workspace_id = 'WS1' AND lease_id = 'LEASE1') OR (workspace_id = 'WS2' AND lease_id = 'LEASE2')) SELECT 'pack' AS row_kind, l.workspace_id, l.lease_id, l.state, l.close_kind, l.expiry, l.closed_at, l.commit_version AS lease_commit_version, (SELECT COUNT(*) FROM tr_lease_winners p2 WHERE p2.workspace_id = l.workspace_id AND p2.lease_id = l.lease_id) AS pack_count, p.commit_version, p.winner_count, p.pack, p.work_done_at, CAST(NULL AS STRING) AS authorization_id, CAST(NULL AS STRING) AS record_id, CAST(NULL AS INT64) AS charge, CAST(NULL AS INT64) AS estimate, CAST(NULL AS INT64) AS door_raise, CAST(NULL AS BYTES) AS record_digest, CAST(NULL AS BYTES) AS money, CAST(NULL AS INT64) AS snapshot_owner_seq, CAST(NULL AS STRING) AS cause FROM leases l LEFT JOIN tr_lease_winners p ON p.workspace_id = l.workspace_id AND p.lease_id = l.lease_id UNION ALL SELECT 'drain_reap' AS row_kind, d.workspace_id, d.lease_id, CAST(NULL AS STRING) AS state, CAST(NULL AS STRING) AS close_kind, CAST(NULL AS TIMESTAMP) AS expiry, CAST(NULL AS TIMESTAMP) AS closed_at, CAST(NULL AS INT64) AS lease_commit_version, CAST(NULL AS INT64) AS pack_count, CAST(NULL AS INT64) AS commit_version, CAST(NULL AS INT64) AS winner_count, CAST(NULL AS BYTES) AS pack, CAST(NULL AS TIMESTAMP) AS work_done_at, d.authorization_id, d.record_id, d.charge, d.estimate, d.door_raise, d.record_digest, d.money, d.snapshot_owner_seq, d.cause FROM leases l JOIN tr_lease_drain d ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id WHERE d.kind = 'reap' AND d.snapshot_owner_seq = 0" \
+     --sql="WITH leases AS (SELECT workspace_id, lease_id, state, close_kind, expiry, closed_at, commit_version FROM tr_lease WHERE (workspace_id = 'WS1' AND lease_id = 'LEASE1') OR (workspace_id = 'WS2' AND lease_id = 'LEASE2')) SELECT 'pack' AS row_kind, l.workspace_id, l.lease_id, l.state, l.close_kind, l.expiry, l.closed_at, l.commit_version AS lease_commit_version, (SELECT COUNT(*) FROM tr_lease_winners p2 WHERE p2.workspace_id = l.workspace_id AND p2.lease_id = l.lease_id) AS pack_count, p.commit_version, p.winner_count, p.pack, p.work_done_at, CAST(NULL AS STRING) AS authorization_id, CAST(NULL AS STRING) AS record_id, CAST(NULL AS INT64) AS charge, CAST(NULL AS INT64) AS estimate, CAST(NULL AS INT64) AS door_raise, CAST(NULL AS BYTES) AS record_digest, CAST(NULL AS BYTES) AS money, CAST(NULL AS INT64) AS snapshot_owner_seq, CAST(NULL AS STRING) AS cause FROM leases l LEFT JOIN tr_lease_winners p ON p.workspace_id = l.workspace_id AND p.lease_id = l.lease_id UNION ALL SELECT 'drain_reap' AS row_kind, d.workspace_id, d.lease_id, CAST(NULL AS STRING) AS state, CAST(NULL AS STRING) AS close_kind, CAST(NULL AS TIMESTAMP) AS expiry, CAST(NULL AS TIMESTAMP) AS closed_at, CAST(NULL AS INT64) AS lease_commit_version, CAST(NULL AS INT64) AS pack_count, CAST(NULL AS INT64) AS commit_version, CAST(NULL AS INT64) AS winner_count, CAST(NULL AS BYTES) AS pack, CAST(NULL AS TIMESTAMP) AS work_done_at, d.authorization_id, d.record_id, d.charge, d.estimate, d.door_raise, d.record_digest, d.money, d.snapshot_owner_seq, d.cause FROM leases l JOIN tr_lease_drain d ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id WHERE d.kind = 'reap'" \
      > apart-winners-1.json
    ```
 

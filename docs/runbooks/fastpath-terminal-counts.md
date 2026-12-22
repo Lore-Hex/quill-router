@@ -362,8 +362,10 @@ count in `held_back` is also in `totals` (both cumulatively and per step
 between lines) and never includes `arrived`.
 `scripts/fastpath/comparison_day.py --of heartbeat --size` reads
 `heartbeat_marked` from `totals` and `same` plus `differs` from `held_back`
-entries whose admission hours fall within `[S, E)` to check a step 12 size's
-thousand owner verdicts and ten held-back compared.
+entries whose admission hours start at least 60 seconds after `S` (the clock
+error it allows) and before `E`, so with `S` on the hour the first hour it
+counts is the next one, to check a step 12 size's thousand owner verdicts and
+ten held-back compared.
 
 The four from `other_sequence` to `not_asked` are no differences, but step 12's
 gate asks what became of the stream of each, so each has a line of its own,
