@@ -140,7 +140,7 @@
     }
   ],
   "source": "https://api.aionlabs.ai/v1/models",
-  "generated_at": "2026-12-22T07:29:20Z",
+  "generated_at": "2026-12-22T09:37:41Z",
   "price_scale": "microdollars_per_million",
   "model_count": 6
 }
