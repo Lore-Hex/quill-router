@@ -2137,6 +2137,7 @@ def _store_second_marked(
     settled: bool = False,
     estimated_microdollars: int = 300,
     lease_mark: str | None = "settle,hb",
+    authorization_id: str = AUTH_ID,
 ) -> tuple[FakeSpannerDatabase, Any, Any]:
     """Seed a valid second-marked row directly (lease_mark='settle,hb',
     heartbeat_seq=0, other heartbeat columns NULL) without changing admission."""
@@ -2146,7 +2147,7 @@ def _store_second_marked(
     configure_store(store)
     created_iso = NOW.isoformat().replace("+00:00", "Z")
     authorization = GatewayAuthorization(
-        id=AUTH_ID,
+        id=authorization_id,
         workspace_id="ws-made-up",
         key_hash="kh-made-up",
         model_id=SECOND_MARK_MODEL,
@@ -2184,7 +2185,7 @@ def _store_second_marked(
             credit_reserved_micro=0,
             key_reserved_micro=0,
             hold_usage_type="Credits",
-            authorization_id=AUTH_ID,
+            authorization_id=authorization_id,
             idempotency_scope=None,
             idempotency_fingerprint=None,
             expires_at=NOW + timedelta(seconds=8700),
@@ -2415,26 +2416,47 @@ def test_second_marked_stream_accepts_seq1_replay_seq2_and_prompt_overrun_with_z
 
 @pytest.mark.parametrize("marked_heartbeats", [True, False], ids=["header_on", "header_off"])
 @pytest.mark.parametrize(
-    ("owner_answer", "endpoint_id", "expected_reason", "expect_divergence"),
+    ("owner_answer", "endpoint_id", "expected_reason", "expect_divergence", "expected_end"),
     [
-        ({"Status": "stale", "Hold": {"Before": 2, "Rule": "stale_seq"}}, SECOND_MARK_ENDPOINT, "stale_seq", False),
+        (
+            {"Status": "stale", "Hold": {"Before": 2, "Rule": "stale_seq"}},
+            SECOND_MARK_ENDPOINT,
+            "stale_seq",
+            False,
+            "heartbeat_marked",
+        ),
         (
             {"Status": "rejected", "Hold": {"Before": 1, "Rule": "endpoint_mismatch"}},
             SECOND_MARK_ALT_ENDPOINT,
             "endpoint_mismatch",
             False,
+            "heartbeat_marked",
         ),
         (
             {"Status": "rejected", "Hold": {"Before": 1, "Rule": "usage_regression"}},
             SECOND_MARK_ENDPOINT,
             "usage_regression",
             False,
+            "heartbeat_marked",
         ),
-        ({"Status": "decided"}, SECOND_MARK_ENDPOINT, "already_terminal", False),
-        ({"Status": "deadline_passed"}, SECOND_MARK_ENDPOINT, "already_terminal", False),
-        ({"Status": "invalid"}, SECOND_MARK_ENDPOINT, "out_of_cohort", True),
+        ({"Status": "decided"}, SECOND_MARK_ENDPOINT, "already_terminal", False, "decided"),
+        ({"Status": "deadline_passed"}, SECOND_MARK_ENDPOINT, "already_terminal", False, "no_verdict"),
+        ({"Status": "invalid"}, SECOND_MARK_ENDPOINT, "out_of_cohort", True, "differs"),
+        ({"Status": "rejected"}, SECOND_MARK_ENDPOINT, "out_of_cohort", True, "differs"),
+        ({"Status": "rejected", "Hold": {"Before": 1}}, SECOND_MARK_ENDPOINT, "out_of_cohort", True, "differs"),
+        ({"Status": "stale"}, SECOND_MARK_ENDPOINT, "stale_seq", False, "differs"),
     ],
-    ids=["stale_seq", "endpoint_mismatch", "usage_regression", "decided", "deadline_passed", "invalid"],
+    ids=[
+        "stale_seq",
+        "endpoint_mismatch",
+        "usage_regression",
+        "decided",
+        "deadline_passed",
+        "invalid",
+        "rejected_no_hold",
+        "rejected_no_rule",
+        "stale_no_hold",
+    ],
 )
 def test_second_marked_owner_refusals_and_refusal_header(
     monkeypatch: pytest.MonkeyPatch,
@@ -2444,6 +2466,7 @@ def test_second_marked_owner_refusals_and_refusal_header(
     endpoint_id: str,
     expected_reason: str,
     expect_divergence: bool,
+    expected_end: str,
 ) -> None:
     db, private, boot = _store_second_marked()
     initial_expiry = db.reservations["reservation-made-up"]["expires_at"]
@@ -2453,7 +2476,7 @@ def test_second_marked_owner_refusals_and_refusal_header(
     settings = _marked_settings(marked_heartbeats=marked_heartbeats)
     _forget()
 
-    with caplog.at_level("WARNING", logger="trusted_router.fastpath"), pytest.raises(HTTPException) as raised:
+    with caplog.at_level("INFO", logger="trusted_router.fastpath"), pytest.raises(HTTPException) as raised:
         _route(private, boot, _raw_marked(2, endpoint_id=endpoint_id), settings)
 
     assert raised.value.status_code == 409
@@ -2465,7 +2488,203 @@ def test_second_marked_owner_refusals_and_refusal_header(
     assert ("fastpath.heartbeat_divergence" in caplog.text) is expect_divergence
     assert shape_counts.HEARTBEATS.pending() == {f"refused.owner.{expected_reason}": 1}
     if marked_heartbeats:
-        assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "heartbeat_marked": 1}
+        assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, expected_end: 1}
+        if expected_end in fh.APART:
+            assert _apart(caplog) == [
+                f"fastpath.heartbeat_rules_apart process={shape_counts.PROCESS} "
+                f"end={expected_end} number=1 authorization_id={AUTH_ID} seq=2"
+            ]
+        else:
+            assert _apart(caplog) == []
+        assert ("fastpath.heartbeat_rules_differ" in caplog.text) is (expected_end == "differs")
+    else:
+        assert shape_counts.HEARTBEAT_RULES.totals() == {}
+        assert _apart(caplog) == []
+        assert "fastpath.heartbeat_rules_differ" not in caplog.text
+
+
+def test_second_marked_accepted_without_hold_counts_as_differs(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An accepted answer missing Hold despite Tell=True on a second-marked
+    stream counts as differs with a heartbeat_rules_differ line, not
+    heartbeat_marked."""
+    _db, private, boot = _store_second_marked()
+    _use(monkeypatch, _client(_Door({"Status": "accepted", "Deadline": DEADLINE})))
+    settings = _marked_settings(marked_heartbeats=True)
+    _forget()
+
+    with caplog.at_level("INFO", logger="trusted_router.fastpath"):
+        got = _route(private, boot, _raw_marked(1), settings)
+
+    assert got["accepted"] is True
+    assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "differs": 1}
+    assert _apart(caplog) == []
+    assert "fastpath.heartbeat_rules_differ" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("seq", "owner_answer", "expected_owner_before"),
+    [
+        (1, {"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 2}}, "2"),
+        (1, {"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 0}}, "0"),
+        (
+            1,
+            {
+                "Status": "accepted",
+                "Deadline": DEADLINE,
+                "Hold": {"Before": 2, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ENDPOINT},
+            },
+            "2",
+        ),
+        (
+            2,
+            {
+                "Status": "accepted",
+                "Deadline": DEADLINE,
+                "Hold": {"Before": 0, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ENDPOINT},
+            },
+            "0",
+        ),
+        (
+            2,
+            {
+                "Status": "accepted",
+                "Deadline": DEADLINE,
+                "Hold": {"Before": 3, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ENDPOINT},
+            },
+            "3",
+        ),
+        (
+            1,
+            {
+                "Status": "accepted",
+                "Deadline": DEADLINE,
+                "Hold": {
+                    "Before": 0,
+                    "Counts": {**_COUNTS_10, "output_tokens": 99},
+                    "Endpoint": SECOND_MARK_ENDPOINT,
+                },
+            },
+            "0",
+        ),
+        (
+            1,
+            {
+                "Status": "accepted",
+                "Deadline": DEADLINE,
+                "Hold": {"Before": 0, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ALT_ENDPOINT},
+            },
+            "0",
+        ),
+    ],
+    ids=[
+        "seq1_before2_no_snapshot",
+        "seq1_before0_no_snapshot",
+        "seq1_before2_with_snapshot",
+        "seq2_before0_impossible",
+        "seq2_before3_impossible",
+        "seq1_wrong_counts",
+        "seq1_wrong_endpoint",
+    ],
+)
+def test_second_marked_impossible_accepted_answers_count_as_differs_without_changing_response(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    seq: int,
+    owner_answer: dict[str, Any],
+    expected_owner_before: str,
+) -> None:
+    """An accepted answer on a second-marked stream with missing snapshot
+    fields, mismatched counts or endpoint, or an impossible prior sequence
+    counts as differs and logs heartbeat_rules_differ while keeping the client
+    response identical."""
+    _db, private, boot = _store_second_marked()
+    _use(monkeypatch, _client(_Door(owner_answer)))
+    settings = _marked_settings(marked_heartbeats=True)
+    _forget()
+
+    with caplog.at_level("INFO", logger="trusted_router.fastpath"):
+        got = _route(private, boot, _raw_marked(seq, output_tokens=10), settings)
+
+    assert got == {
+        "accepted": True,
+        "seq": seq,
+        "expires_at_ms": DEADLINE_MS,
+        "cap_micro": 300,
+        "running_micro": 120,
+    }
+    assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "differs": 1}
+    assert _apart(caplog) == []
+    assert f"fastpath.heartbeat_rules_differ authorization_id={AUTH_ID} seq={seq} " in caplog.text
+    assert f"owner_before={expected_owner_before} " in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("seq", "owner_answer", "expected_reason", "expected_end"),
+    [
+        (2, {"Status": "stale", "Hold": {"Before": 1, "Rule": "stale_seq"}}, "stale_seq", "differs"),
+        (1, {"Status": "stale", "Hold": {"Before": 0, "Rule": "stale_seq"}}, "stale_seq", "differs"),
+        (1, {"Status": "rejected", "Hold": {"Before": 0, "Rule": "endpoint_mismatch"}}, "endpoint_mismatch", "differs"),
+        (2, {"Status": "rejected", "Hold": {"Before": 2, "Rule": "endpoint_mismatch"}}, "endpoint_mismatch", "differs"),
+        (2, {"Status": "rejected", "Hold": {"Before": 0, "Rule": "usage_regression"}}, "usage_regression", "differs"),
+        (2, {"Status": "rejected", "Hold": {"Before": 2, "Rule": "usage_regression"}}, "usage_regression", "differs"),
+        (
+            2,
+            {
+                "Status": "stale",
+                "Hold": {
+                    "Before": 2,
+                    "Rule": "stale_seq",
+                    "Counts": _COUNTS_10,
+                    "Endpoint": SECOND_MARK_ENDPOINT,
+                },
+            },
+            "stale_seq",
+            "differs",
+        ),
+        (2, {"Status": "rejected", "Hold": {"Before": 0, "Rule": "endpoint_mismatch"}}, "endpoint_mismatch", "heartbeat_marked"),
+        (1, {"Status": "stale", "Hold": {"Before": 1, "Rule": "stale_seq"}}, "stale_seq", "heartbeat_marked"),
+    ],
+    ids=[
+        "stale_seq_before_lt_seq",
+        "stale_seq_before_zero",
+        "endpoint_mismatch_on_seq1",
+        "endpoint_mismatch_before_ge_seq",
+        "usage_regression_before_zero",
+        "usage_regression_before_ge_seq",
+        "refusal_carrying_snapshot",
+        "valid_seq2_no_prior_endpoint_mismatch",
+        "valid_seq1_hash_conflict_stale_seq",
+    ],
+)
+def test_second_marked_refusal_sequence_and_snapshot_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    seq: int,
+    owner_answer: dict[str, Any],
+    expected_reason: str,
+    expected_end: str,
+) -> None:
+    """Owner refusals on a second-marked stream earn heartbeat_marked only when
+    the prior sequence is possible for the rule and no snapshot fields are
+    carried; impossible refusals count as differs without changing the 409
+    response."""
+    _db, private, boot = _store_second_marked()
+    _use(monkeypatch, _client(_Door(owner_answer)))
+    settings = _marked_settings(marked_heartbeats=True)
+    _forget()
+
+    with caplog.at_level("INFO", logger="trusted_router.fastpath"), pytest.raises(HTTPException) as raised:
+        _route(private, boot, _raw_marked(seq, output_tokens=10), settings)
+
+    assert raised.value.status_code == 409
+    assert raised.value.detail == _json(f"rejection_{expected_reason}.json")
+    assert raised.value.headers == {gateway.HEARTBEAT_REFUSAL_BY_HEADER: "owner"}
+    assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, expected_end: 1}
+    assert _apart(caplog) == []
+    assert ("fastpath.heartbeat_rules_differ" in caplog.text) is (expected_end == "differs")
 
 
 @pytest.mark.parametrize("marked_heartbeats", [True, False], ids=["header_on", "header_off"])
@@ -2654,3 +2873,158 @@ def test_second_marked_heartbeat_seq_wire_range(
     assert len(door.seen) == 1 and door.bodies()[0]["GatewaySeq"] == max_int64
     assert all(b.failures == 0 for b in client._breakers.values())
     _assert_zero_heartbeat_writes(db, counts, initial_expiry)
+
+
+def test_second_marked_pure_refusals_and_owner_503_do_not_count_as_heartbeat_marked(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only actual owner verdicts count as heartbeat_marked. Python pure-check
+    refusals on a second-marked row end as not_asked, and owner-unavailable
+    503s end as no_verdict, each with its numbered apart line and zero
+    heartbeat_marked counts."""
+    settings = _marked_settings(marked_heartbeats=True)
+
+    # 1. Python pure-check refusals (token overrun, charge over ceiling, pricing
+    # mismatch, settled row, non-stream, seq overflow) count as not_asked, never heartbeat_marked.
+    pure_cases = [
+        ("token_overrun", False, 300, _raw_marked(1, output_tokens=101)),
+        ("charge_over_ceiling", False, 10, _raw_marked(1, output_tokens=10)),
+        ("pricing_mismatch", False, 300, _raw_marked(1, endpoint_id="anthropic/unpriced")),
+        ("settled_row", True, 300, _raw_marked(1)),
+        ("non_stream", False, 300, _raw_marked(1, stream=False)),
+        ("seq_overflow", False, 300, _raw_marked(1 << 63)),
+    ]
+    for label, settled, est, raw in pure_cases:
+        _db, private, boot = _store_second_marked(settled=settled, estimated_microdollars=est)
+        door = _Door(ACCEPT)
+        _use(monkeypatch, _client(door))
+        _forget()
+        caplog.clear()
+        with caplog.at_level("INFO", logger="trusted_router.fastpath"), pytest.raises(HTTPException) as exc:
+            _route(private, boot, raw, settings)
+        assert exc.value.status_code == 409, label
+        assert door.seen == [], label
+        assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "not_asked": 1}, label
+        assert _apart(caplog) == [
+            f"fastpath.heartbeat_rules_apart process={shape_counts.PROCESS} "
+            f"end=not_asked number=1 authorization_id={AUTH_ID} seq={1 << 63 if label == 'seq_overflow' else 1}"
+        ], label
+
+    # 2. Owner-unavailable 503s (retry and missing front door client) end as
+    # no_verdict with an apart line, never heartbeat_marked.
+    for client_choice in ("retry", "none"):
+        _db, private, boot = _store_second_marked()
+        _use(monkeypatch, None if client_choice == "none" else _client(_Door(RETRY)))
+        _forget()
+        caplog.clear()
+        with caplog.at_level("INFO", logger="trusted_router.fastpath"), pytest.raises(HTTPException) as exc:
+            _route(private, boot, _raw_marked(1), settings)
+        assert exc.value.status_code == 503, client_choice
+        assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "no_verdict": 1}, client_choice
+        assert _apart(caplog) == [
+            f"fastpath.heartbeat_rules_apart process={shape_counts.PROCESS} "
+            f"end=no_verdict number=1 authorization_id={AUTH_ID} seq=1"
+        ], client_choice
+
+
+def test_step_12_held_back_stream_counts_in_held_back_and_others_do_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A leased stream with lease_mark='settle' in a second-marked workspace
+    whose id is in step 12's hundredth is counted in HEARTBEAT_RULES.held_back()
+    keyed by <word>@<UTC admission hour> beside totals(); a non-held-back
+    stream, a second-marked stream, and one with an unreadable admission time
+    are not."""
+    from trusted_router.services import fastpath_shares
+
+    held_id = next(
+        f"gwa-held12-{n:08d}"
+        for n in range(2000)
+        if fastpath_shares.held_back(f"gwa-held12-{n:08d}", fastpath_shares.STEP_HEARTBEATS)
+    )
+    regular_id = next(
+        f"gwa-reg12-{n:08d}"
+        for n in range(2000)
+        if not fastpath_shares.held_back(f"gwa-reg12-{n:08d}", fastpath_shares.STEP_HEARTBEATS)
+    )
+    admitted_hour = NOW.strftime("%Y-%m-%dT%H")
+
+    def seed_with_id(auth_id: str, lease_mark: str) -> tuple[FakeSpannerDatabase, Any, Any]:
+        return _store_second_marked(authorization_id=auth_id, lease_mark=lease_mark)
+
+    settings = Settings(
+        environment="test",
+        fastpath_pilot_enabled=True,
+        fastpath_pilot_workspaces="ws-made-up",
+        fastpath_full_record=True,
+        fastpath_marked_settles=True,
+        fastpath_settle_followups=True,
+        fastpath_settle_mark_workspaces="ws-made-up",
+        fastpath_heartbeat_fields=True,
+        fastpath_heartbeat_rules=True,
+        fastpath_marked_heartbeats=True,
+        fastpath_heartbeat_mark_workspaces="ws-made-up",
+    )
+
+    # 1. Step-12 held-back stream (lease_mark="settle"): counted in both totals
+    # and held_back under its UTC admission hour.
+    _db, private, boot = seed_with_id(held_id, "settle")
+    _use(
+        monkeypatch,
+        _client(
+            _Door(
+                {"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 0, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ENDPOINT}},
+                {"Status": "rejected", "Hold": {"Before": 1, "Rule": "usage_regression"}},
+            )
+        ),
+    )
+    _forget()
+    assert _route(private, boot, _raw_marked(1, authorization_id=held_id, output_tokens=10), settings)["accepted"] is True
+    with pytest.raises(HTTPException) as regressed:
+        _route(private, boot, _raw_marked(2, authorization_id=held_id, output_tokens=5), settings)
+    assert regressed.value.status_code == 409
+    assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 2, "same": 2}
+    assert shape_counts.HEARTBEAT_RULES.held_back() == {f"same@{admitted_hour}": 2}
+
+    # 2. Non-held-back stream with lease_mark="settle": counted in totals alone.
+    _db, private, boot = seed_with_id(regular_id, "settle")
+    _use(
+        monkeypatch,
+        _client(_Door({"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 0, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ENDPOINT}})),
+    )
+    _forget()
+    assert _route(private, boot, _raw_marked(1, authorization_id=regular_id, output_tokens=10), settings)["accepted"] is True
+    assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "same": 1}
+    assert shape_counts.HEARTBEAT_RULES.held_back() == {}
+
+    # 3. Second-marked stream (lease_mark="settle,hb"): counted as heartbeat_marked, not held_back.
+    _db, private, boot = seed_with_id(held_id, "settle,hb")
+    _use(
+        monkeypatch,
+        _client(_Door({"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 0, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ENDPOINT}})),
+    )
+    _forget()
+    assert _route(private, boot, _raw_marked(1, authorization_id=held_id, output_tokens=10), settings)["accepted"] is True
+    assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "heartbeat_marked": 1}
+    assert shape_counts.HEARTBEAT_RULES.held_back() == {}
+
+    # 4. Held-back stream whose created_at cannot be read fails closed (not counted in held_back).
+    _db, private, boot = seed_with_id(held_id, "settle")
+    real_get = SpannerStore.get_gateway_authorization
+
+    def get_without_created_at(self: SpannerStore, authorization_id: str) -> Any:
+        row = real_get(self, authorization_id)
+        if row is not None and row.id == held_id:
+            row.created_at = ""
+        return row
+
+    monkeypatch.setattr(SpannerStore, "get_gateway_authorization", get_without_created_at)
+    _use(
+        monkeypatch,
+        _client(_Door({"Status": "accepted", "Deadline": DEADLINE, "Hold": {"Before": 0, "Counts": _COUNTS_10, "Endpoint": SECOND_MARK_ENDPOINT}})),
+    )
+    _forget()
+    assert _route(private, boot, _raw_marked(1, authorization_id=held_id, output_tokens=10), settings)["accepted"] is True
+    assert shape_counts.HEARTBEAT_RULES.totals() == {"arrived": 1, "same": 1}
+    assert shape_counts.HEARTBEAT_RULES.held_back() == {}
