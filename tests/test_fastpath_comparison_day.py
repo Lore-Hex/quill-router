@@ -1222,8 +1222,11 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     # hours, each backend apart; an empty pool passes nothing; the step fails
     # only past 1,000 arrived since its apply; 100 compares with every hour at 50.
     assert "its latest `arrived` less its `arrived` in its first such line at or after the step was applied" in flat_step5
-    assert ("Read the gates of each hour of the step at that hour's end, the hours counted from the apply, "
+    assert "The count is a sum over the nodes' processes (`process=` in their" in flat_step5
+    assert "A totals object with no `arrived` counts zero" in flat_step5
+    assert ("Read the gates of each hour of the step once that hour has ended, the hours counted from the apply, "
             "whatever the count is by then") in flat_step5
+    assert "and no sooner than 44 s after its end" in flat_step5
     assert "only once it has held for an hour, its count is met, and its gates hold" in flat_step5
     assert "the step holds and the two are read again with its next hour added" in flat_step5
     assert "with `WINDOWS` set to the step's hours, one window an hour" in flat_step5

@@ -739,12 +739,16 @@ edge that grows with the share the step gives it: 10 at `1`, 100 at `5`, and
 processes (`process=` in their `fastpath edge settles total:` lines): for
 each, its latest `arrived` less its `arrived` in its first such line at or
 after the step was applied (its `Apply complete` in the infra apply). A
-settle of the minute before that first line goes uncounted, which only
-lengthens the hold. A low weight sends the edge few settles, so its step
+totals object with no `arrived` counts zero, as `scripts/fastpath/comparison_day.py`
+reads it: a process with no settle yet writes `totals={}`. A settle of the
+minute before that first line goes uncounted, which only lengthens the hold. A low weight sends the edge few settles, so its step
 finds a failure that most settles meet; the 1,000 at `50` find a rarer one
 before every settle goes through the edge. Read the gates of each hour of
-the step at that hour's end, the hours counted from the apply, whatever the
-count is by then (the latency and traffic gates at `1` and `5` as below). A
+the step once that hour has ended, the hours counted from the apply, whatever
+the count is by then (the latency and traffic gates at `1` and `5` as below),
+and no sooner than 44 s after its end: a settle that starts just before the
+end can run for the route's 24 s, and the log takes up to 20 s more, as
+`scripts/deploy/assert_no_billing_5xx.sh` waits. A
 step goes on to the next weight only once it has held for an hour, its count
 is met, and its gates hold. The balancer's metrics are of a whole backend, and the edge's
 backend has the authorizes too, so each gate is read from the two backends'
