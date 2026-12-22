@@ -388,3 +388,5 @@ footer{background:var(--tr-color-surface-bg-deep);border-top:1px solid var(--tr-
 
 /* Badge and provider count share a line once the Routes column has room. */
 @media(min-width:1100px){.trc th:nth-child(2){width:27%}.trc .tags{flex-wrap:nowrap}}
+/* Customer story: the quote's side line takes the text colour, so it shows on the card. */
+.trs .q blockquote{border-left-color:currentColor}
