@@ -41,7 +41,7 @@ from trusted_router.spend_windows import (
     enforced_window_limits,
     window_floors,
 )
-from trusted_router.storage_gcp_counters import key_usage_shard_count
+from trusted_router.storage_gcp_counters import key_usage_shard_count, partition_key_limit
 from trusted_router.storage_key_patch import has_spend_limit
 from trusted_router.storage_models import ApiKey
 
@@ -290,12 +290,20 @@ def pending(
 
 def settle_shards(
     key: ApiKey | None, budget: dict[str, Any], amount: int, actual: int,
+    *, rows_outlive_key: bool = False,
 ) -> list[int]:
     """The counter shards ``settle`` needs now: all of the key's, or none
-    when there is nothing to refund or the key (and its rows) is gone."""
+    when there is nothing to refund.
+
+    A deleted key's rows are gone with it, unless the backend keeps them
+    (``rows_outlive_key``, Spanner): then the shards the key had when the
+    order was booked are read, and whichever still exist get the refund.
+    """
     if not budget["parts"] or actual == amount:
         return []
     if key is None:
+        if rows_outlive_key:
+            return list(range(int(budget["shards"])))
         logger.info("pool_budget.key_gone key_hash=%s", budget.get("key"))
         return []
     try:
@@ -304,6 +312,53 @@ def settle_shards(
         logger.error("pool_budget.refund_short key_hash=%s refund=%d left=%d",
                      budget.get("key"), amount - actual, amount - actual)
         return []
+
+
+def repartition(key: ApiKey | None, rows: list[Counter]) -> set[int]:
+    """Re-split the key's lifetime limit over its shards after a refund, when
+    one shard is over its share while another has room; returns the shards
+    whose share changed.
+
+    A refund cannot take back an excess that is BYOK usage or an open
+    request's hold, so after a limit cut it can leave a shard with room the
+    key as a whole does not have. Splitting the limit again over what each
+    shard consumes now (``partition_key_limit``, as a limit edit does) leaves
+    every shard's room at or below the key's, and the shares still sum to
+    the limit. Only a key whose every row already has a share: a strict key
+    never gains a first limit here.
+    """
+    if key is None or key.limit_microdollars is None or len(rows) < 2:
+        return set()
+    rooms = [None if row.cap is None else row.cap - row.consumed() for row in rows]
+    if not (any(r is not None and r < 0 for r in rooms) and any(r is not None and r > 0 for r in rooms)):
+        return set()
+    try:
+        expected = list(range(key_usage_shard_count(key)))
+    except ValueError:
+        expected = []
+    caps = [row.cap for row in rows]
+    include = {row.include_byok for row in rows}
+    if (
+        [row.shard for row in rows] != expected
+        or any(cap is None for cap in caps)
+        or sum(caps) != key.limit_microdollars  # type: ignore[arg-type]
+        or len(include) != 1
+    ):
+        logger.error("pool_budget.repartition_skipped key_hash=%s", key.hash)
+        return set()
+    shares = partition_key_limit(
+        key.limit_microdollars,
+        usage_parts=[row.usage for row in rows],
+        byok_usage_parts=[row.byok for row in rows],
+        reserved_parts=[row.reserved for row in rows],
+        include_byok=include.pop(),
+    )
+    changed = set()
+    for row, share in zip(rows, shares, strict=True):
+        if share != row.cap:
+            row.cap = share
+            changed.add(row.shard)
+    return changed
 
 
 def part_shards(budget: dict[str, Any]) -> list[int]:

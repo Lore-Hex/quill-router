@@ -479,6 +479,26 @@ def lock_key_row_statement(param_types: Any, key_hash: str, shard: int) -> DmlSt
     )
 
 
+def pool_key_share_statement(
+    param_types: Any, key_hash: str, shard: int, share: int,
+) -> DmlStatement:
+    """Set one key counter row's share of the key's lifetime limit, after a
+    Pool refund (``pool_budget.repartition``).
+
+    The rows were locked and read in the same transaction, and the new
+    shares, which sum to the key's limit, come from ``partition_key_limit``
+    over what they read. Only a row that already has a share is changed, so
+    no key (a strict key above all) gains a first limit here; a row whose
+    share was cleared matches nothing and the caller fails the transaction.
+    """
+    return (
+        "UPDATE tr_key_limit SET limit_micro=@share, updated_at=CURRENT_TIMESTAMP() "
+        "WHERE key_hash=@kh AND shard=@shard AND limit_micro IS NOT NULL",
+        {"kh": key_hash, "shard": int(shard), "share": int(share)},
+        {"kh": param_types.STRING, "shard": param_types.INT64, "share": param_types.INT64},
+    )
+
+
 def lock_credit_release_statement(
     param_types: Any, workspace_id: str, hold: int, *, shard: int,
 ) -> DmlStatement:

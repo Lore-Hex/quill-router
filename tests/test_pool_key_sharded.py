@@ -94,3 +94,57 @@ def test_a_refund_after_a_reshard_comes_back_off_every_shard() -> None:
     assert sum(row["month_usage"] for row in rows) == 100
     headroom = sum(max(0, row["limit_micro"] - row["usage"] - row["reserved"]) for row in rows)
     assert headroom == 900
+
+
+def test_a_refund_that_leaves_one_shard_over_its_share_splits_the_limit_again() -> None:
+    """Shard 0's excess after the cut is BYOK usage, which no refund takes
+    back; the refund that lands on shard 1 must not leave it room the key
+    does not have."""
+    store, database, key = _ready(2)
+    store.api_keys.update(key.hash, {"limit_microdollars": 1_000})
+    rows = database.typed[KEY_LIMIT_TABLE]
+    rows[(key.hash, 0)]["byok_usage"] = 400
+    ledger = StoreAuctionLedger(store)
+    event = hold_event_id(BOOK, "ord-byok")
+    assert ledger.hold(
+        workspace_id=key.workspace_id, amount_microdollars=450, event_id=event,
+        pool_key_hash=key.hash,
+    ) is HoldOutcome.ACCEPTED
+
+    store.api_keys.update(key.hash, {"limit_microdollars": 700})
+    ledger.settle_key(
+        workspace_id=key.workspace_id, key_hash=key.hash, hold_event_id=event,
+        hold_microdollars=450, actual_microdollars=300,
+    )
+    shares = [rows[(key.hash, s)]["limit_micro"] for s in (0, 1)]
+    consumed = [
+        rows[(key.hash, s)]["usage"] + rows[(key.hash, s)]["byok_usage"] + rows[(key.hash, s)]["reserved"]
+        for s in (0, 1)
+    ]
+    assert sum(shares) == 700 and sum(consumed) == 700
+    assert all(share - used <= 0 for share, used in zip(shares, consumed, strict=True))
+    assert _authorize(store, key, 50, "after-byok") == AuthorizeOutcome.KEY_LIMIT_EXCEEDED
+
+    # The limit is still the key's: raising it gives the room back (split
+    # over both shards, as a limit edit does).
+    store.api_keys.update(key.hash, {"limit_microdollars": 800})
+    assert _authorize(store, key, 50, "after-raise") == AuthorizeOutcome.ACCEPTED
+
+
+def test_a_deleted_keys_kept_rows_still_get_the_refund() -> None:
+    store, database, key = _ready(2)
+    store.api_keys.update(key.hash, {"limit_microdollars": 1_000})
+    ledger = StoreAuctionLedger(store)
+    event = hold_event_id(BOOK, "ord-deleted")
+    assert ledger.hold(
+        workspace_id=key.workspace_id, amount_microdollars=500, event_id=event,
+        pool_key_hash=key.hash,
+    ) is HoldOutcome.ACCEPTED
+    assert store.api_keys.delete(key.hash)
+    ledger.settle_key(
+        workspace_id=key.workspace_id, key_hash=key.hash, hold_event_id=event,
+        hold_microdollars=500, actual_microdollars=100,
+    )
+    rows = [database.typed[KEY_LIMIT_TABLE][(key.hash, s)] for s in (0, 1)]
+    assert sum(row["usage"] for row in rows) == 100
+    assert sum(row["day_usage"] for row in rows) == 100
