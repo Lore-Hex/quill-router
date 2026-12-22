@@ -75,6 +75,7 @@ from trusted_router.dashboard import (
     pool_providers_html,
     procurement_json,
     public_about_html,
+    public_app_profile_html,
     public_apps_html,
     public_baa_html,
     public_benchmark_report_html,
@@ -137,6 +138,7 @@ from trusted_router.domains import (
     status_hostname_for_domain,
     subdomain_signin_origin,
 )
+from trusted_router.encrypted_ai import directory as app_directory
 from trusted_router.encrypted_ai import directory_view
 from trusted_router.exchange_analytics import ExchangeEvent, accept_event
 from trusted_router.marketing_experiments import (
@@ -2069,9 +2071,35 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def apps() -> str:
         return public_apps_html(settings, apps=_apps_snapshot(settings))
 
+    @public_html_route("/apps/{slug}")
+    def app_profile(request: Request, slug: str) -> Response:
+        profile = app_directory().profiles.get(slug)
+        if profile is None:
+            return HTMLResponse(public_not_found_html(settings, request.url.path), status_code=404)
+        snapshot = (
+            _encrypted_ai_snapshot(settings) if profile.tier == "observed" or profile.confirmed else None
+        )
+        return HTMLResponse(public_app_profile_html(settings, profile, snapshot))
+
     @public_html_route("/encrypted-ai")
-    def encrypted_ai() -> str:
-        return public_encrypted_ai_html(settings, view=directory_view(_encrypted_ai_snapshot(settings)))
+    def encrypted_ai(request: Request) -> str:
+        return app_rankings(request)
+
+    @public_html_route("/encrypted-ai/models")
+    @public_html_route("/app-rankings")
+    @public_html_route("/app-rankings/models")
+    def app_rankings(request: Request) -> str:
+        path = request.url.path.rstrip("/")
+        return public_encrypted_ai_html(
+            settings,
+            view=directory_view(
+                _encrypted_ai_snapshot(settings),
+                all_privacy=path.startswith("/app-rankings"),
+                models_only=path.endswith("/models"),
+                window_name=request.query_params.get("window"),
+                category_filter=request.query_params.get("category"),
+            ),
+        )
 
     @public_html_route("/resources")
     def resources() -> str:
