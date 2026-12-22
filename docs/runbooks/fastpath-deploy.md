@@ -1663,12 +1663,26 @@ For each node, one at a time, the other serving:
 
 1. Mark it leaving and wait for its leases, as "For each node replaced"
    above: `sudo systemctl kill -s USR1 fastpath`, then `fastpathctl node
-   ADDRESS` exiting 0.
-2. Reset it:
+   ADDRESS` exiting 0, then the balancer saying `UNHEALTHY` of it
+   (`gcloud compute backend-services get-health tr-fastpath-edge-backend
+   --global --project=quill-cloud-proxy`) and 24 s more, the authorize
+   route's timeout.
+2. Stop it, and only then reset it:
 
    ```bash
+   sudo systemctl stop fastpath
    gcloud compute instances reset NODE --zone=ZONE --project=quill-cloud-proxy
    ```
+
+   The edge keeps the balancer's connections open while they are idle, and
+   a node that leaves closes none of them. A process that stops closes its
+   idle ones as it ends, and the balancer drops them. A reset closes
+   nothing: the balancer learns of each connection only when it sends a
+   call on it, once the node is healthy again, and that call fails at once
+   with 503 (`backend_connection_closed_before_data_sent_to_client` in its
+   request log). The gateway tries an authorize three times, but in the
+   roll of 2026-12-22, which reset without stopping, most calls to each
+   node failed so for about a minute after it came back.
 
    A reset is a hard reset: a change on the node's disk just before it,
    such as `systemctl disable fastpath`, may not survive it.
@@ -1682,7 +1696,8 @@ For each node, one at a time, the other serving:
    ```
 
 4. If the two differ, as they will while the unit starts at boot, mark it
-   leaving again, wait for `node` to exit 0, and restart it onto the
+   leaving again, wait for `node` to exit 0 and the balancer to say
+   `UNHEALTHY` of it and 24 s more, as in 1, and restart it onto the
    installed binary, then compare again:
 
    ```bash
