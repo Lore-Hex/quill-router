@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import html
 import logging
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -43,6 +44,11 @@ PASS_INTERVAL_SECONDS = 60 * 60
 # Thirty days of use, read two hours wider: one failed hour still sees what the
 # hour before it would have.
 _ROUTE_WINDOW = timedelta(days=30, hours=2)
+
+
+def pass_clock() -> float:
+    """The loop's monotonic clock for its hourly cadence; a test replaces it."""
+    return time.monotonic()
 _FAILOVER = (
     "Requests fail over automatically to remaining eligible routes when your "
     "provider and credential settings allow them."

@@ -678,17 +678,21 @@ def create_app(
 
             from trusted_router.services.retirement_notices import (
                 PASS_INTERVAL_SECONDS,
+                pass_clock,
                 run_retirement_notice_pass,
             )
 
             async def loop() -> None:
                 await _asyncio.sleep(_random.uniform(5, 30))  # noqa: S311
                 while True:
+                    # A fixed cadence: a pass's own time is part of its
+                    # interval, so a slow pass does not skip an hour.
+                    started = pass_clock()
                     try:
                         await _asyncio.to_thread(run_retirement_notice_pass, settings)
                     except Exception:
                         _logging.getLogger(__name__).exception("retirement notice pass failed")
-                    await _asyncio.sleep(PASS_INTERVAL_SECONDS)
+                    await _asyncio.sleep(max(0.0, PASS_INTERVAL_SECONDS - (pass_clock() - started)))
 
             _asyncio.create_task(loop())  # noqa: RUF006 - lifetime is the process
 

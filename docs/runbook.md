@@ -42,12 +42,16 @@ Index:
 `TR_RETIREMENT_NOTICES_MODE` defaults to `off` in application settings;
 production `scripts/deploy/rollout.sh` sets it to `preview`. The
 control/combined service runs an in-process loop: an initial pass after 5 to
-30 seconds, then every hour. No additional cron or public route is needed.
+30 seconds, then every hour on a fixed cadence (a slow pass does not skip an
+hour). No additional cron or public route is needed.
 Every instance runs that loop, so each pass claims the current UTC hour (per
 mode) before it reads analytics, and one instance discovers in each hour; a
 discovery still running when the next hour begins can overlap one more.
 Notices stop an hour before a cutover, so a workspace first seen in one hour
-is told in the next. Discovery reads 30 days of use plus two hours, so a failed
+is told in the next while that hour is before the notices stop; a workspace
+whose first use falls after the last discovery before they stop is not told.
+Discovery at every start would catch some of those, but that is what
+overloaded ClickHouse. Discovery reads 30 days of use plus two hours, so a failed
 hour leaves the next one to try again without losing the oldest use. In preview
 mode a pass after the day's preview was sent reads nothing. The claims below
 keep every notice and the daily preview to one
@@ -63,7 +67,7 @@ Customer notice claims are untouched. After Joseph reviews the preview,
 change the checked-in mode to `send` through the normal release workflow.
 
 The worker queries the existing operational ClickHouse activity table for
-each exact provider/model pair in `[run time - 30 days, run time)`. It considers
+each exact provider/model pair in `[run time - 30 days - 2 hours, run time)`. It considers
 cutovers between one hour and 45 days away, inclusive; past retirements never
 produce catch-up mail. It delivers one grouped message per eligible owner or
 admin per workspace. Deleted workspaces, foreign-plane shadows, unverified,

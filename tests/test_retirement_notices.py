@@ -328,6 +328,21 @@ def test_a_workspace_first_seen_after_a_discovery_is_found_the_next_hour(setup_n
     assert len(case.email.messages) == 1
 
 
+def test_the_last_discovery_before_notices_stop_tells_a_workspace_seen_since_the_one_before(setup_notice, monkeypatch):
+    case = setup_notice
+    # Cutover at 15:30, so notices stop at 14:30.
+    monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", (
+        replace(case.retirement, effective_at=NOW + timedelta(hours=3, minutes=30)),
+    ))
+    case.analytics.route_workspaces.side_effect = [[], [case.workspace.id]]
+    assert run(case, now=NOW + timedelta(hours=1, minutes=50)) == notices.RetirementNoticePassResult()
+    assert run(case, now=NOW + timedelta(hours=2, minutes=20)).sent == 1
+    assert len(case.email.messages) == 1
+    # Once notices stop, a pass reads nothing.
+    assert run(case, now=NOW + timedelta(hours=3, minutes=5)) == notices.RetirementNoticePassResult()
+    assert case.analytics.route_workspaces.call_count == 2
+
+
 def test_preview_reads_nothing_after_the_days_preview(setup_notice):
     case = setup_notice
     case.settings.retirement_notices_mode = "preview"
@@ -465,8 +480,19 @@ def test_worker_runs_at_startup_and_hourly(test_settings, monkeypatch):
     [startup] = [callback for callback in app.router.on_startup if callback.__name__ == "_start_retirement_notice_loop"]
     tasks = []
     sleeps = []
-    passes = Mock(side_effect=[RuntimeError("temporary failure"), None])
+    clock = [1000.0]
+    # A failed pass that took 20 s, then one that took longer than the hour.
+    outcomes = iter([(20.0, RuntimeError("temporary failure")), (4000.0, None)])
+
+    def run_pass(_settings):
+        took, error = next(outcomes)
+        clock[0] += took
+        if error is not None:
+            raise error
+
+    passes = Mock(side_effect=run_pass)
     monkeypatch.setattr(notices, "run_retirement_notice_pass", passes)
+    monkeypatch.setattr(notices, "pass_clock", lambda: clock[0])
     monkeypatch.setattr(asyncio, "create_task", tasks.append)
 
     async def sleep(seconds):
@@ -482,8 +508,10 @@ def test_worker_runs_at_startup_and_hourly(test_settings, monkeypatch):
     assert passes.call_count == 2
     assert 5 <= sleeps[0] <= 30
     # Notices stop an hour before a cutover and one instance discovers in each
-    # UTC hour for the fleet, so every instance passes hourly.
-    assert sleeps[1:] == [60 * 60, 60 * 60]
+    # UTC hour for the fleet, so every instance passes hourly, on a fixed
+    # cadence: a pass's time is part of its hour, and one longer than the hour
+    # is followed at once.
+    assert sleeps[1:] == [60 * 60 - 20, 0]
 
 
 def test_default_is_off_and_production_rollout_previews():
