@@ -1472,7 +1472,10 @@ asks the lease the same way, so it answers finished, not `intent_durable`, for a
 settle that won.
 
 Step 7 measures how soon a record is ready to write, and step 8's first
-size, a tenth (§8), how soon it is written. Neither goes on unless 99% are under 30
+size, a tenth (§8), how soon a marked settle's pack has its work done
+(`work_done_at`, which waits for every winner of the pack, so a late winner
+makes its pack's settles late too; the comparer in
+`fastpath/internal/auditor/compare.go` times each from its publish). Neither goes on unless 99% are under 30
 seconds. Past two minutes pages.
 
 ## 5. Stage B: Go answers

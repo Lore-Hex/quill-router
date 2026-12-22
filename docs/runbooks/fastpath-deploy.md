@@ -1797,8 +1797,7 @@ machines are removed, each machine by a change of its own; after each removal
 `fastpathctl closed ADDRESS` exits 0 again, and ten minutes after the last one
 the table is read whole again. It is read whole once more before the first
 workspace is marked after a hand-over: a process that stays can keep a settle
-of a pack that a node which went finished, and tell of it to nobody. That read
-is still owed for the hand-over of December 2026.
+of a pack that a node which went finished, and tell of it to nobody.
 
 **Marks wait for every auditor to have the flag.** A node without it finishes a
 marked settle's pack without its settlement rows (it still publishes the
