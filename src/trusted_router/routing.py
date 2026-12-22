@@ -55,6 +55,7 @@ from trusted_router.errors import api_error
 from trusted_router.image_generation import IMAGE_MODEL_ID_SET
 from trusted_router.model_aliases import canonical_router_model_id, names_router_model
 from trusted_router.model_ranking import workload_ranks
+from trusted_router.provider_contracts import PEANUT_ID
 from trusted_router.provider_ranking import measured_provider_rank
 from trusted_router.routing_state import Thresholds, parse_thresholds
 from trusted_router.speech import SPEECH_MODELS
@@ -1340,6 +1341,8 @@ def _requested_model_ids(
             return
         stripped, ovr = _strip_variant_suffix(raw)
         stripped = resolve_model_alias(stripped)
+        if stripped == PEANUT_ID and (body.get("model") != PEANUT_ID or body.get("models")):
+            raise api_error(400, "Peanut requires a single exact model", ErrorType.BAD_REQUEST)
         if stripped in META_MODEL_IDS:
             overrides["usage"] = "Credits"
         if stripped == GREEN_MODEL_ID:
