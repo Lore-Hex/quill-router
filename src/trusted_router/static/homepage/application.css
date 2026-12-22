@@ -383,7 +383,9 @@ footer{background:var(--tr-color-surface-bg-deep);border-top:1px solid var(--tr-
 
 /* Verify section: one line icon beside each heading. */
 .proof-point h3{display:flex;align-items:flex-start;gap:12px}
-.proof-point h3 .proof-icon{flex:none;width:22px;height:22px;margin-top:.15em;color:var(--tr-color-accent-base)}
+.proof-point h3 .proof-icon{flex:none;width:22px;height:22px;margin-top:.15em;color:inherit}
+/* Purple stays on the links; icons match their heading and the check marks are quiet. */
+.verify-section .proof-checklist li::before{color:var(--tr-color-text-secondary)}
 
 /* Desktop: "Browse all models" starts where the Routes column starts. */
 @media(min-width:1024px){.trc .fl{position:relative}.trc .fl .catalog-actions{position:absolute;left:calc(78% - 388px);margin:0}}
