@@ -749,10 +749,12 @@ for an order held as `key-hold:` (trigger
 `auction_ledger_outbox_release_names_its_hold`), so a book that predates key
 holds fails to cancel or expire a keyed order rather than write a release a
 predating worker would apply without the key side. Releases do not run the
-schema job, so until it has installed that trigger a book with the setting
-on still holds every order against the workspace only and logs
+schema job, so while that trigger is not installed and firing for ordinary
+sessions (checked in each keyed order's transaction), a book with the
+setting on holds every order against the workspace only and logs
 `auction_book.key_holds_waiting_for_schema`, and the control plane refuses
 keys with limits as if the setting were off (`AuctionBook.key_holds_ready`).
+The trigger must stay enabled while keyed orders are open.
 The setting goes on only
 once every process that runs the book or applies ledger instructions (each
 control plane instance as well as the worker) knows the names. Before rolling
@@ -787,22 +789,28 @@ is open and every keyed release is applied.
   no shard gains headroom the key as a whole does not have. A shard over its
   share because of an open request's hold or BYOK usage keeps that excess,
   which no refund can take; when the refund leaves such a shard beside one
-  with room, the same transaction moves room between the shares
-  (`pool_budget.repartition`; only rows that already have a share, so no
-  key gains a first limit). Room only moves from a shard that has it, never
-  below what that shard consumes: when the key has room it is split evenly
-  over what each shard consumes (`partition_key_limit`, as a limit edit
-  does); when the key is over its limit, the shards with room give all of
-  it to those over their share and every shard ends with none. The excess
-  stays on the shard of the open request that holds it, so when that
-  request ends below its hold, its refund opens only room the key has, as
-  it would had no Pool order been involved. Spanner keeps a deleted key's rows
+  with room, the same transaction splits the key's lifetime limit over the
+  shards again (`pool_budget.repartition`; only rows that already have a
+  share, so no key gains a first limit). When the key has room, each share
+  is what its shard consumes plus an even part of that room
+  (`partition_key_limit`, as a limit edit does). When it is over its limit,
+  each share is what its shard has spent for good (usage, and BYOK usage
+  when it counts), and the room the limit leaves beyond that goes to the
+  shards whose open requests hold the most, never more than they hold: no
+  shard has room, and once those requests end unfilled the key has exactly
+  the room its limit leaves. A split made once cannot fit every way the
+  open requests may end (some charged in full, some not at all); that
+  approximation is the one every key spread over shards has after a limit
+  cut. Spanner keeps a deleted key's rows
   for settlements in flight, so there the refund still reaches them: with
   the key gone, every shard a key may have is read, since a reshard may
   have changed the count after the order was booked. Off each window
   it comes back only while that window still starts where the order was
   booked; a later period never gets credit for it, and no window start moves
-  back. What no shard can take is logged (`pool_budget.refund_short`) and
+  back. Once the period has ended on the shard the order was booked to (a
+  faster clock rolled it), its usage for that period went with it, and
+  nothing comes back off another shard still in that period: what that
+  shard counts is other requests' usage. What no shard can take is logged (`pool_budget.refund_short`) and
   the key keeps it as usage. A close that fails leaves the release
   instruction pending, and the next pass repeats it; the release credit is
   once-only. A marker that does not add up (its parts must sum to the
