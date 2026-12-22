@@ -51,7 +51,8 @@ import json,sys
 runs=[run for run in json.load(sys.stdin) if run.get("event") in ("push", "workflow_dispatch")]
 unfinished=("requested", "queued", "pending", "waiting", "in_progress")
 while (runs and runs[0].get("headSha")==sys.argv[1] and runs[0].get("status") in unfinished
-       and type(runs[0].get("attempt")) is int and runs[0]["attempt"]==1 and runs[0].get("conclusion") in (None, "")):
+       and type(runs[0].get("attempt")) is int and runs[0]["attempt"]==1
+       and "conclusion" in runs[0] and runs[0]["conclusion"] in (None, "")):
     runs.pop(0)
 assert runs and runs[0]["headSha"]==sys.argv[1]
 assert runs[0]["status"]=="completed" and runs[0]["conclusion"]=="success"

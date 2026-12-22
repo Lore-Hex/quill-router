@@ -256,6 +256,7 @@ CI_RERUNS = {
     "ci_no_status": [{k: v for k, v in _RUNNING.items() if k != "status"}],
     "ci_running_with_conclusion": [{**_RUNNING, "conclusion": "failure"}],
     "ci_running_conclusion_false": [{**_RUNNING, "conclusion": False}],
+    "ci_running_no_conclusion": [{k: v for k, v in _RUNNING.items() if k != "conclusion"}],
     "ci_running_other_commit": [{**_RUNNING, "headSha": "b" * 40}],
 }
 CI_DEPLOYS = {"ci_rerun", "ci_redispatched_green"}
@@ -288,9 +289,14 @@ def _newest_run_is_green(listing: list[dict], sha: str = "a" * 40) -> bool:
 
 def test_the_ci_check_differs_only_by_passing_over_first_attempts_still_running():
     running = {"headSha": "a" * 40, "status": "in_progress", "conclusion": None, "event": "workflow_dispatch", "attempt": 1}
+    set_aside = [
+        running, {**running, "event": "push"}, {**running, "conclusion": ""},
+        *({**running, "status": status} for status in ("requested", "queued", "pending", "waiting")),
+    ]
     rows = [
-        running, {**running, "status": "queued"}, {**running, "event": "push"},
+        *set_aside,
         {**running, "attempt": 2}, {**running, "attempt": True}, {**running, "conclusion": "failure"},
+        {**running, "conclusion": False}, {k: v for k, v in running.items() if k != "conclusion"},
         {**running, "headSha": "b" * 40}, {k: v for k, v in running.items() if k != "status"},
         {**running, "status": "completed", "conclusion": "success"},
         {**running, "status": "completed", "conclusion": "failure", "event": "push"},
@@ -299,8 +305,8 @@ def test_the_ci_check_differs_only_by_passing_over_first_attempts_still_running(
         {**running, "status": "completed", "conclusion": "success", "event": "pull_request"},
     ]
     def first_attempt_running(run: dict) -> bool:
-        # The first three rows, by identity: attempt True equals 1 in Python.
-        return any(run is row for row in rows[:3])
+        # By identity: attempt True equals 1, and False equals 0, in Python.
+        return any(run is row for row in set_aside)
     for size in range(4):
         for listing in itertools.product(rows, repeat=size):
             runs = [run for run in listing if run.get("event") in ("push", "workflow_dispatch")]
