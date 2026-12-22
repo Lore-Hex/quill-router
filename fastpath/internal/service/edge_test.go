@@ -906,10 +906,11 @@ func TestAProcessStopsWhileTheDecideShadowFollowsARequest(t *testing.T) {
 }
 
 type servicePipeListener struct {
-	addr   net.Addr
-	conns  chan net.Conn
-	closed chan struct{}
-	once   sync.Once
+	addr    net.Addr
+	conns   chan net.Conn
+	closed  chan struct{}
+	once    sync.Once
+	accepts atomic.Int64
 }
 
 func newServicePipeListener(port int) *servicePipeListener {
@@ -921,6 +922,7 @@ func newServicePipeListener(port int) *servicePipeListener {
 }
 
 func (l *servicePipeListener) Accept() (net.Conn, error) {
+	l.accepts.Add(1)
 	select {
 	case c := <-l.conns:
 		return c, nil
@@ -2571,21 +2573,36 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 				clockMu.Unlock()
 			}
 
-			inStartWrite := make(chan struct{})
-			var blockOnce sync.Once
-			releaseStart := make(chan struct{})
-			unblockStart := sync.OnceFunc(func() { close(releaseStart) })
-			defer unblockStart()
+			prefixes := []string{authTotalPrefix, settleTotalPrefix, hbTotalPrefix}
+			entered := make([]chan struct{}, len(prefixes))
+			release := make([]chan struct{}, len(prefixes))
+			unblock := make([]func(), len(prefixes))
+			blockOnce := make([]sync.Once, len(prefixes))
+			for i := range prefixes {
+				entered[i] = make(chan struct{})
+				release[i] = make(chan struct{})
+				ch := release[i]
+				unblock[i] = sync.OnceFunc(func() { close(ch) })
+			}
+			unblockAll := func() {
+				for _, fn := range unblock {
+					fn()
+				}
+			}
+			defer unblockAll()
 
 			var logMu sync.Mutex
 			var lines []string
 			logf := func(format string, args ...any) {
 				line := fmt.Sprintf(format, args...)
-				if strings.HasPrefix(line, authTotalPrefix) && strings.Contains(line, " last=0 ") {
-					blockOnce.Do(func() {
-						close(inStartWrite)
-						<-releaseStart
-					})
+				for i, prefix := range prefixes {
+					if strings.HasPrefix(line, prefix) && strings.Contains(line, " last=0 ") {
+						blockOnce[i].Do(func() {
+							close(entered[i])
+							<-release[i]
+						})
+						break
+					}
 				}
 				logMu.Lock()
 				lines = append(lines, line)
@@ -2645,25 +2662,28 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 				})
 			}()
 			t.Cleanup(func() {
-				unblockStart()
+				unblockAll()
 				cancel()
+				_ = edgeLn.Close()
 				<-done
 			})
 
 			p := <-started
 			<-p.armed
 			e := <-made
-			<-inStartWrite
+			<-entered[0]
 
 			// Queue a settle request on edgeLn while the start lines are still
-			// blocked. The server must not accept it until the start lines have
-			// finished writing.
+			// blocked. Release each timer's start write one by one and verify
+			// the server does not accept or serve until the last is written.
 			clientTr := &http.Transport{DisableCompression: true, DialContext: edgeLn.dial}
 			t.Cleanup(clientTr.CloseIdleConnections)
 			client := &http.Client{Transport: clientTr}
 			settleStatus := make(chan int, 1)
 			settleErr := make(chan error, 1)
+			reqDone := make(chan struct{})
 			go func() {
+				defer close(reqDone)
 				req, err := http.NewRequest(http.MethodPost, "http://"+edgeLn.Addr().String()+"/internal/gateway/settle",
 					strings.NewReader(`{}`))
 				if err != nil {
@@ -2680,21 +2700,32 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 				_ = resp.Body.Close()
 				settleStatus <- resp.StatusCode
 			}()
+			t.Cleanup(func() {
+				_ = edgeLn.Close()
+				<-reqDone
+			})
 
-			synctest.Wait()
-			select {
-			case code := <-settleStatus:
-				t.Fatalf("queued settle completed with status %d while start write was still blocked", code)
-			case err := <-settleErr:
-				t.Fatalf("queued settle errored while start write was still blocked: %v", err)
-			default:
+			for i, prefix := range prefixes {
+				<-entered[i]
+				synctest.Wait()
+				if n := edgeLn.accepts.Load(); n != 0 {
+					t.Fatalf("edge listener accepted %d times while %q start write was still blocked", n, prefix)
+				}
+				select {
+				case code := <-settleStatus:
+					t.Fatalf("queued settle completed with status %d while %q start write was still blocked", code, prefix)
+				case err := <-settleErr:
+					t.Fatalf("queued settle errored while %q start write was still blocked: %v", prefix, err)
+				default:
+				}
+				if c := e.SettlePassCounts(); c.Passes != 0 {
+					t.Fatalf("settle pass ran while %q start write was still blocked: %+v", prefix, c)
+				}
+				if i == len(prefixes)-1 {
+					setClock(time.UnixMilli(1_788_307_141_000).UTC())
+				}
+				unblock[i]()
 			}
-			if c := e.SettlePassCounts(); c.Passes != 0 {
-				t.Fatalf("settle pass ran before start lines finished: %+v", c)
-			}
-
-			setClock(time.UnixMilli(1_788_307_141_000).UTC())
-			unblockStart()
 
 			select {
 			case code := <-settleStatus:
@@ -2704,6 +2735,7 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 			case err := <-settleErr:
 				t.Fatalf("queued settle error: %v", err)
 			}
+			<-reqDone
 
 			setClock(time.UnixMilli(1_788_307_142_000).UTC())
 			cancel()
@@ -2712,7 +2744,7 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 				t.Fatalf("service lifecycle error = %v, want nil", runErr)
 			}
 
-			for _, prefix := range []string{authTotalPrefix, settleTotalPrefix, hbTotalPrefix} {
+			for _, prefix := range prefixes {
 				got := linesWith(prefix)
 				if len(got) != 2 {
 					t.Fatalf("%q lines = %v, want start and final lines", prefix, got)
@@ -2774,6 +2806,38 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 				return oldNew(c)
 			}
 
+			// Queue a settle request before lifecycle starts so any Accept
+			// call on edgeLn is observed.
+			clientTr := &http.Transport{DisableCompression: true, DialContext: edgeLn.dial}
+			t.Cleanup(clientTr.CloseIdleConnections)
+			client := &http.Client{Transport: clientTr}
+			settleStatus := make(chan int, 1)
+			settleErr := make(chan error, 1)
+			reqDone := make(chan struct{})
+			go func() {
+				defer close(reqDone)
+				req, err := http.NewRequest(http.MethodPost, "http://"+edgeLn.Addr().String()+"/internal/gateway/settle",
+					strings.NewReader(`{}`))
+				if err != nil {
+					settleErr <- err
+					return
+				}
+				req.Header.Set(edge.TokenHeader, "token-1")
+				resp, err := client.Do(req)
+				if err != nil {
+					settleErr <- err
+					return
+				}
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				settleStatus <- resp.StatusCode
+			}()
+			t.Cleanup(func() {
+				_ = edgeLn.Close()
+				<-reqDone
+			})
+			synctest.Wait()
+
 			// Cancel the lifecycle context before p.edge starts its workers.
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
@@ -2786,6 +2850,18 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 			if err != nil {
 				t.Fatalf("cancelled lifecycle error = %v, want nil", err)
 			}
+			<-reqDone
+			if n := edgeLn.accepts.Load(); n != 0 {
+				t.Fatalf("edge listener accepted %d times on early cancel, want 0", n)
+			}
+			select {
+			case code := <-settleStatus:
+				t.Fatalf("queued settle was served with status %d on early cancel", code)
+			case reqErr := <-settleErr:
+				if !errors.Is(reqErr, net.ErrClosed) {
+					t.Fatalf("queued settle error = %v, want net.ErrClosed", reqErr)
+				}
+			}
 
 			for _, prefix := range []string{authTotalPrefix, settleTotalPrefix, hbTotalPrefix} {
 				got := linesWith(prefix)
@@ -2797,6 +2873,188 @@ func TestServiceEdgeWritesAllZeroStartLinesBeforeServingAndOnEarlyCancel(t *test
 				}
 				if !strings.Contains(got[1], "started_ms=1788307140000 last=1 at_ms=1788307140000 totals="+zeroTotals) {
 					t.Fatalf("%q final line on early cancel = %s, want all-zero last=1 line", prefix, got[1])
+				}
+			}
+		})
+	})
+
+	t.Run("cancelled_during_handoff_before_start_lines_finish_never_accepts", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			startedAt := time.UnixMilli(1_788_307_140_000).UTC()
+			inStartWrite := make(chan struct{})
+			var blockOnce sync.Once
+			releaseStart := make(chan struct{})
+			unblockStart := sync.OnceFunc(func() { close(releaseStart) })
+			defer unblockStart()
+
+			inHandoff := make(chan struct{})
+			releaseHandoff := make(chan struct{})
+			unblockHandoff := sync.OnceFunc(func() { close(releaseHandoff) })
+			defer unblockHandoff()
+
+			var logMu sync.Mutex
+			var lines []string
+			logf := func(format string, args ...any) {
+				line := fmt.Sprintf(format, args...)
+				if strings.HasPrefix(line, authTotalPrefix) && strings.Contains(line, " last=0 ") {
+					blockOnce.Do(func() {
+						close(inStartWrite)
+						<-releaseStart
+					})
+				}
+				logMu.Lock()
+				lines = append(lines, line)
+				logMu.Unlock()
+			}
+			linesWith := func(prefix string) []string {
+				logMu.Lock()
+				defer logMu.Unlock()
+				var out []string
+				for _, l := range lines {
+					if strings.HasPrefix(l, prefix) {
+						out = append(out, l)
+					}
+				}
+				return out
+			}
+
+			edgeLn := newServicePipeListener(19133)
+			cfg := Defaults()
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: "http://python.internal",
+				Token:    "token-1",
+			}
+			cfg.edgeClock = func() time.Time { return startedAt }
+			cfg.edgeDial = func(context.Context, string, string) (net.Conn, error) {
+				return nil, errors.New("connection refused")
+			}
+			made := make(chan *edge.Edge, 1)
+			cfg.edgeMade = func(e *edge.Edge) { made <- e }
+
+			oldNew := newEdge
+			t.Cleanup(func() { newEdge = oldNew })
+			newEdge = func(c edge.Config) (*edge.Edge, error) {
+				if c.Settles != nil || c.Heartbeats != nil {
+					return nil, errors.New("expected nil Settles and Heartbeats configs")
+				}
+				c.Logf = logf
+				return oldNew(c)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			started := make(chan *parts, 1)
+			done := make(chan struct{})
+			var runErr error
+			go func() {
+				defer close(done)
+				runErr = lifecycle(ctx, func(p *parts) {
+					p.failStop = FailStop
+					if err := p.edge(cfg, &store.Store{}); err != nil {
+						p.startFailed(ctx, err)
+					}
+					p.whenLeaving(func() {
+						close(inHandoff)
+						<-releaseHandoff
+					})
+					started <- p
+				})
+			}()
+			t.Cleanup(func() {
+				unblockStart()
+				unblockHandoff()
+				cancel()
+				_ = edgeLn.Close()
+				<-done
+			})
+
+			p := <-started
+			<-p.armed
+			e := <-made
+			<-inStartWrite
+
+			// Queue a settle request while the start write is blocked.
+			clientTr := &http.Transport{DisableCompression: true, DialContext: edgeLn.dial}
+			t.Cleanup(clientTr.CloseIdleConnections)
+			client := &http.Client{Transport: clientTr}
+			settleStatus := make(chan int, 1)
+			settleErr := make(chan error, 1)
+			reqDone := make(chan struct{})
+			go func() {
+				defer close(reqDone)
+				req, err := http.NewRequest(http.MethodPost, "http://"+edgeLn.Addr().String()+"/internal/gateway/settle",
+					strings.NewReader(`{}`))
+				if err != nil {
+					settleErr <- err
+					return
+				}
+				req.Header.Set(edge.TokenHeader, "token-1")
+				resp, err := client.Do(req)
+				if err != nil {
+					settleErr <- err
+					return
+				}
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				settleStatus <- resp.StatusCode
+			}()
+			t.Cleanup(func() {
+				_ = edgeLn.Close()
+				<-reqDone
+			})
+			synctest.Wait()
+
+			// Cancel lifecycle's caller and wait until leaving handoff holds
+			// p.ctx live while p.caller is already done.
+			cancel()
+			<-inHandoff
+			if p.caller.Err() == nil {
+				t.Fatal("lifecycle caller context is still live during handoff")
+			}
+			if p.ctx.Err() != nil {
+				t.Fatalf("parts context ended before handoff finished: %v", p.ctx.Err())
+			}
+
+			// Release the blocked start write during handoff. The edge must not
+			// call Serve or accept the queued settle.
+			unblockStart()
+			synctest.Wait()
+			if n := edgeLn.accepts.Load(); n != 0 {
+				t.Fatalf("edge listener accepted %d times after caller cancellation during handoff, want 0", n)
+			}
+			select {
+			case code := <-settleStatus:
+				t.Fatalf("queued settle was served with status %d after caller cancellation during handoff", code)
+			case reqErr := <-settleErr:
+				if !errors.Is(reqErr, net.ErrClosed) {
+					t.Fatalf("queued settle error = %v, want net.ErrClosed", reqErr)
+				}
+			}
+			<-reqDone
+			if c := e.SettlePassCounts(); c.Passes != 0 {
+				t.Fatalf("settle pass ran after caller cancellation during handoff: %+v", c)
+			}
+
+			unblockHandoff()
+			<-done
+			if runErr != nil {
+				t.Fatalf("service lifecycle error = %v, want nil", runErr)
+			}
+			if n := edgeLn.accepts.Load(); n != 0 {
+				t.Fatalf("edge listener accepted %d times in total, want 0", n)
+			}
+
+			for _, prefix := range []string{authTotalPrefix, settleTotalPrefix, hbTotalPrefix} {
+				got := linesWith(prefix)
+				if len(got) != 2 {
+					t.Fatalf("%q lines = %v, want start and final lines", prefix, got)
+				}
+				if !strings.Contains(got[0], "started_ms=1788307140000 last=0 at_ms=1788307140000 totals="+zeroTotals) {
+					t.Fatalf("%q start line = %s, want all-zero start line", prefix, got[0])
+				}
+				if !strings.Contains(got[1], "started_ms=1788307140000 last=1 at_ms=1788307140000 totals="+zeroTotals) {
+					t.Fatalf("%q final line = %s, want all-zero last=1 line", prefix, got[1])
 				}
 			}
 		})

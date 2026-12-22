@@ -2757,6 +2757,10 @@ func TestProxyRefusalBeforeRoundTripIsNotCounted(t *testing.T) {
 					t.Fatalf("%s status = %d, want 502", tc.path, resp.StatusCode)
 				}
 				if resp.Close || strings.EqualFold(resp.Header.Get("Connection"), "close") {
+					t.Fatalf("%s dial failure set Connection: close (close=%v headers=%v)",
+						tc.path, resp.Close, resp.Header)
+				}
+				if resp.Close || strings.EqualFold(resp.Header.Get("Connection"), "close") {
 					t.Fatalf("%s local proxy refusal set Connection: close (close=%v headers=%v)",
 						tc.path, resp.Close, resp.Header)
 				}
@@ -2829,6 +2833,10 @@ func TestProxyRefusalBeforeRoundTripIsNotCounted(t *testing.T) {
 				_ = resp.Body.Close()
 				if resp.StatusCode != http.StatusBadGateway {
 					t.Fatalf("%s status = %d, want 502", tc.path, resp.StatusCode)
+				}
+				if resp.Close || strings.EqualFold(resp.Header.Get("Connection"), "close") {
+					t.Fatalf("%s dial failure set Connection: close (close=%v headers=%v)",
+						tc.path, resp.Close, resp.Header)
 				}
 			}
 			synctest.Wait()
@@ -7239,8 +7247,9 @@ func (w *failWriteResponse) WriteHeader(code int) { w.code = code }
 func (w *failWriteResponse) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
 
 type failFlushResponse struct {
-	header http.Header
-	code   int
+	header  http.Header
+	code    int
+	flushes int
 }
 
 func (w *failFlushResponse) Header() http.Header {
@@ -7254,7 +7263,10 @@ func (w *failFlushResponse) WriteHeader(code int) { w.code = code }
 
 func (w *failFlushResponse) Write(p []byte) (int, error) { return len(p), nil }
 
-func (w *failFlushResponse) FlushError() error { return errors.New("broken pipe") }
+func (w *failFlushResponse) FlushError() error {
+	w.flushes++
+	return errors.New("broken pipe")
+}
 
 type plainResponse struct {
 	header http.Header
@@ -7471,6 +7483,113 @@ func TestFailedCallerWriteCountsCallerGoneNotCut(t *testing.T) {
 			}
 		})
 	})
+
+	for _, spec := range timers {
+		t.Run(spec.name+"/complete_single_chunk_flush_error_counts_aborted_not_cut", func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				upstream, upPipe := newPipeServer(10480, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.ReadAll(r.Body)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"ok":true}`))
+				}))
+				t.Cleanup(upstream.Close)
+				target, err := url.Parse(upstream.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tr := NewTransport(upPipe.dial)
+				t.Cleanup(tr.CloseIdleConnections)
+
+				logs := &logLines{}
+				e, err := New(Config{
+					Token:     token,
+					Upstream:  target,
+					Boots:     &boots{},
+					Transport: tr,
+					Logf:      logs.logf,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(e.FlushPasses)
+				spec.timer(e).slow = -1
+
+				reqCtx := context.WithValue(context.Background(), http.ServerContextKey, &http.Server{})
+				req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+spec.path, http.NoBody).WithContext(reqCtx)
+				req.Header.Set(TokenHeader, token)
+
+				rw := &failFlushResponse{}
+				e.ServeHTTP(rw, req)
+				if rw.flushes < 1 {
+					t.Fatalf("flush calls = %d, want >= 1", rw.flushes)
+				}
+				if req.Context().Err() != nil {
+					t.Fatalf("request context unexpectedly cancelled: %v", req.Context().Err())
+				}
+				synctest.Wait()
+				e.FlushPasses()
+
+				c := spec.counts(e)
+				if c.Passes != 1 || c.Aborted != 1 || c.Cut != 0 || c.Status["200"] != 1 {
+					t.Fatalf("counts = %+v, want passes=1 aborted=1 cut=0 status[200]=1", c)
+				}
+				slowLines := logs.with(spec.slowPrefix)
+				if len(slowLines) != 1 || fields(t, slowLines[0])["status"] != "200" ||
+					fields(t, slowLines[0])["aborted"] != "true" || fields(t, slowLines[0])["cut"] != "false" {
+					t.Fatalf("slow lines = %v, want status=200 aborted=true cut=false", slowLines)
+				}
+				totals := logs.with(spec.totalPrefix)
+				if len(totals) != 2 || !strings.Contains(totals[1], `"passes":1,"aborted":1,"cut":0,`) ||
+					!strings.Contains(totals[1], `"status":{"200":1}}`) {
+					t.Fatalf("totals = %v, want passes=1 aborted=1 cut=0 status 200=1", totals)
+				}
+			})
+		})
+	}
+
+	t.Run("complete_single_chunk_unsupported_flush_is_not_aborted", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			upstream, upPipe := newPipeServer(10481, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}))
+			t.Cleanup(upstream.Close)
+			target, err := url.Parse(upstream.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr := NewTransport(upPipe.dial)
+			t.Cleanup(tr.CloseIdleConnections)
+
+			e, err := New(Config{
+				Token:     token,
+				Upstream:  target,
+				Boots:     &boots{},
+				Transport: tr,
+				Logf:      func(string, ...any) {},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(e.FlushPasses)
+
+			reqCtx := context.WithValue(context.Background(), http.ServerContextKey, &http.Server{})
+			req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+settlePath, http.NoBody).WithContext(reqCtx)
+			req.Header.Set(TokenHeader, token)
+
+			e.ServeHTTP(&plainResponse{}, req)
+			synctest.Wait()
+			e.FlushPasses()
+
+			c := e.SettlePassCounts()
+			if c.Passes != 1 || c.Aborted != 0 || c.Cut != 0 || c.Status["200"] != 1 {
+				t.Fatalf("counts = %+v, want passes=1 aborted=0 cut=0 status[200]=1", c)
+			}
+		})
+	})
 }
 
 func TestTransportPanicBeforeHeadersCountsNoneNotAborted(t *testing.T) {
@@ -7679,6 +7798,217 @@ func TestLocalProxyRefusalPreservesKeepAlive(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRefusedDialPreservesKeepAlive(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		path   string
+		body   string
+		counts func(*Edge) PassCounts
+	}{
+		{"settle", settlePath, `{}`, (*Edge).SettlePassCounts},
+		{"authorize", authorizePath, authorizeBody, (*Edge).PassCounts},
+		{"heartbeat", heartbeatPath, `{}`, (*Edge).HeartbeatPassCounts},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				upstream, upPipe := newPipeServer(10478, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.ReadAll(r.Body)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"ok":true}`))
+				}))
+				t.Cleanup(upstream.Close)
+				target, err := url.Parse(upstream.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var failDial atomic.Bool
+				var entered atomic.Int32
+				baseTr := NewTransport(func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if failDial.Load() {
+						return nil, errors.New("connection refused")
+					}
+					return upPipe.dial(ctx, network, addr)
+				})
+				t.Cleanup(baseTr.CloseIdleConnections)
+
+				e, err := New(Config{
+					Token:    token,
+					Upstream: target,
+					Boots:    &boots{},
+					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						entered.Add(1)
+						return baseTr.RoundTrip(r)
+					}),
+					Logf: func(string, ...any) {},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(e.FlushPasses)
+
+				srv, edgePipe := newPipeServer(10479, false, nil, e)
+				t.Cleanup(srv.Close)
+
+				rawConn, err := edgePipe.dial(context.Background(), "tcp", edgePipe.Addr().String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rawConn.Close()
+				br := bufio.NewReader(rawConn)
+
+				// Request 1 enters RoundTrip and hits a refused upstream dial
+				// before the transport ever reads the request body. The edge
+				// must not set Connection: close, so Go drains the small body
+				// and reuses the HTTP/1.1 connection.
+				failDial.Store(true)
+				req := fmt.Sprintf(
+					"POST %s HTTP/1.1\r\nHost: edge.internal\r\n%s: %s\r\nContent-Length: %d\r\n\r\n%s",
+					tc.path, TokenHeader, token, len(tc.body), tc.body,
+				)
+				if _, err := io.WriteString(rawConn, req); err != nil {
+					t.Fatal(err)
+				}
+				resp1, err := http.ReadResponse(br, nil)
+				if err != nil {
+					t.Fatalf("read refused-dial response: %v", err)
+				}
+				_, _ = io.ReadAll(resp1.Body)
+				_ = resp1.Body.Close()
+				if resp1.StatusCode != http.StatusBadGateway {
+					t.Fatalf("refused-dial status = %d, want 502", resp1.StatusCode)
+				}
+				if resp1.Close || strings.EqualFold(resp1.Header.Get("Connection"), "close") {
+					t.Fatalf("refused dial set Connection: close (close=%v headers=%v)", resp1.Close, resp1.Header)
+				}
+				synctest.Wait()
+				if entered.Load() != 1 {
+					t.Fatalf("RoundTrip entered %d times on refused dial, want 1", entered.Load())
+				}
+				if c := tc.counts(e); c.Passes != 1 || c.Aborted != 0 || c.Cut != 1 || c.Status["none"] != 1 {
+					t.Fatalf("counts after refused dial = %+v, want passes=1 aborted=0 cut=1 status[none]=1", c)
+				}
+
+				// Request 2 reuses the exact same HTTP/1.1 connection once
+				// upstream accepts connections again.
+				failDial.Store(false)
+				if _, err := io.WriteString(rawConn, req); err != nil {
+					t.Fatalf("write second request on reused conn: %v", err)
+				}
+				resp2, err := http.ReadResponse(br, nil)
+				if err != nil {
+					t.Fatalf("read second response on reused conn: %v", err)
+				}
+				_, _ = io.ReadAll(resp2.Body)
+				_ = resp2.Body.Close()
+				if resp2.StatusCode != http.StatusOK || resp2.Close ||
+					strings.EqualFold(resp2.Header.Get("Connection"), "close") {
+					t.Fatalf("second request on reused conn: status=%d close=%v headers=%v",
+						resp2.StatusCode, resp2.Close, resp2.Header)
+				}
+				synctest.Wait()
+				if entered.Load() != 2 {
+					t.Fatalf("RoundTrip entered %d times after second request, want 2", entered.Load())
+				}
+				if c := tc.counts(e); c.Passes != 2 || c.Aborted != 0 || c.Cut != 1 ||
+					c.Status["none"] != 1 || c.Status["200"] != 1 {
+					t.Fatalf("counts after second request = %+v, want passes=2 cut=1 status[none]=1 status[200]=1", c)
+				}
+			})
+		})
+	}
+
+	t.Run("answer_before_body_read_preserves_keep_alive", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			upstream, upPipe := newPipeServer(10482, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			}))
+			t.Cleanup(upstream.Close)
+			target, err := url.Parse(upstream.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var earlyAnswer atomic.Bool
+			baseTr := NewTransport(upPipe.dial)
+			t.Cleanup(baseTr.CloseIdleConnections)
+
+			e, err := New(Config{
+				Token:    token,
+				Upstream: target,
+				Boots:    &boots{},
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if earlyAnswer.Load() {
+						body := `{"error":"busy"}`
+						return &http.Response{
+							StatusCode:    http.StatusServiceUnavailable,
+							ProtoMajor:    1,
+							ProtoMinor:    1,
+							Header:        http.Header{"Content-Type": []string{"application/json"}},
+							ContentLength: int64(len(body)),
+							Body:          io.NopCloser(strings.NewReader(body)),
+							Request:       r,
+						}, nil
+					}
+					return baseTr.RoundTrip(r)
+				}),
+				Logf: func(string, ...any) {},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(e.FlushPasses)
+
+			srv, edgePipe := newPipeServer(10483, false, nil, e)
+			t.Cleanup(srv.Close)
+
+			rawConn, err := edgePipe.dial(context.Background(), "tcp", edgePipe.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rawConn.Close()
+			br := bufio.NewReader(rawConn)
+
+			req := fmt.Sprintf(
+				"POST %s HTTP/1.1\r\nHost: edge.internal\r\n%s: %s\r\nContent-Length: 2\r\n\r\n{}",
+				settlePath, TokenHeader, token,
+			)
+			earlyAnswer.Store(true)
+			if _, err := io.WriteString(rawConn, req); err != nil {
+				t.Fatal(err)
+			}
+			resp1, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("read early answer: %v", err)
+			}
+			_, _ = io.ReadAll(resp1.Body)
+			_ = resp1.Body.Close()
+			if resp1.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("early answer status = %d, want 503", resp1.StatusCode)
+			}
+			if resp1.Close || strings.EqualFold(resp1.Header.Get("Connection"), "close") {
+				t.Fatalf("answer before body read set Connection: close (close=%v headers=%v)", resp1.Close, resp1.Header)
+			}
+
+			earlyAnswer.Store(false)
+			if _, err := io.WriteString(rawConn, req); err != nil {
+				t.Fatalf("write second request on reused conn: %v", err)
+			}
+			resp2, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("read second response on reused conn: %v", err)
+			}
+			_, _ = io.ReadAll(resp2.Body)
+			_ = resp2.Body.Close()
+			if resp2.StatusCode != http.StatusOK || resp2.Close {
+				t.Fatalf("second request on reused conn: status=%d close=%v", resp2.StatusCode, resp2.Close)
+			}
+		})
+	})
 }
 
 func TestBlockedStartupWriteDoesNotDelayFirstMinuteSnapshot(t *testing.T) {

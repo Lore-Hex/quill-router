@@ -686,12 +686,13 @@ func (e *Edge) evictionFor(resp *http.Response) (*answerScope, *fullJob) {
 // after the answer, so the bytes after it are never read as a request.
 //
 // For a timed pass, forward installs passResponseWriter on the response so
-// a final HTTP/1 response written after the pass entered RoundTrip and before
-// callerBody has reached its end (such as an early 413 from Python) sets
-// Connection: close instead of letting Go's server drain the remaining body
-// inside the response write, while a local proxy refusal before RoundTrip
-// keeps Go's own connection reuse. It also records any failed write or flush
-// to the caller on the pass trace.
+// a final HTTP/1 response written after the transport began reading the
+// caller's body and before callerBody has reached its end (such as an early
+// 413 from Python) sets Connection: close instead of letting Go's server drain
+// the remaining body inside the response write, while a local proxy refusal,
+// a refused dial, or any answer before the body is read keeps Go's own
+// connection reuse. It also records any failed write or flush to the caller on
+// the pass trace.
 type callerBody struct {
 	io.ReadCloser
 	hasLength bool
@@ -723,10 +724,11 @@ func (b *callerBody) Read(p []byte) (int, error) {
 
 // passResponseWriter wraps the ResponseWriter for a timed pass. On HTTP/1
 // requests with a non-empty caller body, it sets Connection: close on a final
-// response only once the pass has entered RoundTrip if the caller's body has
-// not reached its end. On every timed pass it records failed writes and
-// flushes to the caller so finish counts the caller as gone even if the
-// failure arrives before context cancellation.
+// response only after the transport has begun reading the caller's body if the
+// body has not reached its end. On every timed pass it records failed writes
+// and flushes to the caller so finish counts the pass aborted with the caller
+// gone (not cut) even if the proxy discards a flush error or the failure
+// arrives before context cancellation.
 type passResponseWriter struct {
 	http.ResponseWriter
 	pass          *passTrace
@@ -739,7 +741,7 @@ func (w *passResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWri
 func (w *passResponseWriter) WriteHeader(code int) {
 	if !w.done && (code < 100 || code >= 200) {
 		w.done = true
-		if w.closeOnUnread && w.pass.wasEntered() && !w.pass.caller.ended.Load() {
+		if w.closeOnUnread && w.pass.bodyRead.Load() && !w.pass.caller.ended.Load() {
 			w.Header().Set("Connection", "close")
 		}
 	}

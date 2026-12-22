@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -302,9 +303,10 @@ type passTrace struct {
 	status int
 	// body is the time spent inside completed reads of the incoming request's
 	// body; readingSince marks an active read that has not yet returned; ended
-	// caps any read that completes after the pass ended. caller tracks whether
-	// that body reached its end so forward can set Connection: close on early
-	// HTTP/1 responses for timed passes alone.
+	// caps any read that completes after the pass ended. caller and bodyRead
+	// track whether the transport began reading the caller's body and whether
+	// that body reached its end so forward sets Connection: close only when
+	// an HTTP/1 answer arrives while the body is in flight.
 	body         time.Duration
 	readingSince time.Time
 	// callerDone is whether the incoming request's context was done or a write
@@ -313,6 +315,20 @@ type passTrace struct {
 	callerWriteFailed bool
 	ended             time.Time
 	caller            *callerBody
+	bodyRead          atomic.Bool
+}
+
+// transportBody marks a pass once the upstream transport begins reading its
+// outbound request body, so a refused dial or an answer before the body is
+// read leaves Go's default HTTP/1 connection reuse intact.
+type transportBody struct {
+	io.ReadCloser
+	pass *passTrace
+}
+
+func (b *transportBody) Read(p []byte) (int, error) {
+	b.pass.bodyRead.Store(true)
+	return b.ReadCloser.Read(p)
 }
 
 // timedBody sums the time spent inside reads of the incoming request's body
@@ -389,13 +405,6 @@ func (p *passTrace) unbindConn() {
 	}
 }
 
-func (p *passTrace) wasEntered() bool {
-	p.mu.Lock()
-	entered := p.entered
-	p.mu.Unlock()
-	return entered
-}
-
 func (p *passTrace) markCallerWriteFailed() {
 	p.mu.Lock()
 	p.callerWriteFailed = true
@@ -411,6 +420,9 @@ func (p *passTrace) finish(ctx context.Context) (time.Time, passPhases, bool) {
 	if !p.entered {
 		return time.Time{}, passPhases{}, false
 	}
+	// Read the caller's state when the pass's outcome is known, before its end
+	// time is taken, because a cancellation after that did not cause the break
+	// and the pass is cut.
 	p.callerDone = p.callerWriteFailed || (ctx != nil && ctx.Err() != nil)
 	done := p.now()
 	p.ended = done
@@ -539,6 +551,7 @@ type passPhases struct {
 	connection                          string
 	status                              int
 	callerDone                          bool
+	callerWriteFailed                   bool
 	dnsErrors, connectErrors            int
 	tlsErrors, writeErrors              int
 	slowest                             string
@@ -560,8 +573,8 @@ func (p *passTrace) phasesLocked(done time.Time) passPhases {
 	}
 	s := passPhases{total: total, body: body, dns: span(p.dnsStart, p.dnsDone),
 		connect: span(p.connectStart, p.connectDone), tls: span(p.tlsStart, p.tlsDone), status: p.status,
-		callerDone: p.callerDone,
-		dnsErrors:  p.dnsErrors, connectErrors: p.connectErrors, tlsErrors: p.tlsErrors, writeErrors: p.writeErrors}
+		callerDone: p.callerDone, callerWriteFailed: p.callerWriteFailed,
+		dnsErrors: p.dnsErrors, connectErrors: p.connectErrors, tlsErrors: p.tlsErrors, writeErrors: p.writeErrors}
 	switch {
 	case p.gotConn.IsZero():
 		s.connection = PassConnNone
@@ -1372,7 +1385,11 @@ func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	p.reqCtx = r.Context()
 	p.mu.Unlock()
 	defer p.unbindConn()
-	resp, err := t.base.RoundTrip(r.WithContext(httptrace.WithClientTrace(r.Context(), p.hooks())))
+	out := r.WithContext(httptrace.WithClientTrace(r.Context(), p.hooks()))
+	if p.caller != nil && !p.caller.ended.Load() && out.Body != nil && out.Body != http.NoBody {
+		out.Body = &transportBody{ReadCloser: out.Body, pass: p}
+	}
+	resp, err := t.base.RoundTrip(out)
 	if err == nil {
 		p.at(func(now time.Time) { p.headers, p.status = now, resp.StatusCode })
 	}
@@ -1382,8 +1399,9 @@ func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // forward passes a request to Python, timing it when pass is not nil. A
 // copy that breaks off makes the proxy panic with http.ErrAbortHandler,
 // which the server handles; the pass is counted, aborted, on the way. A
-// request the proxy refuses before entering the traced transport's RoundTrip
-// is not counted.
+// failed write or flush to the caller also counts the pass aborted even if
+// the proxy discards the flush error. A request the proxy refuses before
+// entering the traced transport's RoundTrip is not counted.
 func (e *Edge) forward(w http.ResponseWriter, r *http.Request, pass *passTrace) {
 	if pass == nil {
 		e.proxy.ServeHTTP(w, r)
@@ -1403,7 +1421,7 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request, pass *passTrace) 
 	completed := false
 	defer func() {
 		if done, s, ok := pass.finish(inCtx); ok {
-			pt.observePhases(done, s, !completed)
+			pt.observePhases(done, s, !completed || s.callerWriteFailed)
 		}
 	}()
 	e.proxy.ServeHTTP(w, r.WithContext(context.WithValue(inCtx, passKey{}, pass)))

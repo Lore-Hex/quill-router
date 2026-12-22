@@ -798,10 +798,16 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 		BaseContext: func(net.Listener) context.Context { return requests }}
 	p.run("edge", func(ctx context.Context) error {
 		defer stopEdgeRun()
-		if ctx.Err() == nil {
+		// Serve only while both the parts context and the lifecycle caller
+		// context are live, so the server never starts after shutdown begins
+		// even if the start lines finish during leaving handoff.
+		canServe := func() bool {
+			return ctx.Err() == nil && (p.caller == nil || p.caller.Err() == nil)
+		}
+		if canServe() {
 			select {
 			case <-e.PassTotalsStarted():
-				if ctx.Err() == nil {
+				if canServe() {
 					served := make(chan error, 1)
 					go func() { served <- srv.Serve(ln) }()
 					var err error
