@@ -23,6 +23,7 @@ SCOPE = "Geo and In-region Cross-region Inference"
 GEO_WIDGET = "a4932e49-01e2-4e6b-9e14-3bb335047353"
 GEO_CONFIG = f"https://b0.p.awsstatic.com/component-config/public/{GEO_WIDGET}.json"
 MODELS = {
+    "Claude Sonnet 5.6": "anthropic/claude-sonnet-5.6",
     "Claude Haiku 5.5": "anthropic/claude-haiku-5.5",
     "Claude Sonnet 5.5": "anthropic/claude-sonnet-5.5",
     "Claude Opus 5.5": "anthropic/claude-opus-5.5",
@@ -30,15 +31,12 @@ MODELS = {
     "Claude Opus 4.8": "anthropic/claude-opus-4.8",
 }
 PROFILES = BEDROCK_RUNTIME_PROFILES
-# Price discovery only. These IDs must not enter the serving / ZDR allowlist
-# until account access, retention and the new gateway are qualified.
+# Opus 5.6 stays price-only until the account qualifies for ZDR.
 PENDING_MODELS = {
     "Claude Opus 5.6": "anthropic/claude-opus-5.6",
-    "Claude Sonnet 5.6": "anthropic/claude-sonnet-5.6",
 }
 PENDING_PROFILES = {
     "anthropic/claude-opus-5.6": "us.anthropic.claude-opus-5-6",
-    "anthropic/claude-sonnet-5.6": "us.anthropic.claude-sonnet-5-6",
 }
 # Reviewed against the AWS Runtime model cards and the native Messages adapter.
 # Do not infer capabilities from the model family, a Mantle row or ZDR eligibility.
@@ -282,6 +280,8 @@ def probe_runtime(api_key: str, model: str) -> bool:
                     if len(data) > 65536:
                         return False
         body = json.loads(data)
+        if model == "anthropic/claude-sonnet-5.6" and body.get("model") != "claude-sonnet-5-6":
+            return False
         usage = body.get("usage", {})
         return (
             body.get("stop_reason") == "end_turn"

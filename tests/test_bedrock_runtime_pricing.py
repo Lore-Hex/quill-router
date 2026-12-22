@@ -20,6 +20,7 @@ def fixture():
         "Claude Haiku 5.5": ("0.11", "0.55", "0.1375", "0.011"),
         runtime.LONG_CONTEXT_ROW: ("0.55", "2.75", "0.6875", "0.055"),
         "Claude Sonnet 5.5": ("2.2", "11", "2.75", "0.11"),
+        "Claude Sonnet 5.6": ("2.2", "11", "2.75", "0.11"),
         "Claude Opus 5.5": ("4.4", "22", "5.5", "0.22"),
         "Claude Sonnet 5": ("2.2", "11", "2.75", "0.22"),
         "Claude Opus 4.8": ("5.5", "27.5", "6.875", "0.55"),
@@ -212,7 +213,7 @@ def test_runtime_refresh_keeps_zdr_function_route(monkeypatch, name, pinned):
     assert [endpoint.id for _, endpoint in candidates] == [bedrock.id]
 
 
-@pytest.mark.parametrize("model", ["anthropic/claude-sonnet-5", "anthropic/claude-opus-4.8"])
+@pytest.mark.parametrize("model", ["anthropic/claude-sonnet-5", "anthropic/claude-opus-4.8", "anthropic/claude-sonnet-5.6"])
 def test_other_runtime_profiles_do_not_inherit_capabilities(model):
     card = (
         "<ul><li>Context window: 200K tokens</li><li>Max output tokens: 64K</li></ul>"
@@ -237,6 +238,18 @@ def test_runtime_discovery_requires_all_retention_destinations(monkeypatch, mode
     with pytest.raises(RuntimeError, match="retention none"):
         runtime.fetch_runtime_rows("fake")
     assert len(checked) == 2
+
+
+@pytest.mark.parametrize("reported", ["claude-sonnet-5-6", "claude-sonnet-5-5", None])
+def test_sonnet_56_canary_requires_exact_runtime_model(httpx_mock, reported):
+    httpx_mock.add_response(
+        method="POST", url="https://bedrock-runtime.us-east-1.amazonaws.com/model/us.anthropic.claude-sonnet-5-6/invoke",
+        json={"model": reported, "stop_reason": "end_turn", "usage": {"input_tokens": 18, "output_tokens": 5},
+              "content": [{"type": "text", "text": "PONG"}]},
+    )
+    assert runtime.probe_runtime("fake", "anthropic/claude-sonnet-5.6") is (reported == "claude-sonnet-5-6")
+    assert len(httpx_mock.get_requests()) == 1
+    assert set(runtime.PENDING_PROFILES) == {"anthropic/claude-opus-5.6"}
 
 
 @pytest.mark.parametrize("failure", [None, "zero", "boolean", "missing", "stop", "content", "status", "oversize", "json"])
