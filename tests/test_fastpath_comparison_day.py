@@ -1216,15 +1216,29 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     step5 = section[section.index("### 5.") : section.index("### 6.")]
     flat_step5 = " ".join(step5.split())
     assert "Hold weight `0` for an hour" in step5
-    assert "hold each positive step for an hour and a count of settles through the edge" in flat_step5
-    assert "10 at `1`, 100 at `5`, and 1,000 at each of `50` and `100`" in flat_step5
-    # Every gate is read on the hour alone and on the step's pool, each backend
-    # apart; a span with no settle through the edge passes nothing; at 1 and 5
-    # the step fails past 1,000 arrived or 24 hours since its apply, whichever is
-    # first; 100 compares with every hour at 50.
-    assert ("its `arrived` in its last such line before the end of the last hour read (the line's `at_ms` less "
-            "than the hour's end, which the request logs also leave out) less its `arrived` in its first such line "
-            "at or after the step was applied") in flat_step5
+    assert "only `hard`, node health, and alerts are read" in flat_step5
+    assert "scripts/fastpath/settle_weight_gate.py" in flat_step5
+    assert "defaultSettleBeforeTerminal" in flat_step5
+    assert "Smaller differences are not what the gates are for." in flat_step5
+    assert "Money is held by the comparison (`differs` 0) and the hard gate, not by these statistics." in flat_step5
+    for alert_name in (
+        "`TR Fast path:`",
+        "`TR Fast path control plane:`",
+        "`TR Gateway: settle unavailable surge`",
+        "`TR Gateway: billing path 5xx`",
+        "`TR Gateway: settle 503 not marked retryable`",
+    ):
+        assert flat_step5.count(alert_name) >= 2, alert_name
+    assert "none is open or opened during the span" in flat_step5
+    assert "no incident is open or opened during the span" in flat_step5
+    assert "Both runs must exit `0` for the step to be met." in flat_step5
+    assert "the step's pool (every hour of the step so far)" in flat_step5
+    assert "`--reference-lb` holding the direct backend's pool from every hour held at `50`" in flat_step5
+    assert "the step fails if still not met or missed, the count included, once 1,000 settles (`arrived`) have arrived since it was applied or 24 hours have passed, whichever is first." in flat_step5
+    assert "At `50` and `100`, the step fails when a gate misses or is not met three hours running." in flat_step5
+    assert "A `stop` stops the step at once until why is known." in flat_step5
+    assert "no step is applied until every node of `tr-fastpath-edge-backend` runs a release writing `started_ms`, and one whole hour has been read on it with every gate met" in flat_step5
+    assert "the step's hours, count, pool, and deadlines start at the first hour that begins after the last node started that release; until then the current weight holds." in flat_step5
     assert ("no process's `differs` in its `fastpath edge settles total:` lines grew from its last line before the "
             "apply (zero for a process with no line before it) to its first line at least five minutes after the "
             "hour's end, or to its `last=1` line if it stopped before then") in flat_step5
@@ -1233,25 +1247,6 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
             "step starts again, read as if it had been applied at the start of the next hour, its hours, count and "
             "baselines included.") in flat_step5
     assert "this gate is read no sooner than five minutes after the hour's end" in flat_step5
-    assert "The count is a sum over the nodes' processes (`process=` in their" in flat_step5
-    assert "A totals object with no `arrived` counts zero" in flat_step5
-    assert ("Read the gates of each hour of the step once that hour has ended, the hours counted from the apply, "
-            "whatever the count is by then") in flat_step5
-    assert "and no sooner than 44 s after its end" in flat_step5
-    assert "only once it has held for an hour, its count is met, and its gates hold" in flat_step5
-    assert "the step holds and the gates are read again with its next hour added" in flat_step5
-    assert "with `WINDOWS` set to the step's hours, one window an hour" in flat_step5
-    assert ("each gate below is read on the hour alone and on the step's pool, every hour of the step so far, "
-            "and both must hold") in flat_step5
-    assert "Pool the request logs of each backend apart: run the window form above for that backend" in flat_step5
-    assert ("At `100` nothing runs beside the edge, so it is compared with the other backend's pool of every hour "
-            "held at `50`, read the same way.") in flat_step5
-    assert "Holding and failing: at a positive weight no gate passes on a span with no settle through the edge." in flat_step5
-    assert ("once 1,000 settles (`arrived`, as above) have gone through the edge since the step was applied"
-            in flat_step5)
-    assert "at `50` and `100`, if a gate misses or is not met three hours running." in flat_step5
-    assert "so only the hard gate, health and alerts are read at weight `0`" in flat_step5
-    assert "at weight `0` only the hard gate, health and alerts are read." in flat_step5
 
     # R3: aggregate ceiling check has no fallback to per-source request logs;
     # above the ceiling the ramp stops.
@@ -1271,57 +1266,24 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         if re.search(r"(^|\s)\|\s*[a-zA-Z]", shell_part):
             assert "(set -o pipefail;" in shell_part, block
 
-    # R2 + R13 + K2: hourly query checks truncation against 100,000, fails when
-    # truncated, and the split-window block uses a fresh mktemp -d directory
-    # per backend and hour and combines underlying quick-success latencies from
-    # that directory's windows only (not per-window figures).
-    hourly_block = next(b for b in step5_blocks if "--limit=100000" in b)
-    split_block = next(b for b in step5_blocks if "window-*.json" in b)
-    assert "truncated: ($rows >= 100000)" in hourly_block
-    assert "not from the windows' individual results" in flat_step5
+    # R2 + R13 + K2: the hourly read writes one JSON array, the split-window block
+    # uses a fresh mktemp -d directory per backend so files never mix, and the
+    # script combines underlying entries from that directory's windows only.
+    from scripts.fastpath import settle_weight_gate
+
+    hourly_block = next(b for b in step5_blocks if "OUT:-edge_lb.json" in b)
+    split_block = next(b for b in step5_blocks if "window-${i}.json" in b)
+    journal_block = next(b for b in step5_blocks if "fastpath edge settle pass total: " in b)
     assert shutil.which("jq"), "jq is required to test the runbook commands"
-    jq_dir = tmp_path / "hourly_ok"
-    jq_dir.mkdir()
-    jq_bin = jq_dir / "bin"
-    jq_bin.mkdir()
-    (jq_bin / "gcloud").write_text(
-        "#!/usr/bin/env bash\n"
-        'printf \'[{"httpRequest":{"status":200,"latency":"0.100s"},"jsonPayload":{"statusDetails":"response_sent_by_backend"}}]\\n\'\n',
-        encoding="utf-8",
-    )
-    (jq_bin / "gcloud").chmod(0o755)
-    ok_hour = subprocess.run(  # noqa: S603
-        [bash, "-c", hourly_block],
-        cwd=jq_dir,
-        env={**os.environ, "PATH": f"{jq_bin}:{os.environ['PATH']}"},
-        capture_output=True, text=True, check=False,
-    )
-    assert ok_hour.returncode == 0, ok_hour.stderr
-    parsed_hour = json.loads(ok_hour.stdout)
-    assert parsed_hour["rows"] == 1 and parsed_hour["truncated"] is False
+    real_mktemp = shutil.which("mktemp")
+    assert real_mktemp, "mktemp is required"
 
-    trunc_hour = subprocess.run(  # noqa: S603
-        [bash, "-c", hourly_block.replace(">= 100000", ">= 1")],
-        cwd=jq_dir,
-        env={**os.environ, "PATH": f"{jq_bin}:{os.environ['PATH']}"},
-        capture_output=True, text=True, check=False,
-    )
-    assert trunc_hour.returncode != 0
-
-    # K2 + R13: run two backends in the SAME working directory where the first
-    # needs 3 windows (with heavy slow outliers in window-3) and the second
-    # needs 2 windows of 3 and 1 quick successes, so its figures (4 quick
-    # successes, slow fraction 2/42) count every entry of both windows once.
-    # The second's figures must come from
-    # its own two windows only.
     split_dir = tmp_path / "split_windows"
     split_dir.mkdir()
     split_tmp = tmp_path / "split_tmp"
     split_tmp.mkdir()
     split_bin = split_dir / "bin"
     split_bin.mkdir()
-    real_mktemp = shutil.which("mktemp")
-    assert real_mktemp, "mktemp is required"
     split_mktemp_log = tmp_path / "split_mktemp.log"
     (split_bin / "mktemp").write_text(
         f"#!/usr/bin/env bash\n"
@@ -1390,7 +1352,8 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         capture_output=True, text=True, check=False,
     )
     assert b1_res.returncode == 0, b1_res.stdout + b1_res.stderr
-    b1_out = json.loads(b1_res.stdout)
+    b1_dir = Path(b1_res.stdout.strip())
+    b1_out = settle_weight_gate.summarize_lb(settle_weight_gate.read_log_files(sorted(b1_dir.glob("window-*.json")))).to_dict()
     assert b1_out["rows"] == 17
     assert b1_out["quick_by_status"] == {"200": 7}
     assert b1_out["slow"] == 10
@@ -1407,30 +1370,18 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         capture_output=True, text=True, check=False,
     )
     assert b2_res.returncode == 0, b2_res.stdout + b2_res.stderr
-    comb_out = json.loads(b2_res.stdout)
+    b2_dir = Path(b2_res.stdout.strip())
+    comb_out = settle_weight_gate.summarize_lb(settle_weight_gate.read_log_files(sorted(b2_dir.glob("window-*.json")))).to_dict()
     assert comb_out["rows"] == 6
     assert comb_out["quick_by_status"] == {"200": 4}
     assert comb_out["slow"] == 2
     assert comb_out["all"] == 42
     assert [p.name for p in split_dir.iterdir()] == ["bin"]
-    assert list(split_tmp.iterdir()) == []
     split_dirs_made = split_mktemp_log.read_text(encoding="utf-8").splitlines()
     assert len(split_dirs_made) == 2 and len(set(split_dirs_made)) == 2
-    assert all(not Path(d).exists() for d in split_dirs_made)
     assert "mktemp -d" in split_block
-
-    # Any individual window reaching the limit fails closed.
-    trunc_split = subprocess.run(  # noqa: S603
-        [bash, "-c", split_block.replace(">= 100000", ">= 3")],
-        cwd=split_dir,
-        env={
-            **split_base_env,
-            "BACKEND": "trusted-router-control-terminal-c1-backend",
-            "WINDOWS": "2026-12-22T10:00:00Z,2026-12-22T10:30:00Z 2026-12-22T10:30:00Z,2026-12-22T11:00:00Z",
-        },
-        capture_output=True, text=True, check=False,
-    )
-    assert trunc_split.returncode != 0
+    shutil.rmtree(b1_dir)
+    shutil.rmtree(b2_dir)
 
     # R7: execute pending-pack snapshot and primary-key wait across > 1,000 rows
     # (spanning 3 pages of 500) so a pack hidden behind 1,000 newer packs is
@@ -2261,6 +2212,15 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         ),
     )
     _run_failing_read(
+        "journal_gate",
+        journal_block,
+        gcloud_body=(
+            "#!/usr/bin/env bash\n"
+            'printf \'[]\\n\'\n'
+            "exit 1\n"
+        ),
+    )
+    _run_failing_read(
         "wires_log",
         wires_block,
         gcloud_body=(
@@ -2373,210 +2333,3 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         assert rel_path in step6 and fn_name in step6
         assert f"def {fn_name}(" in (repo_root / rel_path).read_text(encoding="utf-8")
 
-
-
-def test_the_weight_gate_reads_the_class_the_log_samples_by_status(tmp_path: Path) -> None:
-    """The log keeps a tenth of fast backend-sent successes below WARNING and
-    every other entry whole (infra/logging_sampling.tf), so `all` counts ten
-    only for that class, and the quick successes are counted by status for
-    the mix gate. An
-    entry with no latency is never quick and is counted in `untimed`; one with
-    no status is counted in `unanswered` by its statusDetails; an answer below
-    400 that the backend did not send whole is counted in `cut`."""
-    import itertools
-    import os
-    import shutil
-    import textwrap
-
-    bash = shutil.which("bash") or "/bin/bash"
-    assert shutil.which("jq"), "jq is required to test the runbook commands"
-    section = _settle_weight_section()
-    step5 = section[section.index("### 5.") : section.index("### 6.")]
-    flat_step5 = " ".join(step5.split())
-    for sentence in (
-        "`untimed` and `odd` are 0 on both backends.",
-        "`throttled` is 0, and `unanswered` is empty;",
-        "and `unanswered` has nothing but `client_disconnected_before_any_response`.",
-        "The edge's settle pass totals (below) have no status below 400 but 200 and 202.",
-        "at weight `0` only the hard gate, health and alerts are read.",
-        "and the edge is compared with the other backend over the same hours.",
-        "Their `added` counts each pass by what the edge added to it: its time in all less Python's and less the "
-        "time spent waiting on the caller's own body.",
-        "at most one pass in 10, plus 2, added more than 25 ms (`over_25ms`); at most one in 20, plus 2, more "
-        "than 100 ms (`over_100ms`); at most one in 200, plus 1, more than 250 ms (`over_250ms`); and at most one "
-        "in 1,000, plus 1, more than a second (`over_1s`).",
-        "the edge's `quick_over_500ms` is at most 1.5 times what the other side's gives for the edge's quick "
-        "successes",
-        "`|x1/n1 - x2/n2|` is at most `3.5 * sqrt(p * (1 - p) * (1/n1 + 1/n2))`. The gate is not met while either "
-        "`n` is 0.",
-        "the edge's `rejected`, `cut` and `slow` added up are at most 1.5 times what the other side's same sum over "
-        "its `all` gives for the edge's `all`, plus 5.",
-        "on the step's pool the 5 is for the step as a whole.",
-        "read on the step's pool at `1` and `5`, where an hour holds too few settles to tell,",
-        "neither a `TR Fast path` alert nor `TR Gateway: settle unavailable surge`",
-        "at a positive weight no gate passes on a span with no settle through the edge.",
-        "or 24 hours have passed since then, whichever is first",
-        "if a gate misses or is not met three hours running.",
-        "the step is read as if it had been applied at the start of the first hour that begins after the last of "
-        "them started that release: its hours, its count of settles, its pool and its deadlines all from then.",
-        "`all` is an estimate, ten for each entry of that class and one for each other.",
-    ):
-        assert sentence in flat_step5, sentence
-    step5_blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
-    hourly_block = next(b for b in step5_blocks if "--limit=100000" in b)
-    split_block = next(b for b in step5_blocks if "window-*.json" in b)
-
-    def entry(status: int | None, latency: str | None, details: str = "response_sent_by_backend",
-              severity: str = "INFO", preview: bool = False) -> dict[str, object]:
-        request: dict[str, object] = {}
-        if status is not None:
-            request["status"] = status
-        if latency is not None:
-            request["latency"] = latency
-        payload: dict[str, object] = {"statusDetails": details}
-        if preview:
-            payload["previewSecurityPolicy"] = {"name": "edge"}
-        return {"severity": severity, "httpRequest": request, "jsonPayload": payload}
-
-    sampled = [
-        entry(202, "0.070s"), entry(202, "0.050s"), entry(202, "0.090s"),
-        entry(200, "0.500s"), entry(200, "0.300s"), entry(200, "0.499s"), entry(200, "0.320s"),
-        entry(302, "0.040s"),
-    ]
-    whole = [
-        entry(200, None),                                                  # answered, no latency
-        entry(None, "0.020s", "client_disconnected_before_any_response"),  # no status
-        entry(None, None, "internal_error"),                               # neither
-        entry(200, "0.010s", severity="WARNING"),                          # kept whole: severity
-        entry(200, "0.015s", preview=True),                                # kept whole: preview
-        entry(200, "0.100s", "client_disconnected_after_partial_response"),  # kept whole: details
-        entry(429, "0.005s"),
-        entry(404, "0.008s"),
-        entry(503, "0.200s"),
-        entry(200, "1.000s"),                                              # exactly a second: slow
-    ]
-    # Kept-whole and sampled entries interleaved, each status out of order.
-    entries = [e for pair in itertools.zip_longest(whole, sampled[::-1]) for e in pair if e is not None]
-    expected = {
-        "rows": 18,
-        "failed": [{"status": 503, "details": "response_sent_by_backend", "n": 1}],
-        "throttled": 1,
-        "rejected": 1,
-        "cut": 1,
-        "slow": 1,
-        "untimed": 2,
-        "unanswered": [{"details": "client_disconnected_before_any_response", "n": 1},
-                       {"details": "internal_error", "n": 1}],
-        "all": 10 * 8 + 10,
-        "odd": 1,
-        "quick_by_status": {"200": 4, "202": 3, "302": 1},
-        "quick_over_500ms": 1,
-    }
-    work = tmp_path / "by_status"
-    work.mkdir()
-    tmp = tmp_path / "by_status_tmp"
-    tmp.mkdir()
-    bin_dir = tmp_path / "by_status_bin"
-    bin_dir.mkdir()
-    halves = {"2026-12-22T10:00:00Z|2026-12-22T10:30:00Z": entries[:9],
-              "2026-12-22T10:30:00Z|2026-12-22T11:00:00Z": entries[9:]}
-    (bin_dir / "all.json").write_text(json.dumps(entries), encoding="utf-8")
-    (bin_dir / "halves.json").write_text(json.dumps(halves), encoding="utf-8")
-    (bin_dir / "gcloud").write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, re, sys\n"
-        "query = sys.argv[3]\n"
-        f"halves = json.load(open({str(bin_dir / 'halves.json')!r}))\n"
-        "span = re.search(r'timestamp>=\"([^\"]+)\"', query).group(1) + '|' + "
-        "re.search(r'timestamp<\"([^\"]+)\"', query).group(1)\n"
-        f"print(json.dumps(halves[span]) if span in halves else open({str(bin_dir / 'all.json')!r}).read())\n",
-        encoding="utf-8",
-    )
-    (bin_dir / "gcloud").chmod(0o755)
-    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "TMPDIR": str(tmp)}
-    for name, block, extra in (
-        ("hourly", hourly_block, {}),
-        ("windows", split_block, {"BACKEND": "tr-fastpath-edge-backend",
-                                  "WINDOWS": "2026-12-22T10:00:00Z,2026-12-22T10:30:00Z "
-                                             "2026-12-22T10:30:00Z,2026-12-22T11:00:00Z"}),
-    ):
-        done = subprocess.run(  # noqa: S603
-            [bash, "-c", block], cwd=work, env={**env, **extra}, capture_output=True, text=True, check=False,
-        )
-        assert done.returncode == 0, (name, done.stdout, done.stderr)
-        read = json.loads(done.stdout)
-        read.pop("truncated", None)
-        assert read == expected, (name, read)
-
-
-def test_the_weight_gate_reads_the_edge_settle_pass_totals_by_process(tmp_path: Path) -> None:
-    """The latency and answer gates read the edge's running settle pass
-    totals: per process, its last line before the end less its last line
-    before the start (zero for a process that started within the span),
-    summed; a line that does not read or does not add up, a process that
-    went quiet without `last=1`, or a read at its limit fails it."""
-    import os
-    import shutil
-    import textwrap
-
-    bash = shutil.which("bash") or "/bin/bash"
-    assert shutil.which("jq"), "jq is required to test the runbook commands"
-    section = _settle_weight_section()
-    blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", section, flags=re.S)]
-    block = next(b for b in blocks if "fastpath edge settle pass total: " in b)
-    assert 'jsonPayload.MESSAGE:"fastpath edge settle pass total: "' in block
-    assert "--argjson S 1797933600000 --argjson E 1797937200000" in block  # 10:00 and 11:00 UTC
-
-    keys = ["le_5ms", "le_10ms", "le_25ms", "le_50ms", "le_100ms", "le_250ms", "le_1s", "gt_1s"]
-
-    def line(process: str, at: str, at_ms: int, added: dict[str, int], status: dict[str, int],
-             last: int = 0, passes: int | None = None) -> dict[str, object]:
-        totals = {"passes": sum(added.values()) if passes is None else passes, "aborted": 0,
-                  "added": {k: added.get(k, 0) for k in keys}, "status": status}
-        return {"jsonPayload": {"MESSAGE": f"2026/12/22 {at} fastpath edge settle pass total: process={process} "
-                                           f"last={last} at_ms={at_ms} "
-                                           f"totals={json.dumps(totals, separators=(',', ':'))}"}}
-
-    earlier = line("a", "09:58:30", 1797933510000, {"le_5ms": 2}, {"200": 2})
-    before = line("a", "09:59:30", 1797933570000, {"le_5ms": 3}, {"200": 3})
-    end_a = line("a", "10:59:30", 1797937170000,
-                 {"le_5ms": 7, "le_50ms": 1, "le_250ms": 1, "le_1s": 1, "gt_1s": 1},
-                 {"200": 8, "202": 2, "none": 1})
-    after = line("a", "11:00:30", 1797937230000,
-                 {"le_5ms": 9, "le_50ms": 1, "le_250ms": 1, "le_1s": 1, "gt_1s": 1},
-                 {"200": 10, "202": 2, "none": 1})
-    stopped_b = line("b", "10:20:00", 1797934800000, {"le_5ms": 1, "le_10ms": 1}, {"202": 2}, last=1)
-    quiet_c = line("c", "10:30:00", 1797935400000, {"le_5ms": 1}, {"200": 1})
-    cases = {
-        "good": [after, end_a, stopped_b, before, earlier],
-        "quiet": [before, end_a, quiet_c],
-        "added_short": [before, line("a", "10:59:30", 1797937170000, {"le_5ms": 7}, {"200": 8}, passes=8)],
-        "status_short": [before, line("a", "10:59:30", 1797937170000, {"le_5ms": 7}, {"200": 6})],
-        "unread": [before, {"jsonPayload": {"MESSAGE": "2026/12/22 10:59:30 fastpath edge settle pass total: "
-                                                       "process=a last=0 at_ms=1797937170000"}}],
-        "full": [after] * 50000 + [end_a] * 25000 + [before] * 25000,
-    }
-    bin_dir = tmp_path / "totals_bin"
-    bin_dir.mkdir()
-    for name, lines in cases.items():
-        (bin_dir / f"{name}.json").write_text(json.dumps(lines), encoding="utf-8")
-    (bin_dir / "gcloud").write_text(f'#!/usr/bin/env bash\ncat "{bin_dir}/$CASE.json"\n', encoding="utf-8")
-    (bin_dir / "gcloud").chmod(0o755)
-    results = {}
-    for name in cases:
-        work = tmp_path / f"totals_{name}"
-        work.mkdir()
-        results[name] = subprocess.run(  # noqa: S603
-            [bash, "-c", block], cwd=work, capture_output=True, text=True, check=False,
-            env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "CASE": name},
-        )
-    assert results["good"].returncode == 0, results["good"].stderr
-    assert json.loads(results["good"].stdout) == {
-        "passes": 10,
-        "added": {"le_5ms": 5, "le_10ms": 1, "le_25ms": 0, "le_50ms": 1, "le_100ms": 0, "le_250ms": 1,
-                  "le_1s": 1, "gt_1s": 1},
-        "status": {"200": 5, "202": 4, "none": 1},
-        "over_25ms": 4, "over_100ms": 3, "over_250ms": 2, "over_1s": 1,
-    }
-    for name in ("quiet", "added_short", "status_short", "unread", "full"):
-        assert results[name].returncode != 0, (name, results[name].stdout)
