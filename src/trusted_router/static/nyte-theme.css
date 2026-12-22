@@ -2641,6 +2641,11 @@
     font-size: 15px;
   }
 
+  /* The model ID with the shared copy button (compare.css). */
+  :root main.guide-page .seo-row-details .compare-id code {
+    color: inherit;
+  }
+
   /* Logos stay beside provider names. */
   :root main.guide-page .seo-row-details .seo-detail-provider a {
     display: inline-flex;

@@ -1,5 +1,6 @@
 {% from "public/_provider_identity.html" import provider_identity %}
 {% from "public/_epoch.html" import epoch_note %}
+{% import "public/_compare_kit.html" as kit %}
 {# Guide pages: one privacy chip per row (the strongest level), and under
    900px each row stacks to name, chip and price and opens on tap. #}
 {% set stacked_rows = guide_page|default(false) %}
@@ -72,7 +73,7 @@
         <tr class="seo-row-detail" id="seo-row-{{ loop.index }}-details">
           <td colspan="{{ 7 if compact_catalog_evidence else 8 }}">
             <div class="seo-row-details">
-              <div><p class="seo-detail-label">Model ID</p><p><code>{{ model.id }}</code></p>{{ epoch_note(model.id) }}{% if model.benchmark_count %}<a class="table-note" href="{{ model.detail_href }}/benchmarks">{{ model.benchmark_count }} cited scores</a>{% endif %}</div>
+              <div><p class="seo-detail-label">Model ID</p><p><span class="compare-id"><code id="seo-row-{{ loop.index }}-id">{{ model.id }}</code>{{ kit.copy_icon_button("seo-row-" ~ loop.index ~ "-id", "Copy model id " ~ model.id) }}{{ kit.copy_status("seo-row-" ~ loop.index ~ "-id") }}</span></p>{{ epoch_note(model.id) }}{% if model.benchmark_count %}<a class="table-note" href="{{ model.detail_href }}/benchmarks">{{ model.benchmark_count }} cited scores</a>{% endif %}</div>
               <div><p class="seo-detail-label">Providers</p>{% for provider in model.providers %}<p class="seo-detail-provider"><a href="{{ provider.detail_href }}"><img class="provider-logo" src="{{ provider.logo_url }}" alt="" width="28" height="28" loading="lazy" decoding="async">{{ provider.name }}</a></p>{% endfor %}<p>{{ model.route_count }} routes</p></div>
               <div><p class="seo-detail-label">Price per 1M tokens</p><p>Input {{ model.prompt_price|replace('/1M', '') }}</p><p>Output {{ model.completion_price|replace('/1M', '') }}</p><p>Context {{ model.context_length }}</p></div>
               {% if not compact_catalog_evidence %}<div><p class="seo-detail-label">Measured route</p>{% if model.sample_count %}<p>{% if model.p50_ttft_ms is not none %}{{ model.p50_ttft_ms }} ms TTFT{% else %}measured{% endif %}</p><p>{{ model.measurement_provider }}{% if model.p50_tokens_per_second is not none %} · {{ '%.0f'|format(model.p50_tokens_per_second) }} tok/s{% endif %}{% if model.availability is not none %} · {{ '%.2f'|format(model.availability * 100) }}% available{% endif %} · n={{ model.sample_count }}</p>{% else %}<p>No measurements yet</p>{% endif %}</div>{% endif %}
@@ -98,6 +99,5 @@
     {% endfor %}
   </div>
 
-  {% if stacked_rows %}<script defer src="/static/seo-evidence.js?v={{ static_version|default('local') }}"></script>{% endif %}
   <p class="seo-evidence-foot"><a href="/models">Browse every model</a><a href="/providers">Review provider policies</a>{% if not compact_catalog_evidence %}<a href="/leaderboard">Open the full leaderboard</a>{% endif %}{% if catalog_evidence.generated_at %}<span>Snapshot {{ catalog_evidence.generated_at }}</span>{% endif %}</p>
 </section>

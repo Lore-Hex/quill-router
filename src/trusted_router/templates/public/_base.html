@@ -132,6 +132,8 @@
   <script defer src="/static/site-chrome.js?v={{ static_version|default('local') }}"></script>
   <script defer src="/static/homepage/status.js?v={{ static_version|default('local') }}"></script>
   <script defer src="/static/content-layout.js?v={{ static_version|default('local') }}"></script>
+  {# Guide pages: the live catalog table's stacked rows and copy buttons. #}
+  {% if guide_page and catalog_evidence %}<script defer src="/static/seo-evidence.js?v={{ static_version|default('local') }}"></script><script defer src="/static/copy-prompt.js"></script>{% endif %}
   {% block body_scripts %}{% endblock %}
 </body>
 </html>
