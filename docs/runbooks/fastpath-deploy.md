@@ -951,7 +951,10 @@ the times:
 ```
 
 A nonzero exit is a failed read: the span reached the limit, or a line has
-no `added` member.
+no `added` member. A node writes a period's counts when its first pass after
+the period ends, so a span's first line can carry passes from just before the
+span, and its last passes can fall in the next span's first line; each pass
+is counted once, and the step's pool counts them all.
 
 The comparison's counted day is a day at `100`, since a settle that does not
 pass the edge is not compared. It is read no sooner than ten minutes after its
