@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
-	"net/textproto"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,18 +29,19 @@ import (
 //   - conn: the forwarding to a connection to Python;
 //   - write: the connection to the end of sending the request (the later of
 //     WroteRequest and the return of the last Write on that connection before
-//     the first response byte);
+//     Python's final response headers);
 //   - python: that end to Python's final response headers;
 //   - response: those headers to the answer written back, or to the proxy's
 //     abort when the copy broke off (the caller hung up, or Python's answer
 //     stopped short).
 //
 // Go's transport reports WroteRequest before flushing the tail of its write
-// buffer to the connection. NewTransport wraps each dialed HTTP/1.1
-// connection (writeTimedConn) so the pass sees when each Write returns; on
-// HTTP/1.1 a connection carries one request at a time, so those writes belong
-// to this pass and a blocked final flush stays in write and added rather than
-// python.
+// buffer to the connection. NewTransport wraps each HTTP/1.1 connection
+// (above TLS for HTTPS, directly for plain HTTP) so the pass sees when the
+// transport's own writes return while TLS's internal records never pass the
+// wrapper. On HTTP/1.1 a connection carries one request at a time, so those
+// writes belong to this pass and a blocked final flush stays in write and
+// added rather than python.
 //
 // A phase whose end never came (Python not reached, a write that failed,
 // no answer) takes the rest of the time, so the phases add up to the total.
@@ -125,18 +125,21 @@ const (
 type passKey struct{}
 
 // NewTransport returns the edge's HTTP/1.1 upstream transport, wrapping each
-// dialed connection so pass timing sees when its writes return. When dial is
-// nil, it uses a 5-second net.Dialer.
+// connection so pass timing sees when the transport's writes return. Plain
+// HTTP wraps the dialed connection; HTTPS dials and completes the TLS
+// handshake itself and wraps the resulting *tls.Conn above TLS so TLS's own
+// records never pass the wrapper. When dial is nil, it uses a 5-second
+// net.Dialer.
 func NewTransport(dial func(context.Context, string, string) (net.Conn, error)) *http.Transport {
 	if dial == nil {
 		dial = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
 	}
 	// Python's bytes as they are: no compression negotiated on the
 	// enclave's behalf, so its response headers and body pass unchanged.
-	// A custom DialContext without ForceAttemptHTTP2 keeps HTTP/1.1, one
-	// request at a time on a connection, so writes on that connection belong
-	// to the active pass.
-	return &http.Transport{
+	// Custom dialers without ForceAttemptHTTP2 and http/1.1-only ALPN keep
+	// HTTP/1.1, one request at a time on a connection, so writes on that
+	// connection belong to the active pass.
+	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			c, err := dial(ctx, network, addr)
 			if err != nil || c == nil {
@@ -149,11 +152,57 @@ func NewTransport(dial func(context.Context, string, string) (net.Conn, error)) 
 		MaxIdleConnsPerHost: 256,
 		IdleConnTimeout:     90 * time.Second,
 	}
+	tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dial(ctx, network, addr)
+		if err != nil || c == nil {
+			return c, err
+		}
+		cfg := &tls.Config{}
+		if tr.TLSClientConfig != nil {
+			cfg = tr.TLSClientConfig.Clone()
+		}
+		if cfg.ServerName == "" {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				_ = c.Close()
+				return nil, err
+			}
+			cfg.ServerName = host
+		}
+		cfg.NextProtos = []string{"http/1.1"}
+		tlsConn := tls.Client(c, cfg)
+		trace := httptrace.ContextClientTrace(ctx)
+		if trace != nil && trace.TLSHandshakeStart != nil {
+			trace.TLSHandshakeStart()
+		}
+		hsCtx := ctx
+		if d := tr.TLSHandshakeTimeout; d > 0 {
+			var cancel context.CancelFunc
+			hsCtx, cancel = context.WithTimeout(ctx, d)
+			defer cancel()
+		}
+		if err := tlsConn.HandshakeContext(hsCtx); err != nil {
+			_ = c.Close()
+			if trace != nil && trace.TLSHandshakeDone != nil {
+				trace.TLSHandshakeDone(tls.ConnectionState{}, err)
+			}
+			return nil, err
+		}
+		cs := tlsConn.ConnectionState()
+		if trace != nil && trace.TLSHandshakeDone != nil {
+			trace.TLSHandshakeDone(cs, nil)
+		}
+		return &writeTimedTLSConn{
+			writeTimedConn: writeTimedConn{Conn: tlsConn},
+			tls:            tlsConn,
+		}, nil
+	}
+	return tr
 }
 
-// writeTimedConn wraps a dialed HTTP/1.1 connection so pass timing records
-// when each Write to the connection returns, including the transport's final
-// buffer flush after WroteRequest.
+// writeTimedConn wraps an HTTP/1.1 connection so pass timing records when
+// each Write from the transport returns, including the final buffer flush
+// after WroteRequest.
 type writeTimedConn struct {
 	net.Conn
 	mu   sync.Mutex
@@ -179,8 +228,8 @@ func (c *writeTimedConn) unbind(p *passTrace) {
 func (c *writeTimedConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	pass := c.pass
-	if pass != nil {
-		pass.beginConnWrite()
+	if pass != nil && !pass.beginConnWrite() {
+		pass = nil
 	}
 	c.mu.Unlock()
 	n, err := c.Conn.Write(p)
@@ -190,16 +239,23 @@ func (c *writeTimedConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// writeTimedTLSConn wraps a *tls.Conn above TLS so TLS's own records never
+// pass writeTimedConn while ConnectionState stays reachable on the conn.
+type writeTimedTLSConn struct {
+	writeTimedConn
+	tls *tls.Conn
+}
+
+func (c *writeTimedTLSConn) ConnectionState() tls.ConnectionState {
+	return c.tls.ConnectionState()
+}
+
 func unwrapWriteTimedConn(c net.Conn) *writeTimedConn {
-	for c != nil {
-		if wc, ok := c.(*writeTimedConn); ok {
-			return wc
-		}
-		nc, ok := c.(interface{ NetConn() net.Conn })
-		if !ok {
-			return nil
-		}
-		c = nc.NetConn()
+	switch c := c.(type) {
+	case *writeTimedConn:
+		return c
+	case *writeTimedTLSConn:
+		return &c.writeTimedConn
 	}
 	return nil
 }
@@ -217,13 +273,15 @@ type passTrace struct {
 	connectStart, connectDone time.Time
 	tlsStart, tlsDone         time.Time
 	wrote, headers            time.Time
-	// conn, firstRespByte, lastWrite and activeWrites track writes on the
-	// pass's HTTP/1.1 connection so the final flush after WroteRequest lands
-	// in write rather than python.
-	conn          *writeTimedConn
-	firstRespByte time.Time
-	lastWrite     time.Time
-	activeWrites  int
+	// reqCtx is the outbound request's context while RoundTrip is running, so
+	// writes that begin after cancellation are not recorded as the request's
+	// write. conn, lastWrite and activeWrites track writes on the pass's
+	// HTTP/1.1 connection until the final response headers are read so the
+	// final flush after WroteRequest lands in write rather than python.
+	reqCtx       context.Context
+	conn         *writeTimedConn
+	lastWrite    time.Time
+	activeWrites int
 	// reused, wasIdle and idle are the connection's (GotConnInfo).
 	reused, wasIdle bool
 	idle            time.Duration
@@ -233,9 +291,11 @@ type passTrace struct {
 	// status is Python's; 0 when no answer came.
 	status int
 	// body is the time spent inside completed reads of the incoming request's
-	// body; readingSince marks an active read that has not yet returned.
+	// body; readingSince marks an active read that has not yet returned; ended
+	// caps any read that completes after the pass ended.
 	body         time.Duration
 	readingSince time.Time
+	ended        time.Time
 }
 
 // timedBody sums the time spent inside reads of the incoming request's body
@@ -246,13 +306,18 @@ type timedBody struct {
 }
 
 func (b *timedBody) Read(p []byte) (int, error) {
-	started := time.Now()
 	b.pass.mu.Lock()
-	b.pass.readingSince = started
+	started := b.pass.now()
+	if b.pass.ended.IsZero() {
+		b.pass.readingSince = started
+	}
 	b.pass.mu.Unlock()
 	defer func() {
-		now := time.Now()
 		b.pass.mu.Lock()
+		now := b.pass.now()
+		if !b.pass.ended.IsZero() && now.After(b.pass.ended) {
+			now = b.pass.ended
+		}
 		if took := span(started, now); took > 0 {
 			b.pass.body += took
 		}
@@ -264,17 +329,30 @@ func (b *timedBody) Read(p []byte) (int, error) {
 	return b.ReadCloser.Read(p)
 }
 
-func (p *passTrace) beginConnWrite() {
+func (p *passTrace) now() time.Time {
+	if p.timer != nil && p.timer.now != nil {
+		return p.timer.now()
+	}
+	return time.Now()
+}
+
+func (p *passTrace) beginConnWrite() bool {
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	// A write that begins after the request's context is done or after final
+	// headers have been read does not belong to sending this request.
+	if !p.headers.IsZero() || (p.reqCtx != nil && p.reqCtx.Err() != nil) {
+		return false
+	}
 	p.activeWrites++
-	p.mu.Unlock()
+	return true
 }
 
 func (p *passTrace) endConnWrite(now time.Time) {
 	p.mu.Lock()
 	p.activeWrites--
-	if !p.firstRespByte.IsZero() && now.After(p.firstRespByte) {
-		now = p.firstRespByte
+	if !p.headers.IsZero() && now.After(p.headers) {
+		now = p.headers
 	}
 	if now.After(p.lastWrite) {
 		p.lastWrite = now
@@ -291,11 +369,18 @@ func (p *passTrace) unbindConn() {
 	}
 }
 
-func (p *passTrace) enteredRoundTrip() bool {
+// finish samples the pass's end and reads its phases under one hold of mu, so
+// a pending body read that completes after the pass ended counts only up to
+// done.
+func (p *passTrace) finish() (time.Time, passPhases, bool) {
 	p.mu.Lock()
-	entered := p.entered
-	p.mu.Unlock()
-	return entered
+	defer p.mu.Unlock()
+	if !p.entered {
+		return time.Time{}, passPhases{}, false
+	}
+	done := p.now()
+	p.ended = done
+	return done, p.phasesLocked(done), true
 }
 
 func (p *passTrace) at(set func(now time.Time)) {
@@ -308,8 +393,9 @@ func (p *passTrace) at(set func(now time.Time)) {
 // hooks are the pass's httptrace hooks. Each records the first instant of
 // its kind and the last end, so a lookup or dial raced over several
 // addresses spans them all. The end of the python phase is not a hook's:
-// GotFirstResponseByte fires on a 1xx too, so the transport marks it when
-// the final headers are read (tracedTransport).
+// GotFirstResponseByte fires on a 1xx too, so the connection stays bound and
+// the transport marks the final headers when RoundTrip returns them
+// (tracedTransport).
 func (p *passTrace) hooks() *httptrace.ClientTrace {
 	return &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
@@ -319,7 +405,6 @@ func (p *passTrace) hooks() *httptrace.ClientTrace {
 				prev = p.conn
 				p.gotConn, p.reused, p.wasIdle, p.idle = now, info.Reused, info.WasIdle, info.IdleTime
 				p.conn = wc
-				p.firstRespByte = time.Time{}
 			})
 			if prev != nil && prev != wc {
 				prev.unbind(p)
@@ -328,36 +413,8 @@ func (p *passTrace) hooks() *httptrace.ClientTrace {
 				wc.bind(p)
 			}
 		},
-		GotFirstResponseByte: func() {
-			var wc *writeTimedConn
-			p.at(func(now time.Time) {
-				p.firstRespByte = now
-				wc = p.conn
-			})
-			if wc != nil {
-				wc.unbind(p)
-			}
-		},
-		Got100Continue: func() {
-			var wc *writeTimedConn
-			p.at(func(time.Time) {
-				p.firstRespByte = time.Time{}
-				wc = p.conn
-			})
-			if wc != nil {
-				wc.bind(p)
-			}
-		},
-		Got1xxResponse: func(int, textproto.MIMEHeader) error {
-			var wc *writeTimedConn
-			p.at(func(time.Time) {
-				p.firstRespByte = time.Time{}
-				wc = p.conn
-			})
-			if wc != nil {
-				wc.bind(p)
-			}
-			return nil
+		PutIdleConn: func(error) {
+			p.unbindConn()
 		},
 		DNSStart: func(httptrace.DNSStartInfo) {
 			p.at(func(now time.Time) {
@@ -436,6 +493,10 @@ type passPhases struct {
 func (p *passTrace) phases(done time.Time) passPhases {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.phasesLocked(done)
+}
+
+func (p *passTrace) phasesLocked(done time.Time) passPhases {
 	total := span(p.arrived, done)
 	body := p.body + span(p.readingSince, done)
 	if body > total {
@@ -455,17 +516,15 @@ func (p *passTrace) phases(done time.Time) passPhases {
 		s.connection = PassConnNew
 	}
 	// The python phase starts at the later of WroteRequest and the return of
-	// the last Write on the connection before the first response byte. If a
-	// write started before the first response byte has not returned yet, the
-	// write did not end before the response began (or done if no response).
+	// the last Write on the connection before Python's final response headers.
+	// If a write started before then has not returned yet, the write did not
+	// end before the final headers (or done if no response).
 	wrote := p.wrote
 	if !wrote.IsZero() {
 		lastWrite := p.lastWrite
 		if p.activeWrites > 0 {
 			bound := done
-			if !p.firstRespByte.IsZero() {
-				bound = p.firstRespByte
-			} else if !p.headers.IsZero() {
+			if !p.headers.IsZero() {
 				bound = p.headers
 			}
 			if bound.After(lastWrite) {
@@ -571,6 +630,7 @@ type passTimer struct {
 	match       func(*http.Request) bool
 	logf        func(string, ...any)
 	clock       func() time.Time
+	now         func() time.Time // monotonic clock for pass traces; nil uses time.Now
 	every       time.Duration
 	// slow and lines are SlowPass (or SlowSettlePass, or SlowHeartbeatPass)
 	// and SlowPassLines; a test shortens them.
@@ -684,7 +744,10 @@ func (pt *passTimer) start(r *http.Request, arrived time.Time) *passTrace {
 // The counting and the queueing share one hold of mu, so a pass is never
 // counted without its line queued or counted dropped.
 func (pt *passTimer) observe(p *passTrace, done time.Time, aborted bool) {
-	s := p.phases(done)
+	pt.observePhases(done, p.phases(done), aborted)
+}
+
+func (pt *passTimer) observePhases(done time.Time, s passPhases, aborted bool) {
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
 	if pt.started.IsZero() {
@@ -1112,16 +1175,23 @@ func (e *Edge) HeartbeatPassCounts() PassCounts {
 
 // tracedTransport attaches a pass's hooks to the request the proxy sends,
 // and marks the final headers and Python's status; a request with no pass
-// in its context goes as it came.
+// in its context unbinds any previous pass when it takes an idle connection.
 type tracedTransport struct{ base http.RoundTripper }
 
 func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	p, ok := r.Context().Value(passKey{}).(*passTrace)
 	if !ok {
-		return t.base.RoundTrip(r)
+		return t.base.RoundTrip(r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) {
+				if wc := unwrapWriteTimedConn(info.Conn); wc != nil {
+					wc.bind(nil)
+				}
+			},
+		})))
 	}
 	p.mu.Lock()
 	p.entered = true
+	p.reqCtx = r.Context()
 	p.mu.Unlock()
 	defer p.unbindConn()
 	resp, err := t.base.RoundTrip(r.WithContext(httptrace.WithClientTrace(r.Context(), p.hooks())))
@@ -1148,8 +1218,8 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request, pass *passTrace) 
 	pass.at(func(now time.Time) { pass.forwarded = now })
 	completed := false
 	defer func() {
-		if pass.enteredRoundTrip() {
-			pt.observe(pass, time.Now(), !completed)
+		if done, s, ok := pass.finish(); ok {
+			pt.observePhases(done, s, !completed)
 		}
 	}()
 	e.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), passKey{}, pass)))

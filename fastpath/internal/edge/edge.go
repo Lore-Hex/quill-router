@@ -63,6 +63,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -301,8 +302,9 @@ func New(cfg Config) (*Edge, error) {
 		heartbeatPasses: newHeartbeatPassTimer(timingLogf, cfg.Clock, process, startedMS, cfg.ShadowEvery),
 		proxyErrors:     newProxyErrorLog(timingLogf, proxyErrorQueue),
 	}
+	transport := tracedTransport{base: cfg.Transport}
 	if cfg.Snapshot.URL != nil {
-		p, err := newPoller(cfg.Snapshot, cfg.Upstream, cfg.Token, cfg.Transport, cfg.Clock, cfg.Logf)
+		p, err := newPoller(cfg.Snapshot, cfg.Upstream, cfg.Token, transport, cfg.Clock, cfg.Logf)
 		if err != nil {
 			return nil, err
 		}
@@ -314,7 +316,7 @@ func New(cfg Config) (*Edge, error) {
 		return nil, errors.New("edge: the shadow compares against a routing snapshot, which needs its URL")
 	}
 	if cfg.Policy.URL != nil {
-		p, err := newPolicyPoller(cfg.Policy, cfg.Upstream, cfg.Token, cfg.Transport, cfg.Clock, cfg.Logf)
+		p, err := newPolicyPoller(cfg.Policy, cfg.Upstream, cfg.Token, transport, cfg.Clock, cfg.Logf)
 		if err != nil {
 			return nil, err
 		}
@@ -349,7 +351,7 @@ func New(cfg Config) (*Edge, error) {
 		e.decider.ticketGrace = cfg.AsyncTicketGrace
 		u := *cfg.Upstream
 		u.Path, u.RawPath, u.RawQuery, u.Fragment = ticketPath, "", "", ""
-		tickets, err := newTicketClient(&u, cfg.Upstream, cfg.Token, cfg.Transport)
+		tickets, err := newTicketClient(&u, cfg.Upstream, cfg.Token, transport)
 		if err != nil {
 			return nil, err
 		}
@@ -398,7 +400,7 @@ func New(cfg Config) (*Edge, error) {
 	e.proxy = &httputil.ReverseProxy{
 		// The transport is the configured one; an authorize's, settle's or
 		// heartbeat's pass carries the hooks that time it (pass_timing.go).
-		Transport: tracedTransport{base: cfg.Transport},
+		Transport: transport,
 		// Buffer proxy errors off the request path so a blocked destination
 		// or the standard logger's mutex never holds a request.
 		ErrorLog: log.New(e.proxyErrors, "", 0),
@@ -536,8 +538,12 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r = r.WithContext(withCaller(r))
 	// r is the context's copy: the server's own request keeps its body.
-	if r.ContentLength > 0 {
-		r.Body = &endAtLength{ReadCloser: r.Body, left: r.ContentLength}
+	if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
+		body := &callerBody{ReadCloser: r.Body, hasLength: r.ContentLength > 0, left: r.ContentLength}
+		r.Body = body
+		if r.ProtoMajor < 2 {
+			w = &closeOnUnreadResponse{ResponseWriter: w, body: body}
+		}
 	}
 	if !e.tokenOK(r) {
 		e.proxy.ServeHTTP(w, r)
@@ -664,9 +670,9 @@ func (e *Edge) evictionFor(resp *http.Response) (*answerScope, *fullJob) {
 	return scope, job
 }
 
-// endAtLength is a request body of a declared length that ends there for
-// every reader on the edge: a read past the length is io.EOF, and the
-// server's body is not read again.
+// callerBody tracks whether the incoming request body has reached its end
+// and, for a declared length, ends there for every reader on the edge: a read
+// past the length is io.EOF, and the server's body is not read again.
 //
 // The proxy's transport, having sent the declared length, reads the body
 // once more to find its end, and that read can come after Python's first
@@ -678,24 +684,64 @@ func (e *Edge) evictionFor(resp *http.Response) (*answerScope, *fullJob) {
 // body which failed to read (a malformed chunk) closes the connection
 // after the answer, so the bytes after it are never read as a request.
 //
-// A body with no declared length (chunked) needs nothing: the transport
-// sends it chunked and writes the last chunk only once the body's read
-// returned io.EOF (transferWriter.writeBody), so no read follows the end.
-type endAtLength struct {
+// When the edge writes a final HTTP/1 response before callerBody has reached
+// its end (such as an early 413 from Python), closeOnUnreadResponse sets
+// Connection: close so Go's server closes the connection instead of draining
+// the remaining body inside the response write.
+type callerBody struct {
 	io.ReadCloser
-	left int64
+	hasLength bool
+	left      int64
+	ended     atomic.Bool
 }
 
-func (b *endAtLength) Read(p []byte) (int, error) {
-	if b.left <= 0 {
-		return 0, io.EOF
-	}
-	if int64(len(p)) > b.left {
-		p = p[:b.left]
+func (b *callerBody) Read(p []byte) (int, error) {
+	if b.hasLength {
+		if b.left <= 0 {
+			b.ended.Store(true)
+			return 0, io.EOF
+		}
+		if int64(len(p)) > b.left {
+			p = p[:b.left]
+		}
 	}
 	n, err := b.ReadCloser.Read(p)
-	b.left -= int64(n)
+	if b.hasLength {
+		b.left -= int64(n)
+		if b.left <= 0 && (err == nil || err == io.EOF) {
+			b.ended.Store(true)
+		}
+	} else if err == io.EOF {
+		b.ended.Store(true)
+	}
 	return n, err
+}
+
+// closeOnUnreadResponse sets Connection: close on a final HTTP/1 response
+// written before the caller's body has reached its end.
+type closeOnUnreadResponse struct {
+	http.ResponseWriter
+	body *callerBody
+	done bool
+}
+
+func (w *closeOnUnreadResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *closeOnUnreadResponse) WriteHeader(code int) {
+	if !w.done && (code < 100 || code >= 200) {
+		w.done = true
+		if !w.body.ended.Load() {
+			w.Header().Set("Connection", "close")
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *closeOnUnreadResponse) Write(p []byte) (int, error) {
+	if !w.done {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
 }
 
 // Run polls the routing snapshot and the edge policy and runs the shadow

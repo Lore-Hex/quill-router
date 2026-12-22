@@ -1396,11 +1396,18 @@ def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
     their own totals line with limits above one hour of multi-process output,
     and no Cloud Logging exclusion or Ops Agent rule drops any of them."""
     runbook = (ROOT / "docs/runbooks/fastpath-alerts.md").read_text(encoding="utf-8")
+    normalized = " ".join(runbook.split())
     assert "`body_ms`" in runbook
     assert "by differences" in runbook
     assert "a lost line costs nothing" not in runbook
-    assert "losing an interior\n    snapshot is harmless" in runbook
-    assert "Losing the last snapshot before a boundary changes\n    the measured span" in runbook
+    assert "last line before the end" not in normalized
+    assert "last line before the start" not in normalized
+    assert "scripts/fastpath/settle_weight_gate.py" in runbook
+    assert "first line at or after the end (within two minutes) or its `last=1` line before the end" in normalized
+    assert "first line at or after the start, or zero when `started_ms` shows that process started within the span" in normalized
+    assert "One line closes a span and opens the next" in normalized
+    assert "moves the boundary by at most two minutes without losing a pass or counting one twice" in normalized
+    assert "losing an interior snapshot is harmless" in normalized
 
     totals_entries = [
         ("fastpath edge pass total: ", EDGE_PASS_TOTAL_LINE),

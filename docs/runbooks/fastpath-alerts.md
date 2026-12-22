@@ -641,11 +641,11 @@ and the read of the request's headers fall outside every phase: a small
     `le_25ms`, `le_50ms`, `le_100ms`, `le_250ms`, `le_1s` and `gt_1s`.
     Every pass of the period is counted in one bucket.
     The `python` phase begins at the later of the transport's `WroteRequest`
-    report and the return of the last `Write` on that connection before the
-    first response byte. The edge's and service's HTTP/1.1 transport
-    (`edge.NewTransport`) wraps each dialed connection to record when each
-    `Write` returns, so a blocked final buffer flush lands in `write` and
-    `added` rather than `python`.
+    report and the return of the last `Write` on that connection before
+    Python's final response headers. The edge's and service's HTTP/1.1 transport
+    (`edge.NewTransport`) wraps each connection (above TLS for HTTPS) to record
+    when each `Write` returns, so a blocked final buffer flush lands in `write`
+    and `added` rather than `python`.
 - `fastpath edge settle pass slow: ...`: the same fields as
   `fastpath edge pass slow: ...`, for each settle passed to Python with the
   internal token that took over 1 s in all, at most 30 in each counts period.
@@ -687,15 +687,20 @@ and the read of the request's headers fall outside every phase: a small
     `status` counts Python's answer status as the proxy received it, or
     `none` when no answer came, keys sorted. Every pass counted in `passes`
     is in one `added` bucket and one `status`.
-  - Read these lines by differences, per `process`: over a span, take each
-    process's last line before the end less its last line before the start,
-    or zero when `started_ms` shows that process started within the span.
-    Because each line holds the whole running totals, losing an interior
-    snapshot is harmless. Losing the last snapshot before a boundary changes
-    the measured span, and losing every line before a span's start for a
-    process whose `started_ms` is earlier leaves its baseline missing. An
-    idle process still writes every minute so a step's last passes are not
-    left unwritten.
+  - Read these lines by differences, per `process`, as
+    `scripts/fastpath/settle_weight_gate.py` reads them: over a span, a
+    process's close is its first line at or after the end (within two
+    minutes) or its `last=1` line before the end, and its baseline is its
+    first line at or after the start, or zero when `started_ms` shows that
+    process started within the span. One line closes a span and opens the
+    next, so a line written late moves the boundary by at most two minutes
+    without losing a pass or counting one twice. Because each line holds
+    the whole running totals, losing an interior snapshot is harmless.
+    Losing the first snapshot at or after a boundary moves the boundary (or
+    leaves a span unclosed past two minutes), and losing every line at or
+    after a span's start for a process whose `started_ms` is earlier leaves
+    its baseline missing. An idle process still writes every minute so a
+    step's last passes are not left unwritten.
 - `fastpath edge proxy error: dropped=N`: the reverse proxy's own error log
   also writes through a bounded queue and the pass timing logger, separate
   from Go's standard logger, so no request waits on a log write; lines that
