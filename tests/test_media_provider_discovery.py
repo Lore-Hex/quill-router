@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import sys
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,6 +13,7 @@ from scripts.pricing import refresh
 from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from scripts.pricing.manifest import guard_fixed_output_prices
 from scripts.pricing.providers import bfl, fal, krea, recraft
+from tests.lifecycle_clock import catalog_predates
 from trusted_router import provider_lifecycle
 from trusted_router.catalog_data import GATEWAY_PREPAID_PROVIDER_SLUGS
 from trusted_router.catalog_ingest import _supplemental_provider_models_and_endpoints
@@ -98,7 +101,6 @@ def test_krea_refresh_recovers_only_after_paid_generation(
 _MEDIA_ROUTES = (
     ("recraft/recraftv4_1", "recraft"),
     ("black-forest-labs/flux-2-klein-4b", "bfl"),
-    ("decart/lucy-image-2", "decart"),
     (fal.MODEL_ID, fal.SLUG),
 )
 
@@ -109,6 +111,9 @@ def _manifest_prices(provider: str) -> dict[str, dict[str, int]]:
         row["id"]: row["fixed_output_price_microdollars"]
         for row in payload["models"]
         if "fixed_output_price_microdollars" in row
+        and not provider_lifecycle.provider_model_retired(
+            provider, row["id"], row.get("upstream_id")
+        )
     }
 
 
@@ -256,16 +261,34 @@ def _discovered_image_prices() -> dict[str, dict[str, int]]:
     return discovered
 
 
+def _expected_runtime_image_prices(
+    discovered: dict[str, dict[str, int]],
+) -> dict[str, dict[str, int]]:
+    retired = {
+        model_id
+        for entry in provider_lifecycle.provider_retirements()
+        for model_id in entry.model_ids
+        if provider_lifecycle.provider_model_retired(entry.provider, model_id)
+    }
+    return {
+        model_id: prices
+        for model_id, prices in FIXED_IMAGE_PRICES_MICRODOLLARS.items()
+        if model_id in discovered or model_id not in retired
+    }
+
+
 def test_media_manifests_match_runtime_fixed_price_contract() -> None:
     # Billing and public pricing read the runtime prices: image_generation's
     # FIXED_IMAGE_PRICES_MICRODOLLARS, and the enclave's audited per-second
     # video registry. A manifest price is what discovery saw upstream, so this
-    # holds whatever the providers charge today: every fixed-price image row
-    # has a runtime price for the same variants (a row without one raises
+    # holds whatever the providers charge today: every active fixed-price image
+    # row has a runtime price for the same variants (a row without one raises
     # "missing fixed image pricing"), and the manifests price exactly the
     # audited video models by the second.
-    assert {model_id: set(prices) for model_id, prices in _discovered_image_prices().items()} == {
-        model_id: set(prices) for model_id, prices in FIXED_IMAGE_PRICES_MICRODOLLARS.items()
+    discovered = _discovered_image_prices()
+    expected = _expected_runtime_image_prices(discovered)
+    assert {model_id: set(prices) for model_id, prices in discovered.items()} == {
+        model_id: set(prices) for model_id, prices in expected.items()
     }
     assert set(_manifest_video_prices("decart")) == {
         "decart/lucy-2.5",
@@ -275,12 +298,46 @@ def test_media_manifests_match_runtime_fixed_price_contract() -> None:
     assert set(_manifest_video_prices("fal")) == {"minimax/h3-max", "sand-ai/magi-2"}
 
 
+def test_fixed_image_contract_holds_without_decart_image_row(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for path in MANIFEST_DIR.glob("*.json"):
+        if path.name == "decart.json":
+            payload = json.loads(path.read_text())
+            payload["models"] = [
+                row for row in payload["models"] if row["id"] != "decart/lucy-image-2"
+            ]
+            (tmp_path / path.name).write_text(json.dumps(payload))
+        else:
+            (tmp_path / path.name).symlink_to(path)
+    monkeypatch.setattr(sys.modules[__name__], "MANIFEST_DIR", tmp_path)
+
+    # Removing decart/lucy-image-2 is valid only at/after its retirement cutover.
+    cutoff = provider_lifecycle.DECART_LUCY_IMAGE_2_RETIREMENT_AT
+    if provider_lifecycle._utc_now() < cutoff:
+        monkeypatch.setenv(
+            provider_lifecycle.LIFECYCLE_CLOCK_OVERRIDE_ENV,
+            cutoff.isoformat().replace("+00:00", "Z"),
+        )
+    test_media_manifests_match_runtime_fixed_price_contract()
+    assert "decart/lucy-image-2" not in _discovered_image_prices()
+
+    # Before the cutover, the retired set excludes decart/lucy-image-2 so the
+    # runtime contract still expects it.
+    monkeypatch.setenv(
+        provider_lifecycle.LIFECYCLE_CLOCK_OVERRIDE_ENV,
+        (cutoff - timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+    )
+    assert "decart/lucy-image-2" in _expected_runtime_image_prices(_discovered_image_prices())
+
+
 @pytest.mark.provider_health
 def test_media_providers_charge_the_audited_runtime_prices() -> None:
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it. A difference is a provider price
     # change for a human to review, and to deploy in the audited runtime prices.
-    assert _discovered_image_prices() == FIXED_IMAGE_PRICES_MICRODOLLARS
+    discovered = _discovered_image_prices()
+    assert discovered == _expected_runtime_image_prices(discovered)
     assert _manifest_video_prices("decart") == {
         "decart/lucy-2.5": 40_000,
         "decart/lucy-vton-3.5": 40_000,
@@ -339,6 +396,23 @@ def test_media_providers_are_refreshable_prepaid_gateway_routes() -> None:
     # generic chat/image manifest ingester.
     assert "minimax/h3-max" not in models
     assert "minimax/h3-max@fal/prepaid" not in endpoints
+
+    decart_image = "decart/lucy-image-2"
+    decart_manifest = json.loads((MANIFEST_DIR / "decart.json").read_text())
+    decart_row = next(
+        (row for row in decart_manifest["models"] if row["id"] == decart_image),
+        None,
+    )
+    if (
+        catalog_predates(provider_lifecycle.DECART_LUCY_IMAGE_2_RETIREMENT_AT)
+        and decart_row is not None
+        and decart_row.get("routable") is not False
+    ):
+        assert decart_image in models
+        assert f"{decart_image}@decart/prepaid" in endpoints
+    else:
+        assert decart_image not in models
+        assert f"{decart_image}@decart/prepaid" not in endpoints
 
     nscale_model = "black-forest-labs/flux.1-schnell"
     assert nscale_model in IMAGE_MODEL_ID_SET

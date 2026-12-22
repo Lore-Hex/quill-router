@@ -12,6 +12,7 @@ from bs4 import BeautifulSoup
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html, validate
 from scripts.pricing.manifest import guard_fixed_output_prices, write_discovered_chat_manifest
+from trusted_router.provider_lifecycle import provider_model_retired
 
 SLUG = "decart"
 BASE_URL = "https://api.decart.ai"
@@ -57,11 +58,23 @@ def _microdollars(dollars: str, cents_and_below: str | None) -> int:
 # rate must never price a queued job. So a row is read only under a Video or
 # Image models heading, only from a table in the queued and image shape (one
 # ID, 480p and 720p column; realtime tables have no 480p), and by column
-# header, never by position.
-_SECTIONS = ("video models", "image models")
+# header, never by position. Models retired in provider_lifecycle are skipped
+# even if their section or row reappears on the page.
 _SHAPE = ("id", "480p", "720p")
 _PER_SECOND_PRICE = re.compile(r"\$([0-9]+)(?:\.([0-9]+))?/sec")
 _PER_IMAGE_PRICE = re.compile(r"\$([0-9]+)(?:\.([0-9]+))?")
+
+
+def _active_video_models() -> dict[str, tuple[str, str, tuple[str, ...]]]:
+    return {
+        model_id: spec
+        for model_id, spec in VIDEO_MODELS.items()
+        if not provider_model_retired(SLUG, model_id, spec[0])
+    }
+
+
+def _image_model_active() -> bool:
+    return not provider_model_retired(SLUG, IMAGE_MODEL_ID, IMAGE_UPSTREAM_ID)
 
 
 def _text(node: Any) -> str:
@@ -82,21 +95,29 @@ def _section(table: Any) -> str:
 
 
 def _wanted(section: str, upstream_id: str) -> tuple[str, dict[str, re.Pattern[str]]] | None:
-    """The model a row prices and the columns that price it, if any."""
-    if section == "video models" and upstream_id in {spec[0] for spec in VIDEO_MODELS.values()}:
+    """The active model a row prices and the columns that price it, if any."""
+    if section == "video models" and upstream_id in {
+        spec[0] for spec in _active_video_models().values()
+    }:
         return f"decart/{upstream_id}", {"720p": _PER_SECOND_PRICE}
-    if section == "image models" and upstream_id == IMAGE_UPSTREAM_ID:
+    if section == "image models" and upstream_id == IMAGE_UPSTREAM_ID and _image_model_active():
         return IMAGE_MODEL_ID, {"480p": _PER_IMAGE_PRICE, "720p": _PER_IMAGE_PRICE}
     return None
 
 
 def _parse_pricing(html: str) -> dict[str, int | dict[str, int]]:
+    active_video_models = _active_video_models()
+    image_active = _image_model_active()
+    active_sections = {
+        *(("video models",) if active_video_models else ()),
+        *(("image models",) if image_active else ()),
+    }
     soup = BeautifulSoup(html, "html.parser")
     prices: dict[str, int | dict[str, int]] = {}
     for table in soup.find_all("table"):
         section = _section(table)
         rows = table.find_all("tr")
-        if section not in _SECTIONS or not rows:
+        if section not in active_sections or not rows:
             continue
         header = rows[0].find_all(["th", "td"])
         columns = [_text(cell).casefold() for cell in header]
@@ -127,7 +148,10 @@ def _parse_pricing(html: str) -> dict[str, int | dict[str, int]]:
             if prices.get(model_id, price) != price:
                 raise RuntimeError(f"decart: {model_id} is listed at two prices")
             prices[model_id] = price
-    expected = {IMAGE_MODEL_ID, *VIDEO_MODELS}
+    expected = {
+        *active_video_models,
+        *({IMAGE_MODEL_ID} if image_active else set()),
+    }
     missing_rows = sorted(expected - prices.keys())
     if missing_rows:
         raise RuntimeError(f"decart: official pricing rows missing: {', '.join(missing_rows)}")
@@ -140,7 +164,12 @@ def fetch() -> ProviderPricingResult:
     if not key:
         raise RuntimeError("decart: DECART_API_KEY is required")
     fixed_prices = _parse_pricing(fetch_html(URL))
-    upstream_ids = [IMAGE_UPSTREAM_ID, *(spec[0] for spec in VIDEO_MODELS.values())]
+    active_video_models = _active_video_models()
+    image_active = _image_model_active()
+    upstream_ids = [
+        *([IMAGE_UPSTREAM_ID] if image_active else []),
+        *(spec[0] for spec in active_video_models.values()),
+    ]
     with httpx.Client(timeout=20, follow_redirects=False) as client:
         for upstream_id in upstream_ids:
             response = client.post(
@@ -149,12 +178,16 @@ def fetch() -> ProviderPricingResult:
                 json={"model": upstream_id},
             )
             response.raise_for_status()
-            if upstream_id not in str(response.json()):
+            # The resolver answers {"model_id": <native id>, ...}; match it
+            # exactly so a similarly named model never vouches for this one.
+            resolved = response.json()
+            if not isinstance(resolved, dict) or resolved.get("model_id") != upstream_id:
                 raise RuntimeError(
                     f"decart: authenticated model resolver did not return {upstream_id}"
                 )
-    _DISCOVERED_ROWS = {
-        IMAGE_MODEL_ID: {
+    discovered_rows: dict[str, dict[str, Any]] = {}
+    if image_active:
+        discovered_rows[IMAGE_MODEL_ID] = {
             "id": IMAGE_MODEL_ID,
             "upstream_id": IMAGE_UPSTREAM_ID,
             "display_name": "Lucy Image 2",
@@ -167,9 +200,8 @@ def fetch() -> ProviderPricingResult:
             "routable": True,
             "status": 1,
         }
-    }
-    for model_id, (upstream_id, display_name, features) in VIDEO_MODELS.items():
-        _DISCOVERED_ROWS[model_id] = {
+    for model_id, (upstream_id, display_name, features) in active_video_models.items():
+        discovered_rows[model_id] = {
             "id": model_id,
             "upstream_id": upstream_id,
             "display_name": display_name,
@@ -182,6 +214,7 @@ def fetch() -> ProviderPricingResult:
             "routable": True,
             "status": 1,
         }
+    _DISCOVERED_ROWS = discovered_rows
     guard_fixed_output_prices(MANIFEST_PATH, _DISCOVERED_ROWS)
     prices = {model_id: ModelPrice(0, 0) for model_id in _DISCOVERED_ROWS}
     errors = validate(prices, _DISCOVERED_ROWS, allow_all_zero=True)

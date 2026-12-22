@@ -217,10 +217,10 @@
   },
   "decart": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 3,
     "name": "Decart",
     "privacy": "Policy documented",
-    "route_count": 4,
+    "route_count": 3,
     "route_mode": "Prepaid",
     "slug": "decart"
   },

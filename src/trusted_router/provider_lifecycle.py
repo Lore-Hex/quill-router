@@ -159,6 +159,12 @@ DEEPINFRA_DREX_MAX_RETIREMENT_AT = datetime(2026, 12, 19, 6, 27, tzinfo=UTC)
 # 2026 (its public model list: deprecated 1798122140, 20 seconds later) and
 # then redirects it to the different model thinkingmachines/Inkling-2-Small.
 DEEPINFRA_INKLING_SMALL_RETIREMENT_AT = datetime(2026, 12, 24, 14, 22, tzinfo=UTC)
+# Decart's December 2026 changelog retires Lucy Image 2 (lucy-image-2 and its
+# aliases) with no replacement image-editing model; POST
+# /v1/generate/lucy-image-2 returns HTTP 410 Gone. The hourly refresh still
+# saw the image row at 2026-12-10 14:28 UTC and first logged it missing at
+# 16:26 UTC; cut over conservatively at 14:29 UTC.
+DECART_LUCY_IMAGE_2_RETIREMENT_AT = datetime(2026, 12, 10, 14, 29, tzinfo=UTC)
 # Tinfoil deprecates nomic-embed-text on 15 Dec 2026 (date only, so 00:00 UTC).
 TINFOIL_NOMIC_EMBED_TEXT_RETIREMENT_AT = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
 # Boundless's November 24 notices stop serving 18 models on Thursday 26 Nov
@@ -1976,6 +1982,18 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"thinkingmachines/Inkling-Small"}),
         effective_at=DEEPINFRA_INKLING_SMALL_RETIREMENT_AT,
         replacement_model_ids=("thinkingmachines/inkling-2-small",),
+    ),
+    # Decart's December 2026 changelog (https://docs.platform.decart.ai/changelog)
+    # retires Lucy Image 2 (lucy-image-2 and aliases lucy-image-latest,
+    # lucy-pro-i2i, lucy_pro_i2i): requests return HTTP 410 Gone, Decart no
+    # longer offers an image-editing model, and no replacement is named. Only
+    # Decart's image route retires; its video routes (lucy-2.5, lucy-vton-3.5,
+    # lucy-restyle-2) stay live.
+    _Retirement(
+        provider="decart",
+        model_ids=frozenset({"decart/lucy-image-2"}),
+        upstream_ids=frozenset({"lucy-image-2"}),
+        effective_at=DECART_LUCY_IMAGE_2_RETIREMENT_AT,
     ),
     # Tinfoil's December 8 notice deprecates nomic-embed-text on 15 December
     # 2026 (date only, so 00:00 UTC) and points to its qwen-embed-text (Qwen3
