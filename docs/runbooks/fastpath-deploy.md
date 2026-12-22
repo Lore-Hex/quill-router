@@ -885,9 +885,11 @@ the entries with no status, by their `statusDetails`.
   other side's. The other side's most common status must reach its minimum
   on the edge. A status among the edge's quick successes that the other side
   has none of fails the gate, whatever its count. A rarer status short of
-  its minimum is not compared: the edge passes an unmarked settle through
-  whole, so the time it adds does not depend on the answer, and its own
-  answers to marked settles are held by the comparison below.
+  its minimum is not compared: the edge passes an unmarked settle on to
+  Python unchanged (`fastpath/internal/edge/settle.go`), so the time it adds
+  is its own reading of the request and the pass, which the common statuses
+  measure, and its own answers to marked settles are held by the comparison
+  below.
 - Slow and rejected: the edge's `slow` is at most 1.5 times what the other
   side's `slow` over its `all` gives for the edge's `all`, plus 5, and so is
   its `rejected` (answers from 400 to 499 but 429). The 5 keeps a few calls
