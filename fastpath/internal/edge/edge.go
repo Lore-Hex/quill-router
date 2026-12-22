@@ -161,7 +161,9 @@ type Config struct {
 	BootWait time.Duration
 	// BootAttempt bounds the first try of a boot read inside BootWait, with
 	// one retry under the rest of BootWait on a timeout; 0 tries once.
-	BootAttempt        time.Duration
+	BootAttempt time.Duration
+	// Clock is read from concurrent handlers, during and after a response, so
+	// it must be safe for concurrent use; nil is time.Now.
 	Clock              func() time.Time
 	Transport          http.RoundTripper
 	AsyncTicketTimeout time.Duration
@@ -552,13 +554,13 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var pass *passTrace
 	if r.Method == http.MethodPost && r.URL.Path == settlePath {
-		pass = e.settlePasses.start(r, time.Now())
+		pass = e.settlePasses.start(r)
 		if e.settles != nil && e.handleSettle(w, r, pass) {
 			return
 		}
 	}
 	if r.Method == http.MethodPost && r.URL.Path == heartbeatPath {
-		pass = e.heartbeatPasses.start(r, time.Now())
+		pass = e.heartbeatPasses.start(r)
 		if e.heartbeats != nil && e.handleHeartbeat(w, r, pass) {
 			return
 		}
@@ -575,7 +577,7 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// An authorize's pass to Python is timed from its arrival; a settle or
 	// heartbeat that fell through from its branch keeps its own trace.
 	if pass == nil {
-		pass = e.passes.start(r, arrived)
+		pass = e.passes.start(r)
 	}
 	headers := r.Header.Values(BootHeader)
 	// A boot header the request names as hop-by-hop (`Connection:

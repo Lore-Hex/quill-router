@@ -239,7 +239,7 @@ func (c *writeTimedConn) Write(p []byte) (int, error) {
 	c.mu.Unlock()
 	n, err := c.Conn.Write(p)
 	if pass != nil {
-		pass.endConnWrite(attempt, time.Now())
+		pass.endConnWrite(attempt, pass.now())
 	}
 	return n, err
 }
@@ -363,7 +363,7 @@ func (b *timedBody) Read(p []byte) (int, error) {
 }
 
 func (p *passTrace) now() time.Time {
-	if p.timer != nil && p.timer.now != nil {
+	if p != nil && p.timer != nil {
 		return p.timer.now()
 	}
 	return time.Now()
@@ -411,26 +411,8 @@ func (p *passTrace) markCallerWriteFailed() {
 	p.mu.Unlock()
 }
 
-// finish checks whether the caller has gone before taking the pass's end time
-// and its phases under one hold of mu, so a caller cancellation after the
-// recorded end or a pending body read cannot change them.
-func (p *passTrace) finish(ctx context.Context) (time.Time, passPhases, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if !p.entered {
-		return time.Time{}, passPhases{}, false
-	}
-	// Read the caller's state when the pass's outcome is known, before its end
-	// time is taken, because a cancellation after that did not cause the break
-	// and the pass is cut.
-	p.callerDone = p.callerWriteFailed || (ctx != nil && ctx.Err() != nil)
-	done := p.now()
-	p.ended = done
-	return done, p.phasesLocked(done), true
-}
-
 func (p *passTrace) at(set func(now time.Time)) {
-	now := time.Now()
+	now := p.now()
 	p.mu.Lock()
 	set(now)
 	p.mu.Unlock()
@@ -700,24 +682,25 @@ type passTimer struct {
 	match       func(*http.Request) bool
 	logf        func(string, ...any)
 	clock       func() time.Time
-	now         func() time.Time // monotonic clock for pass traces; nil uses time.Now
 	every       time.Duration
 	// slow and lines are SlowPass (or SlowSettlePass, or SlowHeartbeatPass)
 	// and SlowPassLines; a test shortens them.
 	slow  time.Duration
 	lines int
 
-	// Lock order for passTimer: flushMu before mu. No path acquires flushMu
-	// while holding mu. startLine holds the all-zero start snapshot captured at
-	// creation so no later snapshot of this timer can precede it.
+	// Lock order for passTimer and passTrace: flushMu (passes, then
+	// settlePasses, then heartbeatPasses) before mu, and mu before pass.mu. No
+	// path acquires an earlier lock while holding a later one. startLine holds
+	// the all-zero start snapshot captured at creation so no later snapshot of
+	// this timer can precede it.
 	flushMu      sync.Mutex
 	startLine    string
 	startWritten bool
 	flushedLast  bool
 
 	mu      sync.Mutex
-	started time.Time // the first pass of the un-emitted tally in period, on the real clock
-	window  time.Time // the current period's start, on the real clock
+	started time.Time // the first pass of the un-emitted tally in period, on clock
+	window  time.Time // the current period's start, on clock
 	logged  int       // the current period's slow-pass lines
 	total   passTally
 	period  passTally
@@ -798,14 +781,21 @@ func newTimer(prefix, totalPrefix string, slow time.Duration, match func(*http.R
 	return pt
 }
 
+func (pt *passTimer) now() time.Time {
+	if pt != nil && pt.clock != nil {
+		return pt.clock()
+	}
+	return time.Now()
+}
+
 // start is a trace for a request this timer times, nil for any other. It
 // wraps a non-empty incoming body so reads waiting on the caller are summed
 // on the trace.
-func (pt *passTimer) start(r *http.Request, arrived time.Time) *passTrace {
+func (pt *passTimer) start(r *http.Request) *passTrace {
 	if pt == nil || !pt.match(r) {
 		return nil
 	}
-	p := &passTrace{timer: pt, arrived: arrived}
+	p := &passTrace{timer: pt, arrived: pt.now()}
 	if r.Body != nil && r.Body != http.NoBody {
 		if r.ContentLength != 0 {
 			cb, ok := r.Body.(*callerBody)
@@ -820,20 +810,52 @@ func (pt *passTimer) start(r *http.Request, arrived time.Time) *passTrace {
 	return p
 }
 
+// finish records whether the caller had gone when the pass's outcome became
+// known, then takes the pass's end time, phases and counts under one hold of
+// pt.mu (acquiring pt.mu before p.mu). Taking done and counting under pt.mu
+// from the same clock that snapshotTotalsLocked reads ensures every snapshot
+// either counts the pass or has its time at or before the pass's done.
+func (pt *passTimer) finish(p *passTrace, ctx context.Context, aborted bool) {
+	if pt == nil || p == nil {
+		return
+	}
+	// Read the caller's state when the pass's outcome is known, before its end
+	// time is taken, because a cancellation after that did not cause the break
+	// and the pass is cut.
+	p.mu.Lock()
+	if !p.entered {
+		p.mu.Unlock()
+		return
+	}
+	p.callerDone = p.callerWriteFailed || (ctx != nil && ctx.Err() != nil)
+	p.mu.Unlock()
+
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+	p.mu.Lock()
+	done := pt.now()
+	p.ended = done
+	s := p.phasesLocked(done)
+	p.mu.Unlock()
+	pt.observePhasesLocked(done, s, aborted || s.callerWriteFailed)
+}
+
 // observe counts a pass that ended at done (aborted when the proxy's copy
 // broke off), queues the period's counts line first if the period has
 // ended, and the pass's line if it was slow and the period's bound allows.
 // If a counts line cannot be queued, the period's tally stays and merges
 // into the next period's so every pass reaches some written counts line.
-// The counting and the queueing share one hold of mu, so a pass is never
-// counted without its line queued or counted dropped.
+// Reading the pass's phases, counting and queueing share one hold of mu
+// (acquiring pt.mu before p.mu), so a pass is never counted without its line
+// queued or counted dropped.
 func (pt *passTimer) observe(p *passTrace, done time.Time, aborted bool) {
-	pt.observePhases(done, p.phases(done), aborted)
-}
-
-func (pt *passTimer) observePhases(done time.Time, s passPhases, aborted bool) {
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
+	s := p.phases(done)
+	pt.observePhasesLocked(done, s, aborted)
+}
+
+func (pt *passTimer) observePhasesLocked(done time.Time, s passPhases, aborted bool) {
 	if pt.started.IsZero() {
 		pt.started, pt.window = done, done
 	} else if done.Sub(pt.window) >= pt.every {
@@ -844,7 +866,7 @@ func (pt *passTimer) observePhases(done time.Time, s passPhases, aborted bool) {
 			pt.period, pt.started, pt.window, pt.logged = newPassTally(), done, done, 0
 			pt.total.dropped++
 			pt.period.dropped++
-		} else if pt.tryQueueLocked(pt.countsLine(pt.period, done.Sub(pt.started))) {
+		} else if pt.tryQueueLocked(pt.countsLine(pt.period, span(pt.started, done))) {
 			pt.period, pt.started, pt.window, pt.logged = newPassTally(), done, done, 0
 		} else {
 			// Keep period and started so the counts merge into the next period
@@ -941,7 +963,7 @@ func (pt *passTimer) snapshotTotalsLocked(last bool) string {
 		return ""
 	}
 	pt.mu.Lock()
-	at := pt.clock().UnixMilli()
+	at := pt.now().UnixMilli()
 	ended := 0
 	if last {
 		ended = 1
@@ -1028,7 +1050,7 @@ func (pt *passTimer) closeQueue() (counts string, ok bool) {
 	}
 	pt.closed = true
 	if pt.period.passes > 0 {
-		counts = pt.countsLine(pt.period, time.Since(pt.started))
+		counts = pt.countsLine(pt.period, span(pt.started, pt.now()))
 		pt.period = newPassTally()
 	}
 	writing := pt.writing
@@ -1420,9 +1442,7 @@ func (e *Edge) forward(w http.ResponseWriter, r *http.Request, pass *passTrace) 
 	inCtx := r.Context()
 	completed := false
 	defer func() {
-		if done, s, ok := pass.finish(inCtx); ok {
-			pt.observePhases(done, s, !completed || s.callerWriteFailed)
-		}
+		pt.finish(pass, inCtx, !completed)
 	}()
 	e.proxy.ServeHTTP(w, r.WithContext(context.WithValue(inCtx, passKey{}, pass)))
 	completed = true

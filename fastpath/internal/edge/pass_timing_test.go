@@ -236,8 +236,9 @@ func newTimedHarness(t *testing.T, o timedOpts) (*timedHarness, *logLines) {
 	if logf == nil {
 		logf = logs.logf
 	}
+	bubbleStart := time.Now()
 	e, err := New(Config{Token: token, Upstream: target, Boots: h.boots, BootWait: 200 * time.Millisecond,
-		Clock: func() time.Time { return h.now }, Transport: transport, Logf: logf})
+		Clock: func() time.Time { return h.clock().Add(time.Since(bubbleStart)) }, Transport: transport, Logf: logf})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1782,7 +1783,11 @@ func TestSettleSlowLineAtOverOneSecondAndPhasesAddToTotal(t *testing.T) {
 	t.Run("five phases add to total and added excludes python", func(t *testing.T) {
 		bubble.Test(t, func(t *testing.T) {
 			base := settleVectorNamed(t, "chat_stream_minimal")
-			h := newSettleHarness(t, base, nil, func(p *routingsnapshot.EdgePolicy) {
+			h := newSettleHarness(t, base, func(cfg *Config) {
+				orig := cfg.Clock()
+				start := time.Now()
+				cfg.Clock = func() time.Time { return orig.Add(time.Since(start)) }
+			}, func(p *routingsnapshot.EdgePolicy) {
 				ws := []string{base.Row.WorkspaceID}
 				p.FastpathEdgeSettles.AnswerWorkspaces = &ws
 			}, nil)
@@ -2378,6 +2383,11 @@ func TestHeartbeatSlowLineAtOverOneSecondAndPhasesAddToTotal(t *testing.T) {
 			t.Cleanup(baseTr.CloseIdleConnections)
 
 			h := newHeartbeatHarness(t, hbOpts{transport: baseTr})
+			origClock := h.clock()
+			bubbleStart := time.Now()
+			advancingClock := func() time.Time { return origClock.Add(time.Since(bubbleStart)) }
+			h.edge.heartbeatPasses.clock = advancingClock
+			h.edge.passes.clock = advancingClock
 			tr := h.edge.proxy.Transport.(tracedTransport)
 			tr.base = delayedHeaderHandoff{RoundTripper: tr.base, wroteDelay: 40 * time.Millisecond}
 			h.edge.proxy.Transport = tr
@@ -3403,21 +3413,6 @@ func TestPassTotalsWrittenEveryMinuteAndLastOnShutdown(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			tr := &http.Transport{
-				DisableCompression:  true,
-				MaxIdleConnsPerHost: 16,
-				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-					if d := time.Duration(dialDelay.Load()); d > 0 {
-						time.Sleep(d)
-					}
-					if failDial.Load() {
-						return nil, errors.New("refused")
-					}
-					return upPipe.dial(ctx, network, addr)
-				},
-			}
-			t.Cleanup(tr.CloseIdleConnections)
-
 			var clockMu sync.Mutex
 			now := time.UnixMilli(1_788_307_140_000).UTC()
 			getClock := func() time.Time {
@@ -3430,6 +3425,24 @@ func TestPassTotalsWrittenEveryMinuteAndLastOnShutdown(t *testing.T) {
 				now = ts
 				clockMu.Unlock()
 			}
+
+			tr := &http.Transport{
+				DisableCompression:  true,
+				MaxIdleConnsPerHost: 16,
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if d := time.Duration(dialDelay.Load()); d > 0 {
+						time.Sleep(d)
+						clockMu.Lock()
+						now = now.Add(d)
+						clockMu.Unlock()
+					}
+					if failDial.Load() {
+						return nil, errors.New("refused")
+					}
+					return upPipe.dial(ctx, network, addr)
+				},
+			}
+			t.Cleanup(tr.CloseIdleConnections)
 
 			logs := &logLines{}
 			// No Settles, Heartbeats, Snapshot, Policy, Decide or DecideShadow.
@@ -3998,7 +4011,11 @@ func TestSlowCallerBodyIsExcludedFromAdded(t *testing.T) {
 							p.FastpathEdgeSettles.AnswerWorkspaces = &ws
 						}
 					}
-					h := newSettleHarness(t, base, nil, polMod, nil)
+					h := newSettleHarness(t, base, func(cfg *Config) {
+						orig := cfg.Clock()
+						start := time.Now()
+						cfg.Clock = func() time.Time { return orig.Add(time.Since(start)) }
+					}, polMod, nil)
 					h.admitter.settleFn = func(context.Context, frontdoor.SettleOf) (frontdoor.TerminalAnswer, string) {
 						return frontdoor.TerminalAnswer{Status: frontdoor.Busy}, "busy"
 					}
@@ -4069,6 +4086,9 @@ func TestSlowCallerBodyIsExcludedFromAdded(t *testing.T) {
 					t.Cleanup(upTr.CloseIdleConnections)
 
 					h := newHeartbeatHarness(t, hbOpts{transport: upTr, noRules: noRules})
+					origClock := h.clock()
+					bubbleStart := time.Now()
+					h.edge.heartbeatPasses.clock = func() time.Time { return origClock.Add(time.Since(bubbleStart)) }
 					h.rows.by[row.AuthorizationID] = row
 					edgeSrv, edgePipe := newPipeServer(10312, false, nil, h.edge)
 					t.Cleanup(edgeSrv.Close)
@@ -5978,7 +5998,7 @@ func TestPendingReadEndingAfterPassEndCountsOnlyUpToDone(t *testing.T) {
 		var responseWritten atomic.Bool
 		var doneIntercepted atomic.Bool
 		var sampledDone time.Time
-		e.settlePasses.now = func() time.Time {
+		e.settlePasses.clock = func() time.Time {
 			if responseWritten.Load() && doneIntercepted.CompareAndSwap(false, true) {
 				p := captured.Load()
 				if p != nil && p.mu.TryLock() {
@@ -7045,14 +7065,17 @@ func TestCallerLeavingAfterPassEndDoesNotChangeCut(t *testing.T) {
 		return e, logs, &captured
 	}
 
-	serveAllowAbort := func(t *testing.T, e *Edge, req *http.Request, wantAbort bool) {
+	serveAllowAbort := func(t *testing.T, e *Edge, w http.ResponseWriter, req *http.Request, wantAbort bool) {
 		t.Helper()
+		if w == nil {
+			w = httptest.NewRecorder()
+		}
 		var gotPanic any
 		func() {
 			defer func() {
 				gotPanic = recover()
 			}()
-			e.ServeHTTP(httptest.NewRecorder(), req)
+			e.ServeHTTP(w, req)
 		}()
 		if wantAbort {
 			if gotPanic != http.ErrAbortHandler {
@@ -7075,45 +7098,60 @@ func TestCallerLeavingAfterPassEndDoesNotChangeCut(t *testing.T) {
 		t.Run(tc.name+"/caller_cancels_after_finish_while_observe_waits", func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
 				e, logs, captured := newCaseEdge(t, tc.aborted)
-				finishEntered := make(chan struct{})
+				var responseWritten atomic.Bool
+				callerStateSampled := make(chan struct{})
 				var once sync.Once
-				e.passes.now = func() time.Time {
-					once.Do(func() { close(finishEntered) })
-					return time.Now()
-				}
 
 				reqCtx, cancelReq := context.WithCancel(context.Background())
 				defer cancelReq()
+				wrappedCtx := finishCheckContext{
+					Context: context.WithValue(reqCtx, http.ServerContextKey, &http.Server{}),
+					ready:   &responseWritten,
+					pass:    captured,
+					onErr:   func() { once.Do(func() { close(callerStateSampled) }) },
+				}
 				req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+authorizePath, http.NoBody).
-					WithContext(context.WithValue(reqCtx, http.ServerContextKey, &http.Server{}))
+					WithContext(wrappedCtx)
 				req.Header.Set(TokenHeader, token)
+				sw := &signalResponseWriter{
+					ResponseRecorder: httptest.NewRecorder(),
+					onWrite:          func() { responseWritten.Store(true) },
+				}
 
-				// Hold the timer's lock so observePhases waits after pass.finish returns.
+				// Hold the timer's lock so finish waits after sampling caller state
+				// and before taking the pass's end time.
 				e.passes.mu.Lock()
 				served := make(chan struct{})
 				go func() {
 					defer close(served)
-					serveAllowAbort(t, e, req, tc.aborted)
+					serveAllowAbort(t, e, sw, req, tc.aborted)
 				}()
 
-				<-finishEntered
+				<-callerStateSampled
 				p := captured.Load()
 				if p == nil {
 					e.passes.mu.Unlock()
 					t.Fatal("pass trace was not captured")
 				}
-				// Wait for pass.finish to release pass.mu before cancelling the caller.
+				// Wait for the caller-state hold on pass.mu to release, and verify
+				// done is not taken while the timer lock is held.
 				p.mu.Lock()
-				ended := p.ended
+				endedBeforeLock := p.ended
 				p.mu.Unlock()
-				if ended.IsZero() {
+				if !endedBeforeLock.IsZero() {
 					e.passes.mu.Unlock()
-					t.Fatal("pass.ended was zero after finish released pass.mu")
+					t.Fatalf("pass.ended = %s while timer lock was held, want zero", endedBeforeLock)
 				}
 				cancelReq()
 				e.passes.mu.Unlock()
 
 				<-served
+				p.mu.Lock()
+				ended := p.ended
+				p.mu.Unlock()
+				if ended.IsZero() {
+					t.Fatal("pass.ended was zero after ServeHTTP returned")
+				}
 				synctest.Wait()
 				e.FlushPasses()
 
@@ -7140,16 +7178,29 @@ func TestCallerLeavingAfterPassEndDoesNotChangeCut(t *testing.T) {
 
 		t.Run(tc.name+"/caller_cancels_when_end_time_is_recorded_without_lock", func(t *testing.T) {
 			bubble.Test(t, func(t *testing.T) {
-				e, logs, _ := newCaseEdge(t, tc.aborted)
+				e, logs, captured := newCaseEdge(t, tc.aborted)
 				reqCtx, cancelReq := context.WithCancel(context.Background())
 				defer cancelReq()
 
 				// Cancel the caller context without acquiring pass.mu right when
-				// finish records done. If finish reads ctx.Err() after p.now(),
-				// this cancellation erases cut.
-				e.passes.now = func() time.Time {
+				// finish records done under pt.mu and pass.mu. If finish reads
+				// ctx.Err() after taking done, this cancellation erases cut.
+				var cancelledOnDone atomic.Bool
+				e.passes.clock = func() time.Time {
 					now := time.Now()
-					cancelReq()
+					if p := captured.Load(); p != nil {
+						if !e.passes.mu.TryLock() {
+							if !p.mu.TryLock() {
+								if cancelledOnDone.CompareAndSwap(false, true) {
+									cancelReq()
+								}
+							} else {
+								p.mu.Unlock()
+							}
+						} else {
+							e.passes.mu.Unlock()
+						}
+					}
 					return now
 				}
 
@@ -7157,7 +7208,10 @@ func TestCallerLeavingAfterPassEndDoesNotChangeCut(t *testing.T) {
 					WithContext(context.WithValue(reqCtx, http.ServerContextKey, &http.Server{}))
 				req.Header.Set(TokenHeader, token)
 
-				serveAllowAbort(t, e, req, tc.aborted)
+				serveAllowAbort(t, e, nil, req, tc.aborted)
+				if !cancelledOnDone.Load() {
+					t.Fatal("end time was not recorded under timer and pass locks")
+				}
 				synctest.Wait()
 				e.FlushPasses()
 
@@ -7187,10 +7241,22 @@ func TestCallerLeavingAfterPassEndDoesNotChangeCut(t *testing.T) {
 
 				var doneSampled atomic.Bool
 				var checkedUnderLock atomic.Int32
-				e.passes.now = func() time.Time {
-					doneSampled.Store(true)
-					cancelReq()
-					return time.Now()
+				e.passes.clock = func() time.Time {
+					now := time.Now()
+					if p := captured.Load(); p != nil {
+						if !e.passes.mu.TryLock() {
+							if !p.mu.TryLock() {
+								if doneSampled.CompareAndSwap(false, true) {
+									cancelReq()
+								}
+							} else {
+								p.mu.Unlock()
+							}
+						} else {
+							e.passes.mu.Unlock()
+						}
+					}
+					return now
 				}
 
 				wrappedCtx := lockCheckContext{
@@ -7203,7 +7269,10 @@ func TestCallerLeavingAfterPassEndDoesNotChangeCut(t *testing.T) {
 				req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+authorizePath, http.NoBody).WithContext(wrappedCtx)
 				req.Header.Set(TokenHeader, token)
 
-				serveAllowAbort(t, e, req, tc.aborted)
+				serveAllowAbort(t, e, nil, req, tc.aborted)
+				if !doneSampled.Load() {
+					t.Fatal("end time was not recorded under timer and pass locks")
+				}
 				synctest.Wait()
 				e.FlushPasses()
 
@@ -8426,4 +8495,342 @@ func TestPassTotalsStartLineWrittenAtRunBeforeFirstMinute(t *testing.T) {
 			})
 		}
 	})
+}
+
+type finishCheckContext struct {
+	context.Context
+	ready *atomic.Bool
+	pass  *atomic.Pointer[passTrace]
+	onErr func()
+}
+
+func (c finishCheckContext) Err() error {
+	if c.ready.Load() {
+		if p := c.pass.Load(); p != nil {
+			if !p.mu.TryLock() {
+				if c.onErr != nil {
+					c.onErr()
+				}
+			} else {
+				p.mu.Unlock()
+			}
+		}
+	}
+	return c.Context.Err()
+}
+
+func TestPassEndAndCountAreAtomicWithTotalsSnapshot(t *testing.T) {
+	startedAt := time.UnixMilli(1_788_307_140_000).UTC()
+	beforeBoundary := time.UnixMilli(1_788_307_199_990).UTC()
+	afterBoundary := time.UnixMilli(1_788_307_200_010).UTC()
+	afterSnapshot := time.UnixMilli(1_788_307_200_020).UTC()
+
+	timers := []struct {
+		name        string
+		path        string
+		totalPrefix string
+		timer       func(*Edge) *passTimer
+	}{
+		{"authorize", authorizePath, totalPrefix, func(e *Edge) *passTimer { return e.passes }},
+		{"settle", settlePath, settleTotalPrefix, func(e *Edge) *passTimer { return e.settlePasses }},
+		{"heartbeat", heartbeatPath, heartbeatTotalPrefix, func(e *Edge) *passTimer { return e.heartbeatPasses }},
+	}
+
+	parseTotals := func(t *testing.T, line string) (atMS, passes int64) {
+		t.Helper()
+		f := fields(t, line)
+		var err error
+		atMS, err = strconv.ParseInt(f["at_ms"], 10, 64)
+		if err != nil {
+			t.Fatalf("parse at_ms from %q: %v", line, err)
+		}
+		var parsed struct {
+			Passes int64 `json:"passes"`
+		}
+		if err := json.Unmarshal([]byte(f["totals"]), &parsed); err != nil {
+			t.Fatalf("parse totals from %q: %v", line, err)
+		}
+		return atMS, parsed.Passes
+	}
+
+	for i, spec := range timers {
+		t.Run(spec.name+"/snapshot_first_has_time_at_or_before_pass_done", func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				upstream, upPipe := newPipeServer(10490+i*2, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.ReadAll(r.Body)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"ok":true}`))
+				}))
+				t.Cleanup(upstream.Close)
+				target, err := url.Parse(upstream.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tr := NewTransport(upPipe.dial)
+				t.Cleanup(tr.CloseIdleConnections)
+
+				var clockMu sync.Mutex
+				now := startedAt
+				setClock := func(ts time.Time) {
+					clockMu.Lock()
+					now = ts
+					clockMu.Unlock()
+				}
+				var holdSnap atomic.Bool
+				snapInClock := make(chan struct{})
+				var snapOnce sync.Once
+				releaseSnap := make(chan struct{})
+				unblockSnap := sync.OnceFunc(func() { close(releaseSnap) })
+
+				clock := func() time.Time {
+					if holdSnap.CompareAndSwap(true, false) {
+						snapOnce.Do(func() { close(snapInClock) })
+						<-releaseSnap
+						clockMu.Lock()
+						at := now
+						now = afterSnapshot
+						clockMu.Unlock()
+						return at
+					}
+					clockMu.Lock()
+					defer clockMu.Unlock()
+					return now
+				}
+
+				logs := &logLines{}
+				e, err := New(Config{
+					Token:     token,
+					Upstream:  target,
+					Boots:     &boots{},
+					Clock:     clock,
+					Transport: tr,
+					Logf:      logs.logf,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(e.FlushPasses)
+				t.Cleanup(unblockSnap)
+
+				var captured atomic.Pointer[passTrace]
+				baseTr := e.proxy.Transport
+				e.proxy.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if p, ok := r.Context().Value(passKey{}).(*passTrace); ok {
+						captured.Store(p)
+					}
+					return baseTr.RoundTrip(r)
+				})
+
+				pt := spec.timer(e)
+				setClock(beforeBoundary)
+				holdSnap.Store(true)
+				snapDone := make(chan struct{})
+				go func() {
+					defer close(snapDone)
+					pt.flushTotals(false)
+				}()
+				<-snapInClock
+
+				var responseWritten atomic.Bool
+				outcomeKnown := make(chan struct{})
+				var outcomeOnce sync.Once
+				reqCtx := finishCheckContext{
+					Context: context.WithValue(context.Background(), http.ServerContextKey, &http.Server{}),
+					ready:   &responseWritten,
+					pass:    &captured,
+					onErr:   func() { outcomeOnce.Do(func() { close(outcomeKnown) }) },
+				}
+				req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+spec.path, http.NoBody).WithContext(reqCtx)
+				req.Header.Set(TokenHeader, token)
+				sw := &signalResponseWriter{
+					ResponseRecorder: httptest.NewRecorder(),
+					onWrite:          func() { responseWritten.Store(true) },
+				}
+
+				served := make(chan struct{})
+				go func() {
+					defer close(served)
+					e.ServeHTTP(sw, req)
+				}()
+
+				<-outcomeKnown
+				p := captured.Load()
+				if p == nil {
+					t.Fatal("pass trace was not captured")
+				}
+				// Wait for the pass lock hold that sampled caller state to release.
+				p.mu.Lock()
+				_ = p.ended
+				p.mu.Unlock()
+
+				setClock(afterBoundary)
+				unblockSnap()
+				<-snapDone
+				<-served
+
+				p.mu.Lock()
+				done := p.ended
+				p.mu.Unlock()
+				if done.IsZero() {
+					t.Fatal("pass ended time was zero after ServeHTTP returned")
+				}
+
+				totals := logs.with(spec.totalPrefix)
+				if len(totals) != 2 {
+					t.Fatalf("totals lines = %v, want start and periodic snapshot", totals)
+				}
+				snapAtMS, snapPasses := parseTotals(t, totals[1])
+				if snapAtMS != afterBoundary.UnixMilli() {
+					t.Fatalf("snapshot at_ms = %d, want %d", snapAtMS, afterBoundary.UnixMilli())
+				}
+				if snapPasses == 0 && (done.UnixMilli() < snapAtMS || done.Before(afterBoundary)) {
+					t.Fatalf("snapshot at %d missed pass with done=%d (%s)", snapAtMS, done.UnixMilli(), done)
+				}
+
+				e.FlushPasses()
+				totals = logs.with(spec.totalPrefix)
+				if len(totals) != 3 {
+					t.Fatalf("totals after flush = %v, want 3 lines", totals)
+				}
+				_, lastPasses := parseTotals(t, totals[2])
+				if lastPasses != 1 {
+					t.Fatalf("last=1 passes = %d, want 1", lastPasses)
+				}
+			})
+		})
+
+		t.Run(spec.name+"/pass_ending_before_snapshot_time_is_counted_in_snapshot", func(t *testing.T) {
+			bubble.Test(t, func(t *testing.T) {
+				upstream, upPipe := newPipeServer(10491+i*2, false, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.ReadAll(r.Body)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"ok":true}`))
+				}))
+				t.Cleanup(upstream.Close)
+				target, err := url.Parse(upstream.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tr := NewTransport(upPipe.dial)
+				t.Cleanup(tr.CloseIdleConnections)
+
+				var clockMu sync.Mutex
+				now := startedAt
+				setClock := func(ts time.Time) {
+					clockMu.Lock()
+					now = ts
+					clockMu.Unlock()
+				}
+				var responseWritten atomic.Bool
+				var outcomeKnown atomic.Bool
+				var doneIntercepted atomic.Bool
+				var captured atomic.Pointer[passTrace]
+				var pt *passTimer
+				snapDone := make(chan struct{})
+
+				clock := func() time.Time {
+					if responseWritten.Load() && outcomeKnown.Load() {
+						if p := captured.Load(); p != nil {
+							if !p.mu.TryLock() {
+								if doneIntercepted.CompareAndSwap(false, true) {
+									clockMu.Lock()
+									doneAt := now
+									now = afterBoundary
+									clockMu.Unlock()
+									if pt.mu.TryLock() {
+										// Without holding pt.mu while taking done, a snapshot can
+										// run in the gap between taking done and counting.
+										pt.mu.Unlock()
+										pt.flushTotals(false)
+										close(snapDone)
+									} else {
+										go func() {
+											defer close(snapDone)
+											pt.flushTotals(false)
+										}()
+									}
+									return doneAt
+								}
+							} else {
+								p.mu.Unlock()
+							}
+						}
+					}
+					clockMu.Lock()
+					defer clockMu.Unlock()
+					return now
+				}
+
+				logs := &logLines{}
+				e, err := New(Config{
+					Token:     token,
+					Upstream:  target,
+					Boots:     &boots{},
+					Clock:     clock,
+					Transport: tr,
+					Logf:      logs.logf,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(e.FlushPasses)
+
+				baseTr := e.proxy.Transport
+				e.proxy.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if p, ok := r.Context().Value(passKey{}).(*passTrace); ok {
+						captured.Store(p)
+					}
+					return baseTr.RoundTrip(r)
+				})
+
+				pt = spec.timer(e)
+				setClock(beforeBoundary)
+
+				reqCtx := finishCheckContext{
+					Context: context.WithValue(context.Background(), http.ServerContextKey, &http.Server{}),
+					ready:   &responseWritten,
+					pass:    &captured,
+					onErr:   func() { outcomeKnown.Store(true) },
+				}
+				req := httptest.NewRequest(http.MethodPost, "http://edge.internal"+spec.path, http.NoBody).WithContext(reqCtx)
+				req.Header.Set(TokenHeader, token)
+				sw := &signalResponseWriter{
+					ResponseRecorder: httptest.NewRecorder(),
+					onWrite:          func() { responseWritten.Store(true) },
+				}
+
+				e.ServeHTTP(sw, req)
+				if !doneIntercepted.Load() {
+					t.Fatal("pass end time did not read the timer's clock under pass.mu")
+				}
+				<-snapDone
+
+				p := captured.Load()
+				if p == nil {
+					t.Fatal("pass trace was not captured")
+				}
+				p.mu.Lock()
+				done := p.ended
+				p.mu.Unlock()
+				if !done.Equal(beforeBoundary) {
+					t.Fatalf("pass done = %s, want %s", done, beforeBoundary)
+				}
+
+				totals := logs.with(spec.totalPrefix)
+				if len(totals) != 2 {
+					t.Fatalf("totals lines = %v, want start and periodic snapshot", totals)
+				}
+				snapAtMS, snapPasses := parseTotals(t, totals[1])
+				if snapAtMS != afterBoundary.UnixMilli() {
+					t.Fatalf("snapshot at_ms = %d, want %d", snapAtMS, afterBoundary.UnixMilli())
+				}
+				if snapPasses != 1 {
+					t.Fatalf("snapshot at %d missed pass with done=%d (%s): passes=%d",
+						snapAtMS, done.UnixMilli(), done, snapPasses)
+				}
+			})
+		})
+	}
 }
