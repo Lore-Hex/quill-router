@@ -209,6 +209,7 @@ _CANONICAL_INT64 = re.compile(r"0|[1-9][0-9]{0,18}")
 APART_WINNER_ALLOWANCE_SECONDS = 900
 APART_MAX_LIFE_SECONDS = 2 * 3600 + 20 * 60
 APART_STREAM_REAP_AFTER_ADMISSION_SECONDS = 2 * 3600
+APART_FIRST_HEARTBEAT_SECONDS = 10
 APART_GRACE_SECONDS = 60
 APART_SKEW_SECONDS = 2
 APART_PUBLISH_DEADLINE_SECONDS = 5
@@ -252,6 +253,7 @@ APART_WINNER_COLUMNS = (
     ("lease_commit_version", "INT64"),
     ("holds_listed_seq", "INT64"),
     ("pack_count", "INT64"),
+    ("hold_count", "INT64"),
     ("commit_version", "INT64"),
     ("winner_count", "INT64"),
     ("pack", "BYTES"),
@@ -277,6 +279,11 @@ _WORK_KEYS = (
     "v", "est", "digest", "boot", "snap", "money", "cause",
     "counts", "endpoint", "gseq", "usage", "hash", "basis", "origin", "began", "acked",
 )
+_AUDITOR_WORK_KEYS = frozenset({
+    "v", "est", "digest", "boot", "snap", "money", "cause",
+    "counts", "endpoint", "origin", "began", "acked",
+})
+_VALID_ORIGIN = re.compile(r"[a-z0-9_]{1,32}")
 _HEARTBEAT_WORK_KEYS = ("counts", "endpoint", "gseq", "usage", "hash", "basis")
 _COUNTS_KEYS = frozenset({
     "cache_creation_input_tokens",
@@ -301,8 +308,10 @@ _ROW_EOL = re.compile(
     r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{6}))?(Z|([+-])(\d{2}):(\d{2})(?::(\d{2}))?)$"
 )
 _RFC3339_TIME = re.compile(
-    r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$"
+    r"^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})"
+    r"(?:\.([0-9]{1,9}))?(Z|([+-])([0-9]{2}):([0-9]{2}))$"
 )
+_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
 
 
 class Refused(Exception):
@@ -319,6 +328,9 @@ def instant(text: str) -> dt.datetime:
 
 
 def _stamp(when: dt.datetime) -> str:
+    if when.microsecond:
+        fraction = f".{when.microsecond:06d}".rstrip("0")
+        return f"{when:%Y-%m-%dT%H:%M:%S}{fraction}Z"
     return when.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -350,8 +362,8 @@ def _entry(entry: str, number: int) -> str:
 
 def window_of(when: dt.datetime) -> dt.datetime:
     """The start of the ten minutes that an instant is in."""
-    seconds = int(when.timestamp())
-    return dt.datetime.fromtimestamp(seconds - seconds % WINDOW_SECONDS, tz=dt.UTC)
+    seconds = (when - _EPOCH) // dt.timedelta(seconds=1)
+    return _EPOCH + dt.timedelta(seconds=seconds - seconds % WINDOW_SECONDS)
 
 
 def read_windows(lines: Iterable[str]) -> dict[dt.datetime, list[tuple[str, dict[str, Any]]]]:
@@ -575,7 +587,7 @@ def close_windows(
     if day_end is not None:
         # A day's own windows are whole ones, and a day is no shorter, so that
         # nothing from outside it is counted as of it.
-        if (day_end - start).total_seconds() != 86_400:
+        if day_end - start != dt.timedelta(hours=24):
             raise Refused("--day-end is not 24 hours after --from")
         if through < day_end:
             raise Refused("--through is before --day-end")
@@ -751,7 +763,7 @@ def close_held_back(
     # The first hour that began a clock's error or more after the size did.
     guarded = int((start + dt.timedelta(seconds=CLOCK_SECONDS)).timestamp())
     first = dt.datetime.fromtimestamp(guarded + -guarded % 3600, tz=dt.UTC)
-    last_ms = int(end.timestamp() * 1000)
+    last_ms = (end - _EPOCH) // dt.timedelta(milliseconds=1)
     held = counted = 0
     for lines in processes.values():
         # A line's time is cut to the millisecond, so one of the end's own
@@ -895,12 +907,47 @@ def _moment(raw: Any, *, error: str = "a point without its time or its age in wh
     return instant(found[1] + "Z"), int(f"{found[2] or '':0<9}")
 
 
+def _parse_rfc3339_text(text: str) -> tuple[dt.datetime, int] | None:
+    """Parse an ASCII RFC 3339 timestamp with Z or [+-]HH:MM into UTC
+    (whole second, nanoseconds)."""
+    match = _RFC3339_TIME.fullmatch(text)
+    if match is None:
+        return None
+    year, month, day, hour, minute, second, frac, zone, sign, tz_h, tz_m = match.groups()
+    try:
+        local = dt.datetime(int(year), int(month), int(day), int(hour), int(minute), int(second))
+    except ValueError:
+        return None
+    if zone == "Z":
+        offset_seconds = 0
+    else:
+        hh, mm = int(tz_h), int(tz_m)
+        if hh > 23 or mm > 59:
+            return None
+        offset_seconds = (hh * 60 + mm) * 60
+        if sign == "-":
+            offset_seconds = -offset_seconds
+    try:
+        utc_second = (local - dt.timedelta(seconds=offset_seconds)).replace(tzinfo=dt.UTC)
+    except OverflowError:
+        return None
+    return utc_second, int(f"{frac or '':0<9}")
+
+
 def _boundary_moment(raw: Any, *, error: str) -> tuple[dt.datetime, int]:
     """Parse a window boundary timestamp, refusing precision finer than whole milliseconds."""
-    when = _moment(raw, error=error)
+    when = _parse_rfc3339_text(raw) if isinstance(raw, str) else None
+    if when is None:
+        raise Refused(error)
     if when[1] % 1_000_000 != 0:
         raise Refused(BOUNDARY_PRECISION_ERROR)
     return when
+
+
+def _boundary_datetime(raw: Any, *, error: str) -> dt.datetime:
+    """Parse a window boundary timestamp as a UTC datetime with millisecond precision."""
+    sec, nanos = _boundary_moment(raw, error=error)
+    return sec.replace(microsecond=nanos // 1000)
 
 
 def _delta_ns(later: tuple[dt.datetime, int], earlier: tuple[dt.datetime, int]) -> int:
@@ -1308,32 +1355,23 @@ def _decode_strict_endpoint(raw: bytes | None) -> str | None:
 
 
 def _decode_rfc3339(raw: bytes | None) -> tuple[dt.datetime, int] | None:
-    """Decode an RFC 3339 JSON string timestamp as Go time.Time.UnmarshalJSON does."""
-    text = _decode_strict_string(raw)
-    if text is None:
+    """Decode an RFC 3339 JSON string timestamp as Go time.Time.UnmarshalJSON does:
+    strip the quotes and parse the raw bytes with no JSON unescaping."""
+    if raw is None:
         return None
-    match = _RFC3339_TIME.fullmatch(text)
-    if match is None:
+    trimmed = raw.strip(_JSON_WS)
+    if len(trimmed) < 2 or trimmed[0] != 0x22 or trimmed[-1] != 0x22:
         return None
-    year, month, day, hour, minute, second, frac, zone, sign, tz_h, tz_m = match.groups()
+    if _scan_json_string(trimmed, 0) != len(trimmed):
+        return None
+    inner = trimmed[1:-1]
+    if b"\\" in inner:
+        return None
     try:
-        local = dt.datetime(int(year), int(month), int(day), int(hour), int(minute), int(second))
-    except ValueError:
+        text = inner.decode("ascii")
+    except UnicodeDecodeError:
         return None
-    if zone == "Z":
-        offset_seconds = 0
-    else:
-        hh, mm = int(tz_h), int(tz_m)
-        if hh > 23 or mm > 59:
-            return None
-        offset_seconds = (hh * 60 + mm) * 60
-        if sign == "-":
-            offset_seconds = -offset_seconds
-    try:
-        utc_second = (local - dt.timedelta(seconds=offset_seconds)).replace(tzinfo=dt.UTC)
-    except OverflowError:
-        return None
-    return utc_second, int(f"{frac or '':0<9}")
+    return _parse_rfc3339_text(text)
 
 
 class _DecodedWork(NamedTuple):
@@ -1463,15 +1501,59 @@ def _decode_pack_strict(body: bytes, winner_count: int) -> list[dict[str, Any]] 
 
 def _valid_completed_winner_work(winner: Mapping[str, Any]) -> bool:
     """Validate a completed pack winner's pending work against Go's
-    auditor.Work struct and Pending.Do checks before MarkPackDone
-    (fastpath/internal/auditor/member.go:142-155, pending.go:530-566,585-591)."""
+    auditor.Work struct, record and drain invariants, and Pending.Do checks
+    before MarkPackDone (fastpath/internal/auditor/member.go:142-155,427-463,
+    pending.go:530-566,585-591, owner/requests.go:676-685,
+    record/record.go:296-341,462-493, store/drain.go:67-80)."""
     work = _decode_work(winner.get("work"))
-    if work is None or work.v != 1:
+    if work is None or work.v != 1 or work.est is None:
         return False
-    if winner.get("kind") in {"settle", "reap"}:
+    kind = winner.get("kind")
+    from_drain = bool(winner.get("from_drain"))
+    if kind == "reap":
+        return work.digest is not None and len(work.digest) == 32
+    if not (work.keys <= _AUDITOR_WORK_KEYS):
+        return False
+    if kind == "settle":
         if work.digest is None or len(work.digest) != 32:
             return False
-    return True
+        if any(k in work.keys for k in ("boot", "snap", "counts", "endpoint")):
+            return False
+        if from_drain:
+            if not work.money or not work.cause:
+                return False
+        elif "money" in work.keys or "cause" in work.keys:
+            return False
+        if "origin" in work.keys and (work.origin is None or _VALID_ORIGIN.fullmatch(work.origin) is None):
+            return False
+        if ("began" in work.keys) != ("acked" in work.keys):
+            return False
+        if work.began is not None:
+            if work.acked is None or _delta_ns(work.acked, work.began) < 0:
+                return False
+        return True
+    if kind == "refund":
+        if any(k in work.keys for k in ("digest", "snap", "counts", "endpoint", "origin", "began", "acked")):
+            return False
+        if from_drain:
+            if not work.money or not work.cause:
+                return False
+            if "boot" in work.keys and not work.boot:
+                return False
+        else:
+            if not work.boot or "money" in work.keys or "cause" in work.keys:
+                return False
+        return True
+    if kind == "release":
+        if from_drain or not work.boot:
+            return False
+        if any(
+            k in work.keys
+            for k in ("digest", "snap", "money", "cause", "counts", "endpoint", "origin", "began", "acked")
+        ):
+            return False
+        return True
+    return False
 
 
 def _valid_reap_winner(
@@ -1487,6 +1569,10 @@ def _valid_reap_winner(
     and section 8's snapshot or zero-reap requirement."""
     work = _decode_work(winner.get("work"))
     if work is None or work.v != 1:
+        return False
+    if not (work.keys <= _AUDITOR_WORK_KEYS):
+        return False
+    if any(k in work.keys for k in ("boot", "origin", "began", "acked")):
         return False
     charge = winner["charge"]
     if type(charge) is not int or charge < 0 or charge > spend_ceiling:
@@ -2073,8 +2159,15 @@ def _check_lease_owner_sequences(
                     used.add(cand)
                 min_seq = max(max(explicit, default=0), last_placed)
 
-        if lease_key in needs_chunk and min_seq + max(0, trailing_empty - 1) > listed_seqs[lease_key]:
-            raise Refused("empty owner packs exceed holds_listed_seq")
+        if lease_key in listed_seqs:
+            # Without drain evidence, a final checkpoint at holds_listed_seq may
+            # be followed by at most one empty manifest (owner/spanner.go:216-243,
+            # owner/handoff.go:148-155,225-230); with drain evidence,
+            # holds_listed_seq is the nonempty handoff's manifest and no owner
+            # record follows.
+            max_listed_seq = listed_seqs[lease_key] if lease_key in needs_chunk else listed_seqs[lease_key] + 1
+            if min_seq + max(0, trailing_empty - 1) > max_listed_seq:
+                raise Refused("empty owner packs exceed holds_listed_seq")
 
 
 def _check_lease_packs_and_boundary(
@@ -2101,8 +2194,13 @@ def _check_lease_packs_and_boundary(
         if drain_row.get("snapshot_owner_seq") == 0:
             zero_drain_reap_leases.add(lease_key)
 
-    for (ws, lease, _auth), packs in winners.items():
+    for (ws, lease, auth), packs in winners.items():
         lease_key = (ws, lease)
+        lease_snap = lease_snapshots.get(lease_key)
+        if lease_snap is not None:
+            open_holds = lease_snap.get("open_holds")
+            if isinstance(open_holds, (set, frozenset)) and auth in open_holds:
+                raise Refused("stored winner still has a row in tr_lease_hold")
         for version, (w, done_at) in packs.items():
             if done_at is not None and not _valid_completed_winner_work(w):
                 raise Refused("completed pack winner lacks valid version-1 pending work")
@@ -2133,9 +2231,16 @@ def _check_lease_packs_and_boundary(
             raise Refused("a lease with holds_listed_seq must have lease_commit_version >= 1")
         if lease_key in zero_drain_reap_leases and listed_seq is None:
             raise Refused("a zero drain reap requires a listed lease with non-null holds_listed_seq")
+        if "open_holds" not in snapshot:
+            raise Refused("winners input lacks open_holds")
+        open_holds = snapshot["open_holds"]
+        if not isinstance(open_holds, (set, frozenset)):
+            raise Refused("winners input has an invalid open_holds")
 
         state = snapshot["state"]
         close_kind = snapshot["close_kind"]
+        if state == "closed" and close_kind == "auditor" and open_holds:
+            raise Refused("auditor-closed lease still has rows in tr_lease_hold")
         expiry = snapshot["expiry"]
         lease_ver = snapshot["lease_commit_version"]
         if state == "closed" and close_kind == "auditor":
@@ -2197,6 +2302,7 @@ def read_apart_winners(
     zero_pack_leases: set[tuple[str, str]] = set()
     seen_packs: set[tuple[str, str, int]] = set()
     packs_by_lease: dict[tuple[str, str], set[int]] = {}
+    holds_by_lease: dict[tuple[str, str], set[str]] = {}
     pack_done_by_lease: dict[tuple[str, str], dict[int, tuple[dt.datetime, int] | None]] = {}
     pack_orders: dict[tuple[str, str], dict[int, list[tuple[str, Mapping[str, Any]]]]] = {}
     winners: ApartWinners = {}
@@ -2222,6 +2328,7 @@ def read_apart_winners(
                 lease_commit_version_raw,
                 holds_listed_seq_raw,
                 pack_count_raw,
+                hold_count_raw,
                 commit_version,
                 winner_count_raw,
                 pack_b64,
@@ -2239,6 +2346,40 @@ def read_apart_winners(
             if not (isinstance(workspace, str) and workspace and isinstance(lease, str) and lease):
                 raise Refused(f"{what}: a winner row without its lease")
             lease_key = (workspace, lease)
+            if row_kind == "hold":
+                if any(
+                    v is not None
+                    for v in (
+                        state,
+                        close_kind,
+                        expiry,
+                        closed_at,
+                        lease_commit_version_raw,
+                        holds_listed_seq_raw,
+                        pack_count_raw,
+                        hold_count_raw,
+                        commit_version,
+                        winner_count_raw,
+                        pack_b64,
+                        work_done_at,
+                        drain_record_id,
+                        drain_charge_raw,
+                        drain_estimate_raw,
+                        drain_raise_raw,
+                        drain_digest_b64,
+                        drain_money_b64,
+                        drain_snap_seq_raw,
+                        drain_cause,
+                    )
+                ):
+                    raise Refused(f"{what}: non-hold fields present on a hold row")
+                if not isinstance(drain_auth, str) or _lease_of_auth_id(drain_auth) != lease:
+                    raise Refused(f"{what}: hold row authorization does not belong to its lease")
+                lease_holds = holds_by_lease.setdefault(lease_key, set())
+                if drain_auth in lease_holds:
+                    raise Refused(f"{what}: duplicate hold row for one authorization")
+                lease_holds.add(drain_auth)
+                continue
             if row_kind == "drain_reap":
                 if any(
                     v is not None
@@ -2250,6 +2391,7 @@ def read_apart_winners(
                         lease_commit_version_raw,
                         holds_listed_seq_raw,
                         pack_count_raw,
+                        hold_count_raw,
                         commit_version,
                         winner_count_raw,
                         pack_b64,
@@ -2334,7 +2476,15 @@ def read_apart_winners(
             pack_count = _canonical_int64(pack_count_raw)
             if pack_count is None:
                 raise Refused(f"{what}: a lease without a canonical INT64 pack_count")
-            snapshot = {**lease_info, "holds_listed_seq": holds_listed_seq, "pack_count": pack_count}
+            hold_count = _canonical_int64(hold_count_raw)
+            if hold_count is None:
+                raise Refused(f"{what}: a lease without a canonical INT64 hold_count")
+            snapshot = {
+                **lease_info,
+                "holds_listed_seq": holds_listed_seq,
+                "pack_count": pack_count,
+                "hold_count": hold_count,
+            }
             prior_snapshot = lease_snapshots.get(lease_key)
             if prior_snapshot is not None and prior_snapshot != snapshot:
                 raise Refused(f"{what}: conflicting lease snapshot values for one lease")
@@ -2436,6 +2586,9 @@ def read_apart_winners(
             )
         ):
             raise Refused("auditor-closed lease has a drain_reap row without a matching drain reap winner")
+    for lease_key in holds_by_lease:
+        if lease_key not in lease_snapshots:
+            raise Refused("hold row names a lease missing from pack rows")
     for lease_key, snapshot in lease_snapshots.items():
         lease_ver = snapshot["lease_commit_version"]
         expected_packs = (
@@ -2449,6 +2602,10 @@ def read_apart_winners(
             and (min(seen_versions) != 1 or max(seen_versions) != expected_packs)
         ):
             raise Refused("winners input does not include every pack of a queried lease")
+        lease_holds = holds_by_lease.get(lease_key, set())
+        if len(lease_holds) != snapshot["hold_count"]:
+            raise Refused("winners input does not include every hold row of a queried lease")
+        snapshot["open_holds"] = frozenset(lease_holds)
         snapshot["pack_done_at"] = pack_done_by_lease.get(lease_key, {})
     _check_lease_owner_sequences(
         winners,
@@ -2652,6 +2809,25 @@ def close_heartbeat_apart(
             ):
                 raise Refused("auditor-closed lease has a drain_reap row without a matching drain reap winner")
             if done_at is None:
+                if (
+                    winner["kind"] == "reap"
+                    and win_lease["state"] == "closed"
+                    and win_lease["close_kind"] == "auditor"
+                    and _decode_work(winner.get("work")) is not None
+                ):
+                    if (
+                        _winner_reap_snap_seq(winner) is not None
+                        and _delta_ns(win_lease["closed_at"], env_eol)
+                        < -(APART_MAX_LIFE_SECONDS - APART_STREAM_REAP_AFTER_ADMISSION_SECONDS) * 1_000_000_000
+                    ):
+                        raise Refused("auditor-closed lease closed before a winning snapshot reap was due")
+                    if (
+                        winner["from_drain"]
+                        and _winner_reap_snap_seq(winner) is None
+                        and _delta_ns(win_lease["closed_at"], env_eol)
+                        < (APART_GRACE_SECONDS - APART_SKEW_SECONDS) * 1_000_000_000
+                    ):
+                        raise Refused("auditor-closed lease closed before a winning drain zero reap was due")
                 counts["winner_pending"] += 1
             elif _delta_ns(done_at, env_eol) < -(APART_MAX_LIFE_SECONDS + APART_SKEW_SECONDS) * 1_000_000_000:
                 # fastpath/internal/owner/requests.go:177 and
@@ -2663,6 +2839,25 @@ def close_heartbeat_apart(
                 lease_key, lease_auth, env_estimate, row["estimated_microdollars"], winner, drain_reaps
             ):
                 counts["bad_reap"] += 1
+            elif winner["kind"] != "reap" and (
+                (decoded_work := _decode_work(winner.get("work"))) is None or decoded_work.est != env_estimate
+            ):
+                # fastpath/internal/owner/requests.go:676, frontdoor/frontdoor.go:827,
+                # and auditor/member.go:433,444: every winner's pending work records
+                # the hold's envelope estimate.
+                raise Refused("winner pending work estimate does not match envelope estimate")
+            elif (
+                not winner["from_drain"]
+                and winner["kind"] == "reap"
+                and _delta_ns(win_lease["expiry"], env_eol)
+                <= -(APART_MAX_LIFE_SECONDS - APART_STREAM_REAP_AFTER_ADMISSION_SECONDS - 2 * APART_SKEW_SECONDS)
+                * 1_000_000_000
+            ):
+                # fastpath/internal/owner/owner.go:163-178,605-607,
+                # owner/adopt.go:376-383, and owner/requests.go:650,764: an owner
+                # stream reap cannot be issued before admission + AfterAdmission
+                # + Skew and must be issued strictly before lease expiry - Skew.
+                raise Refused("an owner snapshot reap cannot be issued before lease expiry cutoff")
             elif (
                 winner["kind"] == "reap"
                 and _winner_reap_snap_seq(winner) is not None
@@ -2677,6 +2872,18 @@ def close_heartbeat_apart(
                 # the floor's +Skew, leaving a minimum of env_eol - 20m.
                 raise Refused("a snapshot reap cannot complete before hold admission plus 2h")
             elif (
+                winner["kind"] == "reap"
+                and _winner_reap_snap_seq(winner) is not None
+                and win_lease["state"] == "closed"
+                and win_lease["close_kind"] == "auditor"
+                and _delta_ns(win_lease["closed_at"], env_eol)
+                < -(APART_MAX_LIFE_SECONDS - APART_STREAM_REAP_AFTER_ADMISSION_SECONDS) * 1_000_000_000
+            ):
+                # fastpath/internal/store/close.go:73-86: auditor closure requires
+                # every hold removed and every drain row decided, so it cannot
+                # precede a winning snapshot reap's earliest possible time.
+                raise Refused("auditor-closed lease closed before a winning snapshot reap was due")
+            elif (
                 winner["from_drain"]
                 and winner["kind"] == "reap"
                 and _winner_reap_snap_seq(winner) is None
@@ -2688,6 +2895,39 @@ def close_heartbeat_apart(
                 # tick >= end_of_life + Grace, so Spanner work_done_at cannot
                 # precede end_of_life + Grace - Skew.
                 raise Refused("a drain zero reap cannot complete before hold end_of_life plus Grace minus Skew")
+            elif (
+                winner["from_drain"]
+                and winner["kind"] == "reap"
+                and _winner_reap_snap_seq(winner) is None
+                and win_lease["state"] == "closed"
+                and win_lease["close_kind"] == "auditor"
+                and _delta_ns(win_lease["closed_at"], env_eol) < (APART_GRACE_SECONDS - APART_SKEW_SECONDS) * 1_000_000_000
+            ):
+                # fastpath/internal/owner/handoff.go:165-166, store/reap.go:133-139,
+                # and store/close.go:73-86: auditor closure cannot precede a winning
+                # drain zero reap's earliest time (end_of_life + Grace - Skew).
+                raise Refused("auditor-closed lease closed before a winning drain zero reap was due")
+            elif (
+                winner["kind"] == "release"
+                and _delta_ns(done_at, env_eol)
+                < -(APART_MAX_LIFE_SECONDS - APART_FIRST_HEARTBEAT_SECONDS - APART_GRACE_SECONDS + APART_SKEW_SECONDS)
+                * 1_000_000_000
+            ):
+                # fastpath/internal/owner/adopt.go:141-156,178-200,245-261 and
+                # service/service.go:207-208,233: neither owner release path is due
+                # before admission + FirstHeartbeat (10s) + Grace (60s) on the owner
+                # clock, or 68s allowing Skew.
+                raise Refused("a release cannot complete before hold admission plus FirstHeartbeat plus Grace minus Skew")
+            elif (
+                winner["kind"] == "release"
+                and _delta_ns(win_lease["expiry"], env_eol)
+                <= -(APART_MAX_LIFE_SECONDS - APART_FIRST_HEARTBEAT_SECONDS - APART_GRACE_SECONDS - APART_SKEW_SECONDS)
+                * 1_000_000_000
+            ):
+                # fastpath/internal/owner/adopt.go:141-156,178-200,245-261 and
+                # owner/requests.go:650,764: an owner release must be issued
+                # strictly before lease expiry - Skew once due.
+                raise Refused("a release cannot be issued before lease expiry cutoff")
             elif _within(done_at, env_eol, APART_WINNER_ALLOWANCE_SECONDS):
                 counts["winners"] += 1
             else:
@@ -2806,18 +3046,20 @@ def close_age(data: Any, *, end: dt.datetime, project: str = AGE_PROJECT) -> dic
             raise Refused("two points of one time with different ages")
         by_moment[ended] = age
     samples = [(second, nanos, age) for (second, nanos), age in by_moment.items()]
+    end_utc = end.astimezone(dt.UTC)
+    end_moment = (end_utc.replace(microsecond=0), end_utc.microsecond * 1000)
     # One taken at the end or before it cannot pass: no age is less than nothing.
     passing: list[tuple[dt.datetime, int, int, int]] = []
     for second, nanos, age in samples:
-        since_ns = ((second - end) // dt.timedelta(seconds=1)) * 1_000_000_000 + nanos
+        since_ns = _delta_ns((second, nanos), end_moment)
         if age * 1_000_000_000 < since_ns:
             passing.append((second, nanos, age, since_ns))
     passing.sort()
-    result: dict[str, Any] = {"end": _stamp(end), "samples": len(samples)}
+    result: dict[str, Any] = {"end": _moment_str(end_moment), "samples": len(samples)}
     if passing:
         second, nanos, age, since_ns = passing[0]
         fraction = f".{f'{nanos:09d}'.rstrip('0')}" if nanos else ""
-        since: int | float = since_ns // 1_000_000_000 if not nanos else since_ns / 1_000_000_000
+        since: int | float = since_ns // 1_000_000_000 if since_ns % 1_000_000_000 == 0 else since_ns / 1_000_000_000
         result |= {
             "at": f"{second:%Y-%m-%dT%H:%M:%S}{fraction}Z",
             "age_seconds": age,
@@ -2872,7 +3114,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.command == "age":
-            result = close_age(_json(text(args.file), "the answer"), end=instant(args.end), project=args.project)
+            result = close_age(
+                _json(text(args.file), "the answer"),
+                end=_boundary_datetime(args.end, error=f"not a time: {args.end!r}"),
+                project=args.project,
+            )
         elif args.command == "waiting":
             result = close_waiting(
                 read_store(text(args.first), "the first read"), read_store(text(args.last), "the last read")
@@ -2880,18 +3126,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "windows":
             result = close_windows(
                 read_windows(text(args.file).split("\n")),
-                start=instant(args.start),
-                through=instant(args.through),
-                day_end=instant(args.day_end) if args.day_end else None,
+                start=_boundary_datetime(args.start, error=f"not a time: {args.start!r}"),
+                through=_boundary_datetime(args.through, error=f"not a time: {args.through!r}"),
+                day_end=_boundary_datetime(args.day_end, error=f"not a time: {args.day_end!r}") if args.day_end else None,
                 of=args.of,
-                size_end=instant(args.size_end) if args.size_end else None,
+                size_end=(
+                    _boundary_datetime(args.size_end, error=f"not a time: {args.size_end!r}")
+                    if args.size_end
+                    else None
+                ),
                 too_large=args.too_large,
             )
         elif args.command == "held-back":
             result = close_held_back(
                 read_held_back(text(args.file).split("\n")),
-                start=instant(args.start),
-                end=instant(args.to),
+                start=_boundary_datetime(args.start, error=f"not a time: {args.start!r}"),
+                end=_boundary_datetime(args.to, error=f"not a time: {args.to!r}"),
                 short=args.short,
                 need=args.need,
             )

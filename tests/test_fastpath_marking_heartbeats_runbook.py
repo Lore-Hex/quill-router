@@ -144,6 +144,8 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
         "payload_lease_mark",
         "idempotency_key",
         "pack_count",
+        "hold_count",
+        "tr_lease_hold",
         "winner_count",
         "p.pack",
         "drain_reap",
@@ -181,6 +183,9 @@ def test_marking_heartbeats_sizes_continuous_coverage_and_gate_commands() -> Non
     assert "LEFT JOIN tr_lease_winners p" in spanner_blocks[1]
     assert "JOIN tr_lease_drain d" in spanner_blocks[1]
     assert "WHERE d.kind = 'reap'" in spanner_blocks[1]
+    assert "JOIN tr_lease_hold h" in spanner_blocks[1]
+    assert "AS hold_count" in spanner_blocks[1]
+    assert "'hold' AS row_kind" in spanner_blocks[1]
     assert "snapshot_owner_seq = 0" not in spanner_blocks[1]
     assert "FORCE_INDEX=tr_gateway_authorization_by_mark" in spanner_blocks[2]
 

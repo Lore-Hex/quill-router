@@ -3506,20 +3506,22 @@ unchanged until close-off finishes).
    ```
 
    Then read every distinct `(workspace_id, lease_id)` returned above from
-   `tr_lease`, `tr_lease_winners`, and any reap rows in `tr_lease_drain` in one
-   strong read by primary key (up to 50 leases per file, low priority).
-   Returning the lease's own `state`, `close_kind`, `expiry`, `closed_at`,
-   `lease_commit_version`, `holds_listed_seq`, `pack_count`, raw `p.pack` bytes,
-   and all `kind = 'reap'` drain rows in one read binds pack enumeration to the
-   lease's closure, listing state, and commit version, preserves pack version
-   and winner work for strict decoding as Go `decodePackStrict` does, and
-   supplies the drain evidence to cross-check every auditor reap (both snapshot
-   reaps and zero reaps):
+   `tr_lease`, `tr_lease_winners`, `tr_lease_hold`, and any reap rows in
+   `tr_lease_drain` in one strong read by primary key (up to 50 leases per file,
+   low priority). Returning the lease's own `state`, `close_kind`, `expiry`,
+   `closed_at`, `lease_commit_version`, `holds_listed_seq`, `pack_count`,
+   `hold_count`, raw `p.pack` bytes, all `kind = 'reap'` drain rows, and all
+   remaining `tr_lease_hold` rows in one read binds pack and hold enumeration to
+   the lease's closure, listing state, and commit version at the same read
+   timestamp, preserves pack version and winner work for strict decoding as Go
+   `decodePackStrict` does, confirms no credited hold remains in
+   `tr_lease_hold`, and supplies the drain evidence to cross-check every auditor
+   reap (both snapshot reaps and zero reaps):
 
    ```bash
    gcloud spanner databases execute-sql trusted-router --instance=trusted-router-nam6 \
      --project=quill-cloud-proxy --priority=low --timeout=30s --format=json \
-     --sql="WITH leases AS (SELECT workspace_id, lease_id, state, close_kind, expiry, closed_at, commit_version, holds_listed_seq FROM tr_lease WHERE (workspace_id = 'WS1' AND lease_id = 'LEASE1') OR (workspace_id = 'WS2' AND lease_id = 'LEASE2')) SELECT 'pack' AS row_kind, l.workspace_id, l.lease_id, l.state, l.close_kind, l.expiry, l.closed_at, l.commit_version AS lease_commit_version, l.holds_listed_seq, (SELECT COUNT(*) FROM tr_lease_winners p2 WHERE p2.workspace_id = l.workspace_id AND p2.lease_id = l.lease_id) AS pack_count, p.commit_version, p.winner_count, p.pack, p.work_done_at, CAST(NULL AS STRING) AS authorization_id, CAST(NULL AS STRING) AS record_id, CAST(NULL AS INT64) AS charge, CAST(NULL AS INT64) AS estimate, CAST(NULL AS INT64) AS door_raise, CAST(NULL AS BYTES) AS record_digest, CAST(NULL AS BYTES) AS money, CAST(NULL AS INT64) AS snapshot_owner_seq, CAST(NULL AS STRING) AS cause FROM leases l LEFT JOIN tr_lease_winners p ON p.workspace_id = l.workspace_id AND p.lease_id = l.lease_id UNION ALL SELECT 'drain_reap' AS row_kind, d.workspace_id, d.lease_id, CAST(NULL AS STRING) AS state, CAST(NULL AS STRING) AS close_kind, CAST(NULL AS TIMESTAMP) AS expiry, CAST(NULL AS TIMESTAMP) AS closed_at, CAST(NULL AS INT64) AS lease_commit_version, CAST(NULL AS INT64) AS holds_listed_seq, CAST(NULL AS INT64) AS pack_count, CAST(NULL AS INT64) AS commit_version, CAST(NULL AS INT64) AS winner_count, CAST(NULL AS BYTES) AS pack, CAST(NULL AS TIMESTAMP) AS work_done_at, d.authorization_id, d.record_id, d.charge, d.estimate, d.door_raise, d.record_digest, d.money, d.snapshot_owner_seq, d.cause FROM leases l JOIN tr_lease_drain d ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id WHERE d.kind = 'reap'" \
+     --sql="WITH leases AS (SELECT workspace_id, lease_id, state, close_kind, expiry, closed_at, commit_version, holds_listed_seq FROM tr_lease WHERE (workspace_id = 'WS1' AND lease_id = 'LEASE1') OR (workspace_id = 'WS2' AND lease_id = 'LEASE2')) SELECT 'pack' AS row_kind, l.workspace_id, l.lease_id, l.state, l.close_kind, l.expiry, l.closed_at, l.commit_version AS lease_commit_version, l.holds_listed_seq, (SELECT COUNT(*) FROM tr_lease_winners p2 WHERE p2.workspace_id = l.workspace_id AND p2.lease_id = l.lease_id) AS pack_count, (SELECT COUNT(*) FROM tr_lease_hold h2 WHERE h2.workspace_id = l.workspace_id AND h2.lease_id = l.lease_id) AS hold_count, p.commit_version, p.winner_count, p.pack, p.work_done_at, CAST(NULL AS STRING) AS authorization_id, CAST(NULL AS STRING) AS record_id, CAST(NULL AS INT64) AS charge, CAST(NULL AS INT64) AS estimate, CAST(NULL AS INT64) AS door_raise, CAST(NULL AS BYTES) AS record_digest, CAST(NULL AS BYTES) AS money, CAST(NULL AS INT64) AS snapshot_owner_seq, CAST(NULL AS STRING) AS cause FROM leases l LEFT JOIN tr_lease_winners p ON p.workspace_id = l.workspace_id AND p.lease_id = l.lease_id UNION ALL SELECT 'drain_reap' AS row_kind, d.workspace_id, d.lease_id, CAST(NULL AS STRING) AS state, CAST(NULL AS STRING) AS close_kind, CAST(NULL AS TIMESTAMP) AS expiry, CAST(NULL AS TIMESTAMP) AS closed_at, CAST(NULL AS INT64) AS lease_commit_version, CAST(NULL AS INT64) AS holds_listed_seq, CAST(NULL AS INT64) AS pack_count, CAST(NULL AS INT64) AS hold_count, CAST(NULL AS INT64) AS commit_version, CAST(NULL AS INT64) AS winner_count, CAST(NULL AS BYTES) AS pack, CAST(NULL AS TIMESTAMP) AS work_done_at, d.authorization_id, d.record_id, d.charge, d.estimate, d.door_raise, d.record_digest, d.money, d.snapshot_owner_seq, d.cause FROM leases l JOIN tr_lease_drain d ON d.workspace_id = l.workspace_id AND d.lease_id = l.lease_id WHERE d.kind = 'reap' UNION ALL SELECT 'hold' AS row_kind, h.workspace_id, h.lease_id, CAST(NULL AS STRING) AS state, CAST(NULL AS STRING) AS close_kind, CAST(NULL AS TIMESTAMP) AS expiry, CAST(NULL AS TIMESTAMP) AS closed_at, CAST(NULL AS INT64) AS lease_commit_version, CAST(NULL AS INT64) AS holds_listed_seq, CAST(NULL AS INT64) AS pack_count, CAST(NULL AS INT64) AS hold_count, CAST(NULL AS INT64) AS commit_version, CAST(NULL AS INT64) AS winner_count, CAST(NULL AS BYTES) AS pack, CAST(NULL AS TIMESTAMP) AS work_done_at, h.authorization_id, CAST(NULL AS STRING) AS record_id, CAST(NULL AS INT64) AS charge, CAST(NULL AS INT64) AS estimate, CAST(NULL AS INT64) AS door_raise, CAST(NULL AS BYTES) AS record_digest, CAST(NULL AS BYTES) AS money, CAST(NULL AS INT64) AS snapshot_owner_seq, CAST(NULL AS STRING) AS cause FROM leases l JOIN tr_lease_hold h ON h.workspace_id = l.workspace_id AND h.lease_id = l.lease_id" \
      > apart-winners-1.json
    ```
 
