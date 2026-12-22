@@ -1216,7 +1216,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     step5 = section[section.index("### 5.") : section.index("### 6.")]
     flat_step5 = " ".join(step5.split())
     assert "Hold weight `0` for an hour" in step5
-    assert "only `hard`, node health, and alerts are read" in flat_step5
+    assert "only `hard`, configured weight, node health, and alerts are read" in flat_step5
     assert "scripts/fastpath/settle_weight_gate.py" in flat_step5
     assert "defaultSettleBeforeTerminal" in flat_step5
     assert "Smaller differences are not what the gates are for." in flat_step5
@@ -1232,13 +1232,13 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert "no incident is open or opened during the span" in flat_step5
     assert "the step's pool (`--scope pool`, every hour of the step so far from the step's start to the latest hour's end)" in flat_step5
     assert "each hour, `hard` and `comparison` are read, and either failing (`stop`, exit `4`) stops the step at once until why is known." in flat_step5
-    assert "it fails at once when a pool gate is missed (exit `1`); and it fails when still not met 24 hours after its start." in flat_step5
+    assert "it fails at once when a pool gate is missed (exit `1`); and when still not met `72` hours after its start, it exits `5` and stays held at its weight for a person to decide rather than failing." in flat_step5
     assert "No hourly statistical gate remains." in flat_step5
-    assert "whatever weight is held when the timing release reaches the last node of `tr-fastpath-edge-backend` restarts its measurement (hours, pool, count, and 24-hour deadline) at the first hour that begins after that node started it." in flat_step5
+    assert "whatever weight is held when the timing release reaches the last node of `tr-fastpath-edge-backend` restarts its measurement (hours, pool, count, and 72-hour hold) at the first hour that begins after that node started it." in flat_step5
     assert "Every later step starts at its own apply (the infra apply's `Apply complete`)." in flat_step5
-    assert ("no active process's `differs` in its `fastpath edge settles total:` lines grew from its last line at or "
-            "before the span's start (zero for a process started after) to its first line at or after `E + 5 minutes` "
-            "or its `last=1` line.") in flat_step5
+    assert ("no active process's `differs` in its `fastpath edge settles total:` lines grew in either read from its "
+            "last line strictly before the span's start (`at_ms < S`, zero for a process started after) to its "
+            "closing line") in flat_step5
     assert ("A process that stopped within the step without a `last=1` line, or for anything but a roll or "
             "replacement made by hand, leaves differences that cannot be read: once why it stopped is known, the "
             "step starts again, read as if it had been applied at the start of the next hour, its hours, count and "
@@ -1267,6 +1267,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     # with a 30s overlap, and the script summarizes each backend's entries cleanly.
     from scripts.fastpath import settle_weight_gate
 
+    weight_block = next(b for b in step5_blocks if "url-maps describe trusted-router-control-map" in b)
     hourly_block = next(b for b in step5_blocks if "EDGE_LB_OUT:-edge_lb_${tag}.json" in b)
     journal_block = next(b for b in step5_blocks if "JOURNAL_OUT:-journal.json" in b)
     compare_block = next(b for b in step5_blocks if "COMPARE_OUT:-compare_journal.json" in b)
@@ -1322,7 +1323,11 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         "LB_FIXTURES": str(lb_data_path),
     }
 
-    for hour_val in ("2026-12-22T10:00:00Z", "2026-12-22T11:00:00Z"):
+    hour_bounds = [
+        ("2026-12-22T10:00:00Z", "2026-12-22T09:59:30Z", "2026-12-22T11:00:00Z"),
+        ("2026-12-22T11:00:00Z", "2026-12-22T10:59:30Z", "2026-12-22T12:00:00Z"),
+    ]
+    for hour_val, _, _ in hour_bounds:
         h_res = subprocess.run(  # noqa: S603
             [bash, "-c", hourly_block],
             cwd=lb_dir,
@@ -1330,16 +1335,32 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
             capture_output=True, text=True, check=False,
         )
         assert h_res.returncode == 0, h_res.stdout + h_res.stderr
-    b1_out = settle_weight_gate.summarize_lb(
-        settle_weight_gate.read_log_files(sorted(lb_dir.glob("edge_lb_*.json")))
-    ).to_dict()
+    edge_entries = []
+    other_entries = []
+    for hour_val, exp_start, exp_end in hour_bounds:
+        tag = hour_val.replace(":", "")
+        exp_start_ns = settle_weight_gate.parse_utc_ns(exp_start)
+        exp_end_ns = settle_weight_gate.parse_utc_ns(exp_end)
+        edge_entries.extend(
+            settle_weight_gate.read_lb_file(
+                lb_dir / f"edge_lb_{tag}.json",
+                expected_start_ns=exp_start_ns,
+                expected_end_ns=exp_end_ns,
+            )
+        )
+        other_entries.extend(
+            settle_weight_gate.read_lb_file(
+                lb_dir / f"other_lb_{tag}.json",
+                expected_start_ns=exp_start_ns,
+                expected_end_ns=exp_end_ns,
+            )
+        )
+    b1_out = settle_weight_gate.summarize_lb(edge_entries).to_dict()
     assert b1_out["rows"] == 17
     assert b1_out["quick_by_status"] == {"200": 7}
     assert b1_out["slow"] == 10
     assert b1_out["all"] == 80
-    comb_out = settle_weight_gate.summarize_lb(
-        settle_weight_gate.read_log_files(sorted(lb_dir.glob("other_lb_*.json")))
-    ).to_dict()
+    comb_out = settle_weight_gate.summarize_lb(other_entries).to_dict()
     assert comb_out["rows"] == 6
     assert comb_out["quick_by_status"] == {"200": 4}
     assert comb_out["slow"] == 2
@@ -2153,6 +2174,15 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
             "#!/usr/bin/env bash\n"
             'if [ "$1" = "compute" ]; then printf "addr-19\\ttr-fastpath-19\\n"; exit 0; fi\n'
             'printf "addr-19\\t2026-12-23T00:00:01Z\\n"; exit 1\n'
+        ),
+    )
+    _run_failing_read(
+        "configured_weight",
+        weight_block,
+        gcloud_body=(
+            "#!/usr/bin/env bash\n"
+            'printf \'{}\\n\'\n'
+            "exit 1\n"
         ),
     )
     _run_failing_read(

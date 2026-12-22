@@ -753,71 +753,130 @@ added time of more than 25 ms on more than one settle in ten, more than 100 ms
 on more than one in a hundred, more than 250 ms on more than one in 500, or
 more than a second on more than one; unsuccessful answers (rejections,
 failures and caller disconnects) or successes of a second or more, each more
-than one point above the direct path's share (read at 1, 5 and 50; at 100
-nothing runs beside the edge, and the gateway alerts named below read its
-failures); a traffic share outside half to
-one and a half times the weight at 1 and 5, outside 40 to 60 percent at 50,
-and more than 1 percent on the direct path at 100; and any difference in the
-comparison. Money is held by the comparison (`differs` 0) and the hard gate,
-not by these statistics. Smaller differences are not what the gates are for.
+than one point above the direct path's share (read only at 5 and 50 at the 6,
+24 and 72 hour checkpoints; skipped at 1, where too few settles pass the edge
+to resolve a point, and at 100, where nothing runs beside the edge and the
+gateway alerts named below read its failures); the load balancer's configured
+settle route weights matching the step's weight (no measured traffic share);
+and any difference in the comparison. Money is held by the comparison
+(`differs` 0) and the hard gate, not by these statistics. Smaller differences
+are not what the gates are for.
 
-Hold weight `0` for an hour (at weight `0`, only `hard`, node health, and
-alerts are read). At every positive weight (`1`, `5`, `50`, `100`), read each
-completed hour (`--scope hour`) and the step's pool (`--scope pool`, every
-hour of the step so far from the step's start to the latest hour's end), no
-sooner than five minutes after the hour's end once every process's closing
-comparison line at or after `E + 5 minutes` has landed (a settle starting just
-before `E` can run for the 24 s route timeout plus log ingestion, and a
-comparison retry can wait four minutes before writing its difference). Read
-each backend's load balancer request logs (`tr-fastpath-edge-backend` and
-`trusted-router-control-terminal-c1-backend`), the nodes' journal totals, and
-the comparison journal with the gcloud blocks below, and run
-`scripts/fastpath/settle_weight_gate.py`. A nonzero exit of any read is a
-failed read.
+Hold weight `0` for an hour (at weight `0`, only `hard`, configured weight,
+node health, and alerts are read). At every positive weight (`1`, `5`, `50`,
+`100`), read each completed hour (`--scope hour`) and the step's pool
+(`--scope pool`, every hour of the step so far from the step's start to the
+latest hour's end), no sooner than five minutes after the hour's end once
+every process's closing comparison line at or after `E + 5 minutes` has landed
+(a settle starting just before `E` can run for the 24 s route timeout plus log
+ingestion, and a comparison retry can wait four minutes before writing its
+difference). At the step's apply and at every read, read the live settle route
+weights from `trusted-router-control-map`, each backend's load balancer
+request logs (`tr-fastpath-edge-backend` and
+`trusted-router-control-terminal-c1-backend`), the nodes' journal totals and
+systemd start lines, and the comparison journal with the gcloud blocks below,
+and run `scripts/fastpath/settle_weight_gate.py`. A nonzero exit of any read
+is a failed read.
 
-Single-hour load balancer read (one hour per run, starting 30 s before `HOUR`
-so every request completing in `[HOUR, HOUR + 1h)` within the 24 s route
-timeout is fetched, and writing distinct files per hour and backend,
+Configured settle route weight read (run at apply and at every read; describes
+`trusted-router-control-map`, confirms the `/internal/gateway/settle` rule in
+`trusted-router-service-surfaces` keeps the 24 s timeout and splits 100 total
+weight between `tr-fastpath-edge-backend` and
+`trusted-router-control-terminal-c1-backend`, and writes the edge's configured
+weight to `${CONFIGURED_WEIGHT_OUT:-configured_weight.txt}`):
+
+```bash
+(
+  work="$(mktemp -d)" || exit 1
+  trap 'rm -rf "$work"' EXIT
+  (set -o pipefail; gcloud compute url-maps describe trusted-router-control-map \
+    --global --project=quill-cloud-proxy --format=json > "$work/url_map.json") || exit 1
+  python3 - "$work/url_map.json" "${CONFIGURED_WEIGHT_OUT:-configured_weight.txt}" <<'PY' || exit 1
+import json, os, sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    data = json.load(handle)
+matchers = [m for m in data.get("pathMatchers", []) if m.get("name") == "trusted-router-service-surfaces"]
+if len(matchers) != 1:
+    raise SystemExit("trusted-router-service-surfaces pathMatcher missing or duplicated")
+rules = [r for r in matchers[0].get("pathRules", []) if "/internal/gateway/settle" in r.get("paths", [])]
+if len(rules) != 1 or rules[0].get("paths") != ["/internal/gateway/settle"] or "service" in rules[0]:
+    raise SystemExit("/internal/gateway/settle weighted rule missing or ambiguous")
+action = rules[0].get("routeAction")
+if not isinstance(action, dict):
+    raise SystemExit("settle routeAction missing")
+timeout = action.get("timeout") or {}
+nanos = timeout.get("nanos", 0)
+if str(timeout.get("seconds")) != "24" or type(nanos) is not int or nanos != 0:
+    raise SystemExit(f"unexpected settle route timeout: {timeout!r}")
+weighted = action.get("weightedBackendServices")
+if not isinstance(weighted, list) or len(weighted) != 2:
+    raise SystemExit("settle weightedBackendServices must have two entries")
+by_name = {}
+for item in weighted:
+    name = str(item.get("backendService", "")).rsplit("/", 1)[-1]
+    weight = item.get("weight")
+    if name in by_name or type(weight) is not int or not 0 <= weight <= 100:
+        raise SystemExit(f"invalid weightedBackendServices entry: {item!r}")
+    by_name[name] = weight
+expected = {"tr-fastpath-edge-backend", "trusted-router-control-terminal-c1-backend"}
+if set(by_name) != expected or sum(by_name.values()) != 100:
+    raise SystemExit(f"unexpected settle weighted backends: {by_name!r}")
+out_path = sys.argv[2]
+tmp_path = out_path + ".tmp"
+with open(tmp_path, "w", encoding="utf-8") as handle:
+    handle.write(f"{by_name['tr-fastpath-edge-backend']}\n")
+os.replace(tmp_path, out_path)
+PY
+) || exit 1
+```
+
+Single-hour load balancer read (one hour per run; derives the query interval
+`[HOUR - 30 s, HOUR + 1 h)` exclusively from `HOUR` so every request
+completing in `[HOUR, HOUR + 1 h)` within the 24 s route timeout is fetched,
+and writes distinct JSON object files per hour and backend,
 `${EDGE_LB_OUT:-edge_lb_${tag}.json}` and
-`${OTHER_LB_OUT:-other_lb_${tag}.json}`; an empty JSON array `[]` is an hour
-with no entries, and any file holding 100,000 entries fails the read inside
-the script):
+`${OTHER_LB_OUT:-other_lb_${tag}.json}`, recording `start`, `end`, and
+`entries` even when `entries` is empty `[]`; any file holding 100,000 entries
+or a mismatched recorded interval fails the read inside the script):
 
 ```bash
 (
   hour="${HOUR:-2026-12-22T10:00:00Z}"
   tag="${hour//:/}"
-  if [ -z "${LB_START:-}" ]; then
-    lb_start="$(python3 -c 'import datetime as d, sys; t = d.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")) - d.timedelta(seconds=30); s = t.strftime("%Y-%m-%dT%H:%M:%S"); print(f"{s}.{t.microsecond // 1000:03d}Z" if t.microsecond else f"{s}Z")' "$hour")" || exit 1
-  else
-    lb_start="$LB_START"
-  fi
-  if [ -z "${LB_END:-}" ]; then
-    lb_end="$(python3 -c 'import datetime as d, sys; t = d.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")) + d.timedelta(hours=1); s = t.strftime("%Y-%m-%dT%H:%M:%S"); print(f"{s}.{t.microsecond // 1000:03d}Z" if t.microsecond else f"{s}Z")' "$hour")" || exit 1
-  else
-    lb_end="$LB_END"
-  fi
+  work="$(mktemp -d)" || exit 1
+  trap 'rm -rf "$work"' EXIT
+  lb_start="$(python3 -c 'import datetime as d, sys; t = d.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")) - d.timedelta(seconds=30); s = t.strftime("%Y-%m-%dT%H:%M:%S"); print(f"{s}.{t.microsecond // 1000:03d}Z" if t.microsecond else f"{s}Z")' "$hour")" || exit 1
+  lb_end="$(python3 -c 'import datetime as d, sys; t = d.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")) + d.timedelta(hours=1); s = t.strftime("%Y-%m-%dT%H:%M:%S"); print(f"{s}.{t.microsecond // 1000:03d}Z" if t.microsecond else f"{s}Z")' "$hour")" || exit 1
   (set -o pipefail; gcloud logging read "resource.type=\"http_load_balancer\"
     AND resource.labels.backend_service_name=\"tr-fastpath-edge-backend\"
     AND httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?\$\"
     AND timestamp>=\"${lb_start}\" AND timestamp<\"${lb_end}\"" \
-    --project=quill-cloud-proxy --limit=100000 --format=json > "${EDGE_LB_OUT:-edge_lb_${tag}.json}") || exit 1
+    --project=quill-cloud-proxy --limit=100000 --format=json > "$work/edge.json") || exit 1
+  (set -o pipefail; jq -s --arg start "$lb_start" --arg end "$lb_end" \
+    'if length == 1 and (.[0] | type == "array") then {start: $start, end: $end, entries: .[0]} else ("expected one JSON array\n" | halt_error(1)) end' \
+    "$work/edge.json" > "$work/edge_out.json") || exit 1
+  mv "$work/edge_out.json" "${EDGE_LB_OUT:-edge_lb_${tag}.json}" || exit 1
   (set -o pipefail; gcloud logging read "resource.type=\"http_load_balancer\"
     AND resource.labels.backend_service_name=\"trusted-router-control-terminal-c1-backend\"
     AND httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?\$\"
     AND timestamp>=\"${lb_start}\" AND timestamp<\"${lb_end}\"" \
-    --project=quill-cloud-proxy --limit=100000 --format=json > "${OTHER_LB_OUT:-other_lb_${tag}.json}") || exit 1
+    --project=quill-cloud-proxy --limit=100000 --format=json > "$work/other.json") || exit 1
+  (set -o pipefail; jq -s --arg start "$lb_start" --arg end "$lb_end" \
+    'if length == 1 and (.[0] | type == "array") then {start: $start, end: $end, entries: .[0]} else ("expected one JSON array\n" | halt_error(1)) end' \
+    "$work/other.json" > "$work/other_out.json") || exit 1
+  mv "$work/other_out.json" "${OTHER_LB_OUT:-other_lb_${tag}.json}" || exit 1
 ) || exit 1
 ```
 
-Journal read covering `S - 5 minutes` through `E + 3 minutes` (writes
-`${JOURNAL_OUT:-journal.json}`; read in disjoint windows and pass all files to
-`--journal` if a long pool approaches 100,000 entries):
+Journal read covering `S - 5 minutes` through `E + 3 minutes` (includes
+`fastpath.service` pass and settle totals together with systemd's
+`Started fastpath.service` lines, writes `${JOURNAL_OUT:-journal.json}`; read
+in disjoint windows and pass all files to `--journal` if a long pool
+approaches 100,000 entries):
 
 ```bash
 (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
-  AND labels.\"unit\"=\"fastpath.service\"
-  AND (jsonPayload.MESSAGE:\"fastpath edge settle pass total: \" OR jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \")
+  AND ((labels.\"unit\"=\"fastpath.service\" AND (jsonPayload.MESSAGE:\"fastpath edge settle pass total: \" OR jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \")) OR jsonPayload.MESSAGE:\"Started fastpath.service\")
   AND timestamp>=\"${J_START:-2026-12-22T09:55:00Z}\" AND timestamp<\"${J_END:-2026-12-22T11:03:00Z}\"" \
   --project=quill-cloud-proxy --limit=100000 --format=json > "${JOURNAL_OUT:-journal.json}") || exit 1
 ```
@@ -838,11 +897,13 @@ disjoint windows and pass all files to `--compare` if a long pool approaches
 Evaluate the hour (`--scope hour`, reading `hard` and `comparison`), and at
 every positive weight also evaluate the step's pool (`--scope pool`, passing
 every hour's `HOUR=FILE` on the step's hour grid to `--edge-lb` and
-`--other-lb`, together with the pool's `--journal` and optional `--compare`):
+`--other-lb`, together with `--configured-weight`, the pool's `--journal`, and
+optional `--compare`):
 
 ```bash
 python3 scripts/fastpath/settle_weight_gate.py \
-  --weight 50 --start 2026-12-22T10:00:00Z --end 2026-12-22T11:00:00Z \
+  --weight 50 --configured-weight "$(cat configured_weight.txt)" \
+  --start 2026-12-22T10:00:00Z --end 2026-12-22T11:00:00Z \
   --scope hour --nodes tr-fastpath-19,tr-fastpath-20 \
   --edge-lb 2026-12-22T10:00:00Z=edge_lb_2026-12-22T100000Z.json \
   --other-lb 2026-12-22T10:00:00Z=other_lb_2026-12-22T100000Z.json \
@@ -851,11 +912,18 @@ python3 scripts/fastpath/settle_weight_gate.py \
 
 The script prints one JSON object naming every gate's state (`met`, `not_met`,
 `missed`, `stop`, or `skipped`) and the numbers behind it, and exits `0` when
-every gate read is met, `3` when any is not met and none missed or stopped,
-`1` when any is missed and none stopped, `4` on any stop, and `2` when the
-read fails. Every threshold, sampling weight, baseline rule, input check, and
+every gate read is met, `3` when any is not met before 72 hours (or on hour
+scope) and none missed or stopped, `5` when still not met on a positive-weight
+pool at 72 hours (held at its weight for a person to decide, not a fail), `1`
+when any is missed and none stopped, `4` on any stop, and `2` when the read
+fails. Every threshold, sampling weight, baseline rule, input check, and
 formula lives in `scripts/fastpath/settle_weight_gate.py`:
 
+- Configured weight (read at apply and at every read): `trusted-router-control-map`
+  must configure the settle route's weighted backends to the step's weight,
+  passed via `--configured-weight N`. Any read whose configured weight differs
+  from `--weight` is refused (exit `2`). No measured traffic share gate is
+  used.
 - `hard` (`stop`, read every hour): no untimed or odd answers on either
   backend, no edge throttle or non-backend-sent-503 failure, no edge entry
   whose `statusDetails` is neither `response_sent_by_backend` nor beginning
@@ -866,46 +934,66 @@ formula lives in `scripts/fastpath/settle_weight_gate.py`:
   other than 200 or 202. Pass-total lines mixing entries with and without
   `cut` fail the read; when no line carries `cut` (before the `#3820` timing
   release), `hard` reads `not_met`.
-- `comparison` (`stop`, read every hour via `--compare`): no
-  `fastpath.settle_differs` line in the span on any node, and no active
-  process's `differs` in its `fastpath edge settles total:` lines grew from
-  its last line at or before the span's start (zero for a process started
-  after) to its first line at or after `E + 5 minutes` or its `last=1` line. A
-  process with neither closing line fails the read (read again later), and any
-  file at 100,000 entries is refused. A process that stopped within the step
-  without a `last=1` line, or for anything but a roll or replacement made by
-  hand, leaves differences that cannot be read: once why it stopped is known,
-  the step starts again, read as if it had been applied at the start of the
-  next hour, its hours, count and baselines included.
-- `added` (pool scope only): edge added time reads each process's over-counts
-  wide and bounds them by narrow `passes`, staying within `floor(passes/10)`
-  over 25 ms, `floor(passes/100)` over 100 ms, `floor(passes/500)` over
-  250 ms, and `1` over 1 s.
-- `unsuccessful` and `slow` (pool scope only; `skipped` at `0` and `100`,
-  since at `100` nothing runs beside the edge): bounded apart from the LB
-  files (`d + 2*SE <= 0.01` met, `d - 3*SE > 0.01` missed, `not_met` between),
-  where `unsuccessful` is 4xx other than 429 plus backend-sent 5xx plus caller
-  disconnects, and `slow` is backend-sent successes of 1 s or more.
-- `traffic` (pool scope only): exact binomial bounds on the direct count from
-  its tenth-sampled entries `Q` and whole entries `W` (`D_hi = W + largest D`
-  with `P(Bin(D, 0.1) <= Q) >= 0.05`, `D_lo = W + smallest D` with
-  `P(Bin(D, 0.1) >= Q) >= 0.05`) against narrow edge `passes`, met wholly
-  inside `[0.5w, 1.5w]%` at `1` and `5`, `[40, 60]%` at `50`, and direct upper
-  bound at most `1%` at `100`, missed wholly outside, and `not_met` otherwise.
-- `count` (pool scope only): edge narrow `arrived` settles reach the step's
-  minimum (`100` at `1`, `500` at `5`, `1,000` at `50` and `100`).
+- `comparison` (`stop`, read every hour via `--compare`, and also checked
+  against `--journal`): no `fastpath.settle_differs` line in the span on any
+  node in either `--journal` or `--compare`, and no active process's `differs`
+  in its `fastpath edge settles total:` lines grew in either read from its
+  last line strictly before the span's start (`at_ms < S`, zero for a process
+  started after) to its closing line (its first line at or after
+  `E + 5 minutes` or its `last=1` line in `--compare`, or its latest line in
+  `--journal`). If `--journal` and `--compare` carry a line for the same
+  process at the same `at_ms` with different totals, the read is refused. A
+  process with neither closing line in `--compare` fails the read (read again
+  later), and any file at 100,000 entries is refused. A process that stopped
+  within the step without a `last=1` line, or for anything but a roll or
+  replacement made by hand, leaves differences that cannot be read: once why
+  it stopped is known, the step starts again, read as if it had been applied
+  at the start of the next hour, its hours, count and baselines included.
+- `added` (pool scope only): met when the conservative bound holds (wide
+  over-counts within `floor(narrow_passes/10)` over 25 ms,
+  `floor(narrow_passes/100)` over 100 ms, `floor(narrow_passes/500)` over
+  250 ms, and `1` over 1 s, with `narrow_passes > 0`); missed only when the
+  opposite bound fails (narrow over-counts above `floor(wide_passes/10)` over
+  25 ms, `floor(wide_passes/100)` over 100 ms, `floor(wide_passes/500)` over
+  250 ms, or `1` over 1 s); `not_met` when the bounds disagree.
+- `unsuccessful` and `slow` (pool scope only; read only at `5` and `50`,
+  `skipped` at `0`, `1`, and `100`): decided only at three checkpoints of the
+  step's pool, `6`, `24`, and `72` hours after its start, each at a one-sided
+  level of `0.05/3` (`z = 2.128`), and not judged between checkpoints
+  (`not_met`). Adverse counts are whole, each side's total is `W + 10*Q` with
+  `Q` the tenth-sampled quick successes (`var(total) = 90*Q`), each side's
+  rate variance is `p*(1-p)/total + p^2*90*Q/total^2` (the delta method), and
+  `SE` combines both sides. Met when `d + z*SE <= 0.01` at a checkpoint,
+  missed when `d - z*SE > 0.01` at a checkpoint, and `not_met` between, where
+  `unsuccessful` is 4xx other than 429 plus backend-sent 5xx plus caller
+  disconnects, and `slow` is backend-sent successes of 1 s or more. Still not
+  met at `72` hours exits `5` and leaves the step held at its weight for a
+  person to decide (not a fail).
+- `count` (pool scope only): edge narrow completed `passes` from the settle
+  pass totals (not `arrived`) reach the step's minimum (`100` at `1`, `500` at
+  `5`, `1,000` at `50` and `100`).
 - Coverage and windows: `--edge-lb` and `--other-lb` must give one `HOUR=FILE`
   per contiguous hour on the step's hour grid covering `[S, E)` (exactly one
   hour for `--scope hour`, a whole number of hours for `--scope pool`), with
-  each entry selected into the hour holding its completion time (start plus
-  latency, or start when untimed). Every node in `--nodes` must cover `[S, E)`
-  in the journal; every process starting within the read must write its
-  all-zero `last=0` start line within 5 s of `started_ms`; a process without
-  its start line, or without a clean stop (`last=1`) and not still running,
-  fails the read; a restart gap after a clean stop (`last=1`) may be at most
-  60 seconds; and a process's `last=1` settles total must have `at_ms` at or
-  before its `last=1` settle pass total's (`fastpath/internal/service/service.go`
-  finishes `WaitSettles` before `FlushPasses`).
+  each file recording its exact `[H - 30 s, H + 1 h)` query interval beside
+  `entries` (empty files included) and each entry selected into the hour
+  holding its completion time (start plus latency, or start when untimed).
+  Wide baselines use the last line with `at_ms < S` (strictly before `S`), and
+  narrow closes use the last line with `at_ms < E` (strictly before `E`).
+  Every node in `--nodes` must cover `[S, E)` in the journal; every systemd
+  `Started fastpath.service` line in the read must match a process on that
+  node whose `started_ms` is within 10 s after it, and every process starting
+  within the read must match such a line 1-to-1 and write its all-zero
+  `last=0` start line within 5 s of `started_ms`; an unmatched start line, a
+  process without its start line, or a process without a clean stop (`last=1`)
+  that is not still running fails the read; a restart gap after a clean stop
+  (`last=1`) may be at most 60 seconds; the process sets of settles totals and
+  pass totals are compared over each process's whole life within the read
+  (start to `last=1`), so a clean stop whose two final lines straddle `S` or
+  `E` is one process in both; and a process's `last=1` settles total must have
+  `at_ms` at or before its `last=1` settle pass total's
+  (`fastpath/internal/service/service.go` finishes `WaitSettles` before
+  `FlushPasses`).
 - Alerts and health: before applying a step and at every read, every node in
   `tr-fastpath-edge-backend` is `HEALTHY`, and no incident is open or opened
   during the span for any policy whose name begins `TR Fast path`, plus
@@ -916,14 +1004,17 @@ formula lives in `scripts/fastpath/settle_weight_gate.py`:
   failing (`stop`, exit `4`) stops the step at once until why is known. The
   pool, from the step's start to the latest hour's end, is read every hour:
   the step is met when every hour's `hard` and `comparison` is met, every pool
-  gate is met, and `count` reaches its minimum; it fails at once when a pool
-  gate is missed (exit `1`); and it fails when still not met 24 hours after
-  its start. No hourly statistical gate remains.
+  gate is met (including `unsuccessful` and `slow` at a `6`, `24`, or `72`
+  hour checkpoint at weights `5` and `50`), and `count` reaches its minimum;
+  it fails at once when a pool gate is missed (exit `1`); and when still not
+  met `72` hours after its start, it exits `5` and stays held at its weight
+  for a person to decide rather than failing. No hourly statistical gate
+  remains.
 - Step start and timing release: whatever weight is held when the timing
   release reaches the last node of `tr-fastpath-edge-backend` restarts its
-  measurement (hours, pool, count, and 24-hour deadline) at the first hour
-  that begins after that node started it. Every later step starts at its own
-  apply (the infra apply's `Apply complete`).
+  measurement (hours, pool, count, and 72-hour hold) at the first hour that
+  begins after that node started it. Every later step starts at its own apply
+  (the infra apply's `Apply complete`).
 
 The comparison's counted day is a day at `100`, since a settle that does not
 pass the edge is not compared. It is read no sooner than ten minutes after its

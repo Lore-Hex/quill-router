@@ -2,22 +2,27 @@
 """Evaluate the settle route weight gates from load balancer and journal reads
 (docs/runbooks/fastpath-deploy.md, "Raising the settle route weight", step 5).
 
-    settle_weight_gate.py --weight W --start S --end E --scope hour|pool \\
-        --nodes NODE,NODE --edge-lb HOUR=FILE... --other-lb HOUR=FILE... \\
-        --journal FILE... [--compare FILE...]
+    settle_weight_gate.py --weight W --configured-weight N --start S --end E \\
+        --scope hour|pool --nodes NODE,NODE --edge-lb HOUR=FILE... \\
+        --other-lb HOUR=FILE... --journal FILE... [--compare FILE...]
 
-Each FILE is one `gcloud logging read --format=json` output. A file holding
-100,000 entries fails the read because Cloud Logging truncated it at the limit.
-Each backend's load balancer evidence is one file per hour on the step's hour
-grid, queried from 30 seconds before the hour through the hour's end and
-selected by completion time (start plus latency, or start when untimed).
+Each journal or compare FILE is one `gcloud logging read --format=json` output.
+Each backend's load balancer evidence is one JSON object file per hour on the
+step's hour grid, recording the query interval [H - 30s, H + 1h) beside its
+entries and selected by completion time (start plus latency, or start when
+untimed). Any file holding 100,000 entries fails the read because Cloud Logging
+truncated it at the limit.
 
 Exit codes:
   0  Every gate read is met.
   1  At least one gate is missed, and none is stopped.
   2  The read failed; no gate is judged.
-  3  At least one gate is not met, and none is missed or stopped.
+  3  At least one gate is not met before 72 hours (or on hour scope), and none
+     is missed or stopped.
   4  At least one gate stopped the step.
+  5  Held at 72 hours for a person to decide (at least one gate is still not
+     met on a positive-weight pool at or past 72 hours, and none is missed or
+     stopped).
 """
 
 from __future__ import annotations
@@ -31,7 +36,6 @@ import sys
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +45,9 @@ MAX_LOG_ENTRIES = 100_000
 HOUR_MS = 3_600_000
 HOUR_NS = HOUR_MS * 1_000_000
 LB_OVERLAP_NS = 30 * 1_000_000_000
+LB_FILE_KEYS = frozenset({"start", "end", "entries"})
 START_LINE_WINDOW_MS = 5_000
+SYSTEMD_START_WINDOW_MS = 10_000
 TWO_MINUTES_MS = 120_000
 FIVE_MINUTES_MS = 5 * 60_000
 MAX_RESTART_GAP_MS = 60_000
@@ -72,17 +78,10 @@ OVER_100MS_BUCKETS = ("le_250ms", "le_1s", "gt_1s")
 OVER_250MS_BUCKETS = ("le_1s", "gt_1s")
 
 RATE_DIFF_MAX = 0.01
-RATE_MET_SE = 2.0
-RATE_MISS_SE = 3.0
-BINOM_ALPHA = 0.05
-LOG_RETENTION = math.log(0.1)
-LOG_DROP = math.log(0.9)
-TRAFFIC_BANDS: dict[int, tuple[Fraction, Fraction]] = {
-    1: (Fraction(5, 1000), Fraction(15, 1000)),
-    5: (Fraction(25, 1000), Fraction(75, 1000)),
-    50: (Fraction(40, 100), Fraction(60, 100)),
-}
-TRAFFIC_100_MAX_OTHER_SHARE = Fraction(1, 100)
+RATE_Z = 2.128
+RATE_WEIGHTS = frozenset({5, 50})
+RATE_CHECKPOINT_HOURS = (6, 24, 72)
+HOLD_HOURS = 72
 COUNT_MINIMUMS: dict[int, int] = {
     1: 100,
     5: 500,
@@ -121,6 +120,7 @@ SETTLES_TOTAL_RE = re.compile(
     r"(?: held_back=(?P<held_back>\{[^{}]*\}))?\s*$"
 )
 SETTLE_DIFFERS_RE = re.compile(r"\bfastpath\.settle_differs\b")
+SYSTEMD_START_RE = re.compile(r"^Started fastpath\.service\b")
 
 
 class Refused(Exception):
@@ -189,33 +189,55 @@ class SettleLine:
 @dataclass(frozen=True)
 class SpanTotals:
     processes: int
-    arrived: int
     passes: int
     narrow_passes: int
     aborted: int
     cut: int | None
     added: dict[str, int]
+    narrow_added: dict[str, int]
     status: dict[str, int]
     over_25ms: int
     over_100ms: int
     over_250ms: int
     over_1s: int
+    narrow_over_25ms: int
+    narrow_over_100ms: int
+    narrow_over_250ms: int
+    narrow_over_1s: int
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "processes": self.processes,
-            "arrived": self.arrived,
             "passes": self.passes,
             "narrow_passes": self.narrow_passes,
             "aborted": self.aborted,
             "cut": self.cut,
             "added": self.added,
+            "narrow_added": self.narrow_added,
             "status": self.status,
             "over_25ms": self.over_25ms,
             "over_100ms": self.over_100ms,
             "over_250ms": self.over_250ms,
             "over_1s": self.over_1s,
+            "narrow_over_25ms": self.narrow_over_25ms,
+            "narrow_over_100ms": self.narrow_over_100ms,
+            "narrow_over_250ms": self.narrow_over_250ms,
+            "narrow_over_1s": self.narrow_over_1s,
         }
+
+
+@dataclass(frozen=True)
+class JournalDiffers:
+    per_proc_delta: dict[str, int]
+    differs_ids: frozenset[str]
+
+    @property
+    def differs_delta(self) -> int:
+        return sum(self.per_proc_delta.values())
+
+    @property
+    def differs_lines(self) -> int:
+        return len(self.differs_ids)
 
 
 @dataclass(frozen=True)
@@ -367,6 +389,46 @@ def parse_lb_hour_specs(
     return [(hour_ms, by_hour[hour_ms]) for hour_ms in expected_hours]
 
 
+def read_lb_file(
+    raw_path: str | Path,
+    *,
+    expected_start_ns: int,
+    expected_end_ns: int,
+) -> list[dict[str, Any]]:
+    """Read one hourly LB file, require its recorded query interval to match
+    [H - 30s, H + 1h) exactly (even when empty), and refuse truncation."""
+    path = Path(raw_path)
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Refused(f"cannot read {path}: {exc}") from exc
+    data = _loads_strict(content, str(path))
+    if not isinstance(data, dict) or set(data.keys()) != LB_FILE_KEYS:
+        raise Refused(f"{path} must be a JSON object with keys {sorted(LB_FILE_KEYS)}")
+    start_raw = data["start"]
+    end_raw = data["end"]
+    if not isinstance(start_raw, str) or not isinstance(end_raw, str):
+        raise Refused(f"{path} start and end must be UTC ISO strings")
+    recorded_start_ns = parse_utc_ns(start_raw)
+    recorded_end_ns = parse_utc_ns(end_raw)
+    if recorded_start_ns != expected_start_ns or recorded_end_ns != expected_end_ns:
+        raise Refused(
+            f"{path} recorded interval [{start_raw}, {end_raw}) does not match "
+            f"the hour's query interval [{expected_start_ns}, {expected_end_ns})"
+        )
+    entries = data["entries"]
+    if not isinstance(entries, list):
+        raise Refused(f"{path} entries must be a JSON array")
+    if len(entries) >= MAX_LOG_ENTRIES:
+        raise Refused(f"{path} has {len(entries)} entries, reaching the {MAX_LOG_ENTRIES} read limit")
+    out: list[dict[str, Any]] = []
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise Refused(f"{path} entry {idx} is not a JSON object")
+        out.append(entry)
+    return out
+
+
 def read_lb_windows(
     windows: Sequence[tuple[int, Path]],
     *,
@@ -384,10 +446,14 @@ def read_lb_windows(
     selected_by_hour: dict[int, set[str]] = defaultdict(set)
     expected_by_hour: dict[int, set[str]] = defaultdict(set)
     for hour_ms, path in windows:
-        entries = read_log_files([path])
         hour_ns = hour_ms * 1_000_000
         hour_end_ns = hour_ns + HOUR_NS
         query_start_ns = hour_ns - LB_OVERLAP_NS
+        entries = read_lb_file(
+            path,
+            expected_start_ns=query_start_ns,
+            expected_end_ns=hour_end_ns,
+        )
         file_ids: set[str] = set()
 
         for idx, entry in enumerate(entries):
@@ -851,13 +917,13 @@ def _select_wide_pass_bounds(
     if started_ms >= start_ms:
         base: PassLine | None = None
     else:
-        before_s = [ln for ln in lines if ln.at_ms <= start_ms]
+        before_s = [ln for ln in lines if ln.at_ms < start_ms]
         if before_s:
             base = before_s[-1]
         elif _is_start_line(lines[0]):
             base = None
         else:
-            raise Refused(f"process {proc} has no pass-total wide baseline at or before S")
+            raise Refused(f"process {proc} has no pass-total wide baseline strictly before S")
 
     close_after = next((ln for ln in lines if ln.at_ms >= end_ms), None)
     if close_after is not None and close_after.at_ms < end_ms + TWO_MINUTES_MS:
@@ -889,7 +955,7 @@ def _select_narrow_bounds(
         if base_idx is None or lines[base_idx].at_ms >= start_ms + TWO_MINUTES_MS:
             raise Refused(f"process {proc} has no {kind} narrow baseline before S + 2 minutes")
 
-    close_before_idx = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].at_ms <= end_ms), None)
+    close_before_idx = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].at_ms < end_ms), None)
     if close_before_idx is not None and lines[close_before_idx].at_ms > end_ms - TWO_MINUTES_MS:
         close_idx: int | None = close_before_idx
     elif last_idx is not None and lines[last_idx].at_ms < end_ms:
@@ -913,10 +979,10 @@ def _parse_journal_envelope(
     min_ts_ns: int,
     max_ts_ns: int,
     allowed_nodes: set[str],
-) -> list[tuple[int, str, str]]:
+) -> list[tuple[str, int, str, str]]:
     """Validate insertId, timestamp bounds, node label, and MESSAGE on journal entries."""
     seen_ids: set[str] = set()
-    parsed: list[tuple[int, str, str]] = []
+    parsed: list[tuple[str, int, str, str]] = []
     for idx, entry in enumerate(entries):
         insert_id = entry.get("insertId")
         if not isinstance(insert_id, str) or not insert_id:
@@ -947,8 +1013,70 @@ def _parse_journal_envelope(
         message = payload.get("MESSAGE")
         if not isinstance(message, str):
             raise Refused(f"{label} entry {idx} is missing jsonPayload.MESSAGE")
-        parsed.append((ts_ns, node, message.rstrip("\r\n")))
+        parsed.append((insert_id, ts_ns, node, message.rstrip("\r\n")))
     return parsed
+
+
+def _process_overlaps_span(
+    proc: str,
+    pass_by_proc: dict[str, list[PassLine]],
+    settle_by_proc: dict[str, list[SettleLine]],
+    *,
+    start_ms: int,
+    end_ms: int,
+) -> bool:
+    """Return True when a process's whole life in the read overlaps [S, E).
+
+    Comparing whole lives (from start to last=1 across both streams) ensures
+    that a clean stop whose settles last=1 and pass last=1 straddle S or E
+    is treated as one process in both streams rather than a mismatch.
+    """
+    plines = pass_by_proc.get(proc)
+    slines = settle_by_proc.get(proc)
+    known_start = (
+        plines[0].started_ms
+        if plines is not None
+        else next((ln.started_ms for ln in slines if ln.started_ms is not None), None)
+        if slines is not None
+        else None
+    )
+    if known_start is not None and known_start >= end_ms:
+        return False
+
+    p_last = plines[-1].at_ms if (plines is not None and plines[-1].last) else None
+    s_last = slines[-1].at_ms if (slines is not None and slines[-1].last) else None
+    if plines is not None and slines is not None:
+        if p_last is not None and s_last is not None:
+            life_end: int | None = max(p_last, s_last)
+        elif p_last is not None and p_last < start_ms:
+            life_end = p_last
+        else:
+            life_end = None
+    elif plines is not None:
+        life_end = p_last
+    else:
+        life_end = s_last
+
+    return life_end is None or life_end >= start_ms
+
+
+def _settle_differs_baseline(
+    proc: str,
+    slines: Sequence[SettleLine],
+    *,
+    started_ms: int,
+    start_ms: int,
+    label: str,
+) -> int:
+    """Return the pre-S differs count (strictly before S, or 0 for new processes)."""
+    if started_ms >= start_ms:
+        return 0
+    before_s = [ln for ln in slines if ln.at_ms < start_ms]
+    if before_s:
+        return before_s[-1].totals.get("differs", 0)
+    if started_ms > start_ms - TWO_MINUTES_MS:
+        return 0
+    raise Refused(f"process {proc} has no {label} baseline strictly before S")
 
 
 def read_journal(
@@ -957,16 +1085,25 @@ def read_journal(
     start_ms: int,
     end_ms: int,
     nodes: Sequence[str],
-) -> tuple[SpanTotals, dict[str, list[PassLine]], dict[str, int]]:
-    """Validate journal totals, check node coverage and start lines, and sum
-    wide and narrow span deltas."""
+) -> tuple[
+    SpanTotals,
+    dict[str, list[PassLine]],
+    dict[str, list[SettleLine]],
+    dict[str, int],
+    JournalDiffers,
+]:
+    """Validate journal totals, check node coverage, systemd starts, and start
+    lines, and sum wide and narrow span deltas."""
     allowed_nodes = set(nodes)
-    min_ts_ns = start_ms * 1_000_000 - FIVE_MINUTES_NS
+    start_ns = start_ms * 1_000_000
+    min_ts_ns = start_ns - FIVE_MINUTES_NS
     max_ts_ns = end_ms * 1_000_000 + THREE_MINUTES_NS
     pass_raw: dict[str, list[PassLine]] = defaultdict(list)
     settle_raw: dict[str, list[SettleLine]] = defaultdict(list)
+    systemd_starts: dict[str, list[int]] = defaultdict(list)
+    differs_ids: set[str] = set()
 
-    for idx, (_, node, text) in enumerate(
+    for idx, (insert_id, ts_ns, node, text) in enumerate(
         _parse_journal_envelope(
             entries,
             label="journal",
@@ -987,7 +1124,19 @@ def read_journal(
             settle_raw[sline.process].append(sline)
             continue
 
-        raise Refused(f"journal entry {idx} does not parse as a settle or pass total: {text!r}")
+        if SYSTEMD_START_RE.search(text):
+            systemd_starts[node].append(ts_ns // 1_000_000)
+            continue
+
+        if SETTLE_DIFFERS_RE.search(text):
+            if ts_ns >= start_ns:
+                differs_ids.add(insert_id)
+            continue
+
+        raise Refused(
+            f"journal entry {idx} does not parse as a settle total, pass total, "
+            f"systemd start, or settle_differs line: {text!r}"
+        )
 
     cut_flags = {ln.cut is not None for lines in pass_raw.values() for ln in lines}
     if len(cut_flags) > 1:
@@ -1004,9 +1153,48 @@ def read_journal(
         if lines[0].started_ms >= start_line_floor_ms and not _is_start_line(lines[0]):
             raise Refused(f"process {proc} is missing its start line within 5 seconds of started_ms")
 
+    # Match systemd's "Started fastpath.service" lines 1-to-1 per node against
+    # processes starting within the journal read window (started_ms within 10s after).
+    for node in nodes:
+        sys_starts = sorted(systemd_starts.get(node, ()))
+        proc_starts = sorted(
+            (lines[0].started_ms, proc)
+            for proc, lines in pass_by_proc.items()
+            if lines[0].node == node and lines[0].started_ms >= start_line_floor_ms
+        )
+        if len(sys_starts) != len(proc_starts):
+            raise Refused(
+                f"node {node} has {len(sys_starts)} systemd start lines for "
+                f"{len(proc_starts)} processes started in the read"
+            )
+        for sys_ms, (proc_started_ms, proc) in zip(sys_starts, proc_starts, strict=True):
+            delta = proc_started_ms - sys_ms
+            if delta < 0 or delta > SYSTEMD_START_WINDOW_MS:
+                raise Refused(
+                    f"node {node} process {proc} started_ms {proc_started_ms} does not match "
+                    f"systemd start at {sys_ms} within {SYSTEMD_START_WINDOW_MS} ms"
+                )
+
     for proc, slines in settle_by_proc.items():
         if proc in pass_by_proc:
             _validate_cross_stream(proc, pass_by_proc[proc], slines, start_ms=start_ms, end_ms=end_ms)
+
+    active_pass_procs: set[str] = set()
+    active_settle_procs: set[str] = set()
+    for proc in sorted(set(pass_by_proc) | set(settle_by_proc)):
+        if not _process_overlaps_span(proc, pass_by_proc, settle_by_proc, start_ms=start_ms, end_ms=end_ms):
+            continue
+        if proc in pass_by_proc:
+            active_pass_procs.add(proc)
+        if proc in settle_by_proc:
+            active_settle_procs.add(proc)
+
+    if active_pass_procs != active_settle_procs:
+        only_pass = sorted(active_pass_procs - active_settle_procs)
+        only_settle = sorted(active_settle_procs - active_pass_procs)
+        raise Refused(
+            f"process sets differ over the span (only in pass totals: {only_pass}, only in settle totals: {only_settle})"
+        )
 
     active_pass_starts: dict[str, int] = {}
     # Every process a node ran around the span, as (start, stop, stopped
@@ -1025,16 +1213,12 @@ def read_journal(
     total_aborted = 0
     total_cut = 0
     total_added = {bucket: 0 for bucket in ADDED_BUCKETS}
+    total_narrow_added = {bucket: 0 for bucket in ADDED_BUCKETS}
     total_status: Counter[str] = Counter()
 
-    for proc, lines in sorted(pass_by_proc.items()):
+    for proc in sorted(active_pass_procs):
+        lines = pass_by_proc[proc]
         started_ms = lines[0].started_ms
-        last_line = lines[-1] if lines[-1].last else None
-
-        if started_ms >= end_ms:
-            continue
-        if last_line is not None and last_line.at_ms < start_ms:
-            continue
 
         wide_base, wide_close = _select_wide_pass_bounds(
             proc, lines, started_ms=started_ms, start_ms=start_ms, end_ms=end_ms
@@ -1067,7 +1251,14 @@ def read_journal(
         if narrow_close_idx is not None and (narrow_base_idx is None or narrow_close_idx > narrow_base_idx):
             nclose = lines[narrow_close_idx]
             nbase_passes = lines[narrow_base_idx].passes if narrow_base_idx is not None else 0
+            nbase_added = (
+                lines[narrow_base_idx].added
+                if narrow_base_idx is not None
+                else {bucket: 0 for bucket in ADDED_BUCKETS}
+            )
             total_narrow_passes += nclose.passes - nbase_passes
+            for bucket in ADDED_BUCKETS:
+                total_narrow_added[bucket] += nclose.added[bucket] - nbase_added[bucket]
 
     for node in nodes:
         # A node is covered when its processes leave no gap within [S, E),
@@ -1087,58 +1278,79 @@ def read_journal(
         if covered < end_ms:
             raise Refused(f"node {node} has a coverage gap from {covered} to {end_ms}")
 
-    active_settle_procs: set[str] = set()
-    for proc, slines in settle_by_proc.items():
-        slast = slines[-1] if slines[-1].last else None
-        known_start = (
-            pass_by_proc[proc][0].started_ms
-            if proc in pass_by_proc
-            else next((ln.started_ms for ln in slines if ln.started_ms is not None), None)
-        )
-        if known_start is not None and known_start >= end_ms:
-            continue
-        if slast is not None and slast.at_ms < start_ms:
-            continue
-        active_settle_procs.add(proc)
-
-    if set(active_pass_starts) != active_settle_procs:
-        only_pass = sorted(set(active_pass_starts) - active_settle_procs)
-        only_settle = sorted(active_settle_procs - set(active_pass_starts))
-        raise Refused(
-            f"process sets differ over the span (only in pass totals: {only_pass}, only in settle totals: {only_settle})"
-        )
-
-    total_arrived = 0
+    journal_differs_by_proc: dict[str, int] = {}
     for proc, started_ms in sorted(active_pass_starts.items()):
         slines = settle_by_proc[proc]
-        sbase_idx, sclose_idx = _select_narrow_bounds(
-            proc, "settle-total", slines, started_ms=started_ms, start_ms=start_ms, end_ms=end_ms
+        base_differs = _settle_differs_baseline(
+            proc, slines, started_ms=started_ms, start_ms=start_ms, label="journal settle-total"
         )
-        if sclose_idx is not None and (sbase_idx is None or sclose_idx > sbase_idx):
-            base_arrived = slines[sbase_idx].totals.get("arrived", 0) if sbase_idx is not None else 0
-            close_arrived = slines[sclose_idx].totals.get("arrived", 0)
-            total_arrived += close_arrived - base_arrived
+        end_differs = slines[-1].totals.get("differs", 0)
+        journal_differs_by_proc[proc] = max(0, end_differs - base_differs)
 
     over_25ms = sum(total_added[b] for b in OVER_25MS_BUCKETS)
     over_100ms = sum(total_added[b] for b in OVER_100MS_BUCKETS)
     over_250ms = sum(total_added[b] for b in OVER_250MS_BUCKETS)
     over_1s = total_added["gt_1s"]
 
+    narrow_over_25ms = sum(total_narrow_added[b] for b in OVER_25MS_BUCKETS)
+    narrow_over_100ms = sum(total_narrow_added[b] for b in OVER_100MS_BUCKETS)
+    narrow_over_250ms = sum(total_narrow_added[b] for b in OVER_250MS_BUCKETS)
+    narrow_over_1s = total_narrow_added["gt_1s"]
+
     totals = SpanTotals(
         processes=len(active_pass_starts),
-        arrived=total_arrived,
         passes=total_passes,
         narrow_passes=total_narrow_passes,
         aborted=total_aborted,
         cut=total_cut if has_cut else None,
         added=total_added,
+        narrow_added=total_narrow_added,
         status=dict(sorted(total_status.items())),
         over_25ms=over_25ms,
         over_100ms=over_100ms,
         over_250ms=over_250ms,
         over_1s=over_1s,
+        narrow_over_25ms=narrow_over_25ms,
+        narrow_over_100ms=narrow_over_100ms,
+        narrow_over_250ms=narrow_over_250ms,
+        narrow_over_1s=narrow_over_1s,
     )
-    return totals, pass_by_proc, active_pass_starts
+    journal_differs = JournalDiffers(
+        per_proc_delta=journal_differs_by_proc,
+        differs_ids=frozenset(differs_ids),
+    )
+    return totals, pass_by_proc, settle_by_proc, active_pass_starts, journal_differs
+
+
+def _reconcile_settle_reads(
+    journal_settles: dict[str, list[SettleLine]],
+    compare_settles: dict[str, list[SettleLine]],
+) -> None:
+    """Refuse when --journal and --compare carry a line for the same process at
+    the same at_ms with different totals."""
+    for proc, clines in sorted(compare_settles.items()):
+        jlines = journal_settles.get(proc)
+        if not jlines:
+            continue
+        j_by_at: dict[int, list[SettleLine]] = defaultdict(list)
+        for jln in jlines:
+            j_by_at[jln.at_ms].append(jln)
+        c_by_at: dict[int, list[SettleLine]] = defaultdict(list)
+        for cln in clines:
+            c_by_at[cln.at_ms].append(cln)
+        for at_ms, clist in c_by_at.items():
+            jlist = j_by_at.get(at_ms)
+            if not jlist:
+                continue
+            j_has_both = {ln.last for ln in jlist} == {False, True}
+            c_has_both = {ln.last for ln in clist} == {False, True}
+            for cln in clist:
+                for jln in jlist:
+                    if jln.last == cln.last or not (j_has_both and c_has_both):
+                        if jln.totals != cln.totals:
+                            raise Refused(
+                                f"process {proc} settle totals at {at_ms} differ between --journal and --compare"
+                            )
 
 
 def read_compare(
@@ -1148,18 +1360,21 @@ def read_compare(
     end_ms: int,
     nodes: Sequence[str],
     pass_by_proc: dict[str, list[PassLine]],
+    journal_settles: dict[str, list[SettleLine]],
     active_pass_starts: dict[str, int],
+    journal_differs: JournalDiffers,
 ) -> CompareSummary:
-    """Validate comparison journal lines and check differs growth and
-    fastpath.settle_differs entries through E + 5 minutes (or last=1)."""
+    """Validate comparison journal lines, reconcile overlapping settle totals
+    with --journal, and combine differs evidence from both reads through
+    E + 5 minutes (or last=1)."""
     allowed_nodes = set(nodes)
     start_ns = start_ms * 1_000_000
     min_ts_ns = start_ns - FIVE_MINUTES_NS
     max_ts_ns = end_ms * 1_000_000 + SEVEN_MINUTES_NS
     settle_raw: dict[str, list[SettleLine]] = defaultdict(list)
-    differs_lines = 0
+    compare_differs_ids: set[str] = set()
 
-    for idx, (ts_ns, node, text) in enumerate(
+    for idx, (insert_id, ts_ns, node, text) in enumerate(
         _parse_journal_envelope(
             entries,
             label="compare",
@@ -1176,12 +1391,13 @@ def read_compare(
 
         if SETTLE_DIFFERS_RE.search(text):
             if ts_ns >= start_ns:
-                differs_lines += 1
+                compare_differs_ids.add(insert_id)
             continue
 
         raise Refused(f"compare entry {idx} does not parse as a settle total or settle_differs line: {text!r}")
 
     settle_by_proc = {p: _validate_settle_series(p, lines) for p, lines in settle_raw.items()}
+    _reconcile_settle_reads(journal_settles, settle_by_proc)
 
     for proc, slines in settle_by_proc.items():
         if proc in pass_by_proc:
@@ -1208,16 +1424,9 @@ def read_compare(
     differs_delta = 0
     for proc, started_ms in sorted(active_pass_starts.items()):
         slines = settle_by_proc[proc]
-        if started_ms >= start_ms:
-            base_differs = 0
-        else:
-            before_s = [ln for ln in slines if ln.at_ms <= start_ms]
-            if before_s:
-                base_differs = before_s[-1].totals.get("differs", 0)
-            elif started_ms > start_ms - TWO_MINUTES_MS:
-                base_differs = 0
-            else:
-                raise Refused(f"process {proc} has no compare baseline at or before S")
+        base_differs = _settle_differs_baseline(
+            proc, slines, started_ms=started_ms, start_ms=start_ms, label="compare"
+        )
 
         last_line = slines[-1] if slines[-1].last else None
         after_5m = next((ln for ln in slines if ln.at_ms >= close_cutoff_ms), None)
@@ -1229,95 +1438,16 @@ def read_compare(
             raise Refused(
                 f"process {proc} has no compare close line at or after E + 5 minutes and no last=1"
             )
-        differs_delta += close_line.totals.get("differs", 0) - base_differs
+        cmp_delta = max(0, close_line.totals.get("differs", 0) - base_differs)
+        j_delta = journal_differs.per_proc_delta.get(proc, 0)
+        differs_delta += max(cmp_delta, j_delta)
 
+    all_differs_ids = journal_differs.differs_ids | compare_differs_ids
     return CompareSummary(
         processes=len(active_pass_starts),
         differs_delta=differs_delta,
-        differs_lines=differs_lines,
+        differs_lines=len(all_differs_ids),
     )
-
-
-def _binom_log_pmf(n: int, k: int) -> float:
-    return (
-        math.lgamma(n + 1)
-        - math.lgamma(k + 1)
-        - math.lgamma(n - k + 1)
-        + k * LOG_RETENTION
-        + (n - k) * LOG_DROP
-    )
-
-
-def _binom_le(n: int, k: int) -> float:
-    """Exact P(Bin(n, 0.1) <= k)."""
-    if k < 0:
-        return 0.0
-    if k >= n:
-        return 1.0
-    if 10 * k > n:
-        return 1.0 - _binom_ge(n, k + 1)
-    term = math.exp(_binom_log_pmf(n, k))
-    total = term
-    j = k
-    while j > 0 and term > total * 1e-15:
-        term *= (j / (n - j + 1)) * 9.0
-        total += term
-        j -= 1
-    return total
-
-
-def _binom_ge(n: int, k: int) -> float:
-    """Exact P(Bin(n, 0.1) >= k)."""
-    if k <= 0:
-        return 1.0
-    if k > n:
-        return 0.0
-    if 10 * k < n:
-        return 1.0 - _binom_le(n, k - 1)
-    term = math.exp(_binom_log_pmf(n, k))
-    total = term
-    j = k
-    while j < n and term > total * 1e-15:
-        term *= ((n - j) / (j + 1)) / 9.0
-        total += term
-        j += 1
-    return total
-
-
-def binomial_direct_bounds(sampled: int, whole: int) -> tuple[int, int]:
-    """Return exact (D_lo, D_hi) for direct traffic from sampled Q (retention 0.1)
-    and whole W: D_hi = W + largest D with P(Bin(D, 0.1) <= Q) >= 0.05,
-    D_lo = W + smallest D with P(Bin(D, 0.1) >= Q) >= 0.05."""
-    lo_hi = sampled
-    hi_hi = max(32, 10 * sampled + 32)
-    while _binom_le(hi_hi, sampled) >= BINOM_ALPHA:
-        lo_hi = hi_hi
-        hi_hi *= 2
-    while lo_hi + 1 < hi_hi:
-        mid = (lo_hi + hi_hi) // 2
-        if _binom_le(mid, sampled) >= BINOM_ALPHA:
-            lo_hi = mid
-        else:
-            hi_hi = mid
-    s_hi = lo_hi
-
-    if sampled == 0:
-        s_lo = 0
-    else:
-        lo_lo = sampled - 1
-        hi_lo = 10 * sampled
-        while _binom_ge(hi_lo, sampled) < BINOM_ALPHA:
-            lo_lo = hi_lo
-            hi_lo *= 2
-        while lo_lo + 1 < hi_lo:
-            mid = (lo_lo + hi_lo) // 2
-            if _binom_ge(mid, sampled) >= BINOM_ALPHA:
-                hi_lo = mid
-            else:
-                lo_lo = mid
-        s_lo = hi_lo
-
-    return whole + s_lo, whole + s_hi
 
 
 def _evaluate_hard(
@@ -1411,28 +1541,58 @@ def _evaluate_comparison(compare: CompareSummary) -> dict[str, Any]:
     }
 
 
-def _one_sided_rate_gate(u1: int, n1: int, u2: int, n2: int, *, limit: float, no_passes: bool) -> dict[str, Any]:
-    """One-sided two-proportion gate: missed when d - 3*SE > limit, met when
-    d + 2*SE <= limit."""
-    if no_passes or n1 == 0 or n2 == 0:
+def _one_sided_rate_gate(
+    u1: int,
+    w1: int,
+    q1: int,
+    u2: int,
+    w2: int,
+    q2: int,
+    *,
+    limit: float,
+    no_passes: bool,
+    pool_hours: int,
+) -> dict[str, Any]:
+    """One-sided rate gate using the 10% quick-success retention delta-method
+    variance, decided only at pool checkpoints 6, 24, and 72 hours."""
+    n1 = w1 + 10 * q1
+    n2 = w2 + 10 * q2
+    at_checkpoint = pool_hours in RATE_CHECKPOINT_HOURS
+    base: dict[str, Any] = {
+        "checkpoint": at_checkpoint,
+        "pool_hours": pool_hours,
+        "checkpoints": list(RATE_CHECKPOINT_HOURS),
+        "edge_count": u1,
+        "edge_whole": w1,
+        "edge_sampled": q1,
+        "edge_n": n1,
+        "other_count": u2,
+        "other_whole": w2,
+        "other_sampled": q2,
+        "other_n": n2,
+        "z": RATE_Z,
+        "limit": limit,
+    }
+    if not at_checkpoint or no_passes or n1 == 0 or n2 == 0:
         return {
             "state": "not_met",
-            "edge_count": u1,
-            "edge_n": n1,
-            "other_count": u2,
-            "other_n": n2,
+            **base,
             "diff": None,
             "se": None,
             "lower": None,
             "upper": None,
-            "limit": limit,
         }
     p1 = u1 / n1
     p2 = u2 / n2
+    # Adverse counts are observed whole while quick successes are expanded by
+    # ten, so var(total) = 90 * Q and delta-method rate variance adds
+    # p^2 * 90 * Q / total^2 to p * (1 - p) / total.
+    var1 = max(0.0, p1 * (1.0 - p1)) / n1 + (p1 * p1) * (90.0 * q1) / (n1 * n1)
+    var2 = max(0.0, p2 * (1.0 - p2)) / n2 + (p2 * p2) * (90.0 * q2) / (n2 * n2)
     diff = p1 - p2
-    se = math.sqrt(max(0.0, p1 * (1.0 - p1)) / n1 + max(0.0, p2 * (1.0 - p2)) / n2)
-    lower = diff - RATE_MISS_SE * se
-    upper = diff + RATE_MET_SE * se
+    se = math.sqrt(var1 + var2)
+    lower = diff - RATE_Z * se
+    upper = diff + RATE_Z * se
     if lower > limit:
         state = "missed"
     elif upper <= limit:
@@ -1441,172 +1601,134 @@ def _one_sided_rate_gate(u1: int, n1: int, u2: int, n2: int, *, limit: float, no
         state = "not_met"
     return {
         "state": state,
-        "edge_count": u1,
-        "edge_n": n1,
-        "other_count": u2,
-        "other_n": n2,
+        **base,
         "diff": diff,
         "se": se,
         "lower": lower,
         "upper": upper,
-        "limit": limit,
     }
 
 
 def evaluate(
     *,
     weight: int,
+    configured_weight: int,
     start: str,
     end: str,
     scope: str,
+    pool_hours: int,
     nodes: Sequence[str],
     edge_lb: LBSummary,
     other_lb: LBSummary,
     totals: SpanTotals,
+    journal_differs: JournalDiffers,
     compare: CompareSummary | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Evaluate all gates and compute the report and exit code."""
     gates: dict[str, dict[str, Any]] = {}
     gates["hard"] = _evaluate_hard(edge_lb, other_lb, totals)
 
-    if weight == 0 or compare is None:
+    if weight == 0:
         gates["comparison"] = {"state": "skipped"}
-    else:
+    elif compare is not None:
         gates["comparison"] = _evaluate_comparison(compare)
+    elif journal_differs.differs_delta > 0 or journal_differs.differs_lines > 0:
+        gates["comparison"] = _evaluate_comparison(
+            CompareSummary(
+                processes=totals.processes,
+                differs_delta=journal_differs.differs_delta,
+                differs_lines=journal_differs.differs_lines,
+            )
+        )
+    else:
+        gates["comparison"] = {"state": "skipped"}
 
     if weight == 0 or scope == "hour":
-        for name in ("added", "unsuccessful", "slow", "traffic", "count"):
+        for name in ("added", "unsuccessful", "slow", "count"):
             gates[name] = {"state": "skipped"}
     else:
         no_passes = totals.narrow_passes == 0
 
-        # added: wide over-counts bounded by narrow passes.
+        # added: conservative bound for met, opposite bound for missed, not_met between.
         max_25 = totals.narrow_passes // 10
         max_100 = totals.narrow_passes // 100
         max_250 = totals.narrow_passes // 500
-        if no_passes:
-            added_state = "not_met"
-        elif (
-            totals.over_25ms <= max_25
+        miss_max_25 = totals.passes // 10
+        miss_max_100 = totals.passes // 100
+        miss_max_250 = totals.passes // 500
+        if (
+            not no_passes
+            and totals.over_25ms <= max_25
             and totals.over_100ms <= max_100
             and totals.over_250ms <= max_250
             and totals.over_1s <= 1
         ):
             added_state = "met"
-        else:
+        elif (
+            totals.narrow_over_25ms > miss_max_25
+            or totals.narrow_over_100ms > miss_max_100
+            or totals.narrow_over_250ms > miss_max_250
+            or totals.narrow_over_1s > 1
+        ):
             added_state = "missed"
+        else:
+            added_state = "not_met"
         gates["added"] = {
             "state": added_state,
             "passes": totals.narrow_passes,
+            "wide_passes": totals.passes,
             "over_25ms": totals.over_25ms,
+            "narrow_over_25ms": totals.narrow_over_25ms,
             "over_25ms_max": max_25,
+            "over_25ms_miss_max": miss_max_25,
             "over_100ms": totals.over_100ms,
+            "narrow_over_100ms": totals.narrow_over_100ms,
             "over_100ms_max": max_100,
+            "over_100ms_miss_max": miss_max_100,
             "over_250ms": totals.over_250ms,
+            "narrow_over_250ms": totals.narrow_over_250ms,
             "over_250ms_max": max_250,
+            "over_250ms_miss_max": miss_max_250,
             "over_1s": totals.over_1s,
+            "narrow_over_1s": totals.narrow_over_1s,
             "over_1s_max": 1,
         }
 
-        # unsuccessful and slow: pool only, skipped at 100 (no direct side beside edge).
-        if weight == 100:
+        # unsuccessful and slow: pool only, read at weights 5 and 50 at checkpoints.
+        if weight not in RATE_WEIGHTS:
             gates["unsuccessful"] = {"state": "skipped"}
             gates["slow"] = {"state": "skipped"}
         else:
             gates["unsuccessful"] = _one_sided_rate_gate(
                 edge_lb.unsuccessful,
-                edge_lb.all_estimate,
+                edge_lb.whole_rows,
+                edge_lb.sampled_rows,
                 other_lb.unsuccessful,
-                other_lb.all_estimate,
+                other_lb.whole_rows,
+                other_lb.sampled_rows,
                 limit=RATE_DIFF_MAX,
                 no_passes=no_passes,
+                pool_hours=pool_hours,
             )
             gates["slow"] = _one_sided_rate_gate(
                 edge_lb.slow_successes,
-                edge_lb.all_estimate,
+                edge_lb.whole_rows,
+                edge_lb.sampled_rows,
                 other_lb.slow_successes,
-                other_lb.all_estimate,
+                other_lb.whole_rows,
+                other_lb.sampled_rows,
                 limit=RATE_DIFF_MAX,
                 no_passes=no_passes,
+                pool_hours=pool_hours,
             )
 
-        # traffic: exact binomial bounds on live other_lb, narrow passes on edge.
-        if no_passes:
-            gates["traffic"] = {
-                "state": "not_met",
-                "passes": totals.narrow_passes,
-                "other_sampled": other_lb.sampled_rows,
-                "other_whole": other_lb.whole_rows,
-                "other_all": other_lb.all_estimate,
-                "share_lo": None,
-                "share_hi": None,
-            }
-        else:
-            p = totals.narrow_passes
-            q = other_lb.sampled_rows
-            w_rows = other_lb.whole_rows
-            d_lo, d_hi = binomial_direct_bounds(q, w_rows)
-            share_lo = p / (p + d_hi)
-            share_hi = p / (p + d_lo)
-            if weight == 100:
-                other_lo = d_lo / (p + d_lo)
-                other_hi = d_hi / (p + d_hi)
-                # D_hi <= 1% of (P + D_hi) simplifies to 99 * D_hi <= P.
-                if 99 * d_hi <= p:
-                    traf_state = "met"
-                elif 99 * d_lo > p:
-                    traf_state = "missed"
-                else:
-                    traf_state = "not_met"
-                gates["traffic"] = {
-                    "state": traf_state,
-                    "passes": p,
-                    "other_sampled": q,
-                    "other_whole": w_rows,
-                    "other_all": other_lb.all_estimate,
-                    "d_lo": d_lo,
-                    "d_hi": d_hi,
-                    "share_lo": share_lo,
-                    "share_hi": share_hi,
-                    "other_share_lo": other_lo,
-                    "other_share_hi": other_hi,
-                    "max_other_share": float(TRAFFIC_100_MAX_OTHER_SHARE),
-                }
-            else:
-                min_share, max_share = TRAFFIC_BANDS[weight]
-                lo_num, lo_den = min_share.numerator, min_share.denominator
-                hi_num, hi_den = max_share.numerator, max_share.denominator
-                inside_lo = lo_den * p >= lo_num * (p + d_hi)
-                inside_hi = hi_den * p <= hi_num * (p + d_lo)
-                wholly_below = lo_den * p < lo_num * (p + d_lo)
-                wholly_above = hi_den * p > hi_num * (p + d_hi)
-                if inside_lo and inside_hi:
-                    traf_state = "met"
-                elif wholly_below or wholly_above:
-                    traf_state = "missed"
-                else:
-                    traf_state = "not_met"
-                gates["traffic"] = {
-                    "state": traf_state,
-                    "passes": p,
-                    "other_sampled": q,
-                    "other_whole": w_rows,
-                    "other_all": other_lb.all_estimate,
-                    "d_lo": d_lo,
-                    "d_hi": d_hi,
-                    "share_lo": share_lo,
-                    "share_hi": share_hi,
-                    "min_share": float(min_share),
-                    "max_share": float(max_share),
-                }
-
-        # count: narrow arrived settles reach the step's minimum.
-        min_arrived = COUNT_MINIMUMS[weight]
-        cnt_state = "met" if (not no_passes and totals.arrived >= min_arrived) else "not_met"
+        # count: narrow completed passes reach the step's minimum.
+        min_passes = COUNT_MINIMUMS[weight]
+        cnt_state = "met" if totals.narrow_passes >= min_passes else "not_met"
         gates["count"] = {
             "state": cnt_state,
-            "arrived": totals.arrived,
-            "min_arrived": min_arrived,
+            "passes": totals.narrow_passes,
+            "min_passes": min_passes,
         }
 
     states = {gate["state"] for gate in gates.values()}
@@ -1615,15 +1737,20 @@ def evaluate(
     elif "missed" in states:
         code = 1
     elif "not_met" in states:
-        code = 3
+        if scope == "pool" and weight > 0 and pool_hours >= HOLD_HOURS:
+            code = 5
+        else:
+            code = 3
     else:
         code = 0
 
     report: dict[str, Any] = {
         "weight": weight,
+        "configured_weight": configured_weight,
         "scope": scope,
         "start": start,
         "end": end,
+        "pool_hours": pool_hours,
         "nodes": list(nodes),
         "edge_lb": edge_lb.to_dict(),
         "other_lb": other_lb.to_dict(),
@@ -1641,6 +1768,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--weight", type=int, choices=VALID_WEIGHTS, required=True)
+    parser.add_argument("--configured-weight", type=int, required=True)
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
     parser.add_argument("--scope", choices=VALID_SCOPES, required=True)
@@ -1652,6 +1780,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.configured_weight != args.weight:
+            raise Refused(
+                f"--configured-weight {args.configured_weight} does not match --weight {args.weight}"
+            )
         start_ms = parse_utc_ms(args.start)
         end_ms = parse_utc_ms(args.end)
         span_ms = end_ms - start_ms
@@ -1659,6 +1791,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise Refused("--end must be after --start")
         if span_ms % HOUR_MS != 0:
             raise Refused("span from --start to --end must be a whole number of hours")
+        pool_hours = span_ms // HOUR_MS
         if args.scope == "hour" and span_ms != HOUR_MS:
             raise Refused("--scope hour requires a span of exactly one hour")
         nodes = parse_nodes(args.nodes)
@@ -1693,7 +1826,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         edge_lb = summarize_lb(edge_entries)
         other_lb = summarize_lb(other_entries)
-        totals, pass_by_proc, active_pass_starts = read_journal(
+        totals, pass_by_proc, journal_settles, active_pass_starts, journal_differs = read_journal(
             read_log_files(args.journal),
             start_ms=start_ms,
             end_ms=end_ms,
@@ -1707,7 +1840,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 end_ms=end_ms,
                 nodes=nodes,
                 pass_by_proc=pass_by_proc,
+                journal_settles=journal_settles,
                 active_pass_starts=active_pass_starts,
+                journal_differs=journal_differs,
             )
     except Refused as exc:
         print(f"refused: {exc}", file=sys.stderr)
@@ -1715,13 +1850,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     report, exit_code = evaluate(
         weight=args.weight,
+        configured_weight=args.configured_weight,
         start=args.start,
         end=args.end,
         scope=args.scope,
+        pool_hours=pool_hours,
         nodes=nodes,
         edge_lb=edge_lb,
         other_lb=other_lb,
         totals=totals,
+        journal_differs=journal_differs,
         compare=compare,
     )
     print(json.dumps(report, indent=2, sort_keys=True))
