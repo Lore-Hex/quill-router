@@ -2416,6 +2416,32 @@
   }
 }
 
+/* Where the opening block stacks, its two boxes use the same inset as every
+   other box, so all text starts at one left edge. */
+@media (max-width: 1040px) {
+  :root #main.guide-page > .marketing-split > .panel > .panel-head {
+    padding: 28px 28px 0;
+  }
+
+  :root #main.guide-page > .marketing-split > .panel > .panel-body {
+    padding: 20px 28px 28px;
+  }
+}
+
+@media (max-width: 760px) {
+  :root #main.guide-page > .marketing-split > .marketing-copy {
+    padding: 20px;
+  }
+
+  :root #main.guide-page > .marketing-split > .panel > .panel-head {
+    padding: 20px 20px 0;
+  }
+
+  :root #main.guide-page > .marketing-split > .panel > .panel-body {
+    padding: 16px 20px 20px;
+  }
+}
+
 /* Phones: a 28px light section heading, a 17px bold sub-heading, 16px body.
    A heading sits closer to the text it introduces than to what precedes it. */
 @media (max-width: 760px) {
