@@ -717,7 +717,7 @@ Before each step:
         --data-urlencode 'aggregation.perSeriesAligner=ALIGN_SUM' \
         --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
         ${page_args[@]+"${page_args[@]}"} > "$work/page.json") || exit 1
-      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object") and (.[0] | ((has("executionErrors") | not) or .executionErrors == []) and ((has("unreachable") | not) or .unreachable == []))' "$work/page.json" >/dev/null) || exit 1
+      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object") and (.[0] | ((has("executionErrors") | not) or .executionErrors == []) and ((has("unreachable") | not) or .unreachable == []) and ((has("nextPageToken") | not) or (.nextPageToken | type == "string")))' "$work/page.json" >/dev/null) || exit 1
       (set -o pipefail; jq -c '.' "$work/page.json" >> "$work/ceiling_pages.jsonl") || exit 1
       page_token="$(jq -r '.nextPageToken // empty' "$work/page.json")" || exit 1
       [ -n "$page_token" ] || break
@@ -728,8 +728,9 @@ Before each step:
 
   A nonzero exit is a failed read. Each Monitoring page must exit 0 and carry
   one JSON object whose `executionErrors` and `unreachable`, where there,
-  are empty lists (an empty body, any other JSON value, a partial answer, or
-  either field of another kind fails the read before any page is added). It
+  are empty lists, and whose `nextPageToken`, where there, is a string (an
+  empty body, any other JSON value, a partial answer, or any of those fields
+  of another kind fails the read before any page is added). It
   prints one number, under 6,000. At or above 6,000,
   the ramp stops: do not raise the weight.
 
@@ -781,6 +782,7 @@ the time:
      failed: [.[] | select(.s != null and .s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
      throttled: ([.[] | select(.s == 429)] | length),
      rejected: ([.[] | select(.s != null and .s >= 400 and .s < 500 and .s != 429)] | length),
+     cut: ([.[] | select(.s != null and .s < 400 and .d != "response_sent_by_backend")] | length),
      slow: ([.[] | select(.l != null and .l >= 1)] | length),
      untimed: ([.[] | select(.l == null)] | length),
      unanswered: [.[] | select(.s == null)] | group_by(.d) | map({details: .[0].d, n: length}),
@@ -798,7 +800,7 @@ and hour (`mktemp -d`), so window files from one backend or hour never mix
 with another's. Set `BACKEND` to that backend and `WINDOWS` to its disjoint
 `START,END` spans, repeating with smaller spans until no window reaches
 100,000 rows, and compute the hour's `quick_by_status`, `slow`,
-`rejected`, `all`, `failed`, `throttled`, `untimed` and `unanswered` from the
+`rejected`, `cut`, `all`, `failed`, `throttled`, `untimed` and `unanswered` from the
 underlying entries of that directory's windows only, not from the windows'
 individual results:
 
@@ -831,6 +833,7 @@ individual results:
        failed: [.[] | select(.s != null and .s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
        throttled: ([.[] | select(.s == 429)] | length),
        rejected: ([.[] | select(.s != null and .s >= 400 and .s < 500 and .s != 429)] | length),
+       cut: ([.[] | select(.s != null and .s < 400 and .d != "response_sent_by_backend")] | length),
        slow: ([.[] | select(.l != null and .l >= 1)] | length),
        untimed: ([.[] | select(.l == null)] | length),
        unanswered: [.[] | select(.s == null)] | group_by(.d) | map({details: .[0].d, n: length}),
@@ -841,7 +844,7 @@ individual results:
 ```
 
 Only once no window reaches the limit are `failed`, `throttled`,
-`rejected`, `slow`, `untimed` and `unanswered` exact. The log keeps a tenth of one class of
+`rejected`, `cut`, `slow`, `untimed` and `unanswered` exact. The log keeps a tenth of one class of
 entry, and every other entry whole (`infra/logging_sampling.tf`): an entry
 below `WARNING`, with a status below 400 (a missing status read as 0, as the
 log reads it), a latency under a second, `response_sent_by_backend`, and no
@@ -849,8 +852,10 @@ previewed Cloud Armor rule. `all` is an estimate, ten for each entry of that
 class and one for each other. A quick success is an entry of that class with
 a status, so the quick successes are a fair sample; `quick_by_status` gives,
 for each status, how many there are (`n`) and their mean latency
-(`mean_ms`). `untimed` counts the entries with no latency, and `unanswered`
-the entries with no status, by their `statusDetails`.
+(`mean_ms`). `cut` counts the answers below 400 that the backend did not
+send whole (a `statusDetails` other than `response_sent_by_backend`),
+`untimed` the entries with no latency, and `unanswered` the entries with no
+status, by their `statusDetails`.
 
 - Hard: `untimed` is 0 on both backends. On the edge's backend `failed`
   has nothing but 503s with `response_sent_by_backend` (Python's own, which
@@ -860,19 +865,21 @@ the entries with no status, by their `statusDetails`.
   but `client_disconnected_before_any_response`. Anything else stops the
   step until why is known.
 - What each gate is read on: at `1` and `5` the edge's log keeps few quick
-  settles, often none in an hour, so the latency, slow, rejected and traffic
-  gates are read on the step's pool, every hour of the step so far, each
-  backend apart: run the window form above for that backend with `WINDOWS`
-  set to the step's hours, one window an hour, which computes
-  `quick_by_status`, `slow`, `rejected` and `all` from the windows' entries
-  together; no file of an earlier read is needed. At `50` and `100` they are
-  read both on the hour alone and on the step's pool, and both must hold, so
-  that a change late in a long step is not lost in its pool and a few calls
-  an hour do not add up unread. At `1`, `5` and `50` the two backends serve
-  the same hours, split at random by the balancer, and the edge is compared
-  with the other backend over the same hours. At `100` nothing runs beside
-  the edge, so it is compared with the other backend's pool of every hour
-  held at `50`, read the same way.
+  settles, often none in an hour, so the latency, mix, slow, rejected, cut
+  and traffic gates are read on the step's pool, every hour of the step so
+  far, each backend apart: run the window form above for that backend with
+  `WINDOWS` set to the step's hours, one window an hour, which computes
+  `quick_by_status`, `slow`, `rejected`, `cut` and `all` from the windows'
+  entries together; no file of an earlier read is needed. At `50` and `100`
+  they are read both on the hour alone and on the step's pool, and both must
+  hold, so that a change late in a long step is not lost in its pool and a
+  few calls an hour do not add up unread. At `1`, `5` and `50` the two
+  backends serve the same hours, split at random by the balancer, and the
+  edge is compared with the other backend over the same hours. At `100`
+  nothing runs beside the edge, so it is compared with the other backend's
+  pool of every hour held at `50`, read the same way; the step goes on to
+  `100` only once that pool has at least 1,000 quick successes, so that a
+  status of a thirtieth of them or more has 30 to compare with.
 - Latency: at weight `0` no settle goes through the edge, so the latency gate
   is not read at weight `0`; like the count of settles, it is read from the
   first positive weight (`1`, `5`, `50`, `100`). It is read by status
@@ -880,21 +887,27 @@ the entries with no status, by their `statusDetails`.
   different paths in Python, several times apart, and by the mean, which
   moves with the share of each path within a status a little at a time,
   where a median can jump from one path to the other. A status is compared
-  once both sides have its minimum of quick successes, 10 at `1` and `5` and
-  30 at `50` and `100`; then the edge's mean of it is within 1.2 times the
-  other side's. The other side's most common status must reach its minimum
-  on the edge. A status among the edge's quick successes that the other side
-  has none of fails the gate, whatever its count. A rarer status short of
-  its minimum is not compared: the edge passes an unmarked settle on to
-  Python unchanged (`fastpath/internal/edge/settle.go`), so the time it adds
-  is its own reading of the request and the pass, which the common statuses
-  measure, and its own answers to marked settles are held by the comparison
-  below.
-- Slow and rejected: the edge's `slow` is at most 1.5 times what the other
-  side's `slow` over its `all` gives for the edge's `all`, plus 5, and so is
-  its `rejected` (answers from 400 to 499 but 429). The 5 keeps a few calls
-  in a small pool from failing the step; a share that the edge alone adds
-  still fails it, and on the step's pool the 5 is for the step as a whole.
+  once both sides have at least 30 quick successes of it: then the edge's
+  mean of it is within 1.2 times the other side's. On the step's pool, the
+  other side's most common status, and every status that is at least a
+  tenth of the edge's quick successes, must be compared; until they are, the
+  gate is not yet met. On the hour alone at `50` and `100`, the statuses
+  that have 30 on both sides in that hour are compared, and an hour that has
+  none is not a miss.
+- Mix: once the edge's pool has 30 quick successes of the other side's most
+  common status, every status that is at least a tenth of either side's
+  quick successes is from half to twice as large a share of the edge's quick
+  successes as of the other side's. A status that the edge stops answering,
+  or answers in another's place, fails it. A rarer status is not read: the
+  edge passes an unmarked settle on to Python unchanged
+  (`fastpath/internal/edge/settle.go`), so the answer is Python's, and the
+  edge's own answers to marked settles are held by the comparison below.
+- Slow, rejected and cut: the edge's `slow` is at most 1.5 times what the
+  other side's `slow` over its `all` gives for the edge's `all`, plus 5, and
+  so are its `rejected` (answers from 400 to 499 but 429) and its `cut`. The
+  5 keeps a few calls in a small pool from failing the step; a share that
+  the edge alone adds still fails it, and on the step's pool the 5 is for
+  the step as a whole.
 - Traffic and health: the edge's `all` over both backends' is about the
   weight; every node stays `HEALTHY`; and no `TR Fast path` alert fires.
 - Holding and failing: no gate passes on an empty pool. While the edge's
@@ -902,8 +915,10 @@ the entries with no status, by their `statusDetails`.
   holds and the gates are read again with its next hour added. At `1` and
   `5` the step fails if they still miss, are still not met, or the pool
   still has no quick success, once 1,000 settles (`arrived`, as above) have
-  gone through the edge since the step was applied; at `50` and `100`, if a
-  gate misses three hours running.
+  gone through the edge since the step was applied or 24 hours have passed
+  since then, whichever is first (a settle that the edge turns away before
+  it is counted still holds the step); at `50` and `100`, if a gate misses
+  or is not met three hours running.
 - The comparison: no `fastpath.settle_differs` line on either node, and no
   process's `differs` in its `fastpath edge settles total:` lines grew from
   its last line before the apply (zero for a process with no line before
@@ -1550,7 +1565,7 @@ That is all that is done in a hurry, and it leaves two things as they were:
         --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
         --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
         ${page_args[@]+"${page_args[@]}"} > "$work/page.json") || exit 1
-      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object") and (.[0] | ((has("executionErrors") | not) or .executionErrors == []) and ((has("unreachable") | not) or .unreachable == []))' "$work/page.json" >/dev/null) || exit 1
+      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object") and (.[0] | ((has("executionErrors") | not) or .executionErrors == []) and ((has("unreachable") | not) or .unreachable == []) and ((has("nextPageToken") | not) or (.nextPageToken | type == "string")))' "$work/page.json" >/dev/null) || exit 1
       (set -o pipefail; jq -c '.' "$work/page.json" >> "$work/instance_pages.jsonl") || exit 1
       page_token="$(jq -r '.nextPageToken // empty' "$work/page.json")" || exit 1
       [ -n "$page_token" ] || break
@@ -1562,8 +1577,9 @@ That is all that is done in a hurry, and it leaves two things as they were:
 
   A nonzero exit is a failed read. Each Monitoring page must exit 0 and carry
   one JSON object whose `executionErrors` and `unreachable`, where there,
-  are empty lists (an empty body, any other JSON value, a partial answer, or
-  either field of another kind fails the read before any page is added). The
+  are empty lists, and whose `nextPageToken`, where there, is a string (an
+  empty body, any other JSON value, a partial answer, or any of those fields
+  of another kind fails the read before any page is added). The
   Monitoring read follows `nextPageToken` across every
   page until none remains so no earlier revision on a later page is missed. Proceed only once `latest_instances` is `0`
   (or no series remains) for every revision from before the

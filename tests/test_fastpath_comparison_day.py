@@ -1245,11 +1245,11 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert ("At `50` and `100` they are read both on the hour alone and on the step's pool, and both must hold"
             in flat_step5)
     assert ("At `100` nothing runs beside the edge, so it is compared with the other backend's pool of every hour "
-            "held at `50`, read the same way.") in flat_step5
+            "held at `50`, read the same way;") in flat_step5
     assert "Holding and failing: no gate passes on an empty pool." in flat_step5
     assert ("once 1,000 settles (`arrived`, as above) have gone through the edge since the step was applied"
             in flat_step5)
-    assert "at `50` and `100`, if a gate misses three hours running." in flat_step5
+    assert "at `50` and `100`, if a gate misses or is not met three hours running." in flat_step5
     assert "latency gate is not read at weight `0`" in flat_step5
     assert "read from the first positive weight (`1`, `5`, `50`, `100`)" in flat_step5
 
@@ -1274,7 +1274,7 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     # R2 + R13 + K2: hourly query checks truncation against 100,000, fails when
     # truncated, and the split-window block uses a fresh mktemp -d directory
     # per backend and hour and combines underlying quick-success latencies from
-    # that directory's windows only (not per-window medians).
+    # that directory's windows only (not per-window figures).
     hourly_block = next(b for b in step5_blocks if "--limit=100000" in b)
     split_block = next(b for b in step5_blocks if "window-*.json" in b)
     assert "truncated: ($rows >= 100000)" in hourly_block
@@ -1310,9 +1310,9 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
 
     # K2 + R13: run two backends in the SAME working directory where the first
     # needs 3 windows (with heavy slow outliers in window-3) and the second
-    # needs 2 windows whose per-window medians are 20 ms and 500 ms (avg 260 ms)
+    # needs 2 windows whose per-window means are 20 ms and 500 ms (avg 260 ms)
     # while its combined quick-success latencies [10, 20, 30, 500] ms have
-    # median 30 ms and slow fraction 2/42. The second's figures must come from
+    # mean 140 ms and slow fraction 2/42. The second's figures must come from
     # its own two windows only.
     split_dir = tmp_path / "split_windows"
     split_dir.mkdir()
@@ -2107,6 +2107,21 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
                 "print(json.dumps({'timeSeries': [], 'executionErrors': None}))\n",
             ),
             (
+                "next_page_token_false",
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                "print(json.dumps({'timeSeries': [{'resource': {'labels': {'location': 'us-central1', 'revision_name': 'r'}}, 'points': [{'value': {'int64Value': '7500'}}]}], 'nextPageToken': False}))\n",
+            ),
+            (
+                "next_page_token_number_page2",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': [], 'nextPageToken': 5}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n",
+            ),
+            (
                 "execution_errors_page2",
                 "#!/usr/bin/env python3\n"
                 "import json, sys\n"
@@ -2354,10 +2369,11 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
 def test_the_weight_gate_reads_latency_by_status_from_the_class_the_log_samples(tmp_path: Path) -> None:
     """The log keeps a tenth of fast backend-sent successes below WARNING and
     every other entry whole (infra/logging_sampling.tf), so `all` counts ten
-    only for that class, and the medians are of that class alone, by status:
+    only for that class, and the means are of that class alone, by status:
     a settle answered 200 and one answered 202 differ several times over. An
     entry with no latency is never quick and is counted in `untimed`; one with
-    no status is counted in `unanswered` by its statusDetails."""
+    no status is counted in `unanswered` by its statusDetails; an answer below
+    400 that the backend did not send whole is counted in `cut`."""
     import itertools
     import os
     import shutil
@@ -2373,14 +2389,20 @@ def test_the_weight_gate_reads_latency_by_status_from_the_class_the_log_samples(
         "`throttled` is 0, and `unanswered` is empty;",
         "and `unanswered` has nothing but `client_disconnected_before_any_response`.",
         "and the edge is compared with the other backend over the same hours.",
-        "A status is compared once both sides have its minimum of quick successes, 10 at `1` and `5` and 30 at "
-        "`50` and `100`; then the edge's mean of it is within 1.2 times the other side's.",
-        "The other side's most common status must reach its minimum on the edge.",
-        "A status among the edge's quick successes that the other side has none of fails the gate, whatever its "
-        "count.",
+        "the step goes on to `100` only once that pool has at least 1,000 quick successes",
+        "A status is compared once both sides have at least 30 quick successes of it: then the edge's mean of it "
+        "is within 1.2 times the other side's.",
+        "On the step's pool, the other side's most common status, and every status that is at least a tenth of the "
+        "edge's quick successes, must be compared; until they are, the gate is not yet met.",
+        "the statuses that have 30 on both sides in that hour are compared, and an hour that has none is not a "
+        "miss.",
+        "every status that is at least a tenth of either side's quick successes is from half to twice as large a "
+        "share of the edge's quick successes as of the other side's.",
         "the edge's `slow` is at most 1.5 times what the other side's `slow` over its `all` gives for the edge's "
-        "`all`, plus 5, and so is its `rejected` (answers from 400 to 499 but 429).",
+        "`all`, plus 5, and so are its `rejected` (answers from 400 to 499 but 429) and its `cut`.",
         "on the step's pool the 5 is for the step as a whole.",
+        "or 24 hours have passed since then, whichever is first",
+        "if a gate misses or is not met three hours running.",
         "`all` is an estimate, ten for each entry of that class and one for each other.",
     ):
         assert sentence in flat_step5, sentence
@@ -2424,6 +2446,7 @@ def test_the_weight_gate_reads_latency_by_status_from_the_class_the_log_samples(
         "failed": [{"status": 503, "details": "response_sent_by_backend", "n": 1}],
         "throttled": 1,
         "rejected": 1,
+        "cut": 1,
         "slow": 1,
         "untimed": 2,
         "unanswered": [{"details": "client_disconnected_before_any_response", "n": 1},
