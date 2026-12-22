@@ -238,7 +238,8 @@
       "routable": true,
       "input_token_price_per_m": 100000,
       "output_token_price_per_m": 400000,
-      "cached_input_token_price_per_m": 13000
+      "cached_input_token_price_per_m": 13000,
+      "missing_since": "2026-12-22"
     },
     {
       "display_name": "qwen4-35b-a3b",
@@ -452,7 +453,7 @@
     }
   ],
   "source": "https://inference.coralbricks.ai/v1/models",
-  "generated_at": "2026-12-22T18:45:39Z",
+  "generated_at": "2026-12-22T20:58:15Z",
   "price_scale": "microdollars_per_million",
   "model_count": 15
 }
