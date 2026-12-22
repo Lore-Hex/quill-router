@@ -29,8 +29,9 @@ Never put a code in a link, analytics, logs or support tickets.
    Stripe events to that ledger. Identity federation does not replicate
    outstanding gifts. Keep every issuing control replica on the same
    environment, project, instance, database and keyring.
-3. Bind `TR_GIFT_CARD_SECRET` on control only through the reviewed release
-   configuration. Use a dedicated random 32-byte secret encoded as 64
+3. Bind `TR_GIFT_CARD_SECRET` to a numbered version of
+   `trustedrouter-gift-card-keyring` on control only through the reviewed
+   release configuration. Use a dedicated random 32-byte secret encoded as 64
    lowercase hex characters. Never reuse a Stripe key. Keep the keyring
    backed up in the secret manager. Never supply it to the public surface.
 4. Check checkout, purchase history, copy, concurrent redemption, payment

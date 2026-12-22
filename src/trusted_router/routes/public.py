@@ -1964,8 +1964,14 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def gift_cards() -> str:
         return public_page_html(settings, "gift-cards")
 
-    @app.api_route("/gift-cards/catalog.json", methods=["GET", "HEAD"], include_in_schema=False)
+    @app.api_route("/gift-cards/catalog.json", methods=["GET", "HEAD"])
     def gift_catalog() -> JSONResponse:
+        """List available gift cards for referral sites.
+
+        Each product includes its SKU, face_usd in workspace credits, fee_cents,
+        total_cents, public url and purchase_url. Products are empty when sales
+        are paused. Only the TrustedRouter console issues and redeems codes.
+        """
         return JSONResponse({
             "merchant": "TrustedRouter",
             "sales_enabled": settings.gift_card_sales_enabled,

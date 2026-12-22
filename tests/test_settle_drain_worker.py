@@ -97,12 +97,13 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     routes = sorted([path, sorted(getattr(route, "methods", []) or []),
                      getattr(getattr(route, "endpoint", None), "__qualname__", "")]
                     for path, route in effective_routes(app))
-    # The original /encrypted-ai remains in the frozen baseline. Pin the four
+    # The original /encrypted-ai remains in the frozen baseline. Pin the
     # new GET/HEAD routes and their slash aliases to public surfaces only.
     for path, handler in (
         ("/apps/{slug}", "app_profile"),
         ("/app-rankings", "app_rankings"),
         ("/app-rankings/models", "app_rankings"),
+        ("/gift-cards", "gift_cards"),
         ("/encrypted-ai/models", "app_rankings"),
     ):
         for suffix in ("", "/"):
@@ -111,6 +112,23 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
             assert routes.count(entry) == int(published)
             if published:
                 routes.remove(entry)
+    catalog = ["/gift-cards/catalog.json", ["GET", "HEAD"], "register_public_routes.<locals>.gift_catalog"]
+    published = evidence_surface in {"combined", "public", "observer"}
+    assert routes.count(catalog) == int(published)
+    if published:
+        routes.remove(catalog)
+    # The public listing never grants access to private payment or bearer-code handlers.
+    for suffix, method, handler in (
+        ("", "GET", "gift_page"),
+        ("/checkout", "POST", "buy_gift"),
+        ("/reveal", "POST", "reveal_gift"),
+        ("/redeem", "POST", "redeem_gift"),
+    ):
+        gift = ["/console/gift-cards" + suffix, [method], f"register.<locals>.{handler}"]
+        private = evidence_surface in {"combined", "control"}
+        assert routes.count(gift) == int(private)
+        if private:
+            routes.remove(gift)
     # Pin both latency ranking paths to the public surfaces only.
     for path in ("/ultra-low-latency-llm-api", "/ultra-low-latency-llm-api/"):
         ranking = [path, ["GET", "HEAD"], "register_public_routes.<locals>.seo_ultra_low_latency"]
