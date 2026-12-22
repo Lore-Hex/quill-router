@@ -2141,6 +2141,43 @@ class _FakeTransaction:
                 return 0
             self.pending_writes.append(("delete_typed", "tr_credit_movement", pk))
             return 1
+        if sql.startswith("UPDATE tr_key_limit SET reserved = reserved WHERE"):
+            # lock_key_rows_statement: takes the key's rows exclusively for the
+            # Pool key hold or settle that reads and writes them next.
+            what = "pool-key-lock"
+            _require_pred(sql, "WHERE key_hash=@kh AND shard>=0 AND shard<@shard_count", what)
+            if set(p) != {"kh", "shard_count"}:
+                raise AssertionError(f"{what}: unexpected parameters {sorted(p)}")
+            matched = 0
+            for shard in range(int(p["shard_count"])):
+                pk = (p["kh"], shard)
+                if self._scan_hinted:
+                    self._exclusive_rows.add(("tr_key_limit", pk))
+                if self._typed_current("tr_key_limit", pk) is not None:
+                    matched += 1
+            return matched
+        if sql.startswith("UPDATE tr_key_limit SET reserved=@held, usage=@usage, "):
+            # A Pool key hold or settle writing back the rows it locked and read.
+            what = "pool-key-write"
+            _require_pred(sql, "WHERE key_hash=@kh AND shard=@shard", what)
+            pk = (p["kh"], p["shard"])
+            self._note_release("tr_key_limit", pk)
+            rec = self._typed_current("tr_key_limit", pk)
+            if rec is None:
+                return 0
+            new = dict(
+                rec,
+                reserved=p["held"],
+                usage=p["usage"],
+                day_start=p["daily"],
+                day_usage=p["daily_usage"],
+                week_start=p["weekly"],
+                week_usage=p["weekly_usage"],
+                month_start=p["monthly"],
+                month_usage=p["monthly_usage"],
+            )
+            self.pending_writes.append(("update_typed", "tr_key_limit", pk, new))
+            return 1
         if "UPDATE tr_key_limit " in sql and "reserved = reserved - @hold" in sql:
             _require_pred(sql, "key_hash=@kh AND shard=@shard AND reserved >= @hold", "key-release")
             pk = (p["kh"], p["shard"])

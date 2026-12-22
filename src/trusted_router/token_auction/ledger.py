@@ -90,15 +90,19 @@ _PENDING_PEEK_LIMIT = 4
 _MISSING_CREDIT_ACCOUNT_MESSAGES = frozenset(
     {"credit_account_not_found", "credit account not found"}
 )
-_LEDGER_ERROR_REASONS = frozenset({"missing_credit_account", "store_error"})
+_LEDGER_ERROR_REASONS = frozenset(
+    {"missing_credit_account", "store_error", "pool_key_hold_mismatch"}
+)
 
 
 class LedgerError(Exception):
     """Foreseen credit-ledger failure that leaves the instruction pending.
 
     Raised for transient backend errors, timeouts, connection failures, and
-    missing credit accounts. Carries only a fixed ``reason`` word
-    (``"missing_credit_account"`` or ``"store_error"``) and ``cause_type``
+    missing credit accounts, and a key hold its marker does not record
+    (``settle_key``). Carries only a fixed ``reason`` word
+    (``"missing_credit_account"``, ``"store_error"`` or
+    ``"pool_key_hold_mismatch"``) and ``cause_type``
     (the underlying exception class name) so callers and logs never carry raw
     backend exception text; ``StoreAuctionLedger`` raises it with neither a
     cause nor a context. The worker records the failure, stops processing

@@ -96,6 +96,10 @@ def clock() -> datetime:
     return spend_windows.utcnow()
 
 
+class KeyRefused(Exception):
+    """The key cannot hold the order: roll back the debit, remember the refusal."""
+
+
 def require_pool_hold(kind: str, remember_refusal: bool, key_hash: str) -> None:
     """A key hold rides only on a remembered Pool hold debit."""
     if kind != AUCTION_HOLD_KIND or not remember_refusal or not key_hash:

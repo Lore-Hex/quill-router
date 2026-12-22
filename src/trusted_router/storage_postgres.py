@@ -5878,17 +5878,6 @@ class PostgresStore(OperationalAnalyticsReads):
                 if existing is None:  # pragma: no cover - database invariant
                     raise StoreConflict("guarded debit lost the marker it conflicted with")
                 return "refused" if existing.get("outcome") == "refused" else "duplicate"
-            budget = None
-            if pool_key_hash is not None:
-                key = self._read_entity_tx(conn, "api_key", pool_key_hash, ApiKey, for_update=True)
-                needed = pool_budget.counters_needed(key, workspace_id, pool_key_hash)
-                rows = self._pool_counters_tx(conn, workspace_id, pool_key_hash, needed) if needed else []
-                budget = pool_budget.reserve(key, rows, workspace_id, pool_key_hash, amount, pool_budget.clock())
-                if budget is None:
-                    self._write_entity_tx(conn, "stripe_event", event_id, {
-                        "created_at": created_at, "workspace_id": workspace_id, "outcome": "refused",
-                    })
-                    return "refused"
             cursor = conn.execute(
                 "UPDATE tr_credit_balance "
                 "SET total_credits = total_credits - %s, "
@@ -5914,11 +5903,9 @@ class PostgresStore(OperationalAnalyticsReads):
                     return "refused"
                 self._delete_entity_tx(conn, "stripe_event", event_id)
                 return "insufficient"
-            if pool_key_hash is not None and budget is not None:
-                self._write_pool_counters_tx(
-                    conn, workspace_id, pool_key_hash, rows,
-                    {shard for shard, part in enumerate(budget["parts"]) if part},
-                )
+            if pool_key_hash is not None:
+                # After the credit row, as every transaction that takes both.
+                budget = self._hold_pool_key_tx(conn, workspace_id, pool_key_hash, amount)
                 self._write_entity_tx(conn, "stripe_event", event_id, {
                     "created_at": created_at, "workspace_id": workspace_id, "pool_budget": budget,
                 })
@@ -5935,7 +5922,47 @@ class PostgresStore(OperationalAnalyticsReads):
             )
             return "accepted"
 
-        return self._run_transaction(debit)
+        try:
+            return str(self._run_transaction(debit))
+        except pool_budget.KeyRefused:
+            # The debit rolled back with the key hold; remember the refusal.
+            return str(self._run_transaction(
+                lambda conn: self._remember_refusal_tx(conn, workspace_id, event_id)
+            ))
+
+    def _hold_pool_key_tx(
+        self, conn: Any, workspace_id: str, key_hash: str, amount: int,
+    ) -> dict[str, Any]:
+        """Hold a Pool order against its key in the debit's transaction.
+
+        Returns the budget the hold marker remembers, or raises KeyRefused to
+        roll the debit back.
+        """
+        key = self._read_entity_tx(conn, "api_key", key_hash, ApiKey, for_update=True)
+        needed = pool_budget.counters_needed(key, workspace_id, key_hash)
+        rows = self._pool_counters_tx(conn, workspace_id, key_hash, needed) if needed else []
+        budget = pool_budget.reserve(key, rows, workspace_id, key_hash, amount, pool_budget.clock())
+        if budget is None:
+            raise pool_budget.KeyRefused
+        self._write_pool_counters_tx(
+            conn, workspace_id, key_hash, rows,
+            {shard for shard, part in enumerate(budget["parts"]) if part},
+        )
+        return budget
+
+    def _remember_refusal_tx(self, conn: Any, workspace_id: str, event_id: str) -> str:
+        """Record a refused guarded debit unless the id already has an answer."""
+        if self._insert_entity_once_tx(
+            conn,
+            "stripe_event",
+            event_id,
+            {"created_at": iso_now(), "workspace_id": workspace_id, "outcome": "refused"},
+        ):
+            return "refused"
+        existing = self._read_entity_tx(conn, "stripe_event", event_id, dict)
+        if existing is None:  # pragma: no cover - database invariant
+            raise StoreConflict("guarded debit lost the marker it conflicted with")
+        return "refused" if existing.get("outcome") == "refused" else "duplicate"
 
     def credit_user_earnings(
         self,

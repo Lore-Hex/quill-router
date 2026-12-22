@@ -166,11 +166,11 @@ from trusted_router.storage_gcp_codec import (
     normalize_email as _normalize_email,
 )
 from trusted_router.storage_gcp_counter_dml import (
-    EXCLUSIVE_SCAN_HINT,
     credit_credit_shard,
     debit_credit_shard,
     debit_workspace_credit,
     insert_entity_dml_at,
+    lock_key_rows_statement,
     update_entity_body_dml,
 )
 from trusted_router.storage_gcp_counters import (
@@ -4005,21 +4005,56 @@ class SpannerStore(OperationalAnalyticsReads):
             },
         )
 
-    def _pool_counters_tx(self, tx: Any, key_hash: str, count: int) -> list[pool_budget.Counter]:
-        """Read the key's counter rows to change them in this transaction.
+    def _hold_pool_key_tx(
+        self, tx: Any, workspace_id: str, key_hash: str, amount: int,
+    ) -> dict[str, Any]:
+        """Hold a Pool order against its key in the debit's transaction.
 
-        The exclusive scan lock is taken at once, as the reserves and releases
-        of these rows do (EXCLUSIVE_SCAN_HINT): a shared read upgraded by the
-        write that follows would deadlock with a concurrent settle.
+        Returns the budget the hold marker remembers, or raises KeyRefused to
+        roll the debit back.
         """
+        key = self._read_entity_tx(tx, "api_key", key_hash, ApiKey)
+        needed = pool_budget.counters_needed(key, workspace_id, key_hash)
+        rows = self._pool_counters_tx(tx, key_hash, needed) if needed else []
+        budget = pool_budget.reserve(key, rows, workspace_id, key_hash, amount, pool_budget.clock())
+        if budget is None:
+            raise pool_budget.KeyRefused
+        self._write_pool_counters_tx(
+            tx, key_hash, rows, {shard for shard, part in enumerate(budget["parts"]) if part},
+        )
+        return budget
+
+    def _remember_refusal_tx(self, tx: Any, workspace_id: str, event_id: str) -> str:
+        """Record a refused guarded debit unless the id already has an answer."""
+        marker = self._read_entity_tx(tx, "stripe_event", event_id, dict)
+        if marker is not None:
+            return "refused" if marker.get("outcome") == "refused" else "duplicate"
+        now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+        insert_entity_dml_at(
+            tx,
+            self._param_types,
+            "stripe_event",
+            event_id,
+            _json_body(
+                {"created_at": _iso_timestamp(now), "workspace_id": workspace_id, "outcome": "refused"}
+            ),
+            now,
+        )
+        return "refused"
+
+    def _pool_counters_tx(self, tx: Any, key_hash: str, count: int) -> list[pool_budget.Counter]:
+        """Lock, then read, the key's counter rows to change them in this
+        transaction (lock_key_rows_statement)."""
         pt = self._param_types
+        sql, params, types = lock_key_rows_statement(pt, key_hash, count)
+        tx.execute_update(sql, params=params, param_types=types)
         return [pool_budget.Counter.from_row(row) for row in tx.execute_sql(
-            EXCLUSIVE_SCAN_HINT
-            + "SELECT shard, limit_micro, usage, byok_usage, reserved, include_byok, "
+            "SELECT shard, limit_micro, usage, byok_usage, reserved, include_byok, "
             "day_start, day_usage, week_start, week_usage, month_start, month_usage "
-            "FROM tr_key_limit WHERE key_hash=@kh AND shard>=0 AND shard<@count ORDER BY shard",
-            params={"kh": key_hash, "count": count},
-            param_types={"kh": pt.STRING, "count": pt.INT64},
+            "FROM tr_key_limit WHERE key_hash=@kh AND shard>=0 AND shard<@shard_count "
+            "ORDER BY shard",
+            params={"kh": key_hash, "shard_count": count},
+            param_types={"kh": pt.STRING, "shard_count": pt.INT64},
         )]
 
     def _write_pool_counters_tx(
@@ -4116,19 +4151,6 @@ class SpannerStore(OperationalAnalyticsReads):
                 )
                 return "refused", shard_count
 
-            budget = None
-            rows: list[pool_budget.Counter] = []
-            if pool_key_hash is not None:
-                key = self._read_entity_tx(transaction, "api_key", pool_key_hash, ApiKey)
-                needed = pool_budget.counters_needed(key, workspace_id, pool_key_hash)
-                if needed:
-                    rows = self._pool_counters_tx(transaction, pool_key_hash, needed)
-                budget = pool_budget.reserve(
-                    key, rows, workspace_id, pool_key_hash, amount, pool_budget.clock(),
-                )
-                if budget is None:
-                    return record_refusal()
-
             if not debit_workspace_credit(
                 transaction,
                 self._param_types,
@@ -4191,12 +4213,11 @@ class SpannerStore(OperationalAnalyticsReads):
                         f"unexpected rebalance outcome: {outcome!r}"
                     )
             accepted: dict[str, Any] = {"created_at": _iso_timestamp(now), "workspace_id": workspace_id}
-            if pool_key_hash is not None and budget is not None:
-                self._write_pool_counters_tx(
-                    transaction, pool_key_hash, rows,
-                    {shard for shard, part in enumerate(budget["parts"]) if part},
+            if pool_key_hash is not None:
+                # After the credit row, as every transaction that takes both.
+                accepted["pool_budget"] = self._hold_pool_key_tx(
+                    transaction, workspace_id, pool_key_hash, amount,
                 )
-                accepted["pool_budget"] = budget
             self._insert_credit_movement_tx(
                 transaction,
                 account_id=workspace_id,
@@ -4223,19 +4244,25 @@ class SpannerStore(OperationalAnalyticsReads):
         def txn_last(transaction: Any) -> tuple[str, int]:
             return attempt(transaction, final=True)
 
-        status, shard_count = self._run_in_transaction(txn)
-        if status == "insufficient" and shard_count > 1:
-            from trusted_router import storage_gcp_credit_rebalance as rebalance_mod
+        try:
+            status, shard_count = self._run_in_transaction(txn)
+            if status == "insufficient" and shard_count > 1:
+                from trusted_router import storage_gcp_credit_rebalance as rebalance_mod
 
-            rebalance_mod.rebalance_credit_for_estimate(
-                self._database,
-                self._param_types,
-                workspace_id=workspace_id,
-                shard_count=shard_count,
-                target_shard=0,
-                estimate=amount,
-            )
-            status, _ = self._run_in_transaction(txn_last)
+                rebalance_mod.rebalance_credit_for_estimate(
+                    self._database,
+                    self._param_types,
+                    workspace_id=workspace_id,
+                    shard_count=shard_count,
+                    target_shard=0,
+                    estimate=amount,
+                )
+                status, _ = self._run_in_transaction(txn_last)
+        except pool_budget.KeyRefused:
+            # The debit rolled back with the key hold; remember the refusal.
+            return str(self._run_in_transaction(
+                lambda transaction: self._remember_refusal_tx(transaction, workspace_id, event_id)
+            ))
         return status
 
     def credit_user_earnings(
