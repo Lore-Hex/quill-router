@@ -125,6 +125,7 @@ def homepage_context(api_base_url: str) -> dict[str, Any]:
     # Credits-only pricing/provider aggregation instead of duplicating it here.
     from trusted_router.dashboard import (
         MODEL_DISCOVERY_PRIORITY,
+        _catalog_row_facts,
         _model_view,
         _price,
         _short_dollars,
@@ -155,23 +156,16 @@ def homepage_context(api_base_url: str) -> dict[str, Any]:
                 continue
             if key == "z" and not view["zdr_available"]:
                 continue
-            if key == "c" and not view["e2e_available"]:
+            if key == "c" and not (view["e2e_available"] and view["zdr_available"]):
                 continue
             labels = []
             if view["zdr_available"]:
                 labels.append("ZDR")
             if view["e2e_available"]:
                 labels.append("E2EE")
-            # One chip per row: the strongest level any route of the model meets
-            # (docs/brand/copy-and-table-conventions.md).
-            if view["e2e_available"] and view["zdr_available"] and view.get("trusted_available"):
-                privacy = "trusted"
-            elif view["e2e_available"]:
-                privacy = "confidential"
-            elif view["zdr_available"]:
-                privacy = "zdr"
-            else:
-                privacy = "open"
+            # One chip per row: the strongest level the model reaches, decided
+            # by the same rule as the /models list (Confidential requires ZDR).
+            privacy = str(_catalog_row_facts(view)["privacy_level"])
             rows.append({
                 "id": model_id,
                 "name": view["name"],

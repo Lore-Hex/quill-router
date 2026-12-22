@@ -81,7 +81,6 @@ details.was[open] summary{margin-bottom:12px}
 .trc .tags{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .trc .tg{font:500 11px/1 var(--sans);padding:5px 7px;border:1px solid var(--tr-color-privacy-neutral-border);color:var(--tr-color-privacy-neutral-text);background:var(--tr-color-privacy-neutral-bg);border-radius:var(--tr-square, 2px)}
 .trc .tg.z{border-color:var(--tr-color-privacy-zdr-border);color:var(--tr-color-privacy-zdr-text);background:var(--tr-color-privacy-zdr-bg)}
-.trc .tg.e{border-color:var(--tr-color-privacy-e2ee-border);color:var(--tr-color-privacy-e2ee-text);background:var(--tr-color-privacy-e2ee-bg)}
 .trc .pc{font:400 12px/1 var(--mono);color:var(--tr-color-text-tertiary);white-space:nowrap}
 .trc .num{font:400 13.5px/1.35 var(--mono);color:var(--tr-color-text-primary);font-variant-numeric:tabular-nums;white-space:nowrap}
 .trc .num small{display:block;font-size:10.5px;color:var(--tr-color-text-tertiary);letter-spacing:.06em;text-transform:uppercase}
