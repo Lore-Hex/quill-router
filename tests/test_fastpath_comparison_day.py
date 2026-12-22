@@ -1243,15 +1243,15 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert "with `WINDOWS` set to the step's hours, one window an hour" in flat_step5
     assert ("each gate below is read on the hour alone and on the step's pool, every hour of the step so far, "
             "and both must hold") in flat_step5
-    assert "Pool each backend apart: run the window form above for that backend" in flat_step5
+    assert "Pool the request logs of each backend apart: run the window form above for that backend" in flat_step5
     assert ("At `100` nothing runs beside the edge, so it is compared with the other backend's pool of every hour "
             "held at `50`, read the same way.") in flat_step5
-    assert "Holding and failing: no gate passes on a span with no settle through the edge." in flat_step5
+    assert "Holding and failing: at a positive weight no gate passes on a span with no settle through the edge." in flat_step5
     assert ("once 1,000 settles (`arrived`, as above) have gone through the edge since the step was applied"
             in flat_step5)
     assert "at `50` and `100`, if a gate misses or is not met three hours running." in flat_step5
-    assert "latency gate is not read at weight `0`" in flat_step5
-    assert "read from the first positive weight (`1`, `5`, `50`, `100`)" in flat_step5
+    assert "so only the hard gate, health and alerts are read at weight `0`" in flat_step5
+    assert "at weight `0` only the hard gate, health and alerts are read." in flat_step5
 
     # R3: aggregate ceiling check has no fallback to per-source request logs;
     # above the ceiling the ramp stops.
@@ -2394,23 +2394,31 @@ def test_the_weight_gate_reads_the_class_the_log_samples_by_status(tmp_path: Pat
     step5 = section[section.index("### 5.") : section.index("### 6.")]
     flat_step5 = " ".join(step5.split())
     for sentence in (
-        "`untimed` is 0 on both backends.",
+        "`untimed` and `odd` are 0 on both backends.",
         "`throttled` is 0, and `unanswered` is empty;",
         "and `unanswered` has nothing but `client_disconnected_before_any_response`.",
+        "The edge's settle pass totals (below) have no status below 400 but 200 and 202.",
+        "at weight `0` only the hard gate, health and alerts are read.",
         "and the edge is compared with the other backend over the same hours.",
-        "the `added` member of its `fastpath edge settle pass:` lines counts each pass by what the edge added to "
-        "it, its time in all less Python's",
-        "at most one pass in 20, plus 2, added more than 100 ms (`le_250ms`, `le_1s` and `gt_1s`); at most one in "
-        "200, plus 2, more than 250 ms (`le_1s` and `gt_1s`); and at most 2 more than a second (`gt_1s`).",
-        "Until every node of `tr-fastpath-edge-backend` runs a release that writes these lines, the latency gate "
-        "is not met;",
-        "The edge's count of it is at least the smaller of `E / 2` and `E - 3 * sqrt(E) - 3`, and at most the "
-        "larger of `2 * E` and `E + 3 * sqrt(E) + 3`.",
-        "the edge's `slow` is at most 1.5 times what the other side's `slow` over its `all` gives for the edge's "
-        "`all`, plus 5, and so are its `rejected` (answers from 400 to 499 but 429) and its `cut`.",
+        "Their `added` counts each pass by what the edge added to it: its time in all less Python's and less the "
+        "time spent waiting on the caller's own body.",
+        "at most one pass in 10, plus 2, added more than 25 ms (`over_25ms`); at most one in 20, plus 2, more "
+        "than 100 ms (`over_100ms`); at most one in 200, plus 1, more than 250 ms (`over_250ms`); and at most one "
+        "in 1,000, plus 1, more than a second (`over_1s`).",
+        "the edge's `quick_over_500ms` is at most 1.5 times what the other side's gives for the edge's quick "
+        "successes",
+        "`|x1/n1 - x2/n2|` is at most `3.5 * sqrt(p * (1 - p) * (1/n1 + 1/n2))`. The gate is not met while either "
+        "`n` is 0.",
+        "the edge's `rejected`, `cut` and `slow` added up are at most 1.5 times what the other side's same sum over "
+        "its `all` gives for the edge's `all`, plus 5.",
         "on the step's pool the 5 is for the step as a whole.",
+        "read on the step's pool at `1` and `5`, where an hour holds too few settles to tell,",
+        "neither a `TR Fast path` alert nor `TR Gateway: settle unavailable surge`",
+        "at a positive weight no gate passes on a span with no settle through the edge.",
         "or 24 hours have passed since then, whichever is first",
         "if a gate misses or is not met three hours running.",
+        "the step is read as if it had been applied at the start of the first hour that begins after the last of "
+        "them started that release: its hours, its count of settles, its pool and its deadlines all from then.",
         "`all` is an estimate, ten for each entry of that class and one for each other.",
     ):
         assert sentence in flat_step5, sentence
@@ -2432,7 +2440,7 @@ def test_the_weight_gate_reads_the_class_the_log_samples_by_status(tmp_path: Pat
 
     sampled = [
         entry(202, "0.070s"), entry(202, "0.050s"), entry(202, "0.090s"),
-        entry(200, "0.400s"), entry(200, "0.300s"), entry(200, "0.350s"), entry(200, "0.320s"),
+        entry(200, "0.500s"), entry(200, "0.300s"), entry(200, "0.499s"), entry(200, "0.320s"),
         entry(302, "0.040s"),
     ]
     whole = [
@@ -2460,7 +2468,9 @@ def test_the_weight_gate_reads_the_class_the_log_samples_by_status(tmp_path: Pat
         "unanswered": [{"details": "client_disconnected_before_any_response", "n": 1},
                        {"details": "internal_error", "n": 1}],
         "all": 10 * 8 + 10,
+        "odd": 1,
         "quick_by_status": {"200": 4, "202": 3, "302": 1},
+        "quick_over_500ms": 1,
     }
     work = tmp_path / "by_status"
     work.mkdir()
@@ -2499,10 +2509,12 @@ def test_the_weight_gate_reads_the_class_the_log_samples_by_status(tmp_path: Pat
         assert read == expected, (name, read)
 
 
-def test_the_weight_gate_reads_the_edge_added_time_from_its_settle_pass_lines(tmp_path: Path) -> None:
-    """The latency gate is the edge's own time: the read sums the `added`
-    buckets of every `fastpath edge settle pass:` line of the span, and a
-    line with no `added` member, or a span at the limit, fails the read."""
+def test_the_weight_gate_reads_the_edge_settle_pass_totals_by_process(tmp_path: Path) -> None:
+    """The latency and answer gates read the edge's running settle pass
+    totals: per process, its last line before the end less its last line
+    before the start (zero for a process that started within the span),
+    summed; a line that does not read or does not add up, a process that
+    went quiet without `last=1`, or a read at its limit fails it."""
     import os
     import shutil
     import textwrap
@@ -2511,42 +2523,60 @@ def test_the_weight_gate_reads_the_edge_added_time_from_its_settle_pass_lines(tm
     assert shutil.which("jq"), "jq is required to test the runbook commands"
     section = _settle_weight_section()
     blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", section, flags=re.S)]
-    block = next(b for b in blocks if "fastpath edge settle pass: " in b)
-    assert 'jsonPayload.MESSAGE:"fastpath edge settle pass: "' in block
+    block = next(b for b in blocks if "fastpath edge settle pass total: " in b)
+    assert 'jsonPayload.MESSAGE:"fastpath edge settle pass total: "' in block
+    assert "--argjson S 1797933600000 --argjson E 1797937200000" in block  # 10:00 and 11:00 UTC
 
-    def line(added: str) -> dict[str, object]:
-        return {"jsonPayload": {"MESSAGE": "2026/12/22 10:01:02 fastpath edge settle pass: seconds=60 passes=9 "
-                                           "aborted=0 connection={} conn_wait={} slow=0 slow_by_phase={} "
-                                           f"unlogged=0 dropped=0 added={added}"}}
+    keys = ["le_5ms", "le_10ms", "le_25ms", "le_50ms", "le_100ms", "le_250ms", "le_1s", "gt_1s"]
 
+    def line(process: str, at: str, at_ms: int, added: dict[str, int], status: dict[str, int],
+             last: int = 0, passes: int | None = None) -> dict[str, object]:
+        totals = {"passes": sum(added.values()) if passes is None else passes, "aborted": 0,
+                  "added": {k: added.get(k, 0) for k in keys}, "status": status}
+        return {"jsonPayload": {"MESSAGE": f"2026/12/22 {at} fastpath edge settle pass total: process={process} "
+                                           f"last={last} at_ms={at_ms} "
+                                           f"totals={json.dumps(totals, separators=(',', ':'))}"}}
+
+    earlier = line("a", "09:58:30", 1797933510000, {"le_5ms": 2}, {"200": 2})
+    before = line("a", "09:59:30", 1797933570000, {"le_5ms": 3}, {"200": 3})
+    end_a = line("a", "10:59:30", 1797937170000,
+                 {"le_5ms": 7, "le_50ms": 1, "le_250ms": 1, "le_1s": 1, "gt_1s": 1},
+                 {"200": 8, "202": 2, "none": 1})
+    after = line("a", "11:00:30", 1797937230000,
+                 {"le_5ms": 9, "le_50ms": 1, "le_250ms": 1, "le_1s": 1, "gt_1s": 1},
+                 {"200": 10, "202": 2, "none": 1})
+    stopped_b = line("b", "10:20:00", 1797934800000, {"le_5ms": 1, "le_10ms": 1}, {"202": 2}, last=1)
+    quiet_c = line("c", "10:30:00", 1797935400000, {"le_5ms": 1}, {"200": 1})
     cases = {
-        "two": [line('{"le_5ms":5,"le_100ms":1,"le_250ms":2}'), line('{"le_5ms":1,"le_1s":1,"gt_1s":1}')],
-        "missing": [line('{"le_5ms":1}'), {"jsonPayload": {"MESSAGE": "fastpath edge settle pass: seconds=60 passes=1"}}],
-        "full": [line('{"le_5ms":1}')] * 100000,
+        "good": [after, end_a, stopped_b, before, earlier],
+        "quiet": [before, end_a, quiet_c],
+        "added_short": [before, line("a", "10:59:30", 1797937170000, {"le_5ms": 7}, {"200": 8}, passes=8)],
+        "status_short": [before, line("a", "10:59:30", 1797937170000, {"le_5ms": 7}, {"200": 6})],
+        "unread": [before, {"jsonPayload": {"MESSAGE": "2026/12/22 10:59:30 fastpath edge settle pass total: "
+                                                       "process=a last=0 at_ms=1797937170000"}}],
+        "full": [after] * 50000 + [end_a] * 25000 + [before] * 25000,
     }
-    bin_dir = tmp_path / "added_bin"
+    bin_dir = tmp_path / "totals_bin"
     bin_dir.mkdir()
     for name, lines in cases.items():
         (bin_dir / f"{name}.json").write_text(json.dumps(lines), encoding="utf-8")
-    (bin_dir / "gcloud").write_text(
-        "#!/usr/bin/env bash\n"
-        f'cat "{bin_dir}/$CASE.json"\n',
-        encoding="utf-8",
-    )
+    (bin_dir / "gcloud").write_text(f'#!/usr/bin/env bash\ncat "{bin_dir}/$CASE.json"\n', encoding="utf-8")
     (bin_dir / "gcloud").chmod(0o755)
     results = {}
     for name in cases:
-        work = tmp_path / f"added_{name}"
+        work = tmp_path / f"totals_{name}"
         work.mkdir()
         results[name] = subprocess.run(  # noqa: S603
             [bash, "-c", block], cwd=work, capture_output=True, text=True, check=False,
             env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "CASE": name},
         )
-    assert results["two"].returncode == 0, results["two"].stderr
-    assert json.loads(results["two"].stdout) == {
-        "lines": 2, "passes": 11,
-        "added": {"le_5ms": 6, "le_100ms": 1, "le_250ms": 2, "le_1s": 1, "gt_1s": 1},
-        "over_100ms": 4, "over_250ms": 2, "over_1s": 1,
+    assert results["good"].returncode == 0, results["good"].stderr
+    assert json.loads(results["good"].stdout) == {
+        "passes": 10,
+        "added": {"le_5ms": 5, "le_10ms": 1, "le_25ms": 0, "le_50ms": 1, "le_100ms": 0, "le_250ms": 1,
+                  "le_1s": 1, "gt_1s": 1},
+        "status": {"200": 5, "202": 4, "none": 1},
+        "over_25ms": 4, "over_100ms": 3, "over_250ms": 2, "over_1s": 1,
     }
-    assert results["missing"].returncode != 0
-    assert results["full"].returncode != 0
+    for name in ("quiet", "added_short", "status_short", "unread", "full"):
+        assert results[name].returncode != 0, (name, results[name].stdout)
