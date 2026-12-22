@@ -136,6 +136,7 @@ from trusted_router.catalog_ingest import (
 )
 from trusted_router.config import Settings
 from trusted_router.main import create_app
+from trusted_router.open_weight_checkpoints import PUBLISHED_CHECKPOINTS
 from trusted_router.pricing import _customer_price
 from trusted_router.provider_lifecycle import (
     BASETEN_SEPTEMBER_2026_RETIREMENT_AT,
@@ -1396,6 +1397,53 @@ def test_ergo_badge_does_not_reach_other_amazon_models() -> None:
     assert model_open_weights(replace(template, id="amazon/ergo"))
     for model_id in ("amazon/ergo-2.0", "amazon/nova-pro-v1"):
         assert not model_open_weights(replace(template, id=model_id)), model_id
+
+
+def test_audited_checkpoints_carry_the_badge_and_lookalikes_do_not() -> None:
+    # The badge is a public claim. Published checkpoints carry it by exact id;
+    # a closed or unverified model from the same lab, host or family does not.
+    template = MODELS[_cataloged_model_ids(_OPEN_WEIGHT_BADGE_IDS)[0]]
+    for model_id in (
+        "nousresearch/hermes-3-llama-3.1-70b",
+        "mistralai/mistral-7b-instruct-v0.3",
+        "mistralai/mistral-large-2512",
+        "microsoft/phi-3-mini-4k-instruct",
+        "swiss-ai/apertus-70b-instruct-2509",
+        "tinyllama/tinyllama-1.1b-chat-v1.0",
+        "baai/bge-m3",
+        "openai/whisper-large-v3",
+        "zai-org/glm-4.6",
+    ):
+        assert model_open_weights(replace(template, id=model_id)), model_id
+    for model_id in (
+        # Closed or API-only models from labs that also publish weights.
+        "mistralai/mistral-5-flash",
+        "mistralai/mistral-embed",
+        "mistralai/codestral-embed",
+        "microsoft/mai-voice-2.1",
+        "nvidia/some-hosted-model",
+        "openai/whisper-1",
+        "upstage/solar-pro4",
+        "stepfun-ai/step-5",
+        "minimax/hailuo-3",
+        "x-ai/grok-4.7",
+        # Closed embedding and rerank APIs.
+        "voyage/voyage-4",
+        "cohere/rerank-5-pro",
+        "jina-ai/jina-embeddings-v4",
+        # Hosted variants and tiers without a verified repo of their own.
+        "baai/bge-m3-multi",
+        "coralbricks/deepseek-v4.1-flash-abliterated",
+        "swiss-ai/apertus-70b-instruct",
+        "minimax/minimax-m3.1-flash",
+        # An unlisted release from an audited author is not open by association.
+        "nousresearch/hermes-5-api",
+        "mistralai/mistral-7b-instruct-v9",
+    ):
+        assert not model_open_weights(replace(template, id=model_id)), model_id
+    for model_id, repo in PUBLISHED_CHECKPOINTS.items():
+        assert model_id == model_id.lower(), model_id
+        assert repo.count("/") == 1 and " " not in repo, model_id
 
 
 def test_advisor_combo_models_are_cataloged_with_concrete_candidates() -> None:

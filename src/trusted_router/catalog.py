@@ -238,6 +238,7 @@ from trusted_router.money import (
     microdollars_per_million_tokens_to_token_decimal,
     microdollars_to_decimal,
 )
+from trusted_router.open_weight_checkpoints import PUBLISHED_CHECKPOINTS
 from trusted_router.polyphemus import MODEL_ID as POLYPHEMUS_MODEL_ID
 from trusted_router.polyphemus import SELECTOR_PROMPT_MICRODOLLARS_PER_MILLION
 from trusted_router.pricing import (  # noqa: F401 - re-exported for back-compat
@@ -724,6 +725,8 @@ _OPEN_WEIGHT_MODEL_IDS = frozenset({
     "coralbricks/amazon-ergo-1.0-value",
     # M3.1's weights were announced for later release, not published at launch.
     "minimax/minimax-m3",
+    # Rows audited against a public Hugging Face repo; the file records which.
+    *PUBLISHED_CHECKPOINTS,
 })
 
 
