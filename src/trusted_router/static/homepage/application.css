@@ -385,7 +385,10 @@ footer{background:var(--tr-color-surface-bg-deep);border-top:1px solid var(--tr-
 .proof-point h3{display:flex;align-items:flex-start;gap:12px}
 .proof-point h3 .proof-icon{flex:none;width:22px;height:22px;margin-top:.15em;color:var(--tr-color-accent-base)}
 
-/* Wide screens: "Browse all models" starts where the Routes column starts. */
-@media(min-width:1200px){.trc .fl{position:relative}.trc .fl .catalog-actions{position:absolute;left:calc(73% - 388px);margin:0}}
+/* Desktop: "Browse all models" starts where the Routes column starts. */
+@media(min-width:1024px){.trc .fl{position:relative}.trc .fl .catalog-actions{position:absolute;left:calc(78% - 388px);margin:0}}
+@media(min-width:1100px){.trc .fl .catalog-actions{left:calc(73% - 388px)}}
+/* Narrowest phones: both hero buttons keep room around their labels. */
+@media(max-width:340px){#top .cta{gap:8px}#top .cta .button{padding-inline:6px;font-size:14px}#top .cta .hero-agent{gap:6px}#top .cta .hero-agent svg{width:16px;height:16px}}
 /* Badge and provider count share a line once the Routes column has room. */
 @media(min-width:1100px){.trc th:nth-child(2){width:27%}.trc .tags{flex-wrap:nowrap}}
