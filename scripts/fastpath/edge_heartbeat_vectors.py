@@ -1,0 +1,1437 @@
+"""Golden edge heartbeat canonical hashes and pre-owner verdicts, run through
+Python's real heartbeat handler and pure evaluators.
+
+Three suites are written into ``fastpath/testdata/edge_heartbeats_v1.json``:
+
+1. ``hash_cases``: wire JSON bodies passed through ``GatewayHeartbeatRequest``,
+   recording Python's canonical JSON (``model_dump(exclude_none=True)``, sorted
+   keys, compact ASCII), SHA-256 digest (``fastpath_heartbeat.heartbeat_digest``)
+   and ``canonical_counts()``, plus shapes that ``edgeheartbeat.ParseRequest``
+   must reject.
+2. ``verdict_cases``: full pre-owner heartbeats run through Python's real
+   ``gateway.heartbeat_gateway`` with a real ``read_gateway_authorization``
+   reader, real Ed25519 boot signatures, real catalog endpoints (and retired
+   endpoints absent from the catalog), and a stubbed front door. Accepts record
+   ``running_micro``, ``cap_micro``, ``clamped_running`` (asserted equal to what
+   Python sent the front door), and ``canonical_hash``; refusals record exact
+   HTTP status, refusal reason, and ``X-TR-Heartbeat-Refusal-By``.
+3. ``pure_cases``: direct ``evaluate_heartbeat_pure`` cases covering fee layers
+   (receipt fee and app markup), legacy non-billing-snapshot cohorts, missing
+   limits/snapshots, and legacy endpoint ids that fall back to the row's
+   provider and model.
+
+``tests/test_fastpath_edge_heartbeat_vectors.py`` holds
+``fastpath/testdata/edge_heartbeats_v1.json`` to this script.
+
+    uv run python scripts/fastpath/edge_heartbeat_vectors.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import datetime as dt
+import json
+import os
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import httpx
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi import HTTPException
+from google.cloud.spanner_v1 import param_types
+from pydantic import ValidationError
+from starlette.requests import Request
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "src"))
+
+import trusted_router.catalog as catalog  # noqa: E402
+import trusted_router.storage_gcp_io as storage_gcp_io  # noqa: E402
+import trusted_router.storage_gcp_request_records as request_records  # noqa: E402
+from trusted_router import config as tr_config  # noqa: E402
+from trusted_router.catalog_data import ModelEndpoint, PriceTier  # noqa: E402
+from trusted_router.config import Settings  # noqa: E402
+from trusted_router.gateway_boot import GatewayBoot, boot_auth_digest  # noqa: E402
+from trusted_router.receipt_keys import b64url_encode  # noqa: E402
+from trusted_router.routes.internal import gateway  # noqa: E402
+from trusted_router.schemas import GatewayAuthorizeRequest, GatewayHeartbeatRequest  # noqa: E402
+from trusted_router.services import fastpath_frontdoor as fd  # noqa: E402
+from trusted_router.services import fastpath_heartbeat as fh  # noqa: E402
+from trusted_router.stage_d import canonical_pricing_snapshot, endpoint_pricing_document  # noqa: E402
+from trusted_router.storage_gcp_request_records import (  # noqa: E402
+    AUTHORIZATION_READ_TYPED_COLUMNS,
+    _authorization_payload_json,
+    read_gateway_authorization,
+)
+from trusted_router.storage_gcp_stage_d import evaluate_heartbeat_pure  # noqa: E402
+from trusted_router.storage_models import (  # noqa: E402
+    GatewayAuthorization,
+    generation_id_for_authorization,
+)
+from trusted_router.types import UsageType  # noqa: E402
+
+OUTPUT = ROOT / "fastpath" / "testdata" / "edge_heartbeats_v1.json"
+GENERATOR = "scripts/fastpath/edge_heartbeat_vectors.py"
+
+WORKSPACE_ID = "ws-made-up"
+KEY_HASH = "key-made-up"
+BOOT_KID = "boot-made-up"
+OTHER_BOOT_KID = "boot-made-up-other"
+LEASE_ID = "lease-made-up"
+ENVELOPE = "ENVELOPE|hb-vectors"
+CREATED_AT = "2026-10-14T12:00:00Z"
+END_OF_LIFE = "2026-10-14T14:00:00Z"
+STARTED_AT_MS = 1791979200000
+DEADLINE = "2026-10-14T12:05:00.123456789Z"
+INTERNAL_TOKEN = "internal-token-made-up"  # noqa: S105 - synthetic test token
+DOOR_ADDR = "old-a.internal:8080"
+
+BOOT_SEED = bytes.fromhex("33" * 32)
+OTHER_BOOT_SEED = bytes.fromhex("44" * 32)
+
+MAX_INT64 = (1 << 63) - 1
+MAX_STARTED_AT_MS = 253402300799999
+
+OPENAI_PROVIDER = "openai"
+OPENAI_MODEL = "openai/gpt-made-up"
+OPENAI_ENDPOINT = f"{OPENAI_MODEL}@{OPENAI_PROVIDER}/prepaid"
+
+ANTHROPIC_PROVIDER = "anthropic"
+ANTHROPIC_MODEL = "anthropic/claude-made-up"
+ANTHROPIC_ENDPOINT = f"{ANTHROPIC_MODEL}@{ANTHROPIC_PROVIDER}/prepaid"
+
+BEDROCK_PROVIDER = "amazon-bedrock"
+BEDROCK_CLAUDE_MODEL = "anthropic/claude-bedrock-made-up"
+BEDROCK_CLAUDE_ENDPOINT = f"{BEDROCK_CLAUDE_MODEL}@{BEDROCK_PROVIDER}/prepaid"
+
+BEDROCK_META_MODEL = "meta-llama/llama-bedrock-made-up"
+BEDROCK_META_ENDPOINT = f"{BEDROCK_META_MODEL}@{BEDROCK_PROVIDER}/prepaid"
+
+VERTEX_PROVIDER = "google-vertex"
+VERTEX_CLAUDE_MODEL = "anthropic/claude-vertex-made-up"
+VERTEX_CLAUDE_ENDPOINT = f"{VERTEX_CLAUDE_MODEL}@{VERTEX_PROVIDER}/prepaid"
+
+VERTEX_GEMINI_MODEL = "google/gemini-vertex-made-up"
+VERTEX_GEMINI_ENDPOINT = f"{VERTEX_GEMINI_MODEL}@{VERTEX_PROVIDER}/prepaid"
+
+AT_MODEL = "other-lab/model@v2"
+AT_PROVIDER = "other-provider"
+AT_ENDPOINT = f"{AT_MODEL}@{AT_PROVIDER}/prepaid"
+
+FUGU_PROVIDER = "sakana"
+FUGU_MODEL = "sakana-ai/fugu-ultra-v1.1"
+FUGU_ENDPOINT = f"{FUGU_MODEL}@{FUGU_PROVIDER}/prepaid"
+
+
+def _endpoint(
+    model_id: str,
+    provider: str,
+    *,
+    prompt_rate: int = 1_000_000,
+    completion_rate: int = 2_000_000,
+    request_fee: int = 0,
+    tiers: tuple[PriceTier, ...] = (),
+) -> ModelEndpoint:
+    return ModelEndpoint(
+        id=f"{model_id}@{provider}/prepaid",
+        model_id=model_id,
+        provider=provider,
+        usage_type=UsageType.CREDITS,
+        context_length=128_000,
+        prompt_price_microdollars_per_million_tokens=prompt_rate,
+        completion_price_microdollars_per_million_tokens=completion_rate,
+        published_prompt_price_microdollars_per_million_tokens=prompt_rate,
+        published_completion_price_microdollars_per_million_tokens=completion_rate,
+        request_price_microdollars=request_fee,
+        price_tiers=tiers,
+        published_price_tiers=tiers,
+    )
+
+
+OPENAI_EP = _endpoint(OPENAI_MODEL, OPENAI_PROVIDER, prompt_rate=1_000_000, completion_rate=2_000_000)
+ANTHROPIC_EP = _endpoint(ANTHROPIC_MODEL, ANTHROPIC_PROVIDER, prompt_rate=3_000_000, completion_rate=15_000_000)
+BEDROCK_CLAUDE_EP = _endpoint(
+    BEDROCK_CLAUDE_MODEL, BEDROCK_PROVIDER, prompt_rate=3_000_000, completion_rate=15_000_000
+)
+BEDROCK_META_EP = _endpoint(
+    BEDROCK_META_MODEL, BEDROCK_PROVIDER, prompt_rate=1_000_000, completion_rate=2_000_000
+)
+VERTEX_CLAUDE_EP = _endpoint(
+    VERTEX_CLAUDE_MODEL, VERTEX_PROVIDER, prompt_rate=3_000_000, completion_rate=15_000_000
+)
+VERTEX_GEMINI_EP = _endpoint(
+    VERTEX_GEMINI_MODEL, VERTEX_PROVIDER, prompt_rate=1_000_000, completion_rate=2_000_000
+)
+AT_EP = _endpoint(AT_MODEL, AT_PROVIDER, prompt_rate=1_500_000, completion_rate=3_000_000)
+FREE_EP = _endpoint(OPENAI_MODEL, OPENAI_PROVIDER, prompt_rate=0, completion_rate=0)
+TINY_EP = _endpoint(OPENAI_MODEL, OPENAI_PROVIDER, prompt_rate=1, completion_rate=0)
+HALF_UP_EP = _endpoint(OPENAI_MODEL, OPENAI_PROVIDER, prompt_rate=1, completion_rate=1)
+REQ_FEE_EP = _endpoint(OPENAI_MODEL, OPENAI_PROVIDER, prompt_rate=1_000_000, completion_rate=2_000_000, request_fee=25)
+TIERED_TIERS = (
+    PriceTier(
+        max_prompt_tokens=100,
+        prompt_price_microdollars_per_million_tokens=1_000_000,
+        completion_price_microdollars_per_million_tokens=2_000_000,
+        prompt_cached_price_microdollars_per_million_tokens=500_000,
+    ),
+    PriceTier(
+        max_prompt_tokens=None,
+        prompt_price_microdollars_per_million_tokens=4_000_000,
+        completion_price_microdollars_per_million_tokens=8_000_000,
+        prompt_cached_price_microdollars_per_million_tokens=2_000_000,
+    ),
+)
+TIERED_OPENAI_EP = _endpoint(
+    OPENAI_MODEL, OPENAI_PROVIDER, prompt_rate=1_000_000, completion_rate=2_000_000, tiers=TIERED_TIERS
+)
+FUGU_EP = _endpoint(
+    FUGU_MODEL, FUGU_PROVIDER, prompt_rate=1_000_000, completion_rate=2_000_000, tiers=TIERED_TIERS
+)
+
+
+def _boot_pair(seed: bytes, kid: str, *, verified: bool = True, digest: str = "sha256:" + "1" * 64) -> tuple[
+    Ed25519PrivateKey, GatewayBoot
+]:
+    private = Ed25519PrivateKey.from_private_bytes(seed)
+    public_raw = private.public_key().public_bytes(
+        serialization.Encoding.Raw,
+        serialization.PublicFormat.Raw,
+    )
+    boot = GatewayBoot(
+        kid=kid,
+        jwk={"kty": "OKP", "crv": "Ed25519", "x": b64url_encode(public_raw)},
+        approved=True,
+        verified=verified,
+        image_digest=digest,
+        attestation_kind="gcp_confidential_space",
+        registered_at=CREATED_AT,
+        declares_usage_heartbeat=True,
+    )
+    return private, boot
+
+
+def _boot_header(private: Ed25519PrivateKey, kid: str, body: bytes) -> str:
+    sig = b64url_encode(private.sign(boot_auth_digest("POST", "/internal/gateway/heartbeat", body)))
+    return f"kid={kid},sig={sig}"
+
+
+def _settings(**overrides: Any) -> Settings:
+    values: dict[str, Any] = {
+        "_env_file": None,
+        "environment": "test",
+        "service_surface": "combined",
+        "sentry_dsn": None,
+        "internal_gateway_token": INTERNAL_TOKEN,
+        "stage_d_eligibility_enabled": True,
+        "stage_d_heartbeat_enabled": True,
+        "fastpath_pilot_enabled": True,
+        "fastpath_pilot_workspaces": WORKSPACE_ID,
+        "fastpath_heartbeat_fields": True,
+        "fastpath_heartbeat_rules": True,
+        "fastpath_full_record": True,
+        "fastpath_marked_settles": True,
+        "fastpath_settle_followups": True,
+        "fastpath_marked_heartbeats": True,
+    }
+    values.update(overrides)
+    clean_env = {name: value for name, value in os.environ.items() if not name.upper().startswith("TR_")}
+    with (
+        mock.patch.dict(os.environ, clean_env, clear=True),
+        mock.patch.object(tr_config, "_running_under_pytest", lambda: True),
+    ):
+        return Settings(**values)
+
+
+def _fingerprint(auth_id: str, model_id: str) -> str:
+    req, _ = gateway._gateway_authorize_body(
+        GatewayAuthorizeRequest(
+            model=model_id,
+            estimated_input_tokens=100,
+            max_output_tokens=50,
+            api_key_hash=KEY_HASH,
+        )
+    )
+    return gateway._gateway_authorize_fingerprint(
+        workspace_id=WORKSPACE_ID,
+        key_hash=KEY_HASH,
+        body=req,
+        idempotency_key=f"idem-{auth_id}",
+    )
+
+
+def _auth(
+    auth_id: str,
+    *,
+    endpoints: list[ModelEndpoint] | None = None,
+    estimated_microdollars: int = 1_000,
+    prompt_tokens: int = 100,
+    max_output_tokens: int = 50,
+    settled: bool = False,
+    **overrides: Any,
+) -> GatewayAuthorization:
+    eps = endpoints if endpoints is not None else [OPENAI_EP]
+    first = eps[0]
+    doc = endpoint_pricing_document(eps)
+    values: dict[str, Any] = {
+        "id": auth_id,
+        "workspace_id": WORKSPACE_ID,
+        "key_hash": KEY_HASH,
+        "model_id": first.model_id,
+        "provider": first.provider,
+        "usage_type": UsageType.CREDITS,
+        "estimated_microdollars": estimated_microdollars,
+        "credit_reservation_id": f"res-{auth_id}",
+        "settled": settled,
+        "created_at": CREATED_AT,
+        "requested_model_id": None,
+        "candidate_model_ids": [ep.model_id for ep in eps],
+        "region": None,
+        "endpoint_id": first.id,
+        "candidate_endpoint_ids": [ep.id for ep in eps],
+        "idempotency_key": f"idem-{auth_id}",
+        "idempotency_fingerprint": _fingerprint(auth_id, first.model_id),
+        "invocation_nonce": f"nonce-{auth_id}",
+        "stage_d_boot_kid": BOOT_KID,
+        "stage_d_reason": "ok",
+        "stage_d_prompt_tokens": prompt_tokens,
+        "stage_d_max_output_tokens": max_output_tokens,
+        "pricing_snapshot": canonical_pricing_snapshot(doc),
+        "fastpath_envelope": ENVELOPE,
+        "fastpath_end_of_life": END_OF_LIFE,
+        "heartbeat_seq": 0,
+        "lease_mark": "settle,hb",
+        "lease_id": LEASE_ID,
+    }
+    if settled:
+        values.update(
+            {
+                "finalization_outcome": "settled",
+                "finalized_cost_microdollars": 120,
+                "finalized_generation_id": generation_id_for_authorization(auth_id),
+                "finalized_usage_type": UsageType.CREDITS,
+                "finalized_region": None,
+                "finalized_model_id": first.model_id,
+                "finalized_provider": first.provider,
+                "finalized_input_tokens": 100,
+                "finalized_output_tokens": 10,
+                "finalized_reasoning_tokens": 0,
+                "finalized_cached_input_tokens": 0,
+            }
+        )
+    values.update(overrides)
+    return GatewayAuthorization(**values)
+
+
+def _db_row_tuple(auth: GatewayAuthorization) -> tuple[Any, ...]:
+    created_dt = dt.datetime.fromisoformat(CREATED_AT.replace("Z", "+00:00"))
+    payload = _authorization_payload_json(auth)
+    typed: dict[str, Any] = {
+        "idempotency_fingerprint": auth.idempotency_fingerprint,
+        "finalization_outcome": auth.finalization_outcome,
+        "finalized_cost_microdollars": auth.finalized_cost_microdollars,
+        "started_at": None,
+        "heartbeat_seq": auth.heartbeat_seq,
+        "heartbeat_at": None,
+        "heartbeat_hash": None,
+        "selected_endpoint_id": None,
+        "delivered_usage": None,
+        "pricing_snapshot": auth.pricing_snapshot,
+        "stage_d_boot_kid": auth.stage_d_boot_kid,
+        "invocation_nonce": auth.invocation_nonce,
+        "gateway_request_id": auth.gateway_request_id,
+        "zero_reap_at": None,
+        "finalized_generation_id": None,
+        "lease_mark": auth.lease_mark,
+        "lease_id": auth.lease_id,
+    }
+    return (
+        auth.id,
+        auth.workspace_id,
+        auth.key_hash,
+        auth.credit_reservation_id,
+        auth.model_id,
+        auth.provider,
+        str(auth.usage_type),
+        int(auth.estimated_microdollars),
+        bool(auth.settled),
+        created_dt,
+        payload,
+        *[typed[name] for name in AUTHORIZATION_READ_TYPED_COLUMNS],
+    )
+
+
+def _iso_or_none(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, dt.datetime):
+        return value.astimezone(dt.UTC).isoformat().replace("+00:00", "Z")
+    return str(value)
+
+
+def _serialize_row(row_tuple: tuple[Any, ...]) -> dict[str, Any]:
+    (
+        auth_id, workspace_id, key_hash, reservation_id, model_id, provider,
+        usage_type, estimated_microdollars, settled, created_at, payload, *typed_values,
+    ) = row_tuple
+    typed = dict(zip(AUTHORIZATION_READ_TYPED_COLUMNS, typed_values, strict=True))
+    return {
+        "authorization_id": auth_id,
+        "workspace_id": workspace_id,
+        "key_hash": key_hash,
+        "reservation_id": reservation_id,
+        "model_id": model_id,
+        "provider": provider,
+        "usage_type": usage_type,
+        "estimated_microdollars": estimated_microdollars,
+        "settled": settled,
+        "created_at": _iso_or_none(created_at),
+        "payload": payload,
+        "idempotency_fingerprint": typed["idempotency_fingerprint"],
+        "finalization_outcome": typed["finalization_outcome"],
+        "finalized_cost_microdollars": typed["finalized_cost_microdollars"],
+        "started_at": _iso_or_none(typed["started_at"]),
+        "heartbeat_seq": typed["heartbeat_seq"],
+        "heartbeat_at": _iso_or_none(typed["heartbeat_at"]),
+        "heartbeat_hash": typed["heartbeat_hash"],
+        "selected_endpoint_id": typed["selected_endpoint_id"],
+        "delivered_usage": typed["delivered_usage"],
+        "pricing_snapshot": typed["pricing_snapshot"],
+        "stage_d_boot_kid": typed["stage_d_boot_kid"],
+        "invocation_nonce": typed["invocation_nonce"],
+        "gateway_request_id": typed["gateway_request_id"],
+        "zero_reap_at": _iso_or_none(typed["zero_reap_at"]),
+        "finalized_generation_id": typed["finalized_generation_id"],
+        "lease_mark": typed["lease_mark"],
+        "lease_id": typed["lease_id"],
+    }
+
+
+class _RowReader:
+    def __init__(self, rows: dict[str, tuple[Any, ...]]) -> None:
+        self._rows = rows
+
+    def execute_sql(self, _sql: str, *, params: dict[str, Any], param_types: Any = None) -> list[tuple[Any, ...]]:
+        row = self._rows.get(str(params["authorization_id"]))
+        return [row] if row is not None else []
+
+
+class _FakeStore:
+    def __init__(
+        self,
+        rows: dict[str, tuple[Any, ...]],
+        boots: dict[str, GatewayBoot],
+        *,
+        typed_records: bool = True,
+    ) -> None:
+        self._reader = _RowReader(rows)
+        self._boots = boots
+        self.request_record_write_mode = "typed" if typed_records else "legacy"
+
+    def get_gateway_authorization(self, authorization_id: str) -> GatewayAuthorization | None:
+        return read_gateway_authorization(self._reader, param_types, authorization_id)
+
+    def get_gateway_boot(self, kid: str) -> GatewayBoot | None:
+        return self._boots.get(kid)
+
+    def heartbeat_gateway_typed(self, **_kwargs: Any) -> Any:
+        raise AssertionError("second-marked heartbeat must not call heartbeat_gateway_typed")
+
+
+def _starlette_request(raw_body: bytes, boot_headers: list[str]) -> Request:
+    raw_headers: list[tuple[bytes, bytes]] = [
+        (b"content-type", b"application/json"),
+        (b"x-trustedrouter-internal-token", INTERNAL_TOKEN.encode("ascii")),
+    ]
+    for hdr in boot_headers:
+        raw_headers.append((b"x-tr-boot-auth", hdr.encode("latin-1")))
+    sent = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal sent
+        if sent:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        sent = True
+        return {"type": "http.request", "body": raw_body, "more_body": False}
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "https",
+        "path": "/internal/gateway/heartbeat",
+        "raw_path": b"/internal/gateway/heartbeat",
+        "query_string": b"",
+        "headers": raw_headers,
+    }
+    return Request(scope, receive)
+
+
+@contextmanager
+def _patched_catalog(endpoints: list[ModelEndpoint]) -> Iterator[None]:
+    by_id = {ep.id: ep for ep in endpoints}
+    with (
+        mock.patch.object(catalog, "MODEL_ENDPOINTS", by_id),
+        mock.patch.object(request_records, "param_types", param_types, create=True),
+        mock.patch.object(storage_gcp_io, "spanner_rpc_budget", lambda _s: (lambda fn: fn)),
+    ):
+        yield
+
+
+def _build_hash_cases() -> list[dict[str, Any]]:
+    base_req: dict[str, Any] = {
+        "authorization_id": "gwa-hash-made-up",
+        "seq": 1,
+        "started_at_ms": STARTED_AT_MS,
+        "selected_endpoint_id": OPENAI_ENDPOINT,
+        "usage": {"input_tokens": 100, "output_tokens": 20},
+        "elapsed_ms": 500,
+        "stream": True,
+    }
+
+    def accept_case(name: str, wire_json: str) -> dict[str, Any]:
+        model = GatewayHeartbeatRequest.model_validate_json(wire_json)
+        canonical = json.dumps(
+            model.model_dump(exclude_none=True),
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        digest_hex = fh.heartbeat_digest(canonical).hex()
+        counts = model.usage.canonical_counts()
+        return {
+            "name": name,
+            "wire_json": wire_json,
+            "accept": True,
+            "authorization_id": model.authorization_id,
+            "selected_endpoint_id": model.selected_endpoint_id,
+            "canonical_json": canonical.decode("ascii"),
+            "sha256": digest_hex,
+            "canonical_counts": {k: str(v) for k, v in counts.items()},
+        }
+
+    def reject_case(name: str, wire_json: str, *, pydantic_accepts: bool = False) -> dict[str, Any]:
+        if not pydantic_accepts:
+            try:
+                GatewayHeartbeatRequest.model_validate_json(wire_json)
+            except ValidationError:
+                pass
+            else:
+                raise AssertionError(f"expected Pydantic to reject {name}")
+        return {
+            "name": name,
+            "wire_json": wire_json,
+            "accept": False,
+        }
+
+    cases: list[dict[str, Any]] = []
+    cases.append(accept_case("minimal_empty_usage", json.dumps({**base_req, "usage": {}})))
+    cases.append(accept_case("only_input_output", json.dumps(base_req)))
+    cases.append(accept_case("all_eight_usage_fields", json.dumps({
+        **base_req,
+        "usage": {
+            "actual_input_tokens": 111,
+            "actual_output_tokens": 22,
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "cache_read_input_tokens": 30,
+            "cache_creation_input_tokens": 40,
+            "price_tier_input_tokens": 50,
+            "reasoning_tokens": 5,
+        },
+    })))
+    cases.append(accept_case("actual_zero_overrides_nonzero", json.dumps({
+        **base_req,
+        "usage": {
+            "actual_input_tokens": 0,
+            "actual_output_tokens": 0,
+            "input_tokens": 100,
+            "output_tokens": 20,
+        },
+    })))
+    cases.append(accept_case("null_usage_fields_dropped", json.dumps({
+        **base_req,
+        "usage": {
+            "actual_input_tokens": None,
+            "actual_output_tokens": None,
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "cache_read_input_tokens": None,
+            "cache_creation_input_tokens": None,
+            "price_tier_input_tokens": None,
+            "reasoning_tokens": None,
+        },
+    })))
+    # Verify null usage fields hash identically to absent fields.
+    assert cases[-1]["sha256"] == cases[1]["sha256"]
+
+    for field_name in (
+        "actual_input_tokens",
+        "actual_output_tokens",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "price_tier_input_tokens",
+        "reasoning_tokens",
+    ):
+        cases.append(accept_case(f"single_usage_{field_name}", json.dumps({**base_req, "usage": {field_name: 7}})))
+
+    cases.append(accept_case(
+        "unsorted_keys_and_pretty_whitespace",
+        '{\n  "stream" : true ,\n  "elapsed_ms" : 500 ,\n  "usage" : { "output_tokens" : 20 , "input_tokens" : 100 } ,\n'
+        f'  "selected_endpoint_id" : "{OPENAI_ENDPOINT}" ,\n  "started_at_ms" : {STARTED_AT_MS} ,\n'
+        '  "seq" : 1 ,\n  "authorization_id" : "gwa-hash-made-up"\n}\n',
+    ))
+    assert cases[-1]["sha256"] == cases[1]["sha256"]
+
+    cases.append(accept_case("trimmed_ascii_and_unicode_spaces", json.dumps({
+        **base_req,
+        "authorization_id": " \t\u00a0gwa-hash-made-up\u3000\n",
+        "selected_endpoint_id": f"\u2000{OPENAI_ENDPOINT}\u202f ",
+    })))
+    assert cases[-1]["sha256"] == cases[1]["sha256"]
+
+    cases.append(accept_case("non_ascii_escaped_ids", json.dumps({
+        **base_req,
+        "authorization_id": "gwa-caf\u00e9-\U0001f680",
+        "selected_endpoint_id": "mod\u00e9l@prov/prepaid",
+    }, ensure_ascii=False)))
+
+    cases.append(accept_case("large_integers", json.dumps({
+        **base_req,
+        "seq": MAX_INT64 + 1,
+        "started_at_ms": MAX_STARTED_AT_MS + 1,
+        "elapsed_ms": 1 << 64,
+        "usage": {"output_tokens": 1 << 63, "reasoning_tokens": (1 << 64) + 5},
+    })))
+    cases.append(accept_case("stream_false", json.dumps({**base_req, "stream": False})))
+    cases.append(accept_case("id_128_ascii_runes", json.dumps({
+        **base_req,
+        "authorization_id": "a" * 128,
+        "selected_endpoint_id": "e" * 128,
+    })))
+    cases.append(accept_case("id_128_multibyte_runes", json.dumps({
+        **base_req,
+        "authorization_id": "\u00e9" * 128,
+        "selected_endpoint_id": "\U0001f680" * 128,
+    }, ensure_ascii=False)))
+
+    # Rejected wire shapes (Pydantic rejections plus strict-JSON rejections that
+    # Go passes through rather than coercing).
+    cases.append(reject_case("reject_empty_body", ""))
+    cases.append(reject_case("reject_not_object", "[]"))
+    for missing in (
+        "authorization_id", "seq", "started_at_ms", "selected_endpoint_id", "usage", "elapsed_ms", "stream",
+    ):
+        trimmed = {k: v for k, v in base_req.items() if k != missing}
+        cases.append(reject_case(f"reject_missing_{missing}", json.dumps(trimmed)))
+    cases.append(reject_case("reject_extra_top_field", json.dumps({**base_req, "extra": 1})))
+    cases.append(reject_case("reject_extra_usage_field", json.dumps({**base_req, "usage": {"unknown": 1}})))
+    cases.append(reject_case("reject_seq_zero", json.dumps({**base_req, "seq": 0})))
+    cases.append(reject_case("reject_seq_negative", json.dumps({**base_req, "seq": -1})))
+    cases.append(reject_case("reject_started_at_negative", json.dumps({**base_req, "started_at_ms": -1})))
+    cases.append(reject_case("reject_elapsed_negative", json.dumps({**base_req, "elapsed_ms": -1})))
+    cases.append(reject_case("reject_usage_negative", json.dumps({**base_req, "usage": {"input_tokens": -1}})))
+    cases.append(reject_case("reject_empty_auth_id", json.dumps({**base_req, "authorization_id": ""})))
+    cases.append(reject_case("reject_whitespace_auth_id", json.dumps({**base_req, "authorization_id": " \t\u00a0 "})))
+    cases.append(reject_case("reject_auth_id_129_runes", json.dumps({**base_req, "authorization_id": "a" * 129})))
+    cases.append(reject_case("reject_endpoint_129_runes", json.dumps({**base_req, "selected_endpoint_id": "e" * 129})))
+    cases.append(reject_case("reject_usage_not_object", json.dumps({**base_req, "usage": []})))
+    # Strict-JSON rejections that non-strict Pydantic would coerce: Go passes
+    # these through rather than guessing coercion.
+    cases.append(reject_case("reject_lax_seq_string", json.dumps({**base_req, "seq": "1"}), pydantic_accepts=True))
+    cases.append(reject_case("reject_lax_seq_float", json.dumps({**base_req, "seq": 1.0}), pydantic_accepts=True))
+    cases.append(reject_case("reject_lax_stream_int", json.dumps({**base_req, "stream": 1}), pydantic_accepts=True))
+    cases.append(reject_case(
+        "reject_duplicate_key",
+        '{"authorization_id":"gwa-hash-made-up","authorization_id":"gwa-hash-made-up","seq":1,'
+        f'"started_at_ms":{STARTED_AT_MS},"selected_endpoint_id":"{OPENAI_ENDPOINT}",'
+        '"usage":{},"elapsed_ms":0,"stream":true}',
+        pydantic_accepts=True,
+    ))
+    return cases
+
+
+def _run_handler_case(
+    *,
+    name: str,
+    catalog_endpoints: list[ModelEndpoint],
+    auth: GatewayAuthorization | None,
+    req_dict: dict[str, Any],
+    boot_mode: str = "valid",
+    heartbeat_enabled: bool = True,
+    typed_records: bool = True,
+) -> dict[str, Any]:
+    priv_good, boot_good = _boot_pair(BOOT_SEED, BOOT_KID, verified=True)
+    priv_other, boot_other = _boot_pair(OTHER_BOOT_SEED, OTHER_BOOT_KID, verified=True)
+    priv_unverified, boot_unverified = _boot_pair(BOOT_SEED, BOOT_KID, verified=False)
+
+    wire_body = json.dumps(req_dict, separators=(",", ":")).encode("utf-8")
+    parsed_req = GatewayHeartbeatRequest.model_validate_json(wire_body)
+
+    boots: dict[str, GatewayBoot] = {BOOT_KID: boot_good, OTHER_BOOT_KID: boot_other}
+    boot_headers: list[str]
+    boot_meta: dict[str, Any]
+    if boot_mode == "valid":
+        boot_headers = [_boot_header(priv_good, BOOT_KID, wire_body)]
+        boot_meta = {"state": "verified", "kid": BOOT_KID}
+    elif boot_mode == "absent":
+        boot_headers = []
+        boot_meta = {"state": "absent", "kid": ""}
+    elif boot_mode == "repeated":
+        hdr = _boot_header(priv_good, BOOT_KID, wire_body)
+        boot_headers = [hdr, hdr]
+        boot_meta = {"state": "invalid", "kid": ""}
+    elif boot_mode == "malformed":
+        boot_headers = ["not-a-boot-header"]
+        boot_meta = {"state": "invalid", "kid": ""}
+    elif boot_mode == "wrong_kid":
+        boot_headers = [_boot_header(priv_other, OTHER_BOOT_KID, wire_body)]
+        boot_meta = {"state": "verified", "kid": OTHER_BOOT_KID}
+    elif boot_mode == "unknown_boot":
+        boots = {}
+        boot_headers = [_boot_header(priv_good, BOOT_KID, wire_body)]
+        boot_meta = {"state": "invalid", "kid": BOOT_KID}
+    elif boot_mode == "unverified_boot":
+        boots = {BOOT_KID: boot_unverified}
+        boot_headers = [_boot_header(priv_unverified, BOOT_KID, wire_body)]
+        boot_meta = {"state": "invalid", "kid": BOOT_KID}
+    elif boot_mode == "bad_signature":
+        boot_headers = [_boot_header(priv_other, BOOT_KID, wire_body)]
+        boot_meta = {"state": "invalid", "kid": BOOT_KID}
+    else:
+        raise ValueError(f"unknown boot_mode {boot_mode}")
+
+    rows: dict[str, tuple[Any, ...]] = {}
+    row_json: dict[str, Any] | None = None
+    if auth is not None:
+        tup = _db_row_tuple(auth)
+        rows[auth.id] = tup
+        row_json = _serialize_row(tup)
+
+    fake_store = _FakeStore(rows, boots, typed_records=typed_records)
+    settings = _settings(stage_d_heartbeat_enabled=heartbeat_enabled)
+    starlette_req = _starlette_request(wire_body, boot_headers)
+
+    owner_calls: list[dict[str, Any]] = []
+
+    def door_handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        owner_calls.append(payload)
+        return httpx.Response(
+            200,
+            json={
+                "Status": "accepted",
+                "Deadline": DEADLINE,
+                "Hold": {"Before": 0, "Counts": payload.get("Counts", {}), "Endpoint": payload.get("Endpoint", "")},
+            },
+        )
+
+    door_client = fd.FrontDoorClient(
+        lambda _b: (DOOR_ADDR,),
+        timeout_seconds=5.0,
+        transport=httpx.MockTransport(door_handler),
+    )
+
+    canonical_body = json.dumps(
+        parsed_req.model_dump(exclude_none=True),
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    expected_hash = fh.heartbeat_digest(canonical_body).hex()
+
+    with (
+        _patched_catalog(catalog_endpoints),
+        mock.patch.object(gateway, "STORE", fake_store),
+        mock.patch.object(gateway, "typed_billing_store", lambda _s: fake_store),
+        mock.patch.object(gateway, "_fastpath_front_door", lambda _cfg: door_client),
+    ):
+        try:
+            reply = asyncio.run(gateway.heartbeat_gateway(starlette_req, parsed_req, settings))
+        except HTTPException as exc:
+            detail = exc.detail
+            assert isinstance(detail, dict) and "error" in detail, (name, exc.status_code, detail)
+            err = detail["error"]
+            headers = exc.headers or {}
+            refusal_by = headers.get(gateway.HEARTBEAT_REFUSAL_BY_HEADER, "")
+            if exc.status_code == 503 and err.get("message") == "Stage D heartbeats are disabled":
+                reason = "heartbeats_disabled"
+            elif exc.status_code == 400 and err.get("message") == "started_at_ms is invalid":
+                reason = "bad_started_at"
+            elif exc.status_code == 400 and err.get("message") == "usage is too large":
+                reason = "bad_usage"
+            else:
+                reason = str(err.get("reason", ""))
+            assert reason != "", (name, exc.status_code, err)
+            assert not owner_calls, f"refused case {name} unexpectedly called owner"
+            expect: dict[str, Any] = {
+                "accepted": False,
+                "status": exc.status_code,
+                "reason": reason,
+                "refusal_by": refusal_by,
+                "canonical_hash": expected_hash,
+            }
+        else:
+            assert reply["accepted"] is True
+            assert len(owner_calls) == 1, f"accepted case {name} expected 1 owner call, got {len(owner_calls)}"
+            owner_req = owner_calls[0]
+            running_micro = int(reply["running_micro"])
+            cap_micro = int(reply["cap_micro"])
+            clamped = min(running_micro, cap_micro)
+            assert int(owner_req["Running"]) == clamped, (name, owner_req["Running"], clamped)
+            assert owner_req["Hash"] == base64.b64encode(bytes.fromhex(expected_hash)).decode("ascii")
+            expect = {
+                "accepted": True,
+                "status": 200,
+                "reason": "",
+                "refusal_by": "",
+                "canonical_hash": expected_hash,
+                "seq": int(reply["seq"]),
+                "cap_micro": cap_micro,
+                "running_micro": running_micro,
+                "clamped_running": clamped,
+            }
+
+    return {
+        "name": name,
+        "catalog_endpoints": [
+            {"id": ep.id, "provider": ep.provider, "model_id": ep.model_id} for ep in catalog_endpoints
+        ],
+        "heartbeat_enabled": heartbeat_enabled,
+        "typed_records": typed_records,
+        "row_found": auth is not None,
+        "row": row_json,
+        "request_body": wire_body.decode("utf-8"),
+        "boot": boot_meta,
+        "expect": expect,
+    }
+
+
+def _hb_body(
+    auth_id: str,
+    *,
+    endpoint_id: str = OPENAI_ENDPOINT,
+    seq: int = 1,
+    started_at_ms: int = STARTED_AT_MS,
+    elapsed_ms: int = 1000,
+    stream: bool = True,
+    usage: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    return {
+        "authorization_id": auth_id,
+        "seq": seq,
+        "started_at_ms": started_at_ms,
+        "selected_endpoint_id": endpoint_id,
+        "usage": usage if usage is not None else {"input_tokens": 100, "output_tokens": 10},
+        "elapsed_ms": elapsed_ms,
+        "stream": stream,
+    }
+
+
+def _build_verdict_cases() -> list[dict[str, Any]]:
+    cases: list[dict[str, Any]] = []
+    all_eps = [
+        OPENAI_EP, ANTHROPIC_EP, BEDROCK_CLAUDE_EP, BEDROCK_META_EP,
+        VERTEX_CLAUDE_EP, VERTEX_GEMINI_EP, AT_EP,
+    ]
+
+    # 1. Kill switch off (refuses 503 before reading row).
+    auth = _auth("gwa-v-switch-off", endpoints=[OPENAI_EP])
+    cases.append(_run_handler_case(
+        name="refuse_heartbeats_disabled",
+        catalog_endpoints=[OPENAI_EP],
+        auth=auth,
+        req_dict=_hb_body(auth.id),
+        heartbeat_enabled=False,
+    ))
+
+    # 2. Unknown authorization (404).
+    cases.append(_run_handler_case(
+        name="refuse_unknown_authorization",
+        catalog_endpoints=[OPENAI_EP],
+        auth=None,
+        req_dict=_hb_body("gwa-v-missing"),
+    ))
+
+    # 3. Boot header checks (401).
+    for mode in ("absent", "repeated", "malformed", "wrong_kid", "unknown_boot", "unverified_boot", "bad_signature"):
+        a = _auth(f"gwa-v-boot-{mode}", endpoints=[OPENAI_EP])
+        cases.append(_run_handler_case(
+            name=f"refuse_boot_{mode}",
+            catalog_endpoints=[OPENAI_EP],
+            auth=a,
+            req_dict=_hb_body(a.id),
+            boot_mode=mode,
+        ))
+
+    # 4. Typed store off -> 409 out_of_cohort.
+    a = _auth("gwa-v-untyped", endpoints=[OPENAI_EP])
+    cases.append(_run_handler_case(
+        name="refuse_untyped_store",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id),
+        typed_records=False,
+    ))
+
+    # 5. started_at_ms boundary (accept at max, 400 past max).
+    a = _auth("gwa-v-started-max", endpoints=[OPENAI_EP])
+    cases.append(_run_handler_case(
+        name="accept_started_at_ms_max",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, started_at_ms=MAX_STARTED_AT_MS),
+    ))
+    a = _auth("gwa-v-started-over", endpoints=[OPENAI_EP])
+    cases.append(_run_handler_case(
+        name="refuse_started_at_ms_overflow",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, started_at_ms=MAX_STARTED_AT_MS + 1),
+    ))
+
+    # 6. counts_fit checks (400 bad_usage, and max int64 sum accepted on free endpoint).
+    for label, usage in (
+        ("single_output_over_int64", {"input_tokens": 0, "output_tokens": MAX_INT64 + 1}),
+        ("four_sum_over_int64", {
+            "input_tokens": (1 << 61),
+            "output_tokens": (1 << 61),
+            "cache_read_input_tokens": (1 << 61),
+            "cache_creation_input_tokens": (1 << 61),
+        }),
+        ("price_tier_over_int64", {"input_tokens": 1, "output_tokens": 1, "price_tier_input_tokens": MAX_INT64 + 1}),
+        ("reasoning_over_int64", {"input_tokens": 1, "output_tokens": 1, "reasoning_tokens": MAX_INT64 + 1}),
+    ):
+        a = _auth(f"gwa-v-fit-{label}", endpoints=[OPENAI_EP])
+        cases.append(_run_handler_case(
+            name=f"refuse_counts_fit_{label}",
+            catalog_endpoints=[OPENAI_EP],
+            auth=a,
+            req_dict=_hb_body(a.id, usage=usage),
+        ))
+    a = _auth(
+        "gwa-v-fit-max-ok",
+        endpoints=[FREE_EP],
+        estimated_microdollars=0,
+        prompt_tokens=MAX_INT64,
+        max_output_tokens=MAX_INT64,
+    )
+    cases.append(_run_handler_case(
+        name="accept_counts_fit_at_int64_max_sum",
+        catalog_endpoints=[FREE_EP],
+        auth=a,
+        req_dict=_hb_body(
+            a.id,
+            usage={
+                "input_tokens": MAX_INT64 - 3,
+                "output_tokens": 1,
+                "cache_read_input_tokens": 1,
+                "cache_creation_input_tokens": 1,
+                "price_tier_input_tokens": MAX_INT64,
+                "reasoning_tokens": MAX_INT64,
+            },
+        ),
+    ))
+
+    # 7. Settled second-marked row (409 already_terminal, and check ordering before settled).
+    a = _auth("gwa-v-settled", endpoints=[OPENAI_EP], settled=True)
+    cases.append(_run_handler_case(
+        name="refuse_settled_row",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id),
+    ))
+    cases.append(_run_handler_case(
+        name="refuse_settled_row_bad_boot_first",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id),
+        boot_mode="absent",
+    ))
+    cases.append(_run_handler_case(
+        name="refuse_settled_row_bad_started_at_first",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, started_at_ms=MAX_STARTED_AT_MS + 1),
+    ))
+    cases.append(_run_handler_case(
+        name="refuse_settled_row_bad_usage_first",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 0, "output_tokens": MAX_INT64 + 1}),
+    ))
+
+    # 8. stream=false -> 409 out_of_cohort.
+    a = _auth("gwa-v-not-stream", endpoints=[OPENAI_EP])
+    cases.append(_run_handler_case(
+        name="refuse_stream_false",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, stream=False),
+    ))
+
+    # 9. seq wire range (MaxInt64 accepted, MaxInt64+1 -> 409 endpoint_mismatch).
+    a = _auth("gwa-v-seq-max", endpoints=[OPENAI_EP])
+    cases.append(_run_handler_case(
+        name="accept_seq_int64_max",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, seq=MAX_INT64),
+    ))
+    a = _auth("gwa-v-seq-over", endpoints=[OPENAI_EP])
+    cases.append(_run_handler_case(
+        name="refuse_seq_over_int64",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, seq=MAX_INT64 + 1),
+    ))
+
+    # 10. Token budget rules (under prompt lends headroom, over prompt keeps output budget).
+    a = _auth("gwa-v-budget-lend", endpoints=[OPENAI_EP], estimated_microdollars=10_000, prompt_tokens=100, max_output_tokens=50)
+    cases.append(_run_handler_case(
+        name="accept_token_budget_prompt_lends_to_output",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 40, "output_tokens": 110}),
+    ))
+    cases.append(_run_handler_case(
+        name="refuse_token_budget_prompt_lends_exceeded_by_one",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 40, "output_tokens": 111}),
+    ))
+    cases.append(_run_handler_case(
+        name="accept_token_budget_prompt_overrun_output_at_limit",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 400, "output_tokens": 50}),
+    ))
+    cases.append(_run_handler_case(
+        name="refuse_token_budget_prompt_overrun_output_over_by_one",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 400, "output_tokens": 51}),
+    ))
+    a = _auth("gwa-v-budget-zero-prompt", endpoints=[OPENAI_EP], estimated_microdollars=10_000, prompt_tokens=0, max_output_tokens=50)
+    cases.append(_run_handler_case(
+        name="accept_zero_prompt_limit_output_at_limit",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 200, "output_tokens": 50}),
+    ))
+    cases.append(_run_handler_case(
+        name="refuse_zero_prompt_limit_output_over",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 0, "output_tokens": 51}),
+    ))
+
+    # 11. Cache-exclusive vs cache-inclusive providers (direct + resellers + retired fallback).
+    # Anthropic (cache-exclusive): total_prompt = input + cache_read + cache_creation.
+    a = _auth("gwa-v-anthropic", endpoints=[ANTHROPIC_EP], estimated_microdollars=10_000, prompt_tokens=100, max_output_tokens=50)
+    cases.append(_run_handler_case(
+        name="accept_anthropic_cache_exclusive_at_budget",
+        catalog_endpoints=all_eps,
+        auth=a,
+        req_dict=_hb_body(a.id, endpoint_id=ANTHROPIC_ENDPOINT, usage={
+            "input_tokens": 60, "output_tokens": 60, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+        }),
+    ))
+    cases.append(_run_handler_case(
+        name="refuse_anthropic_cache_exclusive_over_budget",
+        catalog_endpoints=all_eps,
+        auth=a,
+        req_dict=_hb_body(a.id, endpoint_id=ANTHROPIC_ENDPOINT, usage={
+            "input_tokens": 60, "output_tokens": 61, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+        }),
+    ))
+    # Fallback candidate on Bedrock Claude (cache-exclusive) while row primary is OpenAI (cache-inclusive).
+    a = _auth(
+        "gwa-v-fallback-bedrock-claude",
+        endpoints=[OPENAI_EP, BEDROCK_CLAUDE_EP, BEDROCK_META_EP, VERTEX_CLAUDE_EP, VERTEX_GEMINI_EP, AT_EP],
+        estimated_microdollars=10_000,
+        prompt_tokens=100,
+        max_output_tokens=50,
+    )
+    cases.append(_run_handler_case(
+        name="accept_fallback_bedrock_claude_catalog",
+        catalog_endpoints=all_eps,
+        auth=a,
+        req_dict=_hb_body(a.id, endpoint_id=BEDROCK_CLAUDE_ENDPOINT, usage={
+            "input_tokens": 60, "output_tokens": 60, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+        }),
+    ))
+    cases.append(_run_handler_case(
+        name="accept_fallback_bedrock_meta_cache_inclusive",
+        catalog_endpoints=all_eps,
+        auth=a,
+        req_dict=_hb_body(a.id, endpoint_id=BEDROCK_META_ENDPOINT, usage={
+            "input_tokens": 60, "output_tokens": 90, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+        }),
+    ))
+    cases.append(_run_handler_case(
+        name="accept_fallback_vertex_claude_retired_id_shape",
+        catalog_endpoints=[],  # Retired from catalog: fallback reads provider & model from endpoint id!
+        auth=a,
+        req_dict=_hb_body(a.id, endpoint_id=VERTEX_CLAUDE_ENDPOINT, usage={
+            "input_tokens": 60, "output_tokens": 60, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+        }),
+    ))
+    cases.append(_run_handler_case(
+        name="refuse_fallback_vertex_claude_retired_over_budget",
+        catalog_endpoints=[],
+        auth=a,
+        req_dict=_hb_body(a.id, endpoint_id=VERTEX_CLAUDE_ENDPOINT, usage={
+            "input_tokens": 60, "output_tokens": 61, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+        }),
+    ))
+    cases.append(_run_handler_case(
+        name="accept_fallback_vertex_gemini_retired_cache_inclusive",
+        catalog_endpoints=[],
+        auth=a,
+        req_dict=_hb_body(a.id, endpoint_id=VERTEX_GEMINI_ENDPOINT, usage={
+            "input_tokens": 60, "output_tokens": 90, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10,
+        }),
+    ))
+    cases.append(_run_handler_case(
+        name="accept_retired_model_containing_at_sign",
+        catalog_endpoints=[],
+        auth=a,
+        req_dict=_hb_body(a.id, endpoint_id=AT_ENDPOINT, usage={"input_tokens": 80, "output_tokens": 20}),
+    ))
+    # Cache-inclusive where cached + created > input_tokens: uncached clamps to 0 (no error).
+    cases.append(_run_handler_case(
+        name="accept_cache_inclusive_cached_exceeds_input_clamps_uncached",
+        catalog_endpoints=all_eps,
+        auth=a,
+        req_dict=_hb_body(a.id, endpoint_id=OPENAI_ENDPOINT, usage={
+            "input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 15,
+        }),
+    ))
+    # Unknown endpoint not in pricing_snapshot -> 409 endpoint_mismatch.
+    cases.append(_run_handler_case(
+        name="refuse_endpoint_not_in_pricing_snapshot",
+        catalog_endpoints=all_eps,
+        auth=a,
+        req_dict=_hb_body(a.id, endpoint_id="missing/model@openai/prepaid"),
+    ))
+
+    # 12. Pricing details: half-up rounding, min 1 microdollar, zero charge, request fee, tiers, Fugu tier basis.
+    a = _auth("gwa-v-half-up", endpoints=[HALF_UP_EP], estimated_microdollars=100, prompt_tokens=1_000_000, max_output_tokens=1_000_000)
+    cases.append(_run_handler_case(
+        name="accept_rounding_half_up_below_half_floor_to_one",
+        catalog_endpoints=[HALF_UP_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 499_999, "output_tokens": 0}),
+    ))
+    cases.append(_run_handler_case(
+        name="accept_rounding_half_up_exact_half",
+        catalog_endpoints=[HALF_UP_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 1_500_000, "output_tokens": 499_999}),
+    ))
+    a = _auth("gwa-v-free", endpoints=[FREE_EP], estimated_microdollars=0, prompt_tokens=100, max_output_tokens=50)
+    cases.append(_run_handler_case(
+        name="accept_zero_charge_on_free_endpoint",
+        catalog_endpoints=[FREE_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 100, "output_tokens": 50}),
+    ))
+    a = _auth("gwa-v-req-fee", endpoints=[REQ_FEE_EP], estimated_microdollars=500, prompt_tokens=100, max_output_tokens=50)
+    cases.append(_run_handler_case(
+        name="accept_request_fee_with_zero_tokens",
+        catalog_endpoints=[REQ_FEE_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 0, "output_tokens": 0}),
+    ))
+    # Tiered pricing: non-Fugu ignores price_tier_input_tokens; Fugu honors it!
+    a = _auth("gwa-v-tiered-openai", endpoints=[TIERED_OPENAI_EP], estimated_microdollars=10_000, prompt_tokens=500, max_output_tokens=100)
+    cases.append(_run_handler_case(
+        name="accept_tiered_at_boundary_100",
+        catalog_endpoints=[TIERED_OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 100, "output_tokens": 10}),
+    ))
+    cases.append(_run_handler_case(
+        name="accept_tiered_above_boundary_101_ignores_price_tier_basis",
+        catalog_endpoints=[TIERED_OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 101, "output_tokens": 10, "price_tier_input_tokens": 50}),
+    ))
+    a = _auth("gwa-v-fugu", endpoints=[FUGU_EP], estimated_microdollars=10_000, prompt_tokens=500, max_output_tokens=100)
+    cases.append(_run_handler_case(
+        name="accept_fugu_honors_price_tier_basis_in_catalog",
+        catalog_endpoints=[FUGU_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, endpoint_id=FUGU_ENDPOINT, usage={
+            "input_tokens": 101, "output_tokens": 10, "price_tier_input_tokens": 50,
+        }),
+    ))
+    cases.append(_run_handler_case(
+        name="accept_fugu_honors_price_tier_basis_retired_id_fallback",
+        catalog_endpoints=[],
+        auth=a,
+        req_dict=_hb_body(a.id, endpoint_id=FUGU_ENDPOINT, usage={
+            "input_tokens": 101, "output_tokens": 10, "price_tier_input_tokens": 50,
+        }),
+    ))
+    cases.append(_run_handler_case(
+        name="accept_fugu_ignores_price_tier_basis_above_total_prompt",
+        catalog_endpoints=[FUGU_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, endpoint_id=FUGU_ENDPOINT, usage={
+            "input_tokens": 101, "output_tokens": 10, "price_tier_input_tokens": 200,
+        }),
+    ))
+
+    # 13. Prompt overrun allowance and clamped running total!
+    # prompt_limit=100 (@ 1/tok = 100), cap=200 (allows 50 output @ 2/tok = 100).
+    # Prompt 400 (@ 1/tok = 400) -> prompt_overrun = 400 - 100 = 300 -> ceiling = 200 + 300 = 500!
+    a = _auth("gwa-v-overrun", endpoints=[OPENAI_EP], estimated_microdollars=200, prompt_tokens=100, max_output_tokens=100)
+    cases.append(_run_handler_case(
+        name="accept_under_cap_unclamped",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 100, "output_tokens": 25}),  # running=150 <= cap=200
+    ))
+    cases.append(_run_handler_case(
+        name="accept_prompt_overrun_clamped_to_cap",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 400, "output_tokens": 50}),  # running=500 == ceiling=500, clamped=200
+    ))
+    cases.append(_run_handler_case(
+        name="refuse_prompt_overrun_exceeds_ceiling_by_one_output",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 400, "output_tokens": 51}),  # running=502 > ceiling=500
+    ))
+    cases.append(_run_handler_case(
+        name="refuse_charge_over_cap_without_prompt_overrun",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 50, "output_tokens": 76}),  # running=202 > cap=200 (overrun=0)
+    ))
+    # Actual input/output override input/output in pricing and budget!
+    cases.append(_run_handler_case(
+        name="accept_actual_tokens_override_in_pricing",
+        catalog_endpoints=[OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={
+            "actual_input_tokens": 100, "actual_output_tokens": 20, "input_tokens": 999, "output_tokens": 999,
+        }),
+    ))
+    # Prompt overrun with tiered pricing crossing tier boundary.
+    a = _auth("gwa-v-tiered-overrun", endpoints=[TIERED_OPENAI_EP], estimated_microdollars=300, prompt_tokens=100, max_output_tokens=50)
+    cases.append(_run_handler_case(
+        name="accept_tiered_prompt_overrun_clamped",
+        catalog_endpoints=[TIERED_OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 150, "output_tokens": 25}),
+    ))
+    cases.append(_run_handler_case(
+        name="refuse_tiered_prompt_overrun_exceeds_ceiling",
+        catalog_endpoints=[TIERED_OPENAI_EP],
+        auth=a,
+        req_dict=_hb_body(a.id, usage={"input_tokens": 150, "output_tokens": 26}),
+    ))
+    return cases
+
+
+def _build_pure_cases() -> list[dict[str, Any]]:
+    """Direct evaluate_heartbeat_pure cases for legacy cohorts, fee layers,
+    missing limits/snapshots, and non-standard endpoint ids."""
+    cases: list[dict[str, Any]] = []
+    legacy_cand: dict[str, Any] = {
+        "endpoint_id": "anthropic/test",
+        "price_history_version": 1,
+        "rates": {
+            "input_micro_per_million": 1_000_000,
+            "output_micro_per_million": 2_000_000,
+            "cached_input_micro_per_million": 500_000,
+            "cache_creation_micro_per_million": 1_250_000,
+        },
+        "tiers": [
+            {
+                "max_prompt_tokens": 100,
+                "rates": {
+                    "input_micro_per_million": 1_000_000,
+                    "output_micro_per_million": 2_000_000,
+                    "cached_input_micro_per_million": 500_000,
+                    "cache_creation_micro_per_million": 1_250_000,
+                },
+            },
+            {
+                "max_prompt_tokens": None,
+                "rates": {
+                    "input_micro_per_million": 3_000_000,
+                    "output_micro_per_million": 6_000_000,
+                    "cached_input_micro_per_million": 1_500_000,
+                    "cache_creation_micro_per_million": 3_750_000,
+                },
+            },
+        ],
+        "request_fee_micro": 10,
+        "rounding": "half_up_per_million",
+    }
+    legacy_doc: dict[str, Any] = {
+        "v": 1,
+        "kind": "endpoint",
+        "candidates": [legacy_cand],
+    }
+    legacy_snap = canonical_pricing_snapshot(legacy_doc)
+    bad_round_snap = canonical_pricing_snapshot({
+        **legacy_doc,
+        "candidates": [{**legacy_cand, "rounding": "other_rounding"}],
+    })
+
+    def add_pure(
+        name: str,
+        *,
+        provider: str = "anthropic",
+        model_id: str = "anthropic/claude-made-up",
+        estimated_microdollars: int = 500,
+        settled: bool = False,
+        pricing_snapshot: str | None = legacy_snap,
+        stage_d_reason: str = "ok",
+        prompt_tokens: int | None = 100,
+        max_output_tokens: int | None = 100,
+        receipt_fee_bps: int = 0,
+        app_markup_bps: int = 0,
+        endpoint_id: str = "anthropic/test",
+        candidate_endpoints: list[str] | None = None,
+        catalog_endpoints: list[ModelEndpoint] | None = None,
+        seq: int = 1,
+        stream: bool = True,
+        usage: dict[str, int] | None = None,
+    ) -> None:
+        full_usage = {
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "price_tier_input_tokens": 0,
+            "reasoning_tokens": 0,
+            **(usage or {}),
+        }
+        cand_eps = candidate_endpoints if candidate_endpoints is not None else [endpoint_id]
+        cat_eps = catalog_endpoints or []
+        auth = GatewayAuthorization(
+            id=f"gwa-pure-{name}",
+            workspace_id=WORKSPACE_ID,
+            key_hash=KEY_HASH,
+            model_id=model_id,
+            provider=provider,
+            usage_type=UsageType.CREDITS,
+            estimated_microdollars=estimated_microdollars,
+            credit_reservation_id=f"res-pure-{name}",
+            settled=settled,
+            created_at=CREATED_AT,
+            endpoint_id=cand_eps[0] if cand_eps else None,
+            candidate_endpoint_ids=cand_eps,
+            candidate_model_ids=[model_id for _ in cand_eps],
+            stage_d_reason=stage_d_reason,
+            stage_d_prompt_tokens=prompt_tokens,
+            stage_d_max_output_tokens=max_output_tokens,
+            pricing_snapshot=pricing_snapshot,
+            receipt_fee_basis_points=receipt_fee_bps,
+            app_markup_basis_points=app_markup_bps,
+        )
+        with _patched_catalog(cat_eps):
+            res = evaluate_heartbeat_pure(
+                auth,
+                seq=seq,
+                selected_endpoint_id=endpoint_id,
+                usage=full_usage,
+                stream=stream,
+            )
+        expect: dict[str, Any] = {
+            "accepted": res.accepted,
+            "reason": res.reason or "",
+        }
+        if res.accepted:
+            assert res.cap_micro is not None and res.running_micro is not None
+            expect["cap_micro"] = int(res.cap_micro)
+            expect["running_micro"] = int(res.running_micro)
+            expect["clamped_running"] = min(int(res.running_micro), int(res.cap_micro))
+        cases.append({
+            "name": name,
+            "catalog_endpoints": [
+                {"id": ep.id, "provider": ep.provider, "model_id": ep.model_id} for ep in cat_eps
+            ],
+            "row": {
+                "provider": provider,
+                "model_id": model_id,
+                "estimated_microdollars": estimated_microdollars,
+                "settled": settled,
+                "pricing_snapshot": pricing_snapshot,
+                "stage_d_reason": stage_d_reason,
+                "stage_d_prompt_tokens": prompt_tokens,
+                "stage_d_max_output_tokens": max_output_tokens,
+                "receipt_fee_basis_points": receipt_fee_bps,
+                "app_markup_basis_points": app_markup_bps,
+                "endpoint_id": cand_eps[0] if cand_eps else "",
+                "candidate_endpoint_ids": cand_eps,
+                "candidate_model_ids": [model_id for _ in cand_eps],
+            },
+            "seq": seq,
+            "selected_endpoint_id": endpoint_id,
+            "stream": stream,
+            "usage": full_usage,
+            "expect": expect,
+        })
+
+    alias_ep_id = "alias/model@amazon-bedrock/prepaid"
+    alias_snap = canonical_pricing_snapshot({
+        **legacy_doc,
+        "candidates": [{**legacy_cand, "endpoint_id": alias_ep_id}],
+    })
+    alias_cat_ep = ModelEndpoint(
+        id=alias_ep_id,
+        model_id="anthropic/claude-alias-made-up",
+        provider="amazon-bedrock",
+        usage_type=UsageType.CREDITS,
+    )
+    add_pure(
+        "catalog_precedes_id_shape_cache_exclusive",
+        provider="openai",
+        model_id="openai/gpt-made-up",
+        pricing_snapshot=alias_snap,
+        endpoint_id=alias_ep_id,
+        catalog_endpoints=[alias_cat_ep],
+        prompt_tokens=100,
+        max_output_tokens=50,
+        estimated_microdollars=10_000,
+        usage={"input_tokens": 60, "output_tokens": 61, "cache_read_input_tokens": 20, "cache_creation_input_tokens": 10},
+    )
+    add_pure("legacy_fallback_row_provider_anthropic", usage={"input_tokens": 60, "output_tokens": 10, "cache_read_input_tokens": 20})
+    add_pure("legacy_receipt_and_app_fees", receipt_fee_bps=1200, app_markup_bps=1250, estimated_microdollars=500)
+    add_pure("legacy_receipt_and_app_fees_prompt_overrun", receipt_fee_bps=1200, app_markup_bps=1250, estimated_microdollars=200, usage={"input_tokens": 200, "output_tokens": 10})
+    add_pure("legacy_non_billing_snapshot_honors_price_tier_basis", app_markup_bps=100, estimated_microdollars=1000, usage={"input_tokens": 120, "output_tokens": 10, "price_tier_input_tokens": 50})
+    add_pure("missing_pricing_snapshot", pricing_snapshot=None)
+    add_pure("missing_prompt_limit", prompt_tokens=None)
+    add_pure("missing_output_limit", max_output_tokens=None)
+    add_pure("unsupported_rounding", pricing_snapshot=bad_round_snap)
+    add_pure("invalid_receipt_fee_below_standard", receipt_fee_bps=100)
+    return cases
+
+
+def render() -> str:
+    payload = {
+        "generator": GENERATOR,
+        "hash_cases": _build_hash_cases(),
+        "verdict_cases": _build_verdict_cases(),
+        "pure_cases": _build_pure_cases(),
+    }
+    return json.dumps(payload, indent=1, sort_keys=True) + "\n"
+
+
+if __name__ == "__main__":
+    OUTPUT.write_text(render(), encoding="utf-8")
+    print(f"wrote {OUTPUT.relative_to(ROOT)}")

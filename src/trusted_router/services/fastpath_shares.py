@@ -3,12 +3,14 @@ heartbeats are to be marked or answered by the edge
 (docs/design/fast-admission-terminals.md, sections 4.1, 5.1, 5.2 and 8.1).
 
 The Go edge goes by the same rule (fastpath/internal/marks,
-EdgePolicy.MarksSettles, EdgePolicy.MarksHeartbeats and
-EdgePolicy.AnswersSettles), and fastpath/testdata/settle_marks_v1.json,
-fastpath/testdata/heartbeat_marks_v1.json and
-fastpath/testdata/edge_policy_settles_v1.json hold the two to it. The settings
-ask it (config.fastpath_marks_settles_of, config.fastpath_marks_heartbeats_of
-and config.fastpath_answers_settles_of), and whatever loads the catalog loads
+EdgePolicy.MarksSettles, EdgePolicy.MarksHeartbeats, EdgePolicy.AnswersSettles
+and EdgePolicy.AnswersHeartbeats), and fastpath/testdata/settle_marks_v1.json,
+fastpath/testdata/heartbeat_marks_v1.json,
+fastpath/testdata/edge_policy_settles_v1.json and
+fastpath/testdata/edge_policy_heartbeats_v1.json hold the two to it. The
+settings ask it (config.fastpath_marks_settles_of,
+config.fastpath_marks_heartbeats_of, config.fastpath_answers_settles_of and
+config.fastpath_answers_heartbeats_of), and whatever loads the catalog loads
 them, the hourly price refresh too: what is imported here is an input of that
 refresh (scripts/pricing/refresh_inputs.py), so no module of the store's is.
 What marks a row is fastpath_marks.lease_mark.
@@ -24,6 +26,8 @@ STEP_SETTLES = 8
 STEP_ANSWERS = 11
 # The number of the step that adds the second mark for heartbeats (section 8).
 STEP_HEARTBEATS = 12
+# The number of the step where the edge answers heartbeats (section 8).
+STEP_HEARTBEAT_ANSWERS = 14
 
 
 def share(value: str, step: int) -> int:
@@ -57,3 +61,9 @@ def answers_settles_of(workspace_id: str, *, workspaces: frozenset[str], percent
     """Whether the edge answers a workspace's settles itself: it is named, or it
     is one of the percent of all workspaces at step 11."""
     return workspace_id in workspaces or share(workspace_id, STEP_ANSWERS) < percent
+
+
+def answers_heartbeats_of(workspace_id: str, *, workspaces: frozenset[str], percent: int) -> bool:
+    """Whether the edge answers a workspace's second-marked heartbeats itself:
+    it is named, or it is one of the percent of all workspaces at step 14."""
+    return workspace_id in workspaces or share(workspace_id, STEP_HEARTBEAT_ANSWERS) < percent

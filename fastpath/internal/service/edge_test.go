@@ -1495,6 +1495,9 @@ func startServiceEdgeInBubble(
 			c.Settles.Rows = rows
 			c.Settles.Records = records
 		}
+		if c.Heartbeats != nil {
+			c.Heartbeats.Rows = rows
+		}
 		return oldNew(c)
 	}
 
@@ -1863,6 +1866,141 @@ func TestServiceSettleDiffWritesErrorPriorityToAlertOutput(t *testing.T) {
 			if strings.Contains(line, "fastpath.settle_differs") {
 				t.Fatalf("diff line went to normal log instead of alertOutput: %q", line)
 			}
+		}
+	})
+}
+
+// TestServiceHeartbeatDiffWritesErrorPriorityAndDrainsLastTotals: the service
+// wires Heartbeats.LogDiff to alertOutput with <3> priority at byte 0 and calls
+// WaitHeartbeats at shutdown to write last=1 totals.
+func TestServiceHeartbeatDiffWritesErrorPriorityAndDrainsLastTotals(t *testing.T) {
+	fx := loadServiceSettleFixture(t)
+	// Re-sign the policy with fastpath_edge_heartbeats present and
+	// stage_d.heartbeat_enabled=false so the edge compares and refuses 503
+	// heartbeats_disabled without needing a boot row read.
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b64url := base64.RawURLEncoding.EncodeToString
+	var envPub struct {
+		Body string `json:"body"`
+	}
+	if err := json.Unmarshal(fx.policyPub, &envPub); err != nil {
+		t.Fatal(err)
+	}
+	rawPol, err := base64.StdEncoding.DecodeString(envPub.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pol routingsnapshot.EdgePolicy
+	if err := json.Unmarshal(rawPol, &pol); err != nil {
+		t.Fatal(err)
+	}
+	pol.FastpathEdgeHeartbeats = &routingsnapshot.EdgeHeartbeats{}
+	polRaw, err := json.Marshal(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polTree, err := pyjson.Decode(polRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polBody, err := pyjson.Canonical(polTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polSum := sha256.Sum256(polBody)
+	polHdr := fmt.Sprintf(`{"alg":"EdDSA","kid":%q,"typ":%q}`, fx.kid, routingsnapshot.PolicyTyp)
+	polClaims, err := json.Marshal(routingsnapshot.PolicyClaims{
+		Aud: edge.SnapshotAudience, Iss: edge.SnapshotIssuer, IssuedAt: pol.IssuedAt, NotAfter: pol.NotAfter,
+		Plane: pol.Plane, SHA256: hex.EncodeToString(polSum[:]), Size: int64(len(polBody)), V: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	polSigning := b64url([]byte(polHdr)) + "." + b64url(polClaims)
+	polManifest := polSigning + "." + b64url(ed25519.Sign(priv, []byte(polSigning)))
+	fx.policyPub = []byte(fmt.Sprintf(`{"body":%q,"kind":"tr-edge-policy-publication","manifest":%q,"v":1}`,
+		base64.StdEncoding.EncodeToString(polBody), polManifest))
+	// Re-sign snapshot with the same key.
+	var snapEnv struct {
+		Body      string `json:"body"`
+		RefreshAt int64  `json:"refresh_at"`
+	}
+	if err := json.Unmarshal(fx.snapshotPub, &snapEnv); err != nil {
+		t.Fatal(err)
+	}
+	snapBody, err := base64.StdEncoding.DecodeString(snapEnv.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapSum := sha256.Sum256(snapBody)
+	snapHdr := fmt.Sprintf(`{"alg":"EdDSA","kid":%q,"typ":%q}`, fx.kid, routingsnapshot.Typ)
+	snapClaims, err := json.Marshal(routingsnapshot.Claims{
+		Aud: edge.SnapshotAudience, CompiledAt: fx.now - 60, Iss: edge.SnapshotIssuer,
+		NotAfter: fx.now - 60 + 3600, Plane: pol.Plane, SHA256: hex.EncodeToString(snapSum[:]),
+		Size: int64(len(snapBody)), SourceRevision: "test-rev", V: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapSigning := b64url([]byte(snapHdr)) + "." + b64url(snapClaims)
+	snapManifest := snapSigning + "." + b64url(ed25519.Sign(priv, []byte(snapSigning)))
+	fx.snapshotPub, err = json.Marshal(map[string]any{
+		"v": 1, "kind": "tr-routing-snapshot-publication", "manifest": snapManifest,
+		"body": snapEnv.Body, "refresh_at": snapEnv.RefreshAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.pubKeyBase64 = b64url(pub)
+
+	const hbTotalPrefix = "fastpath edge heartbeats total: metric=edge_heartbeats "
+	bubble.Test(t, func(t *testing.T) {
+		r := startServiceEdgeInBubble(t, fx, true, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"accepted":true,"seq":1,"expires_at_ms":1791979500000,"cap_micro":1000,"running_micro":100}`))
+		}, nil, nil)
+
+		hbBody := `{"authorization_id":"` + fx.authID + `","seq":1,"started_at_ms":1791979200000,` +
+			`"selected_endpoint_id":"openai/gpt-made-up@openai/prepaid","usage":{"input_tokens":10,"output_tokens":5},` +
+			`"elapsed_ms":100,"stream":true}`
+		req, err := http.NewRequest(http.MethodPost, "http://"+r.edgeLn.Addr().String()+"/internal/gateway/heartbeat", strings.NewReader(hbBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(edge.TokenHeader, "token-1")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Cloud-Trace-Context", "0123456789abcdef0123456789abcdef/1;o=1")
+		resp, err := r.client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		synctest.Wait()
+
+		r.cancel()
+		if err := <-r.done; err != nil {
+			t.Fatalf("service stop error: %v", err)
+		}
+
+		want := "<3>fastpath.heartbeat_differs authorization_id=" + fx.authID +
+			" seq=1 what=refuse_vs_accept edge_status=503 edge_reason=heartbeats_disabled " +
+			"python_status=200 python_reason=accepted trace=0123456789abcdef0123456789abcdef"
+		if got := r.alerts.lines(); len(got) != 1 || got[0] != want {
+			t.Fatalf("alertOutput=%v, want [%q]", got, want)
+		}
+		for _, line := range r.logs.lines {
+			if strings.Contains(line, "fastpath.heartbeat_differs") {
+				t.Fatalf("heartbeat diff line went to normal log instead of alertOutput: %q", line)
+			}
+		}
+		totals := r.logs.with(hbTotalPrefix)
+		if len(totals) != 1 || !strings.Contains(totals[0], " last=1 ") ||
+			!strings.Contains(totals[0], `totals={"arrived":1,"differs":1}`) {
+			t.Fatalf("heartbeat totals=%v", totals)
 		}
 	})
 }

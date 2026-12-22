@@ -617,3 +617,104 @@ def test_heartbeat_mark_settings_defaults_and_env(monkeypatch: pytest.MonkeyPatc
         if w not in {WORKSPACE, OTHER} and fastpath_shares.share(w, 12) >= 10
     )
     assert loaded.fastpath_marks_heartbeats_of(in_ten) and not loaded.fastpath_marks_heartbeats_of(out_ten)
+
+
+def _edge_heartbeat_settings(**changes: Any) -> Settings:
+    options: dict[str, Any] = {
+        "environment": "test",
+        "fastpath_heartbeat_fields": True,
+        "fastpath_heartbeat_rules": True,
+        "fastpath_full_record": True,
+        "fastpath_marked_settles": True,
+        "fastpath_marked_heartbeats": True,
+        "fastpath_pilot_enabled": True,
+        "fastpath_pilot_workspaces": f"{WORKSPACE},{OTHER}",
+        "fastpath_edge_heartbeats": True,
+        "fastpath_edge_heartbeat_workspaces": WORKSPACE,
+        "fastpath_edge_heartbeat_percent": 0,
+    }
+    return Settings(_env_file=None, **{**options, **changes})
+
+
+@pytest.mark.parametrize(("changes", "message"), [
+    ({"fastpath_edge_heartbeats": False}, "require fastpath_edge_heartbeats"),
+    ({"fastpath_edge_heartbeats": False, "fastpath_edge_heartbeat_workspaces": "",
+      "fastpath_edge_heartbeat_percent": 1}, "require fastpath_edge_heartbeats"),
+    ({"fastpath_marked_heartbeats": False, "fastpath_edge_heartbeat_workspaces": ""},
+     "require fastpath_marked_heartbeats"),
+    ({"fastpath_heartbeat_rules": False, "fastpath_edge_heartbeat_workspaces": ""},
+     "require fastpath_heartbeat_rules"),
+    ({"fastpath_heartbeat_fields": False, "fastpath_edge_heartbeat_workspaces": ""},
+     "require fastpath_heartbeat_fields"),
+    ({"fastpath_marked_settles": False, "fastpath_edge_heartbeat_workspaces": ""},
+     "require fastpath_marked_settles"),
+    ({"fastpath_full_record": False, "fastpath_edge_heartbeat_workspaces": ""},
+     "require fastpath_full_record"),
+    ({"fastpath_edge_heartbeat_workspaces": "ws-elsewhere"}, "one the pilot covers"),
+    ({"async_settle_shadow_workspaces": WORKSPACE}, "not one async settle shadows"),
+    ({"client_events_synthetic_workspace_ids": [OTHER]}, "covers no probe's workspace"),
+    ({"fastpath_edge_heartbeat_workspaces": "", "fastpath_edge_heartbeat_percent": 1,
+      "client_events_synthetic_workspace_ids": [OTHER]}, "covers no probe's workspace"),
+    ({"fastpath_pilot_exclude": OTHER}, "none it excludes"),
+    ({"storage_backend": "spanner-clickhouse", "fastpath_pilot_all": True, "fastpath_pilot_workspaces": "",
+      "fastpath_pilot_exclude": "ws-probe", "fastpath_edge_heartbeat_workspaces": "ws-probe"},
+     "one the pilot covers"),
+    ({"storage_backend": "spanner-clickhouse", "fastpath_pilot_all": True, "fastpath_pilot_workspaces": "",
+      "fastpath_edge_heartbeat_workspaces": "", "fastpath_edge_heartbeat_percent": 1,
+      "client_events_synthetic_workspace_ids": ["ws-probe"]}, "covers no probe's workspace"),
+    ({"fastpath_edge_heartbeat_workspaces": "not an id"}, "invalid fast path edge heartbeat"),
+    ({"fastpath_edge_heartbeat_workspaces": ",".join(f"ws-{n}" for n in range(33))},
+     "invalid fast path edge heartbeat"),
+    ({"fastpath_edge_heartbeat_percent": 101}, "less than or equal to 100"),
+    ({"fastpath_edge_heartbeat_percent": -1}, "greater than or equal to 0"),
+])
+def test_edge_heartbeat_settings_that_cannot_hold_do_not_start(
+    changes: dict[str, Any], message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _edge_heartbeat_settings(**changes)
+
+
+def test_edge_heartbeat_settings_defaults_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        "TR_FASTPATH_EDGE_HEARTBEATS",
+        "TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES",
+        "TR_FASTPATH_EDGE_HEARTBEAT_PERCENT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    defaults = Settings(_env_file=None, environment="test")
+    assert defaults.fastpath_edge_heartbeats is False
+    assert not defaults.fastpath_edge_heartbeat_workspace_ids and defaults.fastpath_edge_heartbeat_percent == 0
+    assert not any(defaults.fastpath_answers_heartbeats_of(w) for w in edge_policy_vectors.MARKS_ASKED)
+    monkeypatch.setenv("TR_FASTPATH_EDGE_HEARTBEATS", "true")
+    monkeypatch.setenv("TR_FASTPATH_EDGE_HEARTBEAT_WORKSPACES", f" {OTHER} ,{WORKSPACE},, ")
+    monkeypatch.setenv("TR_FASTPATH_EDGE_HEARTBEAT_PERCENT", "10")
+    loaded = Settings(
+        _env_file=None, environment="test",
+        fastpath_heartbeat_fields=True, fastpath_heartbeat_rules=True,
+        fastpath_full_record=True, fastpath_marked_settles=True, fastpath_marked_heartbeats=True,
+        fastpath_pilot_enabled=True, fastpath_pilot_workspaces=f"{WORKSPACE},{OTHER}",
+    )
+    assert loaded.fastpath_edge_heartbeats is True
+    assert loaded.fastpath_edge_heartbeat_workspace_ids == {WORKSPACE, OTHER}
+    assert loaded.fastpath_edge_heartbeat_percent == 10
+    assert loaded.fastpath_answers_heartbeats_of(WORKSPACE) and loaded.fastpath_answers_heartbeats_of(OTHER)
+
+
+def test_step_14_shares_are_independent_of_earlier_steps() -> None:
+    assert fastpath_shares.STEP_HEARTBEAT_ANSWERS == 14
+    ids = [f"gwa-{n:032x}" for n in range(10_000)]
+    hb_answers = {i for i in ids if fastpath_shares.held_back(i, fastpath_shares.STEP_HEARTBEAT_ANSWERS)}
+    assert 60 < len(hb_answers) < 140
+    assert {fastpath_shares.share(i, fastpath_shares.STEP_HEARTBEAT_ANSWERS) for i in ids} == set(range(100))
+    for earlier in (fastpath_shares.STEP_SETTLES, fastpath_shares.STEP_ANSWERS, fastpath_shares.STEP_HEARTBEATS):
+        other = {i for i in ids if fastpath_shares.held_back(i, earlier)}
+        assert len(hb_answers & other) < 10
+    workspaces = [f"ws-{n}" for n in range(500)]
+    answered = [
+        {w for w in workspaces if fastpath_shares.answers_heartbeats_of(w, workspaces=frozenset(), percent=percent)}
+        for percent in (0, 1, 10, 50, 100)]
+    assert all(a < b for a, b in zip(answered, answered[1:], strict=False))
+    assert not answered[0] and answered[-1] == set(workspaces)
+    marked_ten = {w for w in workspaces if fastpath_shares.marks_heartbeats_of(w, workspaces=frozenset(), percent=10)}
+    assert answered[2] != marked_ten

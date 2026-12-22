@@ -1,0 +1,1525 @@
+{
+ "asked": [
+  "ws-synthetic-pilot-1",
+  "ws-synthetic-pilot-2",
+  "ws-synthetic-000",
+  "ws-synthetic-001",
+  "ws-synthetic-002",
+  "ws-synthetic-003",
+  "ws-synthetic-004",
+  "ws-synthetic-005",
+  "ws-synthetic-006",
+  "ws-synthetic-007",
+  "ws-synthetic-008",
+  "ws-synthetic-009",
+  "ws-synthetic-010",
+  "ws-synthetic-011",
+  "ws-synthetic-012",
+  "ws-synthetic-013",
+  "ws-synthetic-014",
+  "ws-synthetic-015",
+  "ws-synthetic-016",
+  "ws-synthetic-017",
+  "ws-synthetic-018",
+  "ws-synthetic-019",
+  "ws-synthetic-020",
+  "ws-synthetic-021",
+  "ws-synthetic-022",
+  "ws-synthetic-023",
+  "ws-synthetic-024",
+  "ws-synthetic-025",
+  "ws-synthetic-026",
+  "ws-synthetic-027",
+  "ws-synthetic-028",
+  "ws-synthetic-029",
+  "ws-synthetic-030",
+  "ws-synthetic-031",
+  "ws-synthetic-032",
+  "ws-synthetic-033",
+  "ws-synthetic-034",
+  "ws-synthetic-035",
+  "ws-synthetic-036",
+  "ws-synthetic-037",
+  "ws-synthetic-038",
+  "ws-synthetic-039",
+  "ws-synthetic-040",
+  "ws-synthetic-041",
+  "ws-synthetic-042",
+  "ws-synthetic-043",
+  "ws-synthetic-044",
+  "ws-synthetic-045",
+  "ws-synthetic-046",
+  "ws-synthetic-047",
+  "ws-synthetic-048",
+  "ws-synthetic-049",
+  "ws-synthetic-050",
+  "ws-synthetic-051",
+  "ws-synthetic-052",
+  "ws-synthetic-053",
+  "ws-synthetic-054",
+  "ws-synthetic-055",
+  "ws-synthetic-056",
+  "ws-synthetic-057",
+  "ws-synthetic-058",
+  "ws-synthetic-059",
+  "ws-synthetic-060",
+  "ws-synthetic-061",
+  "ws-synthetic-062",
+  "ws-synthetic-063",
+  "ws-synthetic-064",
+  "ws-synthetic-065",
+  "ws-synthetic-066",
+  "ws-synthetic-067",
+  "ws-synthetic-068",
+  "ws-synthetic-069",
+  "ws-synthetic-070",
+  "ws-synthetic-071",
+  "ws-synthetic-072",
+  "ws-synthetic-073",
+  "ws-synthetic-074",
+  "ws-synthetic-075",
+  "ws-synthetic-076",
+  "ws-synthetic-077",
+  "ws-synthetic-078",
+  "ws-synthetic-079",
+  "ws-synthetic-080",
+  "ws-synthetic-081",
+  "ws-synthetic-082",
+  "ws-synthetic-083",
+  "ws-synthetic-084",
+  "ws-synthetic-085",
+  "ws-synthetic-086",
+  "ws-synthetic-087",
+  "ws-synthetic-088",
+  "ws-synthetic-089",
+  "ws-synthetic-090",
+  "ws-synthetic-091",
+  "ws-synthetic-092",
+  "ws-synthetic-093",
+  "ws-synthetic-094",
+  "ws-synthetic-095",
+  "ws-synthetic-096",
+  "ws-synthetic-097",
+  "ws-synthetic-098",
+  "ws-synthetic-099"
+ ],
+ "cases": [
+  {
+   "accept": true,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "publisher:off",
+   "present": false
+  },
+  {
+   "accept": true,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "publisher:answers:none:0",
+   "present": true
+  },
+  {
+   "accept": true,
+   "answered": [
+    "ws-synthetic-pilot-1"
+   ],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_workspaces\":[\"ws-synthetic-pilot-1\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "publisher:answers:ws-synthetic-pilot-1:0",
+   "present": true
+  },
+  {
+   "accept": true,
+   "answered": [
+    "ws-synthetic-pilot-1",
+    "ws-synthetic-pilot-2"
+   ],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "publisher:answers:ws-synthetic-pilot-2,ws-synthetic-pilot-1:0",
+   "present": true
+  },
+  {
+   "accept": true,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":1},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "publisher:answers:none:1",
+   "present": true
+  },
+  {
+   "accept": true,
+   "answered": [
+    "ws-synthetic-002",
+    "ws-synthetic-003",
+    "ws-synthetic-023",
+    "ws-synthetic-034",
+    "ws-synthetic-036",
+    "ws-synthetic-044",
+    "ws-synthetic-046",
+    "ws-synthetic-050",
+    "ws-synthetic-088",
+    "ws-synthetic-093",
+    "ws-synthetic-098"
+   ],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":10},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "publisher:answers:none:10",
+   "present": true
+  },
+  {
+   "accept": true,
+   "answered": [
+    "ws-synthetic-pilot-1",
+    "ws-synthetic-002",
+    "ws-synthetic-003",
+    "ws-synthetic-023",
+    "ws-synthetic-034",
+    "ws-synthetic-036",
+    "ws-synthetic-044",
+    "ws-synthetic-046",
+    "ws-synthetic-050",
+    "ws-synthetic-088",
+    "ws-synthetic-093",
+    "ws-synthetic-098"
+   ],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":10,\"answer_workspaces\":[\"ws-synthetic-pilot-1\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "publisher:answers:ws-synthetic-pilot-1:10",
+   "present": true
+  },
+  {
+   "accept": true,
+   "answered": [
+    "ws-synthetic-pilot-1",
+    "ws-synthetic-pilot-2",
+    "ws-synthetic-000",
+    "ws-synthetic-001",
+    "ws-synthetic-002",
+    "ws-synthetic-003",
+    "ws-synthetic-004",
+    "ws-synthetic-005",
+    "ws-synthetic-006",
+    "ws-synthetic-007",
+    "ws-synthetic-008",
+    "ws-synthetic-009",
+    "ws-synthetic-010",
+    "ws-synthetic-011",
+    "ws-synthetic-012",
+    "ws-synthetic-013",
+    "ws-synthetic-014",
+    "ws-synthetic-015",
+    "ws-synthetic-016",
+    "ws-synthetic-017",
+    "ws-synthetic-018",
+    "ws-synthetic-019",
+    "ws-synthetic-020",
+    "ws-synthetic-021",
+    "ws-synthetic-022",
+    "ws-synthetic-023",
+    "ws-synthetic-024",
+    "ws-synthetic-025",
+    "ws-synthetic-026",
+    "ws-synthetic-027",
+    "ws-synthetic-028",
+    "ws-synthetic-029",
+    "ws-synthetic-030",
+    "ws-synthetic-031",
+    "ws-synthetic-032",
+    "ws-synthetic-033",
+    "ws-synthetic-034",
+    "ws-synthetic-035",
+    "ws-synthetic-036",
+    "ws-synthetic-037",
+    "ws-synthetic-038",
+    "ws-synthetic-039",
+    "ws-synthetic-040",
+    "ws-synthetic-041",
+    "ws-synthetic-042",
+    "ws-synthetic-043",
+    "ws-synthetic-044",
+    "ws-synthetic-045",
+    "ws-synthetic-046",
+    "ws-synthetic-047",
+    "ws-synthetic-048",
+    "ws-synthetic-049",
+    "ws-synthetic-050",
+    "ws-synthetic-051",
+    "ws-synthetic-052",
+    "ws-synthetic-053",
+    "ws-synthetic-054",
+    "ws-synthetic-055",
+    "ws-synthetic-056",
+    "ws-synthetic-057",
+    "ws-synthetic-058",
+    "ws-synthetic-059",
+    "ws-synthetic-060",
+    "ws-synthetic-061",
+    "ws-synthetic-062",
+    "ws-synthetic-063",
+    "ws-synthetic-064",
+    "ws-synthetic-065",
+    "ws-synthetic-066",
+    "ws-synthetic-067",
+    "ws-synthetic-068",
+    "ws-synthetic-069",
+    "ws-synthetic-070",
+    "ws-synthetic-071",
+    "ws-synthetic-072",
+    "ws-synthetic-073",
+    "ws-synthetic-074",
+    "ws-synthetic-075",
+    "ws-synthetic-076",
+    "ws-synthetic-077",
+    "ws-synthetic-078",
+    "ws-synthetic-079",
+    "ws-synthetic-080",
+    "ws-synthetic-081",
+    "ws-synthetic-082",
+    "ws-synthetic-083",
+    "ws-synthetic-084",
+    "ws-synthetic-085",
+    "ws-synthetic-086",
+    "ws-synthetic-087",
+    "ws-synthetic-088",
+    "ws-synthetic-089",
+    "ws-synthetic-090",
+    "ws-synthetic-091",
+    "ws-synthetic-092",
+    "ws-synthetic-093",
+    "ws-synthetic-094",
+    "ws-synthetic-095",
+    "ws-synthetic-096",
+    "ws-synthetic-097",
+    "ws-synthetic-098",
+    "ws-synthetic-099"
+   ],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":100},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "publisher:answers:none:100",
+   "present": true
+  },
+  {
+   "accept": true,
+   "answered": [
+    "ws-synthetic-000",
+    "ws-synthetic-001",
+    "ws-synthetic-002",
+    "ws-synthetic-003",
+    "ws-synthetic-004",
+    "ws-synthetic-005",
+    "ws-synthetic-006",
+    "ws-synthetic-007",
+    "ws-synthetic-008",
+    "ws-synthetic-009",
+    "ws-synthetic-010",
+    "ws-synthetic-011",
+    "ws-synthetic-012",
+    "ws-synthetic-013",
+    "ws-synthetic-014",
+    "ws-synthetic-015",
+    "ws-synthetic-016",
+    "ws-synthetic-017",
+    "ws-synthetic-018",
+    "ws-synthetic-019",
+    "ws-synthetic-020",
+    "ws-synthetic-021",
+    "ws-synthetic-022",
+    "ws-synthetic-023",
+    "ws-synthetic-024",
+    "ws-synthetic-025",
+    "ws-synthetic-026",
+    "ws-synthetic-027",
+    "ws-synthetic-028",
+    "ws-synthetic-029",
+    "ws-synthetic-030",
+    "ws-synthetic-031"
+   ],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_workspaces\":[\"ws-synthetic-000\",\"ws-synthetic-001\",\"ws-synthetic-002\",\"ws-synthetic-003\",\"ws-synthetic-004\",\"ws-synthetic-005\",\"ws-synthetic-006\",\"ws-synthetic-007\",\"ws-synthetic-008\",\"ws-synthetic-009\",\"ws-synthetic-010\",\"ws-synthetic-011\",\"ws-synthetic-012\",\"ws-synthetic-013\",\"ws-synthetic-014\",\"ws-synthetic-015\",\"ws-synthetic-016\",\"ws-synthetic-017\",\"ws-synthetic-018\",\"ws-synthetic-019\",\"ws-synthetic-020\",\"ws-synthetic-021\",\"ws-synthetic-022\",\"ws-synthetic-023\",\"ws-synthetic-024\",\"ws-synthetic-025\",\"ws-synthetic-026\",\"ws-synthetic-027\",\"ws-synthetic-028\",\"ws-synthetic-029\",\"ws-synthetic-030\",\"ws-synthetic-031\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-000\",\"ws-synthetic-001\",\"ws-synthetic-002\",\"ws-synthetic-003\",\"ws-synthetic-004\",\"ws-synthetic-005\",\"ws-synthetic-006\",\"ws-synthetic-007\",\"ws-synthetic-008\",\"ws-synthetic-009\",\"ws-synthetic-010\",\"ws-synthetic-011\",\"ws-synthetic-012\",\"ws-synthetic-013\",\"ws-synthetic-014\",\"ws-synthetic-015\",\"ws-synthetic-016\",\"ws-synthetic-017\",\"ws-synthetic-018\",\"ws-synthetic-019\",\"ws-synthetic-020\",\"ws-synthetic-021\",\"ws-synthetic-022\",\"ws-synthetic-023\",\"ws-synthetic-024\",\"ws-synthetic-025\",\"ws-synthetic-026\",\"ws-synthetic-027\",\"ws-synthetic-028\",\"ws-synthetic-029\",\"ws-synthetic-030\",\"ws-synthetic-031\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "publisher:answers:thirty_two",
+   "present": true
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":null,\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:top:null",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":false,\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:top:false",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":true,\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:top:true",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":1,\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:top:int",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":[],\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:top:array",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":\"on\",\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:top:string",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":10,\"answer_workspaces\":[\"ws-synthetic-pilot-1\"],\"extra\":true},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:top:extra_field",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":null,\"answer_workspaces\":[\"ws-synthetic-pilot-1\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_percent:null",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":0,\"answer_workspaces\":[\"ws-synthetic-pilot-1\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_percent:zero",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":-1,\"answer_workspaces\":[\"ws-synthetic-pilot-1\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_percent:negative",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":101,\"answer_workspaces\":[\"ws-synthetic-pilot-1\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_percent:over_100",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":true,\"answer_workspaces\":[\"ws-synthetic-pilot-1\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_percent:bool",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":\"10\",\"answer_workspaces\":[\"ws-synthetic-pilot-1\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_percent:string",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":10.0,\"answer_workspaces\":[\"ws-synthetic-pilot-1\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_percent:float",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":10,\"answer_workspaces\":null},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_workspaces:null",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":10,\"answer_workspaces\":[]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_workspaces:empty",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":10,\"answer_workspaces\":\"ws-synthetic-pilot-1\"},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_workspaces:string",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":10,\"answer_workspaces\":[1]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_workspaces:int_elem",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":10,\"answer_workspaces\":[null]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_workspaces:null_elem",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":10,\"answer_workspaces\":[\"ws-synthetic-pilot-2\",\"ws-synthetic-pilot-1\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_workspaces:unsorted",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":10,\"answer_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-1\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_workspaces:duplicate",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":10,\"answer_workspaces\":[\"not an id\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_workspaces:bad_id",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":10,\"answer_workspaces\":[\"\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_workspaces:empty_id",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":10,\"answer_workspaces\":[\"*\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_workspaces:wildcard",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":10,\"answer_workspaces\":[\"wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_workspaces:long_id",
+   "present": false
+  },
+  {
+   "accept": false,
+   "answered": [],
+   "body": "{\"accepted_image_digests\":[\"sha256:5070204bd1f3bd1ee9fb1eaa35404a72af58741480967427b54d690e47472229\",\"sha256:a76331c6d0bc1b42a444f0131dbd1fb265e7831cb9a41122b5d663d68d897476\",\"sha256:f195028e79389cc074741d123093bf35fef1fb679035ba40fc12100204168861\"],\"async_settle\":{\"admission_enabled\":false,\"edge_decide\":false,\"ticket_authority\":true,\"typed_records\":true},\"async_settle_shadow_policy\":\"shadow-v2\",\"async_settle_shadow_workspaces\":[\"ws-synthetic-async-shadow\"],\"configured_regions\":[\"us-central1\",\"europe-west4\",\"us-east4\"],\"fastpath_edge_heartbeats\":{\"answer_percent\":10,\"answer_workspaces\":[\"ws-00\",\"ws-01\",\"ws-02\",\"ws-03\",\"ws-04\",\"ws-05\",\"ws-06\",\"ws-07\",\"ws-08\",\"ws-09\",\"ws-10\",\"ws-11\",\"ws-12\",\"ws-13\",\"ws-14\",\"ws-15\",\"ws-16\",\"ws-17\",\"ws-18\",\"ws-19\",\"ws-20\",\"ws-21\",\"ws-22\",\"ws-23\",\"ws-24\",\"ws-25\",\"ws-26\",\"ws-27\",\"ws-28\",\"ws-29\",\"ws-30\",\"ws-31\",\"ws-32\"]},\"fastpath_pilot_enabled\":true,\"fastpath_pilot_regions\":[\"us-central1\"],\"fastpath_pilot_workspaces\":[\"ws-synthetic-pilot-1\",\"ws-synthetic-pilot-2\"],\"gateway_authorize_max_in_flight_per_key\":4,\"internal_models\":[\"trustedrouter/fortanix-test\",\"trustedrouter/monitor\"],\"issued_at\":1792368000,\"kind\":\"tr-edge-policy\",\"monitor_lookup_hash\":\"e4b55020e0693f129b6580f704d47899e84dfbca5169d6b0f92a4b0159bed9b9\",\"multi_region_enabled\":true,\"not_after\":1792368060,\"plane\":{\"cloud\":\"gcp\",\"region\":\"us-central1\"},\"primary_region\":\"us-central1\",\"records_durable\":true,\"refresh_at\":1792368015,\"stage_d\":{\"eligibility_enabled\":true,\"heartbeat_enabled\":true,\"pilot_workspaces\":[\"ws-synthetic-stage-d-a\",\"ws-synthetic-stage-d-b\"],\"require_heartbeat_declaration\":false},\"v\":1}",
+   "name": "refused:answer_workspaces:thirty_three",
+   "present": false
+  }
+ ],
+ "generator": "scripts/fastpath/edge_policy_vectors.py",
+ "shares": [
+  {
+   "heartbeat_answers": 85,
+   "id": "gwa-00000000000000000000000000000000"
+  },
+  {
+   "heartbeat_answers": 16,
+   "id": "gwa-00000000000000000000000000000001"
+  },
+  {
+   "heartbeat_answers": 18,
+   "id": "gwa-00000000000000000000000000000002"
+  },
+  {
+   "heartbeat_answers": 25,
+   "id": "gwa-00000000000000000000000000000003"
+  },
+  {
+   "heartbeat_answers": 18,
+   "id": "gwa-00000000000000000000000000000004"
+  },
+  {
+   "heartbeat_answers": 45,
+   "id": "gwa-00000000000000000000000000000005"
+  },
+  {
+   "heartbeat_answers": 63,
+   "id": "gwa-00000000000000000000000000000006"
+  },
+  {
+   "heartbeat_answers": 53,
+   "id": "gwa-00000000000000000000000000000007"
+  },
+  {
+   "heartbeat_answers": 14,
+   "id": "gwa-00000000000000000000000000000008"
+  },
+  {
+   "heartbeat_answers": 67,
+   "id": "gwa-00000000000000000000000000000009"
+  },
+  {
+   "heartbeat_answers": 33,
+   "id": "gwa-0000000000000000000000000000000a"
+  },
+  {
+   "heartbeat_answers": 66,
+   "id": "gwa-0000000000000000000000000000000b"
+  },
+  {
+   "heartbeat_answers": 94,
+   "id": "gwa-0000000000000000000000000000000c"
+  },
+  {
+   "heartbeat_answers": 10,
+   "id": "gwa-0000000000000000000000000000000d"
+  },
+  {
+   "heartbeat_answers": 77,
+   "id": "gwa-0000000000000000000000000000000e"
+  },
+  {
+   "heartbeat_answers": 12,
+   "id": "gwa-0000000000000000000000000000000f"
+  },
+  {
+   "heartbeat_answers": 34,
+   "id": "gwa-00000000000000000000000000000010"
+  },
+  {
+   "heartbeat_answers": 2,
+   "id": "gwa-00000000000000000000000000000011"
+  },
+  {
+   "heartbeat_answers": 80,
+   "id": "gwa-00000000000000000000000000000012"
+  },
+  {
+   "heartbeat_answers": 15,
+   "id": "gwa-00000000000000000000000000000013"
+  },
+  {
+   "heartbeat_answers": 67,
+   "id": "gwa-00000000000000000000000000000014"
+  },
+  {
+   "heartbeat_answers": 36,
+   "id": "gwa-00000000000000000000000000000015"
+  },
+  {
+   "heartbeat_answers": 46,
+   "id": "gwa-00000000000000000000000000000016"
+  },
+  {
+   "heartbeat_answers": 58,
+   "id": "gwa-00000000000000000000000000000017"
+  },
+  {
+   "heartbeat_answers": 38,
+   "id": "gwa-00000000000000000000000000000018"
+  },
+  {
+   "heartbeat_answers": 74,
+   "id": "gwa-00000000000000000000000000000019"
+  },
+  {
+   "heartbeat_answers": 89,
+   "id": "gwa-0000000000000000000000000000001a"
+  },
+  {
+   "heartbeat_answers": 96,
+   "id": "gwa-0000000000000000000000000000001b"
+  },
+  {
+   "heartbeat_answers": 72,
+   "id": "gwa-0000000000000000000000000000001c"
+  },
+  {
+   "heartbeat_answers": 88,
+   "id": "gwa-0000000000000000000000000000001d"
+  },
+  {
+   "heartbeat_answers": 29,
+   "id": "gwa-0000000000000000000000000000001e"
+  },
+  {
+   "heartbeat_answers": 44,
+   "id": "gwa-0000000000000000000000000000001f"
+  },
+  {
+   "heartbeat_answers": 63,
+   "id": "gwa-00000000000000000000000000000020"
+  },
+  {
+   "heartbeat_answers": 31,
+   "id": "gwa-00000000000000000000000000000021"
+  },
+  {
+   "heartbeat_answers": 43,
+   "id": "gwa-00000000000000000000000000000022"
+  },
+  {
+   "heartbeat_answers": 23,
+   "id": "gwa-00000000000000000000000000000023"
+  },
+  {
+   "heartbeat_answers": 57,
+   "id": "gwa-00000000000000000000000000000024"
+  },
+  {
+   "heartbeat_answers": 51,
+   "id": "gwa-00000000000000000000000000000025"
+  },
+  {
+   "heartbeat_answers": 47,
+   "id": "gwa-00000000000000000000000000000026"
+  },
+  {
+   "heartbeat_answers": 93,
+   "id": "gwa-00000000000000000000000000000027"
+  },
+  {
+   "heartbeat_answers": 7,
+   "id": "gwa-00000000000000000000000000000028"
+  },
+  {
+   "heartbeat_answers": 49,
+   "id": "gwa-00000000000000000000000000000029"
+  },
+  {
+   "heartbeat_answers": 96,
+   "id": "gwa-0000000000000000000000000000002a"
+  },
+  {
+   "heartbeat_answers": 93,
+   "id": "gwa-0000000000000000000000000000002b"
+  },
+  {
+   "heartbeat_answers": 55,
+   "id": "gwa-0000000000000000000000000000002c"
+  },
+  {
+   "heartbeat_answers": 20,
+   "id": "gwa-0000000000000000000000000000002d"
+  },
+  {
+   "heartbeat_answers": 41,
+   "id": "gwa-0000000000000000000000000000002e"
+  },
+  {
+   "heartbeat_answers": 59,
+   "id": "gwa-0000000000000000000000000000002f"
+  },
+  {
+   "heartbeat_answers": 72,
+   "id": "gwa-00000000000000000000000000000030"
+  },
+  {
+   "heartbeat_answers": 88,
+   "id": "gwa-00000000000000000000000000000031"
+  },
+  {
+   "heartbeat_answers": 61,
+   "id": "gwa-00000000000000000000000000000032"
+  },
+  {
+   "heartbeat_answers": 78,
+   "id": "gwa-00000000000000000000000000000033"
+  },
+  {
+   "heartbeat_answers": 87,
+   "id": "gwa-00000000000000000000000000000034"
+  },
+  {
+   "heartbeat_answers": 54,
+   "id": "gwa-00000000000000000000000000000035"
+  },
+  {
+   "heartbeat_answers": 61,
+   "id": "gwa-00000000000000000000000000000036"
+  },
+  {
+   "heartbeat_answers": 64,
+   "id": "gwa-00000000000000000000000000000037"
+  },
+  {
+   "heartbeat_answers": 38,
+   "id": "gwa-00000000000000000000000000000038"
+  },
+  {
+   "heartbeat_answers": 64,
+   "id": "gwa-00000000000000000000000000000039"
+  },
+  {
+   "heartbeat_answers": 32,
+   "id": "gwa-0000000000000000000000000000003a"
+  },
+  {
+   "heartbeat_answers": 54,
+   "id": "gwa-0000000000000000000000000000003b"
+  },
+  {
+   "heartbeat_answers": 97,
+   "id": "gwa-0000000000000000000000000000003c"
+  },
+  {
+   "heartbeat_answers": 21,
+   "id": "gwa-0000000000000000000000000000003d"
+  },
+  {
+   "heartbeat_answers": 39,
+   "id": "gwa-0000000000000000000000000000003e"
+  },
+  {
+   "heartbeat_answers": 99,
+   "id": "gwa-0000000000000000000000000000003f"
+  },
+  {
+   "heartbeat_answers": 92,
+   "id": "gwa-00000000000000000000000000000040"
+  },
+  {
+   "heartbeat_answers": 49,
+   "id": "gwa-00000000000000000000000000000041"
+  },
+  {
+   "heartbeat_answers": 31,
+   "id": "gwa-00000000000000000000000000000042"
+  },
+  {
+   "heartbeat_answers": 31,
+   "id": "gwa-00000000000000000000000000000043"
+  },
+  {
+   "heartbeat_answers": 25,
+   "id": "gwa-00000000000000000000000000000044"
+  },
+  {
+   "heartbeat_answers": 68,
+   "id": "gwa-00000000000000000000000000000045"
+  },
+  {
+   "heartbeat_answers": 2,
+   "id": "gwa-00000000000000000000000000000046"
+  },
+  {
+   "heartbeat_answers": 14,
+   "id": "gwa-00000000000000000000000000000047"
+  },
+  {
+   "heartbeat_answers": 35,
+   "id": "gwa-00000000000000000000000000000048"
+  },
+  {
+   "heartbeat_answers": 51,
+   "id": "gwa-00000000000000000000000000000049"
+  },
+  {
+   "heartbeat_answers": 77,
+   "id": "gwa-0000000000000000000000000000004a"
+  },
+  {
+   "heartbeat_answers": 79,
+   "id": "gwa-0000000000000000000000000000004b"
+  },
+  {
+   "heartbeat_answers": 96,
+   "id": "gwa-0000000000000000000000000000004c"
+  },
+  {
+   "heartbeat_answers": 91,
+   "id": "gwa-0000000000000000000000000000004d"
+  },
+  {
+   "heartbeat_answers": 34,
+   "id": "gwa-0000000000000000000000000000004e"
+  },
+  {
+   "heartbeat_answers": 86,
+   "id": "gwa-0000000000000000000000000000004f"
+  },
+  {
+   "heartbeat_answers": 3,
+   "id": "gwa-00000000000000000000000000000050"
+  },
+  {
+   "heartbeat_answers": 89,
+   "id": "gwa-00000000000000000000000000000051"
+  },
+  {
+   "heartbeat_answers": 33,
+   "id": "gwa-00000000000000000000000000000052"
+  },
+  {
+   "heartbeat_answers": 62,
+   "id": "gwa-00000000000000000000000000000053"
+  },
+  {
+   "heartbeat_answers": 66,
+   "id": "gwa-00000000000000000000000000000054"
+  },
+  {
+   "heartbeat_answers": 88,
+   "id": "gwa-00000000000000000000000000000055"
+  },
+  {
+   "heartbeat_answers": 95,
+   "id": "gwa-00000000000000000000000000000056"
+  },
+  {
+   "heartbeat_answers": 28,
+   "id": "gwa-00000000000000000000000000000057"
+  },
+  {
+   "heartbeat_answers": 39,
+   "id": "gwa-00000000000000000000000000000058"
+  },
+  {
+   "heartbeat_answers": 77,
+   "id": "gwa-00000000000000000000000000000059"
+  },
+  {
+   "heartbeat_answers": 1,
+   "id": "gwa-0000000000000000000000000000005a"
+  },
+  {
+   "heartbeat_answers": 71,
+   "id": "gwa-0000000000000000000000000000005b"
+  },
+  {
+   "heartbeat_answers": 86,
+   "id": "gwa-0000000000000000000000000000005c"
+  },
+  {
+   "heartbeat_answers": 64,
+   "id": "gwa-0000000000000000000000000000005d"
+  },
+  {
+   "heartbeat_answers": 68,
+   "id": "gwa-0000000000000000000000000000005e"
+  },
+  {
+   "heartbeat_answers": 74,
+   "id": "gwa-0000000000000000000000000000005f"
+  },
+  {
+   "heartbeat_answers": 47,
+   "id": "gwa-00000000000000000000000000000060"
+  },
+  {
+   "heartbeat_answers": 31,
+   "id": "gwa-00000000000000000000000000000061"
+  },
+  {
+   "heartbeat_answers": 84,
+   "id": "gwa-00000000000000000000000000000062"
+  },
+  {
+   "heartbeat_answers": 52,
+   "id": "gwa-00000000000000000000000000000063"
+  },
+  {
+   "heartbeat_answers": 29,
+   "id": "gwa-00000000000000000000000000000064"
+  },
+  {
+   "heartbeat_answers": 2,
+   "id": "gwa-00000000000000000000000000000065"
+  },
+  {
+   "heartbeat_answers": 34,
+   "id": "gwa-00000000000000000000000000000066"
+  },
+  {
+   "heartbeat_answers": 4,
+   "id": "gwa-00000000000000000000000000000067"
+  },
+  {
+   "heartbeat_answers": 79,
+   "id": "gwa-00000000000000000000000000000068"
+  },
+  {
+   "heartbeat_answers": 26,
+   "id": "gwa-00000000000000000000000000000069"
+  },
+  {
+   "heartbeat_answers": 34,
+   "id": "gwa-0000000000000000000000000000006a"
+  },
+  {
+   "heartbeat_answers": 39,
+   "id": "gwa-0000000000000000000000000000006b"
+  },
+  {
+   "heartbeat_answers": 84,
+   "id": "gwa-0000000000000000000000000000006c"
+  },
+  {
+   "heartbeat_answers": 55,
+   "id": "gwa-0000000000000000000000000000006d"
+  },
+  {
+   "heartbeat_answers": 15,
+   "id": "gwa-0000000000000000000000000000006e"
+  },
+  {
+   "heartbeat_answers": 6,
+   "id": "gwa-0000000000000000000000000000006f"
+  },
+  {
+   "heartbeat_answers": 60,
+   "id": "gwa-00000000000000000000000000000070"
+  },
+  {
+   "heartbeat_answers": 48,
+   "id": "gwa-00000000000000000000000000000071"
+  },
+  {
+   "heartbeat_answers": 74,
+   "id": "gwa-00000000000000000000000000000072"
+  },
+  {
+   "heartbeat_answers": 29,
+   "id": "gwa-00000000000000000000000000000073"
+  },
+  {
+   "heartbeat_answers": 19,
+   "id": "gwa-00000000000000000000000000000074"
+  },
+  {
+   "heartbeat_answers": 98,
+   "id": "gwa-00000000000000000000000000000075"
+  },
+  {
+   "heartbeat_answers": 30,
+   "id": "gwa-00000000000000000000000000000076"
+  },
+  {
+   "heartbeat_answers": 3,
+   "id": "gwa-00000000000000000000000000000077"
+  },
+  {
+   "heartbeat_answers": 34,
+   "id": "gwa-00000000000000000000000000000078"
+  },
+  {
+   "heartbeat_answers": 68,
+   "id": "gwa-00000000000000000000000000000079"
+  },
+  {
+   "heartbeat_answers": 97,
+   "id": "gwa-0000000000000000000000000000007a"
+  },
+  {
+   "heartbeat_answers": 41,
+   "id": "gwa-0000000000000000000000000000007b"
+  },
+  {
+   "heartbeat_answers": 82,
+   "id": "gwa-0000000000000000000000000000007c"
+  },
+  {
+   "heartbeat_answers": 32,
+   "id": "gwa-0000000000000000000000000000007d"
+  },
+  {
+   "heartbeat_answers": 75,
+   "id": "gwa-0000000000000000000000000000007e"
+  },
+  {
+   "heartbeat_answers": 77,
+   "id": "gwa-0000000000000000000000000000007f"
+  },
+  {
+   "heartbeat_answers": 23,
+   "id": "gwa-00000000000000000000000000000080"
+  },
+  {
+   "heartbeat_answers": 11,
+   "id": "gwa-00000000000000000000000000000081"
+  },
+  {
+   "heartbeat_answers": 73,
+   "id": "gwa-00000000000000000000000000000082"
+  },
+  {
+   "heartbeat_answers": 20,
+   "id": "gwa-00000000000000000000000000000083"
+  },
+  {
+   "heartbeat_answers": 52,
+   "id": "gwa-00000000000000000000000000000084"
+  },
+  {
+   "heartbeat_answers": 52,
+   "id": "gwa-00000000000000000000000000000085"
+  },
+  {
+   "heartbeat_answers": 15,
+   "id": "gwa-00000000000000000000000000000086"
+  },
+  {
+   "heartbeat_answers": 89,
+   "id": "gwa-00000000000000000000000000000087"
+  },
+  {
+   "heartbeat_answers": 27,
+   "id": "gwa-00000000000000000000000000000088"
+  },
+  {
+   "heartbeat_answers": 6,
+   "id": "gwa-00000000000000000000000000000089"
+  },
+  {
+   "heartbeat_answers": 14,
+   "id": "gwa-0000000000000000000000000000008a"
+  },
+  {
+   "heartbeat_answers": 30,
+   "id": "gwa-0000000000000000000000000000008b"
+  },
+  {
+   "heartbeat_answers": 43,
+   "id": "gwa-0000000000000000000000000000008c"
+  },
+  {
+   "heartbeat_answers": 97,
+   "id": "gwa-0000000000000000000000000000008d"
+  },
+  {
+   "heartbeat_answers": 81,
+   "id": "gwa-0000000000000000000000000000008e"
+  },
+  {
+   "heartbeat_answers": 96,
+   "id": "gwa-0000000000000000000000000000008f"
+  },
+  {
+   "heartbeat_answers": 18,
+   "id": "gwa-00000000000000000000000000000090"
+  },
+  {
+   "heartbeat_answers": 57,
+   "id": "gwa-00000000000000000000000000000091"
+  },
+  {
+   "heartbeat_answers": 36,
+   "id": "gwa-00000000000000000000000000000092"
+  },
+  {
+   "heartbeat_answers": 38,
+   "id": "gwa-00000000000000000000000000000093"
+  },
+  {
+   "heartbeat_answers": 33,
+   "id": "gwa-00000000000000000000000000000094"
+  },
+  {
+   "heartbeat_answers": 41,
+   "id": "gwa-00000000000000000000000000000095"
+  },
+  {
+   "heartbeat_answers": 90,
+   "id": "gwa-00000000000000000000000000000096"
+  },
+  {
+   "heartbeat_answers": 61,
+   "id": "gwa-00000000000000000000000000000097"
+  },
+  {
+   "heartbeat_answers": 70,
+   "id": "gwa-00000000000000000000000000000098"
+  },
+  {
+   "heartbeat_answers": 25,
+   "id": "gwa-00000000000000000000000000000099"
+  },
+  {
+   "heartbeat_answers": 43,
+   "id": "gwa-0000000000000000000000000000009a"
+  },
+  {
+   "heartbeat_answers": 28,
+   "id": "gwa-0000000000000000000000000000009b"
+  },
+  {
+   "heartbeat_answers": 57,
+   "id": "gwa-0000000000000000000000000000009c"
+  },
+  {
+   "heartbeat_answers": 31,
+   "id": "gwa-0000000000000000000000000000009d"
+  },
+  {
+   "heartbeat_answers": 84,
+   "id": "gwa-0000000000000000000000000000009e"
+  },
+  {
+   "heartbeat_answers": 29,
+   "id": "gwa-0000000000000000000000000000009f"
+  },
+  {
+   "heartbeat_answers": 93,
+   "id": "gwa-000000000000000000000000000000a0"
+  },
+  {
+   "heartbeat_answers": 64,
+   "id": "gwa-000000000000000000000000000000a1"
+  },
+  {
+   "heartbeat_answers": 42,
+   "id": "gwa-000000000000000000000000000000a2"
+  },
+  {
+   "heartbeat_answers": 34,
+   "id": "gwa-000000000000000000000000000000a3"
+  },
+  {
+   "heartbeat_answers": 34,
+   "id": "gwa-000000000000000000000000000000a4"
+  },
+  {
+   "heartbeat_answers": 25,
+   "id": "gwa-000000000000000000000000000000a5"
+  },
+  {
+   "heartbeat_answers": 98,
+   "id": "gwa-000000000000000000000000000000a6"
+  },
+  {
+   "heartbeat_answers": 38,
+   "id": "gwa-000000000000000000000000000000a7"
+  },
+  {
+   "heartbeat_answers": 19,
+   "id": "gwa-000000000000000000000000000000a8"
+  },
+  {
+   "heartbeat_answers": 10,
+   "id": "gwa-000000000000000000000000000000a9"
+  },
+  {
+   "heartbeat_answers": 72,
+   "id": "gwa-000000000000000000000000000000aa"
+  },
+  {
+   "heartbeat_answers": 74,
+   "id": "gwa-000000000000000000000000000000ab"
+  },
+  {
+   "heartbeat_answers": 98,
+   "id": "gwa-000000000000000000000000000000ac"
+  },
+  {
+   "heartbeat_answers": 85,
+   "id": "gwa-000000000000000000000000000000ad"
+  },
+  {
+   "heartbeat_answers": 51,
+   "id": "gwa-000000000000000000000000000000ae"
+  },
+  {
+   "heartbeat_answers": 49,
+   "id": "gwa-000000000000000000000000000000af"
+  },
+  {
+   "heartbeat_answers": 66,
+   "id": "gwa-000000000000000000000000000000b0"
+  },
+  {
+   "heartbeat_answers": 88,
+   "id": "gwa-000000000000000000000000000000b1"
+  },
+  {
+   "heartbeat_answers": 78,
+   "id": "gwa-000000000000000000000000000000b2"
+  },
+  {
+   "heartbeat_answers": 72,
+   "id": "gwa-000000000000000000000000000000b3"
+  },
+  {
+   "heartbeat_answers": 49,
+   "id": "gwa-000000000000000000000000000000b4"
+  },
+  {
+   "heartbeat_answers": 63,
+   "id": "gwa-000000000000000000000000000000b5"
+  },
+  {
+   "heartbeat_answers": 76,
+   "id": "gwa-000000000000000000000000000000b6"
+  },
+  {
+   "heartbeat_answers": 81,
+   "id": "gwa-000000000000000000000000000000b7"
+  },
+  {
+   "heartbeat_answers": 14,
+   "id": "gwa-000000000000000000000000000000b8"
+  },
+  {
+   "heartbeat_answers": 73,
+   "id": "gwa-000000000000000000000000000000b9"
+  },
+  {
+   "heartbeat_answers": 88,
+   "id": "gwa-000000000000000000000000000000ba"
+  },
+  {
+   "heartbeat_answers": 67,
+   "id": "gwa-000000000000000000000000000000bb"
+  },
+  {
+   "heartbeat_answers": 39,
+   "id": "gwa-000000000000000000000000000000bc"
+  },
+  {
+   "heartbeat_answers": 94,
+   "id": "gwa-000000000000000000000000000000bd"
+  },
+  {
+   "heartbeat_answers": 61,
+   "id": "gwa-000000000000000000000000000000be"
+  },
+  {
+   "heartbeat_answers": 69,
+   "id": "gwa-000000000000000000000000000000bf"
+  },
+  {
+   "heartbeat_answers": 66,
+   "id": "gwa-000000000000000000000000000000c0"
+  },
+  {
+   "heartbeat_answers": 61,
+   "id": "gwa-000000000000000000000000000000c1"
+  },
+  {
+   "heartbeat_answers": 68,
+   "id": "gwa-000000000000000000000000000000c2"
+  },
+  {
+   "heartbeat_answers": 16,
+   "id": "gwa-000000000000000000000000000000c3"
+  },
+  {
+   "heartbeat_answers": 0,
+   "id": "gwa-000000000000000000000000000000c4"
+  },
+  {
+   "heartbeat_answers": 27,
+   "id": "gwa-000000000000000000000000000000c5"
+  },
+  {
+   "heartbeat_answers": 72,
+   "id": "gwa-000000000000000000000000000000c6"
+  },
+  {
+   "heartbeat_answers": 79,
+   "id": "gwa-000000000000000000000000000000c7"
+  },
+  {
+   "heartbeat_answers": 42,
+   "id": "gwa-000000000000000000000000000000c8"
+  },
+  {
+   "heartbeat_answers": 98,
+   "id": "gwa-000000000000000000000000000000c9"
+  },
+  {
+   "heartbeat_answers": 17,
+   "id": "gwa-000000000000000000000000000000ca"
+  },
+  {
+   "heartbeat_answers": 86,
+   "id": "gwa-000000000000000000000000000000cb"
+  },
+  {
+   "heartbeat_answers": 29,
+   "id": "gwa-000000000000000000000000000000cc"
+  },
+  {
+   "heartbeat_answers": 24,
+   "id": "gwa-000000000000000000000000000000cd"
+  },
+  {
+   "heartbeat_answers": 77,
+   "id": "gwa-000000000000000000000000000000ce"
+  },
+  {
+   "heartbeat_answers": 42,
+   "id": "gwa-000000000000000000000000000000cf"
+  },
+  {
+   "heartbeat_answers": 11,
+   "id": "gwa-000000000000000000000000000000d0"
+  },
+  {
+   "heartbeat_answers": 21,
+   "id": "gwa-000000000000000000000000000000d1"
+  },
+  {
+   "heartbeat_answers": 54,
+   "id": "gwa-000000000000000000000000000000d2"
+  },
+  {
+   "heartbeat_answers": 99,
+   "id": "gwa-000000000000000000000000000000d3"
+  },
+  {
+   "heartbeat_answers": 76,
+   "id": "gwa-000000000000000000000000000000d4"
+  },
+  {
+   "heartbeat_answers": 81,
+   "id": "gwa-000000000000000000000000000000d5"
+  },
+  {
+   "heartbeat_answers": 78,
+   "id": "gwa-000000000000000000000000000000d6"
+  },
+  {
+   "heartbeat_answers": 66,
+   "id": "gwa-000000000000000000000000000000d7"
+  },
+  {
+   "heartbeat_answers": 73,
+   "id": "gwa-000000000000000000000000000000d8"
+  },
+  {
+   "heartbeat_answers": 94,
+   "id": "gwa-000000000000000000000000000000d9"
+  },
+  {
+   "heartbeat_answers": 88,
+   "id": "gwa-000000000000000000000000000000da"
+  },
+  {
+   "heartbeat_answers": 80,
+   "id": "gwa-000000000000000000000000000000db"
+  },
+  {
+   "heartbeat_answers": 90,
+   "id": "gwa-000000000000000000000000000000dc"
+  },
+  {
+   "heartbeat_answers": 19,
+   "id": "gwa-000000000000000000000000000000dd"
+  },
+  {
+   "heartbeat_answers": 68,
+   "id": "gwa-000000000000000000000000000000de"
+  },
+  {
+   "heartbeat_answers": 86,
+   "id": "gwa-000000000000000000000000000000df"
+  },
+  {
+   "heartbeat_answers": 43,
+   "id": "gwa-000000000000000000000000000000e0"
+  },
+  {
+   "heartbeat_answers": 66,
+   "id": "gwa-000000000000000000000000000000e1"
+  },
+  {
+   "heartbeat_answers": 47,
+   "id": "gwa-000000000000000000000000000000e2"
+  },
+  {
+   "heartbeat_answers": 86,
+   "id": "gwa-000000000000000000000000000000e3"
+  },
+  {
+   "heartbeat_answers": 52,
+   "id": "gwa-000000000000000000000000000000e4"
+  },
+  {
+   "heartbeat_answers": 19,
+   "id": "gwa-000000000000000000000000000000e5"
+  },
+  {
+   "heartbeat_answers": 93,
+   "id": "gwa-000000000000000000000000000000e6"
+  },
+  {
+   "heartbeat_answers": 83,
+   "id": "gwa-000000000000000000000000000000e7"
+  },
+  {
+   "heartbeat_answers": 61,
+   "id": "gwa-000000000000000000000000000000e8"
+  },
+  {
+   "heartbeat_answers": 69,
+   "id": "gwa-000000000000000000000000000000e9"
+  },
+  {
+   "heartbeat_answers": 4,
+   "id": "gwa-000000000000000000000000000000ea"
+  },
+  {
+   "heartbeat_answers": 79,
+   "id": "gwa-000000000000000000000000000000eb"
+  },
+  {
+   "heartbeat_answers": 14,
+   "id": "gwa-000000000000000000000000000000ec"
+  },
+  {
+   "heartbeat_answers": 28,
+   "id": "gwa-000000000000000000000000000000ed"
+  },
+  {
+   "heartbeat_answers": 96,
+   "id": "gwa-000000000000000000000000000000ee"
+  },
+  {
+   "heartbeat_answers": 79,
+   "id": "gwa-000000000000000000000000000000ef"
+  },
+  {
+   "heartbeat_answers": 42,
+   "id": "gwa-000000000000000000000000000000f0"
+  },
+  {
+   "heartbeat_answers": 8,
+   "id": "gwa-000000000000000000000000000000f1"
+  },
+  {
+   "heartbeat_answers": 20,
+   "id": "gwa-000000000000000000000000000000f2"
+  },
+  {
+   "heartbeat_answers": 27,
+   "id": "gwa-000000000000000000000000000000f3"
+  },
+  {
+   "heartbeat_answers": 12,
+   "id": "gwa-000000000000000000000000000000f4"
+  },
+  {
+   "heartbeat_answers": 7,
+   "id": "gwa-000000000000000000000000000000f5"
+  },
+  {
+   "heartbeat_answers": 33,
+   "id": "gwa-000000000000000000000000000000f6"
+  },
+  {
+   "heartbeat_answers": 38,
+   "id": "gwa-000000000000000000000000000000f7"
+  },
+  {
+   "heartbeat_answers": 47,
+   "id": "gwa-000000000000000000000000000000f8"
+  },
+  {
+   "heartbeat_answers": 74,
+   "id": "gwa-000000000000000000000000000000f9"
+  }
+ ],
+ "steps": {
+  "heartbeat_answers": 14
+ }
+}

@@ -745,10 +745,15 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	// policy has rules for them, and answered only as it says, so no flag of the
 	// node's is about them (docs/design/fast-admission-terminals.md section 5.1).
 	var settles *edge.SettleConfig
+	var heartbeats *edge.HeartbeatConfig
 	if snapshot.URL != nil && policy.URL != nil {
 		settles = &edge.SettleConfig{
 			Rows:    s,
 			Records: s,
+			LogDiff: func(line string) { writeError(alertOutput, line) },
+		}
+		heartbeats = &edge.HeartbeatConfig{
+			Rows:    s,
 			LogDiff: func(line string) { writeError(alertOutput, line) },
 		}
 	}
@@ -756,7 +761,7 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 		BootWait: cfg.Edge.BootWait, BootAttempt: cfg.Edge.BootAttempt,
 		Clock: cfg.edgeClock, Transport: transport, Serving: p.serving, Snapshot: snapshot, Policy: policy,
 		Admitter:     &p.admitter,
-		DecideShadow: decideShadow, Decide: decide, Settles: settles})
+		DecideShadow: decideShadow, Decide: decide, Settles: settles, Heartbeats: heartbeats})
 	if err != nil {
 		_ = ln.Close()
 		return err
@@ -840,6 +845,7 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 		drainCtx, cancelDrain := context.WithTimeout(context.Background(), settleDrainBound(p.failStop, cfg.Stopping))
 		e.WaitSettles(drainCtx)
 		cancelDrain()
+		e.WaitHeartbeats()
 		// The timed passes' last counts, after their queued lines, once no
 		// handler can time another (pass_timing.go).
 		e.FlushPasses()

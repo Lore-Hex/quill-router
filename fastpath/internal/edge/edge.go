@@ -195,6 +195,10 @@ type Config struct {
 	// Settles, when set, works out async-v1 settles beside Python and answers
 	// those the policy names (settle.go). Nil passes every settle unchanged.
 	Settles *SettleConfig
+	// Heartbeats, when set, checks and prices heartbeats beside Python and
+	// compares its pre-owner verdict with Python's answer (heartbeat.go). Nil
+	// passes every heartbeat unchanged.
+	Heartbeats *HeartbeatConfig
 }
 
 // Edge serves the enclave's control-plane paths.
@@ -211,10 +215,11 @@ type Edge struct {
 	policy *policyPoller
 	// full is nil unless the decide shadow is on, and decider unless the
 	// decide path is.
-	full    *fullShadow
-	decider *decider
-	settles *settles
-	tickets *ticketClient
+	full       *fullShadow
+	decider    *decider
+	settles    *settles
+	heartbeats *heartbeats
+	tickets    *ticketClient
 	// passes times the authorizes passed to Python (pass_timing.go).
 	passes *passTimer
 }
@@ -350,6 +355,23 @@ func New(cfg Config) (*Edge, error) {
 		}
 		e.settles = settles
 	}
+	if h := cfg.Heartbeats; h != nil {
+		if cfg.Snapshot.URL == nil || cfg.Policy.URL == nil {
+			return nil, errors.New("edge: heartbeats needs the routing snapshot and edge policy URLs")
+		}
+		if h.Rows == nil {
+			return nil, errors.New("edge: heartbeats needs its row reader")
+		}
+		hc := *h
+		if hc.LogDiff == nil && defaultLog {
+			hc.LogDiff = func(line string) { fmt.Fprintln(log.Writer(), "<3>"+line) }
+		}
+		heartbeats, err := newHeartbeats(hc, cfg.Clock, cfg.Logf, cfg.ShadowEvery)
+		if err != nil {
+			return nil, err
+		}
+		e.heartbeats = heartbeats
+	}
 	upstream := *cfg.Upstream
 	upstream.Path, upstream.RawPath = "", ""
 	e.proxy = &httputil.ReverseProxy{
@@ -386,6 +408,9 @@ func New(cfg Config) (*Edge, error) {
 			if job, ok := r.Context().Value(settleJobKey{}).(*settleJob); ok {
 				job.deliver(settleAnswer{missing: true})
 			}
+			if job, ok := r.Context().Value(heartbeatJobKey{}).(*heartbeatJob); ok {
+				job.deliver(heartbeatAnswer{missing: true})
+			}
 			answer(w, http.StatusBadGateway, "The control plane was not reached; retry", "bad_gateway")
 		},
 		// A redirect Python builds names the upstream, which the caller
@@ -406,6 +431,9 @@ func New(cfg Config) (*Edge, error) {
 				}
 				if sjob, ok := resp.Request.Context().Value(settleJobKey{}).(*settleJob); ok {
 					e.settles.tapResponse(resp, sjob)
+				}
+				if hjob, ok := resp.Request.Context().Value(heartbeatJobKey{}).(*heartbeatJob); ok {
+					e.heartbeats.tapResponse(resp, hjob)
 				}
 			}
 			location := resp.Header.Get("Location")
@@ -487,6 +515,11 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if e.settles != nil && r.Method == http.MethodPost && r.URL.Path == settlePath {
 		if e.handleSettle(w, r) {
+			return
+		}
+	}
+	if e.heartbeats != nil && r.Method == http.MethodPost && r.URL.Path == heartbeatPath {
+		if e.handleHeartbeat(w, r) {
 			return
 		}
 	}
@@ -652,6 +685,9 @@ func (e *Edge) Run(ctx context.Context) {
 	}
 	if e.settles != nil {
 		runs = append(runs, e.settles.run)
+	}
+	if e.heartbeats != nil {
+		runs = append(runs, e.heartbeats.run)
 	}
 	var wg sync.WaitGroup
 	for _, run := range runs {

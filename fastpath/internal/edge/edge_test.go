@@ -34,7 +34,6 @@ const pythonVector = "7408d891ba6811f0bd03e127e94faccb74fb7395460cfbc71d1564abd6
 
 const (
 	authorizePath = "/internal/gateway/authorize"
-	heartbeatPath = "/internal/gateway/heartbeat"
 	authorizeBody = `{"api_key_lookup_hash":"lookup-1","model":"m"}`
 )
 

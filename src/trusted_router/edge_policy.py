@@ -85,7 +85,7 @@ Fields, all required:
   ticketed, so the edge passes them. Both members are absent with the switch
   off; null and false are refused.
 
-Eleven top-level fields are optional:
+Twelve top-level fields are optional:
 
 - ``fastpath_pilot_key_windows``: ``"alert"`` or ``"enforce"``, the setting of
   that name (docs/design/fast-admission-e2-key-windows.md section 5): which
@@ -171,6 +171,13 @@ Eleven top-level fields are optional:
   refused), and ``decide_route: true`` says Python takes tickets of the decide
   route (``settings.async_settle_decide_route`` alone; ``null`` and ``false``
   are refused).
+- ``fastpath_edge_heartbeats``: an object present while the edge checks and
+  prices heartbeats beside Python (docs/design/fast-admission-terminals.md
+  section 5.2, steps 13 and 14). Absent is off, the only form of off, so the
+  default body stays byte-identical and ``null`` is refused. Optional members:
+  ``answer_percent`` (1 to 100) and ``answer_workspaces`` (1 to 32, sorted,
+  unique) name whose second-marked heartbeats the edge would answer (both
+  absent is nobody's; ``null``, ``[]`` and 0 are refused).
 """
 
 from __future__ import annotations
@@ -199,6 +206,8 @@ MAX_HEARTBEAT_MARKS: Final = 32
 MAX_EDGE_SETTLE_WORKSPACES: Final = 32
 # fastpath_edge_settles.keys' bound (Go: routingsnapshot.maxEdgeSettleKeys).
 MAX_EDGE_SETTLE_KEYS: Final = 4
+# fastpath_edge_heartbeats.answer_workspaces' bound (Go: routingsnapshot.maxEdgeHeartbeatWorkspaces).
+MAX_EDGE_HEARTBEAT_WORKSPACES: Final = 32
 
 Flag = Annotated[bool, Field(strict=True)]
 PositiveInt = Annotated[int, Field(strict=True, ge=1, le=(1 << 63) - 1)]
@@ -362,6 +371,25 @@ class EdgeSettles(Frozen):
         return self
 
 
+class EdgeHeartbeats(Frozen):
+    answer_percent: Annotated[int, Field(strict=True, ge=1, le=100)] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    answer_workspaces: tuple[WorkspaceId, ...] | None = Field(
+        default=None, min_length=1, max_length=MAX_EDGE_HEARTBEAT_WORKSPACES,
+        exclude_if=lambda value: value is None,
+    )
+
+    @model_validator(mode="after")
+    def valid_rules(self) -> Self:
+        if self.answer_percent is None and "answer_percent" in self.model_fields_set:
+            raise ValueError("answer_percent is absent when it names none, never null")
+        if self.answer_workspaces is None and "answer_workspaces" in self.model_fields_set:
+            raise ValueError("answer_workspaces is absent when it names none, never null")
+        _sorted_unique(self.answer_workspaces or (), "answer_workspaces")
+        return self
+
+
 class EdgePolicyV1(Frozen):
     v: Literal[1]
     kind: Literal["tr-edge-policy"]
@@ -433,6 +461,10 @@ class EdgePolicyV1(Frozen):
     fastpath_edge_settles: EdgeSettles | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    # Optional: absent is off, and the canonical bytes omit it then.
+    fastpath_edge_heartbeats: EdgeHeartbeats | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
 
     @model_validator(mode="after")
     def consistent(self) -> Self:
@@ -465,6 +497,8 @@ class EdgePolicyV1(Frozen):
             raise ValueError("fastpath_edge_settles is absent when off, never null")
         if self.fastpath_edge_settles is not None and not self.async_settle.admission_enabled:
             raise ValueError("fastpath_edge_settles requires async_settle.admission_enabled")
+        if self.fastpath_edge_heartbeats is None and "fastpath_edge_heartbeats" in self.model_fields_set:
+            raise ValueError("fastpath_edge_heartbeats is absent when off, never null")
         if (self.refresh_at != self.issued_at + REFRESH_SECONDS
                 or self.not_after != self.issued_at + LIFETIME_SECONDS):
             raise ValueError("edge policy window")

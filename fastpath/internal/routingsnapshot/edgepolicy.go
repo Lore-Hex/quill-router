@@ -45,8 +45,9 @@ var (
 // fastpath_edge_streams, fastpath_pilot_all, fastpath_pilot_exclude,
 // fastpath_stream_ceiling, fastpath_settle_mark_workspaces,
 // fastpath_settle_mark_percent, fastpath_heartbeat_mark_workspaces,
-// fastpath_heartbeat_mark_percent, fastpath_edge_settles and
-// fastpath_edge_hosted_decide alone may be absent), a float, a duplicate key,
+// fastpath_heartbeat_mark_percent, fastpath_edge_settles,
+// fastpath_edge_heartbeats and fastpath_edge_hosted_decide alone may be
+// absent), a float, a duplicate key,
 // null anywhere but monitor_lookup_hash, and a body that is not its own
 // canonical encoding.
 type EdgePolicy struct {
@@ -161,6 +162,12 @@ type EdgePolicy struct {
 	// keys and authority facts, and optional answer controls naming whose
 	// settles the edge also answers. Absent is off, the only form of off.
 	FastpathEdgeSettles *EdgeSettles `json:"fastpath_edge_settles,omitempty"`
+	// FastpathEdgeHeartbeats is optional: present while the edge checks and
+	// prices heartbeats beside Python (docs/design/
+	// fast-admission-terminals.md, section 5.2, steps 13 and 14), carrying
+	// optional answer controls naming whose second-marked heartbeats the edge
+	// would answer. Absent is off, the only form of off.
+	FastpathEdgeHeartbeats *EdgeHeartbeats `json:"fastpath_edge_heartbeats,omitempty"`
 }
 
 // maxSettleMarks bounds fastpath_settle_mark_workspaces as Settings does.
@@ -175,6 +182,10 @@ const maxEdgeSettleWorkspaces = 32
 
 // maxEdgeSettleKeys bounds fastpath_edge_settles.keys.
 const maxEdgeSettleKeys = 4
+
+// maxEdgeHeartbeatWorkspaces bounds
+// fastpath_edge_heartbeats.answer_workspaces as Settings does.
+const maxEdgeHeartbeatWorkspaces = 32
 
 // maxPilotExclude bounds fastpath_pilot_exclude as Settings bounds
 // fastpath_pilot_exclude (docs/design/fast-admission-widening.md section
@@ -265,6 +276,29 @@ func (p *EdgePolicy) AnswersSettles(workspace string) bool {
 	return percent != nil && int64(marks.Share(workspace, marks.StepAnswers)) < *percent
 }
 
+// HeartbeatRules is what the edge checks heartbeats by, and false when the
+// policy has none.
+func (p *EdgePolicy) HeartbeatRules() (*EdgeHeartbeats, bool) {
+	if p == nil || p.FastpathEdgeHeartbeats == nil {
+		return nil, false
+	}
+	return p.FastpathEdgeHeartbeats, true
+}
+
+// AnswersHeartbeats is whether the policy names the workspace for edge
+// heartbeat answers (step 14).
+func (p *EdgePolicy) AnswersHeartbeats(workspace string) bool {
+	rules, ok := p.HeartbeatRules()
+	if !ok {
+		return false
+	}
+	if named := rules.AnswerWorkspaces; named != nil && slices.Contains(*named, workspace) {
+		return true
+	}
+	percent := rules.AnswerPercent
+	return percent != nil && int64(marks.Share(workspace, marks.StepHeartbeatAnswers)) < *percent
+}
+
 // EdgeSettles is the policy's fastpath_edge_settles object (docs/design/
 // fast-admission-terminals.md, section 5.1): present while the edge works
 // async-v1 settles out beside Python, and only with async_settle.admission_enabled.
@@ -328,6 +362,39 @@ func (s *EdgeSettles) validate() error {
 		raw, err := b64decode(key.PublicKey)
 		if err != nil || len(raw) != ed25519.PublicKeySize {
 			return fmt.Errorf("fastpath_edge_settles.keys[%d]: public_key must be 32 bytes in canonical base64url", i)
+		}
+	}
+	return nil
+}
+
+// EdgeHeartbeats is the policy's fastpath_edge_heartbeats object (docs/design/
+// fast-admission-terminals.md, section 5.2, steps 13 and 14): present while
+// the edge checks and prices heartbeats beside Python. AnswerPercent and
+// AnswerWorkspaces are each optional and name whose second-marked heartbeats
+// the edge would answer; both absent means none.
+type EdgeHeartbeats struct {
+	AnswerPercent    *int64    `json:"answer_percent,omitempty"`
+	AnswerWorkspaces *[]string `json:"answer_workspaces,omitempty"`
+}
+
+func (h *EdgeHeartbeats) validate() error {
+	if h.AnswerPercent != nil && (*h.AnswerPercent < 1 || *h.AnswerPercent > 100) {
+		return errors.New("fastpath_edge_heartbeats.answer_percent is 1 to 100, and absent for none")
+	}
+	if named := h.AnswerWorkspaces; named != nil {
+		if len(*named) < 1 || len(*named) > maxEdgeHeartbeatWorkspaces {
+			return fmt.Errorf(
+				"fastpath_edge_heartbeats.answer_workspaces names 1 to %d workspaces, and is absent for none",
+				maxEdgeHeartbeatWorkspaces,
+			)
+		}
+		if !sortedUnique(*named) {
+			return errors.New("fastpath_edge_heartbeats.answer_workspaces must be sorted and unique")
+		}
+		for _, value := range *named {
+			if !workspaceID.MatchString(value) {
+				return fmt.Errorf("fastpath_edge_heartbeats.answer_workspaces: %q", value)
+			}
 		}
 	}
 	return nil
@@ -744,6 +811,11 @@ func (p *EdgePolicy) validate() error {
 			return errors.New("fastpath_edge_settles requires async_settle.admission_enabled")
 		}
 		if err := s.validate(); err != nil {
+			return err
+		}
+	}
+	if h := p.FastpathEdgeHeartbeats; h != nil {
+		if err := h.validate(); err != nil {
 			return err
 		}
 	}

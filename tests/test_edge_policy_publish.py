@@ -55,6 +55,7 @@ from trusted_router.services.edge_policy_publisher import (
     build_publisher,
 )
 from trusted_router.services.fastpath_shares import (
+    answers_heartbeats_of,
     answers_settles_of,
     marks_heartbeats_of,
     marks_settles_of,
@@ -157,6 +158,9 @@ def _settings(key: tuple[Path, str, str], **overrides: Any) -> Settings:
         "fastpath_edge_settles": False,
         "fastpath_edge_settle_workspaces": "",
         "fastpath_edge_settle_percent": 0,
+        "fastpath_edge_heartbeats": False,
+        "fastpath_edge_heartbeat_workspaces": "",
+        "fastpath_edge_heartbeat_percent": 0,
         **overrides,
     }
     return Settings(**values)
@@ -3194,3 +3198,93 @@ def test_edge_settles_epoch_at_max_int64_publishes_and_two_to_63_fails_at_start(
     assert parsed.fastpath_edge_settles.epoch == max_epoch
     with pytest.raises(ValidationError, match="TR_ASYNC_SETTLE_AUTHORITY_EPOCH"):
         _settings(key, **base, async_settle_authority_epoch=1 << 63)
+
+
+# ------------------------------------------- the fastpath_edge_heartbeats member --
+
+
+def test_the_edge_heartbeats_vectors_are_what_the_python_publisher_writes_now() -> None:
+    # fastpath/testdata/edge_policy_heartbeats_v1.json holds fastpath_edge_heartbeats
+    # across publisher settings and refused spellings; Go's routingsnapshot holds
+    # every case too (TestTheEdgeHeartbeatsMemberVectors).
+    assert VECTORS.OUTPUT_HEARTBEATS.read_text() == VECTORS.render_heartbeats(), (
+        "fastpath/testdata/edge_policy_heartbeats_v1.json is stale: run "
+        "`uv run python scripts/fastpath/edge_policy_vectors.py` and check the Go reader"
+    )
+
+
+def test_every_edge_heartbeats_vector_is_what_python_reads() -> None:
+    data = json.loads(VECTORS.OUTPUT_HEARTBEATS.read_text())
+    cases, asked = data["cases"], data["asked"]
+    accepted = [c for c in cases if c["accept"]]
+    refused = [c for c in cases if not c["accept"]]
+    assert len(accepted) == 9 and len(refused) == 26
+    for case in cases:
+        if not case["accept"]:
+            with pytest.raises(ValidationError):
+                parse_edge_policy(case["body"])
+            continue
+        parsed = parse_edge_policy(case["body"])
+        assert canonical_edge_policy_bytes(parsed).decode("ascii") == case["body"], case["name"]
+        rules = parsed.fastpath_edge_heartbeats
+        assert (rules is not None) is case["present"], case["name"]
+        answered = (
+            [w for w in asked if answers_heartbeats_of(
+                w, workspaces=frozenset(rules.answer_workspaces or ()), percent=rules.answer_percent or 0)]
+            if rules is not None else []
+        )
+        assert answered == case["answered"], case["name"]
+
+
+def test_edge_heartbeats_off_preserves_published_bytes() -> None:
+    # With fastpath_edge_heartbeats off, the golden body and a body with its
+    # prerequisites on are byte-identical to before the member existed.
+    default_cfg = VECTORS.fixture_settings(fastpath_edge_heartbeats=False)
+    assert canonical_edge_policy_bytes(VECTORS.policy(default_cfg)) == VECTORS.OUTPUT_BODY.read_bytes()
+    assert "fastpath_edge_heartbeats" not in VECTORS.OUTPUT_BODY.read_text()
+    prereqs = VECTORS.fixture_settings(
+        fastpath_heartbeat_fields=True, fastpath_heartbeat_rules=True,
+        fastpath_full_record=True, fastpath_marked_settles=True,
+        fastpath_marked_heartbeats=True, fastpath_edge_heartbeats=False,
+    )
+    assert canonical_edge_policy_bytes(VECTORS.policy(prereqs)) == VECTORS.OUTPUT_BODY.read_bytes()
+
+
+def test_edge_heartbeats_published_with_and_without_answer_controls(key) -> None:
+    base = {
+        "fastpath_heartbeat_fields": True, "fastpath_heartbeat_rules": True,
+        "fastpath_full_record": True, "fastpath_marked_settles": True,
+        "fastpath_marked_heartbeats": True,
+        "fastpath_pilot_enabled": True, "fastpath_pilot_workspaces": "ws-1,ws-2",
+    }
+    off_settings = _settings(key, **base, fastpath_edge_heartbeats=False)
+    off_body = _publisher(off_settings, Clock(T0)).current().body
+    assert "fastpath_edge_heartbeats" not in json.loads(off_body)
+
+    shadow_settings = _settings(key, **base, fastpath_edge_heartbeats=True)
+    shadow_body = _publisher(shadow_settings, Clock(T0)).current().body
+    assert json.loads(shadow_body)["fastpath_edge_heartbeats"] == {}
+
+    answering_settings = _settings(
+        key, **base, fastpath_edge_heartbeats=True,
+        fastpath_edge_heartbeat_workspaces="ws-2,ws-1", fastpath_edge_heartbeat_percent=10,
+    )
+    answering_body = _publisher(answering_settings, Clock(T0)).current().body
+    assert json.loads(answering_body)["fastpath_edge_heartbeats"] == {
+        "answer_percent": 10,
+        "answer_workspaces": ["ws-1", "ws-2"],
+    }
+
+
+def test_edge_heartbeats_workspaces_are_published_in_order() -> None:
+    named = [f"ws-{n:02}" for n in range(20)]
+    settings = Settings(
+        _env_file=None, environment="test",
+        fastpath_heartbeat_fields=True, fastpath_heartbeat_rules=True,
+        fastpath_full_record=True, fastpath_marked_settles=True, fastpath_marked_heartbeats=True,
+        fastpath_pilot_enabled=True, fastpath_pilot_workspaces=",".join(named),
+        fastpath_edge_heartbeats=True, fastpath_edge_heartbeat_workspaces=",".join(reversed(named)),
+        fastpath_edge_heartbeat_percent=0,
+    )
+    published = publisher_module.edge_heartbeats(settings)
+    assert published["fastpath_edge_heartbeats"]["answer_workspaces"] == named

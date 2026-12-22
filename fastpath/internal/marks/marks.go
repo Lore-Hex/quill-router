@@ -43,6 +43,10 @@ const StepAnswers = 11
 // heartbeats (section 8).
 const StepHeartbeats = 12
 
+// StepHeartbeatAnswers is the number of the step where the edge answers
+// heartbeats (section 8).
+const StepHeartbeatAnswers = 14
+
 // Share is which of a hundred equal shares an id falls in at a step, from 0 to
 // 99. Each step has shares of its own, so that a step leaves as it was a
 // hundredth of what it would change, and not the hundredth that an earlier
