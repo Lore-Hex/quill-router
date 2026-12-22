@@ -156,7 +156,7 @@ _ACQUISITION_CLOUD_FIELDS = (
     "device_category",
     "reward_action",
     "cta", "position", "form", "destination_host", "unit", "underlying_kind", "grade",
-    "click_section", "click_kind", "destination_path",
+    "click_section", "click_kind", "click_element", "destination_path",
     "reward_placement",
     "observation_id",
     "site_domain",
