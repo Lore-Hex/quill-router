@@ -125,6 +125,8 @@ from trusted_router.content.token_index import token_index_context
 from trusted_router.content_handling import CONTENT_HANDLING_CLAIM, VENDOR_EXCLUSION_CLAIM
 from trusted_router.decision_model_page import decide_page_context
 from trusted_router.domains import canonical_public_url
+from trusted_router.encrypted_ai import Listing, app_profile_view
+from trusted_router.encrypted_ai import directory as app_directory
 from trusted_router.fortanix_launch import COMPARISON_MODEL_ID as LAUNCH_OFFER_BASE_MODEL_ID
 from trusted_router.fortanix_launch import MODEL_ID as LAUNCH_OFFER_MODEL_ID
 from trusted_router.fortanix_launch import (
@@ -346,6 +348,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/rankings",
     "/index",
     "/leaderboard",
+    "/leaderboard/ultrafast",
     "/leaderboard/video",
     "/status",
     "/security",
@@ -410,7 +413,10 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/pricing",
     "/api/reference",
     "/apps",
+    "/app-rankings",
+    "/app-rankings/models",
     "/encrypted-ai",
+    "/encrypted-ai/models",
     "/resources",
     "/customers/robot-robot-human",
     "/careers",
@@ -1018,7 +1024,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("Does abliterated DeepSeek connect directly to my SIEM or run security tools?",
              "The Maple route accepts text through Chat Completions; it does not advertise tool calling. Your application can supply selected, sanitized SIEM alerts or code excerpts and collect the response. Keep execution and approval in your own security workflow."),
             ("Which abliterated DeepSeek model is this?",
-             "The model ID is dealignai/deepseek-v4.1-flash-1017-uncensored. It is a third-party checkpoint by dealignai, distinct from stock DeepSeek and from the separately named Abliteration provider's models."),
+             "The model ID is benthecarman/deepseek-v4.1-flash-1214-uncensored. It is a third-party checkpoint by benthecarman, distinct from stock DeepSeek and from the separately named Abliteration provider's models."),
             ("Is abliterated DeepSeek the same as stock DeepSeek?",
              "No. The publisher describes a weight-level edit to refusal behavior, not a system-prompt wrapper. Evaluate the modified checkpoint separately for your own tasks; lower refusal rates do not prove better accuracy."),
             ("Which API features can I use?",
@@ -2636,14 +2642,40 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             "only, never prompts or keys."
         ),
     ),
+    "app-rankings": PublicPage(
+        template="public/encrypted_ai.html",
+        og_card="apps.png",
+        title="AI app rankings by token usage",
+        description=(
+            "Compare the most used AI apps across all privacy levels on TrustedRouter, "
+            "ranked by token volume over the last 24 hours, 7 days or 30 days."
+        ),
+    ),
+    "app-rankings/models": PublicPage(
+        template="public/encrypted_ai.html",
+        og_card="apps.png",
+        title="Top AI models by token usage",
+        description=(
+            "Discover the most used AI models on TrustedRouter across all privacy levels. "
+            "Compare model rankings by token volume over 24 hours, 7 days or 30 days."
+        ),
+    ),
     "encrypted-ai": PublicPage(
         template="public/encrypted_ai.html",
         og_card="apps.png",
-        title="Encrypted AI apps, ranked by tokens you can verify",
+        title="Encrypted AI apps by token usage",
         description=(
-            "The directory of encrypted AI apps: ranked weekly by tokens served on "
-            "confidential compute, with the attestation and receipts linked so anyone "
-            "can check. Self-attested apps and a watchlist of personal AI agents."
+            "Compare AI apps by encrypted token volume on Confidential and Trusted routes "
+            "over 24 hours, 7 days or 30 days. See the encrypted share for each app."
+        ),
+    ),
+    "encrypted-ai/models": PublicPage(
+        template="public/encrypted_ai.html",
+        og_card="apps.png",
+        title="Top AI models by encrypted token usage",
+        description=(
+            "Find the most used AI models on Confidential and Trusted routes. "
+            "Compare encrypted token volume rankings over the last 24 hours, 7 days or 30 days."
         ),
     ),
     "token-exchange": PublicPage(
@@ -3679,30 +3711,38 @@ def public_apps_html(settings: Settings, *, apps: dict[str, object]) -> str:
             wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
             apps=apps,
+            app_profiles=sorted(app_directory().profiles.values(), key=lambda item: item.name.casefold()),
         )
     )
 
 
 def public_encrypted_ai_html(settings: Settings, *, view: dict[str, object]) -> str:
-    """Render /encrypted-ai: the verified ranking joined to the curated tiers
-    (see trusted_router.encrypted_ai.directory_view)."""
-    page = PUBLIC_PAGES["encrypted-ai"]
-    return (
-        _env()
-        .get_template(page.template)
-        .render(
-            api_base_url=settings.api_base_url,
-            site_url=f"https://{settings.trusted_domain}/encrypted-ai",
-            title=f"{page.title} | TrustedRouter",
-            heading=page.title,
-            description=page.description,
-            og_image=_og_image_url(settings, page.og_card),
-            google_enabled=settings.google_oauth_enabled,
-            github_enabled=settings.github_oauth_enabled,
-            wallet_signin_href=settings.wallet_signin_href,
-            static_version=_static_version(settings),
-            view=view,
-        )
+    """Only the four ranking pages are canonical, not date or category filters."""
+    slug = str(view["base_path"]).lstrip("/") + ("/models" if view["models_only"] else "")
+    return _render_public_page(settings, PUBLIC_PAGES[slug], path=f"/{slug}", extra_context={"view": view})
+
+
+def public_app_profile_html(
+    settings: Settings, profile: Listing, snapshot: Mapping[str, Any] | None,
+) -> str:
+    view = app_profile_view(profile, snapshot)
+    description = profile.description
+    if len(description) < 120:
+        description += f" View the {profile.name} app profile and privacy information on TrustedRouter."
+    path = f"/apps/{profile.slug}"
+    return _render_public_page(
+        settings,
+        PublicPage(
+            template="public/app_profile.html", title=f"{profile.name} AI app profile",
+            description=seo_meta_description(description), og_card="apps.png",
+        ),
+        path=path,
+        extra_context={"view": view},
+        extra_json_ld=({
+            "@type": "SoftwareApplication", "name": profile.name,
+            "applicationCategory": view["category"], "description": profile.description,
+            "url": canonical_public_url(settings, path),
+        },),
     )
 
 
@@ -5592,6 +5632,34 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
     )
 
 
+def public_ultrafast_html(settings: Settings) -> str:
+    from trusted_router.synthetic.long_output import published_results
+
+    path = "/leaderboard/ultrafast"
+    url = f"https://{settings.trusted_domain}{path}"
+    description = (
+        "Compare long-output LLM speed across 20 model and provider routes. "
+        "Two streaming tests per route targeted 10,000 output tokens with a 15,000-token limit."
+    )
+    return _env().get_template("public/ultrafast.html").render(
+        api_base_url=settings.api_base_url, site_url=url,
+        title="Ultrafast LLM benchmark: 10K output tokens | TrustedRouter",
+        heading="Long-output LLM speed", description=description,
+        page_kind="ultrafast-leaderboard", rows=published_results(),
+        json_ld_blob=_json_ld_graph(
+            settings,
+            _breadcrumb_node(settings, (("Home", "/"), ("Leaderboard", "/leaderboard"), ("Long output", path))),
+            _dataset_node(
+                name="Ultrafast LLM benchmark, December 21, 2026",
+                url=url, description=description,
+                keywords=("LLM throughput", "time to first token", "long output", "tokens per second"),
+            ),
+        ),
+        google_enabled=settings.google_oauth_enabled, github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=settings.wallet_signin_href, static_version=_static_version(settings),
+    )
+
+
 def public_video_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> str:
     return (
         _env()
@@ -6687,6 +6755,7 @@ def sitemap_core_xml(settings: Settings) -> str:
         doc_paths.extend(("/docs/pool", "/docs/pool/providers"))
     for path in dict.fromkeys((*SEO_CORE_PATHS, *doc_paths)):
         paths.append((path, "daily" if path in {"/models", "/providers"} else "weekly", "0.9"))
+    paths.extend((f"/apps/{slug}", "weekly", "0.7") for slug in app_directory().profiles)
     lastmods = {"/openrouter-alternative": OPENROUTER_ALTERNATIVES_UPDATED_ON}
     lastmods.update((comparison.href, COMPETITOR_COMPARISONS_VERIFIED_ON) for comparison in COMPETITOR_COMPARISONS)
     for post in published_posts():
@@ -6940,6 +7009,7 @@ def llms_txt(settings: Settings) -> str:
         *_llms_make_one_call(domain),
         *_llms_facts(settings),
         *_llms_fit(domain),
+        *_llms_models_by_task(domain),
         *_llms_agent_cost_guides(domain),
         *_llms_common_objections(domain),
         "## Primary Links",
@@ -6979,8 +7049,8 @@ def llms_txt(settings: Settings) -> str:
         f"- [Synth guide](https://{domain}/docs/synth)",
         f"- [Responses web search](https://{domain}/docs/web-search)",
         f"- [context.dev search](https://{domain}/docs/web-search#context-dev)",
-        f"- [Nimbleway search](https://{domain}/docs/web-search#nimbleway)",
-        f"- [WebRouter by Nimbleway](https://{domain}/docs/web-search#webrouter)",
+        f"- [Nimble Search Lite](https://{domain}/docs/web-search#nimble)",
+        f"- [WebRouter by Nimble](https://{domain}/docs/web-search#webrouter)",
         f"- [Prompt caching](https://{domain}/docs/prompt-caching)",
         f"- [Performance routing](https://{domain}/docs/performance-routing)",
         f"- [API key spend controls](https://{domain}/docs/spend-controls)",
@@ -7015,6 +7085,7 @@ def llms_txt(settings: Settings) -> str:
         "- Responses: POST /v1/responses",
         "- Video generation: POST /v1/videos, GET /v1/videos/{job_id}, GET /v1/videos/{job_id}/content",
         "- Models: GET /v1/models",
+        LLMS_CONTENT_LENGTH,
         LLMS_CHECK_A_KEY,
         "- Providers: GET /v1/providers",
         "- Advisor primitive: use model trustedrouter/advisor only with explicit worker_models and advisor_models.",
@@ -7111,6 +7182,14 @@ def llms_txt(settings: Settings) -> str:
 # is published separately.
 QUILL_ROUTER_SOURCE_URL = "https://github.com/Lore-Hex/quill-router"
 QUILL_CLOUD_PROXY_SOURCE_URL = "https://github.com/Lore-Hex/quill-cloud-proxy"
+
+# Proxies that stream request bodies through send them chunked, which the
+# attested gateway refuses before it checks the key.
+LLMS_CONTENT_LENGTH = (
+    "- Request bodies: send Content-Length. The API host rejects Transfer-Encoding: chunked "
+    "request bodies with 400 unsupported_transfer_encoding, so a proxy that streams the body "
+    "through must buffer it first. Streaming responses are not affected."
+)
 
 # Integrations that validated a key by listing models accepted bad keys,
 # because the catalog is public.
@@ -7213,6 +7292,40 @@ def _llms_fit(domain: str) -> list[str]:
     ]
 
 
+def _llms_models_by_task(domain: str) -> list[str]:
+    """Route a "which model for X?" question to our pages and real catalog fields.
+
+    Filters are linked on the site host: the API host's gateway applies only
+    output_modalities and returns every row for the others.
+    """
+    models = f"https://{domain}/v1/models"
+    blog = f"https://{domain}/blog"
+    return [
+        "## Choose a model by task",
+        "- The catalog has no per-task quality tag. Use its fields to rule models out, then "
+        f"[test the rest on your own tasks](https://{domain}/docs/evals). [Choose](https://{domain}/choose) "
+        f"compares intelligence, price and speed, [Benchmarks](https://{domain}/benchmarks) links published "
+        f"scores, and the [model-advisor skill](https://{domain}/docs/agent-setup#codex-skill) gives an agent "
+        "a selection procedure.",
+        f"- Send the filters below to `{models}`. The API host, api.{domain}, applies only `output_modalities` and "
+        "ignores the other filters.",
+        f"- Coding: [how to compare coding models](https://{domain}/best-llm-for-coding). "
+        f"[Filter by tool calling]({models}?supported_parameters=tools); use "
+        "`supported_parameters=tools,response_format` to require both.",
+        "- Security work: no catalog field marks a model as suited to it. For a stock model, see "
+        f"[how to compare models on a security review]({blog}/claude-blocked-cybersecurity-alternatives) and "
+        f"[refusal counts from June 2026]({blog}/the-models-that-say-no) (30 questions, 10 on cybersecurity). "
+        f"For a modified model, see [uncensored models](https://{domain}/uncensored-ai-models).",
+        "- Long context: there is no filter, so compare `context_length` and skip rows where it is null. Check `pricing.tiers`, present "
+        f"when [long prompts cost more](https://{domain}/docs#model-capabilities).",
+        "- Vision: there is no input filter. Keep rows whose `architecture.input_modalities` includes `image`.",
+        "- Other output types: `output_modalities` takes `image`, `video`, `speech`, `transcription` or "
+        f"`embeddings`, for example [image models]({models}?output_modalities=image).",
+        f"- Open weights: [filter by open weights]({models}?open_weights=true), or read `trustedrouter.open_weights`.",
+        "",
+    ]
+
+
 def _llms_agent_cost_guides(domain: str) -> list[str]:
     return [
         "## Agent setup and gateway costs",
@@ -7245,7 +7358,9 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         f"- [Upfront reservation and 402 errors](https://{domain}/docs#upfront-reservation): "
         "each request holds credit for its estimated input plus its output-token "
         "limit (up to 16,384 tokens) before it runs and releases the unused part afterwards. An agent that "
-        "sends a large max_tokens on a low balance gets 402; lower the limit or add credits.",
+        "sends a large max_tokens on a low balance gets 402; lower the limit or add credits. "
+        f"Check the balance first with GET https://{domain}/v1/credits/summary; the limit fields on "
+        "GET /v1/key are the key's own spend limits, not the balance.",
         "",
     ]
 
@@ -7337,6 +7452,7 @@ def docs_llms_txt(settings: Settings) -> str:
             *_llms_make_one_call(domain),
             *_llms_facts(settings),
             *_llms_fit(domain),
+            *_llms_models_by_task(domain),
             *_llms_agent_cost_guides(domain),
             *_llms_common_objections(domain),
             f"- Bring your own key (BYOK): https://{domain}/docs/byok",
@@ -7360,8 +7476,8 @@ def docs_llms_txt(settings: Settings) -> str:
             f"- Synth guide: https://{domain}/docs/synth",
             f"- Responses web search: https://{domain}/docs/web-search",
             f"- context.dev search: https://{domain}/docs/web-search#context-dev",
-            f"- Nimbleway search: https://{domain}/docs/web-search#nimbleway",
-            f"- WebRouter by Nimbleway: https://{domain}/docs/web-search#webrouter",
+            f"- Nimble Search Lite: https://{domain}/docs/web-search#nimble",
+            f"- WebRouter by Nimble: https://{domain}/docs/web-search#webrouter",
             f"- Prompt caching: https://{domain}/docs/prompt-caching",
             f"- Performance routing: https://{domain}/docs/performance-routing",
             f"- API key spend controls: https://{domain}/docs/spend-controls",
@@ -7383,6 +7499,7 @@ def docs_llms_txt(settings: Settings) -> str:
             f"- OpenAI compatible LLM API: https://{domain}/openai-compatible-llm-api",
             f"- Free LLM API key: https://{domain}/free-llm-api",
             f"- Lowest TTFT by model and provider: https://{domain}/ultra-low-latency-llm-api",
+            f"- Long-output speed benchmark: https://{domain}/leaderboard/ultrafast",
             f"- Latency benchmarks: https://{domain}/llm-provider-latency-benchmarks",
             f"- Blog: https://{domain}/blog",
             f"- Migrate from OpenRouter: https://{domain}/docs/migrate-from-openrouter",
@@ -7408,6 +7525,7 @@ def docs_llms_txt(settings: Settings) -> str:
                 f"Fetch {PUBLIC_MODELS_URL} before recommending a current model. "
                 "This compact document is not an exhaustive model list."
             ),
+            LLMS_CONTENT_LENGTH.removeprefix("- "),
             LLMS_CHECK_A_KEY.removeprefix("- "),
             (
                 "Fixed ordered routing pools: trustedrouter/frontier, trustedrouter/advanced, "
@@ -7474,6 +7592,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         *_llms_make_one_call(domain),
         *_llms_facts(settings),
         *_llms_fit(domain),
+        *_llms_models_by_task(domain),
         *_llms_agent_cost_guides(domain),
         *_llms_common_objections(domain),
         "## What it offers",
@@ -7487,6 +7606,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         f"- Homepage: https://{domain}/",
         "- API base: https://api.trustedrouter.com/v1",
         f"- Live model catalog (public, no API key): {PUBLIC_MODELS_URL}",
+        LLMS_CONTENT_LENGTH,
         LLMS_CHECK_A_KEY,
         f"- AI gateway comparison directory: https://{domain}/compare",
         "- EU regional API base: https://api-europe-west4.quillrouter.com/v1",
@@ -7516,8 +7636,8 @@ def docs_llms_full_txt(settings: Settings) -> str:
         f"- Synth guide: https://{domain}/docs/synth",
         f"- Responses web search: https://{domain}/docs/web-search",
         f"- context.dev search: https://{domain}/docs/web-search#context-dev",
-        f"- Nimbleway search: https://{domain}/docs/web-search#nimbleway",
-        f"- WebRouter by Nimbleway: https://{domain}/docs/web-search#webrouter",
+        f"- Nimble Search Lite: https://{domain}/docs/web-search#nimble",
+        f"- WebRouter by Nimble: https://{domain}/docs/web-search#webrouter",
         f"- Prompt caching: https://{domain}/docs/prompt-caching",
         f"- Performance routing: https://{domain}/docs/performance-routing",
         f"- API key spend controls: https://{domain}/docs/spend-controls",

@@ -97,6 +97,20 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     routes = sorted([path, sorted(getattr(route, "methods", []) or []),
                      getattr(getattr(route, "endpoint", None), "__qualname__", "")]
                     for path, route in effective_routes(app))
+    # The original /encrypted-ai remains in the frozen baseline. Pin the four
+    # new GET/HEAD routes and their slash aliases to public surfaces only.
+    for path, handler in (
+        ("/apps/{slug}", "app_profile"),
+        ("/app-rankings", "app_rankings"),
+        ("/app-rankings/models", "app_rankings"),
+        ("/encrypted-ai/models", "app_rankings"),
+    ):
+        for suffix in ("", "/"):
+            entry = [path + suffix, ["GET", "HEAD"], f"register_public_routes.<locals>.{handler}"]
+            published = evidence_surface in {"combined", "public", "observer"}
+            assert routes.count(entry) == int(published)
+            if published:
+                routes.remove(entry)
     # Pin both latency ranking paths to the public surfaces only.
     for path in ("/ultra-low-latency-llm-api", "/ultra-low-latency-llm-api/"):
         ranking = [path, ["GET", "HEAD"], "register_public_routes.<locals>.seo_ultra_low_latency"]
@@ -112,6 +126,12 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
         assert routes.count(directory) == int(published)
         if published:
             routes.remove(directory)
+    for path in ("/leaderboard/ultrafast", "/leaderboard/ultrafast/"):
+        benchmark = [path, ["GET", "HEAD"], "register_public_routes.<locals>.ultrafast_page"]
+        published = evidence_surface in {"combined", "public", "observer"}
+        assert routes.count(benchmark) == int(published)
+        if published:
+            routes.remove(benchmark)
     # Pin these two public-document redirects to the observer only; all
     # remaining routes must still match the complete frozen inventory.
     for path in ("/openapi.json", "/bedrock-group-buy"):

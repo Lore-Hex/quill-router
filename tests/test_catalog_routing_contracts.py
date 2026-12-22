@@ -1338,6 +1338,9 @@ _OPEN_WEIGHT_BADGE_IDS = [
     "moonshotai/kimi-k2.6",
     "moonshotai/kimi-k3",
     "google/gemma-4-31b-it",
+    "amazon/ergo",
+    "coralbricks/amazon-ergo-1.0",
+    "coralbricks/amazon-ergo-1.0-value",
     PROMETHEUS_MODEL_ID,
     PROMETHEUS_1_0_MODEL_ID,
     PROMETHEUS_2_0_MODEL_ID,
@@ -1384,6 +1387,15 @@ def test_open_weights_badge_is_recursive_for_combo_models() -> None:
             expected = model_id in _OPEN_WEIGHT_BADGE_IDS
         assert model_open_weights(model) is expected, model_id
         assert model_to_openrouter_shape(model)["trustedrouter"]["open_weights"] is expected
+
+
+def test_ergo_badge_does_not_reach_other_amazon_models() -> None:
+    # Only the published Ergo 1.0 checkpoint is open. A later Ergo, or a Nova
+    # model, needs its own evidence before it carries the badge.
+    template = MODELS[_cataloged_model_ids(_OPEN_WEIGHT_BADGE_IDS)[0]]
+    assert model_open_weights(replace(template, id="amazon/ergo"))
+    for model_id in ("amazon/ergo-2.0", "amazon/nova-pro-v1"):
+        assert not model_open_weights(replace(template, id=model_id)), model_id
 
 
 def test_advisor_combo_models_are_cataloged_with_concrete_candidates() -> None:

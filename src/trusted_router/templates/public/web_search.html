@@ -64,25 +64,25 @@ print(response.output_text)</code></pre>
   </div>
 </section>
 
-<section style="margin-top:48px" aria-label="Nimbleway search pricing">
-  <h2 id="nimbleway" style="scroll-margin-top:16px">Choose Nimbleway</h2>
+<section id="nimbleway" style="margin-top:48px;scroll-margin-top:16px" aria-label="Nimble Search Lite pricing">
+  <h2 id="nimble" style="scroll-margin-top:16px">Choose Nimble Search Lite</h2>
   <p>For links and snippets from Nimble Search Lite, use this tool in Chat Completions or Responses on the Google Cloud gateway at <code style="overflow-wrap:anywhere">https://api.trustedrouter.com/v1</code>:</p>
   <pre><code>{
   "type": "web_search",
-  "engine": "nimbleway"
+  "engine": "nimble"
 }</code></pre>
   <p>Each successful search costs <strong>$0.001161</strong>, plus model usage. Set <code>max_tool_calls</code> to 1 on the request to limit it to one search. Check <code>web_search_engine</code> and <code>web_search_cost_microdollars</code> in provider usage.</p>
-  <p>For <code>openrouter:web_search</code>, put <code>engine</code> inside <code>parameters</code> and leave <code>mode</code> at <code>auto</code>. Domain filters accept up to 50 domains. Full-page extraction is off. If Nimbleway is unavailable, the request fails without switching engines. Omit <code>engine</code> to use Exa.</p>
+  <p>For <code>openrouter:web_search</code>, put <code>engine</code> inside <code>parameters</code> and leave <code>mode</code> at <code>auto</code>. Domain filters accept up to 50 domains. Full-page extraction is off. If Nimble is unavailable, the request fails without switching engines. Omit <code>engine</code> to use Exa.</p>
 </section>
 
 <section style="margin-top:48px" aria-label="WebRouter search pricing">
   <h2 id="webrouter" style="scroll-margin-top:16px">Choose WebRouter</h2>
-  <p>Use <a href="https://docs.nimbleway.com/nimble-sdk/web-router/search">Nimbleway WebRouter</a> to let Nimble choose the search provider. Add this tool to Chat Completions or Responses at <code style="overflow-wrap:anywhere">https://api.trustedrouter.com/v1</code> on Google Cloud:</p>
+  <p><a href="https://docs.nimbleway.com/nimble-sdk/web-router/search">WebRouter by Nimble</a> chooses the search provider for you. Add this tool to Chat Completions or Responses at <code style="overflow-wrap:anywhere">https://api.trustedrouter.com/v1</code> on Google Cloud:</p>
   <pre><code>{
   "type": "web_search",
   "engine": "webrouter"
 }</code></pre>
-  <p><strong>$0 per search.</strong> You pay only for model usage. WebRouter returns links and snippets. Nimble uses its own credentials and may try another provider if the first fails or finds nothing. No search API key is needed. Direct <a href="#nimbleway">Nimble Search Lite</a> is a separate, paid engine.</p>
+  <p><strong>$0 per search.</strong> You pay only for model usage. WebRouter returns links and snippets. Nimble uses its own credentials and may try another provider if the first fails or finds nothing. No search API key is needed. Direct <a href="#nimble">Nimble Search Lite</a> is a separate, paid engine.</p>
   <p>Our agreement with Nimble covers zero data retention (ZDR) for WebRouter, including downstream search providers and retries. For ZDR, use <code>trustedrouter/zdr</code> or set <code>provider.zdr</code> to <code>true</code> and explicitly select <code>webrouter</code>. Omitting the engine selects Exa, which is blocked on ZDR routes.</p>
   <p>Set <code>max_tool_calls</code> to 1 to limit the request to one search. In provider usage, <code>web_search_providers</code> lists <code>nimble_selection</code> for each managed search, and <code>web_search_cost_microdollars</code> is 0.</p>
 </section>
@@ -150,7 +150,7 @@ print(response.output_text)</code></pre>
     <h2>Search is an explicit external disclosure.</h2>
   </div>
   <div>
-    <p>The model can derive search queries from your prompt. Exa receives those queries when selected; context.dev or Nimbleway receives them when you select that engine instead. The selected engine also receives configured filters and returns results to the enclave. No search engine receives the original request body directly, but generated queries can contain prompt-derived information. context.dev's standard policy permits retention and use for model training; this integration does not claim ZDR.</p>
+    <p>The model can derive search queries from your prompt. Exa receives those queries when selected; context.dev or Nimble receives them when you select that engine instead. The selected engine also receives configured filters and returns results to the enclave. No search engine receives the original request body directly, but generated queries can contain prompt-derived information. context.dev's standard policy permits retention and use for model training; this integration does not claim ZDR.</p>
     <p>Only explicitly selected <a href="#webrouter">WebRouter</a> is available on ZDR routes. Hosted search remains blocked on Verified (<code>trustedrouter/e2e</code> or <code>trustedrouter/confidential</code>), Trusted, Green and <code>trustedrouter/eu</code> routes. Do not attach <code>web_search</code> to sensitive requests unless this disclosure is acceptable.</p>
     <p><a class="btn" href="/legal/subprocessors">Review subprocessors</a> <a class="btn ghost" href="https://trust.trustedrouter.com">Verify the gateway</a></p>
   </div>
@@ -162,7 +162,7 @@ print(response.output_text)</code></pre>
 <script nonce="{{ csp_nonce() }}">
 (() => {
   const fragment = location.hash;
-  if (!["#context-dev", "#nimbleway", "#webrouter"].includes(fragment)) return;
+  if (!["#context-dev", "#nimble", "#nimbleway", "#webrouter"].includes(fragment)) return;
   let interrupted = false;
   const stop = () => { interrupted = true; };
   const events = ["wheel", "pointerdown", "keydown", "touchstart"];

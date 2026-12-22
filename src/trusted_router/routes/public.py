@@ -75,6 +75,7 @@ from trusted_router.dashboard import (
     pool_providers_html,
     procurement_json,
     public_about_html,
+    public_app_profile_html,
     public_apps_html,
     public_baa_html,
     public_benchmark_report_html,
@@ -115,6 +116,7 @@ from trusted_router.dashboard import (
     public_subprocessors_html,
     public_support_html,
     public_terms_html,
+    public_ultrafast_html,
     public_video_leaderboard_html,
     robots_txt,
     sitemap_comparisons_xml,
@@ -136,6 +138,7 @@ from trusted_router.domains import (
     status_hostname_for_domain,
     subdomain_signin_origin,
 )
+from trusted_router.encrypted_ai import directory as app_directory
 from trusted_router.encrypted_ai import directory_view
 from trusted_router.exchange_analytics import ExchangeEvent, accept_event
 from trusted_router.marketing_experiments import (
@@ -2068,9 +2071,35 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def apps() -> str:
         return public_apps_html(settings, apps=_apps_snapshot(settings))
 
+    @public_html_route("/apps/{slug}")
+    def app_profile(request: Request, slug: str) -> Response:
+        profile = app_directory().profiles.get(slug)
+        if profile is None:
+            return HTMLResponse(public_not_found_html(settings, request.url.path), status_code=404)
+        snapshot = (
+            _encrypted_ai_snapshot(settings) if profile.tier == "observed" or profile.confirmed else None
+        )
+        return HTMLResponse(public_app_profile_html(settings, profile, snapshot))
+
     @public_html_route("/encrypted-ai")
-    def encrypted_ai() -> str:
-        return public_encrypted_ai_html(settings, view=directory_view(_encrypted_ai_snapshot(settings)))
+    def encrypted_ai(request: Request) -> str:
+        return app_rankings(request)
+
+    @public_html_route("/encrypted-ai/models")
+    @public_html_route("/app-rankings")
+    @public_html_route("/app-rankings/models")
+    def app_rankings(request: Request) -> str:
+        path = request.url.path.rstrip("/")
+        return public_encrypted_ai_html(
+            settings,
+            view=directory_view(
+                _encrypted_ai_snapshot(settings),
+                all_privacy=path.startswith("/app-rankings"),
+                models_only=path.endswith("/models"),
+                window_name=request.query_params.get("window"),
+                category_filter=request.query_params.get("category"),
+            ),
+        )
 
     @public_html_route("/resources")
     def resources() -> str:
@@ -2501,6 +2530,18 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             build=lambda: public_leaderboard_html(
                 settings, _leaderboard_snapshot(settings, window=window)
             ).encode(),
+        )
+
+    @public_html_route("/leaderboard/ultrafast")
+    async def ultrafast_page(background_tasks: BackgroundTasks) -> Response:
+        return await _cached_public_response(
+            settings,
+            key="leaderboard:ultrafast:page",
+            media_type="text/html",
+            ttl_seconds=LEADERBOARD_RESPONSE_CACHE_SECONDS,
+            stale_seconds=LEADERBOARD_RESPONSE_STALE_SECONDS,
+            background_tasks=background_tasks,
+            build=lambda: public_ultrafast_html(settings).encode(),
         )
 
     @public_html_route("/leaderboard/video")

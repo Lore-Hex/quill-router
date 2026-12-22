@@ -704,7 +704,43 @@ locals {
   #   The way back for this step alone, with TR_FASTPATH_HEARTBEAT_RULES off in
   #   every region first, is 811386743, which takes the flag that the unit of
   #   19 and 20 passes and whose digests stay below.
-  fastpath_release        = "0be5c34b0694e9f03472729c422c01907bbc19e0"
+  # f2d71bb2e (#3744, #3748, #3751, #3758, #3759, and main's other changes
+  #   under fastpath/ since 0be5c34b0): steps 10 and 12 of that design, both
+  #   switched off. What it adds on a node:
+  #   - the edge takes POST /internal/gateway/settle and passes it on to Python.
+  #     With fastpath_edge_settles in the signed edge policy it also prices a
+  #     marked async-v1 settle beside Python and compares the two, and with
+  #     that member's answer lists it answers some itself. Nothing sends a settle to
+  #     the edge until the settle route is applied
+  #     (docs/runbooks/fastpath-deploy.md, "Raising the settle route weight"),
+  #     and the routers publish the member only once TR_FASTPATH_EDGE_SETTLES
+  #     is true, which waits for this release on every node: an older node
+  #     refuses a policy with a member it does not know. Without them the
+  #     settle worker still runs, with nothing to count, and its last counts
+  #     are written at a stop;
+  #   - the policy may name second marks (fastpath_heartbeat_mark_workspaces,
+  #     fastpath_heartbeat_mark_percent), which the publisher leaves out while
+  #     they are empty, as they are. A settle to the front door can name its
+  #     endpoint for a second-marked stream, which an older front door
+  #     refuses;
+  #   - Stopping is 25 s, past the settle route's 24 s timeout, and FailStop
+  #     40 s, not 30; the unit of 19 and 20 waits longer than both;
+  #   - unswitched, from main: a request that names stealth/red-dolphin, the
+  #     old name of stealth/eliza-quark (#3714), among its models passes to
+  #     Python, as one with any other old name does, and the Azure Claude 5.6
+  #     models' billing snapshots exclude cache (#3769); neither model is in
+  #     the Azure manifest today.
+  #   No flag, permission, startup attribute or table is new. The nodes, one at
+  #   a time with the other serving, then the load generator ("Taking a pinned
+  #   release"). The way back is 0be5c34b0, in the same order, while no settle
+  #   route is applied, no router has published any of the three new members
+  #   and nobody was given a second mark. Once anybody was, the routers mark
+  #   too, whatever the policies say, so the way back for the second mark is
+  #   that of docs/design/fast-admission-terminals.md, section 4.1 ("To roll
+  #   back past a reader"): both of its settings empty in every region, the
+  #   policies that marked run out, the lease census past them, and no
+  #   second-marked row open, before any node goes back.
+  fastpath_release        = "f2d71bb2ebbb543d48e5eb366ed6f65e5112b6cf"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -722,6 +758,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "f2d71bb2ebbb543d48e5eb366ed6f65e5112b6cf" = {
+      fastpath   = "0c8f69c0b9e5d9d25bd369bd4e60dd90965b72c61165ea8b6cb9e7d58941a8a6"
+      sha256sums = "0cfd7f128e730658959291849e548a28c4b95a855c8b9409dea12547ac2a4097"
+    }
     "0be5c34b0694e9f03472729c422c01907bbc19e0" = {
       fastpath   = "32026627cd3fa59df0daea72fd8bd86f6c5dc1220c7946b0306abca1fd394dfc"
       sha256sums = "84532cd52be73097e10873f50932e5f528dcd245e68fe648d09e2587d62ec4a3"
@@ -1349,12 +1389,11 @@ resource "google_compute_instance" "fastpath_node" {
   # fleet value's place. Only a node from 17 on runs the script that reads
   # the attribute, so only such a node carries one, and the decide path must
   # be on (tests/test_fastpath_edge_decide_cache_wait.py). Every entry names
-  # cache_wait, so the entries share one shape. 17, removed since, carried
-  # 100ms first, the canary of docs/runbooks/fastpath-deploy.md, "The decide
-  # cache's wait" step 2, read beside 18 for an hour (step 3); 18 carries it
-  # since.
+  # cache_wait, so the entries share one shape. 17 carried 100ms first, the
+  # canary of docs/runbooks/fastpath-deploy.md, "The decide cache's wait"
+  # step 2, read beside 18 for an hour (step 3); both are removed since, and
+  # 19 and 20 serve in their places with the same value.
   for_each = {
-    "tr-fastpath-18" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-19" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
     "tr-fastpath-20" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
   }

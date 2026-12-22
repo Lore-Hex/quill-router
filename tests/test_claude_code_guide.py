@@ -7,6 +7,7 @@ import shlex
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from html.parser import HTMLParser
 
 import pytest
 from bs4 import BeautifulSoup
@@ -257,6 +258,41 @@ def test_context_reuses_revision_and_expires(client: TestClient, monkeypatch: py
     now = deadline
     assert not page(client).select("#models table, [data-session-model], pre[data-example='curl']")
     assert guides._claude_code_context.cache_info().misses == 3
+
+
+class _TagBalance(HTMLParser):
+    """Fail on a closing tag that does not match the innermost open tracked tag."""
+
+    TRACKED = {"section", "div", "p", "ul", "li", "code", "h2", "h3"}
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.open: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self.TRACKED:
+            self.open.append(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self.TRACKED:
+            assert self.open and self.open[-1] == tag, f"</{tag}> at {self.getpos()} closes {self.open[-3:]}"
+            self.open.pop()
+
+
+def test_beta_header_note(client: TestClient) -> None:
+    note, = page(client).select("#limits > p#anthropic-beta")
+    text = note.get_text(" ", strip=True)
+    assert "Claude Code's ordinary calls work without it" in text
+    assert "does not forward the anthropic-beta header" in text
+    assert "leave beta-only fields out of the request body" in text
+    assert "thinking.block_binding" in text and "Extra inputs are not permitted" in text
+    setup = BeautifulSoup(client.get("/docs/agent-setup").text, "html.parser")
+    link, = setup.select(f'a[href="{PATH}#anthropic-beta"]')
+    assert "does not forward the anthropic-beta header" in link.find_parent("p").get_text(" ", strip=True)
+    for path in (PATH, "/docs/agent-setup"):
+        balance = _TagBalance()
+        balance.feed(client.get(path).text)
+        assert balance.open == [], path
 
 
 def test_copy_and_links(client: TestClient) -> None:
