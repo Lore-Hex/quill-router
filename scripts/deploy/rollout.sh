@@ -914,6 +914,20 @@ ENV_VARS=(
   # a reap: the release before it drops them, and any older one refuses the
   # heartbeat. Way back: revert #3592 and deploy, before any node goes back.
   "TR_FASTPATH_HEARTBEAT_FIELDS=true"
+  # Step 9 of docs/design/fast-admission-terminals.md: a leased stream's
+  # heartbeat asks its owner what it holds (Tell), and a heartbeat the row
+  # refused by one of the owner's rules is put to the owner to judge and not
+  # keep (Check), so the two can be compared (docs/runbooks/fastpath-deploy.md,
+  # "Comparing the owner's heartbeat rules with the row's"). An accepted
+  # heartbeat is answered as before; a Check is one more call to the owner,
+  # so the refusal it follows can wait up to the call's whole budget
+  # (fastpath_front_door_timeout_seconds, 1.5 s). It needs
+  # TR_FASTPATH_HEARTBEAT_FIELDS above. On once every node and the load
+  # generator run 0be5c34b0 (#3717) or later, which take both members: an older
+  # node refuses them. Way back: false here and in
+  # tests/test_fastpath_streams_cohort.py together, deployed in every region,
+  # before any node goes back below 0be5c34b0.
+  "TR_FASTPATH_HEARTBEAT_RULES=true"
   # A leased settle sends its full record and where it came from, which the
   # record comparer holds to the rows Python writes (step 7 of
   # docs/design/fast-admission-terminals.md, section 8). It settles as it did:

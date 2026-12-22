@@ -330,6 +330,18 @@ def test_the_heartbeat_rules_setting_is_off_by_default_and_requires_heartbeat_fi
     assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_heartbeat_rules is True  # type: ignore[call-arg]
 
 
+def test_the_heartbeat_rules_setting_is_a_literal_on_in_rollout_beside_the_fields() -> None:
+    # Step 9's switch, on since every node takes Tell and Check. A literal, so no
+    # revision inherits it, and once, beside the fields it needs.
+    lines = [line for line in (ROOT / "scripts" / "deploy" / "rollout.sh").read_text().splitlines()
+             if not line.lstrip().startswith("#")]
+    script = "\n".join(lines)
+    assert re.findall(r"TR_FASTPATH_HEARTBEAT_RULES[^\n]*", script, re.I) == ['TR_FASTPATH_HEARTBEAT_RULES=true"']
+    assert re.findall(r'"TR_FASTPATH_HEARTBEAT_FIELDS=[^"]*"', script) == ['"TR_FASTPATH_HEARTBEAT_FIELDS=true"']
+    [array] = re.findall(r"^ENV_VARS=\(\n(.*?)^\)$", "\n".join(lines), re.M | re.S)
+    assert '  "TR_FASTPATH_HEARTBEAT_RULES=true"' in array.splitlines()
+
+
 def test_the_admission_passes_a_ceiling_only_when_there_is_one(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = _pilot(fastpath_pilot_streams=True, reap_snapshot_booking_enabled=True)
     with_ceiling = _admission(monkeypatch, settings, stage_d_reason="ok", heartbeat_declared=True,
