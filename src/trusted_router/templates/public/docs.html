@@ -363,9 +363,9 @@ HTTP 200
   </ul>
   <p id="check-balance">To check the balance before a run, call <code>GET {{ control_plane_api_base_url }}/credits/summary</code> with your API key. <code>remaining</code> is what the workspace can spend now, in US dollars, after current holds. The inference host does not serve this path. See <a href="#key-management">key management</a> for the scope a restricted key needs.</p>
   <pre><code>curl {{ control_plane_api_base_url }}/credits/summary \
-  -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY"
-
-{"data": {"remaining_microdollars": 4250000, "remaining": "4.25"}}</code></pre>
+  -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY"</code></pre>
+  <p>The response:</p>
+  <pre><code>{"data": {"remaining_microdollars": 4250000, "remaining": "4.25"}}</code></pre>
   <p>The <code>limit</code> fields on <code>GET /v1/key</code> are the key's own spend limits, not the balance. <code>limit_remaining: null</code> means the key has no total spend limit. It does not mean the balance is unlimited.</p>
 </section>
 

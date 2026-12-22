@@ -36,9 +36,10 @@ def test_docs_explain_how_to_check_the_balance(client: TestClient, user_headers:
     page = BeautifulSoup(client.get("/docs").text, "html.parser")
     note, = page.select("#billing-usage p#check-balance")
     assert "GET https://trustedrouter.com/v1/credits/summary" in note.get_text()
-    example = note.find_next_sibling("pre").get_text()
-    assert "curl https://trustedrouter.com/v1/credits/summary" in example
-    documented = json.loads(example[example.index("{"):])
+    command, response = (pre.get_text() for pre in note.find_next_siblings("pre", limit=2))
+    assert "curl https://trustedrouter.com/v1/credits/summary" in command
+    documented = json.loads(response)
+    assert page.select_one("#key-management")
 
     # An ordinary key with no limits: no cap to report, but a balance to read.
     created = client.post("/v1/keys", headers=user_headers, json={"name": "balance"})
