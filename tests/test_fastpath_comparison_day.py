@@ -1225,9 +1225,12 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
             "than the hour's end, which the request logs also leave out) less its `arrived` in its first such line "
             "at or after the step was applied") in flat_step5
     assert ("no process's `differs` in its `fastpath edge settles total:` lines grew from its last line before the "
-            "apply (zero for a process that started after it) to its first line at least five minutes after the "
+            "apply (zero for a process with no line before it) to its first line at least five minutes after the "
             "hour's end, or to its `last=1` line if it stopped before then") in flat_step5
-    assert "A process that stopped within the step for anything but a roll or replacement made by hand holds" in flat_step5
+    assert ("A process that stopped within the step without a `last=1` line, or for anything but a roll or "
+            "replacement made by hand, leaves differences that cannot be read: once why it stopped is known, the "
+            "step starts again, read as if it had been applied at the start of the next hour, its hours, count and "
+            "baselines included.") in flat_step5
     assert "this gate is read no sooner than five minutes after the hour's end" in flat_step5
     assert "The count is a sum over the nodes' processes (`process=` in their" in flat_step5
     assert "A totals object with no `arrived` counts zero" in flat_step5

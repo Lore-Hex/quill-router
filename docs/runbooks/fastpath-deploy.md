@@ -857,14 +857,16 @@ the hour.
   are read each hour.
 - The comparison: no `fastpath.settle_differs` line on either node, and no
   process's `differs` in its `fastpath edge settles total:` lines grew from
-  its last line before the apply (zero for a process that started after it)
-  to its first line at least five minutes after the hour's end, or to its
-  `last=1` line if it stopped before then. A difference is counted when its
-  comparison ends, but its own line can wait four minutes for its retries
-  (`fastpath/internal/edge/settle_compare.go`), so this gate is read no
-  sooner than five minutes after the hour's end. A process that stopped
-  within the step for anything but a roll or replacement made by hand holds
-  the step until why is known.
+  its last line before the apply (zero for a process with no line before
+  it) to its first line at least five minutes after the hour's end, or to
+  its `last=1` line if it stopped before then. A difference is counted when
+  its comparison ends, but its own line can wait four minutes for its
+  retries (`fastpath/internal/edge/settle_compare.go`), so this gate is read
+  no sooner than five minutes after the hour's end. A process that stopped
+  within the step without a `last=1` line, or for anything but a roll or
+  replacement made by hand, leaves differences that cannot be read: once why
+  it stopped is known, the step starts again, read as if it had been applied
+  at the start of the next hour, its hours, count and baselines included.
 
 The comparison's counted day is a day at `100`, since a settle that does not
 pass the edge is not compared. It is read no sooner than ten minutes after its
