@@ -1090,11 +1090,11 @@
   },
   "wandb": {
     "card_version": 2,
-    "model_count": 24,
+    "model_count": 22,
     "name": "CoreWeave",
     "page_slug": "coreweave",
     "privacy": "Policy documented",
-    "route_count": 24,
+    "route_count": 22,
     "route_mode": "Prepaid",
     "slug": "wandb"
   },
