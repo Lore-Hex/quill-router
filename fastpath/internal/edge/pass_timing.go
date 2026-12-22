@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/textproto"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,20 +28,20 @@ import (
 //   - edge: the arrival to the forwarding (the body's read, the boot check
 //     and the decide path, which count their own slow passes);
 //   - conn: the forwarding to a connection to Python;
-//   - write: the connection to the transport's WroteRequest report;
-//   - python: the transport's WroteRequest report to Python's final response
-//     headers;
+//   - write: the connection to the end of sending the request (the later of
+//     WroteRequest and the return of the last Write on that connection before
+//     the first response byte);
+//   - python: that end to Python's final response headers;
 //   - response: those headers to the answer written back, or to the proxy's
 //     abort when the copy broke off (the caller hung up, or Python's answer
 //     stopped short).
 //
-// The python phase begins when the transport reports the request written
-// (WroteRequest), which is before it flushes the last of its write buffer (at
-// most its 4 KB default) to the connection, so for a small request the whole
-// send is in the python phase. The edge's default transport (edge.go, a
-// custom DialContext and no ForceAttemptHTTP2, so HTTP/1.1, one request at a
-// time on a connection) hands those bytes to the socket, whose buffer has
-// room for them, so that flush does not wait on the network.
+// Go's transport reports WroteRequest before flushing the tail of its write
+// buffer to the connection. NewTransport wraps each dialed HTTP/1.1
+// connection (writeTimedConn) so the pass sees when each Write returns; on
+// HTTP/1.1 a connection carries one request at a time, so those writes belong
+// to this pass and a blocked final flush stays in write and added rather than
+// python.
 //
 // A phase whose end never came (Python not reached, a write that failed,
 // no answer) takes the rest of the time, so the phases add up to the total.
@@ -122,6 +124,86 @@ const (
 // transport to attach its hooks to.
 type passKey struct{}
 
+// NewTransport returns the edge's HTTP/1.1 upstream transport, wrapping each
+// dialed connection so pass timing sees when its writes return. When dial is
+// nil, it uses a 5-second net.Dialer.
+func NewTransport(dial func(context.Context, string, string) (net.Conn, error)) *http.Transport {
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+	}
+	// Python's bytes as they are: no compression negotiated on the
+	// enclave's behalf, so its response headers and body pass unchanged.
+	// A custom DialContext without ForceAttemptHTTP2 keeps HTTP/1.1, one
+	// request at a time on a connection, so writes on that connection belong
+	// to the active pass.
+	return &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := dial(ctx, network, addr)
+			if err != nil || c == nil {
+				return c, err
+			}
+			return &writeTimedConn{Conn: c}, nil
+		},
+		TLSHandshakeTimeout: 10 * time.Second,
+		DisableCompression:  true,
+		MaxIdleConnsPerHost: 256,
+		IdleConnTimeout:     90 * time.Second,
+	}
+}
+
+// writeTimedConn wraps a dialed HTTP/1.1 connection so pass timing records
+// when each Write to the connection returns, including the transport's final
+// buffer flush after WroteRequest.
+type writeTimedConn struct {
+	net.Conn
+	mu   sync.Mutex
+	pass *passTrace
+}
+
+func (c *writeTimedConn) NetConn() net.Conn { return c.Conn }
+
+func (c *writeTimedConn) bind(p *passTrace) {
+	c.mu.Lock()
+	c.pass = p
+	c.mu.Unlock()
+}
+
+func (c *writeTimedConn) unbind(p *passTrace) {
+	c.mu.Lock()
+	if c.pass == p {
+		c.pass = nil
+	}
+	c.mu.Unlock()
+}
+
+func (c *writeTimedConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	pass := c.pass
+	if pass != nil {
+		pass.beginConnWrite()
+	}
+	c.mu.Unlock()
+	n, err := c.Conn.Write(p)
+	if pass != nil {
+		pass.endConnWrite(time.Now())
+	}
+	return n, err
+}
+
+func unwrapWriteTimedConn(c net.Conn) *writeTimedConn {
+	for c != nil {
+		if wc, ok := c.(*writeTimedConn); ok {
+			return wc
+		}
+		nc, ok := c.(interface{ NetConn() net.Conn })
+		if !ok {
+			return nil
+		}
+		c = nc.NetConn()
+	}
+	return nil
+}
+
 // passTrace is one pass's instants. The hooks of a dial can run after the
 // pass has ended (a dial the transport keeps for its pool), so every field
 // is read and written under mu.
@@ -135,6 +217,13 @@ type passTrace struct {
 	connectStart, connectDone time.Time
 	tlsStart, tlsDone         time.Time
 	wrote, headers            time.Time
+	// conn, firstRespByte, lastWrite and activeWrites track writes on the
+	// pass's HTTP/1.1 connection so the final flush after WroteRequest lands
+	// in write rather than python.
+	conn          *writeTimedConn
+	firstRespByte time.Time
+	lastWrite     time.Time
+	activeWrites  int
 	// reused, wasIdle and idle are the connection's (GotConnInfo).
 	reused, wasIdle bool
 	idle            time.Duration
@@ -143,8 +232,10 @@ type passTrace struct {
 	dnsErrors, connectErrors, tlsErrors, writeErrors int
 	// status is Python's; 0 when no answer came.
 	status int
-	// body is the time spent inside reads of the incoming request's body.
-	body time.Duration
+	// body is the time spent inside completed reads of the incoming request's
+	// body; readingSince marks an active read that has not yet returned.
+	body         time.Duration
+	readingSince time.Time
 }
 
 // timedBody sums the time spent inside reads of the incoming request's body
@@ -156,13 +247,48 @@ type timedBody struct {
 
 func (b *timedBody) Read(p []byte) (int, error) {
 	started := time.Now()
-	n, err := b.ReadCloser.Read(p)
-	if took := time.Since(started); took > 0 {
+	b.pass.mu.Lock()
+	b.pass.readingSince = started
+	b.pass.mu.Unlock()
+	defer func() {
+		now := time.Now()
 		b.pass.mu.Lock()
-		b.pass.body += took
+		if took := span(started, now); took > 0 {
+			b.pass.body += took
+		}
+		if b.pass.readingSince.Equal(started) {
+			b.pass.readingSince = time.Time{}
+		}
 		b.pass.mu.Unlock()
+	}()
+	return b.ReadCloser.Read(p)
+}
+
+func (p *passTrace) beginConnWrite() {
+	p.mu.Lock()
+	p.activeWrites++
+	p.mu.Unlock()
+}
+
+func (p *passTrace) endConnWrite(now time.Time) {
+	p.mu.Lock()
+	p.activeWrites--
+	if !p.firstRespByte.IsZero() && now.After(p.firstRespByte) {
+		now = p.firstRespByte
 	}
-	return n, err
+	if now.After(p.lastWrite) {
+		p.lastWrite = now
+	}
+	p.mu.Unlock()
+}
+
+func (p *passTrace) unbindConn() {
+	p.mu.Lock()
+	wc := p.conn
+	p.mu.Unlock()
+	if wc != nil {
+		wc.unbind(p)
+	}
 }
 
 func (p *passTrace) enteredRoundTrip() bool {
@@ -187,9 +313,51 @@ func (p *passTrace) at(set func(now time.Time)) {
 func (p *passTrace) hooks() *httptrace.ClientTrace {
 	return &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
+			wc := unwrapWriteTimedConn(info.Conn)
+			var prev *writeTimedConn
 			p.at(func(now time.Time) {
+				prev = p.conn
 				p.gotConn, p.reused, p.wasIdle, p.idle = now, info.Reused, info.WasIdle, info.IdleTime
+				p.conn = wc
+				p.firstRespByte = time.Time{}
 			})
+			if prev != nil && prev != wc {
+				prev.unbind(p)
+			}
+			if wc != nil {
+				wc.bind(p)
+			}
+		},
+		GotFirstResponseByte: func() {
+			var wc *writeTimedConn
+			p.at(func(now time.Time) {
+				p.firstRespByte = now
+				wc = p.conn
+			})
+			if wc != nil {
+				wc.unbind(p)
+			}
+		},
+		Got100Continue: func() {
+			var wc *writeTimedConn
+			p.at(func(time.Time) {
+				p.firstRespByte = time.Time{}
+				wc = p.conn
+			})
+			if wc != nil {
+				wc.bind(p)
+			}
+		},
+		Got1xxResponse: func(int, textproto.MIMEHeader) error {
+			var wc *writeTimedConn
+			p.at(func(time.Time) {
+				p.firstRespByte = time.Time{}
+				wc = p.conn
+			})
+			if wc != nil {
+				wc.bind(p)
+			}
+			return nil
 		},
 		DNSStart: func(httptrace.DNSStartInfo) {
 			p.at(func(now time.Time) {
@@ -268,7 +436,12 @@ type passPhases struct {
 func (p *passTrace) phases(done time.Time) passPhases {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	s := passPhases{total: span(p.arrived, done), body: p.body, dns: span(p.dnsStart, p.dnsDone),
+	total := span(p.arrived, done)
+	body := p.body + span(p.readingSince, done)
+	if body > total {
+		body = total
+	}
+	s := passPhases{total: total, body: body, dns: span(p.dnsStart, p.dnsDone),
 		connect: span(p.connectStart, p.connectDone), tls: span(p.tlsStart, p.tlsDone), status: p.status,
 		dnsErrors: p.dnsErrors, connectErrors: p.connectErrors, tlsErrors: p.tlsErrors, writeErrors: p.writeErrors}
 	switch {
@@ -281,11 +454,32 @@ func (p *passTrace) phases(done time.Time) passPhases {
 	default:
 		s.connection = PassConnNew
 	}
+	// The python phase starts at the later of WroteRequest and the return of
+	// the last Write on the connection before the first response byte. If a
+	// write started before the first response byte has not returned yet, the
+	// write did not end before the response began (or done if no response).
+	wrote := p.wrote
+	if !wrote.IsZero() {
+		lastWrite := p.lastWrite
+		if p.activeWrites > 0 {
+			bound := done
+			if !p.firstRespByte.IsZero() {
+				bound = p.firstRespByte
+			} else if !p.headers.IsZero() {
+				bound = p.headers
+			}
+			if bound.After(lastWrite) {
+				lastWrite = bound
+			}
+		}
+		if lastWrite.After(wrote) {
+			wrote = lastWrite
+		}
+	}
 	// The transport hands the final headers back while its write goroutine
 	// may not yet have run the WroteRequest hook, so the write's end can be
 	// marked after the headers, or not at all by the pass's end. A request
 	// answered with final headers and no failed write was written by them.
-	wrote := p.wrote
 	if !p.headers.IsZero() && p.writeErrors == 0 && (wrote.IsZero() || p.headers.Before(wrote)) {
 		wrote = p.headers
 	}
@@ -373,6 +567,7 @@ type passTimer struct {
 	prefix      string
 	totalPrefix string
 	process     string
+	startedMS   int64
 	match       func(*http.Request) bool
 	logf        func(string, ...any)
 	clock       func() time.Time
@@ -423,26 +618,26 @@ func newPassTally() passTally {
 	}
 }
 
-func newPassTimer(logf func(string, ...any), clock func() time.Time, process string, every time.Duration) *passTimer {
+func newPassTimer(logf func(string, ...any), clock func() time.Time, process string, startedMS int64, every time.Duration) *passTimer {
 	return newTimer("fastpath edge pass", passTotalPrefix, SlowPass, func(r *http.Request) bool {
 		return r.Method == http.MethodPost && authorizeRoutes[r.URL.Path]
-	}, logf, clock, process, every)
+	}, logf, clock, process, startedMS, every)
 }
 
-func newSettlePassTimer(logf func(string, ...any), clock func() time.Time, process string, every time.Duration) *passTimer {
+func newSettlePassTimer(logf func(string, ...any), clock func() time.Time, process string, startedMS int64, every time.Duration) *passTimer {
 	return newTimer("fastpath edge settle pass", settlePassTotalPrefix, SlowSettlePass, func(r *http.Request) bool {
 		return r.Method == http.MethodPost && r.URL.Path == settlePath
-	}, logf, clock, process, every)
+	}, logf, clock, process, startedMS, every)
 }
 
-func newHeartbeatPassTimer(logf func(string, ...any), clock func() time.Time, process string, every time.Duration) *passTimer {
+func newHeartbeatPassTimer(logf func(string, ...any), clock func() time.Time, process string, startedMS int64, every time.Duration) *passTimer {
 	return newTimer("fastpath edge heartbeat pass", heartbeatPassTotalPrefix, SlowHeartbeatPass, func(r *http.Request) bool {
 		return r.Method == http.MethodPost && r.URL.Path == heartbeatPath
-	}, logf, clock, process, every)
+	}, logf, clock, process, startedMS, every)
 }
 
 func newTimer(prefix, totalPrefix string, slow time.Duration, match func(*http.Request) bool,
-	logf func(string, ...any), clock func() time.Time, process string, every time.Duration) *passTimer {
+	logf func(string, ...any), clock func() time.Time, process string, startedMS int64, every time.Duration) *passTimer {
 	if every <= 0 {
 		every = time.Minute
 	}
@@ -453,6 +648,7 @@ func newTimer(prefix, totalPrefix string, slow time.Duration, match func(*http.R
 		prefix:        prefix,
 		totalPrefix:   totalPrefix,
 		process:       process,
+		startedMS:     startedMS,
 		match:         match,
 		logf:          logf,
 		clock:         clock,
@@ -564,12 +760,16 @@ func (pt *passTimer) flushTotals(last bool) {
 	}
 	pt.flushMu.Lock()
 	defer pt.flushMu.Unlock()
-	pt.flushTotalsLocked(last)
+	if line := pt.snapshotTotalsLocked(last); line != "" {
+		pt.logf("%s", line)
+	}
 }
 
-func (pt *passTimer) flushTotalsLocked(last bool) {
+// snapshotTotalsLocked formats the timer's running totals line while holding
+// flushMu, returning "" if last=1 has already been snapshotted.
+func (pt *passTimer) snapshotTotalsLocked(last bool) string {
 	if pt.flushedLast {
-		return
+		return ""
 	}
 	pt.mu.Lock()
 	at := pt.clock().UnixMilli()
@@ -594,7 +794,8 @@ func (pt *passTimer) flushTotalsLocked(last bool) {
 		ended = 1
 		pt.flushedLast = true
 	}
-	pt.logf("%sprocess=%s last=%d at_ms=%d totals=%s", pt.totalPrefix, pt.process, ended, at, totals)
+	return fmt.Sprintf("%sprocess=%s started_ms=%d last=%d at_ms=%d totals=%s",
+		pt.totalPrefix, pt.process, pt.startedMS, ended, at, totals)
 }
 
 // countsLine is a period's counts, over took (its first pass to the pass
@@ -642,17 +843,16 @@ func (pt *passTimer) write() {
 	}
 }
 
-func (pt *passTimer) flush() {
+func (pt *passTimer) closeQueue() (counts string, ok bool) {
 	if pt == nil {
-		return
+		return "", false
 	}
 	pt.mu.Lock()
 	if pt.closed {
 		pt.mu.Unlock()
-		return
+		return "", false
 	}
 	pt.closed = true
-	var counts string
 	if pt.period.passes > 0 {
 		counts = pt.countsLine(pt.period, time.Since(pt.started))
 		pt.period = newPassTally()
@@ -664,12 +864,64 @@ func (pt *passTimer) flush() {
 	if writing {
 		<-pt.writerStopped
 	}
+	return counts, true
+}
+
+func (pt *passTimer) flush() {
+	counts, ok := pt.closeQueue()
+	if !ok {
+		return
+	}
 	pt.flushMu.Lock()
 	defer pt.flushMu.Unlock()
 	if counts != "" {
 		pt.logf("%s", counts)
 	}
-	pt.flushTotalsLocked(true)
+	if line := pt.snapshotTotalsLocked(true); line != "" {
+		pt.logf("%s", line)
+	}
+}
+
+// flushPassTotals captures every pass timer's totals snapshot before writing
+// any line, so a blocked write on one timer never delays another timer's
+// snapshot across a time boundary.
+func (e *Edge) flushPassTotals(last bool, counts [3]string) {
+	timers := [3]*passTimer{e.passes, e.settlePasses, e.heartbeatPasses}
+	var lines [3]string
+	var locked [3]bool
+	defer func() {
+		for i := len(timers) - 1; i >= 0; i-- {
+			if locked[i] {
+				timers[i].flushMu.Unlock()
+			}
+		}
+	}()
+	for i, pt := range timers {
+		if pt == nil {
+			continue
+		}
+		pt.flushMu.Lock()
+		locked[i] = true
+	}
+	for i, pt := range timers {
+		if pt == nil {
+			continue
+		}
+		lines[i] = pt.snapshotTotalsLocked(last)
+	}
+	for i, pt := range timers {
+		if pt == nil {
+			continue
+		}
+		if counts[i] != "" {
+			pt.logf("%s", counts[i])
+		}
+		if lines[i] != "" {
+			pt.logf("%s", lines[i])
+		}
+		locked[i] = false
+		pt.flushMu.Unlock()
+	}
 }
 
 // runPassTotals writes each pass timer's running totals every minute whether
@@ -693,9 +945,7 @@ func (e *Edge) runPassTotals(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			e.passes.flushTotals(false)
-			e.settlePasses.flushTotals(false)
-			e.heartbeatPasses.flushTotals(false)
+			e.flushPassTotals(false, [3]string{})
 		}
 	}
 }
@@ -706,9 +956,18 @@ func (e *Edge) runPassTotals(ctx context.Context) {
 // proxy error lines are drained. A pass after it is counted, its lines
 // dropped, and no further totals line is written.
 func (e *Edge) FlushPasses() {
-	e.passes.flush()
-	e.settlePasses.flush()
-	e.heartbeatPasses.flush()
+	timers := [3]*passTimer{e.passes, e.settlePasses, e.heartbeatPasses}
+	var counts [3]string
+	anyOpen := false
+	for i, pt := range timers {
+		if c, ok := pt.closeQueue(); ok {
+			counts[i] = c
+			anyOpen = true
+		}
+	}
+	if anyOpen {
+		e.flushPassTotals(true, counts)
+	}
 	e.proxyErrors.flush()
 }
 
@@ -864,6 +1123,7 @@ func (t tracedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	p.mu.Lock()
 	p.entered = true
 	p.mu.Unlock()
+	defer p.unbindConn()
 	resp, err := t.base.RoundTrip(r.WithContext(httptrace.WithClientTrace(r.Context(), p.hooks())))
 	if err == nil {
 		p.at(func(now time.Time) { p.headers, p.status = now, resp.StatusCode })

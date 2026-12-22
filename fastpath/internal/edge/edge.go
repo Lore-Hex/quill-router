@@ -57,7 +57,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/textproto"
@@ -276,33 +275,31 @@ func New(cfg Config) (*Edge, error) {
 		cfg.Clock = time.Now
 	}
 	if cfg.Transport == nil {
-		// Python's bytes as they are: no compression negotiated on the
-		// enclave's behalf, so its response headers and body pass unchanged.
-		cfg.Transport = &http.Transport{
-			DialContext:         (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-			TLSHandshakeTimeout: 10 * time.Second,
-			DisableCompression:  true,
-			MaxIdleConnsPerHost: 256,
-			IdleConnTimeout:     90 * time.Second,
-		}
+		cfg.Transport = NewTransport(nil)
 	}
 	defaultLog := cfg.Logf == nil
+	timingLogf := cfg.Logf
 	if defaultLog {
 		cfg.Logf = log.Printf
+		// Write pass timing and proxy error lines through a logger of their
+		// own so a blocked timing write never holds the standard logger's
+		// mutex that net/http's own logging takes.
+		timingLogf = log.New(log.Writer(), log.Prefix(), log.Flags()).Printf
 	}
 	var proc [8]byte
 	if _, err := rand.Read(proc[:]); err != nil {
 		return nil, err
 	}
 	process := hex.EncodeToString(proc[:])
+	startedMS := cfg.Clock().UnixMilli()
 	e := &Edge{
 		cfg:             cfg,
 		process:         process,
 		boots:           map[string]cachedBoot{},
-		passes:          newPassTimer(cfg.Logf, cfg.Clock, process, cfg.ShadowEvery),
-		settlePasses:    newSettlePassTimer(cfg.Logf, cfg.Clock, process, cfg.ShadowEvery),
-		heartbeatPasses: newHeartbeatPassTimer(cfg.Logf, cfg.Clock, process, cfg.ShadowEvery),
-		proxyErrors:     newProxyErrorLog(cfg.Logf, proxyErrorQueue),
+		passes:          newPassTimer(timingLogf, cfg.Clock, process, startedMS, cfg.ShadowEvery),
+		settlePasses:    newSettlePassTimer(timingLogf, cfg.Clock, process, startedMS, cfg.ShadowEvery),
+		heartbeatPasses: newHeartbeatPassTimer(timingLogf, cfg.Clock, process, startedMS, cfg.ShadowEvery),
+		proxyErrors:     newProxyErrorLog(timingLogf, proxyErrorQueue),
 	}
 	if cfg.Snapshot.URL != nil {
 		p, err := newPoller(cfg.Snapshot, cfg.Upstream, cfg.Token, cfg.Transport, cfg.Clock, cfg.Logf)

@@ -454,7 +454,8 @@ EDGE_PASS_LINE = journal(
     'conn_wait={} slow=0 slow_by_phase={} unlogged=0 dropped=0 added={"le_5ms":12}'
 )
 EDGE_PASS_TOTAL_LINE = journal(
-    '2001/02/03 04:05:06 fastpath edge pass total: process=0123456789abcdef last=0 at_ms=981173106000 '
+    '2001/02/03 04:05:06 fastpath edge pass total: process=0123456789abcdef started_ms=981173046000 '
+    'last=0 at_ms=981173106000 '
     'totals={"passes":12,"aborted":0,"added":{"le_5ms":12,"le_10ms":0,"le_25ms":0,"le_50ms":0,'
     '"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0},"status":{"200":12}}'
 )
@@ -463,7 +464,8 @@ EDGE_SETTLE_PASS_LINE = journal(
     'conn_wait={} slow=0 slow_by_phase={} unlogged=0 dropped=0 added={"le_5ms":12}'
 )
 EDGE_SETTLE_PASS_TOTAL_LINE = journal(
-    '2001/02/03 04:05:06 fastpath edge settle pass total: process=0123456789abcdef last=1 at_ms=981173106000 '
+    '2001/02/03 04:05:06 fastpath edge settle pass total: process=0123456789abcdef started_ms=981173046000 '
+    'last=1 at_ms=981173106000 '
     'totals={"passes":12,"aborted":1,"added":{"le_5ms":10,"le_10ms":1,"le_25ms":0,"le_50ms":0,'
     '"le_100ms":0,"le_250ms":1,"le_1s":0,"gt_1s":0},"status":{"200":10,"202":1,"none":1}}'
 )
@@ -472,7 +474,8 @@ EDGE_HEARTBEAT_PASS_LINE = journal(
     'conn_wait={} slow=0 slow_by_phase={} unlogged=0 dropped=0 added={"le_5ms":12}'
 )
 EDGE_HEARTBEAT_PASS_TOTAL_LINE = journal(
-    '2001/02/03 04:05:06 fastpath edge heartbeat pass total: process=0123456789abcdef last=0 at_ms=981173106000 '
+    '2001/02/03 04:05:06 fastpath edge heartbeat pass total: process=0123456789abcdef started_ms=981173046000 '
+    'last=0 at_ms=981173106000 '
     'totals={"passes":0,"aborted":0,"added":{"le_5ms":0,"le_10ms":0,"le_25ms":0,"le_50ms":0,'
     '"le_100ms":0,"le_250ms":0,"le_1s":0,"gt_1s":0},"status":{}}'
 )
@@ -1388,23 +1391,35 @@ def test_no_exclusion_matches_a_line_fastpathwatchs_edge_report_reads() -> None:
 
 
 def test_no_exclusion_matches_edge_pass_totals_and_runbook_queries() -> None:
-    """The runbook documents body_ms and the three running totals lines, its
-    gcloud logging read filters match only their own totals line, and no
-    Cloud Logging exclusion or Ops Agent rule drops any of them."""
+    """The runbook documents body_ms, started_ms, accurate loss tolerance and
+    the three running totals lines, its gcloud logging read filters match only
+    their own totals line with limits above one hour of multi-process output,
+    and no Cloud Logging exclusion or Ops Agent rule drops any of them."""
     runbook = (ROOT / "docs/runbooks/fastpath-alerts.md").read_text(encoding="utf-8")
     assert "`body_ms`" in runbook
     assert "by differences" in runbook
+    assert "a lost line costs nothing" not in runbook
+    assert "losing an interior\n    snapshot is harmless" in runbook
+    assert "Losing the last snapshot before a boundary changes\n    the measured span" in runbook
 
     totals_entries = [
         ("fastpath edge pass total: ", EDGE_PASS_TOTAL_LINE),
         ("fastpath edge settle pass total: ", EDGE_SETTLE_PASS_TOTAL_LINE),
         ("fastpath edge heartbeat pass total: ", EDGE_HEARTBEAT_PASS_TOTAL_LINE),
     ]
-    queries = re.findall(r"gcloud logging read '([^']+)'", runbook)
+    commands = re.findall(r"gcloud logging read '([^']+)'[^\n]*\n([^\n]+)", runbook)
     for prefix, entry in totals_entries:
-        matching = [q for q in queries if f'jsonPayload.MESSAGE:"{prefix}"' in q]
+        assert f"`{prefix}process=<id> started_ms=<ms> last=<0|1> at_ms=<ms> totals={{...}}`" in runbook
+        msg = entry["jsonPayload"]["MESSAGE"]
+        assert re.search(
+            rf"{re.escape(prefix)}process=[0-9a-f]{{16}} started_ms=\d+ last=[01] at_ms=\d+ totals=\{{",
+            msg,
+        ), msg
+        matching = [(q, flags) for q, flags in commands if f'jsonPayload.MESSAGE:"{prefix}"' in q]
         assert len(matching) == 1, (prefix, matching)
-        query = matching[0]
+        query, flags = matching[0]
+        limit_match = re.search(r"--limit=(\d+)", flags)
+        assert limit_match is None or int(limit_match.group(1)) >= 1000, (prefix, flags)
         assert matches(query, entry), (query, entry)
         for other_prefix, other_entry in totals_entries:
             if other_prefix != prefix:

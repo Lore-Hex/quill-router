@@ -7,12 +7,14 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -2348,5 +2350,198 @@ func TestServiceShutdownHeartbeatOrderAndZeroDrainBudget(t *testing.T) {
 			t.Fatalf("settleDrainBound(FailStop, FailStop) = %v, want 0", got)
 		}
 		runCase(t, FailStop, 19113)
+	})
+}
+
+type serviceHeldFinalWriteConn struct {
+	net.Conn
+	delay          time.Duration
+	preFinalWrites *atomic.Int32
+	heldCount      *atomic.Int32
+}
+
+func (c *serviceHeldFinalWriteConn) Write(p []byte) (int, error) {
+	if bytes.HasSuffix(p, []byte("0\r\n\r\n")) {
+		c.heldCount.Add(1)
+		time.Sleep(c.delay)
+	} else {
+		c.preFinalWrites.Add(1)
+	}
+	return c.Conn.Write(p)
+}
+
+func TestServiceEdgeTransportTimesFinalFlushAndDisablesHTTP2(t *testing.T) {
+	t.Run("held_final_flush_lands_in_added_not_python", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			upLn := newServicePipeListener(19121)
+			upSrv := &httptest.Server{
+				Listener: upLn,
+				Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.ReadAll(r.Body)
+					time.Sleep(20 * time.Millisecond)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"ok":true}`))
+				})},
+			}
+			upSrv.Start()
+			t.Cleanup(upSrv.Close)
+
+			var preFinalWrites, heldCount atomic.Int32
+			edgeLn := newServicePipeListener(19122)
+			cfg := Defaults()
+			cfg.Edge = EdgeConfig{
+				Address:  edgeLn.Addr().String(),
+				Listener: edgeLn,
+				Upstream: upSrv.URL,
+				Token:    "token-1",
+			}
+			cfg.edgeDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				c, err := upLn.dial(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				return &serviceHeldFinalWriteConn{
+					Conn:           c,
+					delay:          80 * time.Millisecond,
+					preFinalWrites: &preFinalWrites,
+					heldCount:      &heldCount,
+				}, nil
+			}
+			made := make(chan *edge.Edge, 1)
+			cfg.edgeMade = func(e *edge.Edge) { made <- e }
+
+			oldNew := newEdge
+			t.Cleanup(func() { newEdge = oldNew })
+			newEdge = func(c edge.Config) (*edge.Edge, error) {
+				c.Logf = func(string, ...any) {}
+				return oldNew(c)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			started := make(chan *parts, 1)
+			done := make(chan error, 1)
+			go func() {
+				done <- lifecycle(ctx, func(p *parts) {
+					p.failStop = FailStop
+					if err := p.edge(cfg, &store.Store{}); err != nil {
+						p.startFailed(ctx, err)
+					}
+					started <- p
+				})
+			}()
+			t.Cleanup(func() {
+				cancel()
+				<-done
+			})
+			p := <-started
+			<-p.armed
+			e := <-made
+			synctest.Wait()
+
+			clientTr := &http.Transport{DisableCompression: true, DialContext: edgeLn.dial}
+			t.Cleanup(clientTr.CloseIdleConnections)
+			client := &http.Client{Transport: clientTr}
+
+			// Send a body over 4 KB chunked so earlier bytes flush before
+			// WroteRequest and the terminating 0\r\n\r\n flushes after it.
+			largeBody := `{"pad":"` + strings.Repeat("a", 5000) + `"}`
+			for _, path := range []string{"/internal/gateway/settle", "/internal/gateway/heartbeat"} {
+				req, err := http.NewRequest(http.MethodPost, "http://"+edgeLn.Addr().String()+path,
+					io.NopCloser(strings.NewReader(largeBody)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.ContentLength = -1
+				req.Header.Set(edge.TokenHeader, "token-1")
+				req.Header.Set("Content-Type", "application/json")
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _ = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+			}
+			synctest.Wait()
+
+			if preFinalWrites.Load() < 2 || heldCount.Load() != 2 {
+				t.Fatalf("writes before final=%d held final=%d, want >=2 and 2",
+					preFinalWrites.Load(), heldCount.Load())
+			}
+			if c := e.SettlePassCounts(); c.Passes != 1 || c.Added["le_100ms"] != 1 || c.Added["le_5ms"] != 0 {
+				t.Fatalf("settle counts with held final flush: %+v, want le_100ms=1", c)
+			}
+			if c := e.HeartbeatPassCounts(); c.Passes != 1 || c.Added["le_100ms"] != 1 || c.Added["le_5ms"] != 0 {
+				t.Fatalf("heartbeat counts with held final flush: %+v, want le_100ms=1", c)
+			}
+		})
+	})
+
+	t.Run("default_service_transport_disables_http2", func(t *testing.T) {
+		offeredCh := make(chan []string, 1)
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		srv.EnableHTTP2 = true
+		srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+		srv.TLS = &tls.Config{
+			GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				select {
+				case offeredCh <- slices.Clone(hello.SupportedProtos):
+				default:
+				}
+				return nil, errors.New("stop after ClientHello")
+			},
+		}
+		srv.StartTLS()
+		defer srv.Close()
+
+		edgeLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		captured := make(chan *http.Transport, 1)
+		oldNew := newEdge
+		t.Cleanup(func() { newEdge = oldNew })
+		newEdge = func(c edge.Config) (*edge.Edge, error) {
+			tr, ok := c.Transport.(*http.Transport)
+			if !ok {
+				return nil, fmt.Errorf("service edge transport is %T, want *http.Transport", c.Transport)
+			}
+			captured <- tr
+			return nil, errors.New("stop after capturing transport")
+		}
+
+		cfg := Defaults()
+		cfg.Edge = EdgeConfig{
+			Address:  edgeLn.Addr().String(),
+			Listener: edgeLn,
+			Upstream: srv.URL,
+			Token:    "token-1",
+		}
+		p := &parts{}
+		_ = p.edge(cfg, &store.Store{})
+
+		tr := <-captured
+		defer tr.CloseIdleConnections()
+		req, err := http.NewRequest(http.MethodGet, srv.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := tr.RoundTrip(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		select {
+		case offered := <-offeredCh:
+			if slices.Contains(offered, "h2") {
+				t.Fatalf("service edge transport offered h2 in TLS ALPN: %v", offered)
+			}
+		default:
+			t.Fatalf("TLS server saw no ClientHello (RoundTrip err=%v)", err)
+		}
+		if tr.TLSNextProto["h2"] != nil {
+			t.Fatalf("service edge transport registered h2 in TLSNextProto after RoundTrip")
+		}
 	})
 }

@@ -178,6 +178,9 @@ type Config struct {
 	// edgeClock, when set, is the edge's clock (time.Now otherwise): the
 	// tests' clock ahead of the emulator's.
 	edgeClock func() time.Time
+	// edgeDial, when set, is the dialer wrapped by the edge's transport,
+	// for a test.
+	edgeDial func(context.Context, string, string) (net.Conn, error)
 	// ownerClock and auditorClock, when set, are the owner's clock and the
 	// auditor's, its ticker's too (time.Now otherwise): a test's, which makes
 	// a stream's reap or a lease's end come when the test says.
@@ -710,13 +713,7 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	}
 	// The transport is the process's: its idle connections close once the
 	// edge's handlers have returned, as the node's own do.
-	transport := &http.Transport{
-		DialContext:         (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-		TLSHandshakeTimeout: 10 * time.Second,
-		DisableCompression:  true,
-		MaxIdleConnsPerHost: 256,
-		IdleConnTimeout:     90 * time.Second,
-	}
+	transport := edge.NewTransport(cfg.edgeDial)
 	snapshot, err := snapshotConfig(cfg.Edge)
 	if err != nil {
 		_ = ln.Close()
