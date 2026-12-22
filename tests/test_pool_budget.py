@@ -96,6 +96,19 @@ def test_a_refund_after_a_limit_cut_fixes_a_shard_outside_the_order_first() -> N
     assert [r.cap - r.consumed() for r in rows if r.cap is not None] == [0, 100]
 
 
+def test_an_excess_held_by_an_open_request_stays_where_it_is() -> None:
+    """A shard over its share only through an open request's hold cannot give
+    any of it back; the order's own shard gets its part back, exactly as it
+    would if that part were an ordinary request settling below its hold."""
+    key = _key(limit_microdollars=1_000, usage_shard_count=2)
+    rows = [_row(0, 500, reserved=500), _row(1, 500)]
+    budget = pool_budget.reserve(key, rows, "ws", "kh", 300, NOW)
+    assert budget is not None and _amounts(budget) == [(1, 300)]
+    rows[0].cap, rows[1].cap = 300, 300  # cut to 600, below the 800 held
+    assert pool_budget.settle(rows, budget, 300, 0) == {1}
+    assert [(r.usage, r.reserved) for r in rows] == [(0, 500), (0, 0)]
+
+
 def test_a_refund_after_a_reshard_comes_off_wherever_the_usage_went() -> None:
     key = _key(limit_microdollars=1_000, usage_shard_count=1)
     one = [_row(0, 1_000)]

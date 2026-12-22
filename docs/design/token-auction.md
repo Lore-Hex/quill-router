@@ -775,7 +775,11 @@ and let those orders end first.
   order's usage, and takes the unused part back off the lifetime counter:
   first off any shard over its share of the limit (a limit cut while the
   order was open), then off the order's own shards, then off any other, so
-  no shard gains headroom the key as a whole does not have. Off each window
+  no shard gains headroom the key as a whole does not have. A shard over its
+  share because of an open request's hold or BYOK usage keeps that excess:
+  the order's shards then get their part back as an ordinary request's
+  shard does when it settles below its hold, which is how any limit cut
+  below what is already held behaves (`partition_key_limit`). Off each window
   it comes back only while that window still starts where the order was
   booked; a later period never gets credit for it, and no window start moves
   back. What no shard can take is logged (`pool_budget.refund_short`) and

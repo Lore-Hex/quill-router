@@ -319,10 +319,16 @@ def settle(rows: list[Counter], budget: dict[str, Any], amount: int, actual: int
     shard pushed over its share of the limit (a limit cut while the order
     was open) first, as far as its usage allows, then off the order's own
     shards, then off any other, so no shard gains headroom the key as a
-    whole does not have. Each window's refund comes off rows still in the
-    period the order was booked to, its own shard first. Returns the shards
-    it changed. What no row can take is logged and skipped: the key keeps
-    that much extra usage, and the order's money still moves.
+    whole does not have. A shard over its share because of an open
+    request's hold or BYOK usage keeps that excess, which no refund can
+    take; the order's shards then get their part back as an ordinary
+    request's shard does when it settles below its hold, which is how a
+    limit cut below what is already held behaves for every key
+    (storage_gcp_counters.partition_key_limit: existing holds settle).
+    Each window's refund comes off rows still in the period the order was
+    booked to, its own shard first. Returns the shards it changed. What no
+    row can take is logged and skipped: the key keeps that much extra usage,
+    and the order's money still moves.
     """
     parts = _parts(budget, amount)
     if not parts or actual == amount:
