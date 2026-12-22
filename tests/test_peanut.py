@@ -36,6 +36,8 @@ def test_peanut_single_local_trusted_route() -> None:
     assert row["trustedrouter"]["privacy_tier_label"] == "Trusted"
     assert row["trustedrouter"]["endpoints"][0]["privacy_tier"] == 4
     assert row["pricing"] == {"prompt": "0.00000001", "completion": "0.00000001"}
+    assert row["trustedrouter"]["published_prompt_price_microdollars_per_million_tokens"] == 10_000
+    assert row["trustedrouter"]["published_completion_price_microdollars_per_million_tokens"] == 10_000
     assert row["supported_parameters"] == ["max_tokens"]
     assert ep.max_completion_tokens == 1024 and ep.context_length == 2048
     candidates = chat_route_endpoint_candidates({

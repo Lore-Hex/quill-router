@@ -1908,6 +1908,8 @@ MODELS[PEANUT_ID] = Model(
     supported_parameters=("max_tokens",), prepaid_available=True, byok_available=False,
     prompt_price_microdollars_per_million_tokens=_customer_price(0),
     completion_price_microdollars_per_million_tokens=_customer_price(0),
+    published_prompt_price_microdollars_per_million_tokens=_customer_price(0),
+    published_completion_price_microdollars_per_million_tokens=_customer_price(0),
     documentation=ModelDocumentation(
         description=(
             "A 15M-parameter model for testing API clients and streaming. It runs on the CPU "
