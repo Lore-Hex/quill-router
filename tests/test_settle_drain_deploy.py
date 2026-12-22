@@ -130,6 +130,32 @@ def test_the_worker_copies_these_marks_alone():
     assert tuple(CONFIG["OPTIONAL_COPIED_MARKS"]) == (MARK_LIST, MARK_PERCENT)
 
 
+def test_the_worker_does_not_copy_step_12_heartbeat_mark_settings():
+    """The settle drain worker serves no heartbeats and admits nothing, so it
+    must ignore step 12's heartbeat mark settings on the serving router."""
+    revision = router_revision()
+    revision["spec"]["containers"][0]["env"] += [
+        *ALL_ON,
+        {"name": "TR_FASTPATH_HEARTBEAT_RULES", "value": "true"},
+        {"name": "TR_FASTPATH_MARKED_HEARTBEATS", "value": "true"},
+        {"name": "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES", "value": "ws-one"},
+        {"name": "TR_FASTPATH_HEARTBEAT_MARK_PERCENT", "value": "10"},
+    ]
+    plan = worker_plan(revision)
+    for name in (
+        "TR_FASTPATH_HEARTBEAT_RULES",
+        "TR_FASTPATH_MARKED_HEARTBEATS",
+        "TR_FASTPATH_HEARTBEAT_MARK_WORKSPACES",
+        "TR_FASTPATH_HEARTBEAT_MARK_PERCENT",
+    ):
+        assert name not in plan["env"], name
+    cfg = Settings(
+        sentry_dsn="https://public@example.com/1",
+        **{env.removeprefix("TR_").lower(): value for env, value in plan["env"].items()},
+    )
+    assert not cfg.fastpath_marked_heartbeats and cfg.fastpath_heartbeat_mark_percent == 0
+
+
 @pytest.mark.parametrize(("given", "expected"), [
     ({}, ("", "0")),
     ({MARK_LIST: "", MARK_PERCENT: ""}, ("", "0")),
