@@ -737,8 +737,9 @@ and hold each positive step for an hour and a count of settles through the
 edge that grows with the share the step gives it: 10 at `1`, 100 at `5`, and
 1,000 at each of `50` and `100`. The count is a sum over the nodes'
 processes (`process=` in their `fastpath edge settles total:` lines): for
-each, its `arrived` in its last such line at or before the end of the last
-hour read (by the line's `at_ms`) less its `arrived` in its first such line
+each, its `arrived` in its last such line before the end of the last hour
+read (the line's `at_ms` less than the hour's end, which the request logs
+also leave out) less its `arrived` in its first such line
 at or after the step was applied (its `Apply complete` in the infra apply), so
 the count holds no settle of an hour whose gates were not read yet. A
 totals object with no `arrived` counts zero, as `scripts/fastpath/comparison_day.py`
@@ -856,11 +857,14 @@ the hour.
   are read each hour.
 - The comparison: no `fastpath.settle_differs` line on either node, and no
   process's `differs` in its `fastpath edge settles total:` lines grew from
-  its first line at or after the apply to its first line at least five
-  minutes after the hour's end. A difference is counted when its comparison
-  ends, but its own line can wait four minutes for its retries
+  its last line before the apply (zero for a process that started after it)
+  to its first line at least five minutes after the hour's end, or to its
+  `last=1` line if it stopped before then. A difference is counted when its
+  comparison ends, but its own line can wait four minutes for its retries
   (`fastpath/internal/edge/settle_compare.go`), so this gate is read no
-  sooner than five minutes after the hour's end.
+  sooner than five minutes after the hour's end. A process that stopped
+  within the step for anything but a roll or replacement made by hand holds
+  the step until why is known.
 
 The comparison's counted day is a day at `100`, since a settle that does not
 pass the edge is not compared. It is read no sooner than ten minutes after its
