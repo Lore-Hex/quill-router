@@ -7,6 +7,7 @@
     {"slug": "media", "label": "Image and video generation"},
     {"slug": "video", "label": "Story to video"},
     {"slug": "api-testing", "label": "API testing"},
+    {"slug": "gateway", "label": "AI gateways"},
     {"slug": "local-client", "label": "Local integration"},
     {"slug": "writing", "label": "Writing"},
     {"slug": "research", "label": "Search and research"},
@@ -25,10 +26,22 @@
   ],
   "reviewed_categories": {
     "video": ["story2video"],
-    "api-testing": ["config api rp (test)"],
+    "api-testing": ["config api rp (test)", "ai-sdk-provider live test"],
+    "gateway": ["APIKeyFactory Gateway"],
+    "roleplay": ["Naruto RP"],
+    "chat": ["chat.brandonmercer.ca"],
     "social": ["reddit co-pilot"]
   },
   "reviewed_apps": [
+    {"slug": "lorebary", "name": "LoreBary", "category": "roleplay",
+     "url": "https://lorebary.com/academy", "domains": ["lorebary.com"], "titles": ["Sophia's LoreBary"],
+     "description": "LoreBary helps writers create characters and settings for interactive stories. Creators can test a character in a chat and choose the model that answers."},
+    {"slug": "roo-code", "name": "Roo Code", "category": "coding",
+     "url": "https://github.com/RooCodeInc/Roo-Code", "domains": ["roocode.com"],
+     "description": "Roo Code is an open-source coding assistant for VS Code. Its modes let developers plan a change, edit project files, run commands and debug code."},
+    {"slug": "openrouter", "name": "OpenRouter", "category": "gateway",
+     "url": "https://openrouter.ai/docs/quickstart", "domains": ["openrouter.ai"],
+     "description": "OpenRouter is an API gateway for AI models. Developers can compare models and choose among providers without adding a separate integration for each one."},
     {"slug": "z-code", "name": "Z Code", "category": "coding",
      "url": "https://github.com/zai-org/zcode", "domains": ["zcode.z.ai"], "titles": ["Z Code@electron"],
      "description": "Z.ai's coding agent works from a desktop app, a browser or the terminal. Developers can work on a repository and switch between those interfaces."},
@@ -46,7 +59,12 @@
      "description": "SillyTavern is a local interface for character chat. Character cards define how a character speaks and behaves. The model can run locally or remotely."}
   ],
   "consumer_categories": ["assistant", "family", "bills-and-subscriptions", "travel", "concierge-calls", "scheduling", "shopping"],
-  "hidden": ["robotrobotandhuman.com", "Robot, Robot, and Human"],
+  "hidden": [
+    "robotrobotandhuman.com", "Robot, Robot, and Human",
+    "G135-Second-App", "G135-NYTE-Title", "G135-Test-App",
+    "g153-a.example", "g153-b.example", "G153-App-A", "G153-App-B",
+    "g141-directory-probe", "g165 <b>probe</b> & test"
+  ],
   "listings": [
     {"slug": "tinfoil-chat", "name": "Tinfoil Private AI", "url": "https://chat.tinfoil.sh", "tier": "self_attested", "category": "assistant", "yc_batch": "Spring 2025",
      "description": "Tinfoil's consumer chat app on web and iOS, running models in confidential-computing enclaves.",

@@ -40,7 +40,17 @@ COPIED = ("TR_GCP_PROJECT_ID", "TR_SPANNER_INSTANCE_ID", "TR_SPANNER_DATABASE_ID
 # Only "true" and "false" are copied, stricter than Settings (which also reads
 # "True", "1" and the like, and refuses an empty value): anything else stops
 # the deploy rather than reach the worker in a spelling it might read otherwise.
-OPTIONAL_COPIED_BOOLS = ("TR_FASTPATH_FULL_RECORD",)
+OPTIONAL_COPIED_BOOLS = ("TR_FASTPATH_FULL_RECORD", "TR_FASTPATH_MARKED_SETTLES", "TR_FASTPATH_SETTLE_FOLLOWUPS")
+# Whose leased settles the routers mark (scripts/deploy/fastpath_lists.sh). The
+# worker admits nothing and marks nothing: it writes most leased settles'
+# records, and counts by these the ones of a marked workspace that were left
+# with Python (services/fastpath_marks.held_back_of), which a size's gate needs
+# ten of. Absent or empty is nobody. Each is copied only in the one spelling
+# that Settings and this agree on, or the deploy stops.
+OPTIONAL_COPIED_MARKS = {
+    "TR_FASTPATH_SETTLE_MARK_WORKSPACES": (r"(?:[A-Za-z0-9_./:@+\-]{1,64}(?:,[A-Za-z0-9_./:@+\-]{1,64}){0,31})?", ""),
+    "TR_FASTPATH_SETTLE_MARK_PERCENT": (r"0|[1-9][0-9]?|100", "0"),
+}
 
 
 def worker_plan(revision: dict[str, Any]) -> dict[str, Any]:
@@ -78,6 +88,15 @@ def worker_plan(revision: dict[str, Any]) -> dict[str, Any]:
         if "valueFrom" in entry or value not in (None, "", "true", "false"):
             raise ValueError(f"missing/unsafe plain setting: {name}")
         env[name] = "false" if not value else str(value)
+    for name, (form, nobody) in OPTIONAL_COPIED_MARKS.items():
+        same = [entry for key, entry in entries.items() if key.upper() == name]
+        if len(same) > 1:
+            raise ValueError(f"ambiguous plain setting: {name}")
+        value = same[0].get("value") if same else None
+        if same and ("valueFrom" in same[0] or not isinstance(value, str | None)
+                     or not re.fullmatch(form, value or nobody)):
+            raise ValueError(f"missing/unsafe plain setting: {name}")
+        env[name] = value or nobody
     if not re.fullmatch(r"[0-9a-f]{40}", env["TR_SOURCE_REVISION"]):
         raise ValueError("full released source revision required")
     if not re.fullmatch(r"[0-9a-f]{7,40}", env["TR_RELEASE"]) or not env["TR_SOURCE_REVISION"].startswith(env["TR_RELEASE"]):

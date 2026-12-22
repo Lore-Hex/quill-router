@@ -110,6 +110,22 @@ def test_one_whose_row_no_read_would_take_is_not_marked(changes: dict[str, Any])
     assert fastpath_marks.lease_mark(_settings(), _authorization(marked, **changes)) is None
 
 
+@pytest.mark.parametrize("marks", [True, False])
+@pytest.mark.parametrize("held", [True, False])
+@pytest.mark.parametrize("changes", [{}, {"stage_d_reason": "not_streaming"}, {"receipt_fee_basis_points": 1200}], ids=str)
+def test_the_hundredth_is_what_would_be_marked_but_for_its_id(marks: bool, held: bool, changes: dict[str, Any]) -> None:
+    """A size's gate counts its settles (leased_wire): each is one that the mark's
+    own rule leaves for its id alone, and no row is both."""
+    settings = _settings() if marks else _settings(fastpath_settle_mark_workspaces="")
+    row = _authorization(_first_of_share(zero=held), **changes)
+    mark = fastpath_marks.lease_mark(settings, row)
+    assert (mark == "settle") is (marks and not held and not changes)
+    assert fastpath_marks.held_back_of(settings, row) is (marks and held and not changes)
+    # A row keeps the mark that it was admitted with: one that has it is the auditor's,
+    # whatever its id is said to be by then.
+    assert not fastpath_marks.held_back_of(settings, dataclasses.replace(row, lease_mark="settle"))
+
+
 def test_a_share_is_a_hundredth_and_each_step_has_its_own() -> None:
     assert fastpath_shares.STEP_SETTLES == 8 and fastpath_shares.STEP_ANSWERS == 11
     ids = [f"gwa-{n:032x}" for n in range(10_000)]
@@ -171,6 +187,52 @@ def test_the_percent_only_grows_who_is_answered() -> None:
 def test_settings_that_cannot_hold_do_not_start(changes: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         _settings(**changes)
+
+
+def test_the_settle_drains_worker_takes_the_marks_without_the_pilots_lists() -> None:
+    """The worker admits nothing. It has the marks of the routers' revision, which
+    passed the pilot's checks, to count whose settle was left with Python, and no
+    pilot's list to hold them to (scripts/deploy/settle_drain_config.py)."""
+    worker: dict[str, Any] = {
+        "service_surface": "settle-drain", "fastpath_pilot_enabled": False, "fastpath_pilot_workspaces": ""}
+    settings = _settings(**worker)
+    assert settings.fastpath_marks_settles_of(WORKSPACE) and not settings.fastpath_marks_settles_of(OTHER)
+    assert not settings.fastpath_covers(WORKSPACE)
+    held, kept = _authorization(_first_of_share(True)), _authorization(_first_of_share(False))
+    assert fastpath_marks.held_back_of(settings, held) and not fastpath_marks.held_back_of(settings, kept)
+    assert _settings(**worker, fastpath_settle_mark_workspaces="", fastpath_settle_mark_percent=100
+                     ).fastpath_marks_settles_of(OTHER)
+    # Every other check is the worker's too, and no other surface is let off.
+    with pytest.raises(ValueError, match="require fastpath_marked_settles"):
+        _settings(**worker, fastpath_marked_settles=False)
+    with pytest.raises(ValueError, match="invalid fast path settle mark"):
+        _settings(**worker, fastpath_settle_mark_workspaces="not an id")
+    for surface in ("combined", "internal", "public"):
+        with pytest.raises(ValueError, match="one the pilot covers"):
+            _settings(**{**worker, "service_surface": surface})
+
+
+@pytest.mark.parametrize("changes", [
+    {"idempotency_key": 5}, {"idempotency_fingerprint": b"f"}, {"credit_reservation_id": 7}, {"key_hash": None},
+    {"estimated_microdollars": "1000"}, {"estimated_microdollars": True}, {"workspace_id": 3},
+])
+def test_a_row_whose_columns_no_admission_wrote_says_none(changes: dict[str, Any]) -> None:
+    """A stored row with a column of another type fails nothing where rows are
+    named: it says no admission, marked or not. What a front door makes of
+    that beside an envelope is its own (frontdoor.go, open), and is not said
+    here."""
+    from trusted_router.services import fastpath_settle
+
+    whole = _authorization(idempotency_key="k")
+    said = fastpath_settle.row_of(whole, every=True)
+    assert said is not None and len(said["Admission"]) == 64 and said["Unmarked"] is True
+    odd = _authorization(**{"idempotency_key": "k", **changes})
+    assert fastpath_settle.row_of(odd, every=False) is None
+    assert fastpath_settle.row_of(odd, every=True) == {"Admission": "", "Unmarked": True}
+    marked = _authorization(
+        **{"idempotency_key": "k", "lease_mark": fastpath_marks.SETTLES, "lease_id": LEASE_ID, **changes})
+    assert fastpath_settle.row_of(marked, every=False) == {
+        "Admission": "", "Lease": LEASE_ID, "EndOfLife": "2026-12-19T06:00:00Z"}
 
 
 def test_a_probe_that_the_pilot_leaves_out_may_be_named_beside_marks() -> None:
