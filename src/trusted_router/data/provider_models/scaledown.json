@@ -61,10 +61,9 @@
         "example_input": "{\n  \"context\": \"Acme launched Monday. Feedback will be reviewed Friday.\",\n  \"prompt\": \"When will feedback be reviewed?\",\n  \"scaledown\": {\n    \"rate\": \"auto\"\n  }\n}",
         "example_output": "{\n  \"results\": {\n    \"compressed_prompt\": \"Feedback will be reviewed Friday.\"\n  }\n}"
       },
-      "routable": false,
+      "routable": true,
       "input_token_price_per_m": 50000,
-      "output_token_price_per_m": 0,
-      "routable_reason": "provider-canary-failed"
+      "output_token_price_per_m": 0
     },
     {
       "display_name": "ScaleDown Extract",
@@ -133,7 +132,7 @@
   ],
   "source": "https://docs.scaledown.ai/quickstart",
   "pricing_source": "https://scaledown.ai/#pricing",
-  "generated_at": "2026-12-22T18:45:39Z",
+  "generated_at": "2026-12-22T20:58:15Z",
   "price_scale": "microdollars_per_million",
   "model_count": 4
 }

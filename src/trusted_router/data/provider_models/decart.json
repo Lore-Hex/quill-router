@@ -27,7 +27,8 @@
       },
       "routable": true,
       "input_token_price_per_m": 0,
-      "output_token_price_per_m": 0
+      "output_token_price_per_m": 0,
+      "missing_since": "2026-12-22"
     },
     {
       "display_name": "Lucy 2.5",
@@ -115,7 +116,7 @@
   ],
   "source": "https://api.decart.ai/v1/models/resolve",
   "pricing_source": "https://docs.platform.decart.ai/getting-started/pricing",
-  "generated_at": "2026-12-10T14:28:42Z",
+  "generated_at": "2026-12-22T20:58:15Z",
   "price_scale": "microdollars_per_million",
   "model_count": 4
 }
