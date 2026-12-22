@@ -158,6 +158,10 @@ def test_the_deployed_marks_are_ones_the_settings_start_with(monkeypatch: pytest
     assert deployed["TR_FASTPATH_EDGE_SETTLES"] == "true"
     assert "TR_FASTPATH_EDGE_SETTLE_WORKSPACES" not in deployed
     assert "TR_FASTPATH_EDGE_SETTLE_PERCENT" not in deployed
+    # Nor anywhere else in the script, in any quoting or case.
+    uncommented = "\n".join(
+        line for line in ROLLOUT.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#"))
+    assert not re.findall(r"TR_FASTPATH_EDGE_SETTLE_(?:WORKSPACES|PERCENT)", uncommented, re.I)
     # Each is set nowhere else in the script, in any case, for a region of its
     # own or by a line added to the list later: what is read here is what a
     # router gets. And no line of the script makes a setting of these kinds

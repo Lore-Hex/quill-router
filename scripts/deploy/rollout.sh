@@ -940,9 +940,11 @@ ENV_VARS=(
   # and compares the two. It answers none: TR_FASTPATH_EDGE_SETTLE_WORKSPACES and
   # TR_FASTPATH_EDGE_SETTLE_PERCENT stay unset until step 11. On once every node
   # and the load generator run f2d71bb2e (#3802), whose policy reader knows the
-  # member: an older node refuses the whole policy. Way back: false here, deployed
-  # in every region, before any node goes back (docs/runbooks/fastpath-deploy.md,
-  # "Raising the settle route weight", step 6).
+  # member: an older node refuses the whole policy. Way back, before any node
+  # goes back (docs/runbooks/fastpath-deploy.md, "Raising the settle route
+  # weight", step 6): the route at weight 0 first, then false here and in
+  # tests/test_fastpath_lists.py together, deployed in every region until no
+  # older revision is left.
   "TR_FASTPATH_EDGE_SETTLES=true"
   # Arms the authorize-time billing-pause gate (trust_eligibility
   # .billing_paused_tx) on both the typed and legacy paths. The name predates
