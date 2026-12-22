@@ -2216,8 +2216,6 @@
 
 :root main.guide-page > .panel > .panel-head h2 {
   margin: 0;
-  font-size: 30px;
-  line-height: 1.12;
 }
 
 :root main.guide-page > .panel > .panel-head > a {
@@ -2253,12 +2251,6 @@
 /* Small section labels carry no dash on guide pages. */
 :root[data-brand="nyte"] main.guide-page .eyebrow::before {
   display: none;
-}
-
-/* Card labels start at the same left edge as the card's heading and copy. */
-:root[data-brand="nyte"] main.guide-page .marketing-card .card-label {
-  padding-left: 0;
-  padding-right: 0;
 }
 
 /* Link lists: rows divided by rules inside the panel, not boxes in a box. */
@@ -2367,27 +2359,6 @@
   margin: 12px 0 0;
 }
 
-/* dashboard.css lays the stats out for six cells; guides show five, which
-   left an empty cell. Wide screens: one row of equal cells. Narrower: the
-   last cell fills the rest of its row. */
-@media (min-width: 1041px) {
-  :root main.guide-page .seo-evidence-stats {
-    grid-template-columns: none;
-    grid-auto-columns: minmax(0, 1fr);
-    grid-auto-flow: column;
-  }
-}
-
-@media (max-width: 1040px) {
-  :root main.guide-page .seo-evidence-stats > div:last-child:nth-child(3n + 2) {
-    grid-column: span 2;
-  }
-
-  :root main.guide-page .seo-evidence-stats > div:last-child:nth-child(3n + 1) {
-    grid-column: span 3;
-  }
-}
-
 :root main.guide-page .seo-evidence-stats strong {
   white-space: nowrap;
 }
@@ -2436,16 +2407,6 @@
   line-height: 1.3;
 }
 
-/* The card group: each card opens with its heading; the small labels above
-   (Evaluate, Verify, Explore) are not shown. */
-:root #main.guide-page > .marketing-grid .card-label {
-  display: none;
-}
-
-:root #main.guide-page > .marketing-grid .card-label + h3 {
-  margin-top: 0;
-}
-
 /* Desktop: the opening side box is a sidebar and keeps its small heading. */
 @media (min-width: 761px) {
   :root #main.guide-page > .marketing-split > .panel > .panel-head h2 {
@@ -2469,14 +2430,23 @@
     text-wrap: wrap;
   }
 
-  :root #main.guide-page > section:not(.public-hero, .compare-band) h3:first-child,
-  :root #main.guide-page > .marketing-grid .card-label + h3 {
+  :root #main.guide-page > section:not(.public-hero, .compare-band) h3:first-child {
     margin-top: 0;
   }
 
   :root #main.guide-page > section:not(.public-hero, .compare-band) h3 + p {
     margin-top: 0;
   }
+}
+
+/* The card group: each card opens with its heading; the small labels above
+   (Evaluate, Verify, Explore) are not shown. */
+:root #main.guide-page > .marketing-grid .card-label {
+  display: none;
+}
+
+:root #main.guide-page > .marketing-grid > .marketing-card > .card-label + h3 {
+  margin-top: 0;
 }
 
 /* Live catalog table where it stacks (guide pages and /openrouter-alternative). One privacy chip per row, the strongest
@@ -2487,6 +2457,7 @@
   padding: 4px 8px;
   border: 1px solid var(--line);
   border-radius: 0;
+  color: var(--tr-color-text-primary);
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.06em;
@@ -2508,6 +2479,7 @@
 }
 
 :root main .seo-evidence-stacked .seo-open {
+  color: var(--tr-color-text-primary);
   font-size: 15px;
 }
 
@@ -2527,20 +2499,22 @@
 
 /* Under 900px the table becomes stacked rows that expand: name and the
    toggle on top, then the privacy chip and the prices. Rows, not cards: one
-   1.5px rule between them, shading edge to edge when open. Same measures as
-   the model page's Providers table (model-detail.css). */
+   1.5px rule between them, inset to the text edge; an open row is shaded edge
+   to edge. */
 @media (max-width: 899px) {
   :root main .seo-evidence-stacked .seo-evidence-table-wrap:has(> .seo-rows) {
     overflow: visible;
     margin-inline: -20px;
     border: 0;
-    background: var(--seo-rule) top / auto 1.5px no-repeat;
+    background: var(--seo-rule-top);
   }
 
   /* Rules stop at the text edge; an open row's shading runs to the screen
      edges. */
   :root main .seo-evidence-stacked {
-    --seo-rule: linear-gradient(var(--tr-legacy-1e2621, var(--line)), var(--tr-legacy-1e2621, var(--line))) 20px 0 / calc(100% - 40px) 1.5px no-repeat;
+    --seo-rule-line: linear-gradient(var(--tr-legacy-1e2621, var(--line)), var(--tr-legacy-1e2621, var(--line)));
+    --seo-rule-top: var(--seo-rule-line) 20px 0 / calc(100% - 40px) 1.5px no-repeat;
+    --seo-rule-bottom: var(--seo-rule-line) 20px 100% / calc(100% - 40px) 1.5px no-repeat;
   }
 
   :root main .seo-evidence-stacked .seo-rows,
@@ -2560,8 +2534,7 @@
     gap: 0 16px;
     padding: 16px 20px;
     border: 0;
-    background: var(--seo-rule);
-    background-position: 20px 100%;
+    background: var(--seo-rule-bottom);
   }
 
   :root main .seo-evidence-stacked .seo-rows.seo-js .seo-row {
@@ -2668,8 +2641,7 @@
 
   :root main .seo-evidence-stacked .seo-rows .seo-row-detail {
     display: block;
-    background: var(--seo-rule);
-    background-position: 20px 100%;
+    background: var(--seo-rule-bottom);
   }
 
   :root main .seo-evidence-stacked .seo-rows.seo-js .seo-row:not(.is-open) + .seo-row-detail {
@@ -2744,15 +2716,14 @@
     margin-inline: -20px;
     border: 0;
     border-radius: 0;
-    background: var(--seo-rule);
+    background: var(--seo-rule-top);
   }
 
   :root main .seo-evidence-stacked .seo-provider-strip .seo-provider-row {
     gap: 10px;
     padding: 16px 20px;
     border: 0;
-    background: var(--seo-rule);
-    background-position: 20px 100%;
+    background: var(--seo-rule-bottom);
   }
 }
 
@@ -2791,22 +2762,6 @@
   font-size: 15px;
 }
 
-:root main .seo-evidence-stacked .seo-provider-row .seo-provider-meta .seo-chip {
-  color: var(--tr-color-text-primary);
-}
-
-:root main .seo-evidence-stacked .seo-provider-row .seo-provider-meta .seo-chip-confidential {
-  color: var(--tr-color-privacy-verified-text);
-}
-
-:root main .seo-evidence-stacked .seo-provider-row .seo-provider-meta .seo-chip-zdr {
-  color: var(--tr-color-accent-ink);
-}
-
-:root main .seo-evidence-stacked .seo-provider-row .seo-provider-meta .seo-open {
-  color: var(--tr-color-text-primary);
-}
-
 @media (min-width: 600px) and (max-width: 899px) {
   :root main .seo-evidence-stacked .seo-row-details {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2826,33 +2781,6 @@
   :root main.guide-page > .marketing-grid > .marketing-card,
   :root main.guide-page > .cta-band {
     padding: 20px;
-  }
-
-  :root main.guide-page > .panel > .panel-head h2 {
-    font-size: 26px;
-  }
-
-  :root main.guide-page .seo-evidence-stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  :root main.guide-page .seo-evidence-stats > div {
-    border-right: 1px solid var(--line);
-    border-bottom: 1px solid var(--line);
-  }
-
-  :root main.guide-page .seo-evidence-stats > div:nth-child(2n),
-  :root main.guide-page .seo-evidence-stats > div:last-child {
-    border-right: 0;
-  }
-
-  :root main.guide-page .seo-evidence-stats > div:last-child:nth-child(odd) {
-    grid-column: 1 / -1;
-  }
-
-  :root main.guide-page .seo-evidence-stats > div:last-child,
-  :root main.guide-page .seo-evidence-stats > div:nth-last-child(2):nth-child(odd) {
-    border-bottom: 0;
   }
 
   :root main.guide-page .seo-evidence-stats strong {
