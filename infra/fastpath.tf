@@ -740,7 +740,26 @@ locals {
   #   back past a reader"): both of its settings empty in every region, the
   #   policies that marked run out, the lease census past them, and no
   #   second-marked row open, before any node goes back.
-  fastpath_release        = "f2d71bb2ebbb543d48e5eb366ed6f65e5112b6cf"
+  # 91fa09273 (#3809): step 13 of that design, switched off. What it adds on
+  #   a node:
+  #   - the edge takes POST /internal/gateway/heartbeat and passes it on to
+  #     Python. With fastpath_edge_heartbeats in the signed edge policy it also
+  #     checks and prices a second-marked heartbeat beside Python and compares
+  #     its verdict with Python's answer, answering none. Nothing sends a
+  #     heartbeat to the edge until a heartbeat route is applied, and the
+  #     routers publish the member only once TR_FASTPATH_EDGE_HEARTBEATS is
+  #     true, which waits for this release on every node (an older node
+  #     refuses a policy with a member it does not know) and for step 12's
+  #     second marks. Without them the heartbeat worker still runs, with
+  #     nothing to count, writes its counts each minute, and its last ones at
+  #     a stop;
+  #   - unswitched: the settle comparison's response decoding and its row read
+  #     are shared with the heartbeats', with the same limits, query and tag.
+  #   No flag, permission, startup attribute or table is new. The nodes, one at
+  #   a time with the other serving, then the load generator ("Taking a pinned
+  #   release"). The way back is f2d71bb2e, in the same order, while no router
+  #   has published fastpath_edge_heartbeats.
+  fastpath_release        = "91fa09273268c3bd1b71cd750ed13c3cd0cf2987"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -758,6 +777,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "91fa09273268c3bd1b71cd750ed13c3cd0cf2987" = {
+      fastpath   = "355fa5a88a716fb23f808d68e09aff12063bb5d462835a639ef4cb959b703dbe"
+      sha256sums = "be5a0492dc7f49a4d3347dce56cb2c4d395f3107ca8ae05dd171e0cd14d31ae3"
+    }
     "f2d71bb2ebbb543d48e5eb366ed6f65e5112b6cf" = {
       fastpath   = "0c8f69c0b9e5d9d25bd369bd4e60dd90965b72c61165ea8b6cb9e7d58941a8a6"
       sha256sums = "0cfd7f128e730658959291849e548a28c4b95a855c8b9409dea12547ac2a4097"
