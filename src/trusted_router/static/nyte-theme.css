@@ -2241,6 +2241,15 @@
   margin-bottom: 0;
 }
 
+/* Questions: the comparison pages' list, at the width of the boxes above it.
+   The closing band brings its own space. */
+:root main.guide-page > .compare-section {
+  width: 100%;
+  max-width: none;
+  margin-inline: 0;
+  padding-bottom: 0;
+}
+
 /* Small section labels carry no dash on guide pages. */
 :root[data-brand="nyte"] main.guide-page .eyebrow::before {
   display: none;
@@ -2311,28 +2320,6 @@
   margin-top: 6px;
 }
 
-/* Questions: one rule between questions, room to tap. */
-:root main.guide-page > .faq-panel details {
-  border-top: 1px solid var(--nyte-stone-2, #F1EEE7);
-}
-
-:root main.guide-page > .faq-panel details:first-of-type {
-  border-top: 0;
-}
-
-:root main.guide-page > .faq-panel summary {
-  padding: 14px 0;
-  font-size: 17px;
-}
-
-:root main.guide-page > .faq-panel details:first-of-type > summary {
-  padding-top: 0;
-}
-
-:root main.guide-page > .faq-panel details:last-of-type:not([open]) > summary {
-  padding-bottom: 0;
-}
-
 /* Three-up cards: a white box like its neighbours, columns split by rules. */
 :root main.guide-page > .marketing-grid {
   border: 1px solid var(--nyte-stone, #DEDAD0);
@@ -2366,6 +2353,7 @@
    and the same gap above it as every other section, without loose rules. */
 :root main.guide-page > .seo-evidence {
   margin-top: 0;
+  margin-bottom: 0;
   padding: 0;
   border: 0;
 }
@@ -2433,10 +2421,10 @@
   margin-top: 20px;
 }
 
-/* Live catalog table on guide pages. One privacy chip per row, the strongest
+/* Live catalog table where it stacks (guide pages and /openrouter-alternative). One privacy chip per row, the strongest
    level: a rectangle in caps, colours as on the model page's Providers table.
    "Open" is plain text. */
-:root main.guide-page .seo-chip {
+:root main .seo-evidence-stacked .seo-chip {
   display: inline-block;
   padding: 4px 8px;
   border: 1px solid var(--line);
@@ -2449,23 +2437,23 @@
   white-space: nowrap;
 }
 
-:root main.guide-page .seo-chip-confidential {
+:root main .seo-evidence-stacked .seo-chip-confidential {
   border-color: var(--tr-color-privacy-verified-border);
   background: var(--tr-color-privacy-verified-bg);
   color: var(--tr-color-privacy-verified-text);
 }
 
-:root main.guide-page .seo-chip-zdr {
+:root main .seo-evidence-stacked .seo-chip-zdr {
   border-color: transparent;
   background: var(--tr-color-accent-base);
   color: var(--tr-color-accent-ink);
 }
 
-:root main.guide-page .seo-open {
+:root main .seo-evidence-stacked .seo-open {
   font-size: 15px;
 }
 
-:root main.guide-page .seo-sr {
+:root main .seo-evidence-stacked .seo-sr {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -2475,7 +2463,7 @@
 }
 
 /* Desktop keeps the full table: the stacked-row parts stay out of it. */
-:root main.guide-page .seo-rows :is(.seo-row-meta, .seo-col-toggle, .seo-toggle-cell, .seo-row-detail) {
+:root main .seo-evidence-stacked .seo-rows :is(.seo-row-meta, .seo-col-toggle, .seo-toggle-cell, .seo-row-detail) {
   display: none;
 }
 
@@ -2484,7 +2472,7 @@
    1.5px rule between them, shading edge to edge when open. Same measures as
    the model page's Providers table (model-detail.css). */
 @media (max-width: 899px) {
-  :root main.guide-page .seo-evidence-table-wrap:has(> .seo-rows) {
+  :root main .seo-evidence-stacked .seo-evidence-table-wrap:has(> .seo-rows) {
     overflow: visible;
     margin-inline: -20px;
     border: 0;
@@ -2492,17 +2480,17 @@
     background: transparent;
   }
 
-  :root main.guide-page .seo-rows,
-  :root main.guide-page .seo-rows tbody {
+  :root main .seo-evidence-stacked .seo-rows,
+  :root main .seo-evidence-stacked .seo-rows tbody {
     display: block;
     min-width: 0;
   }
 
-  :root main.guide-page .seo-rows thead {
+  :root main .seo-evidence-stacked .seo-rows thead {
     display: none;
   }
 
-  :root main.guide-page .seo-rows .seo-row {
+  :root main .seo-evidence-stacked .seo-rows .seo-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: start;
@@ -2512,11 +2500,11 @@
     background: transparent;
   }
 
-  :root main.guide-page .seo-rows.seo-js .seo-row {
+  :root main .seo-evidence-stacked .seo-rows.seo-js .seo-row {
     cursor: pointer;
   }
 
-  :root main.guide-page .seo-rows .seo-row > td {
+  :root main .seo-evidence-stacked .seo-rows .seo-row > td {
     display: none;
     min-width: 0;
     padding: 0;
@@ -2525,38 +2513,38 @@
   }
 
   /* The first cell's parts sit straight on the row's grid. */
-  :root main.guide-page .seo-rows .seo-row > td:first-child {
+  :root main .seo-evidence-stacked .seo-rows .seo-row > td:first-child {
     display: contents;
   }
 
-  :root main.guide-page .seo-rows.seo-js .seo-row > td.seo-toggle-cell {
+  :root main .seo-evidence-stacked .seo-rows.seo-js .seo-row > td.seo-toggle-cell {
     display: block;
     grid-column: 2;
     grid-row: 1;
   }
 
-  :root main.guide-page .seo-rows .seo-row > td:first-child > * {
+  :root main .seo-evidence-stacked .seo-rows .seo-row > td:first-child > * {
     grid-column: 1 / -1;
   }
 
-  :root main.guide-page .seo-rows .seo-row > td:first-child > a {
+  :root main .seo-evidence-stacked .seo-rows .seo-row > td:first-child > a {
     grid-column: 1;
     grid-row: 1;
     font-size: 17px;
     line-height: 1.3;
   }
 
-  :root main.guide-page .seo-rows .seo-row > td:first-child a strong {
+  :root main .seo-evidence-stacked .seo-rows .seo-row > td:first-child a strong {
     font-size: inherit;
     font-weight: 550;
   }
 
   /* The ID and the benchmark link are in the opened row. */
-  :root main.guide-page .seo-rows .seo-row > td:first-child > :is(code, .table-note) {
+  :root main .seo-evidence-stacked .seo-rows .seo-row > td:first-child > :is(code, .table-note) {
     display: none;
   }
 
-  :root main.guide-page .seo-rows .seo-row-meta {
+  :root main .seo-evidence-stacked .seo-rows .seo-row-meta {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
@@ -2565,7 +2553,7 @@
     margin-top: 10px;
   }
 
-  :root main.guide-page .seo-rows .seo-row-price {
+  :root main .seo-evidence-stacked .seo-rows .seo-row-price {
     margin-left: auto;
     font-family: var(--tr-font-family-mono);
     font-size: 15px;
@@ -2574,7 +2562,7 @@
     white-space: nowrap;
   }
 
-  :root main.guide-page .seo-rows .seo-toggle {
+  :root main .seo-evidence-stacked .seo-rows .seo-toggle {
     display: block;
     min-width: 24px;
     min-height: 28px;
@@ -2588,24 +2576,24 @@
     cursor: pointer;
   }
 
-  :root main.guide-page .seo-rows .seo-chev::before {
+  :root main .seo-evidence-stacked .seo-rows .seo-chev::before {
     content: "+";
   }
 
-  :root main.guide-page .seo-rows .seo-toggle[aria-expanded="true"] .seo-chev::before {
+  :root main .seo-evidence-stacked .seo-rows .seo-toggle[aria-expanded="true"] .seo-chev::before {
     content: "\2212";
   }
 
-  :root main.guide-page .seo-rows .seo-row-detail {
+  :root main .seo-evidence-stacked .seo-rows .seo-row-detail {
     display: block;
     border-bottom: 1.5px solid var(--tr-legacy-1e2621, var(--line));
   }
 
-  :root main.guide-page .seo-rows.seo-js .seo-row:not(.is-open) + .seo-row-detail {
+  :root main .seo-evidence-stacked .seo-rows.seo-js .seo-row:not(.is-open) + .seo-row-detail {
     display: none;
   }
 
-  :root main.guide-page .seo-rows .seo-row-detail > td {
+  :root main .seo-evidence-stacked .seo-rows .seo-row-detail > td {
     display: block;
     padding: 4px 20px 18px;
     border: 0;
@@ -2613,17 +2601,17 @@
   }
 
   /* Open: the row and its detail read as one shaded block. */
-  :root main.guide-page .seo-rows:not(.seo-js) .seo-row,
-  :root main.guide-page .seo-rows .seo-row.is-open {
+  :root main .seo-evidence-stacked .seo-rows:not(.seo-js) .seo-row,
+  :root main .seo-evidence-stacked .seo-rows .seo-row.is-open {
     border-bottom-color: transparent;
   }
 
-  :root main.guide-page .seo-rows .seo-row.is-open,
-  :root main.guide-page .seo-rows .seo-row.is-open + .seo-row-detail {
+  :root main .seo-evidence-stacked .seo-rows .seo-row.is-open,
+  :root main .seo-evidence-stacked .seo-rows .seo-row.is-open + .seo-row-detail {
     background: var(--nyte-stone);
   }
 
-  :root main.guide-page .seo-row-details {
+  :root main .seo-evidence-stacked .seo-row-details {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: 18px 28px;
@@ -2631,34 +2619,34 @@
     line-height: 1.6;
   }
 
-  :root main.guide-page .seo-row-details p {
+  :root main .seo-evidence-stacked .seo-row-details p {
     margin: 0 0 6px;
     font-size: 16px;
     overflow-wrap: anywhere;
   }
 
-  :root main.guide-page .seo-row-details :is(code, .table-note, .table-note a) {
+  :root main .seo-evidence-stacked .seo-row-details :is(code, .table-note, .table-note a) {
     font-size: 15px;
   }
 
   /* The model ID with the shared copy button (compare.css). */
-  :root main.guide-page .seo-row-details .compare-id code {
+  :root main .seo-evidence-stacked .seo-row-details .compare-id code {
     color: inherit;
   }
 
   /* Logos stay beside provider names. */
-  :root main.guide-page .seo-row-details .seo-detail-provider a {
+  :root main .seo-evidence-stacked .seo-row-details .seo-detail-provider a {
     display: inline-flex;
     align-items: center;
     gap: 10px;
   }
 
-  :root main.guide-page .seo-row-details .table-note {
+  :root main .seo-evidence-stacked .seo-row-details .table-note {
     display: block;
     margin: 0 0 6px;
   }
 
-  :root main.guide-page .seo-row-details .seo-detail-label {
+  :root main .seo-evidence-stacked .seo-row-details .seo-detail-label {
     margin: 0 0 4px;
     font-family: var(--tr-font-family-mono);
     font-size: 13px;
@@ -2669,7 +2657,7 @@
   }
 
   /* Related providers: flat rows with the same rule, no boxes. */
-  :root main.guide-page .seo-provider-strip {
+  :root main .seo-evidence-stacked .seo-provider-strip {
     grid-template-columns: minmax(0, 1fr);
     margin-inline: -20px;
     border: 0;
@@ -2677,7 +2665,7 @@
     border-radius: 0;
   }
 
-  :root main.guide-page .seo-provider-strip .seo-provider-row {
+  :root main .seo-evidence-stacked .seo-provider-strip .seo-provider-row {
     padding: 16px 20px;
     border: 0;
     border-bottom: 1.5px solid var(--tr-legacy-1e2621, var(--line));
@@ -2686,7 +2674,7 @@
 }
 
 @media (min-width: 600px) and (max-width: 899px) {
-  :root main.guide-page .seo-row-details {
+  :root main .seo-evidence-stacked .seo-row-details {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

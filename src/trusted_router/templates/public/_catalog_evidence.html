@@ -1,13 +1,14 @@
 {% from "public/_provider_identity.html" import provider_identity %}
 {% from "public/_epoch.html" import epoch_note %}
 {% import "public/_compare_kit.html" as kit %}
-{# Guide pages: one privacy chip per row (the strongest level), and under
-   900px each row stacks to name, chip and price and opens on tap. #}
-{% set stacked_rows = guide_page|default(false) %}
+{# Guide pages and /openrouter-alternative: one privacy chip per row (the
+   strongest level), and under 900px each row stacks to name, chip and price
+   and opens on tap. #}
+{% set stacked_rows = guide_page|default(false) or compact_catalog_evidence|default(false) %}
 {% macro privacy_chip(model) -%}
 {% if model.has_confidential %}<span class="seo-chip seo-chip-confidential">Confidential</span>{% elif model.has_zdr %}<span class="seo-chip seo-chip-zdr">ZDR</span>{% elif model.has_e2e %}<span class="seo-chip">Provider E2EE</span>{% else %}<span class="seo-open" title="No confirmed zero data retention commitment.">Open</span>{% endif %}
 {%- endmacro %}
-<section class="seo-evidence" aria-labelledby="seo-evidence-heading">
+<section class="seo-evidence{% if stacked_rows %} seo-evidence-stacked{% endif %}" aria-labelledby="seo-evidence-heading">
   <div class="seo-evidence-head">
     <div>
       {% if not compact_catalog_evidence %}<span class="eyebrow">Live catalog evidence</span>{% endif %}
