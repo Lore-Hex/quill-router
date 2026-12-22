@@ -7368,7 +7368,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-22T09:37:41Z",
+  "generated_at": "2026-12-22T10:20:39Z",
   "price_scale": "microdollars_per_million",
   "model_count": 298
 }
