@@ -2476,8 +2476,13 @@
     overflow: visible;
     margin-inline: -20px;
     border: 0;
-    border-top: 1.5px solid var(--tr-legacy-1e2621, var(--line));
-    background: transparent;
+    background: var(--seo-rule) top / auto 1.5px no-repeat;
+  }
+
+  /* Rules stop at the text edge; an open row's shading runs to the screen
+     edges. */
+  :root main .seo-evidence-stacked {
+    --seo-rule: linear-gradient(var(--tr-legacy-1e2621, var(--line)), var(--tr-legacy-1e2621, var(--line))) 20px 0 / calc(100% - 40px) 1.5px no-repeat;
   }
 
   :root main .seo-evidence-stacked .seo-rows,
@@ -2496,8 +2501,9 @@
     align-items: start;
     gap: 0 16px;
     padding: 16px 20px;
-    border-bottom: 1.5px solid var(--tr-legacy-1e2621, var(--line));
-    background: transparent;
+    border: 0;
+    background: var(--seo-rule);
+    background-position: 20px 100%;
   }
 
   :root main .seo-evidence-stacked .seo-rows.seo-js .seo-row {
@@ -2530,13 +2536,16 @@
   :root main .seo-evidence-stacked .seo-rows .seo-row > td:first-child > a {
     grid-column: 1;
     grid-row: 1;
+    color: var(--tr-color-text-primary);
     font-size: 17px;
     line-height: 1.3;
+    text-decoration: none;
   }
 
   :root main .seo-evidence-stacked .seo-rows .seo-row > td:first-child a strong {
+    color: inherit;
     font-size: inherit;
-    font-weight: 550;
+    font-weight: 600;
   }
 
   /* The ID and the benchmark link are in the opened row. */
@@ -2554,12 +2563,25 @@
   }
 
   :root main .seo-evidence-stacked .seo-rows .seo-row-price {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 2px 14px;
     margin-left: auto;
     font-family: var(--tr-font-family-mono);
     font-size: 15px;
     font-weight: 450;
     text-align: right;
+  }
+
+  :root main .seo-evidence-stacked .seo-rows .seo-price {
     white-space: nowrap;
+  }
+
+  /* The unit in the text face, quieter than the figure. */
+  :root main .seo-evidence-stacked .seo-rows .seo-price-unit {
+    color: var(--muted);
+    font-family: var(--tr-font-family-sans, inherit);
   }
 
   :root main .seo-evidence-stacked .seo-rows .seo-toggle {
@@ -2571,7 +2593,9 @@
     background: transparent;
     color: inherit;
     font: inherit;
-    font-size: 17px;
+    font-size: 26px;
+    font-weight: 500;
+    line-height: 22px;
     text-align: right;
     cursor: pointer;
   }
@@ -2586,7 +2610,8 @@
 
   :root main .seo-evidence-stacked .seo-rows .seo-row-detail {
     display: block;
-    border-bottom: 1.5px solid var(--tr-legacy-1e2621, var(--line));
+    background: var(--seo-rule);
+    background-position: 20px 100%;
   }
 
   :root main .seo-evidence-stacked .seo-rows.seo-js .seo-row:not(.is-open) + .seo-row-detail {
@@ -2601,14 +2626,13 @@
   }
 
   /* Open: the row and its detail read as one shaded block. */
-  :root main .seo-evidence-stacked .seo-rows:not(.seo-js) .seo-row,
-  :root main .seo-evidence-stacked .seo-rows .seo-row.is-open {
-    border-bottom-color: transparent;
+  :root main .seo-evidence-stacked .seo-rows:not(.seo-js) .seo-row {
+    background: transparent;
   }
 
   :root main .seo-evidence-stacked .seo-rows .seo-row.is-open,
   :root main .seo-evidence-stacked .seo-rows .seo-row.is-open + .seo-row-detail {
-    background: var(--nyte-stone);
+    background: var(--nyte-gray);
   }
 
   :root main .seo-evidence-stacked .seo-row-details {
@@ -2661,16 +2685,68 @@
     grid-template-columns: minmax(0, 1fr);
     margin-inline: -20px;
     border: 0;
-    border-top: 1.5px solid var(--tr-legacy-1e2621, var(--line));
     border-radius: 0;
+    background: var(--seo-rule);
   }
 
   :root main .seo-evidence-stacked .seo-provider-strip .seo-provider-row {
+    gap: 10px;
     padding: 16px 20px;
     border: 0;
-    border-bottom: 1.5px solid var(--tr-legacy-1e2621, var(--line));
-    background: transparent;
+    background: var(--seo-rule);
+    background-position: 20px 100%;
   }
+}
+
+/* Desktop: the provider boxes share each row's full width, so no empty
+   strip is left beside them. */
+@media (min-width: 900px) {
+  :root main.guide-page .seo-evidence-stacked .seo-provider-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1px;
+    background: var(--line);
+  }
+
+  :root main.guide-page .seo-evidence-stacked .seo-provider-strip .seo-provider-row {
+    flex: 1 1 260px;
+    border: 0;
+  }
+}
+
+/* Related providers: name, then one privacy chip with the model count
+   opposite it, as in the table rows. */
+:root main .seo-evidence-stacked .seo-provider-row .provider-identity-copy strong {
+  font-size: 17px;
+  font-weight: 600;
+}
+
+:root main .seo-evidence-stacked .seo-provider-row .seo-provider-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}
+
+:root main .seo-evidence-stacked .seo-provider-row .seo-provider-meta > span:last-child {
+  font-size: 15px;
+}
+
+:root main .seo-evidence-stacked .seo-provider-row .seo-provider-meta .seo-chip {
+  color: var(--tr-color-text-primary);
+}
+
+:root main .seo-evidence-stacked .seo-provider-row .seo-provider-meta .seo-chip-confidential {
+  color: var(--tr-color-privacy-verified-text);
+}
+
+:root main .seo-evidence-stacked .seo-provider-row .seo-provider-meta .seo-chip-zdr {
+  color: var(--tr-color-accent-ink);
+}
+
+:root main .seo-evidence-stacked .seo-provider-row .seo-provider-meta .seo-open {
+  color: var(--tr-color-text-primary);
 }
 
 @media (min-width: 600px) and (max-width: 899px) {

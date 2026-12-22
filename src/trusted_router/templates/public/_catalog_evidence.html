@@ -8,6 +8,11 @@
 {% macro privacy_chip(model) -%}
 {% if model.has_confidential %}<span class="seo-chip seo-chip-confidential">Confidential</span>{% elif model.has_zdr %}<span class="seo-chip seo-chip-zdr">ZDR</span>{% elif model.has_e2e %}<span class="seo-chip">Provider E2EE</span>{% else %}<span class="seo-open" title="No confirmed zero data retention commitment.">Open</span>{% endif %}
 {%- endmacro %}
+{# Related providers: the same chip as the table rows. "Verified" is privacy
+   level 2, shown as Confidential; "Policy varies" stays plain text. #}
+{% macro provider_chip(privacy) -%}
+{% if privacy == "Verified" %}<span class="seo-chip seo-chip-confidential">Confidential</span>{% elif privacy.startswith("ZDR") %}<span class="seo-chip seo-chip-zdr">{{ privacy }}</span>{% elif privacy == "Policy varies" %}<span class="seo-open">{{ privacy }}</span>{% else %}<span class="seo-chip">{{ privacy }}</span>{% endif %}
+{%- endmacro %}
 <section class="seo-evidence{% if stacked_rows %} seo-evidence-stacked{% endif %}" aria-labelledby="seo-evidence-heading">
   <div class="seo-evidence-head">
     <div>
@@ -42,7 +47,7 @@
       <tbody>
         {% for model in catalog_evidence.models %}
         <tr{% if stacked_rows %} class="seo-row"{% endif %}>
-          <td><a href="{{ model.detail_href }}"><strong>{{ model.name }}</strong></a><code>{{ model.id }}</code>{{ epoch_note(model.id) }}{% if stacked_rows %}<span class="seo-row-meta" aria-hidden="true">{{ privacy_chip(model) }}{% if model.prompt_price_row %}<span class="seo-row-price">{{ model.prompt_price_row }} in{% if model.completion_price_row %} · {{ model.completion_price_row|replace('from ', '') }} out{% endif %}</span>{% endif %}</span>{% endif %}</td>
+          <td><a href="{{ model.detail_href }}"><strong>{{ model.name }}</strong></a><code>{{ model.id }}</code>{{ epoch_note(model.id) }}{% if stacked_rows %}<span class="seo-row-meta" aria-hidden="true">{{ privacy_chip(model) }}{% if model.prompt_price_row %}<span class="seo-row-price"><span class="seo-price">{{ model.prompt_price_row }} <span class="seo-price-unit">in</span></span>{% if model.completion_price_row %} <span class="seo-price">{{ model.completion_price_row|replace('from ', '') }} <span class="seo-price-unit">out</span></span>{% endif %}</span>{% endif %}</span>{% endif %}</td>
           <td>
             <div class="provider-logo-list" aria-label="{{ model.provider_count }} providers">
               {% for provider in model.providers[:4] %}
@@ -93,8 +98,10 @@
   <div class="seo-provider-strip" aria-label="Related providers">
     {% for provider in catalog_evidence.providers %}
     <div class="seo-provider-row">
-      {{ provider_identity(provider.slug, provider.name, provider.detail_href, subtitle=provider.privacy) }}
-      <span>{{ provider.model_count }} models</span>
+      {% if stacked_rows %}{{ provider_identity(provider.slug, provider.name, provider.detail_href) }}
+      <span class="seo-provider-meta">{{ provider_chip(provider.privacy) }}<span>{{ provider.model_count }} models</span></span>
+      {% else %}{{ provider_identity(provider.slug, provider.name, provider.detail_href, subtitle=provider.privacy) }}
+      <span>{{ provider.model_count }} models</span>{% endif %}
       {% if not compact_catalog_evidence %}{% if provider.sample_count %}<span>{% if provider.p50_ttft_ms is not none %}{{ provider.p50_ttft_ms }} ms p50{% else %}measured{% endif %} · n={{ provider.sample_count }}</span>{% else %}<span>No measurements yet</span>{% endif %}{% endif %}
     </div>
     {% endfor %}
