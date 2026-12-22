@@ -36,22 +36,28 @@ SOURCE_REVISION="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["env"
 if [ "$HOTFIX" = true ]; then
   echo "::warning::HOTFIX MODE — skipping the CI-green gate."
 else
-  # The newest push or dispatch run decides: a pull_request run checks a
-  # merge commit and skips the jobs its pull request did not change. This
-  # check runs an hour after the release's own CI gate, so a first attempt
-  # still running (CI dispatched again for this commit meanwhile) has no
-  # result yet and is passed over. A re-run still running hides the result
-  # of the attempt before it, and anything else unfinished or unreadable
-  # refuses.
-  CI_RUNS="$(gh run list --repo Lore-Hex/quill-router --workflow ci.yml --limit 50 \
-    --commit "$SOURCE_REVISION" --json headSha,status,conclusion,event,attempt)"
+  # Push and dispatch runs only: a pull_request run checks a merge commit
+  # and skips the jobs its pull request did not change. This check runs an
+  # hour after the release's own CI gate, so a first attempt still running
+  # (CI dispatched again for this commit meanwhile) has no result yet and is
+  # passed over. Every other run must be finished, and the one that finished
+  # last decides: a re-run finishes after runs created later. A re-run still
+  # running hides the result of the attempt before it, so it refuses, as
+  # does any run that cannot be read.
+  CI_RUNS="$(gh run list --repo Lore-Hex/quill-router --workflow ci.yml --limit 200 \
+    --commit "$SOURCE_REVISION" --json headSha,status,conclusion,event,attempt,updatedAt)"
   python3 -c '
 import json,sys
+sha=sys.argv[1]
 runs=[run for run in json.load(sys.stdin) if run.get("event") in ("push", "workflow_dispatch")]
 unfinished=("requested", "queued", "pending", "waiting", "in_progress")
-runs=[run for run in runs if not (run.get("status") in unfinished and run.get("attempt")==1)]
-assert runs and runs[0]["headSha"]==sys.argv[1]
-assert runs[0]["status"]=="completed" and runs[0]["conclusion"]=="success"
+def first_attempt_running(run):
+    return (run.get("status") in unfinished and type(run.get("attempt")) is int and run["attempt"]==1
+            and run.get("headSha")==sha and not run.get("conclusion"))
+runs=[run for run in runs if not first_attempt_running(run)]
+assert runs and all(run.get("headSha")==sha and run.get("status")=="completed" for run in runs)
+assert all(isinstance(run.get("updatedAt"), str) for run in runs)
+assert max(runs, key=lambda run: run["updatedAt"])["conclusion"]=="success"
 ' "$SOURCE_REVISION" <<<"$CI_RUNS"
 fi
 # Revision overlap is safe under the existing row/reservation and publisher
