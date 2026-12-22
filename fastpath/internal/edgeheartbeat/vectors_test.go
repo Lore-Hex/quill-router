@@ -705,7 +705,7 @@ func discoverGoReasonsAndPasses(t *testing.T, fset *token.FileSet, files []*ast.
 		}
 		val := constant.StringVal(c.Val())
 		isPassType := false
-		if named, ok := c.Type().(*types.Named); ok && named.Obj().Name() == "PassCause" {
+		if named, ok := types.Unalias(c.Type()).(*types.Named); ok && named.Obj().Name() == "PassCause" {
 			isPassType = true
 		}
 		if strings.HasPrefix(name, "Reason") {
@@ -737,8 +737,9 @@ func discoverGoReasonsAndPasses(t *testing.T, fset *token.FileSet, files []*ast.
 		}
 		return constant.StringVal(tv.Value), true
 	}
+	// An alias of either type (type P = PassCause) names the same type.
 	isPassCauseType := func(t types.Type) bool {
-		named, ok := t.(*types.Named)
+		named, ok := types.Unalias(t).(*types.Named)
 		return ok && named.Obj().Name() == "PassCause"
 	}
 	isVerdictType := func(expr ast.Expr) bool {
@@ -746,10 +747,10 @@ func discoverGoReasonsAndPasses(t *testing.T, fset *token.FileSet, files []*ast.
 		if t == nil {
 			return false
 		}
-		if ptr, ok := t.(*types.Pointer); ok {
+		if ptr, ok := types.Unalias(t).(*types.Pointer); ok {
 			t = ptr.Elem()
 		}
-		named, ok := t.(*types.Named)
+		named, ok := types.Unalias(t).(*types.Named)
 		return ok && named.Obj().Name() == "Verdict"
 	}
 	verdictReasonIdx := -1
@@ -885,6 +886,14 @@ func implicitAssignPass() PassCause {
 	p = "assigned_" + "pass"
 	return p
 }
+
+type P = PassCause
+type V = Verdict
+
+func aliased() (P, V) {
+	var p P = "aliased_" + "pass"
+	return p, V{Reason: "aliased_" + "reason"}
+}
 `
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "synthetic.go", src, 0)
@@ -899,6 +908,7 @@ func implicitAssignPass() PassCause {
 		"assigned_reason",
 		"unkeyed_reason",
 		"elided_reason",
+		"aliased_reason",
 	} {
 		if _, ok := reasons[want]; !ok {
 			t.Errorf("missed reason %q; discovered=%v", want, reasons)
@@ -910,6 +920,7 @@ func implicitAssignPass() PassCause {
 		"pass_inline",
 		"new_pass",
 		"assigned_pass",
+		"aliased_pass",
 	} {
 		if _, ok := passes[want]; !ok {
 			t.Errorf("missed pass cause %q; discovered=%v", want, passes)

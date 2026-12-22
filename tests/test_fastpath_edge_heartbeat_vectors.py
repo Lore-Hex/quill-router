@@ -619,9 +619,6 @@ def _assert_label_invariants(data: dict[str, Any]) -> None:
             assert exp["accepted"] is False and exp["reason"] == "usage_exceeds_cap", (label, exp)
             assert token_over is True and used_tokens is not None and token_budget is not None, label
             assert used_tokens == token_budget + 1, (label, used_tokens, token_budget)
-            assert running_charge is not None and ceiling_micro is not None and running_charge <= ceiling_micro, (
-                label, running_charge, ceiling_micro,
-            )
 
         # Monetary ceiling/cap refusal must pass token budget and exceed monetary ceiling.
         if any(tag in leaf for tag in ("monetary_ceiling", "monetary_cap", "exceeds_ceiling", "charge_over_cap")):
@@ -649,10 +646,9 @@ def _assert_label_invariants(data: dict[str, Any]) -> None:
             assert exp["accepted"] is False and exp["reason"] == "usage_exceeds_cap", (label, exp)
             if "refusal_by" in exp:
                 assert exp["refusal_by"] == "python", (label, exp)
+            # Python reads the token budget first, so a charge also over the
+            # ceiling is still a token-budget refusal.
             assert token_over is True, f"{label} did not exceed token budget"
-            assert running_charge is not None and ceiling_micro is not None and running_charge <= ceiling_micro, (
-                f"{label}: running_charge={running_charge} > ceiling={ceiling_micro}"
-            )
 
         # Every refusal reason named in a label must match the expected reason (and status/refusal_by).
         if "heartbeats_disabled" in leaf:
@@ -701,17 +697,42 @@ def _assert_label_invariants(data: dict[str, Any]) -> None:
                 + usage["cache_creation_input_tokens"]
             )
             assert four_sum == _MAX_INT64, (label, four_sum)
+        if "by_one_output" in leaf:
+            one_less = {**usage, "output_tokens": usage["output_tokens"] - 1}
+            less = _eval_usage_metrics(auth, cat_eps, sel_ep, one_less)
+            assert less[4] is not None and less[5] is not None and less[4] <= less[5], (
+                f"{label}: one output token less still charges {less[4]} over {less[5]}"
+            )
+        if "exact_half" in leaf:
+            assert auth is not None and not auth.receipt_fee_basis_points and not auth.app_markup_basis_points, label
+            zero = dict.fromkeys(usage, 0)
+            fee = _eval_usage_metrics(auth, cat_eps, sel_ep, zero)[4]
+            assert fee is not None, label
+            remainders = []
+            for key in ("input_tokens", "output_tokens"):
+                per_million = _eval_usage_metrics(auth, cat_eps, sel_ep, {**zero, key: 1_000_000})[4]
+                assert per_million is not None, label
+                remainders.append(usage[key] * (per_million - fee) % 1_000_000)
+            assert 500_000 in remainders, (f"{label}: no part of the charge is an exact half", remainders)
         if "at_boundary_100" in leaf:
             assert total_prompt == 100, (label, total_prompt)
         if "above_boundary_101" in leaf:
             assert total_prompt == 101, (label, total_prompt)
 
 
+def _first_count(u: dict[str, Any], *keys: str) -> int:
+    """The first of keys that is present and not null, else 0 (a null count is zero)."""
+    for key in keys:
+        if u.get(key) is not None:
+            return int(u[key])
+    return 0
+
+
 def _usage_dict(req: dict[str, Any]) -> dict[str, int]:
     u = req["usage"]
     return {
-        "input_tokens": int(u.get("actual_input_tokens") if u.get("actual_input_tokens") is not None else u.get("input_tokens", 0)),
-        "output_tokens": int(u.get("actual_output_tokens") if u.get("actual_output_tokens") is not None else u.get("output_tokens", 0)),
+        "input_tokens": _first_count(u, "actual_input_tokens", "input_tokens"),
+        "output_tokens": _first_count(u, "actual_output_tokens", "output_tokens"),
         "cache_read_input_tokens": int(u.get("cache_read_input_tokens") or 0),
         "cache_creation_input_tokens": int(u.get("cache_creation_input_tokens") or 0),
         "price_tier_input_tokens": int(u.get("price_tier_input_tokens") or 0),
@@ -1014,7 +1035,7 @@ def test_stream_coverage_and_clamp_label_guards() -> None:
     with pytest.raises(AssertionError):
         _assert_label_invariants(bad_refusal_label)
 
-    # Turning a token-budget refusal into a monetary refusal must fail.
+    # A token-budget refusal whose usage is back within its token budget must fail.
     bad_tok_refusal = copy.deepcopy(data)
     tok_sc = next(sc for sc in bad_tok_refusal["stream_cases"] if sc["name"] == "stream_openai_usage_in_steps")
     tok_step = next(st for st in tok_sc["steps"] if st["name"] == "seq5_exceeds_token_budget")
@@ -1023,6 +1044,42 @@ def test_stream_coverage_and_clamp_label_guards() -> None:
     tok_step["request_body"] = json.dumps(tok_req, separators=(",", ":"))
     with pytest.raises(AssertionError):
         _assert_label_invariants(bad_tok_refusal)
+
+    def _with_verdict_case(name: str, change: Any) -> dict[str, Any]:
+        changed = copy.deepcopy(data)
+        vc = next(v for v in changed["verdict_cases"] if v["name"] == name)
+        req = json.loads(vc["request_body"])
+        change(req, vc)
+        vc["request_body"] = json.dumps(req, separators=(",", ":"))
+        return changed
+
+    # A case named one output token past the ceiling must be exactly that.
+    def _one_more_output(req: dict[str, Any], _vc: dict[str, Any]) -> None:
+        req["usage"]["output_tokens"] += 1
+
+    with pytest.raises(AssertionError):
+        _assert_label_invariants(_with_verdict_case("refuse_prompt_overrun_exceeds_ceiling_by_one_output", _one_more_output))
+
+    # A case named an exact half must have a part of its charge on the half.
+    def _one_more_input(req: dict[str, Any], _vc: dict[str, Any]) -> None:
+        req["usage"]["input_tokens"] += 1
+
+    with pytest.raises(AssertionError):
+        _assert_label_invariants(_with_verdict_case("accept_rounding_half_up_exact_half", _one_more_input))
+
+    # Null counts are zero, as Python's and Go's readers take them.
+    def _null_counts(req: dict[str, Any], _vc: dict[str, Any]) -> None:
+        req["usage"]["input_tokens"] = None
+        req["usage"]["output_tokens"] = None
+
+    _assert_label_invariants(_with_verdict_case("accept_request_fee_with_zero_tokens", _null_counts))
+
+    # A token-budget refusal whose charge is also over the ceiling is still one:
+    # Python reads the token budget first.
+    def _low_estimate(_req: dict[str, Any], vc: dict[str, Any]) -> None:
+        vc["row"]["estimated_microdollars"] = 200
+
+    _assert_label_invariants(_with_verdict_case("refuse_token_budget_prompt_overrun_output_over_by_one", _low_estimate))
 
 
 def test_vector_generator_ignores_real_monotonic_clock(vectors: Any, monkeypatch: pytest.MonkeyPatch) -> None:
