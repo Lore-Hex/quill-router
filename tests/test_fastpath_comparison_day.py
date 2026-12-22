@@ -2243,8 +2243,11 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
         ("tests/test_control_lb_deadlines.py", "test_settle_route_has_an_explicit_deadline_and_keeps_existing_rule_indices"),
         ("tests/test_control_lb_deadlines.py", "test_settle_weight_accepts_every_runbook_step_and_rejects_other_weights"),
         ("tests/test_billing_settle_503.py", "test_gate_default_grace_covers_settle_route_timeout_plus_ingestion_grace"),
-        ("tests/test_control_lb_url_map_parity.py", "test_settle_route_parity_paths_backends_and_weighted_rule"),
-        ("tests/test_deploy_watchdog.py", "test_settle_route_is_read_from_terraform_and_matches_the_url_map_and_probes"),
+        ("tests/test_control_lb_url_map_parity.py", "test_terminal_rule_parity_paths_backends_and_plain_service"),
+        ("tests/test_deploy_watchdog.py", "test_terminal_route_is_read_from_terraform_and_matches_the_url_map_and_probes"),
+        ("tests/test_deploy_watchdog.py", "test_terraform_split_settle_route_is_conclusive_at_any_weight"),
+        ("tests/test_deploy_watchdog.py", "test_terraform_unreadable_split_keeps_versioned_usable_and_marks_unversioned_unreadable"),
+        ("tests/test_deploy_watchdog.py", "test_weight_replacement_works_from_any_configured_step"),
     ):
         assert rel_path in step6 and fn_name in step6
         assert f"def {fn_name}(" in (repo_root / rel_path).read_text(encoding="utf-8")
