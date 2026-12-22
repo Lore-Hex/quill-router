@@ -75,6 +75,7 @@ from trusted_router.token_auction.book import (
     Order,
     OutboxKind,
     RuleError,
+    key_hold_idempotency_key,
 )
 from trusted_router.token_auction.lifecycle import GrantStatus, OrderStatus, is_whole
 
@@ -138,7 +139,12 @@ class CreditStore(Protocol):
         *,
         kind: str,
         remember_refusal: bool = False,
+        pool_key_hash: str | None = None,
     ) -> str: ...
+
+    def settle_pool_key(
+        self, workspace_id: str, key_hash: str, event_id: str, held: int, actual: int,
+    ) -> None: ...
 
     def credit_workspace_once(
         self,
@@ -157,7 +163,21 @@ class AuctionLedger(Protocol):
         workspace_id: str,
         amount_microdollars: int,
         event_id: str,
+        pool_key_hash: str | None = None,
     ) -> HoldOutcome: ...
+
+    def settle_key(
+        self,
+        *,
+        workspace_id: str,
+        key_hash: str,
+        hold_event_id: str,
+        hold_microdollars: int,
+        actual_microdollars: int,
+    ) -> None:
+        """Close the key side of an accepted key hold once: release the hold
+        and book what the order cost against the key's limits."""
+        ...
 
     def pay_provider(
         self,
@@ -342,12 +362,44 @@ class StoreAuctionLedger:
     def __init__(self, store: CreditStore) -> None:
         self._store = store
 
+    def settle_key(
+        self,
+        *,
+        workspace_id: str,
+        key_hash: str,
+        hold_event_id: str,
+        hold_microdollars: int,
+        actual_microdollars: int,
+    ) -> None:
+        _require_non_empty_text(workspace_id, "workspace_id")
+        _require_non_empty_text(key_hash, "key_hash")
+        _require_non_empty_text(hold_event_id, "hold_event_id")
+        hold = _require_non_negative_int(hold_microdollars, "hold_microdollars")
+        actual = _require_non_negative_int(actual_microdollars, "actual_microdollars")
+        # Raised after the handler has ended, as in ``hold``.
+        failure: LedgerError | None = None
+        try:
+            self._store.settle_pool_key(workspace_id, key_hash, hold_event_id, hold, actual)
+        except ValueError as exc:
+            # The hold marker does not record this order's key hold. Leave the
+            # release pending and visible rather than guess.
+            failure = LedgerError("pool_key_hold_mismatch", cause_type=type(exc).__name__)
+        except LedgerError:
+            raise
+        except Exception as exc:
+            if not _is_foreseen_ledger_error(exc):
+                raise
+            failure = LedgerError("store_error", cause_type=type(exc).__name__)
+        if failure is not None:
+            raise failure
+
     def hold(
         self,
         *,
         workspace_id: str,
         amount_microdollars: int,
         event_id: str,
+        pool_key_hash: str | None = None,
     ) -> HoldOutcome:
         _require_non_empty_text(workspace_id, "workspace_id")
         _require_non_empty_text(event_id, "event_id")
@@ -359,12 +411,14 @@ class StoreAuctionLedger:
         failure: LedgerError | None = None
         result: str | None = None
         try:
+            extra = {"pool_key_hash": pool_key_hash} if pool_key_hash is not None else {}
             result = self._store.debit_workspace_guarded(
                 workspace_id,
                 amount,
                 event_id,
                 kind=AUCTION_HOLD_KIND,
                 remember_refusal=True,
+                **extra,
             )
         except LedgerError:
             raise
@@ -514,7 +568,9 @@ def _validate_hold(
     if not isinstance(order.owner, str) or not order.owner:
         return "order_missing_owner"
     # idempotency_key is immutable on auction_ledger_outbox.
-    if instr.idempotency_key != f"hold:{order_id}":
+    if instr.idempotency_key != f"hold:{order_id}" and not (
+        order.api_key_hash and instr.idempotency_key == key_hold_idempotency_key(order_id)
+    ):
         return "idempotency_key_mismatch"
     # Both hold amounts are immutable once written.
     if not is_whole(instr.amount_microdollars, order.hold_microdollars):
@@ -669,6 +725,10 @@ def _validate_release(
     if len(holds) != 1:
         return None, "missing_or_duplicate_hold"
     hold = holds[0]
+    if hold.idempotency_key != f"hold:{order_id}" and not (
+        order.api_key_hash and hold.idempotency_key == key_hold_idempotency_key(order_id)
+    ):
+        return None, "idempotency_key_mismatch"
     # Hold was created before release and applied before pending returned release first; applied_at only moves one way.
     if hold.outbox_id >= instr.outbox_id or hold.applied_at is None:
         return None, "hold_not_applied"
@@ -999,10 +1059,16 @@ class AuctionLedgerWorker:
         else:
             ledger_called = True
             try:
+                extra = (
+                    {"pool_key_hash": order.api_key_hash}
+                    if instr.idempotency_key == key_hold_idempotency_key(order_id)
+                    else {}
+                )
                 outcome = self._ledger.hold(
                     workspace_id=order.owner,
                     amount_microdollars=instr.amount_microdollars,
                     event_id=event_id,
+                    **extra,
                 )
             except Exception as exc:
                 if _is_foreseen_ledger_error(exc):
@@ -1165,6 +1231,25 @@ class AuctionLedgerWorker:
                     return self._record_ledger_failure(instr, order.owner, event_id, exc, counts)
                 raise
 
+        # Closing the key side is required even when the entire hold sold.
+        # A crash after the wallet credit replays both operations safely.
+        if (
+            not hold.refused
+            and hold.amount_microdollars
+            and hold.idempotency_key == key_hold_idempotency_key(order_id)
+        ):
+            try:
+                self._ledger.settle_key(
+                    workspace_id=order.owner,
+                    key_hash=order.api_key_hash,
+                    hold_event_id=hold_event_id(book_id, order_id),
+                    hold_microdollars=hold.amount_microdollars,
+                    actual_microdollars=hold.amount_microdollars - instr.amount_microdollars,
+                )
+            except Exception as exc:
+                if _is_foreseen_ledger_error(exc):
+                    return self._record_ledger_failure(instr, order.owner, event_id, exc, counts)
+                raise
         self._book.mark_ledger_instruction_applied(instr.outbox_id)
         logger.info(
             "auction_ledger.applied kind=%s outbox_id=%d order_id=%s workspace_id=%s "

@@ -887,6 +887,12 @@ class Store(Protocol):
     ) -> tuple[TrustInboxRow, ...]: ...
 
     # Earnings & movement primitives -----------------------------------------
+    def settle_pool_key(
+        self, workspace_id: str, key_hash: str, event_id: str, held: int, actual: int,
+    ) -> None:
+        """Finalize the key side of a guarded Pool debit once, even on a full fill."""
+        ...
+
     def debit_workspace_guarded(
         self,
         workspace_id: str,
@@ -897,6 +903,7 @@ class Store(Protocol):
         custom_model_id: str | None = ...,
         authorization_id: str | None = ...,
         remember_refusal: bool = ...,
+        pool_key_hash: str | None = ...,
     ) -> str:
         """Conditionally debit a workspace once per ``event_id``.
 

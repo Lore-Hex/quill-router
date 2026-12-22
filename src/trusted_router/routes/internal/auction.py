@@ -15,7 +15,7 @@ import logging
 import threading
 import time
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
+from trusted_router import pool_budget
 from trusted_router.auth import SettingsDep, is_api_key_expired
 from trusted_router.catalog_registry import MODEL_ENDPOINTS
 from trusted_router.config import Settings
@@ -30,6 +31,7 @@ from trusted_router.errors import api_error, assert_workspace_billing_active, ex
 from trusted_router.routes.internal._shared import require_internal_gateway
 from trusted_router.routes.internal.gateway import _assert_gateway_key_scope
 from trusted_router.scopes import batch_marked, batch_only
+from trusted_router.spend_windows import spend_window_headers, spend_window_limit_error_message
 from trusted_router.storage import STORE
 from trusted_router.storage_key_patch import has_spend_limit
 from trusted_router.storage_models import ApiKey
@@ -188,7 +190,7 @@ def _authorize_register_key(settings: Settings, lookup_hash: str) -> ApiKey:
             "Registered app API keys cannot place Pool orders",
             ErrorType.FORBIDDEN,
         )
-    if has_spend_limit(key):
+    if has_spend_limit(key) and not settings.auction_key_budgets:
         raise api_error(
             403,
             "API keys with a spend limit cannot place Pool orders",
@@ -424,6 +426,50 @@ def _claimed_grant_payload(item: ClaimedGrant) -> dict[str, Any]:
     return payload
 
 
+def _key_room_check(settings: Settings, key: ApiKey) -> Callable[[int], None] | None:
+    """Refuse, before it is placed, an order the key's limits cannot hold.
+
+    The hold itself is authoritative (it checks again, atomically, with the
+    debit); this turns a refusal the gateway would report as a short balance
+    into the key-limit answer the ordinary request path gives. 402 is not
+    passed through by the gateway, so the lifetime limit answers 403.
+    """
+    if not settings.auction_key_budgets or not pool_budget.has_limit(key):
+        return None
+
+    def check(hold_microdollars: int) -> None:
+        now = pool_budget.clock()
+        refusal = pool_budget.room_refusal(
+            key, STORE.typed_key_usage(key.hash), hold_microdollars, now,
+        )
+        if refusal is None:
+            return
+        window, room, decision = refusal
+        need = _dollars(hold_microdollars)
+        left = _dollars(room)
+        if decision is None:
+            raise api_error(
+                403,
+                f"API key spend limit exceeded: this Pool order can cost up to {need} "
+                f"and the key has {left} of its limit left. Nothing was charged.",
+                ErrorType.KEY_LIMIT_EXCEEDED,
+            )
+        raise api_error(
+            429,
+            f"{spend_window_limit_error_message(decision)}: this Pool order can cost "
+            f"up to {need} and the key has {left} of its {window} limit left. "
+            "Nothing was charged.",
+            ErrorType.KEY_WINDOW_LIMIT_EXCEEDED,
+            headers=spend_window_headers(decision, retry_after=True),
+        )
+
+    return check
+
+
+def _dollars(microdollars: int) -> str:
+    return f"${microdollars / 1_000_000:,.2f}"
+
+
 def register(router: APIRouter) -> None:
     @router.post(
         "/internal/gateway/auction/orders/register",
@@ -438,6 +484,7 @@ def register(router: APIRouter) -> None:
             key = _authorize_register_key(settings, body.api_key_lookup_hash)
             desk = _auction_desk(settings)
             result = desk.register_order(
+                check_hold=_key_room_check(settings, key),
                 order_id=body.order_id,
                 batch_id=body.batch_id,
                 owner=key.workspace_id,

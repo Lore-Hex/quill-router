@@ -137,8 +137,14 @@ class _UnavailableCreditStore:
         *,
         kind: str,
         remember_refusal: bool = False,
+        pool_key_hash: str | None = None,
     ) -> str:
         _ = (workspace_id, amount_microdollars, event_id, kind, remember_refusal)
+        raise _UnavailableDrainError(self.error_type)
+
+    def settle_pool_key(
+        self, workspace_id: str, key_hash: str, event_id: str, held: int, actual: int,
+    ) -> None:
         raise _UnavailableDrainError(self.error_type)
 
     def credit_workspace_once(
@@ -1488,7 +1494,11 @@ def build_auction_service(
             ca_cert_path=ca_cert_path,
         )
         # Looked up on each call, so tests can swap _offerable_triples.
-        book = AuctionBook(book_pool, offerable_now=lambda: _offerable_triples())
+        book = AuctionBook(
+            book_pool,
+            offerable_now=lambda: _offerable_triples(),
+            key_budgets=settings.auction_key_budgets,
+        )
         worker: AuctionDrainWorker = (
             _UnavailableDrainWorker(store.error_type)
             if isinstance(store, _UnavailableCreditStore)

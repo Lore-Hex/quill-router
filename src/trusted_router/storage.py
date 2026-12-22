@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Callable
 from typing import Any, Literal, cast
 
-from trusted_router import credit_transfer, phone_verification
+from trusted_router import credit_transfer, phone_verification, pool_budget
 from trusted_router.analytics_sink import AnalyticsSink, NullAnalyticsSink
 from trusted_router.creator_identity import local_creator_username, validate_creator_username
 from trusted_router.credit_transfer import (
@@ -237,6 +237,7 @@ class InMemoryStore:
         self.refill_trigger_keys: set[str] = set()
         self.stripe_events: set[str] = set()
         self.refused_debit_events: set[str] = set()
+        self._pool_holds: dict[str, dict[str, Any]] = {}
         self.trust_events: dict[tuple[str, str], TrustEvent] = {}
         self.trust_inbox: dict[tuple[str, str], TrustInboxRow] = {}
         self.trust_inbox_resolutions: dict[str, dict[str, Any]] = {}
@@ -335,6 +336,7 @@ class InMemoryStore:
             self.topup_failure_email_users.clear()
             self.stripe_events.clear()
             self.refused_debit_events.clear()
+            self._pool_holds.clear()
             self.trust_events.clear()
             self.trust_inbox.clear()
             self.owner_workspaces.clear()
@@ -2639,6 +2641,38 @@ class InMemoryStore:
             raise ValueError("amount_must_be_positive")
         return amount
 
+    def _pool_counters(self, key: ApiKey | None) -> list[pool_budget.Counter]:
+        if key is None:
+            return []
+        windows = self.api_keys.window_usage.get(key.hash, {})
+        return [pool_budget.Counter(
+            0, key.limit_microdollars, key.usage_microdollars, key.byok_usage_microdollars,
+            key.reserved_microdollars, key.include_byok_in_limit,
+            {w: (windows[w][0], windows[w][1]) if w in windows else (None, 0)
+             for w in pool_budget.WINDOWS},
+        )]
+
+    def _save_pool_counter(self, key: ApiKey, row: pool_budget.Counter) -> None:
+        key.reserved_microdollars = row.reserved
+        key.usage_microdollars = row.usage
+        self.api_keys.window_usage[key.hash] = {
+            w: [start, used] for w, (start, used) in row.windows.items() if start is not None
+        }
+
+    def settle_pool_key(
+        self, workspace_id: str, key_hash: str, event_id: str, held: int, actual: int,
+    ) -> None:
+        with self._lock:
+            budget = pool_budget.pending(self._pool_holds.get(event_id), workspace_id, key_hash, held, actual)
+            if budget is None:
+                return
+            key = self.api_keys.keys.get(key_hash)
+            if key is not None and budget["parts"]:
+                rows = self._pool_counters(key)
+                if pool_budget.settle(rows, budget, actual, pool_budget.clock()):
+                    self._save_pool_counter(key, rows[0])
+            budget["actual"] = actual
+
     def debit_workspace_guarded(
         self,
         workspace_id: str,
@@ -2649,8 +2683,11 @@ class InMemoryStore:
         custom_model_id: str | None = None,
         authorization_id: str | None = None,
         remember_refusal: bool = False,
+        pool_key_hash: str | None = None,
     ) -> str:
         amount = self._positive_money_amount(amount_microdollars)
+        if pool_key_hash is not None:
+            pool_budget.require_pool_hold(kind, remember_refusal, pool_key_hash)
         if remember_refusal:
             require_remembered_refusal_id(event_id, kind)
         with self._lock:
@@ -2670,6 +2707,18 @@ class InMemoryStore:
                     self.refused_debit_events.add(event_id)
                     return "refused"
                 return "insufficient"
+            if pool_key_hash is not None:
+                key = self.api_keys.keys.get(pool_key_hash)
+                needed = pool_budget.counters_needed(key, workspace_id, pool_key_hash)
+                rows = self._pool_counters(key) if needed else []
+                budget = pool_budget.reserve(key, rows, workspace_id, pool_key_hash, amount, pool_budget.clock())
+                if budget is None or key is None:
+                    self.stripe_events.add(event_id)
+                    self.refused_debit_events.add(event_id)
+                    return "refused"
+                if budget["parts"]:
+                    self._save_pool_counter(key, rows[0])
+                self._pool_holds[event_id] = {"workspace_id": workspace_id, "pool_budget": budget}
             money.total_credits_microdollars -= amount
             self.stripe_events.add(event_id)
             self.credit_movements[(workspace_id, event_id)] = CreditMovement(

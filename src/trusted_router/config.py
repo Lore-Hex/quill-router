@@ -757,6 +757,11 @@ class Settings(BaseSettings):
     # separated by commas. Empty means none. A provider is listed once we pay it
     # after the work is done, with Pool work left off that bill.
     auction_selling_providers: str = ""
+    # Hold Pool orders against the placing API key's spend limits (lifetime
+    # and daily/weekly/monthly) as well as the workspace balance, so keys
+    # with limits may place orders. Off until every running copy of the
+    # worker understands key holds (token_auction.book.key_hold_idempotency_key).
+    auction_key_budgets: bool = False
     gcp_project_id: str = "quill-cloud-proxy"
     spanner_instance_id: str | None = None
     spanner_database_id: str | None = None

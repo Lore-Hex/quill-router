@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from typing import Any, Literal, TypeVar, cast
 
-from trusted_router import phone_verification
+from trusted_router import phone_verification, pool_budget
 from trusted_router import storage_gcp_credit_transfer as spanner_credit_transfer
 from trusted_router.creator_identity import local_creator_username, validate_creator_username
 from trusted_router.credit_refusal_read import HEAL as HEAL_READ
@@ -166,6 +166,7 @@ from trusted_router.storage_gcp_codec import (
     normalize_email as _normalize_email,
 )
 from trusted_router.storage_gcp_counter_dml import (
+    EXCLUSIVE_SCAN_HINT,
     credit_credit_shard,
     debit_credit_shard,
     debit_workspace_credit,
@@ -4004,6 +4005,68 @@ class SpannerStore(OperationalAnalyticsReads):
             },
         )
 
+    def _pool_counters_tx(self, tx: Any, key_hash: str, count: int) -> list[pool_budget.Counter]:
+        """Read the key's counter rows to change them in this transaction.
+
+        The exclusive scan lock is taken at once, as the reserves and releases
+        of these rows do (EXCLUSIVE_SCAN_HINT): a shared read upgraded by the
+        write that follows would deadlock with a concurrent settle.
+        """
+        pt = self._param_types
+        return [pool_budget.Counter.from_row(row) for row in tx.execute_sql(
+            EXCLUSIVE_SCAN_HINT
+            + "SELECT shard, limit_micro, usage, byok_usage, reserved, include_byok, "
+            "day_start, day_usage, week_start, week_usage, month_start, month_usage "
+            "FROM tr_key_limit WHERE key_hash=@kh AND shard>=0 AND shard<@count ORDER BY shard",
+            params={"kh": key_hash, "count": count},
+            param_types={"kh": pt.STRING, "count": pt.INT64},
+        )]
+
+    def _write_pool_counters_tx(
+        self, tx: Any, key_hash: str, rows: list[pool_budget.Counter], shards: set[int],
+    ) -> None:
+        # The preceding bounded read and these writes share a serializable
+        # read-write transaction. Only write the shards that own this order.
+        pt = self._param_types
+        for row in rows:
+            if row.shard not in shards:
+                continue
+            params = {"kh": key_hash, "shard": row.shard, "usage": row.usage, "held": row.reserved}
+            types = {"kh": pt.STRING, "shard": pt.INT64, "usage": pt.INT64, "held": pt.INT64}
+            for name in pool_budget.WINDOWS:
+                params[name], params[name + "_usage"] = row.windows[name]
+                types[name], types[name + "_usage"] = pt.TIMESTAMP, pt.INT64
+            if tx.execute_update(
+                "UPDATE tr_key_limit SET reserved=@held, usage=@usage, "
+                "day_start=@daily, day_usage=@daily_usage, week_start=@weekly, week_usage=@weekly_usage, "
+                "month_start=@monthly, month_usage=@monthly_usage, updated_at=CURRENT_TIMESTAMP() "
+                "WHERE key_hash=@kh AND shard=@shard", params=params, param_types=types,
+            ) != 1:
+                raise RuntimeError("lost Pool key counter")
+
+    def settle_pool_key(
+        self, workspace_id: str, key_hash: str, event_id: str, held: int, actual: int,
+    ) -> None:
+        def finish(tx: Any) -> None:
+            marker = self._read_entity_tx(tx, "stripe_event", event_id, dict)
+            budget = pool_budget.pending(marker, workspace_id, key_hash, held, actual)
+            if budget is None:
+                return
+            if budget["parts"]:
+                rows = self._pool_counters_tx(tx, key_hash, len(budget["parts"]))
+                changed = pool_budget.settle(rows, budget, actual, pool_budget.clock())
+                self._write_pool_counters_tx(tx, key_hash, rows, changed)
+            budget["actual"] = actual
+            # DML, like every other write here: these transactions never mix
+            # in mutations (storage_gcp_counter_dml).
+            if update_entity_body_dml(
+                tx, self._param_types, "stripe_event", event_id, _json_body(marker),
+                dt.datetime.now(dt.UTC),
+            ) != 1:
+                raise RuntimeError("Pool hold marker disappeared")
+
+        self._run_in_transaction(finish)
+
     def debit_workspace_guarded(
         self,
         workspace_id: str,
@@ -4014,8 +4077,11 @@ class SpannerStore(OperationalAnalyticsReads):
         custom_model_id: str | None = None,
         authorization_id: str | None = None,
         remember_refusal: bool = False,
+        pool_key_hash: str | None = None,
     ) -> str:
         amount = self._positive_money_amount(amount_microdollars)
+        if pool_key_hash is not None:
+            pool_budget.require_pool_hold(kind, remember_refusal, pool_key_hash)
         if remember_refusal:
             require_remembered_refusal_id(event_id, kind)
 
@@ -4049,6 +4115,19 @@ class SpannerStore(OperationalAnalyticsReads):
                     now,
                 )
                 return "refused", shard_count
+
+            budget = None
+            rows: list[pool_budget.Counter] = []
+            if pool_key_hash is not None:
+                key = self._read_entity_tx(transaction, "api_key", pool_key_hash, ApiKey)
+                needed = pool_budget.counters_needed(key, workspace_id, pool_key_hash)
+                if needed:
+                    rows = self._pool_counters_tx(transaction, pool_key_hash, needed)
+                budget = pool_budget.reserve(
+                    key, rows, workspace_id, pool_key_hash, amount, pool_budget.clock(),
+                )
+                if budget is None:
+                    return record_refusal()
 
             if not debit_workspace_credit(
                 transaction,
@@ -4111,6 +4190,13 @@ class SpannerStore(OperationalAnalyticsReads):
                     raise _GuardedDebitInvariantError(
                         f"unexpected rebalance outcome: {outcome!r}"
                     )
+            accepted: dict[str, Any] = {"created_at": _iso_timestamp(now), "workspace_id": workspace_id}
+            if pool_key_hash is not None and budget is not None:
+                self._write_pool_counters_tx(
+                    transaction, pool_key_hash, rows,
+                    {shard for shard, part in enumerate(budget["parts"]) if part},
+                )
+                accepted["pool_budget"] = budget
             self._insert_credit_movement_tx(
                 transaction,
                 account_id=workspace_id,
@@ -4126,7 +4212,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 self._param_types,
                 "stripe_event",
                 event_id,
-                _json_body({"created_at": _iso_timestamp(now), "workspace_id": workspace_id}),
+                _json_body(accepted),
                 now,
             )
             return "accepted", shard_count

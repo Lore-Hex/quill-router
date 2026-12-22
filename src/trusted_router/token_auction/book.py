@@ -230,6 +230,18 @@ MAX_ORDER_ID_BYTES = 128
 # the auction's rules.
 MAX_API_KEY_HASH_BYTES = 128
 
+
+def key_hold_idempotency_key(order_id: str) -> str:
+    """The hold instruction's name for an order held against its API key's
+    spend limits as well as its workspace (``AuctionBook(key_budgets=True)``).
+
+    The name is part of the immutable instruction, so the worker decides from
+    it, not from live settings, whether the hold and release touch the key.
+    A worker that predates key holds refuses the name and leaves it pending.
+    """
+    return f"key-hold:{order_id}"
+
+
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _SCHEMA_SQL = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
 _BOOK_STATUS_VALUES = frozenset({OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED})
@@ -1532,6 +1544,7 @@ class AuctionBook:
         *,
         max_round_total: int = MAX_ROUND_TOTAL,
         offerable_now: Callable[[], Collection[tuple[str, str, str]]] | None = None,
+        key_budgets: bool = False,
     ) -> None:
         """``offerable_now``, when given, returns the ``(grade, provider, model)``
         triples that may be sold right now (``token_auction.offerable``). A live
@@ -1542,6 +1555,7 @@ class AuctionBook:
         self._pool = pool
         self._max_round_total = max_round_total
         self._offerable_now = offerable_now
+        self._key_budgets = key_budgets
         self._instant_column_seen = False
 
     def _matchable(self, live_offers: dict[str, Offer]) -> dict[str, Offer]:
@@ -2227,7 +2241,16 @@ class AuctionBook:
                 INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key, created_at)
                 VALUES ('hold', %s, %s, %s, %s)
                 """,
-                [order_id, hold_microdollars, f"hold:{order_id}", order_now],
+                # The name belongs to the immutable instruction, not live key
+                # settings (key_hold_idempotency_key).
+                [
+                    order_id,
+                    hold_microdollars,
+                    key_hold_idempotency_key(order_id)
+                    if self._key_budgets and api_key_hash
+                    else f"hold:{order_id}",
+                    order_now,
+                ],
             )
             _append_event(
                 conn,

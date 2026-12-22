@@ -380,8 +380,12 @@ class GatewayDesk:
         on_deadline: OnDeadline | str,
         requests: Iterable[tuple[int, int]],
         instant: bool = False,
+        check_hold: Callable[[int], None] | None = None,
     ) -> RegisteredOrder:
         """Place an order (or replay an existing one) and attempt its hold at once.
+
+        ``check_hold``, when given, is called with a new order's hold before
+        the order is placed; it raises to refuse the order. Replays skip it.
 
         On a replay, the replayed request list is sized at the ceiling the
         order was originally placed with and checked by ``book.place_order``
@@ -422,6 +426,8 @@ class GatewayDesk:
                 raise IndexUnavailable(f"index level unavailable for grade {grade!r}")
             ceiling = ceiling_price(level, limit_bps)
             hold = order_hold(ceiling, request_pairs)
+            if check_hold is not None:
+                check_hold(hold)
             try:
                 order = self._book.place_order(
                     order_id=order_id,
