@@ -65,9 +65,7 @@
       "output_token_price_per_m": 3000000,
       "cached_input_token_price_per_m": 30000,
       "pricing_source": "https://www.morphllm.com/api/models/json",
-      "routable": true,
-      "unserved_hold_count": 1,
-      "unserved_lifted_at": "2026-12-18T13:46:19Z"
+      "routable": true
     },
     {
       "display_name": "morph-dsv4flash",

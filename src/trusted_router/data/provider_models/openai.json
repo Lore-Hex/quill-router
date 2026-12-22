@@ -1690,7 +1690,7 @@
     }
   ],
   "source": "https://api.openai.com/v1/models",
-  "generated_at": "2026-12-22T13:17:45Z",
+  "generated_at": "2026-12-22T13:58:34Z",
   "price_scale": "microdollars_per_million",
   "model_count": 58
 }
