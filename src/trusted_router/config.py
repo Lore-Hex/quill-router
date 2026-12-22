@@ -2305,7 +2305,12 @@ class Settings(BaseSettings):
         marked = frozenset(part.strip() for part in self.fastpath_settle_mark_workspaces.split(",") if part.strip())
         if len(marked) > 32 or any(re.fullmatch(r"[A-Za-z0-9_./:@+\-]{1,64}", value) is None for value in marked):
             raise ValueError("invalid fast path settle mark workspace set")
-        if not all(self.fastpath_covers(value) for value in marked):
+        # The settle drain's worker admits nothing and publishes no policy. It has
+        # the marks of the router's revision that it was deployed from
+        # (scripts/deploy/settle_drain_config.py), which passed this, only to count
+        # whose settle was left with Python (fastpath_marks.held_back_of), and has
+        # not the pilot's lists to check them by.
+        if self.service_surface != "settle-drain" and not all(self.fastpath_covers(value) for value in marked):
             raise ValueError("a fast path settle mark workspace is one the pilot covers")
         if marked.intersection(self._async_settle_shadow_workspace_ids):
             raise ValueError("a fast path settle mark workspace is not one async settle shadows")

@@ -216,7 +216,7 @@
   "catalog": {
     "headline": "Models and routing IDs. Private routes available.",
     "browse_link": [
-      "Browse all models →",
+      "Browse all models",
       "/models"
     ],
     "count_label_all": "Popular models",
@@ -232,7 +232,7 @@
         "means": "models with a ZDR route"
       },
       {
-        "label": "Verified",
+        "label": "Confidential",
         "key": "c",
         "means": "models with a Verified (E2EE) route"
       }

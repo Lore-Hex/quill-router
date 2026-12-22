@@ -10,6 +10,7 @@ import datetime as dt
 import logging
 from collections.abc import Callable, Iterator
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -1385,6 +1386,70 @@ def test_an_hours_alert_is_the_hours_it_is_raised_in(drain: Drain, monkeypatch: 
     assert raised[0] == "settle-followups|late@2026-12-19T00" and set(raised[1:]) == {"settle-followups|held@2026-12-19T01"}
 
 
+def test_the_alerts_text_says_of_a_held_check_no_more_than_is_so() -> None:
+    """The row of the alert in docs/runbooks/fastpath-alerts.md: a row with a
+    `due_at` is not given up, and its check is of what it asks then; an answer of
+    the refill's is of one call, and the text gives no account of what each
+    answer means, which is the refill's code."""
+    alerts = (Path(__file__).resolve().parents[1] / "docs" / "runbooks" / "fastpath-alerts.md").read_text(encoding="utf-8")
+    (row,) = [line for line in alerts.splitlines()
+              if line.startswith("| `ALERT settle follow-up held row_pending_seconds=N workspace_id=W")]
+    for sentence in (
+        "One row's check failed, and `N` is half an hour or more: the time from when the row began to wait, as "
+        "this worker claimed it, to when the worker looked, which is after it made the row's checks. `R` is "
+        "what the check answered, or the class of what it raised. The row need not have waited, or failed, for "
+        "all that time: another process can have finished it once this worker's claim ran out, and a row that "
+        "waited to be tried counts from when it began to wait.",
+        "While the row has a `due_at` it is not given up: a check is made again of what the row asks then, which "
+        "a later settle's asking can have replaced.",
+        "Anything else is what the refill's check answered without raising, and no such line was written. An "
+        "answer is of that one call: it says neither how the refill stands now nor whether a payment was made or "
+        "its credit booked.",
+        "What each answer is, and every way to it, is the refill's code "
+        "(`src/trusted_router/services/auto_refill.py` and `src/trusted_router/refill_claim.py`, with their "
+        "tests); a payment that is not resolved is for `auto-refill-reconciliation.md`. A row is owed a check "
+        "while its `due_at` is set, and not for being there: a workspace's row stays for good, with no `due_at` "
+        "once nothing is owed (`fastpath/schema/fastpath.sql`). |",
+    ):
+        assert row.count(sentence) == 1, sentence
+    # No answer is explained in the row, and nothing is said of an email's error.
+    for gone in ("never given up", "by its own key", "its refill is `pending` then", "A budget email's error",
+                 "another check's charge", "has each)", "stays until its check can be made",
+                 "`charged`", "`account_changed`", "`rate_limited`", "`reconcile_required`", "`stripe_error",
+                 "While the row is there", "A row that is still there is still owed a check",
+                 "half an hour or more after the row began to wait"):
+        assert gone not in row, gone
+    # What is owed is by `due_at`, as the table's own account has it, and the worker's claim.
+    root = Path(__file__).resolve().parents[1]
+    schema = " ".join(line.removeprefix("--").strip() for line in
+                      (root / "fastpath" / "schema" / "fastpath.sql").read_text(encoding="utf-8").splitlines())
+    assert "It is never deleted, so no generation comes again." in schema
+    assert "due_at is when a worker may next take the row, NULL once there is nothing to check" in schema
+    # The paragraph above the rows: neither the line nor the issue is sure, and the search has more than alerts.
+    flat = " ".join(alerts.split())
+    for sentence in (
+        "Each is meant as a Sentry issue and an `ERROR` line of the router's, once an hour for all the processes "
+        "together, and neither is sure: a process that cannot ask whether another has raised it raises it all "
+        "the same, so there can be more, and one that stopped once it had taken the hour for its own leaves the "
+        "hour without the line or the issue (`src/trusted_router/synthetic/alerts.py`).",
+        "That search also gives lines that are no alert: an attempt that did not raise it, whether another "
+        "process had the hour or the same pass had asked already, writes `INFO "
+        "trusted_router.synthetic.alerts alert already emitted by a peer:` and then the alert's words.",
+    ):
+        assert flat.count(sentence) == 1, sentence
+    claimed = (root / "src" / "trusted_router" / "synthetic" / "alerts.py").read_text(encoding="utf-8")
+    assert claimed.count('safe_log(logger, logging.INFO, "alert already emitted by a peer: %s", message)') == 1
+    # The line begins as the router's handler writes any: its level, the logger's name, and the message.
+    assert claimed.count("\nlogger = logging.getLogger(__name__)\n") == 1
+    console = (root / "src" / "trusted_router" / "main.py").read_text(encoding="utf-8")
+    assert console.count('_ApplicationConsoleFormatter("%(levelname)s %(name)s %(message)s")') == 1
+    assert "the row had waited half an hour" not in row and "which begin `alert already" not in flat
+    # What the row names is there.
+    for named in ("fastpath/schema/fastpath.sql", "src/trusted_router/services/auto_refill.py", "src/trusted_router/refill_claim.py",
+                  "docs/runbooks/auto-refill-reconciliation.md"):
+        assert (root / named).is_file(), named
+
+
 def test_a_check_that_stays_put_off_is_told_of_after_half_an_hour(
     drain: Drain, caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1497,6 +1562,8 @@ def heartbeats() -> Iterator[None]:
 
 @pytest.mark.parametrize(("surface", "on", "runs"), [
     ("combined", True, True), ("control", True, True), ("control", False, False), ("internal", True, False),
+    # The public service, whose page the fleet's is: it is given the setting to read the heartbeat.
+    ("public", True, False), ("public", False, False),
 ])
 @pytest.mark.usefixtures("heartbeats")
 def test_the_drain_runs_only_where_the_checks_are_made(surface: str, on: bool, runs: bool) -> None:

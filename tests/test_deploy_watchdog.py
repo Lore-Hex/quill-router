@@ -13,8 +13,6 @@ from typing import Any
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-# The route's Terraform as the second change has it, read from here until it is in infra/.
-ROUTE_INFRA = ROOT / "tests" / "fixtures" / "settle_route"
 
 
 def _load_watchdog() -> Any:
@@ -362,31 +360,7 @@ def test_live_shape_europe_authorize_fault_rolls_back_europe(monkeypatch, tmp_pa
 def test_terminal_route_is_read_from_terraform_and_matches_the_url_map_and_probes() -> None:
     watchdog = _load_watchdog()
     assert watchdog.terminal_route_region() == "us-central1"
-    assert watchdog.unversioned_settle_route_region() == "us-central1"
-    url_map = (ROOT / "infra" / "control_lb_url_map.tf").read_text()
-    block = url_map[url_map.index("for_each = local.terminal_c1_route_enabled ? [1] : []"):]
-    block = block[:block.index("service = google_compute_backend_service.control_terminal_c1.id")]
-    for path in watchdog.TERMINAL_PATHS:
-        assert f'"{path}"' in block and f'"/v1{path}"' in block
-    # Authorize is not a terminal path: the probe's /v1 authorize falls to the
-    # regional control backend.
-    assert watchdog.AUTHORIZE_PATH not in block
-    probes = (ROOT / "src" / "trusted_router" / "synthetic" / "probes.py").read_text()
-    assert 'f"{base}/v1/internal/gateway/authorize"' in probes
-    assert 'f"{base}/v1/internal/gateway/settle"' in probes
-
-
-def test_settle_route_is_read_from_terraform_and_matches_the_url_map_and_probes() -> None:
-    watchdog = _load_watchdog()
-    url_map_path = ROUTE_INFRA / "control_lb_url_map.tf"
-    edge_backend_path = ROUTE_INFRA / "fastpath_edge_backend.tf"
-    assert watchdog.terminal_route_region(
-        url_map_path=url_map_path, edge_backend_path=edge_backend_path,
-    ) == "us-central1"
-    assert watchdog.unversioned_settle_route_region(
-        url_map_path=url_map_path, edge_backend_path=edge_backend_path,
-    ) == "us-central1"
-    url_map = re.sub(r"^\s*#.*$", "", url_map_path.read_text(), flags=re.MULTILINE)
+    url_map = re.sub(r"^\s*#.*$", "", (ROOT / "infra" / "control_lb_url_map.tf").read_text(), flags=re.MULTILINE)
     matcher = url_map.split('name            = "trusted-router-service-surfaces"', 1)[1].split("\n  }\n", 1)[0]
     blocks = re.findall(r'^    dynamic "path_rule" \{\n(.*?)^    \}', matcher, re.MULTILINE | re.DOTALL)
     assert len(blocks) == 2
@@ -407,40 +381,6 @@ def test_settle_route_is_read_from_terraform_and_matches_the_url_map_and_probes(
     probes = (ROOT / "src" / "trusted_router" / "synthetic" / "probes.py").read_text()
     assert 'f"{base}/v1/internal/gateway/authorize"' in probes
     assert 'f"{base}/v1/internal/gateway/settle"' in probes
-
-
-def test_todays_infra_map_makes_versioned_and_unversioned_settle_conclusive(monkeypatch, capsys) -> None:
-    """Against today's Terraform in infra/ (no separate weighted settle rule),
-    both settle routes resolve to us-central1 and settle probes stay conclusive."""
-    tf_watchdog = _load_watchdog()
-    assert tf_watchdog.terminal_route_region() == "us-central1"
-    assert tf_watchdog.unversioned_settle_route_region() == "us-central1"
-    assert tf_watchdog.terminal_route_region() != tf_watchdog.UNREADABLE
-    assert tf_watchdog.unversioned_settle_route_region() != tf_watchdog.UNREADABLE
-    tf_routes = tf_watchdog.load_routes()
-    assert tf_routes.terminal == "us-central1"
-    assert tf_routes.unversioned_settle == "us-central1"
-
-    monkeypatch.delenv("TR_WATCHDOG_LIVE_ROUTES")
-    live_watchdog = _load_watchdog()
-    live_routes = live_watchdog.load_routes(
-        _gcloud(URL_MAP, {"trusted-router-control-terminal-c1-backend": [NEG.format("us-central1")]})
-    )
-    assert live_routes == live_watchdog.Routes(
-        "us-central1", frozenset({"trustedrouter.com", "www.trustedrouter.com"}), "us-central1",
-    )
-    assert "::warning::" not in capsys.readouterr().out
-
-    for module, routes in ((tf_watchdog, tf_routes), (live_watchdog, live_routes)):
-        for path in ("/v1/internal/gateway/settle", "/internal/gateway/settle"):
-            url = f"https://trustedrouter.com{path}"
-            eu_settle = _cp("down", "europe-west4", "gateway_settle", target_url=url)
-            assert module.control_plane_region(eu_settle, routes, {"europe-west4"}) == "us-central1"
-            checks = [
-                _cp("up", "us-central1", "gateway_authorize"),
-                _cp("down", "us-central1", "gateway_settle", target_url=url),
-            ]
-            assert module.control_plane_per_region(checks, ["us-central1"], routes) == {"us-central1": "down"}
 
 
 @pytest.mark.parametrize("enabled,expected", [("true", "us-central1"), ("false", None)])
@@ -1757,13 +1697,10 @@ def test_missing_live_v1_settle_rule_still_makes_versioned_settle_inconclusive(m
 def test_terraform_split_settle_route_is_conclusive_at_any_weight(tmp_path: Path, weight: int) -> None:
     watchdog = _load_watchdog()
     edge_tf = tmp_path / "fastpath_edge_backend.tf"
-    source = (ROUTE_INFRA / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
+    source = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
     edge_tf.write_text(_replace_settle_weight(source, weight), encoding="utf-8")
-    url_map_path = ROUTE_INFRA / "control_lb_url_map.tf"
-    assert watchdog.terminal_route_region(url_map_path=url_map_path, edge_backend_path=edge_tf) == "us-central1"
-    assert watchdog.unversioned_settle_route_region(
-        url_map_path=url_map_path, edge_backend_path=edge_tf,
-    ) == "us-central1"
+    assert watchdog.terminal_route_region(edge_backend_path=edge_tf) == "us-central1"
+    assert watchdog.unversioned_settle_route_region(edge_backend_path=edge_tf) == "us-central1"
 
 
 @pytest.mark.parametrize("bad_case", [
@@ -1781,8 +1718,8 @@ def test_terraform_unreadable_split_keeps_versioned_usable_and_marks_unversioned
     url_map = tmp_path / "control_lb_url_map.tf"
     edge_tf = tmp_path / "fastpath_edge_backend.tf"
     fastpath_tf = tmp_path / "fastpath.tf"
-    url_map.write_text((ROUTE_INFRA / "control_lb_url_map.tf").read_text(encoding="utf-8"), encoding="utf-8")
-    edge_tf.write_text((ROUTE_INFRA / "fastpath_edge_backend.tf").read_text(encoding="utf-8"), encoding="utf-8")
+    url_map.write_text((ROOT / "infra" / "control_lb_url_map.tf").read_text(encoding="utf-8"), encoding="utf-8")
+    edge_tf.write_text((ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8"), encoding="utf-8")
     fastpath_tf.write_text((ROOT / "infra" / "fastpath.tf").read_text(encoding="utf-8"), encoding="utf-8")
     if bad_case == "weight-over-100":
         edge_tf.write_text(_replace_settle_weight(edge_tf.read_text(encoding="utf-8"), 101), encoding="utf-8")
@@ -1852,7 +1789,7 @@ def test_edge_describe_timeout_preserves_live_v1_disagreement(monkeypatch, capsy
 def test_weight_replacement_works_from_any_configured_step() -> None:
     """Raising fastpath_edge_settle_weight in infra/ must not break the fixture
     replacements for either valid steps or invalid weights."""
-    source = (ROUTE_INFRA / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
+    source = (ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8")
     at_fifty = _replace_settle_weight(source, 50)
     assert _replace_settle_weight(at_fifty, 0) != at_fifty
     assert _replace_settle_weight(at_fifty, 101) != at_fifty

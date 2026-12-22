@@ -118,3 +118,17 @@ def lease_mark(settings: Settings, authorization: GatewayAuthorization) -> str |
     ):
         return SETTLES_AND_HEARTBEATS
     return SETTLES
+
+
+def held_back_of(settings: Settings, authorization: GatewayAuthorization) -> bool:
+    """Whether an authorization is of the hundredth that the step leaves with this
+    process (section 8.1, "The hundredth"): one that lease_mark would mark but
+    for its id. It is asked when the row's settle is written, by the settings of
+    then, so a row that was admitted before its workspace was marked, and settles
+    after, is one too. It is Python's the same."""
+    return (
+        settings.fastpath_marks_settles_of(authorization.workspace_id)
+        and held_back(authorization.id, STEP_SETTLES)
+        and authorization.lease_mark is None
+        and not not_admitted_so(authorization)
+    )

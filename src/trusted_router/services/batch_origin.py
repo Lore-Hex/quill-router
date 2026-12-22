@@ -20,6 +20,7 @@ from trusted_router.detached_jws import TrustedKey, b64encode, canonical, verify
 from trusted_router.gateway_boot import boot_auth_digest
 from trusted_router.sealed_ready import ReadyPlan
 from trusted_router.services.batch_classification import PATH, Classification, Pin, Query
+from trusted_router.services.batch_frame import restricted_digest
 from trusted_router.services.batch_manifest import (
     CreatorScope,
     LiveCheck,
@@ -29,7 +30,7 @@ from trusted_router.services.batch_manifest import (
 )
 from trusted_router.services.batch_prepare import signed_prepare
 from trusted_router.services.batch_reply import PURPOSE, ReplyIssuer
-from trusted_router.services.batch_runs import Job, RunRefused
+from trusted_router.services.batch_runs import Binding, Job, RunRefused
 from trusted_router.services.batch_transport import MAX_PROOF_LENGTH
 from trusted_router.storage_batch_runs import BatchRuns, EntityStore, Shape
 
@@ -39,6 +40,7 @@ __all__ = [
     "OriginalResolver",
     "ProvisionedAdmission",
     "origin_value",
+    "verify_recorded_frame",
 ]
 
 ORIGIN_KIND = "batch_run_origin"
@@ -46,6 +48,118 @@ _ORIGIN_VERSION = 1
 _TYPE = PURPOSE + "+jws"
 _REFUSED = "batch origin unavailable"
 _ORIGIN_KEYS = frozenset({"v", "manifest_digest", "classified_at", "proof"})
+
+
+def _validate_historical(
+    *,
+    job: Job,
+    shape: Shape,
+    create: Query,
+    pin: Pin,
+    issuer: ReplyIssuer,
+    classified_at: int,
+    run_starts_at: int,
+) -> None:
+    if (
+        type(job) is not Job
+        or type(shape) is not Shape
+        or type(create) is not Query
+        or type(pin) is not Pin
+        or type(issuer) is not ReplyIssuer
+        or type(classified_at) is not int
+        or type(run_starts_at) is not int
+    ):
+        raise RunRefused(_REFUSED)
+
+    create.__post_init__()
+    pin.__post_init__()
+    issuer.__post_init__()
+    binding = job.binding
+    if (
+        type(binding) is not Binding
+        or type(binding.api_key_lookup_hash) is not str
+        or type(binding.work_deadline) is not int
+        or type(create.operation) is not str
+        or create.operation != "create"
+        or create.api_key_lookup_hash != binding.api_key_lookup_hash
+        or pin.boot_id != create.boot_id
+        or issuer.kid == pin.kid
+    ):
+        raise RunRefused(_REFUSED)
+
+    # Historical observation only: never compare to wall-clock time.
+    if not 1 <= run_starts_at <= classified_at < binding.work_deadline:
+        raise RunRefused(_REFUSED)
+    create.check_time(classified_at)
+    if classified_at < issuer.valid_from or create.expires_at > issuer.valid_until:
+        raise RunRefused(_REFUSED)
+    if classified_at >= pin.valid_until or create.expires_at > pin.valid_until:
+        raise RunRefused(_REFUSED)
+
+
+def _verify_classification(
+    binding: Binding, create: Query, pin: Pin, issuer: ReplyIssuer, proof: str,
+) -> None:
+    if type(proof) is not str or not 1 <= len(proof) <= MAX_PROOF_LENGTH:
+        raise RunRefused(_REFUSED)
+    classification = Classification(create, binding.workspace_id, "restricted", binding)
+    request_digest = boot_auth_digest("POST", PATH, create.encode()).hex()
+    response_digest = hashlib.sha256(classification.encode()).hexdigest()
+    expected_payload = canonical({
+        "boot_kid": pin.kid,
+        "request_sha256": request_digest,
+        "response_sha256": response_digest,
+    })
+
+    trusted = TrustedKey(issuer.kid, PURPOSE, b64encode(issuer.public))
+    claims, matched_key, payload = verify(proof, (trusted,), _TYPE, PURPOSE)
+    if (
+        matched_key != trusted
+        or type(claims) is not dict
+        or type(payload) is not bytes
+        or not hmac.compare_digest(payload, expected_payload)
+    ):
+        raise RunRefused(_REFUSED)
+
+
+def verify_recorded_frame(
+    *,
+    job: Job,
+    shape: Shape,
+    create: Query,
+    pin: Pin,
+    issuer: ReplyIssuer,
+    classified_at: int,
+    run_starts_at: int,
+    expected_frame: str,
+    proof: str,
+) -> None:
+    """Check historical evidence against independently approved server inputs.
+
+    Only the proof may come from an untrusted source. The signature covers
+    the classification exchange. The expected frame binds the job and shape.
+    Success grants no rights to admit, dispatch, price or settle work.
+    """
+    try:
+        _validate_historical(
+            job=job,
+            shape=shape,
+            create=create,
+            pin=pin,
+            issuer=issuer,
+            classified_at=classified_at,
+            run_starts_at=run_starts_at,
+        )
+        _require_digest(expected_frame, _REFUSED)
+        if type(proof) is not str or not 1 <= len(proof) <= MAX_PROOF_LENGTH:
+            raise RunRefused(_REFUSED)
+        frame = restricted_digest(job, shape, create)
+        if not hmac.compare_digest(frame, expected_frame):
+            raise RunRefused(_REFUSED)
+
+        _verify_classification(job.binding, create, pin, issuer, proof)
+    except Exception:
+        raise RunRefused(_REFUSED) from None
 
 
 def _validate_approval(
@@ -63,47 +177,31 @@ def _validate_approval(
     classified_at = approval.classified_at
     expected_digest = approval.expected_digest
 
-    if (
-        type(scope) is not CreatorScope
-        or type(create) is not Query
-        or type(pin) is not Pin
-        or type(plan) is not ReadyPlan
-        or type(issuer) is not ReplyIssuer
-        or type(classified_at) is not int
-    ):
+    if type(scope) is not CreatorScope or type(plan) is not ReadyPlan:
         raise RunRefused(_REFUSED)
 
     _require_digest(expected_digest, _REFUSED)
-
     scope.__post_init__()
-    create.__post_init__()
-    pin.__post_init__()
-    issuer.__post_init__()
     if type(job) is not Job or type(shape) is not Shape or job != scope.job or shape != scope.shape:
         raise RunRefused(_REFUSED)
-    binding = job.binding
+    _validate_historical(
+        job=job,
+        shape=shape,
+        create=create,
+        pin=pin,
+        issuer=issuer,
+        classified_at=classified_at,
+        run_starts_at=scope.run_starts_at,
+    )
     if (
-        type(create.operation) is not str
-        or create.operation != "create"
-        or create.api_key_lookup_hash != binding.api_key_lookup_hash
-        or create.boot_id != scope.boot_id
+        create.boot_id != scope.boot_id
         or pin.boot_id != scope.boot_id
         or plan.budget.authority != scope.authority
         or plan.budget.per_item_maximum != scope.unit_maximum
-        or issuer.kid == pin.kid
     ):
         raise RunRefused(_REFUSED)
 
     if plan.allow_from < dt.datetime.fromtimestamp(scope.run_starts_at, dt.UTC):
-        raise RunRefused(_REFUSED)
-
-    # Historical observation only: never compare to wall-clock time.
-    if not scope.run_starts_at <= classified_at < binding.work_deadline:
-        raise RunRefused(_REFUSED)
-    create.check_time(classified_at)
-    if classified_at < issuer.valid_from or create.expires_at > issuer.valid_until:
-        raise RunRefused(_REFUSED)
-    if classified_at >= pin.valid_until or create.expires_at > pin.valid_until:
         raise RunRefused(_REFUSED)
 
     value, encoded, frame = _build_manifest(
@@ -121,30 +219,11 @@ def _validate_approval(
 
 
 def _verified_origin_row(approval: OriginalApproval, proof: str) -> dict[str, Any]:
-    if type(proof) is not str or not 1 <= len(proof) <= MAX_PROOF_LENGTH:
-        raise RunRefused(_REFUSED)
-    binding = approval.scope.job.binding
-    create = approval.create
-    classification = Classification(create, binding.workspace_id, "restricted", binding)
-    request_digest = boot_auth_digest("POST", PATH, create.encode()).hex()
-    response_digest = hashlib.sha256(classification.encode()).hexdigest()
-    expected_payload = canonical({
-        "boot_kid": approval.pin.kid,
-        "request_sha256": request_digest,
-        "response_sha256": response_digest,
-    })
-
-    issuer = approval.issuer
-    trusted = TrustedKey(issuer.kid, PURPOSE, b64encode(issuer.public))
-    claims, matched_key, payload = verify(proof, (trusted,), _TYPE, PURPOSE)
-    if (
-        matched_key != trusted
-        or type(claims) is not dict
-        or type(payload) is not bytes
-        or not hmac.compare_digest(payload, expected_payload)
-    ):
-        raise RunRefused(_REFUSED)
-
+    # _validate_approval already checked the historical inputs and rebuilt
+    # the frame as part of the approved manifest on this attempt.
+    _verify_classification(
+        approval.scope.job.binding, approval.create, approval.pin, approval.issuer, proof,
+    )
     return {
         "v": _ORIGIN_VERSION,
         "manifest_digest": approval.expected_digest,

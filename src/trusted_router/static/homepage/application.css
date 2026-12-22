@@ -53,7 +53,7 @@
 .trh .sub{font-size:20px}
 .trc .m a{font-size:18px}.trc .m code{font-size:13px}
 .trc th,.trc .pc,.trc .fl .cnt{font-size:14px}
-.trc .num{font-size:15px}.trc .num small,.trc .num:before{font-size:12px}
+.trc .num{font-size:15px}.trc .num small{font-size:12px}
 .trc .tg{font-size:13px}.trc .fl button{font-size:15px;min-height:44px}
 .trc .cft{font-size:15px;line-height:1.6}.trc .alk,.trc .alp,.trc .alc{font-size:14px}
 .trm .lede,.trf details p{font-size:18px;line-height:1.65}
@@ -301,14 +301,13 @@ footer{background:var(--tr-color-surface-bg-deep);border-top:1px solid var(--tr-
 .trs .stat .button{align-self:flex-start;margin-top:8px}
 .trs .customer-details>.disclosure-body>.body{margin:0;padding:0 48px 24px;max-width:850px;color:var(--tr-legacy-234636, #234636);font-size:16px;line-height:1.6}
 .trs .q blockquote{font-style:italic}
-.trs .customer-details>summary{color:var(--tr-color-accent-ink);padding:0 24px 20px;min-height:48px;font-size:15px}
-.trs .customer-details>summary .disclosure-indicator{color:var(--tr-legacy-234636, #234636)}
 @media(max-width:600px){
  #top .cta{width:100%;max-width:380px;gap:10px;flex-wrap:nowrap}
  #top .cta .button{min-width:0;flex:1;padding:12px 8px;font-size:15px}
  .trs .stat{padding-bottom:16px}
  .trs .stat .nums{font-size:32px}
- .trs .customer-details>.disclosure-body>.body{padding:0 24px 20px}
+ /* Phones: the case study button is the one way into the story. */
+ .trs .customer-details{display:none}
  .trs .q{padding-bottom:24px}
 }
 
@@ -362,9 +361,6 @@ footer{background:var(--tr-color-surface-bg-deep);border-top:1px solid var(--tr-
 .trc .fl .catalog-actions{margin-left:auto}
 @media(max-width:700px){.trc .fl .catalog-actions{order:-1;flex-basis:100%;width:100%;margin:0 0 8px}.trc .fl .catalog-browse{width:100%}}
 
-/* Customer story: the collapsed perspective row reads as a quiet label, not another line of the headline. */
-.trs .customer-details>summary{font-style:italic;font-size:15px;color:var(--tr-legacy-234636, #234636);margin:0 24px;padding:14px 0 16px;border-top:1px solid var(--tr-color-panel-mint-divider)}
-.trs .customer-details[open]>summary{border-bottom:0}
 
 /* Press mention: a second piece of social proof, styled as a sibling card to the customer story with the same kicker language. */
 
@@ -373,9 +369,24 @@ footer{background:var(--tr-color-surface-bg-deep);border-top:1px solid var(--tr-
 /* Catalog toolbar and columns hold still when the filter changes. The count label keeps one width on desktop (its text changes per tab) and takes its own line below 1000px, where the row is too tight for it; the table uses fixed column widths on desktop so every tab's rows fall into the same columns. */
 .trc .fl .cnt{min-width:24ch;text-align:right;white-space:nowrap}
 @media(max-width:1000px){.trc .fl{flex-wrap:wrap}.trc .fl .cnt{flex-basis:100%;min-width:0;margin:0;text-align:left}}
-@media(min-width:881px){.trc table{table-layout:fixed}.trc th:nth-child(2){width:22%}.trc th:nth-child(3),.trc th:nth-child(4){width:140px}.trc th:nth-child(5){width:100px}}
+@media(min-width:881px){.trc table{table-layout:fixed}.trc th:nth-child(2){width:22%}.trc th{white-space:nowrap}.trc th:nth-child(3),.trc th:nth-child(4){width:150px}.trc th:nth-child(5){width:100px}}
 
 /* No grey dot: when status is unknown or really delayed the dot hides and the Status link stays. */
 
 /* The hero sizes itself against --site-header-height, so the shared header follows it on this page. */
 .trnav .tbar{height:var(--site-header-height)}
+
+/* Verify section: one line icon beside each heading. */
+.proof-point h3{display:flex;align-items:flex-start;gap:12px}
+.proof-point h3 .proof-icon{flex:none;width:22px;height:22px;margin-top:.15em;color:inherit}
+/* Purple stays on the links; icons match their heading and the check marks are quiet. */
+.verify-section .proof-checklist li::before{color:var(--tr-color-text-secondary)}
+
+/* Desktop: "Browse all models" starts where the Routes column starts. */
+@media(min-width:1024px){.trc .fl{position:relative}.trc .fl .catalog-actions{position:absolute;left:calc(78% - 388px);margin:0}}
+@media(min-width:1100px){.trc .fl .catalog-actions{left:calc(73% - 388px)}}
+
+/* Badge and provider count share a line once the Routes column has room. */
+@media(min-width:1100px){.trc th:nth-child(2){width:27%}.trc .tags{flex-wrap:nowrap}}
+/* Customer story: the quote's side line takes the text colour, so it shows on the card. */
+.trs .q blockquote{border-left-color:currentColor}
