@@ -45,8 +45,8 @@ _DOCUMENTED_ABLITERATED_IDS = {
 
 
 # A name that is a provider's serving ID: "Qwen/Qwen3-8B", "@cf/zai-org/glm-4.7-flash",
-# or the same behind a label ("Proxy: zai-org/GLM-4.7"). A space on either side of
-# the slash means prose, such as "DeepSeek V4.1 Flash Abliterated/Uncensored".
+# or the same behind a label ("Proxy: zai-org/GLM-4.7"). Any other space
+# means prose, such as "DeepSeek V4.1 Flash Abliterated/Uncensored".
 _SERVING_ID_NAME = re.compile(
     r"((?:[^/:]+: )?)(?:@cf/)?[a-z0-9][\w.-]*/(?!uncensored)([^\s/]+)", re.I | re.A,
 )
