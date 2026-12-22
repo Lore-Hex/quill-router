@@ -334,18 +334,21 @@ type heartbeats struct {
 	beforeSlotRelease func()
 	compareDone       func()
 
-	// Every line of the heartbeat comparison (difference lines, periodic
-	// minute/totals lines, and the final period and last=1 totals lines) is
-	// written in queued order by one goroutine so last=1 always comes after
-	// every earlier heartbeat line and no heartbeat line comes after it.
+	// The difference lines, and at shutdown the final period and last=1 totals
+	// lines queued behind them, are written in queued order by one goroutine,
+	// so last=1 comes after every difference line and nothing comes after it.
+	// The minute's two count lines are written by the minute worker itself
+	// (flush), which has returned before the last=1 pair is queued.
 	lineMu      sync.Mutex
 	lineDone    chan struct{}
 	finalDone   chan struct{}
 	lineQueue   []heartbeatLine
 	diffQueued  int
 	lineWriting bool
-	skipDiffs   bool
 	finalQueued bool
+	// finalCtx is the shutdown's context, set when the last=1 pair is queued:
+	// once it has ended, the writer starts no further difference line.
+	finalCtx context.Context
 }
 
 type heartbeatLineKind uint8
@@ -450,7 +453,7 @@ func (h *heartbeats) startWriterLocked() {
 func (h *heartbeats) writeDiffLine(line string) {
 	h.lineMu.Lock()
 	defer h.lineMu.Unlock()
-	if h.finalQueued || h.skipDiffs || h.diffQueued >= maxHeartbeatLineQueued {
+	if h.finalQueued || h.diffQueued >= maxHeartbeatLineQueued {
 		return
 	}
 	h.lineQueue = append(h.lineQueue, heartbeatLine{kind: heartbeatLineDiff, text: line})
@@ -458,34 +461,13 @@ func (h *heartbeats) writeDiffLine(line string) {
 	h.startWriterLocked()
 }
 
-func (h *heartbeats) skipQueuedDiffsLocked() {
-	h.skipDiffs = true
-	if h.diffQueued == 0 {
-		return
-	}
-	kept := h.lineQueue[:0]
-	for _, item := range h.lineQueue {
-		if item.kind != heartbeatLineDiff {
-			kept = append(kept, item)
-		}
-	}
-	for i := len(kept); i < len(h.lineQueue); i++ {
-		h.lineQueue[i] = heartbeatLine{}
-	}
-	h.lineQueue = kept
-	h.diffQueued = 0
-}
-
-func (h *heartbeats) skipQueuedDiffs() {
-	h.lineMu.Lock()
-	h.skipQueuedDiffsLocked()
-	h.lineMu.Unlock()
-}
-
 func (h *heartbeats) writeLines(done chan struct{}) {
 	for {
 		h.lineMu.Lock()
-		for len(h.lineQueue) > 0 && h.skipDiffs && h.lineQueue[0].kind == heartbeatLineDiff {
+		// The writer itself reads the shutdown's context before it takes each
+		// difference line, so none is started once it has ended.
+		for len(h.lineQueue) > 0 && h.lineQueue[0].kind == heartbeatLineDiff &&
+			h.finalCtx != nil && h.finalCtx.Err() != nil {
 			h.lineQueue[0] = heartbeatLine{}
 			h.lineQueue = h.lineQueue[1:]
 			h.diffQueued--
@@ -604,9 +586,9 @@ func (h *heartbeats) run(ctx context.Context) {
 // WaitHeartbeats waits for every heartbeat comparison that arrived to end and
 // every in-flight row read to unwind, then queues the final period and last=1
 // totals lines behind everything already queued on the one line writer and
-// waits for the writer to write them. If ctx ends first, whenever that is, the
-// difference lines still queued are skipped (their counts are already in the
-// totals) and the final two are written next. The wait for them has no other
+// waits for the writer to write them. Once ctx has ended, whenever that is, the
+// writer starts no further difference line (their counts are already in the
+// totals) and writes the final two next. The wait for them has no other
 // bound, as the settles' final lines written just before have none
 // (WaitSettles): a sink that never returns holds the process until the unit's
 // stop timeout ends it (TimeoutStopSec in infra/fastpath_node_startup.sh.tftpl).
@@ -618,14 +600,7 @@ func (e *Edge) WaitHeartbeats(ctx context.Context) {
 		}
 		h.inflight.Wait()
 		h.readWG.Wait()
-		done := h.enqueueFinal()
-		if done == nil {
-			return
-		}
-		select {
-		case <-done:
-		case <-ctx.Done():
-			h.skipQueuedDiffs()
+		if done := h.enqueueFinal(ctx); done != nil {
 			<-done
 		}
 	}
@@ -650,8 +625,9 @@ func (h *heartbeats) snapshot(ended int) (periodLine, totalLine string) {
 
 // enqueueFinal queues the final period and last=1 totals lines once, behind
 // every line already queued, and returns the channel that closes once the
-// writer has written them. No line is queued after them.
-func (h *heartbeats) enqueueFinal() <-chan struct{} {
+// writer has written them. No line is queued after them. Once ctx has ended,
+// the writer skips the difference lines still queued.
+func (h *heartbeats) enqueueFinal(ctx context.Context) <-chan struct{} {
 	h.flushMu.Lock()
 	defer h.flushMu.Unlock()
 	if h.flushedLast {
@@ -665,6 +641,7 @@ func (h *heartbeats) enqueueFinal() <-chan struct{} {
 	h.lineMu.Lock()
 	defer h.lineMu.Unlock()
 	h.finalQueued = true
+	h.finalCtx = ctx
 	h.lineQueue = append(h.lineQueue,
 		heartbeatLine{kind: heartbeatLineFinal, text: periodLine},
 		heartbeatLine{kind: heartbeatLineFinal, text: totalLine},
@@ -680,7 +657,7 @@ func (h *heartbeats) enqueueFinal() <-chan struct{} {
 // queued it writes nothing. flush(true) queues the final pair (enqueueFinal).
 func (h *heartbeats) flush(last bool) {
 	if last {
-		h.enqueueFinal()
+		h.enqueueFinal(context.Background())
 		return
 	}
 	h.flushMu.Lock()

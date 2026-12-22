@@ -4003,12 +4003,13 @@ func (s *steppedHeartbeatSink) snapshot() []string {
 	return append([]string(nil), s.lines...)
 }
 
-// TestHeartbeatShutdownOrderAndCtxSkip holds Part 2 Decision 2: every line of
-// the heartbeat comparison, including the final period and last=1 totals lines,
-// goes through one writer goroutine in queued order; an already-ended ctx on a
-// healthy sink still writes the final period and last=1 totals; and ctx ending
-// while difference lines are queued skips those remaining difference lines and
-// writes the final period and last=1 totals next with their counts whole.
+// TestHeartbeatShutdownOrderAndCtxSkip holds the heartbeats' shutdown order:
+// the difference lines and then the final period and last=1 totals lines go
+// through one writer goroutine in queued order; an already-ended ctx on a
+// healthy sink still writes the final period and last=1 totals; once ctx has
+// ended, at any point, the writer starts no further queued difference line and
+// writes the final pair next with their counts whole; and the minute's lines,
+// written by the minute worker itself, never wait in the queue.
 func TestHeartbeatShutdownOrderAndCtxSkip(t *testing.T) {
 	vec := heartbeatVectorNamed(t, "accept_under_cap_unclamped")
 	row := vec.Row.toSettleRow(t)
@@ -4235,6 +4236,72 @@ func TestHeartbeatShutdownOrderAndCtxSkip(t *testing.T) {
 			lines := sink.snapshot()
 			if len(lines) != 3 {
 				t.Fatalf("wrote %d lines, want 3 (diff #1, period, last=1): %v", len(lines), lines)
+			}
+		})
+	})
+
+	t.Run("ctx_ending_as_a_diff_line_returns_skips_the_next_queued_diff", func(t *testing.T) {
+		bubble.Test(t, func(t *testing.T) {
+			shutdownCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var mu sync.Mutex
+			var lines []string
+			first := true
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			h := newHeartbeatHarness(t, hbOpts{
+				logDiff: func(line string) {
+					mu.Lock()
+					isFirst := first
+					first = false
+					lines = append(lines, "<3>"+line)
+					mu.Unlock()
+					if isFirst {
+						close(entered)
+						<-release
+						// The context ends in the writer's own goroutine, just
+						// before this line's write returns.
+						cancel()
+					}
+				},
+			})
+			h.edge.heartbeats.logf = func(format string, args ...any) {
+				mu.Lock()
+				lines = append(lines, fmt.Sprintf(format, args...))
+				mu.Unlock()
+			}
+			h.rows.by[row.AuthorizationID] = row
+			h.setUpstream(func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				_, _ = w.Write([]byte(diffBody))
+			})
+			h.sendSigned(vec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "differs" {
+				t.Fatalf("req 1: got %+v", ev)
+			}
+			<-entered
+			h.sendSigned(vec.RequestBody)
+			if ev := h.waitEnd(); ev.end != "differs" {
+				t.Fatalf("req 2: got %+v", ev)
+			}
+			h.waitInflight()
+
+			waitDone := make(chan struct{})
+			go func() {
+				defer close(waitDone)
+				h.edge.WaitHeartbeats(shutdownCtx)
+			}()
+			synctest.Wait()
+			close(release)
+			<-waitDone
+
+			mu.Lock()
+			got := append([]string(nil), lines...)
+			mu.Unlock()
+			if len(got) != 3 || !strings.HasPrefix(got[0], hbDiffPref) ||
+				!strings.HasPrefix(got[1], "fastpath edge heartbeats: arrived=2 ") ||
+				!strings.HasPrefix(got[2], heartbeatsTotalPrefix) || !strings.Contains(got[2], " last=1 ") ||
+				!strings.Contains(got[2], `totals={"arrived":2,"differs":2}`) {
+				t.Fatalf("lines = %v, want difference 1, the final period line and last=1 totals", got)
 			}
 		})
 	})
