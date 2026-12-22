@@ -158,7 +158,7 @@ def test_llms_indexes_route_task_questions_to_pages_and_catalog_fields(
     assert "no per-task quality tag" in section
     for task in ("Coding", "Security work", "Long context", "Vision", "Other output types", "Open weights"):
         assert f"\n- {task}: " in section
-    assert "The API host applies only `output_modalities`" in section
+    assert "The API host, api.trustedrouter.com, applies only `output_modalities`" in section
 
     links = re.findall(r"\]\(https://trustedrouter\.com(/[^)]*)\)", section)
     for page in (

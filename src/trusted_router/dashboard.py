@@ -7229,7 +7229,7 @@ def _llms_models_by_task(domain: str) -> list[str]:
         f"compares intelligence, price and speed, [Benchmarks](https://{domain}/benchmarks) links published "
         f"scores, and the [model-advisor skill](https://{domain}/docs/agent-setup#codex-skill) gives an agent "
         "a selection procedure.",
-        f"- Send the filters below to `{models}`. The API host applies only `output_modalities` and "
+        f"- Send the filters below to `{models}`. The API host, api.{domain}, applies only `output_modalities` and "
         "ignores the other filters.",
         f"- Coding: [how to compare coding models](https://{domain}/best-llm-for-coding). "
         f"[Filter by tool calling]({models}?supported_parameters=tools); use "
