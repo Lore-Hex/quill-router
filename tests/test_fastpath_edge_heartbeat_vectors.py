@@ -33,6 +33,7 @@ from trusted_router.storage_gcp_stage_d import (
     delivered_usage_charge_microdollars,
     evaluate_heartbeat_pure,
     normalized_delivered_prompt,
+    selected_endpoint_identity,
     stage_d_ceiling_microdollars,
 )
 from trusted_router.storage_models import GatewayAuthorization
@@ -519,9 +520,8 @@ def _flat_rate_parts(
     splits it. Only a flat-rate candidate is read: no tiers and no prompt-tier count."""
     by_id = _catalog_map(cat_eps)
     with mock.patch.object(catalog, "MODEL_ENDPOINTS", by_id):
-        provider = _selected_provider(auth, selected_endpoint_id)
-        ep = by_id.get(selected_endpoint_id)
-        model_id = ep.model_id if ep is not None else auth.model_id
+        # The provider and model the usage is billed in, as the charge reads them.
+        provider, model_id = selected_endpoint_identity(auth, selected_endpoint_id)
         uncached, _total_prompt = normalized_delivered_prompt(provider, usage, model_id=model_id)
     assert auth.pricing_snapshot is not None, "a priced row"
     # The charge prices from the billing snapshot when there is one (storage_gcp_stage_d).
@@ -1089,18 +1089,46 @@ def test_stream_coverage_and_clamp_label_guards() -> None:
     with pytest.raises(AssertionError):
         _assert_label_invariants(_with_verdict_case("refuse_prompt_overrun_exceeds_ceiling_by_one_output", _one_more_output))
 
-    # A case named an exact half must have a part of its charge on the half:
-    # one or two tokens more of every priced count takes each part off it, at
-    # this case's rate of one micro-dollar per million.
+    # A case named an exact half must have a part of its charge on the half. The
+    # case prices input and output only, at one micro-dollar per million, and its
+    # input is the half.
+    half = "accept_rounding_half_up_exact_half"
+    off_half = "no part of the charge is an exact half"
+
     def _one_more_input(req: dict[str, Any], _vc: dict[str, Any]) -> None:
         u = req["usage"]
-        for key in ("input_tokens", "actual_input_tokens", "output_tokens", "actual_output_tokens",
-                    "cache_read_input_tokens", "cache_creation_input_tokens"):
-            if u.get(key):
-                u[key] += 2 if (u[key] + 1) % 1_000_000 == 500_000 else 1
+        assert {k for k, v in u.items() if v} == {"input_tokens", "output_tokens"}, u
+        u["input_tokens"] += 1
 
-    with pytest.raises(AssertionError):
-        _assert_label_invariants(_with_verdict_case("accept_rounding_half_up_exact_half", _one_more_input))
+    with pytest.raises(AssertionError, match=off_half):
+        _assert_label_invariants(_with_verdict_case(half, _one_more_input))
+
+    # Each part is read as the charge reads it: cache creation moves the uncached
+    # input off the half, and a creation part on the half is a half.
+    def _creation_off_half(req: dict[str, Any], _vc: dict[str, Any]) -> None:
+        req["usage"]["cache_creation_input_tokens"] = 500_001
+
+    with pytest.raises(AssertionError, match=off_half):
+        _assert_label_invariants(_with_verdict_case(half, _creation_off_half))
+
+    def _creation_on_half(req: dict[str, Any], _vc: dict[str, Any]) -> None:
+        req["usage"]["input_tokens"] = 1_500_001
+        req["usage"]["cache_creation_input_tokens"] = 500_000
+
+    _assert_label_invariants(_with_verdict_case(half, _creation_on_half))
+
+    # Tiered prices are refused, not guessed.
+    def _tiered(_req: dict[str, Any], vc: dict[str, Any]) -> None:
+        payload = json.loads(vc["row"]["payload"])
+        snapshot = json.loads(payload["pricing_snapshot"])
+        for candidate in snapshot["candidates"]:
+            candidate["tiers"] = [{"max_prompt_tokens": 10, "rates": candidate["rates"]}]
+        payload["pricing_snapshot"] = json.dumps(snapshot, separators=(",", ":"))
+        vc["row"]["payload"] = json.dumps(payload, separators=(",", ":"))
+        vc["row"]["pricing_snapshot"] = payload["pricing_snapshot"]
+
+    with pytest.raises(AssertionError, match="flat rates only"):
+        _assert_label_invariants(_with_verdict_case(half, _tiered))
 
     # Null counts are zero, as Python's and Go's readers take them.
     def _null_counts(req: dict[str, Any], _vc: dict[str, Any]) -> None:
