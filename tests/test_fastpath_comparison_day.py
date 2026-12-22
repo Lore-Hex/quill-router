@@ -2050,6 +2050,21 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
                 "    sys.exit(0)\n"
                 "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n",
             ),
+            (
+                "execution_errors_page1",
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                "print(json.dumps({'timeSeries': [], 'executionErrors': [{'code': 4, 'message': 'partial'}]}))\n",
+            ),
+            (
+                "execution_errors_page2",
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if 'pageToken=tok-2' in ' '.join(sys.argv[1:]):\n"
+                "    print(json.dumps({'timeSeries': [], 'executionErrors': [{'code': 4, 'message': 'partial'}]}))\n"
+                "    sys.exit(0)\n"
+                "print(json.dumps({'timeSeries': [], 'nextPageToken': 'tok-2'}))\n",
+            ),
         ):
             sub_cwd = tmp_path / f"k5_{block_name}_{bad_label}_cwd"
             sub_tmp = tmp_path / f"k5_{block_name}_{bad_label}_tmp"
@@ -2283,3 +2298,70 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     ):
         assert rel_path in step6 and fn_name in step6
         assert f"def {fn_name}(" in (repo_root / rel_path).read_text(encoding="utf-8")
+
+
+def test_the_weight_gate_reads_latency_by_answer_and_leaves_out_calls_with_no_answer(tmp_path: Path) -> None:
+    """A settle answered 200 and one answered 202 differ several times over, so
+    the step's latency gate compares each status with the same status on the
+    other backend, and a call with no status (the caller went first) is never a
+    quick success: it is counted apart, in `unanswered`, and once in `all`."""
+    import os
+    import shutil
+    import textwrap
+
+    bash = shutil.which("bash") or "/bin/bash"
+    assert shutil.which("jq"), "jq is required to test the runbook commands"
+    section = _settle_weight_section()
+    step5 = section[section.index("### 5.") : section.index("### 6.")]
+    flat_step5 = " ".join(step5.split())
+    assert ("for each status in the edge's `quick_median_ms_by_status`, the edge's median is within 1.2 times the "
+            "other backend's of the same status (a status that the other backend has no quick success of fails the "
+            "gate)") in flat_step5
+    assert "`throttled` and `unanswered` are 0" in flat_step5
+    step5_blocks = [textwrap.dedent(b) for b in re.findall(r"```bash\n(.*?)```", step5, flags=re.S)]
+    hourly_block = next(b for b in step5_blocks if "--limit=100000" in b)
+    split_block = next(b for b in step5_blocks if "window-*.json" in b)
+
+    def entry(status: int | None, latency: str | None) -> dict[str, object]:
+        request: dict[str, object] = {}
+        if status is not None:
+            request["status"] = status
+        if latency is not None:
+            request["latency"] = latency
+        return {"httpRequest": request, "jsonPayload": {"statusDetails": "response_sent_by_backend"}}
+
+    # Three quick 202s at 50 ms and two quick 200s at 300 ms: one median of
+    # both is 50 ms whatever the 200s take; by status they are 50 and 300.
+    # One call with no status and a latency, and one with neither.
+    entries = [
+        *(entry(202, "0.050s") for _ in range(3)),
+        *(entry(200, "0.300s") for _ in range(2)),
+        entry(None, "0.020s"),
+        entry(None, None),
+    ]
+    work = tmp_path / "by_status"
+    work.mkdir()
+    tmp = tmp_path / "by_status_tmp"
+    tmp.mkdir()
+    bin_dir = tmp_path / "by_status_bin"
+    bin_dir.mkdir()
+    (bin_dir / "entries.json").write_text(json.dumps(entries), encoding="utf-8")
+    (bin_dir / "gcloud").write_text(f"#!/usr/bin/env bash\ncat {bin_dir / 'entries.json'}\n", encoding="utf-8")
+    (bin_dir / "gcloud").chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "TMPDIR": str(tmp)}
+    for name, block, extra in (
+        ("hourly", hourly_block, {}),
+        ("windows", split_block, {"BACKEND": "tr-fastpath-edge-backend",
+                                  "WINDOWS": "2026-12-22T10:00:00Z,2026-12-22T11:00:00Z"}),
+    ):
+        done = subprocess.run(  # noqa: S603
+            [bash, "-c", block], cwd=work, env={**env, **extra}, capture_output=True, text=True, check=False,
+        )
+        assert done.returncode == 0, (name, done.stdout, done.stderr)
+        read = json.loads(done.stdout)
+        assert read["rows"] == 7, name
+        assert read["quick_median_ms_by_status"] == {"200": 300, "202": 50}, name
+        assert read["quick_median_ms"] == 50, name
+        assert read["unanswered"] == 2, name
+        assert read["all"] == 10 * 5 + 2, name
+        assert read["failed"] == [] and read["throttled"] == 0 and read["slow"] == 0, name

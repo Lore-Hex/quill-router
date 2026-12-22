@@ -717,7 +717,7 @@ Before each step:
         --data-urlencode 'aggregation.perSeriesAligner=ALIGN_SUM' \
         --data-urlencode 'aggregation.crossSeriesReducer=REDUCE_SUM' \
         ${page_args[@]+"${page_args[@]}"} > "$work/page.json") || exit 1
-      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object")' "$work/page.json" >/dev/null) || exit 1
+      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object") and ((.[0].executionErrors // []) | length == 0)' "$work/page.json" >/dev/null) || exit 1
       (set -o pipefail; jq -c '.' "$work/page.json" >> "$work/ceiling_pages.jsonl") || exit 1
       page_token="$(jq -r '.nextPageToken // empty' "$work/page.json")" || exit 1
       [ -n "$page_token" ] || break
@@ -727,8 +727,9 @@ Before each step:
   ```
 
   A nonzero exit is a failed read. Each Monitoring page must exit 0 and carry
-  one JSON object (an empty body or any other JSON value fails the read before
-  any page is added). It prints one number, under 6,000. At or above 6,000,
+  one JSON object with no `executionErrors` (an empty body, any other JSON
+  value, or a partial answer fails the read before any page is added). It
+  prints one number, under 6,000. At or above 6,000,
   the ramp stops: do not raise the weight.
 
 Hold weight `0` for an hour (at weight `0`, zero settles go through the edge,
@@ -768,16 +769,19 @@ the time:
   AND httpRequest.requestUrl=~"^https?://[^/?#]+/internal/gateway/settle([?].*)?$"
   AND timestamp>="2026-12-22T10:00:00Z" AND timestamp<"2026-12-22T11:00:00Z"' \
   --project=quill-cloud-proxy --limit=100000 --format=json > hour.json) || exit 1
-(set -o pipefail; jq '[.[] | {s: .httpRequest.status, l: (.httpRequest.latency | rtrimstr("s") | tonumber), d: .jsonPayload.statusDetails}]
+(set -o pipefail; jq '[.[] | {s: .httpRequest.status, l: (.httpRequest.latency | if . == null then null else rtrimstr("s") | tonumber end), d: .jsonPayload.statusDetails}]
   | length as $rows
-  | ([.[] | select(.s < 400 and .l < 1) | .l] | sort) as $quick
+  | [.[] | select(.s != null and .s < 400 and .l != null and .l < 1)] as $q
+  | ($q | map(.l) | sort) as $quick
   | {rows: $rows,
      truncated: ($rows >= 100000),
      failed: [.[] | select(.s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
      throttled: ([.[] | select(.s == 429)] | length),
      slow: ([.[] | select(.l >= 1)] | length),
-     all: (10 * ($quick | length) + ([.[] | select(.s >= 400 or .l >= 1)] | length)),
-     quick_median_ms: (if ($quick | length) > 0 then ($quick[($quick | length) / 2 | floor] * 1000 | round) else null end)}
+     unanswered: ([.[] | select(.s == null)] | length),
+     all: (10 * ($quick | length) + ([.[] | select(.s == null or .s >= 400 or .l == null or .l >= 1)] | length)),
+     quick_median_ms: (if ($quick | length) > 0 then ($quick[($quick | length) / 2 | floor] * 1000 | round) else null end),
+     quick_median_ms_by_status: ($q | group_by(.s) | map({key: (.[0].s | tostring), value: (map(.l) | sort | .[length / 2 | floor] * 1000 | round)}) | from_entries)}
   | if .truncated then ((. | tojson) + "\n" | halt_error(1)) else . end' hour.json) || exit 1
 ```
 
@@ -811,33 +815,44 @@ windows only, not from the windows' individual medians:
   done
   (set -o pipefail; jq -s '
     if length == 0 or any(.[]; length >= 100000) then ("truncated window\n" | halt_error(1)) else add end
-    | [.[] | {s: .httpRequest.status, l: (.httpRequest.latency | rtrimstr("s") | tonumber), d: .jsonPayload.statusDetails}]
+    | [.[] | {s: .httpRequest.status, l: (.httpRequest.latency | if . == null then null else rtrimstr("s") | tonumber end), d: .jsonPayload.statusDetails}]
     | length as $rows
-    | ([.[] | select(.s < 400 and .l < 1) | .l] | sort) as $quick
+    | [.[] | select(.s != null and .s < 400 and .l != null and .l < 1)] as $q
+    | ($q | map(.l) | sort) as $quick
     | {rows: $rows,
        failed: [.[] | select(.s >= 500)] | group_by([.s, .d]) | map({status: .[0].s, details: .[0].d, n: length}),
        throttled: ([.[] | select(.s == 429)] | length),
        slow: ([.[] | select(.l >= 1)] | length),
-       all: (10 * ($quick | length) + ([.[] | select(.s >= 400 or .l >= 1)] | length)),
-       quick_median_ms: (if ($quick | length) > 0 then ($quick[($quick | length) / 2 | floor] * 1000 | round) else null end)}' "${win_dir}"/window-*.json) || exit 1
+       unanswered: ([.[] | select(.s == null)] | length),
+       all: (10 * ($quick | length) + ([.[] | select(.s == null or .s >= 400 or .l == null or .l >= 1)] | length)),
+       quick_median_ms: (if ($quick | length) > 0 then ($quick[($quick | length) / 2 | floor] * 1000 | round) else null end),
+       quick_median_ms_by_status: ($q | group_by(.s) | map({key: (.[0].s | tostring), value: (map(.l) | sort | .[length / 2 | floor] * 1000 | round)}) | from_entries)}' "${win_dir}"/window-*.json) || exit 1
 ) || exit 1
 ```
 
-Only once no window reaches the limit are `failed`, `throttled`, and `slow`
-exact. `all` is an estimate, ten for each quick success that the log kept, and
-`quick_median_ms` is the median of all those quick-success latencies across
-the hour.
+Only once no window reaches the limit are `failed`, `throttled`, `slow` and
+`unanswered` exact. A quick success is an answer below 400 in under a second;
+`unanswered` counts the calls with no status at all (the caller went before
+any answer). `all` is an estimate, ten for each quick success that the log
+kept and one for each other entry, `quick_median_ms` is the median of all
+those quick-success latencies across the hour, and `quick_median_ms_by_status`
+is the same for each answer status apart.
 
 - Hard: on the edge's backend `failed` has nothing but 503s with
   `response_sent_by_backend` (Python's own, which the 503 alerts read), and
-  `throttled` is 0; on the other backend `failed` has nothing that the
+  `throttled` and `unanswered` are 0; on the other backend `failed` has nothing that the
   backend did not send (a 504 `backend_timeout` there is the route's 24 s).
 - Latency: at weight `0` no settle goes through the edge, so the latency gate
   is not read at weight `0`; like the count of settles, it is read from the
-  first positive weight (`1`, `5`, `50`, `100`). From weight `1` on, the
-  edge's `quick_median_ms` is within 1.2 times the other backend's, and its
-  `slow` over its `all` within 1.5 times the other's (with none slow on the
-  other side, at most one in a thousand). At `100` the other backend carries
+  first positive weight (`1`, `5`, `50`, `100`). From weight `1` on, for
+  each status in the edge's `quick_median_ms_by_status`, the edge's median is
+  within 1.2 times the other backend's of the same status (a status that the
+  other backend has no quick success of fails the gate): a settle answered
+  200 and one answered 202 take different paths in Python, several times
+  apart, so one median of both would follow the share of each and not the
+  edge. And the edge's `slow` over its `all` is within 1.5 times the
+  other's (with none slow on the other side, at most one in a thousand).
+  At `100` the other backend carries
   no unversioned settle, so compare with the pool of every hour held at `50`.
 - Traffic and health: the edge's `all` over both backends' is about the
   weight; every node stays `HEALTHY`; and no `TR Fast path` alert fires.
@@ -1501,7 +1516,7 @@ That is all that is done in a hurry, and it leaves two things as they were:
         --data-urlencode 'aggregation.groupByFields=resource.labels.location' \
         --data-urlencode 'aggregation.groupByFields=resource.labels.revision_name' \
         ${page_args[@]+"${page_args[@]}"} > "$work/page.json") || exit 1
-      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object")' "$work/page.json" >/dev/null) || exit 1
+      (set -o pipefail; jq -se 'length == 1 and (.[0] | type == "object") and ((.[0].executionErrors // []) | length == 0)' "$work/page.json" >/dev/null) || exit 1
       (set -o pipefail; jq -c '.' "$work/page.json" >> "$work/instance_pages.jsonl") || exit 1
       page_token="$(jq -r '.nextPageToken // empty' "$work/page.json")" || exit 1
       [ -n "$page_token" ] || break
@@ -1512,8 +1527,9 @@ That is all that is done in a hurry, and it leaves two things as they were:
   ```
 
   A nonzero exit is a failed read. Each Monitoring page must exit 0 and carry
-  one JSON object (an empty body or any other JSON value fails the read before
-  any page is added). The Monitoring read follows `nextPageToken` across every
+  one JSON object with no `executionErrors` (an empty body, any other JSON
+  value, or a partial answer fails the read before any page is added). The
+  Monitoring read follows `nextPageToken` across every
   page until none remains so no earlier revision on a later page is missed. Proceed only once `latest_instances` is `0`
   (or no series remains) for every revision from before the
   `TR_FASTPATH_EDGE_SETTLES=false` deploy across all four regions, and every
