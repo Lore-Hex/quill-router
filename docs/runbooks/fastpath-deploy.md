@@ -376,8 +376,8 @@ rotation is the control plane's procedure, and the enclaves carry the
 new token before anything requires it. The pin in `infra/fastpath.tf`
 moves to the new version only then, and each node takes it in turn, the
 other serving: mark it leaving, wait for its leases and for the balancer
-to turn away (below), reset it, and restart the unit as "Taking a pinned
-release" does, since a reset alone leaves the unit systemd started from
+to turn away (below), stop the unit and only then reset it, and restart
+the unit as "Taking a pinned release" does (its step 2 says why the stop), since a reset alone leaves the unit systemd started from
 disk running with the old argument; the running argument is read from
 the process
 (`tr -d '\0' < /proc/$(systemctl show -p MainPID --value fastpath)/cmdline`)
@@ -1663,12 +1663,27 @@ For each node, one at a time, the other serving:
 
 1. Mark it leaving and wait for its leases, as "For each node replaced"
    above: `sudo systemctl kill -s USR1 fastpath`, then `fastpathctl node
-   ADDRESS` exiting 0.
-2. Reset it:
+   ADDRESS` exiting 0, then the balancer saying `UNHEALTHY` of it
+   (`gcloud compute backend-services get-health tr-fastpath-edge-backend
+   --global --project=quill-cloud-proxy`) and 24 s more, the authorize
+   route's timeout.
+2. Stop it, and only then reset it:
 
    ```bash
+   sudo systemctl stop fastpath
    gcloud compute instances reset NODE --zone=ZONE --project=quill-cloud-proxy
    ```
+
+   The edge keeps the balancer's connections open while they are idle, and
+   a node that leaves closes none of them. A process that stops closes its
+   idle ones as it ends, and the balancer drops them. A reset closes
+   nothing: the balancer keeps each connection for up to about ten
+   minutes, and one that it sends a call on once the node is healthy again
+   fails at once with 503 (`backend_connection_closed_before_data_sent_to_client`
+   in its request log). The gateway tries an authorize up to three times,
+   but in the roll of 2026-12-22, which reset without stopping, most calls
+   to each node failed so for about a minute after it came back, and a few
+   for minutes more.
 
    A reset is a hard reset: a change on the node's disk just before it,
    such as `systemctl disable fastpath`, may not survive it.
@@ -1682,11 +1697,17 @@ For each node, one at a time, the other serving:
    ```
 
 4. If the two differ, as they will while the unit starts at boot, mark it
-   leaving again, wait for `node` to exit 0, and restart it onto the
+   leaving again, wait for `node` to exit 0 and the balancer to say
+   `UNHEALTHY` of it and 24 s more, as in 1, and restart it onto the
    installed binary, then compare again:
 
    ```bash
    sudo systemctl kill -s USR1 fastpath
+   ```
+
+   and, once those waits are over,
+
+   ```bash
    sudo systemctl restart fastpath
    ```
 
@@ -4533,7 +4554,8 @@ pinned release" and the edge balancer drain rule in "Turning the edge on":
    `gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=$PROJECT`
    to report the node `UNHEALTHY` followed by a further 24 seconds (the
    authorize route's timeout).
-2. Reset it:
+2. Stop it, and only then reset it ("Taking a pinned release", step 2, says
+   why): `sudo systemctl stop fastpath`, then
    `gcloud compute instances reset $CANARY_NODE --zone=$CANARY_ZONE --project=$PROJECT`.
 3. Wait for `systemctl show google-startup-scripts -p ActiveState` to be
    inactive and `/opt/fastpath/release` to match the pinned commit.
@@ -4568,7 +4590,7 @@ sudo sha256sum /proc/$(systemctl show fastpath -p MainPID --value)/exe && cat /p
 Confirm the start digest equals the deployed `NotFound`-fix predecessor's
 `fastpath` digest (not the new pin). Recheck that both the digest and `boot_id`
 still match the original start values at `COLLECT_UTC` **and again immediately
-before resetting `$PEER_NODE`** (including after any window extension). If
+before stopping `$PEER_NODE`** (including after any window extension). If
 either changed, or the start digest already matched the new pin, the
 observation is **void**.
 
@@ -4766,7 +4788,7 @@ pin revert (below).
 
 - **Void:** `$PEER_NODE`'s executable digest or `boot_id` changed between
   the original `START_UTC` and the recheck at `COLLECT_UTC` or immediately
-  before resetting `$PEER_NODE`, or its start digest already matched the
+  before stopping `$PEER_NODE`, or its start digest already matched the
   new pin.
 - **Stop (hold on `$CANARY_NODE`):**
   - *(a) Mutation underestimate:* on any summary line from `L_0` through
@@ -4889,8 +4911,8 @@ pin revert (below).
   `$PEER_ZONE`, `ADDRESS` with `$PEER_NODE`'s serving address, and run sub-step
   6's verification from `$CANARY_NODE` instead of `$PEER_NODE` (the canary-only
   `PROC_START_UTC` and `PROC_PID` capture after step 1 is not needed). Wait,
-  before both the reset
-  (`gcloud compute instances reset $PEER_NODE --zone=$PEER_ZONE --project=$PROJECT`)
+  before both the stop and reset (`sudo systemctl stop fastpath`, then
+  `gcloud compute instances reset $PEER_NODE --zone=$PEER_ZONE --project=$PROJECT`)
   and any second restart, for `fastpathctl -database $DB node ADDRESS` to exit 0
   and for
   `gcloud compute backend-services get-health tr-fastpath-edge-backend --global --project=$PROJECT`
@@ -4924,8 +4946,8 @@ Terraform, and roll each serving node on the new pin one at a time using step 1
 (substituting that node's name for `$CANARY_NODE`, its zone for `$CANARY_ZONE`,
 its serving address for `ADDRESS`, and the other serving node as the sub-step 6
 verifier, and waiting for `fastpathctl -database $DB node ADDRESS` exit 0 plus
-edge backend `UNHEALTHY` and a further 24 seconds before each reset and any
-second restart) plus `$LOADGEN_NODE`.
+edge backend `UNHEALTHY` and a further 24 seconds before each stop and reset,
+the stop first, and any second restart) plus `$LOADGEN_NODE`.
 Multi-pack `tr_lease_winners` rows remain readable by the predecessor release.
 Keep the four new alert policies in `infra/fastpath_alerts.tf` until the source
 change is reverted (they are inert when unemitted).
