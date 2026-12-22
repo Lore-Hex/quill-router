@@ -94,4 +94,6 @@ def test_benchmark_is_indexable_without_javascript(client):
     graph = json.loads(soup.select_one('script[type="application/ld+json"]').string)["@graph"]
     assert any(n["@type"] == "Dataset" and n["url"] == url for n in graph)
     assert f"<loc>{url}</loc>" in client.get("/sitemap-core.xml").text
-    assert f'href="{path}"' in client.get("/leaderboard").text
+    assert url in client.get("/docs/llms.txt").text
+    for source in ("/leaderboard", "/ultra-low-latency-llm-api"):
+        assert f'href="{path}"' in client.get(source).text

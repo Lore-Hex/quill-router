@@ -97,6 +97,13 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     routes = sorted([path, sorted(getattr(route, "methods", []) or []),
                      getattr(getattr(route, "endpoint", None), "__qualname__", "")]
                     for path, route in effective_routes(app))
+    # Pin both latency ranking paths to the public surfaces only.
+    for path in ("/ultra-low-latency-llm-api", "/ultra-low-latency-llm-api/"):
+        ranking = [path, ["GET", "HEAD"], "register_public_routes.<locals>.seo_ultra_low_latency"]
+        published = evidence_surface in {"combined", "public", "observer"}
+        assert routes.count(ranking) == int(published)
+        if published:
+            routes.remove(ranking)
     # The public directory and its slash alias must never be registered on
     # the internal, control, actions or isolated settlement surfaces.
     for path in ("/providers/featherless/models", "/providers/featherless/models/"):

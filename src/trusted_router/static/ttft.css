@@ -1,0 +1,38 @@
+.ttft { margin: 24px 0; }
+.ttft p { margin-block: 12px; }
+.ttft-meta, .ttft small { font-size: 13px; color: var(--text-muted); }
+.ttft small { display: block; font-weight: 400; margin-top: 4px; }
+.ttft table { width: 100%; table-layout: fixed; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.ttft th, .ttft td { padding: 14px 8px; text-align: right; vertical-align: middle; white-space: normal; overflow-wrap: anywhere; border: 0; }
+.ttft th:first-child { width: 31%; text-align: left; }
+.ttft tbody th { background: transparent; text-transform: none; letter-spacing: normal; }
+.ttft h2 { max-width: none; }
+.ttft th:nth-child(4) { width: 18%; }
+.ttft tr { border-block-end: 1.5px solid var(--border-default); }
+.ttft tbody tr:is(:hover,.expanded) { background: var(--tr-color-surface-sunken, color-mix(in srgb, currentColor 6%, transparent)); }
+.ttft-name { display: flex; align-items: center; gap: 10px; }
+.ttft-name img { flex: none; object-fit: contain; }
+.ttft-name > span { min-width: 2ch; color: var(--text-muted); }
+.ttft-name [data-tier] { display: inline-block; font-size: 11px; margin-left: 4px; padding: 1px 4px; text-transform: uppercase; }
+.ttft [data-tier="Trusted"] { background: #10241a; color: #edf8f5; }
+.ttft [data-tier="Confidential"] { background: var(--tr-color-privacy-verified-bg); color: var(--tr-color-privacy-verified-text); }
+.ttft [data-tier="ZDR"] { background: var(--tr-color-accent-base); color: var(--tr-color-accent-ink); }
+.ttft-cost span, .ttft-name button { display: none; }
+
+@media (max-width: 899px) {
+  .ttft table, .ttft tbody { display: block; }
+  .ttft thead { display: none; }
+  .ttft tr { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 14px 0; cursor: pointer; }
+  .ttft th:first-child, .ttft td { width: auto; padding: 0 5px; font-size: 14px; }
+  .ttft th:first-child { grid-column: 1/-1; }
+  .ttft-name button:not([hidden]) { display: block; margin-left: auto; background: none; color: inherit; border: 0; font-size: 22px; cursor: pointer; }
+  .ttft-name button::after { content: "+"; }
+  .ttft-name button[aria-expanded="true"]::after { content: "−"; }
+  .ttft .ttft-start { text-align: left; }
+  .ttft .ttft-start strong::before { content: "TTFT "; }
+  .ttft-cost { grid-area: 2 / 2; }
+  .ttft-cost span { display: inline; }
+  .ttft td[data-label] { grid-column: 1/-1; }
+  .ttft td[data-label]::before { content: attr(data-label); float: left; color: var(--text-muted); }
+  .ttft .interactive tr:not(.expanded) td[data-label] { display: none; }
+}
