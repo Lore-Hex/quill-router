@@ -2436,6 +2436,16 @@
   line-height: 1.3;
 }
 
+/* The card group: each card opens with its heading; the small labels above
+   (Evaluate, Verify, Explore) are not shown. */
+:root #main.guide-page > .marketing-grid .card-label {
+  display: none;
+}
+
+:root #main.guide-page > .marketing-grid .card-label + h3 {
+  margin-top: 0;
+}
+
 /* Desktop: the opening side box is a sidebar and keeps its small heading. */
 @media (min-width: 761px) {
   :root #main.guide-page > .marketing-split > .panel > .panel-head h2 {
