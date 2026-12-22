@@ -1797,8 +1797,7 @@ machines are removed, each machine by a change of its own; after each removal
 `fastpathctl closed ADDRESS` exits 0 again, and ten minutes after the last one
 the table is read whole again. It is read whole once more before the first
 workspace is marked after a hand-over: a process that stays can keep a settle
-of a pack that a node which went finished, and tell of it to nobody. That read
-is still owed for the hand-over of December 2026.
+of a pack that a node which went finished, and tell of it to nobody.
 
 **Marks wait for every auditor to have the flag.** A node without it finishes a
 marked settle's pack without its settlement rows (it still publishes the
@@ -2010,16 +2009,19 @@ with, so no setting changes one that is open. Whom new marks go to is
    while the pages are read, below the last id that a page ended at.
 
 **Then mark**, each size by a change of `scripts/deploy/fastpath_lists.sh` and
-its deploy to every region: one workspace by name; a tenth (`10`), with the
-name kept; and all (`100`). A hundredth of what a size would mark stays with
+its deploy to every region: a tenth (`10`), and then all (`100`). The
+design's first size, one workspace by name, is not used for this step: the
+owner chose to begin at a tenth (2026-12-22). Each size has its own numbers
+and its own day, and all is marked only after the tenth's day has counted. A
+hundredth of what a size would mark stays with
 Python at every size, as the reference. A node takes the new list with its next
 edge policy, within two minutes of the last region's deploy: a size begins
 then, and the time is written down. The same deploy ends with the settle drain's,
 which takes the list as the routers have it (`scripts/deploy/settle_drain_config.py`).
 The drain's worker writes most leased settles' records, and until it is deployed
-it counts the hundredth by the list before, which only lowers that count. The
-one workspace is one of some thousands of stream settles a day, since a thousand
-of them leave about ten to the hundredth, which needs ten.
+it counts the hundredth by the list before, which only lowers that count. A
+size's numbers need, among the four below, a thousand settles that the
+auditor wrote (1) and ten in the hundredth (4).
 
 **A size has its numbers** (section 8.1 of the design) when all four are so of
 the time from its start, S, to its end, E. S is the first tenth minute at or
@@ -2305,17 +2307,10 @@ with S the start and E the end:
 A day that counts has more to it (section 8.1): nothing that pages did, which is
 the list below, and every count was reported for every ten minutes.
 
-**The first two sizes share a day only if the tenth begins in the day's first
-twelve hours.** It begins two minutes after the last region's deploy of its list
-has ended, and that time, not the one at which the workspace had its numbers,
-is what the twelfth hour is held to: a workspace that has them at the twelfth
-hour leaves a tenth that begins after it. So the workspace's size is closed off,
-with its four numbers, early enough for the deploy, the tenth is marked with
-nothing paged and no difference so far, has the rest of the day, twelve hours at
-least, and has its own four numbers, of the time since it began, by the day's
-end. If the tenth cannot begin by the twelfth hour, the day is the workspace's
-alone: the tenth is marked when it ends and has the next day, and all the day
-after that.
+**Each size has its own day.** The tenth is closed off with its four numbers
+and its day counted before all is marked, and all has the next day at the
+earliest. The design's shared day of a first workspace and a tenth does not
+arise, since this step has no size of one workspace.
 
 **While any row is marked**, all of these hold, and a day with one that does not
 is not a day that counts:
