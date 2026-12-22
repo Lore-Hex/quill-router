@@ -1738,7 +1738,8 @@ of a pack that a node which went finished, and tell of it to nobody. That read
 is still owed for the hand-over of December 2026.
 
 **Marks wait for every auditor to have the flag.** A node without it finishes a
-marked settle's pack with nothing written. So nobody is marked
+marked settle's pack without its settlement rows (it still publishes the
+outcomes and writes the records). So nobody is marked
 (`fastpath_settle_mark_workspaces`, `fastpath_settle_mark_percent`) while a node
 without the flag runs, one that is leaving included, until it is off. Going the
 other way, the marks go off first and the way back of
@@ -1751,11 +1752,11 @@ pending, before the first node without the flag serves.
 a workspace that is not marked as much as for one that is, and with
 `TR_FASTPATH_HEARTBEAT_RULES` a heartbeat carries more. A node of a release
 older than the one whose entry in `infra/fastpath.tf` takes each refuses it, and
-a call that meets that node gets no answer. So each setting is off in every
+a call that meets that node is refused there. So each setting is off in every
 region before such a node serves, and is turned on only once none does.
 
-The hand-over of December 2026, 17 and 18 to 19 and 20, did all of this step by
-step, with its gates and the test that held them
+The hand-over of December 2026, 17 and 18 to 19 and 20, did this step by step,
+up to the read before the first mark, with its gates and the test that held them
 (`tests/test_fastpath_hand_over.py`). Both are in this file's history, from
 #3754 until their removal, and a hand-over in either direction starts from a
 copy of them read again against the releases of its time.
