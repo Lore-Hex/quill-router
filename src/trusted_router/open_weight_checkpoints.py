@@ -168,3 +168,32 @@ PUBLISHED_CHECKPOINTS: dict[str, str] = {
     "zai-org/glm-5": "zai-org/GLM-5",
     "zai-org/glm-5.1": "zai-org/GLM-5.1",
 }
+
+
+# Hosted tiers inside an open-weight family (`qwen/`, `z-ai/glm`) whose weights
+# the lab has not published. They would otherwise take the badge from the
+# family prefix. Each value is the source read on 2026-12-22. An entry also
+# covers its dated and suffixed variants (`-2026-05-20`, `-spot`). Remove an
+# entry when the lab publishes that checkpoint.
+_QWEN_HF = "https://huggingface.co/api/models?author=Qwen&sort=createdAt&direction=-1"
+API_ONLY_MODELS: dict[str, str] = {
+    # "Alibaba ... is keeping its weights closed." Hugging Face has only
+    # Qwen4-35B-A3B from this generation.
+    "qwen/qwen4-max": "https://thenextweb.com/news/alibaba-launches-qwen4-max-flagship-ai-model-without-open-weights",
+    "qwen/qwen-4-max": "https://thenextweb.com/news/alibaba-launches-qwen4-max-flagship-ai-model-without-open-weights",
+    # "Qwen3.6-Max-Preview and Qwen3.7-Max both remaining proprietary."
+    "qwen/qwen3.7-max": "https://thenewstack.io/qwen4-max-alibaba-open-weights/",
+    "qwen/qwen-3-7-max": "https://thenewstack.io/qwen4-max-alibaba-open-weights/",
+    # The Qwen org lists 3.6 and 3.8 checkpoints and no Qwen3.7 repo at all.
+    "qwen/qwen3.7-plus": _QWEN_HF,
+    "qwen/qwen-3-7-plus": _QWEN_HF,
+    "qwen/qwen3.7-flash": _QWEN_HF,
+    # "the proprietary Qwen3.6-Plus API model"; the org lists only 27B and 35B-A3B.
+    "qwen/qwen3.6-plus": "https://rits.shanghai.nyu.edu/ai/qwen3-8-2-4t-a95b-alibaba-open-weights-its-max-tier-flagship/",
+    "qwen/qwen-3-6-plus": "https://rits.shanghai.nyu.edu/ai/qwen3-8-2-4t-a95b-alibaba-open-weights-its-max-tier-flagship/",
+    # The org lists Qwen-Image-2.1 and 2.1-Turbo, not 2.1-Pro.
+    "qwen/qwen-image-2.1-pro": _QWEN_HF,
+    # zai-org lists GLM-5, 5.1, 5.2, 5.3 and 5.3-Flash, not 5V-Turbo; Z.ai's
+    # page for it (https://docs.z.ai/guides/vlm/glm-5v-turbo) offers only the API.
+    "z-ai/glm-5v-turbo": "https://huggingface.co/api/models?author=zai-org&sort=createdAt&direction=-1",
+}

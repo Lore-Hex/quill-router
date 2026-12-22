@@ -136,7 +136,7 @@ from trusted_router.catalog_ingest import (
 )
 from trusted_router.config import Settings
 from trusted_router.main import create_app
-from trusted_router.open_weight_checkpoints import PUBLISHED_CHECKPOINTS
+from trusted_router.open_weight_checkpoints import API_ONLY_MODELS, PUBLISHED_CHECKPOINTS
 from trusted_router.pricing import _customer_price
 from trusted_router.provider_lifecycle import (
     BASETEN_SEPTEMBER_2026_RETIREMENT_AT,
@@ -1444,6 +1444,41 @@ def test_audited_checkpoints_carry_the_badge_and_lookalikes_do_not() -> None:
     for model_id, repo in PUBLISHED_CHECKPOINTS.items():
         assert model_id == model_id.lower(), model_id
         assert repo.count("/") == 1 and " " not in repo, model_id
+
+
+def test_api_only_tiers_of_open_families_carry_no_badge() -> None:
+    # A family prefix must not badge the lab's hosted-only tiers. Their dated
+    # and suffixed variants follow them; the open siblings keep the badge.
+    template = MODELS[_cataloged_model_ids(_OPEN_WEIGHT_BADGE_IDS)[0]]
+    for model_id in (
+        "qwen/qwen4-max",
+        "qwen/qwen4-max-spot",
+        "qwen/qwen-4-max",
+        "qwen/qwen3.7-max-2026-06-08",
+        "qwen/qwen3.7-plus",
+        "qwen/qwen3.6-plus-2026-04-02",
+        "qwen/qwen-image-2.1-pro",
+        "z-ai/glm-5v-turbo",
+        "z-ai/glm-5v-turbo-20260401",
+    ):
+        assert not model_open_weights(replace(template, id=model_id)), model_id
+    for model_id in (
+        "qwen/qwen4-35b-a3b",
+        "qwen/qwen3.8-2.4t-a95b",
+        "qwen/qwen3.8-flash-next",
+        "qwen/qwen3.6-35b-a3b",
+        "qwen/qwen3.6-27b",
+        "qwen/qwen-image-2.1-turbo",
+        "qwen/qwen-image-2512",
+        "z-ai/glm-5.3",
+        "z-ai/glm-5.3-flash",
+        "z-ai/glm-5",
+    ):
+        assert model_open_weights(replace(template, id=model_id)), model_id
+    for model_id, source in API_ONLY_MODELS.items():
+        assert model_id == model_id.lower(), model_id
+        assert source.startswith("https://"), model_id
+        assert model_id not in PUBLISHED_CHECKPOINTS, model_id
 
 
 def test_advisor_combo_models_are_cataloged_with_concrete_candidates() -> None:
