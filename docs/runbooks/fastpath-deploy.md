@@ -737,19 +737,29 @@ Before each step:
   prints one number, under 6,000. At or above 6,000,
   the ramp stops: do not raise the weight.
 
-Materiality: the gateway waits at most 2 s for a settle before it finishes the
-answer and retries the settle in the background (`quill-cloud-proxy`
-`enclave-go/cmd/enclave/stage_d.go`, `defaultSettleBeforeTerminal`), so a
-settle's latency is seen by the caller only as a later end of an answer that
-has usually taken seconds. What the gates must catch: any settle the edge
-itself fails, cuts, throttles or leaves unanswered (stops the step); a share
-of failures or rejections above the direct path's; added time of 25 ms or more
-on more than one settle in ten, 100 ms or more on more than one in a hundred,
-250 ms or more on more than one in 500, or a second on more than one; a shift
-of 50 ms or more in the typical latency of a quick 200; a change of more than
-10 points in the share of settles answered 202; and a traffic share off the
-weight. Money is held by the comparison (`differs` 0) and the hard gate, not
-by these statistics. Smaller differences are not what the gates are for.
+Materiality: the gateway waits at most 2 s for a settle before it gives up,
+finishes the answer, and retries the settle in the background
+(`quill-cloud-proxy` `enclave-go/cmd/enclave/stage_d.go`,
+`defaultSettleBeforeTerminal`), so a settle's latency is seen by the caller
+only as a later end of an answer that has usually taken seconds, and a caller
+that disconnects is not by itself the edge's failure. A settle is counted in
+the span in which it ends. The time before the edge's handler starts, which
+only the LB sees, is read from weight 50 on, where the edge carries enough
+traffic both to load it and to read it, while the edge's own added time is read
+exactly at every weight. What the gates must catch: any settle the edge itself
+fails, cuts, throttles or leaves unanswered (stops the step); added time of
+more than 25 ms on more than one settle in ten, more than 100 ms on more than
+one in a hundred, more than 250 ms on more than one in 500, or more than a
+second on more than one; a share of unsuccessful answers (rejections, failures
+and caller disconnects) more than one point above the direct path's, and the
+same for successes that took a second or more; a shift of more than 50 ms in
+the typical latency of a quick 200; quick 200s delayed by more than 100 ms past
+the direct path's typical, on more than one in twenty above the direct path's
+own share; a change of more than 10 points in the share answered 202; and a
+traffic share outside half to one and a half times the weight at 1 and 5,
+outside 40 to 60 percent at 50, and more than 1 percent on the direct path at
+100. Money is held by the comparison (`differs` 0) and the hard gate, not by
+these statistics. Smaller differences are not what the gates are for.
 
 Hold weight `0` for an hour (at weight `0`, only `hard`, node health, and
 alerts are read). At each positive weight, read each completed hour of the
@@ -764,17 +774,21 @@ and the nodes' journal totals with the gcloud blocks below, and run
 runs must exit `0` for the step to be met. A nonzero exit of any read is a
 failed read.
 
-Single-hour load balancer read (run once with `BACKEND=tr-fastpath-edge-backend`
-and `OUT=edge_lb.json`, and once with
-`BACKEND=trusted-router-control-terminal-c1-backend` and `OUT=other_lb.json`,
+Single-hour load balancer reads (each backend writes its own file,
+`${EDGE_LB_OUT:-edge_lb.json}` and `${OTHER_LB_OUT:-other_lb.json}`,
 substituting the hour's UTC `START` and `END`):
 
 ```bash
 (set -o pipefail; gcloud logging read "resource.type=\"http_load_balancer\"
-  AND resource.labels.backend_service_name=\"${BACKEND:-tr-fastpath-edge-backend}\"
+  AND resource.labels.backend_service_name=\"tr-fastpath-edge-backend\"
   AND httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?\$\"
   AND timestamp>=\"${START:-2026-12-22T10:00:00Z}\" AND timestamp<\"${END:-2026-12-22T11:00:00Z}\"" \
-  --project=quill-cloud-proxy --limit=100000 --format=json > "${OUT:-edge_lb.json}") || exit 1
+  --project=quill-cloud-proxy --limit=100000 --format=json > "${EDGE_LB_OUT:-edge_lb.json}") || exit 1
+(set -o pipefail; gcloud logging read "resource.type=\"http_load_balancer\"
+  AND resource.labels.backend_service_name=\"trusted-router-control-terminal-c1-backend\"
+  AND httpRequest.requestUrl=~\"^https?://[^/?#]+/internal/gateway/settle([?].*)?\$\"
+  AND timestamp>=\"${START:-2026-12-22T10:00:00Z}\" AND timestamp<\"${END:-2026-12-22T11:00:00Z}\"" \
+  --project=quill-cloud-proxy --limit=100000 --format=json > "${OTHER_LB_OUT:-other_lb.json}") || exit 1
 ```
 
 Any file holding 100,000 entries (the read's limit) fails the read inside the
@@ -806,21 +820,22 @@ never mix, repeating with smaller spans until no file reaches 100,000 entries:
 ) || exit 1
 ```
 
-Journal read covering `S - 5 minutes` through `E + 3 minutes` (read in
-disjoint windows and pass all files to `--journal` if a long pool approaches
-100,000 entries):
+Journal read covering `S - 5 minutes` through `E + 3 minutes` (writes
+`${JOURNAL_OUT:-journal.json}`; read in disjoint windows and pass all files to
+`--journal` if a long pool approaches 100,000 entries):
 
 ```bash
 (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
   AND labels.\"unit\"=\"fastpath.service\"
   AND (jsonPayload.MESSAGE:\"fastpath edge settle pass total: \" OR jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \")
   AND timestamp>=\"${J_START:-2026-12-22T09:55:00Z}\" AND timestamp<\"${J_END:-2026-12-22T11:03:00Z}\"" \
-  --project=quill-cloud-proxy --limit=100000 --format=json > "${OUT:-journal.json}") || exit 1
+  --project=quill-cloud-proxy --limit=100000 --format=json > "${JOURNAL_OUT:-journal.json}") || exit 1
 ```
 
 Evaluate the hour (and again with `--scope pool` over the step's pool, passing
 all window files for each backend; at weight `100`, also pass `--reference-lb`
-holding the direct backend's pool from every hour held at `50`):
+holding the direct backend's pool from every hour held at `50`, together with
+`--reference-start` and `--reference-end` for that pool's span):
 
 ```bash
 python3 scripts/fastpath/settle_weight_gate.py \
@@ -833,27 +848,42 @@ The script prints one JSON object naming every gate's state (`met`, `not_met`,
 `missed`, `stop`, or `skipped`) and the numbers behind it, and exits `0` when
 every gate read is met, `3` when any is not met and none missed or stopped,
 `1` when any is missed and none stopped, `4` on any stop, and `2` when the
-read fails. Every threshold, sampling weight, baseline rule, and formula lives
-in `scripts/fastpath/settle_weight_gate.py`:
+read fails. Every threshold, sampling weight, baseline rule, input check, and
+formula lives in `scripts/fastpath/settle_weight_gate.py`:
 
 - `hard` (`stop`): no untimed or odd answers on either backend, no edge
-  throttle, unanswered call, or non-backend-sent-503 failure, no direct
+  throttle or non-backend-sent-503 failure, no edge entry whose `statusDetails`
+  is neither `response_sent_by_backend` nor beginning `client_disconnected_`,
+  no edge unanswered entry other than a caller disconnect, no narrow `aborted`
+  plus status `none` exceeding edge caller disconnects in `[S, E)`, no direct
   balancer failure or unexpected unanswered call, and no pass-total status
   below 400 other than 200 or 202.
-- `latency`: edge added time stays within its pass-total bounds across the
-  25 ms, 100 ms, 250 ms, and 1 s buckets.
-- `typical`: edge quick-200 median latency is at most 50 ms above the direct
-  path's once both sides have enough quick 200s.
-- `tail`: edge quick successes at or above 500 ms stay within the allowance
-  derived from the direct path's rate.
-- `answers`: edge 202 share agrees with the direct path's full-population 202
-  estimate within 3.5 standard errors and a 10-point tolerance cap.
-- `adverse`: edge rejected, cut or aborted, slow, and backend-sent 503 answers
-  stay within the allowance derived from the direct path's adverse rate.
-- `traffic`: edge share of settles matches the step's weight (pool scope only
-  at `1` and `5`; both scopes at `50` and `100`, where the direct backend
-  stays at or below 1%).
-- `count` (pool scope only): edge `arrived` settles reach the step's minimum.
+- `latency`: edge added time (wide read) stays within `floor(passes/10)` over
+  25 ms, `floor(passes/100)` over 100 ms, `floor(passes/500)` over 250 ms, and
+  `1` over 1 s.
+- `typical` (`50` and `100` only; `skipped` at `1` and `5`): edge quick-200
+  median latency is at most 50 ms above the direct path's once both sides have
+  at least 100 quick 200s.
+- `front_door` (`50` and `100` only; `skipped` at `1` and `5`): edge share of
+  quick 200s above the direct path's median plus 100 ms stays within 5 points
+  above the direct path's share (`d + 2*SE <= 0.05` met, `d - 2*SE > 0.05`
+  missed), once both sides have at least 100 quick 200s.
+- `answers`: equivalence test on the 202 share (`|d| + 2*SE <= 0.10` met,
+  `|d| - 2*SE > 0.10` missed).
+- `unsuccessful` and `slow`: bounded apart from the LB files (`d + 2*SE <= 0.01`
+  met, `d - 2*SE > 0.01` missed), where `unsuccessful` is 4xx other than 429
+  plus backend-sent 5xx plus caller disconnects, and `slow` is backend-sent
+  successes of 1 s or more.
+- `traffic`: edge share interval from the direct side's sampled and whole
+  counts lies inside `[0.5w, 1.5w]%` at `1` and `5` (pool scope only),
+  `[40, 60]%` at `50`, and direct upper bound at most `1%` at `100` (both
+  scopes at `50` and `100`).
+- `count` (pool scope only): edge narrow `arrived` settles reach the step's
+  minimum.
+- Coverage: every node in `--nodes` must cover `[S, E)`; a restart gap after a
+  clean stop (`last=1`) may be at most 60 seconds, which is enough because a
+  process that serves writes a line every minute, and the requests of one
+  unseen in a gap still reach the LB entries the other gates read.
 - Alerts and health: before applying a step and at every read, every node in
   `tr-fastpath-edge-backend` is `HEALTHY`, and no incident is open or opened
   during the span for `TR Fast path:` and `TR Fast path control plane:`
@@ -866,11 +896,15 @@ in `scripts/fastpath/settle_weight_gate.py`:
   passed, whichever is first. At `50` and `100`, the step fails when a gate
   misses or is not met three hours running. A `stop` stops the step at once
   until why is known.
-- Timing release: no step is applied until every node of
-  `tr-fastpath-edge-backend` runs a release writing `started_ms`, and one
-  whole hour has been read on it with every gate met; the step's hours, count,
-  pool, and deadlines start at the first hour that begins after the last node
-  started that release; until then the current weight holds.
+- Step start and timing release: each step's hours, pool, count, and deadlines
+  start at its own apply time (the infra apply's `Apply complete`). No step is
+  applied until every node of `tr-fastpath-edge-backend` runs a release writing
+  `started_ms`, and one whole hour has been read on it with every gate met;
+  only the first step applied after the timing release starts instead at the
+  first hour that begins after the last node started that release, when that is
+  later; until then the current weight holds. At `100`, `--reference-lb` holds
+  the direct backend's pool of the hours held at `50`, bounded by
+  `--reference-start` and `--reference-end`.
 - The comparison: no `fastpath.settle_differs` line on either node, and no
   process's `differs` in its `fastpath edge settles total:` lines grew from
   its last line before the apply (zero for a process with no line before it)
@@ -878,11 +912,23 @@ in `scripts/fastpath/settle_weight_gate.py`:
   `last=1` line if it stopped before then. A difference is counted when its
   comparison ends, but its own line can wait four minutes for its retries
   (`fastpath/internal/edge/settle_compare.go`), so this gate is read no sooner
-  than five minutes after the hour's end. A process that stopped within the
-  step without a `last=1` line, or for anything but a roll or replacement made
-  by hand, leaves differences that cannot be read: once why it stopped is
-  known, the step starts again, read as if it had been applied at the start of
-  the next hour, its hours, count and baselines included.
+  than five minutes after the hour's end, using its own read into
+  `${COMPARE_OUT:-compare_journal.json}` from before the apply through past
+  `E + 5 minutes`:
+
+  ```bash
+  (set -o pipefail; gcloud logging read "logName=\"projects/quill-cloud-proxy/logs/fastpath_journal\"
+    AND labels.\"unit\"=\"fastpath.service\"
+    AND (jsonPayload.MESSAGE:\"fastpath edge settles total: metric=edge_settles \" OR jsonPayload.MESSAGE:\"fastpath.settle_differs\")
+    AND timestamp>=\"${CMP_START:-2026-12-22T09:55:00Z}\" AND timestamp<\"${CMP_END:-2026-12-22T11:07:00Z}\"" \
+    --project=quill-cloud-proxy --limit=100000 --format=json > "${COMPARE_OUT:-compare_journal.json}") || exit 1
+  ```
+
+  A process that stopped within the step without a `last=1` line, or for
+  anything but a roll or replacement made by hand, leaves differences that
+  cannot be read: once why it stopped is known, the step starts again, read as
+  if it had been applied at the start of the next hour, its hours, count and
+  baselines included.
 
 The comparison's counted day is a day at `100`, since a settle that does not
 pass the edge is not compared. It is read no sooner than ten minutes after its

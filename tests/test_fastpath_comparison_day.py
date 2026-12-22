@@ -1237,8 +1237,9 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     assert "the step fails if still not met or missed, the count included, once 1,000 settles (`arrived`) have arrived since it was applied or 24 hours have passed, whichever is first." in flat_step5
     assert "At `50` and `100`, the step fails when a gate misses or is not met three hours running." in flat_step5
     assert "A `stop` stops the step at once until why is known." in flat_step5
-    assert "no step is applied until every node of `tr-fastpath-edge-backend` runs a release writing `started_ms`, and one whole hour has been read on it with every gate met" in flat_step5
-    assert "the step's hours, count, pool, and deadlines start at the first hour that begins after the last node started that release; until then the current weight holds." in flat_step5
+    assert "each step's hours, pool, count, and deadlines start at its own apply time (the infra apply's `Apply complete`)." in flat_step5
+    assert "No step is applied until every node of `tr-fastpath-edge-backend` runs a release writing `started_ms`, and one whole hour has been read on it with every gate met" in flat_step5
+    assert "only the first step applied after the timing release starts instead at the first hour that begins after the last node started that release, when that is later; until then the current weight holds." in flat_step5
     assert ("no process's `differs` in its `fastpath edge settles total:` lines grew from its last line before the "
             "apply (zero for a process with no line before it) to its first line at least five minutes after the "
             "hour's end, or to its `last=1` line if it stopped before then") in flat_step5
@@ -1271,9 +1272,10 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     # script combines underlying entries from that directory's windows only.
     from scripts.fastpath import settle_weight_gate
 
-    hourly_block = next(b for b in step5_blocks if "OUT:-edge_lb.json" in b)
+    hourly_block = next(b for b in step5_blocks if "EDGE_LB_OUT:-edge_lb.json" in b)
     split_block = next(b for b in step5_blocks if "window-${i}.json" in b)
-    journal_block = next(b for b in step5_blocks if "fastpath edge settle pass total: " in b)
+    journal_block = next(b for b in step5_blocks if "JOURNAL_OUT:-journal.json" in b)
+    compare_block = next(b for b in step5_blocks if "COMPARE_OUT:-compare_journal.json" in b)
     assert shutil.which("jq"), "jq is required to test the runbook commands"
     real_mktemp = shutil.which("mktemp")
     assert real_mktemp, "mktemp is required"
@@ -2214,6 +2216,15 @@ def test_runbook_settle_route_ramp_gates_pipefail_and_rollback(tmp_path: Path) -
     _run_failing_read(
         "journal_gate",
         journal_block,
+        gcloud_body=(
+            "#!/usr/bin/env bash\n"
+            'printf \'[]\\n\'\n'
+            "exit 1\n"
+        ),
+    )
+    _run_failing_read(
+        "compare_journal_gate",
+        compare_block,
         gcloud_body=(
             "#!/usr/bin/env bash\n"
             'printf \'[]\\n\'\n'
