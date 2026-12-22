@@ -704,7 +704,28 @@ locals {
   #   The way back for this step alone, with TR_FASTPATH_HEARTBEAT_RULES off in
   #   every region first, is 811386743, which takes the flag that the unit of
   #   19 and 20 passes and whose digests stay below.
-  fastpath_release        = "0be5c34b0694e9f03472729c422c01907bbc19e0"
+  # f2d71bb2e (#3744, #3748, #3751, #3758, #3759, and main's other changes
+  #   under fastpath/ since 0be5c34b0): steps 10 and 12 of that design, both
+  #   switched off. What it adds on a node:
+  #   - the edge takes POST /internal/gateway/settle and passes each one on to
+  #     Python unchanged; with fastpath_edge_settles in the signed edge policy
+  #     it also prices a marked settle beside Python and compares the two.
+  #     Nothing sends a settle to the edge until the settle route is applied
+  #     (docs/runbooks/fastpath-deploy.md, "Raising the settle route weight"),
+  #     and the routers publish that member only once TR_FASTPATH_EDGE_SETTLES
+  #     is true, which waits for this release on every node: an older node
+  #     refuses a policy with a member it does not know;
+  #   - the policy may name second marks (fastpath_heartbeat_mark_workspaces,
+  #     fastpath_heartbeat_mark_percent), which the publisher leaves out while
+  #     they are empty, as they are; a settle to the front door may name its
+  #     endpoint, which a router does only for a second-marked stream;
+  #   - Stopping is 25 s, past the settle route's 24 s timeout; the unit of 19
+  #     and 20 waits longer than that (tests/test_fastpath_p1.py).
+  #   No flag, permission, startup attribute or table is new. The nodes, one at
+  #   a time with the other serving, then the load generator ("Taking a pinned
+  #   release"). The way back, while no router publishes any of the three new
+  #   members and no settle route is applied, is 0be5c34b0, in the same order.
+  fastpath_release        = "f2d71bb2ebbb543d48e5eb366ed6f65e5112b6cf"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -722,6 +743,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "f2d71bb2ebbb543d48e5eb366ed6f65e5112b6cf" = {
+      fastpath   = "0c8f69c0b9e5d9d25bd369bd4e60dd90965b72c61165ea8b6cb9e7d58941a8a6"
+      sha256sums = "0cfd7f128e730658959291849e548a28c4b95a855c8b9409dea12547ac2a4097"
+    }
     "0be5c34b0694e9f03472729c422c01907bbc19e0" = {
       fastpath   = "32026627cd3fa59df0daea72fd8bd86f6c5dc1220c7946b0306abca1fd394dfc"
       sha256sums = "84532cd52be73097e10873f50932e5f528dcd245e68fe648d09e2587d62ec4a3"
