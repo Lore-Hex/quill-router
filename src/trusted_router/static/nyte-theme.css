@@ -2814,25 +2814,42 @@
 }
 
 :root #main.guide-page .seo-evidence-stats > div {
-  flex: 1 1 192px;
+  flex: 1 1 270px;
   min-width: min-content;
+  padding: 16px 20px;
   border: 0;
+}
+
+/* Wide screens: all five in one row. */
+@media (min-width: 1100px) {
+  :root #main.guide-page .seo-evidence-stats > div {
+    flex-basis: 180px;
+  }
 }
 
 /* One cell per row: figure on the left, its label on the right. On the
    narrowest screens the label wraps inside its own half. */
-@container (max-width: 384px) {
+@container (max-width: 540px) {
   :root #main.guide-page .seo-evidence-stats > div {
     display: flex;
+    padding: 14px 20px;
     align-items: baseline;
     justify-content: space-between;
-    gap: 12px;
+    gap: 20px;
   }
 
   :root #main.guide-page .seo-evidence-stats > div > span {
     min-width: 0;
     margin-top: 0;
     text-align: right;
+  }
+}
+
+/* The narrowest phones: a little less padding so both halves still fit. */
+@container (max-width: 300px) {
+  :root #main.guide-page .seo-evidence-stats > div {
+    gap: 12px;
+    padding: 14px 16px;
   }
 }
 
