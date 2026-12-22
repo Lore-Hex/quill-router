@@ -24,7 +24,7 @@ locals {
   # docs/runbooks/fastpath-deploy.md) drained and switched them off. Their
   # groups left the backend one apply before their removals, and each
   # removal takes its machine's name out of this list.
-  fastpath_edge_retiring = ["tr-fastpath-18"]
+  fastpath_edge_retiring = []
   # The share, in percent, of the enclave's authorize calls the control load
   # balancer sends through the edge (infra/control_lb_url_map.tf). 1 once
   # Python counted every comparison of the edge's verdict (#1904) on the

@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from uuid import UUID
 
 from trusted_router import pool_portal
@@ -94,7 +94,10 @@ def run(
     spec: Listing,
     *,
     apply: str | None = None,
+    inspect: bool = False,
 ) -> dict[str, object]:
+    if inspect and apply is not None:
+        raise Refused("inspection cannot activate an offer")
     authorize(settings, store, spec)
     book = service.book
     views = PortalViews(service.book_pool)
@@ -102,6 +105,38 @@ def run(
     if grade is None or grade.halted or service.fence.paused():
         raise Refused("grade or rounds unavailable")
     service.fence.require_verified()
+    if inspect:
+        offers = views.offers_for_provider(spec.provider, limit=500)
+        if len(offers) == 500:
+            raise Refused("incomplete provider inventory")
+        # A portal listing has its own random ID. Never adopt it for a write.
+        target = next(
+            (o for o in offers if (o.model, o.grade) == (spec.model, spec.grade)), None
+        )
+        if target is None:
+            return {
+                "status": "absent",
+                "provider_holds": sum(o.status is not OfferStatus.LIVE for o in offers),
+            }
+        if target.owner != spec.workspace:
+            return {"status": "conflict", "workspace_matches": False}
+        spec = replace(spec, offer_id=target.offer_id)
+        try:
+            spec.check_live(target)
+        except Refused:
+            return {
+                "status": "conflict",
+                "workspace_matches": True,
+                "actual_status": target.status.value,
+                "paused_for": target.paused_for,
+                "capacity": target.max_concurrency,
+                "reveal_provider": target.reveal_provider,
+                "input_usd_per_million": (
+                    pool_portal.format_fixed_price_input(target.limit_price)
+                    if target.limit_price is not None else None
+                ),
+                "limit_bps": target.limit_bps,
+            }
     confirmation = spec.confirmation(book.book_id())
     if apply is not None and apply != confirmation:
         raise Refused("confirmation mismatch; preview again")
@@ -116,7 +151,7 @@ def run(
         "input_usd_per_million": pool_portal.format_fixed_price_input(spec.limit_price),
     }
     existing = book.get_offer(spec.offer_id)
-    if existing is None:
+    if existing is None and not inspect:
         offers = views.offers_for_provider(spec.provider, limit=500)
         if len(offers) == 500 or any(
             o.status is not OfferStatus.LIVE or (o.model, o.grade) == (spec.model, spec.grade)
@@ -164,7 +199,9 @@ def main() -> int:
     parser.add_argument("--request-id", type=UUID, required=True)
     parser.add_argument("--input-usd-per-million", required=True)
     parser.add_argument("--capacity", required=True)
-    parser.add_argument("--apply", metavar="PREVIEW_CONFIRMATION")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--apply", metavar="PREVIEW_CONFIRMATION")
+    action.add_argument("--inspect", action="store_true", help="read by provider/model/grade only")
     args = parser.parse_args()
     try:
         spec = Listing(
@@ -180,7 +217,7 @@ def main() -> int:
         settings = Settings()
         store = create_store(settings, initialize_schema=False)
         with closing(build_auction_service(settings, store=store)) as service:
-            receipt = run(settings, store, service, spec, apply=args.apply)
+            receipt = run(settings, store, service, spec, apply=args.apply, inspect=args.inspect)
         print(json.dumps(receipt, sort_keys=True))
         return 0
     except (Refused, pool_portal.PoolInputError) as exc:
