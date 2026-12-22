@@ -6969,6 +6969,7 @@ def llms_txt(settings: Settings) -> str:
         *_llms_make_one_call(domain),
         *_llms_facts(settings),
         *_llms_fit(domain),
+        *_llms_models_by_task(domain),
         *_llms_agent_cost_guides(domain),
         *_llms_common_objections(domain),
         "## Primary Links",
@@ -7251,6 +7252,40 @@ def _llms_fit(domain: str) -> list[str]:
     ]
 
 
+def _llms_models_by_task(domain: str) -> list[str]:
+    """Route a "which model for X?" question to our pages and real catalog fields.
+
+    Filters are linked on the site host: the API host's gateway applies only
+    output_modalities and returns every row for the others.
+    """
+    models = f"https://{domain}/v1/models"
+    blog = f"https://{domain}/blog"
+    return [
+        "## Choose a model by task",
+        "- The catalog has no per-task quality tag. Use its fields to rule models out, then "
+        f"[test the rest on your own tasks](https://{domain}/docs/evals). [Choose](https://{domain}/choose) "
+        f"compares intelligence, price and speed, [Benchmarks](https://{domain}/benchmarks) links published "
+        f"scores, and the [model-advisor skill](https://{domain}/docs/agent-setup#codex-skill) gives an agent "
+        "a selection procedure.",
+        f"- Send the filters below to `{models}`. The API host, api.{domain}, applies only `output_modalities` and "
+        "ignores the other filters.",
+        f"- Coding: [how to compare coding models](https://{domain}/best-llm-for-coding). "
+        f"[Filter by tool calling]({models}?supported_parameters=tools); use "
+        "`supported_parameters=tools,response_format` to require both.",
+        "- Security work: no catalog field marks a model as suited to it. For a stock model, see "
+        f"[how to compare models on a security review]({blog}/claude-blocked-cybersecurity-alternatives) and "
+        f"[refusal counts from June 2026]({blog}/the-models-that-say-no) (30 questions, 10 on cybersecurity). "
+        f"For a modified model, see [uncensored models](https://{domain}/uncensored-ai-models).",
+        "- Long context: there is no filter, so compare `context_length` and skip rows where it is null. Check `pricing.tiers`, present "
+        f"when [long prompts cost more](https://{domain}/docs#model-capabilities).",
+        "- Vision: there is no input filter. Keep rows whose `architecture.input_modalities` includes `image`.",
+        "- Other output types: `output_modalities` takes `image`, `video`, `speech`, `transcription` or "
+        f"`embeddings`, for example [image models]({models}?output_modalities=image).",
+        f"- Open weights: [filter by open weights]({models}?open_weights=true), or read `trustedrouter.open_weights`.",
+        "",
+    ]
+
+
 def _llms_agent_cost_guides(domain: str) -> list[str]:
     return [
         "## Agent setup and gateway costs",
@@ -7377,6 +7412,7 @@ def docs_llms_txt(settings: Settings) -> str:
             *_llms_make_one_call(domain),
             *_llms_facts(settings),
             *_llms_fit(domain),
+            *_llms_models_by_task(domain),
             *_llms_agent_cost_guides(domain),
             *_llms_common_objections(domain),
             f"- Bring your own key (BYOK): https://{domain}/docs/byok",
@@ -7516,6 +7552,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         *_llms_make_one_call(domain),
         *_llms_facts(settings),
         *_llms_fit(domain),
+        *_llms_models_by_task(domain),
         *_llms_agent_cost_guides(domain),
         *_llms_common_objections(domain),
         "## What it offers",
