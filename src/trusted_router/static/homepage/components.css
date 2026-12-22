@@ -146,3 +146,5 @@
  #migrate .code-option{display:grid;gap:6px}
  #migrate .code-option select{width:100%;font-size:16px;min-height:44px}
 }
+/* Phones: the Go deeper sign-up button spans the column, its note centred under it. */
+@media(max-width:600px){#main>.trf-guides .panel-body>.button{justify-self:stretch;width:100%}#main>.trf-guides .panel-body>p.cta-note{text-align:center;justify-self:stretch}}
