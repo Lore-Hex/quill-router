@@ -1100,6 +1100,10 @@ def _routing_for_body(
         settings,
         include_fallback_models=prefs.allow_fallbacks,
     )
+    # This is a request constraint, not a rewrite rule. The edge delegates
+    # Peanut to this check even when an alias resolves to the same model.
+    if PEANUT_ID in ids and (body.get("model") != PEANUT_ID or body.get("models") or ids != [PEANUT_ID]):
+        raise api_error(400, "Peanut requires a single exact model", ErrorType.BAD_REQUEST)
     if "pool_model_ids" in overrides:
         prefs = dataclasses.replace(prefs, pool_model_ids=overrides["pool_model_ids"])
     if "sort" in overrides:
@@ -1341,8 +1345,6 @@ def _requested_model_ids(
             return
         stripped, ovr = _strip_variant_suffix(raw)
         stripped = resolve_model_alias(stripped)
-        if stripped == PEANUT_ID and (body.get("model") != PEANUT_ID or body.get("models")):
-            raise api_error(400, "Peanut requires a single exact model", ErrorType.BAD_REQUEST)
         if stripped in META_MODEL_IDS:
             overrides["usage"] = "Credits"
         if stripped == GREEN_MODEL_ID:

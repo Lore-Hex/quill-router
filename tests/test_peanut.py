@@ -1,9 +1,11 @@
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import pytest
 from fastapi import HTTPException
 
 from tests.test_gateway_fallback_billing import _client_and_key
+from trusted_router.authorize_candidates import CandidateRequest, plan_route, resolve_candidates
 from trusted_router.catalog import (
     MODEL_ENDPOINTS,
     MODELS,
@@ -24,7 +26,7 @@ from trusted_router.provider_contracts import (
 )
 from trusted_router.routing import chat_route_endpoint_candidates
 from trusted_router.routing_candidates import meta_candidate_models
-from trusted_router.routing_snapshot import _gateway_regions
+from trusted_router.routing_snapshot import _gateway_regions, live_requested_models
 
 
 def test_peanut_single_local_trusted_route() -> None:
@@ -47,7 +49,12 @@ def test_peanut_single_local_trusted_route() -> None:
     assert [candidate for _, candidate in candidates] == [ep]
     for alias in ("trusted", "confidential", "zdr", "auto", "cheap", "fast"):
         assert PEANUT_ID not in {m.id for m in meta_candidate_models(f"trustedrouter/{alias}")}
+    assert PEANUT_ID in {entry.id for entry in live_requested_models(Settings())}
     for request in (
+        {"model": PEANUT_ID + "-2025-04-14"},
+        {"model": PEANUT_ID + ":free"},
+        {"model": "vertex-0.6-15m-instruct-q4-0"},
+        {"models": [PEANUT_ID]},
         {"model": PEANUT_ID, "models": ["trustedrouter/auto"]},
         {"model": PEANUT_ID, "provider": {"only": ["hixtube"]}},
         {"models": ["trustedrouter/auto", PEANUT_ID]},
@@ -90,6 +97,24 @@ def test_peanut_gcp_only(monkeypatch) -> None:
         routes = {ep.id: ep}
         apply_gateway_admission_holds(models, routes)
         assert bool(routes) == bool(models) == (region in allowed or region == "southamerica-east1")
+
+
+@pytest.mark.parametrize("origin", [
+    None, "", "unknown-region", "southamerica-east1", "eu-west-1", "eu-west-3",
+    "aws-eu-west-1", "aws-eu-west-3", "uaenorth", "australiaeast", "azure-uaenorth",
+    "azure-australiaeast", "us-central1", "us-east4", "us-west1", "europe-west4",
+])
+def test_peanut_authorization_requires_the_actual_gateway_origin(origin: str | None) -> None:
+    request = CandidateRequest(
+        route_type="chat.completions", route_model_id=PEANUT_ID, body_region=origin,
+        routing_body={"model": PEANUT_ID, "provider": {
+            "usage": "credits", "min_privacy": "trusted", "allow_fallbacks": False, "data_collection": "deny",
+        }},
+    )
+    plan = plan_route(request, Settings(environment="test"), region="us-central1")
+    resolved = resolve_candidates(plan, request, region="us-central1", at=datetime.now(UTC))
+    allowed = origin in {"us-central1", "us-east4", "us-west1", "europe-west4"}
+    assert [ep.id for _, ep in resolved.candidates] == ([PEANUT_ENDPOINT] if allowed else [])
 
 
 def test_peanut_trusted_gateway_authorization_and_settlement() -> None:
