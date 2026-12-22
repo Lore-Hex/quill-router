@@ -162,6 +162,7 @@ SHORT_LINES: dict[str, str] = {
     "docs/mcp": "Connect coding agents to the live model catalog, credits, and docs.",
     "docs/migrate-from-openrouter": "Change base_url and keep your OpenAI-compatible clients.",
     "docs/model-precision": "Read per-provider quantization, model revisions, and evidence links.",
+    "docs/token-index": "Read AI token prices as JSON or over MCP. No key needed.",
     "docs/notify": "Send a push, email, SMS, or phone call to your account owner.",
     "docs/performance-routing": "Configure latency and throughput preferences and fallback behavior.",
     "docs/prompt-caching": "Reuse stable prompt prefixes and inspect cached token usage.",

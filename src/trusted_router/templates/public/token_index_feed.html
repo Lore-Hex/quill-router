@@ -1,0 +1,57 @@
+{% extends "public/_base.html" %}
+
+{% block body %}
+<section class="public-section docs-section">
+  <p>The <a href="https://nytokenexchange.com/index">NYTE Token Index</a> tracks what AI inference costs, in US dollars per billion tokens. You can read it as JSON or connect it to an AI assistant over MCP. Neither needs an account or an API key.</p>
+
+  <div class="panel">
+    <div class="panel-head"><h2>Connect over MCP</h2></div>
+    <div class="panel-body">
+      <p>In Claude, ChatGPT, Cursor or any client that takes a remote MCP server, add this URL and choose no authentication:</p>
+      <pre><code>https://trustedrouter.com/mcp/index</code></pre>
+      <pre><code># Claude Code
+claude mcp add --transport http nyte-token-index https://trustedrouter.com/mcp/index</code></pre>
+      <ul class="plain-list">
+        <li><code>get_token_index</code> returns the latest level and 7-day change for every series.</li>
+        <li><code>get_token_index_history</code> returns daily closes for one series, with optional start and end dates.</li>
+      </ul>
+      <p style="margin-top:14px">Then ask: “How has the price of frontier AI tokens changed since January?”</p>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head"><h2>Read it as JSON</h2></div>
+    <div class="panel-body">
+      <pre><code># Latest levels
+curl https://trustedrouter.com/index/latest.json
+
+# Daily closes for one series
+curl "https://trustedrouter.com/index/history.json?series=AAA&amp;start=2026-11-01"</code></pre>
+      <p>Both allow cross-origin requests from a browser. Latest levels are whole dollars, as on the index page; daily closes under $100 keep one decimal. A daily refresh can take about an hour to reach both.</p>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head"><h2>What the series mean</h2></div>
+    <div class="panel-body">
+      <ul class="plain-list">
+        <li><code>ALL</code>: the headline NYTE Token Index</li>
+        {% for grade in grades %}
+        <li><code>{{ grade.code }}</code>: {{ grade.name }}. {{ grade.use }}</li>
+        {% endfor %}
+      </ul>
+      <p style="margin-top:14px">Values are daily (UTC) from October 1, 2025; a day without a value is left out. The index is normally refreshed once a day, and past values can be revised. Check <code>as_of</code> for the date of the latest value; <code>stale</code> turns true when it is more than three days old.</p>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head"><h2>Using the data</h2></div>
+    <div class="panel-body">
+      <p>When you publish the index, credit it and link to the index page:</p>
+      <pre><code>Source: &lt;a href="https://nytokenexchange.com/index"&gt;NYTE Token Index&lt;/a&gt;</code></pre>
+      <p>The index is provisional and not for trading. Index levels are a reference, not executable quotes.</p>
+      <p>Want to add the index to your own product or data feed? Email <a href="mailto:help@trustedrouter.com">help@trustedrouter.com</a>.</p>
+    </div>
+  </div>
+</section>
+{% endblock %}

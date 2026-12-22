@@ -199,6 +199,7 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
                           ("/docs/open-multi-agent", "open_multi_agent_docs"),
                           ("/docs/capy", "capy_docs"),
                           ("/docs/claude-desktop", "claude_desktop_docs"),
+                          ("/docs/token-index", "token_index_feed_docs"),
                           ("/docs/cut-llm-api-costs", "cut_llm_api_costs_docs"),
                           ("/llm-gateway-pricing", "llm_gateway_pricing"),
                           ("/api/docs", "legacy_api_reference"),
@@ -256,6 +257,16 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     assert routes.count(relay) == int(relays)
     if relays:
         routes.remove(relay)
+    # The token index feed and its MCP (routes/token_index_feed.py), on the same
+    # public surfaces only; the observer serves just the setup page above.
+    for path, methods, handler in (("/index/latest.json", ["GET", "HEAD"], "token_index_latest"),
+                                   ("/index/history.json", ["GET", "HEAD"], "token_index_history"),
+                                   ("/mcp/index", ["OPTIONS"], "token_index_mcp_preflight"),
+                                   ("/mcp/index", ["POST"], "token_index_mcp")):
+        feed_route = [path, methods, f"register_token_index_feed_routes.<locals>.{handler}"]
+        assert routes.count(feed_route) == int(relays)
+        if relays:
+            routes.remove(feed_route)
     # Pin the provider-neutral verifier and its wallet-only aliases to the control
     # surface. Map the two moved wallet form handlers back to the frozen names.
     for prefix in ("", "/v1"):
@@ -827,6 +838,9 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
                     and "register_exchange_not_found(app)" in [ast.unparse(b) for b in s.body]]
     relay, = [s for s in public_only.body if ast.unparse(s) == "register_exchange_not_found(app)"]
     public_only.body.remove(relay)
+    # And the token index feed and its MCP, on the same surfaces.
+    feed, = [s for s in public_only.body if ast.unparse(s) == "register_token_index_feed_routes(app)"]
+    public_only.body.remove(feed)
     assert hashlib.sha256(ast.dump(node).encode()).hexdigest() == frozen["factory_ast_sha256"]
 
 

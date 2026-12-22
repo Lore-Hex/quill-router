@@ -111,6 +111,7 @@ from trusted_router.routes.signup import register_signup_routes
 from trusted_router.routes.token_exchange_not_found import (
     register as register_exchange_not_found,
 )
+from trusted_router.routes.token_index_feed import register_token_index_feed_routes
 from trusted_router.routes.verification_status import register_verification_status_routes
 from trusted_router.routes.wallet_oauth import register_wallet_oauth_routes
 from trusted_router.routes.workspaces import register_workspace_routes
@@ -916,6 +917,7 @@ def create_app(
     if surface in {"combined", "public"}:
         register_bedrock_group_buy_public_routes(app, settings)
         register_advisor_mcp_routes(app, settings)
+        register_token_index_feed_routes(app)
         register_exchange_not_found(app)
     if surface in {"combined", "actions"}:
         register_public_action_routes(app, settings)

@@ -147,6 +147,8 @@ TRUST_HOST_EXACT_PATHS = frozenset(
 TRUST_HOST_PATH_PREFIXES = ("/static/", "/trust/")
 COOKIE_FREE_PUBLIC_ANALYTICS_PATHS = frozenset(
     {
+        "/index/history.json",
+        "/index/latest.json",
         "/leaderboard",
         "/leaderboard/video",
         "/leaderboard/video.json",
