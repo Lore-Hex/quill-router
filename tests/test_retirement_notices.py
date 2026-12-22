@@ -75,7 +75,7 @@ def test_send_groups_models_and_retirements_per_workspace_and_retries_once(setup
     monkeypatch.setattr(provider_lifecycle, "_RETIREMENTS", (first, second))
     result = run(case)
     assert result == notices.RetirementNoticePassResult(workspaces=1, claimed=2, sent=1)
-    assert run(case) == notices.RetirementNoticePassResult(workspaces=1)
+    assert run(case, now=NOW + timedelta(days=1)) == notices.RetirementNoticePassResult(workspaces=1)
     assert len(case.email.messages) == 1
     message = case.email.messages[0]
     assert message.to == "owner@example.com"
@@ -104,9 +104,10 @@ def test_concurrent_passes_claim_the_entire_group(setup_notice, monkeypatch):
     ))
     barrier = threading.Barrier(6)
 
-    def concurrent_run(_):
+    def concurrent_run(days):
         barrier.wait()
-        return run(case)
+        # A day apart, so each pass discovers and the claims are what decide.
+        return run(case, now=NOW + timedelta(days=days))
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         results = list(pool.map(concurrent_run, range(6)))
@@ -145,7 +146,7 @@ def test_delivery_failure_remains_claimed(setup_notice, error):
     assert first.failed == 1
     case.email.accepted = True
     case.email.error = False
-    assert run(case).claimed == 0
+    assert run(case, now=NOW + timedelta(days=1)).claimed == 0
     assert len(case.email.messages) == 1
 
 
@@ -278,6 +279,51 @@ def test_analytics_failure_does_not_consume_notices(setup_notice):
         run(case)
     assert STORE.in_memory_target.retirement_notices == {}
     assert case.email.messages == []
+
+
+def test_starts_during_or_after_the_days_pass_read_nothing(setup_notice):
+    case = setup_notice
+    inside, release = threading.Event(), threading.Event()
+
+    def discover(**_):
+        # Only the first discovery waits, so a second one fails the count
+        # below at once instead of waiting here.
+        if not inside.is_set():
+            inside.set()
+            assert release.wait(timeout=60)  # hang guard only
+        return [case.workspace.id]
+
+    case.analytics.route_workspaces.side_effect = discover
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(run, case)
+        try:
+            assert inside.wait(timeout=60)  # hang guard only
+            # Another instance starts while the first discovers: the hour is claimed.
+            second = run(case, now=NOW + timedelta(minutes=5))
+        finally:
+            release.set()
+        assert second == notices.RetirementNoticePassResult()
+        assert first.result(timeout=60).sent == 1
+    assert case.analytics.route_workspaces.call_count == 1
+    # Later that day the pass is done: no analytics read at all.
+    assert run(case, now=NOW + timedelta(hours=3)) == notices.RetirementNoticePassResult()
+    assert case.analytics.route_workspaces.call_count == 1
+    # The next day discovers again; the customer claim keeps it to one mail.
+    assert run(case, now=NOW + timedelta(days=1)) == notices.RetirementNoticePassResult(workspaces=1)
+    assert case.analytics.route_workspaces.call_count == 2
+    assert len(case.email.messages) == 1
+
+
+def test_failed_discovery_is_retried_in_a_later_hour(setup_notice):
+    case = setup_notice
+    case.analytics.route_workspaces.side_effect = [RuntimeError("analytics unavailable"), [case.workspace.id]]
+    with pytest.raises(RuntimeError, match="analytics unavailable"):
+        run(case)
+    # The failed hour stays claimed, so other starts in it do not pile on.
+    assert run(case, now=NOW + timedelta(minutes=59)) == notices.RetirementNoticePassResult()
+    assert case.analytics.route_workspaces.call_count == 1
+    assert run(case, now=NOW + timedelta(hours=1)).sent == 1
+    assert case.analytics.route_workspaces.call_count == 2
 
 
 def test_partial_analytics_discovery_is_not_sent_or_claimed(setup_notice, monkeypatch):
