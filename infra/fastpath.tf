@@ -709,8 +709,8 @@ locals {
   #   switched off. What it adds on a node:
   #   - the edge takes POST /internal/gateway/settle and passes it on to Python.
   #     With fastpath_edge_settles in the signed edge policy it also prices a
-  #     marked settle beside Python and compares the two, and with that
-  #     member's answer lists it answers some itself. Nothing sends a settle to
+  #     marked async-v1 settle beside Python and compares the two, and with
+  #     that member's answer lists it answers some itself. Nothing sends a settle to
   #     the edge until the settle route is applied
   #     (docs/runbooks/fastpath-deploy.md, "Raising the settle route weight"),
   #     and the routers publish the member only once TR_FASTPATH_EDGE_SETTLES
@@ -720,7 +720,7 @@ locals {
   #     are written at a stop;
   #   - the policy may name second marks (fastpath_heartbeat_mark_workspaces,
   #     fastpath_heartbeat_mark_percent), which the publisher leaves out while
-  #     they are empty, as they are. A settle to the front door names its
+  #     they are empty, as they are. A settle to the front door can name its
   #     endpoint for a second-marked stream, which an older front door
   #     refuses;
   #   - Stopping is 25 s, past the settle route's 24 s timeout, and FailStop
@@ -733,10 +733,13 @@ locals {
   #   No flag, permission, startup attribute or table is new. The nodes, one at
   #   a time with the other serving, then the load generator ("Taking a pinned
   #   release"). The way back is 0be5c34b0, in the same order, while no settle
-  #   route is applied and no router has published any of the three new
-  #   members. Once one has published a second mark, also not before the
-  #   policies that carried it have run out and no second-marked stream is
-  #   open, since such a stream names its endpoint until it ends.
+  #   route is applied, no router has published any of the three new members
+  #   and nobody was given a second mark. Once anybody was, the routers mark
+  #   too, whatever the policies say, so the way back for the second mark is
+  #   that of docs/design/fast-admission-terminals.md, section 4.1 ("To roll
+  #   back past a reader"): both of its settings empty in every region, the
+  #   policies that marked run out, the lease census past them, and no
+  #   second-marked row open, before any node goes back.
   fastpath_release        = "f2d71bb2ebbb543d48e5eb366ed6f65e5112b6cf"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
